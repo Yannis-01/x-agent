@@ -13,11 +13,11 @@ use context_management_contracts::context::{
     AnchorSource, AttachmentEstimator, ContextTokenMeterApi, CountTokensError, MeterError,
     NormalizedTokenUsage, TextEstimator, TokenCategory, TokenEstimate,
 };
-use context_management_contracts::pending_deps::{ToolDefinition, ToolUseId, ToolsContext};
 use context_management_contracts::session::{
     AttachmentMessage, BoundaryMessage, ConversationMessage, Message, MessageBlock, MessageHead,
     MessageId,
 };
+use context_management_contracts::{ToolCallId, ToolSchema};
 use core_contracts::ModelRef;
 use core_contracts::SessionId;
 
@@ -55,8 +55,8 @@ fn session() -> SessionId {
     SessionId::from("session")
 }
 
-fn empty_tools() -> ToolsContext {
-    ToolsContext::default()
+fn empty_tools() -> Vec<ToolSchema> {
+    Vec::new()
 }
 
 /// 测试消息的消息头：`id` 同时作为消息 ID 与 `uuid`，`timestamp` 留空；消息会写入转录、
@@ -339,13 +339,16 @@ fn messages_and_tools_use_the_same_estimation_chain() {
 
     // 空工具清单不产生 token。
     assert_eq!(meter.estimate_tools(&empty_tools(), &glm()).unwrap(), 0);
-    let tools = ToolsContext {
-        definitions: vec![ToolDefinition {
-            name: "Read".into(),
-            description: "read".into(),
-            parameters: serde_json::json!({}),
-        }],
-    };
+    let tools = vec![ToolSchema {
+        name: "Read".into(),
+        description: Some("read".into()),
+        input_schema: serde_json::json!({}),
+        cache_control: None,
+        allowed_callers: None,
+        defer_loading: None,
+        eager_input_streaming: None,
+        strict: None,
+    }];
     assert!(meter.estimate_tools(&tools, &glm()).unwrap() > 0);
 }
 
@@ -358,12 +361,12 @@ fn message_estimation_dispatches_by_block() {
             thinking: "t".repeat(400),
         },
         MessageBlock::ToolUse {
-            id: ToolUseId("tool-1".into()),
+            id: ToolCallId::new("tool-1"),
             name: "Read".into(),
             input: serde_json::json!({"file_path": "a.txt"}),
         },
         MessageBlock::ToolResult {
-            tool_use_id: ToolUseId("tool-1".into()),
+            tool_use_id: ToolCallId::new("tool-1"),
             content: serde_json::json!("r".repeat(400)),
             is_error: false,
         },
@@ -512,7 +515,7 @@ fn get_token_backtracks_parallel_tool_call_splits() {
         "tool-result",
         Message::Tool,
         vec![MessageBlock::ToolResult {
-            tool_use_id: ToolUseId("tool-1".into()),
+            tool_use_id: ToolCallId::new("tool-1"),
             content: serde_json::json!(""),
             is_error: false,
         }],
@@ -559,13 +562,16 @@ fn get_token_falls_back_to_the_whole_history_without_usage() {
     );
 
     // 无锚点时兜底链必须补上工具定义：粗估消息会漏掉工具 schema。
-    let tools = ToolsContext {
-        definitions: vec![ToolDefinition {
-            name: "Read".into(),
-            description: "read".into(),
-            parameters: serde_json::json!({"type": "object"}),
-        }],
-    };
+    let tools = vec![ToolSchema {
+        name: "Read".into(),
+        description: Some("read".into()),
+        input_schema: serde_json::json!({"type": "object"}),
+        cache_control: None,
+        allowed_callers: None,
+        defer_loading: None,
+        eager_input_streaming: None,
+        strict: None,
+    }];
     let tokens = fallback_meter()
         .get_token(&session(), &messages, &tools, &glm(), false)
         .unwrap();
@@ -623,12 +629,12 @@ fn estimate_breakdown_reports_the_anchor() {
 fn analyze_context_attributes_blocks_to_their_owner() {
     let mut user = text_message("user", Message::User, &"u".repeat(400));
     body(&mut user).content.push(MessageBlock::ToolUse {
-        id: ToolUseId("tool-1".into()),
+        id: ToolCallId::new("tool-1"),
         name: "Read".into(),
         input: serde_json::json!({"file_path": "a.txt"}),
     });
     body(&mut user).content.push(MessageBlock::ToolUse {
-        id: ToolUseId("tool-2".into()),
+        id: ToolCallId::new("tool-2"),
         name: "Read".into(),
         input: serde_json::json!({"file_path": "a.txt"}),
     });
@@ -636,7 +642,7 @@ fn analyze_context_attributes_blocks_to_their_owner() {
         "tool-result",
         Message::Tool,
         vec![MessageBlock::ToolResult {
-            tool_use_id: ToolUseId("tool-1".into()),
+            tool_use_id: ToolCallId::new("tool-1"),
             content: serde_json::json!("r".repeat(400)),
             is_error: false,
         }],
@@ -676,7 +682,7 @@ fn breakdown_by_type_splits_tools_and_attachment_types() {
         "call",
         Message::Assistant,
         vec![MessageBlock::ToolUse {
-            id: ToolUseId("tool-1".into()),
+            id: ToolCallId::new("tool-1"),
             name: "Read".into(),
             input: serde_json::json!({"file_path": "a.txt"}),
         }],
@@ -685,7 +691,7 @@ fn breakdown_by_type_splits_tools_and_attachment_types() {
         "call-2",
         Message::Assistant,
         vec![MessageBlock::ToolUse {
-            id: ToolUseId("tool-2".into()),
+            id: ToolCallId::new("tool-2"),
             name: "Bash".into(),
             input: serde_json::json!({"command": "ls"}),
         }],
@@ -694,7 +700,7 @@ fn breakdown_by_type_splits_tools_and_attachment_types() {
         "result",
         Message::Tool,
         vec![MessageBlock::ToolResult {
-            tool_use_id: ToolUseId("tool-1".into()),
+            tool_use_id: ToolCallId::new("tool-1"),
             content: serde_json::json!("r".repeat(400)),
             is_error: false,
         }],

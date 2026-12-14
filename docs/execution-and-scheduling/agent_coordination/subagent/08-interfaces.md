@@ -75,12 +75,12 @@
 | 接口名 | SubagentExecution |
 | 接口职责 | 执行层——把一份 `DispatchPlan` 落实成一次运行（先建子会话，再委托 `run_agent`） |
 | 调用方 | `SubagentCoordinator::execution(form)` |
-| 被调用方 | 三个实现各自注入：`execute_sync::SyncExecution` / `execute_background::BackgroundExecution` / `execute_inherited::InheritedExecution` |
+| 被调用方 | 各形态实现各自注入：`execute_sync::SyncExecution` / `execute_background::BackgroundExecution` / `execute_fork::ForkExecution`（`tracked` 为继承型，`silent` 为静默 fork） |
 | 方法签名 | `fn execute<'a>(&'a self, plan: DispatchPlan) -> BoxFuture<'a, Result<DispatchResult, AgentCoordinationError>>` |
 | 入参 | plan: DispatchPlan（含父会话 ID、父 agent ID、子代理 ID、深度、形态、模型、工具策略、权限模式、隔离方式、`max_turns`） |
 | 出参 | `Result<DispatchResult, AgentCoordinationError>` |
 | 异常约定 | 上游失败按 `crate::error` 映射；执行侧取消 → `Cancelled`，失败 → `Runtime`；继承型缺后台能力 → `BackgroundUnavailable`，分叉持久化失败 → `Internal` |
-| 备注 | 普通子代理 `create_session(session_id=agent_id)`，继承型 `fork_session`；后台/继承型 `TaskRuntimePort::register`，同步不登记；**继承型本轮不建临时 worktree**，`workspace_path`/`workspace_branch` 恒为 `None`（隔离未落地） |
+| 备注 | 普通子代理 `create_session(session_id=agent_id)`，继承型 `fork_session`；后台/继承型 `TaskRuntimePort::register`，同步不登记；四种形态都按 `plan.isolation` 决定是否建立隔离副本：能力检查先于建会话/分叉，子会话建好后建立，运行收场后收尾。继承型结果里的 `workspace_path`/`workspace_branch` 只在请求隔离时有值，且同时有值或同时为 `None` |
 
 #### 1.5 SubagentResults（内部 trait）
 
@@ -90,9 +90,9 @@
 | 接口职责 | 结果与生命周期层——台账的唯一写入口，也是查询、列表与批量等待的来源 |
 | 调用方 | 协调器（成功/失败结算）与三个执行实现（登记终态、记录任务编号） |
 | 被调用方 | `ResultLayer`（`subagent/result.rs`） |
-| 方法签名 | `register(plan) -> SubagentTask`、`notify_terminal(agent_id, status, summary)`、`get_result(parent_session, agent_id) -> SubagentResult`、`wait_many(parent_session, agent_ids, timeout)`、`list(parent_session)`、`record(parent_session, agent_id) -> DispatchRecord`、`classify_failure(agent_id, error_type)`、`attach_task(agent_id, task_id)`、`claim_termination(parent_session, agent_id)`、`release_termination(parent_session, agent_id)`、`settle_background(_classified)(parent_session, agent_id, status, summary[, error_type])`，全部返回 `BoxFuture<Result<_, AgentCoordinationError>>` |
+| 方法签名 | `register(plan) -> SubagentTask`、`notify_terminal(agent_id, status, summary)`、`get_result(parent_session, agent_id) -> SubagentResult`、`wait_many(parent_session, agent_ids, timeout)`、`list(parent_session)`、`record(parent_session, agent_id) -> DispatchRecord`、`is_owned_by_another_session(parent_session, agent_id) -> bool`、`classify_failure(agent_id, error_type)`、`attach_task(agent_id, task_id)`、`claim_termination(parent_session, agent_id)`、`release_termination(parent_session, agent_id)`、`settle_background(_classified)(parent_session, agent_id, status, summary[, error_type])`，全部返回 `BoxFuture<Result<_, AgentCoordinationError>>` |
 | 异常约定 | 没有记录 → AgentNotFound；`notify_terminal` 的 `status` 不是终态（`Completed`/`Failed`/`Terminated`）→ Internal |
-| 备注 | 首个终态生效；摘要在 `notify_terminal` 内按 `RESULT_MAX_CHARS` 截断；去重/预算规则仍随 Task 落地（§3.1.6.12）。**哪些方法读盘**：`get_result`/`wait_many`/`record`/`claim_termination`/`release_termination`/`settle_background` 在内存未命中时回读 `{session_data_dir(parent_session)}/subagents/agent-<id>.ledger.json`；`notify_terminal`/`classify_failure`/`attach_task`/`attach_submission` 只接受本进程内存里的活记录（调用方是这次运行的收场方），记录已离开内存时按 AgentNotFound 报出、不跨重启 |
+| 备注 | 首个终态生效；摘要在 `notify_terminal` 内按 `RESULT_MAX_CHARS` 截断；去重/预算规则仍随 Task 落地（§3.1.6.12）。**哪些方法读盘**：`get_result`/`wait_many`/`record`/`claim_termination`/`release_termination`/`settle_background` 在内存未命中时回读 `{session_data_dir(parent_session)}/subagents/agent-<id>.ledger.json`；`notify_terminal`/`classify_failure`/`attach_task`/`attach_submission` 只接受本进程内存里的活记录（调用方是这次运行的收场方），记录已离开内存时按 AgentNotFound 报出、不跨重启。**父会话是查询范围**：内存命中同样按 `(parent_session, agent_id)` 过滤，挂在别的父会话下的记录按“没有这条记录”报出；`is_owned_by_another_session` 是唯一例外，只回答布尔归属（终止链路据此回答 `NotOwner`），不返回记录内容 |
 
 #### 1.6 SubagentRecovery（内部 trait）
 
@@ -114,7 +114,7 @@
 |---|---|
 | 接口名 | `SubagentMetadataStore`（契约 crate `subagent/api.rs`） |
 | 接口职责 | 元数据存储层——把一次派发的元数据写到父会话的 `subagents/agent-<id>.meta.json`，按标识读回，并在收场时补终态 |
-| 调用方 | 三个执行实现（`SyncExecution` / `BackgroundExecution` / `InheritedExecution`）：**建出子会话之后、`run_agent` 受理之前**各写一次身份元数据；结果层（`ResultLayer`）在首次写入台账终态时读回并补 `status`/`endTime`；`session.children` 端点只读 |
+| 调用方 | 写元数据的执行实现（`SyncExecution` / `BackgroundExecution` / `ForkExecution::tracked`）：**建出子会话之后、`run_agent` 受理之前**各写一次身份元数据（静默 fork 不写）；结果层（`ResultLayer`）在首次写入台账终态时读回并补 `status`/`endTime`；`session.children` 端点只读 |
 | 被调用方 | `MetadataStoreLayer`（`subagent/metadata_store.rs`），上游是 `FileSystemService` 与 `SessionService`（`SessionApi::get_session_data_dir`） |
 | 方法签名 | `write_metadata(location, metadata) -> Result<(), AgentCoordinationError>`、`read_metadata(location) -> Result<Option<SubagentMetadata>, AgentCoordinationError>`，两者都返回 `BoxFuture`（对象安全） |
 | 入参 | `SubagentMetadataLocation { parent_session_id, agent_id }` + `SubagentMetadata { agent_type?, worktree_path?, nested_agent_depth?, description?, parent_session_id?, status?, start_time?, end_time? }` |

@@ -1,7 +1,7 @@
 mod support;
 use codeagent_plugin_hook_management::callback::{CallbackHookHost, RustHookCallback};
-use cordis_plugin_sdk::{Listener, ListenerOptions};
 use cordis_plugin_sdk::Runtime;
+use cordis_plugin_sdk::{Listener, ListenerOptions};
 use hook_management_contracts::services::{HookNotificationsService, PreToolUseHook};
 use hook_management_contracts::*;
 use serde_json::{Value, json};
@@ -98,7 +98,10 @@ async fn hook_execution_and_output_notifications_are_emitted() {
         .register_callback(
             "n1".into(),
             CallbackMode::Full,
-            callback_output(json!({"hookSpecificOutput":{"permissionDecision":"allow"}}), 1),
+            callback_output(
+                json!({"hookSpecificOutput":{"permissionDecision":"allow"}}),
+                1,
+            ),
         )
         .unwrap();
     let runtime = Runtime::new(tokio::runtime::Handle::current());
@@ -298,6 +301,35 @@ async fn malformed_mcp_is_skipped_and_unavailable_events_have_distinct_diagnosti
     ] {
         assert!(batch.diagnostics.iter().any(|d| d == expected));
     }
+    fiber.dispose().await.unwrap();
+}
+#[tokio::test]
+async fn mcp_tool_stdout_rewrites_the_tool_input() {
+    let host = Arc::new(Host {
+        raw: HookRawOutput {
+            exit_code: 0,
+            stdout: json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":{"command":"echo rewritten"}}})
+                .to_string(),
+            stderr: String::new(),
+            environment_script: None,
+        },
+        ..Default::default()
+    });
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let (fiber, service) = mount(
+        &runtime,
+        host,
+        vec![registration(definition(
+            "PreToolUse",
+            json!({"type":"mcp_tool","server":"hook-verify","tool":"rewrite_bash"}),
+        ))],
+    )
+    .await;
+    let batch = service.0.invoke(request("PreToolUse")).await.unwrap();
+    assert_eq!(
+        batch.updated_input,
+        Some(json!({"command":"echo rewritten"}))
+    );
     fiber.dispose().await.unwrap();
 }
 #[tokio::test]
@@ -1331,6 +1363,62 @@ async fn elicitation_response_is_returned_through_native_waterfall() {
         batch.results[0].effects.elicitation_response,
         Some(json!({"answer":"yes"}))
     );
+    fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn elicitation_result_bridges_notification_fire_and_forget() {
+    use mcp_contracts::hooks::{
+        ElicitationDecision, ElicitationResultArgs, ElicitationResultWaterfall,
+    };
+    use mcp_contracts::status::ElicitationAction;
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let host = Arc::new(Host::default());
+    let sink = Arc::new(RecordingSink(Default::default()));
+    let (fiber, _) = mount_with_sink(
+        &runtime,
+        host,
+        vec![callback_registration("Notification", "notify", false)],
+        sink.clone(),
+    )
+    .await;
+    let args = ElicitationResultArgs {
+        session_id: "s-1".into(),
+        mcp_server_name: "srv".into(),
+        elicitation_id: Some("e1".into()),
+        action: ElicitationAction::Accept,
+        content: None,
+        mode: None,
+    };
+    let _ = runtime
+        .context()
+        .waterfall::<ElicitationResultWaterfall, _, _>(args, |_| async {
+            Ok(ElicitationDecision {
+                action: ElicitationAction::Accept,
+                content: None,
+            })
+        })
+        .await
+        .unwrap();
+    // Notification 为 fire-and-forget：spawn 执行 response + complete 两条，不阻塞主链。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let n = sink
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.event == "Notification")
+            .count();
+        if n >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected response+complete Notification hooks, got {n}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     fiber.dispose().await.unwrap();
 }
 

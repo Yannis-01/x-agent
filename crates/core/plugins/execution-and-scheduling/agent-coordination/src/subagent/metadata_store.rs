@@ -71,8 +71,8 @@ const METADATA_EXTENSION: &str = "meta.json";
 
 /// 元数据存储层的实现：文件系统服务 + 会话服务 + 域内取消信号。
 ///
-/// 三个字段在构造之后不再变化，因此本结构内部没有可变状态，可以安全地放进 `Arc` 供三种执行
-/// 形态共享。
+/// 三个字段在构造之后不再变化，因此本结构内部没有可变状态，可以安全地放进 `Arc` 供执行实现
+/// 共享。
 pub struct MetadataStoreLayer {
     /// 文件系统服务：元数据文件的解析、读取与写入都经它（沙箱与权限规则同样生效）。
     fs: Arc<FileSystemService>,
@@ -200,17 +200,21 @@ impl SubagentMetadataStore for MetadataStoreLayer {
 /// 按派发计划拼出要落盘的元数据。
 ///
 /// 字段来源一一对应：`agent_type` 取请求的原始类型（未声明时为 `None`，不填通用代理名）；
+/// `worktree_path` 取本次运行实际建立的工作副本路径（未请求隔离时为 `None`，不写假的路径）；
 /// `nested_agent_depth` 取计划里的深度；`description` 取请求的任务描述（空描述按"没有"处理）；
 /// `parent_session_id` 取计划里的父会话；`start_time` 取调用方给出的本次派发开始时刻。
 ///
 /// `status` 与 `end_time` **不在这一步写**：运行中的子代理没有终态，终态由
 /// [`record_terminal_metadata`] 在结果层首次写入终态时回写。
-pub(crate) fn metadata_for(plan: &DispatchPlan, started_at: DateTime<Utc>) -> SubagentMetadata {
+pub(crate) fn metadata_for(
+    plan: &DispatchPlan,
+    started_at: DateTime<Utc>,
+    worktree: Option<&Path>,
+) -> SubagentMetadata {
     SubagentMetadata {
         agent_type: plan.input.agent_type.clone(),
-        // TODO(worktree-isolation): 隔离工作区（`session-worktree`）落地后写真实路径；当前
-        // 派发计划里没有工作区，未请求隔离时该字段恒为 `None`（与 `InheritedResult` 一致）。
-        worktree_path: None,
+        // 隔离工作副本由执行层在建出子会话之后建立：路径是这一次运行的事实，不是计划里的字段。
+        worktree_path: worktree.map(Path::to_path_buf),
         nested_agent_depth: Some(plan.depth),
         description: Some(plan.input.description.clone()).filter(|text| !text.is_empty()),
         parent_session_id: Some(plan.parent_session_id.clone()),
@@ -222,18 +226,21 @@ pub(crate) fn metadata_for(plan: &DispatchPlan, started_at: DateTime<Utc>) -> Su
 
 /// 把这次派发的元数据落盘；失败只记一条固定告警。
 ///
-/// 三种执行形态共用：元数据是旁路事实，写不进去**不**改写派发结果——调用方要的是执行结果，
-/// 元数据缺失属于诊断问题。告警只带子代理标识与稳定错误码，不带路径与文件内容。
+/// 写元数据的执行实现共用（同步、后台与继承型；静默 fork 不写）：元数据是旁路事实，写不进去
+/// **不**改写派发结果——调用方要的是执行结果，元数据缺失属于诊断问题。告警只带子代理标识与
+/// 稳定错误码，不带路径与文件内容。`worktree` 是本次运行实际建立的工作副本路径，未请求隔离时为
+/// `None`。
 pub(crate) async fn record_metadata(
     metadata_store: &dyn SubagentMetadataStore,
     plan: &DispatchPlan,
+    worktree: Option<&Path>,
 ) {
     let location = SubagentMetadataLocation {
         parent_session_id: plan.parent_session_id.clone(),
         agent_id: plan.agent_id.clone(),
     };
     if let Err(error) = metadata_store
-        .write_metadata(&location, metadata_for(plan, Utc::now()))
+        .write_metadata(&location, metadata_for(plan, Utc::now(), worktree))
         .await
     {
         tracing::warn!(

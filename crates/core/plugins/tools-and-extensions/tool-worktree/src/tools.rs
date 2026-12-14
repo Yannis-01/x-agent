@@ -15,8 +15,9 @@ use tool_execution_contracts::{
 pub const ENTER_WORKTREE_TOOL_NAME: &str = "EnterWorktree";
 pub const EXIT_WORKTREE_TOOL_NAME: &str = "ExitWorktree";
 
-const ENTER_DESCRIPTION: &str = "Create an isolated git worktree for the current session and switch \
-the session working directory into it. Optionally provide a slug-safe name.";
+const ENTER_DESCRIPTION: &str = "Create a git worktree and switch the current session directory into it. \
+Use the returned worktree_path for absolute file paths and explicitly select that directory in shell commands. \
+Optionally provide a slug-safe name.";
 
 const EXIT_DESCRIPTION: &str = "Exit the current session worktree and restore the original working \
 directory. Requires action ('keep' or 'remove'); pass discard_changes=true to force remove a dirty worktree.";
@@ -144,7 +145,7 @@ impl WorktreeTools {
                     },
                     "discard_changes": {
                         "type": "boolean",
-                        "description": "Force remove even if uncommitted files or unpushed commits exist"
+                        "description": "Force removal even if there are local files or commits beyond the comparison revision"
                     }
                 }
             }),
@@ -262,7 +263,7 @@ impl WorktreeTools {
                 "commits": commits,
                 "worktree_branch": worktree_branch,
                 "message": format!(
-                    "Worktree branch '{worktree_branch}' has {changed_files} uncommitted file(s) and {commits} unpushed commit(s). Re-run ExitWorktree with action='keep' to preserve your work or action='remove' with discard_changes=true to force delete."
+                    "Worktree branch '{worktree_branch}' has {changed_files} local change(s) and {commits} commit(s) beyond the comparison revision. Use action='keep' to preserve the work. Only set discard_changes=true if you intend to discard it."
                 )
             }))),
             Err(err) => Ok(Self::produced(json!({

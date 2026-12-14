@@ -1,16 +1,23 @@
 use super::*;
 use crate::service::builtin_runtime::BuiltinRuntime;
 use axum::{
+    Router,
     body::{Body, to_bytes},
-    http::Request,
+    http::{Method, Request, StatusCode, header},
+    routing::get,
 };
-use codeagent_plugin_cac_llm::CacLlmPlugin;
+use codeagent_plugin_configuration_and_feature_flags::{
+    SettingsPlugin,
+    settings::{SettingsEngine, SettingsPaths},
+};
 use codeagent_plugin_model_custom::{CustomModelPlugin, CustomModelPluginConfig, CustomModels};
 use codeagent_plugin_session_management::storage::SqliteStore;
-use core_contracts::ModelRef;
+use configuration_and_feature_flags_contracts::services::SettingsProvider;
+use cordis_rs::Service;
+use core_contracts::{ModelRef, PluginId};
 use model_access_contracts::services::LlmRuntime;
-use serde_json::Value;
-use std::sync::Arc;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, fs, io, path::Path as FsPath, sync::Arc};
 use tower::ServiceExt;
 
 const TOKEN: &str = "provider-test-launcher";
@@ -40,57 +47,62 @@ async fn request(
     (status, serde_json::from_slice(&body).unwrap())
 }
 
+async fn mount_settings(
+    runtime: &mut BuiltinRuntime,
+    home: &FsPath,
+    startup: Option<&[u8]>,
+) -> (Arc<ProviderManagement>, Arc<SettingsEngine>) {
+    let user_dir = home.join("user");
+    if let Some(bytes) = startup {
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::write(user_dir.join("settings.json"), bytes).unwrap();
+    }
+    let fiber = runtime
+        .mount_handle(
+            PluginId::from(SettingsProvider::NAME),
+            SettingsPlugin,
+            Some(SettingsPaths {
+                user_dir,
+                home_dir: home.to_owned(),
+                additional_dir: None,
+            }),
+        )
+        .await
+        .unwrap();
+    let engine = fiber
+        .effective_config()
+        .unwrap()
+        .get::<Arc<SettingsEngine>>()
+        .unwrap();
+    let settings = runtime.context().get::<ModelProviderSettings>().unwrap();
+    let document = settings
+        .call(|service, _| service.user_snapshot())
+        .unwrap()
+        .unwrap()
+        .unwrap_or_default();
+    let management = ProviderManagement::new(settings, document).unwrap();
+    (Arc::new(management), Arc::clone(engine.as_ref()))
+}
+
 #[tokio::test]
-async fn provider_files_publish_edits_and_project_override_leaves_user_file_unchanged() {
-    let directory = tempfile::tempdir().unwrap();
-    let user = directory.path().join("user");
-    let settings_file = user.join("settings.json");
-    let workspace = directory.path().join("workspace");
-    std::fs::create_dir_all(workspace.join(".cac")).unwrap();
-    std::fs::write(
-        workspace.join(".cac/settings.local.json"),
-        br#"{"enterprise":{"providers":{"lab":{"protocol":"openai-responses"}}}}"#,
+async fn project_defaults_follow_only_published_local_settings() {
+    use codeagent_plugin_model_custom::ProjectModelSnapshots;
+    use core_contracts::ModelAdapter;
+
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("repo");
+    fs::create_dir_all(root.join(".cac")).unwrap();
+    fs::write(
+        root.join(".cac/settings.json"),
+        r#"{"provider":"ignored","model":"shared"}"#,
     )
     .unwrap();
-
-    let store = SqliteStore::open_in_memory().unwrap();
-    store
-        .create_workspace(
-            "workspace",
-            "local-user",
-            workspace.to_str().unwrap(),
-            "policy",
-            "now",
-        )
-        .unwrap();
-    store
-        .create_workspace(
-            "foreign",
-            "outside-owner",
-            workspace.to_str().unwrap(),
-            "policy",
-            "now",
-        )
-        .unwrap();
-    let devices =
-        codeagent_plugin_identity_and_credentials::create_credentials(store.clone()).unwrap();
-    devices
-        .register_device("test-device", "local-user", "keychain:fixture")
-        .unwrap();
-    let read_only = devices
-        .issue_token(
-            "test-device",
-            &[TokenScope::ProvidersRead],
-            Duration::from_secs(60),
-        )
-        .unwrap();
-    let mut state = ServerState::with_storage(store);
-    state.auth_token = Some(TOKEN.into());
-    state.devices = Some(devices);
+    let local = root.join(".cac/settings.local.json");
     let mut runtime = BuiltinRuntime::new();
+    let (management, _engine) = mount_settings(&mut runtime, home.path(), None).await;
     let catalog = runtime
         .mount_service::<_, LlmRuntime>(
-            CacLlmPlugin,
+            codeagent_plugin_cac_llm::CacLlmPlugin,
             ModelRef {
                 provider_id: None,
                 model_id: String::new(),
@@ -105,206 +117,85 @@ async fn provider_files_publish_edits_and_project_override_leaves_user_file_unch
         )
         .await
         .unwrap();
-    state.bind_model_catalog(catalog.clone());
-    state.active_custom_models = Some(custom);
-    state.model_provider_management = Some(Arc::new(ProviderManagement::new(&user, None).unwrap()));
-    let app = routes().with_state(state);
-
-    let (status, denied) = request(&app, Method::GET, PROVIDERS, "unknown", None).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(denied["ok"], false);
-    let (status, providers) = request(&app, Method::GET, PROVIDERS, TOKEN, None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(providers, json!([]));
-    assert!(!settings_file.exists());
-
-    let candidate =
-        json!({"provider_id":"lab","apiBaseUrl":"https://provider.example/v1","protocol":"openai"});
-    let (status, denied) = request(
-        &app,
-        Method::POST,
-        PROVIDERS,
-        read_only.expose_secret(),
-        Some(candidate.clone()),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(denied["code"], "provider_scope_required");
-    let (status, _) = request(
-        &app,
-        Method::GET,
-        "/api/v1/model-providers?workspace=foreign",
-        read_only.expose_secret(),
+    let connections = crate::service::SETTINGS_MODEL_CONNECTIONS;
+    custom.bind_project_snapshots(Arc::new(ProjectModelSnapshots::new(
         None,
+        connections.connect,
+        connections.decrypt,
+        connections.profile_available,
+    )));
+    let scope = ModelRouteScope::new("local-user", Some("project".into()));
+    let load = || {
+        custom.load_project_settings(
+            &catalog,
+            &management.published_settings(),
+            &scope,
+            root.to_str().unwrap(),
+            |path| {
+                ProjectModelSettings::resolve(path)
+                    .and_then(|file| management.project_document(Some(&file)))
+                    .map_err(io::Error::other)
+            },
+        )
+    };
+    load().unwrap();
+    assert_eq!(custom.project_default(&scope).unwrap(), None);
+    fs::write(
+        &local,
+        "\u{feff}// project\n{\"provider\":\"existing\",\"model\":\"chosen\",\"other\":true}",
     )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(!settings_file.exists());
-
-    let (status, added) = request(&app, Method::POST, PROVIDERS, TOKEN, Some(candidate)).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(added["ok"], true);
-    let (status, saved) = request(
-        &app,
-        Method::PUT,
-        "/api/v1/model-providers/lab/model",
-        TOKEN,
-        Some(json!({"model":"org/model"})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(saved["ok"], true);
-    let before = std::fs::read(&settings_file).unwrap();
-    let (status, refused) = request(
-        &app,
-        Method::DELETE,
-        "/api/v1/model-providers/lab?workspace=workspace",
-        TOKEN,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(refused["code"], "provider_project_override");
-    assert_eq!(std::fs::read(&settings_file).unwrap(), before);
-    let (_, providers) = request(
-        &app,
-        Method::GET,
-        "/api/v1/model-providers?workspace=workspace",
-        TOKEN,
-        None,
-    )
-    .await;
-    assert_eq!(providers[0]["source"], "project");
-    assert_eq!(providers[0]["main_model"], Value::Null);
-
-    let model_row = "/api/v1/model-providers/lab/models/org%2Fmodel";
-    let (status, row) = request(
-        &app,
-        Method::PATCH,
-        model_row,
-        TOKEN,
-        Some(json!({"contextWindow":4096,"maxOutputTokens":128})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(row["ok"], true);
-    let settings: Value = serde_json::from_slice(&std::fs::read(&settings_file).unwrap()).unwrap();
+    .unwrap();
+    load().unwrap();
+    let selected = ModelRef {
+        provider_id: Some("existing".into()),
+        model_id: "chosen".into(),
+    };
     assert_eq!(
-        settings["enterprise"]["providers"]["lab"]["modelCapabilities"]["org/model"],
-        json!({"contextWindow":4096,"maxOutputTokens":128})
+        custom.project_default(&scope).unwrap(),
+        Some(selected.clone())
     );
-    let (_, row) = request(&app, Method::DELETE, model_row, TOKEN, None).await;
-    assert_eq!(row["ok"], true);
-
-    #[cfg(windows)]
-    {
-        let key = "provider-test-fixture-key";
-        let (status, protected) = request(
-            &app,
-            Method::PUT,
-            "/api/v1/model-providers/lab/credential",
-            TOKEN,
-            Some(json!({"credential_ref":key})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(protected["ok"], true);
-        let persisted = std::fs::read_to_string(&settings_file).unwrap();
-        assert!(persisted.contains("encryptedApiKey") && !persisted.contains(key));
-        assert_eq!(catalog.effective_default().unwrap().model_id, "org/model");
-        let (_, providers) = request(&app, Method::GET, PROVIDERS, TOKEN, None).await;
-        assert_eq!(providers[0]["credential_configured"], true);
-        assert!(!providers.to_string().contains("dpapi:"));
-
-        let (status, masked) = request(
-            &app,
-            Method::PUT,
-            "/api/v1/model-providers/lab/credential",
-            TOKEN,
-            Some(json!({"credential_ref":"******"})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(masked["ok"], true);
-        assert_eq!(std::fs::read_to_string(&settings_file).unwrap(), persisted);
-        let rotation = "provider-test-rotated-fixture-key";
-        let (status, rotated) = request(
-            &app,
-            Method::PUT,
-            "/api/v1/model-providers/lab/credential",
-            TOKEN,
-            Some(json!({"credential_ref":rotation})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(rotated["ok"], true);
-        let rotated = std::fs::read_to_string(&settings_file).unwrap();
-        assert_ne!(rotated, persisted);
-        assert!(!rotated.contains(rotation));
-        let written: Value = serde_json::from_str(&rotated).unwrap();
-        let ciphertext = written["enterprise"]["providers"]["lab"]["encryptedApiKey"]
-            .as_str()
-            .unwrap();
-        assert_eq!(
-            settings_model_credentials::decrypt(ciphertext)
-                .unwrap()
-                .as_str(),
-            rotation
-        );
+    for sibling in [
+        ModelRouteScope::new("local-user", Some("sibling".into())),
+        ModelRouteScope::new("another-user", Some("project".into())),
+    ] {
+        assert_eq!(custom.project_default(&sibling).unwrap(), None);
     }
-
-    let (_, disabled) = request(
-        &app,
-        Method::PATCH,
-        "/api/v1/model-providers/lab",
-        TOKEN,
-        Some(json!({"disabled":true})),
-    )
-    .await;
-    assert_eq!(disabled["ok"], true);
-    assert!(catalog.effective_default().is_none());
-    let (_, cleared) = request(
-        &app,
-        Method::DELETE,
-        "/api/v1/model-providers/lab/credential",
-        TOKEN,
-        None,
-    )
-    .await;
-    assert_eq!(cleared["ok"], true);
-    let (_, cleared) = request(
-        &app,
-        Method::DELETE,
-        "/api/v1/model-providers/lab/model",
-        TOKEN,
-        None,
-    )
-    .await;
-    assert_eq!(cleared["ok"], true);
-    let (_, providers) = request(&app, Method::GET, PROVIDERS, TOKEN, None).await;
-    assert_eq!(providers[0]["credential_configured"], false);
-    assert_eq!(providers[0]["main_model"], Value::Null);
-    let (_, removed) = request(
-        &app,
-        Method::DELETE,
-        "/api/v1/model-providers/lab",
-        TOKEN,
-        None,
-    )
-    .await;
-    assert_eq!(removed["ok"], true);
-    let (_, providers) = request(&app, Method::GET, PROVIDERS, TOKEN, None).await;
-    assert_eq!(providers, json!([]));
+    // The route carries a scope digest. A matching project adapter must still
+    // accept call defaults, while a superseded route must be rejected.
+    use model_providers_contracts::model_defaults::ModelCallDefaultsReader;
+    let publish = |url: &str| {
+        fs::write(
+            &local,
+            json!({
+                "provider":"existing","model":"chosen",
+                "enterprise":{"providers":{"existing":{
+                    "protocol":"openai","apiKey":"fixture","apiBaseUrl":url,"mainModel":"chosen"
+                }}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        load().unwrap();
+        catalog.resolve_for(&scope, &selected).unwrap().identity()
+    };
+    let old = publish("https://first.test/v1");
+    custom.get(&selected, Some(&scope), &old).await.unwrap();
+    let new = publish("https://second.test/v1");
+    assert!(custom.get(&selected, Some(&scope), &old).await.is_err());
+    custom.get(&selected, Some(&scope), &new).await.unwrap();
+    fs::write(&local, r#"{"model":false}"#).unwrap();
+    assert!(load().is_err());
+    assert_eq!(custom.project_default(&scope).unwrap(), Some(selected));
+    fs::remove_file(local).unwrap();
+    load().unwrap();
+    assert_eq!(custom.project_default(&scope).unwrap(), None);
 }
 
 #[tokio::test]
 async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_entries() {
-    use codeagent_plugin_cac_llm::{
-        CatalogConfig, CatalogPlugin, LlmRuntimePlugin, ProviderRegistration,
-    };
+    use codeagent_plugin_cac_llm::{CatalogConfig, CatalogPlugin, ProviderRegistration};
     use codeagent_plugin_model_custom::CustomSettings;
     use codeagent_plugin_model_providers::LoopbackModelProvider;
-    use core_runtime_services::llm::LlmRuntimeService;
 
     let directory = tempfile::tempdir().unwrap();
     let startup = br#"{
@@ -324,7 +215,8 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
             "disabled":{"mainModel":"project-disabled","disabled":true}
         }}
     }"#;
-    let management = Arc::new(ProviderManagement::new(directory.path(), Some(startup)).unwrap());
+    let mut runtime = BuiltinRuntime::new();
+    let (management, _) = mount_settings(&mut runtime, directory.path(), Some(startup)).await;
     let scope = ModelRouteScope::new("local-user", Some("project".into()));
     management
         .publish_project(&scope, Some(project), || Ok(()))
@@ -377,7 +269,6 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
         .unwrap();
     let mut state = ServerState::with_storage(store);
     state.auth_token = Some(TOKEN.into());
-    let mut runtime = BuiltinRuntime::new();
     let provider = LoopbackModelProvider::new(
         ([127, 0, 0, 1], 8081).into(),
         "ready-model",
@@ -422,32 +313,22 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
     )
     .unwrap()
     .unwrap();
-    state.active_custom_models = Some(
-        runtime
-            .mount_service::<_, CustomModels>(
-                CustomModelPlugin,
-                CustomModelPluginConfig::from_registrations(registrations),
-            )
-            .await
-            .unwrap(),
-    );
-    let inference = runtime
-        .mount_service::<_, LlmRuntimeService>(LlmRuntimePlugin, ())
+    runtime
+        .mount_service::<_, CustomModels>(
+            CustomModelPlugin,
+            CustomModelPluginConfig::from_registrations(registrations),
+        )
         .await
         .unwrap();
-    state.bind_llm_runtime_service(inference);
+    state.bind_lifecycle_context(runtime.context());
     let app = Router::new()
         .route(
-            crate::model_probe::MODELS_PATH,
+            crate::model_http::MODELS_PATH,
             get(crate::model_http::get_catalog),
         )
         .route(
             crate::model_http::CATALOG_PATH,
             get(crate::model_http::get_catalog),
-        )
-        .route(
-            crate::model_probe::PROBE_PATH,
-            axum::routing::post(crate::model_probe::test_provider),
         )
         .with_state(state);
 
@@ -526,23 +407,8 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
     );
     assert!(!providers.contains_key("no-endpoint"));
 
-    for (id, reason) in [
-        ("no-codec", "PROTOCOL_PROFILE_UNREGISTERED"),
-        ("disabled", "provider_disabled"),
-        ("no-model", "provider_missing_model"),
-    ] {
-        let (status, reply) = request(
-            &app,
-            Method::POST,
-            &format!("/api/v1/model-providers/{id}/test"),
-            TOKEN,
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(reply["ok"], false);
-        assert_eq!(reply["reason"], format!("Test failed: {reason}"));
-    }
+    drop(app);
+    runtime.shutdown().await.unwrap();
 }
 
 #[test]

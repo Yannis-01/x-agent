@@ -245,7 +245,6 @@ async fn creating_a_goal_submits_a_wrapped_continuation_message() {
     let request = &submitted[0];
     assert!(request.prompt.text.contains("<goal_objective>"));
     assert_eq!(request.steer, Some(false));
-    assert_eq!(request.interactive, None);
     assert_eq!(
         request.agent_options,
         AgentOptions::new(AgentId::new("s"), "main")

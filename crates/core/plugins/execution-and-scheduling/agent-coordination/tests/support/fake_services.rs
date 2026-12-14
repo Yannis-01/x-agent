@@ -62,12 +62,14 @@ use tool_execution_contracts::{
 
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::ports::{
-    CancelOrigin, OutputRef, TaskError, TaskHandle, TaskId, TaskProgress, TaskRegistration,
-    TaskRegistrationReceipt, TaskRuntimePort, TaskStatus, TaskTerminalResult, TaskTerminalStatus,
+    CancelHook, CancelOrigin, OutputRef, TaskError, TaskHandle, TaskId, TaskProgress,
+    TaskRegistration, TaskRegistrationReceipt, TaskRuntimePort, TaskStatus, TaskTerminalResult,
+    TaskTerminalStatus,
 };
 use agent_coordination_contracts::subagent::{
     SubagentMetadata, SubagentMetadataLocation, SubagentMetadataStore,
 };
+use agent_coordination_contracts::{SubagentWorkspacePort, WorkspaceLease, WorkspaceRelease};
 use agent_runtime_contracts::execution_and_scheduling::{
     AbortDisposition, AbortReceipt, AgentError, AgentId, AgentOptions, AgentSnapshot, AgentState,
     AgentStatus, LoopError, LoopOutcome, LoopStatus, NotProcessedReason, RunAgentReceipt,
@@ -998,7 +1000,7 @@ impl SessionApi for FakeSession {
                 ForkScript::FollowSource => Ok(ForkOutcome {
                     session_id: Self::default_child(),
                     mode: options.mode,
-                    path: std::path::PathBuf::from("forked-session.jsonl"),
+                    path: Some(std::path::PathBuf::from("forked-session.jsonl")),
                     parent_session_id: session_id.clone(),
                     copied_records: 3,
                 }),
@@ -1146,7 +1148,7 @@ fn completed_outcome(reply: Option<&str>, usage: UsageSummary) -> SubmissionOutc
 }
 
 /// 构造一份已执行的运行报告；身份字段用缺省值，投影只读终态、正文、用量与错误。
-fn run_report(
+pub fn run_report(
     outcome: LoopOutcome,
     reply: Option<&str>,
     usage: UsageSummary,
@@ -1182,8 +1184,8 @@ const FAKE_OUTPUT_PATH: &str = "task-1.out";
 ///
 /// 登记回执的输出位置有两种脚本：默认带固定路径，脚本化成“没有输出文件”时是 `None`。
 ///
-/// `progress` 不在本次交付的调用路径上：后台与继承型只登记、提交运行与结算，每轮进度的上报
-/// 属于后续任务。因此这里对它 `unreachable!`——被调用即说明执行层多做了契约之外的事。
+/// `progress` 只记录、不做脚本：进度上报由进度上报表经 Cordis 事件驱动（`subagent/progress.rs`），
+/// 用例用 [`FakeTaskRuntime::progress_reports`] 核对"哪一轮、最近一次工具"是否原样到达端口。
 #[derive(Clone)]
 pub struct FakeTaskRuntime {
     /// 共享状态；克隆只复制这个 `Arc`。
@@ -1204,8 +1206,12 @@ struct TaskRuntimeState {
     register_attempts: AtomicUsize,
     /// 已受理的登记，按登记顺序。
     registrations: Mutex<Vec<TaskRegistration>>,
+    /// 每次登记是否带取消钩子，与 `registrations` 同序：用来断言“这次任务能不能被通用取消停止”。
+    cancellable: Mutex<Vec<bool>>,
     /// 已结算的终态，按结算顺序。
     finishes: Mutex<Vec<(TaskHandle, TaskTerminalResult)>>,
+    /// 已上报的进度，按上报顺序。
+    progress: Mutex<Vec<(TaskHandle, TaskProgress)>>,
     /// 已请求终止的调用，按请求顺序。
     stops: Mutex<Vec<(TaskId, CancelOrigin)>>,
     /// 脚本化的 `finish` 返回值；`None` 时返回本次请求的终态。
@@ -1235,7 +1241,9 @@ impl FakeTaskRuntime {
                 receipt_without_output: AtomicBool::new(false),
                 register_attempts: AtomicUsize::new(0),
                 registrations: Mutex::new(Vec::new()),
+                cancellable: Mutex::new(Vec::new()),
                 finishes: Mutex::new(Vec::new()),
+                progress: Mutex::new(Vec::new()),
                 stops: Mutex::new(Vec::new()),
                 finish_status: Mutex::new(None),
                 log: Mutex::new(None),
@@ -1281,6 +1289,11 @@ impl FakeTaskRuntime {
         self.state.registrations.lock().unwrap().clone()
     }
 
+    /// 已受理登记是否带取消钩子（与 [`FakeTaskRuntime::registrations`] 同序）。
+    pub fn cancellable(&self) -> Vec<bool> {
+        self.state.cancellable.lock().unwrap().clone()
+    }
+
     /// `register` 被调用的次数，含被拒的尝试。
     ///
     /// 与 [`FakeTaskRuntime::register_count`] 的区别：「尝试」说明执行层有没有把请求发出去，
@@ -1303,6 +1316,11 @@ impl FakeTaskRuntime {
     pub fn stop_calls(&self) -> Vec<(TaskId, CancelOrigin)> {
         self.state.stops.lock().unwrap().clone()
     }
+
+    /// 按上报顺序返回全部进度上报。
+    pub fn progress_reports(&self) -> Vec<(TaskHandle, TaskProgress)> {
+        self.state.progress.lock().unwrap().clone()
+    }
 }
 
 impl TaskRuntimePort for FakeTaskRuntime {
@@ -1312,15 +1330,23 @@ impl TaskRuntimePort for FakeTaskRuntime {
     }
 
     /// 记录登记上下文并返回带输出位置的回执；不可用时按 `Unavailable` 拒绝。
+    ///
+    /// 取消钩子只记录“这次登记可不可以被通用取消接口停止”，不在这里调用。
     fn register(
         &self,
         registration: TaskRegistration,
+        cancel: Option<CancelHook>,
     ) -> Result<TaskRegistrationReceipt, TaskError> {
         self.state.register_attempts.fetch_add(1, Ordering::SeqCst);
         if !self.is_available() || self.state.register_refuses.load(Ordering::SeqCst) {
             return Err(TaskError::Unavailable);
         }
         self.state.registrations.lock().unwrap().push(registration);
+        self.state
+            .cancellable
+            .lock()
+            .unwrap()
+            .push(cancel.is_some());
         let output = if self.state.receipt_without_output.load(Ordering::SeqCst) {
             None
         } else {
@@ -1336,13 +1362,18 @@ impl TaskRuntimePort for FakeTaskRuntime {
         })
     }
 
-    /// 每轮进度上报属于后续任务；被调用即说明执行层越界。
+    /// 记录一次进度上报；登记簿的上报没有返回值，任务因此仍在运行。
     fn progress(
         &self,
-        _handle: &TaskHandle,
-        _progress: TaskProgress,
+        handle: &TaskHandle,
+        progress: TaskProgress,
     ) -> Result<TaskStatus, TaskError> {
-        unreachable!("background start-up never reports progress")
+        self.state
+            .progress
+            .lock()
+            .unwrap()
+            .push((handle.clone(), progress));
+        Ok(TaskStatus::Running)
     }
 
     /// 记录结算并返回对应终态（可用 [`FakeTaskRuntime::script_finish_status`] 脚本化返回值）。
@@ -2994,5 +3025,130 @@ impl SubagentMetadataStore for FakeMetadataStore {
         location: &'a SubagentMetadataLocation,
     ) -> BoxFuture<'a, Result<Option<SubagentMetadata>, AgentCoordinationError>> {
         Box::pin(async move { Ok(self.get(location)) })
+    }
+}
+
+/// 隔离工作副本替身：记录建立与收尾，并允许脚本化建立失败。
+///
+/// 不碰真实磁盘：路径按会话标识拼在系统临时目录下，用例据此断言“结果里的路径与分支来自同一次
+/// 建立”。可用性按构造决定：不可用替身用来钉住“请求隔离而宿主没有能力时在任何会话动作之前
+/// 拒绝”。收尾一律回答“无未提交变更、已删除”——有变更保留的分支由适配器测试覆盖。
+#[derive(Clone)]
+pub struct FakeWorkspace {
+    /// 共享状态；克隆只复制这个 `Arc`。
+    state: Arc<WorkspaceState>,
+}
+
+/// 替身的共享状态。
+struct WorkspaceState {
+    /// 宿主是否提供隔离能力（`is_available` 的答案）。
+    available: bool,
+    /// 置位后 `create` 失败，而 `is_available` 仍为真：模拟“能力在、这次建立失败”。
+    create_fails: AtomicBool,
+    /// 已建立副本的会话，按建立顺序。
+    creations: Mutex<Vec<SessionId>>,
+    /// 已收尾副本的会话，按收尾顺序。
+    releases: Mutex<Vec<SessionId>>,
+}
+
+impl FakeWorkspace {
+    /// 构造一个可用的隔离副本替身。
+    pub fn available() -> Self {
+        Self {
+            state: Arc::new(WorkspaceState {
+                available: true,
+                create_fails: AtomicBool::new(false),
+                creations: Mutex::new(Vec::new()),
+                releases: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// 构造一个不可用的隔离副本替身：等价于宿主没有挂载会话 worktree 服务。
+    pub fn disabled() -> Self {
+        Self {
+            state: Arc::new(WorkspaceState {
+                available: false,
+                create_fails: AtomicBool::new(false),
+                creations: Mutex::new(Vec::new()),
+                releases: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// 已建立副本的会话，按建立顺序。
+    pub fn creations(&self) -> Vec<SessionId> {
+        self.state
+            .creations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// 已收尾副本的会话，按收尾顺序。
+    pub fn releases(&self) -> Vec<SessionId> {
+        self.state
+            .releases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// 脚本化：下一次 `create` 失败（能力仍在）。
+    pub fn script_create_failure(&self) {
+        self.state.create_fails.store(true, Ordering::SeqCst);
+    }
+}
+
+impl SubagentWorkspacePort for FakeWorkspace {
+    /// 按构造时的能力回答。
+    fn is_available(&self) -> bool {
+        self.state.available
+    }
+
+    /// 记录一次建立并返回按会话标识派生的路径与分支；能力缺席或脚本化失败时按内部错误拒绝。
+    fn create<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<WorkspaceLease, AgentCoordinationError>> {
+        Box::pin(async move {
+            if !self.state.available {
+                return Err(AgentCoordinationError::Internal {
+                    detail: "isolation workspaces are unavailable in this host".to_owned(),
+                });
+            }
+            if self.state.create_fails.load(Ordering::SeqCst) {
+                return Err(AgentCoordinationError::Internal {
+                    detail: "the isolation worktree could not be created: git".to_owned(),
+                });
+            }
+            self.state
+                .creations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(session_id.clone());
+            Ok(WorkspaceLease {
+                session_id: session_id.clone(),
+                path: std::env::temp_dir()
+                    .join("codeagent-isolation-worktrees")
+                    .join(session_id.as_str()),
+                branch: format!("agent/{}", session_id.as_str()),
+            })
+        })
+    }
+
+    /// 记录一次收尾；替身按“无未提交变更”回答 `Removed`（有变更保留的分支由适配器测试覆盖）。
+    fn release<'a>(
+        &'a self,
+        lease: &'a WorkspaceLease,
+    ) -> BoxFuture<'a, Result<WorkspaceRelease, AgentCoordinationError>> {
+        Box::pin(async move {
+            self.state
+                .releases
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(lease.session_id.clone());
+            Ok(WorkspaceRelease::Removed)
+        })
     }
 }

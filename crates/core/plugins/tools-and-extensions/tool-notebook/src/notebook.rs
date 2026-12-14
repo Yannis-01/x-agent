@@ -527,6 +527,7 @@ async fn execute(
         Ok(target) => target,
         Err(error) => return fs_error(error, &input),
     };
+    let reported_path = target.display_path().to_string_lossy().into_owned();
     let physical = fs.process_path(&target);
     let extension = physical
         .extension()
@@ -600,6 +601,12 @@ async fn execute(
             detail: "filesystem returned an unexpected notebook mutation receipt".into(),
         });
     }
+    // Deleting a cell still rewrites the notebook file, so every mode is a
+    // change to an existing file. The file is already committed; a report the
+    // Runtime cannot accept must not fail a call the model would then retry.
+    let _ = execution.report_file_edit(ToolFileEdit::Changed {
+        path: reported_path,
+    });
     let source = input.new_source.clone().unwrap_or_default();
     let cut = source.len().min(options.max_source_bytes());
     let source = source.get(..cut).unwrap_or_default().to_owned();

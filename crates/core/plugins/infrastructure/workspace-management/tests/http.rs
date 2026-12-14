@@ -300,16 +300,20 @@ fn risk<'a>(body: &'a Value, key: &str) -> &'a Value {
 /// trust and confirm the saved state and its side effects.
 #[tokio::test]
 async fn trust_by_directory_reports_risks_and_persists_consent() {
-    let harness = support::start().await;
+    let harness = support::start_with_global_state(Some(json!({
+        "theme": "dark",
+        "projects": {"other": {"providers": {"x": {}}}}
+    })))
+    .await;
     let _activation = harness.mount(Arc::new(FakeSessions::default())).await;
     let child = risky_project(&harness, "project");
     let project = harness.data.path().join("project");
     let key = trust_key(&project);
+    let state_file = harness.data.path().join(".cac.json");
     let query = format!(
         "/api/v2/workspaces/trust?directory={}",
         child.to_string_lossy()
     );
-    let state_file = harness.data.path().join("trust.json");
 
     let (status, body) = send(&harness, axum::http::Method::GET, &query, None).await;
     assert_eq!(status, axum::http::StatusCode::OK, "{body}");
@@ -362,15 +366,10 @@ async fn trust_by_directory_reports_risks_and_persists_consent() {
         risk(&body, "hooks")["sources"][0],
         root_file(&project, ".cac/settings.json")
     );
-    // 查询不写入任何状态。
-    assert!(!state_file.exists());
-
-    // 状态文件里已有的其他字段在写入后保持不变。
-    std::fs::write(
-        &state_file,
-        json!({"theme": "dark", "projects": {"other": {"providers": {"x": {}}}}}).to_string(),
-    )
-    .expect("seed state");
+    // 查询不写入任何状态：预置文件的内容保持原样。
+    let before: Value =
+        serde_json::from_slice(&std::fs::read(&state_file).expect("read state")).unwrap();
+    assert_eq!(before["theme"], "dark");
     let (status, body) = send(
         &harness,
         axum::http::Method::POST,

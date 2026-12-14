@@ -9,6 +9,12 @@ plugin_id = "model_custom"
 logical_plugins = ["model_custom"]
 
 [dependencies]
+cac-llm-contracts = { workspace = true }
+agent-model-inference-support = { path = "../../../../common/model-management/model-inference-support" }
+agent-plugin-http = { path = "../../../../common/plugin-http" }
+axum = "0.8"
+core-wire = { workspace = true }
+core-runtime-services = { path = "../../../contracts/core-runtime-services" }
 model-providers-contracts = { workspace = true }
 storage-contracts = { workspace = true }
 async-stream = "0.3"
@@ -28,9 +34,10 @@ zeroize = "1"
 [dev-dependencies]
 codeagent-plugin-storage = { path = "../../infrastructure/storage" }
 codeagent-plugin-cac-llm = { path = "../cac-llm" }
-core-runtime-services = { path = "../../../contracts/core-runtime-services" }
+codeagent-plugin-http-server = { path = "../../interfaces-and-services/http-server" }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "time"] }
+tower = { version = "0.5", features = ["util"] }
 
 [ "dependencies"."core-plugin-catalog" ]
 "path" = "../../../../../crates/core/contracts/core-plugin-catalog"

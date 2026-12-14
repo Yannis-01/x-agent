@@ -2,10 +2,10 @@
 
 use context_management_contracts::context::{
     ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData,
-    NormalizedTokenUsage, RequestContext, ViewError, service::ContextService,
+    NormalizedTokenUsage, RequestContext, RequestContextOption, ViewError, service::ContextService,
 };
 use context_management_contracts::session::MessageRevision;
-use context_management_contracts::{BoxFuture, SessionId, pending_deps::QuerySource};
+use context_management_contracts::{BoxFuture, QuerySource, SessionId};
 use cordis_rs::{InjectSpec, Plugin, PluginRunContext, Service};
 use core_contracts::ModelRef;
 use std::{convert::Infallible, io, sync::Arc};
@@ -94,6 +94,7 @@ impl ContextContextApi for TestContext {
         _: Option<MessageRevision>,
         model: ModelRef,
         query_source: QuerySource,
+        _: Option<RequestContextOption>,
     ) -> BoxFuture<'a, Result<RequestContext, ViewError>> {
         Box::pin(async move {
             Ok(RequestContext {

@@ -65,7 +65,7 @@ pub struct DispatchRecord {
 
 /// 派发层算出的执行计划：执行层只读它，不再回查定义目录。
 ///
-/// 一次派发一份计划，三种执行形态（同步、后台、继承型）共用同一个结构：形态之外的
+/// 一次派发一份计划，四种执行形态（同步、后台、继承型、静默 fork）共用同一个结构：形态之外的
 /// 差异由执行实现按 [`DispatchPlan::form`] 选取，计划本身不再分支。`depth` 与
 /// `parent_agent_id` 是嵌套判定的依据，派生一次少查一次台账。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -107,6 +107,9 @@ pub struct DispatchPlan {
     /// 请求的隔离方式；当前只支持临时 git worktree。
     pub isolation: Option<IsolationMode>,
     /// 本次运行的最大轮次；`None` 表示不额外限制。
+    ///
+    /// 执行层把它写进 `RunAgentRequest.limits` 的 `max_turns`，由 Runtime 的 Loop 在本次
+    /// Run 内执行。
     pub max_turns: Option<u32>,
     /// 派发请求的原始输入，执行层据此构造任务说明与注册名。
     pub input: DispatchInput,

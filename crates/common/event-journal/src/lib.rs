@@ -349,8 +349,8 @@ impl EventJournal {
         {
             return Err(JournalError::InvalidPublication);
         }
-        if let Some(envelope) = &input.envelope {
-            if envelope.visibility != EnvelopeVisibility::Public
+        if let Some(envelope) = &input.envelope
+            && (envelope.visibility != EnvelopeVisibility::Public
                 || envelope.r#type != input.event_type
                 || envelope.session_id != input.session_id
                 || envelope
@@ -375,10 +375,9 @@ impl EventJournal {
                 })
                 || OffsetDateTime::parse(&envelope.timestamp, &Rfc3339).is_err()
                 || envelope.timestamp.len() != 24
-                || !envelope.timestamp.ends_with('Z')
-            {
-                return Err(JournalError::InvalidPublication);
-            }
+                || !envelope.timestamp.ends_with('Z'))
+        {
+            return Err(JournalError::InvalidPublication);
         }
         let mut digest = format!(
             "{:x}",

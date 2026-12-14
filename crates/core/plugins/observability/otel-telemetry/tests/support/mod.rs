@@ -181,6 +181,7 @@ impl<'a> Run<'a> {
             outcome: PermissionRequestOutcome::Rejected,
             reply: Some(PermissionReply::Reject),
             revision: 1,
+            inheritance_tree: None,
         });
         self.emit::<ev::ToolCallCompletedEvent, _>(ev::ToolCallCompleted {
             session_id: self.session.into(),

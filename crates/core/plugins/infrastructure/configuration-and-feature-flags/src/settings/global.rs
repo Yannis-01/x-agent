@@ -39,8 +39,8 @@ impl SettingsEngine {
             self.sync_watches();
             return Ok(file);
         }
-        let root = &self.inner.paths.user_dir;
-        let target = FileTarget::resolve(root, &root.join("settings.json"))?;
+        let layer = self.user_settings_layer()?;
+        let target = &layer.target;
         if self
             .inner
             .global_target
@@ -63,17 +63,7 @@ impl SettingsEngine {
         if !state.references(target.path()) {
             state.retire_layer(target.path());
         }
-        let user = state
-            .global_user
-            .get_or_insert(FileLayer {
-                source: ConfigSource::User,
-                family: StorageFamily::Settings,
-                writable: Some(WritableSource::User),
-                target,
-                project_root: None,
-                gitignore_rule: None,
-            })
-            .clone();
+        let user = state.global_user.get_or_insert(layer).clone();
         drop(state);
         self.sync_watches();
         Ok(user)
@@ -157,6 +147,11 @@ impl SettingsEngine {
     }
 
     pub(crate) async fn read_user_global(&self) -> Result<Document, SettingsError> {
+        let startup = &self.inner.startup;
+        if !startup.allows(ConfigSource::User) {
+            let catalog = self.state().catalog.clone();
+            return Ok(startup.desktop_view(&catalog, Document::new()));
+        }
         let global = self.global_cac_layer()?;
         let user = self.global_user()?;
         self.ensure_loaded(&user).await?;
@@ -184,7 +179,7 @@ impl SettingsEngine {
             &global_doc,
             None,
         )?;
-        Ok(layer.values.unwrap_or_default())
+        Ok(startup.desktop_view(&catalog, layer.values.unwrap_or_default()))
     }
 
     pub async fn read_user(
@@ -234,8 +229,6 @@ impl SettingsEngine {
     ) -> Result<WriteResult, SettingsError> {
         let global = self.global_cac_layer()?;
         let user = self.global_user()?;
-        self.ensure_loaded(&user).await?;
-        self.global_record(&global.target).await?;
         self.commit_layer_files(
             WritableSource::User,
             user,
@@ -243,7 +236,6 @@ impl SettingsEngine {
             owner,
             mutation,
             expected_hash,
-            true,
         )
         .await
     }
@@ -268,20 +260,15 @@ impl SettingsEngine {
         let grec = self.global_record(&global.target).await?;
         let global_raw = raw_document(&grec)?;
 
-        let existing_user = self.state().records.get(user.target.path()).cloned();
-        let urec = match existing_user {
-            Some(record) => record,
-            None => {
-                let _permit = self.gate(user.target.path()).lock_owned().await;
-                let target = user.target.clone();
-                let disk = blocking(move || target.read().and_then(Disk::from_document)).await?;
-                let record = Arc::new(Record::layer_baseline(disk));
-                self.state()
-                    .records
-                    .insert(user.target.path().to_owned(), record.clone());
-                record
-            }
-        };
+        self.ensure_loaded(&user).await?;
+        let urec = self
+            .state()
+            .records
+            .get(user.target.path())
+            .cloned()
+            .ok_or_else(|| {
+                SettingsError::Unavailable("user settings baseline unavailable".into())
+            })?;
         let user_raw = raw_document(&urec)?;
         let user_hash = urec.disk.writable_hash().expect("readable source");
         let cac_present_hash = match &grec.disk {
@@ -309,7 +296,6 @@ impl SettingsEngine {
                 None,
                 mutation,
                 Some(expected_hash),
-                true,
             )
             .await?;
         self.read_user_global().await

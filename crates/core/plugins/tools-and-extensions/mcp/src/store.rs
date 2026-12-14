@@ -525,10 +525,26 @@ fn servers_under(document: &Value, path: &[&str]) -> BTreeMap<String, Value> {
         .map(|servers| {
             servers
                 .iter()
-                .map(|(name, value)| (name.clone(), value.clone()))
+                .filter(|(_, value)| !value.is_null())
+                .map(|(name, value)| {
+                    let mut server = value.clone();
+                    omit_masked_fields(&mut server);
+                    (name.clone(), server)
+                })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// 配置层用 null 遮罩对象字段。仅在交给 MCP 解析的副本里省略这些字段，
+/// 保留 args 等数组的顺序和重复项。独立的 .mcp.json 不经过此转换。
+fn omit_masked_fields(value: &mut Value) {
+    if let Value::Object(fields) = value {
+        fields.retain(|_, child| {
+            omit_masked_fields(child);
+            !child.is_null()
+        });
+    }
 }
 
 /// 用户主目录，与配置模块定位全局状态文件的方式一致。

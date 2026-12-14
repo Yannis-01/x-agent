@@ -32,7 +32,7 @@ impl EffectError {
         }
     }
 }
-fn is_control_stop(error: &(dyn std::error::Error + 'static)) -> bool {
+pub(in crate::runtime) fn is_control_stop(error: &(dyn std::error::Error + 'static)) -> bool {
     if error.is::<ControlStop>() {
         return true;
     }
@@ -85,6 +85,19 @@ impl State {
 impl Session {
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, State>, ToolRuntimeError> {
         self.state.lock().map_err(|_| ToolRuntimeError::Unavailable)
+    }
+    /// The call as before policies saw it: caller, effective arguments and
+    /// origin. Environment contributors receive the same view.
+    pub(in crate::runtime) fn policy_input(&self) -> &Arc<ToolPolicyInput> {
+        &self.input
+    }
+    /// The runtime view environment contributors are dispatched through.
+    pub(in crate::runtime) fn events(&self) -> &cordis_plugin_sdk::Context {
+        &self.engine.context
+    }
+    /// How often a waiting stage checks whether its call was cancelled.
+    pub(in crate::runtime) fn poll_interval(&self) -> std::time::Duration {
+        self.engine.host.limits.cancellation_poll
     }
     fn boundary(&self) -> Result<(), ToolRuntimeError> {
         self.engine.require_active()?;
@@ -614,13 +627,17 @@ impl Session {
     }
     async fn dispatch_local(self: Arc<Self>) -> Result<Option<ToolBodyOutput>, ToolRuntimeError> {
         let mut active = self.claim(true)?.expect("local owner");
+        // Contributors run once the call is approved and its arguments are
+        // final, and before the body starts any process.
+        let environment = super::super::environment::evaluate(&self).await?;
         let mut request = self.call.fused.request().clone();
         request.deadline = self.lock()?.deadline;
         let _context = ToolCallContext::new(request, self.call.context.access().clone())?;
+        let fused = self.call.fused.clone().with_environment(environment);
         let data = ToolPreparedData::new(
             self.call.call.clone(),
             self.call.effective.get().expect("prepared").clone(),
-            self.call.fused.clone(),
+            fused,
             self.call.info.get().expect("registered").clone(),
             self.data.mode(),
         )

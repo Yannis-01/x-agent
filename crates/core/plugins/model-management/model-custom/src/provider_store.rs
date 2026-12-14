@@ -18,6 +18,12 @@ const MASKED_CREDENTIAL: &str = "******";
 
 pub struct ProviderCredential(Zeroizing<String>);
 
+impl From<String> for ProviderCredential {
+    fn from(value: String) -> Self {
+        Self(Zeroizing::new(value))
+    }
+}
+
 impl<'de> Deserialize<'de> for ProviderCredential {
     fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
         String::deserialize(input).map(|value| Self(Zeroizing::new(value)))
@@ -59,8 +65,154 @@ pub enum ProviderMutation {
     ClearModel,
     SetCredential(Option<ProviderCredential>),
     ClearCredential,
+    ClearAllCredentials,
     SetModelRow(String, ModelRowPatch),
     RemoveModelRow(String),
+    Configure {
+        create: bool,
+        patch: ProviderPatch,
+        name: Option<String>,
+        models: BTreeMap<String, Document>,
+    },
+    ConfigureModel {
+        id: String,
+        fields: Document,
+        add: bool,
+    },
+    DeleteModel(String),
+}
+
+const MODEL_SLOTS: [&str; 4] = ["mainModel", "smallModel", "deepModel", "vlModel"];
+
+impl ProviderSummary {
+    pub fn credential_status(&self, id: &str) -> Option<bool> {
+        (self.provider_id == id).then_some(self.credential_configured)
+    }
+}
+
+fn model_list<'a>(provider: &'a Document, field: &str) -> impl Iterator<Item = &'a str> {
+    provider
+        .get(field)
+        .into_iter()
+        .flat_map(|value| match value {
+            SettingsValue::Array(items) => items.as_slice(),
+            _ => &[],
+        })
+        .filter_map(SettingsValue::as_str)
+}
+
+fn set_model_list(provider: &mut Document, field: &str, ids: BTreeSet<String>) {
+    if ids.is_empty() {
+        provider.remove(field);
+    } else {
+        provider.insert(
+            field.into(),
+            SettingsValue::Array(ids.into_iter().map(Into::into).collect()),
+        );
+    }
+}
+
+fn configure_model(
+    provider: &mut Document,
+    id: &str,
+    fields: Document,
+    add: bool,
+    known: impl FnOnce(&str) -> bool,
+) -> Result<(), StoreError> {
+    if !valid_identifier(id) {
+        return Err(StoreError::InvalidRequest);
+    }
+    let mut configured: BTreeSet<_> = model_list(provider, "configuredModels")
+        .map(str::to_owned)
+        .collect();
+    let exists = configured.contains(id) || model_in_slot(provider, id) || known(id);
+    if add && exists {
+        return Err(StoreError::AlreadyExists);
+    }
+    if !add && !exists {
+        return Err(StoreError::NotFound);
+    }
+    configured.insert(id.to_owned());
+    set_model_list(provider, "configuredModels", configured);
+    let excluded = model_list(provider, "excludedModels")
+        .filter(|value| *value != id)
+        .map(str::to_owned)
+        .collect();
+    set_model_list(provider, "excludedModels", excluded);
+    let row = table_mut(table_mut(provider, "modelCapabilities")?, id)?;
+    row.extend(fields);
+    let token_limit = |key| {
+        row.get(key)
+            .and_then(SettingsValue::as_number)
+            .and_then(|value| value.as_str().parse::<u32>().ok())
+    };
+    if let (Some(context), Some(output)) =
+        (token_limit("contextWindow"), token_limit("maxOutputTokens"))
+        && context < output
+    {
+        return Err(StoreError::InvalidRequest);
+    }
+    if nonblank(provider, "mainModel").is_none() {
+        provider.insert("mainModel".into(), id.to_owned().into());
+    }
+    Ok(())
+}
+
+fn model_in_slot(provider: &Document, id: &str) -> bool {
+    MODEL_SLOTS
+        .iter()
+        .any(|slot| field(provider, slot) == Some(id))
+}
+
+fn delete_model(
+    provider: &mut Document,
+    id: &str,
+    known: impl FnOnce(&str) -> bool,
+) -> Result<(), StoreError> {
+    if !valid_identifier(id) {
+        return Err(StoreError::InvalidRequest);
+    }
+    if !model_in_slot(provider, id)
+        && !model_list(provider, "configuredModels").any(|value| value == id)
+        && !known(id)
+    {
+        return Err(StoreError::NotFound);
+    }
+    let configured = model_list(provider, "configuredModels")
+        .filter(|value| *value != id)
+        .map(str::to_owned)
+        .collect();
+    set_model_list(provider, "configuredModels", configured);
+    for slot in MODEL_SLOTS {
+        if field(provider, slot) == Some(id) {
+            provider.remove(slot);
+        }
+    }
+    if nonblank(provider, "mainModel").is_none() {
+        let next = model_list(provider, "configuredModels")
+            .next()
+            .or_else(|| {
+                MODEL_SLOTS
+                    .into_iter()
+                    .skip(1)
+                    .find_map(|slot| nonblank(provider, slot))
+            })
+            .map(str::to_owned);
+        if let Some(next) = next {
+            provider.insert("mainModel".into(), next.into());
+        }
+    }
+    for field in ["modelCapabilities", "modelDefaults"] {
+        if provider.contains_key(field) {
+            table_mut(provider, field)?.remove(id);
+        }
+    }
+    let mut excluded: BTreeSet<_> = model_list(provider, "excludedModels")
+        .map(str::to_owned)
+        .collect();
+    excluded.insert(id.to_owned());
+    set_model_list(provider, "excludedModels", excluded);
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,7 +306,11 @@ impl CandidateUnavailable {
 pub struct DeclaredCandidate {
     pub model_ids: Vec<String>,
     pub unavailable_reason: CandidateUnavailable,
-    pub(super) model_names: BTreeMap<String, String>,
+    pub model_names: BTreeMap<String, String>,
+    pub name: String,
+    pub base_url: Option<String>,
+    pub credential_configured: bool,
+    pub read_only: bool,
 }
 
 pub struct DeclaredCandidates {
@@ -162,7 +318,7 @@ pub struct DeclaredCandidates {
     pub legacy_provider_ids: BTreeSet<String>,
 }
 
-/// Build an address- and credential-free projection using the host's codec registry.
+/// Describe provider configuration using the host's codec registry without exposing credential values.
 pub fn declared_candidates_with_profiles(
     document: &Document,
     valid_base_url: impl Fn(&str) -> bool,
@@ -177,9 +333,10 @@ pub fn declared_candidates_with_profiles(
             let main = nonblank(entry, "mainModel").filter(|id| valid_identifier(id));
             let mut seen = BTreeSet::new();
             let model_ids = main.map_or_else(Vec::new, |_| {
-                ["mainModel", "smallModel", "deepModel", "vlModel"]
+                MODEL_SLOTS
                     .into_iter()
                     .filter_map(|slot| nonblank(entry, slot))
+                    .chain(model_list(entry, "configuredModels"))
                     .filter(|id| valid_identifier(id) && seen.insert(*id))
                     .map(str::to_owned)
                     .collect()
@@ -198,6 +355,15 @@ pub fn declared_candidates_with_profiles(
                     model_ids,
                     unavailable_reason,
                     model_names,
+                    name: nonblank(entry, "name").unwrap_or(id).to_owned(),
+                    base_url: nonblank(entry, "apiBaseUrl")
+                        .filter(|url| valid_base_url(url))
+                        .map(str::to_owned),
+                    credential_configured: ["apiKey", "encryptedApiKey"]
+                        .into_iter()
+                        .any(|key| nonblank(entry, key).is_some())
+                        || nonblank(entry, "apiKeyEnv").is_some_and(&has_environment_credential),
+                    read_only: false,
                 },
             ))
         })
@@ -254,6 +420,12 @@ pub fn summaries(
     for (document, source) in std::iter::once((user, ProviderSource::User))
         .chain(project.map(|d| (d, ProviderSource::Project)))
     {
+        let valid_base_url = |url: &str| {
+            (!matches!(source, ProviderSource::Project)
+                || agent_model_inference_support::gateway_address::parse_gateway_uri(url, false)
+                    .is_some())
+                && valid_base_url(url)
+        };
         if let Some(legacy) = table(document, "providers")? {
             for (id, provider) in legacy {
                 let provider = provider.as_object().ok_or(StoreError::InvalidDocument)?;
@@ -323,6 +495,7 @@ pub fn apply(
     mutation: ProviderMutation,
     valid_base_url: impl Fn(&str) -> bool,
     protect: impl Fn(&str) -> io::Result<String>,
+    known_model: impl FnOnce(&str) -> bool,
 ) -> Result<(), StoreError> {
     if !valid_identifier(provider_id) || provider_id.contains(['/', '\\']) {
         return Err(StoreError::InvalidRequest);
@@ -338,7 +511,10 @@ pub fn apply(
     }
     let current = contains(custom_providers(user)?, provider_id);
     let legacy = contains(table(user, "providers")?, provider_id);
-    if matches!(&mutation, ProviderMutation::Add(_)) {
+    if matches!(
+        &mutation,
+        ProviderMutation::Add(_) | ProviderMutation::Configure { create: true, .. }
+    ) {
         if current || legacy {
             return Err(StoreError::AlreadyExists);
         }
@@ -352,6 +528,30 @@ pub fn apply(
 
     let providers = table_mut(table_mut(user, "enterprise")?, "providers")?;
     match mutation {
+        ProviderMutation::Configure {
+            create,
+            patch,
+            name,
+            models,
+        } => {
+            if create {
+                if patch.api_base_url.is_none() {
+                    return Err(StoreError::InvalidRequest);
+                }
+                providers.insert(
+                    provider_id.to_owned(),
+                    SettingsValue::Object(Document::new()),
+                );
+            }
+            let provider = table_mut(providers, provider_id)?;
+            edit(provider, patch, valid_base_url, protect)?;
+            if let Some(name) = name {
+                provider.insert("name".into(), name.into());
+            }
+            for (id, fields) in models {
+                configure_model(provider, &id, fields, true, |_| false)?;
+            }
+        }
         ProviderMutation::Add(patch) => {
             if patch.api_base_url.is_none() {
                 return Err(StoreError::InvalidRequest);
@@ -382,10 +582,17 @@ pub fn apply(
                 ProviderMutation::SetCredential(credential) => {
                     credential_update(provider, credential, protect)?;
                 }
-                ProviderMutation::ClearCredential => {
+                ProviderMutation::ClearCredential | ProviderMutation::ClearAllCredentials => {
                     provider.remove("apiKey");
                     provider.remove("encryptedApiKey");
+                    if matches!(mutation, ProviderMutation::ClearAllCredentials) {
+                        provider.remove("apiKeyEnv");
+                    }
                 }
+                ProviderMutation::ConfigureModel { id, fields, add } => {
+                    configure_model(provider, &id, fields, add, known_model)?
+                }
+                ProviderMutation::DeleteModel(id) => delete_model(provider, &id, known_model)?,
                 ProviderMutation::SetModelRow(id, patch) => {
                     if !valid_identifier(&id)
                         || patch.context_window == Some(0)
@@ -413,7 +620,9 @@ pub fn apply(
                         table_mut(provider, "modelCapabilities")?.remove(&id);
                     }
                 }
-                ProviderMutation::Add(_) | ProviderMutation::Remove => unreachable!(),
+                ProviderMutation::Add(_)
+                | ProviderMutation::Remove
+                | ProviderMutation::Configure { .. } => unreachable!(),
             }
         }
     }

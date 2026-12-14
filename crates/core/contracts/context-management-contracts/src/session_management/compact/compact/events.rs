@@ -1,12 +1,12 @@
 //! compact 的事件契约。
 
+use crate::QuerySource;
 use crate::SessionId;
 use crate::session_management::DecisionAction;
 use crate::session_management::compact::CompactTrigger;
 use crate::session_management::compact::CompactionResult;
 use crate::session_management::compact::compact_prepare::{PrefixFingerprint, PreparedLease};
 use crate::session_management::context::RequestContext;
-use crate::session_management::pending_deps::QuerySource;
 use crate::session_management::session::{Message, MessageId, MessageRevision};
 use crate::session_management::transcript::OperationId;
 use core_contracts::ModelRef;

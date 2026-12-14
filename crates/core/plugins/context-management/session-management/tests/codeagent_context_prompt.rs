@@ -17,12 +17,9 @@ use context_management_contracts::context::context_prompt::{
 };
 use context_management_contracts::context::service::ContextPromptService;
 use context_management_contracts::context::service::context_prompt::SystemPromptTransformEvent;
-use context_management_contracts::pending_deps::ToolsContext;
-use context_management_contracts::pending_deps::{
-    SessionStartEvent, SessionStartPayload, SessionStartSource,
-};
-use context_management_contracts::session::{SessionCloseReason, SessionClosedPayload};
 use context_management_contracts::session::service::SessionClosedEvent;
+use context_management_contracts::session::{SessionCloseReason, SessionClosedPayload};
+use context_management_contracts::{SessionStartEvent, SessionStartPayload, SessionStartSource};
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{CallbackError, Listener, ListenerOptions, PluginRunContext, Runtime};
 use core_contracts::{SessionId, TurnId};
@@ -40,12 +37,13 @@ use support::agent_runtime_events::stage_event;
 static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn env_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    codeagent_plugin_environment_management::ensure_test_environment();
     ENV_LOCK.lock().await
 }
 
 fn opts(model: &str) -> PromptOpts {
     PromptOpts {
-        tools: ToolsContext::default(),
+        tools: Vec::new(),
         model: support::model_ref(model),
         additional_working_directories: Vec::new(),
         mcp_clients: Vec::new(),

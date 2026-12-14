@@ -1,4 +1,4 @@
-use super::{BuiltinRuntime, initialize, mount_optional};
+use super::{BuiltinRuntime, initialize, mount_environment_and_observers, mount_optional};
 use codeagent_plugin_otel_telemetry::{Factory, PLUGIN_ID};
 use cordis_rs::{FiberState, InjectSpec, Plugin, PluginRunContext};
 use core_contracts::PluginId;
@@ -45,10 +45,18 @@ async fn otel_telemetry_follows_host_lifetime() {
 
     let directory = tempfile::tempdir().unwrap();
     let mut runtime = BuiltinRuntime::new();
-    initialize(&mut runtime, directory.path(), LaunchMode::Interactive)
-        .await
-        .unwrap();
+    initialize(
+        &mut runtime,
+        directory.path(),
+        LaunchMode::Interactive,
+        None,
+    )
+    .await
+    .unwrap();
     let id = PluginId::from(PLUGIN_ID);
+    assert_eq!(runtime.settled_state(&id).await.unwrap(), None);
+    assert!(Factory.registration().is_none());
+    mount_environment_and_observers(&mut runtime).await.unwrap();
     assert_eq!(
         runtime.settled_state(&id).await.unwrap(),
         (mode == "enabled").then_some(FiberState::Active)
@@ -67,6 +75,7 @@ async fn otel_telemetry_follows_host_lifetime() {
     assert_eq!(health.transitioning_fibers, 0);
     runtime.shutdown().await.unwrap();
     assert_eq!(runtime.settled_state(&id).await.unwrap(), None);
+    assert!(Factory.registration().is_none());
 }
 
 struct OptionalObserver;

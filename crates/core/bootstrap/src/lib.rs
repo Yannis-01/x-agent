@@ -12,43 +12,40 @@ mod runtime;
 use crate::mock_runtime::application::AppError;
 use axum::{
     Extension, Json, Router,
-    extract::{Path, State},
+    extract::{Path, Request, State},
     http::{HeaderMap, StatusCode},
-    response::IntoResponse,
-    routing::{delete, get, patch, post},
+    middleware::Next,
+    response::{IntoResponse, Response},
+    routing::{get, post},
 };
+use core_runtime_services::http_server::{DeviceIdentity, RequestPrincipal};
 use codeagent_plugin_authorization_and_approval::gateway::{
-    ApprovalResponse, CapabilityRequest, GatewayError, PolicyDecision, RiskLevel,
+    ApprovalResponse, GatewayError,
 };
 use codeagent_plugin_session_management::storage::{RuntimeStorageFault, SqliteStore};
 use core_contracts::ErrorCategory;
 use std::time::SystemTime;
 
-mod agents;
 mod approval;
 mod browser_auth;
 mod browser_socket;
 pub mod desktop_notifications;
 pub mod device_credentials;
 mod events;
-mod global_config_http;
 mod memory_ranker;
 /// v1 持久 Turn 引擎已从 `agent-runtime` 删除；宿主仍需要的类型与服务由这里的 mock 提供。
 pub mod mock_runtime;
 mod model_http;
 mod model_inference;
-mod model_probe;
 mod model_provider_http;
 mod model_scope;
 mod models;
 mod notifications;
 pub mod observability;
-mod permission_http;
 pub(crate) mod plugin_admin;
 mod plugin_installation;
-pub use plugin_installation::{install_local_plugin, revoke_local_plugin};
+pub use codeagent_plugin_extension_management::{install_local_plugin, revoke_local_plugin};
 mod plugin_inventory;
-mod plugins;
 mod tool_fingerprint;
 pub use tool_fingerprint::compose_fingerprints;
 mod wasi_memory;
@@ -58,6 +55,7 @@ pub use wasi_memory::WasiMemoryBinding;
 pub use wasi_tool::{WasiTextBinding, WasiTextCatalog, WasiTextGateway};
 mod server_lifecycle;
 mod service;
+pub use service::{AssemblyContext, HostAssembly, HostMount};
 pub use service::{
     BuiltinPersistenceAction, BuiltinPersistencePhase, BuiltinPersistencePreview,
     BuiltinPersistenceStatus, BuiltinPluginStatus, BuiltinPluginTarget,
@@ -69,17 +67,12 @@ pub use service::{InstalledWorkerRuntime, WorkerBinding};
 pub use service::{LocalService, ReasonCode, ServiceState, ServiceStatus, StatusFile};
 pub use service::{confirm_local_session_recovery, initialize_local_worker_state};
 pub use service::{mount_sse_event_bus, platform_login};
-mod commands;
 mod persistence;
-mod question_http;
 mod recovery_report;
 pub mod scheduler;
 mod side_effects;
-mod skills;
 mod slash_commands;
-mod task_http;
 pub use side_effects::ArtifactGateway;
-mod mcp;
 mod mcp_stdio;
 mod status_observation;
 pub use status_observation::{
@@ -96,6 +89,7 @@ mod worker_text_tool;
 pub use worker_provider::VerifiedWorkerProvider;
 pub use worker_text_tool::{VerifiedWorkerTextTool, WorkerTextGateway};
 mod write_json;
+pub use model_http::{AuthorizedModelCatalogQuery, ModelCatalogQuery};
 pub use models::*;
 pub use persistence::TurnPersistenceError;
 
@@ -103,29 +97,20 @@ pub fn router(state: ServerState) -> Router {
     router_with_transport(
         state,
         codeagent_plugin_configuration_and_feature_flags::Transport::default(),
+        true,
     )
 }
 
 fn router_with_transport(
     state: ServerState,
     transport: codeagent_plugin_configuration_and_feature_flags::Transport,
+    standalone_approval: bool,
 ) -> Router {
     // 集中维护所有版本化路由，确保各消费端使用同一协议表面。
     let mut routes = Router::new()
         .route("/health", get(health))
         .route(model_http::CATALOG_PATH, get(model_http::get_v2_catalog))
-        .route(
-            global_config_http::PATH,
-            get(global_config_http::get)
-                .patch(global_config_http::patch)
-                .layer(axum::extract::DefaultBodyLimit::max(4096)),
-        )
-        .route(model_probe::MODELS_PATH, get(model_http::get_catalog))
-        .route(
-            model_probe::PROBE_PATH,
-            post(model_probe::test_provider).layer(axum::extract::DefaultBodyLimit::max(4096)),
-        )
-        .merge(model_provider_http::routes())
+        .route(model_http::MODELS_PATH, get(model_http::get_catalog))
         .route(
             model_http::SELECTION_PATH,
             get(model_http::get_session_model)
@@ -137,48 +122,6 @@ fn router_with_transport(
             get(model_http::get_default_model)
                 .put(model_http::set_default_model)
                 .layer(axum::extract::DefaultBodyLimit::max(4096)),
-        )
-        // SDK 权限接口：待审批列表和回复审批在 v1、v2 下都可以访问，规则接口只在 v2 下。
-        .route(
-            permission_http::PENDING_PATHS[0],
-            get(permission_http::list_permissions),
-        )
-        .route(
-            permission_http::PENDING_PATHS[1],
-            get(permission_http::list_permissions),
-        )
-        .route(
-            permission_http::REPLY_PATHS[0],
-            post(permission_http::reply_permission),
-        )
-        .route(
-            permission_http::REPLY_PATHS[1],
-            post(permission_http::reply_permission),
-        )
-        .route(
-            permission_http::EXPLAIN_PATH,
-            get(permission_http::explain_permission),
-        )
-        // 额外工作目录的添加和删除：`session.addWorkingDirectory` 与 `session.removeDirectory`。
-        .route(
-            permission_http::WORKING_DIRECTORY_PATH,
-            post(permission_http::add_working_directory)
-                .delete(permission_http::remove_working_directory)
-                .layer(axum::extract::DefaultBodyLimit::max(4096)),
-        )
-        .route(
-            permission_http::RULES_PATH,
-            get(permission_http::list_rules)
-                .post(permission_http::add_rule)
-                .delete(permission_http::delete_rule),
-        )
-        .route(
-            browser_auth::REDEEM_PATH,
-            post(browser_auth::redeem).layer(axum::extract::DefaultBodyLimit::max(2048)),
-        )
-        .route(
-            browser_auth::ISSUE_PATH,
-            post(browser_auth::issue).layer(axum::extract::DefaultBodyLimit::max(128)),
         )
         .route(
             "/api/v1/sessions/{session_id}/events",
@@ -196,142 +139,18 @@ fn router_with_transport(
         .route("/api/v1/instance/dispose", post(server_lifecycle::dispose))
         .route("/api/v2/instance/dispose", post(server_lifecycle::dispose))
         .route("/api/v1/plugins", get(plugin_inventory::list_plugins))
-        // Skills, prompt commands and the slash-command registry. Paths follow the
-        // OpenAPI contracts in core-openapi (singular resource, id in query/body).
-        .route("/api/v1/skill", get(skills::list))
-        .route("/api/v1/skill/exists", get(skills::exists))
-        .route("/api/v1/skill/detail", get(skills::detail))
-        .route("/api/v1/skill/enable", post(skills::enable))
-        .route("/api/v1/skill/disable", post(skills::disable))
-        .route("/api/v1/skill", delete(skills::delete))
-        .route("/api/v1/skill/validate", post(skills::validate))
-        // The v2 contract declares the same skill and command operations under
-        // `/api/v2`. Clients whose SDK was generated from it call these paths.
-        .route("/api/v2/skill", get(skills::list))
-        .route("/api/v2/skill", delete(skills::delete))
-        .route("/api/v2/skill/exists", get(skills::exists))
-        .route("/api/v2/skill/enable", post(skills::enable))
-        .route("/api/v2/skill/disable", post(skills::disable))
-        .route("/api/v2/skill/validate", post(skills::validate))
-        .route("/api/v2/command", get(commands::list))
-        .route("/api/v1/command", get(commands::list))
-        // v2 declares the remaining command operations under `/api/v2/command`
-        // as well. The static `all` segment is matched before the
-        // `{commandId}` capture, so a command literally named `all` is reached
-        // through its v1 path.
-        .route("/api/v2/command/all", get(commands::list_all_v2))
-        .route(
-            "/api/v2/command/{commandId}/detail",
-            get(commands::detail_v2),
-        )
-        .route("/api/v2/command/{commandId}", delete(commands::delete_v2))
-        .route("/api/v2/skill/{name}", get(skills::detail_v2))
-        // Subagent definitions: the operations declared by the OpenAPI contract
-        // that manage local definition files. Dispatching a subagent is not part
-        // of these routes, and installing from the market is not provided.
-        .route("/api/v1/agent", get(agents::list))
-        .route("/api/v2/agent", get(agents::list))
-        .route("/api/v2/agent/{agentId}/detail", get(agents::detail_v2))
-        .route("/api/v2/agent/create", post(agents::create_v2))
-        .route("/api/v2/agent/update", post(agents::update_v2))
-        .route("/api/v2/agent/delete", post(agents::delete_v2))
-        // Directory-based Agent plugins and their marketplaces. Paths follow the
-        // OpenAPI contracts in core-openapi; the panel of the TUI also calls two
-        // routes that have no contract (`enable`, `auto-update`).
-        .route("/api/v2/plugin", get(plugins::list))
-        .route("/api/v2/plugin/add", post(plugins::add))
-        .route("/api/v2/plugin/enable", post(plugins::enable))
-        .route(
-            "/api/v2/plugin/{pluginId}",
-            get(plugins::detail).delete(plugins::remove),
-        )
-        .route(
-            "/api/v2/marketplaces",
-            get(plugins::list_marketplaces).post(plugins::add_marketplace),
-        )
-        .route(
-            "/api/v2/marketplaces/{marketplaceName}",
-            get(plugins::marketplace_detail).delete(plugins::remove_marketplace),
-        )
-        .route(
-            "/api/v2/marketplaces/{marketplaceName}/plugins/{pluginName}",
-            get(plugins::marketplace_plugin),
-        )
-        .route(
-            "/api/v2/marketplaces/{marketplaceName}/refresh",
-            post(plugins::refresh_marketplace),
-        )
-        .route(
-            "/api/v2/marketplaces/{marketplaceName}/auto-update",
-            patch(plugins::marketplace_auto_update),
-        )
-        // 聚合结果放在复数路径上：`/command/{name}` 是合法命令名的详情入口，
-        // 静态的 `/command/all` 会抢先匹配，让名为 `all` 的命令无法查看和删除。
-        .route("/api/v1/commands", get(commands::list_all))
-        .route(
-            "/api/v1/command/{name}",
-            get(commands::detail).delete(commands::delete),
-        )
-        .route("/api/v1/slash-command", get(slash_commands::list_commands))
+        // 斜杠命令的执行仍由组合根提供：`Submit` 分支依赖尚未契约化的 Turn
+        // 接纳协调。查询接口与 v2 会话命令入口由 slash-command 插件登记。
         .route(
             "/api/v1/slash-command/execute",
             post(slash_commands::execute_command),
         )
-        // The v2 contract declares no slash-command operation; the same two
-        // handlers answer under `/api/v2` so that a v2-only client is served.
-        .route("/api/v2/slash-command", get(slash_commands::list_commands))
         .route(
             "/api/v2/slash-command/execute",
             post(slash_commands::execute_command),
         )
-        // Clients send a `/name arguments` line the user typed to the session
-        // command route of the v2 contract; the server loads the asset's body.
-        .route(
-            "/api/v2/session/{session_id}/command",
-            post(slash_commands::session_command),
-        )
         .merge(plugin_admin::routes())
-        // MCP. Paths follow the OpenAPI contracts in core-openapi. `mcp.kill` and
-        // `mcp.elicitation.reply` exist under v2 only; v1 returns a boolean for
-        // connect and disconnect. The static `kill` segment is matched before the
-        // `{name}` capture, so a server literally named `kill` is removed through
-        // its v1 path.
-        .route("/api/v1/mcp", get(mcp::status))
-        .route("/api/v2/mcp", get(mcp::status))
-        .route("/api/v1/mcp", post(mcp::add))
-        .route("/api/v2/mcp", post(mcp::add))
-        .route("/api/v1/mcp/{name}", delete(mcp::remove))
-        .route("/api/v2/mcp/{name}", delete(mcp::remove))
-        .route("/api/v1/mcp/{name}/connect", post(mcp::connect_v1))
-        .route("/api/v2/mcp/{name}/connect", post(mcp::connect_v2))
-        .route("/api/v1/mcp/{name}/disconnect", post(mcp::disconnect_v1))
-        .route("/api/v2/mcp/{name}/disconnect", post(mcp::disconnect_v2))
-        .route("/api/v2/mcp/kill", post(mcp::kill))
-        .route(
-            "/api/v2/mcp/{name}/elicitation/reply",
-            post(mcp::elicitation_reply),
-        )
-        .route(
-            "/api/v1/capabilities/evaluate",
-            post(approval::evaluate_capability),
-        )
-        .route(
-            approval::owner::RESPOND_PATH,
-            post(approval::respond_approval),
-        )
         .route(approval::owner::READ_PATH, get(approval::owner::pending))
-        .route(question_http::LIST_PATHS[0], get(question_http::list))
-        .route(question_http::LIST_PATHS[1], get(question_http::list))
-        .route(question_http::REPLY_PATHS[0], post(question_http::reply))
-        .route(question_http::REPLY_PATHS[1], post(question_http::reply))
-        .route(question_http::REJECT_PATHS[0], post(question_http::reject))
-        .route(question_http::REJECT_PATHS[1], post(question_http::reject))
-        .merge(task_http::routes())
-        .route(notifications::LIST_PATH, get(notifications::list))
-        .route(
-            notifications::ACKNOWLEDGE_PATH,
-            post(notifications::acknowledge).layer(axum::extract::DefaultBodyLimit::max(4096)),
-        )
         .route(
             "/api/v1/approvals/{approval_id}/renew",
             post(approval::renewal::request),
@@ -341,31 +160,56 @@ fn router_with_transport(
             get(approval::renewal::list_candidates),
         )
         .route(
-            "/api/v1/approvals/{approval_id}/authorize",
-            post(approval::authorize_approval),
-        )
-        .route(
             recovery_report::SUMMARY_PATH,
             get(recovery_report::get_summary),
         )
         .route(recovery_report::PATH, get(recovery_report::get))
         .route("/api/v1/status", get(get_status));
+    if standalone_approval {
+        routes = routes
+            .merge(approval::standalone_routes(state.clone()))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                standalone_identity,
+            ));
+    }
     if transport.websocket {
         routes = routes
             .route(
                 "/api/v1/sessions/{session_id}/events/ws",
                 get(events::stream_events_websocket),
-            )
-            .route(
-                browser_socket::TICKET_PATH,
-                post(browser_socket::issue).layer(axum::extract::DefaultBodyLimit::max(64)),
-            )
-            .route(
-                browser_socket::SOCKET_PATH,
-                get(events::stream_events_browser_websocket),
             );
     }
     routes.layer(Extension(transport)).with_state(state)
+}
+
+async fn standalone_identity(
+    State(state): State<ServerState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let mut request = request;
+    if let Some(identity) =
+        state.identify(request.headers(), crate::device_credentials::TokenScope::Write)
+    {
+        match identity {
+            RequestIdentity::Launcher => {
+                request.extensions_mut().insert(RequestPrincipal::Launcher);
+            }
+            RequestIdentity::Device {
+                owner_id,
+                device_id,
+            } => {
+                request.extensions_mut().insert(RequestPrincipal::Device {
+                    owner_id: owner_id.clone(),
+                });
+                request
+                    .extensions_mut()
+                    .insert(DeviceIdentity { owner_id, device_id });
+            }
+        }
+    }
+    next.run(request).await
 }
 
 async fn health(

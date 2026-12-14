@@ -11,6 +11,7 @@ use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlug
 use codeagent_plugin_session_management::plugin::codeagent::compact_prepare::CompactPreparePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_reactive::CompactReactivePlugin;
 use context_management_contracts::BoxFuture;
+use context_management_contracts::QuerySource;
 use context_management_contracts::context::ContextTokenMeterApi;
 use context_management_contracts::context::context_token_meter::{
     AttachmentEstimator, CategoryOpts, ContextWindowLimits, CountTokensError, MeterError,
@@ -19,9 +20,8 @@ use context_management_contracts::context::context_token_meter::{
 use context_management_contracts::context::service::{ContextService, ContextTokenMeterService};
 use context_management_contracts::context::{
     ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData, RequestContext,
-    ViewError,
+    RequestContextOption, ViewError,
 };
-use context_management_contracts::pending_deps::{QuerySource, ToolsContext};
 use context_management_contracts::session::Message;
 use context_management_contracts::session::{MessageBlock, MessageId, MessageRevision};
 use context_management_contracts::session_management::compact::{
@@ -32,6 +32,7 @@ use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{PluginRunContext, ResourceError};
 use core_contracts::{ModelRef, SessionId};
 use http_body_util::BodyExt;
+use model_access_contracts::inference::ToolSchema;
 use tower::ServiceExt;
 
 struct FakeContext;
@@ -43,6 +44,7 @@ impl ContextContextApi for FakeContext {
         _revision: Option<MessageRevision>,
         model: ModelRef,
         query_source: QuerySource,
+        _option: Option<RequestContextOption>,
     ) -> BoxFuture<'a, Result<RequestContext, ViewError>> {
         Box::pin(async move {
             Ok(RequestContext {
@@ -290,7 +292,7 @@ impl ContextTokenMeterApi for FixedMeter {
         &self,
         _session_id: &SessionId,
         messages: &[Message],
-        _tools: &ToolsContext,
+        _tools: &[ToolSchema],
         _model: &ModelRef,
         _input_only: bool,
     ) -> Result<u64, MeterError> {
@@ -337,7 +339,7 @@ impl ContextTokenMeterApi for FixedMeter {
         Err(MeterError::EstimateFailed("test".to_owned()))
     }
 
-    fn estimate_tools(&self, _tools: &ToolsContext, _model: &ModelRef) -> Result<u64, MeterError> {
+    fn estimate_tools(&self, _tools: &[ToolSchema], _model: &ModelRef) -> Result<u64, MeterError> {
         Err(MeterError::EstimateFailed("test".to_owned()))
     }
 
@@ -386,7 +388,7 @@ impl ContextTokenMeterApi for FixedMeter {
         &self,
         _session_id: &SessionId,
         _messages: &[Message],
-        _tools: Option<&ToolsContext>,
+        _tools: Option<&[ToolSchema]>,
     ) -> Result<u64, CountTokensError> {
         Err(CountTokensError::ApiUnavailable)
     }

@@ -5,7 +5,9 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
-use codeagent_plugin_session_management::storage::SqliteStore;
+use codeagent_plugin_session_management::storage::{
+    MessageTurnAdmission, SqliteStore, TurnVersion,
+};
 use core_bootstrap::{ServerState, router};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -24,6 +26,66 @@ async fn post(app: &Router, path: &str, body: &Value) -> (StatusCode, Value) {
 
 fn state(store: SqliteStore) -> ServerState {
     let mut state = ServerState::try_with_storage(store).unwrap();
+    // 独立 router 不再提供会话创建路由；直接在存储里播种审批所需的会话与 Turn。
+    let store = state.storage.as_ref().unwrap();
+    if store
+        .read_events("approval-session", 0, 1)
+        .unwrap()
+        .is_empty()
+    {
+        let now = "2026-01-01T00:00:00Z";
+        store
+            .create_workspace("workspace-local", "local-user", "", "cfg", now)
+            .unwrap();
+        store
+            .create_session(
+                "approval-session",
+                "workspace-local",
+                "cfg",
+                "2027-01-01T00:00:00Z",
+                now,
+            )
+            .unwrap();
+        store
+            .create_branch(
+                "branch",
+                "approval-session",
+                None,
+                "event",
+                "cfg",
+                "{}",
+                now,
+            )
+            .unwrap();
+        store
+            .admit_local_turn(
+                MessageTurnAdmission {
+                    turn_id: "test-turn",
+                    session_id: "approval-session",
+                    branch_id: "branch",
+                    input_message_id: "message",
+                    config_snapshot_id: "cfg",
+                    plugin_versions_json: "{}",
+                    secret_reference_versions_json: "{}",
+                    budget_snapshot_json: "{}",
+                    queue_entry_id: "queue",
+                    request_id: "test-turn",
+                    idempotency_key: "test-turn",
+                    input_reference: "input",
+                    role: "user",
+                    content_json: Some("\"hello\""),
+                    content_digest: "digest",
+                    now,
+                },
+                TurnVersion {
+                    state: "Running",
+                    version: 2,
+                },
+                "[]",
+                None,
+            )
+            .unwrap();
+    }
     state.auth_token = Some("approval-test".into());
     state
         .capability_gateway
@@ -33,27 +95,10 @@ fn state(store: SqliteStore) -> ServerState {
     state
 }
 
-async fn fixture(app: &Router) -> Value {
-    let (status, session) = post(
-        app,
-        "/api/v1/sessions",
-        &json!({"session_id":"approval-session"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let session = session["session_id"].as_str().unwrap();
-    let (status, turn) = post(
-        app,
-        &format!("/api/v1/sessions/{session}/turns"),
-        &json!({
-            "request_id":"test-turn","idempotency_key":"test-turn","input":"uppercase text",
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
+async fn fixture() -> Value {
     json!({
-        "request_id":"evaluate", "subject_id":"local-user", "session_id":session,
-        "turn_id":turn["turn_id"], "plugin_id":"plugin.text", "plugin_version":"1.0.0",
+        "request_id":"evaluate", "subject_id":"local-user", "session_id":"approval-session",
+        "turn_id":"test-turn", "plugin_id":"plugin.text", "plugin_version":"1.0.0",
         "capability":"text.transform", "action":"uppercase", "parameter_digest":"fixture-digest",
         "permissions":["text.transform"], "risk":"high", "policy_version":"test-policy",
     })
@@ -64,7 +109,7 @@ async fn bound_decision_is_replayed_after_restart_without_restoring_live_permiss
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("approval.sqlite");
     let app = router(state(SqliteStore::open(&path).unwrap()));
-    let binding = fixture(&app).await;
+    let binding = fixture().await;
     let (status, evaluation) = post(&app, "/api/v1/capabilities/evaluate", &binding).await;
     assert_eq!(status, StatusCode::OK);
     let approval = evaluation["approval_id"].as_str().unwrap();
@@ -130,7 +175,7 @@ async fn authorization_requires_a_committed_approval_state() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("approval.sqlite");
     let app = router(state(SqliteStore::open(&path).unwrap()));
-    let binding = fixture(&app).await;
+    let binding = fixture().await;
     let (status, evaluation) = post(&app, "/api/v1/capabilities/evaluate", &binding).await;
     assert_eq!(status, StatusCode::OK);
     let approval = evaluation["approval_id"].as_str().unwrap();
@@ -203,7 +248,7 @@ async fn legacy_negative_decisions_are_terminal_and_replay_the_exact_receipt() {
     for outcome in ["denied", "cancelled"] {
         let store = SqliteStore::open_in_memory().unwrap();
         let app = router(state(store.clone()));
-        let binding = fixture(&app).await;
+        let binding = fixture().await;
         let (status, evaluation) = post(&app, "/api/v1/capabilities/evaluate", &binding).await;
         assert_eq!(status, StatusCode::OK);
         let approval = evaluation["approval_id"].as_str().unwrap();

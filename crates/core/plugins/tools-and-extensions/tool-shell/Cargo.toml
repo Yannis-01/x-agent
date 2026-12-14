@@ -27,6 +27,7 @@ subprocess-contracts.workspace = true
 shell-contracts.workspace = true
 task-jobs-contracts.workspace = true
 futures-util = "0.3"
+tracing = "0.1"
 
 [dev-dependencies]
 codeagent-plugin-local-subprocess-executor.path = "../../infrastructure/local-subprocess-executor"

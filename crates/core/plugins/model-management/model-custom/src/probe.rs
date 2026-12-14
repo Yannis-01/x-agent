@@ -34,12 +34,10 @@ impl CustomModels {
         management: Option<&ProviderManagement>,
         owner: Option<&str>,
         scope: Option<&ModelRouteScope>,
-        target: (String, Option<String>),
+        target: (String, Option<String>, Option<String>),
     ) -> Result<ProbeReply, ProbeError> {
-        let (provider_id, model_id) = target;
-        self.probe(
-            provider_id,
-            model_id,
+        self.probe_with_prompt(
+            target,
             || scope.map_or_else(|| catalog.providers(), |scope| catalog.providers_for(scope)),
             |deadline| {
                 let subject = owner
@@ -74,6 +72,23 @@ impl CustomModels {
         runtime: impl FnOnce(Instant) -> Result<Box<dyn LlmRuntimeApi + 'a>, CoreError>,
         provider_unavailable: impl FnOnce(&str) -> &'static str,
     ) -> Result<ProbeReply, ProbeError> {
+        self.probe_with_prompt(
+            (provider_id, model_id, None),
+            providers,
+            runtime,
+            provider_unavailable,
+        )
+        .await
+    }
+
+    async fn probe_with_prompt<'a>(
+        &self,
+        target: (String, Option<String>, Option<String>),
+        providers: impl FnOnce() -> Vec<ModelProviderInfo>,
+        runtime: impl FnOnce(Instant) -> Result<Box<dyn LlmRuntimeApi + 'a>, CoreError>,
+        provider_unavailable: impl FnOnce(&str) -> &'static str,
+    ) -> Result<ProbeReply, ProbeError> {
+        let (provider_id, model_id, prompt) = target;
         let Some(_probe) = self.try_probe() else {
             return Err(ProbeError::Failed(
                 "another connectivity test is in progress",
@@ -111,7 +126,11 @@ impl CustomModels {
         let input = AdapterCall {
             messages: vec![AdapterMessage {
                 role: Role::User,
-                content: MessageContent::Text("Say 'Hello!' in exactly one word.".into()),
+                content: MessageContent::Text(
+                    prompt
+                        .filter(|text| !text.trim().is_empty())
+                        .unwrap_or_else(|| "Say 'Hello!' in exactly one word.".into()),
+                ),
             }],
             system: Vec::new(),
             tools: Vec::new(),
@@ -124,12 +143,21 @@ impl CustomModels {
         let reply = prepared.complete(input).await.map_err(|error| {
             ProbeError::CallFailed(error.into_kernel_failure().to_public_error())
         })?;
-        match reply.content.as_slice() {
-            [ContentBlock::Text { text, .. }] if !text.trim().is_empty() => Ok(ProbeReply {
-                text: text.trim().to_owned(),
-                elapsed_ms: started.elapsed().as_millis() as u64,
-            }),
-            _ => Err(ProbeError::Failed("model returned no text")),
+        let text: String = reply
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(ProbeError::Failed("model returned no text"));
         }
+        Ok(ProbeReply {
+            text: text.to_owned(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
     }
 }

@@ -26,8 +26,8 @@ use codeagent_plugin_cac_llm::{
     CacLlmPlugin, CatalogConfig, CatalogPlugin, LlmRuntimePlugin, fixed_provider_catalog,
 };
 use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway};
-use codeagent_plugin_configuration_and_feature_flags::settings::{
-    SettingsPaths, storage::FileTarget,
+use codeagent_plugin_configuration_and_feature_flags::{
+    ModelProviderSettings, settings::ProjectModelSettings,
 };
 use codeagent_plugin_model_custom::{
     CustomModelConfig, CustomModelPlugin, CustomModelPluginConfig, CustomModels,
@@ -36,23 +36,21 @@ use codeagent_plugin_model_custom::{
 use codeagent_plugin_model_selection::{
     ModelSelectionPlugin, SelectionConfig, TranscriptModelStore,
 };
+use configuration_and_feature_flags_contracts::settings::{Document, SettingsError};
 use context_management_contracts::session::service::{SessionMetaService, SessionService};
 use core_contracts::ModelRef;
 use core_runtime_services::llm::LlmRuntimeService;
 use model_access_contracts::{ModelSelectionError, services::LlmRuntime};
 use model_providers_contracts::model_defaults::SettingsModelGateway;
-use model_selection_contracts::TranscriptModelSelector;
 use model_selection_contracts::services::ModelSelector;
 use std::{
     future::Future,
     io,
-    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
 use storage_contracts::services::StorageService;
 use tokio::sync::watch;
-use zeroize::Zeroizing;
 
 use super::settings_model_credentials;
 
@@ -87,17 +85,11 @@ fn settings_profile_available(profile: &str) -> bool {
     HttpsCodecRegistry::builtins().contains(profile)
 }
 
-fn read_optional_model_settings(
-    root: &Path,
-    path: &Path,
-) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
-    let document = FileTarget::resolve(root, path)
-        .and_then(|target| target.read())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "could not read model settings"))?;
-    document
-        .map(|document| serde_json::to_vec(&document).map(Zeroizing::new))
-        .transpose()
-        .map_err(io::Error::other)
+fn model_settings_document(
+    snapshot: Result<Option<Document>, SettingsError>,
+) -> io::Result<Option<Document>> {
+    snapshot
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "could not read model settings"))
 }
 
 /// 接纳新 Turn 时只使用仍在线的 Provider 身份，确保持久记录与执行代次一致。
@@ -179,14 +171,18 @@ impl LocalService {
             return self.serve_until(stop).await;
         }
         let prepared: io::Result<_> = (|| {
-            let paths = SettingsPaths::from_env().map_err(io::Error::other)?;
-            let user = read_optional_model_settings(&paths.user_dir, Path::new("settings.json"))?;
-            let management = Arc::new(ProviderManagement::new(
-                &paths.user_dir,
-                user.as_ref().map(|bytes| bytes.as_slice()),
-            )?);
+            let settings = self
+                .runtime
+                .context()
+                .get::<ModelProviderSettings>()
+                .map_err(io::Error::other)?;
+            let user = model_settings_document(
+                settings
+                    .call(|service, _| service.user_snapshot())
+                    .map_err(io::Error::other)?,
+            )?;
             let (model, registrations) = SETTINGS_MODEL_CONNECTIONS
-                .prepare_user(user.as_ref().map(|bytes| bytes.as_slice()))?
+                .prepare_user(user.as_ref())?
                 .unwrap_or_else(|| {
                     (
                         ModelRef {
@@ -196,6 +192,7 @@ impl LocalService {
                         Vec::new(),
                     )
                 });
+            let management = Arc::new(ProviderManagement::new(settings, user.unwrap_or_default())?);
             Ok((management, model, registrations))
         })();
         let (management, default_model, registrations) = match prepared {
@@ -263,13 +260,23 @@ impl LocalService {
                 return Err(error);
             }
         };
-        let custom = match self.state.storage_service.clone() {
+        let custom = match self.storage() {
             Some(storage) => custom.with_catalog_storage(
                 storage,
                 self.data_dir.join("db").join("model-catalog.sqlite"),
             ),
             None => custom,
         };
+        let workspace = Arc::new(crate::model_provider_http::ModelWorkspaceAccess(
+            self.state.clone(),
+        ));
+        let custom = custom.with_http(match &management {
+            Some(management) => management.http_config(workspace, SETTINGS_MODEL_CONNECTIONS),
+            None => codeagent_plugin_model_custom::HttpConfig::probe_only(
+                workspace,
+                SETTINGS_MODEL_CONNECTIONS,
+            ),
+        });
         let models = match self
             .runtime
             .mount_service::<_, CustomModels>(CustomModelPlugin, custom)
@@ -281,7 +288,6 @@ impl LocalService {
                 return Err(error);
             }
         };
-        self.state.active_custom_models = Some(models.clone());
         if let Some(management) = management {
             let runtime = catalog.clone();
             let snapshots = Arc::new(ProjectModelSnapshots::new(
@@ -292,9 +298,13 @@ impl LocalService {
             ));
             models.bind_project_snapshots(snapshots.clone());
             let source = management.published_settings();
+            let project_settings = management.clone();
             self.state.model_settings_loader = Some(Arc::new(move |scope, root| {
                 models.load_project_settings(&runtime, &source, scope, root, |project| {
-                    read_optional_model_settings(project, Path::new(".cac/settings.local.json"))
+                    model_settings_document(
+                        ProjectModelSettings::resolve(project)
+                            .and_then(|file| project_settings.project_document(Some(&file))),
+                    )
                 })
             }));
             self.state.model_provider_management = Some(management);
@@ -345,6 +355,14 @@ impl LocalService {
             .with_catalog_fallback(Arc::new(move |routes| {
                 codeagent_plugin_cac_llm::first_available_text_model(&transcript_catalog, routes)
             }));
+        if let Ok(custom) = context.get::<CustomModels>() {
+            selection_config = selection_config.with_project_default(move |scope| {
+                custom
+                    .call(|models, _| models.project_default(scope))
+                    .map_err(|_| ModelSelectionError::Unavailable)?
+                    .map_err(|_| ModelSelectionError::Unavailable)
+            });
+        }
         if let Some(management) = self.state.model_provider_management.clone() {
             let default_management = management.clone();
             let default_store = store.clone();
@@ -393,17 +411,14 @@ impl LocalService {
                 return Err(error);
             }
         };
-        let llm_runtime_service = match self
+        if let Err(error) = self
             .runtime
             .mount_service::<_, LlmRuntimeService>(LlmRuntimePlugin, ())
             .await
         {
-            Ok(service) => service,
-            Err(error) => {
-                self.abort_startup(ReasonCode::RuntimeUnavailable).await;
-                return Err(error);
-            }
-        };
+            self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+            return Err(error);
+        }
         super::runtime_plugins::mount_compact_llm(&mut self.runtime).await?;
         // 对话运行时依赖模型服务，必须在模型服务发布之后再挂载。
         let tool_runtime = self.tool_runtime();
@@ -419,9 +434,6 @@ impl LocalService {
         let checkpoint_key = self.checkpoint_key.take();
         self.state.bind_model_catalog(catalog.clone());
         self.state.bind_model_selector(selector);
-        self.state.bind_llm_runtime_service(llm_runtime_service);
-        self.state.transcript_model_selector =
-            self.runtime.context().get::<TranscriptModelSelector>().ok();
         self.serve(
             stop,
             Some(Box::new(move |state, signal| {
@@ -1052,6 +1064,15 @@ impl LocalService {
                 )
                 .await?;
         }
+        if !self.maintenance {
+            // 服务阶段的默认插件已全部挂载；执行 open 阶段未匹配的替换声明。
+            super::host_assembly::finish_replacements(
+                &mut self.runtime,
+                &mut self.state,
+                &self.data_dir,
+            )
+            .await?;
+        }
         let sdk_ready = self.sdk_ready.is_some();
         let sdk_ready_token = self.sdk_ready.map(|output| {
             self.state
@@ -1241,6 +1262,38 @@ struct RouterContext {
     maintenance: bool,
 }
 
+/// 汇总各插件在未挂载时仍需对外声明的路由。只收集声明，不包含处理器。
+///
+/// 维护模式不挂载业务插件，通知路由由宿主的维护告警入口接管，因此不声明
+/// 通知接口的 503 回退，避免回退抢先于维护告警。
+fn declared_http_routes(maintenance: bool) -> &'static [agent_plugin_http::DeclaredRoute] {
+    static NORMAL: std::sync::OnceLock<Vec<agent_plugin_http::DeclaredRoute>> =
+        std::sync::OnceLock::new();
+    static MAINTENANCE: std::sync::OnceLock<Vec<agent_plugin_http::DeclaredRoute>> =
+        std::sync::OnceLock::new();
+    let routes = if maintenance { &MAINTENANCE } else { &NORMAL };
+    routes.get_or_init(|| {
+        let mut routes = Vec::new();
+        routes.extend_from_slice(codeagent_plugin_configuration_and_feature_flags::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_model_custom::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_plugin_management::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_authorization_and_approval::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_permission_approval::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_subagent_management::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_tool_ask_user::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_skill_management::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_command_management::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_slash_command::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_mcp::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_task_jobs::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_sdk_integration::HTTP_ROUTES);
+        if !maintenance {
+            routes.extend_from_slice(codeagent_plugin_sdk_integration::notifications::HTTP_ROUTES);
+        }
+        routes
+    })
+}
+
 fn build_router(
     context: RouterContext,
     health_observer: super::builtin_runtime::BuiltinRuntimeObserver,
@@ -1314,7 +1367,9 @@ fn build_router(
             );
     }
     let sdk_routes = sdk_routes.with_state(state.clone());
-    let app = router_with_transport(state, transport)
+    let maintenance_routes = maintenance
+        .then(|| crate::notifications::maintenance_routes(state.clone()));
+    let app = router_with_transport(state, transport, false)
         .merge(release_routes)
         .merge(sdk_routes)
         .merge(local_routes)
@@ -1325,6 +1380,11 @@ fn build_router(
         .merge(plugin_emergency_routes)
         .merge(hot_profile::routes())
         .merge(model_credential_routes);
+    plugin_http.declare_routes(declared_http_routes(maintenance))?;
+    let app = match maintenance_routes {
+        Some(routes) => app.merge(routes),
+        None => app,
+    };
     let app = plugin_http
         .0
         .clone()

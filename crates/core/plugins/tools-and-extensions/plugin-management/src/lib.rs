@@ -21,6 +21,7 @@
 mod builtin;
 mod catalog;
 mod config;
+mod http;
 mod install;
 mod manifest;
 mod marketplace;
@@ -34,6 +35,7 @@ mod store;
 
 pub use catalog::{PluginCatalog, PluginReloaded, SharedPluginCatalog};
 pub use config::{CACHE_DIR_ENV, PluginConfig};
+pub use http::HTTP_ROUTES;
 pub use mcp::{McpDeclarations, PluginDirectories};
 pub use plugin::PluginManagementPlugin;
 pub use providers::{ComponentCatalogs, PluginInstance};
@@ -42,3 +44,5 @@ pub use settings::{EnabledLayers, EnabledValue, SettingsAccess};
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, Factory};
+
+mod env_access;

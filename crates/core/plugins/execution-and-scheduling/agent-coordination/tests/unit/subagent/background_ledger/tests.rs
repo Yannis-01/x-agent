@@ -17,20 +17,29 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_coordination_contracts::AgentCoordinationError;
-use agent_coordination_contracts::ports::{TaskHandle, TaskId, TaskStatus, TaskTerminalStatus};
-use agent_coordination_contracts::subagent::{
-    CallerContext, DispatchInput, SubagentForm, SubagentStatus,
+use agent_coordination_contracts::ports::{
+    TaskHandle, TaskId, TaskRuntimePort, TaskStatus, TaskTerminalStatus,
 };
+use agent_coordination_contracts::subagent::{
+    CallerContext, DispatchInput, SubagentForm, SubagentMetadataStore, SubagentStatus,
+};
+use agent_coordination_contracts::{SubagentWorkspacePort, WorkspaceLease};
 use agent_runtime_contracts::execution_and_scheduling::{AgentError, LoopOutcome, SubmissionId};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use core_contracts::{AgentId, CancellationToken, SessionId};
+use fs_contracts::FileSystemService;
 
 use super::*;
 use crate::config::GateSettings;
 use crate::subagent::gating::DispatchGate;
+use crate::subagent::ledger_store::LedgerStoreLayer;
+use crate::subagent::progress::SubagentProgress;
 use crate::subagent::result::{ResultLayer, SubagentResults};
 use crate::subagent::types::DispatchPlan;
-use fake_services::{FakeAgentRuntime, FakeMetadataStore, FakeTaskRuntime, agent_runtime_service};
+use fake_services::{
+    DiskFileStore, FakeAgentRuntime, FakeMetadataStore, FakeSession, FakeTaskRuntime,
+    FakeWorkspace, agent_runtime_service, session_service,
+};
 
 /// 后台监控台账用例的装配：一份台账、一个运行时替身、一个任务端口替身与一份派发台账。
 struct Rig {
@@ -50,6 +59,8 @@ struct Rig {
     agent_id: AgentId,
     /// 本次运行的子会话标识（`wait_submission` 用）。
     session_id: SessionId,
+    /// 隔离工作副本替身：跟踪隔离运行收场后是否收尾了副本。
+    workspace: FakeWorkspace,
 }
 
 impl Rig {
@@ -60,7 +71,16 @@ impl Rig {
             Arc::clone(&gate),
             Arc::new(FakeMetadataStore::new()),
         ));
-        let ledger = BackgroundLedger::new(CancellationToken::new(), Arc::new(tasks.clone()));
+        let task_runtime: Arc<dyn TaskRuntimePort> = Arc::new(tasks.clone());
+        let progress = Arc::new(SubagentProgress::new(Arc::clone(&task_runtime)));
+        let workspace = FakeWorkspace::available();
+        let workspace_port: Arc<dyn SubagentWorkspacePort> = Arc::new(workspace.clone());
+        let ledger = BackgroundLedger::new(
+            CancellationToken::new(),
+            task_runtime,
+            progress,
+            workspace_port,
+        );
         let agent_id = AgentId::from("agent-1");
         let session_id = SessionId::from("agent-1");
         Self {
@@ -72,6 +92,7 @@ impl Rig {
             gate,
             agent_id,
             session_id,
+            workspace,
         }
     }
 
@@ -88,6 +109,11 @@ impl Rig {
     /// 派发记录与运行落在同一个标识上（子代理标识等于子会话标识），父会话因此也取它：这些用例
     /// 不注入持久化台账，父会话只用于定位盘上的那份记录。
     fn track(&self, submission: SubmissionId) {
+        self.track_with_lease(submission, None);
+    }
+
+    /// 把一个提交连同隔离工作副本凭据交给台账跟踪。
+    fn track_with_lease(&self, submission: SubmissionId, lease: Option<WorkspaceLease>) {
         self.ledger
             .track(
                 Arc::clone(&self.runtime_service),
@@ -97,6 +123,7 @@ impl Rig {
                 self.agent_id.clone(),
                 self.session_id.clone(),
                 self.session_id.clone(),
+                lease,
             )
             .expect("the ledger is open");
     }
@@ -111,6 +138,17 @@ impl Rig {
 fn handle() -> TaskHandle {
     TaskHandle {
         task_id: TaskId::new("task-1"),
+    }
+}
+
+/// 一条隔离工作副本凭据：路径只用于断言，不会碰磁盘。
+fn lease(session_id: &SessionId) -> WorkspaceLease {
+    WorkspaceLease {
+        session_id: session_id.clone(),
+        path: std::env::temp_dir()
+            .join("codeagent-isolation-worktrees")
+            .join(session_id.as_str()),
+        branch: format!("agent/{}", session_id.as_str()),
     }
 }
 
@@ -369,6 +407,7 @@ async fn tracking_after_drain_is_refused_with_the_closed_error() {
             rig.agent_id.clone(),
             rig.session_id.clone(),
             rig.session_id.clone(),
+            None,
         )
         .expect_err("a closed ledger refuses new runs");
     assert_eq!(
@@ -381,6 +420,148 @@ async fn tracking_after_drain_is_refused_with_the_closed_error() {
         rig.runtime.wait_calls(),
         0,
         "a refused track spawns no monitor"
+    );
+}
+
+#[tokio::test]
+async fn a_stale_report_is_ignored_and_leaves_the_task_unsettled() {
+    let rig = Rig::new(FakeAgentRuntime::new(), FakeTaskRuntime::available());
+    rig.register().await;
+    // 记录属于“当前这次运行”：续命把新的提交标识写回了台账。
+    rig.results
+        .attach_submission(&rig.agent_id, "submission-current".to_owned())
+        .await
+        .expect("the record exists");
+
+    // 上一次运行的监控此刻才醒来，手里拿的是旧报告。
+    let run = MonitoredRun {
+        handle: handle(),
+        submission: SubmissionId::from("submission-previous"),
+        agent_id: rig.agent_id.clone(),
+        session_id: rig.session_id.clone(),
+        parent_session: rig.session_id.clone(),
+        lease: Some(lease(&rig.session_id)),
+    };
+    let workspace: Arc<dyn SubagentWorkspacePort> = Arc::new(rig.workspace.clone());
+    let path = settle(
+        &rig.tasks,
+        rig.results.as_ref(),
+        &workspace,
+        &run,
+        Settled::not_awaited(),
+    )
+    .await;
+
+    assert!(
+        matches!(path, SettlePath::Stale),
+        "a report that does not name the current submission is stale"
+    );
+    assert!(
+        rig.tasks.finishes().is_empty(),
+        "a stale report must not settle the task of the current run"
+    );
+    assert!(
+        rig.workspace.releases().is_empty(),
+        "a stale report must not release the isolation worktree the resumed run uses"
+    );
+    let record = rig.gate.record(&rig.agent_id).expect("a record");
+    assert_eq!(
+        record.status,
+        SubagentStatus::Pending,
+        "a stale report does not end the current run"
+    );
+    assert!(record.terminal_at.is_none());
+}
+
+#[tokio::test]
+async fn an_unreadable_ledger_record_leaves_the_task_unsettled() {
+    // 记录不在内存、盘上又读不出来（这里用已取消的域内令牌让 fs 直接报错）：这**不是**“记录
+    // 不存在”，不能据此把任务写成完成或失败。
+    let tasks = FakeTaskRuntime::available();
+    let gate = Arc::new(DispatchGate::new(GateSettings::from_pairs(&[])));
+    let directory = tempfile::TempDir::new().expect("a temporary directory is available");
+    let session = FakeSession::with_data_root(directory.path().to_path_buf());
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let ledger = Arc::new(LedgerStoreLayer::new(
+        Arc::new(FileSystemService::new(DiskFileStore::new())),
+        Arc::new(session_service(session)),
+        cancelled,
+    ));
+    let results: Arc<dyn SubagentResults> = Arc::new(ResultLayer::with_ledger(
+        Arc::clone(&gate),
+        ledger,
+        Arc::new(FakeMetadataStore::new()) as Arc<dyn SubagentMetadataStore>,
+    ));
+    let run = MonitoredRun {
+        handle: handle(),
+        submission: SubmissionId::from("submission-1"),
+        agent_id: AgentId::from("agent-1"),
+        session_id: SessionId::from("agent-1"),
+        parent_session: SessionId::from("parent"),
+        lease: None,
+    };
+
+    let workspace = FakeWorkspace::available();
+    let workspace_port: Arc<dyn SubagentWorkspacePort> = Arc::new(workspace.clone());
+    let path = settle(
+        &tasks,
+        results.as_ref(),
+        &workspace_port,
+        &run,
+        Settled::not_awaited(),
+    )
+    .await;
+
+    assert!(
+        matches!(path, SettlePath::Unreadable),
+        "a read failure is not a missing record"
+    );
+    assert!(
+        tasks.finishes().is_empty(),
+        "an unreadable record must not settle the task: the run may still be progressing"
+    );
+}
+
+#[tokio::test]
+async fn a_missing_record_still_settles_the_task() {
+    // 与上一条对照：记录**确实**不在台账里时，任务不能悬着，仍按报告结算。
+    let tasks = FakeTaskRuntime::available();
+    let gate = Arc::new(DispatchGate::new(GateSettings::from_pairs(&[])));
+    let results: Arc<dyn SubagentResults> = Arc::new(ResultLayer::new(
+        Arc::clone(&gate),
+        Arc::new(FakeMetadataStore::new()),
+    ));
+    let run = MonitoredRun {
+        handle: handle(),
+        submission: SubmissionId::from("submission-1"),
+        agent_id: AgentId::from("agent-1"),
+        session_id: SessionId::from("agent-1"),
+        parent_session: SessionId::from("parent"),
+        lease: Some(lease(&SessionId::from("agent-1"))),
+    };
+
+    let workspace = FakeWorkspace::available();
+    let workspace_port: Arc<dyn SubagentWorkspacePort> = Arc::new(workspace.clone());
+    let path = settle(
+        &tasks,
+        results.as_ref(),
+        &workspace_port,
+        &run,
+        Settled::not_awaited(),
+    )
+    .await;
+
+    assert!(matches!(path, SettlePath::MissingRecord));
+    assert_eq!(
+        tasks.finishes().len(),
+        1,
+        "without a dispatch record the task is still settled once"
+    );
+    assert_eq!(
+        workspace.releases(),
+        vec![SessionId::from("agent-1")],
+        "a missing record settles the run and releases its isolation worktree"
     );
 }
 
@@ -424,4 +605,31 @@ async fn cancel_all_and_drain_join_a_monitor_that_never_settles() {
     // 幂等：第二次 drain 取走的是空任务集合，立即返回。
     let again = tokio::time::timeout(Duration::from_millis(100), rig.ledger.drain()).await;
     assert!(again.is_ok(), "drain is idempotent");
+}
+
+#[tokio::test]
+async fn a_settled_background_run_releases_its_isolation_worktree() {
+    // 隔离运行收场后，副本必须由台账收尾：没有未提交变更就删除、有变更就保留。
+    // 收尾发生在结算之后，因此这里等的是替身上的收尾记录，而不是返回值。
+    let rig = Rig::new(FakeAgentRuntime::new(), FakeTaskRuntime::available());
+    rig.register().await;
+    rig.runtime.script_completed("done");
+    let submission = rig.runtime.accept_submission();
+    rig.track_with_lease(submission, Some(lease(&rig.session_id)));
+
+    until(
+        || !rig.workspace.releases().is_empty(),
+        "the isolation worktree is released after the run settles",
+    )
+    .await;
+    assert_eq!(
+        rig.workspace.releases(),
+        vec![rig.session_id.clone()],
+        "the worktree of the settled run is released exactly once"
+    );
+    assert_eq!(
+        rig.tasks.finishes().len(),
+        1,
+        "the task is still settled exactly once"
+    );
 }

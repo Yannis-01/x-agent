@@ -1,7 +1,7 @@
 //! Listener and dynamic routes belonging to a single HTTP server generation.
 mod factory;
 use crate::routes::PluginHttpRoutes;
-use agent_plugin_http::{ApiError, HttpMount, HttpRegistrar};
+use agent_plugin_http::{ApiError, DeclaredRoute, HttpMount, HttpRegistrar};
 use agent_runtime_activity::DetachedWrites;
 use axum::{
     Router,
@@ -140,6 +140,10 @@ impl HttpServer for Server {
 
     fn registrar(&self) -> io::Result<(HttpRegistrar, HttpMount)> {
         Ok(self.routes()?.registrar())
+    }
+
+    fn declare_routes(&self, routes: &'static [DeclaredRoute]) -> io::Result<()> {
+        self.routes()?.declare_routes(routes)
     }
 
     fn with_plugin_routes(self: Arc<Self>, router: Router) -> Router {

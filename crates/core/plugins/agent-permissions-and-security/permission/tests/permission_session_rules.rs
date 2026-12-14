@@ -15,7 +15,7 @@ use codeagent_plugin_permission::permission_rules::{
     ManagePermissionRules, MemoryRuleStore, session_rule_scope,
 };
 use context_management_contracts::session::service::SessionClosedEvent;
-use context_management_contracts::session::session::SessionClosedPayload;
+use context_management_contracts::session::session::{SessionCloseReason, SessionClosedPayload};
 use cordis_plugin_sdk::Runtime;
 use serde_json::json;
 use std::sync::{
@@ -178,6 +178,8 @@ async fn sdv_session_rules_cleared_on_session_closed() {
 
     root.emit::<SessionClosedEvent>(SessionClosedPayload {
         session_id: "s".into(),
+        cwd: None,
+        reason: SessionCloseReason::UserRequest,
     })
     .unwrap();
     // 监听器异步执行：等到该会话的规则被清除为止。

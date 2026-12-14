@@ -1,4 +1,4 @@
-//! 子代理的进程内状态、派发门控、定义解析、派发层、三种执行形态、结果层与恢复层。
+//! 子代理的进程内状态、派发门控、定义解析、派发层、执行形态、结果层与恢复层。
 //!
 //! [`types`] 放进程内的派发记录（台账记录）、派发层算出的执行计划与父会话状态容器；[`gating`] 放
 //! [`gating::DispatchGate`]——深度校验、同会话并发计数与台账读写的唯一入口；[`definition`] 放
@@ -7,32 +7,35 @@
 //! 深度计算与门控的唯一入口，产出 [`dispatch::PlannedDispatch`]（执行计划 + 已占用的门控槽位）；
 //! 执行实现按形态分三个文件：[`execute_sync`] 的 [`execute_sync::SyncExecution`] 阻塞到终态，
 //! [`execute_background`] 的 [`execute_background::BackgroundExecution`] 登记任务后立即返回（端口
-//! 不可用时降级同步），[`execute_inherited`] 的 [`execute_inherited::InheritedExecution`] 分叉父
-//! 会话后按后台推进（缺能力时在分叉之前拒绝）；[`metadata_store`] 的
+//! 不可用时降级同步），[`execute_fork`] 的 [`execute_fork::ForkExecution`] 从父会话分叉出子会话
+//! 后按后台推进——同一个骨架承载两种 fork：可跟踪的继承型（写台账与元数据、登记任务、缺能力时在
+//! 分叉之前拒绝）与静默型（只留内存记录，不写盘、不登记任务）；[`metadata_store`] 的
 //! [`metadata_store::MetadataStoreLayer`] 把一次派发的元数据落到父会话的 `subagents/` 目录
-//! （`agent-<id>.meta.json`，三种执行形态在建出子会话之后、`run_agent` 之前各调一次）；
-//! [`background_ledger`] 的
+//! （`agent-<id>.meta.json`，同步、后台与继承型在建出子会话之后、`run_agent` 之前各调一次；
+//! 静默 fork 不写）；[`background_ledger`] 的
 //! [`background_ledger::BackgroundLedger`] 是异步形态唯一的等待方——受理后等终态，并按运行报告
-//! 结算任务与派发记录；[`result`] 的 [`result::ResultLayer`] 是台账的唯一写入口——登记、终态去重、
-//! 查询与批量等待；[`recovery`] 的 [`recovery::RecoveryLayer`] 在既有子代理身份上续跑（不新建
-//! 会话），并据此算出恢复候选。
+//! 结算任务与派发记录；[`outcome`] 是“提交报告 → 台账状态/摘要/失败分类”的唯一投影点，后台
+//! 收场与续命收场都从这里取结论；[`progress`] 的 [`progress::SubagentProgress`] 是 `task.progress`
+//! 的唯一生产调用方——它观察子会话的轮次与工具调用事件，按轮把“最近一次工具”写进任务登记簿；[`result`] 的 [`result::ResultLayer`] 是台账的唯一写入口——
+//! 登记、终态去重、查询与批量等待；[`recovery`] 的 [`recovery::RecoveryLayer`] 在既有子代理身份上
+//! 续跑（不新建会话），并据此算出恢复候选。
 //!
 //! 模块边界按“谁拥有状态”划分：派发层不自己留计数器，终止、结果与恢复也不各自扫一遍记录，
 //! 而是共用这里的容器。定义层不缓存目录，也不决定执行形态；派发层不回查定义目录，也不建会话。
-//! 执行层只读计划、不再判断形态；选项装配只由 [`run_options::agent_options`] 完成，三种执行形态
+//! 执行层只读计划、不再判断形态；选项装配只由 [`run_options::agent_options`] 完成，三种执行实现
 //! 与续命都调用它，保证运行选项逐字段一致；结果层只管台账。
 //!
 //! # 协调器
 //!
-//! [`SubagentCoordinator`] 是五层对外的聚合入口（[`Subagent`] 端口）：定义解析 → 形态判定与
-//! 门控 → 台账登记 → 按形态执行 → 槽位归还 → 台账结算，顺序固定。三种执行实现各自注入一次
+//! [`SubagentCoordinator`] 是各层对外的聚合入口（[`Subagent`] 端口）：定义解析 → 形态判定与
+//! 门控 → 台账登记 → 按形态执行 → 槽位归还 → 台账结算，顺序固定。执行实现按形态各注入一次
 //! （裁决 47），协调器只按 [`types::DispatchPlan::form`] 选择，不判断形态、不回查目录。
 //!
 //! # 槽位归还时机（裁决 48）
 //!
 //! - `Sync`：`execute` 返回即归还。同步形态本来就阻塞到子代理终态，返回就是收场。
-//! - `Background` / `InheritFork`：`execute` 返回（受理）即归还。运行本身继续在自己的轮次里
-//!   推进，直到任务服务接管计数之前都不算进并发上限。
+//! - `Background` / `InheritFork` / `SilentFork`：`execute` 返回（受理）即归还。运行本身继续在
+//!   自己的轮次里推进，直到任务服务接管计数之前都不算进并发上限。
 //!
 //! 因此当前的并发上限只统计“在途的 `execute` 调用”，而**不是**“正在跑的子代理”：异步形态受理
 //! 之后就不再占名额。这是有意的取舍——门控不能借“还在跑”把并发名额长期占住，否则一个长跑
@@ -47,9 +50,10 @@
 //!
 //! # 异步形态的终态归属（裁决 50）
 //!
-//! 后台与继承型子代理在受理时把记录写成 `Running`（见 [`SubagentResults::attach_task`]），此后
-//! 不再由协调器改写。终态由后台监控台账在运行收场时结算：监控任务等 `wait_submission`，按运行
-//! 报告 `finish` 任务并 `notify_terminal` 派发记录。调用方因此不能把“非终态的后台记录”当成
+//! 后台、继承型与静默 fork 在受理时把记录写成 `Running`（继承型与静默型见
+//! [`SubagentResults::rekey`] 后的 `attach_submission`；静默记录没有任务编号，因此不经过
+//! `attach_task`），此后不再由协调器改写。终态由后台监控台账在运行收场时结算：监控任务等
+//! `wait_submission`，按运行报告结算任务与派发记录。调用方因此不能把“非终态的后台记录”当成
 //! 卡死：从受理到收场之间它就是 `Running`，只有运行报告到达（或被终止链路抢先写成
 //! `Terminated`）之后才会出现 `Completed`/`Failed`/`Terminated`。
 
@@ -64,50 +68,72 @@ use agent_coordination_contracts::subagent::{
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use core_contracts::{AgentId, SessionId};
+use permission_contracts::QuerySessionPermissionMode;
 
 use self::definition::SubagentDefinition;
 
 pub mod background_ledger;
+pub mod cancel;
 pub mod definition;
 pub mod dispatch;
 pub mod execute_background;
-pub mod execute_inherited;
-pub mod execute_silent_fork;
+pub mod execute_fork;
 pub mod execute_sync;
 pub mod gating;
+pub mod isolation;
 pub mod ledger_store;
 pub mod metadata_store;
+pub mod outcome;
+pub mod progress;
 pub mod recovery;
+pub mod registration;
 pub mod result;
 pub mod run_options;
 pub mod types;
+pub mod workspace;
 
 pub use background_ledger::BackgroundLedger;
 pub use dispatch::{DispatchLayer, PlannedDispatch, SubagentDispatch};
 pub use execute_background::BackgroundExecution;
-pub use execute_inherited::InheritedExecution;
-pub use execute_silent_fork::SilentForkExecution;
+pub use execute_fork::ForkExecution;
 pub use execute_sync::{SubagentExecution, SyncExecution};
 pub use metadata_store::MetadataStoreLayer;
+pub use progress::SubagentProgress;
 pub use recovery::{RecoveryLayer, SubagentRecovery};
 pub use result::{
     BackgroundSettlement, RESULT_MAX_CHARS, ResultLayer, SubagentResults, TerminationClaim,
     WAKEUP_SUMMARY_MAX_CHARS, truncate_tail,
 };
+pub use workspace::SessionWorktreeWorkspace;
 
 /// 终止时写进台账的固定摘要：说明是谁结束了这次运行。
 const TERMINATED_BY_CALLER: &str = "terminated by caller";
 
 /// 一次派发结果实际落在哪个子代理标识上。
 ///
-/// 同步与后台形态取计划里铸造的标识；继承型在分叉之后把记录与结果一起迁到子会话标识上，
-/// 因此这里必须读结果而不是回看计划（计划已经被执行层消费）。
+/// 同步与后台形态取计划里铸造的标识；继承型与静默 fork 在分叉之后把记录与结果一起迁到子会话
+/// 标识上，因此这里必须读结果而不是回看计划（计划已经被执行层消费）。
 fn result_agent_id(result: &DispatchResult) -> &AgentId {
     match result {
         DispatchResult::Sync(sync) => &sync.agent_id,
         DispatchResult::Background(background) => &background.agent_id,
         DispatchResult::Inherited(inherited) => &inherited.agent_id,
         DispatchResult::SilentFork(silent) => &silent.agent_id,
+    }
+}
+
+/// 权限服务返回的公开模式名 → 派发计划内部的 `snake_case` 模式名。
+///
+/// 不认识的名称不猜：返回 `None`，让子会话保持既有默认模式回退。
+fn permission_mode_name(mode: String) -> Option<String> {
+    match mode.as_str() {
+        "default" => Some("default".to_owned()),
+        "plan" => Some("plan".to_owned()),
+        "acceptEdits" => Some("accept_edits".to_owned()),
+        "dontAsk" => Some("dont_ask".to_owned()),
+        "bypassPermissions" => Some("bypass_permissions".to_owned()),
+        "auto" => Some("auto".to_owned()),
+        _ => None,
     }
 }
 
@@ -120,13 +146,14 @@ pub struct SubagentPorts {
     pub definition: Arc<dyn SubagentDefinition>,
     /// 派发层：形态判定、深度计算与门控（产出执行计划与已占用的槽位）。
     pub dispatch: Arc<dyn SubagentDispatch>,
-    /// 同步执行：阻塞到子代理终态，不登记任务。
+    /// 同步执行：阻塞到子代理终态；以前台形态登记任务（登记事件与任务列表与后台一致，
+    /// 收场通知带 `foreground` 标记，且可被通用任务取消接口停止）。
     pub sync: Arc<dyn SubagentExecution>,
     /// 后台执行：登记任务后立即返回，任务运行时不可用时降级同步。
     pub background: Arc<dyn SubagentExecution>,
     /// 继承型执行：分叉父会话后按后台推进，缺能力时在分叉之前拒绝。
     pub inherited: Arc<dyn SubagentExecution>,
-    /// 静默 fork：分叉父会话后异步受理，只留内存记录，不写盘、不登记任务。
+    /// 静默 fork：同一个分叉骨架，但不写盘、不登记任务，只留内存记录。
     pub silent_fork: Arc<dyn SubagentExecution>,
     /// 结果层：台账的唯一写入口，也是查询、列表与批量等待的来源。
     pub results: Arc<dyn SubagentResults>,
@@ -139,9 +166,14 @@ pub struct SubagentPorts {
     /// 它不是 trait 端口而是服务句柄：契约里 `abort`/`dispose` 是 `AgentRuntimeApi` 上的
     /// `BoxFuture` 方法，而同一进程只应有一个运行时实例，因此按 `Arc` 共享而不是每次重新解析。
     pub runtime: Arc<AgentRuntimeService>,
+    /// 父会话权限模式查询：子代理定义未声明模式时继承调用方会话的当前模式。
+    ///
+    /// 缺席或查询失败时保持既有回退行为（由会话/宿主决定默认模式），不把权限状态不可读
+    /// 变成派发失败。
+    pub parent_permission_mode: Option<Arc<dyn QuerySessionPermissionMode>>,
 }
 
-/// 子代理协调器：五层实现、任务运行时端口与运行时服务的聚合入口。
+/// 子代理协调器：各层实现、任务运行时端口与运行时服务的聚合入口。
 ///
 /// 协调器自己不持有可变状态：台账在门控里，运行状态在运行时里，任务状态在任务端口里。它只按
 /// 固定顺序调用上游，因此装配方可以把任意一层换成替身而不改调用方。
@@ -159,7 +191,7 @@ impl SubagentCoordinator {
         Self { ports }
     }
 
-    /// 按执行形态取实现：裁决 47 要求三种实现各自注入，协调器只做选择。
+    /// 按执行形态取实现：裁决 47 要求实现按形态各自注入，协调器只做选择。
     fn execution(&self, form: SubagentForm) -> &Arc<dyn SubagentExecution> {
         match form {
             SubagentForm::Sync => &self.ports.sync,
@@ -335,6 +367,17 @@ impl Subagent for SubagentCoordinator {
                 }
                 resolved.model = resolved_model;
             }
+            // 权限继承只发生在定义未声明模式的分支：调用方显式值已在工具输入层被拒绝，
+            // 定义声明的模式也不能被父会话悄悄放宽或收紧。
+            if input.permission_mode.is_none() && resolved.permission_mode.is_none() {
+                if let Some(query) = self.ports.parent_permission_mode.as_ref() {
+                    let parent_mode = query
+                        .get_session_permission_mode(caller.session_id.to_string())
+                        .await
+                        .ok();
+                    resolved.permission_mode = parent_mode.and_then(permission_mode_name);
+                }
+            }
             // 2. 形态判定 + 门控：被拒绝的请求不产生计划、不占槽位，也不创建会话。
             let PlannedDispatch { plan, slot } = self
                 .ports
@@ -364,6 +407,10 @@ impl Subagent for SubagentCoordinator {
     /// 归属同时比对调用方的代理与会话：同一父会话里另一个代理也不能终止别人的子代理，跨会话
     /// 的同名代理更不行（子代理标识全局唯一，但记录里的父会话才是归属的完整事实）。
     ///
+    /// 台账按父会话定位（`{session_data_dir(caller.session_id)}/subagents/...`），因此“查不到”
+    /// 既可能是没有这条记录，也可能是它属于另一个父会话。后者按契约回答 `NotOwner`——归属判定
+    /// 只问“是不是登记在别的会话下”，不把别的会话的记录内容交出去。
+    ///
     /// 第 2 步的认领是终止与运行报告之间的**裁决点**：置 `terminating` 与“是否已经收场”在同一个
     /// 写锁内完成，先认领的一方决定终态。此后后台监控台账会把收场写成 `Terminated`，而不是运行
     /// 报告里的 `Completed`/`Failed`（见 [`TerminationClaim`] 与 `ResultLayer::settle_background`）。
@@ -389,16 +436,30 @@ impl Subagent for SubagentCoordinator {
     ) -> BoxFuture<'a, Result<TerminateResult, AgentCoordinationError>> {
         Box::pin(async move {
             // 1. 台账是唯一的归属事实源：没有记录是“代理不存在”，记录不归调用方是“没权限”。
-            //    台账按父会话定位（`{session_data_dir(caller.session_id)}/subagents/...`），因此
-            //    调用方会话同时也是查询范围。
-            let record = self
+            //    记录按父会话定位（`{session_data_dir(caller.session_id)}/subagents/...`），因此
+            //    调用方会话同时也是查询范围；查不到时再问一次“它是不是登记在别的会话下”，
+            //    把“没权限”与“不存在”分开。
+            let record = match self
                 .ports
                 .results
                 .record(&caller.session_id, agent_id)
-                .await?;
-            if record.plan.caller.agent_id != caller.agent_id
-                || record.plan.parent_session_id != caller.session_id
+                .await
             {
+                Ok(record) => record,
+                Err(AgentCoordinationError::AgentNotFound { .. })
+                    if self
+                        .ports
+                        .results
+                        .is_owned_by_another_session(&caller.session_id, agent_id)
+                        .await =>
+                {
+                    return Err(AgentCoordinationError::NotOwner {
+                        agent_id: agent_id.to_string(),
+                    });
+                }
+                Err(error) => return Err(error),
+            };
+            if record.plan.caller.agent_id != caller.agent_id {
                 return Err(AgentCoordinationError::NotOwner {
                     agent_id: agent_id.to_string(),
                 });

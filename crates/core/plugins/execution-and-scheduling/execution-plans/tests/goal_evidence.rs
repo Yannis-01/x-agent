@@ -1,10 +1,19 @@
 //! 证据构造的集成测试入口：会话消息怎样渲染成证据文本，以及超长时怎样截断。
 
 use codeagent_plugin_execution_plans::goal::evidence::{EVIDENCE_LIMIT, build};
-use context_management_contracts::pending_deps::ToolUseId;
+use context_management_contracts::ToolCallId;
 use context_management_contracts::session::{
-    Message, MessageBlock, MessageId, MessageKind, MessageRole,
+    ConversationMessage, Message, MessageBlock, MessageHead, MessageId,
 };
+
+/// 证据渲染只关心「助手」与「非助手」两类角色，这里用最小的本地枚举表达。
+#[derive(Clone, Copy)]
+enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
 use serde_json::{Value, json};
 
 /// 截断后放在证据最前面的标记，带它后面那一个换行。
@@ -13,11 +22,18 @@ const OMITTED_MARKER: &str = "[earlier transcript omitted]\n";
 #[test]
 fn messages_are_rendered_in_the_documented_format() {
     let messages = vec![
-        message(MessageRole::User, vec![MessageBlock::Text("请迁移".into())]),
         message(
-            MessageRole::Assistant,
+            Role::User,
+            vec![MessageBlock::Text {
+                text: "请迁移".into(),
+            }],
+        ),
+        message(
+            Role::Assistant,
             vec![
-                MessageBlock::Text("我来处理".into()),
+                MessageBlock::Text {
+                    text: "我来处理".into(),
+                },
                 MessageBlock::ToolUse {
                     id: tool_id("t1"),
                     name: "Read".into(),
@@ -26,7 +42,7 @@ fn messages_are_rendered_in_the_documented_format() {
             ],
         ),
         message(
-            MessageRole::Tool,
+            Role::Tool,
             vec![MessageBlock::ToolResult {
                 tool_use_id: tool_id("t1"),
                 content: json!("fn main() {}"),
@@ -34,8 +50,10 @@ fn messages_are_rendered_in_the_documented_format() {
             }],
         ),
         message(
-            MessageRole::Assistant,
-            vec![MessageBlock::Thinking("内部推理".into())],
+            Role::Assistant,
+            vec![MessageBlock::Thinking {
+                thinking: "内部推理".into(),
+            }],
         ),
     ];
     let text = build(&messages, None);
@@ -52,8 +70,10 @@ fn the_evidence_keeps_the_most_recent_24000_characters() {
     let messages: Vec<Message> = (0..40)
         .map(|i| {
             message(
-                MessageRole::User,
-                vec![MessageBlock::Text(format!("{i}{long}"))],
+                Role::User,
+                vec![MessageBlock::Text {
+                    text: format!("{i}{long}"),
+                }],
             )
         })
         .collect();
@@ -81,7 +101,7 @@ fn a_truncation_cuts_by_characters_not_bytes() {
     let long = "长".repeat(1_000);
     let serial = |i: u32| format!("{i}{long}");
     let messages: Vec<Message> = (0..40)
-        .map(|i| message(MessageRole::User, vec![MessageBlock::Text(serial(i))]))
+        .map(|i| message(Role::User, vec![MessageBlock::Text { text: serial(i) }]))
         .collect();
     let text = build(&messages, None);
     assert!(text.starts_with(OMITTED_MARKER), "{text}");
@@ -121,7 +141,7 @@ fn a_truncation_starts_after_the_first_blank_line_of_the_kept_part() {
     // 所以取末尾 24000 个字符时，起点落在一条消息的中间，而不是恰好落在消息的边界上。
     let serial = |i: u32| format!("{i:010}");
     let messages: Vec<Message> = (0..2000)
-        .map(|i| message(MessageRole::User, vec![MessageBlock::Text(serial(i))]))
+        .map(|i| message(Role::User, vec![MessageBlock::Text { text: serial(i) }]))
         .collect();
     let text = build(&messages, None);
     assert!(text.starts_with(OMITTED_MARKER));
@@ -154,8 +174,10 @@ fn a_truncation_without_a_blank_line_keeps_the_whole_tail() {
     // 没有空行时无从按消息边界对齐，保留取到的全部 24000 个字符。
     let text = build(
         &[message(
-            MessageRole::User,
-            vec![MessageBlock::Text("y".repeat(30_000))],
+            Role::User,
+            vec![MessageBlock::Text {
+                text: "y".repeat(30_000),
+            }],
         )],
         None,
     );
@@ -174,8 +196,8 @@ fn an_evidence_at_or_below_the_limit_is_not_truncated() {
     let body = "z".repeat(EVIDENCE_LIMIT - label.chars().count());
     let text = build(
         &[message(
-            MessageRole::User,
-            vec![MessageBlock::Text(body.clone())],
+            Role::User,
+            vec![MessageBlock::Text { text: body.clone() }],
         )],
         None,
     );
@@ -188,7 +210,7 @@ fn an_evidence_one_character_over_the_limit_is_truncated() {
     let label = "[user]\n";
     let body = "z".repeat(EVIDENCE_LIMIT - label.chars().count() + 1);
     let text = build(
-        &[message(MessageRole::User, vec![MessageBlock::Text(body)])],
+        &[message(Role::User, vec![MessageBlock::Text { text: body }])],
         None,
     );
     assert!(text.starts_with(OMITTED_MARKER), "{text}");
@@ -198,11 +220,13 @@ fn an_evidence_one_character_over_the_limit_is_truncated() {
 fn blank_lines_inside_a_part_are_removed_and_parts_are_separated_by_one_blank_line() {
     let messages = vec![
         message(
-            MessageRole::User,
-            vec![MessageBlock::Text("\n\n  请迁移  \n\n".into())],
+            Role::User,
+            vec![MessageBlock::Text {
+                text: "\n\n  请迁移  \n\n".into(),
+            }],
         ),
-        message(MessageRole::User, vec![MessageBlock::Text("".into())]),
-        message(MessageRole::User, vec![MessageBlock::Text("   ".into())]),
+        message(Role::User, vec![MessageBlock::Text { text: "".into() }]),
+        message(Role::User, vec![MessageBlock::Text { text: "   ".into() }]),
     ];
     assert_eq!(build(&messages, None), "[user]\n  请迁移  ");
 }
@@ -212,7 +236,7 @@ fn a_tool_result_keeps_its_blank_lines_out_of_the_evidence() {
     // 工具输出里的连续空行不能被当成两个部分之间的分隔：否则截断时会从这里切开，保留的部分
     // 就不再从一条消息的边界开始。
     let messages = vec![message(
-        MessageRole::Tool,
+        Role::Tool,
         vec![MessageBlock::ToolResult {
             tool_use_id: tool_id("t1"),
             content: json!("第一行\n\n\n第二行\n"),
@@ -226,7 +250,7 @@ fn a_tool_result_keeps_its_blank_lines_out_of_the_evidence() {
 fn tool_input_stays_on_one_line_even_when_it_contains_a_string_with_a_blank_line() {
     // 入参的 JSON 写在一行里：字符串值里的换行被转义成 `\n` 两个字符，不会在证据里形成空行。
     let messages = vec![message(
-        MessageRole::Assistant,
+        Role::Assistant,
         vec![MessageBlock::ToolUse {
             id: tool_id("t1"),
             name: "Write".into(),
@@ -246,10 +270,14 @@ fn tool_input_stays_on_one_line_even_when_it_contains_a_string_with_a_blank_line
 #[test]
 fn parts_of_one_message_are_separate_parts() {
     let messages = vec![message(
-        MessageRole::Assistant,
+        Role::Assistant,
         vec![
-            MessageBlock::Text("先看文件".into()),
-            MessageBlock::Text("再看测试".into()),
+            MessageBlock::Text {
+                text: "先看文件".into(),
+            },
+            MessageBlock::Text {
+                text: "再看测试".into(),
+            },
         ],
     )];
     assert_eq!(
@@ -262,12 +290,16 @@ fn parts_of_one_message_are_separate_parts() {
 fn system_and_tool_text_are_labelled_with_their_role() {
     let messages = vec![
         message(
-            MessageRole::System,
-            vec![MessageBlock::Text("系统说明".into())],
+            Role::System,
+            vec![MessageBlock::Text {
+                text: "系统说明".into(),
+            }],
         ),
         message(
-            MessageRole::Tool,
-            vec![MessageBlock::Text("工具附言".into())],
+            Role::Tool,
+            vec![MessageBlock::Text {
+                text: "工具附言".into(),
+            }],
         ),
     ];
     assert_eq!(
@@ -279,7 +311,7 @@ fn system_and_tool_text_are_labelled_with_their_role() {
 #[test]
 fn tool_input_is_rendered_as_json_on_one_line() {
     let messages = vec![message(
-        MessageRole::Assistant,
+        Role::Assistant,
         vec![MessageBlock::ToolUse {
             id: tool_id("t1"),
             name: "Bash".into(),
@@ -299,7 +331,7 @@ fn tool_input_is_rendered_as_json_on_one_line() {
 #[test]
 fn tool_input_without_a_name_is_labelled_unknown() {
     let messages = vec![message(
-        MessageRole::Assistant,
+        Role::Assistant,
         vec![MessageBlock::ToolUse {
             id: tool_id("t1"),
             name: String::new(),
@@ -314,7 +346,7 @@ fn a_tool_result_is_rendered_by_the_shape_of_its_content() {
     let messages = vec![
         // 字符串：原样输出。
         message(
-            MessageRole::Tool,
+            Role::Tool,
             vec![MessageBlock::ToolResult {
                 tool_use_id: tool_id("t1"),
                 content: json!("fn main() {}"),
@@ -323,7 +355,7 @@ fn a_tool_result_is_rendered_by_the_shape_of_its_content() {
         ),
         // 数组：各部分按各自的类型输出，思考部分不包含。
         message(
-            MessageRole::Tool,
+            Role::Tool,
             vec![MessageBlock::ToolResult {
                 tool_use_id: tool_id("t2"),
                 content: json!([
@@ -339,7 +371,7 @@ fn a_tool_result_is_rendered_by_the_shape_of_its_content() {
         ),
         // 其他 JSON 值：输出它的 JSON。
         message(
-            MessageRole::Tool,
+            Role::Tool,
             vec![MessageBlock::ToolResult {
                 tool_use_id: tool_id("t3"),
                 content: json!({"exit_code": 1}),
@@ -348,7 +380,7 @@ fn a_tool_result_is_rendered_by_the_shape_of_its_content() {
         ),
         // 空值：只有标签。
         message(
-            MessageRole::Tool,
+            Role::Tool,
             vec![MessageBlock::ToolResult {
                 tool_use_id: tool_id("t4"),
                 content: json!(null),
@@ -357,7 +389,7 @@ fn a_tool_result_is_rendered_by_the_shape_of_its_content() {
         ),
         // 没有调用标识。
         message(
-            MessageRole::Tool,
+            Role::Tool,
             vec![MessageBlock::ToolResult {
                 tool_use_id: tool_id(""),
                 content: json!("结果"),
@@ -380,7 +412,7 @@ fn a_tool_result_is_rendered_by_the_shape_of_its_content() {
 #[test]
 fn a_tool_result_whose_content_has_no_visible_part_is_only_a_label() {
     let messages = vec![message(
-        MessageRole::Tool,
+        Role::Tool,
         vec![MessageBlock::ToolResult {
             tool_use_id: tool_id("t1"),
             content: json!([{"type": "thinking", "thinking": "不看"}, {}]),
@@ -395,7 +427,7 @@ fn a_tool_result_whose_content_is_only_whitespace_is_only_a_label() {
     // 只有空白或为空的输出没有可见内容，但这次调用确实返回过：保留标签。
     for content in [json!("  \n \n"), json!("")] {
         let messages = vec![message(
-            MessageRole::Tool,
+            Role::Tool,
             vec![MessageBlock::ToolResult {
                 tool_use_id: tool_id("t1"),
                 content,
@@ -408,33 +440,22 @@ fn a_tool_result_whose_content_is_only_whitespace_is_only_a_label() {
 
 #[test]
 fn media_and_other_blocks_are_replaced_by_markers() {
-    let messages = vec![
-        message(
-            MessageRole::User,
-            vec![
-                MessageBlock::Image(json!({"source": {"data": "…"}})),
-                MessageBlock::Document(json!({"title": "规范"})),
-            ],
-        ),
-        message(
-            MessageRole::User,
-            vec![MessageBlock::Attachment(
-                json!({"type": "date_change", "date": "2026-12-10"}),
-            )],
-        ),
-        message(
-            MessageRole::User,
-            vec![MessageBlock::Extension(json!({"x": 1}))],
-        ),
-    ];
-    // 图片、文档、附件和扩展内容各自是一个部分，只有一行说明，不带角色标签（设计 7.4 节的表）。
+    let messages = vec![message(
+        Role::User,
+        vec![
+            MessageBlock::Image {
+                value: json!({"source": {"data": "…"}}),
+            },
+            MessageBlock::Document {
+                value: json!({"title": "规范"}),
+            },
+        ],
+    )];
+    // 图片与文档各自是一个部分，只有一行说明，不带角色标签（设计 7.4 节的表）。
+    // 附件与扩展现在是独立的消息类型，不再出现在内容块里，也不参与证据渲染。
     assert_eq!(
         build(&messages, None),
-        concat!(
-            "[image omitted]\n\n[document omitted]\n\n",
-            "[attachment omitted]\n\n",
-            "[extension omitted]",
-        )
+        "[image omitted]\n\n[document omitted]"
     );
 }
 
@@ -442,11 +463,13 @@ fn media_and_other_blocks_are_replaced_by_markers() {
 fn a_message_without_visible_content_contributes_nothing() {
     let messages = vec![
         message(
-            MessageRole::Assistant,
-            vec![MessageBlock::Thinking("内部推理".into())],
+            Role::Assistant,
+            vec![MessageBlock::Thinking {
+                thinking: "内部推理".into(),
+            }],
         ),
-        message(MessageRole::Assistant, vec![]),
-        message(MessageRole::System, vec![]),
+        message(Role::Assistant, vec![]),
+        message(Role::System, vec![]),
     ];
     assert_eq!(build(&messages, None), "");
 }
@@ -480,35 +503,48 @@ fn an_empty_conversation_is_empty_evidence() {
     assert_eq!(build(&[], None), "");
 }
 
-/// 构造一个工具调用的标识。契约里的 `ToolUseId` 只能用元组构造。
-fn tool_id(id: &str) -> ToolUseId {
-    ToolUseId(id.to_owned())
+/// 构造一个工具调用的标识。契约里的 `ToolCallId` 只能用元组构造。
+fn tool_id(id: &str) -> ToolCallId {
+    ToolCallId::new(id.to_owned())
 }
 
 /// 构造一条对话消息，标识与时间戳留空。
-fn message(role: MessageRole, blocks: Vec<MessageBlock>) -> Message {
-    Message {
-        id: MessageId(String::new()),
-        uuid: String::new(),
-        role,
-        kind: MessageKind::Conversation,
+fn message(role: Role, blocks: Vec<MessageBlock>) -> Message {
+    let body = ConversationMessage {
+        head: MessageHead {
+            id: MessageId(String::new()),
+            uuid: String::new(),
+            timestamp: String::new(),
+            is_persist: true,
+            is_mute: false,
+            meta: Default::default(),
+        },
+        subtype: None,
         content: blocks,
-        timestamp: String::new(),
         model_response_id: None,
         usage: None,
         synthesized: false,
         is_api_error: false,
         stop_reason: None,
-        is_persist: true,
-        is_mute: false,
-        meta: Default::default(),
+    };
+    match role {
+        Role::System => Message::System(body),
+        Role::User => Message::User(body),
+        Role::Assistant => Message::Assistant(body),
+        Role::Tool => Message::Tool(body),
     }
 }
 
 /// 构造一条带指定标识的用户消息，正文是一段文字。
 fn message_with_uuid(uuid: &str, text: &str) -> Message {
-    let mut message = message(MessageRole::User, vec![MessageBlock::Text(text.to_owned())]);
-    message.uuid = uuid.to_owned();
+    let mut message = message(
+        Role::User,
+        vec![MessageBlock::Text {
+            text: text.to_owned(),
+        }],
+    );
+    context_management_contracts::session::MessageExt::head_mut(&mut message).uuid =
+        uuid.to_owned();
     message
 }
 

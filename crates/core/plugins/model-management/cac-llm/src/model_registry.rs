@@ -13,7 +13,6 @@ use model_access_contracts::services::{
     ScopedAdapterLease,
 };
 use model_access_contracts::{ModelSelectionCatalog, ModelSelectionCommit, ModelSelectionError};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     num::NonZeroU32,
@@ -389,27 +388,32 @@ impl ModelSelectionCatalog for ModelRegistry {
                     })
             })
             .collect();
-        let find_role = |role| {
-            candidates
-                .iter()
-                .find(|(provider, _, route)| {
-                    Some(provider.as_str()) == preferred_provider && route.roles.contains(&role)
-                })
-                .or_else(|| {
+        let find_preferred_role = |role| {
+            candidates.iter().find(|(provider, _, route)| {
+                Some(provider.as_str()) == preferred_provider && route.roles.contains(&role)
+            })
+        };
+        // 指定接入的 Small 由选模层兜底；无偏好时仍按目录解析角色。
+        let resolved = if role == ModelRole::Small && preferred_provider.is_some() {
+            find_preferred_role(role)
+        } else {
+            let find_role = |role| {
+                find_preferred_role(role).or_else(|| {
                     candidates
                         .iter()
                         .find(|(_, _, route)| route.roles.contains(&role))
                 })
-        };
-        let resolved = find_role(role)
-            .or_else(|| {
-                if matches!(role, ModelRole::Deep | ModelRole::Vl) {
-                    find_role(ModelRole::Main)
-                } else {
-                    None
-                }
-            })
-            .or_else(|| candidates.first())?;
+            };
+            find_role(role)
+                .or_else(|| {
+                    if matches!(role, ModelRole::Deep | ModelRole::Vl) {
+                        find_role(ModelRole::Main)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| candidates.first())
+        }?;
         Some(ModelRef {
             provider_id: Some(resolved.0.clone()),
             model_id: resolved.1.clone(),
@@ -647,21 +651,6 @@ fn validated_registrations(
     Ok(providers)
 }
 
-fn scoped_digest(scope: &ModelRouteScope, provider_id: &str, original: [u8; 32]) -> [u8; 32] {
-    let mut digest = Sha256::new();
-    digest.update(b"codeagent-model-scope-v1");
-    for part in [
-        &scope.owner_id,
-        scope.workspace_id.as_deref().unwrap_or(""),
-        provider_id,
-    ] {
-        digest.update((part.len() as u64).to_be_bytes());
-        digest.update(part.as_bytes());
-    }
-    digest.update(original);
-    digest.finalize().into()
-}
-
 /// 单一接入代次的拥有者。配置变更可原子替换该代次。
 struct DeploymentLease {
     registry: Weak<ProviderRegistry>,
@@ -759,13 +748,11 @@ struct Registration {
 impl Registration {
     fn bind_scope(&mut self, scope: &ModelRouteScope) {
         for route in self.routes.values_mut() {
-            for identity in [&mut route.identity.approval, &mut route.identity.text]
-                .into_iter()
-                .flatten()
-            {
-                identity.config_digest =
-                    scoped_digest(scope, &self.provider.id, identity.config_digest);
-            }
+            agent_model_inference_support::scope_adapter_identity(
+                &mut route.identity,
+                scope,
+                &self.provider.id,
+            );
         }
     }
 
@@ -1090,9 +1077,7 @@ impl PinnedRoute {
                     }
                     context.emit_token(&text);
                 }
-                Some(ModelChunk::Start(header)) => {
-                    log.response_model(header.model_id.as_deref())
-                }
+                Some(ModelChunk::Start(header)) => log.response_model(header.model_id.as_deref()),
                 Some(ModelChunk::BlockCompleted { .. }) => {}
                 Some(ModelChunk::Finish(result)) => break result,
                 None => break Err(ModelFailure::from_detail(ModelFailureDetail::Truncated)),

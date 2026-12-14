@@ -1,4 +1,4 @@
-//! 会话对象投影的测试：生效的权限模式取自会话元数据，按契约字段输出，未知模式不输出。
+//! 会话对象投影的测试：生效的权限模式取自会话元数据，按契约字段输出。
 use super::*;
 use context_management_contracts::session::SessionInfo;
 use serde_json::Value;

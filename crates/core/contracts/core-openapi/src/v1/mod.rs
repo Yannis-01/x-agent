@@ -7,6 +7,7 @@ pub mod find;
 pub mod global;
 pub mod instance;
 pub mod mcp;
+pub mod models;
 pub mod permission;
 pub mod prompt;
 pub mod question;
@@ -24,6 +25,7 @@ pub(super) const DOMAINS: &[&[&crate::SdkContract]] = &[
     global::CONTRACTS,
     instance::CONTRACTS,
     mcp::CONTRACTS,
+    models::CONTRACTS,
     permission::CONTRACTS,
     prompt::CONTRACTS,
     question::CONTRACTS,

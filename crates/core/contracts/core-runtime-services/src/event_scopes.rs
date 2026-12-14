@@ -7,6 +7,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// Named event telling clients to reload the provider catalog.
+pub const CATALOG_UPDATED: &str = "CatalogUpdated";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EventOrigin {
     pub workspace: Option<String>,
@@ -26,6 +29,43 @@ pub struct EventScopeBinding {
     admission: Arc<Mutex<bool>>,
     ancestors: Vec<Arc<Mutex<bool>>>,
     queue: Arc<tokio::sync::Semaphore>,
+}
+
+/// 进程内唯一的写入通道。所有 `publish_input` 按调用顺序进入这里，
+/// 由一个阻塞线程依次发出，发出的顺序就是到达总线的顺序。
+///
+/// 每次发布各自 `spawn_blocking` 时，先发出的请求可能被线程池后调度，
+/// 总线按到达顺序分配序号，早发的事件会拿到更小的序号之后才落盘。
+static WRITE_SENDER: std::sync::OnceLock<
+    std::sync::mpsc::SyncSender<Box<dyn FnOnce() + Send>>,
+> = std::sync::OnceLock::new();
+
+/// 有界队列的容量，与单个来源的并发上限一致。
+const WRITE_QUEUE_CAPACITY: usize = 1024;
+
+/// 把一次写入排进进程内的唯一通道。通道未满时立即返回，调用方随后等待回执。
+///
+/// 返回 `Err` 表示通道已满或写入线程已经退出，调用方应把它当作本次发布失败。
+fn enqueue_write(write: impl FnOnce() + Send + 'static) -> Result<(), EventAppendError> {
+    let sender = WRITE_SENDER.get_or_init(|| {
+        let (sender, receiver) =
+            std::sync::mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(WRITE_QUEUE_CAPACITY);
+        std::thread::Builder::new()
+            .name("sse-public-event-writer".into())
+            .spawn(move || {
+                for write in receiver {
+                    write();
+                }
+            })
+            .expect("spawn sse public event writer");
+        sender
+    });
+    sender
+        .try_send(Box::new(write))
+        .map_err(|error| match error {
+            std::sync::mpsc::TrySendError::Full(_) => EventAppendError::Busy,
+            std::sync::mpsc::TrySendError::Disconnected(_) => EventAppendError::Unavailable,
+        })
 }
 
 impl EventScopeBinding {
@@ -99,6 +139,27 @@ impl EventScopeBinding {
         self.child(origin)
     }
 
+    /// Publishes after a source commits a changed model catalog snapshot.
+    ///
+    /// Use the host's workspace binding for a workspace catalog or its process
+    /// binding for changes visible across the process. No model or owner data
+    /// is sent. Use a distinct publication key for each changed snapshot.
+    pub fn publish_catalog_updated(
+        &self,
+        publication_key: String,
+        issued_at: i64,
+    ) -> Result<EventAppendReceipt, EventAppendError> {
+        if self.origin.session.is_some() {
+            return Err(EventAppendError::InvalidContext);
+        }
+        self.publish_sync(
+            publication_key,
+            issued_at,
+            CATALOG_UPDATED.into(),
+            serde_json::json!({}),
+        )
+    }
+
     pub async fn publish(
         &self,
         publication_key: String,
@@ -126,12 +187,14 @@ impl EventScopeBinding {
             .try_acquire_owned()
             .map_err(|_| EventAppendError::Busy)?;
         let binding = self.clone();
-        tokio::task::spawn_blocking(move || {
+        let (written, receipt) = tokio::sync::oneshot::channel();
+        enqueue_write(move || {
             let _permit = permit;
-            binding.publish_input_sync(publication_key, issued_at, input)
-        })
-        .await
-        .map_err(|_| EventAppendError::Unavailable)?
+            let result = binding.publish_input_sync(publication_key, issued_at, input);
+            let _ = written.send(result);
+        })?;
+        // 写入线程只负责按顺序发出请求；等待回执期间当前异步任务会让出线程。
+        receipt.await.map_err(|_| EventAppendError::Unavailable)?
     }
 
     pub fn publish_sync(
@@ -275,3 +338,11 @@ pub fn normalize_workspace(value: &str) -> Result<String, String> {
     }
     Ok(normalized)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/event_scopes.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/write_throughput.rs"]
+mod write_throughput;

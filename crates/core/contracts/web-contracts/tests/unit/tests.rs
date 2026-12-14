@@ -215,3 +215,54 @@ async fn search_enforces_max_results_and_reports_truncation() {
 fn assert_receipt_is_debug_and_send(receipt: ProviderRegistration) {
     let _ = format!("{receipt:?}");
 }
+
+#[tokio::test]
+async fn search_readiness_follows_registration_and_retirement() {
+    let runtime = WebRuntime::new();
+    assert!(!runtime.search_ready());
+
+    let registration = runtime.register_search(search("a", true)).unwrap();
+    assert!(runtime.search_ready());
+
+    drop(registration);
+    assert!(!runtime.search_ready());
+}
+
+#[tokio::test]
+async fn search_readiness_follows_a_pinned_provider() {
+    let runtime = WebRuntime::new();
+    let _registration = runtime.register_search(search("a", false)).unwrap();
+    assert!(
+        !runtime.search_ready(),
+        "an unavailable provider is not ready"
+    );
+
+    runtime.configure_search(Some("missing".into()));
+    assert!(!runtime.search_ready());
+
+    runtime.configure_search(None);
+    assert!(!runtime.search_ready());
+}
+
+#[tokio::test]
+async fn search_readiness_is_republished_only_when_it_changes() {
+    let runtime = WebRuntime::new();
+    let mut ready = runtime.subscribe_search_ready();
+    assert!(!*ready.borrow_and_update());
+
+    let registration = runtime.register_search(search("a", true)).unwrap();
+    ready.changed().await.unwrap();
+    assert!(*ready.borrow());
+
+    // The provider's own answer did not change, so nothing is published.
+    runtime.refresh_search();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), ready.changed())
+            .await
+            .is_err()
+    );
+
+    drop(registration);
+    ready.changed().await.unwrap();
+    assert!(!*ready.borrow());
+}

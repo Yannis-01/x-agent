@@ -6,10 +6,12 @@
 //! 并发布 [`PendingPermissionAsksService`]。其他插件只依赖本 crate，经 Cordis 服务引用调用，
 //! 不依赖权限或审批插件的实现。
 
+pub mod directory_scope;
 pub mod events;
 pub mod inheritance_tree;
 pub mod pending_asks;
 
+pub use events::permission_routing_session_id;
 pub use inheritance_tree::subagent_root_agent_id;
 pub use pending_asks::{
     CountPendingPermissionAsks, PendingAsksError, PendingPermissionAsksService,

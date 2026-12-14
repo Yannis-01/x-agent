@@ -6,6 +6,7 @@ use super::{BuiltinRuntime, ToolRuntimeHandle};
 use codeagent_plugin_local_subprocess_executor::{
     LocalSubprocessExecutorPlugin, LocalSubprocessHost, LocalSubprocessHostConfig,
 };
+use codeagent_plugin_mcp::{McpConfig, McpPlugin};
 use codeagent_plugin_tool_deferred_discovery::{
     ContextWindowReader, DeferredToolsConfig, DeferredToolsPlugin, EnvToolDeferralPolicy,
 };
@@ -32,9 +33,13 @@ use codeagent_plugin_tool_web::{ToolWebConfig, ToolWebPlugin};
 use codeagent_plugin_web_fetch_http::{
     HttpFetchLimits, WebFetchHttpConfig, WebFetchHttpPlugin, WebRuntimePlugin,
 };
+use codeagent_plugin_web_search_tencent_cloud::{
+    TencentCloudSearchConfig, TencentCloudSearchPlugin,
+};
 use context_management_contracts::context::service::ContextTokenMeterService;
 use cordis_rs::{Plugin, Service};
 use core_contracts::{ModelRef, PluginId, SessionId};
+use mcp_contracts::McpService;
 use shell_contracts::{ShellExecutorService, ShellKind};
 use std::{io, num::NonZeroUsize, path::Path, sync::Arc, time::Duration};
 use tool_execution_contracts::{ToolRegistrationOptions, ToolRegistrationOwner, ToolSourceId};
@@ -92,7 +97,7 @@ pub(super) async fn mount(
     jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
     data_dir: &Path,
     storage: Option<Arc<storage_contracts::services::StorageService>>,
-    sandbox: Option<codeagent_plugin_hypershell::HypershellConfig>,
+    flag_settings_path: Option<&Path>,
 ) -> io::Result<(ToolAssembly, Arc<LocalSubprocessHost>)> {
     let mut mounted = Vec::new();
     let scope = tools.authority.root_scope();
@@ -103,39 +108,48 @@ pub(super) async fn mount(
         post_kill_confirmation_timeout: Duration::from_secs(5),
     })
     .map_err(io::Error::other)?;
-    match sandbox {
-        // 工具进程创建接缝的 provider 二选一：沙箱启用时发布 hypershell 实现，
-        // local host 仅作为持有者保留（其 executor 不再发布）。
-        Some(config) => {
-            mount_one(
-                runtime,
-                &mut mounted,
-                "codeagent.subprocess.executor",
-                codeagent_plugin_hypershell::HypershellPlugin,
-                config,
-            )
-            .await?;
-        }
-        None => {
-            mount_one(
-                runtime,
-                &mut mounted,
-                "codeagent.subprocess.executor",
-                LocalSubprocessExecutorPlugin,
-                native.executor(),
-            )
-            .await?;
-        }
-    }
+    // 进程创建服务始终由本地执行器发布；进沙箱的命令由业务插件在创建进程时接管。
+    mount_one(
+        runtime,
+        &mut mounted,
+        "codeagent.subprocess.executor",
+        LocalSubprocessExecutorPlugin,
+        native.executor(),
+    )
+    .await?;
+    // MCP 客户端紧随子进程执行器挂载：它把服务器的工具登记到工具运行时，并且
+    // 必须先于消费 McpService 的 codeagent.tool.mcp.resources 上线。工具运行时
+    // 已由调用方在进入本函数前发布，因此这里只差子进程执行器这一项硬依赖。
+    let subprocess = runtime
+        .service::<subprocess_contracts::SubprocessExecutorService>()
+        .map_err(io::Error::other)?;
+    let mcp_config = McpConfig::new(
+        cwd,
+        Arc::new(crate::mcp_stdio::LocalStdioLauncher::new(subprocess)),
+    )
+    .with_tool_scope(scope.clone());
+    runtime
+        .mount_service::<_, McpService>(McpPlugin, mcp_config)
+        .await?;
 
     let bash = find_bash();
     let powershell = find_powershell();
     let mut shells = Vec::new();
     if bash.is_some() {
-        shells.push(shell_tool(ShellKind::Bash, cwd, jobs.clone()));
+        shells.push(shell_tool(
+            ShellKind::Bash,
+            cwd,
+            jobs.clone(),
+            flag_settings_path,
+        ));
     }
     if powershell.is_some() {
-        shells.push(shell_tool(ShellKind::PowerShell, cwd, None));
+        shells.push(shell_tool(
+            ShellKind::PowerShell,
+            cwd,
+            None,
+            flag_settings_path,
+        ));
     }
     if !shells.is_empty() {
         mount_one(
@@ -265,9 +279,10 @@ pub(super) async fn mount(
         )
         .await?;
     }
-    // Web access: one provider-neutral seam, the anonymous HTTP fetch provider
-    // and the two model-facing tools. The limits are product policy owned by
-    // this composition root.
+    // Web access: one provider-neutral seam, a fetch provider, a search
+    // provider and the two model-facing tools. Provider limits and which
+    // providers a build mounts are product policy owned by this composition
+    // root; the tools and the seam stay free of backend knowledge.
     mount_one(
         runtime,
         &mut mounted,
@@ -292,6 +307,21 @@ pub(super) async fn mount(
         },
     )
     .await?;
+    // The search provider is mounted before the tools that follow its
+    // readiness. It resolves its own enablement from the environment and
+    // publishes a provider only when it can serve a request, so an
+    // unconfigured backend never makes `WebSearch` visible.
+    mount_one(
+        runtime,
+        &mut mounted,
+        "codeagent.web.search.tencent-cloud",
+        TencentCloudSearchPlugin,
+        TencentCloudSearchConfig {
+            settings: codeagent_plugin_web_search_tencent_cloud::from_env()
+                .map_err(io::Error::other)?,
+        },
+    )
+    .await?;
     mount_one(
         runtime,
         &mut mounted,
@@ -301,22 +331,6 @@ pub(super) async fn mount(
             scope: scope.clone(),
             fetch: registration("codeagent/tool/web-fetch"),
             search: registration("codeagent/tool/web-search"),
-        },
-    )
-    .await?;
-    // 任务清单工具与文件工具同一层级：每个会话的任务列表落在本机数据目录下，
-    // 工具本身登记到同一个根作用域。两轨都登记，启用门控决定模型看到哪一轨。
-    mount_one(
-        runtime,
-        &mut mounted,
-        "codeagent.tool.task-list",
-        TaskListPlugin,
-        TaskListConfig {
-            task_root: data_dir.join("tasks"),
-            scope: scope.clone(),
-            registrations: (0..5)
-                .map(|index| registration(&format!("codeagent/tool/task-list/{index}")))
-                .collect(),
         },
     )
     .await?;
@@ -332,8 +346,9 @@ pub(super) async fn mount(
         DeferredToolsConfig::from_authority(&tools.authority),
     )
     .await?;
-    // MCP 资源工具只通过 McpResourceService 读取连接；没有 MCP 接入层时
-    // 插件保持静默，不影响其余工具装配。二进制资源落到数据目录。
+    // MCP 资源工具只通过 McpResourceService 读取连接；MCP 客户端已在本函数
+    // 开头紧随子进程执行器挂载，因此这里解析到的提供方已经就绪。没有 MCP
+    // 接入层时插件保持静默，不影响其余工具装配。二进制资源落到数据目录。
     let mut mcp_config =
         McpResourcesConfig::new(scope.clone(), registration("codeagent/tool/mcp-resources"));
     if let Some(storage) = storage {
@@ -366,6 +381,39 @@ pub(super) async fn mount(
     Ok((ToolAssembly { mounted }, Arc::new(native)))
 }
 
+/// 挂载任务清单工具。它的可选依赖（声明式 Hooks 与 FeatureFlagSdk）在默认
+/// 装配的 open 阶段晚于其余工具发布，因此由 serve 阶段的调用方在提供方就绪后
+/// 单独挂载，避免依赖晚发布导致插件重启。
+pub(super) async fn mount_task_list(
+    runtime: &mut BuiltinRuntime,
+    tools: &ToolRuntimeHandle,
+    data_dir: &Path,
+) -> io::Result<()> {
+    let id = PluginId::from("codeagent.tools.task-list");
+    if runtime
+        .settled_state(&id)
+        .await
+        .map_err(io::Error::other)?
+        .is_some()
+    {
+        return Ok(());
+    }
+    runtime
+        .mount(
+            id,
+            TaskListPlugin,
+            TaskListConfig {
+                task_root: data_dir.join("tasks"),
+                scope: tools.authority.root_scope(),
+                registrations: (0..5)
+                    .map(|index| registration(&format!("codeagent/tool/task-list/{index}")))
+                    .collect(),
+            },
+        )
+        .await?;
+    Ok(())
+}
+
 /// Resolves the context meter on each call: tools mount before the meter
 /// service, so a snapshot taken at mount time would be permanently empty.
 struct MeterContextWindowReader {
@@ -393,6 +441,7 @@ fn shell_tool(
     kind: ShellKind,
     cwd: &Path,
     jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
+    flag_settings_path: Option<&Path>,
 ) -> ShellToolConfig {
     ShellToolConfig {
         kind,
@@ -400,7 +449,17 @@ fn shell_tool(
         required_capabilities: Vec::new(),
         options: ShellForegroundOptions {
             cwd: cwd.to_path_buf(),
-            env: Default::default(),
+            // Pass a path, never the JSON document. An empty value clears a parent's override.
+            env: [(
+                crate::cli::FLAG_SETTINGS_PATH.into(),
+                Some(
+                    flag_settings_path
+                        .map(Path::as_os_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                ),
+            )]
+            .into(),
             output_limit_bytes: nonzero(65_536),
         },
         jobs,

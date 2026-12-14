@@ -1,4 +1,7 @@
-use super::storage::{FileTarget, LOCAL_CAC_GITIGNORE_RULE, LOCAL_SETTINGS_GITIGNORE_RULE};
+use super::{
+    SettingsEngine,
+    storage::{FileTarget, LOCAL_CAC_GITIGNORE_RULE, LOCAL_SETTINGS_GITIGNORE_RULE},
+};
 use configuration_and_feature_flags_contracts::settings::{
     ConfigSource, SettingsError, StorageFamily, WorkspaceBinding, WritableSource,
 };
@@ -6,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub struct SettingsPaths {
+    /// Base configuration directory, including settings.local.json and settings.schema.json.
     pub user_dir: PathBuf,
     pub additional_dir: Option<PathBuf>,
     pub home_dir: PathBuf,
@@ -67,11 +71,30 @@ pub(crate) struct Workspace {
     pub layers: Vec<(ConfigSource, Input)>,
 }
 
+impl SettingsEngine {
+    /// Direct user operations and workspace bindings share the same authorized file.
+    pub(super) fn user_settings_layer(&self) -> Result<FileLayer, SettingsError> {
+        let target = match &self.inner.user_settings_override {
+            Some(target) => target.clone(),
+            None => FileTarget::resolve(&self.inner.paths.user_dir, Path::new("settings.json"))?,
+        };
+        Ok(FileLayer {
+            target,
+            source: ConfigSource::User,
+            family: StorageFamily::Settings,
+            writable: Some(WritableSource::User),
+            project_root: None,
+            gitignore_rule: None,
+        })
+    }
+}
+
 impl Workspace {
     pub fn resolve(
-        paths: &SettingsPaths,
+        engine: &SettingsEngine,
         mut binding: WorkspaceBinding,
     ) -> Result<Self, SettingsError> {
+        let paths = &engine.inner.paths;
         binding.root = canonical_directory(&binding.root)?;
         binding.directory = canonical_directory(&binding.directory)?;
         if !binding.directory.starts_with(&binding.root) {
@@ -79,20 +102,7 @@ impl Workspace {
                 "working directory is outside the workspace".into(),
             ));
         }
-        if let Some(enabled) = &mut binding.enabled_sources {
-            if enabled
-                .iter()
-                .any(|s| matches!(s, ConfigSource::Plugin | ConfigSource::Flag))
-            {
-                return Err(SettingsError::InvalidRequest(
-                    "only file layers can be selected at startup".into(),
-                ));
-            }
-            *enabled = ConfigSource::ALL
-                .into_iter()
-                .filter(|s| enabled.contains(s))
-                .collect();
-        }
+        engine.inner.startup.apply_sources(&mut binding)?;
         let enabled = |s| {
             binding
                 .enabled_sources
@@ -146,6 +156,22 @@ impl Workspace {
                 }
             }
         }
+        // Discovery skips home, but the workspace root can itself be home.
+        // Reserve its user files even when User or UserLocal is disabled.
+        let at_home = canonical_home.as_deref() == Some(project.as_path());
+        let uses_user_settings = at_home
+            && (paths.user_dir == paths.home_dir.join(".cac")
+                || std::fs::canonicalize(&paths.user_dir).is_ok_and(|user| {
+                    std::fs::canonicalize(project.join(".cac")).is_ok_and(|dir| dir == user)
+                }));
+        // A settings-only override can reserve the home project's settings.json
+        // without moving its settings.local.json into the user layer.
+        let home_user_override = at_home
+            && engine
+                .inner
+                .user_settings_override
+                .as_ref()
+                .is_some_and(|target| target.matches_path(&project.join(".cac/settings.json")));
         let mut layers = Vec::new();
         for source in ConfigSource::ALL {
             let file = |root: &Path,
@@ -170,13 +196,7 @@ impl Workspace {
                 Flag => Input::Flag,
                 _ if !enabled(source) => Input::Disabled,
                 User => Input::Files {
-                    settings: file(
-                        &paths.user_dir,
-                        paths.user_dir.join("settings.json"),
-                        StorageFamily::Settings,
-                        Some(WritableSource::User),
-                        None,
-                    )?,
+                    settings: Box::new(engine.user_settings_layer()?),
                     cac_json: Some(file(
                         &paths.home_dir,
                         paths.home_dir.join(".cac.json"),
@@ -208,6 +228,8 @@ impl Workspace {
                     },
                     None => Input::Missing,
                 },
+                Project | Local if uses_user_settings => Input::Missing,
+                Project if home_user_override => Input::Missing,
                 Project => Input::Files {
                     settings: file(
                         &binding.root,
@@ -216,7 +238,7 @@ impl Workspace {
                         Some(WritableSource::Project),
                         None,
                     )?,
-                    cac_json: (canonical_home.as_deref() != Some(project.as_path()))
+                    cac_json: (!at_home)
                         .then(|| {
                             file(
                                 &binding.root,

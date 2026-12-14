@@ -1,146 +1,15 @@
 //! 受信任启动器的审批记录和持久幂等回执。
 
-use super::{ApprovalError, GatewayError, RuntimeDecision, current_unix_time};
+use super::{ApprovalError, RuntimeDecision, current_unix_time};
 use authorization_and_approval_contracts::{
-    ApprovalBindingRecord, AutomaticPolicyDecision, NewApprovalRequest, PolicyEvaluationAudit,
-    RuntimeApprovalActor, RuntimeApprovalBinding, RuntimeApprovalDecision,
-    RuntimeApprovalDecisionKind, RuntimeApprovalStore, RuntimeApprovalStoreError,
+    ApprovalBindingRecord, RuntimeApprovalActor, RuntimeApprovalDecision,
+    RuntimeApprovalDecisionKind, RuntimeApprovalStoreError,
 };
 use codeagent_plugin_authorization_and_approval::gateway::{
-    CapabilityRequest, PolicyDecision, RiskLevel,
+    CapabilityRequest, RiskLevel,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
-
-pub(super) fn evaluate(
-    gateway: &mut impl authorization_and_approval_contracts::services::GatewayAccess,
-    store: &dyn RuntimeApprovalStore,
-    request: &CapabilityRequest,
-    trace_id: &str,
-) -> Result<PolicyDecision, ApprovalError> {
-    // 审批标识在进程重启后也不可复用。
-    let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).map_err(|_| ApprovalError::Unavailable)?;
-    let decision = gateway
-        .evaluate_with_approval_id(request, format!("approval-http-{}", hex::encode(bytes)))?;
-    match &decision {
-        PolicyDecision::Allow => {
-            persist_automatic_decision(store, request, trace_id, AutomaticPolicyDecision::Allow)?
-        }
-        PolicyDecision::Deny { .. } => {
-            persist_automatic_decision(store, request, trace_id, AutomaticPolicyDecision::Deny)?
-        }
-        PolicyDecision::RequireApproval {
-            approval_id,
-            expires_at,
-        } => {
-            let digest = binding_digest(request);
-            let result = store.create_legacy_approval(NewApprovalRequest {
-                binding: binding(approval_id, request, &digest),
-                plugin_id: &request.plugin_id,
-                parameter_digest: &request.parameter_digest,
-                risk: risk(request.risk),
-                policy_version: &request.policy_version,
-                expires_at: *expires_at,
-                overview: None,
-            });
-            if let Err(error) = result {
-                gateway.discard_pending_approval(approval_id);
-                return Err(error.into());
-            }
-        }
-    }
-    Ok(decision)
-}
-
-fn persist_automatic_decision(
-    store: &dyn RuntimeApprovalStore,
-    request: &CapabilityRequest,
-    trace_id: &str,
-    decision: AutomaticPolicyDecision,
-) -> Result<(), ApprovalError> {
-    // 能力名、操作、参数摘要和权限集都不作为审计自由文本写入。
-    let resource = hash(json!([
-        request.plugin_id,
-        request.capability,
-        request.action
-    ]));
-    store
-        .audit_policy_evaluation(PolicyEvaluationAudit {
-            trace_id,
-            request_id: &request.request_id,
-            subject_id: &request.subject_id,
-            session_id: &request.session_id,
-            turn_id: &request.turn_id,
-            plugin_id: &request.plugin_id,
-            plugin_version: &request.plugin_version,
-            resource_digest: &resource,
-            binding_digest: &binding_digest(request),
-            decision,
-            now: request.now,
-        })
-        .map_err(ApprovalError::from)
-}
-
-pub(super) struct Command<'a> {
-    pub(super) approval_id: &'a str,
-    pub(super) request: &'a CapabilityRequest,
-    pub(super) idempotency_key: &'a str,
-    pub(super) state_version: i64,
-    pub(super) decision: RuntimeApprovalDecisionKind,
-    pub(super) response: super::ApprovalResponse,
-}
-
-pub(super) fn respond(
-    gateway: &mut impl authorization_and_approval_contracts::services::GatewayAccess,
-    store: &dyn RuntimeApprovalStore,
-    command: Command<'_>,
-) -> Result<(), ApprovalError> {
-    let binding = RuntimeApprovalBinding {
-        approval_id: command.approval_id.to_owned(),
-        subject_id: command.request.subject_id.clone(),
-        session_id: command.request.session_id.clone(),
-        turn_id: command.request.turn_id.clone(),
-        binding_digest: binding_digest(command.request),
-    };
-    let decision_digest = hash(json!([
-        command.request.request_id,
-        command.decision.as_str()
-    ]));
-    let record = RuntimeApprovalDecision {
-        binding: &binding,
-        request_id: &command.request.request_id,
-        idempotency_key: command.idempotency_key,
-        decision_digest: &decision_digest,
-        decision: command.decision,
-        turn_state_version: command.state_version,
-        now: command.request.now,
-    };
-    if store.replay_decision(record)? {
-        return Ok(());
-    }
-    // 持有同一网关锁直至持久提交，通过校验的决定才在进程内可见。
-    let current = gateway.authorize(command.approval_id, command.request)?;
-    if !matches!(current, PolicyDecision::RequireApproval { .. }) {
-        return Err(GatewayError::ApprovalAlreadyResolved.into());
-    }
-    store.commit_decision(record, RuntimeApprovalActor::Trusted)?;
-    Ok(gateway.respond(command.approval_id, command.request, command.response)?)
-}
-
-pub(super) fn verify(
-    store: &dyn RuntimeApprovalStore,
-    approval_id: &str,
-    request: &CapabilityRequest,
-    decision: &PolicyDecision,
-) -> Result<(), ApprovalError> {
-    let digest = binding_digest(request);
-    Ok(store.verify_legacy_approval(
-        &binding(approval_id, request, &digest),
-        request.now,
-        matches!(decision, PolicyDecision::Allow),
-    )?)
-}
 
 pub(super) fn respond_linked(
     state: &crate::ServerState,

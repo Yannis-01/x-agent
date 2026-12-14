@@ -6,6 +6,7 @@ use crate::{
         self, DeclaredCandidate, DeclaredCandidates, ProviderMutation, ProviderSummary, StoreError,
     },
 };
+use agent_model_inference_support::gateway_address::parse_gateway_uri;
 use configuration_and_feature_flags_contracts::settings::{Document, SettingsError};
 use core_contracts::{ModelRef, ModelRouteScope};
 use model_access_contracts::services::LlmRuntime;
@@ -14,13 +15,26 @@ use std::{
     io,
     sync::{Arc, Mutex},
 };
-use zeroize::Zeroizing;
 
 /// Exclusive access to the user Settings for one publication transaction.
 pub trait LockedProviderSettings {
     fn document(&self) -> Option<&Document>;
     fn commit(&mut self, draft: Document) -> Result<(), SettingsError>;
     fn read_committed(&self) -> Result<Option<Document>, SettingsError>;
+}
+
+impl LockedProviderSettings for Box<dyn LockedProviderSettings + Send> {
+    fn document(&self) -> Option<&Document> {
+        (**self).document()
+    }
+
+    fn commit(&mut self, draft: Document) -> Result<(), SettingsError> {
+        (**self).commit(draft)
+    }
+
+    fn read_committed(&self) -> Result<Option<Document>, SettingsError> {
+        (**self).read_committed()
+    }
 }
 
 pub struct ProviderManagementPolicy {
@@ -189,7 +203,7 @@ impl ProviderManagement {
     }
 
     /// Commits user Settings, publishes the resulting routes, and restores discovery.
-    pub async fn apply_and_publish<L: LockedProviderSettings>(
+    pub async fn apply_and_publish<L: LockedProviderSettings + Send + 'static>(
         self: Arc<Self>,
         custom: Arc<CustomModels>,
         catalog: Arc<LlmRuntime>,
@@ -204,11 +218,10 @@ impl ProviderManagement {
             self.apply(
                 lock_user_settings,
                 project_document,
-                &provider_id,
-                mutation,
+                (&provider_id, mutation),
+                Some(&catalog),
                 |document| {
-                    let bytes = Zeroizing::new(serde_json::to_vec(document)?);
-                    Ok(match connections.prepare_user(Some(bytes.as_slice()))? {
+                    Ok(match connections.prepare_user(Some(document))? {
                         Some((model, registrations)) => (Some(model), registrations),
                         None => (None, Vec::new()),
                     })
@@ -228,8 +241,8 @@ impl ProviderManagement {
         &self,
         lock_user_settings: impl FnOnce() -> Result<L, SettingsError>,
         project_document: impl Fn() -> Result<Option<Document>, SettingsError>,
-        provider_id: &str,
-        mutation: ProviderMutation,
+        change: (&str, ProviderMutation),
+        catalog: Option<&LlmRuntime>,
         prepare: impl Fn(&Document) -> io::Result<(Option<ModelRef>, Vec<ProviderRegistration>)>,
         publish: impl Fn(Option<ModelRef>, Vec<ProviderRegistration>) -> io::Result<()>,
     ) -> Result<(), ProviderManagementError> {
@@ -243,6 +256,7 @@ impl ProviderManagement {
         let project = project_document().map_err(|_| Unavailable)?;
         let current = file.document().cloned().unwrap_or_default();
         let mut draft = current.clone();
+        let (provider_id, mutation) = change;
         provider_store::apply(
             &mut draft,
             project.as_ref(),
@@ -250,9 +264,18 @@ impl ProviderManagement {
             mutation,
             self.policy.valid_base_url,
             self.policy.protect_credential,
+            |model| {
+                catalog.is_some_and(|catalog| {
+                    catalog.providers().iter().any(|provider| {
+                        provider.id == provider_id && provider.models.iter().any(|id| id == model)
+                    })
+                })
+            },
         )
         .map_err(Mutation)?;
-        if draft == current && !published.publication_pending {
+        // An externally approved edit can already match the request on disk
+        // while the deployed routes still reflect the previous snapshot.
+        if draft == current && published.document == current && !published.publication_pending {
             return Ok(());
         }
         let declared = declarations(&draft, true, &self.policy).map_err(|_| Unavailable)?;
@@ -293,9 +316,11 @@ fn declarations(
     user_scope: bool,
     policy: &ProviderManagementPolicy,
 ) -> io::Result<DeclaredCandidates> {
-    provider_store::declared_candidates_with_profiles(
+    let mut candidates = provider_store::declared_candidates_with_profiles(
         document,
-        policy.valid_base_url,
+        |url| {
+            (user_scope || parse_gateway_uri(url, false).is_some()) && (policy.valid_base_url)(url)
+        },
         |name| {
             user_scope
                 && name
@@ -305,5 +330,9 @@ fn declarations(
         },
         policy.profile_available,
     )
-    .map_err(|_| io::Error::other("could not inspect provider settings"))
+    .map_err(|_| io::Error::other("could not inspect provider settings"))?;
+    for entry in candidates.providers.values_mut() {
+        entry.read_only = !user_scope;
+    }
+    Ok(candidates)
 }

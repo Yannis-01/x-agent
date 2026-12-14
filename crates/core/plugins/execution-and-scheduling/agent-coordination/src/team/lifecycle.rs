@@ -417,9 +417,10 @@ impl LifecycleLayer {
     ///
     /// leader 的冻结选项不在这里给：它的来路是协调器（[`LifecycleLayer::set_leader_options`]）。
     ///
-    /// `task_runtime` 是任务登记簿端口：每一轮受理后按它登记一条任务、结算时按它写终态。宿主没有
-    /// 任务注册表时装配注入 [`DisabledTaskRuntime`](crate::ports::DisabledTaskRuntime)，本层先看
-    /// [`TaskRuntimePort::is_available`] 再决定是否登记——不可用时行为与接线之前完全一致。
+    /// `task_runtime` 是任务登记簿端口：每一轮受理后按它登记一条任务、结算时按它写终态。注册表
+    /// 是必需依赖，装配只注入 [`TaskJobsRuntime`](crate::ports::TaskJobsRuntime)，它恒报可用；本层
+    /// 仍先看 [`TaskRuntimePort::is_available`] 再决定是否登记，那是端口契约的自述能力，生产实现
+    /// 不会说"不可用"。
     pub fn new(
         runtime: Arc<AgentRuntimeService>,
         session: Arc<SessionService>,
@@ -666,6 +667,7 @@ impl LifecycleInner {
     ///   会话，`task.*` 的 `sessionID` 与按会话清理都记在它名下；
     /// - `parent_session_id = Some(leader 会话)`：成员会话是 leader 会话的子会话；
     /// - `tool_call = None`：成员派生不是工具调用；
+    /// - `attributes` 为空：成员轮次不向 `task.*` 事件透传工具字段（成员名已经在 `description` 里）；
     /// - `counts_as_subagent = false`：团队成员**不计入**会话的并发子代理数。
     ///
     /// 登记成功后把编号写回 [`Member::task_id`]（CAS 循环，见 [`write_member_task`]）：终止路径
@@ -686,13 +688,21 @@ impl LifecycleInner {
         let registration = TaskRegistration {
             kind: TaskKind::LocalAgent,
             description: format!("{} round", member.name),
+            // 成员一轮一个任务，但同一个成员会跑很多轮：用成员代理标识当编号会在第二轮撞上
+            // 在册记录（登记簿按编号去重），因此这里交回登记簿分配，编号写进名册供终止使用。
+            task_id: None,
             root_session_id: leader_session.clone(),
             owner_session_id: leader_session.clone(),
             parent_session_id: Some(leader_session.clone()),
             tool_call: None,
+            // 成员轮次没有要透传的工具字段：名册里的成员名与 `agent_type` 属于团队侧事实，
+            // 任务台账按成员名展示（见 `description`），不借用子代理的 `agent_type` 属性。
+            attributes: serde_json::Map::new(),
             counts_as_subagent: false,
+            // 成员轮次是后台推进的，不是前台同步交付。
+            foreground: false,
         };
-        let task_id = match self.task_runtime.register(registration) {
+        let task_id = match self.task_runtime.register(registration, None) {
             Ok(receipt) => receipt.handle.task_id,
             Err(error) => {
                 tracing::warn!(

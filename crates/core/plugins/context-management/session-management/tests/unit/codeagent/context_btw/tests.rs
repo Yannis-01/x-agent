@@ -6,11 +6,11 @@
 
 use std::sync::Arc;
 
+use context_management_contracts::QuerySource;
 use context_management_contracts::SessionId;
 use context_management_contracts::context::RequestContext;
 use context_management_contracts::context::context_btw::{BtwError, BtwReply};
 use context_management_contracts::context::service::ContextBtwService;
-use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::session::MessageRevision;
 use cordis_plugin_sdk::{FiberHandle, PreparedPlugin, Runtime};
 use core_contracts::{ErrorCategory, ModelRef, ModelUsage};

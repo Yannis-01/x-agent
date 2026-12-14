@@ -8,66 +8,52 @@
 
 mod support;
 
+use support::real_process::{
+    Process, append, boot, boot_with_settings, create_session, first_request_labels, labels, mount,
+    run_turn,
+};
+
 use context_management_contracts::session::MessageExt;
 use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use agent_plugin_http::Method;
-use agent_runtime_contracts::execution_and_scheduling::{
-    AgentOptions, Prompt, RunAgentRequest, SubmissionOutcome,
-};
-use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use axum::{body::Body, extract::Request};
 use codeagent_plugin_agent_runtime::AgentRuntimePlugin;
 use codeagent_plugin_session_management::ContextServiceSnapshot;
 use codeagent_plugin_session_management::codeagent::session::config::sanitize_path;
-use codeagent_plugin_session_management::codeagent::session_meta::SessionMetaConfig;
-use codeagent_plugin_session_management::codeagent::transcript::Transcript;
-use codeagent_plugin_session_management::codeagent::transcript_jsonl::{
-    JsonlStore, JsonlStoreConfig, SharedJsonlStore,
-};
-use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
-use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
-use codeagent_plugin_session_management::plugin::codeagent::session::SessionPlugin;
-use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_fork::SessionForkPlugin;
 use context_management_contracts::context::RequestContext;
 use context_management_contracts::context::context_attachments::{
     AttachmentCollectPhase, AttachmentSerializeService,
 };
+use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::context::service::context_attachments::{
     AttachmentCollectEvent, ContextAttachmentsService,
 };
-use context_management_contracts::pending_deps::{QuerySource, ToolUseId};
 use context_management_contracts::session::AttachmentMessageExt;
-use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session::{
-    CreateSessionParams, ForkMode, ForkOptions, MessageAnchor, MessageRange,
+    ForkMode, ForkOptions, MessageAnchor, MessageRange,
 };
 use context_management_contracts::session::{
     AttachmentMessage, Message, MessageBlock, MessageId, SessionError,
 };
 use context_management_contracts::transcript::service::TranscriptService;
+use context_management_contracts::{QuerySource, ToolCallId};
 use cordis_plugin_sdk::sdk::FunctionPlugin;
-use cordis_plugin_sdk::{
-    CallbackError, Context, FiberHandle, Listener, ListenerOptions, Plugin, PluginRunContext,
-    Runtime,
-};
+use cordis_plugin_sdk::{CallbackError, Listener, ListenerOptions, PluginRunContext};
 use core_contracts::SessionId;
 use http_body_util::BodyExt;
-use model_access_contracts::inference::{AdapterMessage, ContentBlock, MessageContent, Role};
+use model_access_contracts::inference::{AdapterMessage, MessageContent, Role};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
 /// 转录存储只接受 UUID 形状的会话 ID。
 const SESSION_ID: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
-
-/// 单测写盘上限：只用来构造零延迟的写入配置。
-const WRITE_LIMIT: usize = 100 * 1024 * 1024;
 
 /// 会话插件在 v1 与 v2 各注册 4 个端点。
 const SESSION_ROUTES: usize = 4 * 2;
@@ -76,119 +62,6 @@ const SESSION_ROUTES: usize = 4 * 2;
 const NOTE_SUBTYPE: &str = "note";
 
 const MESSAGES: (Method, &str) = (Method::GET, "/api/v1/session/{session_id}/message");
-
-/// 一次「进程」：真实插件栈和它的运行时。结束时经 [`Process::shutdown`] 逆序卸载。
-struct Process {
-    fibers: Vec<FiberHandle>,
-    root: Context,
-    runtime: Runtime,
-}
-
-impl Process {
-    /// 会话服务。
-    fn sessions(&self) -> Arc<SessionService> {
-        self.root
-            .service_snapshot::<SessionService>()
-            .expect("the session plugin publishes its service")
-    }
-
-    /// 逆序卸载全部插件，再释放运行时：模拟进程退出。
-    async fn shutdown(mut self) {
-        for fiber in self.fibers.drain(..).rev() {
-            fiber.dispose().await.expect("the plugin stops");
-        }
-        drop(self.runtime);
-    }
-}
-
-/// 在配置根目录 `home` 上启动一个进程：真实插件栈，会话文件写在 `home/projects` 下。
-async fn boot(home: &Path, routes: Option<support::http::RecordedRoutes>) -> Process {
-    let (runtime, root) = support::runtime();
-    let mut fibers = Vec::new();
-    if let Some(routes) = routes {
-        fibers.push(
-            root.plugin(support::http::FakeHttpPlugin { routes }, ())
-                .await
-                .unwrap(),
-        );
-    }
-    fibers.push(root.plugin(Transcript::new(), ()).await.unwrap());
-    let store = Arc::new(JsonlStore::with_test_write_settings(
-        JsonlStoreConfig::new(home),
-        Duration::ZERO,
-        WRITE_LIMIT,
-    ));
-    root.service_snapshot::<TranscriptService>()
-        .unwrap()
-        .api
-        .register_store(Box::new(SharedJsonlStore::new(store)))
-        .expect("a fresh transcript accepts its first backend");
-    fibers.push(
-        root.plugin(
-            SessionMetaPlugin,
-            SessionMetaConfig {
-                db_path: Some(home.join("session_meta.db")),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap(),
-    );
-    fibers.push(
-        root.plugin(SessionPlugin, support::test_config(home))
-            .await
-            .unwrap(),
-    );
-    fibers.push(
-        root.plugin(
-            support::prompt::FakePromptPlugin,
-            support::prompt::FakePrompt::new("SYS"),
-        )
-        .await
-        .unwrap(),
-    );
-    fibers.push(root.plugin(ContextAttachmentsPlugin, ()).await.unwrap());
-    fibers.push(root.plugin(ContextPlugin, ()).await.unwrap());
-    Process {
-        fibers,
-        root,
-        runtime,
-    }
-}
-
-/// 在进程上再挂一个插件，随进程一起卸载。
-async fn mount<P: Plugin>(process: &mut Process, plugin: P, config: P::Config) {
-    let fiber = process
-        .root
-        .plugin(plugin, config)
-        .await
-        .expect("the plugin starts");
-    process.fibers.push(fiber);
-}
-
-/// 建一个工作目录为 `workspace` 的会话。
-async fn create_session(process: &Process, session_id: &SessionId, workspace: &Path) {
-    process
-        .sessions()
-        .api
-        .create_session(CreateSessionParams {
-            session_id: Some(session_id.clone()),
-            cwd: Some(workspace.to_path_buf()),
-            ..Default::default()
-        })
-        .await
-        .expect("the session is created");
-}
-
-/// 追加一条消息。
-async fn append(process: &Process, session_id: &SessionId, message: Message) {
-    process
-        .sessions()
-        .api
-        .append_message(session_id, message, None)
-        .await
-        .expect("the message is appended");
-}
 
 /// 当前视图里每条消息的简写。
 async fn describe_live(process: &Process, session_id: &SessionId) -> Vec<String> {
@@ -271,7 +144,7 @@ fn describe(messages: &[Message]) -> Vec<String> {
 /// 会话文件：`{config_home}/projects/{sanitize(cwd)}/{session_id}.jsonl`。
 fn session_file(home: &Path, cwd: &Path, session: &SessionId) -> PathBuf {
     home.join("projects")
-        .join(sanitize_path(cwd))
+        .join(sanitize_path(&support::stored_cwd(cwd)))
         .join(format!("{session}.jsonl"))
 }
 
@@ -336,7 +209,7 @@ fn conversation() -> Vec<Message> {
                     text: "我来读".into(),
                 },
                 MessageBlock::ToolUse {
-                    id: ToolUseId("a".into()),
+                    id: ToolCallId::new("a"),
                     name: "read".into(),
                     input: json!({"path": "a.txt"}),
                 },
@@ -346,7 +219,7 @@ fn conversation() -> Vec<Message> {
             "msg-3",
             Message::Tool,
             vec![MessageBlock::ToolResult {
-                tool_use_id: ToolUseId("a".into()),
+                tool_use_id: ToolCallId::new("a"),
                 content: json!("文件内容"),
                 is_error: false,
             }],
@@ -553,7 +426,7 @@ async fn a_rewind_before_a_restart_stays_rewound_after_it() {
     // 盘上内容条目原样保留，末尾多一条回退操作。
     let entries = disk_entries(&session_file(home.path(), &workspace, &session_id));
     assert_eq!(entries.len(), 5_usize, "{entries:?}");
-    assert_eq!(entries[4]["op"]["kind"], "rewind");
+    assert_eq!(entries[4]["subtype"], "rewind");
 
     let second = boot(home.path(), None).await;
     assert_eq!(
@@ -603,20 +476,17 @@ async fn a_compacted_session_reads_boundary_then_summary_after_a_restart() {
     let file = session_file(home.path(), &workspace, &session_id);
     let entries = disk_entries(&file);
     assert_eq!(entries.len(), 4_usize, "{entries:?}");
-    assert_eq!(entries[3]["op"]["kind"], "compact");
+    assert_eq!(entries[3]["subtype"], "compact");
     assert!(
         fs::read_to_string(&file)
             .unwrap()
             .contains(r#""subtype":"compact_boundary""#)
     );
 
-    // 默认保留压缩前消息：压缩边界在恢复后的视图里是一条边界消息，摘要排在它后面。
+    // 恢复出的是模型视图：压缩照常执行消息替换，压缩前的两条不在视图里，边界后面跟着摘要。
+    // 「展示是否包含压缩前消息」只管 /message 的展示读取，不经由恢复路径。
     let second = boot(home.path(), None).await;
-    let mut expected = describe(&[
-        support::user_message("m1", "first"),
-        support::user_message("m2", "second"),
-    ]);
-    expected.push("compact_boundary".to_owned());
+    let mut expected = vec!["compact_boundary".to_owned()];
     expected.extend(describe(&[support::user_message(
         "summary",
         "summary text",
@@ -625,6 +495,208 @@ async fn a_compacted_session_reads_boundary_then_summary_after_a_restart() {
         describe_restored(&second, &session_id).await,
         expected,
         "the restarted session keeps the compaction"
+    );
+    second.shutdown().await;
+}
+
+/// 把 `range` 内的当前消息换成「压缩边界 + 摘要」，与压缩提交写进会话的形态一致。
+async fn compact(
+    process: &Process,
+    session_id: &SessionId,
+    range: (&str, &str),
+    boundary: &str,
+    summary: (&str, &str),
+) {
+    process
+        .sessions()
+        .api
+        .replace_message(
+            session_id,
+            MessageRange {
+                start: MessageId(range.0.into()),
+                end: MessageId(range.1.into()),
+            },
+            vec![
+                support::compact_boundary(boundary),
+                support::user_message(summary.0, summary.1),
+            ],
+            None,
+        )
+        .await
+        .expect("the compacted range is replaced");
+}
+
+/// 连做三次压缩：每次压缩都覆盖上一次的边界、摘要与之后的新消息，最后再追加一条。
+async fn seed_three_compactions(process: &Process, session_id: &SessionId) {
+    append(process, session_id, support::user_message("m1", "第一句")).await;
+    append(
+        process,
+        session_id,
+        support::assistant_message("m2", "第一答"),
+    )
+    .await;
+    compact(process, session_id, ("m1", "m2"), "cb1", ("s1", "摘要一")).await;
+    append(process, session_id, support::user_message("m3", "第二句")).await;
+    compact(process, session_id, ("cb1", "m3"), "cb2", ("s2", "摘要二")).await;
+    append(process, session_id, support::user_message("m4", "第三句")).await;
+    compact(process, session_id, ("cb2", "m4"), "cb3", ("s3", "摘要三")).await;
+    append(process, session_id, support::user_message("m5", "第四句")).await;
+}
+
+/// 当前视图里每条消息的标识（模型视图）。
+fn view_ids(process: &Process, session_id: &SessionId) -> Vec<String> {
+    process
+        .sessions()
+        .api
+        .get_session_messages(session_id, None)
+        .expect("the session has a message view")
+        .messages
+        .iter()
+        .map(|message| message.head().id.0.clone())
+        .collect()
+}
+
+/// 消息端点返回的 `info.id` 序列。
+fn endpoint_ids(body: &Value) -> Vec<String> {
+    body["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the message endpoint returns a data array: {body}"))
+        .iter()
+        .filter_map(|message| message["info"]["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// 三次压缩后：展示端点给全量消息（压缩前的消息与每次压缩的摘要），模型视图与模型请求
+/// 只含最后一次压缩之后的列表；展示读取不重写转录，重启后两者都不变。
+#[tokio::test]
+async fn several_compactions_keep_the_message_endpoint_complete_while_the_model_sees_the_compacted_list()
+ {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let session_id = SessionId::from(SESSION_ID);
+    let routes = support::http::RecordedRoutes::default();
+
+    let first = boot(home.path(), Some(routes.clone())).await;
+    create_session(&first, &session_id, &workspace).await;
+    seed_three_compactions(&first, &session_id).await;
+
+    // 模型视图：压缩照常执行替换，只剩最后一次压缩的摘要与它之后的消息。
+    assert_eq!(view_ids(&first, &session_id), ["cb3", "s3", "m5"]);
+
+    // 展示视角：压缩不执行替换，压缩前的消息全在，三次压缩的摘要各就各位。
+    let (status, body) = list_messages(&routes, &session_id).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        endpoint_ids(&body),
+        ["m1", "m2", "s1", "m3", "s2", "m4", "s3", "m5"],
+        "message endpoint lists every message: {body}"
+    );
+    assert!(
+        body["data"]
+            .as_array()
+            .is_some_and(|data| data.iter().all(|message| message["info"]["id"] != "cb3")),
+        "compact boundaries are markers, not messages: {body}"
+    );
+
+    let file = session_file(home.path(), &workspace, &session_id);
+    let transcript = first
+        .root
+        .service_snapshot::<TranscriptService>()
+        .expect("the transcript plugin publishes its service");
+    transcript
+        .api
+        .flush(&session_id)
+        .await
+        .expect("the transcript is flushed before the disk snapshot");
+    let before = fs::read(&file).unwrap();
+    let _ = list_messages(&routes, &session_id).await;
+    assert_eq!(
+        fs::read(&file).unwrap(),
+        before,
+        "listing messages reads the transcript and never rewrites it"
+    );
+    assert_eq!(
+        disk_entries(&file)
+            .iter()
+            .filter(|entry| entry["subtype"] == "compact")
+            .count(),
+        3_usize,
+        "every compaction stays one op on disk"
+    );
+    first.shutdown().await;
+
+    // 重启后：模型视图仍是压缩后的列表，展示端点仍是全量。
+    let second = boot(home.path(), Some(routes.clone())).await;
+    second
+        .sessions()
+        .api
+        .open_session(&session_id, None, None)
+        .await
+        .expect("the session is restored from disk");
+    assert_eq!(view_ids(&second, &session_id), ["cb3", "s3", "m5"]);
+    let (status, body) = list_messages(&routes, &session_id).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        endpoint_ids(&body),
+        ["m1", "m2", "s1", "m3", "s2", "m4", "s3", "m5"],
+        "the endpoint keeps every message after a restart: {body}"
+    );
+
+    // 模型请求同样只含压缩后的列表：压缩前的消息不进上下文。
+    let context = second
+        .root
+        .service_snapshot::<ContextService>()
+        .expect("the context plugin publishes its service");
+    // 会话上下文可能已经随恢复建好（`SessionAlreadyExists` 就是这个意思）；缺的那一步由下面
+    // 的组装请求自己暴露。
+    let _ = context.api.create_session_context(&session_id).await;
+    let assembled = request(&context, &session_id).await;
+    assert_eq!(
+        labels(&assembled.messages),
+        ["user:摘要三", "user:第四句"],
+        "the model only sees the compacted list"
+    );
+    second.shutdown().await;
+}
+
+/// 同一个场景下把 `showPreCompactMessages` 关掉：展示端点直接给压缩后的列表，与模型视图一致。
+#[tokio::test]
+async fn the_message_endpoint_returns_the_compacted_list_when_pre_compact_messages_are_hidden() {
+    const HIDE_PRE_COMPACT: &str = r#"{"showPreCompactMessages": false}"#;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let session_id = SessionId::from(SESSION_ID);
+    let routes = support::http::RecordedRoutes::default();
+
+    let first = boot_with_settings(home.path(), Some(routes.clone()), Some(HIDE_PRE_COMPACT)).await;
+    create_session(&first, &session_id, &workspace).await;
+    seed_three_compactions(&first, &session_id).await;
+
+    let (status, body) = list_messages(&routes, &session_id).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        endpoint_ids(&body),
+        ["s3", "m5"],
+        "the endpoint falls back to the model view: {body}"
+    );
+    first.shutdown().await;
+
+    // 重启后设置照样生效：展示与模型视图都只有最后一次压缩之后的列表。
+    let second =
+        boot_with_settings(home.path(), Some(routes.clone()), Some(HIDE_PRE_COMPACT)).await;
+    let (status, body) = list_messages(&routes, &session_id).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(endpoint_ids(&body), ["s3", "m5"], "{body}");
+    assert_eq!(
+        describe_restored(&second, &session_id).await,
+        describe(&[
+            support::compact_boundary("cb3"),
+            support::user_message("s3", "摘要三"),
+            support::user_message("m5", "第四句"),
+        ]),
+        "the restored view stays compacted"
     );
     second.shutdown().await;
 }
@@ -834,47 +906,6 @@ async fn the_message_endpoint_shows_a_persisted_attachment_by_its_stored_part_ki
     second.shutdown().await;
 }
 
-/// 模型请求里每条消息的简写：`角色:内容`，工具调用写成 `[tool_use 名称]`，工具结果写成
-/// `[tool_result 标识 文本]`。
-fn labels(messages: &[AdapterMessage]) -> Vec<String> {
-    messages
-        .iter()
-        .map(|message| {
-            let role = match message.role {
-                Role::User => "user",
-                Role::Assistant => "assistant",
-                role => return format!("{role:?}:"),
-            };
-            let content = match &message.content {
-                MessageContent::Text(text) => text.clone(),
-                MessageContent::Blocks(blocks) => blocks
-                    .iter()
-                    .map(|block| match block {
-                        ContentBlock::Text { text, .. } => text.clone(),
-                        ContentBlock::ToolUse { name, .. } => format!("[tool_use {name}]"),
-                        ContentBlock::ToolResult {
-                            tool_use_id,
-                            content,
-                            ..
-                        } => format!(
-                            "[tool_result {tool_use_id} {}]",
-                            content
-                                .as_ref()
-                                .map_or(String::new(), |content| match content {
-                                    MessageContent::Text(text) => text.clone(),
-                                    other => format!("{other:?}"),
-                                })
-                        ),
-                        block => format!("[{block:?}]"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            };
-            format!("{role}:{content}")
-        })
-        .collect()
-}
-
 /// 重启后的会话组装出的一次模型请求。
 async fn request(context: &ContextService, session_id: &SessionId) -> RequestContext {
     context
@@ -884,6 +915,7 @@ async fn request(context: &ContextService, session_id: &SessionId) -> RequestCon
             None,
             support::model_ref("test-model"),
             QuerySource("main".into()),
+            None,
         )
         .await
         .expect("the request is assembled")
@@ -912,7 +944,7 @@ async fn the_model_request_after_a_restart_follows_the_stored_messages() {
             "m4",
             Message::Assistant,
             vec![MessageBlock::ToolUse {
-                id: ToolUseId("a".into()),
+                id: ToolCallId::new("a"),
                 name: "read".into(),
                 input: json!({"path": "a.txt"}),
             }],
@@ -921,7 +953,7 @@ async fn the_model_request_after_a_restart_follows_the_stored_messages() {
             "m5",
             Message::Tool,
             vec![MessageBlock::ToolResult {
-                tool_use_id: ToolUseId("a".into()),
+                tool_use_id: ToolCallId::new("a"),
                 content: json!("文件内容"),
                 is_error: false,
             }],
@@ -1300,32 +1332,6 @@ async fn mount_collector(process: &mut Process) {
     register_serializer(process, NOTE_SUBTYPE, Box::new(NoteSerializer));
 }
 
-/// 跑一轮对话并等到结束。
-async fn run_turn(process: &Process, session_id: &SessionId, prompt: &str) {
-    let runtime_service = process
-        .root
-        .service_snapshot::<AgentRuntimeService>()
-        .expect("the agent runtime publishes its service");
-    let receipt = runtime_service
-        .api
-        .run_agent(RunAgentRequest::new(
-            session_id.clone(),
-            Prompt::text(prompt),
-            AgentOptions::new("a".into(), "assistant"),
-        ))
-        .await
-        .expect("the run is accepted");
-    let report = runtime_service
-        .api
-        .wait_submission(session_id, &receipt.submission_id)
-        .await
-        .expect("the run finishes");
-    assert!(
-        matches!(report.outcome, SubmissionOutcome::Executed(_)),
-        "the run executes to the end: {report:?}"
-    );
-}
-
 #[tokio::test]
 async fn a_turn_reaches_the_model_again_after_a_restart() {
     let home = tempfile::tempdir().unwrap();
@@ -1408,12 +1414,163 @@ async fn a_turn_reaches_the_model_again_after_a_restart() {
     second.shutdown().await;
 }
 
-/// 第一次模型请求里每条消息的简写，去掉日期附件（它的内容随当天变化）。
-fn first_request_labels(calls: &support::loop_model::AdapterCallLog) -> Vec<String> {
-    let calls = calls.lock().unwrap();
-    let request = calls.first().expect("the turn sends a model request");
-    labels(&request.messages)
-        .into_iter()
-        .filter(|label| !label.contains("Today's date is now"))
-        .collect()
+/// 一次回复的思考与正文是分开写入的转录条目，但线上是同一条消息：消息接口按消息 ID 合并成
+/// 一个条目，片段按写入顺序串接，用量与结束原因取最后一个块。重复的 ID 会让按 ID 索引的
+/// 客户端只认第一条，正文随之丢失。
+#[tokio::test]
+async fn the_message_endpoint_merges_a_reply_split_into_block_entries() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let session_id = SessionId::from(SESSION_ID);
+    let routes = support::http::RecordedRoutes::default();
+    let process = boot(home.path(), Some(routes.clone())).await;
+    assert!(
+        support::http::wait_for_routes(&routes, SESSION_ROUTES).await,
+        "the session plugin registers its endpoints"
+    );
+    create_session(&process, &session_id, &workspace).await;
+
+    append(
+        &process,
+        &session_id,
+        support::user_message("user-1", "你好"),
+    )
+    .await;
+    // 请求组装期写进会话的附件（日期、上一轮用量等）落在用户输入之后，不改变这一轮的归属。
+    append(
+        &process,
+        &session_id,
+        support::text_attachment("note", "Last response output tokens: 80."),
+    )
+    .await;
+    // 运行时的写入方式：思考块先落盘，正文与用量在流结束时再落一条，两条共用回复标识。
+    append(
+        &process,
+        &session_id,
+        support::message(
+            "reply-1",
+            Message::Assistant,
+            vec![MessageBlock::Thinking {
+                thinking: "先看文件".into(),
+            }],
+        ),
+    )
+    .await;
+    let mut reply = support::message(
+        "reply-1",
+        Message::Assistant,
+        vec![MessageBlock::Text {
+            text: "看完了".into(),
+        }],
+    );
+    if let Some(body) = reply.conversation_mut() {
+        body.usage = Some(NormalizedTokenUsage {
+            input_tokens: 12,
+            output_tokens: 3,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 4,
+        });
+        body.stop_reason = Some("end_turn".into());
+    }
+    append(&process, &session_id, reply).await;
+
+    let (status, body) = list_messages(&routes, &session_id).await;
+    assert_eq!(status, 200, "{body}");
+    let merged: Vec<&Value> = body["data"]
+        .as_array()
+        .expect("the endpoint returns a list")
+        .iter()
+        .filter(|entry| entry["info"]["id"] == "reply-1")
+        .collect();
+    assert_eq!(merged.len(), 1_usize, "one entry per message id: {body}");
+    let parts = merged[0]["parts"].as_array().expect("parts is a list");
+    assert_eq!(
+        parts
+            .iter()
+            .map(|part| part["type"].as_str())
+            .collect::<Vec<_>>(),
+        [Some("reasoning"), Some("text")],
+        "{body}"
+    );
+    assert_eq!(parts[0]["text"], "先看文件");
+    assert_eq!(parts[1]["text"], "看完了");
+    // 片段的标识按合并结果重新编号，不同条目里的同号片段不撞名。
+    assert_eq!(parts[0]["id"], "reply-1-0");
+    assert_eq!(parts[1]["id"], "reply-1-1");
+    // 用量与结束原因来自后写入的块。
+    assert_eq!(merged[0]["info"]["tokens"]["input"], 12);
+    assert_eq!(merged[0]["info"]["finish"], "completed");
+    // 助手消息带父消息：它回复的那条用户侧消息。客户端按 `parentID` 把正文挂到那一轮。
+    assert_eq!(merged[0]["info"]["parentID"], "user-1");
+    process.shutdown().await;
+}
+
+/// 分叉端点的「不落盘」开关：`disablePersistence` 为真时分叉出来的会话只在内存里，磁盘上没有它的
+/// 主转录，但消息视图照常可读、父会话照常登记。
+#[tokio::test]
+async fn the_fork_endpoint_keeps_an_in_memory_child_out_of_the_transcripts() {
+    const FORK: (Method, &str) = (Method::POST, "/api/v1/session/{session_id}/fork");
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let session_id = SessionId::from(SESSION_ID);
+    let routes = support::http::RecordedRoutes::default();
+    let mut process = boot(home.path(), Some(routes.clone())).await;
+    assert!(
+        support::http::wait_for_routes(&routes, SESSION_ROUTES).await,
+        "the session plugin registers its endpoints"
+    );
+    create_session(&process, &session_id, &workspace).await;
+    append(
+        &process,
+        &session_id,
+        support::user_message("user-1", "你好"),
+    )
+    .await;
+
+    mount(&mut process, SessionForkPlugin, ()).await;
+    assert!(
+        support::http::wait_for_route(&routes, FORK.0.clone(), FORK.1).await,
+        "the session-fork plugin registers its endpoint"
+    );
+    let (status, body) = support::http::call(
+        &routes,
+        FORK,
+        &format!("/api/v1/session/{SESSION_ID}/fork"),
+        Some(json!({ "disablePersistence": true })),
+    )
+    .await;
+    assert_eq!(status, 200_u16, "{body}");
+    let child = SessionId::from(body["id"].as_str().expect("the fork has an id"));
+    assert_ne!(child, session_id);
+    assert_eq!(body["parentID"], SESSION_ID, "{body}");
+    // 磁盘上没有子会话的主转录，源会话的转录仍在。
+    assert!(
+        !session_file(home.path(), &workspace, &child).exists(),
+        "an in-memory fork writes no transcript"
+    );
+    assert!(
+        session_file(home.path(), &workspace, &session_id).exists(),
+        "the source keeps its transcript"
+    );
+    // 消息视图与落盘分叉一致：带着源会话的可达消息。
+    let (status, messages) = list_messages(&routes, &child).await;
+    assert_eq!(status, 200_u16, "{messages}");
+    assert_eq!(messages["data"][0]["info"]["id"], "user-1", "{messages}");
+    // `full` 对不落盘形态没有对象可保留：接受入参但不改变内存视图（不是错误）。
+    let (status, full) = support::http::call(
+        &routes,
+        FORK,
+        &format!("/api/v1/session/{SESSION_ID}/fork"),
+        Some(json!({ "disablePersistence": true, "full": true })),
+    )
+    .await;
+    assert_eq!(status, 200_u16, "{full}");
+    let full_child = SessionId::from(full["id"].as_str().expect("the fork has an id"));
+    assert!(
+        !session_file(home.path(), &workspace, &full_child).exists(),
+        "full does not make the child persist"
+    );
+    process.shutdown().await;
 }

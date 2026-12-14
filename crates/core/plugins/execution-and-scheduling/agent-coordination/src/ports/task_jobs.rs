@@ -12,7 +12,7 @@
 //! | 端口 | 登记簿 |
 //! |---|---|
 //! | `is_available` | 服务被解析到即 `true`（构造这个适配器就是“注册表在位”的证据） |
-//! | `register` | `JobSpec { kind: Managed, label: description, owner: owner_session_id, parent_session_id, owning_turn: None, tool_call, attributes: 空, is_resume: false, termination: Unsupported, cancel: None, output: Append, output_limit: None, liveness: ActivityObserved }` |
+//! | `register` | `JobSpec { kind: Managed, label: description, owner: owner_session_id, parent_session_id, owning_turn: tool_call.turn_id, tool_call, attributes, is_resume: false, foreground, task_id: Some(agent_id), termination: 有钩子 CancelClosure / 无钩子 Unsupported, cancel, output: 前台 None / 后台 Append, output_limit: None, liveness: ActivityObserved }` |
 //! | `register` 回执 | `JobId → TaskId`；`LaunchContext.output_path → Option<OutputRef>` |
 //! | `progress` | `ProgressReport { last_tool_name: last_tool, description: None, usage: None, summary: None, attributes: 空 }` |
 //! | `finish` | 先 `append(摘要 + '\n')`，再 `finish(Terminal::Completed \| Terminal::Failed, 摘要)` |
@@ -27,19 +27,30 @@
 //! - **逐字段构造**：`JobSpec` 与 `ToolCallRef` 都用结构体字面量逐字段写，且端口侧用解构把每个
 //!   字段都消费掉。任何一侧新增字段都会让这里编译失败，而不是被 `..Default::default()` 静默丢掉
 //!   ——`Default` 恰好会在“登记簿加了新维度、适配器不知道”时给出一个看似合理的默认值。
-//! - **登记为“不可停止”**：协调层登记的任务由运行时驱动，登记簿的取消闭包没有可融合的执行层
-//!   对象（见交付记录：取消融合不在本轮范围内）。因此 `termination` 显式声明 `Unsupported`，
-//!   通用任务取消接口（`POST /api/v2/task/{id}/cancel`、`TaskStop` 工具）会按契约返回
-//!   `UnsupportedType`，而不是把任务写成 `Terminated`、却让 Run 继续消耗 token。
+//! - **取消融合**：协调任务由运行时驱动，终止必须同时中断 Run 与结算两个台账，因此登记时给出
+//!   取消钩子、声明 `Termination::CancelClosure`。登记簿在 `stop` 里同步调用钩子（钩子自己
+//!   `spawn`：`abort` Run → `dispose` 实例 → 派发台账 `Terminated`），随后**自己**把任务结算成
+//!   `Terminated` 并发出带 `cancelled` 标记的通知，通用任务取消接口（`POST /api/v2/task/{id}/cancel`、
+//!   `TaskStop` 工具）因此可用。协调插件自己的终止链路会先认领派发台账，钩子进入时据此去重，
+//!   不重复中断也不重复结算。
 //!
-//!   登记簿因此不接受对协调任务的 `stop`；协调插件自己的终止/删除链路仍是受支持的停止方式：
-//!   它先中断 Run，再经本适配器的 `stop` 收尾。适配器在这里把登记簿的拒绝翻译成“按失败结算”
-//!   （登记簿没有“调用方终止”的终态可用），任务记录因此离开 `Running`，不会留下永久悬挂的条目。
-//!   派发记录/成员名册各自仍按 `Terminated` 语义收场，两个台账的终态词汇不要混用。
-//! - **`output = Append`**：协同层的任务由生产方自己写输出（后台子代理轮次），登记簿不搬运
-//!   字节，也不重定向进程。
-//! - **`owning_turn = None`**：端口的登记上下文没有轮次标识；回退截断的抑制判定由登记簿按
-//!   `None` 处理。
+//!   没有取消钩子的任务（团队成员轮次、前台形态）仍登记为 `Unsupported`：通用取消按契约返回
+//!   `UnsupportedType`（HTTP 409），停止只能走生产方自己的路径；适配器的 `stop` 在这种情况下
+//!   仍把拒绝翻译成“按失败结算”，避免任务悬挂在 `Running`。两个台账的终态词汇不要混用。
+//! - **`output` 按形态取**：后台与继承型 fork 用 `Append`（生产方自己写输出，登记簿不搬运
+//!   字节，也不重定向进程）；前台形态用 `None`——结果由调用方同步拿到，任务台账不承载输出，
+//!   登记簿因此不为每次同步派发建一个只有兜底摘要的文件。
+//! - **属性原样透传**：端口的 `attributes` 整体并入 `JobSpec::attributes`，登记簿把它们展平进
+//!   `task.started` 与 `task.notification` 的载荷，不解释也不改写。协同层写 `agent_type`
+//!   （解析后的定义名）与 `parent_agent_id`（派发方代理标识），供模型侧通知文本与对外事件说明
+//!   派生关系；适配器不攒键名白名单，键的合法性由登记簿判（保留键会导致整次登记被拒）。
+//! - **`owning_turn` 取工具调用的轮次**：端口没有独立的轮次字段，轮次随 `tool_call` 过来。
+//!   内部派发（hook、恢复）没有工具调用，登记簿因此按 `None` 处理回退截断的抑制判定。
+//! - **`task_id` 用子代理标识**：任务编号、子会话标识与 `task.*` 事件的 `task_id` 是同一个
+//!   值，界面不必再维护“任务 → 子代理”的对照表。登记簿只校验形态与在册重复，不改写编号。
+//! - **`foreground` 原样透传**：同步派发登记为前台。前台与后台在登记事件、任务列表与进度
+//!   上报上一致，区别是收场通知带 `foreground` 标记、结果由调用方同步取得；后台与继承型 fork
+//!   填 `false`。
 //! - **`output_limit = None`**：单任务输出上限取登记簿的默认值，端口没有这个维度。
 //! - **`finish` 先写摘要再结算**：摘要是任务输出文件里给父级/用户看的那一行；写失败只记 WARN，
 //!   **不阻塞结算**——登记簿的 `finish` 是“首个终态生效”，为了写一行诊断而让任务永远停在
@@ -64,12 +75,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use agent_coordination_contracts::ports::{
-    CancelOrigin, OutputRef, TaskError, TaskHandle, TaskId, TaskProgress, TaskRegistration,
-    TaskRegistrationReceipt, TaskRuntimePort, TaskStatus, TaskTerminalResult, TaskTerminalStatus,
+    CancelHook, CancelOrigin, OutputRef, TaskError, TaskHandle, TaskId, TaskProgress,
+    TaskRegistration, TaskRegistrationReceipt, TaskRuntimePort, TaskStatus, TaskTerminalResult,
+    TaskTerminalStatus,
 };
 use task_jobs_contracts::{
-    JobId, JobKind, JobLaunch, JobSpec, JobStatus, JobsError, LaunchContext, Liveness, OutputMode,
-    ProgressReport, StopCause, StopResult, TaskJobs, Terminal, Termination,
+    CancelFn, JobId, JobKind, JobLaunch, JobSpec, JobStatus, JobsError, LaunchContext, Liveness,
+    OutputMode, ProgressReport, StopCause, StopResult, TaskJobs, Terminal, Termination,
 };
 
 /// `InvalidSpec` 的固定说明：只说“登记上下文被拒”，不回显标签或提示词。
@@ -77,16 +89,15 @@ const INVALID_SPEC_DETAIL: &str = "the task registry rejected the registration s
 
 /// 登记簿拒绝停止协调任务时写进任务台账的固定摘要：说明这次结束是协调链路的终止。
 ///
-/// 登记簿没有“调用方终止”的终态可用（`Termination::Unsupported` 的任务连 `Terminated` 都写不
-/// 进去），这里只能按 `Failed` 结算；摘要保留“谁结束了它”，与派发记录的 `terminated by caller`
-/// 同义。
+/// 这条路径只剩防御意义：取消融合之后协调任务登记为 `Termination::CancelClosure`，停止由
+/// 登记簿受理并结算成 `Terminated`，不会再走到“拒绝停止”的分支。摘要与派发记录的
+/// `terminated by caller` 同义。
 const TERMINATED_BY_CALLER: &str = "terminated by caller";
 
 /// 任务运行时端口的真实实现：持有任务注册表，按映射表翻译端口调用。
 ///
-/// 只在注册表服务被解析到时构造；服务缺席时装配选
-/// [`DisabledTaskRuntime`](crate::ports::DisabledTaskRuntime)，本类型因此恒报可用。
-/// 内部没有可变状态，可以按任意次数克隆/共享。
+/// 装配从必需的 `TaskJobsService` 构造它；注册表缺席时根本没有本插件的一代（依赖门禁把代次停在
+/// `Pending`）。内部没有可变状态，可以按任意次数克隆/共享。
 #[derive(Clone)]
 pub struct TaskJobsRuntime {
     /// 任务注册表端口：适配器只经它读写任务，不依赖具体实现。
@@ -110,11 +121,16 @@ impl TaskRuntimePort for TaskJobsRuntime {
     ///
     /// 启动闭包由本方法提供：它只把 [`LaunchContext::output_path`] 存起来，不启动任何东西
     /// （任务由调用方推进）。登记簿在 `start` 内同步调用它，因此返回时就拿到了输出位置。
+    ///
+    /// `cancel` 决定这次登记能不能被通用任务取消接口停止：给出时登记为
+    /// [`Termination::CancelClosure`]，登记簿在 `stop` 里同步调用钩子，随后自己把任务结算成
+    /// `Terminated`；给出 `None` 时登记为不可停止。
     fn register(
         &self,
         registration: TaskRegistration,
+        cancel: Option<CancelHook>,
     ) -> Result<TaskRegistrationReceipt, TaskError> {
-        let spec = job_spec(registration);
+        let spec = job_spec(registration, cancel);
         let output: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
         let captured = Arc::clone(&output);
         let launch: JobLaunch<'_> = Box::new(move |context: LaunchContext| {
@@ -186,19 +202,14 @@ impl TaskRuntimePort for TaskJobsRuntime {
 
     /// 按来源映射终止原因，并投影登记簿的结果。
     ///
-    /// 协调任务登记为 [`Termination::Unsupported`]：登记簿的 `stop` 按契约返回
-    /// [`JobsError::UnsupportedType`]，**不**写 `Terminated`、也不调用任何取消闭包。协调链路的
-    /// 终止/删除路径在调用本方法之前已经中断了 Run，因此这里把这次拒绝翻译成“按失败结算”：
-    /// 先 `finish(Failed, terminated by caller)`，再返回 `TaskStatus::Failed`。任务记录因此离开
-    /// `Running`，不会出现“通用取消被拒、协调终止也没人结算”的悬挂。
+    /// 取消融合之后协调任务登记为 [`Termination::CancelClosure`]：登记簿受理停止时同步调用
+    /// 生产方钩子（中断 Run、释放实例、结算派发台账），随后自己把任务结算成 `Terminated`，
+    /// 因此这里返回 `Stopped` 就是最终结果，不再补写终态。
     ///
-    /// 通用任务取消接口不经过本适配器（它直接调用登记簿的 `stop`），所以它仍然拿到
-    /// `UnsupportedType` 并如实报告“该任务不能被停止”。
+    /// [`JobsError::UnsupportedType`] 分支只剩防御意义（登记为不可停止的任务，例如团队成员轮次
+    /// 在没有取消钩子时）：协调链路已经中断 Run，这里补一次终态结算，避免任务悬挂在 `Running`。
     fn stop(&self, task_id: &TaskId, origin: CancelOrigin) -> Result<TaskStatus, TaskError> {
-        let cause = match origin {
-            CancelOrigin::Parent | CancelOrigin::User => StopCause::User,
-            CancelOrigin::Shutdown | CancelOrigin::Crash => StopCause::System,
-        };
+        let cause = stop_cause(origin);
         match self.jobs.stop(&job_id(task_id), cause) {
             Ok(StopResult::Requested) => Ok(TaskStatus::Stopped),
             Ok(StopResult::AlreadyTerminal(status)) => Ok(task_status(status)),
@@ -222,12 +233,11 @@ impl TaskRuntimePort for TaskJobsRuntime {
 
 /// 端口登记上下文 → 登记簿的 [`JobSpec`]，逐字段构造。
 ///
-/// 端口侧用解构把每个字段都显式消费：新增字段会让这里编译失败，而不是被默认值吞掉。
+/// 端口侧用解构把每个字段都显式消费：新增字段会让编译失败，而不是被默认值吞掉。
 ///
-/// `termination` 固定 [`Termination::Unsupported`]、`cancel` 固定 `None`：协调任务由运行时驱动，
-/// 登记簿没有可以融合的取消对象，谎称 `CancelClosure` 会让通用取消接口把任务写成 `Terminated`
-/// 而 Run 继续运行（见模块文档“刻意的取舍”）。
-fn job_spec(registration: TaskRegistration) -> JobSpec {
+/// `termination` 由是否给出取消钩子决定：钩子非空时登记为 [`Termination::CancelClosure`]，
+/// 通用任务取消接口因此可用；为空时登记为不可停止，通用取消按契约返回 `UnsupportedType`。
+fn job_spec(registration: TaskRegistration, cancel: Option<CancelHook>) -> JobSpec {
     let TaskRegistration {
         // 协同层目前只产生 `LocalAgent`；登记簿两类都归 `Managed`（生产方驱动）。
         kind: _,
@@ -237,24 +247,67 @@ fn job_spec(registration: TaskRegistration) -> JobSpec {
         owner_session_id,
         parent_session_id,
         tool_call,
+        // 生产方属性：整体并入登记簿，由它展平进 `task.*` 事件（见模块文档“刻意的取舍”）。
+        attributes,
         // 登记簿契约已移除会话级子代理并发计数（`JobSpec` 不再有该字段），显式丢弃：
         // 端口的登记口径仍按“子代理计入、团队成员不计入”描述，但登记簿不再据此计数。
         counts_as_subagent: _,
+        // 生产方指定的编号：协同层用子代理标识（= 子会话标识），只换标识类型，不改值。
+        task_id,
+        // 前台形态：同步派发登记为前台（可见，收场通知带 foreground 标记）。
+        foreground,
     } = registration;
+    // 轮次没有独立字段：工具调用的 `turn_id` 就是这次登记所属的轮次，内部派发没有它。
+    let owning_turn = tool_call.as_ref().and_then(|call| call.turn_id.clone());
+    // 前台形态没有输出文件（见模块文档“刻意的取舍”）；后台与继承型由生产方追加写入。
+    let output = if foreground {
+        OutputMode::None
+    } else {
+        OutputMode::Append
+    };
+    // 取消钩子决定终止声明：有钩子才能被通用取消接口停止。
+    let termination = if cancel.is_some() {
+        Termination::CancelClosure
+    } else {
+        Termination::Unsupported
+    };
+    let cancel: Option<CancelFn> =
+        cancel.map(|hook| Arc::new(move |cause: StopCause| hook(cancel_origin(cause))) as CancelFn);
     JobSpec {
         kind: JobKind::Managed,
         label: description,
         owner: owner_session_id,
         parent_session_id,
-        owning_turn: None,
+        owning_turn,
         tool_call: tool_call.map(tool_call_ref),
-        attributes: serde_json::Map::new(),
+        attributes,
         is_resume: false,
-        termination: Termination::Unsupported,
-        cancel: None,
-        output: OutputMode::Append,
+        foreground,
+        task_id: task_id.map(|id| JobId::new(id.as_str())),
+        termination,
+        cancel,
+        output,
         output_limit: None,
         liveness: Liveness::ActivityObserved,
+    }
+}
+
+/// 端口终止来源 → 登记簿的停止原因。
+fn stop_cause(origin: CancelOrigin) -> StopCause {
+    match origin {
+        CancelOrigin::Parent | CancelOrigin::User => StopCause::User,
+        CancelOrigin::Shutdown | CancelOrigin::Crash => StopCause::System,
+    }
+}
+
+/// 登记簿的停止原因 → 端口终止来源。
+///
+/// 登记簿只区分“用户发起”与“系统级联”，因此 `System` 归到 [`CancelOrigin::Shutdown`]：
+/// 两者都是宿主收场，取消钩子据此只做收尾、不假装成用户主动终止。
+fn cancel_origin(cause: StopCause) -> CancelOrigin {
+    match cause {
+        StopCause::User => CancelOrigin::User,
+        StopCause::System => CancelOrigin::Shutdown,
     }
 }
 

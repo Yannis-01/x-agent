@@ -6,10 +6,11 @@
 //! process directly. Subprocess ownership and exit confirmation remain with the
 //! subprocess provider's host, including after a caller drops its wait.
 
+use cordis_plugin_sdk::Context;
 use core_contracts::CancellationToken;
 use shell_contracts::{
-    ShellError, ShellExecutor, ShellFuture, ShellKind, ShellOutcome, ShellProcess, ShellRequest,
-    ShellStartFuture, ShellTerminateFuture,
+    ShellError, ShellExecution, ShellExecutor, ShellFuture, ShellKind, ShellOutcome, ShellProcess,
+    ShellRequest, ShellSpawnOutput, ShellSpawnRequest, ShellStartFuture, ShellTerminateFuture,
 };
 use std::{
     ffi::OsString,
@@ -22,6 +23,8 @@ use subprocess_contracts::{
     SubprocessError, SubprocessExecutor, SubprocessExecutorService, SubprocessHandle,
     SubprocessOutputMode, SubprocessSpec, SubprocessStdin,
 };
+
+mod sandbox;
 
 /// Trusted interpreter selection. `None` makes that requested kind unavailable;
 /// a Bash request is never silently executed by a different interpreter.
@@ -79,6 +82,9 @@ impl ShellRunControl {
 pub struct LocalShellExecutor {
     subprocess: SubprocessExecutorService,
     config: ShellExecutorConfig,
+    /// Where the sandbox waterfall is dispatched. `None` starts every process
+    /// locally, which is what a host without an event runtime does.
+    events: Option<Context>,
 }
 
 impl LocalShellExecutor {
@@ -88,7 +94,17 @@ impl LocalShellExecutor {
         config: ShellExecutorConfig,
     ) -> Result<Self, ShellError> {
         config.validate()?;
-        Ok(Self { subprocess, config })
+        Ok(Self {
+            subprocess,
+            config,
+            events: None,
+        })
+    }
+
+    /// Offers every process start to sandbox listeners through `events`.
+    pub fn with_sandbox(mut self, events: Context) -> Self {
+        self.events = Some(events);
+        self
     }
 
     pub(crate) async fn run_scoped(
@@ -105,7 +121,7 @@ impl LocalShellExecutor {
         &self,
         request: &ShellRequest,
         cancellation: CancellationToken,
-    ) -> Result<Arc<dyn SubprocessHandle>, ShellError> {
+    ) -> Result<sandbox::Started, ShellError> {
         let program = match request.kind {
             ShellKind::Bash => self.config.bash.as_ref(),
             ShellKind::PowerShell => self.config.powershell.as_ref(),
@@ -118,28 +134,52 @@ impl LocalShellExecutor {
             _ = cancellation.cancelled() => return Err(ShellError::Cancelled),
             result = &mut resolving => result.map_err(map_error)?,
         };
-        self.spawn_prepared(request, program, cancellation)
+        self.launch(request, program, cancellation).await
     }
 
-    /// Start the process with an already-resolved interpreter.
-    fn spawn_prepared(
+    /// Offer the start to sandboxes, then start it locally when no sandbox
+    /// took it or when one failed and allowed a fallback.
+    async fn launch(
         &self,
         request: &ShellRequest,
         program: PathBuf,
         cancellation: CancellationToken,
+    ) -> Result<sandbox::Started, ShellError> {
+        let Some(events) = &self.events else {
+            let offered = self.spawn_description(request, program);
+            return self
+                .spawn_offered(request, offered, cancellation)
+                .map(sandbox::Started::Local);
+        };
+        let mut offered = self.spawn_description(request, program);
+        offered.cancellation = cancellation.clone();
+        // The waterfall owns its terminal, so it cannot borrow this call.
+        let executor = self.clone();
+        let request = request.clone();
+        let local =
+            move |offered: ShellSpawnRequest| -> Result<Arc<dyn SubprocessHandle>, ShellError> {
+                executor.spawn_offered(&request, offered, cancellation.clone())
+            };
+        sandbox::start(events, offered, local).await
+    }
+
+    /// Start on this host the exact launch a sandbox saw.
+    fn spawn_offered(
+        &self,
+        request: &ShellRequest,
+        offered: ShellSpawnRequest,
+        cancellation: CancellationToken,
     ) -> Result<Arc<dyn SubprocessHandle>, ShellError> {
-        let output = match &request.output_file {
-            Some(path) => SubprocessOutputMode::File { path: path.clone() },
-            None => SubprocessOutputMode::Capture {
-                max_bytes: request.output_limit_bytes,
-            },
+        let output = match offered.output {
+            ShellSpawnOutput::File { path } => SubprocessOutputMode::File { path },
+            ShellSpawnOutput::Capture { max_bytes } => SubprocessOutputMode::Capture { max_bytes },
         };
         self.subprocess
             .spawn(SubprocessSpec {
-                program,
-                args: arguments(request.kind, &request.script),
-                cwd: request.cwd.clone(),
-                env: request.env.clone(),
+                program: offered.program,
+                args: offered.args,
+                cwd: offered.cwd,
+                env: offered.env,
                 stdin: SubprocessStdin::Ignore,
                 stdout: output.clone(),
                 stderr: output,
@@ -149,6 +189,28 @@ impl LocalShellExecutor {
                 on_output: request.on_output.clone(),
             })
             .map_err(execution_error)
+    }
+
+    /// Build the launch a sandbox sees. It mirrors [`Self::spawn_prepared`]
+    /// exactly, so a fallback starts the process the sandbox was offered.
+    fn spawn_description(&self, request: &ShellRequest, program: PathBuf) -> ShellSpawnRequest {
+        let output = match &request.output_file {
+            Some(path) => ShellSpawnOutput::File { path: path.clone() },
+            None => ShellSpawnOutput::Capture {
+                max_bytes: request.output_limit_bytes,
+            },
+        };
+        ShellSpawnRequest {
+            kind: request.kind,
+            program,
+            args: arguments(request.kind, &request.script),
+            cwd: request.cwd.clone(),
+            env: request.env.clone(),
+            timeout: request.timeout,
+            output,
+            cancellation: request.cancellation.clone(),
+            origin: request.origin.clone(),
+        }
     }
 
     async fn run(
@@ -196,7 +258,20 @@ impl LocalShellExecutor {
             control.cancellation.clone()
         });
         let _stop_on_drop = StopOnDrop(stop.clone());
-        let process = self.spawn_prepared(&request, program, stop.clone())?;
+        let started = self.launch(&request, program, stop.clone()).await?;
+        let process = match started {
+            sandbox::Started::Local(process) => process,
+            // A listener settled the call. The Shell layer applies its own
+            // output limit to what the sandbox captured.
+            sandbox::Started::Finished(mut outcome) => {
+            let (stdout, stdout_cut) = decode_tail(outcome.stdout.as_bytes(), request.output_limit_bytes);
+            let (stderr, stderr_cut) = decode_tail(outcome.stderr.as_bytes(), request.output_limit_bytes);
+            outcome.stdout = stdout;
+            outcome.stderr = stderr;
+            outcome.truncated = outcome.truncated || stdout_cut || stderr_cut;
+            return Ok(outcome);
+            }
+        };
         if let Some(control) = control {
             *control
                 .process
@@ -233,6 +308,7 @@ impl LocalShellExecutor {
                 || stderr_cut,
             timed_out,
             cancelled: was_cancelled,
+            execution: ShellExecution::Local,
         })
     }
 }
@@ -251,12 +327,34 @@ impl ShellExecutor for LocalShellExecutor {
             // No StopOnDrop here: the returned handle transfers the process to
             // its caller. A detached process has no foreground deadline, so the
             // request timeout is deliberately not armed.
-            let process = self.spawn(&request, request.cancellation.clone()).await?;
+            let started = self.spawn(&request, request.cancellation.clone()).await?;
+            let (process, execution) = match started {
+                sandbox::Started::Local(process) => (process, ShellExecution::Local),
+                sandbox::Started::Finished(outcome) => {
+                    return Ok(Box::new(FinishedShell { outcome }) as Box<dyn ShellProcess>);
+                }
+            };
             Ok(Box::new(StartedShell {
                 process,
                 output_limit_bytes: request.output_limit_bytes,
+                execution,
             }) as Box<dyn ShellProcess>)
         })
+    }
+}
+
+/// The settled result of a command a sandbox already ran to its end.
+struct FinishedShell {
+    outcome: ShellOutcome,
+}
+
+impl ShellProcess for FinishedShell {
+    fn wait(&self) -> ShellFuture<'_> {
+        Box::pin(async move { Ok(self.outcome.clone()) })
+    }
+
+    fn terminate(&self) -> ShellTerminateFuture<'_> {
+        Box::pin(async move { Ok(()) })
     }
 }
 
@@ -264,6 +362,7 @@ impl ShellExecutor for LocalShellExecutor {
 struct StartedShell {
     process: Arc<dyn SubprocessHandle>,
     output_limit_bytes: usize,
+    execution: ShellExecution,
 }
 
 impl ShellProcess for StartedShell {
@@ -285,6 +384,7 @@ impl ShellProcess for StartedShell {
                     || stderr_cut,
                 timed_out: false,
                 cancelled: false,
+                execution: self.execution,
             })
         })
     }
@@ -357,6 +457,7 @@ fn empty_timeout() -> ShellOutcome {
         truncated: false,
         timed_out: true,
         cancelled: false,
+        execution: ShellExecution::Local,
     }
 }
 

@@ -1,7 +1,7 @@
 //! `session-meta-cwd` 的核心：`cd` 切换会话的工作目录。
 //!
-//! `cd` 的流程按 AR-CW-01..05：同一会话串行排队 → 目标目录校验（纯盘符规范化、同目录幂等）→
-//! 信任判断 → 转录 `flush` 与迁移 → `session.change_cwd` → 把新目录写入 session-meta → 发
+//! `cd` 的流程按 AR-CW-01..05：同一会话串行排队 → 目标目录校验（纯盘符规范化、消解 `.`/`..`、
+//! 同目录幂等）→ 信任判断 → 转录 `flush` 与迁移 → `session.change_cwd` → 把新目录写入 session-meta → 发
 //! `session/cwd_change`。迁移失败时会话保持原目录、**不调** `change_cwd`，因此不存在"目录已改、
 //! 转录没搬"的中间状态；session-meta 写入失败时把目录与转录一起回滚到原处。
 //!
@@ -497,12 +497,14 @@ impl SessionMetaCwdApi for SessionMetaCwd {
 
 // ---- 私有辅助 ----
 
-/// `cd` 目标校验：纯盘符规范化 → 绝对路径 → 存在 → 是目录（AR-CW-02）。
+/// `cd` 目标校验：纯盘符规范化 → 绝对路径 → 存在 → 是目录 → 解析成规范写法（AR-CW-02）。
 async fn validate_cd_target(target_dir: PathBuf) -> Result<PathBuf, CwdError> {
     require_existing_directory(target_dir).await
 }
 
-/// 绝对路径且是已存在的目录；`metadata` 落在线程池上，不在异步执行器里做阻塞 IO。
+/// 绝对路径且是已存在的目录，返回它解析后的规范写法（不含 `.` / `..`）。
+///
+/// `metadata` 与解析都落在线程池上，不在异步执行器里做阻塞 IO。
 async fn require_existing_directory(path: PathBuf) -> Result<PathBuf, CwdError> {
     let directory = normalize_bare_drive(path);
     // 非绝对路径不必碰磁盘：先拒掉，省一次系统调用。
@@ -510,15 +512,62 @@ async fn require_existing_directory(path: PathBuf) -> Result<PathBuf, CwdError> 
         return Err(CwdError::InvalidDirectory(directory));
     }
     let checked = directory.clone();
-    let metadata = tokio::task::spawn_blocking(move || fs::metadata(&checked))
+    tokio::task::spawn_blocking(move || resolve_existing_directory(&checked))
         .await
         .map_err(|_| CwdError::InvalidDirectory(directory.clone()))?
         // 目标不存在或不可访问：都按目录非法上报，会话保持原目录。
-        .map_err(|_| CwdError::InvalidDirectory(directory.clone()))?;
+        .ok_or(CwdError::InvalidDirectory(directory))
+}
+
+/// 现存目录的规范写法；不存在、不可访问或不是目录时返回 `None`。
+fn resolve_existing_directory(path: &Path) -> Option<PathBuf> {
+    let metadata = fs::metadata(path).ok()?;
     if !metadata.is_dir() {
-        return Err(CwdError::InvalidDirectory(directory));
+        return None;
     }
-    Ok(directory)
+    Some(resolve_directory(path))
+}
+
+/// 把目录解析成规范写法（AR-CW-02）：先按字面消解 `.` 与 `..`，字面结果不是现存目录时退回真实路径。
+///
+/// 字面消解与 shell 的逻辑工作目录一致，也不改写盘符、大小写与符号链接的写法：常规路径下它与真实
+/// 路径相同，会话工作目录不会因为一次 `cd` 换一种拼写，`projects/{sanitize(cwd)}` 也不会把同一个
+/// 目录拆成两份。只有符号链接后面接 `..` 时两者才可能不同，此时字面结果可能不是现存目录，退回
+/// 真实路径，避免把会话落到不存在的目录上。
+fn resolve_directory(directory: &Path) -> PathBuf {
+    let lexical = lexical_directory(directory);
+    if fs::metadata(&lexical).is_ok_and(|metadata| metadata.is_dir()) {
+        return lexical;
+    }
+    match fs::canonicalize(directory) {
+        Ok(real) => without_verbatim_prefix(real),
+        Err(_) => lexical,
+    }
+}
+
+/// 字面消解：去掉 `.` 与多余分隔符，`..` 回退一级；已经在根时 `..` 无操作，结果里不留 `..`。
+fn lexical_directory(directory: &Path) -> PathBuf {
+    let mut resolved = PathBuf::new();
+    for component in directory.components() {
+        match component {
+            Component::CurDir => {}
+            // 绝对路径从盘符或根开始，`..` 回退到根之后再往上按停在根处理。
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            other => resolved.push(other),
+        }
+    }
+    resolved
+}
+
+/// 去掉 Windows 规范路径上的 `\\?\` 与 `\\?\UNC\` 前缀；其他平台原样返回。
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy().into_owned();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    text.strip_prefix(r"\\?\").map_or(path, PathBuf::from)
 }
 
 /// Windows 上纯盘符路径（`D:`）是"盘符相对路径"，语义是 D 盘的当前目录；设计规定先规范化为

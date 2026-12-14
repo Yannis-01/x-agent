@@ -18,12 +18,11 @@ use codeagent_plugin_execution_plans::goal::service::GoalServiceHandle;
 use codeagent_plugin_execution_plans::goal::state::GoalStatus;
 use codeagent_plugin_execution_plans::goal::tools::{GET_GOAL_TOOL, UPDATE_GOAL_TOOL};
 use codeagent_plugin_execution_plans::{ExecutionPlansConfig, ExecutionPlansPlugin, Factory};
-use context_management_contracts::DecisionAction;
+use context_management_contracts::QuerySource;
 use context_management_contracts::context::context::events::{
     PreContextDecision, PreContextPayload,
 };
 use context_management_contracts::context::service::context::events::ContextPreContextEvent;
-use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::session::service::{SessionMetaService, SessionService};
 use cordis_plugin_sdk::{
     CallbackError, FiberState, InjectSpec, Listener, Plugin, PluginRunContext, Runtime, Service,
@@ -32,6 +31,7 @@ use core_contracts::ModelRef;
 use core_runtime_services::http_server::HttpServerService;
 use model_access_contracts::LlmRuntimeService;
 use model_access_contracts::inference::ToolSchema;
+use model_selection_contracts::services::ModelSelector;
 use skill_command_contracts::{
     SlashCommandContext, SlashCommandRegistryService, SlashCommandResult,
 };
@@ -103,13 +103,14 @@ fn the_plugin_declares_its_dependencies() {
             evaluator: None,
         })
         .entries();
-    // 七个依赖都在声明里：四个必需的构成 goal 的工作面，三个可选的各自只影响一个入口或一项能力。
+    // 八个依赖都在声明里：四个必需的构成 goal 的工作面，四个可选的各自只影响一个入口或一项能力。
     for name in [
         tool_execution_contracts::ToolRuntimeService::NAME,
         AgentRuntimeService::NAME,
         SessionService::NAME,
         SessionMetaService::NAME,
         LlmRuntimeService::NAME,
+        ModelSelector::NAME,
         HttpServerService::NAME,
         SlashCommandRegistryService::NAME,
     ] {
@@ -298,6 +299,7 @@ async fn the_plugin_registers_the_visibility_listener() {
     ] {
         let payload = PreContextPayload {
             session_id: "s".into(),
+            revision: None,
             model: ModelRef {
                 provider_id: None,
                 model_id: "model-x".into(),
@@ -307,8 +309,8 @@ async fn the_plugin_registers_the_visibility_listener() {
             tools: vec![tool_schema("Read"), tool_schema(GET_GOAL_TOOL)],
         };
         context
-            .waterfall::<ContextPreContextEvent, _, _>(payload, |_| async move {
-                Ok::<_, CallbackError>(passthrough())
+            .waterfall::<ContextPreContextEvent, _, _>(payload, |payload| async move {
+                Ok::<_, CallbackError>(passthrough(payload))
             })
             .await
             .expect("the pre/context event is dispatched");
@@ -676,14 +678,9 @@ fn tool_schema(name: &str) -> ToolSchema {
     }
 }
 
-/// 不带覆盖项的 `Final` 决策：应用之后请求不变。
-fn passthrough() -> PreContextDecision {
-    PreContextDecision {
-        action: DecisionAction::Final,
-        system_message_edits: Vec::new(),
-        additional_attachments: Vec::new(),
-        tools_override: None,
-    }
+/// 链尾放行：把（可能被 mapper 改写后的）载荷原样交回。
+fn passthrough(payload: PreContextPayload) -> PreContextDecision {
+    PreContextDecision::Continue(payload)
 }
 
 /// 一个只有 token 数的 Turn 用量。

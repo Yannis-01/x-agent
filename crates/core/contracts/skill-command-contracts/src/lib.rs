@@ -21,3 +21,20 @@ pub use extensions::*;
 pub use extensions_services::*;
 pub use slash_command::*;
 pub use slash_command_services::*;
+
+/// 命令定义的钩子接入点：挂点两侧的类型，以及把钩子返回的清单解释成修改的规则。
+pub mod command_hooks;
+
+/// 技能和命令的文件头里的钩子：整理成登记，并登记到加载它的会话上。
+pub mod frontmatter_hooks;
+
+/// 技能和命令正文里的内联命令：找出命令、执行并替换为输出。
+pub mod inline_shell;
+
+/// 技能和命令执行期间对模型的工具限制，对应文件头的 `disallowed-tools`。
+pub mod tool_policy;
+
+pub use command_hooks::*;
+pub use frontmatter_hooks::*;
+pub use inline_shell::*;
+pub use tool_policy::*;

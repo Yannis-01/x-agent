@@ -33,9 +33,13 @@ codeagent
 
 原交互入口的 `~/.cac` 数据不自动迁移或删除。要继续使用该目录，可将 `CODEAGENT3_CONFIG_DIR` 设为其绝对路径；CLI 与 SDK 须选择同一个目录。
 
+只想更换用户 `settings.json` 的位置时，在启动 Core 前将 `CODEAGENT3_SETTINGS_DIR` 设为绝对目录。例如 `$env:CODEAGENT3_SETTINGS_DIR = 'D:\profiles\work'` 会让 Core 读写并监听 `D:\profiles\work\settings.json`。变量未设置或为空时沿用 `CODEAGENT3_CONFIG_DIR` 或默认的 `~/.cac`。这一覆盖不移动 `settings.local.json`、Schema 和运行数据。已有常驻 Core 继续使用启动时的目录，切换目录需要重启对应宿主。启动隔离测试前请清除继承的 `CODEAGENT3_SETTINGS_DIR` 或将其指向测试目录。
+
 `codeagent --standalone [TUI 参数]` 保留私有 Core，模式选项必须放在 TUI 参数之前，入口会消费该选项。私有 Core 随 TUI 退出。相同数据目录不能同时由共享和私有 Core 写入；并行运行时为 standalone 配置独立目录。显式 `--server-url`、`CODEAGENT_SERVER_URL` 和 TUI 的 `--binary` 继续走对应接入，不与 `--standalone` 混用。SDK 的 `CODEAGENT_BINARY_PATH` 不会让产品默认入口退回私有模式；产品入口使用正在执行的 Core 程序发现或启动宿主。
 
-无头 `-p` 和离线认证 CLI 仍独立装配 Core，需要独占数据目录。已有共享宿主时，无头命令使用独立目录；认证通过 TUI/SDK 操作，或先停止宿主再执行离线命令。这些入口后续接入共享宿主由 Core CLI 负责人处理。
+无头 `-p` 和离线认证 CLI 独立装配 Core，需要独占数据目录。已有共享宿主时，无头命令使用独立目录，认证通过 TUI/SDK 操作，或先停止宿主再执行离线命令。
+
+传入 `--settings` 或 `--setting-sources` 时，本地交互与无头命令自动使用独立的私有 Core 和会话目录，不占用常驻服务的实例锁。详见[本次启动的设置](cli-framework.md#本次启动的设置)。
 
 ### 客户端边界与责任
 
@@ -92,8 +96,10 @@ Git Bash 终端使用 `./dev`，PowerShell 终端使用 `./dev.cmd`。
 ./dev          # 离线增量构建，然后启动本机服务
 ./dev token    # 显示客户端使用的访问令牌
 ./dev build    # 只构建，不启动
-./dev online   # 新增依赖后，允许从 RsProxy 下载并启动
+./dev online   # 允许联网补齐依赖并启动
 ```
+
+`./dev` 和 `cargo dev` 都使用仓库 [`.cargo/config.toml`](../.cargo/config.toml) 中的阿里云镜像。首次切换镜像或更换 `CARGO_HOME` 后，在同一开发终端运行 `cargo fetch --locked` 补齐缓存，即可继续使用 `./dev` 和 `./dev build` 离线构建。
 
 服务在终端前台运行，按 Ctrl+C 停止。更改 Rust 源码后，停止服务，再执行 `./dev`；不会自动热更新。
 没有修改时复用构建结果，已有依赖从 Cargo 缓存读取。保留 `target/`，不要为了普通重启执行 `cargo clean`。

@@ -2,7 +2,7 @@
 
 `otel_telemetry` 默认关闭。开启后，Core 通过 OTLP/HTTP 将 Agent 执行链路以 Protobuf 格式发送到指定接收端。插件的端点和请求头独立于宿主日志、指标及其他 OTLP 配置。
 
-宿主只调用 `mount_optional(runtime, codeagent_plugin_otel_telemetry::Factory.registration()).await`。插件工厂读取并校验配置，关闭或配置无效时返回 `None`。此时不创建 Fiber、监听器、队列、客户端或后台任务，健康统计也不会多出一个空实例。启用且配置有效时，宿主通过 `BuiltinRuntime.mount` 和 Cordis Loader 挂载插件。
+正常装配时，宿主在环境服务就绪后、Agent 运行时启动前调用 `mount_optional(runtime, codeagent_plugin_otel_telemetry::Factory.registration()).await`。插件工厂通过[环境服务](../../infrastructure/environment-management/README.md)读取本插件声明的六项配置并校验。关闭、读取失败或配置无效时返回 `None`，不创建遥测 Fiber、监听器、队列、客户端或后台任务。启用且配置有效时，宿主通过 `BuiltinRuntime.mount` 和 Cordis Loader 挂载插件。只读维护模式不挂载此插件。
 
 ## 连接接收端
 

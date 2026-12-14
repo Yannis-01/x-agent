@@ -40,8 +40,10 @@ use core_contracts::{ModelRouteScope, SessionId};
 use core_runtime_services::event_scopes::{EventScopeRegistry, EventScopesService};
 use core_runtime_services::http_server::HttpServerService;
 use core_runtime_services::llm::SessionModelRoutes;
+use core_runtime_services::public_events::PublicEventMappingService;
 use model_access_contracts::inference::CoreError;
 
+mod public_events;
 #[path = "session_http.rs"]
 mod session_http;
 
@@ -131,6 +133,15 @@ impl Service for SessionDirectoryLookup {
 }
 
 impl SessionDirectoryLookup {
+    /// 仅供同一插件包内的 worktree 生命周期使用，不执行普通 `cd` 的项目数据迁移。
+    pub(crate) fn change_worktree_cwd(
+        &self,
+        session_id: &SessionId,
+        target_dir: std::path::PathBuf,
+    ) -> Result<std::path::PathBuf, SessionError> {
+        self.0.change_worktree_cwd(session_id, target_dir)
+    }
+
     /// 核对规范化目录是否为任一已打开会话的当前目录。
     pub fn contains(
         &self,
@@ -162,6 +173,7 @@ impl Plugin for SessionPlugin {
             .optional::<SettingsProvider>()
             .optional::<HttpServerService>()
             .optional::<EventScopesService>()
+            .optional::<PublicEventMappingService>()
             .optional::<SqliteStore>()
     }
 
@@ -198,8 +210,8 @@ impl Plugin for SessionPlugin {
                 ));
             }
         };
-        let mut session = Session::new(
-            transcript,
+        let session = Session::new(
+            Arc::clone(&transcript),
             meta,
             Arc::new(CordisEventSink {
                 ctx: ctx.context().clone(),
@@ -210,9 +222,6 @@ impl Plugin for SessionPlugin {
             }),
             config.clone(),
         );
-        if let Some(settings) = settings.clone() {
-            session = session.with_settings(settings);
-        }
 
         ctx.provide(Arc::new(SessionDirectoryLookup(session.clone())))?;
         let route_sessions = session.clone();
@@ -228,6 +237,11 @@ impl Plugin for SessionPlugin {
         let sessions = Arc::new(SessionService {
             api: Box::new(session),
         });
+        // 传输适配器在场时先登记本插件会话与上下文事件的公开投影，再开放会话入口；
+        // 适配器缺席不影响会话服务。
+        if let Ok(registry) = ctx.service_snapshot::<PublicEventMappingService>() {
+            public_events::register(&ctx, &registry)?;
+        }
         // HTTP 服务可选：没有它时插件只提供会话服务。
         if let Ok(http) = ctx.service_snapshot::<HttpServerService>() {
             let registrar = http.registrar_for(&ctx)?;
@@ -236,6 +250,7 @@ impl Plugin for SessionPlugin {
                 &ctx,
                 &registrar,
                 Arc::clone(&sessions),
+                Arc::clone(&transcript),
                 settings,
                 ctx.context().root(),
             )?;

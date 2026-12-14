@@ -29,7 +29,8 @@ use codeagent_plugin_session_management::codeagent::transcript::entry_value;
 use context_management_contracts::BoxFuture;
 use context_management_contracts::context::context_token_meter::PermissionMode;
 use context_management_contracts::session::session::{
-    CreateSessionParams, SessionApi, SessionError, SessionHandle, SessionRestoreSource,
+    CreateSessionParams, SessionApi, SessionCloseReason, SessionError, SessionHandle,
+    SessionRestoreSource,
 };
 use context_management_contracts::session::{
     AppendMessageError, CloseReport, ConversationMessage, CrossProjectResumeResult,
@@ -243,7 +244,7 @@ async fn create_session_registers_synchronously_and_writes_the_init_entry() {
     );
     assert_eq!(
         handle.context.workspace.cwd.as_deref(),
-        Some(std::env::current_dir().unwrap().as_path())
+        Some(plain_canonical(&std::env::current_dir().unwrap()).as_path())
     );
     assert!(handle.context.workspace.id.is_none());
     assert!(handle.generation > 0);
@@ -287,10 +288,13 @@ async fn create_session_uses_supplied_identity_cwd_and_parent() {
     assert_eq!(handle.context.session_id.as_str(), "abc");
     assert_eq!(
         handle.context.workspace.cwd.as_deref(),
-        Some(work.as_path())
+        Some(plain_canonical(&work).as_path())
     );
-    assert_eq!(handle.context.original_cwd, work);
-    assert_eq!(h.session.get_create_cwd(&"abc".into()).unwrap(), work);
+    assert_eq!(handle.context.original_cwd, plain_canonical(&work));
+    assert_eq!(
+        h.session.get_create_cwd(&"abc".into()).unwrap(),
+        plain_canonical(&work)
+    );
     assert_eq!(
         handle
             .context
@@ -302,19 +306,31 @@ async fn create_session_uses_supplied_identity_cwd_and_parent() {
     // 新建会话的项目目录由创建目录推导：数据目录是它下面的会话目录。
     assert_eq!(
         handle.context.session_project_dir,
-        h._dir.path().join("projects").join(sanitize_path(&work))
+        h._dir
+            .path()
+            .join("projects")
+            .join(sanitize_path(&plain_canonical(&work)))
     );
     assert_eq!(
         h.session.get_session_data_dir(&"abc".into()).unwrap(),
         h._dir
             .path()
             .join("projects")
-            .join(sanitize_path(&work))
+            .join(sanitize_path(&plain_canonical(&work)))
             .join("abc")
     );
     assert_eq!(
         h.backend.entries(&"abc".into())[0]["permissionMode"],
         "plan"
+    );
+    assert!(
+        matches!(
+            h.sink.events.lock().unwrap().as_slice(),
+            [RecordedEvent::Created(payload)]
+                if payload.params.get("permission_mode").and_then(Value::as_str)
+                    == Some("plan")
+        ),
+        "typed permission mode is also published to session/created listeners"
     );
     assert_eq!(h.backend.entries(&"abc".into())[0]["parentSessionId"], "p");
     assert_eq!(h.backend.entries(&"abc".into())[0]["parentType"], "parent");
@@ -340,7 +356,7 @@ async fn session_data_dir_is_the_session_directory_under_the_current_project() {
         h._dir
             .path()
             .join("projects")
-            .join(sanitize_path(&work))
+            .join(sanitize_path(&plain_canonical(&work)))
             .join("abc")
     );
     let next = h._dir.path().join("next");
@@ -354,7 +370,10 @@ async fn session_data_dir_is_the_session_directory_under_the_current_project() {
             .join(sanitize_path(&next))
             .join("abc")
     );
-    assert_eq!(h.session.get_create_cwd(&"abc".into()).unwrap(), work);
+    assert_eq!(
+        h.session.get_create_cwd(&"abc".into()).unwrap(),
+        plain_canonical(&work)
+    );
     assert!(matches!(
         h.session.get_session_data_dir(&"ghost".into()),
         Err(SessionError::NotFound)
@@ -982,10 +1001,10 @@ async fn replace_writes_a_single_op_and_keeps_uuids_stable() {
     assert_eq!(view.messages[2].head().uuid, d_uuid);
     let disk = h.backend.entries(&sid);
     assert_eq!(disk.len(), 6); // init, a, b, c, d, op
-    assert_eq!(disk[5]["op"]["kind"], "replace");
-    assert_eq!(disk[5]["op"]["from"], disk[2]["uuid"]);
-    assert_eq!(disk[5]["op"]["to"], disk[3]["uuid"]);
-    let with = disk[5]["op"]["with"].as_array().unwrap();
+    assert_eq!(disk[5]["subtype"], "replace");
+    assert_eq!(disk[5]["from"], disk[2]["uuid"]);
+    assert_eq!(disk[5]["to"], disk[3]["uuid"]);
+    let with = disk[5]["with"].as_array().unwrap();
     assert_eq!(with.len(), 1);
     assert_eq!(with[0]["message"]["content"][0]["text"], "x");
 }
@@ -1128,8 +1147,8 @@ async fn rewind_removes_the_anchor_and_everything_after() {
     // v2：回退只多一条 op 条目，盘上内容条目原样保留。
     let disk = h.backend.entries(&sid);
     assert_eq!(disk.len(), 5); // init, a, b, c, op
-    assert_eq!(disk[4]["op"]["kind"], "rewind");
-    assert_eq!(disk[4]["op"]["anchor"], disk[3]["uuid"]);
+    assert_eq!(disk[4]["subtype"], "rewind");
+    assert_eq!(disk[4]["anchor"], disk[3]["uuid"]);
     h.session
         .rewind_message(&sid, MessageId("a".into()), None)
         .await
@@ -1145,8 +1164,8 @@ async fn rewind_removes_the_anchor_and_everything_after() {
     let disk = h.backend.entries(&sid);
     assert_eq!(disk[0]["subtype"], "init");
     assert_eq!(disk.len(), 6);
-    assert_eq!(disk[5]["op"]["kind"], "rewind");
-    assert_eq!(disk[5]["op"]["anchor"], disk[1]["uuid"]);
+    assert_eq!(disk[5]["subtype"], "rewind");
+    assert_eq!(disk[5]["anchor"], disk[1]["uuid"]);
 }
 
 /// 一次模型回复的每个内容块各写一行、共用同一个消息标识：按标识删除这一条消息时，它的每一行
@@ -1351,10 +1370,10 @@ async fn edits_at_the_first_message_anchor_on_the_init_entry_and_report_receipts
     // 盘上：init, a, b, c, op；op 的区间就是 a 自己。
     let disk = h.backend.entries(&sid);
     assert_eq!(disk.len(), 5);
-    assert_eq!(disk[4]["op"]["kind"], "replace");
-    assert_eq!(disk[4]["op"]["from"], disk[1]["uuid"]);
-    assert_eq!(disk[4]["op"]["to"], disk[1]["uuid"]);
-    assert_eq!(disk[4]["op"]["with"][0]["uuid"], receipt.uuid);
+    assert_eq!(disk[4]["subtype"], "replace");
+    assert_eq!(disk[4]["from"], disk[1]["uuid"]);
+    assert_eq!(disk[4]["to"], disk[1]["uuid"]);
+    assert_eq!(disk[4]["with"][0]["uuid"], receipt.uuid);
     // 指定当前修订读到的快照与最新视图一致；编辑前的修订 3 仍是重写前的样子。
     assert_eq!(
         uuids_of(
@@ -1383,8 +1402,8 @@ async fn edits_at_the_first_message_anchor_on_the_init_entry_and_report_receipts
     assert_eq!(receipt.receipt_id, "s:5");
     let disk = h.backend.entries(&sid);
     assert_eq!(disk.len(), 6);
-    assert_eq!(disk[5]["op"]["kind"], "delete");
-    assert_eq!(disk[5]["op"]["from"], disk[4]["op"]["with"][0]["uuid"]);
+    assert_eq!(disk[5]["subtype"], "delete");
+    assert_eq!(disk[5]["from"], disk[4]["with"][0]["uuid"]);
     assert_eq!(receipt.uuid, disk[5]["uuid"]);
 
     // 在首条 b 之前插入 z：只追加一条 insert op，锚点是 b。
@@ -1404,8 +1423,8 @@ async fn edits_at_the_first_message_anchor_on_the_init_entry_and_report_receipts
     assert_eq!(receipt.uuid, view.messages[0].head().uuid);
     let disk = h.backend.entries(&sid);
     assert_eq!(disk.len(), 7);
-    assert_eq!(disk[6]["op"]["kind"], "insert");
-    assert_eq!(disk[6]["op"]["anchor"], b_uuid);
+    assert_eq!(disk[6]["subtype"], "insert");
+    assert_eq!(disk[6]["anchor"], b_uuid);
 
     // 回退末条 c：只追加一条 rewind op，锚点是 c；回执取 op 条目的 uuid。
     let receipt = h
@@ -1420,8 +1439,8 @@ async fn edits_at_the_first_message_anchor_on_the_init_entry_and_report_receipts
     assert_eq!(receipt.receipt_id, "s:7");
     let disk = h.backend.entries(&sid);
     assert_eq!(disk.len(), 8);
-    assert_eq!(disk[7]["op"]["kind"], "rewind");
-    assert_eq!(disk[7]["op"]["anchor"], c_uuid);
+    assert_eq!(disk[7]["subtype"], "rewind");
+    assert_eq!(disk[7]["anchor"], c_uuid);
     assert_eq!(disk[7]["uuid"], receipt.uuid);
 }
 
@@ -1457,8 +1476,8 @@ async fn first_message_edits_keep_the_init_entry_reachable_across_reopen() {
     let disk = h.backend.entries(&sid);
     assert_eq!(disk.len(), 5); // init, a, b, replace, delete
     assert_eq!(disk[0]["subtype"], "init");
-    assert_eq!(disk[3]["op"]["kind"], "replace");
-    assert_eq!(disk[4]["op"]["kind"], "delete");
+    assert_eq!(disk[3]["subtype"], "replace");
+    assert_eq!(disk[4]["subtype"], "delete");
     // 销毁后重新打开：init 仍可达，工作目录与父会话从 init 恢复，而不是退回条目级 cwd。
     h.session
         .create_session(CreateSessionParams {
@@ -1475,9 +1494,9 @@ async fn first_message_edits_keep_the_init_entry_reachable_across_reopen() {
     let handle = h.session.open_session(&sid, None, None).await.unwrap();
     assert_eq!(
         handle.context.workspace.cwd.as_deref(),
-        Some(work.as_path())
+        Some(plain_canonical(&work).as_path())
     );
-    assert_eq!(handle.context.original_cwd, work);
+    assert_eq!(handle.context.original_cwd, plain_canonical(&work));
     assert_eq!(
         handle
             .context
@@ -1497,8 +1516,8 @@ async fn first_message_edits_keep_the_init_entry_reachable_across_reopen() {
         .unwrap();
     let disk = h.backend.entries(&sid);
     assert_eq!(disk.len(), 6); // + rewind
-    assert_eq!(disk[5]["op"]["kind"], "rewind");
-    assert_eq!(disk[5]["op"]["anchor"], disk[2]["uuid"]);
+    assert_eq!(disk[5]["subtype"], "rewind");
+    assert_eq!(disk[5]["anchor"], disk[2]["uuid"]);
 }
 
 #[tokio::test]
@@ -1521,8 +1540,8 @@ async fn first_message_edits_without_an_init_entry_start_a_new_chain() {
     h.session.rewind_message(&sid, first, None).await.unwrap();
     let disk = h.backend.entries(&sid);
     assert_eq!(disk.len(), 3);
-    assert_eq!(disk[2]["op"]["kind"], "rewind");
-    assert_eq!(disk[2]["op"]["anchor"], "u1");
+    assert_eq!(disk[2]["subtype"], "rewind");
+    assert_eq!(disk[2]["anchor"], "u1");
     assert!(
         h.session
             .get_session_messages(&sid, None)
@@ -1962,6 +1981,141 @@ async fn repeated_closes_dispose_once() {
     assert_eq!(h.backend.flushed(), std::slice::from_ref(&sid));
 }
 
+/// 以给定 ID 创建挂在 `parent` 下的子代理会话。
+async fn create_child(h: &Harness, id: &str, parent: &SessionId) -> SessionId {
+    h.session
+        .create_session(CreateSessionParams {
+            session_id: Some(SessionId::from(id)),
+            parent_session_id: Some(parent.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .context
+        .session_id
+}
+
+/// 录下来的 `session/next/closed` 事件顺序与原因。
+fn closed_events(h: &Harness) -> Vec<(SessionId, SessionCloseReason)> {
+    h.sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            RecordedEvent::Closed(payload) => Some((payload.session_id.clone(), payload.reason)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 关闭父会话连带关闭全部下级：先更深的下级、再直接下级、最后是父会话，无关会话不受影响。
+#[tokio::test]
+async fn closing_a_session_also_closes_its_descendants() {
+    let h = harness();
+    let parent = create(&h, Some("parent")).await.context.session_id;
+    let child = create_child(&h, "child", &parent).await;
+    let grandchild = create_child(&h, "grandchild", &child).await;
+    let unrelated = create(&h, Some("unrelated")).await.context.session_id;
+
+    assert!(
+        h.session
+            .close_session(&parent, None)
+            .await
+            .unwrap()
+            .disposed
+    );
+    // 三个会话都撤出注册表，只剩无关的那个。
+    assert_eq!(h.session.active_session_count(), 1);
+    assert_eq!(
+        closed_events(&h)
+            .into_iter()
+            .map(|(session_id, _)| session_id)
+            .collect::<Vec<_>>(),
+        vec![grandchild, child, parent]
+    );
+    // 无关会话仍可读到自己的消息视图（没有被连带销毁）。
+    append(&h, &unrelated, "a").await;
+}
+
+/// 下级沿用父会话的关闭原因：不另造「父会话关闭」这类原因。
+#[tokio::test]
+async fn descendants_close_with_the_parents_reason() {
+    let h = harness();
+    let parent = create(&h, Some("parent")).await.context.session_id;
+    let child = create_child(&h, "child", &parent).await;
+
+    h.session
+        .close_session(&parent, Some(SessionCloseReason::Switch))
+        .await
+        .unwrap();
+    assert_eq!(
+        closed_events(&h),
+        vec![
+            (child, SessionCloseReason::Switch),
+            (parent, SessionCloseReason::Switch)
+        ]
+    );
+}
+
+/// 重复关闭不重复销毁下级：第二次关闭不重发 `closed`，也不重复 flush 下级的转录。
+#[tokio::test]
+async fn closing_twice_does_not_redeliver_child_closes() {
+    let h = harness();
+    let parent = create(&h, Some("parent")).await.context.session_id;
+    let child = create_child(&h, "child", &parent).await;
+
+    assert!(
+        h.session
+            .close_session(&parent, None)
+            .await
+            .unwrap()
+            .disposed
+    );
+    let flushed = h.backend.flushed();
+    assert_eq!(
+        flushed,
+        vec![child, parent.clone()],
+        "子会话先 flush，父会话最后"
+    );
+    let events = closed_events(&h).len();
+
+    // 已经关闭完成的会话再关闭一次：按未登记处理（与变更前一致），不重发 closed、不重复 flush。
+    assert!(matches!(
+        h.session.close_session(&parent, None).await,
+        Err(SessionError::NotFound)
+    ));
+    assert_eq!(closed_events(&h).len(), events);
+    assert_eq!(h.backend.flushed(), flushed);
+}
+
+/// 切换场景（`dispose_session_id`）同样连带关闭旧会话的下级。
+#[tokio::test]
+async fn switching_away_closes_the_previous_session_and_its_children() {
+    let h = harness();
+    let previous = create(&h, Some("previous")).await.context.session_id;
+    let child = create_child(&h, "child", &previous).await;
+
+    let next = h
+        .session
+        .create_session(CreateSessionParams {
+            session_id: Some(SessionId::from("next")),
+            dispose_session_id: Some(previous.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(next.context.session_id.as_str(), "next");
+    assert_eq!(h.session.active_session_count(), 1);
+    assert_eq!(
+        closed_events(&h)
+            .into_iter()
+            .map(|(session_id, _)| session_id)
+            .collect::<Vec<_>>(),
+        vec![child, previous]
+    );
+}
+
 #[tokio::test]
 async fn open_session_after_close_restores_the_edited_view() {
     let h = harness();
@@ -1991,7 +2145,7 @@ async fn open_session_after_close_restores_the_edited_view() {
     let handle = h.session.open_session(&sid, None, None).await.unwrap();
     assert_eq!(
         handle.context.workspace.cwd.as_deref(),
-        Some(std::env::current_dir().unwrap().as_path())
+        Some(plain_canonical(&std::env::current_dir().unwrap()).as_path())
     );
     let view = h.session.get_session_messages(&sid, None).unwrap();
     assert_eq!(ids_of(&view), ["a", "x", "d"]);
@@ -2033,8 +2187,8 @@ async fn reset_messages_clears_the_view_and_keeps_identity() {
     // 只追加一条无锚点的 rewind op：init 与内容条目原样留在盘上。
     let disk = h.backend.entries(&sid);
     assert_eq!(disk.len(), 4); // init, a, b, op
-    assert_eq!(disk[3]["op"]["kind"], "rewind");
-    assert!(disk[3]["op"].get("anchor").is_none());
+    assert_eq!(disk[3]["subtype"], "rewind");
+    assert!(disk[3].get("anchor").is_none());
     assert_eq!(
         h.session.get_session_messages(&sid, None).unwrap().revision,
         revision_id(3)
@@ -2084,8 +2238,8 @@ async fn reset_messages_without_an_init_entry_still_clears_the_view() {
     // 只追加一条无锚点的 rewind op。
     let disk = h.backend.entries(&sid);
     assert_eq!(disk.len(), 3);
-    assert_eq!(disk[2]["op"]["kind"], "rewind");
-    assert!(disk[2]["op"].get("anchor").is_none());
+    assert_eq!(disk[2]["subtype"], "rewind");
+    assert!(disk[2].get("anchor").is_none());
 }
 
 #[tokio::test]
@@ -2119,7 +2273,7 @@ async fn reset_messages_reports_the_session_and_the_time_of_the_boundary() {
     // updated 与清空操作的写入戳出自同一次时钟读数。
     let disk = h.backend.entries(&sid);
     let clear = disk.last().unwrap();
-    assert_eq!(clear["op"]["kind"], "rewind");
+    assert_eq!(clear["subtype"], "rewind");
     assert_eq!(clear["timestamp"], iso_from_ms(updated));
 }
 
@@ -3582,6 +3736,175 @@ async fn a_non_persistent_message_stays_out_of_the_transcript() {
     assert_eq!(ids_of(&view), ["a"]);
 }
 
+/// 追加一条 `is_persist` 可指定的 user 消息，返回回执。
+async fn append_with_persist(
+    h: &Harness,
+    sid: &SessionId,
+    id: &str,
+    is_persist: bool,
+) -> AppendReceipt {
+    let mut message = user_message(id, id);
+    message.head_mut().is_persist = is_persist;
+    h.session.append_message(sid, message, None).await.unwrap()
+}
+
+#[tokio::test]
+async fn delete_persists_only_the_range_between_persistent_messages() {
+    let h = harness();
+    let created = create(&h, Some("s")).await;
+    let sid = created.context.session_id;
+    append(&h, &sid, "a").await;
+    append_with_persist(&h, &sid, "b", false).await;
+    append(&h, &sid, "c").await;
+    h.session
+        .delete_message(
+            &sid,
+            MessageRange {
+                start: MessageId("a".into()),
+                end: MessageId("c".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    // 内存里三条都被删掉。
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert!(ids_of(&view).is_empty());
+    // 落盘的操作条目只覆盖持久化的 a 与 c：b 不在转录里。
+    let disk = h.backend.entries(&sid);
+    assert_eq!(disk.len(), 4); // init, a, c, op
+    assert_eq!(disk[3]["type"], "operation");
+    assert_eq!(disk[3]["subtype"], "delete");
+    assert_eq!(disk[3]["from"], disk[1]["uuid"]);
+    assert_eq!(disk[3]["to"], disk[2]["uuid"]);
+    // 重开后按持久化区间重放，视图同样为空。
+    h.session.close_session(&sid, None).await.unwrap();
+    h.session.open_session(&sid, None, None).await.unwrap();
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert!(ids_of(&view).is_empty());
+}
+
+#[tokio::test]
+async fn replace_narrows_its_persisted_range_to_persistent_messages() {
+    let h = harness();
+    let created = create(&h, Some("s")).await;
+    let sid = created.context.session_id;
+    append_with_persist(&h, &sid, "a", false).await;
+    append(&h, &sid, "b").await;
+    append(&h, &sid, "c").await;
+    append_with_persist(&h, &sid, "d", false).await;
+    h.session
+        .replace_message(
+            &sid,
+            MessageRange {
+                start: MessageId("a".into()),
+                end: MessageId("d".into()),
+            },
+            vec![user_message("x", "x")],
+            None,
+        )
+        .await
+        .unwrap();
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&view), ["x"]);
+    // 替换区间收拢到 b 与 c；a、d 不持久化，不在转录里。
+    let disk = h.backend.entries(&sid);
+    assert_eq!(disk.len(), 4); // init, b, c, op
+    assert_eq!(disk[3]["subtype"], "replace");
+    assert_eq!(disk[3]["from"], disk[1]["uuid"]);
+    assert_eq!(disk[3]["to"], disk[2]["uuid"]);
+    assert_eq!(disk[3]["with"].as_array().unwrap().len(), 1);
+    // 重开后同一份视图：b、c 被替换成 x。
+    h.session.close_session(&sid, None).await.unwrap();
+    h.session.open_session(&sid, None, None).await.unwrap();
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&view), ["x"]);
+}
+
+#[tokio::test]
+async fn replace_without_a_persisted_range_still_persists_its_new_messages() {
+    let h = harness();
+    let created = create(&h, Some("s")).await;
+    let sid = created.context.session_id;
+    append_with_persist(&h, &sid, "a", false).await;
+    append_with_persist(&h, &sid, "b", false).await;
+    h.session
+        .replace_message(
+            &sid,
+            MessageRange {
+                start: MessageId("a".into()),
+                end: MessageId("b".into()),
+            },
+            vec![user_message("x", "x")],
+            None,
+        )
+        .await
+        .unwrap();
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&view), ["x"]);
+    // 区间内没有持久化消息，新消息以 `insert` 落盘。
+    let disk = h.backend.entries(&sid);
+    assert_eq!(disk.len(), 2); // init, op
+    assert_eq!(disk[1]["subtype"], "insert");
+    assert!(disk[1].get("from").is_none());
+    assert_eq!(disk[1]["with"].as_array().unwrap().len(), 1);
+    // 重开后视图仍是 x。
+    h.session.close_session(&sid, None).await.unwrap();
+    h.session.open_session(&sid, None, None).await.unwrap();
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&view), ["x"]);
+}
+
+#[tokio::test]
+async fn operations_over_only_non_persistent_messages_are_not_persisted() {
+    let h = harness();
+    let created = create(&h, Some("s")).await;
+    let sid = created.context.session_id;
+    append_with_persist(&h, &sid, "a", false).await;
+    h.session
+        .delete_message(&sid, single("a"), None)
+        .await
+        .unwrap();
+    // 内存视图已清空，但没有任何持久化内容需要落盘。
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert!(ids_of(&view).is_empty());
+    let disk = h.backend.entries(&sid);
+    assert_eq!(disk.len(), 1); // 只有 init
+    // 重开后视图自然是空的。
+    h.session.close_session(&sid, None).await.unwrap();
+    h.session.open_session(&sid, None, None).await.unwrap();
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert!(ids_of(&view).is_empty());
+}
+
+#[tokio::test]
+async fn rewind_persists_the_nearest_persistent_anchor() {
+    let h = harness();
+    let created = create(&h, Some("s")).await;
+    let sid = created.context.session_id;
+    append(&h, &sid, "a").await;
+    append_with_persist(&h, &sid, "b", false).await;
+    append(&h, &sid, "c").await;
+    // 回退到 b：内存里移除 b、c，保留 a。
+    h.session
+        .rewind_message(&sid, MessageId("b".into()), None)
+        .await
+        .unwrap();
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&view), ["a"]);
+    // 落盘锚点取 b 之后最近的一条持久化消息 c。
+    let disk = h.backend.entries(&sid);
+    assert_eq!(disk.len(), 4); // init, a, c, op
+    assert_eq!(disk[3]["type"], "operation");
+    assert_eq!(disk[3]["subtype"], "rewind");
+    assert_eq!(disk[3]["anchor"], disk[2]["uuid"]);
+    // 重开后视图仍是 a。
+    h.session.close_session(&sid, None).await.unwrap();
+    h.session.open_session(&sid, None, None).await.unwrap();
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&view), ["a"]);
+}
+
 #[tokio::test]
 async fn a_muted_message_does_not_emit_message_created() {
     let h = harness();
@@ -3844,5 +4167,144 @@ async fn open_session_without_the_parent_assertion_still_locates_the_child() {
     assert_eq!(
         ids_of(&h.session.get_session_messages(&child, None).unwrap()),
         ["msg-1"]
+    );
+}
+
+/// 用同一份内存转录后端重建一个 `Session`：`open_session` 会重放转录条目。
+fn reopen(h: &Harness) -> Session {
+    let transcript = transcript_service(&h.backend);
+    Session::new(
+        transcript,
+        meta_service().0,
+        Arc::new(h.sink.clone()),
+        test_config(h._dir.path()),
+    )
+    .with_clock(counting_clock())
+    .with_random(counting_random())
+}
+
+/// 视图投影（替换后的消息全部非持久化）只改内存视图：不写操作条目，重放后得到原文。
+///
+/// 否则重放会把被替换的区间从可见历史里删掉——这正是 history-prune 需要的语义。
+#[tokio::test]
+async fn replace_with_view_only_messages_writes_no_op_and_replays_originals() {
+    let h = harness();
+    let sid = create(&h, Some("s")).await.context.session_id;
+    for id in ["a", "b", "c"] {
+        append(&h, &sid, id).await;
+    }
+    let original = h.session.get_session_messages(&sid, None).unwrap();
+    let b_id = MessageId("b".into());
+    let mut copy = original.messages[1].clone();
+    copy.head_mut().is_persist = false;
+    copy.head_mut().is_mute = true;
+
+    h.session
+        .replace_message(
+            &sid,
+            MessageRange {
+                start: b_id.clone(),
+                end: b_id,
+            },
+            vec![copy],
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 内存视图：b 被换成非持久化副本，其余消息不动。
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&view), ["a", "b", "c"]);
+    assert!(!view.messages[1].head().is_persist);
+    assert!(view.messages[1].head().is_mute);
+
+    // 转录里没有操作条目：视图投影不落盘。
+    let disk = h.backend.entries(&sid);
+    assert!(
+        disk.iter()
+            .all(|entry| entry.get("subtype").and_then(Value::as_str) != Some("replace")),
+        "视图投影不能写操作条目"
+    );
+
+    // 重启（重放转录）后得到原文，投影副本不落盘。
+    let restored = reopen(&h);
+    restored.open_session(&sid, None, None).await.unwrap();
+    let replayed = restored.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&replayed), ["a", "b", "c"]);
+    assert!(replayed.messages[1].head().is_persist);
+    let text_of = |message: &Message| {
+        message
+            .conversation()
+            .unwrap()
+            .content
+            .iter()
+            .find_map(|block| match block {
+                MessageBlock::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .expect("text block")
+    };
+    assert_eq!(
+        text_of(&replayed.messages[1]),
+        text_of(&original.messages[1])
+    );
+}
+
+/// 视图投影副本带着原条目 uuid：删除它必须真正删掉持久化原文，而不是跳过后留下可重放的原文。
+#[tokio::test]
+async fn deleting_a_view_projection_copy_removes_the_persisted_original() {
+    let h = harness();
+    let sid = create(&h, Some("s")).await.context.session_id;
+    for id in ["a", "b", "c"] {
+        append(&h, &sid, id).await;
+    }
+    let original = h.session.get_session_messages(&sid, None).unwrap();
+    let b_id = MessageId("b".into());
+    let mut copy = original.messages[1].clone();
+    {
+        let head = copy.head_mut();
+        let original_uuid = head.uuid.clone();
+        head.is_persist = false;
+        head.is_mute = true;
+        head.meta.insert(
+            context_management_contracts::ORIGINAL_UUID_META.to_owned(),
+            Value::String(original_uuid),
+        );
+    }
+    h.session
+        .replace_message(
+            &sid,
+            MessageRange {
+                start: b_id.clone(),
+                end: b_id.clone(),
+            },
+            vec![copy],
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 删除投影副本：锚点经副本元数据还原成原条目，持久化历史真的少了 b。
+    h.session
+        .delete_message(
+            &sid,
+            MessageRange {
+                start: b_id,
+                end: MessageId("b".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ids_of(&h.session.get_session_messages(&sid, None).unwrap()),
+        ["a", "c"]
+    );
+    let restored = reopen(&h);
+    restored.open_session(&sid, None, None).await.unwrap();
+    assert_eq!(
+        ids_of(&restored.get_session_messages(&sid, None).unwrap()),
+        ["a", "c"],
+        "重放转录后原文也不能回来"
     );
 }

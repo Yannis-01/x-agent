@@ -2,6 +2,9 @@
 //!
 //! 用真实 `JsonlStore` + 临时 `config_home`：迁移要打盘，替不掉。工作目录用固定路径
 //! （`/w/a`、`/w/b`），它只被净化成项目目录名，不需要真实存在。
+//!
+//! 删除事务（`store/delete.rs`）同样直接打盘，一并在本文件里覆盖：没有主转录文件时也要清掉
+//! 会话数据目录。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -560,4 +563,34 @@ async fn sub_session_lookup_checks_the_parent_even_when_the_session_is_registere
         wrong,
         Err(TranscriptError::BackendUnavailable { .. })
     ));
+}
+
+/// 没有主转录文件时删除同样清掉会话数据目录：禁用持久化的会话只有媒体与子代理内容。
+///
+/// 删除事务原先只在定位到主转录文件时给出待删计划，于是这种只有目录的会话删完之后
+/// `{projects}/<dir>/<sid>/` 仍留在盘上。
+#[test]
+fn deletion_removes_the_session_dir_without_a_transcript_file() {
+    let home = tempfile::tempdir().unwrap();
+    let store = store(home.path());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let session_id = session();
+    let dir = session_dir(home.path(), from_directory(), &session_id);
+    let media = dir.join("media").join("images");
+    fs::create_dir_all(&media).unwrap();
+    fs::write(media.join("a.bin"), b"payload").unwrap();
+    // 同项目目录下的另一个会话目录：删除只清自己的那一份。
+    let other = session();
+    let other_dir = session_dir(home.path(), from_directory(), &other);
+    fs::create_dir_all(&other_dir).unwrap();
+
+    let report = runtime
+        .block_on(store.delete_transcript(&session_id, true))
+        .unwrap();
+    assert_eq!(report.file_removed, Some(false));
+    assert!(!dir.exists(), "会话数据目录必须随删除一起清掉");
+    assert!(other_dir.exists(), "别的会话目录不能被连带删除");
 }

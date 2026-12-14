@@ -1,11 +1,14 @@
 //! Core bootstrap consumes the logical plugin framework.
 pub(crate) use codeagent_plugin_plugin_framework::{BuiltinRuntime, BuiltinRuntimeObserver};
+use codeagent_plugin_session_controller::InspectorConfigPlugin;
+use core_runtime_services::inspector::{InspectorConfig, InspectorConfigService};
 
 /// Install the native Loader before any Core business plugins are assembled.
 pub(super) async fn initialize(
     runtime: &mut BuiltinRuntime,
     data_dir: &std::path::Path,
     launch: core_runtime_services::LaunchMode,
+    inspector_port: Option<u16>,
 ) -> std::io::Result<()> {
     use cordis_loader::{LoaderConfig, LoaderPlugin, PluginLoader};
     let root = data_dir.join("native-plugins");
@@ -45,6 +48,13 @@ pub(super) async fn initialize(
             launch,
         )
         .await?;
+    // Inspector 是宿主显式开启的调试能力；插件只读取这个可选服务，不解析进程参数。
+    runtime
+        .mount_service::<_, InspectorConfigService>(
+            InspectorConfigPlugin,
+            InspectorConfig::new(inspector_port),
+        )
+        .await?;
     // 先接好原生 Loader，避免首次挂载 Scope 插件时自动创建第二个 Loader。
     // Scope 仍先于业务插件安装，保证业务首条公开事件已有归属。
     runtime
@@ -53,7 +63,22 @@ pub(super) async fn initialize(
             (),
         )
         .await?;
-    // 先于业务插件订阅，随 BuiltinRuntime 逆序卸载，业务排空期间仍可接收结束事件。
+    Ok(())
+}
+
+// 在正常业务装配时先注册环境声明，再启动观察者，确保能收到首个 Agent 事件。
+pub(super) async fn mount_environment_and_observers(
+    runtime: &mut BuiltinRuntime,
+) -> std::io::Result<()> {
+    use codeagent_plugin_environment_management::{
+        EnvironmentManagementPlugin, EnvironmentProvider,
+    };
+    runtime
+        .mount_service::<_, EnvironmentProvider>(
+            EnvironmentManagementPlugin,
+            EnvironmentManagementPlugin::process_config(),
+        )
+        .await?;
     mount_optional(
         runtime,
         codeagent_plugin_otel_telemetry::Factory.registration(),

@@ -16,6 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use codeagent_plugin_cac_llm::{CatalogProvider, CatalogProviderSource};
+use context_management_contracts::session::{SessionError, service::SessionService};
 use core_contracts::{ModelRef, ModelRouteScope, SessionId};
 use core_wire::{
     DefaultModelPreferenceResponse, ModelReference, SelectSessionModelRequest,
@@ -38,12 +39,14 @@ use std::{
 mod tests;
 
 pub(crate) const CATALOG_PATH: &str = "/api/v2/config/providers";
+pub(crate) const MODELS_PATH: &str = "/api/v1/models";
 pub(crate) const SELECTION_PATH: &str = "/api/v1/sessions/{session_id}/model";
 pub(crate) const DEFAULT_MODEL_PATH: &str = "/api/v1/preferences/default-model";
 
+/// Query parameters accepted by the host's V2 model catalog route.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct CatalogQuery {
+pub struct ModelCatalogQuery {
     directory: Option<String>,
     workspace: Option<String>,
     #[serde(default)]
@@ -53,7 +56,7 @@ pub(crate) struct CatalogQuery {
 pub(crate) async fn get_catalog(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    query: Result<Query<CatalogQuery>, QueryRejection>,
+    query: Result<Query<ModelCatalogQuery>, QueryRejection>,
 ) -> Response {
     catalog_response(state, headers, query, false).await
 }
@@ -61,17 +64,52 @@ pub(crate) async fn get_catalog(
 pub(crate) async fn get_v2_catalog(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    query: Result<Query<CatalogQuery>, QueryRejection>,
+    query: Result<Query<ModelCatalogQuery>, QueryRejection>,
 ) -> Response {
     catalog_response(state, headers, query, true).await
 }
 
-async fn catalog_response(
-    state: ServerState,
+/// A catalog query resolved under the caller's model-read authorization.
+#[derive(Debug)]
+pub struct AuthorizedModelCatalogQuery {
+    scope: Option<ModelRouteScope>,
+    refresh: bool,
+}
+
+impl AuthorizedModelCatalogQuery {
+    /// The authorized directory or workspace scope. The launcher can have an unscoped catalog.
+    pub fn scope(&self) -> Option<&ModelRouteScope> {
+        self.scope.as_ref()
+    }
+
+    /// Whether the caller requested a forced refresh.
+    pub fn refresh(&self) -> bool {
+        self.refresh
+    }
+}
+
+impl ServerState {
+    /// Applies the V2 catalog route's authentication and selector rules to a host handler.
+    ///
+    /// Returns the same HTTP error response as the catalog route on rejection.
+    pub async fn authorize_model_catalog_query(
+        &self,
+        headers: HeaderMap,
+        query: Result<Query<ModelCatalogQuery>, QueryRejection>,
+    ) -> Result<AuthorizedModelCatalogQuery, Response> {
+        authorize_catalog_query(self, headers, query, true)
+            .await
+            .map(|(query, _)| query)
+            .map_err(IntoResponse::into_response)
+    }
+}
+
+async fn authorize_catalog_query(
+    state: &ServerState,
     headers: HeaderMap,
-    query: Result<Query<CatalogQuery>, QueryRejection>,
+    query: Result<Query<ModelCatalogQuery>, QueryRejection>,
     is_v2: bool,
-) -> Response {
+) -> Result<(AuthorizedModelCatalogQuery, Option<RequestIdentity>), ModelHttpError> {
     let authorization_state = state.clone();
     let authorized = tokio::task::spawn_blocking(move || {
         let (catalog_identity, desktop_identity) =
@@ -147,12 +185,37 @@ async fn catalog_response(
     .await;
     let (scope, desktop, force) = match authorized {
         Ok(Ok(projection)) => projection,
-        Ok(Err(error)) => return error.into_response(),
-        Err(_) => return ModelHttpError::Unavailable.into_response(),
+        Ok(Err(error)) => return Err(error),
+        Err(_) => return Err(ModelHttpError::Unavailable),
     };
-    let scope = match scope.resolve(&state).await {
+    let scope = match scope.resolve(state).await {
         Ok(scope) => scope,
-        Err(error) => return ModelHttpError::from(error).into_response(),
+        Err(error) => return Err(error.into()),
+    };
+    Ok((
+        AuthorizedModelCatalogQuery {
+            scope,
+            refresh: force,
+        },
+        desktop,
+    ))
+}
+
+async fn catalog_response(
+    state: ServerState,
+    headers: HeaderMap,
+    query: Result<Query<ModelCatalogQuery>, QueryRejection>,
+    is_v2: bool,
+) -> Response {
+    let (
+        AuthorizedModelCatalogQuery {
+            scope,
+            refresh: force,
+        },
+        desktop,
+    ) = match authorize_catalog_query(&state, headers, query, is_v2).await {
+        Ok(authorized) => authorized,
+        Err(error) => return error.into_response(),
     };
     let contributors = is_v2.then(|| state.catalog_contributors()).flatten();
     if let Some(contributors) = contributors.clone() {
@@ -166,7 +229,7 @@ async fn catalog_response(
         })
         .await;
     }
-    let snapshot = match state.model_catalog_snapshot(scope.clone()).await {
+    let (snapshot, declared) = match state.model_catalog_snapshot(scope.clone()).await {
         Ok(snapshot) => snapshot,
         Err(_) => return ModelHttpError::Unavailable.into_response(),
     };
@@ -181,6 +244,12 @@ async fn catalog_response(
             default: snapshot.defaults,
             source_fields: BTreeMap::new(),
         };
+        if is_v2 {
+            codeagent_plugin_model_custom::provider_api::project_configuration(
+                &mut response.providers,
+                declared,
+            );
+        }
         // The old TUI interprets this extra map entry as a pointer to the effective model.
         if let Some(identity) = desktop
             && !response.default.contains_key("default")
@@ -452,14 +521,55 @@ async fn transcript_session_model(
     identity: RequestIdentity,
     request: SessionModelRequest,
 ) -> Result<ModelRef, ModelHttpError> {
-    let Some(selector) = state.transcript_model_selector.as_ref() else {
+    let Some(selector) = state.lifecycle_context().and_then(|context| {
+        context
+            .get::<model_selection_contracts::TranscriptModelSelector>()
+            .ok()
+    }) else {
         return Err(ModelHttpError::SessionNotFound);
     };
     // 转录会话由本机 SessionService 核验。入口只接纳 Launcher 或宿主登记的本机常驻设备。
     let session_id = SessionId::from(session_id);
-    let routes = identity
-        .session_owner()
-        .map(|owner| ModelRouteScope::new(owner, None));
+    let state = state.clone();
+    let lookup = session_id.clone();
+    let routes = tokio::task::spawn_blocking(move || {
+        let owner = identity.session_owner();
+        if state.model_settings_loader.is_none() {
+            return Ok(owner.map(|owner| ModelRouteScope::new(owner, None)));
+        }
+        let sessions = state
+            .lifecycle_context()
+            .ok_or(ModelHttpError::Unavailable)?
+            .get::<SessionService>()
+            .map_err(|_| ModelHttpError::Unavailable)?;
+        let location = sessions
+            .call(|service, _| {
+                let workspace = service.api.get_workspace_id(&lookup)?;
+                let root = workspace
+                    .is_none()
+                    .then(|| service.api.get_create_cwd(&lookup))
+                    .transpose()?;
+                Ok::<_, SessionError>((workspace, root))
+            })
+            .map_err(|_| ModelHttpError::Unavailable)?;
+        let (workspace, root) = match location {
+            Ok(location) => location,
+            // Offline transcript sessions are still readable after restart.
+            Err(SessionError::NotFound) => {
+                return Ok(owner.map(|owner| ModelRouteScope::new(owner, None)));
+            }
+            Err(_) => return Err(ModelHttpError::Unavailable),
+        };
+        crate::model_scope::transcript_routes(
+            &state,
+            owner,
+            workspace.as_ref().map(|id| id.as_str()),
+            root.as_deref().and_then(FsPath::to_str),
+        )
+        .map_err(ModelHttpError::from)
+    })
+    .await
+    .map_err(|_| ModelHttpError::Unavailable)??;
     selector
         .call_async(move |service, _| async move {
             service.0.select(&session_id, routes, request).await
@@ -550,7 +660,6 @@ pub(crate) enum ModelHttpError {
     Unauthorized,
     MissingCatalogScope,
     InvalidSelector,
-    InvalidModelReference,
     WorkspaceNotFound,
     SessionNotFound,
     UnknownModel,
@@ -599,11 +708,6 @@ impl IntoResponse for ModelHttpError {
                 Status::BAD_REQUEST,
                 "config.invalid_request",
                 "invalid provider catalog query",
-            ),
-            Self::InvalidModelReference => (
-                Status::BAD_REQUEST,
-                "validation",
-                "model must be a provider/model reference",
             ),
             Self::WorkspaceNotFound => (Status::NOT_FOUND, "not_found", "workspace not found"),
             Self::SessionNotFound => (Status::NOT_FOUND, "not_found", "session not found"),

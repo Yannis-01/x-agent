@@ -17,7 +17,7 @@
 | chrono | 0.4 | 开源库 | 时间戳 | 子代理任务起止时间、恢复候选时间、通知超时 | time / std::time | MIT/Apache-2.0 | 与 workspace 依赖对齐 |
 | tracing | 0.1 | 开源库 | 日志追踪 | 子代理全链路 span（派发→执行→通知→恢复） | log / slog | MIT | 与 workspace 依赖对齐 |
 | parking_lot | 0.12 | 开源库 | 同步原语 | RwLock/Mutex（会话级/项目级状态读写锁，比 std 更快无中毒） | std::sync::RwLock | MIT/Apache-2.0 | 读多写少场景优化 |
-| 任务运行时端口（`TaskRuntimePort`，已接端口、provider 待落地） | - | 内部端口 | 任务运行时 | 后台/继承型子代理登记任务、进度/终态通知；当前 `DisabledTaskRuntime`（后台降级同步、fork 拒绝） | 子模块内联实现任务运行时 | 内部 | **端口已交付**，provider 等 Task 插件（`codeagent.execution.task`），见 §2.1.1 |
+| 任务运行时端口（`TaskRuntimePort`，已交付） | - | 内部端口 | 任务运行时 | 后台/继承型子代理登记任务、进度/终态通知；唯一实现是 `ports/task_jobs.rs::TaskJobsRuntime`，映射到任务注册表（`codeagent.execution.task-jobs`），`is_available()` 恒为 `true` | 子模块内联实现任务运行时 | 内部 | **端口与实现均已交付**，服务槽在契约仓 `task-jobs-contracts::services`，见 §2.1.1 |
 | 权限与审批（permission + authorization_and_approval） | - | 内部服务 | 权限决策 | 父级调用与子代理内部工具调用均由 Tool Runtime guard/审批链裁决；后台 ask 无应答即拒绝 | 直接调用权限模块 | 内部 | 子代理只提供身份与 `tool_policy`，见 §2.2 |
 | 事件发布（预留） | - | 内部机制 | 事件发布 | `ctx.emit` + bootstrap `EventMapping`；当前 task.* 无发射/无映射（Noop） | tokio::broadcast / crossbeam | 内部 | 预留，见 §2.3 |
 | SettingsProvider | - | 内部组件 | 配置持久化 | 代理定义文件路径解析、门控阈值读取 | 直接 readFileSync | 内部 | 依赖注入 |

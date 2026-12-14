@@ -1,10 +1,11 @@
 //! Dedicated credentials and destination. Never consult the host's OTLP environment.
+use crate::env_access;
 use reqwest::{
     Url,
     header::{HeaderMap, HeaderName, HeaderValue},
 };
 use serde::de::{Deserializer, Error as _, MapAccess, Visitor};
-use std::{env, fmt, io::Read, path::Path};
+use std::{fmt, io::Read, path::Path};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 32;
@@ -29,26 +30,39 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 impl Config {
-    /// Disabled unless explicitly enabled by the operator.
+    /// Resolve registered settings once the host environment service is ready.
     pub fn from_env() -> Result<Option<Self>, ConfigError> {
-        Self::from_lookup(|key| env::var_os(key).map(|v| v.into_string().unwrap_or_default()))
+        Self::try_from_lookup(|key| {
+            env_access::ENVIRONMENT
+                .read(key)
+                .map_err(|_| ConfigError)?
+                .map(|value| value.into_string().map_err(|_| ConfigError))
+                .transpose()
+        })
     }
 
     /// Read a snapshot without mutating the process environment.
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, ConfigError> {
-        let flag = |key| match get(key).as_deref() {
+        Self::try_from_lookup(|key| Ok(get(key)))
+    }
+
+    // A failed read of a credential or CA must never look like an unset option.
+    fn try_from_lookup(
+        get: impl Fn(&str) -> Result<Option<String>, ConfigError>,
+    ) -> Result<Option<Self>, ConfigError> {
+        let flag = |key: &str| match get(key)?.as_deref() {
             Some("true" | "1") => Ok(true),
             None | Some("false" | "0") => Ok(false),
             _ => Err(ConfigError),
         };
-        if !flag("CODEAGENT_OTEL_ENABLED")? {
+        if !flag(env_access::ENABLED)? {
             return Ok(None);
         }
         let endpoint = traces_endpoint(
-            &get("CODEAGENT_OTEL_TRACES_ENDPOINT").ok_or(ConfigError)?,
-            flag("CODEAGENT_OTEL_ALLOW_INSECURE_HTTP")?,
+            &get(env_access::ENDPOINT)?.ok_or(ConfigError)?,
+            flag(env_access::ALLOW_HTTP)?,
         )?;
-        let roots = match get("CODEAGENT_OTEL_CA_FILE") {
+        let roots = match get(env_access::CA_FILE)? {
             Some(path) if endpoint.scheme() == "https" => {
                 let pem = read_local(&path, 1024 * 1024)?;
                 let roots = reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| ConfigError)?;
@@ -60,10 +74,7 @@ impl Config {
             Some(_) => return Err(ConfigError),
             None => Vec::new(),
         };
-        let headers = match (
-            get("CODEAGENT_OTEL_HEADERS"),
-            get("CODEAGENT_OTEL_HEADERS_FILE"),
-        ) {
+        let headers = match (get(env_access::HEADERS)?, get(env_access::HEADERS_FILE)?) {
             (None, None) => HeaderMap::new(),
             (Some(value), None) => parse_headers(value.as_bytes())?,
             (None, Some(path)) => parse_headers(&read_local(&path, MAX_HEADER_BYTES)?)?,

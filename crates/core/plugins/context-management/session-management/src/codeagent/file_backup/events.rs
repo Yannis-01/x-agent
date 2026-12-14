@@ -5,7 +5,10 @@
 
 use core_contracts::SessionId;
 
-/// `file-history/updated` 的发布端口：快照或跟踪状态发生变化时发布一次。
+/// `file-history/updated` 的发布端口：文件历史真正变化时发布一次。
+///
+/// 发布点只有两处：编辑落库成功、回退成功。轮内检查点与恢复钩子不发布——它们与文件是否变化
+/// 无关，在那里发布会让没有编辑的轮次也广播「文件历史变了」。
 pub trait FileBackupEvents: Send + Sync {
     /// 发布 `file-history/updated`，载荷带发生变化的会话 ID。
     fn history_updated(&self, session_id: &SessionId);

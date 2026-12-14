@@ -1,6 +1,6 @@
 use super::*;
 use crate::support::{
-    InMemoryBackend, RecordingEventSink, meta_service, test_config, transcript_service,
+    InMemoryBackend, RecordingEventSink, meta_service, stored_cwd, test_config, transcript_service,
 };
 use context_management_contracts::session::session::SessionApi;
 
@@ -97,13 +97,16 @@ async fn create_with_a_cwd_registers_a_workspace_without_an_id() {
     let handle = create_in(&h, "s", &work).await;
     assert_eq!(
         handle.context.workspace.cwd.as_deref(),
-        Some(work.as_path())
+        Some(stored_cwd(&work).as_path())
     );
     assert_eq!(handle.context.workspace.id, None);
-    assert_eq!(handle.context.original_cwd, work);
-    assert_eq!(h.session.get_cwd(&"s".into()).unwrap(), work);
+    assert_eq!(handle.context.original_cwd, stored_cwd(&work));
+    assert_eq!(h.session.get_cwd(&"s".into()).unwrap(), stored_cwd(&work));
     // 新建的会话：创建时的工作目录就是创建入参的目录。
-    assert_eq!(h.session.get_create_cwd(&"s".into()).unwrap(), work);
+    assert_eq!(
+        h.session.get_create_cwd(&"s".into()).unwrap(),
+        stored_cwd(&work)
+    );
     assert!(matches!(
         h.session.get_create_cwd(&"ghost".into()),
         Err(SessionError::NotFound)
@@ -135,7 +138,7 @@ async fn create_with_a_cwd_and_a_workspace_id_fills_the_id() {
     );
     assert_eq!(
         handle.context.workspace.cwd.as_deref(),
-        Some(work.as_path())
+        Some(stored_cwd(&work).as_path())
     );
     assert_eq!(
         h.session.get_workspace_id(&"s".into()).unwrap(),
@@ -174,12 +177,15 @@ async fn change_cwd_moves_the_workspace_cwd_and_keeps_the_created_directory() {
         .session
         .change_cwd(&"s".into(), PathBuf::from("/next"))
         .unwrap();
-    assert_eq!(previous, work);
+    assert_eq!(previous, stored_cwd(&work));
     assert_eq!(h.session.get_cwd(&"s".into()).unwrap(), Path::new("/next"));
     let workspace = h.session.get_workspace(&"s".into()).unwrap();
     assert_eq!(workspace.cwd.as_deref(), Some(Path::new("/next")));
     // 创建时的工作目录不随 `cd` 改变；项目目录（数据所在目录）与当前工作目录一起更新。
-    assert_eq!(h.session.get_create_cwd(&"s".into()).unwrap(), work);
+    assert_eq!(
+        h.session.get_create_cwd(&"s".into()).unwrap(),
+        stored_cwd(&work)
+    );
     assert_eq!(
         h.session
             .with_entry(&"s".into(), |entry| {
@@ -198,7 +204,7 @@ async fn session_data_dir_is_the_session_directory_under_the_project() {
     let h = harness();
     let work = directory(&h, "work");
     create_in(&h, "s", &work).await;
-    let project_dir = h.session.config().session_project_dir(&work);
+    let project_dir = h.session.config().session_project_dir(&stored_cwd(&work));
     assert_eq!(
         h.session.get_session_data_dir(&"s".into()).unwrap(),
         project_dir.join("s"),
@@ -214,7 +220,7 @@ async fn session_data_dir_is_the_session_directory_under_the_project() {
     // 创建时的工作目录不随 `cd` 改变，因此两者的项目目录现在不同。
     assert_eq!(
         h.session.get_create_cwd(&"s".into()).unwrap(),
-        work,
+        stored_cwd(&work),
         "创建时的工作目录保持不变"
     );
 }
@@ -239,7 +245,10 @@ async fn session_data_dir_ignores_the_current_working_directory() {
     assert_eq!(h.session.get_cwd(&"s".into()).unwrap(), run);
     assert_eq!(
         h.session.get_session_data_dir(&"s".into()).unwrap(),
-        h.session.config().session_project_dir(&data).join("s"),
+        h.session
+            .config()
+            .session_project_dir(&stored_cwd(&data))
+            .join("s"),
         "worktree 的临时切换不改会话数据目录"
     );
 }
@@ -275,6 +284,7 @@ async fn a_workspace_with_only_an_id_reports_the_pending_workspace_table() {
         created_at_ms: 0,
         permission_mode: PermissionMode::Default,
         disable_persistence: true,
+        parent_type: None,
         init_uuid: None,
         disposed: false,
         write_lock: Arc::default(),
@@ -481,4 +491,96 @@ async fn open_without_a_parent_assertion_still_locates_the_child() {
 
     let handle = h.session.open_session(&child, None, None).await.unwrap();
     assert_eq!(handle.context.parent_session_id.as_ref(), Some(&parent));
+}
+
+/// 主目录展开：只有整段 `~` 是主目录；`~user` 与 8.3 短名只是普通名字。
+#[test]
+fn expand_home_only_expands_a_leading_tilde_component() {
+    let home = if cfg!(windows) {
+        Path::new(r"C:\Users\dev")
+    } else {
+        Path::new("/home/dev")
+    };
+    assert_eq!(expand_home(PathBuf::from("~"), Some(home)).unwrap(), home);
+    assert_eq!(
+        expand_home(PathBuf::from("~/work"), Some(home)).unwrap(),
+        home.join("work")
+    );
+    assert_eq!(
+        expand_home(PathBuf::from("~other/work"), Some(home)).unwrap(),
+        PathBuf::from("~other/work")
+    );
+    assert_eq!(
+        expand_home(PathBuf::from("PROGRA~1"), Some(home)).unwrap(),
+        PathBuf::from("PROGRA~1")
+    );
+    assert_eq!(
+        expand_home(PathBuf::from("plain"), Some(home)).unwrap(),
+        PathBuf::from("plain")
+    );
+}
+
+/// 拿不到可用的主目录时，`~/…` 不能悄悄当成相对目录名。
+#[test]
+fn expand_home_without_a_usable_home_directory_is_rejected() {
+    for home in [None, Some(Path::new("relative-home"))] {
+        assert!(matches!(
+            expand_home(PathBuf::from("~/work"), home),
+            Err(SessionError::InvalidInput(_))
+        ));
+    }
+}
+
+/// `.`、`..` 与符号链接都解析成真实路径，结果与插件存储时的写法一致。
+#[test]
+fn resolved_directory_follows_dot_dot_and_symbolic_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let expected = simplify_verbatim(&work.canonicalize().unwrap());
+    assert_eq!(resolved_directory(&work).unwrap(), expected);
+    assert_eq!(
+        resolved_directory(&work.join(".").join("..").join("work")).unwrap(),
+        expected
+    );
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&work, &link).unwrap();
+        assert_eq!(resolved_directory(&link).unwrap(), expected);
+    }
+}
+
+/// 没有给目录时取当前目录，相对写法同样按当前目录展开。
+#[test]
+fn resolve_cwd_resolves_the_current_directory_when_none_is_given() {
+    let expected = simplify_verbatim(&std::env::current_dir().unwrap().canonicalize().unwrap());
+    assert_eq!(resolve_cwd(None).unwrap(), expected);
+    assert_eq!(resolve_cwd(Some(PathBuf::from("."))).unwrap(), expected);
+}
+
+/// 空路径、不存在的路径、文件与盘符相对写法都拒绝：前两者不存在，第三个不是目录，最后一个
+/// 依赖逐盘当前目录、无法解释成稳定的绝对路径。
+#[test]
+fn resolve_cwd_rejects_input_that_is_not_an_existing_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        resolve_cwd(Some(PathBuf::new())),
+        Err(SessionError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        resolve_cwd(Some(dir.path().join("missing"))),
+        Err(SessionError::InvalidInput(_))
+    ));
+    let file = dir.path().join("file.txt");
+    std::fs::write(&file, b"x").unwrap();
+    assert!(matches!(
+        resolve_cwd(Some(file)),
+        Err(SessionError::InvalidInput(_))
+    ));
+    #[cfg(windows)]
+    assert!(matches!(
+        resolve_cwd(Some(PathBuf::from("C:foo"))),
+        Err(SessionError::InvalidInput(_))
+    ));
 }

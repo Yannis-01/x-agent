@@ -1,0 +1,217 @@
+//! 模型作用域按“工作区 -> 会话目录 -> 全局”回退；目录服务缺席时保持原有可见范围。
+
+use super::*;
+use crate::service::builtin_runtime::BuiltinRuntime;
+use codeagent_plugin_session_management::codeagent::session::config::SessionConfig;
+use codeagent_plugin_session_management::codeagent::session_meta::SessionMetaConfig;
+use codeagent_plugin_session_management::codeagent::transcript::Transcript;
+use codeagent_plugin_session_management::codeagent::transcript_jsonl::JsonlStoreConfig;
+use codeagent_plugin_session_management::plugin::codeagent::session::SessionPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::TranscriptJsonl;
+use codeagent_plugin_session_management::storage::SqliteStore;
+use context_management_contracts::SessionId;
+use context_management_contracts::session::CreateSessionParams;
+use context_management_contracts::session::service::{SessionMetaService, SessionService};
+use context_management_contracts::transcript::service::TranscriptService;
+use cordis_rs::FiberState;
+use core_contracts::{ModelRouteScope, PluginId};
+use std::path::Path;
+
+async fn mount_session_stack(runtime: &mut BuiltinRuntime, data_dir: &Path) {
+    runtime
+        .mount_service::<_, TranscriptService>(Transcript::new(), ())
+        .await
+        .unwrap();
+    let transcript_store = runtime
+        .mount(
+            PluginId::from("transcript-jsonl"),
+            TranscriptJsonl,
+            JsonlStoreConfig::new(data_dir.join(".cac")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(transcript_store, FiberState::Active);
+    runtime
+        .mount_service::<_, SessionMetaService>(
+            SessionMetaPlugin,
+            SessionMetaConfig {
+                config_home: Some(data_dir.join(".cac")),
+                db_path: Some(data_dir.join("session_meta.db")),
+            },
+        )
+        .await
+        .unwrap();
+    runtime
+        .mount_service::<_, SessionService>(
+            SessionPlugin,
+            SessionConfig {
+                config_home: data_dir.join(".cac"),
+                ..SessionConfig::from_env()
+            },
+        )
+        .await
+        .unwrap();
+}
+
+async fn create_session(runtime: &BuiltinRuntime, directory: &Path) {
+    runtime
+        .context()
+        .get::<SessionService>()
+        .unwrap()
+        .call_async(move |sessions, _| async move {
+            sessions
+                .api
+                .create_session(CreateSessionParams {
+                    session_id: Some(SessionId::from("00000000-0000-4000-8000-000000000014")),
+                    cwd: Some(directory.to_path_buf()),
+                    ..Default::default()
+                })
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn registered_model_workspace_scope_wins_before_directory_fallbacks() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    store
+        .create_workspace(
+            "workspace",
+            "owner",
+            directory.path().to_str().unwrap(),
+            "policy",
+            "now",
+        )
+        .unwrap();
+    let state = ServerState::with_storage(store);
+    let scope =
+        authorize_model_catalog_scope(&state, None, None, Some(directory.path().to_str().unwrap()))
+            .unwrap();
+    assert_eq!(
+        scope,
+        Some(ModelRouteScope::new("owner", Some("workspace".into())))
+    );
+}
+
+#[tokio::test]
+async fn session_directory_resolves_to_global_scope_before_registered_workspace() {
+    let data = tempfile::tempdir().unwrap();
+    let directory = data.path().join("project");
+    std::fs::create_dir(&directory).unwrap();
+    let mut runtime = BuiltinRuntime::new();
+    mount_session_stack(&mut runtime, data.path()).await;
+    create_session(&runtime, &directory).await;
+
+    let mut state = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());
+    state.desktop_install_bin = Some(data.path().join("bin"));
+    state.bind_lifecycle_context(runtime.context());
+    let resolution = launcher_catalog_scope(&state, directory.to_str().unwrap()).unwrap();
+    assert!(matches!(resolution, CatalogScopeResolution::Resolved(None)));
+}
+
+#[tokio::test]
+async fn registered_launcher_directory_without_workspace_service_is_not_found() {
+    let data = tempfile::tempdir().unwrap();
+    let directory = data.path().join("project");
+    std::fs::create_dir(&directory).unwrap();
+    let mut state = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());
+    state.desktop_install_bin = Some(data.path().join("bin"));
+
+    let resolution = launcher_catalog_scope(&state, directory.to_str().unwrap()).unwrap();
+    assert!(matches!(
+        resolution,
+        CatalogScopeResolution::RegisteredLauncherDirectory(_)
+    ));
+    assert!(matches!(
+        resolution.resolve(&state).await,
+        Err(ModelScopeError::WorkspaceNotFound)
+    ));
+}
+
+#[tokio::test]
+async fn registered_launcher_directory_resolves_to_global_scope_with_workspace_service() {
+    use codeagent_plugin_configuration_and_feature_flags::{
+        SettingsPlugin, settings::SettingsPaths,
+    };
+    use codeagent_plugin_http_server::HttpServerPlugin;
+    use codeagent_plugin_storage::{StorageConfig, StoragePlugin};
+    use codeagent_plugin_workspace_management::{
+        WorkspaceConfig, WorkspacePlugin, WorkspaceService,
+    };
+    use configuration_and_feature_flags_contracts::services::SettingsProvider;
+    use core_runtime_services::http_server::HttpServerService;
+    use core_wire::requests::workspace::WorkspaceCreateRequest;
+    use storage_contracts::services::StorageService;
+
+    let data = tempfile::tempdir().unwrap();
+    let directory = data.path().join("project");
+    std::fs::create_dir(&directory).unwrap();
+    let mut runtime = BuiltinRuntime::new();
+    runtime
+        .mount_service::<_, StorageService>(StoragePlugin, StorageConfig::default())
+        .await
+        .unwrap();
+    runtime
+        .mount_service::<_, HttpServerService>(
+            HttpServerPlugin::bind("127.0.0.1:0".parse().unwrap()).unwrap(),
+            (),
+        )
+        .await
+        .unwrap();
+    let settings_home = tempfile::tempdir().unwrap();
+    let user_dir = settings_home.path().join("settings").join("user");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    runtime
+        .mount_service::<_, SettingsProvider>(
+            SettingsPlugin,
+            Some(SettingsPaths {
+                home_dir: settings_home.path().join("settings"),
+                user_dir,
+                additional_dir: None,
+            }),
+        )
+        .await
+        .unwrap();
+    mount_session_stack(&mut runtime, data.path()).await;
+    runtime
+        .mount_service::<_, WorkspaceService>(
+            WorkspacePlugin,
+            WorkspaceConfig {
+                database_path: data.path().join("workspace_management.db"),
+                session_directory_source: None,
+            },
+        )
+        .await
+        .unwrap();
+    let workspaces = runtime.context().get::<WorkspaceService>().unwrap();
+    let cwd = directory.to_string_lossy().into_owned();
+    workspaces
+        .call_async(move |service, _| async move {
+            service
+                .create_workspace(&WorkspaceCreateRequest {
+                    cwd,
+                    additional_roots: None,
+                    env: None,
+                    permission_policy: None,
+                    additional_properties: Default::default(),
+                })
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut state = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());
+    state.desktop_install_bin = Some(data.path().join("bin"));
+    state.bind_lifecycle_context(runtime.context());
+    let resolution = launcher_catalog_scope(&state, directory.to_str().unwrap()).unwrap();
+    assert!(matches!(
+        resolution,
+        CatalogScopeResolution::RegisteredLauncherDirectory(_)
+    ));
+    assert_eq!(resolution.resolve(&state).await.unwrap(), None);
+}

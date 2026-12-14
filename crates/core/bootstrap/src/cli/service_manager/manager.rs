@@ -315,7 +315,7 @@ impl Manager {
             Ok(Self::Windows {
                 program: PathBuf::from(directory).join("schtasks.exe"),
                 task: format!("CodeAgent-{id}"),
-                sid: crate::cli::service_definition::current_windows_sid()?,
+                sid: codeagent_plugin_updates_and_operations::service_definition::current_windows_sid()?,
             })
         }
         #[cfg(target_os = "linux")]

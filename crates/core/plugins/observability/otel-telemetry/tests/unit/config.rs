@@ -15,6 +15,50 @@ fn config(endpoint: &str, extra: &[(&str, &str)]) -> Result<Config, ConfigError>
 }
 
 #[test]
+fn environment_declaration_is_read_only_and_scoped_to_telemetry() {
+    use environment_management_contracts::{Scope, native::CONSUMERS};
+    let declaration = CONSUMERS
+        .iter()
+        .find(|entry| entry.matches(&env_access::ENVIRONMENT))
+        .unwrap();
+    assert_eq!(declaration.owner(), crate::PLUGIN_ID);
+    let fields = declaration.fields();
+    assert_eq!(fields.len(), 6);
+    for (name, sensitive) in [
+        ("CODEAGENT_OTEL_ENABLED", false),
+        ("CODEAGENT_OTEL_TRACES_ENDPOINT", false),
+        ("CODEAGENT_OTEL_ALLOW_INSECURE_HTTP", false),
+        ("CODEAGENT_OTEL_CA_FILE", false),
+        ("CODEAGENT_OTEL_HEADERS", true),
+        ("CODEAGENT_OTEL_HEADERS_FILE", true),
+    ] {
+        let field = fields.iter().find(|field| field.name == name).unwrap();
+        assert_eq!(field.sensitive, sensitive);
+        for scope in [Scope::Temporary, Scope::User, Scope::System] {
+            assert!(!field.can_write(scope));
+        }
+    }
+    assert!(!env_access::ENVIRONMENT.declared("CODEAGENT_OTLP_ENDPOINT"));
+}
+
+#[test]
+fn a_failed_environment_read_rejects_the_exporter_instead_of_omitting_credentials() {
+    for failed in [
+        env_access::HEADERS,
+        env_access::HEADERS_FILE,
+        env_access::CA_FILE,
+    ] {
+        let result = Config::try_from_lookup(|name| match name {
+            env_access::ENABLED => Ok(Some("true".into())),
+            env_access::ENDPOINT => Ok(Some(ENDPOINT.into())),
+            key if key == failed => Err(ConfigError),
+            _ => Ok(None),
+        });
+        assert!(result.is_err());
+    }
+}
+
+#[test]
 fn disabled_by_default_and_requires_an_explicit_endpoint() {
     for value in [None, Some("0"), Some("false")] {
         let disabled = Config::from_lookup(|key| {

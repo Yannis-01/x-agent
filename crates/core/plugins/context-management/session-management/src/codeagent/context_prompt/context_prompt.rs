@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use context_management_contracts::BoxFuture;
+use context_management_contracts::SessionStartSource;
 use context_management_contracts::context::context_prompt::ContextPromptApi;
 use context_management_contracts::context::context_prompt::PROTECTED_SECTION_NAMES;
 use context_management_contracts::context::context_prompt::PromptSectionHandle;
@@ -11,7 +12,6 @@ use context_management_contracts::context::context_prompt::{
     SystemPromptTransformDecision, TransformHookInput,
 };
 use context_management_contracts::context::service::context_prompt::SystemPromptTransformEvent;
-use context_management_contracts::pending_deps::SessionStartSource;
 use cordis_plugin_sdk::{CallbackError, PluginRunContext};
 use core_contracts::SessionId;
 
@@ -351,7 +351,8 @@ impl ContextPrompt {
 
 /// 环境变量真值：变量存在、值非空且不等于 `0` / `false`。
 fn env_flag(name: &str) -> bool {
-    std::env::var_os(name)
+    crate::env_access::ENVIRONMENT
+        .var_os(name)
         .is_some_and(|value| !value.is_empty() && value != *"0" && value != *"false")
 }
 

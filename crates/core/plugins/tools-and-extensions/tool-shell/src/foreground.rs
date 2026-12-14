@@ -4,7 +4,8 @@ use core_contracts::CancellationToken;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shell_contracts::{
-    ShellError, ShellExecutor, ShellExecutorService, ShellKind, ShellProcess, ShellRequest,
+    ShellCallOrigin, ShellError, ShellExecution, ShellExecutor, ShellExecutorService, ShellKind,
+    ShellProcess, ShellRequest,
 };
 use std::{
     num::NonZeroUsize,
@@ -254,6 +255,11 @@ struct Output {
     /// result the model reads.
     #[serde(default, skip_serializing_if = "is_false")]
     restarted_after_timeout: bool,
+    /// `local`, `confined` or `fallback`: which host started the process.
+    /// Internal to the tool; it never reaches the structured result the model
+    /// reads, so a sandbox stays invisible to the model.
+    #[serde(default)]
+    execution: ShellExecution,
 }
 fn is_false(value: &bool) -> bool {
     !*value
@@ -284,6 +290,27 @@ fn shell_error(error: ShellError) -> ToolRuntimeError {
             detail: error.to_string(),
         },
     }
+}
+
+/// Correlation the trusted runtime already holds for this call.
+fn call_origin(execution: &ToolExecution) -> ShellCallOrigin {
+    let request = execution.prepared().context().request();
+    ShellCallOrigin {
+        session_id: request.session_id.as_ref().map(|id| id.as_str().to_owned()),
+        turn_id: request.turn_id.as_ref().map(|id| id.as_str().to_owned()),
+        tool_call_id: Some(execution.prepared().call().call_id.to_string()),
+        job_id: None,
+    }
+}
+
+/// The environment the tool was given by its host, with what the environment
+/// contributors added for this call over it. A contributor cannot replace the
+/// host's entries: a name the host set explicitly keeps the host's value.
+fn request_environment(
+    execution: &ToolExecution,
+    base: &SubprocessEnvironment,
+) -> SubprocessEnvironment {
+    tool_execution_contracts::apply_environment(execution.prepared().context().environment(), base)
 }
 
 fn jobs_error(error: task_jobs_contracts::JobsError) -> ToolRuntimeError {
@@ -486,8 +513,9 @@ async fn execute(
     let result = shell.execute(ShellRequest {
         kind,
         script: input.command.clone(),
+        origin: call_origin(&execution),
         cwd: options.cwd.clone(),
-        env: options.env.clone(),
+        env: request_environment(&execution, &options.env),
         timeout: Some(Duration::from_millis(timeout)),
         output_limit_bytes: options.output_limit_bytes.get(),
         output_file: None,
@@ -507,6 +535,7 @@ async fn execute(
                 Ok(outcome) => break outcome,
                 Err(ShellError::Unavailable) if kind == ShellKind::PowerShell => return Ok(ToolBodyOutput::Produced(ToolRawOutput::new(serde_json::to_value(Output {
                     preflight_unavailable: true, task_id: None, background: false, exit_code: None, signal: None, stdout: String::new(), stderr: String::new(), truncated: false, timed_out: false, cancelled: false, command_name: None, restarted_after_timeout: false,
+                    execution: ShellExecution::Local,
                 }).map_err(|_| ToolRuntimeError::Execution { detail: "unable to describe preflight result".into() })?))),
                 Err(error) => return Err(shell_error(error)),
             },
@@ -557,6 +586,7 @@ async fn execute(
             .then(|| command_name(&input.command))
             .flatten(),
         restarted_after_timeout: false,
+        execution: outcome.execution,
     };
     let raw = serde_json::to_value(output).map_err(|error| ToolRuntimeError::Execution {
         detail: error.to_string(),
@@ -588,8 +618,9 @@ async fn start_background(
     let base = ShellRequest {
         kind,
         script: command.clone(),
+        origin: call_origin(execution),
         cwd: options.cwd.clone(),
-        env: options.env.clone(),
+        env: request_environment(execution, &options.env),
         // A background process has no foreground deadline; the registry owns it.
         timeout: None,
         output_limit_bytes: options.output_limit_bytes.get(),
@@ -613,6 +644,8 @@ async fn start_background(
             }),
             attributes: Default::default(),
             is_resume: false,
+            foreground: false,
+            task_id: None,
             termination: task_jobs_contracts::Termination::ProcessTree,
             cancel: None,
             output: task_jobs_contracts::OutputMode::Redirect,
@@ -669,6 +702,7 @@ async fn start_background(
         cancelled: false,
         command_name: None,
         restarted_after_timeout,
+        execution: ShellExecution::Local,
     })
     .map_err(|error| ToolRuntimeError::Execution {
         detail: error.to_string(),

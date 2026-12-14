@@ -14,6 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use context_management_contracts::session::{Message, MessageExt};
 use rusqlite::{Connection, OptionalExtension};
 
 /// 变更表、读取表与两条索引（表结构见设计稿 3.1.6.5）。
@@ -126,6 +127,13 @@ pub struct ReadEntry {
 
 /// 消息定位失败时的下标：落在任何一轮之外，不参与轮次 diff。
 pub const MISSING_MESSAGE_INDEX: i64 = -1;
+
+/// 一份文件在本次查询范围内的第一条编辑前镜像。
+pub(super) struct DiffInput {
+    pub file_path: PathBuf,
+    pub backup_file_name: String,
+    pub created: bool,
+}
 
 /// 路径的库内文本形态。
 fn path_text(path: &Path) -> String {
@@ -253,6 +261,58 @@ impl FileHistoryStore {
               ORDER BY message_index ASC, id ASC",
             rusqlite::params![session_id, from, to],
         )
+    }
+
+    /// 按消息与落库顺序取每个文件第一条备份。查询不加载历史全文 changes，
+    /// 并复核当前消息身份，避免对话被截断后把复用同一下标的新分支与旧变更混在一起。
+    pub(super) fn diff_inputs(
+        &self,
+        session_id: &str,
+        from: i64,
+        messages: &[Message],
+    ) -> Result<Vec<DiffInput>, String> {
+        const MAX_FILES: usize = 512;
+        const MAX_CHANGES: usize = 32_768;
+        let connection = self.locked()?;
+        let mut statement = connection
+            .prepare(
+                "SELECT message_index, message_id, file_path, backup_file_name, created
+                   FROM file_history_changes
+                  WHERE session_id = ?1 AND message_index >= ?2 AND message_index < ?3
+                    AND reverted = 0
+                  ORDER BY message_index ASC, id ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = statement
+            .query(rusqlite::params![session_id, from, messages.len()])
+            .map_err(|e| e.to_string())?;
+        let mut inputs = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut scanned = 0;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            scanned += 1;
+            if scanned > MAX_CHANGES {
+                return Err("message diff history limit exceeded".into());
+            }
+            let index: usize = row.get(0).map_err(|e| e.to_string())?;
+            let id: String = row.get(1).map_err(|e| e.to_string())?;
+            if id.is_empty() || messages[index].head().id.0 != id {
+                continue;
+            }
+            let file_path = PathBuf::from(row.get::<_, String>(2).map_err(|e| e.to_string())?);
+            if !seen.insert(file_path.clone()) {
+                continue;
+            }
+            if inputs.len() >= MAX_FILES {
+                return Err("message diff file limit exceeded".into());
+            }
+            inputs.push(DiffInput {
+                file_path,
+                backup_file_name: row.get(3).map_err(|e| e.to_string())?,
+                created: row.get(4).map_err(|e| e.to_string())?,
+            });
+        }
+        Ok(inputs)
     }
 
     /// 读取会话全部未回退变更，按消息下标升序。

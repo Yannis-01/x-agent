@@ -13,6 +13,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopLifecycleHook, LoopLifecycleStage,
 };
 use context_management_contracts::BoxFuture;
+use context_management_contracts::QuerySource;
 use context_management_contracts::context::context_attachments::attachment_subtype;
 use context_management_contracts::context::context_attachments::{
     AttachmentCollectPayload, AttachmentCollectPhase, AttachmentCollectRequest, AttachmentContext,
@@ -22,7 +23,6 @@ use context_management_contracts::context::context_attachments::{
 use context_management_contracts::context::context_token_meter::MeterError;
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::context::service::context_attachments::AttachmentCollectEvent;
-use context_management_contracts::pending_deps::{QuerySource, ToolsContext};
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
     AppendMessageError, AttachmentMessage, Message, MessageRevision, MessageWriteError,
@@ -220,7 +220,9 @@ fn map_append_error(error: AppendMessageError) -> SessionWriteError {
 
 /// 环境开关真值判定：变量存在且值非空、不等于 `"0"`、不等于 `"false"`。
 fn env_flag(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| !value.is_empty() && value != "0" && value != "false")
+    crate::env_access::ENVIRONMENT
+        .var(name)
+        .is_ok_and(|value| !value.is_empty() && value != "0" && value != "false")
 }
 
 /// 附件总开关：动态收集与请求级静态附件共用同一判定。

@@ -3,7 +3,7 @@
 use configuration_and_feature_flags_contracts::{
     services::{BoundWorkspace, ConfigSchemaRegistry, SettingsProvider},
     settings::{
-        ConfigRead, ConfigSource, FieldSpec, LayerStatus, Registration, SettingsError,
+        ConfigRead, ConfigSource, FieldSpec, LayerHash, LayerStatus, Registration, SettingsError,
         WorkspaceBinding,
     },
 };
@@ -25,6 +25,7 @@ pub(crate) fn register_fields(registry: &ConfigSchemaRegistry) -> Result<(), Hoo
 pub(crate) struct SettingsSnapshot {
     pub(crate) entries: Vec<HookRegistration>,
     pub(crate) frozen: bool,
+    pub(crate) sources: Vec<(ConfigSource, LayerHash)>,
 }
 
 /// Project-level hook settings live under `.cac`; a directory without them gains nothing from a
@@ -66,6 +67,7 @@ impl SettingsSnapshot {
         };
         let mut entries = Vec::new();
         let mut frozen = false;
+        let mut sources = Vec::new();
         for (config_source, level) in [
             (ConfigSource::User, HookLevel::User),
             (ConfigSource::Additional, HookLevel::User),
@@ -106,6 +108,7 @@ impl SettingsSnapshot {
             let hash = layer
                 .hash
                 .ok_or_else(|| HookError::Invalid("included settings source has no hash".into()))?;
+            sources.push((config_source, hash));
             // Copy only the Hook-owned fields; do not expose unrelated settings to execution.
             let mut settings = serde_json::Map::new();
             for key in ["hooks", "disableAllHooks"] {
@@ -143,6 +146,10 @@ impl SettingsSnapshot {
                 settings: settings.into(),
             });
         }
-        Ok(Self { entries, frozen })
+        Ok(Self {
+            entries,
+            frozen,
+            sources,
+        })
     }
 }

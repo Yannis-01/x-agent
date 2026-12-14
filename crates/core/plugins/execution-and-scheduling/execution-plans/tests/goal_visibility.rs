@@ -9,7 +9,7 @@ mod support;
 use codeagent_plugin_execution_plans::goal::visibility::{
     GOAL_TOOL_NAMES, goal_tools_visible, without_goal_tools,
 };
-use context_management_contracts::pending_deps::QuerySource;
+use context_management_contracts::QuerySource;
 use context_management_contracts::{SessionId, context::context::events::PreContextPayload};
 use core_contracts::ModelRef;
 use model_access_contracts::inference::ToolSchema;
@@ -91,6 +91,7 @@ fn the_tool_names_are_the_registered_ones() {
 fn payload(query_source: &str, tools: Vec<ToolSchema>) -> PreContextPayload {
     PreContextPayload {
         session_id: SessionId::from("s"),
+        revision: None,
         model: ModelRef {
             provider_id: None,
             model_id: "model-x".into(),

@@ -6,6 +6,32 @@ use std::{
     collections::BTreeMap, ffi::OsString, future::Future, path::PathBuf, pin::Pin, time::Duration,
 };
 
+/// Correlation of one shell call, handed to every provider that starts it.
+///
+/// The fields identify the call for logs, accounting and sandbox routing. They
+/// are supplied by the trusted runtime, never by model arguments.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ShellCallOrigin {
+    pub session_id: Option<String>,
+    pub turn_id: Option<String>,
+    pub tool_call_id: Option<String>,
+    /// The registry's job id once the call has been registered as a
+    /// background task; `None` for a foreground call.
+    pub job_id: Option<String>,
+}
+
+/// How the process of one shell call was started.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellExecution {
+    /// No sandbox took the call; the local host started the process.
+    #[default]
+    Local,
+    /// A sandbox ran the command and answered the spawn event with its
+    /// final result.
+    Confined,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ShellKind {
     Bash,
@@ -16,6 +42,8 @@ pub enum ShellKind {
 pub struct ShellRequest {
     pub kind: ShellKind,
     pub script: String,
+    /// Correlation of the call that produced this request.
+    pub origin: ShellCallOrigin,
     pub cwd: PathBuf,
     pub env: BTreeMap<OsString, Option<OsString>>,
     pub timeout: Option<Duration>,
@@ -76,6 +104,8 @@ pub struct ShellOutcome {
     pub truncated: bool,
     pub timed_out: bool,
     pub cancelled: bool,
+    /// How the process of this call was started.
+    pub execution: ShellExecution,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -90,6 +120,82 @@ pub enum ShellError {
     Execution { detail: String },
     #[error("this shell provider cannot start a detached process")]
     Unsupported,
+}
+
+/// What a process needs in order to start, exactly as the Shell layer would
+/// have started it locally.
+///
+/// Nothing here is derived from sandbox configuration: it is the launch the
+/// caller asked for, so a sandbox can run the same process elsewhere and a
+/// fallback can start the identical one here.
+///
+/// A shell call has no standard input, so the launch carries none.
+#[derive(Clone)]
+pub struct ShellSpawnRequest {
+    pub kind: ShellKind,
+    /// The interpreter the local host resolved for this request.
+    pub program: PathBuf,
+    /// The interpreter arguments, with the caller's script as one of them.
+    pub args: Vec<OsString>,
+    pub cwd: PathBuf,
+    /// Explicit entries over the provider's scrubbed ambient environment;
+    /// `None` removes an ambient key.
+    pub env: BTreeMap<OsString, Option<OsString>>,
+    /// The foreground deadline, or `None` for a call that has no deadline
+    /// because a background registry owns its lifetime.
+    pub timeout: Option<Duration>,
+    /// Where merged output goes and how much of it may be retained.
+    pub output: ShellSpawnOutput,
+    /// Requests termination of the whole process tree. It is signalled when
+    /// the caller cancels, when the foreground deadline passes, and when a
+    /// background task is stopped.
+    pub cancellation: CancellationToken,
+    pub origin: ShellCallOrigin,
+}
+
+/// Output wiring of a [`ShellSpawnRequest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ShellSpawnOutput {
+    /// Retain the tail in memory, bounded by `max_bytes`.
+    Capture { max_bytes: usize },
+    /// Append merged output to this file. The bytes have to land in this
+    /// file whichever host runs the command, because the job registry and
+    /// `TaskOutput` read the file and nothing else.
+    File { path: PathBuf },
+}
+
+/// The decision of the spawn waterfall: where the command runs, or how it
+/// already ended.
+///
+/// The terminal of the waterfall returns [`ShellSandboxReturn::Local`], so a
+/// call nobody takes and a call every listener passes on are the same answer,
+/// exactly like the default of the tool-permission event.
+#[derive(Clone, Debug)]
+pub enum ShellSandboxReturn {
+    /// The caller starts the process on the local host. The terminal of the
+    /// waterfall answers this, and so does a sandbox that decided the call
+    /// must not be confined.
+    Local,
+    /// The call is settled and this is its final result: either the command
+    /// ran in the sandbox, or the sandbox refused to run it and reports that
+    /// as the result. Nothing else runs.
+    Finished(ShellOutcome),
+}
+
+/// Offers every shell process start, foreground or background, to sandboxes.
+///
+/// A listener either settles the call with its final result or lets it
+/// proceed: passing it on (`next.run(args)`) reaches the terminal, which
+/// starts the process locally and answers [`ShellSandboxReturn::Local`].
+/// Whether a call runs locally, in a sandbox, or not at all is decided
+/// entirely by the listeners. The Shell layer reads no sandbox configuration.
+#[derive(Clone, Copy, Debug)]
+pub struct ShellSpawnEvent;
+
+impl cordis_rs::Event for ShellSpawnEvent {
+    const NAME: &'static str = "codeagent.shell.spawn";
+    type Args = ShellSpawnRequest;
+    type Output = ShellSandboxReturn;
 }
 
 pub type ShellFuture<'a> =

@@ -13,11 +13,14 @@ mod connection;
 mod decision;
 mod descriptor;
 mod elicitation;
+mod events;
+mod http;
 mod plugin;
 mod registry;
 mod reload;
 mod store;
 mod tools;
+mod validation;
 
 use mcp_contracts::McpStdioLauncher;
 use std::path::{Path, PathBuf};
@@ -69,3 +72,4 @@ impl McpConfig {
 pub use plugin::{Activation, Factory, McpPlugin};
 
 pub use crate::descriptor::{DESCRIPTOR, PLUGIN_ID};
+pub use http::HTTP_ROUTES;

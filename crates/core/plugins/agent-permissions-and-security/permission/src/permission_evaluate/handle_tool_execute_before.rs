@@ -88,14 +88,79 @@ pub async fn handle_tool_execute_before(
     evaluate: &EvaluatePermission,
     input: &ToolPolicyInput,
 ) -> Result<PreToolDecision, PermissionError> {
+    let call = input.call();
+    tracing::info!(
+        target: crate::LOG_TARGET,
+        event = "tool.execute.before",
+        session_id = %input.caller().session_id(),
+        turn_id = input.origin().turn_id().map(|id| id.as_str()),
+        call_id = %call.call_id.as_str(),
+        tool_name = %call.name.as_str(),
+        "permission_evaluation_triggered"
+    );
     // plan 模式的两个工具由权限插件自己提供，执行前不需要审批。
-    if is_plan_mode_tool(input.call().name.as_str()) {
+    if is_plan_mode_tool(call.name.as_str()) {
         return Ok(PreToolDecision::Allow);
     }
-    let decision = evaluate
-        .evaluate_permission(tool_call_from_policy(input))
-        .await?;
+    let summary = match evaluate
+        .evaluate_permission_with_source(tool_call_from_policy(input))
+        .await
+    {
+        Ok(summary) => summary,
+        Err(error) => {
+            tracing::error!(
+                target: crate::LOG_TARGET,
+                session_id = %input.caller().session_id(),
+                turn_id = input.origin().turn_id().map(|id| id.as_str()),
+                call_id = %call.call_id.as_str(),
+                tool_name = %call.name.as_str(),
+                error.type = permission_error_type(&error),
+                "permission_evaluation_failed"
+            );
+            return Err(error);
+        }
+    };
+    tracing::info!(
+        target: crate::LOG_TARGET,
+        session_id = %input.caller().session_id(),
+        turn_id = input.origin().turn_id().map(|id| id.as_str()),
+        call_id = %call.call_id.as_str(),
+        tool_name = %call.name.as_str(),
+        decision = %decision_name(&summary.decision),
+        mode_id = %summary.mode_id,
+        decided_by = summary.source.name(),
+        rule_vote = ?summary.rule_vote,
+        "permission_decided"
+    );
+    let decision = summary.decision;
     Ok(pre_tool_decision(&decision))
+}
+
+fn permission_error_type(error: &PermissionError) -> &'static str {
+    match error {
+        PermissionError::InvalidRequest(_) => "invalid_request",
+        PermissionError::ModeUnavailable(_) => "mode_unavailable",
+        PermissionError::ModeStateIncompatible => "mode_state_incompatible",
+        PermissionError::StateConflict => "state_conflict",
+        PermissionError::IdempotencyConflict => "idempotency_conflict",
+        PermissionError::PolicyUnavailable(_) => "policy_unavailable",
+        PermissionError::SessionNotFound => "session_not_found",
+        PermissionError::RuleNotFound(_) => "rule_not_found",
+        PermissionError::DirectoryNotFound(_) => "directory_not_found",
+        PermissionError::DirectoryNotRemovable(_, _) => "directory_not_removable",
+        PermissionError::MatcherUnavailable(_) => "matcher_unavailable",
+        PermissionError::MatcherIncompatible => "matcher_incompatible",
+        PermissionError::RevisionConflict => "revision_conflict",
+        PermissionError::StoreFailure(_) => "store_failure",
+    }
+}
+
+fn decision_name(decision: &PermissionDecision) -> &'static str {
+    match decision {
+        PermissionDecision::Allow { .. } => "allow",
+        PermissionDecision::Deny { .. } => "deny",
+        PermissionDecision::Ask(_) => "ask",
+    }
 }
 
 /// 处理函数的 Future 类型，便于事件监听器使用。

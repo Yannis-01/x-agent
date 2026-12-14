@@ -34,13 +34,12 @@ use codeagent_plugin_execution_plans::goal::service::{GoalService, GoalServiceHa
 use codeagent_plugin_execution_plans::goal::tools::UPDATE_GOAL_TOOL;
 use codeagent_plugin_execution_plans::plugin::Activation;
 use codeagent_plugin_execution_plans::{ExecutionPlansPlugin, Factory};
+use context_management_contracts::QuerySource;
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::context::{
     ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData,
-    NormalizedTokenUsage, RequestContext, ViewError,
+    NormalizedTokenUsage, RequestContext, RequestContextOption, ViewError,
 };
-use context_management_contracts::pending_deps::QuerySource;
-use context_management_contracts::session::MessageRole;
 use context_management_contracts::session::session::MessageRevision;
 use context_management_contracts::{BoxFuture, SessionId};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Runtime, Service};
@@ -144,6 +143,24 @@ impl ContextApi for TestContext {
 }
 
 impl ContextContextApi for TestContext {
+    /// 端到端宿主不使用会话级系统提示词替换。
+    fn set_system_prompt<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _system_prompt: Option<String>,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
+        unreachable!("the end-to-end host never replaces the session system prompt")
+    }
+
+    /// 端到端宿主不使用会话级系统提示词追加段。
+    fn append_system_prompt<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _append_system_prompt: Option<String>,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
+        unreachable!("the end-to-end host never appends to the session system prompt")
+    }
+
     /// 组装一次模型请求：消息取自会话服务里这个会话已经写入的消息。
     fn get_request_context<'a>(
         &'a self,
@@ -151,6 +168,7 @@ impl ContextContextApi for TestContext {
         _revision: Option<MessageRevision>,
         model: ModelRef,
         query_source: QuerySource,
+        _option: Option<RequestContextOption>,
     ) -> BoxFuture<'a, Result<RequestContext, ViewError>> {
         Box::pin(async move {
             let sessions = self
@@ -212,15 +230,14 @@ fn request_messages(
     messages
         .iter()
         .filter_map(|message| {
-            let role = match message.role {
-                MessageRole::Assistant => Role::Assistant,
-                MessageRole::System | MessageRole::User | MessageRole::Tool => Role::User,
+            let role = match message {
+                context_management_contracts::session::Message::Assistant(_) => Role::Assistant,
+                _ => Role::User,
             };
-            let text = message
-                .content
+            let text = context_management_contracts::session::MessageExt::blocks(message)
                 .iter()
                 .filter_map(|block| match block {
-                    context_management_contracts::session::MessageBlock::Text(text) => {
+                    context_management_contracts::session::MessageBlock::Text { text } => {
                         Some(text.clone())
                     }
                     _ => None,
@@ -297,7 +314,12 @@ impl ScriptedModel {
             .expect("the fake model reads a session fake")
             .messages_of(&"s".into())
             .last()
-            .is_none_or(|message| message.role == MessageRole::User)
+            .is_none_or(|message| {
+                matches!(
+                    message,
+                    context_management_contracts::session::Message::User(_)
+                )
+            })
     }
 }
 
@@ -611,7 +633,7 @@ impl EndToEndHost {
     ///
     /// Loop 为每次 Run 写入一条角色为用户的输入消息，所以用户消息的条数就是启动过的 Run 数。
     pub fn run_count(&self) -> usize {
-        self.sessions.count_of_role(MessageRole::User)
+        self.sessions.count_user_messages()
     }
 
     /// 系统来源的输入数：由续推启动的 Run 的条数。

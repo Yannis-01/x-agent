@@ -89,7 +89,10 @@ def select_packages(root):
 
 
 def gate_command(arguments, packages):
-    args = ["bot-gate", *arguments, "--skip", "metric"]
+    # BotGate parses fmt diagnostics from bounded output. Absolute checkout
+    # paths differ in length, so the 256 KiB default can cut off different hunks.
+    args = ["bot-gate", *arguments, "--step-output-limit", str(16 * 1024 * 1024),
+            "--stream-logs", "never", "--skip", "metric"]
     for package in packages:
         args.extend(["--package", package])
     return args

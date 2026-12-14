@@ -7,14 +7,14 @@
 use std::sync::{Arc, Mutex};
 
 use context_management_contracts::BoxFuture;
+use context_management_contracts::QuerySource;
 use context_management_contracts::SessionId;
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::context::{
     ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData, RequestContext,
-    ViewError,
+    RequestContextOption, ViewError,
 };
-use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::session::MessageRevision;
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{Context, PluginRunContext, ResourceError};
@@ -149,6 +149,7 @@ impl ContextContextApi for FakeContext {
         revision: Option<MessageRevision>,
         model: ModelRef,
         query_source: QuerySource,
+        _: Option<RequestContextOption>,
     ) -> BoxFuture<'a, Result<RequestContext, ViewError>> {
         self.queries
             .lock()

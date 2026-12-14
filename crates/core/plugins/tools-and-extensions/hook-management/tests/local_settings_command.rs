@@ -2,15 +2,21 @@
 //! invocation runs the child process and returns its parsed result to the caller.
 #[path = "support/service_snapshot.rs"]
 mod service_snapshot;
-use codeagent_plugin_configuration_and_feature_flags::{SettingsPlugin, settings::SettingsPaths};
+use codeagent_plugin_configuration_and_feature_flags::{
+    SettingsPlugin,
+    settings::{SettingsEngine, SettingsPaths},
+};
 use codeagent_plugin_hook_management::{CodeAgentHooksConfig, CodeAgentHooksPlugin};
 use codeagent_plugin_local_subprocess_executor::{
     LocalSubprocessExecutorPlugin, LocalSubprocessHost, LocalSubprocessHostConfig,
 };
-use configuration_and_feature_flags_contracts::settings::{
-    ConfigSource, Document, WorkspaceBinding,
+use configuration_and_feature_flags_contracts::{
+    services::{ConfigChanged, settings_events::ChangeTarget},
+    settings::{ConfigRead, ConfigSource, Document, WorkspaceBinding},
 };
-use cordis_plugin_sdk::Runtime;
+use cordis_plugin_sdk::{
+    FiberHandle, Listener, ListenerOptions, ResourceError, Runtime, sdk::FunctionPlugin,
+};
 use hook_management_contracts::services::CodeAgentHooksService;
 use hook_management_contracts::*;
 use serde_json::{Value, json};
@@ -131,26 +137,26 @@ fn request(cwd: &Path, session: &str) -> ExecuteCodeAgentHookRequest {
     }
 }
 
-#[tokio::test]
-async fn command_hook_from_settings_file_runs_and_returns_its_result() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("workspace");
-    let user = temp.path().join("user");
-    let additional = temp.path().join("additional");
+struct Fixture {
+    runtime: Runtime,
+    _host: LocalSubprocessHost,
+    settings: FiberHandle,
+    hooks: FiberHandle,
+    service: Arc<CodeAgentHooksService>,
+    root: std::path::PathBuf,
+}
+
+async fn mount(home: &Path, document: Value) -> Fixture {
+    let root = home.join("workspace");
+    let user = home.join("user");
+    let additional = home.join("additional");
     std::fs::create_dir_all(root.join(".cac")).unwrap();
     std::fs::create_dir_all(&user).unwrap();
     std::fs::create_dir_all(&additional).unwrap();
 
-    // The only hook declaration is a real command in a real project Settings file.
-    let marker = temp.path().join("hook-stdin.json");
-    std::fs::write(
-        root.join(".cac/settings.json"),
-        json!({"hooks":{"PreToolUse":[{"hooks":[command(script(&marker))]}]}}).to_string(),
-    )
-    .unwrap();
-
+    std::fs::write(root.join(".cac/settings.json"), document.to_string()).unwrap();
     let paths = SettingsPaths {
-        home_dir: temp.path().into(),
+        home_dir: home.into(),
         user_dir: user,
         additional_dir: Some(additional),
     };
@@ -203,6 +209,32 @@ async fn command_hook_from_settings_file_runs_and_returns_its_result() {
         )
         .await
         .unwrap();
+    Fixture {
+        runtime,
+        _host: executor_host,
+        settings,
+        hooks,
+        service,
+        root,
+    }
+}
+
+#[tokio::test]
+async fn command_hook_from_settings_file_runs_and_returns_its_result() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("hook-stdin.json");
+    let Fixture {
+        runtime: _runtime,
+        _host,
+        settings,
+        hooks,
+        service,
+        root,
+    } = mount(
+        temp.path(),
+        json!({"hooks":{"PreToolUse":[{"hooks":[command(script(&marker))]}]}}),
+    )
+    .await;
     assert_eq!(service.0.list(&root, "local").unwrap().len(), 1);
 
     let result = service.0.execute(request(&root, "local")).await.unwrap();
@@ -247,4 +279,87 @@ async fn command_hook_from_settings_file_runs_and_returns_its_result() {
 
     hooks.dispose().await.unwrap();
     settings.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_exit_two_vetoes_the_next_edit_even_when_notifications_are_backlogged() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = mount(temp.path(), json!({})).await;
+    let engine = fixture
+        .settings
+        .effective_config()
+        .unwrap()
+        .get::<Arc<SettingsEngine>>()
+        .unwrap();
+    let root = fixture.root.canonicalize().unwrap();
+    let workspace = engine
+        .bind_workspace(WorkspaceBinding {
+            root: root.clone(),
+            directory: root.clone(),
+            enabled_sources: None,
+            flag_document: None,
+        })
+        .unwrap();
+    let file = root.join(".cac/settings.json");
+
+    // Stall an earlier notification after warming the public policy for this physical cwd.
+    let arrived = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (started, resume) = (arrived.clone(), release.clone());
+    let observer = FunctionPlugin::<()>::new("slow-config-observer", move |ctx, _| {
+        let (started, resume) = (started.clone(), resume.clone());
+        async move {
+            ctx.on(Listener::<ConfigChanged>::observer(move |_, change| {
+                let (started, resume) = (started.clone(), resume.clone());
+                async move {
+                    if change.target == ChangeTarget::SettingsLayer(ConfigSource::Local) {
+                        started.notify_one();
+                        resume.notified().await;
+                    }
+                    Ok(())
+                }
+            })
+            .options(ListenerOptions::global()))?;
+            Ok::<_, ResourceError>(())
+        }
+    });
+    let observer = fixture
+        .runtime
+        .context()
+        .plugin(observer, ())
+        .await
+        .unwrap();
+    observer.ready().await.unwrap();
+    std::fs::write(root.join(".cac/settings.local.json"), "{}").unwrap();
+    engine.refresh_external().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+        .await
+        .unwrap();
+
+    // The first edit installs the policy. The second tries to remove it before ConfigChanged.
+    let policy = json!({"hooks":{"ConfigChange":[{
+        "matcher":"project_settings", "hooks":[command("exit 2".into())]
+    }]}});
+    std::fs::write(&file, policy.to_string()).unwrap();
+    engine.refresh_external().await.unwrap();
+    assert!(fixture.service.0.list(&root, "").unwrap().is_empty());
+    std::fs::write(&file, "{}").unwrap();
+    engine.refresh_external().await.unwrap();
+    release.notify_one();
+
+    let ConfigRead::Layer(view) = engine
+        .read_config(&workspace, Some(ConfigSource::Project))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(
+        view.layer.values.unwrap().contains_key("hooks"),
+        "the accepted command must veto its removal"
+    );
+    engine.close_workspace(&workspace);
+    observer.dispose().await.unwrap();
+    fixture.hooks.dispose().await.unwrap();
+    fixture.settings.dispose().await.unwrap();
 }

@@ -51,8 +51,8 @@ pub(crate) fn execute_submit(
     input: SubmitTurnRequest,
 ) -> Response {
     let request_id = input.request_id.clone();
-    let backend = state.turn_admission();
-    if let Some(backend) = backend
+    let backend = state.resolve_turn_admission();
+    if let Some(backend) = backend.as_deref()
         && let Err(error) = backend.check_admission_health()
     {
         return store_problem(error, &request_id);
@@ -88,7 +88,7 @@ pub(crate) fn execute_submit(
     let Ok(mut app) = state.lock_app() else {
         return store_problem(TurnAdmissionError::Unavailable(None), &request_id);
     };
-    if let Some(backend) = backend {
+    if let Some(backend) = backend.as_deref() {
         match backend.inspect_admission(TurnAdmissionRequest {
             scope,
             branch_id,
@@ -128,7 +128,7 @@ pub(crate) fn execute_submit(
             AdmissionError::Application(AppError::QueueFull)
             | AdmissionError::Store(TurnAdmissionError::QueueFull),
         ) => {
-            let capacity = backend.map_or(app.queue_limit(), |backend| {
+            let capacity = backend.as_deref().map_or(app.queue_limit(), |backend| {
                 backend.queue_capacity().min(app.queue_limit())
             });
             let mut error = ErrorResponse::new("queue_full", "session queue is full", true)
@@ -376,3 +376,7 @@ fn problem(
     }
     (status, Json(response)).into_response()
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/turns/admission/tests.rs"]
+mod tests;

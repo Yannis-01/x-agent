@@ -6,9 +6,9 @@ use codeagent_plugin_session_management::ContextServiceSnapshot;
 use codeagent_plugin_session_management::codeagent::session::codec::{Projected, project};
 use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
+use context_management_contracts::QuerySource;
 use context_management_contracts::context::RequestContext;
 use context_management_contracts::context::service::ContextService;
-use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::session::MessageExt;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session::CreateSessionParams;
@@ -179,6 +179,7 @@ async fn a_closed_session_is_forgotten_by_the_context_and_restored_on_its_next_u
             None,
             support::model_ref("test-model"),
             QuerySource("main".into()),
+            None,
         )
         .await
         .unwrap();

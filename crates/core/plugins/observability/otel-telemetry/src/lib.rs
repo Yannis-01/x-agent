@@ -2,6 +2,7 @@
 mod config;
 mod descriptor;
 mod diagnostics;
+mod env_access;
 mod export;
 mod plugin;
 mod queue;

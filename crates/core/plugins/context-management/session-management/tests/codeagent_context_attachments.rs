@@ -14,6 +14,7 @@ use codeagent_plugin_session_management::codeagent::context_attachments::Session
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
 use context_management_contracts::context::context_attachments::attachment_subtype;
 // 静态段的快照仍用旧的 `collect_type` 字段构造，只有测试夹具需要这个弃用枚举。
+use context_management_contracts::QuerySource;
 #[allow(deprecated)]
 use context_management_contracts::context::context_attachments::{
     AttachmentCollectPayload, AttachmentCollectPhase, AttachmentCollectRequest, AttachmentContext,
@@ -25,8 +26,6 @@ use context_management_contracts::context::context_token_meter::{
 };
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::context::service::context_attachments::AttachmentCollectEvent;
-use context_management_contracts::pending_deps::QuerySource;
-use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{AttachmentMessage, AttachmentMessageExt};
 use context_management_contracts::session::{
@@ -38,6 +37,7 @@ use cordis_plugin_sdk::{
 };
 use core_contracts::ModelRef;
 use core_contracts::{CancellationToken, SessionId, TurnId};
+use model_access_contracts::inference::ToolSchema;
 use serde_json::json;
 use support::FakeSession;
 
@@ -59,8 +59,9 @@ struct Harness {
     _env: EnvLock,
 }
 
-async fn harness(exclusive_env: bool) -> Harness {
-    let env = if exclusive_env {
+fn env_lock(exclusive_env: bool) -> EnvLock {
+    codeagent_plugin_environment_management::ensure_test_environment();
+    if exclusive_env {
         EnvLock::Exclusive(
             ENV_LOCK
                 .write()
@@ -72,7 +73,11 @@ async fn harness(exclusive_env: bool) -> Harness {
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         )
-    };
+    }
+}
+
+async fn harness(exclusive_env: bool) -> Harness {
+    let env = env_lock(exclusive_env);
     let (runtime, root) = support::runtime();
     let fake = Arc::new(FakeSession::new());
     let (run, run_fiber) = support::plugin_run_context(&root).await;
@@ -97,19 +102,7 @@ async fn harness(exclusive_env: bool) -> Harness {
 }
 
 async fn harness_with_meter(exclusive_env: bool, meter: FakeMeter) -> Harness {
-    let env = if exclusive_env {
-        EnvLock::Exclusive(
-            ENV_LOCK
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
-    } else {
-        EnvLock::Shared(
-            ENV_LOCK
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
-    };
+    let env = env_lock(exclusive_env);
     let (runtime, root) = support::runtime();
     let meter = root.plugin(FakeMeterPlugin, Arc::new(meter)).await.unwrap();
     let fake = Arc::new(FakeSession::new());
@@ -154,14 +147,12 @@ fn is_attachment_of(message: &Message, subtype: &str) -> bool {
     matches!(message, Message::Attachment(body) if body.subtype.as_str() == subtype)
 }
 
-/// 消息是否为主线程自留项（跨日通知、上下文用量、输出用量）。
+/// 消息是否为主线程自留项（跨日通知、上下文用量）。
 fn is_self_retained(message: &Message) -> bool {
     message.provider().is_some_and(|body| {
         matches!(
             body.subtype.as_str(),
-            attachment_subtype::DATE_CHANGE
-                | attachment_subtype::TOKEN_USAGE
-                | attachment_subtype::OUTPUT_TOKEN_USAGE
+            attachment_subtype::DATE_CHANGE | attachment_subtype::TOKEN_USAGE
         )
     })
 }
@@ -337,7 +328,7 @@ impl ContextTokenMeterApi for FakeMeter {
         &self,
         _session_id: &SessionId,
         messages: &[Message],
-        _tools: &ToolsContext,
+        _tools: &[ToolSchema],
         _model: &ModelRef,
         _input_only: bool,
     ) -> Result<u64, MeterError> {
@@ -356,8 +347,8 @@ impl ContextTokenMeterApi for FakeMeter {
         Ok(messages.len() as u64 * self.per_message_tokens)
     }
 
-    fn estimate_tools(&self, tools: &ToolsContext, _model: &ModelRef) -> Result<u64, MeterError> {
-        Ok(tools.definitions.len() as u64 * self.per_message_tokens)
+    fn estimate_tools(&self, tools: &[ToolSchema], _model: &ModelRef) -> Result<u64, MeterError> {
+        Ok(tools.len() as u64 * self.per_message_tokens)
     }
 
     fn estimate_attachment(
@@ -427,7 +418,7 @@ impl ContextTokenMeterApi for FakeMeter {
         &self,
         _session_id: &SessionId,
         _messages: &[Message],
-        _tools: Option<&ToolsContext>,
+        _tools: Option<&[ToolSchema]>,
     ) -> Result<u64, CountTokensError> {
         Err(CountTokensError::ApiUnavailable)
     }

@@ -43,8 +43,8 @@
 //!
 //! # 续命自己写入的失败分类
 //!
-//! 续命的新运行收场时，本层按原因写一组**稳定分类**，它们描述的是“这次续命为什么没跑完”，
-//! 与上面的上游分类分属两个来源：
+//! 续命的新运行收场时，本层按 `project_outcome` 给出的稳定分类写台账，它们描述的是“这次续命
+//! 为什么没跑完”，与上面的上游分类分属两个来源：
 //!
 //! | 分类 | 含义 |
 //! |---|---|
@@ -57,6 +57,9 @@
 //! 这五个值**永远不构成恢复候选**（决策：续命已经试过一次，再自动重试同一条路径没有意义；
 //! 上游分类才表示“换个时间重跑可能就好了”）。续命成功后分类被清空——一次成功的运行不该
 //! 带着失败类型。
+//!
+//! 同一张表由后台监控台账共用（[`crate::subagent::outcome`] 是唯一投影点）：同一个上游结果不会
+//! 因为“谁在等它”而在台账上落地成两个不同的终态。
 //!
 //! # 活跃记录不是候选
 //!
@@ -94,9 +97,7 @@ use agent_coordination_contracts::subagent::{
     RecoveryCandidateStatus, RecoveryPipelineResult, ResumeResult, SubagentMetadataStore,
     SubagentStatus,
 };
-use agent_runtime_contracts::execution_and_scheduling::{
-    LoopOutcome, NotProcessedReason, Prompt, RunAgentRequest, SubmissionOutcome,
-};
+use agent_runtime_contracts::execution_and_scheduling::{Prompt, RunAgentRequest};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::session::SessionError;
 use context_management_contracts::session::service::SessionService;
@@ -104,6 +105,7 @@ use core_contracts::{AgentId, SessionId};
 
 use crate::subagent::gating::DispatchGate;
 use crate::subagent::ledger_store::{LedgerStoreLayer, PROCESS_CRASHED, project_restart};
+use crate::subagent::outcome::{RUN_FAILED, START_FAILED, project_outcome};
 use crate::subagent::result::{
     ALREADY_RUNNING_DETAIL, RESULT_MAX_CHARS, ResultLayer, SubagentResults, truncate_tail,
 };
@@ -117,21 +119,6 @@ const RESUME_PROMPT: &str = "Continue the interrupted task from where it stopped
 
 /// 没有摘要时的固定文案（设计里写“无输出”）。
 const NO_OUTPUT_SUMMARY: &str = "no output";
-
-/// 续命失败的分类：运行时正在关闭，输入没有被处理。
-const CLOSING: &str = "closing";
-
-/// 续命失败的分类：运行执行了但以失败收场，或前一 Run 失败导致输入未被处理。
-const RUN_FAILED: &str = "run_failed";
-
-/// 续命失败的分类：运行没有开始（LoopStart 失败，或提交/打开会话就失败）。
-const START_FAILED: &str = "start_failed";
-
-/// 续命失败的分类：代理实例故障，输入没有被处理。
-const FAULTED: &str = "faulted";
-
-/// 续命失败的分类：运行在开始之前被取消。
-const CANCELLED: &str = "cancelled";
 
 /// 恢复层端口：续命、候选查询与批量恢复。
 ///
@@ -336,16 +323,15 @@ impl SubagentRecovery for RecoveryLayer {
 
             // 选项必须与首次派发逐字段一致：运行时对同一实例做整体比较，差一个字段就是
             // `AgentOptionsConflict`，用户看到的是“续命失败”而不是配置漂移。
-            let receipt = match self
-                .runtime
-                .api
-                .run_agent(RunAgentRequest::new(
-                    session_id.clone(),
-                    Prompt::text(message),
-                    agent_options(&record.plan),
-                ))
-                .await
-            {
+            let mut request = RunAgentRequest::new(
+                session_id.clone(),
+                Prompt::text(message),
+                agent_options(&record.plan),
+            );
+            // 轮次预算按记录里的计划重建：续命是同一身份上的新一次 Run，预算不能因为恢复
+            // 而悄悄消失；跨重启读回的记录不保留这个字段（台账不落盘它），保持不额外限制。
+            request.limits.max_turns = record.plan.max_turns;
+            let receipt = match self.runtime.api.run_agent(request).await {
                 Ok(receipt) => receipt,
                 Err(error) => {
                     self.settle_failure(agent_id, START_FAILED).await;
@@ -380,19 +366,19 @@ impl SubagentRecovery for RecoveryLayer {
 
             // 先分类、后终态（设计 D6）：候选过滤只认“Failed 且分类已知”，不要在盘上留下
             // 一段“失败但没有分类”的窗口。分类失败不阻断终态结算。
-            if let Err(error) = results
-                .classify(agent_id, failure_code(&report.outcome))
-                .await
-            {
+            //
+            // 状态、摘要与分类都来自 [`project_outcome`]：后台监控台账用的是同一个投影，一次运行
+            // 不会因为“谁在等它”而在台账上落地成两个不同的终态。
+            let projection = project_outcome(&report.outcome);
+            if let Err(error) = results.classify(agent_id, projection.error_type).await {
                 tracing::warn!(
                     agent_id = %agent_id,
                     code = error.code(),
                     "the resumed run could not be classified in the dispatch ledger"
                 );
             }
-            let (terminal, summary) = ledger_outcome(&report.outcome);
             match results
-                .notify_terminal(agent_id, terminal, summary.as_deref())
+                .notify_terminal(agent_id, projection.status, projection.summary.as_deref())
                 .await
             {
                 Ok(()) => {}
@@ -526,6 +512,11 @@ fn is_stopped(status: SubagentStatus) -> bool {
 }
 
 /// 台账里的 `error_type` → 恢复候选的失败类型；不在映射表里的值不构成候选。
+///
+/// 映射表只认**上游分类**（`rate_limit`/`api_error`/`no_response_requested`）与重启投影写入的
+/// `process_crashed`。续命自己写入的稳定分类（`cancelled`/`closing`/`start_failed`/`faulted`/
+/// `run_failed`，见 [`crate::subagent::outcome`]）一律落到 `_` 分支：续命已经试过一次，再自动
+/// 重试同一条路径没有意义。
 fn candidate_error_type(error_type: Option<&str>) -> Option<RecoveryCandidateErrorType> {
     match error_type? {
         "rate_limit" => Some(RecoveryCandidateErrorType::RateLimit),
@@ -533,47 +524,6 @@ fn candidate_error_type(error_type: Option<&str>) -> Option<RecoveryCandidateErr
         "no_response_requested" => Some(RecoveryCandidateErrorType::NoResponseRequested),
         "process_crashed" => Some(RecoveryCandidateErrorType::ProcessCrashed),
         _ => None,
-    }
-}
-
-/// 这次续命运行要写进台账的终态，以及可用的摘要。
-///
-/// 与 `execute_sync` 的投影口径一致：`Executed(Completed|Stopped)` 都算完成（`Stopped` 是在
-/// 预算或主动停止之前正常交付的结果），`Executed(Failed|Interrupted)` 是失败；摘要只取成功
-/// 路径的回复正文，空白按“无输出”处理为 `None`。
-fn ledger_outcome(outcome: &SubmissionOutcome) -> (SubagentStatus, Option<String>) {
-    match outcome {
-        SubmissionOutcome::Executed(report) => match report.outcome {
-            LoopOutcome::Completed | LoopOutcome::Stopped => (
-                SubagentStatus::Completed,
-                report.reply.clone().filter(|text| !text.trim().is_empty()),
-            ),
-            LoopOutcome::Failed | LoopOutcome::Interrupted => (SubagentStatus::Failed, None),
-        },
-        SubmissionOutcome::CancelledBeforeStart => (SubagentStatus::Terminated, None),
-        SubmissionOutcome::NotProcessed(NotProcessedReason::Closing) => {
-            (SubagentStatus::Terminated, None)
-        }
-        SubmissionOutcome::NotProcessed(_) => (SubagentStatus::Failed, None),
-    }
-}
-
-/// 这次续命运行的稳定失败分类；成功返回 `None`（把旧分类清掉）。
-///
-/// 取值见模块文档的表格：它们是“这次续命为什么没跑完”，不是上游错误码，也永远不构成恢复
-/// 候选。`Executed(Failed|Interrupted)` 同样归到 [`RUN_FAILED`]——运行执行了但没跑成，与
-/// “前一 Run 失败导致本次输入未被处理”是同一类结论。
-fn failure_code(outcome: &SubmissionOutcome) -> Option<&'static str> {
-    match outcome {
-        SubmissionOutcome::Executed(report) => match report.outcome {
-            LoopOutcome::Completed | LoopOutcome::Stopped => None,
-            LoopOutcome::Failed | LoopOutcome::Interrupted => Some(RUN_FAILED),
-        },
-        SubmissionOutcome::CancelledBeforeStart => Some(CANCELLED),
-        SubmissionOutcome::NotProcessed(NotProcessedReason::Closing) => Some(CLOSING),
-        SubmissionOutcome::NotProcessed(NotProcessedReason::Failed { .. }) => Some(RUN_FAILED),
-        SubmissionOutcome::NotProcessed(NotProcessedReason::StartFailed) => Some(START_FAILED),
-        SubmissionOutcome::NotProcessed(NotProcessedReason::Faulted) => Some(FAULTED),
     }
 }
 

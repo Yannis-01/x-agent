@@ -14,6 +14,7 @@ pub mod http;
 pub mod loop_model;
 pub mod mount;
 pub mod prompt;
+pub mod real_process;
 mod session_helpers;
 pub mod trust;
 pub mod window_model;
@@ -34,8 +35,7 @@ use context_management_contracts::session::{
     DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message,
     MessageRevision, MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError,
     RewindMessageError, SessionApi, SessionCloseReason, SessionContext, SessionDirectory,
-    SessionError, SessionHandle,
-    SessionInfo, SessionLogEntry, SessionResponse, SessionTime,
+    SessionError, SessionHandle, SessionInfo, SessionLogEntry, SessionResponse, SessionTime,
 };
 use context_management_contracts::transcript::AppendReceipt;
 use core_contracts::CancellationToken;

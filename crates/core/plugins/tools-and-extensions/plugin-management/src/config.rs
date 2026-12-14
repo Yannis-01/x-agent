@@ -84,7 +84,10 @@ impl PluginConfig {
 
 /// 插件的根目录：环境变量 [`CACHE_DIR_ENV`] 优先，其次是用户主目录下的 `.cac/plugins`。
 fn plugin_root() -> PathBuf {
-    if let Some(directory) = std::env::var_os(CACHE_DIR_ENV).filter(|value| !value.is_empty()) {
+    if let Some(directory) = crate::env_access::ENVIRONMENT
+        .var_os(CACHE_DIR_ENV)
+        .filter(|value| !value.is_empty())
+    {
         return PathBuf::from(directory);
     }
     home_dir().join(".cac").join("plugins")

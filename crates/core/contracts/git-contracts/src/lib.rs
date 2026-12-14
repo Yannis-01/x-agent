@@ -1,9 +1,11 @@
 //! Stateless Git & Worktree primitive contracts and Cordis `Service` slot.
 
+mod diff;
 pub mod model;
 pub mod services;
 pub mod slug;
 
+pub use diff::*;
 pub use model::*;
 pub use services::{GitFuture, GitProvider, GitService};
 pub use slug::{

@@ -1,137 +1,29 @@
 //! 宿主传入领域投影；适配器只取已绑定的作用域，SSE 组件不接触业务类型。
+//!
+//! 映射框架的公共类型与登记服务槽在 `core-runtime-services`，这样领域插件只依赖
+//! 契约即可声明映射；本模块提供传输适配器，并在挂载时接收组合根尚未迁出的映射。
 
-use cordis_plugin_sdk::{
-    CallbackError, Event, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service,
-};
+use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext, Service};
 use core_contracts::sse_event::{EventAppendError, EventAppendInput};
 use core_runtime_services::event_scopes::{
     EventScopeBinding, EventScopeRegistry, EventScopesService,
 };
 use std::{
     convert::Infallible,
-    marker::PhantomData,
-    panic::{AssertUnwindSafe, catch_unwind},
+    future::Future,
+    pin::Pin,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
 
-use super::sse_event_bus::{EventVisibility, PublicEventCatalog};
+use super::sse_event_bus::SseEventBusService;
 
-pub enum NotificationScope {
-    Process,
-    Binding(EventScopeBinding),
-    Session {
-        session_id: String,
-    },
-    /// 工作区级的事实：发给这个工作区下当前已绑定的每个会话，各带自己的会话标识。
-    /// 没有任何会话时不发。
-    Workspace {
-        workspace: String,
-    },
-}
-
-pub struct Notification {
-    pub event_type: &'static str,
-    pub scope: NotificationScope,
-    pub parent_session_id: Option<String>,
-    pub payload: serde_json::Value,
-}
-
-type Projection<E> = Arc<dyn Fn(&<E as Event>::Args) -> Option<Notification> + Send + Sync>;
-
-pub struct EventMapping<E: Event<Output = ()>> {
-    name: &'static str,
-    outputs: &'static [&'static str],
-    visibility: EventVisibility,
-    project: Projection<E>,
-    event: PhantomData<fn() -> E>,
-}
-
-impl<E: Event<Output = ()>> EventMapping<E> {
-    pub fn new(
-        name: &'static str,
-        outputs: &'static [&'static str],
-        visibility: EventVisibility,
-        project: impl Fn(&E::Args) -> Option<Notification> + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            name,
-            outputs,
-            visibility,
-            project: Arc::new(project),
-            event: PhantomData,
-        }
-    }
-
-    fn register(
-        &self,
-        context: &PluginRunContext,
-        publisher: &Arc<Publisher>,
-    ) -> Result<(), std::io::Error> {
-        let publisher = publisher.clone();
-        let project = self.project.clone();
-        let name = self.name;
-        let outputs = self.outputs;
-        let visibility = self.visibility;
-        context
-            .on(Listener::<E>::observer(move |_, args| {
-                let publisher = publisher.clone();
-                let project = project.clone();
-                async move {
-                    let notification = match catch_unwind(AssertUnwindSafe(|| project(&args))) {
-                        Ok(Some(notification)) => notification,
-                        Ok(None) => return Ok(()),
-                        Err(_) => return Err(CallbackError::new("public event projection failed")),
-                    };
-                    if !outputs.contains(&notification.event_type) {
-                        return Err(CallbackError::new(
-                            "event mapping emitted an undeclared type",
-                        ));
-                    }
-                    let result = publisher.publish(notification, visibility).await;
-                    if result.is_err() {
-                        tracing::warn!(adapter = name, "public_event_adapter_failed");
-                    }
-                    result.map_err(CallbackError::with_source)
-                }
-            })
-            .options(ListenerOptions::global()))
-            .map_err(std::io::Error::other)?;
-        Ok(())
-    }
-}
-
-#[derive(Clone)]
-pub struct ErasedMapping {
-    outputs: &'static [&'static str],
-    visibility: EventVisibility,
-    register:
-        Arc<dyn Fn(&PluginRunContext, &Arc<Publisher>) -> Result<(), std::io::Error> + Send + Sync>,
-}
-
-impl<E: Event<Output = ()>> From<EventMapping<E>> for ErasedMapping {
-    fn from(mapping: EventMapping<E>) -> Self {
-        Self {
-            outputs: mapping.outputs,
-            visibility: mapping.visibility,
-            register: Arc::new(move |context, publisher| mapping.register(context, publisher)),
-        }
-    }
-}
-
-impl ErasedMapping {
-    pub fn register_catalog(
-        &self,
-        catalog: &mut PublicEventCatalog,
-    ) -> Result<(), EventAppendError> {
-        for event_type in self.outputs {
-            catalog.register(*event_type, self.visibility)?;
-        }
-        Ok(())
-    }
-}
+pub use core_runtime_services::public_events::{
+    ErasedMapping, EventMapping, EventVisibility, Notification, NotificationScope,
+    PublicEventMappingRegistrar, PublicEventMappingService, PublicEventPublisher,
+};
 
 struct Publisher {
     scopes: Arc<dyn EventScopeRegistry>,
@@ -140,13 +32,23 @@ struct Publisher {
 }
 
 impl Publisher {
+    fn new(scopes: Arc<dyn EventScopeRegistry>) -> Result<Self, std::io::Error> {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(std::io::Error::other)?;
+        Ok(Self {
+            scopes,
+            identity: format!("{:032x}", u128::from_le_bytes(nonce)),
+            sequence: AtomicU64::new(0),
+        })
+    }
+
     async fn publish(
         &self,
         notification: Notification,
         visibility: EventVisibility,
     ) -> Result<(), EventAppendError> {
         let process = matches!(notification.scope, NotificationScope::Process);
-        if process != (visibility == EventVisibility::Process) {
+        if !visibility.allows(!process) {
             return Err(EventAppendError::InvalidContext);
         }
         // 这里只取业务方已经建立的绑定，缺失时拒绝，避免 SSE 反查会话存储或猜测目录。
@@ -193,6 +95,74 @@ impl Publisher {
                 )
                 .await
                 .map(|_| ())?;
+        }
+        Ok(())
+    }
+}
+
+impl PublicEventPublisher for Publisher {
+    fn publish<'a>(
+        &'a self,
+        notification: Notification,
+        visibility: EventVisibility,
+    ) -> Pin<Box<dyn Future<Output = Result<(), EventAppendError>> + Send + 'a>> {
+        Box::pin(Publisher::publish(self, notification, visibility))
+    }
+}
+
+/// 领域插件在激活时登记映射的入口；发布口延迟到第一次登记时创建。
+///
+/// 服务读取走宿主根上下文：插件上下文只能读取自己声明的依赖，而总线与作用域
+/// 由宿主在适配器之后挂载，不能写成适配器的必需依赖。
+struct MappingRegistrar {
+    root: Context,
+    publisher: OnceLock<Arc<dyn PublicEventPublisher>>,
+}
+
+impl MappingRegistrar {
+    fn publisher(&self) -> Result<Arc<dyn PublicEventPublisher>, std::io::Error> {
+        if let Some(publisher) = self.publisher.get() {
+            return Ok(Arc::clone(publisher));
+        }
+        let scopes = self
+            .root
+            .get::<EventScopesService>()
+            .map_err(std::io::Error::other)?
+            .call(|service, _| service.0.clone())
+            .map_err(std::io::Error::other)?;
+        let publisher: Arc<dyn PublicEventPublisher> = Arc::new(Publisher::new(scopes)?);
+        let _ = self.publisher.set(Arc::clone(&publisher));
+        Ok(Arc::clone(
+            self.publisher
+                .get()
+                .expect("publisher was just initialized"),
+        ))
+    }
+}
+
+impl PublicEventMappingRegistrar for MappingRegistrar {
+    fn register(
+        &self,
+        context: &PluginRunContext,
+        mappings: Vec<ErasedMapping>,
+    ) -> Result<(), std::io::Error> {
+        // 总线尚未挂载时跳过登记：领域插件的激活不因传输组件缺席而失败。
+        let Ok(bus) = self.root.get::<SseEventBusService>() else {
+            return Ok(());
+        };
+        let bus = bus
+            .call(|service, _| service.clone())
+            .map_err(std::io::Error::other)?;
+        if bus.is_retired() {
+            return Ok(());
+        }
+        let publisher = self.publisher()?;
+        for mapping in mappings {
+            for event_type in mapping.outputs() {
+                bus.register_catalog(*event_type, mapping.visibility())
+                    .map_err(std::io::Error::other)?;
+            }
+            mapping.subscribe(context, &publisher)?;
         }
         Ok(())
     }
@@ -247,23 +217,19 @@ impl Plugin for PublicEventAdaptersPlugin {
                 ))
                 .map_err(std::io::Error::other)?;
         }
+        let registrar = Arc::new(MappingRegistrar {
+            root: context.context().root(),
+            publisher: OnceLock::new(),
+        });
         if !input.mappings.is_empty() {
-            let scopes = context
-                .get::<EventScopesService>()
-                .map_err(std::io::Error::other)?
-                .call(|service, _| service.0.clone())
-                .map_err(std::io::Error::other)?;
-            let mut nonce = [0; 16];
-            getrandom::fill(&mut nonce).map_err(std::io::Error::other)?;
-            let publisher = Arc::new(Publisher {
-                scopes,
-                identity: format!("{:032x}", u128::from_le_bytes(nonce)),
-                sequence: AtomicU64::new(0),
-            });
+            let publisher = registrar.publisher()?;
             for mapping in &input.mappings {
-                (mapping.register)(&context, &publisher)?;
+                mapping.subscribe(&context, &publisher)?;
             }
         }
+        context
+            .provide(Arc::new(PublicEventMappingService(registrar)))
+            .map_err(std::io::Error::other)?;
         context
             .provide(Arc::new(PublicEventAdapters))
             .map(|_| ())

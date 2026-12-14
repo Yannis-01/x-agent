@@ -51,7 +51,7 @@
 
 ## 2 当前代码放在哪里
 
-物理目录以[插件目录与依赖边界](plugin-boundaries.md)和[逻辑插件清单](../contracts/core-plugins.json)为准，实现入口见[Core 实现导览](codeagent-architecture.md)，职责划分见[Design 开发视图](https://atomgit.com/rit-cac/CodeAgentDesign/blob/main/arch_spec/4%2B1视图/CodeAgent-code-view.md)。`apps/server` 是薄进程入口，`crates/core/bootstrap` 负责启动装配、HTTP 路由及关停，Agent 循环位于 `agent-runtime`。
+物理目录以[插件目录与依赖边界](plugin-boundaries.md)和[逻辑插件清单](../contracts/core-plugins.json)为准，实现入口见[Core 实现导览](codeagent-architecture.md)，职责划分见[Design 开发视图](https://atomgit.com/rit-cac/CodeAgentDesign/blob/main/arch_spec/4%2B1视图/CodeAgent-code-view.md)。`apps/server` 是薄进程入口，`crates/core/bootstrap` 负责启动装配、宿主自有路由及关停，Agent 循环位于 `agent-runtime`。
 
 | 开发分区 | 开发内容 | 当前目录或入口 | 职责 |
 |---|---|---|---|
@@ -65,7 +65,7 @@
 | `crates/core/plugins/infrastructure/` | 基础设施与隔离 | [基础设施插件](../crates/core/plugins/infrastructure) | 配置、凭据、隔离宿主、装配、诊断与更新 |
 | `crates/core/plugins/interfaces-and-services/` | SDK 与 CLI 接入 | [接口插件](../crates/core/plugins/interfaces-and-services) | 事件接入、通知及命令分类 |
 | `crates/core/plugins/observability/` | 可观测性 | [observability-service](../crates/core/plugins/observability/observability-service/src) | 工具与存储遥测服务 |
-| `crates/core/bootstrap/` | 启动装配与宿主接线 | [bootstrap/src](../crates/core/bootstrap/src) | 实现选择、路由、运行版本、关停及尚未迁出的协调逻辑 |
+| `crates/core/bootstrap/` | 启动装配与宿主接线 | [bootstrap/src](../crates/core/bootstrap/src) | 实现选择、宿主自有路由、运行版本、关停及尚未迁出的协调逻辑 |
 | `apps/server/` | 进程入口与应用集成测试 | [main.rs](../apps/server/src/main.rs)、[tests](../apps/server/tests) | 调用 bootstrap 并验证完整服务 |
 | `clients/agent-client-sdk/rust/` | Rust SDK | [codeagent-sdk](../clients/agent-client-sdk/rust) | 公开协议消费 |
 | `docs/` 与 `examples/plugins/` | 设计与开发示例 | [开发 SOP](development-sop.md)、[插件示例](../examples/plugins) | 职责、决策、可运行例子和交付流程 |
@@ -135,14 +135,40 @@ Worker 和 WASI 使用应用约定的协议，不能直接调用进程内全部 
 
 1. 在所属 L2 的职责模块实现业务和输入校验，跨插件端口与 Service 放在 CodeAgentContracts 仓（Agent 核心与公共能力）或 `crates/core/contracts/`（Core 专有）。
 2. 在 `src/plugin.rs` 通过 `cordis-plugin-sdk` 接入，声明依赖、发布服务并登记资源清理。接口写法见[框架插件指南](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/docs/cordis-plugin-guide.md#声明依赖再发布和调用服务)。
-3. 沿用 L2 的描述符与工厂，在 bootstrap 中选择实现，再把发布的服务连接到实际消费者。
+3. 内置插件沿用 L2 的描述符与工厂，由 bootstrap 的默认装配选择实现；产品宿主通过 `HostAssembly` 追加自己的插件，再把发布的服务连接到实际消费者。
 4. 用 `tests/plugin.rs` 验证启动、失败清理、旧引用和排空，用 `tests/contract.rs` 验证逻辑归属。
 
-例如，工具目录的业务适配见[工具插件](../crates/core/plugins/tools-and-extensions/tool-runtime/src/plugin.rs)，模型适配见[模型插件](../crates/core/plugins/model-management/model-providers/src/plugin.rs)。统一装配入口为 [runtime_plugins.rs](../crates/core/bootstrap/src/service/runtime_plugins.rs)；模型与工具路由还需核对 [wasi_memory.rs](../crates/core/bootstrap/src/service/wasi_memory.rs) 及对应 Worker/WASI 接线。
+例如，工具目录的业务适配见[工具插件](../crates/core/plugins/tools-and-extensions/tool-runtime/src/plugin.rs)，模型适配见[模型插件](../crates/core/plugins/model-management/model-providers/src/plugin.rs)。默认装配的执行入口为 [runtime_plugins.rs](../crates/core/bootstrap/src/service/runtime_plugins.rs)；产品宿主从 `HostAssembly` 进入同一套装配计划。模型与工具路由还需核对 [wasi_memory.rs](../crates/core/bootstrap/src/service/wasi_memory.rs) 及对应 Worker/WASI 接线。
 
 ### 3.3 调用与关停验收
 
 Core 消费方按[框架服务调用规则](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/docs/cordis-plugin-guide.md#声明依赖再发布和调用服务)选择调用保留方式。直接持有原始业务引用或启动独立任务时，核对业务准入、取消、排空及资源释放；验收场景见[开发 SOP](development-sop.md#4-接入-cordis-并验证生命周期)。
+
+### 3.4 宿主与装配
+
+`crates/core/bootstrap` 是 Core 的组合根和组装入口：它创建 Cordis 运行时、按装配计划挂载默认插件、发布宿主能力并处理关停。业务插件和产品宿主不复制这段启动流程；产品宿主用 `HostAssembly` 在默认装配计划之外追加条目，再调用 `LocalService::open_with_assembly`：
+
+```rust
+use codeagent_plugin_configuration_and_feature_flags::Profile;
+use core_bootstrap::{HostAssembly, LocalService};
+
+let assembly = HostAssembly::default().with_post_assembly(MountProductPlugins);
+
+let service = LocalService::open_with_assembly(
+    &data_dir,
+    "127.0.0.1:0".parse()?,
+    "product-host-token",
+    &Profile::default(),
+    assembly,
+)
+.await?;
+```
+
+`HostAssembly` 还提供 `with_package_trust`、`with_feature_flags`、`with_policy_rules`、`with_declarative_hooks` 和 `with_launch`，分别注入插件包信任根、特性开关、附加能力规则、声明式 Hooks 与本次进程的启动方式。`with_pre_assembly` 与 `with_post_assembly` 是常用时机的语法糖；需要声明精确依赖时，用 `with_mount` 提交带 `provides`、`requires` 的 `PlanEntry`。宿主条目按注册顺序合并进装配计划：只依赖 `bootstrap.core` 的条目排在默认装配之前，依赖 `bootstrap.default` 的条目排在默认运行插件、声明式 Hooks 与设备凭据之后、边缘服务之前。`HostMount::mount` 在 `AssemblyContext` 内执行，可以调用 `mount` 挂载受信任插件，或通过 `state()`、`data_dir()` 读取当前状态与数据目录；返回错误会进入启动失败路径，逆序关停已挂载插件。完整示例见 [product_host.rs](../crates/core/bootstrap/examples/product_host.rs) 和[示例说明](../crates/core/bootstrap/examples/README.md)。
+
+装配计划由 `crates/core/contracts/core-assembly` 的 `AssemblyPlan`、`PlanEntry` 与 `Batch` 描述：`provides`、`requires` 和 `optional` 声明服务依赖，`validate` 检查 ID 唯一且必需依赖闭合，`order` 计算稳定拓扑顺序，保证提供方先于消费方，同一就绪层级内保持输入顺序。默认装配的条目与顺序登记在 [default_plan.rs](../crates/core/bootstrap/src/service/default_plan.rs)，目前只用于校验；实际执行仍由 `runtime_plugins::mount` 与各 serve 入口的命令式挂载完成。[assembly_plan.rs](../crates/core/bootstrap/src/service/assembly_plan.rs) 把宿主条目与 `bootstrap.core_services`、`bootstrap.default_plugins`、`bootstrap.edge` 三个锚点合并后统一排序。
+
+新增挂载点时必须让提供方先于消费方：为条目声明真实的 `provides` 与 `requires`；只有提供方可能缺席时才使用 `optional`，计划内存在提供方时它仍排在前面。仓库用两条自动检查守住这条约束：[startup_without_restart.rs](../crates/core/bootstrap/tests/startup_without_restart.rs) 启动真实生产装配，要求插件在启动期间不因依赖晚发布而重启；[default_plan_order.rs](../crates/core/bootstrap/tests/default_plan_order.rs) 校验默认装配声明是合法拓扑序，并用真实启动观察到的首次 `Active` 顺序交叉验证声明顺序。修改默认装配或依赖声明后运行这两个测试。
 
 ## 4 当前怎样本地运行和调试
 
@@ -213,6 +239,8 @@ cargo run --locked -p codeagent-core --bin codeagent -- `
 | `--model-streaming true` | 让后端按约定的 SSE 协议读取模型正文增量及用量；仅在模型端点支持该协议时启用 |
 
 模型端需要 Bearer 时，使用现有模型凭据配置流程；手动启动兼容 `CODEAGENT_MODEL_TOKEN`。端点支持约定的 SSE 和用量回执时，才追加 `--model-streaming true`。当前 `--model-address` 接受回环地址，不能直接填远端 HTTPS URL。
+
+调试模型交互时，可在启动参数中追加 `--inspector <port>`，在 `http://127.0.0.1:<port>` 打开 inspector 页面。页面订阅 Agent Runtime 的模型请求前置 Waterfall 与 LLM 流式事件，展示提交编码前的请求投影（系统提示、消息、工具、输出限制）、思考、正文、工具调用和耗时；请求头/响应头是事件字段视图，不是 TLS 报文。未指定该参数时不监听端口、不订阅事件。
 
 Windows 下要在第二个终端使用系统凭据，先在服务启动参数中追加 `--windows-client-credentials`。这是无需取值的开关，会为本次地址在当前登录会话的系统凭据库中写入并续签短期设备令牌。例如，先正常停止前面的调试实例，再在已设置服务令牌的终端运行：
 

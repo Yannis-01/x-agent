@@ -512,13 +512,83 @@ async fn definitions_can_be_created_updated_and_deleted_over_tcp() {
     server.serve.abort();
 }
 
-/// 项目级目录取自服务的工作目录：`directory` 与它一致时接受，否则拒绝。
+/// 列表和详情按请求里的 `directory` 读取那个项目目录下的定义；没有给出时读取
+/// 服务的工作目录。内置、插件和用户级的定义与目录无关，始终返回。
 #[tokio::test]
-async fn project_scope_writes_into_the_working_directory_of_the_service() {
+async fn list_and_detail_read_project_definitions_from_the_requested_directory() {
+    let server = start(SERIAL.lock().await).await;
+    let address = server.address;
+
+    // 不带目录：服务的工作目录里有一份项目级的 `reviewer`，它覆盖用户级的同名定义。
+    let (status, agents) = request(address, "GET", "/api/v2/agent", Some(LAUNCHER), None).await;
+    assert_eq!(status, 200, "{agents}");
+    let reviewer = listed(&agents, "reviewer");
+    assert_eq!(reviewer["source"], "projectSettings");
+    assert_eq!(reviewer["description"], "Reviews project changes");
+
+    // 另一个项目目录里有一份新的定义，没有项目级的 `reviewer`。
+    let other = server._data.path().join("other-project");
+    write_agent(
+        &other.join(".cac").join("agents"),
+        "auditor.md",
+        "---\nname: auditor\ndescription: Audits another project\n---\nYou audit.\n",
+    );
+    let scoped = format!("/api/v2/agent?directory={}", other.display());
+    let (status, agents) = request(address, "GET", &scoped, Some(LAUNCHER), None).await;
+    assert_eq!(status, 200, "{agents}");
+    // 那个目录里没有项目级的 `reviewer`，胜出的是用户级的那一份。
+    assert_eq!(listed(&agents, "reviewer")["source"], "userSettings");
+    let auditor = listed(&agents, "auditor");
+    assert_eq!(auditor["source"], "projectSettings");
+    assert_eq!(auditor["description"], "Audits another project");
+    // 内置定义与目录无关，照常列出。
+    listed(&agents, "general-purpose");
+
+    // 详情同样按目录读取。
+    let detail = format!("/api/v2/agent/auditor/detail?directory={}", other.display());
+    let (status, detail) = request(address, "GET", &detail, Some(LAUNCHER), None).await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["data"]["systemPrompt"], "You audit.");
+    let reviewer = format!(
+        "/api/v2/agent/reviewer/detail?directory={}",
+        other.display()
+    );
+    let (status, reviewer) = request(address, "GET", &reviewer, Some(LAUNCHER), None).await;
+    assert_eq!(status, 200, "{reviewer}");
+    assert_eq!(reviewer["data"]["source"], "userSettings");
+
+    // 不带目录的请求看不到那个项目里的定义。
+    let (status, missing) = request(
+        address,
+        "GET",
+        "/api/v2/agent/auditor/detail",
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert_eq!(status, 404, "{missing}");
+
+    // `workspace` 无法解析成目录：只给出它而没有给出 `directory` 时返回 400。
+    for path in [
+        "/api/v2/agent?workspace=workspace-1".to_owned(),
+        "/api/v1/agent?workspace=workspace-1".to_owned(),
+        "/api/v2/agent/auditor/detail?workspace=workspace-1".to_owned(),
+    ] {
+        let (status, response) = request(address, "GET", &path, Some(LAUNCHER), None).await;
+        assert_eq!(status, 400, "{path}: {response}");
+        assert_eq!(response["code"], "validation", "{path}: {response}");
+    }
+    server.serve.abort();
+}
+
+/// 项目级目录取自请求里的 `directory`：省略时是服务的工作目录，给出时就是那个
+/// 目录。只给出 `workspace` 而没有给出 `directory` 时返回 400，不写入任何文件。
+#[tokio::test]
+async fn project_scope_writes_into_the_directory_of_the_request() {
     let server = start(SERIAL.lock().await).await;
     let address = server.address;
     let working_directory = std::env::current_dir().unwrap();
-    let elsewhere = server._home.0.path().to_string_lossy().into_owned();
+    let other = server._data.path().join("other-project");
     let mut definition = serde_json::json!({
         "agentType": "project-reviewer",
         "description": "Reviews this project",
@@ -527,6 +597,7 @@ async fn project_scope_writes_into_the_working_directory_of_the_service() {
         "directory": working_directory.to_string_lossy(),
     });
 
+    // 目录与请求里给出的一致时，文件写进那个目录。
     let (status, created) = post(address, "/api/v2/agent/create", definition.clone()).await;
     assert_eq!(status, 200, "{created}");
     let file = working_directory
@@ -544,35 +615,68 @@ async fn project_scope_writes_into_the_working_directory_of_the_service() {
         "projectSettings"
     );
 
-    // 指向别的目录、无法解析的工作区和不存在的目录都被拒绝，不写入任何文件。
+    // 只给出 `workspace` 时拒绝，不写入任何文件。
     // 契约类型不接受值为 `null` 的字段，省略字段就是把键删掉。
     definition["agentType"] = "elsewhere".into();
-    definition["directory"] = elsewhere.clone().into();
-    let (status, response) = post(address, "/api/v2/agent/create", definition.clone()).await;
-    assert_eq!(status, 400, "{response}");
     definition.as_object_mut().unwrap().remove("directory");
     definition["workspace"] = "workspace-1".into();
     let (status, response) = post(address, "/api/v2/agent/create", definition.clone()).await;
     assert_eq!(status, 400, "{response}");
-    definition.as_object_mut().unwrap().remove("workspace");
-    definition["directory"] = format!("{}{}", elsewhere, "\\definitely-missing").into();
-    let (status, response) = post(address, "/api/v2/agent/create", definition).await;
-    assert_eq!(status, 400, "{response}");
+    assert_eq!(response["code"], "validation");
     assert_eq!(user_files(&server), ["deployer.md", "reviewer.md"]);
+    assert!(
+        !other
+            .join(".cac")
+            .join("agents")
+            .join("elsewhere.md")
+            .exists()
+    );
 
-    // 修改同样校验目录；删除时省略目录即指向服务的工作目录。
-    let (status, response) = post(
-        address,
-        "/api/v2/agent/update",
-        serde_json::json!({
-            "agentType": "project-reviewer",
-            "source": "projectSettings",
-            "description": "Still reviewing",
-            "directory": elsewhere,
-        }),
-    )
-    .await;
-    assert_eq!(status, 400, "{response}");
+    // `directory` 优先于 `workspace`：两者都给出时写入 `directory` 指向的目录。
+    definition["directory"] = other.to_string_lossy().into_owned().into();
+    let (status, created) = post(address, "/api/v2/agent/create", definition.clone()).await;
+    assert_eq!(status, 200, "{created}");
+    let elsewhere = other.join(".cac").join("agents").join("elsewhere.md");
+    assert!(elsewhere.is_file(), "{}", elsewhere.display());
+    // 不带目录的列表里没有它，带上目录才有。
+    let (_, agents) = request(address, "GET", "/api/v2/agent", Some(LAUNCHER), None).await;
+    assert!(
+        agents
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|agent| agent["name"] != "elsewhere")
+    );
+    let scoped = format!("/api/v2/agent?directory={}", other.display());
+    let (_, agents) = request(address, "GET", &scoped, Some(LAUNCHER), None).await;
+    assert_eq!(listed(&agents, "elsewhere")["source"], "projectSettings");
+
+    // 修改和删除同样按目录：不带目录时找不到那个目录里的定义，带上目录才可以。
+    let mut update = serde_json::json!({
+        "agentType": "elsewhere",
+        "source": "projectSettings",
+        "description": "Still reviewing",
+    });
+    let (status, response) = post(address, "/api/v2/agent/update", update.clone()).await;
+    assert_eq!(status, 404, "{response}");
+    update["directory"] = other.to_string_lossy().into_owned().into();
+    let (status, response) = post(address, "/api/v2/agent/update", update).await;
+    assert_eq!(status, 200, "{response}");
+    assert!(
+        std::fs::read_to_string(&elsewhere)
+            .unwrap()
+            .contains("description: Still reviewing")
+    );
+    // 删除的目录是查询参数，不在请求体里。
+    let delete = serde_json::json!({"agentType": "elsewhere", "source": "projectSettings"});
+    let (status, response) = post(address, "/api/v2/agent/delete", delete.clone()).await;
+    assert_eq!(status, 404, "{response}");
+    let scoped = format!("/api/v2/agent/delete?directory={}", other.display());
+    let (status, deleted) = post(address, &scoped, delete).await;
+    assert_eq!(status, 200, "{deleted}");
+    assert!(!elsewhere.exists());
+
+    // 删除时省略目录，指向服务的工作目录。
     let (status, deleted) = post(
         address,
         "/api/v2/agent/delete",
@@ -582,5 +686,6 @@ async fn project_scope_writes_into_the_working_directory_of_the_service() {
     assert_eq!(status, 200, "{deleted}");
     assert_eq!(deleted["scope"], "project");
     assert!(!file.exists());
+    assert_eq!(user_files(&server), ["deployer.md", "reviewer.md"]);
     server.serve.abort();
 }

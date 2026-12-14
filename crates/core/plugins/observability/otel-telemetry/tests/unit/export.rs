@@ -14,9 +14,12 @@ async fn otlp_probe() {
         eprintln!("No probe sent. Set CODEAGENT_OTEL_PROBE=send for this test.");
         return;
     }
-    let config = Config::from_env()
-        .expect("invalid configuration")
-        .expect("plugin disabled");
+    // This standalone probe runs outside the Core host and its environment service.
+    let config = Config::from_lookup(|key| {
+        std::env::var_os(key).map(|value| value.into_string().unwrap_or_default())
+    })
+    .expect("invalid configuration")
+    .expect("plugin disabled");
     let client = client(&config).unwrap_or_else(|_| panic!("HTTP client unavailable"));
     let session = format!("codeagent-probe-{:016x}", rand::random::<u64>());
     let run = crate::trace::Run {

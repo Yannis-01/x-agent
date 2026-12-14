@@ -5,11 +5,10 @@ use sdk_integration_contracts::{
 
 use sdk_integration_contracts::services::NotificationService;
 
-use cordis_plugin_sdk::{
-    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
-};
+use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
+use core_runtime_services::http_server::HttpServerService;
 
-use std::{convert::Infallible, sync::Arc};
+use std::{convert::Infallible, io, sync::Arc};
 
 struct ManagedNotification {
     backend: Arc<dyn NotificationInbox>,
@@ -60,7 +59,7 @@ impl Plugin for NotificationPlugin {
     type Config = Arc<dyn NotificationInbox>;
     type Input = Self::Config;
     type PrepareError = Infallible;
-    type ApplyError = ResourceError;
+    type ApplyError = io::Error;
 
     fn name(&self) -> &str {
         NotificationService::NAME
@@ -71,20 +70,20 @@ impl Plugin for NotificationPlugin {
     }
 
     fn inject(&self, _: &Self::Input) -> InjectSpec {
-        InjectSpec::none()
+        InjectSpec::none().optional::<HttpServerService>()
     }
 
-    async fn apply(
-        &self,
-        ctx: PluginRunContext,
-        backend: &Self::Input,
-    ) -> Result<(), ResourceError> {
-        ctx.provide(Arc::new(NotificationService::new(Arc::new(
-            ManagedNotification {
-                backend: backend.clone(),
-                cancellation: ctx.cancellation(),
-            },
-        ))))?;
+    async fn apply(&self, ctx: PluginRunContext, backend: &Self::Input) -> io::Result<()> {
+        let service = Arc::new(NotificationService::new(Arc::new(ManagedNotification {
+            backend: backend.clone(),
+            cancellation: ctx.cancellation(),
+        })));
+        ctx.provide(service.clone()).map_err(io::Error::other)?;
+        // 路由随当前代次登记；HTTP 服务缺席时只发布服务，登记失败则阻止激活。
+        if let Ok(http) = ctx.service_snapshot::<HttpServerService>() {
+            let registrar = http.registrar_for(&ctx)?;
+            super::http::register(&ctx, &registrar, service)?;
+        }
         Ok(())
     }
 }

@@ -7,8 +7,6 @@ use agent_model_inference_support::{
 };
 use futures_util::stream;
 use http::{HeaderMap, StatusCode};
-use hyper_rustls::HttpsConnectorBuilder;
-use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use model_access_contracts::inference::{
     BlockHeader, Chunk, ContentBlockType, DecodeContext, FrameStream, ProtocolProfile,
 };
@@ -27,7 +25,7 @@ impl HttpsModelProvider {
         validate_model_id(&model)?;
         let bearer = parse_bearer(bearer)?;
         Ok(Self {
-            client: https_client()?,
+            client: https_client(),
             endpoint,
             base: None,
             model,
@@ -44,6 +42,7 @@ impl HttpsModelProvider {
             ),
             codecs: None,
             format: ResponseFormat::EventStream,
+            hooks: None,
         })
     }
 
@@ -54,7 +53,7 @@ impl HttpsModelProvider {
 }
 
 fn parse_endpoint(endpoint: &str) -> io::Result<Uri> {
-    parse_https_uri(endpoint)
+    parse_gateway_uri(endpoint, false)
         .filter(|uri| uri.path() != "/")
         .ok_or_else(|| io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -291,6 +290,44 @@ fn rejects_disallowed_gateway_base_urls_before_creating_client() {
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(!error.to_string().contains(base));
     }
+}
+
+#[tokio::test]
+async fn explicit_http_discovery_never_downgrades_an_https_address() {
+    use axum::{Json, Router, routing::get};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let requested = Arc::clone(&hits);
+    let router = Router::new().route(
+        "/v1/models",
+        get(move || async move {
+            requested.fetch_add(1, Ordering::Relaxed);
+            Json(json!({"data": [{"id": "fixture-model"}]}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let gateway = |scheme: &str, allow_http| {
+        HttpsModelGateway::with_profile_and_http_policy(
+            &format!("{scheme}://{address}/v1"),
+            "fixture",
+            HttpsModelProtocol::OpenAiChat.profile(),
+            HttpsCodecRegistry::builtins(),
+            allow_http,
+        )
+    };
+
+    assert!(gateway("http", false).is_err());
+    assert!(gateway("https", true).unwrap().list_models().await.is_err());
+    assert_eq!(hits.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        gateway("http", true).unwrap().list_models().await.unwrap(),
+        ["fixture-model"]
+    );
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+    server.abort();
 }
 
 #[test]
@@ -868,27 +905,14 @@ async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_fai
         }
     }));
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let mut gateway = HttpsModelGateway::with_protocol(
-        "https://models.example.test/api/v1",
+    let gateway = HttpsModelGateway::with_profile_and_http_policy(
+        &format!("http://{address}/api/v1"),
         "gateway-test",
-        HttpsModelProtocol::OpenAiResponses,
+        HttpsModelProtocol::OpenAiResponses.profile(),
+        HttpsCodecRegistry::builtins(),
+        true,
     )
     .unwrap();
-    // 禁止测试替身改变生产 HTTPS-only 构造入口。只为该测试绑定固定回环服务器。
-    gateway.base = format!("http://{address}/api/v1").parse().unwrap();
-    gateway.model_endpoint = format!("http://{address}/api/v1/responses")
-        .parse()
-        .unwrap();
-    gateway.client = Client::builder(TokioExecutor::new())
-        .retry_canceled_requests(false)
-        .build(
-            HttpsConnectorBuilder::new()
-                .with_native_roots()
-                .unwrap()
-                .https_or_http()
-                .enable_http1()
-                .build(),
-        );
     let messages = [KernelMessage::User("hello".into())];
     let request = || KernelModelRequest {
         messages: &messages,
@@ -936,9 +960,28 @@ async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_fai
     let limited = gateway.model("rate-limited".into()).unwrap();
     let mut limited_context = context();
     let retry_after = limited_context.capture_model_retry_after();
-    let failures: Vec<_> = ModelAdapter::stream(&limited, request(), limited_context)
-        .collect()
-        .await;
+    let observed_error = Arc::new(AtomicUsize::new(0));
+    let capture = observed_error.clone();
+    let failures: Vec<_> = cac_llm_contracts::request_log::with_attempt_observer(
+        Arc::new(move |event| {
+            if let cac_llm_contracts::request_log::AttemptEvent::HttpStatus(status) = event {
+                assert_eq!(status, 429);
+                assert_eq!(capture.fetch_add(1, Ordering::SeqCst), 0);
+            }
+            if let cac_llm_contracts::request_log::AttemptEvent::HttpError(status, body) = event {
+                assert_eq!(capture.load(Ordering::SeqCst), 1);
+                assert_eq!(status, 429);
+                assert_eq!(
+                    body.unwrap(),
+                    br#"{"error":{"code":"rate_limit_exceeded"}}"#
+                );
+                capture.fetch_add(1, Ordering::SeqCst);
+            }
+        }),
+        ModelAdapter::stream(&limited, request(), limited_context).collect(),
+    )
+    .await;
+    assert_eq!(observed_error.load(Ordering::SeqCst), 2);
     assert!(matches!(
         failures.as_slice(),
         [ModelChunk::Finish(Err(failure))]
@@ -1167,11 +1210,12 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
         Err(api::CoreError::DuplicateRoute)
     ));
 
-    let mut gateway = HttpsModelGateway::with_profile(
-        "https://models.example.test/api/v1",
+    let gateway = HttpsModelGateway::with_profile_and_http_policy(
+        &format!("http://{address}/api/v1"),
         "gateway-test",
         &profile.name,
         &codecs,
+        true,
     )
     .unwrap()
     .with_request_options(
@@ -1180,18 +1224,6 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
         Some(0.75),
     )
     .unwrap();
-    gateway.base = format!("http://{address}/api/v1").parse().unwrap();
-    gateway.model_endpoint = gateway.base.clone();
-    gateway.client = Client::builder(TokioExecutor::new())
-        .retry_canceled_requests(false)
-        .build(
-            HttpsConnectorBuilder::new()
-                .with_native_roots()
-                .unwrap()
-                .https_or_http()
-                .enable_http1()
-                .build(),
-        );
     let messages = [KernelMessage::User("hello".into())];
     for model in [
         "allowed",
@@ -1436,7 +1468,8 @@ async fn first_content_deadline_is_shared_across_codecs_and_ignores_metadata() {
                 },
                 signal: context.cancellation_token.clone(),
                 transport: Arc::new(crate::transport::HttpTransport {
-                    client: https_client().unwrap(),
+                    debug: Default::default(),
+                    client: https_client(),
                     base: None,
                     endpoint: ENDPOINT.parse().unwrap(),
                     bearer: parse_bearer("test").unwrap(),
@@ -1756,21 +1789,14 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
         }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let mut gateway = HttpsModelGateway::new("https://models.example.test/v1", "fixture").unwrap();
-    gateway.base = format!("http://{address}/v1").parse().unwrap();
-    gateway.model_endpoint = format!("http://{address}/v1/chat/completions")
-        .parse()
-        .unwrap();
-    gateway.client = Client::builder(TokioExecutor::new())
-        .retry_canceled_requests(false)
-        .build(
-            HttpsConnectorBuilder::new()
-                .with_native_roots()
-                .unwrap()
-                .https_or_http()
-                .enable_http1()
-                .build(),
-        );
+    let gateway = HttpsModelGateway::with_profile_and_http_policy(
+        &format!("http://{address}/v1"),
+        "fixture",
+        HttpsModelProtocol::OpenAiChat.profile(),
+        HttpsCodecRegistry::builtins(),
+        true,
+    )
+    .unwrap();
     let model = ModelRef {
         provider_id: Some("fixture".into()),
         model_id: "chat".into(),

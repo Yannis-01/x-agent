@@ -67,22 +67,31 @@ impl Plugin for ExamplePager {
 
 ## 打开工作区并读写配置
 
-首次启动时，配置插件在用户配置目录（可通过 `CODEAGENT3_CONFIG_DIR` 指定）补建缺失的 `settings.json`，初始内容仅包含指向 `./settings.schema.json` 的 `$schema`。如果插件已接纳用户层配置，同一 Core 进程重启 Settings 时发现文件缺失，会按外部删除处理，审查通过后发布 `ConfigChanged`。
+宿主可用 `SettingsPlugin::with_startup_settings` 注入本次启动的 `StartupSettings`。工作区未显式提供 `flag_document` 时继承启动文档，显式提供时使用工作区的文档。绑定指定的文件来源会与启动时的来源范围取交集。空范围仍保留插件默认值和 Flag。Flag 排在其他层之后，已注册字段校验失败时整层无效，仅保留状态、哈希和诊断。全局公开视图也应用启动 Flag，用户层直接读写仍使用原始持久化文件。参见[启动参数与会话隔离](../../../../../docs/cli-framework.md#本次启动的设置)。
+
+Core 启动时按 `CODEAGENT3_SETTINGS_DIR`、`CODEAGENT3_CONFIG_DIR`、`~/.cac` 的顺序选择第一个非空目录，直接在该目录下读写和监听用户 `settings.json`。覆盖目录须为绝对路径。显式注入 `SettingsPaths` 的宿主仍按注入的路径工作。用户 `settings.local.json` 和 `settings.schema.json` 继续使用 `CODEAGENT3_CONFIG_DIR` 或默认的 `~/.cac`。项目配置、附加配置和 `~/.cac.json` 的路径保持不变。
+
+首次启动时，配置插件补建缺失的用户 `settings.json`，保留旧目录中的文件。初始内容仅包含 `$schema`，同目录时指向 `./settings.schema.json`，分目录时使用指向原配置目录中 Schema 的文件 URI。已有文件的 `$schema` 不会重写。工作区回退到主目录时，插件保护与用户层共用的文件，避免通过项目层写入用户配置。如果插件已接纳用户层配置，同一 Core 进程重启 Settings 时发现文件缺失，会按外部删除处理，审查通过后发布 `ConfigChanged`。
 
 插件导出的 `settings.schema.json` 带有标识生成方的 `$comment`，仅包含非私有的 `settings.json` 族字段，字段注册变化时会更新。目录里已有其他同名文件时，插件保留原文件并记录警告。旧版本生成的无标记 schema 也会保留。确认其用途后可将它移走，插件会自动重试导出。
 
 登记的字段对同一 Core 的所有工作区生效。使用方在 `inject` 中声明 `SettingsProvider`，通过 `bind_workspace(WorkspaceBinding { root, directory, enabled_sources, flag_document }).await` 打开工作区。传入当前工作区的根目录和工作目录。两个可选参数分别用于选择文件来源和传入临时配置，均可传 `None`。在工作区存续期间保留返回的 `BoundWorkspace`，多次读写均传 `&workspace`。同一组输入共享快照，最后一个绑定释放时，配置插件回收对应快照和文件监听。若只需要读取/写入用户层（如启动前的信任状态或用户主题），可直接调用 `SettingsProvider::read_user()` / `SettingsWriter::write_user(...)`（或其 `.for_owner(PLUGIN_ID)` 视图），无需先绑定工作区。
 
-`read_config(&workspace, None)` 返回最终配置、各层配置及哈希；`read_config(&workspace, Some(source))` 返回指定层和最终配置的哈希。`SettingsProvider::for_owner(PLUGIN_ID)` 返回绑定所属方的读取视图，包含私有字段和未脱敏内容。
+`read_config(&workspace, None)` 返回最终配置、各层配置及哈希；`read_config(&workspace, Some(source))` 返回指定层和最终配置的哈希。单层的 `values` 保留显式 `null` 和数组中的重复项。只有合并到最终配置时才应用屏蔽与数组去重规则。`SettingsProvider::for_owner(PLUGIN_ID)` 返回绑定所属方的读取视图，包含私有字段和未脱敏内容。
 
-需要修改配置时，使用 `SettingsWriter`（或 `SettingsWriter::for_owner(PLUGIN_ID)`）：
-- `write_fields(&workspace, WriteFields { source, hash, mutation })` 按乐观锁提交变更（遇到 `LayerHashConflict` 时重读该层并重试）；
-- `apply_mutation(&workspace, source, mutation)` 直接按当前磁盘状态合并修改；
-- `write_user(mutation)` 在无工作区句柄时直接写入用户层（自动分流到 `settings.json` 或 `~/.cac.json`）。
+配置修改通过 `SettingsWriter` 或 `SettingsWriter::for_owner(PLUGIN_ID)` 提交。
+
+- `write_fields(&workspace, WriteFields { source, hash, mutation })` 比对整层哈希，遇到 `LayerHashConflict` 时重读该层，再决定是否重试。
+- `apply_mutation(&workspace, source, mutation)` 无需调用方提供哈希，按锁内读取的已接纳内容合并修改。
+- `write_user(mutation, expected_hash)` 无需工作区句柄。传 `Some(hash)` 时检查版本，传 `None` 时使用与 `apply_mutation` 相同的规则。
+
+外部修改的 settings 文件在通过 `ConfigChange` 审核前不能作为写入基线。即使调用方省略哈希，文件仍待审或已被拒绝时也会返回 `SourceBusy`。同层的 `.cac*.json` 文件不经过此审核。省略哈希时，如果检测到这份文件已有外部更新，插件会同步读取快照，即使本次修改没有改变文件，返回的哈希也可用于后续提交。同层任一文件损坏时无法计算完整哈希，应先修复文件再保存。
 
 当动态对象键包含 `.`（例如项目目录路径 `projects["D:/Projects/my.repo"]`）时，请使用 `SettingsEdit::SetPath { segments, value }` / `SettingsEdit::RemovePath { segments }` 按路径段数组精确读写（与点号分隔的 `Set` / `Remove` 区分，其中数组字段与对象字段均按声明替换而非隐式追加）。
 
-配置模块的各个进程通过同一把文件锁串行提交，仅锁被修改的文件；读取文件无需获取文件写锁。写入时先准备并同步临时文件，在原子替换前复核目标的文件身份、状态和内容哈希。检测到外部编辑后会中止写入。如果编辑器直接保存文件且未使用此锁，它仍可能在最后一次复核与系统替换操作之间写入。需要严格避免覆盖的调用方应通过配置写入接口提交。
+在两个文件都不存在时，单纯移除字段不会新建配置目录。需要保存时，同一层的写入先取得 settings 文件对应的 `.lock` 旁路锁，写入 `.cac*.json` 时再取得它的旁路锁，直至第二份文件提交完成。只改 `.cac*.json` 也需要能在对应 settings 目录创建或打开锁文件。普通读取无需获取写锁。写入时先准备并同步临时文件，在原子替换前复核目标的文件身份、状态和内容哈希。检测到外部编辑后会中止写入。如果编辑器直接保存文件且未使用此锁，它仍可能在最后一次复核与系统替换操作之间写入。需要严格避免覆盖的调用方应通过配置写入接口提交。
+
+双文件写入的第一份已保存、第二份失败时返回 `PartialGlobal`。调用方应重读实际内容，核对第二份的提交状态后再处理剩余修改。即使只成功保存第一份，模块也会为其维护本地忽略规则。
 
 保存项目本地配置时，模块会维护项目根目录的 `.gitignore`，分别按需确保 `.cac/settings.local.json` 与 `.cac.local.json` 被正确忽略。只有大小写会改变判断结果时，模块才调用 Git 查询该工作树实际生效的 `core.ignoreCase`。
 

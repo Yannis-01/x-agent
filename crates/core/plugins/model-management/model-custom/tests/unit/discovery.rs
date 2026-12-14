@@ -19,12 +19,18 @@ fn catalog_preserves_discovered_thinking_formats_and_settings_take_precedence() 
     use crate::CustomSettings;
 
     const BASE: &str = "https://example.test/v1";
+    const EXCLUDED: &str = "test-excluded";
     for (provider_format, model_format, effective) in [
         (None, None, ThinkingFormat::OpenAi),
         (Some("deepseek"), None, ThinkingFormat::DeepSeek),
         (Some("deepseek"), Some("qwen"), ThinkingFormat::Qwen),
     ] {
-        let mut provider = json!({"apiBaseUrl": BASE, "apiKey": "fixture", "mainModel": DEFAULT});
+        let mut provider = json!({
+            "apiBaseUrl": BASE,
+            "apiKey": "fixture",
+            "mainModel": DEFAULT,
+            "excludedModels": [EXCLUDED]
+        });
         if let Some(format) = provider_format {
             provider["thinkingFormat"] = json!(format);
         }
@@ -46,14 +52,23 @@ fn catalog_preserves_discovered_thinking_formats_and_settings_take_precedence() 
         let manual = registrations.pop().unwrap();
         let fetcher = manual.discovery.as_ref().unwrap();
         let snapshot = CatalogSnapshot {
-            models: vec![DEFAULT.into()],
-            thinking_formats: BTreeMap::from([(DEFAULT.into(), ThinkingFormat::OpenAi)]),
+            models: vec![DEFAULT.into(), EXCLUDED.into()],
+            thinking_formats: BTreeMap::from([
+                (DEFAULT.into(), ThinkingFormat::OpenAi),
+                (EXCLUDED.into(), ThinkingFormat::DeepSeek),
+            ]),
             fetched_at: Some(OffsetDateTime::now_utc()),
         };
         let registered = fetcher.registration(&snapshot).unwrap();
+        assert!(!registered.adapters.contains_key(EXCLUDED));
+        assert_eq!(registered.info.models, [DEFAULT]);
         let row = fetcher.row(&snapshot, &registered).unwrap();
         let restored = decode_row(&row).unwrap();
-        assert_eq!(restored.thinking_formats, snapshot.thinking_formats);
+        assert_eq!(restored.models, [DEFAULT]);
+        assert_eq!(
+            restored.thinking_formats,
+            BTreeMap::from([(DEFAULT.into(), ThinkingFormat::OpenAi)]),
+        );
         let restored = fetcher.registration(&restored).unwrap();
         let adapter = &restored.adapters[DEFAULT];
         let expected = HttpsModelGateway::new(BASE, "fixture")
@@ -309,7 +324,12 @@ async fn cold_gateway_failure_persists_configured_models_with_no_fetch_time() {
         .await
         .unwrap()
         .unwrap();
-    unavailable.await.unwrap();
+    // TLS initialization may fail before TCP connect (e.g. no usable roots).
+    // In either case discovery has finished and the cached fallback must survive.
+    unavailable.abort();
+    if let Err(error) = unavailable.await {
+        assert!(error.is_cancelled());
+    }
 
     assert_eq!(registration.info.default_model, DEFAULT);
     assert_eq!(registration.info.models, [DEFAULT, MANUAL]);

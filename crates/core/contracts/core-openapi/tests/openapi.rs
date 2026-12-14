@@ -124,7 +124,7 @@ fn versioned_responses_keep_the_correct_type_and_schema() {
 
 #[test]
 fn exporter_includes_operations_components_and_extensions() {
-    for (version, operation_count) in [(Version::V1, 57), (Version::V2, 90)] {
+    for (version, operation_count) in [(Version::V1, 58), (Version::V2, 90)] {
         let document = export_openapi(version).unwrap();
         assert_eq!(document["openapi"], "3.1.0");
         assert_eq!(
@@ -149,7 +149,23 @@ fn exporter_includes_operations_components_and_extensions() {
             event["responses"]["200"]["content"]["text/event-stream"]["schema"]["$ref"],
             "#/components/schemas/Event"
         );
-        assert!(document["components"]["schemas"]["Event"]["oneOf"].is_array());
+        let schemas = &document["components"]["schemas"];
+        assert!(
+            schemas["Event"]["oneOf"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!({
+                    "$ref": "#/components/schemas/EventCatalogUpdated"
+                }))
+        );
+        assert_eq!(
+            schemas["EventCatalogUpdated"]["properties"]["type"]["const"],
+            "CatalogUpdated"
+        );
+        assert_eq!(
+            schemas["EventCatalogUpdated"]["properties"]["properties"]["additionalProperties"],
+            false
+        );
         let parameters = event["parameters"].as_array().unwrap();
         assert!(parameters.iter().any(|parameter| parameter["name"] == "workspace" && parameter["required"] == false));
         assert!(
@@ -326,7 +342,7 @@ fn internal_export_preserves_inline_constraints_and_named_responses() {
             .all(|op| op["x-codeagent-visibility"] == "internal")
     );
     let schemas = &document["components"]["schemas"];
-    assert_eq!(schemas.as_object().unwrap().len(), 353);
+    assert_eq!(schemas.as_object().unwrap().len(), 355);
     assert_eq!(
         schemas["SubagentRecoveryRequest"]["properties"]["agentIds"]["items"]["minLength"].as_u64(),
         Some(1)
@@ -343,4 +359,20 @@ fn internal_export_preserves_inline_constraints_and_named_responses() {
             .is_some_and(|names| !names.is_empty())
     );
     assert_eq!(events["required"], events["propertyNames"]["enum"]);
+}
+
+#[test]
+fn v1_model_list_is_published_with_the_existing_catalog_contract() {
+    let doc = export_openapi(Version::V1).unwrap();
+    let list = &doc["paths"]["/models"]["get"];
+    let catalog = &doc["paths"]["/config/providers"]["get"];
+    assert_eq!(list["operationId"], "models.list");
+    assert_eq!(list["x-codeagent-client-method"], "list");
+    assert_eq!(list["x-codeagent-visibility"], "public");
+    assert_eq!(list["security"], catalog["security"]);
+    assert_eq!(list["parameters"], catalog["parameters"]);
+    assert_eq!(
+        list["responses"]["200"]["content"],
+        catalog["responses"]["200"]["content"]
+    );
 }

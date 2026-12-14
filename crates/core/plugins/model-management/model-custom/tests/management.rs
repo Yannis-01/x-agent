@@ -89,8 +89,8 @@ fn failed_publication_reconciles_under_the_file_lock_and_keeps_the_original_erro
     let result = management.apply(
         || file.lock(),
         || Ok(None),
-        "fixture",
-        ProviderMutation::SetModel("new-model".into()),
+        ("fixture", ProviderMutation::SetModel("new-model".into())),
+        None,
         |document| {
             file.record("prepare");
             let value = serde_json::to_value(document).unwrap();

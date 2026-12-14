@@ -12,3 +12,4 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"
 cordis-rs = { workspace = true }
 core-contracts = { workspace = true }
 thiserror = "2"
+serde = { version = "1", features = ["derive"] }

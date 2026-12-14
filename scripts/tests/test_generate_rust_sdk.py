@@ -1,12 +1,15 @@
 """Check the OpenAPI parameter and response shapes supported by the Rust SDK generator."""
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import export_openapi
 import generate_rust_sdk as sdk
 import package_rust_sdks
 from openapi_sdk_types import METHODS, doc_lines
@@ -44,6 +47,18 @@ class PathParameterTests(unittest.TestCase):
 
 
 class SnapshotGenerationTests(unittest.TestCase):
+    def test_pr_exports_share_the_same_dev_profile_without_changing_other_builds(self):
+        for event, expected in (("merge_request", "0"), ("push", "1"), ("manual", "1"), ("", "1")):
+            with self.subTest(event=event), patch.dict(
+                os.environ, CI_EVENT=event, CARGO_PROFILE_DEV_DEBUG="1"
+            ), patch.object(export_openapi.subprocess, "check_output", return_value=b"{}") as cargo:
+                for name in ("v1", "v2", "internal-types"):
+                    self.assertEqual(export_openapi.export_document(name), b"{}")
+                    self.assertEqual(cargo.call_args.args[0][-1], name)
+                    self.assertIn("--locked", cargo.call_args.args[0])
+                    self.assertEqual(cargo.call_args.kwargs["env"]["CARGO_PROFILE_DEV_DEBUG"], expected)
+                self.assertEqual(os.environ["CARGO_PROFILE_DEV_DEBUG"], "1")
+
     def test_missing_and_empty_tags_generate_types_in_common(self):
         paths = {}
         for name, metadata in (("missing", {}), ("empty", {"tags": []})):
@@ -83,7 +98,7 @@ class SnapshotGenerationTests(unittest.TestCase):
             out = root / "gen"
             with patch.object(sdk, "ROOT", root), patch.object(sdk, "OUTPUT", out), patch.object(
                 sys, "argv", ["generate_rust_sdk.py"]
-            ), patch.object(sdk.subprocess, "check_output", side_effect=AssertionError("unexpected Cargo invocation")):
+            ), patch.object(sdk, "export_document", side_effect=AssertionError("unexpected Cargo invocation")):
                 sdk.main()
             self.assertEqual({p.name for p in out.iterdir()}, {"mod.rs", "types.rs", "v1.rs", "v2.rs"})
 
@@ -108,7 +123,7 @@ class SnapshotGenerationTests(unittest.TestCase):
             args = ["generate_rust_sdk.py", str(public), str(public)]
             out = root / "gen"
             with patch.object(sdk, "OUTPUT", out), patch.object(
-                sdk.subprocess, "check_output", side_effect=AssertionError("unexpected Cargo invocation")
+                sdk, "export_document", side_effect=AssertionError("unexpected Cargo invocation")
             ):
                 with patch.object(sys, "argv", args + ["--internal", str(internal)]):
                     sdk.main()
@@ -135,6 +150,77 @@ class SnapshotGenerationTests(unittest.TestCase):
 
 
 class PackageArchiveTests(unittest.TestCase):
+    def test_packages_share_workspace_build_cache_and_use_one_temporary_target(self):
+        editions = ("codeagent-sdk", "codeagent-sdk-full")
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                source = root / "sdk"
+                (source / "src").mkdir(parents=True)
+                (source / "tests").mkdir()
+                (source / "README.md").touch()
+                (source / "Cargo.toml").write_text('[package]\nname = "codeagent-sdk"\nversion = "0.1.0"\n')
+                (root / "Cargo.lock").touch()
+                out = root / "dist"
+                out.mkdir()
+                previous = out / "codeagent-sdk-0.1.0.crate"
+                previous.write_text("previous")
+                cache = root / "existing-target"
+                cache.mkdir()
+                (cache / "keep").touch()
+                workspace_target = root / "existing-artifacts"
+                targets = []
+
+                def metadata(command, *, cwd, env=None):
+                    self.assertEqual(command[:2], ["cargo", "metadata"])
+                    if cwd == root:
+                        self.assertIn("--locked", command)
+                        self.assertIsNone(env)
+                        return json.dumps({
+                            "target_directory": str(workspace_target),
+                            "build_directory": str(cache),
+                        }).encode()
+                    self.assertEqual(Path(env["CARGO_BUILD_BUILD_DIR"]), cache)
+                    return b'{"packages":[{"version":"0.1.0"}]}'
+
+                def run(command, **options):
+                    if command[0] == sys.executable:
+                        self.assertNotIn("env", options)
+                        return
+                    self.assertEqual(command[:2], ["cargo", "package"])
+                    env = options["env"]
+                    target = Path(env["CARGO_TARGET_DIR"])
+                    self.assertEqual(Path(env["CARGO_BUILD_BUILD_DIR"]), cache)
+                    self.assertEqual(target.parent.parent, out)
+                    targets.append(target)
+                    package_dir = target / "package"
+                    package_dir.mkdir(parents=True, exist_ok=True)
+                    name = options["cwd"].name
+                    (package_dir / f"{name}-0.1.0.crate").write_text(name)
+                    if fail and name == editions[1]:
+                        raise subprocess.CalledProcessError(23, command)
+
+                with patch.object(package_rust_sdks, "ROOT", root), patch.object(
+                    package_rust_sdks, "SDK", source
+                ), patch.object(package_rust_sdks, "run_task", side_effect=run), patch.object(
+                    package_rust_sdks.subprocess, "check_output", side_effect=metadata
+                ), patch.dict(os.environ, {"CARGO_TARGET_DIR": str(workspace_target), "CARGO_BUILD_BUILD_DIR": str(cache)}):
+                    if fail:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            package_rust_sdks.package(out)
+                        expected = {previous.name: "previous"}
+                    else:
+                        archives = package_rust_sdks.package(out)
+                        self.assertEqual([archive.parent for archive in archives], [out, out])
+                        expected = {f"{name}-0.1.0.crate": name for name in editions}
+
+                self.assertEqual(len(targets), 2)
+                self.assertEqual(targets[0], targets[1])
+                self.assertFalse(targets[0].exists())
+                self.assertEqual({archive.name: archive.read_text() for archive in out.iterdir()}, expected)
+                self.assertEqual(list(cache.iterdir()), [cache / "keep"])
+                self.assertFalse(workspace_target.exists())
+
     def test_archive_uses_current_paths_and_propagates_failure(self):
         with tempfile.TemporaryDirectory() as temp:
             out = Path(temp)

@@ -45,7 +45,15 @@ pub(super) fn build(
                 );
             }
             Input::Flag => {
-                if let Some(raw) = &entry.workspace.binding.flag_document {
+                // A binding may supply its own flags. Share the process fallback
+                // across snapshots instead of copying it into every binding.
+                if let Some(raw) = entry
+                    .workspace
+                    .binding
+                    .flag_document
+                    .as_ref()
+                    .or(entry.startup.flag_document.as_ref())
+                {
                     combined.project_single(
                         &entry.catalog,
                         &mut layer,
@@ -140,7 +148,9 @@ impl Accumulator {
         let source = layer.source;
         layer.hash = Some(hash);
         let projection = catalog.project_with_owner(source, raw, family, viewer_owner);
-        layer.values = Some(projection.values);
+        // Consumers such as permission evaluation also read individual layers.
+        // A rejected Flag document must not contribute rules through that path.
+        layer.values = (!projection.invalid).then_some(projection.values);
         layer.status = if projection.invalid {
             LayerStatus::Invalid
         } else {
@@ -218,24 +228,17 @@ impl Accumulator {
         let mut layer_diagnostics = Vec::new();
         let mut proj_invalid = false;
 
-        if let Some(raw) = settings_doc {
-            let p = catalog.project_with_owner(
-                source,
-                raw,
-                Some(StorageFamily::Settings),
-                viewer_owner,
-            );
+        // Families have disjoint top-level keys. Only the cross-layer merge below
+        // should consume null masks or deduplicate arrays.
+        for (family, raw) in [
+            (StorageFamily::Settings, settings_doc),
+            (StorageFamily::CacJson, cac_doc),
+        ] {
+            let Some(raw) = raw else { continue };
+            let p = catalog.project_with_owner(source, raw, Some(family), viewer_owner);
             proj_invalid |= p.invalid;
-            merge_layer(&mut values, &p.values);
-            merge_layer(&mut accepted, &p.accepted);
-            layer_diagnostics.extend(p.diagnostics);
-        }
-        if let Some(raw) = cac_doc {
-            let p =
-                catalog.project_with_owner(source, raw, Some(StorageFamily::CacJson), viewer_owner);
-            proj_invalid |= p.invalid;
-            merge_layer(&mut values, &p.values);
-            merge_layer(&mut accepted, &p.accepted);
+            values.extend(p.values);
+            accepted.extend(p.accepted);
             layer_diagnostics.extend(p.diagnostics);
         }
 

@@ -1,0 +1,243 @@
+//! 通过真实插件路由验证技能接口的身份边界、v1/v2 响应形状和写操作结果。
+
+use agent_plugin_http::RequestDirectory;
+use axum::{Router, body::Body, extract::Request, http::StatusCode, response::Response};
+use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
+use cordis_plugin_sdk::sdk::PropertyContextExt;
+use cordis_plugin_sdk::{FiberState, Runtime, ServiceVisibility};
+use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
+use serde_json::{Value, json};
+use std::path::Path;
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+fn write_skill(root: &Path, name: &str, body: &str) {
+    let directory = root.join(name);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(
+        directory.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: {name} description\n---\n{body}\n"),
+    )
+    .unwrap();
+}
+
+async fn start() -> (Runtime, Router, TempDir, TempDir) {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let context = runtime.context();
+    let http = context
+        .plugin(
+            codeagent_plugin_http_server::HttpServerPlugin::bind(
+                "127.0.0.1:0".parse().expect("loopback address"),
+            )
+            .expect("reserve the loopback port"),
+            (),
+        )
+        .await
+        .expect("HTTP server plugin");
+    http.ready().await.expect("HTTP server ready");
+
+    let user = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let skill = context
+        .plugin(SkillPlugin, SkillConfig::new(user.path(), project.path()))
+        .await
+        .expect("skill plugin");
+    skill.ready().await.expect("skill plugin ready");
+    assert_eq!(skill.state().state, FiberState::Active);
+
+    let router = context
+        .reflect()
+        .get::<HttpServerService>(ServiceVisibility::Published)
+        .expect("HTTP service lookup")
+        .expect("HTTP service published")
+        .0
+        .clone()
+        .with_plugin_routes(Router::new());
+    (runtime, router, user, project)
+}
+
+async fn call(
+    router: &Router,
+    method: &str,
+    uri: &str,
+    principal: Option<RequestPrincipal>,
+    body: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(body.map_or_else(Body::empty, |body| Body::from(body.to_owned())))
+        .expect("valid request");
+    RequestDirectory::insert(request.extensions_mut(), std::env::current_dir().ok(), None);
+    if let Some(principal) = principal {
+        request.extensions_mut().insert(principal);
+    }
+    let response = router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("route answers");
+    let status = response.status();
+    (status, body_json(response).await)
+}
+
+async fn body_json(response: Response) -> Value {
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read the body");
+    if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).expect("body is JSON")
+    }
+}
+
+#[tokio::test]
+async fn skill_list_requires_a_principal_on_both_versions() {
+    let (_runtime, router, user, _project) = start().await;
+    write_skill(user.path(), "safe-edit", "Edit with care.");
+
+    for path in ["/api/v1/skill", "/api/v2/skill"] {
+        let (status, body) = call(&router, "GET", path, None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {body}");
+        assert_eq!(body["code"], "permission_denied");
+
+        let (status, body) = call(
+            &router,
+            "GET",
+            path,
+            Some(RequestPrincipal::Device {
+                owner_id: "local-user".to_owned(),
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert!(body.is_array(), "{path} returns a bare array: {body}");
+        assert_eq!(body[0]["name"], "safe-edit");
+        assert_eq!(body[0]["skillState"], "on");
+    }
+}
+
+#[tokio::test]
+async fn skill_detail_keeps_the_v1_and_v2_shapes() {
+    let (_runtime, router, user, _project) = start().await;
+    write_skill(user.path(), "deep", &"line\n".repeat(120));
+
+    let (status, detail) = call(
+        &router,
+        "GET",
+        "/api/v1/skill/detail?id=deep",
+        Some(RequestPrincipal::Launcher),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["truncated"], true);
+    assert_eq!(detail["original_lines"], 120);
+    assert_eq!(detail["content"].as_str().unwrap().lines().count(), 80);
+    assert_eq!(detail["info"]["name"], "deep");
+
+    let (status, detail) = call(
+        &router,
+        "GET",
+        "/api/v2/skill/deep",
+        Some(RequestPrincipal::Launcher),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["success"], true);
+    assert_eq!(detail["data"]["id"], "deep");
+    assert_eq!(detail["data"]["scope"], "user");
+    assert_eq!(detail["data"]["truncated"], true);
+    assert_eq!(
+        detail["data"]["content"].as_str().unwrap().lines().count(),
+        80
+    );
+
+    let (status, body) = call(
+        &router,
+        "GET",
+        "/api/v2/skill/missing",
+        Some(RequestPrincipal::Launcher),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "not_found");
+}
+
+#[tokio::test]
+async fn skill_writes_accept_an_authenticated_principal_and_persist() {
+    let (_runtime, router, user, _project) = start().await;
+    write_skill(user.path(), "safe-edit", "Edit with care.");
+
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/api/v1/skill/disable",
+        Some(RequestPrincipal::Device {
+            owner_id: "local-user".to_owned(),
+        }),
+        Some(r#"{"id":"safe-edit"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"success": true, "message": "skill safe-edit disabled"})
+    );
+
+    let (_, list) = call(
+        &router,
+        "GET",
+        "/api/v2/skill",
+        Some(RequestPrincipal::Launcher),
+        None,
+    )
+    .await;
+    assert_eq!(list[0]["enabled"], false);
+    assert_eq!(list[0]["skillState"], "off");
+
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/api/v1/skill/enable",
+        None,
+        Some(r#"{"id":"safe-edit"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["code"], "permission_denied");
+}
+
+#[tokio::test]
+async fn skill_delete_removes_the_asset_and_reports_a_second_delete() {
+    let (_runtime, router, user, _project) = start().await;
+    write_skill(user.path(), "safe-edit", "Edit with care.");
+
+    let (status, body) = call(
+        &router,
+        "DELETE",
+        "/api/v2/skill",
+        Some(RequestPrincipal::Launcher),
+        Some(r#"{"id":"safe-edit"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["success"], true);
+    assert!(!user.path().join("safe-edit").exists());
+
+    let (status, body) = call(
+        &router,
+        "DELETE",
+        "/api/v2/skill",
+        Some(RequestPrincipal::Launcher),
+        Some(r#"{"id":"safe-edit"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "not_found");
+}

@@ -8,7 +8,10 @@ use cmdline_contracts::{
 use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext, Service};
 use serde_json::json;
 
-use crate::{PackageCheck, PluginCheckBackend, PluginCheckService};
+use crate::{
+    PackageCheck, PluginCheckBackend, PluginCheckService, PluginManagementBackend,
+    PluginManagementHost,
+};
 
 mod factory;
 pub use factory::{Activation, Factory};
@@ -49,6 +52,34 @@ impl Plugin for PluginCheckHostPlugin {
     }
 }
 
+/// Publishes the host's on-demand plugin management mount.
+pub struct PluginManagementHostPlugin;
+
+impl Plugin for PluginManagementHostPlugin {
+    type Config = Arc<dyn PluginManagementBackend>;
+    type Input = Arc<dyn PluginManagementBackend>;
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        PluginManagementHost::NAME
+    }
+
+    fn prepare(&self, backend: Arc<dyn PluginManagementBackend>) -> Result<Self::Input, Infallible> {
+        Ok(backend)
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(&self, ctx: PluginRunContext, backend: &Self::Input) -> io::Result<()> {
+        ctx.provide(Arc::new(PluginManagementHost::shared(backend.clone())))
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+}
+
 /// Registers the plugin commands; the design also spells the group as plugins.
 pub struct PluginCommandGroupPlugin;
 
@@ -79,7 +110,7 @@ impl Plugin for PluginCommandGroupPlugin {
         let scope = ctx
             .new_resource_group("plugin-commands")
             .map_err(io::Error::other)?;
-        let commands = vec![
+        let mut commands = vec![
             CommandSpec::subcommand(
                 VALIDATE,
                 &["plugin", "validate"],
@@ -88,6 +119,7 @@ impl Plugin for PluginCommandGroupPlugin {
             .with_parent_alias("plugins")
             .with_positional(PACKAGE, "Path to the plugin package", true),
         ];
+        commands.extend(crate::management::specs());
         ctx.get::<CommandRegistry>()
             .map_err(io::Error::other)?
             .call(|registry, _| registry.register_group(&scope, commands, realm))
@@ -104,12 +136,15 @@ impl CommandGroupBackend for PluginCommands {
         match intent.id.as_str() {
             VALIDATE if package_path(intent).is_ok() => Ok(()),
             VALIDATE => Err(ArgumentError("a package path is required".into())),
-            _ => Err(ArgumentError("unknown plugin command".into())),
+            _ => crate::management::validate(intent),
         }
     }
 
     fn execute<'a>(&'a self, caller: &'a Context, intent: &'a CommandIntent) -> CommandFuture<'a> {
         Box::pin(async move {
+            if intent.id != VALIDATE {
+                return management(caller, intent).await;
+            }
             let path = package_path(intent).map_err(|error| CommandError(error.0))?;
             let package = read_package(&path)?;
             let check = caller
@@ -121,6 +156,24 @@ impl CommandGroupBackend for PluginCommands {
             Ok(result(&check))
         })
     }
+}
+
+async fn management(caller: &Context, intent: &CommandIntent) -> Result<cmdline_contracts::CommandResult, CommandError> {
+    let lease = caller
+        .lease_visible::<PluginManagementHost>()
+        .map_err(|_| management_unavailable())?
+        .call_async(|host| host.open())
+        .await
+        .map_err(|error| CommandError(error.to_string()))?;
+    let result = crate::management::execute(&lease, intent).await;
+    let closed = lease.close().await;
+    result.and_then(|value| closed.map(|()| value).map_err(|error| CommandError(error.to_string())))
+}
+
+fn management_unavailable() -> CommandError {
+    CommandError(
+        "plugin management is unavailable because the host has not mounted it".into(),
+    )
 }
 
 fn package_path(intent: &CommandIntent) -> Result<std::path::PathBuf, ArgumentError> {

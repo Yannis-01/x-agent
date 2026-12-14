@@ -74,6 +74,7 @@ pub mod artifact {
 pub mod dispatch {
     //! 受批准副作用的派发与证据核对。
 
+    use crate::ServerState;
     use super::artifact::hash;
     use agent_runtime_contracts::{
         EffectLedgerError, EffectReplay, ExternalInvocationIntent, InvocationAdmission,
@@ -84,10 +85,9 @@ pub mod dispatch {
     use core_contracts::{CallContext, ErrorCategory};
     use std::time::UNIX_EPOCH;
     pub use tool_execution_contracts::artifact::*;
-    use tool_execution_contracts::services::EffectEnvironment;
 
     pub fn dispatch<D: EffectEvidence>(
-        state: &impl EffectEnvironment,
+        state: &ServerState,
         attempt: ApprovedEffect<'_>,
         driver: &D,
         publish: impl FnOnce(EffectKey<'_>) -> Result<(), PublicationFailure>,

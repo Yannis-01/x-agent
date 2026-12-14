@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use context_management_contracts::BoxFuture;
 use context_management_contracts::DecisionAction;
+use context_management_contracts::QuerySource;
 use context_management_contracts::context::service::ContextService;
-use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
     BoundaryMessage, ConversationMessage, Message, MessageBlock, MessageHead, MessageId,
@@ -905,6 +905,7 @@ impl Compact {
                     None,
                     options.model.clone(),
                     QuerySource("compact".into()),
+                    None,
                 ),
                 options.deadline,
                 &options.cancellation,
