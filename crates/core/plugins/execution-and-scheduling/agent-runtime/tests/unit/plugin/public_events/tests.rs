@@ -153,6 +153,26 @@ fn requested_abort_publishes_aborted_session_error() {
     );
 }
 
+/// 恢复成功的运行不报告途中出过的错误。
+///
+/// # Brief
+///
+/// 运行结果为完成、记录里有一条上下文超限错误（已被响应式压缩恢复），断言没有
+/// `session.error`。
+#[test]
+fn recovered_errors_are_not_reported_for_completed_runs() {
+    let mut payload = completed(LoopOutcome::Completed, false);
+    payload.errors.push(LoopError {
+        turn_id: Some(TurnId::from("t")),
+        phase: ErrorPhase::ModelRequest,
+        reason: LoopErrorReason::ContextLimitExceeded,
+        message: "context_window_exceeded".into(),
+        retryable: true,
+    });
+
+    assert!(session_error(&payload).is_none());
+}
+
 #[test]
 fn reply_start_carries_the_assistant_message_head_and_parent() {
     let info = reply_started_info(

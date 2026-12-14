@@ -1,48 +1,31 @@
-//! 响应式压缩的每会话状态：防循环标记与进行中标记。
+//! 响应式压缩的每会话状态：一次失败序列内的压缩停滞标记与进行中标记。
 
 use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard};
 
 use core_contracts::SessionId;
 
 /// 每个会话的响应式压缩状态。
 ///
-/// 「最近一次成功响应式压缩所在的轮次」保证同一轮内不重复压缩；进行中标记保证同一会话
-/// 在压缩返回前不重复触发。两者只在成功时写入，失败与中止都不占用本轮的触发资格。
+/// 「失败序列」是两次成功模型请求之间连续超限的一段。序列内不设次数上限：每次重试之前
+/// 会话都必须确实变小——有工具结果落盘为预览，或者 LLM 压缩提交后会话变小（见
+/// `footprint::Footprint`）；无法再变小才按原错误结束。LLM 压缩提交后没有让会话变小
+/// （例如只是改写了摘要）时记为停滞，本序列内不再调用，只继续落盘工具结果。
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReactiveState {
-    /// 最近一次成功响应式压缩所在的轮次标识。
-    compacted_turn: Option<String>,
-    /// 该会话有一次响应式压缩尚未返回。
-    compacting: bool,
+    /// 当前失败序列所属的运行；运行变化即开始新的序列。
+    streak_run: Option<String>,
+    /// 本序列内 LLM 压缩已停滞。
+    compaction_stalled: bool,
+    /// 该会话有一次续推处理尚未返回。
+    busy: bool,
 }
 
 impl ReactiveState {
-    /// 续推询问到达时的触发判定：本轮已成功压缩过，或已有压缩在进行中时不再触发。
-    ///
-    /// 轮次不同于已记录的轮次时视为新轮次：清空旧记录后允许触发。
-    pub(crate) fn should_trigger(&mut self, turn_id: &str) -> bool {
-        match self.compacted_turn.as_deref() {
-            Some(compacted) if compacted == turn_id => return false,
-            Some(_) => self.compacted_turn = None,
-            None => {}
-        }
-        !self.compacting
-    }
-
-    /// 开始压缩：置进行中标记。调用方已通过 [`Self::should_trigger`] 判定可以触发。
-    pub(crate) fn begin(&mut self) {
-        self.compacting = true;
-    }
-
-    /// 压缩成功：记录轮次标识并清除进行中标记。
-    pub(crate) fn record_success(&mut self, turn_id: &str) {
-        self.compacted_turn = Some(turn_id.to_owned());
-        self.compacting = false;
-    }
-
-    /// 压缩失败或中止：只清除进行中标记，不占用本轮的触发资格。
-    pub(crate) fn record_failure(&mut self) {
-        self.compacting = false;
+    /// 结束当前失败序列并开始新的一个：记录它所属的运行，`None` 表示等待下一次运行。
+    fn restart(&mut self, run_id: Option<&str>) {
+        self.streak_run = run_id.map(str::to_owned);
+        self.compaction_stalled = false;
     }
 }
 
@@ -52,28 +35,60 @@ pub(crate) struct ReactiveSessions {
     sessions: HashMap<SessionId, ReactiveState>,
 }
 
-impl ReactiveSessions {
-    /// 续推询问到达时的触发判定；可以触发时置进行中标记并返回 `true`。
-    pub(crate) fn begin(&mut self, session_id: &SessionId, turn_id: &str) -> bool {
-        let state = self.sessions.entry(session_id.clone()).or_default();
-        if !state.should_trigger(turn_id) {
-            return false;
-        }
-        state.begin();
-        true
+/// 一次续推处理的持有凭证：存活期间该会话保持「处理中」，丢弃时自动清除。
+pub(crate) struct Step<'a> {
+    sessions: &'a Mutex<ReactiveSessions>,
+    session_id: SessionId,
+}
+
+fn lock(sessions: &Mutex<ReactiveSessions>) -> MutexGuard<'_, ReactiveSessions> {
+    sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Step<'_> {
+    /// 本失败序列内是否还可以调用 LLM 压缩。
+    pub(crate) fn compaction_allowed(&self) -> bool {
+        self.read(true, |state| !state.compaction_stalled)
     }
 
-    /// 压缩返回后更新状态：成功记录轮次，失败与中止只清除进行中标记。
-    ///
-    /// 会话状态已被清理时不再重建，避免在途压缩把已清理的会话复活。
-    pub(crate) fn finish(&mut self, session_id: &SessionId, turn_id: &str, succeeded: bool) {
-        let Some(state) = self.sessions.get_mut(session_id) else {
-            return;
-        };
-        if succeeded {
-            state.record_success(turn_id);
-        } else {
-            state.record_failure();
+    /// 记录 LLM 压缩提交后没有让会话变小：本失败序列内不再调用。
+    pub(crate) fn mark_compaction_stalled(&self) {
+        self.update(|state| state.compaction_stalled = true);
+    }
+
+    fn update(&self, change: impl FnOnce(&mut ReactiveState)) {
+        let mut sessions = lock(self.sessions);
+        if let Some(state) = sessions.sessions.get_mut(&self.session_id) {
+            change(state);
+        }
+    }
+
+    fn read<T>(&self, default: T, get: impl FnOnce(&ReactiveState) -> T) -> T {
+        let sessions = lock(self.sessions);
+        sessions
+            .sessions
+            .get(&self.session_id)
+            .map(get)
+            .unwrap_or(default)
+    }
+}
+
+impl Drop for Step<'_> {
+    fn drop(&mut self) {
+        let mut sessions = lock(self.sessions);
+        if let Some(state) = sessions.sessions.get_mut(&self.session_id) {
+            state.busy = false;
+        }
+    }
+}
+
+impl ReactiveSessions {
+    /// 模型请求成功完成：结束该会话的失败序列，之后的超限重新获得完整的恢复机会。
+    pub(crate) fn record_progress(&mut self, session_id: &SessionId) {
+        if let Some(state) = self.sessions.get_mut(session_id) {
+            state.restart(None);
         }
     }
 
@@ -81,6 +96,30 @@ impl ReactiveSessions {
     pub(crate) fn remove(&mut self, session_id: &SessionId) {
         self.sessions.remove(session_id);
     }
+}
+
+/// 开始一次续推处理；该会话已有处理在进行时返回 `None`。
+///
+/// 运行标识与当前失败序列不同时开始新的序列。返回的凭证在存活期间阻止同一会话再次
+/// 进入，丢弃时自动解除。
+pub(crate) fn begin_step<'a>(
+    sessions: &'a Mutex<ReactiveSessions>,
+    session_id: &SessionId,
+    run_id: &str,
+) -> Option<Step<'a>> {
+    let mut guard = lock(sessions);
+    let state = guard.sessions.entry(session_id.clone()).or_default();
+    if state.busy {
+        return None;
+    }
+    if state.streak_run.as_deref() != Some(run_id) {
+        state.restart(Some(run_id));
+    }
+    state.busy = true;
+    Some(Step {
+        sessions,
+        session_id: session_id.clone(),
+    })
 }
 
 #[cfg(test)]
