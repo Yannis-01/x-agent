@@ -201,10 +201,12 @@ fn resolve_model(
             .and_then(|provider| provider.approval_provider_identity())
             .ok_or(TurnAdmissionError::Conflict)?;
     let model_name = state
-        .model_provider_management
-        .as_ref()
-        .map(|management| management.model_display_name_for(route_scope.as_ref(), &selected))
-        .transpose()
+        .model_provider_settings()
+        .and_then(|settings| {
+            settings
+                .map(|settings| settings.model_display_name(route_scope.as_ref(), &selected))
+                .transpose()
+        })
         .map_err(|error| TurnAdmissionError::Unavailable(Some(Box::new(error))))?
         .flatten();
     Ok(Some(ResolvedAdmission {

@@ -308,7 +308,6 @@ impl LocalService {
                     )
                 })
             }));
-            self.state.model_provider_management = Some(management);
         }
         Box::pin(self.serve_with_registered_models(catalog, gateway, stop)).await
     }
@@ -462,14 +461,21 @@ impl LocalService {
                     .map_err(|_| ModelSelectionError::Unavailable)
             });
         }
-        if let Some(management) = self.state.model_provider_management.clone() {
+        let provider_settings = match self.state.model_provider_settings() {
+            Ok(settings) => settings,
+            Err(error) => {
+                self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                return Err(error);
+            }
+        };
+        if let Some(management) = provider_settings {
             let default_management = management.clone();
             let default_store = store.clone();
             selection_config = selection_config
                 .with_named_defaults(
                     move |model| {
                         default_management
-                            .model_display_name(model)
+                            .model_display_name(None, model)
                             .map_err(|_| ModelSelectionError::Unavailable)
                     },
                     move |scope, model, name| {

@@ -30,6 +30,7 @@ pub struct CustomModels {
     published: Mutex<PublishedModels>,
     probe: tokio::sync::Mutex<()>,
     catalog_database: Option<Arc<CatalogDatabase>>,
+    provider_settings: Option<Arc<ProviderManagement>>,
     project_snapshots: OnceLock<Arc<crate::ProjectModelSnapshots>>,
 }
 
@@ -41,6 +42,11 @@ struct PublishedModels {
 }
 
 impl CustomModels {
+    /// Settings publication shared by management, admission and catalog readers.
+    pub fn provider_settings(&self) -> Option<Arc<ProviderManagement>> {
+        self.provider_settings.clone()
+    }
+
     pub fn try_probe(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
         self.probe.try_lock().ok()
     }
@@ -529,6 +535,7 @@ impl Plugin for CustomModelPlugin {
             }),
             probe: tokio::sync::Mutex::new(()),
             catalog_database,
+            provider_settings: input.http.as_ref().and_then(|http| http.management.clone()),
             project_snapshots: OnceLock::new(),
         });
         let retired = service.clone();

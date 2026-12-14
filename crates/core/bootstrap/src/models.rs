@@ -103,8 +103,6 @@ pub struct ServerState {
     model_catalog: Option<Arc<model_access_contracts::services::LlmRuntime>>,
     pub(crate) model_settings_loader: Option<Arc<ModelSettingsLoader>>,
     pub(crate) desktop_install_bin: Option<std::path::PathBuf>,
-    pub(crate) model_provider_management:
-        Option<Arc<crate::model_provider_http::ProviderManagement>>,
     model_selector: Option<Arc<ModelSelector>>,
     pub(crate) maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
 }
@@ -135,7 +133,6 @@ impl ServerState {
             model_catalog: None,
             model_settings_loader: None,
             desktop_install_bin: None,
-            model_provider_management: None,
             model_selector: None,
             maintenance_dispatch: None,
         }
@@ -222,6 +219,19 @@ impl ServerState {
         Some(reference.trace(context).original().clone())
     }
 
+    pub(crate) fn model_provider_settings(
+        &self,
+    ) -> io::Result<Option<Arc<codeagent_plugin_model_custom::ProviderManagement>>> {
+        let Some(service) = self.lifecycle_context().and_then(|context| {
+            context.get::<codeagent_plugin_model_custom::CustomModels>().ok()
+        }) else {
+            return Ok(None);
+        };
+        service
+            .call(|models, _| models.provider_settings())
+            .map_err(io::Error::other)
+    }
+
     pub(crate) async fn model_catalog_snapshot(
         &self,
         scope: Option<ModelRouteScope>,
@@ -237,9 +247,7 @@ impl ServerState {
             .ok_or_else(|| io::Error::other("model catalog unavailable"))?;
         codeagent_plugin_model_custom::read_catalog(
             self.custom_models(),
-            self.model_provider_management
-                .as_ref()
-                .map(|management| management.published_settings()),
+            self.model_provider_settings()?,
             scope,
             move |scope, ids, declared| {
                 let candidates = declared

@@ -117,29 +117,6 @@ impl ProviderManagement {
             .map_err(|_| settings_unavailable())
             .and_then(|result| result)
     }
-
-    pub(crate) fn model_display_name(
-        &self,
-        model: &core_contracts::ModelRef,
-    ) -> io::Result<Option<String>> {
-        self.model_display_name_for(None, model)
-    }
-
-    pub(crate) fn model_display_name_for(
-        &self,
-        scope: Option<&ModelRouteScope>,
-        model: &core_contracts::ModelRef,
-    ) -> io::Result<Option<String>> {
-        self.providers.model_display_name(scope, model)
-    }
-
-    pub(crate) fn model_display_names(
-        &self,
-        scope: &ModelRouteScope,
-    ) -> io::Result<std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>>
-    {
-        self.providers.model_display_names(scope)
-    }
 }
 
 fn settings_unavailable() -> SettingsError {

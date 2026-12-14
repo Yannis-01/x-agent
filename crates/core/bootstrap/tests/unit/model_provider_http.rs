@@ -260,7 +260,6 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
         .await
         .unwrap();
     state.bind_model_catalog(catalog);
-    state.model_provider_management = Some(management);
     let (_, registrations) = CustomSettings::parse(
         Some(
             br#"{"enterprise":{"providers":{"custom-ready":{
@@ -283,11 +282,20 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
     runtime
         .mount_service::<_, CustomModels>(
             CustomModelPlugin,
-            CustomModelPluginConfig::from_registrations(registrations),
+            CustomModelPluginConfig::from_registrations(registrations).with_http(
+                management.http_config(
+                    Arc::new(ModelWorkspaceAccess(state.clone())),
+                    crate::service::SETTINGS_MODEL_CONNECTIONS,
+                ),
+            ),
         )
         .await
         .unwrap();
     state.bind_lifecycle_context(runtime.context());
+    assert!(Arc::ptr_eq(
+        &state.model_provider_settings().unwrap().unwrap(),
+        &management.published_settings(),
+    ));
     let (snapshot, declared) = state.model_catalog_snapshot(None).await.unwrap();
     let user = state.catalog_read(snapshot, declared);
     assert_eq!(
@@ -329,10 +337,12 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
         declared("no-key").unavailable,
         codeagent_plugin_model_selection::DeclaredUnavailable::MissingCredential
     );
-    assert!(
-        !user.declared.contains_key("legacy")
-            && !user.declared.contains_key("no-model")
+    assert!(!user.declared.contains_key("legacy"));
+    assert_eq!(
+        declared("no-model").unavailable,
+        codeagent_plugin_model_selection::DeclaredUnavailable::MissingModel
     );
+    assert!(!user.defaults.contains_key("no-model"));
 
     let project_scope = ModelRouteScope::new("local-user", Some("project".into()));
     let (snapshot, declared) = state
@@ -348,6 +358,9 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
         codeagent_plugin_model_selection::DeclaredUnavailable::Disabled
     );
     assert!(!project.declared.contains_key("no-endpoint"));
+
+    runtime.unmount(&CustomModels::NAME.into()).await.unwrap();
+    assert!(state.model_provider_settings().unwrap().is_none());
 
     runtime.shutdown().await.unwrap();
 }
