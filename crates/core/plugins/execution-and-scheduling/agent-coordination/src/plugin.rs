@@ -15,9 +15,10 @@
 //!    进度是旁路能力，缺了它后台与继承型照样可派发。
 //! 3. **发布服务槽**：`context.provide(AgentCoordinationService { subagent, team })`。
 //! 4. **注册四个工具**：`Agent` 恒注册；`TeamCreate`/`TeamDelete`/`SendMessage` 只在团队特性
-//!    开关打开时注册。开关的取值口径是"只有显式关闭才算关闭"：未配置（含开关服务缺席）按打开处理，
-//!    开关服务缺席时另记一条 WARN。团队特性关闭时 `Agent` 的团队分支固定拒绝
-//!    （`feature_disabled`），不会走到建队/派生。四个回执留着给清理用。
+//!    开关打开时注册。`SendMessage` 同时服务团队邮箱与既有子代理：给了团队名走邮箱，省略团队名
+//!    按子代理的标识或注册名投递（运行中排队、已收场开新一轮）。开关的取值口径是"只有显式关闭
+//!    才算关闭"：未配置（含开关服务缺席）按打开处理，开关服务缺席时另记一条 WARN。团队特性关闭时
+//!    `Agent` 的团队分支固定拒绝（`feature_disabled`），不会走到建队/派生。四个回执留着给清理用。
 //! 5. **注册静态段与序列化器**：上下文附件服务在位时登记团队名册静态段与三个序列化器（名册、
 //!    邮箱、存活状态）。序列化器重复登记按幂等处理，第二代的 `apply` 不会因此失败。
 //! 6. **注册两个动态 Mapper**：附件服务在位时把邮箱（`TurnStart`）与存活状态（`ContextAssembly`）
@@ -421,7 +422,8 @@ impl Plugin for AgentCoordinationPlugin {
             let team_tools = [
                 team_tools::create_definition(team_port.clone()),
                 team_tools::delete_definition(team_port.clone()),
-                message_tool::send_message_definition(team_port),
+                // 投递工具同时服务团队邮箱与既有子代理：两条路径都在定义内分流。
+                message_tool::send_message_definition(team_port, subagent.clone()),
             ];
             for definition in team_tools {
                 let definition = match definition {

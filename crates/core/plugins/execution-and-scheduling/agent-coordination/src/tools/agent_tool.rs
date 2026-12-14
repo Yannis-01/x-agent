@@ -112,7 +112,10 @@ pub struct AgentToolInput {
     /// 继承型强制后台：宿主给不出后台能力时整次派发被拒绝，而不是降级同步。团队分支忽略它（成员有
     /// 自己的会话，不继承 leader 上下文）。
     pub inherit_context: Option<bool>,
-    /// 注册名：运行中继续给该子代理发消息时使用的地址。团队分支忽略它（成员名由 `member_name` 决定）。
+    /// 注册名：派发时登记的展示名，只用于列表与诊断。
+    ///
+    /// **不是投递地址**：同一类型的子代理可以重名，投递按 `agent_id` 定位（见
+    /// [`crate::tools::message_tool`]）。团队分支忽略它（成员名由 `member_name` 决定）。
     pub name: Option<String>,
     /// 团队名；与 `member_name` 同时给出时本次调用派生一个团队成员。
     pub team_name: Option<String>,
