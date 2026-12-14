@@ -72,6 +72,8 @@ impl cordis_plugin_sdk::Plugin for SkillToolPlugin {
             .optional::<CommandCatalogService>()
             // 注册表决定同名时加载技能还是命令，与上下文里的列表保持一致。
             .optional::<skill_command_contracts::SlashCommandRegistryService>()
+            // 运行级规则登记：技能声明的工具规则经它进入权限判断。
+            .optional::<permission_contracts::RunPermissionRulesService>()
     }
 
     async fn apply(
@@ -104,7 +106,13 @@ impl cordis_plugin_sdk::Plugin for SkillToolPlugin {
         let inline = skill_command_contracts::InlineShell::new(
             skill_command_contracts::lookup_shell_service(&context.context().clone()),
         );
-        let registrations = register_with_inline(&runtime, config, sources, Some(inline))?;
+        let registrations = register_with_inline(
+            &runtime,
+            config,
+            sources,
+            Some(inline),
+            Some(context.context().clone()),
+        )?;
 
         // 句柄归与 fiber 同寿命的任务所有；取消时 drop 即注销。
         let cancellation = context.cancellation();
@@ -124,7 +132,7 @@ pub fn register(
     config: &SkillToolConfig,
     sources: Sources,
 ) -> Result<Vec<tool_execution_contracts::ToolRegistration>, io::Error> {
-    register_with_inline(runtime, config, sources, None)
+    register_with_inline(runtime, config, sources, None, None)
 }
 
 /// [`register`] with a way to run the inline commands of a loaded asset.
@@ -133,9 +141,10 @@ pub fn register_with_inline(
     config: &SkillToolConfig,
     sources: Sources,
     inline: Option<skill_command_contracts::InlineShell>,
+    context: Option<cordis_plugin_sdk::Context>,
 ) -> Result<Vec<tool_execution_contracts::ToolRegistration>, io::Error> {
     let mut registrations = Vec::new();
-    let mut tool = SkillTool::new(sources.clone());
+    let mut tool = SkillTool::new(sources.clone()).with_run_rules(context);
     if let Some(inline) = inline {
         tool = tool.with_inline(inline);
     }
@@ -220,6 +229,11 @@ pub fn build_definition(
                     .as_ref()
                     .map(|id| id.to_string());
                 let loaded = tool.load(prepared.effective_arguments(), session_id.as_deref());
+                let run_id = prepared.context().request().run_id.clone();
+                if let Ok(loaded) = &loaded {
+                    tool.register_run_rules(loaded, session_id.as_deref(), run_id.as_deref())
+                        .await;
+                }
                 let expanded = match loaded {
                     Ok(loaded) => tool.expand(loaded, session_id.as_deref()).await,
                     Err(error) => Err(error),

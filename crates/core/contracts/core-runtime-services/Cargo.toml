@@ -24,7 +24,7 @@
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["io-util", "net", "rt", "sync", "time"]
+"features" = ["io-util", "net", "rt", "rt-multi-thread", "sync", "time"]
 
 [ "dependencies"."serde" ]
 "version" = "1"

@@ -246,6 +246,7 @@ fn evaluation(subject: &str, workspace: Option<&str>, session: &str) -> Evaluati
                 subject: subject.into(),
                 workspace: workspace.map(str::to_owned),
                 session: session.into(),
+                    run: None,
             },
             turn_id: "t".into(),
             tool_use_id: "u".into(),
@@ -542,6 +543,7 @@ async fn sdv_session_scope_is_normalized() {
         subject: "bob".into(),
         workspace: None,
         session: "session-1".into(),
+        run: None,
     };
     assert_eq!(
         h.rules

@@ -1138,14 +1138,7 @@ impl LocalService {
             self.builtin_reattachment.as_ref(),
         )
         .await?;
-        // 三个 context 侧 LLM 服务在模型运行时、权限插件和 HTTP 服务都发布之后挂载：
-        // 模型目录与权限模式查询是可选依赖、HTTP 服务用于注册端点，三者都只在 `apply` 时解析
-        // 一次；`HttpServerService` 由上面的 `prepare_http_services` 发布，早于它的挂载点会让
-        // 端点永远注册不进路由表。
-        super::runtime_plugins::mount_context_llm_services(&mut self.runtime).await?;
-        // 状态栏端点的权限模式与上下文用量同样是只在 `apply` 时解析一次的可选依赖：
-        // 放在权限插件、计量服务与 HTTP 服务都已发布之后。
-        super::runtime_plugins::mount_session_statusline(&mut self.runtime).await?;
+        super::runtime_plugins::mount_session_http(&mut self.runtime).await?;
         // goal 的 HTTP 路由、`/goal` 命令和模型评估同样只在 `apply` 时解析一次可选依赖，
         // 所以也放在 HTTP 服务发布之后。
         let tool_runtime = self.state.tool_runtime.clone();

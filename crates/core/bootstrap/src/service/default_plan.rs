@@ -127,13 +127,26 @@ pub(crate) fn plan() -> AssemblyPlan {
 /// 完整计划共享同一份声明和顺序，调用点只提供按插件 ID 索引的动作表。
 #[allow(dead_code)] // default_plan_order 通过 `#[path]` 单独编入本文件，看不到生产调用。
 pub(crate) fn context_compaction_segment(plan: &AssemblyPlan) -> Option<&[PlanEntry]> {
+    segment(plan, ContextPromptService::NAME, ContextDtbService::NAME)
+}
+
+#[allow(dead_code)] // Also included directly by default_plan_order.
+pub(crate) fn session_http_segment(plan: &AssemblyPlan) -> Option<&[PlanEntry]> {
+    segment(
+        plan,
+        ContextPromptOptimizeService::NAME,
+        "session-statusline",
+    )
+}
+
+fn segment<'a>(plan: &'a AssemblyPlan, first: &str, last: &str) -> Option<&'a [PlanEntry]> {
     let entries = plan.entries();
     let start = entries
         .iter()
-        .position(|entry| entry.plugin_id.as_str() == ContextPromptService::NAME)?;
+        .position(|entry| entry.plugin_id.as_str() == first)?;
     let end = entries
         .iter()
-        .position(|entry| entry.plugin_id.as_str() == ContextDtbService::NAME)?;
+        .position(|entry| entry.plugin_id.as_str() == last)?;
     (start <= end).then(|| &entries[start..=end])
 }
 

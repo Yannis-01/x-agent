@@ -130,7 +130,7 @@ fn publishes_fixed_reason_codes_and_redacted_remediation() {
     assert_eq!(document["reason_code"], "invalid_credential");
     assert_eq!(document["state"], "StartupFailed");
     assert_eq!(document["occurred_at"], 20);
-    assert_eq!(document["server_version"], crate::PRODUCT_VERSION);
+    assert_eq!(document["server_version"], PRODUCT_VERSION);
     assert_eq!(
         document["remediation"],
         ReasonCode::InvalidCredential.remediation()

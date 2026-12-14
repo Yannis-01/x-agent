@@ -9,6 +9,7 @@ pub fn process_rule_scope() -> EvaluationScope {
         subject: "*".into(),
         workspace: None,
         session: String::new(),
+        run: None,
     }
 }
 
@@ -18,6 +19,17 @@ pub fn workspace_rule_scope(directory: &str) -> EvaluationScope {
         subject: "*".into(),
         workspace: Some(directory.to_owned()),
         session: String::new(),
+        run: None,
+    }
+}
+
+/// 运行级规则的作用域：同一个会话里只对这一次运行生效。
+pub fn run_rule_scope(session_id: &str, run_id: &str) -> EvaluationScope {
+    EvaluationScope {
+        subject: "*".into(),
+        workspace: None,
+        session: session_id.to_owned(),
+        run: Some(run_id.to_owned()),
     }
 }
 
@@ -71,6 +83,19 @@ impl PermissionPolicy for EvaluatePermissionRules {
                 layers.push(self.rules.snapshot(workspace_rule_scope(directory)).await?);
             }
             layers.push(self.rules.snapshot(eval.request.scope.clone()).await?);
+            if let Some(run) = eval
+                .request
+                .scope
+                .run
+                .as_deref()
+                .filter(|run| !run.is_empty())
+            {
+                layers.push(
+                    self.rules
+                        .snapshot(run_rule_scope(&eval.request.scope.session, run))
+                        .await?,
+                );
+            }
             let refs = layers.iter().map(Arc::as_ref).collect::<Vec<_>>();
             evaluate_permission_rules(&refs, eval).await
         })

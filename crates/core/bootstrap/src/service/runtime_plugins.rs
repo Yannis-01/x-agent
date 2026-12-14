@@ -870,54 +870,81 @@ pub(super) async fn mount_compact_llm(runtime: &mut BuiltinRuntime) -> io::Resul
     Ok(())
 }
 
-/// 挂载依赖模型的 context 侧 LLM 服务：提示词优化、下一步建议、会话回顾、旁路提问。
-///
-/// 四者都把 `LlmRuntime` 与 HTTP 服务声明为可选依赖（旁路提问另外把 `ContextService` 也声明为
-/// 可选）：Cordis 只在
-/// `apply` 时解析一次可选依赖，因此必须在模型运行时、权限插件与会话服务都已发布之后挂载，
-/// 否则它们会以"没有模型目录"的代次常驻。`mount_permissions` 之后是满足这一点的最早位置。
-///
-/// HTTP 服务在场时四个插件各自注册端点（`/api/v2/global/optimize-prompt`、
-/// `/api/v2/session/{id}/suggestion`、`/api/v2/session/{id}/recap`、
-/// `/api/v2/session/{id}/side-question`）；缺席时只发布服务。
-pub(super) async fn mount_context_llm_services(runtime: &mut BuiltinRuntime) -> io::Result<()> {
-    runtime
-        .mount_service::<_, ContextPromptOptimizeService>(ContextPromptOptimizePlugin, ())
-        .await?;
-    runtime
-        .mount_service::<_, ContextPromptSuggestionService>(ContextPromptSuggestionPlugin, ())
-        .await?;
-    runtime
-        .mount_service::<_, ContextRecapService>(ContextRecapPlugin, ())
-        .await?;
-    runtime
-        .mount_service::<_, ContextBtwService>(ContextBtwPlugin, ())
-        .await?;
-    Ok(())
-}
+/// 在模型、权限与 HTTP 服务就绪后，按默认计划执行会话 HTTP 装配段。
+pub(super) async fn mount_session_http(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+    use super::plan_executor::{MountActions, action, execute};
 
-/// 挂载状态栏插件：它注册 `POST /api/v2/session/{session_id}/statusline`，简报里的权限模式与
-/// 上下文用量取自权限插件与计量服务；用户设置里配置了 `statusLine` 时，经子进程执行器执行
-/// 状态栏命令并返回它的标准输出。
-///
-/// 这些都是可选依赖，而 Cordis 只在 `apply` 时解析一次可选依赖，所以必须在权限插件、计量服务、
-/// 子进程执行器与 HTTP 服务都发布之后挂载；[`mount_context_llm_services`] 之后是满足这一点的
-/// 最早位置。
-/// 插件不发布服务，HTTP 服务缺席时没有任何效果，因此要求它进入 active 状态。
-pub(super) async fn mount_session_statusline(runtime: &mut BuiltinRuntime) -> io::Result<()> {
-    let state = runtime
-        .mount(
-            PluginId::from("session-statusline"),
-            SessionStatuslinePlugin,
-            (),
-        )
-        .await?;
-    if state != FiberState::Active {
-        return Err(io::Error::other(format!(
-            "built-in plugin session-statusline did not become active: {state:?}"
-        )));
-    }
-    Ok(())
+    let plan = super::default_plan::plan();
+    let segment = super::default_plan::session_http_segment(&plan).ok_or_else(|| {
+        io::Error::other("the default plan does not declare the session HTTP segment")
+    })?;
+    let mut actions = MountActions::<BuiltinRuntime>::new();
+    actions.insert(
+        PluginId::from(ContextPromptOptimizeService::NAME),
+        action(|runtime: &mut BuiltinRuntime| {
+            Box::pin(async move {
+                runtime
+                    .mount_service::<_, ContextPromptOptimizeService>(
+                        ContextPromptOptimizePlugin,
+                        (),
+                    )
+                    .await
+                    .map(|_| ())
+            })
+        }),
+    );
+    actions.insert(
+        PluginId::from(ContextPromptSuggestionService::NAME),
+        action(|runtime: &mut BuiltinRuntime| {
+            Box::pin(async move {
+                runtime
+                    .mount_service::<_, ContextPromptSuggestionService>(
+                        ContextPromptSuggestionPlugin,
+                        (),
+                    )
+                    .await
+                    .map(|_| ())
+            })
+        }),
+    );
+    actions.insert(
+        PluginId::from(ContextRecapService::NAME),
+        action(|runtime: &mut BuiltinRuntime| {
+            Box::pin(async move {
+                runtime
+                    .mount_service::<_, ContextRecapService>(ContextRecapPlugin, ())
+                    .await
+                    .map(|_| ())
+            })
+        }),
+    );
+    actions.insert(
+        PluginId::from(ContextBtwService::NAME),
+        action(|runtime: &mut BuiltinRuntime| {
+            Box::pin(async move {
+                runtime
+                    .mount_service::<_, ContextBtwService>(ContextBtwPlugin, ())
+                    .await
+                    .map(|_| ())
+            })
+        }),
+    );
+    actions.insert(
+        PluginId::from("session-statusline"),
+        action(|runtime: &mut BuiltinRuntime| {
+            Box::pin(async move {
+                runtime
+                    .mount(
+                        PluginId::from("session-statusline"),
+                        SessionStatuslinePlugin,
+                        (),
+                    )
+                    .await
+                    .map(|_| ())
+            })
+        }),
+    );
+    execute(runtime, segment, &mut actions).await
 }
 
 /// 挂载可写服务使用的对话运行时：先发布宿主模型服务，再发布 Runtime 服务。
