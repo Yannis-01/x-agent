@@ -175,6 +175,114 @@ async fn resume_does_not_replay_before_loop_start() {
     }
 }
 
+/// 崩溃后的恢复：丢弃整个内核（相当于进程退出），基于同一持久库重建内核，
+/// 经恢复扫描找到 Run 并恢复。启动钩子只执行一次。
+///
+/// 恢复扫描本身只返回可恢复 Run 的清单，不执行任何动作；让 Run 继续的是随后的恢复调用。
+/// 本用例确认这条路径同样不会重放启动副作用，且判定依据确实落在持久库里，
+/// 而不是留在第一个内核的内存中。
+#[tokio::test]
+async fn crash_recovery_scan_then_resume_does_not_replay_before_loop_start() {
+    use agent_runtime_contracts::agent_kernel::{
+        RecoveryScanRequest, ResumeRunRequest, ToolExecutionMode,
+    };
+    use codeagent_plugin_agent_kernel::r#loop::LoopHostContexts as _;
+    use support::mocks::{intent, tool_def};
+    use support::{sqlite_store_at, temp_db};
+
+    let db = temp_db();
+    let hooks = Arc::new(LifecycleCounter::default());
+    let contexts = Arc::new(codeagent_plugin_agent_kernel::HostContextRegistry::default());
+    contexts.register(
+        host_context(RunId::new("run-crash")),
+        TurnId::new("turn-hooks"),
+    );
+
+    // 两个内核共用同一份装配，只换存储实例，模拟崩溃前后的两个进程。
+    let build = |store: Arc<codeagent_plugin_agent_kernel::SqliteRunStore>| {
+        AgentKernel::new(KernelPorts {
+            model: Arc::new(MockModelPort::new(vec![
+                ModelStep::text("working").with_tools(vec![intent(
+                    "call-a",
+                    "tool-a",
+                    serde_json::json!({"x": 1}),
+                )]),
+                ModelStep::text("done"),
+            ])),
+            tools: Arc::new(MockToolPort::new(
+                vec![tool_def("tool-a", ToolExecutionMode::Exclusive)],
+                binding().tool_catalog_digest,
+            )),
+            policy: Arc::new(MockPolicyService::new(
+                store.clone(),
+                PolicyScript::NeedApproval,
+            )),
+            store,
+            assembler: None,
+            events: None,
+            spawner: None,
+            hooks: Some(hooks.clone()),
+            host_context: None,
+            host_contexts: Some(contexts.clone()),
+        })
+    };
+
+    // 崩溃前：启动 Run，走到等待人工审批后把整个内核丢弃。
+    let first_store = Arc::new(sqlite_store_at(db.path()));
+    let kernel = build(first_store.clone());
+    let handle = kernel.start(start_request("crash")).await.unwrap();
+    let mut revision = 0;
+    for _ in 0..1000 {
+        let snapshot = kernel.snapshot(handle.run_id.clone()).await.unwrap();
+        if snapshot.state == RunState::WaitingExternal {
+            revision = snapshot.revision;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_ne!(revision, 0, "run must reach WaitingExternal before the crash");
+    assert_eq!(count(&hooks, LoopLifecycleStage::BeforeLoopStart), 1);
+    drop(kernel);
+    drop(first_store);
+
+    // 崩溃后：同一持久库、全新的进程内状态。经恢复扫描找到 Run，再恢复它。
+    let second_store = Arc::new(sqlite_store_at(db.path()));
+    let kernel = build(second_store);
+    let batch = kernel
+        .recover(RecoveryScanRequest {
+            after: None,
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !batch.runs.is_empty(),
+        "recovery scan must find the interrupted run"
+    );
+    for entry in &batch.runs {
+        let snapshot = kernel.snapshot(entry.run_id.clone()).await.unwrap();
+        kernel
+            .resume(ResumeRunRequest {
+                schema_version: 1,
+                operation_id: OperationId::new(format!(
+                    "op-recover-{}",
+                    entry.run_id.as_str()
+                )),
+                run_id: entry.run_id.clone(),
+                expected_revision: snapshot.revision,
+            })
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    assert_eq!(
+        count(&hooks, LoopLifecycleStage::BeforeLoopStart),
+        1,
+        "recovering an interrupted Run from durable storage must not replay BeforeLoopStart"
+    );
+}
+
 #[derive(Default)]
 struct RecordingHooks {
     phases: Mutex<Vec<(Phase, Option<PhaseResult>)>>,
