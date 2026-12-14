@@ -16,8 +16,9 @@
 |---|---|
 | mcp serve | 没有对应后端，暂不注册 |
 | plugin update、plugin add | 没有对应后端，暂不注册 |
+| agents add、mcp add、skills add、command add | 设计为从 AI Marketplace 添加，Core 未对接 AI Market，暂不注册 |
 | gateway、acp、logger、docs、privacy | 没有对应模块的服务接口或内容来源，暂不注册 |
-| auth diagnose、auto-mode、obs、--credit、install、mcp serve、plugin update/add | 设计列为命令，但 Core 没有对应后端，暂不注册 |
+| auth diagnose、auto-mode、obs、--credit、install | 设计列为命令，但 Core 没有对应后端，暂不注册 |
 | 逐 token 和逐轮流式输出 | 逐轮回复没有接口；逐 token 输出可经事件总线取得，尚未接入 |
 | --fallback-model、--append-system-prompt、--thinking、--max-thinking-tokens、--agents、--max-turns、--max-budget-usd、--task-budget、--verbose、--json-schema、--mcp-config | 创建会话或运行提交接口没有对应字段；--agent 单值名称已接入，--agents 定义集合仍缺接口 |
 

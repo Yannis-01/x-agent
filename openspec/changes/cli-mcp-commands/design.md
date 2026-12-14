@@ -7,7 +7,7 @@
 - **按需挂载由宿主完成，命令组只认端口。** `cli-mcp-commands` crate 定义 `McpBackend` trait：`open()` 返回 `McpLease`（服务 + 退役句柄）。bootstrap 的实现用 `BuiltinPluginHost::install` 依次挂载工具运行时、子进程执行器和 `McpPlugin`，结束时通过 `loader.retire` 按相反顺序注销。
 - **数据目录锁在挂载前获取。** 沿用 `platform_login` 的做法：执行前 `lock_data_dir`，失败时报告 "mcp data directory is already in use"。
 - **子进程宿主在租约期间保持存活。** `LocalSubprocessHost` 是子进程执行器的提供者；MCP 退役时它必须仍然存在，否则清理报 "subprocess provider is unavailable"。
-- **`mcp add` 对应市场来源。** 设计把它定义为"从 AI Marketplace 添加"，映射到 `McpAddSource::Market`；`mcp add-json` 映射到 `McpAddSource::Config`，JSON 按 `McpTransportConfig` 解析。
+- **`mcp add` 不注册。** 设计把它定义为"从 AI Marketplace 添加"，Core 未对接 AI Market（`McpAddSource::Market` 返回不支持）；不把命令改接到别的来源。`mcp add-json` 映射到 `McpAddSource::Config`，JSON 按 `McpTransportConfig` 解析。
 - **`mcp refresh` 重新连接并刷新工具。** 对每个已配置的服务器调用 `connect` 和 `refresh_tools`，与设计"刷新所有 MCP 服务器"一致。
 - **`--scope` 只接受 local、project、user。** `additional`、`enterprise`、`dynamic` 不是用户可写的范围。
 

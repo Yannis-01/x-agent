@@ -9,15 +9,15 @@ use cli_framework::{CliConfig, CliPlugin, InvocationParser, Output, OutputFormat
 use cmdline_contracts::{AppExit, CommandRegistry, ReadyController};
 use cmdline_host::{CmdlineHostConfig, CmdlineHostPlugin};
 use codeagent_plugin_cli_mcp_commands::{
-    Factory, McpBackend, McpCommandGroupPlugin, McpHostPlugin, McpLease, McpOpen, McpService,
+    Factory, McpBackend, McpCommandGroupPlugin, McpHostPlugin, McpLease, McpOpen,
 };
 use cordis_plugin_sdk::{Context, Runtime};
 use mcp_contracts::{
-    McpAddOutcome, McpAddRequest, McpAddSource, McpBackend as CatalogBackend, McpError, McpFuture,
+    McpAddOutcome, McpAddRequest, McpBackend as CatalogBackend, McpError, McpFuture,
     McpRemovedServer, McpScope, McpServerState, McpServerStatus, McpServerSummary, McpService as CatalogService,
     McpToolInfo, McpTransport, ElicitationAction, McpElicitation,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
 /// A fake MCP client that records the calls it receives.
 #[derive(Clone, Default)]
@@ -204,10 +204,13 @@ async fn sdv_mcp_group_registers_every_command() {
                 .collect::<Vec<_>>()
         })
         .unwrap();
-    for id in ["mcp.list", "mcp.get", "mcp.add", "mcp.remove", "mcp.add_json", "mcp.refresh"] {
+    for id in ["mcp.list", "mcp.get", "mcp.remove", "mcp.add_json", "mcp.refresh"] {
         assert!(ids.contains(&id.to_owned()), "{id}");
     }
-    assert!(!ids.iter().any(|id| id == "mcp.serve" || id == "mcp.reset_project_choices"));
+    // The AI Market is not integrated, so `mcp add` is not registered.
+    assert!(!ids
+        .iter()
+        .any(|id| id == "mcp.serve" || id == "mcp.add" || id == "mcp.reset_project_choices"));
 }
 
 #[tokio::test]
@@ -257,7 +260,7 @@ async fn sdv_mcp_rejects_an_invalid_scope_or_json() {
     let (root, registry, _, _, _, _) = fixture(&[], false).await;
     let specs = registry.call(|registry, _| registry.list()).unwrap();
     // The parser rejects a missing required positional before the backend runs.
-    for invalid in [vec!["mcp", "get"], vec!["mcp", "add"]] {
+    for invalid in [vec!["mcp", "get"]] {
         let args: Vec<OsString> = invalid.iter().map(OsString::from).collect();
         assert!(InvocationParser::parse(&args, &specs, OutputFormat::Text).is_err(), "{invalid:?}");
     }

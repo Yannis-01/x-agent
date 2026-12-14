@@ -1,7 +1,7 @@
 ## 1. MCP 命令
 
 - [x] 1.1 新增 `cli-mcp-commands` crate，定义 `McpBackend` 端口和 `McpLease` guard。
-- [x] 1.2 注册 `mcp list/get/add/remove/add-json/refresh`，解析 `--scope`、`--version`。
+- [x] 1.2 注册 `mcp list/get/remove/add-json/refresh`，解析 `--scope`。
 - [x] 1.3 命令通过端口取得 `McpService` 并调用对应方法，结果用 `CommandResult` 输出。
 
 ## 2. 宿主按需挂载

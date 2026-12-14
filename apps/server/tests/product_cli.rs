@@ -238,8 +238,18 @@ fn sdv_product_cli_process() {
     assert_eq!(data["command_id"], "agents.list");
     assert!(data["data"]["agents"].is_array());
 
-    let output = invoke(&["agents", "add", "writer", "--description", "x"]);
-    assert_eq!(output.status.code(), Some(1));
+    // The AI Market is not integrated, so `agents add` and `mcp add` are not registered.
+    for args in [
+        vec!["agents", "add", "writer", "--description", "x"],
+        vec!["mcp", "add", "some-market-entry"],
+    ] {
+        let output = invoke(&args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand"),
+            "{args:?}"
+        );
+    }
 
     let output = invoke(&["--output-format", "json", "skills", "list"]);
     assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));

@@ -1,7 +1,7 @@
 ## 1. agents 命令
 
 - [x] 1.1 新增 `cli-agent-commands` crate，定义 `AgentBackend` 端口和 `AgentLease` guard。
-- [x] 1.2 注册 `agents list/show/add/delete`，解析 `--scope`、`--description`、`--system-prompt`、`--tools`、`--model`、`--color`。
+- [x] 1.2 注册 `agents list/show/delete`，解析 `--scope`。
 - [x] 1.3 命令通过端口取得 `SubagentCatalogService` 并调用对应方法。
 
 ## 2. 宿主按需挂载

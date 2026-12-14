@@ -6,7 +6,7 @@
 
 - **按需挂载由宿主完成。** `cli-agent-commands` 定义 `AgentBackend` trait；bootstrap 用 `BuiltinPluginHost::install` 挂载 `SubagentManagementPlugin`，结束时通过 `loader.retire` 注销。
 - **数据目录锁。** 与其他业务命令组一致，执行前 `lock_data_dir`。
-- **`agents add` 创建定义而不是从市场安装。** Core 没有 agent 市场；服务提供 `create(source, name, fields)`。命令要求 `--description` 和 `--system-prompt`，可选 `--tools`、`--model`、`--color`、`--scope`（默认 `user`）。
+- **`agents add` 不注册。** 设计把它定义为"从 AI Marketplace 添加"，Core 未对接 AI Market；不用服务的 `create` 改写成"创建本地定义"，避免偏离命令含义。
 - **`--scope` 只接受 project 和 user。** 内置和插件来源只读，不能写入。
 
 ## Validation

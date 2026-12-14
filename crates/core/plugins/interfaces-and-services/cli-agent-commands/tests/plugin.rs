@@ -9,7 +9,7 @@ use cli_framework::{CliConfig, CliPlugin, InvocationParser, Output, OutputFormat
 use cmdline_contracts::{AppExit, CommandRegistry, ReadyController};
 use cmdline_host::{CmdlineHostConfig, CmdlineHostPlugin};
 use codeagent_plugin_cli_agent_commands::{
-    AgentBackend, AgentCommandGroupPlugin, AgentHostPlugin, AgentLease, AgentOpen, AgentService,
+    AgentBackend, AgentCommandGroupPlugin, AgentHostPlugin, AgentLease, AgentOpen,
     Factory,
 };
 use cordis_plugin_sdk::{Context, Runtime};
@@ -49,19 +49,14 @@ impl SubagentCatalogBackend for FakeCatalog {
             Err(AgentCatalogError::NotFound(name.into()))
         }
     }
+    // `agents add` is withdrawn: the fake records nothing so tests can assert it is never called.
     fn create(
         &self,
-        source: AgentSource,
-        name: &str,
-        fields: &AgentFields,
+        _source: AgentSource,
+        _name: &str,
+        _fields: &AgentFields,
     ) -> Result<AgentDefinition, AgentCatalogError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("create:{name}:{}:{:?}", source.as_str(), fields.description));
-        let mut agent = definition(name);
-        agent.description = fields.description.clone().unwrap_or_default();
-        Ok(agent)
+        Err(AgentCatalogError::NotFound("agents add is withdrawn".into()))
     }
     fn update(
         &self,
@@ -188,9 +183,11 @@ async fn sdv_agents_group_registers_every_command() {
                 .collect::<Vec<_>>()
         })
         .unwrap();
-    for id in ["agents.list", "agents.show", "agents.add", "agents.delete"] {
+    for id in ["agents.list", "agents.show", "agents.delete"] {
         assert!(ids.contains(&id.to_owned()), "{id}");
     }
+    // The AI Market is not integrated, so `agents add` is not registered.
+    assert!(!ids.iter().any(|id| id == "agents.add"));
 }
 
 #[tokio::test]
@@ -201,24 +198,6 @@ async fn sdv_agents_list_calls_the_catalog_and_retires_the_mount() {
     assert!(out.contains("reviewer"));
     assert_eq!(*calls.lock().unwrap(), vec!["list".to_owned()]);
     assert_eq!(*closed.lock().unwrap(), vec![true]);
-}
-
-#[tokio::test]
-async fn sdv_agents_add_creates_a_user_definition() {
-    let (_, _, stdout, exit, calls, _) = fixture(
-        &[
-            "agents", "add", "writer", "--description", "writes", "--system-prompt", "You write.",
-        ],
-        true,
-    )
-    .await;
-    let (code, out) = run(stdout, exit).await;
-    assert_eq!(code, 0);
-    assert!(out.contains("Created writer (user)"));
-    assert_eq!(
-        *calls.lock().unwrap(),
-        vec!["create:writer:user:Some(\"writes\")".to_owned()]
-    );
 }
 
 #[tokio::test]
@@ -236,8 +215,6 @@ async fn sdv_agents_rejects_invalid_input() {
     for invalid in [
         vec!["agents", "show"],
         vec!["agents", "delete"],
-        vec!["agents", "add", "writer"],
-        vec!["agents", "add", "writer", "--description", "x", "--system-prompt", "y", "--scope", "builtin"],
     ] {
         let args: Vec<OsString> = invalid.iter().map(OsString::from).collect();
         let parsed = match InvocationParser::parse(&args, &specs, OutputFormat::Text) {

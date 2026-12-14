@@ -9,6 +9,11 @@ CLI 框架 SHALL 通过 `mcp` 命令组提供 MCP 管理命令，命令在执行
 - **WHEN** 用户运行 `codeagent mcp list`
 - **THEN** 命令按需挂载 MCP 客户端、列出每个服务器的状态和作用域，退出码为 0
 
+#### Scenario: The market command is not registered
+
+- **WHEN** 用户运行 `codeagent mcp add <mcp-id>`
+- **THEN** 命令报告无法识别的子命令，退出码为 1，不连接任何服务器
+
 #### Scenario: A server is added from JSON
 
 - **WHEN** 用户运行 `codeagent mcp add-json <name> <json> --scope project`

@@ -16,16 +16,13 @@ pub use factory::{Activation, Factory};
 
 const LIST: &str = "mcp.list";
 const GET: &str = "mcp.get";
-const ADD: &str = "mcp.add";
 const REMOVE: &str = "mcp.remove";
 const ADD_JSON: &str = "mcp.add_json";
 const REFRESH: &str = "mcp.refresh";
 
 const NAME: &str = "name";
-const MCP_ID: &str = "mcp-id";
 const JSON: &str = "json";
 const SCOPE: &str = "scope";
-const VERSION: &str = "version";
 
 /// Publishes the host's on-demand MCP mount.
 pub struct McpHostPlugin;
@@ -98,14 +95,6 @@ fn specs() -> Vec<CommandSpec> {
         CommandSpec::subcommand(LIST, &["mcp", "list"], "List configured MCP servers"),
         CommandSpec::subcommand(GET, &["mcp", "get"], "Show one MCP server's status and tools")
             .with_positional(NAME, "Server name", true),
-        CommandSpec::subcommand(
-            ADD,
-            &["mcp", "add"],
-            "Add an MCP server from a marketplace and connect it",
-        )
-        .with_positional(MCP_ID, "Marketplace entry of the server", true)
-        .with_option(VERSION, "Version to install", true)
-        .with_option(SCOPE, "Configuration scope: local, project or user", true),
         CommandSpec::subcommand(REMOVE, &["mcp", "remove"], "Remove an MCP server")
             .with_positional(NAME, "Server name", true)
             .with_option(SCOPE, "Configuration scope: local, project or user", true),
@@ -148,7 +137,6 @@ impl CommandGroupBackend for McpCommands {
         match intent.id.as_str() {
             LIST | REFRESH => Ok(()),
             GET | REMOVE => required(intent, NAME, "a server name is required"),
-            ADD => required(intent, MCP_ID, "a marketplace entry is required"),
             ADD_JSON => required(intent, NAME, "a server name is required")
                 .and_then(|()| required(intent, JSON, "a JSON transport definition is required"))
                 .and_then(|()| {
@@ -243,24 +231,6 @@ async fn execute(lease: &McpLease, intent: &CommandIntent) -> Result<CommandResu
                 display.push_str(&format!("  {}\n", tool.name));
             }
             Ok(CommandResult::new(status_json(&server), display))
-        }
-        ADD => {
-            let mcp_id = intent.positionals.get(MCP_ID).cloned().unwrap_or_default();
-            let outcome = service
-                .add(McpAddRequest {
-                    name: mcp_id.clone(),
-                    source: McpAddSource::Market {
-                        mcp_id,
-                        version: text(intent, VERSION),
-                    },
-                    scope: text(intent, SCOPE).and_then(|value| parse_scope(&value)),
-                    overwrite: true,
-                    persist: true,
-                    session_id: None,
-                })
-                .await
-                .map_err(|error| CommandError(error.to_string()))?;
-            Ok(added(&outcome))
         }
         ADD_JSON => {
             let name = intent.positionals.get(NAME).cloned().unwrap_or_default();

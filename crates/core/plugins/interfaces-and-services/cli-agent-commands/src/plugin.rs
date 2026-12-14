@@ -7,7 +7,7 @@ use cmdline_contracts::{
 };
 use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext, Service};
 use serde_json::{Value, json};
-use subagent_management_contracts::{AgentFields, AgentSource};
+use subagent_management_contracts::AgentSource;
 
 use crate::{AgentBackend, AgentLease, AgentService};
 
@@ -16,16 +16,10 @@ pub use factory::{Activation, Factory};
 
 const LIST: &str = "agents.list";
 const SHOW: &str = "agents.show";
-const ADD: &str = "agents.add";
 const DELETE: &str = "agents.delete";
 
 const AGENT: &str = "agent";
 const SCOPE: &str = "scope";
-const DESCRIPTION: &str = "description";
-const SYSTEM_PROMPT: &str = "system-prompt";
-const TOOLS: &str = "tools";
-const MODEL: &str = "model";
-const COLOR: &str = "color";
 
 /// Publishes the host's on-demand agent catalog mount.
 pub struct AgentHostPlugin;
@@ -98,14 +92,6 @@ fn specs() -> Vec<CommandSpec> {
         CommandSpec::subcommand(LIST, &["agents", "list"], "List installed agents"),
         CommandSpec::subcommand(SHOW, &["agents", "show"], "Show one agent's definition")
             .with_positional(AGENT, "Agent name", true),
-        CommandSpec::subcommand(ADD, &["agents", "add"], "Create an agent definition")
-            .with_positional(AGENT, "Agent name", true)
-            .with_option(SCOPE, "Where to write: project or user", true)
-            .with_option(DESCRIPTION, "What the agent does", true)
-            .with_option(SYSTEM_PROMPT, "System prompt of the agent", true)
-            .with_option(TOOLS, "Comma-separated tool allowlist", true)
-            .with_option(MODEL, "Model identifier, or inherit", true)
-            .with_option(COLOR, "Display color", true),
         CommandSpec::subcommand(DELETE, &["agents", "delete"], "Delete an agent definition")
             .with_positional(AGENT, "Agent name", true)
             .with_option(SCOPE, "Which directory to delete from", true),
@@ -139,15 +125,6 @@ impl CommandGroupBackend for AgentCommands {
         match intent.id.as_str() {
             LIST => Ok(()),
             SHOW | DELETE => required(intent, AGENT, "an agent name is required"),
-            ADD => required(intent, AGENT, "an agent name is required").and_then(|()| {
-                if text(intent, DESCRIPTION).is_none() || text(intent, SYSTEM_PROMPT).is_none() {
-                    Err(ArgumentError(
-                        "an agent definition needs --description and --system-prompt".into(),
-                    ))
-                } else {
-                    Ok(())
-                }
-            }),
             _ => Err(ArgumentError("unknown agents command".into())),
         }
     }
@@ -226,31 +203,6 @@ fn execute(lease: &AgentLease, intent: &CommandIntent) -> Result<CommandResult, 
                 agent.description,
                 agent.system_prompt
             );
-            Ok(CommandResult::new(definition_json(&agent), display))
-        }
-        ADD => {
-            let name = intent.positionals.get(AGENT).cloned().unwrap_or_default();
-            let source = text(intent, SCOPE)
-                .and_then(|value| parse_scope(&value))
-                .unwrap_or(AgentSource::User);
-            let fields = AgentFields {
-                description: text(intent, DESCRIPTION),
-                system_prompt: text(intent, SYSTEM_PROMPT),
-                tools: text(intent, TOOLS).map(|value| {
-                    value
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|tool| !tool.is_empty())
-                        .map(str::to_owned)
-                        .collect()
-                }),
-                model: text(intent, MODEL),
-                color: text(intent, COLOR),
-            };
-            let agent = service
-                .create(source, &name, &fields)
-                .map_err(|error| CommandError(error.to_string()))?;
-            let display = format!("Created {} ({})", agent.name, agent.source.as_str());
             Ok(CommandResult::new(definition_json(&agent), display))
         }
         DELETE => {

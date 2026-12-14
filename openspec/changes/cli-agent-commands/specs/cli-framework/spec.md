@@ -9,10 +9,10 @@ CLI 框架 SHALL 通过 `agents` 命令组提供子代理管理命令，命令�
 - **WHEN** 用户运行 `codeagent agents list`
 - **THEN** 命令按需挂载目录、列出全部定义及来源，退出码为 0
 
-#### Scenario: An agent is created
+#### Scenario: The market command is not registered
 
-- **WHEN** 用户运行 `codeagent agents add <name> --description <text> --system-prompt <text>`
-- **THEN** 命令在用户级目录创建定义并输出结果，退出码为 0
+- **WHEN** 用户运行 `codeagent agents add <name>`
+- **THEN** 命令报告无法识别的子命令，退出码为 1，不写入任何定义文件
 
 #### Scenario: An agent is deleted
 
