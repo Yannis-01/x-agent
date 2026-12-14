@@ -840,7 +840,7 @@ Clone 快照，并在每个监听方之间按值传递。这与 V2.2 §12.3 的�
 | §12.2 续推候选 | 采纳为方向，第四步实施；候选收集走内部 LoopExtension hook，外部 waterfall Output 不变 | 现有 Continuation 单值决策够用；本仓无 loop.continuation 监听器 |
 | §13 四 Delegate | 内部 LoopPorts + 现有 BatchRuntime | 本仓不是四家 SDK 场景 |
 | §15 目录建议 loop_contracts/ | 插件内部 loop_runtime/exchange.rs | 无跨 crate 消费方则不建契约 crate；出现时按 AGENTS.md 晋升进 CodeAgentContracts |
-| 附录 RecoveryGuard | 未纳入 | 现有"同错误最多重试一次"（StopState.retrying）已覆盖核心限次语义；按 source+code 计数的新机制无对应消费者，按 CLAUDE.md 不为假设需求设计 |
+| 附录 RecoveryGuard | 未纳入 | 是否重试完全由续推扩展决定，限次只靠续推次数预算（原“同错误最多重试一次”的 StopState 记录已删除）；按 source+code 计数的新机制无对应消费者，按 CLAUDE.md 不为假设需求设计 |
 
 ## 9. 本设计的自审风险
 
