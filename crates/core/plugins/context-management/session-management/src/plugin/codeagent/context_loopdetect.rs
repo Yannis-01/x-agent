@@ -38,11 +38,11 @@ use context_management_contracts::session::service::{SessionClosedEvent, Session
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
 };
+use core_contracts::ErrorCategory;
 use core_runtime_services::public_events::{
     ErasedMapping, EventMapping, EventVisibility, Notification, NotificationScope,
     PublicEventMappingService,
 };
-use core_contracts::ErrorCategory;
 use model_access_contracts::inference::{ContentBlock, ReasoningDelta};
 
 use crate::codeagent::context_loopdetect::ContextLoopdetect;
@@ -140,7 +140,7 @@ impl Plugin for ContextLoopdetectPlugin {
                 let detector = detector.clone();
                 let root = root.clone();
                 Box::pin(async move {
-                    let Some(signal) = model_signal(&args) else {
+                    let Some(signal) = model_signal(&detector, &args) else {
                         return next.run(args).await;
                     };
                     let outcome = detector.on_model_output(
@@ -157,6 +157,7 @@ impl Plugin for ContextLoopdetectPlugin {
                             .resolve_session(args.session_id.as_deref(), args.agent_id.as_deref())
                         {
                             detector.flush_feedback(&session_id).await;
+                            detector.reset_after_abort(&session_id);
                         }
                         if let Some(signal) = outcome.signal {
                             let _ = root.emit::<LoopDetectedEvent>(signal);
@@ -317,12 +318,15 @@ fn loop_detected_mappings() -> Vec<ErasedMapping> {
 }
 
 /// 把模型分片归一成本插件的输出信号；无关分片返回 `None`。
-fn model_signal(args: &ModelChunkArgs) -> Option<ModelOutputSignal> {
-    let message_key = format!(
-        "{}:{}",
-        args.agent_id.as_deref().unwrap_or_default(),
-        args.attempt
-    );
+fn model_signal(detector: &ContextLoopdetect, args: &ModelChunkArgs) -> Option<ModelOutputSignal> {
+    // 内容检测的"一段输出"以模型请求为边界；请求键在 `pre/model-request` 推进。
+    let route = args
+        .session_id
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .or(args.agent_id.as_deref())
+        .unwrap_or_default();
+    let message_key = detector.current_request_key(route);
     match &args.chunk {
         ModelChunkView::TextDelta { text, .. } if !text.is_empty() => {
             Some(ModelOutputSignal::Content {
