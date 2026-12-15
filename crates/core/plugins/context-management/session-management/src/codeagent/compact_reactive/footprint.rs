@@ -1,5 +1,5 @@
-//! 会话规模与当前轮的定位：响应式压缩据此判断压缩是否让会话变小，并把压缩范围限定在
-//! 当前轮以前。
+//! 恢复用的度量：会话规模、当前轮的定位与一次裁剪的预算。响应式压缩据此判断压缩是否让
+//! 会话变小，把压缩范围限定在当前轮以前，并限制每次裁剪的量。
 
 use context_management_contracts::session::{Message, MessageExt, MessageId};
 
@@ -46,6 +46,18 @@ pub(crate) fn current_turn(messages: &[Message]) -> Option<MessageId> {
         .iter()
         .rposition(|message| matches!(message, Message::User(_)) && !is_artifact(message))
         .map(|index| messages[index].head().id.clone())
+}
+
+/// 一次裁剪释放的预估 token 至少有这么多：窗口的两成不足时按它算，窗口未知时也按它算。
+pub(crate) const MIN_TRIM_TOKENS: u64 = 50_000_u64;
+/// 一次裁剪释放的预估 token 占上下文窗口的比例（百分数）。
+const TRIM_WINDOW_PERCENT: u64 = 20_u64;
+
+/// 一次裁剪的预估 token 预算：上下文窗口的两成，至少 [`MIN_TRIM_TOKENS`]。
+pub(crate) fn trim_budget(context_window: Option<u32>) -> u64 {
+    context_window.map_or(MIN_TRIM_TOKENS, |window| {
+        (u64::from(window) * TRIM_WINDOW_PERCENT / 100_u64).max(MIN_TRIM_TOKENS)
+    })
 }
 
 #[cfg(test)]
