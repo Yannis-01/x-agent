@@ -98,10 +98,6 @@ const POWERSHELL_REDIRECT: &str = concat!(
     "Use this Bash tool only when the command is genuine bash and the Bash interpreter is available.\n\n",
 );
 
-/// Mirrors the CLI switch for builds whose `find`/`grep` are the embedded
-/// bfs/ugrep. The prompt is assembled in this process, so the host's own
-/// environment is the right source.
-const EMBEDDED_SEARCH_TOOLS: &str = "EMBEDDED_SEARCH_TOOLS";
 const PLATFORM: &str = concat!(
     "## Platform\n",
     "With `find -regex` alternation, put the longest alternative first. Example: use ",
@@ -118,6 +114,8 @@ const EPHEMERAL_CLI: &str = concat!(
 
 /// SDK entry points drive the agent programmatically and never run a
 /// `codeagent -p` self-check; the ephemeral-CLI guidance would only be noise.
+/// `None` means the host did not identify the entry point, which is the
+/// ordinary CLI case.
 fn shows_ephemeral_cli(entrypoint: Option<&str>) -> bool {
     !matches!(
         entrypoint,
@@ -125,6 +123,8 @@ fn shows_ephemeral_cli(entrypoint: Option<&str>) -> bool {
     )
 }
 
+/// Mirrors the CLI switch for builds whose `find`/`grep` are the embedded
+/// bfs/ugrep. The host reads the environment; this only interprets the value.
 fn embedded_search_tools(value: Option<&str>) -> bool {
     value.is_some_and(|value| {
         let value = value.trim();
@@ -202,8 +202,8 @@ pub(crate) fn definition(
                 background_available: jobs.is_some(),
                 powershell_available: options.powershell_available,
                 output_limit_bytes: options.output_limit_bytes.get(),
-                entrypoint: std::env::var("CODEAGENT3_ENTRYPOINT").ok().as_deref(),
-                embedded_search: std::env::var(EMBEDDED_SEARCH_TOOLS).ok().as_deref(),
+                entrypoint: options.entrypoint.as_deref(),
+                embedded_search: options.embedded_search_tools.as_deref(),
             }),
         ),
         options,

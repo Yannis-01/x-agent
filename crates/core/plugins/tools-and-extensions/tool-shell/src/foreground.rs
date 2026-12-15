@@ -54,6 +54,13 @@ pub struct ShellForegroundOptions {
     /// Whether the host also registered the PowerShell tool; only the Bash
     /// prompt reads it.
     pub powershell_available: bool,
+    /// The entry point the host identified, such as `cli` or `sdk-ts`. Only
+    /// the Bash prompt reads it. Plugins must not read the process
+    /// environment themselves, so the host supplies the value.
+    pub entrypoint: Option<String>,
+    /// Raw `EMBEDDED_SEARCH_TOOLS` value supplied by the host; `Some` with a
+    /// falsy string still means off. Only the Bash prompt reads it.
+    pub embedded_search_tools: Option<String>,
 }
 impl ShellForegroundOptions {
     pub(crate) fn validate(&self, kind: ShellKind) -> Result<(), ToolRuntimeError> {

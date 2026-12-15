@@ -468,10 +468,23 @@ fn shell_tool(
                 .map(codeagent_plugin_tool_shell::PowerShellEdition::from_executable)
                 .unwrap_or(codeagent_plugin_tool_shell::PowerShellEdition::Unknown),
             powershell_available: powershell.is_some(),
+            // Plugins cannot read the host environment; these two feed the
+            // conditional sections of the Bash description.
+            entrypoint: process_value("CODEAGENT3_ENTRYPOINT"),
+            embedded_search_tools: process_value("EMBEDDED_SEARCH_TOOLS"),
         },
         jobs,
         required_before: Vec::new(),
     }
+}
+
+/// A set, non-empty process variable. Read here rather than in the plugin so
+/// the boundary gate keeps plugins free of host environment access.
+fn process_value(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 async fn mount_one<P: Plugin>(

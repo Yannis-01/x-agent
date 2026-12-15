@@ -438,6 +438,8 @@ async fn mount_shells(
                     output_limit_bytes: NonZeroUsize::new(65_536).unwrap(),
                     powershell_edition: codeagent_plugin_tool_shell::PowerShellEdition::Unknown,
                     powershell_available: false,
+                    entrypoint: None,
+                    embedded_search_tools: None,
                 },
                 jobs: None,
                 required_rewrite: rewrite,

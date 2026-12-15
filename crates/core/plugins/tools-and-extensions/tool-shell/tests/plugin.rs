@@ -110,6 +110,8 @@ async fn shell_suite_registers_each_selected_shell_and_withdraws_them_together()
                 output_limit_bytes: NonZeroUsize::new(65536).unwrap(),
                 powershell_edition: PowerShellEdition::Unknown,
                 powershell_available: false,
+                entrypoint: None,
+                embedded_search_tools: None,
             },
             jobs: None,
             required_before: Vec::new(),

@@ -218,6 +218,8 @@ impl Fixture {
             output_limit_bytes: NonZeroUsize::new(65_536).unwrap(),
             powershell_edition: PowerShellEdition::Unknown,
             powershell_available: false,
+            entrypoint: None,
+            embedded_search_tools: None,
         };
         adjust(&mut options, &mut shell_config);
         let shell_owner = context
