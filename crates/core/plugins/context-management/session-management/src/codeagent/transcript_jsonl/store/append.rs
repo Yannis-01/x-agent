@@ -3,23 +3,27 @@
 //! "解析写入目标 → 占号入队"这一段在会话级迁移锁的读锁内完成（见 [`super::relocate`] 模块文档），
 //! 与转录迁移的写锁互斥：迁移搬走文件后，本路径不会再按迁移前解析出的旧路径重建文件。
 
+use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, RwLock};
 
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, EntryValue, OperationId, Revision, TranscriptError,
 };
 use core_contracts::SessionId;
 use serde_json::Value;
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedMutexGuard, oneshot};
 
 use super::{
-    ChainRuntime, JsonlStore, Target, delete_fenced, initialize, io_error, is_initialized,
+    ChainRuntime, JsonlStore, ReceiptTable, Target, delete_fenced, initialize, io_error,
+    is_initialized,
 };
 use crate::codeagent::transcript_jsonl::format::{
-    AGENT_ID, INTERNAL_REVISION, IS_SIDECHAIN, UUID, encode_line, normalize_entry,
+    AGENT_ID, INTERNAL_OPERATION_ID, INTERNAL_REVISION, IS_SIDECHAIN, UUID, encode_line,
+    normalize_entry,
 };
 use crate::codeagent::transcript_jsonl::identity::{IdentityOutcome, assign_identity};
+use crate::codeagent::transcript_jsonl::load::LoadCache;
 use crate::codeagent::transcript_jsonl::time;
 
 /// 占号成功后，重复 uuid 可直接返回；新条目要等写队列回执。
@@ -54,8 +58,8 @@ impl JsonlStore {
             Some(operation_id) => Some(self.operation_lock(session_id, operation_id)?),
             None => None,
         };
-        let _operation_guard = match operation_lock.as_ref() {
-            Some(lock) => Some(lock.lock().await),
+        let operation_guard = match operation_lock {
+            Some(lock) => Some(lock.lock_owned().await),
             None => None,
         };
         if let Some(receipt) = operation_id
@@ -73,8 +77,8 @@ impl JsonlStore {
             .as_ref()
             .map(|uuid| self.uuid_lock(uuid))
             .transpose()?;
-        let _uuid_guard = match uuid_lock.as_ref() {
-            Some(lock) => Some(lock.lock().await),
+        let uuid_guard = match uuid_lock {
+            Some(lock) => Some(lock.lock_owned().await),
             None => None,
         };
         // 迁移互斥：读锁覆盖"解析写入目标 → 占号入队"。迁移的写锁必须等这里入队完成后才能搬文件，
@@ -84,23 +88,31 @@ impl JsonlStore {
         let relocation = self.relocation_lock(session_id);
         let relocation_guard = relocation.read().await;
         let (target, agent_file_created) = self.prepare_append_target(session_id, &entry).await?;
-        let file = target.file();
-        let runtime = target.runtime();
+        let durable_key = match target {
+            Target::Main(_) => operation_id.as_deref(),
+            Target::Agent(_) => None,
+        };
         let reserved = self.reserve_append(
             session_id,
-            runtime,
-            file,
+            &target,
             entry,
             expected_revision,
             agent_file_created,
+            durable_key,
         )?;
         // 已入队（或判定为重复）：此后与迁移无关，锁外等回执。
         drop(relocation_guard);
         match reserved {
             Reservation::Duplicate(receipt) => Ok(receipt),
             Reservation::Queued(write) => {
-                self.finish_append(session_id, runtime, file, operation_id, write)
-                    .await
+                self.finish_append(
+                    session_id,
+                    target,
+                    operation_id,
+                    write,
+                    (operation_guard, uuid_guard),
+                )
+                .await
             }
         }
     }
@@ -186,21 +198,28 @@ impl JsonlStore {
     fn reserve_append(
         &self,
         session_id: &SessionId,
-        runtime: &Mutex<ChainRuntime>,
-        file: &Path,
+        target: &Target,
         entry: EntryValue,
         expected_revision: Option<Revision>,
         agent_file_created: bool,
+        durable_key: Option<&str>,
     ) -> Result<Reservation, TranscriptError> {
-        let mut rt = runtime.lock().unwrap();
+        let mut rt = target.runtime().lock().unwrap();
         if self.is_deleted(session_id) {
             drop(rt);
             self.sessions.lock().unwrap().remove(session_id);
             self.path_cache.lock().unwrap().remove(session_id);
             if agent_file_created {
-                super::discard_created_agent_file(session_id, file);
+                super::discard_created_agent_file(session_id, target.file());
             }
             return Err(delete_fenced(session_id));
+        }
+        if let Some((revision, uuid)) = durable_key.and_then(|key| rt.operations.get(key)) {
+            return Ok(Reservation::Duplicate(super::receipt_for(
+                session_id,
+                *revision,
+                uuid.clone(),
+            )));
         }
         if let Some(expected) = expected_revision {
             let actual = rt.revision;
@@ -208,7 +227,7 @@ impl JsonlStore {
                 return Err(TranscriptError::StaleRevision { expected, actual });
             }
         }
-        self.enqueue_entry(session_id, &mut rt, file, entry)
+        self.enqueue_entry(session_id, &mut rt, target.file(), entry, durable_key)
     }
 
     /// 为条目补全 `uuid` / `timestamp`、分配修订，并在持锁期间入队，保持日志序与修订序一致。
@@ -218,6 +237,7 @@ impl JsonlStore {
         rt: &mut ChainRuntime,
         file: &Path,
         entry: EntryValue,
+        durable_key: Option<&str>,
     ) -> Result<Reservation, TranscriptError> {
         let entry_uuid = entry.get(UUID).and_then(Value::as_str).map(str::to_owned);
         let generated_uuid = super::new_uuid();
@@ -252,12 +272,20 @@ impl JsonlStore {
         let mut value = normalize_entry(value);
         if let Value::Object(fields) = &mut value {
             fields.insert(INTERNAL_REVISION.to_owned(), Value::from(revision));
+            fields.remove(INTERNAL_OPERATION_ID);
+            if let Some(key) = durable_key {
+                fields.insert(INTERNAL_OPERATION_ID.to_owned(), Value::from(key));
+            }
         }
         let line = encode_line(&value);
         rt.revision += 1;
         let receipt =
             super::receipt_for(session_id, revision, uuid.clone().unwrap_or(generated_uuid));
-        let receiver = self.engine.enqueue(file.to_path_buf(), line);
+        let receiver = if durable_key.is_some() {
+            self.engine.enqueue_synced(file.to_path_buf(), line)
+        } else {
+            self.engine.enqueue(file.to_path_buf(), line)
+        };
         Ok(Reservation::Queued(QueuedWrite {
             receiver,
             receipt,
@@ -265,15 +293,53 @@ impl JsonlStore {
         }))
     }
 
-    /// 写成功后更新幂等表与读缓存；写失败仅撤销已记录 uuid，不回退链游标。
+    /// 键控写入交给后台任务收口。调用方撤销等待时，重试仍须等首条写入完成。
     async fn finish_append(
         &self,
         session_id: &SessionId,
-        runtime: &Mutex<ChainRuntime>,
-        file: &Path,
+        target: Target,
+        operation_id: Option<OperationId>,
+        write: QueuedWrite,
+        guards: (Option<OwnedMutexGuard<()>>, Option<OwnedMutexGuard<()>>),
+    ) -> Result<AppendReceipt, TranscriptError> {
+        let completion = AppendCompletion {
+            session_id: session_id.clone(),
+            target,
+            cache: Arc::clone(&self.cache),
+            receipts: Arc::clone(&self.receipts),
+            deleted: Arc::clone(&self.deleted),
+        };
+        let keyed = guards.0.is_some() || guards.1.is_some();
+        let finish = async move {
+            let _guards = guards;
+            completion.finish(operation_id, write).await
+        };
+        if keyed {
+            tokio::spawn(finish).await.map_err(|error| {
+                io_error(session_id, format!("append completion failed: {error}"))
+            })?
+        } else {
+            finish.await
+        }
+    }
+}
+
+struct AppendCompletion {
+    session_id: SessionId,
+    target: Target,
+    cache: Arc<LoadCache>,
+    receipts: ReceiptTable,
+    deleted: Arc<RwLock<HashSet<SessionId>>>,
+}
+
+impl AppendCompletion {
+    async fn finish(
+        self,
         operation_id: Option<OperationId>,
         write: QueuedWrite,
     ) -> Result<AppendReceipt, TranscriptError> {
+        let session_id = &self.session_id;
+        let runtime = self.target.runtime();
         let QueuedWrite {
             receiver,
             receipt,
@@ -287,12 +353,12 @@ impl JsonlStore {
                         .unwrap()
                         .insert((session_id.clone(), operation_id), receipt.clone());
                 }
-                self.cache.invalidate(file);
+                self.cache.invalidate(self.target.file());
                 Ok(receipt)
             }
             Ok(Err(reason)) => {
                 super::forget_uuid(runtime, recorded_uuid.as_deref());
-                if self.is_deleted(session_id) {
+                if self.deleted.read().unwrap().contains(session_id) {
                     return Err(delete_fenced(session_id));
                 }
                 Err(io_error(session_id, reason))

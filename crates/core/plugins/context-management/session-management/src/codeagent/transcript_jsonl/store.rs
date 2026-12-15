@@ -19,8 +19,8 @@
 //! - `deleted`：删除栅栏，只增不减（不可逆终态）。创建、读 / 写两条定位、采纳登记与入队前的同步段
 //!   各查一次：已删会话既不能被重建，也不能被扫描到的旧文件"采纳"回来；子代理转录的读取（不带显式
 //!   路径）同样被拦。入队前同步段的复查命中时，本次调用刚建出来的子代理文件一并移除，不留幽灵。
-//! - `receipts`：`(session_id, operation_id) → 回执` 的进程内幂等表（JSONL 行没有 operation_id，
-//!   跨重启幂等仅 SQLite 成立）。
+//! - `receipts`：`(session_id, operation_id) → 回执` 的进程内幂等表；主转录还从自己的
+//!   JSONL 行恢复重启前的回执。
 //! - 记录本身不缓存在这里：统一经 `LoadCache` 读取，每次成功写入后失效对应文件。
 //!
 //! # 校验顺序与 persistence 开关
@@ -70,7 +70,7 @@ use context_management_contracts::transcript::transcript::{
 };
 use core_contracts::SessionId;
 
-use super::format::{FORMAT_VERSION, entry_type};
+use super::format::{FORMAT_VERSION, UUID, entry_type};
 use super::identity::{IdentityState, identity_state_from_records};
 use super::layout::{Layout, SUBAGENTS_DIR, validate_agent_id, validate_session_id};
 use super::lite;
@@ -101,6 +101,8 @@ struct ChainRuntime {
     /// 下一条待分配的修订号（= 已占号条数；首次访问时由盘上记录数重建）。
     revision: Revision,
     identity: IdentityState,
+    /// 主转录已写入的操作键，从本文件的原始记录重建，不继承父会话。
+    operations: HashMap<OperationId, (Revision, String)>,
     /// 是否已从盘上重建过。
     initialized: bool,
 }
@@ -121,6 +123,15 @@ impl ChainRuntime {
             self.revision = self.revision.max(branch.parent_revision);
         }
         self.identity = identity_state_from_records(&loaded.records);
+        for record in &loaded.records {
+            if let Some(key) = &record.operation_id
+                && let Some(uuid) = record.entry.get(UUID).and_then(serde_json::Value::as_str)
+            {
+                self.operations
+                    .entry(key.clone())
+                    .or_insert_with(|| (record.revision, uuid.to_owned()));
+            }
+        }
         self.initialized = true;
         true
     }
@@ -216,7 +227,7 @@ pub struct JsonlStore {
     /// 包在 `Arc` 里：fire-and-forget 删除的后台任务需要在 `'static` 任务中失效缓存。
     cache: Arc<LoadCache>,
     sessions: Mutex<HashMap<SessionId, Arc<SessionState>>>,
-    deleted: RwLock<HashSet<SessionId>>,
+    deleted: Arc<RwLock<HashSet<SessionId>>>,
     /// 按 config_home 共享：插件代次重启后仍能返回同一进程内的原回执。
     receipts: Arc<Mutex<HashMap<(SessionId, OperationId), AppendReceipt>>>,
     /// 同一 operation_id 的并发追加串行化：后来者等待首个结果，而不是重复入队。
@@ -245,7 +256,7 @@ impl JsonlStore {
             engine,
             cache: Arc::default(),
             sessions: Mutex::new(HashMap::new()),
-            deleted: RwLock::new(HashSet::new()),
+            deleted: Arc::default(),
             receipts,
             operation_locks: Mutex::new(HashMap::new()),
             relocate_locks: Mutex::new(HashMap::new()),

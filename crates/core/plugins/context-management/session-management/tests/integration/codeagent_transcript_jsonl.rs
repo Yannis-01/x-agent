@@ -901,6 +901,62 @@ async fn append_is_idempotent_per_operation_id_within_process() {
 }
 
 #[tokio::test]
+async fn cold_store_replays_main_transcript_operation_from_complete_line() {
+    let original = tempdir();
+    let reopened = tempdir();
+    let session = sid();
+    let entry = input_value(&user_input(&entry_cwd(original.path()), None, "one"));
+    let first = store(original.path());
+    first
+        .create_transcripts(&session, working_dir(), None)
+        .await
+        .unwrap();
+    let committed = first
+        .append_entry(&session, entry.clone(), Some(0), Some("accepted".into()))
+        .await
+        .unwrap();
+    drop(first);
+
+    // A different config home keeps the in-process receipt table cold.
+    let source = session_file(original.path(), working_dir(), session.as_str());
+    let restored = session_file(reopened.path(), working_dir(), session.as_str());
+    fs::create_dir_all(restored.parent().unwrap()).unwrap();
+    fs::copy(source, &restored).unwrap();
+    OpenOptions::new()
+        .append(true)
+        .open(&restored)
+        .unwrap()
+        .write_all(br#"{"type":"user","uuid":"partial","_codeagentOperationId":"retry"}"#)
+        .unwrap();
+
+    let second = store(reopened.path());
+    let replayed = second
+        .append_entry(&session, entry.clone(), Some(0), Some("accepted".into()))
+        .await
+        .unwrap();
+    assert_eq!(replayed.revision, committed.revision);
+    assert_eq!(replayed.uuid, committed.uuid);
+    assert_eq!(replayed.receipt_id, committed.receipt_id);
+    assert_eq!(lines(&restored).len(), 1);
+
+    let new = second
+        .append_entry(&session, entry, Some(1), Some("retry".into()))
+        .await
+        .unwrap();
+    assert_eq!(new.revision, 1);
+    assert_ne!(new.uuid, "partial");
+    let records = read(&second, &session_target(&session), &ReadParams::default()).await;
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].operation_id.as_deref(), Some("accepted"));
+    assert_eq!(records[1].operation_id.as_deref(), Some("retry"));
+    assert!(
+        records
+            .iter()
+            .all(|record| record.entry.get("_codeagentOperationId").is_none())
+    );
+}
+
+#[tokio::test]
 async fn concurrent_retries_with_one_operation_id_share_a_single_write() {
     let home = tempdir();
     let store = store(home.path());
