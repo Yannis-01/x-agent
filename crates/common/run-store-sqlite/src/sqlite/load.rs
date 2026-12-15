@@ -223,7 +223,8 @@ fn load_runs(
     Ok(())
 }
 
-const FACT_FIELDS: &str = "commit_seq, fact_id, run_id, call_id, operation_id, occurred_at,
+pub(super) const FACT_FIELDS: &str =
+    "commit_seq, fact_id, run_id, call_id, operation_id, occurred_at,
                            payload_digest_json, payload_json, schema_version";
 
 /// Read one page from the durable fact order without loading the Turn projections.
@@ -306,7 +307,7 @@ fn reserve_fact(facts: &mut Vec<FactEnvelope>) -> Result<(), KernelError> {
     })
 }
 
-fn decode_fact(row: &Row<'_>, turn_id: &TurnId) -> Result<FactEnvelope, KernelError> {
+pub(super) fn decode_fact(row: &Row<'_>, turn_id: &TurnId) -> Result<FactEnvelope, KernelError> {
     let schema_version: i64 = row.get(8).map_err(map_sqlite)?;
     if schema_version != i64::from(SCHEMA_VERSION) {
         return Err(error(

@@ -156,6 +156,7 @@ fn assembly(
         legacy_permission_tools: std::collections::BTreeSet::new(),
         ledger: ledger.clone(),
         event_bus: Some(memory_event_bus()),
+        export_transcript: false,
     };
     (assembly, ledger)
 }

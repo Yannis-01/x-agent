@@ -18,6 +18,7 @@ mod codec;
 mod load;
 mod persist;
 mod schema;
+mod transcript_export;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};

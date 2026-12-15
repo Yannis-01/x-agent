@@ -1,5 +1,6 @@
 //! Product compatibility construction for the pure execution kernel.
 use super::LoopSpawner;
+use crate::CommittedFactProjection;
 pub use agent_core_kernel::r#loop::{AgentKernel, KernelHandle, run_id_for};
 use agent_runtime_contracts::agent_kernel::{
     ContextAssembler, EventSink, ModelPort, PolicyService, RunStore, ToolPort,
@@ -56,23 +57,34 @@ impl KernelPorts {
 
 impl From<KernelPorts> for agent_core_kernel::KernelPorts {
     fn from(ports: KernelPorts) -> Self {
-        let events = ports
+        ports.with_projection(None)
+    }
+}
+
+impl KernelPorts {
+    pub(crate) fn with_projection(
+        self,
+        projection: Option<Arc<dyn CommittedFactProjection>>,
+    ) -> agent_core_kernel::KernelPorts {
+        let events = self
             .events
             .unwrap_or_else(|| Arc::new(super::MemoryEventSink::new()));
-        Self {
-            model: ports.model,
+        agent_core_kernel::KernelPorts {
+            model: self.model,
             tools: Arc::new(crate::plugin::kernel_adapters::GatedTools::new(
-                ports.tools,
-                ports.policy,
+                self.tools,
+                self.policy,
             )),
-            store: ports.store,
-            events: Arc::new(crate::plugin::kernel_adapters::FactEvents::new(events)),
-            assembler: ports.assembler,
-            spawner: ports.spawner,
+            store: self.store,
+            events: Arc::new(crate::plugin::kernel_adapters::FactEvents::new(
+                events, projection,
+            )),
+            assembler: self.assembler,
+            spawner: self.spawner,
             hooks: Some(Arc::new(crate::plugin::kernel_adapters::HostHooks::new(
-                ports.hooks,
-                ports.host_context,
-                ports.host_contexts,
+                self.hooks,
+                self.host_context,
+                self.host_contexts,
             ))),
         }
     }

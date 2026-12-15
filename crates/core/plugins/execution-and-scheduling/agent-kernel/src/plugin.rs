@@ -35,6 +35,7 @@ use ports::{
 
 pub use event_sink::{AgentKernelEventSinkConfig, AgentKernelEventSinkPlugin};
 pub use factory::{Activation, AgentKernelPlugin};
+pub use kernel_adapters::CommittedFactProjection;
 pub use run_store::SqliteRunStorePlugin;
 pub use runtime_provider::AgentRuntimeProviderPlugin;
 
@@ -108,7 +109,7 @@ impl Plugin for AgentKernelPlugin {
             contexts: Arc::clone(&host_contexts),
         }))
         .map_err(std::io::Error::other)?;
-        let kernel = AgentKernel::new(KernelPorts {
+        let ports = KernelPorts {
             model: Arc::new(ModelPortRef(model)),
             tools: Arc::new(ToolPortRef(tools)),
             store: Arc::new(RunStoreRef(store)),
@@ -119,7 +120,12 @@ impl Plugin for AgentKernelPlugin {
             host_context: None,
             host_contexts: Some(host_contexts),
             spawner: Some(Arc::new(CordisSpawner { ctx: ctx.clone() })),
-        });
+        };
+        let kernel = AgentKernel::new(ports.with_projection(self.projection.clone()));
+        if let Some(projection) = &self.projection {
+            ctx.spawn_task(projection.clone().recover())
+                .map_err(std::io::Error::other)?;
+        }
         ctx.provide(Arc::new(AgentKernelLoopFactoryService {
             api: Box::new(KernelHandle(kernel.clone())),
         }))

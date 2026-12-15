@@ -5,7 +5,9 @@
 
 use cordis_plugin_sdk::{Context, DisposeReport, FiberHandle};
 use core_contracts::plugin_descriptor::LogicalPluginDescriptor;
-use std::io;
+use std::{io, sync::Arc};
+
+use super::CommittedFactProjection;
 
 /// 把 AgentKernel 安装到调用方指定的 Cordis 上下文；p4 代次只发布 RunStore。
 #[derive(Default)]
@@ -13,6 +15,7 @@ pub struct AgentKernelPlugin {
     /// 宿主注入的共享上下文登记簿；None 时本代次自建（独立装配／测试）。
     pub(crate) host_contexts:
         Option<std::sync::Arc<crate::plugin::host_context::HostContextRegistry>>,
+    pub(crate) projection: Option<Arc<dyn CommittedFactProjection>>,
 }
 
 /// 保存当前代次的 Fiber 句柄，供宿主观测和退役。
@@ -23,6 +26,7 @@ impl AgentKernelPlugin {
     pub const fn new() -> Self {
         Self {
             host_contexts: None,
+            projection: None,
         }
     }
 
@@ -33,6 +37,15 @@ impl AgentKernelPlugin {
         contexts: std::sync::Arc<crate::plugin::host_context::HostContextRegistry>,
     ) -> Self {
         self.host_contexts = Some(contexts);
+        self
+    }
+
+    /// Attach the host's durable fact projection to this kernel generation.
+    pub fn with_committed_projection(
+        mut self,
+        projection: Arc<dyn CommittedFactProjection>,
+    ) -> Self {
+        self.projection = Some(projection);
         self
     }
 

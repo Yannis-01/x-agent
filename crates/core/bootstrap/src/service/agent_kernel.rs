@@ -49,6 +49,7 @@ pub mod dual_read;
 pub mod host_adapter;
 pub mod migration;
 pub mod runtime_facade;
+mod transcript_export;
 
 /// 并行装配开关：默认关闭。开启后 AgentKernel 代次并行 active，但不切流、
 /// 不驱动公开执行；v2 仍是唯一权威。配置项不改写已固定 RunBinding，也不关闭
@@ -85,6 +86,7 @@ pub(crate) struct AgentKernelAssembly {
     pub ledger: Arc<dyn ApprovalLedger>,
     /// 内部 EventSink 发布接缝；服务槽缺席时以此装配。None 时不另行装配。
     pub event_bus: Option<Arc<dyn PublicationBus>>,
+    pub export_transcript: bool,
 }
 
 /// 本装配引入的插件代次，按挂载顺序记录，退役时倒序撤销。
@@ -262,13 +264,16 @@ pub(crate) async fn mount(
 
     // 6) AgentKernel：require 四端口，未齐不激活（fail-closed）。注入共享登记簿。
     let kernel_id = PluginId::from(PLUGIN_ID);
-    runtime
-        .mount(
-            kernel_id.clone(),
-            AgentKernelPlugin::new().with_host_contexts(host_contexts),
-            (),
-        )
-        .await?;
+    let mut kernel = AgentKernelPlugin::new().with_host_contexts(host_contexts);
+    if assembly.export_transcript {
+        let sessions = runtime
+            .service::<context_management_contracts::session::service::SessionService>()
+            .map_err(io::Error::other)?;
+        kernel = kernel.with_committed_projection(Arc::new(
+            transcript_export::TranscriptExporter::new(store, sessions),
+        ));
+    }
+    runtime.mount(kernel_id.clone(), kernel, ()).await?;
     mount_plugin(kernel_id, &mut activation);
     Ok(activation)
 }
@@ -320,6 +325,7 @@ pub(crate) fn minimal_assembly(data_dir: &Path) -> io::Result<AgentKernelAssembl
         legacy_permission_tools: std::collections::BTreeSet::new(),
         ledger: Arc::new(ledger),
         event_bus: None,
+        export_transcript: false,
     })
 }
 
@@ -552,6 +558,7 @@ pub(crate) fn real_assembly(
         capabilities: BTreeMap::new(),
         ledger: Arc::new(ledger),
         event_bus: None,
+        export_transcript: true,
     })
 }
 

@@ -999,6 +999,37 @@ async fn reopen_run(
     (snapshot, history.facts)
 }
 
+fn transcript_file(directory: &std::path::Path, session: &str) -> std::path::PathBuf {
+    std::fs::read_dir(directory.join(".cac").join("projects"))
+        .expect("projects directory")
+        .map(|entry| entry.unwrap().path().join(format!("{session}.jsonl")))
+        .find(|path| path.is_file())
+        .expect("session transcript")
+}
+
+fn transcript_source(line: &str) -> Option<String> {
+    let line: Value = serde_json::from_str(line).expect("a complete JSONL record");
+    line.get("source_fact_id")
+        .or_else(|| line.pointer("/message/metadata/source_fact_id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+async fn wait_for_transcript_source(path: &std::path::Path, fact_ids: &[String]) {
+    timeout(DEADLINE, async {
+        loop {
+            let raw = std::fs::read_to_string(path).expect("transcript");
+            let sources: Vec<_> = raw.lines().filter_map(transcript_source).collect();
+            if sources == fact_ids {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("one transcript record per source fact, in commit order");
+}
+
 /// 场景 7a：重启恢复——已完成 Run 的耐久事实跨硬杀存活（重开 RunStore 续读）。
 #[tokio::test]
 async fn sdv_e2e_restart_completed_facts_survive() {
@@ -1030,12 +1061,9 @@ async fn sdv_e2e_restart_completed_facts_survive() {
     wait_idle(address, session).await;
     assert_eq!(counter.load(Ordering::SeqCst), 1);
 
-    // 硬杀进程（不走优雅收束），重开 RunStore：已提交事实必须存活。
-    server.server.abort();
-    let _ = server.server.await;
-    drop(server.stop);
+    // Shut down all writers before the fixture edits either durable store.
     drop(stream);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    stop(server).await;
     let (snapshot, facts) = reopen_run(dir.path(), &run_id).await;
     assert!(
         matches!(snapshot.state, RunState::Terminated(_)),
@@ -1067,6 +1095,66 @@ async fn sdv_e2e_restart_completed_facts_survive() {
         snapshot.state, kinds
     );
 
+    let projected: Vec<_> = facts
+        .iter()
+        .filter(|fact| {
+            matches!(
+                fact.fact.kind(),
+                core_contracts::agent_kernel::FactKind::ModelResponseCommitted
+                    | core_contracts::agent_kernel::FactKind::ToolOutcomeCommitted
+            )
+        })
+        .map(|fact| fact.fact_id.as_str().to_owned())
+        .collect();
+    let transcript = transcript_file(dir.path(), session);
+    wait_for_transcript_source(&transcript, &projected).await;
+
+    // Model the two export failure windows. The last fact is still only in
+    // RunStore. Earlier facts reached JSONL but lost the export checkpoint.
+    let raw = std::fs::read_to_string(&transcript).unwrap();
+    let last = projected.last().unwrap();
+    let kept: Vec<_> = raw
+        .lines()
+        .filter(|line| transcript_source(line).as_ref() != Some(last))
+        .collect();
+    assert_eq!(kept.len() + 1, raw.lines().count());
+    std::fs::write(&transcript, kept.join("\n") + "\n").unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("db/agent-kernel.sqlite")).unwrap();
+    let turn = &facts[0].turn_id;
+    assert_eq!(
+        db.execute(
+            "UPDATE kernel_transcript_export_checkpoint SET exported_through = 0 WHERE turn_id = ?1",
+            [turn.as_str()],
+        )
+        .unwrap(),
+        1,
+    );
+    drop(db);
+
+    // Restart in a fresh process so the JSONL backend's shared in-memory
+    // receipt table cannot conceal the simulated loss of the last append.
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+    let child = child
+        .args([
+            "--exact",
+            "sdv_e2e_transcript_export_recovery_worker",
+            "--ignored",
+        ])
+        .env("AGENTCORE_TEST_EXPORT_RECOVERY_DIR", dir.path())
+        .kill_on_drop(true)
+        .output();
+    let result = timeout(DEADLINE + Duration::from_secs(10), child)
+        .await
+        .expect("recovery subprocess timed out")
+        .expect("start recovery subprocess");
+    assert!(
+        result.status.success(),
+        "recovery failed: {} {}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr),
+    );
+    wait_for_transcript_source(&transcript, &projected).await;
+
     // 重开服务：同一数据目录可继续接纳新输入（耐久存储不阻断新 Run）。
     let server_b = start(
         dir.path(),
@@ -1081,6 +1169,16 @@ async fn sdv_e2e_restart_completed_facts_survive() {
     )
     .await;
     readiness(server_b.address).await;
+    let store = codeagent_plugin_agent_kernel::SqliteRunStore::open(
+        dir.path().join("db/agent-kernel.sqlite"),
+    )
+    .unwrap();
+    assert_eq!(
+        store.transcript_export_checkpoint(turn).unwrap(),
+        facts.last().unwrap().commit_seq,
+    );
+    assert_eq!(server_b.sends.load(Ordering::SeqCst), 0);
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
     let mut stream_b = open_stream(server_b.address, dir.path()).await;
     let (status, receipt_b) = prompt(server_b.address, session, "again").await;
     assert_eq!(status, 202, "reopen service accepts new input: {receipt_b}");
@@ -1107,6 +1205,35 @@ async fn sdv_e2e_restart_completed_facts_survive() {
     assert_eq!(counter.load(Ordering::SeqCst), 2);
     drop(stream_b);
     stop(server_b).await;
+}
+
+#[tokio::test]
+#[ignore = "subprocess fixture for the transcript export recovery test"]
+async fn sdv_e2e_transcript_export_recovery_worker() {
+    let directory = std::path::PathBuf::from(
+        std::env::var_os("AGENTCORE_TEST_EXPORT_RECOVERY_DIR").expect("data directory"),
+    );
+    let tool_calls = Arc::new(AtomicUsize::new(0));
+    let server = start(&directory, vec![], vec![mutating_probe(tool_calls.clone())]).await;
+    readiness(server.address).await;
+    let store = codeagent_plugin_agent_kernel::SqliteRunStore::open(
+        directory.join("db/agent-kernel.sqlite"),
+    )
+    .unwrap();
+    timeout(DEADLINE, async {
+        while !store
+            .pending_transcript_exports(None, 1)
+            .unwrap()
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("export checkpoint catches up to committed facts");
+    assert_eq!(server.sends.load(Ordering::SeqCst), 0);
+    assert_eq!(tool_calls.load(Ordering::SeqCst), 0);
+    stop(server).await;
 }
 
 /// A real child process is needed: aborting a server task runs Cordis retirement
