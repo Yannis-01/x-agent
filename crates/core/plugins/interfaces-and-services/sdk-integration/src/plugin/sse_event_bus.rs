@@ -8,8 +8,9 @@ mod ingress;
 mod routing;
 mod service;
 mod sse_stream;
+mod write_queue;
 
-pub use bus::{BROADCAST_CAPACITY, EventBus, EventBusOptions, EventListener};
+pub use bus::{BROADCAST_CAPACITY, EventBus, EventBusOptions, EventListener, WriteQueueStats};
 pub use catalog::{EventVisibility, PublicEventCatalog};
 pub use routing::EventRouting;
 pub use sse_stream::{

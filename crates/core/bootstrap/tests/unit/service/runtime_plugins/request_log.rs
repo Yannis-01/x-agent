@@ -101,7 +101,9 @@ async fn admitted_turn_is_drained_before_read_only_recovery() {
         .await
         .unwrap();
     server.abort();
-    retire(&mut runtime, &mut RuntimeMounts::default()).await.unwrap();
+    retire(&mut runtime, &mut RuntimeMounts::default(), &mut state)
+        .await
+        .unwrap();
     assert!(runtime.context().get::<RequestLog>().is_err());
     let mut contents = String::new();
     flate2::read::MultiGzDecoder::new(std::fs::File::open(path).unwrap())

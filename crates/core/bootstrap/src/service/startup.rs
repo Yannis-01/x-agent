@@ -1020,7 +1020,12 @@ impl LocalService {
                 if let Some(login) = service.platform_login.take() {
                     login.close().await?;
                 }
-                runtime_plugins::retire(&mut service.runtime, &mut service.runtime_mounts, &mut service.state).await?;
+                runtime_plugins::retire(
+                    &mut service.runtime,
+                    &mut service.runtime_mounts,
+                    &mut service.state,
+                )
+                .await?;
                 critical_services::retire_execution_services(
                     &mut service.runtime,
                     &mut service.state,
@@ -1275,6 +1280,7 @@ async fn mount_sse_event_bus_with_journal(
                 catalog,
                 options: EventBusOptions {
                     journal: Some(journal),
+                    ..Default::default()
                 },
                 scopes: Some(scopes),
                 output: Some(output),

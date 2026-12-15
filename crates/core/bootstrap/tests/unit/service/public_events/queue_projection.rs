@@ -67,6 +67,7 @@ async fn queue_events_project_into_queued_command_notifications() {
                 scopes: Some(Arc::new(scopes.clone())),
                 options: EventBusOptions {
                     journal: Some(journal.clone()),
+                    ..Default::default()
                 },
             },
         )
