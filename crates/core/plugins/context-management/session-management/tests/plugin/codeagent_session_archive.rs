@@ -342,6 +342,19 @@ async fn close(root: &Context, id: &SessionId) {
         .unwrap();
 }
 
+/// 建一个**有内容**的会话：没有消息的会话不落盘、也不进列表（见延迟落盘），
+/// 归档与清理用例需要的是一个真实存在的会话。
+async fn create_with_message(root: &Context) -> SessionId {
+    let id = create(root).await;
+    root.service_snapshot::<SessionService>()
+        .unwrap()
+        .api
+        .append_message(&id, support::user_message("msg-1", "hello"), None)
+        .await
+        .unwrap();
+    id
+}
+
 async fn get(root: &Context, id: &SessionId) -> Result<SessionResponse, SessionError> {
     root.service_snapshot::<SessionService>()
         .unwrap()
@@ -387,7 +400,7 @@ fn list_params(include_archived: Option<bool>) -> ListSessionsParams {
 async fn archiving_hides_the_session_by_default_and_stamps_the_archive_time() {
     let dir = tempfile::tempdir().unwrap();
     let mounted = Mounted::start(dir.path()).await;
-    let id = create(&mounted.root).await;
+    let id = create_with_message(&mounted.root).await;
     mounted.backend.touch(&id, UPDATED_AT_MS);
     let archive = mounted.archive();
 
@@ -482,7 +495,7 @@ async fn archive_rejects_malformed_and_unknown_session_ids() {
 async fn a_closed_session_can_still_be_tagged_archived_and_unarchived() {
     let dir = tempfile::tempdir().unwrap();
     let mounted = Mounted::start(dir.path()).await;
-    let id = create(&mounted.root).await;
+    let id = create_with_message(&mounted.root).await;
     // 关闭后离开内存，转录与元数据保留：此后它在本进程没有活跃登记。
     mounted
         .root
@@ -535,7 +548,7 @@ async fn a_closed_session_can_still_be_tagged_archived_and_unarchived() {
 async fn deleting_a_session_reports_the_removed_transcript_and_a_repeat_is_not_found() {
     let dir = tempfile::tempdir().unwrap();
     let mounted = Mounted::start(dir.path()).await;
-    let id = create(&mounted.root).await;
+    let id = create_with_message(&mounted.root).await;
     let archive = mounted.archive();
 
     let report = archive
@@ -565,8 +578,8 @@ async fn deleting_a_session_reports_the_removed_transcript_and_a_repeat_is_not_f
 async fn cleanup_removes_only_sessions_updated_before_the_cutoff() {
     let dir = tempfile::tempdir().unwrap();
     let mounted = Mounted::start(dir.path()).await;
-    let older = create(&mounted.root).await;
-    let newer = create(&mounted.root).await;
+    let older = create_with_message(&mounted.root).await;
+    let newer = create_with_message(&mounted.root).await;
     close(&mounted.root, &older).await;
     close(&mounted.root, &newer).await;
     mounted.backend.touch(&older, 1_000_u64);
@@ -671,7 +684,7 @@ async fn deletion_waits_for_title_generation_before_deleting() {
         },
     )
     .await;
-    let id = create(&mounted.root).await;
+    let id = create_with_message(&mounted.root).await;
 
     let started = Instant::now();
     let report = mounted
@@ -878,7 +891,7 @@ async fn mount_with_period(
         },
     )
     .await;
-    let expired = create(&mounted.root).await;
+    let expired = create_with_message(&mounted.root).await;
     close(&mounted.root, &expired).await;
     mounted.backend.touch(&expired, UPDATED_AT_MS);
     (mounted, expired, settings)
@@ -918,7 +931,7 @@ async fn a_configured_zero_keeps_the_cleanup_off() {
 async fn a_positive_period_enables_the_periodic_cleanup() {
     let dir = tempfile::tempdir().unwrap();
     let (mounted, expired, settings) = mount_with_period(dir.path(), Some(1)).await;
-    let recent = create(&mounted.root).await;
+    let recent = create_with_message(&mounted.root).await;
     // 内存后端不给新建会话记修改时间：显式标成刚刚修改过。
     let now_ms = u64::try_from(
         std::time::SystemTime::now()
@@ -959,7 +972,7 @@ async fn cleanup_follows_config_changes_on_the_next_tick() {
     );
 
     settings.set_period(Some(0));
-    let kept = create(&mounted.root).await;
+    let kept = create_with_message(&mounted.root).await;
     close(&mounted.root, &kept).await;
     mounted.backend.touch(&kept, UPDATED_AT_MS);
     mounted.wait_ticks(5).await;
@@ -986,7 +999,7 @@ async fn the_periodic_cleanup_stops_with_the_plugin() {
     );
 
     mounted.archive_fiber().dispose().await.unwrap();
-    let kept = create(&mounted.root).await;
+    let kept = create_with_message(&mounted.root).await;
     close(&mounted.root, &kept).await;
     mounted.backend.touch(&kept, UPDATED_AT_MS);
     mounted.wait_ticks(5).await;
@@ -1001,7 +1014,7 @@ async fn the_periodic_cleanup_stops_with_the_plugin() {
 async fn cleanup_skips_a_live_session_even_if_its_transcript_is_old() {
     let dir = tempfile::tempdir().unwrap();
     let mounted = Mounted::start(dir.path()).await;
-    let active = create(&mounted.root).await;
+    let active = create_with_message(&mounted.root).await;
     mounted.backend.touch(&active, UPDATED_AT_MS);
     let result = mounted
         .archive()
@@ -1024,8 +1037,8 @@ async fn cleanup_waits_for_last_background_writer_and_leaves_other_sessions_inde
     use codeagent_plugin_session_management::plugin::codeagent::session::SessionDirectoryLookup;
     let dir = tempfile::tempdir().unwrap();
     let mounted = Mounted::start(dir.path()).await;
-    let active = create(&mounted.root).await;
-    let other = create(&mounted.root).await;
+    let active = create_with_message(&mounted.root).await;
+    let other = create_with_message(&mounted.root).await;
     let directories = mounted
         .root
         .service_snapshot::<SessionDirectoryLookup>()
@@ -1116,7 +1129,7 @@ async fn cleanup_rechecks_recovery_after_scan_and_retains_on_unavailable_journal
         },
     )
     .await;
-    let id = create(&mounted.root).await;
+    let id = create_with_message(&mounted.root).await;
     close(&mounted.root, &id).await;
     mounted.backend.touch(&id, UPDATED_AT_MS);
     let archive = mounted.archive();

@@ -31,9 +31,6 @@ pub(crate) struct SessionEntry {
     pub permission_mode: PermissionMode,
     /// 是否禁用持久化：禁用后不写转录、会话不可恢复。
     pub disable_persistence: bool,
-    /// init 条目的 uuid：首条消息编辑的回退边界锚在它上面。没有落盘 init（禁用持久化）或
-    /// 恢复时转录里没有带 uuid 的 init 条目时为 `None`。
-    pub init_uuid: Option<String>,
     /// 是否已进入销毁流程：标记后不再接受新的消息写入，重复的销毁请求据此跳过。
     pub disposed: bool,
     /// 父子关系类型：`Some(ParentType::Parent)` 是派发形态的子代理会话（转录挂在父会话目录的

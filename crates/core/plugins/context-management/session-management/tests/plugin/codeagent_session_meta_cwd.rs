@@ -33,7 +33,7 @@ use tokio::runtime::Handle;
 use tokio::time::timeout;
 
 use doubles::{
-    CwdFakeMeta, CwdFakeSession, CwdFakeTranscript, FakeMetaServicePlugin,
+    CwdFakeMeta, CwdFakeSession, CwdFakeTranscript, FakeMetaServicePlugin, FakePendingInitsPlugin,
     FakeSessionServicePlugin, FakeTranscriptServicePlugin,
 };
 
@@ -130,6 +130,11 @@ async fn cd_through_the_published_service_emits_a_directory_change_event() {
         )
         .await
         .unwrap(),
+    );
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(FakePendingInitsPlugin, ()).unwrap())
+            .await
+            .unwrap(),
     );
     fibers.push(
         ctx.spawn(PreparedPlugin::prepare(FakeMetaServicePlugin, Arc::clone(&meta)).unwrap())
@@ -269,6 +274,11 @@ async fn the_plugin_waits_for_the_required_services() {
         .await
         .unwrap(),
     );
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(FakePendingInitsPlugin, ()).unwrap())
+            .await
+            .unwrap(),
+    );
 
     assert!(
         ctx.service_snapshot::<SessionMetaCwdService>().is_err(),
@@ -315,6 +325,11 @@ async fn session_meta_create_records_the_current_directory() {
         )
         .await
         .unwrap(),
+    );
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(FakePendingInitsPlugin, ()).unwrap())
+            .await
+            .unwrap(),
     );
     fibers.push(
         ctx.spawn(PreparedPlugin::prepare(FakeMetaServicePlugin, Arc::clone(&meta)).unwrap())
@@ -374,6 +389,11 @@ async fn an_untrusted_directory_is_rejected_through_the_published_service() {
         )
         .await
         .unwrap(),
+    );
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(FakePendingInitsPlugin, ()).unwrap())
+            .await
+            .unwrap(),
     );
     fibers.push(
         ctx.spawn(PreparedPlugin::prepare(FakeMetaServicePlugin, Arc::clone(&meta)).unwrap())

@@ -52,6 +52,7 @@ use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::transcript::TranscriptError;
 use core_contracts::SessionId;
 
+use crate::codeagent::transcript::PendingInits;
 use crate::codeagent::workspace_trust::{DirectoryTrust, directory_trusted};
 
 /// 日志 target。
@@ -101,6 +102,8 @@ pub struct SessionMetaCwd {
     session: Arc<SessionService>,
     transcript: Arc<TranscriptService>,
     meta: Arc<SessionMetaService>,
+    /// 待落盘的会话初始化登记表：还没有落盘的会话写不了元数据事实，记账写入先跳过。
+    pending: PendingInits,
     events: Arc<dyn CwdEventSink>,
     clock: Arc<dyn CwdClock>,
     /// 目标目录的信任判定；`None` 表示宿主没有提供信任来源，按未受信任处理。
@@ -119,6 +122,7 @@ impl SessionMetaCwd {
         session: Arc<SessionService>,
         transcript: Arc<TranscriptService>,
         meta: Arc<SessionMetaService>,
+        pending: PendingInits,
         events: Arc<dyn CwdEventSink>,
         clock: Arc<dyn CwdClock>,
     ) -> Self {
@@ -126,6 +130,7 @@ impl SessionMetaCwd {
             session,
             transcript,
             meta,
+            pending,
             events,
             clock,
             trust: None,
@@ -334,7 +339,27 @@ impl SessionMetaCwd {
         if self.persistence_disabled(session_id).unwrap_or(false) {
             return Ok(());
         }
+        // 会话还没有落盘：`cd` 不写元数据事实（否则会把空会话的文件建出来）。新目录已经记在
+        // 待落盘的 init 落点与注册表里，落盘后的第一条消息按当前目录补写这条记录。
+        if self.defer_if_unmaterialized(session_id) {
+            return Ok(());
+        }
         self.write_cwd(session_id, directory).await
+    }
+
+    /// 元数据里已有的工作目录：键不存在、值不是字符串或读取失败时都按「未知」返回 `None`，
+    /// 让调用方照常写入而不是被一次读失败挡住。
+    async fn stored_cwd(&self, session_id: &SessionId) -> Option<PathBuf> {
+        let value = self
+            .meta
+            .api
+            .get_session_meta(session_id, PLUGIN_NAME, CWD_FIELD)
+            .await
+            .ok()??;
+        match value {
+            MetaValue::String(directory) => Some(PathBuf::from(directory)),
+            _ => None,
+        }
     }
 
     /// 以本插件身份把 `directory` 写入 session-meta 的 [`CWD_FIELD`] 字段，值取路径的字符串形式。
@@ -364,12 +389,30 @@ impl SessionMetaCwd {
     /// 覆盖 `cd` 刚写入的新目录。读不到工作目录（会话只带工作区标识，或已经不存在）、关闭持久化、
     /// 写入失败都只记日志：写入在监听器里完成，发布 `session/created` 的一方不等它，也不因它失败。
     pub async fn on_session_created(&self, session_id: &SessionId) {
+        if self.defer_if_unmaterialized(session_id) {
+            return;
+        }
+        self.record_current_cwd(session_id).await;
+    }
+
+    /// 会话落盘后的第一条消息（`message/created`）：补写被跳过的 cwd 记录。
+    ///
+    /// 与创建钩子同样按值比对，已有相同记录时什么都不写，因此每轮只会多一次内存投影读。
+    pub async fn on_session_message(&self, session_id: &SessionId) {
+        self.record_current_cwd(session_id).await;
+    }
+
+    /// 串行地把会话当前的工作目录按值比对写入 session-meta。
+    async fn record_current_cwd(&self, session_id: &SessionId) {
         let lock = self.session_lock(session_id);
         let _serial = lock.lock().await;
         let Ok(directory) = self.session.api.get_cwd(session_id) else {
             return;
         };
         if self.persistence_disabled(session_id).unwrap_or(false) {
+            return;
+        }
+        if self.stored_cwd(session_id).await.as_deref() == Some(directory.as_path()) {
             return;
         }
         if let Err(error) = self.write_cwd(session_id, &directory).await {
@@ -380,6 +423,22 @@ impl SessionMetaCwd {
                 "session_cwd_meta_create_write_failed"
             );
         }
+    }
+
+    /// 会话还没有落盘时跳过本次记账写入并按「稍后补写」返回 `true`。
+    ///
+    /// 元数据事实写进转录会把空会话的文件建出来，而记账写入不该制造会话文件；目录已经由转录的
+    /// init 条目与注册表承载，落盘后的第一条消息再补写这条记录。
+    fn defer_if_unmaterialized(&self, session_id: &SessionId) -> bool {
+        if !self.pending.is_pending(session_id) {
+            return false;
+        }
+        tracing::debug!(
+            target: LOG_TARGET,
+            session_id = session_id.as_str(),
+            "session_cwd_meta_deferred_until_materialized"
+        );
+        true
     }
 
     /// session-meta 写入失败后的回滚：先把会话目录改回 `previous_directory`，再把转录搬回原处。

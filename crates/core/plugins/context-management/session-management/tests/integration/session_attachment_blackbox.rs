@@ -49,6 +49,7 @@ fn open_session_stack(home: &std::path::Path) -> Session {
     transcript
         .register_store(Box::new(store))
         .expect("a fresh transcript accepts its first backend");
+    let pending = transcript.pending_inits();
     let (meta_service, _) = meta_service();
     Session::new(
         std::sync::Arc::new(TranscriptService {
@@ -60,6 +61,7 @@ fn open_session_stack(home: &std::path::Path) -> Session {
             fail: std::sync::Arc::default(),
         }),
         test_config(home),
+        pending,
     )
 }
 

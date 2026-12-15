@@ -102,6 +102,7 @@ fn build(root: &Path, dir: Option<tempfile::TempDir>) -> Harness {
     transcript
         .register_store(Box::new(shared.clone()))
         .expect("a fresh transcript accepts its first backend");
+    let pending = transcript.pending_inits();
     let service = Arc::new(TranscriptService {
         api: Box::new(transcript),
     });
@@ -116,6 +117,7 @@ fn build(root: &Path, dir: Option<tempfile::TempDir>) -> Harness {
         meta_service,
         Arc::new(sink),
         test_config(root),
+        pending,
     )
     .with_clock(counting_clock())
     .with_random(counting_random());
@@ -696,7 +698,19 @@ async fn fork_rejects_unknown_source_missing_anchor_and_empty_conversation() {
         Err(ForkError::SessionNotFound)
     ));
 
-    let empty = create(&h, "22222222-2222-4222-8222-222222222222").await;
+    // 从未落盘的会话没有转录：按会话不存在拒绝派生。
+    let unmaterialized = create(&h, "22222222-2222-4222-8222-222222222222").await;
+    assert!(matches!(
+        h.session
+            .fork_session(&unmaterialized, options(ForkMode::Clone))
+            .await,
+        Err(ForkError::SessionNotFound)
+    ));
+
+    // 落了盘但没有消息（消息被重置掉）：没有可派生的对话。
+    let empty = create(&h, "44444444-4444-4444-8444-444444444444").await;
+    append(&h, &empty, "msg-0").await;
+    h.session.reset_messages(&empty).await.unwrap();
     assert!(matches!(
         h.session
             .fork_session(&empty, options(ForkMode::Clone))

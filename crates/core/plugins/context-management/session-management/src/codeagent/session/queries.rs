@@ -134,7 +134,8 @@ impl Listed {
     ) -> bool {
         let archived = self.tag() == Some(ARCHIVED_TAG);
         let updated_at = self.summary.updated_at;
-        directory.is_none_or(|filter| same_directory(&self.directory(), filter))
+        !self.is_untitled()
+            && directory.is_none_or(|filter| same_directory(&self.directory(), filter))
             && (params.include_archived == Some(true) || !archived)
             && query.is_none_or(|query| self.matches(query))
             && params.start.is_none_or(|start| updated_at >= start)
@@ -145,6 +146,15 @@ impl Listed {
                     .and_then(|init| init.workspace_id.as_ref())
                     == Some(workspace_id)
             })
+    }
+
+    /// 是否没有标题：标题回退链落到 [`DEFAULT_TITLE`]，即既没有用户自定义标题、也没有 AI 标题、
+    /// 也没有首条 prompt（任何用户消息）。这类会话等同于空会话，不进入列表，也不占分页名额。
+    ///
+    /// 会话文件在第一次真实写入时才创建（见 `PendingInits`），列表这条规则挡住的是更早版本或
+    /// 显式元数据写入留下的、只有 init / 元数据的空会话。
+    fn is_untitled(&self) -> bool {
+        self.title() == DEFAULT_TITLE
     }
 
     /// 关键词（已转小写）是否出现在标题、首条 prompt 或任一字符串元数据值里。tag 也是元数据，
@@ -264,7 +274,8 @@ impl Session {
     ///
     /// 1. 取全部转录摘要；扫描失败 → `Transcript`。
     /// 2. 逐个摘要富化：读 init 条目（失败视为没有 init，warn）与会话元数据（失败视为空，warn）。
-    /// 3. 过滤：`scope = Project` 而未给出 `directory` 时取当前目录；给出 `directory` 且 `scope`
+    /// 3. 过滤：标题回退到 [`DEFAULT_TITLE`] 的会话（没有任何标题与用户消息）一律不列出；
+    ///    `scope = Project` 而未给出 `directory` 时取当前目录；给出 `directory` 且 `scope`
     ///    不是 `All` 时只保留目录相同的会话（双方规范化后比较，规范化失败时比较原路径）；未指定
     ///    `include_archived = true` 时剔除 `tag = archived` 的会话；`search` 大小写不敏感地匹配
     ///    标题、tag、首条 prompt 或任一字符串元数据值；`start`/`end` 是 `updated_at` 的闭区间；

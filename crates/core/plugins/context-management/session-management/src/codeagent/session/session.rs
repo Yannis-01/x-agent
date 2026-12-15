@@ -39,6 +39,7 @@ use super::ids;
 use super::message_api::is_locked;
 use super::registry::{Registry, SessionEntry};
 use super::search::SearchRanker;
+use crate::codeagent::transcript::PendingInits;
 
 /// 日志 target。
 pub(super) const LOG_TARGET: &str = "codeagent_session";
@@ -56,6 +57,8 @@ pub type Random = Arc<dyn Fn() -> u128 + Send + Sync>;
 pub(crate) struct SessionInner {
     /// 转录端口。
     pub(crate) transcript: Arc<TranscriptService>,
+    /// 待落盘的会话初始化登记表：新建会话只登记 init，磁盘上的转录等第一次真实写入才建。
+    pub(crate) pending: PendingInits,
     /// 会话元数据端口：会话列表、详情与导出经它读取标题、标签等元数据。
     pub(crate) meta: Arc<SessionMetaService>,
     /// 生命周期事件出口。
@@ -89,15 +92,21 @@ pub(crate) struct DisposeTicket {
 
 impl Session {
     /// 以给定的端口与配置创建核心；默认时钟取系统时间，默认随机源为 [`ids::new_random`]。
+    ///
+    /// `pending` 必须与发表 `TranscriptService` 的 [`Transcript`](crate::codeagent::transcript::Transcript)
+    /// 把握同一份登记表（`Transcript::pending_inits()`）：会话在创建时把 init 登记进去，转录侧在
+    /// 第一次写入时物化它。两者不共享时新会话永远不会落盘。
     pub fn new(
         transcript: Arc<TranscriptService>,
         meta: Arc<SessionMetaService>,
         events: Arc<dyn SessionEventSink>,
         config: SessionConfig,
+        pending: PendingInits,
     ) -> Self {
         Self {
             inner: Arc::new(SessionInner {
                 transcript,
+                pending,
                 meta,
                 events,
                 config,
@@ -210,6 +219,9 @@ impl Session {
         if !self.remove_disposed_entry(session_id, &write_lock) {
             return false;
         }
+        // 从未落盘的会话关闭后不留登记：磁盘上没有它的转录，保留登记只会让它在之后的写入里
+        // 突然复活成一份文件。
+        self.inner.pending.forget(session_id);
         // ⑤ 会话写锁已在排空前释放；事件订阅方对同一会话的任何操作都不会撞上这把锁。
         // 工作区只有标识、尚未按 ID 补全 `cwd` 时按 `None` 发出（契约 `SessionClosedPayload.cwd`）。
         let cwd = self
