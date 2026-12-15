@@ -1,12 +1,13 @@
-//! V2 对话经模型目录中的回环 provider 完成一次 Turn，为迁移到 V2 入口的夹具提供事件源。
+//! V2 对话经模型目录中的回环 provider 完成 Turn；为迁移到 V2 入口的夹具提供事件源。
 
 use axum::{Json, Router, routing::post};
-use core_bootstrap::{AssemblyRequest, ShutdownReason, assemble};
+use core_bootstrap::{AssemblyRequest, RunningCore, ShutdownReason, assemble};
 use serde_json::{Value, json};
 use std::{
     net::SocketAddr,
+    path::Path,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -14,16 +15,28 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
+    sync::Mutex,
     time::timeout,
 };
 
 const TOKEN: &str = "v2-loopback-test-token";
 const PROVIDER: &str = "fixture";
 const MODEL: &str = "fixture-model";
-const SESSION: &str = "00000000-0000-4000-8000-00000000dd01";
+const DEADLINE: Duration = Duration::from_secs(10);
 
-#[tokio::test]
-async fn v2_prompt_completes_through_a_catalog_loopback_model() {
+static SERIAL: Mutex<()> = Mutex::const_new(());
+
+struct Harness {
+    calls: Arc<AtomicUsize>,
+    _config: tempfile::TempDir,
+}
+
+/// 模型夹具、配置目录与环境变量在进程内只初始化一次；测试通过 [`SERIAL`] 串行执行。
+async fn harness() -> &'static Harness {
+    static HARNESS: OnceLock<Harness> = OnceLock::new();
+    if let Some(harness) = HARNESS.get() {
+        return harness;
+    }
     let model_socket = tokio::net::TcpListener::bind(loopback()).await.unwrap();
     let model_addr = model_socket.local_addr().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -42,14 +55,17 @@ async fn v2_prompt_completes_through_a_catalog_loopback_model() {
             }
         }),
     );
-    let upstream = tokio::spawn(async move { axum::serve(model_socket, model).await.unwrap() });
-
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().canonicalize().unwrap();
-    let config = path.join(".cac");
-    std::fs::create_dir_all(&config).unwrap();
+    // 每个测试有自己的运行时；模型夹具必须在进程级线程上常驻。
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move { axum::serve(model_socket, model).await.unwrap() });
+    });
+    let config = tempfile::tempdir().unwrap();
     std::fs::write(
-        config.join("settings.json"),
+        config.path().join("settings.json"),
         json!({
             "enterprise": {
                 "providers": {
@@ -65,14 +81,20 @@ async fn v2_prompt_completes_through_a_catalog_loopback_model() {
         .to_string(),
     )
     .unwrap();
-    // 本二进制只包含这一个测试，环境变量在运行时启动前写入，没有并发读取者。
+    // 环境变量在串行测试开始前写入，没有并发读取者。
     unsafe {
-        std::env::set_var("CODEAGENT3_CONFIG_DIR", &config);
+        std::env::set_var("CODEAGENT3_CONFIG_DIR", config.path());
         std::env::set_var("CODEAGENT_ALLOW_INSECURE_MODEL_HTTP", "1");
     }
+    HARNESS.get_or_init(|| Harness {
+        calls,
+        _config: config,
+    })
+}
 
+async fn start(path: &Path, session: &str) -> (RunningCore, SocketAddr, String) {
     let core = assemble(
-        AssemblyRequest::new(&path, loopback(), TOKEN).with_settings_models(),
+        AssemblyRequest::new(path, loopback(), TOKEN).with_settings_models(),
     )
     .await
     .unwrap();
@@ -100,11 +122,15 @@ async fn v2_prompt_completes_through_a_catalog_loopback_model() {
         "POST",
         &create_path,
         &auth,
-        &json!({ "sessionId": SESSION, "workspaceId": workspace_id }).to_string(),
+        &json!({ "sessionId": session, "workspaceId": workspace_id }).to_string(),
     )
     .await;
     assert!(created.starts_with("HTTP/1.1 200"), "{created}");
-    let prompt = json!({
+    (core, addr, auth)
+}
+
+async fn prompt(addr: SocketAddr, auth: &str, session: &str) -> String {
+    let body = json!({
         "model": {"providerID": PROVIDER, "modelID": MODEL},
         "parts": [{"type": "text", "text": "hello"}],
     })
@@ -112,36 +138,35 @@ async fn v2_prompt_completes_through_a_catalog_loopback_model() {
     let accepted = request(
         addr,
         "POST",
-        &format!("/api/v2/session/{SESSION}/prompt_async"),
-        &auth,
-        &prompt,
+        &format!("/api/v2/session/{session}/prompt_async"),
+        auth,
+        &body,
     )
     .await;
     assert!(accepted.starts_with("HTTP/1.1 20"), "{accepted}");
-    let observed = timeout(Duration::from_secs(10), async {
-        while calls.load(Ordering::SeqCst) == 0 {
+    accepted
+}
+
+#[tokio::test]
+async fn v2_prompt_completes_through_a_catalog_loopback_model() {
+    let _serial = SERIAL.lock().await;
+    let harness = harness().await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let session = "00000000-0000-4000-8000-00000000dd01";
+    let (core, addr, auth) = start(&path, session).await;
+    let before = harness.calls.load(Ordering::SeqCst);
+    prompt(addr, &auth, session).await;
+    let observed = timeout(DEADLINE, async {
+        while harness.calls.load(Ordering::SeqCst) == before {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .is_ok();
-    let status = request(
-        addr,
-        "GET",
-        &format!("/api/v2/session/status?session_id={SESSION}"),
-        &auth,
-        "",
-    )
-    .await;
-    let catalog = request(addr, "GET", "/api/v2/config/providers", &auth, "").await;
-    let providers = request(addr, "GET", "/api/v1/model-providers", &auth, "").await;
     core.shutdown(ShutdownReason::Requested).await.unwrap();
-    upstream.abort();
-    assert!(
-        observed,
-        "catalog loopback model must receive the V2 turn; accepted={accepted}; status={status}; catalog={catalog}; providers={providers}"
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(observed, "catalog loopback model must receive the V2 turn");
+    assert_eq!(harness.calls.load(Ordering::SeqCst), before + 1);
 }
 
 async fn request(addr: SocketAddr, method: &str, uri: &str, headers: &str, body: &str) -> String {
