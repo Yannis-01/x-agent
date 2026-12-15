@@ -1,9 +1,9 @@
 //! 准入阶段的合并规则：把本次请求声明的配置合并到实例当前生效的配置上。
 //!
 //! 规则是「运行期旋钮非空即刷新、实例身份必须一致」：`model`、`tool_policy`、
-//! `agent_name`、`agent_type`、`agent_kind`、`system_prompt`、`source`、`extras` 非空就覆盖，
-//! 空值表示未声明、沿用当前值；`agent_id` 必须相等，`parent_agent_id` 一旦声明也必须相等。
-//! 身份字段的守护不在这里，而是由业务插件注册的准入监听器完成。
+//! `presenter`、`agent_name`、`agent_type`、`agent_kind`、`system_prompt`、`source`、`extras`
+//! 非空就覆盖，空值表示未声明、沿用当前值；`agent_id` 必须相等，`parent_agent_id` 一旦声明
+//! 也必须相等。身份字段的守护不在这里，而是由业务插件注册的准入监听器完成。
 
 use super::*;
 
@@ -41,13 +41,40 @@ pub(super) fn merge_options(
         } else {
             requested.extras.clone()
         },
+        presenter: merge_presenter(&current.presenter, &requested.presenter),
+        source: declared(&requested.source, &current.source),
+    })
+}
+
+/// 逐字段合并配置快照：本次请求声明了就采用，未声明沿用实例当前值。
+///
+/// 快照里既有运行期旋钮（工具策略、模型），也有只用于展示的定义字段；整体替换会把
+/// 请求没有声明的展示字段清空，因此按字段合并。
+fn merge_presenter(current: &AgentPresenter, requested: &AgentPresenter) -> AgentPresenter {
+    AgentPresenter {
         tool_policy: requested
             .tool_policy
             .clone()
             .or_else(|| current.tool_policy.clone()),
         model: requested.model.clone().or_else(|| current.model.clone()),
-        source: declared(&requested.source, &current.source),
-    })
+        mcp_servers: requested
+            .mcp_servers
+            .clone()
+            .or_else(|| current.mcp_servers.clone()),
+        skills: requested.skills.clone().or_else(|| current.skills.clone()),
+        hooks: requested.hooks.clone().or_else(|| current.hooks.clone()),
+        effort: requested.effort.clone().or_else(|| current.effort.clone()),
+        memory: requested.memory.clone().or_else(|| current.memory.clone()),
+        permission_mode: requested
+            .permission_mode
+            .clone()
+            .or_else(|| current.permission_mode.clone()),
+        max_turns: requested.max_turns.or(current.max_turns),
+        initial_prompt: requested
+            .initial_prompt
+            .clone()
+            .or_else(|| current.initial_prompt.clone()),
+    }
 }
 
 /// 请求里声明的值非空就采用，否则沿用当前值。

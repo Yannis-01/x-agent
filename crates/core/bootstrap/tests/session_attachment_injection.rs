@@ -327,11 +327,14 @@ impl Running {
         // 回环连接按内核协议应答，不带工具的请求才会到达它；本文件只验证附件的注入，
         // 所以给实例一个空白的工具名单。
         let options = AgentOptions {
-            tool_policy: Some(ToolPolicy {
-                allow: Some(Vec::new()),
-                deny: Vec::new(),
-                ..ToolPolicy::default()
-            }),
+            presenter: agent_runtime_contracts::execution_and_scheduling::AgentPresenter {
+                tool_policy: Some(ToolPolicy {
+                    allow: Some(Vec::new()),
+                    deny: Vec::new(),
+                    ..ToolPolicy::default()
+                }),
+                ..Default::default()
+            },
             ..AgentOptions::new(LEADER_AGENT.into(), "assistant")
         };
         let since = self.calls.0.lock().unwrap().len();

@@ -1219,9 +1219,9 @@ async fn prompt_async_accepts_input() {
     );
     assert_eq!(options.agent_name, "main");
     assert!(options.agent_type.is_empty());
-    assert!(options.tool_policy.is_none());
+    assert!(options.presenter.tool_policy.is_none());
     assert!(
-        options.model.is_none(),
+        options.presenter.model.is_none(),
         "a request without a model must leave it unset"
     );
 }
@@ -1242,7 +1242,7 @@ async fn prompt_async_forwards_the_requested_model_to_the_runtime() {
     let runs = host.runtime.runs.lock().expect("runs lock");
     let (_, _, options) = &runs[0];
     assert_eq!(
-        options.model,
+        options.presenter.model,
         Some(ModelRef::new("provider", "model")),
         "the requested model must reach the runtime unchanged"
     );
@@ -1270,7 +1270,7 @@ async fn prompt_async_accepts_a_second_model_for_the_same_session() {
     let runs = host.runtime.runs.lock().expect("runs lock");
     assert_eq!(runs.len(), 2);
     assert_eq!(
-        runs[1].2.model,
+        runs[1].2.presenter.model,
         Some(ModelRef::new("provider", "model-b")),
         "the runtime is the only place that decides how a changed model is applied"
     );
@@ -1693,7 +1693,7 @@ async fn tool_switches_are_mapped_into_the_tool_policy() {
     let (_, _, options) = &runs[0];
     // 只给开关表时，显式启用的工具构成白名单，未提及的工具不可用。
     assert_eq!(
-        options.tool_policy,
+        options.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(vec!["edit".to_owned()]),
             deny: vec!["bash".to_owned()],
@@ -1719,7 +1719,7 @@ async fn allowlist_is_authoritative_and_deny_overrides_it() {
     let runs = host.runtime.runs.lock().expect("runs lock");
     let (_, _, options) = &runs[0];
     assert_eq!(
-        options.tool_policy,
+        options.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(vec!["bash".to_owned(), "read".to_owned()]),
             deny: vec!["bash".to_owned()],
@@ -1744,7 +1744,7 @@ async fn empty_allowlist_disables_every_tool() {
     let runs = host.runtime.runs.lock().expect("runs lock");
     let (_, _, options) = &runs[0];
     assert_eq!(
-        options.tool_policy,
+        options.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(Vec::new()),
             deny: Vec::new(),
@@ -1779,14 +1779,14 @@ async fn agent_selects_the_definition() {
     assert_eq!(options.agent_name, "main");
     assert_eq!(options.system_prompt, "You are the reviewer agent.");
     assert_eq!(
-        options.tool_policy,
+        options.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(vec!["Grep".to_owned(), "Read".to_owned()]),
             deny: vec!["Bash".to_owned()],
             ..ToolPolicy::default()
         })
     );
-    assert_eq!(options.model, Some(ModelRef::new("acme", "opus")));
+    assert_eq!(options.presenter.model, Some(ModelRef::new("acme", "opus")));
 }
 
 /// 请求的白名单与定义的白名单取交集，黑名单取并集。
@@ -1814,7 +1814,7 @@ async fn request_tools_are_intersected_with_the_definition() {
     let runs = host.runtime.runs.lock().expect("runs lock");
     let (_, _, options) = &runs[0];
     assert_eq!(
-        options.tool_policy,
+        options.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(vec!["Read".to_owned()]),
             deny: vec!["Bash".to_owned(), "Grep".to_owned()],
@@ -1885,8 +1885,8 @@ async fn blank_agent_leaves_the_instance_type_empty() {
     let (_, _, options) = &runs[0];
     assert!(options.agent_type.is_empty());
     assert!(options.system_prompt.is_empty());
-    assert_eq!(options.tool_policy, None);
-    assert_eq!(options.model, None);
+    assert_eq!(options.presenter.tool_policy, None);
+    assert_eq!(options.presenter.model, None);
 }
 
 /// 状态接口直接读 `snapshot.agent_state.status`，本层不做任何判定。

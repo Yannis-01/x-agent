@@ -248,6 +248,15 @@ fn apply_projection(
                 run.state = RunState::WaitingExternal;
             }
         }
+        DurableFact::PreparationDeferred { call_id, .. } => {
+            // 预闸门恢复等待：调用在准备阶段就已登记；投影只保证槽位存在，不把调用推进到
+            // 已执行或结果未知的状态。
+            check_id(call_id.as_str())?;
+            draft
+                .calls
+                .entry((run_id.clone(), call_id.clone()))
+                .or_insert_with(CallSlot::new);
+        }
         DurableFact::ToolOutcomeCommitted {
             call_id,
             permit_id,

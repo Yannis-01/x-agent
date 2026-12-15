@@ -187,6 +187,7 @@ impl LoopEngine {
         let policy = ctx
             .input
             .agent_context
+            .presenter
             .tool_policy
             .clone()
             .unwrap_or_default();

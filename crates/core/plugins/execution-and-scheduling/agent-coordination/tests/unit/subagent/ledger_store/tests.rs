@@ -8,6 +8,7 @@
 #[allow(dead_code)]
 mod fake_services;
 
+use agent_runtime_contracts::execution_and_scheduling::AgentPresenter;
 use std::collections::HashSet;
 
 use agent_coordination_contracts::subagent::{CallerContext, DispatchInput, SubagentForm};
@@ -63,11 +64,15 @@ fn record(
             form: SubagentForm::Sync,
             definition_name: "reviewer".to_owned(),
             system_prompt: "You review changes.".to_owned(),
-            tool_policy: None,
-            model: None,
-            permission_mode: None,
+            presenter: AgentPresenter {
+                tool_policy: None,
+                model: None,
+                permission_mode: None,
+                max_turns: None,
+
+                ..AgentPresenter::default()
+            },
             isolation: None,
-            max_turns: None,
             cwd: None,
             input: DispatchInput {
                 description: "review".to_owned(),
@@ -118,7 +123,7 @@ async fn a_record_round_trips_the_model_thinking_knobs_but_not_the_working_direc
     // 推理强度与输出上限属于模型快照，必须随台账还原；工作目录是进程级事实，不从台账还原。
     let (_dir, store) = store();
     let mut original = record("agent-2", "parent", SubagentStatus::Running, Utc::now());
-    original.plan.model = Some(
+    original.plan.presenter.model = Some(
         agent_runtime_contracts::execution_and_scheduling::ModelRef {
             provider: "zhipu".to_owned(),
             model: "glm5".to_owned(),
@@ -135,7 +140,11 @@ async fn a_record_round_trips_the_model_thinking_knobs_but_not_the_working_direc
         .expect("the record is readable")
         .expect("the record exists");
 
-    let model = read.plan.model.expect("the model snapshot is restored");
+    let model = read
+        .plan
+        .presenter
+        .model
+        .expect("the model snapshot is restored");
     assert_eq!(model.provider, "zhipu");
     assert_eq!(model.model, "glm5");
     assert_eq!(model.reasoning_effort.as_deref(), Some("high"));

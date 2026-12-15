@@ -168,6 +168,7 @@ impl LifecycleCollect {
             model: hook
                 .payload
                 .agent_context
+                .presenter
                 .model
                 .as_ref()
                 .map(|model| ModelRef {
