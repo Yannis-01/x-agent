@@ -188,6 +188,7 @@ async fn open_owned_subscription(
     };
     let reader = EventReader::open(
         source,
+        state.lifecycle_context().as_ref(),
         session_id,
         query,
         last_event_id,

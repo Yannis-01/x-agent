@@ -119,6 +119,7 @@ async fn start_with_events(event_ids: &'static [&'static str]) -> Fixture {
                 global: unavailable(),
                 session_events: SessionEventsConfig {
                     quarantine: Arc::new(|_, _| QuarantineOutcome::NotAllowed),
+                    context: None,
                 },
             },
         )
@@ -280,6 +281,7 @@ async fn missing_event_reader_blocks_activation() {
                 global: unavailable(),
                 session_events: SessionEventsConfig {
                     quarantine: Arc::new(|_, _| QuarantineOutcome::NotAllowed),
+                    context: None,
                 },
             },
         )
