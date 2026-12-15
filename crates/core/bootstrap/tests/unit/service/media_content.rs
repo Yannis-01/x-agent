@@ -115,8 +115,7 @@ async fn both_subscribers_receive_one_media_reference_instead_of_inline_image_by
     ));
     let origin = home.path().to_str().unwrap();
     let binding = state
-        .event_scopes
-        .as_ref()
+        .event_scopes()
         .unwrap()
         .0
         .bind_session(sid, origin, 1)

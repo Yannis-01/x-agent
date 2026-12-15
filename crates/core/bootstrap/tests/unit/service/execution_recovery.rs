@@ -257,6 +257,11 @@ fn required_extensions_gate_only_the_dependent_workspace_and_its_resumes() {
     .unwrap();
     let j = Journal::open(temp.path()).unwrap();
     assert_eq!(j.requirements.unavailable(), 1);
+    assert!(
+        !j.requirements
+            .needs_preflight(&["optional".to_owned()].into())
+    );
+    assert!(j.requirements.needs_preflight(&["one".to_owned()].into()));
     j.requirements.publish(["one".to_owned()].into()).unwrap();
     assert!(
         j.admit(&request("a"), &"blocked".into(), Some(&key), true, None)

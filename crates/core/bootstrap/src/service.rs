@@ -104,8 +104,6 @@ mod startup;
 pub use host_assembly::{AssemblyContext, HostAssembly, HostMount};
 pub use startup::FeatureFlagStartup;
 pub(crate) use startup::FeatureFlagStartupFactory;
-#[cfg(test)]
-pub(crate) use startup::TrustedStartupPlugins;
 pub use startup::mount_sse_event_bus;
 pub(crate) mod host_activity;
 pub(crate) mod live_progress;

@@ -377,6 +377,7 @@ async fn task_jobs_resolves_the_registered_service() {
         .mount_service::<_, TaskJobsService>(
             TaskJobsPlugin,
             TaskJobsPluginConfig {
+                activity: Default::default(),
                 enabled: true,
                 max_running_per_session: 10,
                 output_limit: 1024,
@@ -485,4 +486,3 @@ async fn sse_event_bus_resolves_the_registered_service() {
     state.bind_lifecycle_context(runtime.context());
     assert!(state.sse_event_bus().is_some());
 }
-

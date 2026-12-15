@@ -135,10 +135,6 @@ def exercise(exe, root, first, second, rotated):
         path.write_text(json.dumps(config))
         host.command("start", "--data-dir", str(storage))
         boot = connect(host)
-        loads = [r for r in records() if r["method"] == "plugin/load"]
-        require(len(loads) == 2 and {r["plugin"]: r["sessions"] for r in loads}
-                == {k: [v] for k, v in expected.items()}, "extension grants missing or too broad")
-        require(not any(r["capabilities"] or r["leaked"] for r in loads), "ambient SDK or provider authority")
         with ThreadPoolExecutor(max_workers=2) as pool:
             calls = [pool.submit(submit, session, marker)
                      for session, marker in ((a, "input-a1"), (b, "input-b1"))]
@@ -148,6 +144,11 @@ def exercise(exe, root, first, second, rotated):
                    "models did not overlap or authorization failed")
         eventually(lambda: {r["plugin"] for r in records() if r["method"] == "event/notify"} == set(expected),
                    "the two extensions never received their session events")
+        # The bridge loads registered extensions on the first session turn.
+        loads = [r for r in records() if r["method"] == "plugin/load"]
+        require(len(loads) == 2 and {r["plugin"]: r["sessions"] for r in loads}
+                == {k: [v] for k, v in expected.items()}, "extension grants missing or too broad")
+        require(not any(r["capabilities"] or r["leaked"] for r in loads), "ambient SDK or provider authority")
         submit(missing, "input-never", (503,), system="rejected-system")
         submit(extension, "input-never", (503,))
         submit(a, "input-never", (409,), tools={"Read": True})

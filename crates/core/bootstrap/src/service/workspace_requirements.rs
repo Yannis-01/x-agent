@@ -76,6 +76,12 @@ impl WorkspaceRequirements {
         })
     }
 
+    pub(super) fn needs_preflight(&self, registered: &HashSet<String>) -> bool {
+        self.required
+            .values()
+            .any(|required| !required.is_disjoint(registered))
+    }
+
     pub(super) fn publish(&self, loaded: HashSet<String>) -> io::Result<()> {
         *self
             .loaded

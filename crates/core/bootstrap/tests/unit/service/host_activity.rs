@@ -321,7 +321,7 @@ async fn mixed_activity_blocks_idle_and_update_until_each_last_source_settles() 
         JobActivity, TaskJobsPlugin, TaskJobsPluginConfig, TaskJobsService,
     };
     use cordis_plugin_sdk::{PreparedPlugin, Runtime};
-    use task_jobs_contracts::{JobKind, JobSpec, OutputMode, TaskJobs, Terminal, Termination};
+    use task_jobs_contracts::{JobKind, JobSpec, OutputMode, Terminal, Termination};
 
     #[derive(Clone, Copy, Debug)]
     enum Source {

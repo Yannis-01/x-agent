@@ -97,7 +97,11 @@ def core_build_environment(version, revision, build_time, *, is_pr):
 
 
 def collect_sidecar_assets(sidecar_dir):
-    """Collect the sidecar supervisor and TypeScript runtime source files for the ZIP.
+    """Collect the TypeScript runtime source files of the plugin host unit for the ZIP.
+
+    Core starts resources/sidecar/core/src/main.ts directly. Each package keeps its
+    directory name so the relative imports between core, adapter-codeagent and protocol
+    resolve the same way as in the AgentPluginHost checkout.
 
     TODO: CI build integration is not complete yet. This builder can collect
     resources when CI_SIDECAR_DIR points to an AgentPluginHost checkout, but the
@@ -107,11 +111,7 @@ def collect_sidecar_assets(sidecar_dir):
     checkout, and wiki_desktop must merge this helper's assets into its ZIP.
     """
     assets = {}
-    supervisor = CORE / "crates/compatibility/sidecar-manager/sidecar/agent-plugin-host.mjs"
-    if not supervisor.is_file():
-        sys.exit("Missing sidecar supervisor script in the Core repository")
-    assets["resources/sidecar/agent-plugin-host.mjs"] = supervisor
-    for package, layout in (("adapter-codeagent", "runtime"), ("core", "core")):
+    for package in ("core", "adapter-codeagent", "protocol"):
         source = sidecar_dir / "ts-runtime" / "packages" / package
         manifest = source / "package.json"
         if not manifest.is_file() or not (source / "src").is_dir():
@@ -120,8 +120,8 @@ def collect_sidecar_assets(sidecar_dir):
             if not file.is_file():
                 continue
             relative = file.relative_to(source)
-            assets[f"resources/sidecar/{layout}/{relative}"] = file
-        assets[f"resources/sidecar/{layout}/package.json"] = manifest
+            assets[f"resources/sidecar/{package}/{relative}"] = file
+        assets[f"resources/sidecar/{package}/package.json"] = manifest
     return assets
 
 

@@ -216,7 +216,7 @@ impl LocalAccess {
             return Err(primary_fault_rejection());
         }
         let actor = self.authorize_live_session(headers, session_id, TokenScope::Write)?;
-        if let Some(journal) = &self.state.execution_recovery
+        if let Some(journal) = &self.state.host.execution_recovery
             && journal
                 .requires_activation(session_id)
                 .map_err(|_| writes_paused())?
@@ -558,7 +558,7 @@ pub(super) async fn check(access: LocalAccess, request: Request, next: Next) -> 
         };
         let Some(lease) = access
             .gate
-            .enter_request(kind, access.state.handoff.as_deref())
+            .enter_request(kind, access.state.host.handoff.as_deref())
         else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };

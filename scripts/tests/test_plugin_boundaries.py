@@ -439,6 +439,13 @@ fn example(ctx: &Context) { ctx.get::<Tools>(); ctx.reflect().get::<Tools>(visib
                 with (crate / "Cargo.toml").open("a", encoding="utf-8") as output:
                     domain = Path(name).parts[3]
                     output.write(f'\n[package.metadata.codeagent]\ndomain="{domain}"\nplugin_id="{crate.name.replace(chr(45),chr(95))}"\nlogical_plugins=["{crate.name.replace(chr(45),chr(95))}"]\n')
+        bootstrap = root / "crates/core/bootstrap/src"
+        bootstrap.mkdir(parents=True, exist_ok=True)
+        (bootstrap.parent / "Cargo.toml").touch()
+        (bootstrap / "lib.rs").touch()
+        (bootstrap / "models.rs").write_text("pub struct ServerState {}", encoding="utf-8")
+        (bootstrap / "service.rs").write_text("pub struct LocalService {}", encoding="utf-8")
+
         def canonical_dependency(match):
             path=match[1]
             if path.endswith("model-management/provider"):
@@ -1147,6 +1154,22 @@ const EXAMPLE: &str = "codeagent_plugin_environment_management::EnvironmentManag
                 problems = CHECKER.check_boundaries(root)
                 self.assertTrue(any("Cargo.lock: Core workspace must not resolve FlagHubSDK" in problem
                                     for problem in problems), problems)
+
+    def test_boundary_wire_requires_official_contracts_repository(self):
+        root = self.fixture("boundary-wire = { workspace = true }", owner="crates/compatibility/external-wire")
+        manifest = root / "Cargo.toml"
+        workspace = manifest.read_text(encoding="utf-8") + "\n[workspace.dependencies]\n"
+        for owner in ("rit-cac", "other"):
+            with self.subTest(owner=owner):
+                manifest.write_text(
+                    workspace + f'boundary-wire = {{ git = "ssh://git@gitcode.com/{owner}/CodeAgentContracts.git" }}\n',
+                    encoding="utf-8",
+                )
+                problems = CHECKER.check_boundaries(root)
+                if owner == "rit-cac":
+                    self.assertEqual(problems, [])
+                else:
+                    self.assertTrue(any("git dependency boundary-wire must come from" in p for p in problems), problems)
 
     def test_contracts_require_gitcode_ssh_for_all_selectors(self):
         root = self.fixture('core-contracts = { workspace=true }', owner="clients/example")
