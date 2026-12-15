@@ -3,11 +3,10 @@
 use super::LocalAccess;
 use crate::{ErrorResponse, InstalledPluginInventory, write_json::WriteJson};
 use axum::{
-    Extension, Json, Router,
+    Extension, Json,
     extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::post,
 };
 use codeagent_plugin_extension_management::{
     InstallationError, PluginPackagePin, RevokedPluginVersion,
@@ -43,9 +42,12 @@ struct Receipt {
     status: &'static str,
 }
 
-pub(super) fn routes(storage: Option<SqliteStore>) -> Router {
-    Router::new()
-        .route(PATH, post(revoke).layer(DefaultBodyLimit::max(2048)))
+pub(super) fn routes(storage: Option<SqliteStore>) -> agent_plugin_http::HostRoutes {
+    agent_plugin_http::HostRoutes::new()
+        .route(
+            PATH,
+            agent_plugin_http::HostMethod::post(revoke).layer(DefaultBodyLimit::max(2048)),
+        )
         .with_state(storage)
 }
 

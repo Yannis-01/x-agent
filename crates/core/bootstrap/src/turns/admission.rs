@@ -11,7 +11,7 @@
 use crate::mock_runtime::application::{AppError, TurnSnapshot, TurnTransition};
 use crate::{
     ErrorResponse, RequestIdentity, ServerState, SubmitTurnRequest, TurnResponse,
-    app_error_response, validation_response, write_json::WriteJson,
+    app_error_response, validation_response,
 };
 use agent_runtime_contracts::{
     AdmissionModel, AdmissionVersion, TurnAdmissionError, TurnAdmissionReceipt,
@@ -19,7 +19,7 @@ use agent_runtime_contracts::{
 };
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -33,24 +33,6 @@ use model_access_contracts::{ModelSelectionBackend, ModelSelectionError};
 mod backend;
 pub(crate) use backend::{TurnAdmissionPlugin, TurnAdmissionService};
 
-pub(crate) async fn submit_turn(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-    WriteJson(input): WriteJson<SubmitTurnRequest>,
-) -> Response {
-    let Some(identity) = state.identify(&headers, crate::device_credentials::TokenScope::Write)
-    else {
-        return problem(
-            StatusCode::UNAUTHORIZED,
-            "permission_denied",
-            "Bearer token required",
-            false,
-            None,
-        );
-    };
-    execute_submit(&state, &identity, session_id, input)
-}
 
 pub(crate) fn execute_submit(
     state: &ServerState,
@@ -186,14 +168,18 @@ fn resolve_model(
     let session_id = submission.session_id.as_str();
     let route_scope = crate::model_scope::load_session_model_scope(state, session_id, scope)
         .map_err(admission_model_error)?;
-    let choice = codeagent_plugin_model_selection::choose_for_turn(
+    let choice = if let Some(requested) = submission.model.as_ref() {
+        codeagent_plugin_model_selection::choose_for_turn(None, session_id, scope, Some(requested))
+    } else {
         state
             .model_selector()
-            .map(|selector| selector as &dyn ModelSelectionBackend),
-        session_id,
-        scope,
-        submission.model.as_ref(),
-    )
+            .ok_or(ModelSelectionError::Unavailable)
+            .and_then(|selector| {
+                selector
+                    .call(|selector, _| selector.current(session_id, scope))
+                    .map_err(|_| ModelSelectionError::Unavailable)?
+            })
+    }
     .map_err(admission_model_error)?;
     let selected = choice.model;
     let identity =
@@ -201,10 +187,12 @@ fn resolve_model(
             .and_then(|provider| provider.approval_provider_identity())
             .ok_or(TurnAdmissionError::Conflict)?;
     let model_name = state
-        .model_provider_management
-        .as_ref()
-        .map(|management| management.model_display_name_for(route_scope.as_ref(), &selected))
-        .transpose()
+        .model_provider_settings()
+        .and_then(|settings| {
+            settings
+                .map(|settings| settings.model_display_name(route_scope.as_ref(), &selected))
+                .transpose()
+        })
         .map_err(|error| TurnAdmissionError::Unavailable(Some(Box::new(error))))?
         .flatten();
     Ok(Some(ResolvedAdmission {

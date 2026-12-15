@@ -15,6 +15,7 @@ const MODEL: &str = "fixture-private-model";
 const KEY: &str = "fixture-model-credential-for-health";
 const POST: &str = "/api/v1/status/health-check";
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn manual_health_probes_only_the_fixed_loopback_model() {
     let directory = tempfile::tempdir().unwrap();

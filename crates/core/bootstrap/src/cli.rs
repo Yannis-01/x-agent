@@ -2,14 +2,13 @@
 
 use crate::mock_runtime::agent_loop::TextOperation;
 pub use crate::service::FeatureFlagStartup;
-use crate::service::{FeatureFlagStartupFactory, HostAssembly};
+use crate::service::{AssemblyRequest, FeatureFlagStartupFactory, HostAssembly};
 use codeagent_plugin_configuration_and_feature_flags::Profile;
 use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use codeagent_plugin_model_custom::CustomModelConfig;
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use core_bootstrap::{
-    LocalService, ReasonCode, WasiMemoryBinding, WasiTextBinding, WorkerBinding, WorkerTextGateway,
-    compose_fingerprints,
+    LocalService, ReasonCode, WasiMemoryBinding, WasiTextBinding, WorkerBinding,
 };
 use std::{
     env,
@@ -17,7 +16,6 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
-    process::ExitCode,
     sync::atomic::{AtomicU16, Ordering},
 };
 
@@ -27,6 +25,12 @@ mod builtin_persistence;
 mod checkpoint_key;
 #[path = "cli/command_host.rs"]
 mod command_host;
+mod process;
+pub use process::{
+    main_with_commands, main_with_feature_flag_provider, main_with_tui, main_with_tui_build,
+};
+#[cfg(test)]
+use process::run_main;
 #[path = "cli/flag_file.rs"]
 mod flag_file;
 #[path = "cli/headless.rs"]
@@ -862,16 +866,11 @@ async fn run_service(
     if let Some(feature_flags) = feature_flags {
         assembly = assembly.with_feature_flag_factory(feature_flags);
     }
-    let mut service = LocalService::open_configured(
-        &data_dir,
-        bind,
-        &bearer,
-        &profile,
-        assembly,
-        prepare_runtime,
-        prepare,
-    )
-    .await?;
+    let mut service = AssemblyRequest::new(&data_dir, bind, bearer.as_str())
+        .with_profile(profile.clone())
+        .with_assembly(assembly)
+        .open(prepare_runtime, prepare)
+        .await?;
     if let Some(key) = checkpoint_key {
         service = service.with_checkpoint_key(key);
     }
@@ -903,14 +902,6 @@ async fn run_service(
     if let Some(config) = release_query {
         service = service.with_release_query(config);
     }
-    let gateway = service.artifact_gateway();
-    let worker_provider = service.verified_worker_provider();
-    let native_worker = service.verified_worker_text_tool();
-    let fingerprint = compose_fingerprints(
-        native_worker.as_ref().map(|tool| tool.fingerprint()),
-        service.worker_executor_fingerprint(),
-    );
-    let gateway = WorkerTextGateway::new(gateway, native_worker);
     let halted = match headless {
         Some(hook) => {
             // 无头模式只借用已装配的运行时提交一次对话，结束后由它触发停机。
@@ -957,124 +948,15 @@ async fn run_service(
         drop(notify_terminal);
     };
     observability.ready();
-    let serve = async {
-        // 各模式均持有完整的服务状态，只将实际选中的服务循环放入堆中。
-        if let Some(config) = custom_models {
-            return Box::pin(service.serve_with_custom_models(config, gateway, stop)).await;
-        }
-        if service.has_online_worker_provider() {
-            return Box::pin(service.serve_with_online_worker_provider(gateway, stop)).await;
-        }
-        match (worker_provider, provider) {
-            (Some(provider), None) => {
-                Box::pin(service.serve_with_worker_model(provider, gateway, stop)).await
-            }
-            (None, Some(provider)) => {
-                Box::pin(service.serve_with_loopback_model(provider, gateway, fingerprint, stop))
-                    .await
-            }
-            (None, None) => Box::pin(service.serve_with_settings_models(gateway, stop)).await,
-            (Some(_), Some(_)) => Err(io::Error::other("multiple model Providers were assembled")),
-        }
-    };
-    serve.await
+    service.drive_cli(custom_models, provider, stop).await
 }
 
-/// Start Core, with top-level commands supplied by the configured CLI plugins.
-pub fn main_with_commands(version: &str) -> ExitCode {
-    run_main(
-        env::args_os().skip(1),
-        Some(version),
-        None,
-        CommandOptions::default(),
-    )
-}
-
-/// Dispatch product commands and pass interactive invocations to the bundled terminal.
-pub fn main_with_tui(version: &str) -> ExitCode {
-    main_with_tui_build(version, BuildMetadata::default())
-}
-
-/// Dispatch the desktop product with its compile-time release identity.
-pub fn main_with_tui_build(version: &str, build: BuildMetadata) -> ExitCode {
-    let options = CommandOptions {
-        with_tui: true,
-        build,
-        ..Default::default()
-    };
-    let mut args = env::args_os().skip(1).peekable();
-    if args.peek().is_none() && codeagent_plugin_cli_tui_commands::implicit_tui_is_missing() {
-        return run_main(
-            std::iter::once("--help".into()),
-            Some(version),
-            None,
-            options,
-        );
-    }
-    run_main(args, Some(version), None, options)
-}
-
-/// Start a product with a trusted feature-flag provider.
-/// The factory runs only when mounting the normal service. A version enables the top-level CLI commands.
-pub fn main_with_feature_flag_provider(
-    version: Option<&str>,
-    make_provider: impl FnOnce() -> FeatureFlagStartup + Send + 'static,
-) -> ExitCode {
-    run_main(
-        env::args_os().skip(1),
-        version,
-        Some(Box::new(make_provider)),
-        CommandOptions::default(),
-    )
-}
-
-fn run_main(
-    args: impl Iterator<Item = OsString>,
-    version: Option<&str>,
-    feature_flags: Option<FeatureFlagStartupFactory>,
-    options: CommandOptions,
-) -> ExitCode {
-    let args = match extract_inspector(args.collect()) {
-        Ok(args) => args,
-        Err(error) => {
-            eprintln!("CodeAgent service error: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    if options.with_tui && args.is_empty() && inspector_addr().is_some() {
-        eprintln!(
-            "--inspector 在 TUI 共享模式下不会启动；请使用 codeagent --standalone --inspector <port> 或 codeagent serve --inspector <port>"
-        );
-    }
-    if let Some(code) = prepare_update_task(&args) {
-        return ExitCode::from(code);
-    }
-    if let Some(version) = command_version(&args, version, options.with_tui) {
-        let result = crate::runtime::run(Box::pin(command_host::run(args, version, options)));
-        return command_exit_code(result);
-    }
-    let result = crate::runtime::run(run(args.into_iter(), feature_flags, options.build));
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("CodeAgent service error: {error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn command_exit_code(result: io::Result<u8>) -> ExitCode {
-    match result {
-        Ok(code) => ExitCode::from(code),
-        Err(error) => {
-            eprintln!("CodeAgent command error: {error}");
-            ExitCode::from(2)
-        }
-    }
-}
-
-/// Dispatch product arguments on the caller's runtime.
-pub(crate) async fn dispatch(
+/// Dispatch default product commands and service arguments on the caller's runtime.
+///
+/// Pass arguments without the executable name. The caller owns diagnostics and
+/// process exit handling for returned I/O errors. This entry does not select
+/// an implicit TUI for empty arguments.
+pub async fn dispatch(
     args: impl IntoIterator<Item = OsString>,
     version: &str,
 ) -> io::Result<u8> {

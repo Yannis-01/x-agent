@@ -405,5 +405,14 @@ async fn sdv_working_directories_updates_reach_the_event_stream() {
         1
     );
     stop.send(()).unwrap();
+    let mut tail = Vec::new();
+    timeout(DEADLINE, stream.read_to_end(&mut tail))
+        .await
+        .expect("the open SSE connection must close on shutdown")
+        .unwrap();
+    assert!(
+        tail.ends_with(b"0\r\n\r\n"),
+        "expected the final HTTP chunk"
+    );
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 }

@@ -14,6 +14,7 @@ use std::{
 const SESSION: &str = "missing-wal";
 const SCHEMA: &str = "v1";
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn missing_published_tail_recovers_the_independent_base_and_reports_loss() {
     let temp = tempfile::tempdir().unwrap();

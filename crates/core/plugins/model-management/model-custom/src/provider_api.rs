@@ -93,8 +93,27 @@ pub(crate) const ROUTES: [(&str, Method, Operation); 12] = [
 fn operation(method: &Method, path: &str) -> Option<Operation> {
     ROUTES
         .iter()
-        .find(|(route, verb, _)| *route == path && verb == method)
+        .find(|(route, verb, _)| {
+            (*route == path || template_matches(route, path)) && verb == method
+        })
         .map(|(_, _, operation)| *operation)
+}
+
+/// 访问中间件可能只拿到实际路径；模板中的 `{param}` 匹配单一路径段。
+fn template_matches(template: &str, actual: &str) -> bool {
+    let mut template = template.trim_matches('/').split('/');
+    let mut actual = actual.trim_matches('/').split('/');
+    loop {
+        match (template.next(), actual.next()) {
+            (None, None) => return true,
+            (Some(template), Some(actual))
+                if template.starts_with('{') && template.ends_with('}') || template == actual =>
+            {
+                continue
+            }
+            _ => return false,
+        }
+    }
 }
 
 pub fn is_read(method: &Method, path: &str) -> bool {

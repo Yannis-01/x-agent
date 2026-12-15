@@ -313,6 +313,7 @@ async fn explicit_replay_keeps_the_fixed_server_format_and_validates_cursor_view
     let journal = bus.journal();
     let instance_cursor = journal.cursor(&EventView::workspace(key.clone()), 0);
     let global_cursor = journal.cursor(&EventView::global(None), 0);
+    let mut first_position = 0;
     for (index, binding) in [(1, &binding), (2, &other), (3, &binding)] {
         binding
             .publish(
@@ -323,6 +324,9 @@ async fn explicit_replay_keeps_the_fixed_server_format_and_validates_cursor_view
             )
             .await
             .unwrap();
+        if index == 1 {
+            first_position = journal.position();
+        }
     }
     let (_host, app) = support::router(state).await;
     let mut instance = support::open(
@@ -365,11 +369,20 @@ async fn explicit_replay_keeps_the_fixed_server_format_and_validates_cursor_view
     }
     let (_, last) = support::next_event(&mut instance, "message.part.delta").await;
     assert_eq!(last["properties"]["text"], "3");
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(50), instance.next())
-            .await
-            .is_err()
-    );
+    for expected in ["2", "3"] {
+        let (_, event) = support::next_event(&mut global, "message.part.delta").await;
+        assert_eq!(event["payload"]["properties"]["text"], expected);
+    }
+    drop(instance);
+    // Legacy frames carry no SSE ID. An explicit position can still resume the
+    // workspace view, and the header takes precedence over the old URL cursor.
+    let resume = journal.cursor(&EventView::workspace(key), first_position);
+    let url = format!("/api/v2/event?{}&cursor={instance_cursor}", query(&origin));
+    let mut reconnected = support::open(&app, &url, Some(&resume), None).await;
+    support::next_event(&mut reconnected, "server.connected").await;
+    let (id, resumed) = support::next_event(&mut reconnected, "message.part.delta").await;
+    assert!(id.is_none());
+    assert_eq!(resumed, last);
     let response = app
         .clone()
         .oneshot(

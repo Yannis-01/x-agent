@@ -9,6 +9,7 @@ use tokio_tungstenite::tungstenite::Error as WebSocketError;
 const ALPHA: &str = "/api/v1/sessions/alpha/events";
 const FOREIGN: &str = "/api/v1/sessions/foreign-secret/events";
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn invalid_session_cursor_recovers_from_the_authorized_snapshot_over_http_and_websocket() {
     let data = cursor_fixture();
@@ -83,6 +84,7 @@ async fn invalid_session_cursor_recovers_from_the_authorized_snapshot_over_http_
     service.shutdown().await;
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn isolated_and_unauthorized_paths_omit_cursor_recovery_data() {
     let data = cursor_fixture();

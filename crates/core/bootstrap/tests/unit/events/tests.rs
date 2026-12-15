@@ -186,6 +186,7 @@ async fn verified_reader_uses_the_selected_native_backend_and_fails_closed_when_
         .expect("event reader published");
     let reader = EventReader::open(
         service,
+        None,
         "s",
         EventQuery {
             cursor: Some("s:7".into()),

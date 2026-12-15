@@ -38,8 +38,6 @@ mod tests;
 pub type SharedState = Arc<Mutex<AppState>>;
 type AdmissionProvider =
     dyn Fn() -> Option<crate::mock_runtime::agent_loop::TextProviderIdentity> + Send + Sync;
-pub(crate) type ModelSettingsLoader =
-    dyn Fn(&ModelRouteScope, &str) -> io::Result<()> + Send + Sync;
 
 /// 已校验的请求身份。启动器使用进程级授权，设备请求仍按数据所有者限制访问。
 #[derive(Clone)]
@@ -84,11 +82,6 @@ pub struct ServerState {
     pub storage: Option<SqliteStore>,
     runtime_approval: Option<Arc<crate::approval::store::RuntimeApprovalService>>,
     pub(crate) tool_runtime: Option<Arc<crate::service::ToolRuntimeHandle>>,
-    pub(crate) tool_assembly: Option<crate::service::ToolAssembly>,
-    /// 挂载的 `Skill` 工具和上下文注入插件，退役时倒序卸载。
-    pub(crate) skill_command_assembly: Option<crate::service::SkillCommandAssembly>,
-    pub(crate) subprocess_host:
-        Option<std::sync::Arc<codeagent_plugin_local_subprocess_executor::LocalSubprocessHost>>,
     /// 应用层能力门禁，所有高风险能力调用都通过该共享状态审批。
     pub capability_gateway: Arc<Mutex<CapabilityGateway>>,
     policy: PolicyBinding,
@@ -96,17 +89,130 @@ pub struct ServerState {
     pub(crate) transients: crate::events::TransientHub,
     /// Server lifecycle events are dispatched through this Cordis context.
     lifecycle_context: Option<cordis_rs::Context>,
-    /// Serializes reload requests for this service instance.
-    pub(crate) reload_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) model_credentials: Option<Arc<crate::service::model_credentials::ModelCredentials>>,
     pub(crate) admission_provider: Option<Arc<AdmissionProvider>>,
     model_catalog: Option<Arc<model_access_contracts::services::LlmRuntime>>,
-    pub(crate) model_settings_loader: Option<Arc<ModelSettingsLoader>>,
     pub(crate) desktop_install_bin: Option<std::path::PathBuf>,
-    pub(crate) model_provider_management:
-        Option<Arc<crate::model_provider_http::ProviderManagement>>,
-    model_selector: Option<Arc<ModelSelector>>,
-    pub(crate) maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
+}
+
+pub(crate) struct ModelCatalogReader {
+    catalog: Option<Arc<model_access_contracts::services::LlmRuntime>>,
+    context: Option<cordis_rs::Context>,
+}
+
+fn model_provider_settings(
+    context: Option<cordis_rs::Context>,
+) -> io::Result<Option<Arc<codeagent_plugin_model_custom::ProviderManagement>>> {
+    let Some(service) = context.and_then(|context| {
+        context.get::<codeagent_plugin_model_custom::CustomModels>().ok()
+    }) else {
+        return Ok(None);
+    };
+    service
+        .call(|models, _| models.provider_settings())
+        .map_err(io::Error::other)
+}
+
+impl ModelCatalogReader {
+    fn custom_models(&self) -> Option<Arc<codeagent_plugin_model_custom::CustomModels>> {
+        let context = self.context.clone()?;
+        let reference = context
+            .get::<codeagent_plugin_model_custom::CustomModels>()
+            .ok()?;
+        Some(reference.trace(context).original().clone())
+    }
+
+    pub(crate) async fn model_catalog_snapshot(
+        &self,
+        scope: Option<ModelRouteScope>,
+    ) -> io::Result<(
+        codeagent_plugin_cac_llm::ModelCatalogSnapshot,
+        std::collections::BTreeMap<
+            String,
+            codeagent_plugin_model_custom::provider_store::DeclaredCandidate,
+        >,
+    )> {
+        let catalog = self
+            .catalog.clone()
+            .ok_or_else(|| io::Error::other("model catalog unavailable"))?;
+        codeagent_plugin_model_custom::read_catalog(
+            self.custom_models(),
+            model_provider_settings(self.context.clone())?,
+            scope,
+            move |scope, ids, declared| {
+                let candidates = declared
+                    .iter()
+                    .map(|(id, entry)| {
+                        (
+                            id.clone(),
+                            (entry.model_ids.clone(), entry.unavailable_reason.code()),
+                        )
+                    })
+                    .collect();
+                let catalog = codeagent_plugin_cac_llm::assemble_model_catalog(
+                    &catalog, scope, ids, candidates,
+                );
+                (catalog, declared)
+            },
+        )
+        .await
+    }
+
+    /// Converts a host catalog publication into the plugin's neutral read model.
+    pub(crate) fn catalog_read(
+        snapshot: codeagent_plugin_cac_llm::ModelCatalogSnapshot,
+        declared: std::collections::BTreeMap<
+            String,
+            codeagent_plugin_model_custom::provider_store::DeclaredCandidate,
+        >,
+    ) -> codeagent_plugin_model_selection::CatalogRead {
+        use codeagent_plugin_cac_llm::CatalogProviderSource;
+        use codeagent_plugin_model_custom::provider_store::CandidateUnavailable;
+        use codeagent_plugin_model_selection::{
+            CatalogProviderRead, DeclaredProviderRead, DeclaredUnavailable,
+        };
+
+        codeagent_plugin_model_selection::CatalogRead {
+            providers: snapshot
+                .providers
+                .into_iter()
+                .map(|provider| CatalogProviderRead {
+                    custom: matches!(provider.source, CatalogProviderSource::Custom),
+                    id: provider.id,
+                    name: provider.name,
+                    model_ids: provider.model_ids,
+                    unavailable_reason: provider.unavailable_reason,
+                })
+                .collect(),
+            defaults: snapshot.defaults,
+            declared: declared
+                .into_iter()
+                .map(|(id, entry)| {
+                    let unavailable = match entry.unavailable_reason {
+                        CandidateUnavailable::Disabled => DeclaredUnavailable::Disabled,
+                        CandidateUnavailable::MissingCredential => {
+                            DeclaredUnavailable::MissingCredential
+                        }
+                        CandidateUnavailable::MissingModel => DeclaredUnavailable::MissingModel,
+                        _ => DeclaredUnavailable::Other,
+                    };
+                    (
+                        id,
+                        DeclaredProviderRead {
+                            name: entry.name,
+                            model_ids: entry.model_ids,
+                            model_names: entry.model_names,
+                            base_url: entry.base_url,
+                            credential_configured: entry.credential_configured,
+                            read_only: entry.read_only,
+                            unavailable,
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
 }
 
 impl ServerState {
@@ -121,23 +227,15 @@ impl ServerState {
             storage: None,
             runtime_approval: None,
             tool_runtime: None,
-            tool_assembly: None,
-            skill_command_assembly: None,
-            subprocess_host: None,
             capability_gateway: Arc::new(Mutex::new(CapabilityGateway::default())),
             policy: PolicyBinding::default(),
             reapprovals: Default::default(),
             transients: Default::default(),
             lifecycle_context: None,
-            reload_lock: Arc::new(tokio::sync::Mutex::const_new(())),
             model_credentials: None,
             admission_provider: None,
             model_catalog: None,
-            model_settings_loader: None,
             desktop_install_bin: None,
-            model_provider_management: None,
-            model_selector: None,
-            maintenance_dispatch: None,
         }
     }
 
@@ -214,114 +312,21 @@ impl ServerState {
         self.model_catalog.clone()
     }
 
-    fn custom_models(&self) -> Option<Arc<codeagent_plugin_model_custom::CustomModels>> {
-        let context = self.lifecycle_context()?;
-        let reference = context
-            .get::<codeagent_plugin_model_custom::CustomModels>()
-            .ok()?;
-        Some(reference.trace(context).original().clone())
+    pub(crate) fn model_provider_settings(
+        &self,
+    ) -> io::Result<Option<Arc<codeagent_plugin_model_custom::ProviderManagement>>> {
+        model_provider_settings(self.lifecycle_context())
     }
 
-    pub(crate) async fn model_catalog_snapshot(
-        &self,
-        scope: Option<ModelRouteScope>,
-    ) -> io::Result<(
-        codeagent_plugin_cac_llm::ModelCatalogSnapshot,
-        std::collections::BTreeMap<
-            String,
-            codeagent_plugin_model_custom::provider_store::DeclaredCandidate,
-        >,
-    )> {
-        let catalog = self
-            .model_catalog_handle()
-            .ok_or_else(|| io::Error::other("model catalog unavailable"))?;
-        codeagent_plugin_model_custom::read_catalog(
-            self.custom_models(),
-            self.model_provider_management
-                .as_ref()
-                .map(|management| management.published_settings()),
-            scope,
-            move |scope, ids, declared| {
-                let candidates = declared
-                    .iter()
-                    .map(|(id, entry)| {
-                        (
-                            id.clone(),
-                            (entry.model_ids.clone(), entry.unavailable_reason.code()),
-                        )
-                    })
-                    .collect();
-                let catalog = codeagent_plugin_cac_llm::assemble_model_catalog(
-                    &catalog, scope, ids, candidates,
-                );
-                (catalog, declared)
-            },
-        )
-        .await
-    }
-
-    /// Converts a host catalog publication into the plugin's neutral read model.
-    pub(crate) fn catalog_read(
-        &self,
-        snapshot: codeagent_plugin_cac_llm::ModelCatalogSnapshot,
-        declared: std::collections::BTreeMap<
-            String,
-            codeagent_plugin_model_custom::provider_store::DeclaredCandidate,
-        >,
-    ) -> codeagent_plugin_model_selection::CatalogRead {
-        use codeagent_plugin_cac_llm::CatalogProviderSource;
-        use codeagent_plugin_model_custom::provider_store::CandidateUnavailable;
-        use codeagent_plugin_model_selection::{
-            CatalogProviderRead, DeclaredProviderRead, DeclaredUnavailable,
-        };
-
-        codeagent_plugin_model_selection::CatalogRead {
-            providers: snapshot
-                .providers
-                .into_iter()
-                .map(|provider| CatalogProviderRead {
-                    custom: matches!(provider.source, CatalogProviderSource::Custom),
-                    id: provider.id,
-                    name: provider.name,
-                    model_ids: provider.model_ids,
-                    unavailable_reason: provider.unavailable_reason,
-                })
-                .collect(),
-            defaults: snapshot.defaults,
-            declared: declared
-                .into_iter()
-                .map(|(id, entry)| {
-                    let unavailable = match entry.unavailable_reason {
-                        CandidateUnavailable::Disabled => DeclaredUnavailable::Disabled,
-                        CandidateUnavailable::MissingCredential => {
-                            DeclaredUnavailable::MissingCredential
-                        }
-                        CandidateUnavailable::MissingModel => DeclaredUnavailable::MissingModel,
-                        _ => DeclaredUnavailable::Other,
-                    };
-                    (
-                        id,
-                        DeclaredProviderRead {
-                            name: entry.name,
-                            model_ids: entry.model_ids,
-                            model_names: entry.model_names,
-                            base_url: entry.base_url,
-                            credential_configured: entry.credential_configured,
-                            read_only: entry.read_only,
-                            unavailable,
-                        },
-                    )
-                })
-                .collect(),
+    pub(crate) fn model_catalog_reader(&self) -> ModelCatalogReader {
+        ModelCatalogReader {
+            catalog: self.model_catalog_handle(),
+            context: self.lifecycle_context(),
         }
     }
 
-    pub(crate) fn bind_model_selector(&mut self, selector: Arc<ModelSelector>) {
-        self.model_selector = Some(selector);
-    }
-
-    pub(crate) fn model_selector(&self) -> Option<&ModelSelector> {
-        self.model_selector.as_deref()
+    pub(crate) fn model_selector(&self) -> Option<cordis_rs::ServiceRef<ModelSelector>> {
+        self.lifecycle_context()?.get().ok()
     }
 
     fn registered_turn_admission(&self) -> Option<Arc<SqliteTurnAdmissionService>> {
@@ -681,7 +686,21 @@ impl ServerState {
         headers: &HeaderMap,
         scope: TokenScope,
     ) -> Option<RequestIdentity> {
-        if self.auth_token.is_none() && self.devices.is_none() {
+        Self::identify_with_credentials(
+            self.auth_token.as_deref(),
+            self.devices.as_ref(),
+            headers,
+            scope,
+        )
+    }
+
+    pub(crate) fn identify_with_credentials(
+        auth_token: Option<&str>,
+        devices: Option<&DeviceCredentials>,
+        headers: &HeaderMap,
+        scope: TokenScope,
+    ) -> Option<RequestIdentity> {
+        if auth_token.is_none() && devices.is_none() {
             return Some(RequestIdentity::Launcher);
         }
         let mut authorization = headers.get_all(axum::http::header::AUTHORIZATION).iter();
@@ -693,12 +712,12 @@ impl ServerState {
         if authorization.next().is_some() || token.is_empty() {
             return None;
         }
-        if self.auth_token.as_ref().is_some_and(|expected| {
+        if auth_token.is_some_and(|expected| {
             bool::from(Sha256::digest(token).ct_eq(&Sha256::digest(expected)))
         }) {
             return Some(RequestIdentity::Launcher);
         }
-        let principal = self.devices.as_ref()?.authenticate(token, scope).ok()??;
+        let principal = devices?.authenticate(token, scope).ok()??;
         // Bootstrap 令牌持有 Read/Write 仅用于委托校验，绝不直接访问任何普通传输。
         if scope != TokenScope::Bootstrap && principal.scopes.contains(&TokenScope::Bootstrap) {
             return None;

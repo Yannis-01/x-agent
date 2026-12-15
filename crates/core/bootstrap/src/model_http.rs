@@ -9,7 +9,7 @@ use crate::{
     device_credentials::TokenScope,
     model_scope::{
         CatalogScopeResolution, ModelScopeError, authorize_desktop_catalog_scope,
-        authorize_model_catalog_scope, launcher_catalog_scope,
+        authorize_model_scope, launcher_catalog_scope,
     },
 };
 use axum::{
@@ -60,16 +60,6 @@ impl ServerState {
         authorize_catalog_query(self, headers, query, true)
             .await
             .map_err(IntoResponse::into_response)
-    }
-
-    /// Resolves the catalog scope for the plugin's authenticated caller.
-    pub(crate) async fn resolve_plugin_catalog_scope(
-        &self,
-        caller: CatalogCaller<'_>,
-        query: &ModelCatalogQuery,
-        is_v2: bool,
-    ) -> Result<CatalogAuthorization, ModelHttpError> {
-        resolve_catalog_scope(self.clone(), caller, query, is_v2).await
     }
 }
 
@@ -130,7 +120,7 @@ async fn authorize_catalog_query(
         Err(_) => return Err(ModelHttpError::Unavailable),
     };
     let authorization = resolve_catalog_scope(
-        state.clone(),
+        state.into(),
         CatalogCaller {
             owner: owner.as_deref(),
             launcher,
@@ -149,8 +139,8 @@ async fn authorize_catalog_query(
     })
 }
 
-async fn resolve_catalog_scope(
-    state: ServerState,
+pub(crate) async fn resolve_catalog_scope(
+    inputs: crate::model_scope::ModelScopeInputs,
     caller: CatalogCaller<'_>,
     query: &ModelCatalogQuery,
     is_v2: bool,
@@ -158,13 +148,13 @@ async fn resolve_catalog_scope(
     let owner = caller.owner.map(str::to_owned);
     let query = query.clone();
     let desktop =
-        is_v2 && ((state.auth_token.is_some() && caller.launcher) || caller.native_resident);
-    let resolution_state = state.clone();
+        is_v2 && ((inputs.has_launcher_token && caller.launcher) || caller.native_resident);
+    let resolution_inputs = inputs.clone();
     let resolved = tokio::task::spawn_blocking(move || {
         if desktop
             && query.workspace.is_none()
             && let Some(directory) = query.directory.as_deref()
-            && let Some(bin) = resolution_state.desktop_install_bin.as_deref()
+            && let Some(bin) = resolution_inputs.desktop_install_bin.as_deref()
             && let Some(canonical) = bin.to_str()
             && FsPath::new(directory).is_absolute()
             && FsPath::new(directory)
@@ -172,7 +162,7 @@ async fn resolve_catalog_scope(
                 .is_ok_and(|path| path == bin)
         {
             let scope = authorize_desktop_catalog_scope(
-                &resolution_state,
+                &resolution_inputs,
                 owner.as_deref(),
                 directory,
                 canonical,
@@ -180,15 +170,15 @@ async fn resolve_catalog_scope(
             return Ok((CatalogScopeResolution::Resolved(scope), true));
         }
         let scope = if is_v2
-            && resolution_state.auth_token.is_some()
+            && resolution_inputs.has_launcher_token
             && caller.launcher
             && query.workspace.is_none()
             && let Some(directory) = query.directory.as_deref()
         {
-            launcher_catalog_scope(&resolution_state, directory)
+            launcher_catalog_scope(&resolution_inputs, directory)
         } else {
-            authorize_model_catalog_scope(
-                &resolution_state,
+            authorize_model_scope(
+                &resolution_inputs,
                 owner.as_deref(),
                 query.workspace.as_deref(),
                 query.directory.as_deref(),
@@ -203,7 +193,7 @@ async fn resolve_catalog_scope(
         Ok(Err(error)) => return Err(error),
         Err(_) => return Err(ModelHttpError::Unavailable),
     };
-    let scope = resolution.resolve(&state).await?;
+    let scope = resolution.resolve(&inputs).await?;
     Ok(CatalogAuthorization {
         scope,
         desktop_default: desktop,
@@ -335,15 +325,22 @@ impl IntoResponse for ModelHttpError {
 
 /// Resolve the project model settings for a transcript-backed session.
 pub(crate) fn transcript_model_routes(
-    state: &ServerState,
+    inputs: &crate::model_scope::ModelScopeInputs,
     session_id: &SessionId,
     owner: Option<&str>,
 ) -> Result<Option<ModelRouteScope>, ModelSelectionError> {
-    if state.model_settings_loader.is_none() {
+    let configured = match crate::model_scope::project_settings_service(inputs.context.clone())? {
+        Some(service) => service
+            .call(|models, _| models.has_project_settings_loader())
+            .map_err(|_| ModelSelectionError::Unavailable)?,
+        None => false,
+    };
+    if !configured {
         return Ok(owner.map(|owner| ModelRouteScope::new(owner, None)));
     }
-    let sessions = state
-        .lifecycle_context()
+    let sessions = inputs
+        .context
+        .as_ref()
         .ok_or(ModelSelectionError::Unavailable)?
         .get::<SessionService>()
         .map_err(|_| ModelSelectionError::Unavailable)?;
@@ -366,7 +363,7 @@ pub(crate) fn transcript_model_routes(
         Err(_) => return Err(ModelSelectionError::Unavailable),
     };
     crate::model_scope::transcript_routes(
-        &state,
+        inputs,
         owner,
         workspace.as_ref().map(|id| id.as_str()),
         root.as_deref().and_then(FsPath::to_str),

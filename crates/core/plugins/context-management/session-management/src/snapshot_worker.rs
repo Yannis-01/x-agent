@@ -25,7 +25,7 @@ pub fn spawn_snapshot_worker(
     tokio::spawn(async move {
         let mut retry = tokio::time::interval(Duration::from_secs(2));
         retry.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        while !*stop.borrow() {
+        while !stopped(&stop) {
             tokio::select! {
                 biased;
                 _ = stop.changed() => break,
@@ -50,13 +50,17 @@ pub fn spawn_snapshot_worker(
     })
 }
 
+fn stopped(stop: &watch::Receiver<bool>) -> bool {
+    *stop.borrow() || stop.has_changed().is_err()
+}
+
 fn check_pending(
     store: &dyn SnapshotCapture,
     stop: &watch::Receiver<bool>,
     report_completion: fn(bool, Duration),
 ) {
     let mut after = String::new();
-    while !*stop.borrow() {
+    while !stopped(stop) {
         let sessions = match store.pending_sessions(&after) {
             Ok(sessions) if sessions.is_empty() => return,
             Ok(sessions) => sessions,
@@ -66,7 +70,7 @@ fn check_pending(
             }
         };
         for session in sessions {
-            if *stop.borrow() {
+            if stopped(stop) {
                 return;
             }
             let began = Instant::now();

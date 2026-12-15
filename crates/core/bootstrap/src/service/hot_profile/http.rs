@@ -7,11 +7,10 @@ use crate::{
     write_json::WriteJson,
 };
 use axum::{
-    Extension, Json, Router,
+    Extension, Json,
     extract::{DefaultBodyLimit, Path},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
 };
 use serde::Deserialize;
 
@@ -28,10 +27,13 @@ struct Input {
     confirmation_token: Option<String>,
 }
 
-pub(in crate::service) fn routes() -> Router {
-    Router::new()
-        .route(BASE, get(read))
-        .route("/api/v1/admin/profile/{action}", post(change))
+pub(in crate::service) fn routes() -> agent_plugin_http::HostRoutes {
+    agent_plugin_http::HostRoutes::new()
+        .route(BASE, agent_plugin_http::HostMethod::get(read))
+        .route(
+            "/api/v1/admin/profile/{action}",
+            agent_plugin_http::HostMethod::post(change),
+        )
         .layer(DefaultBodyLimit::max(MAX_YAML * 2))
 }
 
