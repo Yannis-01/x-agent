@@ -806,3 +806,104 @@ async fn a_settled_resume_is_no_longer_a_recovery_candidate() {
         "a resume-induced failure is not auto-retried"
     );
 }
+
+#[tokio::test]
+async fn a_completed_record_can_be_continued_by_a_delivery() {
+    let rig = rig();
+    insert(
+        &rig.layer,
+        "agent-1",
+        "parent",
+        SubagentStatus::Completed,
+        None,
+        Some("done"),
+        Some(Utc::now()),
+    );
+
+    let delivered = rig
+        .layer
+        .deliver(
+            &SessionId::from("parent"),
+            &AgentId::from("agent-1"),
+            "one more pass",
+        )
+        .await
+        .expect("a finished subagent accepts another round");
+
+    assert_eq!(delivered.status, SubagentStatus::Running);
+    assert!(!delivered.queued, "a finished record starts a new round");
+    assert!(!delivered.submission_id.is_empty());
+    // 投递只看受理：它不等待这一轮的终态，因此后台监控台账仍是唯一的结算方。
+    assert_eq!(
+        rig.runtime.wait_calls(),
+        0,
+        "delivery never waits for the run"
+    );
+    let record = rig
+        .layer
+        .gate
+        .record(&AgentId::from("agent-1"))
+        .expect("a record");
+    assert_eq!(record.status, SubagentStatus::Running);
+    assert!(
+        record.terminal_at.is_none(),
+        "a new round clears the terminal time"
+    );
+}
+
+#[tokio::test]
+async fn delivering_to_a_pending_record_is_refused() {
+    let rig = rig();
+    insert(
+        &rig.layer,
+        "agent-1",
+        "parent",
+        SubagentStatus::Pending,
+        None,
+        None,
+        None,
+    );
+
+    let error = rig
+        .layer
+        .deliver(
+            &SessionId::from("parent"),
+            &AgentId::from("agent-1"),
+            "hello",
+        )
+        .await
+        .expect_err("a pending record has no run to queue onto");
+    assert_eq!(error.code(), "internal");
+    assert!(rig.runtime.requests().is_empty());
+    assert!(rig.session.opened_sessions().is_empty());
+}
+
+#[tokio::test]
+async fn resuming_a_completed_record_starts_a_new_round() {
+    let rig = rig();
+    insert(
+        &rig.layer,
+        "agent-1",
+        "parent",
+        SubagentStatus::Completed,
+        None,
+        Some("done"),
+        Some(Utc::now()),
+    );
+
+    let resumed = rig
+        .layer
+        .resume_stopped(
+            &SessionId::from("parent"),
+            &AgentId::from("agent-1"),
+            "continue",
+        )
+        .await
+        .expect("a completed record is a settled record");
+    assert_eq!(resumed.status, SubagentStatus::Completed);
+    assert_eq!(
+        rig.runtime.requests().len(),
+        1,
+        "the resume submits one run"
+    );
+}
