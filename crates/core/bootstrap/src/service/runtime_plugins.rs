@@ -574,7 +574,7 @@ pub(super) async fn mount_permissions(
         .is_interactive();
     // 内核 facade 开启时接入内核审批桥：审批请求仍由宿主审批服务登记和答复。
     let kernel_bridge = state.execution_host.agent_kernel_startup
-        .facade_requested()
+        .facade
         .then(|| {
             Arc::new(super::agent_kernel::approval_bridge::ApprovalBridge {
                 data_dir: data_dir.to_path_buf(),
@@ -1084,10 +1084,7 @@ pub(super) async fn mount_agent_runtime(
     state: &mut ServerState,
     data_dir: &Path,
 ) -> io::Result<()> {
-    let startup_runtime = if state.execution_host.agent_kernel_startup.facade_requested() {
-        // PR-9 opt-in：facade 替代 v2 提供同一 AgentRuntimeService 槽（默认路径
-        // 不变，v2 不退役）。本代次不挂载 v2 Runtime 插件，避免同槽双提供方；
-        // 消费方（session-controller/agent-coordination）经同槽无改码消费 kernel。
+    let startup_runtime = if state.execution_host.agent_kernel_startup.facade {
         if state.execution_host.agent_kernel.is_none() {
             // 仅首次装配时创建，重绑模型时继续使用与 ToolPort 相同的登记簿。
             let call_contexts = Arc::new(super::agent_kernel::host_adapter::RunCallContexts::new());
@@ -1132,23 +1129,7 @@ pub(super) async fn mount_agent_runtime(
         // facade 由内核自己的运行记录恢复，不能把 v2 认领当成新输入。
         None
     } else {
-        let service = mount_v2(runtime, data_dir, tool_runtime).await?;
-        // PR-6：开关开启时并行装配 AgentKernel 代次（不切流，v2 仍是唯一权威）。
-        // 已在册时跳过：模型服务重新发布只会按代次重启内核，不重复挂载。
-        if state.execution_host.agent_kernel_startup.enabled
-            && state.execution_host.agent_kernel.is_none()
-        {
-            let assembly = super::agent_kernel::minimal_assembly(data_dir)?;
-            let activation = super::agent_kernel::mount(
-                runtime,
-                state.capability_gateway.clone(),
-                data_dir,
-                assembly,
-            )
-            .await?;
-            state.execution_host.agent_kernel = Some(activation);
-        }
-        Some(service)
+        Some(mount_v2(runtime, data_dir, tool_runtime).await?)
     };
     // 权限插件发布 session-controller 与 agent-coordination 的可选依赖，必须先于二者挂载。
     mount_permissions(runtime, state, data_dir).await?;
@@ -1175,7 +1156,7 @@ pub(super) async fn mount_agent_runtime(
     // 缺口②：协同工具（Agent/TeamCreate/TeamDelete/SendMessage）在 mount_agent_coordination
     // 注册，晚于 real_assembly 冻结内核固定目录。facade 模式下注册完成后以新代次重冻
     // 目录与绑定事实，把协同工具纳入内核固定 Run 目录（prepare_and_gate 不再拒绝）。
-    if state.execution_host.agent_kernel_startup.facade_requested()
+    if state.execution_host.agent_kernel_startup.facade
         && state.execution_host.agent_kernel.is_some()
         && let Some(tools) = tool_runtime
     {
@@ -1195,7 +1176,7 @@ pub(super) fn pending_agent_recovery(
     let Some(journal) = state.host.execution_recovery.clone() else {
         return Ok(None);
     };
-    let facade = state.execution_host.agent_kernel_startup.facade_requested();
+    let facade = state.execution_host.agent_kernel_startup.facade;
     let Some(service) = state.agent_runtime() else {
         return Ok(None);
     };

@@ -171,7 +171,7 @@ async fn stop_server(
         .expect("serve");
 }
 
-/// 默认配置（enabled=false，facade=false）：v2 仍发布并受理。
+/// 默认配置（facade=false）：v2 仍发布并受理。
 #[tokio::test]
 async fn sdv_optin_default_publishes_v2() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -199,48 +199,15 @@ async fn sdv_optin_default_publishes_v2() {
     stop_server(stop, server).await;
 }
 
-/// PR-6 并行装配（enabled=true，facade=false）：v2 仍是同槽权威，不切流。
-#[tokio::test]
-async fn sdv_optin_parallel_kernel_keeps_v2_slot() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let startup = AgentKernelStartup {
-        enabled: true,
-        facade: false,
-    };
-    let (address, stop, mut server) = start_server(dir.path(), startup).await;
-    wait_ready(address, &mut server).await;
-    create_session(address, "22222222-3333-4444-5555-666666666666", dir.path()).await;
-    let (status, body) = http_raw(
-        address,
-        post(
-            address,
-            "/api/v2/session/22222222-3333-4444-5555-666666666666/prompt_async",
-            &prompt_body("hello"),
-        ),
-    )
-    .await
-    .expect("prompt response");
-    assert_eq!(status, 202, "body: {}", String::from_utf8_lossy(&body));
-    let receipt: serde_json::Value = serde_json::from_slice(&body).expect("receipt json");
-    let prompt_id = receipt["prompt_id"].as_str().expect("prompt id");
-    assert!(
-        prompt_id.contains("-i1-r1"),
-        "parallel kernel must not take the slot: {prompt_id}"
-    );
-    stop_server(stop, server).await;
-}
-
-/// opt-in facade（enabled=true，facade=true）：同槽替代 v2，消费方无改码；
+/// opt-in facade（facade=true）：同槽替代 v2，消费方无改码；
 /// 公开协议形状不变（回执字段集、状态映射、中止裸布尔）。
 #[tokio::test]
 async fn sdv_optin_facade_replaces_same_slot() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let startup = AgentKernelStartup {
-        enabled: true,
-        facade: true,
-    };
+    let startup = AgentKernelStartup { facade: true };
     let (address, stop, mut server) = start_server(dir.path(), startup).await;
     wait_ready(address, &mut server).await;
+    create_session(address, "33333333-4444-5555-6666-777777777777", dir.path()).await;
     let (status, body) = http_raw(
         address,
         post(
@@ -251,7 +218,7 @@ async fn sdv_optin_facade_replaces_same_slot() {
     )
     .await
     .expect("prompt response");
-    assert_eq!(status, 202);
+    assert_eq!(status, 202, "body: {}", String::from_utf8_lossy(&body));
     let receipt: serde_json::Value = serde_json::from_slice(&body).expect("receipt json");
     let prompt_id = receipt["prompt_id"].as_str().expect("prompt id");
     assert!(

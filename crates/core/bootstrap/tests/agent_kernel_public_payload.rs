@@ -3,7 +3,7 @@
 //! 两层证据：
 //! 1. 公开 DTO 的规范 JSON 字节黄金值（session-controller 的受理回执、状态映射、
 //!    中止布尔与错误响应按现有构造方式序列化，逐字节钉死）。
-//! 2. 真实服务端到端：AgentKernel 并行装配开启／关闭两种代次下，同一批公开请求
+//! 2. 真实服务端到端：AgentKernel 和旧执行器下，同一批公开请求
 //!    的状态码与响应体字节完全一致（kernel 代次不改变公开协议）。
 //!
 //! SSE 公开载荷由 PR-5 发布协调器回归覆盖（本 PR 未改动发布链路）。
@@ -147,10 +147,7 @@ async fn start_server(
         "127.0.0.1:0".parse().expect("addr"),
         AUTH,
         &Profile::default(),
-        AgentKernelStartup {
-            enabled,
-            facade: false,
-        },
+        AgentKernelStartup { facade: enabled },
     )
     .await
     .expect("open service");

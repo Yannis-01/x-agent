@@ -55,10 +55,7 @@ async fn open_with_retry(directory: &std::path::Path) -> LocalService {
             "127.0.0.1:0".parse().expect("addr"),
             AUTH,
             &Profile::default(),
-            AgentKernelStartup {
-                enabled: true,
-                facade: true,
-            },
+            AgentKernelStartup { facade: true },
         )
         .await
         {
@@ -874,10 +871,7 @@ async fn start_gated(
         "127.0.0.1:0".parse().expect("addr"),
         AUTH,
         &Profile::default(),
-        AgentKernelStartup {
-            enabled: true,
-            facade: true,
-        },
+        AgentKernelStartup { facade: true },
     )
     .await
     .expect("open service");
@@ -1011,7 +1005,7 @@ async fn reopen_run(
 fn transcript_file(directory: &std::path::Path, session: &str) -> std::path::PathBuf {
     std::fs::read_dir(directory.join(".cac").join("projects"))
         .expect("projects directory")
-        .map(|entry| entry.unwrap().path().join(format!("{session}.jsonl")))
+        .map(|entry| entry.unwrap().path().join(format!("{session}.v2.jsonl")))
         .find(|path| path.is_file())
         .expect("session transcript")
 }
@@ -1668,10 +1662,7 @@ async fn start_history_aware(directory: &std::path::Path, tools: Vec<ToolDefinit
         "127.0.0.1:0".parse().expect("addr"),
         AUTH,
         &Profile::default(),
-        AgentKernelStartup {
-            enabled: true,
-            facade: true,
-        },
+        AgentKernelStartup { facade: true },
     )
     .await
     .expect("open service");

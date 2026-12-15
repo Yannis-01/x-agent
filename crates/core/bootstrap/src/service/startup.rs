@@ -87,7 +87,7 @@ pub(crate) struct TrustedStartupPlugins {
     pub(super) declarative_hooks: Option<CodeAgentHooksConfig>,
     /// 本次进程的启动方式，在任何业务插件挂载之前发布；只有一次性的 CLI 运行是非交互式。
     pub(super) launch: core_runtime_services::LaunchMode,
-    /// AgentKernel 并行装配开关（默认关闭）。开启后内核代次并行 active，不切流。
+    /// 当前服务实例的 AgentKernel 执行选项。
     pub(super) agent_kernel: super::AgentKernelStartup,
     pub(super) mounts: Vec<HostMountEntry>,
     /// 本进程显式选择的 inspector 端口；`None` 表示不启动 inspector。
@@ -266,8 +266,7 @@ impl LocalService {
         Self::open_with_assembly(data_dir, addr, bearer, profile, HostAssembly::default()).await
     }
 
-    /// 受信任启动器开启 AgentKernel 并行装配（默认关闭）。开启后内核代次
-    /// 并行 active，但 v2 仍是唯一权威：不切流、不驱动公开执行、不改公开协议。
+    /// 用受信任启动器选择的执行器打开服务实例。
     pub async fn open_with_agent_kernel(
         data_dir: &Path,
         addr: SocketAddr,
