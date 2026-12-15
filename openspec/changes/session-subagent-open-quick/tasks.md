@@ -43,9 +43,9 @@
 
 - [x] 4.1 Write tests：`tests/codeagent_session.rs` 覆盖 `open_session(child, Some(parent))` 恢复消息与
   `parent_id`、`open_session(child, Some(other))` 为 `NotFound`、`open_session(child, None)` 仍可读。
-- [x] 4.2 Write tests：`apps/server/tests/session_subagent_transcript.rs` 新增消息端点黑盒用例。
+- [x] 4.2 Write tests：`apps/server/tests/integration/session_subagent_transcript.rs` 新增消息端点黑盒用例。
 - [x] 4.3 Verify：`cargo test -p codeagent-plugin-session-management`（770 + 全部目标）、
-  `cargo test -p codeagent-core --test session_subagent_transcript`（3 个黑盒用例）、
+  `cargo test -p codeagent-core --test integration session_subagent_transcript::`（3 个黑盒用例）、
   `cargo test -p codeagent-plugin-agent-coordination -p codeagent-plugin-session-controller` 全绿。
 
 ## 5. 验证与收尾
@@ -70,7 +70,7 @@
   `cargo test -p core-wire` 全绿（含新增 `session_messages_query_accepts_the_parent_assertion`）。
   提交 `f6584c2`，PR CodeAgentContracts !90。
 - 本仓：`cargo test -p codeagent-plugin-session-management` 770 个单测 + 全部集成/黑盒目标全绿；
-  `cargo test -p codeagent-core --test session_subagent_transcript` 3 个黑盒用例全绿。
+  `cargo test -p codeagent-core --test integration session_subagent_transcript::` 3 个黑盒用例全绿。
 - 已知既存失败（与本变更无关，HEAD 上同样失败）：`codeagent-sdk` 的 `test "contract"` / `test "runtime"`
   与 `codeagent-core` 的 `test "rust_sdk"`——`GlobalEvent` 无 `directory` 字段、`codeagent_sdk::v2::Client`
   无 `call` 方法；`codeagent-plugin-session-management` 的 `session_meta_cwd` / `session_statusline`

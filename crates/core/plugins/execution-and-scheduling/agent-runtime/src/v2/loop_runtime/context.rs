@@ -63,10 +63,8 @@ pub(super) struct LoopControl {
     pub(super) cancellation: core_contracts::CancellationToken,
 }
 
-/// Loop 内部管理数据：事件作用域、结算进度和生成报告所需的来源。
+/// Loop 内部管理数据：结算进度和生成报告所需的来源。
 pub(super) struct LoopInternal {
-    /// 本次 Run 的会话级、公开和当前轮事件作用域。
-    pub(super) events: EventContext,
     /// 取消后结算写入的进度。
     pub(super) settlement: SettlementState,
     /// 本次运行的输入写入会话后得到的消息标识（会话消息的 `uuid`）；输入没有写入时为空。
@@ -75,16 +73,6 @@ pub(super) struct LoopInternal {
     pub(super) first_message_id: Option<String>,
     /// 最近一个已结算轮次的助手文字回复；该轮没有文字回复时为空。
     pub(super) last_reply: Option<String>,
-}
-
-/// Loop 持有的事件作用域集合。
-pub(super) struct EventContext {
-    /// 本次 Run 的会话级事件作用域；没有宿主事件上下文时为空。每轮开始时由它派生本轮作用域。
-    pub(super) session_scope: Option<core_runtime_services::event_scopes::EventScopeBinding>,
-    /// 当前轮的事件作用域，由会话作用域派生；本轮的公开事件继承它发布。
-    pub(super) public_scope: Option<core_runtime_services::event_scopes::EventScopeBinding>,
-    /// 当前轮作用域的租约；开启下一轮时被替换，随之关闭上一轮的作用域。
-    pub(super) turn_scope: Option<super::public_events::ScopeLease>,
 }
 
 /// 中止后的结算写入进度。
@@ -120,11 +108,6 @@ impl LoopContext {
                 cancellation,
             },
             internal: LoopInternal {
-                events: EventContext {
-                    session_scope: None,
-                    public_scope: None,
-                    turn_scope: None,
-                },
                 settlement: SettlementState {
                     deadline: None,
                     interruption_notice_written: false,
@@ -392,15 +375,6 @@ impl LoopContext {
             },
             ..Default::default()
         });
-        if let Some(session) = &self.internal.events.session_scope {
-            let scope = session.turn(
-                self.turn().summary.turn_id.to_string(),
-                self.input.run_id.to_string(),
-            );
-            self.internal.events.public_scope =
-                Some(scope.agent(self.input.agent_instance_id.to_string()));
-            self.internal.events.turn_scope = Some(super::public_events::ScopeLease(scope));
-        }
     }
 
     /// 归档当前轮的小结。本轮工作区保留到续推裁决记录完毕，由 [Self::release_turn] 释放。

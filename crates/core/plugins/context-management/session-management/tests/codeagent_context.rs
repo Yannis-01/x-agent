@@ -901,6 +901,8 @@ async fn turn_end_publishes_context_usage() {
     assert_eq!(seen[0].output_usage, 3);
     assert_eq!(seen[0].cache_usage, 9);
     assert_eq!(seen[0].estimate_total_usage, 14);
+    // 窗口上限取自计量服务的有效窗口（模型服务不可用时回退计量服务）。
+    assert_eq!(seen[0].context_window, 200_000);
     drop(seen);
     drop(runtime);
 }

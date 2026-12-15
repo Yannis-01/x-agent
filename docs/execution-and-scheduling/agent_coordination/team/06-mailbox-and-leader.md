@@ -77,7 +77,7 @@ sequenceDiagram
 
 7. **`team.inbox.message` 是唯一消息事件**：字段 `team_name` / `recipient_name` / `sender_name` / `message_text` / `timestamp`（全 `String`，`#[serde(deny_unknown_fields)]`）。该事件**没有 `sessionID` 字段**（13 类里多数有、它没有），界面只能按 `team_name` 归属，不能按会话过滤；当前**无发射方**、bootstrap 无 `EventMapping`、SSE 白名单未登记，三点都待补。事件按消息 ID 与档案版本去重，事件缺失时从邮箱重新读取；发布失败只记日志，不阻塞写入。
 
-8. **消息不触发成员启动（除规定的唤醒）**：v2 没有"任意投消息即唤醒成员"的机制。普通汇报在 leader 无运行中工作时才触发唤醒，摘要约 120 字符；发给其他成员的消息、协议类消息、以及 leader 正在执行时的来信都不唤醒，后者留待下一轮且不得丢失。向可恢复的异步代理发送时交给 Subagent 的续接入口校验归属（`Subagent::resume_stopped` → `Queued | Resumed`）。
+8. **消息不触发成员启动（除规定的唤醒）**：v2 没有"任意投消息即唤醒成员"的机制。普通汇报在 leader 无运行中工作时才触发唤醒，摘要约 120 字符；发给其他成员的消息、协议类消息、以及 leader 正在执行时的来信都不唤醒，后者留待下一轮且不得丢失。向可恢复的异步代理（子代理）发送时走 `Subagent::send_message` 的路由：运行中的记录排队到下一轮（`queued = true`），已收场的记录开新一轮（`SubagentRecovery::deliver`，受理即返回）；`Pending` 的记录固定拒绝。
 
 9. **通信不越团队边界**：单会话至多一支队伍（F-TC-02），路径中的 `<team>` 是硬边界；不存在跨团队通信，`sender` 必须是在册成员或 `"user"`（REST 的 `senderName` 缺省值）。共享工作清单按 team ID 独立存储，清单数字 ID 与运行时 Task ID 只能通过显式关联字段互查。
 

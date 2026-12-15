@@ -19,7 +19,8 @@ pub(super) fn catalog_for(
             catalog.register(*event_type, mapping.visibility())?;
         }
     }
-    // 模型增量、工具进度与文件变更由运行时投影直接写入，不经业务映射，需在此显式登记。
+    // 模型分片由总线在接收侧监听类型化领域事件写入；工具进度与文件变更仍由运行时
+    // 投影直接写入。两者都不经业务映射，需在此显式登记。
     for event_type in [
         "message.part.delta",
         "message.part.updated",

@@ -4,7 +4,7 @@ use agent_runtime_contracts::execution_and_scheduling::{
     AgentError, AgentOptions, Prompt, RunAgentRequest,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
-use codeagent_compatibility_sidecar_manager::{
+use codeagent_compatibility_plugin_host_manager::{
     ServiceCall, ServiceErrorBody, SidecarServiceRouter,
 };
 use context_management_contracts::SessionId;

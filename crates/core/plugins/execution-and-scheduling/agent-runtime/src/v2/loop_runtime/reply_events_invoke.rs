@@ -35,9 +35,6 @@ pub(super) struct ReplyModel {
 /// 一次 Run 内的模型回复事件发布器：认定助手消息，按内容块发布事件，并在尝试结束时收尾。
 pub(super) struct ReplyEventEmitter<'a> {
     plugin_ctx: &'a PluginRunContext,
-    // 保留真实执行来源，宿主投影不重新建立业务 Scope。
-    public_scope: Option<core_runtime_services::event_scopes::EventScopeBinding>,
-    cancellation: core_contracts::CancellationToken,
     session_id: SessionId,
     run_id: RunId,
     turn_id: TurnId,
@@ -70,13 +67,9 @@ impl<'a> ReplyEventEmitter<'a> {
         run_id: RunId,
         turn_id: TurnId,
         model: ReplyModel,
-        public_scope: Option<core_runtime_services::event_scopes::EventScopeBinding>,
-        cancellation: core_contracts::CancellationToken,
     ) -> Self {
         Self {
             plugin_ctx,
-            public_scope,
-            cancellation,
             session_id,
             run_id,
             turn_id,
@@ -308,22 +301,20 @@ impl<'a> ReplyEventEmitter<'a> {
                 content,
             },
         };
-        let emitted = self.plugin_ctx.emit::<ev::LlmBlockReceivedEvent>(envelope(
+        // 公开内容块由总线在接收侧监听同一事件并落盘，发布方不等待持久化结果。
+        let event = envelope(
             ev::LlmBlockReceivedEvent::NAME,
             self.session_id.to_string(),
-            payload.clone(),
-        ));
-        // 内部事件照常广播；公开事件沿原 Scope 同步确认，失败会取消当前运行。
-        super::public_events::publish(
-            self.public_scope.as_ref(),
-            &self.cancellation,
-            self.plugin_ctx,
-            core_runtime_services::runtime_public_events::RuntimePublicEvent::Block(payload),
-        );
+            payload,
+        )
+        .with_visibility(ev::LlmBlockReceivedEvent::VISIBILITY);
+        let emitted = self.plugin_ctx.emit::<ev::LlmBlockReceivedEvent>(event);
         LoopEngine::report_emit_failure("loop.llm_block_received", emitted);
     }
 
     /// 发布一个小块；`field` 说明它属于内容块的哪一部分。
+    ///
+    /// 公开分片由总线在接收侧监听同一事件并落盘，发布方不等待持久化结果。
     fn emit_chunk(&self, block_index: u32, field: ev::LlmChunkField, chunk: &str) {
         let payload = ev::LlmChunkReceived {
             session_id: self.session_id.clone(),
@@ -335,18 +326,13 @@ impl<'a> ReplyEventEmitter<'a> {
             chunk: chunk.to_owned(),
             display_delta: None,
         };
-        let emitted = self.plugin_ctx.emit::<ev::LlmChunkReceivedEvent>(envelope(
+        let event = envelope(
             ev::LlmChunkReceivedEvent::NAME,
             self.session_id.to_string(),
-            payload.clone(),
-        ));
-        // 内部事件照常广播；公开事件沿原 Scope 同步确认，失败会取消当前运行。
-        super::public_events::publish(
-            self.public_scope.as_ref(),
-            &self.cancellation,
-            self.plugin_ctx,
-            core_runtime_services::runtime_public_events::RuntimePublicEvent::Chunk(payload),
-        );
+            payload,
+        )
+        .with_visibility(ev::LlmChunkReceivedEvent::VISIBILITY);
+        let emitted = self.plugin_ctx.emit::<ev::LlmChunkReceivedEvent>(event);
         LoopEngine::report_emit_failure("loop.llm_chunk_received", emitted);
     }
 }

@@ -75,9 +75,9 @@ compact-range」。
 | `session-management/src/codeagent/compact_range/guidance.rs` | 系统提示词 guidance 段 |
 | `session-management/src/plugin/codeagent/compact_range.rs` | 适配器：门控、反向注册、事件订阅、退役清理 |
 | `bootstrap/src/service/runtime_plugins.rs` | `mount_context` 挂载 `compact-range` 并传根 tool scope |
-| `session-management/tests/codeagent_compact_range.rs` | 标签 / guidance / 开关的端到端 |
-| `session-management/tests/codeagent_compact_range_tool.rs` | 真实工具运行时里的注册、调用与关闭即不可见 |
-| `session-management/tests/session_compact_range_blackbox.rs` | 真实会话/转录插件栈 + 真实模型请求：恢复、整段压缩、回退、区间压缩后的 msg-N 与上下文 |
+| `session-management/tests/integration/codeagent_compact_range.rs` | 标签 / guidance / 开关的端到端 |
+| `session-management/tests/integration/codeagent_compact_range_tool.rs` | 真实工具运行时里的注册、调用与关闭即不可见 |
+| `session-management/tests/integration/session_compact_range_blackbox.rs` | 真实会话/转录插件栈 + 真实模型请求：恢复、整段压缩、回退、区间压缩后的 msg-N 与上下文 |
 | `session-management/tests/support/real_process.rs` | 真实插件栈的「进程」夹具（boot / restart / run_turn / 请求标签） |
 | `session-management/tests/unit/codeagent/compact_range/` | 配置、引用状态、标签、工具校验与重试 |
 

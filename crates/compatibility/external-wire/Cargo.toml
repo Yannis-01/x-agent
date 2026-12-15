@@ -8,6 +8,16 @@
 
 [ "dependencies" ]
 
+[ "dependencies"."boundary-wire" ]
+"workspace" = true
+
+[ "dependencies"."serde_json" ]
+"version" = "1"
+
+[ "dependencies"."tokio" ]
+"version" = "1"
+"features" = ["io-util"]
+
 [ "dependencies"."prost" ]
 "version" = "0.14.3"
 
@@ -55,7 +65,7 @@
 
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
-"features" = ["macros", "rt", "sync", "time"]
+"features" = ["io-util", "macros", "rt", "rt-multi-thread", "sync", "time"]
 
 [ "dev-dependencies"."tokio-stream" ]
 "version" = "0.1"

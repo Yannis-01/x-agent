@@ -235,10 +235,11 @@ Agent Runtime 不读取审批记录，只监听通知事件：`permission.asked`
 
 | 接口 | 作用 |
 |---|---|
+| `GET /api/v2/session/{sessionID}/working-directory` | 列出该会话当前生效的全部额外工作目录，每项带路径和来源 |
 | `POST /api/v2/session/{sessionID}/working-directory` | 添加一个目录；请求里的 `persist` 为真时写入用户级配置，否则只对该会话生效 |
 | `DELETE /api/v2/session/{sessionID}/working-directory` | 删除一个目录。请求里的 `persist` 不带或为假时只对该会话移除，不改动配置文件；为真时同时把用户级配置里的这个目录从配置文件里移除 |
 
-两个接口都返回更新后的目录列表，每个目录带来源。只对该会话移除一个配置里的目录时，配置文件和其他会话都不受影响，该会话的权限判断也不再使用这个目录。选择持久化删除而目录来自项目级或本地级等只能手工编辑的配置时，删除接口返回 400 并说明来源；目录不存在时返回 404。插件之间的调用使用 `AdditionalDirectoriesService`。
+三个接口都返回目录列表，每个目录带来源；查询返回当前列表，添加和删除返回的是操作后的列表。只对该会话移除一个配置里的目录时，配置文件和其他会话都不受影响，该会话的权限判断也不再使用这个目录。选择持久化删除而目录来自项目级或本地级等只能手工编辑的配置时，删除接口返回 400 并说明来源；目录不存在时返回 404。插件之间的调用使用 `AdditionalDirectoriesService`。
 
 Bash 命令不做目录范围判断，额外工作目录只影响带有目标路径的工具调用。
 
@@ -291,7 +292,7 @@ Read、Write、Edit 自己不检查目录，目标路径是否在允许目录之
 - 会话对象（会话详情、列表、派生和回退的响应）直接读取会话元数据里的 `permission_mode`，字段名由共享契约的 `PERMISSION_MODE_META_NAME` 给出。会话插件因此不依赖权限插件，也不逐行查询。会话刚建立、权限插件还没有写入元数据时，或者值不是契约里的已知模式时，省略这个字段，值只保留在 `metadata` 里。
 - 创建会话的响应向权限插件发布 `SessionPermissionModeQueryService` 查询，经共享契约的 `query_session_permission_mode` 调用；查询会建立会话的权限记录并把模式写入会话元数据。权限插件没有挂载或暂时无法回答时省略这个字段。
 
-会话条目里创建时记录的模式不作为来源，它在切换后不会更新。验证方式是 [tests/session_update_http.rs](../crates/core/bootstrap/tests/session_update_http.rs) 和会话管理插件的 `tests/unit/codeagent/session_view/tests.rs`。
+会话条目里创建时记录的模式不作为来源，它在切换后不会更新。验证方式是 [tests/integration/session_update_http.rs](../crates/core/bootstrap/tests/integration/session_update_http.rs) 和会话管理插件的 `tests/unit/codeagent/session_view/tests.rs`。
 
 ## 创建询问与处理审批
 

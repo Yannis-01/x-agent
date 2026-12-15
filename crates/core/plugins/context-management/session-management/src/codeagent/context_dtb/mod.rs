@@ -17,8 +17,10 @@
 //!
 //! - `TODO(context-dtb): 云端 /function/query 配置层未接线`：需要带 auth/gray headers 的 HTTP
 //!   客户端与内存级缓存，当前层链是 settings.json → 本地 `~/.cac.json` → 默认值。
-//! - `TODO(observability): 事件总线 emit 未接线`；`dtb.session_start` / `dtb.checkpoint` 以
-//!   `tracing` 结构化字段落地（当前选定方案，见 [`TracingDtbTelemetry`]）。
+//! - NOTE(context-dtb-telemetry)：事件总线 emit 不再等待——团队已定可观测统一由 `tracing` 承载，
+//!   `dtb.session_start` / `dtb.checkpoint` 以 `tracing` 结构化字段落地（见
+//!   [`TracingDtbTelemetry`]），因此无需动作。若将来事件总线成为唯一遥测出口，回看此处把
+//!   telemetry 实现换成事件发布（调用点不变）。
 
 mod config;
 mod events;

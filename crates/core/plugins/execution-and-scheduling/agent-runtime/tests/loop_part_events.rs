@@ -4,8 +4,8 @@
 #[path = "support/loop_services.rs"]
 mod loop_services;
 
-#[path = "loop_part_events/scoped.rs"]
-mod scoped;
+#[path = "loop_part_events/public_envelopes.rs"]
+mod public_envelopes;
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{

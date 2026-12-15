@@ -345,5 +345,17 @@ pub fn api_error(error: &GoalError) -> ApiError {
             ApiErrorCode::ServerError,
             "the goal is saved, but the runtime did not accept the request to start a run",
         ),
+        GoalError::Submit(SubmitError::ContextUnavailable) => goal_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ApiErrorCode::ServiceUnavailable,
+            "the goal is saved, but the session message service is unavailable; no run was \\
+             started",
+        ),
+        GoalError::Submit(SubmitError::ContextWrite) => goal_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ApiErrorCode::ServerError,
+            "the goal is saved, but its context attachment could not be written; no run was \\
+             started",
+        ),
     }
 }
