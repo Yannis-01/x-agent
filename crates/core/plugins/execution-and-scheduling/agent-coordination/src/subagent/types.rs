@@ -2,7 +2,7 @@
 //!
 //! 三者都是进程内状态；派发记录另有一份跨重启落盘副本
 //! （`{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json`，见
-//! [`crate::subagent::ledger_store`]），终态写盘后记录会从内存删除，读取/候选/续命按需回读。
+//! [`crate::subagent::result::ledger`]），终态写盘后记录会从内存删除，读取/候选/续命按需回读。
 //! 内存里的计划是完整的；落盘副本不保存 `system_prompt` / `task_prompt`，读回的是部分计划。
 //!
 //! 记录与计划的边界：派发层算完 [`DispatchPlan`] 就交给执行层，执行层不再回查定义目录；
@@ -34,7 +34,7 @@ pub struct DispatchRecord {
     pub status: SubagentStatus,
     /// 终止方是否已经认领这次运行。
     ///
-    /// [`SubagentCoordinator::terminate`] 在 `abort`/`dispose` 之前把它置位；后台监控台账据此把
+    /// [`SubagentCoordinator::terminate`] 在 `abort`/`dispose` 之前把它置位；在途 activation 表据此把
     /// 收场写成 `Terminated`，而不是运行报告里的 `Completed`/`Failed`。置位与“是否已经收场”在
     /// 同一个写锁内完成（`ResultLayer::claim_termination`），因此一条记录不会既被终止方认领、
     /// 又被运行报告结算——这是竞态里唯一的裁决点。
@@ -114,7 +114,7 @@ impl DispatchPlan {
     }
 }
 
-/// 单个父会话的状态：运行计数、子代理记录表。锁外层持有（见 [`crate::subagent::gating`]）。
+/// 单个父会话的状态：运行计数、子代理记录表。锁外层持有（见 [`crate::subagent::dispatch::gate`]）。
 ///
 /// `running` 是门控占用的槽位数，随槽位释放递减；`records` 是台账，终态之后仍保留——
 /// 结果通知、终止与恢复都要读它，所以它不会随计数归零而清空。

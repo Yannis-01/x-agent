@@ -11,10 +11,10 @@
 > （`agent-runtime-events`），bootstrap 已映射。协同插件**不**声明、不发射任何 `task.*`。
 >
 > **`task.progress` 的生产调用方（2026-12-14）**：协同层不驱动子代理的 Loop，因此“每轮调
-> `progress`”由观察运行时事件实现——`subagent/progress.rs::SubagentProgress` 在装配期挂两个全局
+> `progress`”由观察运行时事件实现——`subagent/execution/task/progress.rs::SubagentProgress` 在装配期挂两个全局
 > 监听器：`agent-runtime/loop.tool_call_completed` 记下本轮最近工具，`agent-runtime/loop.stage` 的
 > `TurnEnd` 在本轮调用过工具时调用一次 `TaskRuntimePort::progress`（`round` 每轮加一）。表项由执行层
-> 在 `run_agent` 之前写入、由后台监控台账在收场时删除，因此终态之后的迟到事件不会产生进度。
+> 在 `run_agent` 之前写入、由在途 activation 表在收场时删除，因此终态之后的迟到事件不会产生进度。
 > 三种子代理形态（同步前台、后台、继承型）都跟踪——同步前台由执行层自己在等待返回后删除表项；
 > 团队成员轮次不跟踪（团队口径本轮不上报轮内进度）。
 >
@@ -31,7 +31,7 @@
 | 事件 | 功能说明 | 触发时机 | 不触发 | 实现归属 |
 |---|---|---|---|---|
 | task.started（任务开始） | 任务注册成功后发布，标记任务开始并关联父会话 | 任务注册成功；恢复后重新注册；后台和继承型发布（同步不登记任务，不发布） | 运行中重复注册；注册或前置校验失败 | **Task 插件**发布（`TaskRuntimePort::register` 受理后） |
-| task.progress（任务进度） | 任务运行中发布，汇报工具调用、用量和当前进度 | 完成一次工具调用轮次；产生新的用量或最近工具信息 | 无新工具轮次或进度变化；任务已进入终态 | **Task 插件**发布（执行层每轮调 `TaskRuntimePort::progress`；协同层由 `subagent/progress.rs` 观察 `loop.stage` 的 `TurnEnd` 与 `loop.tool_call_completed` 驱动） |
+| task.progress（任务进度） | 任务运行中发布，汇报工具调用、用量和当前进度 | 完成一次工具调用轮次；产生新的用量或最近工具信息 | 无新工具轮次或进度变化；任务已进入终态 | **Task 插件**发布（执行层每轮调 `TaskRuntimePort::progress`；协同层由 `subagent/execution/task/progress.rs` 观察 `loop.stage` 的 `TurnEnd` 与 `loop.tool_call_completed` 驱动） |
 | task.notification（任务通知） | 任务进入终态后发布，携带摘要和输出位置 | 完成、失败、被终止、回退放弃、恢复后再次进入终态 | 仍在运行；同一任务已发布终态；任务未注册 | **Task 插件**发布（执行层终态调 `TaskRuntimePort::finish`） |
 | task.subagent_idle（子代理空闲） | 所有直接子代理都不再运行时发布 | 最后一个直接子代理完成、失败或终止；运行计数从大于零变为零 | 还有直接子代理在运行；只有未计入后台计数的同步前台子代理 | **Task 插件发布**（并发计数归零时，见 §3.1.6.12）；本模块不发射 |
 | message.part.delta（消息片段增量） | 子代理模型输出文本或思考增量时发布 | 流式返回文本增量或思考增量 | 非流式返回；无文本或思考增量；工具结果整段返回；任务未运行或已终态 | **agent_runtime** 发布（驱动循环中流式输出增量） |

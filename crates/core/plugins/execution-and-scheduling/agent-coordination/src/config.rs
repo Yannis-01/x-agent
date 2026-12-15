@@ -30,7 +30,7 @@ const SYNC_BACKGROUND_HINT_MS: u64 = 2_000;
 /// 工具授权与团队目录由宿主提供：插件不铸造授权，也不猜工作目录，因此两者都是必填字段，而不是
 /// 可从环境推断的缺省值。子代理**元数据**与**派发台账**的落点不在这里：两者都由会话服务回答的
 /// 父会话数据目录决定（`SessionApi::get_session_data_dir`，见
-/// [`crate::subagent::metadata_store`] 与 [`crate::subagent::ledger_store`]）。
+/// [`crate::subagent::result::metadata`] 与 [`crate::subagent::result::ledger`]）。
 pub struct AgentCoordinationConfig {
     /// 宿主铸造的工具授权；插件据此派生 ScopeKey 与 TrustedCaller，不得自造。
     pub tool_authority: Arc<tool_execution_contracts::ToolAuthority>,

@@ -8,7 +8,7 @@
 //! [`apply`](Plugin::apply) 固定按下列顺序执行，任何一步失败都不留下"半个装配"：
 //!
 //! 1. **取上游 `Arc`**：九个必需服务全部解析成功才开始（缺席即失败），可选服务缺席按能力降级。
-//! 2. **造一次代次取消令牌**：团队档案层、消息箱层、成员台账、后台监控台账与关闭协调器共用它；
+//! 2. **造一次代次取消令牌**：团队档案层、消息箱层、成员台账、在途 activation 表与关闭协调器共用它；
 //!    代次退出时 `cancel` 它，在途成员轮次与后台监控随之收场。
 //! 2.1 **装配进度上报表**：`SubagentProgress` 持有"子会话 → 任务句柄"的表，并在本代次挂两个全局
 //!    监听器（工具调用完成、轮次结束），按轮把进度写进任务登记簿。监听器登记失败只记 WARN：
@@ -78,13 +78,14 @@ use tool_execution_contracts::{
 
 use crate::http::{self, HttpServices};
 use crate::ports::TaskJobsRuntime;
+use crate::ports::session_worktree::SessionWorktreeWorkspace;
 use crate::subagent::definition::DefinitionLayer;
-use crate::subagent::gating::DispatchGate;
-use crate::subagent::ledger_store::LedgerStoreLayer;
+use crate::subagent::dispatch::gate::DispatchGate;
+use crate::subagent::result::ledger::LedgerStoreLayer;
 use crate::subagent::{
-    BackgroundExecution, BackgroundLedger, DispatchLayer, ForkExecution, MetadataStoreLayer,
-    RecoveryLayer, ResultLayer, SessionWorktreeWorkspace, SubagentCoordinator, SubagentPorts,
-    SubagentProgress, SubagentResults, SyncExecution,
+    Activations, BackgroundExecution, DispatchLayer, ForkExecution, MetadataStoreLayer,
+    RecoveryLayer, ResultLayer, SubagentCoordinator, SubagentPorts, SubagentProgress,
+    SubagentResults, SyncExecution,
 };
 use crate::team::{
     ArchiveLayer, CoordinatorTeamContext, IdentityLayer, InProcessLocation, LifecycleLayer,
@@ -196,7 +197,7 @@ impl Plugin for AgentCoordinationPlugin {
         // 任何会话动作之前按不可用拒绝，而不是静默退回共享工作目录。
         let session_worktree = optional::<SessionWorktreeService>(&context);
 
-        // 2. 一次代次的取消令牌：团队三层、成员台账、后台监控台账与关闭协调器共用。
+        // 2. 一次代次的取消令牌：团队三层、成员台账、在途 activation 表与关闭协调器共用。
         let signal = core_contracts::CancellationToken::new();
 
         // 准入监听：本层实例的身份由本插件守护，Runtime 只做默认合并。
@@ -213,7 +214,9 @@ impl Plugin for AgentCoordinationPlugin {
         // 子代理进度上报：观察子会话的轮次与工具调用事件，按轮把这些事实翻译成任务登记簿的进度。
         // 监听器登记失败只记一条 WARN：进度是旁路能力，不能因此让整代装配失败。
         let progress = Arc::new(SubagentProgress::new(task_runtime.clone()));
-        if crate::subagent::progress::register(&context, Arc::clone(&progress)).is_err() {
+        if crate::subagent::execution::task::progress::register(&context, Arc::clone(&progress))
+            .is_err()
+        {
             tracing::warn!("the subagent progress listeners could not be registered");
         }
         // 隔离工作副本端口：有会话 worktree 服务就真的建副本，否则用不可用桩——请求隔离的派发
@@ -249,15 +252,10 @@ impl Plugin for AgentCoordinationPlugin {
             ledger_store.clone(),
             metadata_store.clone(),
         ));
-        // 后台监控台账一份：受理后的后台/继承型运行由它等终态并结算；代次退出时在 defer 里
+        // 在途 activation 表一份：受理后的后台/继承型运行由它等终态并结算；代次退出时在 defer 里
         // 取消并 join 它的监控任务。进度上报表与隔离工作副本端口也交给它：监控任务收场时删除
         // 这次运行的表项，并按有无未提交变更收尾工作副本。
-        let background_ledger = Arc::new(BackgroundLedger::new(
-            signal.clone(),
-            task_runtime.clone(),
-            Arc::clone(&progress),
-            Arc::clone(&workspace),
-        ));
+        let activations = Arc::new(Activations::new(signal.clone()));
         let subagent: Arc<dyn Subagent> = Arc::new(SubagentCoordinator::new(SubagentPorts {
             definition: Arc::new(DefinitionLayer::new(
                 catalog.as_ref().clone(),
@@ -278,7 +276,7 @@ impl Plugin for AgentCoordinationPlugin {
                 session.clone(),
                 task_runtime.clone(),
                 results.clone(),
-                background_ledger.clone(),
+                activations.clone(),
                 Arc::clone(&progress),
                 metadata_store.clone(),
                 Arc::clone(&workspace),
@@ -289,7 +287,7 @@ impl Plugin for AgentCoordinationPlugin {
                 session.clone(),
                 task_runtime.clone(),
                 results.clone(),
-                background_ledger.clone(),
+                activations.clone(),
                 Arc::clone(&progress),
                 metadata_store.clone(),
                 Arc::clone(&workspace),
@@ -299,7 +297,7 @@ impl Plugin for AgentCoordinationPlugin {
                 agent_runtime.clone(),
                 session.clone(),
                 results.clone(),
-                background_ledger.clone(),
+                activations.clone(),
                 Arc::clone(&workspace),
             )),
             results,
@@ -507,7 +505,7 @@ impl Plugin for AgentCoordinationPlugin {
         let cleanup_section = section.clone();
         let cleanup_lifecycle = lifecycle;
         let cleanup_ledger = ledger;
-        let cleanup_background = background_ledger;
+        let cleanup_background = activations;
         let cleanup_signal = signal;
         let cleanup_cache = cache;
         let deferred = context.defer(DEFER_LABEL, move || async move {
@@ -531,7 +529,7 @@ impl Plugin for AgentCoordinationPlugin {
                     );
                 }
             }
-            // (c) 代次令牌 → 成员台账 / 后台监控台账 → 各自 drain：取消在途成员轮次与后台监控，
+            // (c) 代次令牌 → 成员台账 / 在途 activation 表 → 各自 drain：取消在途成员轮次与后台监控，
             //     并 join 它们。
             //
             // 这里的 `drain_rounds` 是代次退出的唯一调用点（它关闭共享台账）；成员终止走的是
@@ -543,7 +541,7 @@ impl Plugin for AgentCoordinationPlugin {
                 ledger.cancel_all();
             }
             cleanup_lifecycle.drain_rounds().await;
-            // 后台监控台账与成员台账同一位置、同一套写法：先取消（在途等待各自丢弃），再 join
+            // 在途 activation 表与成员台账同一位置、同一套写法：先取消（在途等待各自丢弃），再 join
             // 全部监控任务。它不取消代次令牌——那是上面这一步的职责。
             cleanup_background.cancel_all();
             cleanup_background.drain().await;
