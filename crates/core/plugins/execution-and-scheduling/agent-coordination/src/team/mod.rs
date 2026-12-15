@@ -69,11 +69,15 @@ pub mod approval;
 pub mod archive;
 pub mod attachments;
 pub mod identity;
+pub mod launch;
+pub mod lease;
 pub mod lifecycle;
 pub mod liveness;
 pub mod location;
 pub mod mailbox;
 pub mod members;
+pub mod mode;
+pub mod probe;
 pub mod recovery;
 pub mod shutdown;
 pub mod types;
@@ -86,11 +90,21 @@ pub use attachments::{
     register, register_mappers, unregister,
 };
 pub use identity::{IdentityLayer, IdentityResolver, cross_check};
+pub use launch::{
+    LaunchFuture, LaunchSpec, LaunchedPane, PaneLauncher, SubprocessPaneLauncher, iterm2_script,
+    shell_quote, tmux_argv, tmux_session_name,
+};
+pub use lease::{LeaseDeath, LeaseReport, MemberLease, OwnerFacts, evaluate_lease};
 pub use lifecycle::{LifecycleLayer, MemberLifecycle, SpawnMember};
 pub use liveness::{LivenessInput, derive_phase, evaluate};
-pub use location::{InProcessLocation, LocationAdapter};
+pub use location::{LocationAdapter, ProbingLocation};
 pub use mailbox::{Mailbox, MailboxLayer, NewMailboxEntry};
 pub use members::{MemberLedger, MemberRound, SettleFuture};
+pub use mode::{DEFAULT_TEAMMATE_MODE, parse_teammate_mode, teammate_mode_name};
+pub use probe::{
+    DegradeReason, HostEnvironment, HostOs, RuntimeProbe, Selection, StaticProbe, backend_name,
+    current_os, select_backend,
+};
 pub use recovery::{OrphanSweeper, RetainReason, RetainedTeam};
 pub use shutdown::{ConvergenceReport, ShutdownCoordinator};
 pub use types::{TeamPaths, TeamSessionState};
@@ -217,6 +231,15 @@ pub struct TeamCoordinator {
     cache: Arc<TeamContextCache>,
     /// 团队名 → 下一个识别色下标；取色时在同一把锁里推进，解散时移除该团队的条目。
     color_index: Mutex<BTreeMap<String, u32>>,
+    /// 团队名 → 本团队的成员运行模式（建队时定稿，派生复用）。
+    modes: Mutex<BTreeMap<String, RuntimeLocation>>,
+    /// 团队名 → 运行位置层看到的会话级状态（当前只有"是否已降级"）。
+    ///
+    /// 降级标记必须**跨调用保留**：派生一次成员就丢一次，会让同一会话反复探测、反复通知。状态由
+    /// 协调器写（运行位置层只读），解散团队时与识别色计数一起移除。识别色轮转的位置仍是
+    /// [`TeamSessionState::color_index`]，那份计数单独存放（[`TeamCoordinator::color_index`]），
+    /// 因为它按团队整体推进而不是按成员读回。
+    location_state: Mutex<BTreeMap<String, TeamSessionState>>,
 }
 
 impl TeamCoordinator {
@@ -237,6 +260,8 @@ impl TeamCoordinator {
             ports,
             cache,
             color_index: Mutex::new(BTreeMap::new()),
+            modes: Mutex::new(BTreeMap::new()),
+            location_state: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -286,6 +311,7 @@ impl TeamCoordinator {
         caller: &CallerIdentity,
         name: &str,
         description: Option<&str>,
+        teammate_mode: Option<RuntimeLocation>,
     ) -> Result<TeamInfo, AgentCoordinationError> {
         let name = name.trim();
         validate_team_name(name)?;
@@ -321,6 +347,14 @@ impl TeamCoordinator {
             members: Vec::new(),
         };
         let stored = self.ports.archive.save(manifest, 0).await?;
+        // 成员运行模式在建队时定稿：派生只读这里，不再重新读配置，会话内因此不会出现前后两次
+        // 派生落到不同后端。缺省值就是设计默认的 `auto`。
+        lock(&self.modes).insert(
+            stored.name.clone(),
+            teammate_mode.unwrap_or(DEFAULT_TEAMMATE_MODE),
+        );
+        // 会话级运行位置状态从建队这一刻开始存在：降级标记跨派生保留，解散时随团队一起丢弃。
+        lock(&self.location_state).insert(stored.name.clone(), TeamSessionState::default());
         // 5. leader 的冻结选项：成员轮次结算后唤醒 leader 的唯一来路（裁决 95）。
         self.supply_leader_options(&stored);
         self.refresh_cache(&caller.session_id).await;
@@ -409,6 +443,9 @@ impl TeamCoordinator {
         self.cache.forget_leader_identity(session_id);
         // 团队已经不在了：识别色计数也没有意义，留着会让同名重建的团队接着上一支的颜色继续轮转。
         lock(&self.color_index).remove(team_name);
+        // 运行位置状态与模式同理：同名重建的团队要重新探测、重新允许一次降级通知。
+        lock(&self.location_state).remove(team_name);
+        lock(&self.modes).remove(team_name);
         Ok(())
     }
 
@@ -467,13 +504,48 @@ impl TeamCoordinator {
         if manifest.members.iter().any(|member| member.name == name) {
             return Err(AgentCoordinationError::MemberExists { member_name: name });
         }
-        // 运行位置：本期只有进程内后端；适配器拒绝显式分屏请求（未来接入分屏时由此分流）。
-        let backend = match self
-            .ports
-            .location
-            .resolve_location(RuntimeLocation::Auto, &TeamSessionState::default())?
+        // 运行位置：按会话级状态（降级标记）与装配期探测快照解析。请求字段还没接入建队入口，
+        // 因此这里按默认模式 `auto` 解析；解析结果与降级原因在此定稿并写回会话状态。
+        let state = lock(&self.location_state)
+            .get(&team_name)
+            .copied()
+            .unwrap_or_default();
+        // 模式在建队时定稿；团队目录由旧版本或恢复路径带出时按默认 `auto` 处理。
+        let requested = lock(&self.modes)
+            .get(&team_name)
+            .copied()
+            .unwrap_or(DEFAULT_TEAMMATE_MODE);
+        let selection = self.ports.location.resolve_location(requested, &state)?;
+        if let Some(reason) = selection.degraded
+            && !state.location_degraded
         {
+            lock(&self.location_state).insert(
+                team_name.clone(),
+                TeamSessionState {
+                    location_degraded: true,
+                    ..state
+                },
+            );
+            tracing::warn!(
+                team_name = %team_name,
+                backend = probe::backend_name(selection.backend),
+                reason = reason.as_str(),
+                "the teammate mode was degraded to in-process"
+            );
+        }
+        let backend = match selection.backend {
             RuntimeBackend::InProcess => TeamBackend::InProcess,
+            // 成员宿主（独立进程 + 控制通道 + 租约）尚未接通：宁可拒绝派生，也不能在档案里
+            // 写 `tmux` 而让进程内生命周期去跑这个成员——那会让名册与真实形态不一致。
+            RuntimeBackend::Tmux | RuntimeBackend::Iterm2 => {
+                return Err(AgentCoordinationError::UnsupportedRuntime {
+                    location: probe::backend_name(selection.backend).to_owned(),
+                    hint: Some(
+                        "this build has no split-pane member host; use in-process teammates"
+                            .to_owned(),
+                    ),
+                });
+            }
         };
         let color = self.take_color(&team_name);
         let now = Utc::now();
@@ -1112,8 +1184,13 @@ impl AgentTeam for TeamCoordinator {
                 session_id: request.session_id.clone(),
                 agent_id: request.leader_agent_id.clone(),
             };
-            self.create_team_as(&caller, &request.name, request.description.as_deref())
-                .await
+            self.create_team_as(
+                &caller,
+                &request.name,
+                request.description.as_deref(),
+                request.teammate_mode,
+            )
+            .await
         })
     }
 
@@ -1261,7 +1338,12 @@ impl AgentTeam for AgentTeamForCaller<'_> {
     ) -> BoxFuture<'a, Result<TeamInfo, AgentCoordinationError>> {
         Box::pin(async move {
             self.coordinator
-                .create_team_as(&self.caller, &request.name, request.description.as_deref())
+                .create_team_as(
+                    &self.caller,
+                    &request.name,
+                    request.description.as_deref(),
+                    request.teammate_mode,
+                )
                 .await
         })
     }

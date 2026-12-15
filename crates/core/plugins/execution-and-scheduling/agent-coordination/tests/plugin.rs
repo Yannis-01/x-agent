@@ -449,6 +449,7 @@ impl PluginHarness {
             description: Some("a parallel refactor team".to_owned()),
             session_id: SessionId::from(LEADER_SESSION),
             leader_agent_id: AgentId::from(LEADER_AGENT),
+            teammate_mode: None,
         }
     }
 

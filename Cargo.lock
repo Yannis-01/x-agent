@@ -969,6 +969,7 @@ dependencies = [
  "serde_json",
  "storage-contracts",
  "subagent-management-contracts",
+ "subprocess-contracts",
  "task-jobs-contracts",
  "tempfile",
  "tokio",

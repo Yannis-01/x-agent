@@ -62,6 +62,7 @@ use context_management_contracts::session::service::{
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use core_runtime_services::http_server::HttpServerService;
+use core_runtime_services::lifecycle::LaunchContextService;
 use fs_contracts::FileSystemService;
 use model_selection_contracts::services::ModelSelector;
 use permission_contracts::{
@@ -88,9 +89,10 @@ use crate::subagent::{
     SubagentResults, SyncExecution,
 };
 use crate::team::{
-    ArchiveLayer, CoordinatorTeamContext, IdentityLayer, InProcessLocation, LifecycleLayer,
-    Mailbox, MailboxLayer, MapperServices, MemberLedger, OrphanSweeper, ShutdownCoordinator,
-    TeamArchive, TeamContextCache, TeamContextSource, TeamCoordinator, TeamPaths, TeamPorts,
+    ArchiveLayer, CoordinatorTeamContext, HostEnvironment, IdentityLayer, LifecycleLayer, Mailbox,
+    MailboxLayer, MapperServices, MemberLedger, OrphanSweeper, ProbingLocation,
+    ShutdownCoordinator, StaticProbe, TeamArchive, TeamContextCache, TeamContextSource,
+    TeamCoordinator, TeamPaths, TeamPorts, current_os,
 };
 use crate::tools::{agent_tool, message_tool, team_tools, tool_source_id};
 
@@ -158,6 +160,7 @@ impl Plugin for AgentCoordinationPlugin {
             .optional::<FeatureFlagSdk>()
             .optional::<ModelSelector>()
             .optional::<SessionWorktreeService>()
+            .optional::<LaunchContextService>()
     }
 
     /// 装配：发布服务槽、注册四个工具、团队名册静态段与七条 REST，并登记一个有序 defer。
@@ -316,6 +319,23 @@ impl Plugin for AgentCoordinationPlugin {
 
         // 4. 团队六层 + 协调器。台账只有一份：生命周期层派生轮次，关闭协调器取消轮次。
         let paths = TeamPaths::new(config.teams_root.clone());
+        // 运行位置探测快照：启动期取一次，运行期不再重读，同一会话的两次派生因此不会落到不同
+        // 后端。成员宿主尚未接通（见 `20-split-pane-backend.md` S2），`host_configured` 固定
+        // `false`：`auto` 落进程内并记下降级原因，显式分屏按“这一版只支持进程内”拒绝。
+        let environment = HostEnvironment {
+            interactive: core_runtime_services::launch_mode(&context).is_interactive(),
+            inside_tmux: crate::env_access::ENVIRONMENT.var("TMUX").is_ok(),
+            // tmux 可执行文件探测要等成员宿主接通后与启动器一并接线；现在探测它没有消费方。
+            tmux_available: false,
+            inside_iterm2: crate::env_access::ENVIRONMENT
+                .var("TERM_PROGRAM")
+                .map(|program| program.eq_ignore_ascii_case("iTerm.app"))
+                .unwrap_or(false),
+            os: current_os(),
+        };
+        let location: Arc<dyn crate::team::LocationAdapter> = Arc::new(ProbingLocation::hostless(
+            Arc::new(StaticProbe(environment)),
+        ));
         let archive: Arc<dyn TeamArchive> =
             Arc::new(ArchiveLayer::new(fs.clone(), paths.clone(), signal.clone()));
         let mailbox: Arc<dyn Mailbox> = Arc::new(MailboxLayer::new(
@@ -371,7 +391,7 @@ impl Plugin for AgentCoordinationPlugin {
                 archive,
                 mailbox,
                 identity,
-                location: Arc::new(InProcessLocation),
+                location,
                 lifecycle: Arc::new(lifecycle.clone()),
                 shutdown,
                 sweeper,
