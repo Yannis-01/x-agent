@@ -133,9 +133,12 @@ pub fn tool_round(text: &str, calls: &[(&str, &str, Value)]) -> Vec<Chunk> {
     chunks
 }
 
+pub type ModelObserver = Arc<dyn Fn(&AdapterCall) + Send + Sync>;
+
 struct ScriptedState {
     rounds: Mutex<VecDeque<Vec<Chunk>>>,
     sends: Arc<AtomicUsize>,
+    observe: Option<ModelObserver>,
 }
 
 /// 脚本化路由绑定：每次准备弹出下一轮脚本，零出站准备。
@@ -215,7 +218,10 @@ struct ScriptedBackend {
 }
 
 impl PreparedCallBackend for ScriptedBackend {
-    fn stream(&self, _input: AdapterCall) -> ChunkStream {
+    fn stream(&self, input: AdapterCall) -> ChunkStream {
+        if let Some(observe) = &self.state.observe {
+            observe(&input);
+        }
         self.state.sends.fetch_add(1, Ordering::SeqCst);
         let round = self
             .round
@@ -273,9 +279,17 @@ impl Plugin for ScriptedModelPortPlugin {
 pub fn scripted_model_port(
     rounds: Vec<Vec<Chunk>>,
 ) -> (Arc<AgentKernelModelPortService>, Arc<AtomicUsize>) {
+    scripted_model_port_observed(rounds, None)
+}
+
+pub fn scripted_model_port_observed(
+    rounds: Vec<Vec<Chunk>>,
+    observe: Option<ModelObserver>,
+) -> (Arc<AgentKernelModelPortService>, Arc<AtomicUsize>) {
     let state = Arc::new(ScriptedState {
         rounds: Mutex::new(rounds.into_iter().collect()),
         sends: Arc::new(AtomicUsize::new(0)),
+        observe,
     });
     let sends = state.sends.clone();
     let binder = Arc::new(ScriptedBinder(state));

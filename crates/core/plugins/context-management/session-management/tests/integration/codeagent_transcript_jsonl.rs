@@ -1335,8 +1335,9 @@ async fn read_events_returns_reachable_view_and_skips_reverted() {
         ),
     ];
     for (input, expected) in inputs {
+        let confirmed = (expected == 1).then(|| "confirmed-assistant".to_owned());
         let receipt = store
-            .append_entry(&session, input_value(&input), None, None)
+            .append_entry(&session, input_value(&input), None, confirmed)
             .await
             .unwrap();
         assert_eq!(receipt.revision, expected);
@@ -1354,6 +1355,19 @@ async fn read_events_returns_reachable_view_and_skips_reverted() {
     assert_eq!(reachable[1].created_at, epoch_ms(3));
     assert!(reachable.iter().all(|record| record.operation_id.is_none()));
 
+    let mut confirmed = ReadParams::default();
+    confirmed.opts.confirmed = Some(context_management_contracts::transcript::ConfirmedRead {
+        revision: 1,
+        operation_id: "confirmed-assistant".to_owned(),
+    });
+    let snapshot = read(&store, &target, &confirmed).await;
+    assert_eq!(uuids(&snapshot), ["u-1", "u-2"]);
+    confirmed.opts.confirmed.as_mut().unwrap().operation_id = "other-append".to_owned();
+    assert!(matches!(
+        store.read_events(&target, &confirmed).await,
+        Err(TranscriptError::BackendUnavailable { .. })
+    ));
+
     let all = read(
         &store,
         &target,
@@ -1367,6 +1381,19 @@ async fn read_events_returns_reachable_view_and_skips_reverted() {
     )
     .await;
     assert_eq!(uuids(&all), ["u-1", "u-2", "u-3", "u-4"]);
+
+    // A tolerant read ignores a damaged line. A confirmed prefix must fail
+    // because it can no longer prove that the earlier message was present.
+    let path = session_file(home.path(), working_dir(), session.as_str());
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let mut rewritten: Vec<_> = raw.lines().collect();
+    rewritten[1] = "{damaged";
+    std::fs::write(&path, rewritten.join("\n") + "\n").unwrap();
+    confirmed.opts.confirmed.as_mut().unwrap().operation_id = "confirmed-assistant".to_owned();
+    assert!(matches!(
+        store.read_events(&target, &confirmed).await,
+        Err(TranscriptError::BackendUnavailable { .. })
+    ));
 }
 
 /// 旧文件里的回退边界带 `parentUuid` 锚点：读取时按锚点回退并保留锚点消息。

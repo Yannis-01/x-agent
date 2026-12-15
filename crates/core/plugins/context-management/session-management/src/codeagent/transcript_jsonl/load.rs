@@ -32,16 +32,18 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::fmt;
 use std::fs::{self, File, Metadata};
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use context_management_contracts::transcript::transcript::{EntryRecord, Revision};
+use context_management_contracts::transcript::transcript::{ConfirmedRead, EntryRecord, Revision};
 use tokio::sync::OnceCell;
 use tokio::task::spawn_blocking;
 
-use super::format::{BranchHead, RecordKind, branch_head, parse_record, record_kind, split_lines};
+use super::format::{
+    BranchHead, FORMAT_VERSION, RecordKind, branch_head, parse_record, record_kind, split_lines,
+};
 
 const LOG_TARGET: &str = "codeagent_transcript_jsonl";
 
@@ -322,6 +324,58 @@ fn log_stat_failure(path: &Path, error: &io::Error) {
             "transcript stat failed; returning empty transcript"
         );
     }
+}
+
+/// Read an exact prefix without allowing the normal loader to skip damaged
+/// lines or renumber records. The trailing suffix is not part of this read.
+pub(super) fn load_confirmed_prefix(
+    path: &Path,
+    confirmed: &ConfirmedRead,
+) -> Option<Vec<EntryRecord>> {
+    let mut reader = BufReader::new(File::open(path).ok()?);
+    let mut line = Vec::new();
+    let mut read_record = || {
+        line.clear();
+        reader.read_until(b'\n', &mut line).ok()?;
+        let bytes = line.strip_suffix(b"\n")?;
+        parse_record(bytes, Revision::MAX)
+    };
+
+    let mut header = read_record()?;
+    if record_kind(&header.entry) != Some(RecordKind::Format)
+        || header
+            .entry
+            .get("version")
+            .and_then(serde_json::Value::as_u64)
+            != Some(FORMAT_VERSION)
+    {
+        return None;
+    }
+    header.revision = 0;
+    let mut prefix = vec![header];
+    for expected in 0..=confirmed.revision {
+        let mut record = read_record()?;
+        if matches!(
+            record_kind(&record.entry),
+            Some(RecordKind::Branch | RecordKind::Format)
+        ) {
+            return None;
+        }
+        if expected == confirmed.revision
+            && (record.revision != expected
+                || record.operation_id.as_deref() != Some(&confirmed.operation_id))
+        {
+            return None;
+        }
+        if record.revision == Revision::MAX {
+            // Complete legacy lines predate the embedded revision field.
+            record.revision = expected;
+        } else if record.revision != expected {
+            return None;
+        }
+        prefix.push(record);
+    }
+    Some(prefix)
 }
 
 /// 阻塞线程上的完整加载：按大小选择整读或分块流式路径；永不失败。

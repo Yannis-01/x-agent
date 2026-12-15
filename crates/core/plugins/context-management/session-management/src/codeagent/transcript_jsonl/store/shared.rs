@@ -32,6 +32,10 @@ impl SharedJsonlStore {
 }
 
 impl TranscriptStoreBackend for SharedJsonlStore {
+    fn supports_confirmed_reads(&self) -> bool {
+        true
+    }
+
     fn kind(&self) -> &'static str {
         <JsonlStore as TranscriptStoreBackend>::kind(&self.store)
     }

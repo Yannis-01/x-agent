@@ -571,6 +571,14 @@ impl SessionApi for Session {
         })
     }
 
+    fn confirmed_messages<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        confirmed: context_management_contracts::transcript::ConfirmedRead,
+    ) -> BoxFuture<'a, Result<Vec<Message>, ConfirmedMessageError>> {
+        Box::pin(async move { self.confirmed_messages(session_id, confirmed).await })
+    }
+
     fn append_confirmed_message<'a>(
         &'a self,
         session_id: &'a SessionId,

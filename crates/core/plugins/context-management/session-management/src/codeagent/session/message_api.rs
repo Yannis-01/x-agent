@@ -48,8 +48,8 @@ use context_management_contracts::session::{
     MessageWriteError, ReplaceMessageError, RewindMessageError, SessionError,
 };
 use context_management_contracts::transcript::transcript::{
-    AppendReceipt, EntryInput, OperationId, OperationKind, ReadOptions, ReadParams, ReadRange,
-    TranscriptTarget,
+    AppendReceipt, ConfirmedRead, EntryInput, OperationId, OperationKind, ReadOptions, ReadParams,
+    ReadRange, TranscriptTarget,
 };
 use core_contracts::SessionId;
 use serde_json::Value;
@@ -137,6 +137,34 @@ impl Session {
                     messages,
                 }),
         })?
+    }
+
+    pub(super) async fn confirmed_messages(
+        &self,
+        session_id: &SessionId,
+        confirmed: ConfirmedRead,
+    ) -> Result<Vec<Message>, ConfirmedMessageError> {
+        let records = self
+            .inner
+            .transcript
+            .api
+            .read_events(
+                &TranscriptTarget::Session(session_id.clone()),
+                &ReadParams {
+                    opts: ReadOptions {
+                        confirmed: Some(confirmed),
+                        ..ReadOptions::default()
+                    },
+                    ..ReadParams::default()
+                },
+            )
+            .await
+            .map_err(|_| ConfirmedMessageError::NotReady)?;
+        let (log, dropped) = super::lifecycle::replay_records(&records, session_id);
+        if dropped != 0 {
+            return Err(ConfirmedMessageError::NotReady);
+        }
+        Ok(log.view().to_vec())
     }
 
     /// 追加一条消息；流程见模块文档。

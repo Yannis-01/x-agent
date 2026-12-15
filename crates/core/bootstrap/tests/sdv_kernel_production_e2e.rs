@@ -22,7 +22,7 @@ use codeagent_plugin_model_providers::LoopbackModelProvider;
 use cordis_rs::Service as _;
 use core_bootstrap::{AgentKernelStartup, LocalService};
 use core_contracts::{ModelRef, PluginId};
-use fixtures::{ScriptedModelPortPlugin, scripted_model_port, text_round, tool_round};
+use fixtures::{ScriptedModelPortPlugin, text_round, tool_round};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -80,6 +80,15 @@ async fn start(
     rounds: Vec<Vec<model_access_contracts::inference::Chunk>>,
     tools: Vec<ToolDefinition>,
 ) -> Server {
+    start_observed(directory, rounds, tools, None).await
+}
+
+async fn start_observed(
+    directory: &std::path::Path,
+    rounds: Vec<Vec<model_access_contracts::inference::Chunk>>,
+    tools: Vec<ToolDefinition>,
+    observer: Option<fixtures::ModelObserver>,
+) -> Server {
     let mut service = open_with_retry(directory).await;
     if !tools.is_empty() {
         let runtime = service.tool_runtime().expect("tool runtime mounted");
@@ -98,7 +107,7 @@ async fn start(
                 .expect("register tool");
         }
     }
-    let (model_port, sends) = scripted_model_port(rounds);
+    let (model_port, sends) = fixtures::scripted_model_port_observed(rounds, observer);
     service
         .mount_plugin(
             PluginId::from(
@@ -1156,7 +1165,32 @@ async fn sdv_e2e_restart_completed_facts_survive() {
     wait_for_transcript_source(&transcript, &projected).await;
 
     // 重开服务：同一数据目录可继续接纳新输入（耐久存储不阻断新 Run）。
-    let server_b = start(
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observer: fixtures::ModelObserver = {
+        let observed = Arc::clone(&observed);
+        Arc::new(move |call| {
+            use model_access_contracts::inference::{ContentBlock, MessageContent};
+            let text: Vec<String> = call
+                .messages
+                .iter()
+                .flat_map(|message| match &message.content {
+                    MessageContent::Text(text) => vec![text.clone()],
+                    MessageContent::Blocks(blocks) => blocks
+                        .iter()
+                        .filter_map(|block| {
+                            if let ContentBlock::Text { text, .. } = block {
+                                Some(text.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect(),
+                })
+                .collect();
+            observed.lock().unwrap().push(text);
+        })
+    };
+    let server_b = start_observed(
         dir.path(),
         vec![
             tool_round(
@@ -1166,6 +1200,7 @@ async fn sdv_e2e_restart_completed_facts_survive() {
             text_round("next run done"),
         ],
         vec![mutating_probe(counter.clone())],
+        Some(observer),
     )
     .await;
     readiness(server_b.address).await;
@@ -1203,6 +1238,29 @@ async fn sdv_e2e_restart_completed_facts_survive() {
     wait_idle(server_b.address, session).await;
     assert_eq!(server_b.sends.load(Ordering::SeqCst), 2);
     assert_eq!(counter.load(Ordering::SeqCst), 2);
+    {
+        let calls = observed.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        for call in &*calls {
+            for text in ["do it", "done", "again"] {
+                assert_eq!(call.iter().filter(|item| item.as_str() == text).count(), 1);
+            }
+            assert_eq!(
+                call.iter()
+                    .filter(|item| item.starts_with("call call-1:"))
+                    .count(),
+                1
+            );
+        }
+        assert!(!calls[0].iter().any(|item| item.starts_with("call call-2:")));
+        assert_eq!(
+            calls[1]
+                .iter()
+                .filter(|item| item.starts_with("call call-2:"))
+                .count(),
+            1
+        );
+    }
     drop(stream_b);
     stop(server_b).await;
 }

@@ -50,6 +50,7 @@ pub mod host_adapter;
 pub mod migration;
 pub mod runtime_facade;
 mod transcript_export;
+mod transcript_history;
 
 /// 并行装配开关：默认关闭。开启后 AgentKernel 代次并行 active，但不切流、
 /// 不驱动公开执行；v2 仍是唯一权威。配置项不改写已固定 RunBinding，也不关闭
@@ -269,9 +270,14 @@ pub(crate) async fn mount(
         let sessions = runtime
             .service::<context_management_contracts::session::service::SessionService>()
             .map_err(io::Error::other)?;
-        kernel = kernel.with_committed_projection(Arc::new(
-            transcript_export::TranscriptExporter::new(store, sessions),
-        ));
+        kernel = kernel
+            .with_context_assembler(Arc::new(transcript_history::TranscriptHistory::new(
+                store.clone(),
+                sessions.clone(),
+            )))
+            .with_committed_projection(Arc::new(transcript_export::TranscriptExporter::new(
+                store, sessions,
+            )));
     }
     runtime.mount(kernel_id.clone(), kernel, ()).await?;
     mount_plugin(kernel_id, &mut activation);

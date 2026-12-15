@@ -97,10 +97,11 @@ impl Plugin for AgentKernelPlugin {
         let events = ctx
             .get::<AgentKernelEventSinkService>()
             .map_err(std::io::Error::other)?;
-        let assembler = ctx
-            .get::<AgentKernelContextAssemblerService>()
-            .ok()
-            .map(|service| Arc::new(ContextAssemblerRef(service)) as Arc<dyn ContextAssembler>);
+        let assembler = self.assembler.clone().or_else(|| {
+            ctx.get::<AgentKernelContextAssemblerService>()
+                .ok()
+                .map(|service| Arc::new(ContextAssemblerRef(service)) as Arc<dyn ContextAssembler>)
+        });
         let host_contexts = self
             .host_contexts
             .clone()

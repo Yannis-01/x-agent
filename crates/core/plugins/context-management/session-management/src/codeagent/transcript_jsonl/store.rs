@@ -74,7 +74,7 @@ use super::format::{FORMAT_VERSION, UUID, entry_type};
 use super::identity::{IdentityState, identity_state_from_records};
 use super::layout::{Layout, SUBAGENTS_DIR, validate_agent_id, validate_session_id};
 use super::lite;
-use super::load::{LoadCache, LoadedTranscript};
+use super::load::{LoadCache, LoadedTranscript, load_confirmed_prefix};
 use super::replay::{ReplayError, ReplayOptions, replay};
 use super::write_engine::{FLUSH_INTERVAL, MAX_CHUNK_BYTES, WriteEngine};
 
@@ -550,6 +550,10 @@ fn shared_receipts(config_home: &Path) -> ReceiptTable {
 }
 
 impl TranscriptStoreBackend for JsonlStore {
+    fn supports_confirmed_reads(&self) -> bool {
+        true
+    }
+
     fn kind(&self) -> &'static str {
         JSONL_BACKEND_KIND
     }
@@ -668,6 +672,9 @@ impl TranscriptStoreBackend for JsonlStore {
                 TranscriptTarget::Session(session_id) => {
                     validate_session_id(session_id)?;
                     let Some(file) = self.locate_session_for_read(session_id).await else {
+                        if params.opts.confirmed.is_some() {
+                            return Err(unavailable(session_id));
+                        }
                         return Ok(Vec::new());
                     };
                     file
@@ -707,30 +714,44 @@ impl TranscriptStoreBackend for JsonlStore {
                     file
                 }
             };
-            if params.opts.keep_all_leaves {
-                self.cache.invalidate(&file);
-            }
-            let loaded = self.cache.load(&file).await;
             let session_id = match target {
                 TranscriptTarget::Session(session_id) => session_id,
                 TranscriptTarget::SubSession { session_id, .. } => session_id,
                 TranscriptTarget::Agent { session_id, .. } => session_id,
             };
-            // 非空文件必须带 v2 版本头；空文件没有历史，按空视图返回。
-            if !loaded.records.is_empty() && loaded.format != Some(FORMAT_VERSION) {
-                return Err(unsupported_format(session_id, loaded.format));
-            }
             let options = ReplayOptions {
                 keep_dead_branches: params.opts.keep_dead_branches,
                 keep_all_leaves: params.opts.keep_all_leaves,
                 post_compact_only: params.opts.post_compact_only,
                 keep_pre_compact: params.opts.keep_pre_compact,
             };
-            // branch 形态只存自身增量：先把父会话基线拼到自身记录之前，再按同一套规则重放。
-            let records: std::borrow::Cow<'_, [EntryRecord]> = if loaded.branch().is_some() {
-                std::borrow::Cow::Owned(self.resolve_branch_baseline(session_id, &loaded).await)
+            let loaded;
+            let records = if let Some(confirmed) = &params.opts.confirmed {
+                if !matches!(target, TranscriptTarget::Session(_)) {
+                    return Err(unavailable(session_id));
+                }
+                let confirmed = confirmed.clone();
+                let prefix =
+                    tokio::task::spawn_blocking(move || load_confirmed_prefix(&file, &confirmed))
+                        .await
+                        .ok()
+                        .flatten()
+                        .ok_or_else(|| unavailable(session_id))?;
+                std::borrow::Cow::Owned(prefix)
             } else {
-                std::borrow::Cow::Borrowed(&loaded.records)
+                if params.opts.keep_all_leaves {
+                    self.cache.invalidate(&file);
+                }
+                loaded = self.cache.load(&file).await;
+                // Nonempty transcripts require a valid format header.
+                if !loaded.records.is_empty() && loaded.format != Some(FORMAT_VERSION) {
+                    return Err(unsupported_format(session_id, loaded.format));
+                }
+                if loaded.branch().is_some() {
+                    std::borrow::Cow::Owned(self.resolve_branch_baseline(session_id, &loaded).await)
+                } else {
+                    std::borrow::Cow::Borrowed(&loaded.records)
+                }
             };
             let replayed = replay(records.as_ref(), &options).map_err(|error| match error {
                 ReplayError::UnsupportedFormat { found } => TranscriptError::BackendError {
@@ -738,6 +759,9 @@ impl TranscriptStoreBackend for JsonlStore {
                     reason: format!("unsupported transcript format version: {found:?}"),
                 },
             })?;
+            if params.opts.confirmed.is_some() && !replayed.diagnostics.is_empty() {
+                return Err(unavailable(session_id));
+            }
             for diagnostic in &replayed.diagnostics {
                 tracing::debug!(
                     target: LOG_TARGET,

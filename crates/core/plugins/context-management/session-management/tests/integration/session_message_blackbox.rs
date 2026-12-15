@@ -373,6 +373,23 @@ async fn confirmed_append_replays_after_restart_and_rejects_conflicting_binding(
     assert_eq!(assistant_replay.receipt_id, assistant_receipt.receipt_id);
     assert_eq!(assistant_replay.uuid, assistant_receipt.uuid);
     assert_eq!(assistant_replay.revision, assistant_receipt.revision);
+    let at_input = sessions
+        .api
+        .confirmed_messages(
+            &session_id,
+            context_management_contracts::transcript::ConfirmedRead {
+                revision: first_receipt.revision,
+                operation_id: "durable-input-op".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    let ids: Vec<_> = at_input
+        .iter()
+        .map(|message| message.head().id.0.as_str())
+        .collect();
+    assert!(ids.contains(&"durable-input"));
+    assert!(!ids.contains(&"durable-reply"));
     assert!(matches!(
         sessions
             .api
