@@ -35,6 +35,19 @@ use dispatch::{CatalogDispatch, DispatchRuntime, StaticDispatch};
 pub(crate) use dispatch::{NativeDispatch, OnlineDispatch};
 pub(crate) use maintenance::MaintenanceDispatch;
 
+/// 宿主持有的执行装配状态。仅保留配置和代次句柄，业务状态仍由各插件管理。
+///
+/// 与 ServerState 一同克隆。维护调度由调度入口直接传参（随主干），这里只保留
+/// 内核装配句柄；内核激活记录仍由 runtime_plugins 按原有顺序挂载、重冻和退役。
+#[derive(Clone, Default)]
+pub(crate) struct ExecutionHostState {
+    pub agent_kernel_startup: crate::service::AgentKernelStartup,
+    pub agent_kernel: Option<crate::service::AgentKernelActivation>,
+    /// 协同工具注册后重冻目录时，复用同一工具调用背景登记簿。
+    pub agent_kernel_call_contexts:
+        Option<Arc<crate::service::agent_kernel::host_adapter::RunCallContexts>>,
+}
+
 /// 本机执行的运行时配置快照。时间限制由 Profile 提供。
 #[derive(Clone, Copy, Debug)]
 pub struct SchedulerSettings {

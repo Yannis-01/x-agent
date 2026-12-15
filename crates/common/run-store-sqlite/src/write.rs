@@ -8,17 +8,17 @@
 //! failure never leaves a visible half batch (in-memory reference form of
 //! "all or nothing").
 
-use agent_runtime_contracts::agent_kernel::{
+use agent_core_spec::TurnId;
+use agent_core_spec::agent_kernel::{
     AdmitRun, GrantMirrorReceipt, GrantMirrorWrite, PolicyDecision, ResumeRun, RunLease, RunState,
 };
-use chrono::Utc;
-use core_contracts::TurnId;
-use core_contracts::agent_kernel::{
+use agent_core_spec::agent_kernel::{
     ApprovalResolution, CallId, CommitFacts, CommitReceipt, CommitSeq, Digest, DurableFact,
     ExecutionGrant, ExecutionPermit, FactEnvelope, FactId, FactKind, FencingToken, GrantKind,
     GrantState, KernelError, KernelErrorCode, NewFact, OpenExecutionGate, OperationId, PermitId,
     Revision, RunId, Timestamp,
 };
+use chrono::Utc;
 
 use super::state::{
     BaseOutcome, CallPhase, CallSlot, GrantMirror, MirrorDecision, OperationKind, OperationRecord,
@@ -66,6 +66,7 @@ fn system_fact_id(state: &mut StoreState) -> Result<FactId, KernelError> {
 fn payload_call_id(payload: &DurableFact) -> Option<CallId> {
     match payload {
         DurableFact::CallPrepared { call_id, .. }
+        | DurableFact::PreparationDeferred { call_id, .. }
         | DurableFact::ToolOutcomeCommitted { call_id, .. } => Some(call_id.clone()),
         DurableFact::ApprovalPending { approval } => Some(approval.call_id.clone()),
         DurableFact::OutcomeResolved(resolved) => Some(resolved.call_id.clone()),
@@ -145,12 +146,19 @@ fn apply_projection(
             if let Some(previous) = &slot.tool_binding_digest
                 && previous != tool_binding_digest
             {
-                return Err(invalid("call already prepared with a different tool binding"));
+                return Err(invalid(
+                    "call already prepared with a different tool binding",
+                ));
             }
             slot.args_digest = Some(args_digest.clone());
             slot.tool_binding_digest = Some(tool_binding_digest.clone());
         }
-        DurableFact::ModelResponseCommitted { calls, tool_calls, usage, .. } => {
+        DurableFact::ModelResponseCommitted {
+            calls,
+            tool_calls,
+            usage,
+            ..
+        } => {
             let mut seen = std::collections::HashSet::new();
             for call_id in calls {
                 check_id(call_id.as_str())?;
@@ -163,10 +171,14 @@ fn apply_projection(
                     .or_insert_with(CallSlot::new);
             }
             // Persisted full intents must match the call id set exactly.
-            let intent_ids: std::collections::HashSet<CallId> =
-                tool_calls.iter().map(|intent| intent.call_id.clone()).collect();
+            let intent_ids: std::collections::HashSet<CallId> = tool_calls
+                .iter()
+                .map(|intent| intent.call_id.clone())
+                .collect();
             if intent_ids.len() != tool_calls.len() || intent_ids != seen {
-                return Err(invalid("tool_calls intents do not match the reply call ids"));
+                return Err(invalid(
+                    "tool_calls intents do not match the reply call ids",
+                ));
             }
             let reply_tokens = usage
                 .input_tokens
@@ -240,6 +252,21 @@ fn apply_projection(
                 }
             }
         }
+        DurableFact::PreparationDeferred { call_id, .. } => {
+            let call = draft
+                .calls
+                .get(&(run_id.clone(), call_id.clone()))
+                .ok_or_else(|| invalid("deferred preparation references an unknown call"))?;
+            if !matches!(
+                call.phase,
+                CallPhase::Prepared | CallPhase::Approved | CallPhase::WaitingApproval
+            ) {
+                return Err(invalid("only an unexecuted prepared call can be deferred"));
+            }
+            if let Some(run) = draft.runs.get_mut(run_id) {
+                run.state = RunState::Suspended;
+            }
+        }
         DurableFact::WaitingExternal { approval_id } => {
             check_id(approval_id.as_str())?;
             if let Some(run) = draft.runs.get_mut(run_id)
@@ -247,15 +274,6 @@ fn apply_projection(
             {
                 run.state = RunState::WaitingExternal;
             }
-        }
-        DurableFact::PreparationDeferred { call_id, .. } => {
-            // 预闸门恢复等待：调用在准备阶段就已登记；投影只保证槽位存在，不把调用推进到
-            // 已执行或结果未知的状态。
-            check_id(call_id.as_str())?;
-            draft
-                .calls
-                .entry((run_id.clone(), call_id.clone()))
-                .or_insert_with(CallSlot::new);
         }
         DurableFact::ToolOutcomeCommitted {
             call_id,
@@ -284,7 +302,10 @@ fn apply_projection(
                 (None, None) => {}
                 _ => return Err(invalid("outcome permit evidence does not match the gate")),
             }
-            let unknown = matches!(outcome, core_contracts::agent_kernel::ToolOutcome::OutcomeUnknown(_));
+            let unknown = matches!(
+                outcome,
+                agent_core_spec::agent_kernel::ToolOutcome::OutcomeUnknown(_)
+            );
             if unknown && permit_id.is_none() {
                 return Err(invalid("OutcomeUnknown requires a crossed gate"));
             }
@@ -320,7 +341,7 @@ fn apply_projection(
             let source = draft
                 .facts
                 .iter()
-                .find(| envelope | envelope.fact_id == resolved.source_fact_id)
+                .find(|envelope| envelope.fact_id == resolved.source_fact_id)
                 .ok_or_else(|| invalid("resolution source fact does not exist"))?;
             if &source.run_id != run_id {
                 return Err(invalid("resolution source belongs to another Run"));
@@ -337,7 +358,7 @@ fn apply_projection(
                     }
                     if !matches!(
                         outcome,
-                        core_contracts::agent_kernel::ToolOutcome::OutcomeUnknown(_)
+                        agent_core_spec::agent_kernel::ToolOutcome::OutcomeUnknown(_)
                     ) {
                         return Err(invalid("resolution source is not an OutcomeUnknown"));
                     }
@@ -389,51 +410,81 @@ fn mirror_allow(draft: &mut TurnState, grant: &ExecutionGrant) -> Result<bool, K
         .get(&grant.run_id)
         .ok_or_else(|| error(KernelErrorCode::RunNotFound, "grant run does not exist"))?;
     if grant.turn_id != run_binding_turn(draft, &grant.run_id)? {
-        return Err(error(KernelErrorCode::GrantNotFound, "grant belongs to another Turn"));
+        return Err(error(
+            KernelErrorCode::GrantNotFound,
+            "grant belongs to another Turn",
+        ));
     }
     let slot = draft
         .calls
         .get(&(grant.run_id.clone(), grant.call_id.clone()))
         .ok_or_else(|| invalid("grant call is not prepared"))?;
     if grant.subject_digest != run.binding.subject_digest {
-        return Err(error(KernelErrorCode::SubjectChanged, "grant subject drifted"));
+        return Err(error(
+            KernelErrorCode::SubjectChanged,
+            "grant subject drifted",
+        ));
     }
     if grant.policy_generation != run.binding.policy_generation {
-        return Err(error(KernelErrorCode::BindingChanged, "policy generation drifted"));
+        return Err(error(
+            KernelErrorCode::BindingChanged,
+            "policy generation drifted",
+        ));
     }
     if grant.permission_boundary_digest != run.binding.permission_boundary_digest {
-        return Err(error(KernelErrorCode::BindingChanged, "permission boundary drifted"));
+        return Err(error(
+            KernelErrorCode::BindingChanged,
+            "permission boundary drifted",
+        ));
     }
     if let Some(args) = &slot.args_digest
         && grant.args_digest != *args
     {
-        return Err(error(KernelErrorCode::ArgumentsChanged, "grant arguments drifted"));
+        return Err(error(
+            KernelErrorCode::ArgumentsChanged,
+            "grant arguments drifted",
+        ));
     }
     if let Some(binding) = &slot.tool_binding_digest
         && grant.tool_binding_digest != *binding
     {
-        return Err(error(KernelErrorCode::BindingChanged, "grant tool binding drifted"));
+        return Err(error(
+            KernelErrorCode::BindingChanged,
+            "grant tool binding drifted",
+        ));
     }
     if let Some(existing) = draft.grants.get(&grant.grant_id) {
         if existing.grant.turn_id != grant.turn_id
             || existing.grant.run_id != grant.run_id
             || existing.grant.call_id != grant.call_id
         {
-            return Err(error(KernelErrorCode::GrantNotFound, "grant ownership drifted"));
+            return Err(error(
+                KernelErrorCode::GrantNotFound,
+                "grant ownership drifted",
+            ));
         }
         match existing.state {
             Some(GrantState::Consumed) => {
                 return if existing.grant == *grant && existing.decision == MirrorDecision::Allow {
                     Ok(false)
                 } else {
-                    Err(error(KernelErrorCode::GrantConsumed, "consumed grant is irreversible"))
+                    Err(error(
+                        KernelErrorCode::GrantConsumed,
+                        "consumed grant is irreversible",
+                    ))
                 };
             }
             Some(GrantState::Revoked) | Some(GrantState::Superseded) => {
-                return Err(error(KernelErrorCode::GrantRevoked, "revoked grant cannot be revived"));
+                return Err(error(
+                    KernelErrorCode::GrantRevoked,
+                    "revoked grant cannot be revived",
+                ));
             }
             Some(GrantState::Expired) => {
-                return Err(error(KernelErrorCode::GrantExpired, "expired grant cannot be revived"));
+                return Err(error(
+                    KernelErrorCode::GrantExpired,
+                    "expired grant cannot be revived",
+                ));
             }
             Some(GrantState::Active) | None => {
                 if existing.grant == *grant && existing.decision == MirrorDecision::Allow {
@@ -521,7 +572,7 @@ fn mirror_pending(
     draft: &mut TurnState,
     run_id: &RunId,
     call_id: &CallId,
-    approval_id: &core_contracts::ApprovalId,
+    approval_id: &agent_core_spec::ApprovalId,
 ) -> bool {
     let mut changed = false;
     if let Some(slot) = draft.calls.get_mut(&(run_id.clone(), call_id.clone())) {
@@ -586,9 +637,12 @@ fn mirror_digest_of(
             Some(GrantState::Consumed) => 1,
             _ => 2,
         };
-        rank(left)
-            .cmp(&rank(right))
-            .then_with(|| left.grant.grant_id.as_str().cmp(right.grant.grant_id.as_str()))
+        rank(left).cmp(&rank(right)).then_with(|| {
+            left.grant
+                .grant_id
+                .as_str()
+                .cmp(right.grant.grant_id.as_str())
+        })
     });
     let mirror = candidates.first().copied();
     let phase = draft
@@ -607,7 +661,12 @@ fn mirror_digest_of(
         "state": mirror.and_then(|mirror| mirror.state),
         "phase": phase,
     });
-    digest::domain_digest(digest::GRANT_MIRROR_DOMAIN, &value)
+    // Mirror state projection has no DTO schema_version; candidate default 1.
+    digest::domain_digest(
+        digest::GRANT_MIRROR_DOMAIN,
+        digest::CANDIDATE_SCHEMA_VERSION,
+        &value,
+    )
 }
 
 /// admit: create the execution attempt and issue its fence (3.2).
@@ -645,7 +704,10 @@ pub(crate) fn admit(state: &mut StoreState, request: AdmitRun) -> Result<RunLeas
                 ));
             };
             if existing.revision != expected.0 {
-                return Err(error(KernelErrorCode::RevisionConflict, "turn revision drifted"));
+                return Err(error(
+                    KernelErrorCode::RevisionConflict,
+                    "turn revision drifted",
+                ));
             }
             if let Some(current) = &existing.current_run_id {
                 let run = existing.runs.get(current).ok_or_else(|| {
@@ -698,7 +760,13 @@ pub(crate) fn admit(state: &mut StoreState, request: AdmitRun) -> Result<RunLeas
                 payload_digest: fact.payload_digest.clone(),
             },
         )?;
-        apply_projection(&mut draft, &request.run_id, &fact.fact_id, seq, &fact.payload)?;
+        apply_projection(
+            &mut draft,
+            &request.run_id,
+            &fact.fact_id,
+            seq,
+            &fact.payload,
+        )?;
     }
     draft.revision = new_revision;
     draft.last_issued_fence = fence;
@@ -749,7 +817,10 @@ fn replay_lease(
     }
     match &operation.receipt {
         Receipt::Lease(lease) => Ok(lease.clone()),
-        _ => Err(error(KernelErrorCode::Internal, "operation receipt category is broken")),
+        _ => Err(error(
+            KernelErrorCode::Internal,
+            "operation receipt category is broken",
+        )),
     }
 }
 
@@ -805,10 +876,16 @@ pub(crate) fn resume(state: &mut StoreState, request: ResumeRun) -> Result<RunLe
         return Ok(lease);
     }
     if draft.revision != request.expected_revision.0 {
-        return Err(error(KernelErrorCode::RevisionConflict, "turn revision drifted"));
+        return Err(error(
+            KernelErrorCode::RevisionConflict,
+            "turn revision drifted",
+        ));
     }
     if run.binding_digest != request.binding_digest {
-        return Err(error(KernelErrorCode::RunBindingChanged, "run binding drifted"));
+        return Err(error(
+            KernelErrorCode::RunBindingChanged,
+            "run binding drifted",
+        ));
     }
     if run.binding.subject_digest != request.subject_digest {
         return Err(error(KernelErrorCode::SubjectChanged, "subject drifted"));
@@ -886,7 +963,10 @@ pub(crate) fn commit(
     // Current Run, fence and binding are checked before the operation lookup:
     // an old fence is StaleRun even when it replays a successful operation_id.
     if draft.current_run_id.as_ref() != Some(&request.run_id) {
-        return Err(error(KernelErrorCode::StaleRun, "run is not the current writer"));
+        return Err(error(
+            KernelErrorCode::StaleRun,
+            "run is not the current writer",
+        ));
     }
     let run = draft
         .runs
@@ -897,7 +977,10 @@ pub(crate) fn commit(
         return Err(error(KernelErrorCode::StaleRun, "fencing token is stale"));
     }
     if run.binding_digest != request.binding_digest {
-        return Err(error(KernelErrorCode::RunBindingChanged, "run binding drifted"));
+        return Err(error(
+            KernelErrorCode::RunBindingChanged,
+            "run binding drifted",
+        ));
     }
     if let Some(operation) = draft.operations.get(&request.operation_id) {
         if operation.kind != OperationKind::Commit
@@ -910,7 +993,10 @@ pub(crate) fn commit(
         }
         return match &operation.receipt {
             Receipt::Commit(receipt) => Ok(receipt.clone()),
-            _ => Err(error(KernelErrorCode::Internal, "operation receipt category is broken")),
+            _ => Err(error(
+                KernelErrorCode::Internal,
+                "operation receipt category is broken",
+            )),
         };
     }
     if run.terminal.is_some() {
@@ -920,7 +1006,10 @@ pub(crate) fn commit(
         ));
     }
     if draft.revision != request.expected_revision.0 {
-        return Err(error(KernelErrorCode::RevisionConflict, "turn revision drifted"));
+        return Err(error(
+            KernelErrorCode::RevisionConflict,
+            "turn revision drifted",
+        ));
     }
     let first_commit_seq = increment(draft.last_commit_seq)?;
     draft.facts.try_reserve(request.facts.len()).map_err(|_| {
@@ -950,7 +1039,13 @@ pub(crate) fn commit(
                 payload_digest: fact.payload_digest.clone(),
             },
         )?;
-        apply_projection(&mut draft, &request.run_id, &fact.fact_id, seq, &fact.payload)?;
+        apply_projection(
+            &mut draft,
+            &request.run_id,
+            &fact.fact_id,
+            seq,
+            &fact.payload,
+        )?;
         fact_ids.push(fact.fact_id.clone());
     }
     let new_revision = increment(draft.revision)?;
@@ -1009,7 +1104,10 @@ pub(crate) fn open_gate(
         .ok_or_else(|| error(KernelErrorCode::RunNotFound, "turn does not exist"))?;
     let mut draft = existing.clone();
     if draft.current_run_id.as_ref() != Some(&request.run_id) {
-        return Err(error(KernelErrorCode::StaleRun, "run is not the current writer"));
+        return Err(error(
+            KernelErrorCode::StaleRun,
+            "run is not the current writer",
+        ));
     }
     let run = draft
         .runs
@@ -1023,7 +1121,10 @@ pub(crate) fn open_gate(
         return Err(error(KernelErrorCode::StaleRun, "fencing token is stale"));
     }
     if run.binding_digest != request.binding_digest {
-        return Err(error(KernelErrorCode::RunBindingChanged, "run binding drifted"));
+        return Err(error(
+            KernelErrorCode::RunBindingChanged,
+            "run binding drifted",
+        ));
     }
     if run.binding.subject_digest != request.subject_digest {
         return Err(error(KernelErrorCode::SubjectChanged, "subject drifted"));
@@ -1057,7 +1158,10 @@ pub(crate) fn open_gate(
         return Ok(permit);
     }
     if draft.revision != request.expected_revision.0 {
-        return Err(error(KernelErrorCode::RevisionConflict, "turn revision drifted"));
+        return Err(error(
+            KernelErrorCode::RevisionConflict,
+            "turn revision drifted",
+        ));
     }
     let slot = draft
         .calls
@@ -1067,35 +1171,61 @@ pub(crate) fn open_gate(
     // A call that already crossed a gate can never open a second one, even
     // with a fresh Active grant: the loser of a grant race reads GrantConsumed.
     if slot.permit_id.is_some() {
-        return Err(error(KernelErrorCode::GrantConsumed, "call already crossed a gate"));
+        return Err(error(
+            KernelErrorCode::GrantConsumed,
+            "call already crossed a gate",
+        ));
     }
     if slot.phase != CallPhase::Approved {
-        return Err(error(KernelErrorCode::CallNotApproved, "call is not Approved"));
+        return Err(error(
+            KernelErrorCode::CallNotApproved,
+            "call is not Approved",
+        ));
     }
     if slot.args_digest.as_ref() != Some(&request.args_digest) {
-        return Err(error(KernelErrorCode::ArgumentsChanged, "final arguments drifted"));
+        return Err(error(
+            KernelErrorCode::ArgumentsChanged,
+            "final arguments drifted",
+        ));
     }
     if slot.tool_binding_digest.as_ref() != Some(&request.tool_binding_digest) {
-        return Err(error(KernelErrorCode::BindingChanged, "tool binding drifted"));
+        return Err(error(
+            KernelErrorCode::BindingChanged,
+            "tool binding drifted",
+        ));
     }
     let mirror = draft
         .grants
         .get(&request.grant_id)
-        .ok_or_else(|| error(KernelErrorCode::GrantNotFound, "grant mirror does not exist"))?
+        .ok_or_else(|| {
+            error(
+                KernelErrorCode::GrantNotFound,
+                "grant mirror does not exist",
+            )
+        })?
         .clone();
     if mirror.grant.turn_id != request.turn_id
         || mirror.grant.run_id != request.run_id
         || mirror.grant.call_id != request.call_id
     {
-        return Err(error(KernelErrorCode::GrantNotFound, "grant belongs to another scope"));
+        return Err(error(
+            KernelErrorCode::GrantNotFound,
+            "grant belongs to another scope",
+        ));
     }
     if mirror.grant.kind != GrantKind::Once {
-        return Err(error(KernelErrorCode::GrantNotEligible, "only Once grants open a gate"));
+        return Err(error(
+            KernelErrorCode::GrantNotEligible,
+            "only Once grants open a gate",
+        ));
     }
     match mirror.state {
         Some(GrantState::Active) => {}
         Some(GrantState::Consumed) => {
-            return Err(error(KernelErrorCode::GrantConsumed, "grant already consumed"));
+            return Err(error(
+                KernelErrorCode::GrantConsumed,
+                "grant already consumed",
+            ));
         }
         Some(GrantState::Revoked) | Some(GrantState::Superseded) => {
             return Err(error(KernelErrorCode::GrantRevoked, "grant was revoked"));
@@ -1104,31 +1234,55 @@ pub(crate) fn open_gate(
             return Err(error(KernelErrorCode::GrantExpired, "grant expired"));
         }
         None => {
-            return Err(error(KernelErrorCode::GrantNotEligible, "grant is not executable"));
+            return Err(error(
+                KernelErrorCode::GrantNotEligible,
+                "grant is not executable",
+            ));
         }
     }
     if let Some(expires_at) = &mirror.grant.expires_at
         && parse_timestamp(expires_at)? <= Utc::now()
     {
-        return Err(error(KernelErrorCode::GrantExpired, "grant is past its expiry"));
+        return Err(error(
+            KernelErrorCode::GrantExpired,
+            "grant is past its expiry",
+        ));
     }
     if mirror.grant.args_digest != request.args_digest {
-        return Err(error(KernelErrorCode::ArgumentsChanged, "grant arguments drifted"));
+        return Err(error(
+            KernelErrorCode::ArgumentsChanged,
+            "grant arguments drifted",
+        ));
     }
     if mirror.grant.tool_binding_digest != request.tool_binding_digest {
-        return Err(error(KernelErrorCode::BindingChanged, "grant tool binding drifted"));
+        return Err(error(
+            KernelErrorCode::BindingChanged,
+            "grant tool binding drifted",
+        ));
     }
     if mirror.grant.subject_digest != request.subject_digest {
-        return Err(error(KernelErrorCode::SubjectChanged, "grant subject drifted"));
+        return Err(error(
+            KernelErrorCode::SubjectChanged,
+            "grant subject drifted",
+        ));
     }
     if mirror.grant.policy_generation != run.binding.policy_generation {
-        return Err(error(KernelErrorCode::BindingChanged, "policy generation drifted"));
+        return Err(error(
+            KernelErrorCode::BindingChanged,
+            "policy generation drifted",
+        ));
     }
     if mirror.grant.permission_boundary_digest != run.binding.permission_boundary_digest {
-        return Err(error(KernelErrorCode::BindingChanged, "permission boundary drifted"));
+        return Err(error(
+            KernelErrorCode::BindingChanged,
+            "permission boundary drifted",
+        ));
     }
     if request.permission_boundary_digest != run.binding.permission_boundary_digest {
-        return Err(error(KernelErrorCode::BindingChanged, "request boundary drifted"));
+        return Err(error(
+            KernelErrorCode::BindingChanged,
+            "request boundary drifted",
+        ));
     }
     // Reserve two contiguous commit sequences; the whole gate batch advances
     // the revision exactly once.
@@ -1238,7 +1392,10 @@ pub(crate) fn apply_mirror(
     let mut draft = existing.clone();
     // Late answers of an old Run are StaleRun before any receipt lookup.
     if draft.current_run_id.as_ref() != Some(&decision_request.run_id) {
-        return Err(error(KernelErrorCode::StaleRun, "decision belongs to an old Run"));
+        return Err(error(
+            KernelErrorCode::StaleRun,
+            "decision belongs to an old Run",
+        ));
     }
     let run = draft
         .runs
@@ -1250,23 +1407,41 @@ pub(crate) fn apply_mirror(
     }
     let slot = draft
         .calls
-        .get(&(decision_request.run_id.clone(), decision_request.call_id.clone()))
+        .get(&(
+            decision_request.run_id.clone(),
+            decision_request.call_id.clone(),
+        ))
         .ok_or_else(|| invalid("decision call is not prepared"))?
         .clone();
     if decision_request.subject_digest != run.binding.subject_digest {
-        return Err(error(KernelErrorCode::SubjectChanged, "decision subject drifted"));
+        return Err(error(
+            KernelErrorCode::SubjectChanged,
+            "decision subject drifted",
+        ));
     }
     if decision_request.policy_generation != run.binding.policy_generation {
-        return Err(error(KernelErrorCode::BindingChanged, "policy generation drifted"));
+        return Err(error(
+            KernelErrorCode::BindingChanged,
+            "policy generation drifted",
+        ));
     }
     if decision_request.permission_boundary_digest != run.binding.permission_boundary_digest {
-        return Err(error(KernelErrorCode::BindingChanged, "permission boundary drifted"));
+        return Err(error(
+            KernelErrorCode::BindingChanged,
+            "permission boundary drifted",
+        ));
     }
     if slot.args_digest.as_ref() != Some(&decision_request.args_digest) {
-        return Err(error(KernelErrorCode::ArgumentsChanged, "decision arguments drifted"));
+        return Err(error(
+            KernelErrorCode::ArgumentsChanged,
+            "decision arguments drifted",
+        ));
     }
     if slot.tool_binding_digest.as_ref() != Some(&decision_request.tool_binding_digest) {
-        return Err(error(KernelErrorCode::BindingChanged, "decision tool binding drifted"));
+        return Err(error(
+            KernelErrorCode::BindingChanged,
+            "decision tool binding drifted",
+        ));
     }
     if let Some(operation) = draft.operations.get(&request.operation_id) {
         if operation.kind != OperationKind::Mirror
@@ -1279,7 +1454,10 @@ pub(crate) fn apply_mirror(
         }
         return match &operation.receipt {
             Receipt::Mirror(receipt) => Ok(receipt.clone()),
-            _ => Err(error(KernelErrorCode::Internal, "operation receipt category is broken")),
+            _ => Err(error(
+                KernelErrorCode::Internal,
+                "operation receipt category is broken",
+            )),
         };
     }
     let (changed, decision) = match &request.decision {
@@ -1288,16 +1466,28 @@ pub(crate) fn apply_mirror(
                 || grant.run_id != decision_request.run_id
                 || grant.call_id != decision_request.call_id
             {
-                return Err(error(KernelErrorCode::GrantNotFound, "grant scope mismatch"));
+                return Err(error(
+                    KernelErrorCode::GrantNotFound,
+                    "grant scope mismatch",
+                ));
             }
             if grant.subject_digest != decision_request.subject_digest {
-                return Err(error(KernelErrorCode::SubjectChanged, "grant subject drifted"));
+                return Err(error(
+                    KernelErrorCode::SubjectChanged,
+                    "grant subject drifted",
+                ));
             }
             if grant.args_digest != decision_request.args_digest {
-                return Err(error(KernelErrorCode::ArgumentsChanged, "grant arguments drifted"));
+                return Err(error(
+                    KernelErrorCode::ArgumentsChanged,
+                    "grant arguments drifted",
+                ));
             }
             if grant.tool_binding_digest != decision_request.tool_binding_digest {
-                return Err(error(KernelErrorCode::BindingChanged, "grant tool binding drifted"));
+                return Err(error(
+                    KernelErrorCode::BindingChanged,
+                    "grant tool binding drifted",
+                ));
             }
             (mirror_allow(&mut draft, grant)?, MirrorDecision::Allow)
         }

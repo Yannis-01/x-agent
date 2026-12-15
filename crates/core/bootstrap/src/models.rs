@@ -94,6 +94,8 @@ pub struct ServerState {
     pub(crate) admission_provider: Option<Arc<AdmissionProvider>>,
     model_catalog: Option<Arc<model_access_contracts::services::LlmRuntime>>,
     pub(crate) desktop_install_bin: Option<std::path::PathBuf>,
+    /// 执行宿主的调度与内核装配句柄；克隆时沿用各句柄的共享语义。
+    pub(crate) execution_host: crate::scheduler::ExecutionHostState,
 }
 
 pub(crate) struct ModelCatalogReader {
@@ -237,6 +239,7 @@ impl ServerState {
             admission_provider: None,
             model_catalog: None,
             desktop_install_bin: None,
+            execution_host: Default::default(),
         }
     }
 

@@ -56,3 +56,23 @@ fn invalid_product_falls_through_to_legacy() {
     assert_eq!(workers_from(Some("abc"), Some("16"), 20), 16);
     assert_eq!(workers_from(Some(""), Some("16"), 20), 16);
 }
+
+#[test]
+fn launcher_drives_io_tasks_and_blocking_discovery_without_server_workers() {
+    super::run_launcher(async {
+        assert_eq!(
+            tokio::runtime::Handle::current().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::CurrentThread
+        );
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            let discovered = tokio::task::spawn_blocking(|| 42).await.unwrap();
+            sender.send(discovered).unwrap();
+        });
+        assert_eq!(receiver.await.unwrap(), 42);
+        task.await.unwrap();
+        Ok(())
+    })
+    .unwrap();
+}

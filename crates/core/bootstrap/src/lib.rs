@@ -52,6 +52,10 @@ pub use wasi_memory::WasiMemoryBinding;
 pub use wasi_tool::{WasiTextBinding, WasiTextCatalog, WasiTextGateway};
 mod service;
 pub use core_assembly as assembly_plan;
+pub use service::agent_kernel::{cutover, dual_read, host_adapter, migration, runtime_facade};
+pub use service::{
+    AgentKernelStartup, LocalService, ReasonCode, ServiceState, ServiceStatus, StatusFile,
+};
 pub use service::{
     AssembleError, AssemblyContext, AssemblyPlanError, AssemblyRequest, HostAssembly, HostMount,
     LocalServiceProfile, RegisteredRoute, RunningCore, ShutdownError, ShutdownReason, assemble,
@@ -64,7 +68,6 @@ pub use service::{
     preview_builtin_persistence, preview_builtin_plugin,
 };
 pub use service::{InstalledWorkerRuntime, WorkerBinding};
-pub use service::{LocalService, ReasonCode, ServiceState, ServiceStatus, StatusFile};
 pub use service::{confirm_local_session_recovery, initialize_local_worker_state};
 pub use service::{mount_sse_event_bus, platform_login};
 mod persistence;

@@ -218,6 +218,9 @@ pub enum ApprovalError {
     /// The choice was not offered.
     #[error("approval choice was not offered")]
     InvalidChoice,
+    /// The host cannot durably implement this otherwise recognized choice.
+    #[error("approval choice is unsupported by this host")]
+    UnsupportedChoice,
     /// 请求不存在。
     #[error("approval request not found")]
     NotFound,
@@ -378,7 +381,7 @@ impl ApprovalError {
     /// 这个错误对应的 HTTP 状态码。
     pub fn http_status(&self) -> u16 {
         match self {
-            Self::InvalidRequest(_) | Self::InvalidChoice => 400,
+            Self::InvalidRequest(_) | Self::InvalidChoice | Self::UnsupportedChoice => 400,
             Self::NotFound => 404,
             Self::Gone(_) => 410,
             Self::AlreadyFinalized(_) | Self::IdempotencyConflict => 409,

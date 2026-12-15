@@ -98,13 +98,51 @@ pub(super) async fn run(
     version: &str,
     mut options: CommandOptions,
 ) -> io::Result<u8> {
-    match LaunchSettings::parse(&mut args) {
+    if let Err(code) = prepare_settings(&mut args, &mut options) {
+        return Ok(code);
+    }
+    run_prepared(args, version, options).await
+}
+
+pub(super) fn run_from_process(
+    mut args: Vec<OsString>,
+    version: &str,
+    mut options: CommandOptions,
+) -> io::Result<u8> {
+    if let Err(code) = prepare_settings(&mut args, &mut options) {
+        return Ok(code);
+    }
+    // Settings can require a private in-process Core even without arguments.
+    // Only the default shared terminal launch is known to need no server pool.
+    let shared_terminal = is_default_shared_terminal(&args, &options);
+    let work = Box::pin(run_prepared(args, version, options));
+    if shared_terminal {
+        crate::runtime::run_launcher(work)
+    } else {
+        crate::runtime::run(work)
+    }
+}
+
+fn is_default_shared_terminal(args: &[OsString], options: &CommandOptions) -> bool {
+    options.with_tui && args.is_empty() && !options.settings.startup.is_active()
+}
+
+fn prepare_settings(args: &mut Vec<OsString>, options: &mut CommandOptions) -> Result<(), u8> {
+    match LaunchSettings::parse(args) {
         Ok(settings) => options.settings = Arc::new(settings),
         Err(reason) => {
             eprintln!("codeagent: {reason}");
-            return Ok(1);
+            return Err(1);
         }
     }
+    Ok(())
+}
+
+async fn run_prepared(
+    args: Vec<OsString>,
+    version: &str,
+    options: CommandOptions,
+) -> io::Result<u8> {
     let mut runtime = BuiltinRuntime::new();
     let draining = Arc::new(AtomicBool::new(false));
     let login = platform_login::LoginInterruption::new();
@@ -187,7 +225,7 @@ async fn assemble(
     let args = runtime
         .mount_service::<_, CmdlineArgs>(CmdlineHostPlugin, host)
         .await?;
-    let implicit_tui = options.with_tui && args.as_slice().is_empty();
+    let implicit_tui = is_default_shared_terminal(args.as_slice(), &options);
     runtime
         .mount_service::<_, CommandRegistry>(
             CliPlugin,

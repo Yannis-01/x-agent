@@ -5,6 +5,9 @@ resolver = "3"
 default-members = ["apps/server"]
 exclude = ["packaging/windows-installer"]
 members = [
+    "crates/common/agent-core-embedded",
+    "crates/common/run-store-sqlite",
+    "crates/common/agent-core-kernel",
     "apps/dev",
     "apps/server",
     "clients/agent-client-sdk/rust",
@@ -134,6 +137,7 @@ members = [
 # each resolves to, so --locked is reproducible on every machine with read
 # access to those repositories.
 [workspace.dependencies]
+agent-core-spec = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 hook-management-contracts = { path = "crates/core/contracts/hook-management-contracts" }
 # Agent core and common capability contracts live in their own repository and follow its default branch.
 core-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }

@@ -502,8 +502,8 @@ impl LoopContext {
         let unknown = self.progress.usage.unknown_requests > 0;
         let usage = self.progress.usage.known.clone();
         if unknown {
-            // 只有"没有明确错误"时用量未知才构成停止原因：中止造成的未知用量属于已知失败，
-            // 是否重试由续推扩展决定，不能在这里把运行提前掐断。
+            // 没有明确错误时登记预算停止；已有错误时由轮次结算保留失败分类，
+            // 并在询问续推扩展之前拒绝继续，避免未知用量绕过预算。
             if self.turn_error().is_none() && self.progress.errors.is_empty() {
                 self.stop(StopReason::UnknownUsage);
             }

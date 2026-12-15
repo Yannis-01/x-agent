@@ -238,8 +238,8 @@ impl Plugin for PermissionApprovalPlugin {
         }
         let config = &config;
         // 传输适配器在场时登记审批事件的公开投影；适配器缺席不影响审批服务本身。
-        if let Ok(registry) =
-            ctx.service_snapshot::<core_runtime_services::public_events::PublicEventMappingService>()
+        if let Ok(registry) = ctx
+            .service_snapshot::<core_runtime_services::public_events::PublicEventMappingService>()
         {
             super::public_events::register(&ctx, &registry)?;
         }
@@ -376,6 +376,7 @@ impl Plugin for PermissionApprovalPlugin {
                 &registrar,
                 approval_service.clone(),
                 ctx.context().clone(),
+                config.kernel_bridge.clone(),
             )?;
         }
         // 同一后端再发布一个只读的待审批计数入口，供运行时判断等待是否全部结束。

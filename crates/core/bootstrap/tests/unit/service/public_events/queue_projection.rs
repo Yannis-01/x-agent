@@ -9,6 +9,8 @@ use codeagent_plugin_agent_runtime::{
 use codeagent_plugin_sdk_integration::sse_event_bus::{
     EventBusOptions, SseEventBusConfig, SseEventBusPlugin,
 };
+// `NAME` 是 cordis `Event` trait 上的关联常量；与生产代码（agent-runtime queue/events.rs）
+// 相同，需把该 trait 引入作用域后才能以 `QueueSnapshotEvent::NAME` 取事件名。
 use cordis_rs::Event;
 use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
 use std::sync::Arc;

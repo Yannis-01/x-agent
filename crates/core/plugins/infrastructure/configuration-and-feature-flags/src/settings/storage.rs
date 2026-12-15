@@ -231,6 +231,27 @@ impl LockedFile {
         let path = self.target.path();
         let candidate = open_optional(self.directory.open_file(self.target.name()))
             .map_err(|e| io_error(path, e))?;
+        let hash = layer_hash(&draft)?;
+        let _edit_guard = if let Some(file) = candidate.as_ref().filter(|_| hash != self.hash) {
+            if file
+                .metadata()
+                .map_err(|e| io_error(path, e))?
+                .permissions()
+                .readonly()
+            {
+                return Err(io_error(path, io::ErrorKind::PermissionDenied.into()));
+            }
+            // Writing through a directory entry must also respect the file's own ACL.
+            // Probe before capturing the stamp and keep the handle alive:
+            // Windows can advance ChangeTime without a content edit.
+            Some(
+                self.directory
+                    .open_edit(self.target.name())
+                    .map_err(|e| io_error(path, e))?,
+            )
+        } else {
+            None
+        };
         let stamp = candidate
             .as_ref()
             .map(platform::stamp)
@@ -251,7 +272,6 @@ impl LockedFile {
                 });
             }
         }
-        let hash = layer_hash(&draft)?;
         if hash == self.hash || (self.original.is_none() && draft.is_empty()) {
             checked_entry(&self.directory, &self.target, |current| {
                 self.check_hash(current)
@@ -269,20 +289,6 @@ impl LockedFile {
             return Err(SettingsError::Storage(
                 "settings serialization changed the document".into(),
             ));
-        }
-        if let Some(file) = &candidate {
-            if file
-                .metadata()
-                .map_err(|e| io_error(path, e))?
-                .permissions()
-                .readonly()
-            {
-                return Err(io_error(path, io::ErrorKind::PermissionDenied.into()));
-            }
-            // Writing through a directory entry must also respect the file's own ACL.
-            self.directory
-                .open_edit(self.target.name())
-                .map_err(|e| io_error(path, e))?;
         }
         let staged = publish::stage(&self.directory, candidate.as_ref(), &bytes)
             .map_err(|e| io_error(path, e))?;

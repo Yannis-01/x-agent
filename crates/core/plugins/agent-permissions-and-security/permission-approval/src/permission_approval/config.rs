@@ -124,11 +124,37 @@ impl ApprovalLimits {
     }
 }
 
+/// Freshly authenticated caller, supplied by the host for each approval operation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum KernelApprovalPrincipal {
+    /// A trusted local operator with access to the host's conversations.
+    LocalOperator,
+    /// A user restricted to approvals bound to this exact subject.
+    User(String),
+}
+
+/// Host bridge to the durable kernel approval domain. None means an unknown ID.
+pub trait KernelApprovalBridge: Send + Sync {
+    /// Durable pending approvals for the public SDK list.
+    fn pending(
+        &self,
+        principal: KernelApprovalPrincipal,
+    ) -> futures_util::future::BoxFuture<'_, Result<Vec<PendingPermission>, ApprovalError>>;
+    /// Answers an existing kernel approval and wakes its owning run.
+    fn reply(
+        &self,
+        principal: KernelApprovalPrincipal,
+        request: ReplyPermission,
+    ) -> futures_util::future::BoxFuture<'_, Result<Option<bool>, ApprovalError>>;
+}
+
 /// Dependency injection for the independent plugin.
 #[derive(Clone)]
 pub struct ApprovalConfig {
     /// A private headless process cannot collect an interactive decision.
     pub interactive: bool,
+    /// Optional host-owned kernel approval routing.
+    pub kernel_bridge: Option<Arc<dyn KernelApprovalBridge>>,
     /// Business bounds.
     pub limits: ApprovalLimits,
     /// Business clock.
@@ -152,6 +178,7 @@ impl Default for ApprovalConfig {
     fn default() -> Self {
         Self {
             interactive: true,
+            kernel_bridge: None,
             limits: ApprovalLimits::default(),
             clock: Arc::new(SystemClock::default()),
             ids: Arc::new(RandomAskIds),

@@ -26,7 +26,7 @@
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
 
-mod admission;
+pub mod admission;
 pub mod config;
 pub mod context;
 mod descriptor;

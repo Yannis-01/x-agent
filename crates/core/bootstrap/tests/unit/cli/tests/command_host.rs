@@ -14,6 +14,59 @@ fn existing_hosts_keep_their_compile_time_build_identity() {
     assert_eq!(build.build_time, option_env!("CODEAGENT_BUILD_TIME"));
 }
 
+#[test]
+fn shared_terminal_selection_preserves_explicit_commands_and_private_settings() {
+    let mut options = CommandOptions {
+        with_tui: true,
+        ..Default::default()
+    };
+    assert!(is_default_shared_terminal(&[], &options));
+    for command in ["--standalone", "--help", "serve", "-p", "hello"] {
+        assert!(!is_default_shared_terminal(&[command.into()], &options));
+    }
+    let mut args = vec!["--settings".into(), "{}".into()];
+    prepare_settings(&mut args, &mut options).unwrap();
+    assert!(args.is_empty());
+    assert!(!is_default_shared_terminal(&args, &options));
+    assert!(!is_default_shared_terminal(&[], &CommandOptions::default()));
+}
+
+#[tokio::test]
+async fn default_shared_terminal_registers_and_retires_only_its_command_hosts() {
+    let mut runtime = BuiltinRuntime::new();
+    let (exit, _requests) = AppExit::channel();
+    let (_ready, state) = ReadyController::channel();
+    let host = CmdlineHostConfig::new(Vec::new(), exit, state);
+    let login = LoginInterruption::new();
+    assemble(
+        &mut runtime,
+        host,
+        "1.2.3",
+        CommandOptions {
+            with_tui: true,
+            ..Default::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        &login,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let registry = runtime.service::<CommandRegistry>().unwrap();
+    assert!(registry.find("tui").is_some());
+    assert!(registry.find("auth.login").is_some());
+    assert!(registry.find("platform-login.status").is_some());
+    assert!(registry.find("serve").is_none());
+    assert!(runtime.service::<ServerLaunchService>().is_err());
+    assert_eq!(
+        runtime.service::<AppReady>().unwrap().status(),
+        cmdline_contracts::ReadyStatus::Starting
+    );
+    runtime.shutdown().await.unwrap();
+    assert!(registry.list().is_empty());
+    assert!(runtime.service::<CommandRegistry>().is_err());
+}
+
 #[tokio::test]
 async fn product_cli_registers_commands_before_ready_and_retires_them_on_shutdown() {
     for with_tui in [false, true] {

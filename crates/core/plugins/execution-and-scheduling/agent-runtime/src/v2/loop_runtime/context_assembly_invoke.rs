@@ -1,4 +1,8 @@
-use super::{LoopContext, LoopEngine, llm::{LlmOptions, LlmRequest, LlmRequestState}, llm_request_invoke::configured_model};
+use super::{
+    LoopContext, LoopEngine,
+    llm::{LlmOptions, LlmRequest, LlmRequestState},
+    llm_request_invoke::configured_model,
+};
 use crate::v2::envelope::envelope;
 use crate::v2::session_context::session_context;
 use agent_runtime_contracts::execution_and_scheduling::LoopErrorReason;
@@ -9,9 +13,7 @@ use context_management_contracts::{
 };
 use cordis_plugin_sdk::{Event as _, ServiceLookupError};
 use core_contracts::{ModelRef, RequestId};
-use model_access_contracts::inference::{
-    AdapterMessage, ContentBlock, MessageContent, Role,
-};
+use model_access_contracts::inference::{AdapterMessage, ContentBlock, MessageContent, Role};
 
 impl LoopEngine {
     /// 上下文组装的业务调用：前后各发布一条通知，结束通知带组装结果或失败原因。
