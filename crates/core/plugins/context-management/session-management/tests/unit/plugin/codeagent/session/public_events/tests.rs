@@ -131,3 +131,49 @@ fn message_body_info_is_a_complete_message_that_names_its_parent() {
     let system = message(Message::System, "m-0", vec![]);
     assert!(message_body_info(&system, "s", None).is_none());
 }
+
+fn usage() -> ContextUsage {
+    ContextUsage {
+        session_id: context_management_contracts::SessionId::from("s1"),
+        input_usage: 12,
+        output_usage: 3,
+        cache_usage: 9,
+        estimate_total_usage: 14,
+        context_window: 200_000,
+    }
+}
+
+/// 轮尾用量通知必须同时给出「已用」和「窗口」：客户端只有两者都在时才能换算占用比例，
+/// 少一项就整条丢弃（侧栏保持上一轮的数字）。
+#[test]
+fn context_usage_carries_the_measured_tokens_and_the_current_window() {
+    let payload = context_usage_payload(&usage(), Some("/proj"));
+    assert_eq!(payload["sessionID"], json!("s1"), "{payload}");
+    assert_eq!(payload["info"]["id"], json!("s1"), "{payload}");
+    assert_eq!(payload["info"]["tokens"]["input"], json!(12.0), "{payload}");
+    assert_eq!(payload["info"]["tokens"]["output"], json!(3.0), "{payload}");
+    assert_eq!(
+        payload["info"]["tokens"]["cache"]["read"],
+        json!(9.0),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["info"]["tokens"]["contextTokens"],
+        json!(14.0),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["info"]["tokens"]["contextWindow"],
+        json!(200_000.0),
+        "{payload}"
+    );
+}
+
+/// 工作目录是客户端绑定样本的依据：会话没登记过目录时不写这个键，而不是写空串。
+#[test]
+fn context_usage_omits_the_directory_when_the_session_was_never_registered() {
+    let payload = context_usage_payload(&usage(), None);
+    assert!(payload["info"].get("directory").is_none(), "{payload}");
+    let payload = context_usage_payload(&usage(), Some("/proj"));
+    assert_eq!(payload["info"]["directory"], json!("/proj"), "{payload}");
+}

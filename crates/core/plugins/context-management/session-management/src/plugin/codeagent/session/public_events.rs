@@ -537,36 +537,29 @@ fn mappings() -> Vec<ErasedMapping> {
     )
     .into();
     // 上下文用量：`context/usage` 只在轮次结束时发布，不设节流；按 core-wire 的
-    // `session.updated` 通知发出，`info` 只带会话 ID 与 `tokens`。
-    let context_usage = EventMapping::<ContextUsageEvent>::new(
-        "context_usage",
-        &["session.updated"],
-        EventVisibility::Workspace,
-        move |payload: &ContextUsage| {
-            // `SessionTokens` 没有独立的估算字段：缓存合并值放在 `read`，估算总量放在
-            // `contextWindow`。
-            Some(Notification {
-                event_type: "session.updated",
-                scope: NotificationScope::Session {
-                    session_id: payload.session_id.as_str().to_owned(),
-                },
-                parent_session_id: None,
-                payload: serde_json::json!({
-                    "sessionID": payload.session_id.as_str(),
-                    "info": {
-                        "id": payload.session_id.as_str(),
-                        "tokens": {
-                            "input": payload.input_usage as f64,
-                            "output": payload.output_usage as f64,
-                            "cache": { "read": payload.cache_usage as f64 },
-                            "contextWindow": payload.estimate_total_usage as f64,
-                        },
+    // `session.updated` 通知发出，`info` 是给客户端做增量刷新的最小快照。
+    let context_usage = {
+        let sessions = Arc::clone(&sessions);
+        EventMapping::<ContextUsageEvent>::new(
+            "context_usage",
+            &["session.updated"],
+            EventVisibility::Workspace,
+            move |payload: &ContextUsage| {
+                let directory = sessions
+                    .facts(payload.session_id.as_str())
+                    .map(|facts| facts.directory);
+                Some(Notification {
+                    event_type: "session.updated",
+                    scope: NotificationScope::Session {
+                        session_id: payload.session_id.as_str().to_owned(),
                     },
-                }),
-            })
-        },
-    )
-    .into();
+                    parent_session_id: None,
+                    payload: context_usage_payload(payload, directory.as_deref()),
+                })
+            },
+        )
+        .into()
+    };
     let compaction_started = EventMapping::<CompactionStartedEvent>::new(
         "compaction_started",
         &["session.next.compaction.started"],
@@ -640,6 +633,34 @@ fn requested_title(
         Some(serde_json::Value::String(title)) if !title.trim().is_empty() => Some(title.clone()),
         _ => None,
     }
+}
+
+/// `context/usage` → `session.updated` 的载荷。
+///
+/// `SessionTokens` 没有独立的估算字段：缓存写入与命中之和放在 `cache.read`，已用的上下文
+/// 总量放在 `contextTokens`，当前模型的窗口上限放在 `contextWindow`。客户端要「已用 + 窗口」
+/// 两项都齐才换算占用比例，所以窗口解析不到（0）时仍照发，由客户端按未知处理。
+///
+/// `directory` 只在会话登记过工作目录时带上：客户端用它把这次测量绑定到当前工作区，缺了就
+/// 丢弃整条测量——用量是会话级的，跨工作区的样本会让侧栏显示错误的占用。
+fn context_usage_payload(payload: &ContextUsage, directory: Option<&str>) -> serde_json::Value {
+    let mut info = serde_json::json!({
+        "id": payload.session_id.as_str(),
+        "tokens": {
+            "input": payload.input_usage as f64,
+            "output": payload.output_usage as f64,
+            "cache": { "read": payload.cache_usage as f64 },
+            "contextTokens": payload.estimate_total_usage as f64,
+            "contextWindow": payload.context_window as f64,
+        },
+    });
+    if let Some(directory) = directory {
+        info["directory"] = serde_json::Value::String(directory.to_owned());
+    }
+    serde_json::json!({
+        "sessionID": payload.session_id.as_str(),
+        "info": info,
+    })
 }
 
 /// `session.created` 与 `session.updated` 的 `info`：`core-wire` 定义的会话结构。
