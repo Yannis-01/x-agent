@@ -137,29 +137,14 @@ impl LoopEngine {
             result: result.clone(),
             ended_at_ms: super::reply_events_invoke::now_ms(),
         };
-        let emitted = plugin_ctx.emit::<ev::ToolCallCompletedEvent>(envelope(
+        // 工具完成事件由总线在接收侧监听同一事件并落盘，发布方不等待持久化结果。
+        let event = envelope(
             ev::ToolCallCompletedEvent::NAME,
             ctx.input.session_id.to_string(),
-            payload.clone(),
-        ));
-        // 工具完成事件使用本轮派生的工具 Scope，关闭子 Scope 不影响父执行。
-        let scope = ctx
-            .internal
-            .events
-            .public_scope
-            .as_ref()
-            .map(|scope| scope.tool(call.id.to_owned()));
-        super::public_events::publish(
-            scope.as_ref(),
-            &ctx.input.cancellation,
-            plugin_ctx,
-            core_runtime_services::runtime_public_events::RuntimePublicEvent::ToolCompleted(
-                payload,
-            ),
-        );
-        if let Some(scope) = scope {
-            scope.close();
-        }
+            payload,
+        )
+        .with_visibility(ev::ToolCallCompletedEvent::VISIBILITY);
+        let emitted = plugin_ctx.emit::<ev::ToolCallCompletedEvent>(event);
         Self::report_emit_failure("loop.tool_call_completed", emitted);
     }
 }

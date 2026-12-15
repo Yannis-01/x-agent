@@ -81,9 +81,6 @@ impl LoopEngine {
                     ctx.input.run_id.clone(),
                     ctx.turn().summary.turn_id.clone(),
                     model,
-                    // 领域事件继续使用上游身份，公开出口继承本轮 Scope 和失败取消令牌。
-                    ctx.internal.events.public_scope.clone(),
-                    ctx.control.cancellation.clone(),
                 );
                 fallback
                     .scope(

@@ -1,5 +1,9 @@
-//! SDK 事件的 SSE 兼容输出。
+//! SDK 事件的公开投影和 SSE 兼容输出。
 mod conversions;
+mod runtime_projection;
+
+pub use runtime_projection::project_public_event;
+pub(crate) use runtime_projection::{part_delta, part_updated, tool_call_part_updated};
 
 use cordis_plugin_sdk::GenerationCancellation;
 use sdk_integration_contracts::services::sse_output::{
