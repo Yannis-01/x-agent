@@ -18,16 +18,15 @@ use context_management_contracts::session::{
 use context_management_contracts::session::{ConversationMessageExt, MessageHeadExt};
 use context_management_contracts::session_management::compact::compact_prepare::PrefixFingerprint;
 use context_management_contracts::session_management::compact::{
-    CleanupReason, CompactApi, CompactBoundary, CompactCompletedArgs, CompactDirection,
-    CompactEngine, CompactError, CompactManualRequestedArgs, CompactManualRequestedDecision,
-    CompactRequest, CompactTrigger, CompactionCommitted, CompactionDelta, CompactionEndReason,
-    CompactionEnded, CompactionFailure, CompactionResult, CompactionStarted, PostCompactDecision,
-    PostCompactPayload, PreCompactDecision, PreCompactPayload, SessionCompacted,
+    CleanupReason, CompactApi, CompactCompletedArgs, CompactDirection, CompactEngine, CompactError,
+    CompactManualRequestedArgs, CompactManualRequestedDecision, CompactRequest, CompactTrigger,
+    CompactionCommitted, CompactionDelta, CompactionEndReason, CompactionEnded, CompactionFailure,
+    CompactionResult, CompactionStarted, PostCompactDecision, PostCompactPayload,
+    PreCompactDecision, PreCompactPayload,
 };
 use context_management_contracts::session_management::service::compact::{
-    CompactBoundaryEvent, CompactCompletedEvent, CompactManualRequestedEvent,
-    CompactPostCompactEvent, CompactPreCompactEvent, CompactionDeltaEvent, CompactionEndedEvent,
-    CompactionStartedEvent, SessionCompactedEvent,
+    CompactCompletedEvent, CompactManualRequestedEvent, CompactPostCompactEvent,
+    CompactPreCompactEvent, CompactionDeltaEvent, CompactionEndedEvent, CompactionStartedEvent,
 };
 use cordis_plugin_sdk::{CallbackError, PluginRunContext};
 use core_contracts::{CancellationToken, ModelRef, SessionId};
@@ -37,6 +36,8 @@ use uuid::Uuid;
 
 use crate::codeagent::compact_llm::prompt::full_compact_prompt;
 use crate::codeagent::context::adapter_messages;
+
+mod publish;
 
 const LOG_TARGET: &str = "codeagent_compact";
 const COMMIT_RETRIES: usize = 40;
@@ -284,33 +285,6 @@ impl Compact {
             .await
             .ok()??;
         Some(usage.input_tokens)
-    }
-
-    fn publish_committed(
-        &self,
-        session_id: &SessionId,
-        operation_id: &str,
-        committed: &CompactionCommitted,
-    ) {
-        let context = self.run.context();
-        if let Err(error) = context.emit::<SessionCompactedEvent>(SessionCompacted {
-            session_id: session_id.clone(),
-            operation_id: operation_id.to_owned(),
-            revision: committed.revision.clone(),
-            trigger: committed.trigger,
-        }) {
-            tracing::warn!(target: LOG_TARGET, error = ?error, "session_compacted_publish_failed");
-        }
-        if let Err(error) = context.emit::<CompactBoundaryEvent>(CompactBoundary {
-            session_id: session_id.clone(),
-            operation_id: operation_id.to_owned(),
-            trigger: committed.trigger,
-            pre_tokens: committed.pre_tokens,
-            messages_summarized: committed.messages_summarized,
-            preserved_segment: committed.preserved_segment,
-        }) {
-            tracing::warn!(target: LOG_TARGET, error = ?error, "compact_boundary_publish_failed");
-        }
     }
 
     /// 发布 `compact/manual-requested`，取得响应式路径对手动压缩的接管情况。
@@ -792,7 +766,8 @@ impl CompactApi for Compact {
                 }
                 match &outcome {
                     Ok(committed) => {
-                        self.publish_committed(session_id, &committed.operation_id, committed);
+                        self.publish_committed(session_id, &committed.operation_id, committed)
+                            .await;
                         // 被接管的手动压缩：成功的 `delta` 与 `ended` 推迟到提交成功之后，
                         // 与 `started` 使用接管结果的操作标识。
                         if committed_by_takeover {

@@ -362,8 +362,9 @@ impl Session {
         // 恢复同样开启新的元数据代次：门闩先于 `state_restored` 的异步重建，重建期间写入即可用。
         self.inner.meta.lifecycle.session_opened(session_id);
         gate.armed = false;
-        // ⑤ 只发布 `state_restored`：恢复不是新建，不重发 `created`（否则 `session-meta/create`
-        //    的初值逻辑会在每次恢复时覆盖已持久化的元数据）。
+        // ⑤ 只发布 `state_restored` 并等待订阅方：恢复不是新建，不重发 `created`（否则
+        //    `session-meta/create` 的初值逻辑会在每次恢复时覆盖已持久化的元数据）。订阅方在恢复
+        //    返回前重放状态、跑 SessionStart hook，不等待会让首轮"读修订再追加"与它们并发抢修订。
         self.inner
             .events
             .state_restored(SessionStateRestoredPayload {
@@ -376,7 +377,8 @@ impl Session {
                     .unwrap_or(Path::new(""))
                     .to_path_buf(),
                 created_at,
-            });
+            })
+            .await;
         Ok(SessionHandle {
             context,
             generation,

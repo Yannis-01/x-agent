@@ -13,9 +13,11 @@ use super::support::http::call;
 use agent_plugin_http::Method;
 use codeagent_plugin_session_management::ContextServiceSnapshot;
 use context_management_contracts::session::service::{
-    SessionDeletedEvent, SessionInfoGetEvent, SessionService,
+    SessionDeletedEvent, SessionInfoGetEvent, SessionService, SessionStateRestoredEvent,
 };
-use context_management_contracts::session::session::{CreateSessionParams, SessionDeletedPayload};
+use context_management_contracts::session::session::{
+    CreateSessionParams, SessionDeletedPayload, SessionStateRestoredPayload,
+};
 use cordis_plugin_sdk::{
     FiberState, Listener, ListenerOptions, Plugin, PluginRunContext, PreparedPlugin, Runtime,
 };
@@ -381,6 +383,88 @@ impl Plugin for DeleteRecorder {
             move |_ctx, payload: SessionDeletedPayload| {
                 let seen = Arc::clone(&seen);
                 async move {
+                    seen.lock().unwrap().push(payload.session_id);
+                    Ok(())
+                }
+            },
+        )
+        .options(ListenerOptions::global()))
+            .map_err(std::io::Error::other)?;
+        Ok(())
+    }
+}
+
+/// 恢复已有会话（关闭后重新打开）时发布 `session/state-restored`，并在恢复返回前等到订阅方
+/// 执行完成：`open_session` 返回时，订阅方已经见过这次恢复。
+#[tokio::test]
+async fn restoring_a_session_publishes_state_restored_and_waits_for_its_subscribers() {
+    let (_dir, _routes, runtime) = mount().await;
+    let sessions = runtime
+        .context()
+        .service_snapshot::<SessionService>()
+        .unwrap();
+    let id = create_session(&runtime).await;
+    sessions.api.close_session(&id, None).await.unwrap();
+
+    // 订阅方先让出执行权再记录：发布方若不等待，`open_session` 会在它记录之前返回。
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorder = runtime
+        .context()
+        .spawn(
+            PreparedPlugin::prepare(
+                RestoredRecorder {
+                    seen: Arc::clone(&seen),
+                },
+                (),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        recorder.settle().await.unwrap().state,
+        FiberState::Active,
+        "the restore recorder did not start"
+    );
+
+    sessions.api.open_session(&id, None, None).await.unwrap();
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        [id],
+        "open_session must not return before its subscribers ran"
+    );
+}
+
+/// 订阅 `session/state-restored` 的探针插件：让出一次执行权后记下被恢复的会话。
+struct RestoredRecorder {
+    seen: Arc<Mutex<Vec<SessionId>>>,
+}
+
+impl Plugin for RestoredRecorder {
+    type Config = ();
+    type Input = ();
+    type PrepareError = Infallible;
+    type ApplyError = std::io::Error;
+
+    fn name(&self) -> &str {
+        "test.session-restore-recorder"
+    }
+
+    fn prepare(&self, (): Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(())
+    }
+
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        _input: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        let seen = Arc::clone(&self.seen);
+        ctx.on(Listener::<SessionStateRestoredEvent>::observer(
+            move |_ctx, payload: SessionStateRestoredPayload| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    tokio::task::yield_now().await;
                     seen.lock().unwrap().push(payload.session_id);
                     Ok(())
                 }

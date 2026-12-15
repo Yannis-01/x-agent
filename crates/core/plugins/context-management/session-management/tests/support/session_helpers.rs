@@ -192,8 +192,9 @@ impl SessionEventSink for RecordingEventSink {
         Box::pin(async {})
     }
 
-    fn state_restored(&self, payload: SessionStateRestoredPayload) {
+    fn state_restored<'a>(&'a self, payload: SessionStateRestoredPayload) -> BoxFuture<'a, ()> {
         self.record(RecordedEvent::StateRestored(payload));
+        Box::pin(async {})
     }
 
     fn closed(&self, payload: SessionClosedPayload) {
