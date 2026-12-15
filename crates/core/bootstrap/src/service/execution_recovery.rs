@@ -397,6 +397,7 @@ impl Journal {
 
     // Only a pre-dispatch checkpoint can become queued again. A crash during
     // claim leaves the already-debited payload and original digest intact.
+    #[cfg(test)]
     fn candidates(&self) -> Result<Vec<Key>, Error> {
         self.transaction(|db| {
             db.execute("UPDATE inputs SET phase='queued' WHERE phase='suspended_queue' AND boot<>?",
@@ -442,6 +443,7 @@ impl Journal {
         })
     }
 
+    #[cfg(test)]
     fn request(&self, key: &Key) -> Result<RunAgentRequest, Error> {
         let bytes: Vec<u8> = self.transaction(|db| {
             db.query_row(
@@ -558,26 +560,53 @@ impl Journal {
         Ok(())
     }
 
-    /// 旧执行器的待处理条目不再派发：AgentKernel 有自己的 RunStore 与恢复扫描。
+    /// Quarantine work left by the old runtime and retain its original recovery evidence.
     ///
-    /// 这里只把跨进程遗留的 queued/waiting 条目标为 `needs_review`，保留原载荷和
-    /// 证据供迁移器（`agent_kernel::migration`）按分类导入；已进入 `started` 或
-    /// `unknown` 的工具证据继续走 `reconcile_attachments`，不改写为 Cancelled。
+    /// The archive is outside the dispatch and approval tables. Its checkpoints are historical
+    /// evidence only. A new kernel run must obtain its own authorization.
     pub(super) fn quarantine_pending(&self) -> io::Result<()> {
-        let keys = self
-            .candidates()
-            .map_err(|_| io::Error::other("read recovery journal"))?;
-        for key in keys {
-            match self.apply(Op::Checkpoint {
-                key,
-                phase: Phase::NeedsReview,
-                run_id: None,
-            }) {
-                Ok(_) | Err(Error::StaleAttempt | Error::UnsafeResume) => {}
-                Err(_) => return Err(io::Error::other("quarantine legacy recovery input")),
-            }
-        }
-        Ok(())
+        self.transaction(|db| {
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS legacy_recovery_archive(
+                    session TEXT NOT NULL, submission TEXT NOT NULL, attempt INTEGER NOT NULL,
+                    boot TEXT NOT NULL, original_phase TEXT NOT NULL, run TEXT, workspace TEXT NOT NULL,
+                    payload BLOB, checkpoint_digest TEXT, checkpoint_remaining BLOB,
+                    approval_call TEXT, approval_proof BLOB,
+                    PRIMARY KEY(session,submission,attempt)
+                )",
+            )
+            .map_err(unavailable)?;
+            db.execute(
+                "INSERT INTO legacy_recovery_archive(
+                    session,submission,attempt,boot,original_phase,run,workspace,payload,
+                    checkpoint_digest,checkpoint_remaining,approval_call,approval_proof
+                )
+                SELECT i.session,i.submission,i.attempt,i.boot,i.phase,i.run,i.workspace,i.payload,
+                       p.digest,p.remaining,a.call,a.proof
+                FROM inputs AS i
+                LEFT JOIN turn_points AS p ON p.session=i.session AND p.submission=i.submission
+                    AND p.attempt=i.attempt
+                LEFT JOIN approval_points AS a ON a.session=p.session AND a.submission=p.submission
+                WHERE i.boot<>? AND i.phase IN (
+                    'queued','pending_manual','suspended_queue','waiting','parked','suspended',
+                    'approval','running','consumed'
+                )",
+                [&self.boot],
+            )
+            .map_err(unavailable)?;
+            // The phase trigger removes the active checkpoints. Keep the original run ID
+            // on the input so cross-gate tool receipts can still be reconciled.
+            db.execute(
+                "UPDATE inputs AS i SET phase='needs_review',payload=NULL
+                WHERE EXISTS(SELECT 1 FROM legacy_recovery_archive AS h
+                    WHERE h.session=i.session AND h.submission=i.submission AND h.attempt=i.attempt
+                    AND h.boot=i.boot AND h.original_phase=i.phase)",
+                [],
+            )
+            .map_err(unavailable)?;
+            Ok(())
+        })
+        .map_err(|_| io::Error::other("quarantine legacy recovery inputs"))
     }
 
     // The transcript is the commit record. A crash after append but before
@@ -1359,6 +1388,21 @@ pub(crate) fn quarantine(
     if let Some(rev) = expected {
         if revision != Some(rev) {
             return Err(io::Error::other("quarantine revision changed"));
+        }
+        let unresolved = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM inputs AS i JOIN evidence AS e
+                    USING(session,submission,attempt,run)
+                    WHERE i.workspace=? AND i.phase='needs_review'
+                    AND e.state IN ('started','unknown'))",
+                [workspace],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(io::Error::other)?;
+        if unresolved {
+            return Err(io::Error::other(
+                "workspace still has unresolved tool outcomes",
+            ));
         }
         let count = tx
             .execute(

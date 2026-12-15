@@ -260,6 +260,8 @@ fn quarantine_clear_is_offline_revision_checked_and_never_replays() {
     let guard = super::super::lock_data_dir(dir.path()).unwrap();
     assert!(quarantine(dir.path(), "a", Some(revision)).is_err());
     drop(guard);
+    assert!(quarantine(dir.path(), "a", Some(revision)).is_err());
+    tool(&j, &k, ToolEvidence::Completed).unwrap();
     assert_eq!(
         quarantine(dir.path(), "a", Some(revision)).unwrap()["cleared"],
         1
@@ -918,6 +920,98 @@ fn approval_verify(j: &Journal, key: &Key, digest: &str) -> Result<serde_json::V
 
 fn start_switch(j: &Journal) {
     j.request_handoff(Some(tokio::time::Instant::now() + Duration::from_secs(60)));
+}
+
+#[test]
+fn kernel_cutover_archives_legacy_inputs_without_reactivating_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = Journal::open(dir.path()).unwrap();
+    let approval = approval_setup(&old);
+    let queued = queue(&old, "queued-session", "queued", "other-workspace");
+    let running = queue(&old, "running-session", "running", "running-workspace");
+    checkpoint(&old, &running, Phase::Running).unwrap();
+    tool(&old, &running, ToolEvidence::Started).unwrap();
+    let original_digest: String = old
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT digest FROM turn_points WHERE submission='input'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(old);
+
+    let next = Journal::open(dir.path()).unwrap();
+    let current = queue(&next, "new-session", "current", "new-workspace");
+    next.quarantine_pending().unwrap();
+    next.quarantine_pending().unwrap();
+    assert!(matches!(
+        next.apply(Op::Claim { key: queued }),
+        Err(Error::UnsafeResume)
+    ));
+    assert!(approval_resolve(&next, &approval).is_err());
+    assert_eq!(next.recovery_status().unwrap()["needs_review"], 3);
+    assert_eq!(next.recovery_status().unwrap()["unresolved_tools"], 1);
+
+    let db = next.db.lock().unwrap();
+    let input = |key: &Key| {
+        db.query_row(
+            "SELECT phase,run,payload IS NOT NULL FROM inputs WHERE session=? AND submission=?",
+            params![key.session_id.as_str(), key.submission_id.as_str()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        input(&running),
+        ("needs_review".into(), Some("run".into()), false)
+    );
+    assert_eq!(input(&current), ("queued".into(), None, true));
+    let (phase, payload): (String, Vec<u8>) = db
+        .query_row(
+            "SELECT original_phase,payload FROM legacy_recovery_archive WHERE submission='queued'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(phase, "queued");
+    assert_eq!(decode_request(&payload).unwrap(), request("queued-session"));
+
+    let (digest, remaining, proof): (String, Vec<u8>, Vec<u8>) = db
+        .query_row(
+            "SELECT checkpoint_digest,checkpoint_remaining,approval_proof
+             FROM legacy_recovery_archive WHERE submission='input' AND approval_call='call'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(digest, original_digest);
+    assert_eq!(
+        decode_request(&remaining).unwrap().limits.max_tokens,
+        Some(38)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&proof).unwrap()["tool"]["approval_id"],
+        "stale"
+    );
+    for (query, expected) in [
+        ("SELECT count(*) FROM approval_points", 0),
+        ("SELECT count(*) FROM turn_points", 0),
+        ("SELECT count(*) FROM legacy_recovery_archive", 3),
+    ] {
+        assert_eq!(
+            db.query_row(query, [], |row| row.get::<_, u64>(0)).unwrap(),
+            expected
+        );
+    }
 }
 
 #[test]

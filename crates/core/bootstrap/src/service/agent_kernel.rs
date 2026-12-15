@@ -185,7 +185,7 @@ pub(crate) async fn mount(
         .await?;
     mount_plugin(policy_id, &mut activation);
 
-    // 4) Model 提供方：目录路由适配（require LlmRuntime）。一致性驱动器可预先
+    // 4) Model 提供方：目录路由适配（无目录时拒绝模型调用）。一致性驱动器可预先
     //    发布脚本化 ModelPort 服务槽；此时不重复挂载目录提供方。
     if runtime.service::<AgentKernelModelPortService>().is_err() {
         let model_id = PluginId::from(AgentKernelModelPortService::NAME);
