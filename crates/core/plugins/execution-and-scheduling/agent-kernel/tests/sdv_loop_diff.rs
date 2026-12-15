@@ -131,6 +131,7 @@ async fn run_kernel(
     });
     let handle = kernel
         .start(StartRunRequest {
+            confirmed_input: None,
             schema_version: 1,
             operation_id: op,
             turn_id: TurnId::new("turn-diff"),
@@ -582,6 +583,7 @@ async fn diff_prompt_override_reaches_assembly_input() {
     });
     let handle = kernel
         .start(StartRunRequest {
+            confirmed_input: None,
             schema_version: 1,
             operation_id: op,
             turn_id: TurnId::new("turn-diff"),
@@ -665,6 +667,7 @@ async fn diff_resume_refires_before_loop_start_kernel_only() {
     });
     let handle = kernel
         .start(StartRunRequest {
+            confirmed_input: None,
             schema_version: 1,
             operation_id: op,
             turn_id: TurnId::new("turn-diff"),

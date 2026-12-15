@@ -93,6 +93,7 @@ pub(crate) async fn preflight(
     if !control.kia(kia, &options.main_cwd, path).await? {
         return Ok(PreToolDecision::Deny {
             reason: KIA_FILE_DENY_MESSAGE.into(),
+            code: None,
         });
     }
     if unc(path) {

@@ -35,16 +35,20 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use agent_runtime_contracts::agent_kernel::{
     AgentKernelLoopFactoryService, AgentKernelRunStoreService, AgentKernelRuntimeService,
-    CancelRunRequest, HistoryQuery, ResumeRunRequest, RunHandle, RunSnapshot, RunState,
+    CancelRunRequest, HistoryQuery, LoadRun, ResumeRunRequest, RunHandle, RunSnapshot, RunState,
     StartRunRequest, SteerAccepted, SteerIntent, SteerRunRequest,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
     LoopLimits, RunAgentRequest, VisibilityStatus,
 };
 use codeagent_plugin_agent_kernel::digest;
+use context_management_contracts::session::{
+    ConfirmedMessageError, ConversationMessage, Message, MessageBlock, MessageHead, MessageId,
+    MessageWriteError, service::SessionService,
+};
 use core_contracts::agent_kernel::{
-    Digest, DurableFact, KernelError, KernelErrorCode, ModelBinding, ModelBlock, OperationId,
-    RunBinding, RunId, RunLimits, SubjectRef,
+    ConfirmedInputRef, ConversationRevision, Digest, DurableFact, KernelError, KernelErrorCode,
+    ModelBinding, ModelBlock, OperationId, RunBinding, RunId, RunLimits, SubjectRef,
 };
 use core_contracts::{SessionId, TurnId};
 use serde::Serialize;
@@ -188,7 +192,7 @@ pub fn prompt_fingerprint(request: &RunAgentRequest) -> Result<String, HostAdapt
 
 /// prompt 身份键：显式客户端身份优先，缺省按语义指纹派生。
 pub fn prompt_key_for(request: &RunAgentRequest, message_id: Option<&str>) -> String {
-    if let Some(id) = message_id {
+    if let Some(id) = message_id.or(request.input_id.as_deref()) {
         let trimmed = id.trim();
         if !trimmed.is_empty() {
             return trimmed.to_owned();
@@ -688,6 +692,8 @@ pub struct HostPromptReceipt {
     pub disposition: HostPromptDisposition,
     /// 本次登记的身份链接。
     pub links: Vec<IdentityLink>,
+    /// A replay must not become the session's current Run a second time.
+    pub(super) replayed: bool,
 }
 
 /// prompt 受理形态：新 Turn 启动，或对当前 Run 的转向受理。
@@ -749,17 +755,15 @@ pub struct KernelHostAdapter {
     identity: Arc<IdentityMap>,
     call_contexts: Arc<RunCallContexts>,
     host_contexts: Option<Arc<codeagent_plugin_agent_kernel::HostContextRegistry>>,
+    sessions: Option<Arc<SessionService>>,
     /// 会话→工作区解析器（宿主事件作用域登记簿）；缺席时不绑定 workspace。
     workspace_resolver: Option<WorkspaceResolver>,
-    pending_agent: Mutex<Option<PendingAgentContext>>,
 }
 
-#[derive(Clone)]
-struct PendingAgentContext {
-    identity: agent_runtime_contracts::execution_and_scheduling::AgentIdentity,
-    generation: u64,
-    options: agent_runtime_contracts::execution_and_scheduling::AgentOptions,
-    interactive: bool,
+pub(super) struct PromptAgentContext {
+    pub(super) identity: agent_runtime_contracts::execution_and_scheduling::AgentIdentity,
+    pub(super) generation: u64,
+    pub(super) interactive: bool,
 }
 
 impl KernelHostAdapter {
@@ -796,9 +800,101 @@ impl KernelHostAdapter {
             identity: Arc::new(IdentityMap::new()),
             call_contexts,
             host_contexts: None,
+            sessions: None,
             workspace_resolver: None,
-            pending_agent: Mutex::new(None),
         }
+    }
+
+    /// Requires durable input confirmation from the session owner before admission.
+    pub fn with_session_history(mut self, sessions: Arc<SessionService>) -> Self {
+        self.sessions = Some(sessions);
+        self
+    }
+
+    async fn confirm_input(
+        &self,
+        session_id: &SessionId,
+        operation_id: &OperationId,
+        prompt: &agent_runtime_contracts::execution_and_scheduling::Prompt,
+        fingerprint: &str,
+        binding: &RunBinding,
+    ) -> Result<Option<ConfirmedInputRef>, HostAdapterError> {
+        let Some(sessions) = &self.sessions else {
+            return Ok(None);
+        };
+        let input_id = format!("input-{operation_id}");
+        let request_digest = digest::domain_digest(
+            "agent_kernel.host.confirmed_input.v1",
+            digest::CANDIDATE_SCHEMA_VERSION,
+            &serde_json::json!({ "input": fingerprint, "binding": binding }),
+        )?;
+        let mut meta = BTreeMap::new();
+        meta.insert("isUserPrompt".to_owned(), serde_json::Value::Bool(true));
+        if !prompt.parts.is_empty() {
+            meta.insert("promptParts".to_owned(), serde_json::json!(prompt.parts));
+        }
+        let message = Message::User(ConversationMessage {
+            head: MessageHead {
+                id: MessageId(input_id.clone()),
+                uuid: String::new(),
+                timestamp: String::new(),
+                is_persist: true,
+                is_mute: false,
+                meta,
+            },
+            subtype: None,
+            content: vec![MessageBlock::Text {
+                text: prompt.text.clone(),
+            }],
+            model_response_id: None,
+            usage: None,
+            synthesized: false,
+            is_api_error: false,
+            stop_reason: None,
+        });
+        let append = || {
+            sessions.api.append_confirmed_message(
+                session_id,
+                message.clone(),
+                operation_id.as_str().to_owned(),
+                request_digest.value.clone(),
+            )
+        };
+        let mut result = append().await;
+        if matches!(
+            result,
+            Err(ConfirmedMessageError::Write(
+                MessageWriteError::SessionNotFound
+            ))
+        ) {
+            sessions
+                .api
+                .open_session(session_id, None, None)
+                .await
+                .map_err(|_| {
+                    KernelError::new(
+                        KernelErrorCode::NotReady,
+                        "unable to restore the conversation",
+                    )
+                })?;
+            result = append().await;
+        }
+        let receipt = result.map_err(|error| {
+            let code = match error {
+                ConfirmedMessageError::OperationConflict => KernelErrorCode::IdempotencyConflict,
+                ConfirmedMessageError::InvalidInput => KernelErrorCode::InvalidInput,
+                ConfirmedMessageError::NotReady | ConfirmedMessageError::Write(_) => {
+                    KernelErrorCode::NotReady
+                }
+            };
+            KernelError::new(code, "unable to confirm the conversation input")
+        })?;
+        Ok(Some(ConfirmedInputRef {
+            conversation_id: session_id.as_str().into(),
+            input_id: input_id.into(),
+            operation_id: operation_id.clone(),
+            revision: ConversationRevision(receipt.revision),
+        }))
     }
 
     /// 注入会话→工作区解析器，使内核业务事件按会话归属进入对应 workspace 流。
@@ -814,30 +910,6 @@ impl KernelHostAdapter {
     ) -> Self {
         self.host_contexts = Some(contexts);
         self
-    }
-
-    /// Supplies the admitted Agent instance for the next prompt. The host adapter
-    /// installs it before calling LoopFactory.start, closing the first-Run race.
-    pub fn prepare_loop_context(
-        &self,
-        identity: agent_runtime_contracts::execution_and_scheduling::AgentIdentity,
-        generation: u64,
-        options: agent_runtime_contracts::execution_and_scheduling::AgentOptions,
-        interactive: bool,
-    ) -> Result<(), HostAdapterError> {
-        let mut pending = self.pending_agent.lock().map_err(|_| {
-            HostAdapterError::Kernel(KernelError::new(
-                KernelErrorCode::Internal,
-                "pending Agent context lock is poisoned",
-            ))
-        })?;
-        *pending = Some(PendingAgentContext {
-            identity,
-            generation,
-            options,
-            interactive,
-        });
-        Ok(())
     }
 
     /// Register the real Agent instance and effective options before a Run starts.
@@ -926,6 +998,15 @@ impl KernelHostAdapter {
         request: RunAgentRequest,
         message_id: Option<&str>,
     ) -> Result<HostPromptReceipt, HostAdapterError> {
+        self.prompt_with_context(request, message_id, None).await
+    }
+
+    pub(super) async fn prompt_with_context(
+        &self,
+        request: RunAgentRequest,
+        message_id: Option<&str>,
+        context: Option<PromptAgentContext>,
+    ) -> Result<HostPromptReceipt, HostAdapterError> {
         let session_id = request.session_id.clone();
         validate_session(&session_id)?;
         let prompt_key = prompt_key_for(&request, message_id);
@@ -934,12 +1015,27 @@ impl KernelHostAdapter {
         let operation_id = operation_id_for(&session_id, &prompt_key)?;
         let binding = self.bindings.build(&request)?;
         let binding_digest = digest::run_binding_digest(&binding)?;
+        let run_id = codeagent_plugin_agent_kernel::r#loop::run_id_for(&operation_id);
 
-        // v2 steer 语义：会话存在未终态的当前 Run 时，新输入作为转向命令受理；
-        // 同一逻辑输入的幂等重试不走转向，直接取回原接纳回执。
-        let idempotent_retry =
-            self.identity
-                .matches_prompt(&session_id, &prompt_key, &fingerprint)?;
+        let known_prompt = self
+            .identity
+            .matches_prompt(&session_id, &prompt_key, &fingerprint)?;
+        // A terminal Run may only be in RunStore after restart. Check the original
+        // admission before interpreting a late retry as input for a newer Run.
+        let replayed = if self.sessions.is_some() && self.store.is_some() {
+            match self.snapshot_for_turn(&turn_id, run_id.clone()).await {
+                Ok(_) => true,
+                Err(HostAdapterError::Kernel(error))
+                    if error.code == KernelErrorCode::RunNotFound =>
+                {
+                    false
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            false
+        };
+        let idempotent_retry = known_prompt || replayed;
         if !idempotent_retry
             && let Some((current_turn, current_run)) = self.identity.current(&session_id)?
         {
@@ -952,10 +1048,20 @@ impl KernelHostAdapter {
                     _ => SteerIntent::Interject,
                 };
                 let steer_operation = control_operation_id("steer", &current_turn, &prompt_key)?;
+                let confirmed_input = self
+                    .confirm_input(
+                        &session_id,
+                        &steer_operation,
+                        &request.prompt,
+                        &fingerprint,
+                        &snapshot.binding,
+                    )
+                    .await?;
                 let accepted = self
                     .runtime
                     .api
                     .steer(SteerRunRequest {
+                        confirmed_input,
                         turn_id: current_turn.clone(),
                         operation_id: steer_operation,
                         input: request.prompt.text.clone(),
@@ -991,20 +1097,21 @@ impl KernelHostAdapter {
                     binding_digest,
                     disposition: HostPromptDisposition::Steered(accepted),
                     links,
+                    replayed: false,
                 });
             }
         }
 
-        if let Some(pending) = self
-            .pending_agent
-            .lock()
-            .ok()
-            .and_then(|mut value| value.take())
-        {
-            let context = PendingAgentContext {
-                options: request.agent_options.clone(),
-                ..pending
-            };
+        let confirmed_input = self
+            .confirm_input(
+                &session_id,
+                &operation_id,
+                &request.prompt,
+                &fingerprint,
+                &binding,
+            )
+            .await?;
+        if !replayed && let Some(context) = context {
             let workspace = self
                 .workspace_resolver
                 .as_ref()
@@ -1012,10 +1119,10 @@ impl KernelHostAdapter {
             self.register_loop_context(
                 &session_id,
                 &turn_id,
-                &codeagent_plugin_agent_kernel::r#loop::run_id_for(&operation_id),
+                &run_id,
                 context.identity,
                 context.generation,
-                &context.options,
+                &request.agent_options,
                 context.interactive,
                 workspace,
             );
@@ -1024,6 +1131,7 @@ impl KernelHostAdapter {
             .factory
             .api
             .start(StartRunRequest {
+                confirmed_input,
                 schema_version: 1,
                 operation_id: operation_id.clone(),
                 turn_id: turn_id.clone(),
@@ -1031,22 +1139,24 @@ impl KernelHostAdapter {
                 binding,
             })
             .await?;
-        self.call_contexts.register(
-            &handle.run_id,
-            RunCallContext {
-                session_id: session_id.clone(),
-                agent_id: request.agent_options.agent_id.as_str().to_owned(),
-                tool_policy: request.agent_options.presenter.tool_policy.clone(),
-            },
-        )?;
-        self.identity.register_prompt(
-            &session_id,
-            &prompt_key,
-            &fingerprint,
-            &turn_id,
-            &handle.run_id,
-            &operation_id,
-        )?;
+        if !replayed {
+            self.call_contexts.register(
+                &handle.run_id,
+                RunCallContext {
+                    session_id: session_id.clone(),
+                    agent_id: request.agent_options.agent_id.as_str().to_owned(),
+                    tool_policy: request.agent_options.presenter.tool_policy.clone(),
+                },
+            )?;
+            self.identity.register_prompt(
+                &session_id,
+                &prompt_key,
+                &fingerprint,
+                &turn_id,
+                &handle.run_id,
+                &operation_id,
+            )?;
+        }
         let links = self.identity.links_for_session(&session_id)?;
         Ok(HostPromptReceipt {
             session_id,
@@ -1056,7 +1166,25 @@ impl KernelHostAdapter {
             binding_digest,
             disposition: HostPromptDisposition::Started(handle),
             links,
+            replayed,
         })
+    }
+
+    pub(super) async fn snapshot_for_turn(
+        &self,
+        turn_id: &TurnId,
+        run_id: RunId,
+    ) -> Result<RunSnapshot, HostAdapterError> {
+        if let Some(store) = &self.store {
+            return Ok(store
+                .api
+                .load(LoadRun {
+                    turn_id: turn_id.clone(),
+                    run_id,
+                })
+                .await?);
+        }
+        self.snapshot(run_id).await
     }
 
     /// 显式转向映射：把新输入按给定意图交给会话当前 Turn 的唯一 LoopDriver。
@@ -1075,16 +1203,34 @@ impl KernelHostAdapter {
         intent: SteerIntent,
     ) -> Result<SteerAccepted, HostAdapterError> {
         validate_session(session_id)?;
-        let Some((current_turn, _)) = self.identity.current(session_id)? else {
+        let Some((current_turn, current_run)) = self.identity.current(session_id)? else {
             return Err(HostAdapterError::InvalidInput(
                 "session has no current run to steer".to_owned(),
             ));
         };
         let operation_id = control_operation_id("steer", &current_turn, prompt_key)?;
+        let confirmed_input = if self.sessions.is_some() {
+            let snapshot = self.runtime.api.snapshot(current_run).await?;
+            let fingerprint = digest::canonical_json(&serde_json::json!({
+                "input": input,
+                "intent": intent,
+            }))?;
+            self.confirm_input(
+                session_id,
+                &operation_id,
+                &agent_runtime_contracts::execution_and_scheduling::Prompt::text(&input),
+                &fingerprint,
+                &snapshot.binding,
+            )
+            .await?
+        } else {
+            None
+        };
         let accepted = self
             .runtime
             .api
             .steer(SteerRunRequest {
+                confirmed_input,
                 turn_id: current_turn.clone(),
                 operation_id,
                 input: input.clone(),

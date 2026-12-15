@@ -568,8 +568,8 @@ impl RuntimeEngine {
             ToolCallOrigin::from_context(call.context.request()),
         ));
         match decision {
-            PreToolDecision::Deny { reason } => {
-                return Ok(denied(reason));
+            PreToolDecision::Deny { reason, code } => {
+                return Ok(ToolOutcome::Denied { reason, code });
             }
             PreToolDecision::Ask { .. } if failed => return Err(ToolRuntimeError::Unavailable),
             PreToolDecision::Ask { .. } => {
@@ -1584,7 +1584,7 @@ pub(crate) fn prepared_verdict(
     }
     match &check.decision {
         PreToolDecision::Allow => PermissionVerdict::Allow,
-        PreToolDecision::Deny { reason } => PermissionVerdict::Deny {
+        PreToolDecision::Deny { reason, .. } => PermissionVerdict::Deny {
             reason: reason.clone(),
         },
         PreToolDecision::Ask { .. } => PermissionVerdict::Ask {

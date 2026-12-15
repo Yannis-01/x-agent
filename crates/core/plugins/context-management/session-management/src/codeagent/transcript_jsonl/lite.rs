@@ -407,11 +407,12 @@ fn first_prompt_entry_text(entry: &EntryValue) -> Option<&str> {
 }
 
 /// `type=user` 且 `isMeta != true` 的 `message.content` 文本：字符串，或数组中首个文本块的 `text`
-/// （新文件以 `part_type` 判别，旧文件以 `type` 判别）；`isMeta` 只有恰好为 `true` 才算旁路。
+/// （兼容 `type` 和 `part_type`）；`isMeta` 为 `true` 时跳过。
 /// content 为其他形状、或文本为空 → `None`。
 fn user_prompt_text(entry: &EntryValue) -> Option<&str> {
     if entry.get(TYPE)?.as_str()? != USER
         || entry.get(IS_META).and_then(Value::as_bool) == Some(true)
+        || entry.get("codeagentMessageKind").and_then(Value::as_str) == Some("tool")
     {
         return None;
     }

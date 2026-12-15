@@ -628,18 +628,14 @@ async fn attachment_message_is_written_as_an_attachment_entry_and_reopens() {
         .append_message(&sid, attachment, None)
         .await
         .unwrap();
-    // 盘上形态：`type=attachment`，提供方类型与元数据只在顶层，不带 `message` 信封。
+    // 提供方类型与数据写入附件条目的内层消息。
     let entries = h.backend.entries(&sid);
     let stored = entries
         .iter()
         .find(|entry| entry["type"] == "attachment")
         .expect("attachment entry is on disk");
-    assert_eq!(stored["subtype"], "date_change");
-    assert_eq!(stored["content"], content);
-    assert!(
-        stored.get("message").is_none_or(Value::is_null),
-        "attachment entries carry no message envelope: {stored}"
-    );
+    assert_eq!(stored["message"]["type"], "date_change");
+    assert_eq!(stored["message"]["content"], content);
     h.session.close_session(&sid, None).await.unwrap();
     h.session.open_session(&sid, None, None).await.unwrap();
     let view = h.session.get_session_messages(&sid, None).unwrap();
@@ -1037,7 +1033,7 @@ async fn replace_writes_a_single_op_and_keeps_uuids_stable() {
     assert_eq!(disk[5]["to"], disk[3]["uuid"]);
     let with = disk[5]["with"].as_array().unwrap();
     assert_eq!(with.len(), 1);
-    assert_eq!(with[0]["message"]["content"][0]["text"], "x");
+    assert_eq!(with[0]["message"]["content"], "x");
 }
 
 #[tokio::test]

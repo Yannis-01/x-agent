@@ -340,6 +340,7 @@ async fn real_before_policies_observe_the_same_frozen_input_and_ask_never_starts
         PreToolDecision::Allow,
         PreToolDecision::Deny {
             reason: "deny".into(),
+            code: None,
         },
         PreToolDecision::Ask {
             reason: "ask".into(),

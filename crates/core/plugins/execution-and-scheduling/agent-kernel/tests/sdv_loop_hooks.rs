@@ -521,6 +521,7 @@ fn host_context(run_id: RunId) -> LoopHostContext {
 
 fn start_request(input: &str) -> StartRunRequest {
     StartRunRequest {
+        confirmed_input: None,
         schema_version: 1,
         operation_id: OperationId::new("op-hooks"),
         turn_id: TurnId::new("turn-hooks"),

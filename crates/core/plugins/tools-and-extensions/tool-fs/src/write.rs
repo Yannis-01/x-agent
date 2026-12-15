@@ -87,6 +87,7 @@ pub(crate) async fn preflight(
     if !control.kia(kia, &options.main_cwd, path).await? {
         return Ok(PreToolDecision::Deny {
             reason: KIA_FILE_DENY_MESSAGE.into(),
+            code: None,
         });
     }
     if unc(path) {
@@ -134,7 +135,7 @@ pub(crate) fn definition(
                 // The mandatory before already declared any network Ask. This
                 // post-approval guard can only restrict that same frozen call.
                 Ok(match preflight(&options, &kia, owner, input).await? {
-                    PreToolDecision::Deny { reason } => ToolGuardDecision::Deny { reason },
+                    PreToolDecision::Deny { reason, .. } => ToolGuardDecision::Deny { reason },
                     PreToolDecision::Allow | PreToolDecision::Ask { .. } => ToolGuardDecision::Allow,
                 })
             })

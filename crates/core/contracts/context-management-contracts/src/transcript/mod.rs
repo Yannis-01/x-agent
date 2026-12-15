@@ -4,9 +4,8 @@ pub use context_management_external_contracts::transcript::*;
 
 pub mod transcript_ext;
 pub use transcript_ext::{
-    ConversationEntryInputExt, EntryTypeExt, MessagePayloadExt, OperationEntryInputExt,
-    PartKindExt, ProviderEntryInputExt, SessionInitEntryInputExt, SystemEntryInputExt,
-    UsagePayloadExt,
+    EntryTypeExt, OperationEntryInputExt, PartKindExt, ProviderEntryInputExt,
+    SessionInitEntryInputExt, SystemEntryInputExt, UsagePayloadExt,
 };
 
 #[path = "transcript-jsonl/mod.rs"]

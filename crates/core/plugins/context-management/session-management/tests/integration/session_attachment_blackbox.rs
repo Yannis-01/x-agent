@@ -119,8 +119,7 @@ async fn an_attachment_message_is_persisted_as_a_type_attachment_entry_and_survi
     let uuid = written.head().uuid.clone();
     drop(session);
 
-    // ② 磁盘形态：`type=attachment`，提供方类型与内容在顶层 `subtype` / `content`，
-    // 没有 `message` 信封。
+    // ② 磁盘形态：`type=attachment`，提供方类型与内容位于内层消息。
     let file = session_file(home.path(), &workspace, &session_id);
     let entries = disk_entries(&file);
     let attachment_entry = entries
@@ -128,12 +127,11 @@ async fn an_attachment_message_is_persisted_as_a_type_attachment_entry_and_survi
         .find(|entry| entry["uuid"] == uuid.as_str())
         .unwrap_or_else(|| panic!("attachment entry {uuid} is on disk: {entries:?}"));
     assert_eq!(attachment_entry["type"], "attachment");
-    assert_eq!(attachment_entry["subtype"], attachment_subtype::DATE_CHANGE);
-    assert_eq!(attachment_entry["content"], content);
-    assert!(
-        attachment_entry.get("message").is_none(),
-        "attachment entries carry no envelope: {attachment_entry}"
+    assert_eq!(
+        attachment_entry["message"]["type"],
+        attachment_subtype::DATE_CHANGE
     );
+    assert_eq!(attachment_entry["message"]["content"], content);
 
     // ③ 第二个进程：只凭磁盘重启，附件消息按附件消息读回，提供方类型与内容原样保留。
     let session = open_session_stack(home.path());

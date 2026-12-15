@@ -400,21 +400,21 @@ fn inline_record(entry: &EntryValue, revision: Revision) -> Result<EntryRecord, 
     }
     let is_provider = matches!(kind, Some("attachment" | "extension"));
     // 内联条目来自序列化的写入形态，未经过顶层 null 剥离：判「带载荷」要看值本身。
-    let payload = if is_provider {
-        FIELD_CONTENT
-    } else {
-        FIELD_MESSAGE
-    };
-    if fields.get(payload).is_none_or(Value::is_null) {
-        return Err(format!("inline entry has no {payload}"));
-    }
-    if is_provider
-        && fields
-            .get(FIELD_SUBTYPE)
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
-    {
-        return Err("inline entry has no subtype".to_owned());
+    if is_provider {
+        let (payload, subtype) = match fields.get(FIELD_MESSAGE).and_then(Value::as_object) {
+            Some(message) => (message, FIELD_TYPE),
+            None => (fields, FIELD_SUBTYPE),
+        };
+        if payload.get(FIELD_CONTENT).is_none_or(Value::is_null)
+            || payload
+                .get(subtype)
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+        {
+            return Err("inline provider entry has no content or subtype".to_owned());
+        }
+    } else if fields.get(FIELD_MESSAGE).is_none_or(Value::is_null) {
+        return Err("inline entry has no message".to_owned());
     }
     if fields
         .get(FIELD_UUID)

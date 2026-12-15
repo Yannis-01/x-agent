@@ -306,7 +306,8 @@ async fn submit_prompt(
     if let session_controller_contracts::SessionReadyDecision::Block { reason } = decision {
         return Err(Box::new(problem("permission", &reason, false)));
     }
-    let request = RunAgentRequest::new(SessionId::from(session_id.to_owned()), prompt, options);
+    let mut request = RunAgentRequest::new(SessionId::from(session_id.to_owned()), prompt, options);
+    request.input_id = prompt_request.message_id.clone();
     let receipt = generation
         .runtime
         .api

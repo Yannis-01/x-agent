@@ -92,9 +92,12 @@ impl SidecarError {
             .get_or_insert_with(|| JsonRpcError {
                 code: stale_code(self.kind),
                 message: stale_message(self.kind).to_owned(),
-                data: Some(serde_json::json!({
-                    "reason": stale_reason(self.kind)
-                })),
+                data: wire::JsonRpcErrorData {
+                    code: stale_reason(self.kind).to_owned(),
+                    limit_bytes: None,
+                    read_bytes: None,
+                    extra: Default::default(),
+                },
             })
             .clone()
     }

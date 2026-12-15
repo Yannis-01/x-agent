@@ -42,7 +42,8 @@ use context_management_contracts::session::session::{
     ForkMode, ForkOptions, MessageAnchor, MessageRange,
 };
 use context_management_contracts::session::{
-    AttachmentMessage, Message, MessageBlock, MessageId, SessionCreatedPayload, SessionError,
+    AttachmentMessage, ConfirmedMessageError, Message, MessageBlock, MessageId,
+    SessionCreatedPayload, SessionError,
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::{QuerySource, ToolCallId};
@@ -135,7 +136,9 @@ fn without_injected_date(labels: Vec<String>) -> Vec<String> {
 fn entries_without_injected_date(entries: Vec<Value>) -> Vec<Value> {
     entries
         .into_iter()
-        .filter(|entry| entry["subtype"] != INJECTED_DATE_SUBTYPE)
+        .filter(|entry| {
+            entry["type"] != "attachment" || entry["message"]["type"] != INJECTED_DATE_SUBTYPE
+        })
         .collect()
 }
 
@@ -205,7 +208,7 @@ fn entry<'a>(entries: &'a [Value], id: &str) -> &'a Value {
 fn attachments<'a>(entries: &'a [Value], subtype: &str) -> Vec<&'a Value> {
     entries
         .iter()
-        .filter(|entry| entry["type"] == "attachment" && entry["subtype"] == subtype)
+        .filter(|entry| entry["type"] == "attachment" && entry["message"]["type"] == subtype)
         .collect()
 }
 
@@ -307,6 +310,62 @@ async fn session_creation_writes_the_date_attachment_before_returning() {
     first.shutdown().await;
 }
 
+#[tokio::test]
+async fn confirmed_append_replays_after_restart_and_rejects_conflicting_binding() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let session_id = SessionId::from(SESSION_ID);
+    let first = boot(home.path(), None).await;
+    create_session(&first, &session_id, &workspace).await;
+    let sessions = first.sessions();
+    let write = || {
+        sessions.api.append_confirmed_message(
+            &session_id,
+            support::user_message("durable-input", "original"),
+            "durable-input-op".to_owned(),
+            "a".repeat(64),
+        )
+    };
+    let (a, b) = tokio::join!(write(), write());
+    let first_receipt = a.unwrap();
+    assert_eq!(b.unwrap().receipt_id, first_receipt.receipt_id);
+    let first_view = describe_live(&first, &session_id).await;
+    assert_eq!(first_view.len(), 1);
+    drop(sessions);
+    first.shutdown().await;
+
+    let second = boot(home.path(), None).await;
+    assert_eq!(describe_restored(&second, &session_id).await, first_view);
+    let sessions = second.sessions();
+    let replay = sessions
+        .api
+        .append_confirmed_message(
+            &session_id,
+            support::user_message("durable-input", "original"),
+            "durable-input-op".to_owned(),
+            "a".repeat(64),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.receipt_id, first_receipt.receipt_id);
+    assert_eq!(replay.uuid, first_receipt.uuid);
+    assert!(matches!(
+        sessions
+            .api
+            .append_confirmed_message(
+                &session_id,
+                support::user_message("durable-input", "changed"),
+                "durable-input-op".to_owned(),
+                "b".repeat(64),
+            )
+            .await,
+        Err(ConfirmedMessageError::OperationConflict)
+    ));
+    assert_eq!(describe_live(&second, &session_id).await, first_view);
+    second.shutdown().await;
+}
+
 /// 创建要等 `session/created` 的订阅方：订阅方在创建返回前写入的会话消息，调用方拿到会话时
 /// 已经能看到；不等它们，首轮"读修订再追加"就会与这些创建期写入并发。
 #[tokio::test]
@@ -378,17 +437,12 @@ async fn every_message_kind_keeps_its_shape_on_disk_and_after_a_restart() {
     let live = describe_live(&first, &session_id).await;
     first.shutdown().await;
 
-    // 磁盘形态：init 记录排第一；每类消息有自己的 `type`；内容块带 `part_type`；来源细分、
-    // 提供方类型与元数据写在条目顶层；附件与扩展没有 `message` 信封；旧格式的字段不再出现。
+    // 磁盘形态：init 记录排第一，工具结果写成 user 条目的内容块，
+    // 附件与扩展的提供方类型及载荷位于内层消息。
     let file = session_file(home.path(), &workspace, &session_id);
     let raw = fs::read_to_string(&file).expect("the session file exists");
     for line in raw.lines() {
-        for legacy in ["\"role\"", "\"kind\"", "\"partType\""] {
-            assert!(
-                !line.contains(legacy),
-                "no entry carries the legacy field {legacy}: {line}"
-            );
-        }
+        assert!(!line.contains("\"partType\""), "legacy block tag: {line}");
     }
     let entries = entries_without_injected_date(disk_entries(&file));
     assert_eq!(entries.len(), 10_usize, "init 加 9 条消息: {entries:?}");
@@ -405,31 +459,28 @@ async fn every_message_kind_keeps_its_shape_on_disk_and_after_a_restart() {
 
     let user = entry(&entries, "msg-1");
     assert_eq!(user["type"], "user");
-    assert_eq!(
-        user["message"]["content"],
-        json!([{ "part_type": "text", "text": "帮我看看这个文件" }])
-    );
-    assert!(user["message"].get("role").is_none(), "{user}");
+    assert_eq!(user["message"]["content"], "帮我看看这个文件");
+    assert_eq!(user["message"]["role"], "user");
 
     let assistant = entry(&entries, "msg-2");
     assert_eq!(assistant["type"], "assistant");
     assert_eq!(
         assistant["message"]["content"],
         json!([
-            { "part_type": "text", "text": "我来读" },
-            { "part_type": "tool_use", "id": "a", "name": "read", "input": { "path": "a.txt" } }
+            { "type": "text", "text": "我来读" },
+            { "type": "tool_use", "id": "a", "name": "read", "input": { "path": "a.txt" } }
         ])
     );
 
     let tool = entry(&entries, "msg-3");
-    assert_eq!(tool["type"], "tool");
+    assert_eq!(tool["type"], "user");
+    assert_ne!(tool["isUserPrompt"], true);
     assert_eq!(
         tool["message"]["content"],
         json!([{
-            "part_type": "tool_result",
+            "type": "tool_result",
             "tool_use_id": "a",
-            "content": "文件内容",
-            "is_error": false
+            "content": "文件内容"
         }])
     );
 
@@ -447,19 +498,20 @@ async fn every_message_kind_keeps_its_shape_on_disk_and_after_a_restart() {
         .iter()
         .find(|entry| entry["type"] == "extension")
         .expect("the extension message is on disk");
-    assert_eq!(extension["subtype"], "memory");
-    assert_eq!(extension["content"], json!({ "note": "记住这一点" }));
-    assert!(extension.get("message").is_none(), "{extension}");
+    assert_eq!(extension["message"]["type"], "memory");
+    assert_eq!(
+        extension["message"]["content"],
+        json!({ "note": "记住这一点" })
+    );
 
     let steers = attachments(&entries, "steer");
     assert_eq!(steers.len(), 1_usize, "{entries:?}");
-    assert_eq!(steers[0]["content"], "先看这个");
-    assert!(steers[0].get("message").is_none(), "{}", steers[0]);
+    assert_eq!(steers[0]["message"]["content"], "先看这个");
 
     let files = attachments(&entries, "file");
     assert_eq!(files.len(), 1_usize, "{entries:?}");
     assert_eq!(
-        files[0]["content"],
+        files[0]["message"]["content"],
         json!({ "path": "a.txt", "name": "a.txt" })
     );
 
@@ -987,15 +1039,19 @@ async fn the_message_endpoint_shows_a_persisted_attachment_by_its_stored_part_ki
     .await;
     first.shutdown().await;
 
-    // 磁盘：片段类型写在附件条目顶层的 `partKind`。
+    // 磁盘：片段类型写在附件的内层消息。
     let file = session_file(home.path(), &workspace, &session_id);
     let entries = disk_entries(&file);
     let steers = attachments(&entries, "steer");
     assert_eq!(steers.len(), 1_usize, "{entries:?}");
-    assert_eq!(steers[0]["partKind"], "text", "{}", steers[0]);
+    assert_eq!(steers[0]["message"]["partKind"], "text", "{}", steers[0]);
     let files = attachments(&entries, "file");
     assert_eq!(files.len(), 1_usize, "{entries:?}");
-    assert!(files[0].get("partKind").is_none(), "{}", files[0]);
+    assert!(
+        files[0]["message"].get("partKind").is_none(),
+        "{}",
+        files[0]
+    );
 
     let routes = support::http::RecordedRoutes::default();
     let second = boot(home.path(), Some(routes.clone())).await;
@@ -1371,7 +1427,7 @@ async fn an_attachment_keeps_its_message_id_across_a_restart() {
     assert_eq!(ids[2], "assistant:msg-3");
     let entries = disk_entries(&session_file(home.path(), &workspace, &session_id));
     assert_eq!(
-        attachments(&entries, "steer")[0]["messageId"],
+        attachments(&entries, "steer")[0]["message"]["messageId"],
         attachment_id,
         "{entries:?}"
     );
@@ -1479,7 +1535,12 @@ async fn a_turn_reaches_the_model_again_after_a_restart() {
     let entries = disk_entries(&session_file(home.path(), &workspace, &session_id));
     let collected = attachments(&entries, NOTE_SUBTYPE)
         .iter()
-        .map(|entry| entry["content"].as_str().expect("text metadata").to_owned())
+        .map(|entry| {
+            entry["message"]["content"]
+                .as_str()
+                .expect("text metadata")
+                .to_owned()
+        })
         .collect::<Vec<_>>();
     assert_eq!(
         collected,
@@ -1492,7 +1553,11 @@ async fn a_turn_reaches_the_model_again_after_a_restart() {
             format!(
                 "{}/{}",
                 entry["type"].as_str().unwrap_or("?"),
-                entry["subtype"].as_str().unwrap_or("none")
+                if entry["type"] == "attachment" {
+                    entry["message"]["type"].as_str().unwrap_or("?")
+                } else {
+                    entry["subtype"].as_str().unwrap_or("none")
+                }
             )
         })
         .collect::<Vec<_>>();
@@ -1510,7 +1575,7 @@ async fn a_turn_reaches_the_model_again_after_a_restart() {
     );
     assert_eq!(
         entry(&entries, "reply-1")["message"]["content"],
-        json!([{ "part_type": "text", "text": "ok" }]),
+        json!([{ "type": "text", "text": "ok" }]),
         "the reply is stored under the message id of the model response"
     );
 

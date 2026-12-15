@@ -765,6 +765,7 @@ async fn replacing_a_before_policy_after_prepare_cannot_inherit_its_allow() {
                     Box::pin(async {
                         Ok(PreToolDecision::Deny {
                             reason: "revoked".into(),
+                            code: None,
                         })
                     })
                 }),

@@ -63,7 +63,7 @@ fn conversation_message_round_trips_through_the_transcript_entry() {
 }
 
 #[test]
-fn compact_summary_marker_is_written_at_the_entry_top_level() {
+fn assistant_metadata_round_trips_through_the_message_envelope() {
     let mut message = support::sample_message();
     message
         .head_mut()
@@ -71,7 +71,7 @@ fn compact_summary_marker_is_written_at_the_entry_top_level() {
         .insert("isCompactSummary".into(), Value::Bool(true));
 
     let json = message_json(&message);
-    assert_eq!(json["isCompactSummary"], true);
+    assert_eq!(json["message"]["metadata"]["isCompactSummary"], true);
 
     let back = projected_message(&disk_entry_of(&message));
     assert_eq!(
@@ -81,7 +81,7 @@ fn compact_summary_marker_is_written_at_the_entry_top_level() {
 }
 
 #[test]
-fn tool_message_is_stored_with_type_tool() {
+fn tool_message_uses_user_envelope_and_restores_as_tool() {
     let tool = Message::Tool(ConversationMessage::new(vec![MessageBlock::ToolResult {
         tool_use_id: ToolCallId::new("t"),
         content: serde_json::json!({"ok": true}),
@@ -89,11 +89,12 @@ fn tool_message_is_stored_with_type_tool() {
     }]));
 
     let json = message_json(&tool);
-    assert_eq!(json["type"], "tool");
+    assert_eq!(json["type"], "user");
+    assert_eq!(json["message"]["role"], "user");
     assert_eq!(
         json["message"]["content"],
         serde_json::json!([
-            {"part_type": "tool_result", "tool_use_id": "t", "content": {"ok": true}, "is_error": true}
+            {"type": "tool_result", "tool_use_id": "t", "content": {"ok": true}, "is_error": true}
         ])
     );
     assert!(matches!(
@@ -139,13 +140,9 @@ fn attachment_is_stored_as_metadata_once() {
 
     let json = message_json(&attachment);
     assert_eq!(json["type"], "attachment");
-    assert_eq!(json["subtype"], "steer");
-    assert_eq!(json["content"], content);
-    assert_eq!(
-        json["message"],
-        Value::Null,
-        "attachments do not carry a message envelope"
-    );
+    assert_eq!(json["message"]["type"], "steer");
+    assert_eq!(json["message"]["content"], content);
+    assert!(json.get("content").is_none());
 
     let back = projected_message(&disk_entry_of(&attachment));
     let body = match back.provider() {
@@ -157,7 +154,7 @@ fn attachment_is_stored_as_metadata_once() {
     assert!(back.blocks().is_empty());
 }
 
-/// 附件的界面片段类型随条目落盘在顶层的 `partKind`，还原后回到消息上；没有片段类型时字段省略。
+/// 附件的界面片段类型写入消息信封，没有片段类型时省略。
 #[test]
 fn attachment_keeps_its_part_kind_on_disk() {
     let attachment = Message::Attachment(AttachmentMessage {
@@ -166,7 +163,7 @@ fn attachment_keeps_its_part_kind_on_disk() {
     });
 
     let json = message_json(&attachment);
-    assert_eq!(json["partKind"], "file");
+    assert_eq!(json["message"]["partKind"], "file");
 
     let back = projected_message(&disk_entry_of(&attachment));
     assert_eq!(
@@ -176,7 +173,7 @@ fn attachment_keeps_its_part_kind_on_disk() {
 
     let hidden = Message::Attachment(AttachmentMessage::new("steer", json!("继续")));
     let json = message_json(&hidden);
-    assert!(json.get("partKind").is_none(), "{json}");
+    assert!(json["message"].get("partKind").is_none(), "{json}");
     let back = projected_message(&disk_entry_of(&hidden));
     assert_eq!(back.provider().map(|body| body.part_kind), Some(None));
 }
@@ -187,8 +184,8 @@ fn extension_is_stored_as_its_own_type() {
 
     let json = message_json(&extension);
     assert_eq!(json["type"], "extension");
-    assert_eq!(json["subtype"], "note");
-    assert_eq!(json["content"], serde_json::json!([1, 2]));
+    assert_eq!(json["message"]["type"], "note");
+    assert_eq!(json["message"]["content"], serde_json::json!([1, 2]));
 
     let back = projected_message(&disk_entry_of(&extension));
     assert!(matches!(back, Message::Extension(_)));
@@ -410,25 +407,27 @@ fn entry_pins_top_level_keys_and_every_part_encoding() {
     assert_eq!(entry["cwd"], "/w");
     assert_eq!(entry["userType"], "external");
     assert_eq!(entry["version"], APP_VERSION);
-    assert_eq!(entry["isMeta"], Value::Null);
+    assert!(entry.get("isMeta").is_none());
     assert_eq!(
         entry["message"],
         serde_json::json!({
             "id": "msg-1",
+            "type": "message",
+            "role": "assistant",
             "content": [
-                {"part_type": "text", "text": "hello"},
-                {"part_type": "thinking", "thinking": "plan"},
-                {"part_type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "ls"}},
-                {"part_type": "tool_result", "tool_use_id": "toolu_1", "content": {"ok": true}, "is_error": false},
-                {"part_type": "image", "value": {"source": "a"}},
-                {"part_type": "document", "value": {"title": "d"}},
+                {"type": "text", "text": "hello"},
+                {"type": "thinking", "thinking": "plan"},
+                {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "ls"}},
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": {"ok": true}},
+                {"type": "image", "value": {"source": "a"}},
+                {"type": "document", "value": {"title": "d"}},
             ],
             "modelResponseId": "resp_1",
             "usage": {
-                "inputTokens": 1,
-                "outputTokens": 2,
-                "cacheCreationInputTokens": 3,
-                "cacheReadInputTokens": 4,
+                "input_tokens": 1,
+                "output_tokens": 2,
+                "cache_creation_input_tokens": 3,
+                "cache_read_input_tokens": 4,
             },
             "synthesized": true,
             "isApiError": true,
@@ -438,7 +437,7 @@ fn entry_pins_top_level_keys_and_every_part_encoding() {
 }
 
 #[test]
-fn message_body_writes_null_for_absent_optional_fields() {
+fn user_text_entry_omits_absent_optional_fields() {
     let message = support::user_message("msg-2", "hi");
 
     let entry = message_json(&message);
@@ -447,12 +446,8 @@ fn message_body_writes_null_for_absent_optional_fields() {
         entry["message"],
         serde_json::json!({
             "id": "msg-2",
-            "content": [{"part_type": "text", "text": "hi"}],
-            "modelResponseId": null,
-            "usage": null,
-            "synthesized": false,
-            "isApiError": false,
-            "stopReason": null,
+            "role": "user",
+            "content": "hi",
         })
     );
 
@@ -564,16 +559,43 @@ fn init_record_written_before_this_change_is_read() {
     assert!(!is_legacy_init(&current));
 }
 
-/// 附件的消息标识写在条目顶层的 `messageId`，还原后回到消息头，不进入扩展元数据。
+/// 附件的消息标识写入消息信封，还原后回到消息头。
 #[test]
 fn attachment_message_id_is_stored_with_the_entry() {
     let mut attachment = Message::Attachment(AttachmentMessage::text("steer", "继续"));
     attachment.head_mut().id = MessageId("msg-2".into());
     let disk = disk_entry_of(&attachment);
-    assert_eq!(disk["messageId"], "msg-2");
+    assert_eq!(disk["message"]["messageId"], "msg-2");
     let back = projected_message(&disk);
     assert_eq!(back.head().id, MessageId("msg-2".into()));
     assert_eq!(back.head().meta.get("messageId"), None);
+}
+
+#[test]
+fn legacy_assistant_usage_is_recovered() {
+    let message = projected_message(&json!({
+        "type": "assistant",
+        "message": {
+            "id": "msg-legacy",
+            "content": [{"part_type": "text", "text": "old reply"}],
+            "usage": {
+                "inputTokens": 1,
+                "outputTokens": 2,
+                "cacheCreationInputTokens": 3,
+                "cacheReadInputTokens": 4,
+            },
+        },
+    }));
+    let usage = message.conversation().and_then(|body| body.usage).unwrap();
+    assert_eq!(
+        (
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_creation_input_tokens,
+            usage.cache_read_input_tokens
+        ),
+        (1, 2, 3, 4)
+    );
 }
 
 /// system 消息的来源细分写在条目顶层的 `subtype`；保留值不作为来源细分写入。

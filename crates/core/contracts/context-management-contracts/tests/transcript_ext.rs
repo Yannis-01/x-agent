@@ -4,15 +4,14 @@
 use std::collections::BTreeMap;
 
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
-use context_management_contracts::session::{MessageBlock, MessageId, ParentType};
+use context_management_contracts::session::ParentType;
 use context_management_contracts::transcript::transcript::{
-    ChainEntryInput, ConversationEntryInput, EntryType, MessagePayload, PartKind,
-    ProviderEntryInput, SessionInitEntryInput, SystemEntryInput, TranscriptMessageInput,
-    UsagePayload,
+    ChainEntryInput, EntryType, PartKind, ProviderEntryInput, SessionInitEntryInput,
+    SystemEntryInput, TranscriptMessageInput, UsagePayload,
 };
 use context_management_contracts::transcript::{
-    ConversationEntryInputExt, EntryTypeExt, MessagePayloadExt, PartKindExt, ProviderEntryInputExt,
-    SessionInitEntryInputExt, SystemEntryInputExt, UsagePayloadExt,
+    EntryTypeExt, PartKindExt, ProviderEntryInputExt, SessionInitEntryInputExt,
+    SystemEntryInputExt, UsagePayloadExt,
 };
 use serde_json::json;
 
@@ -24,12 +23,6 @@ fn chain() -> ChainEntryInput {
         cwd: "/tmp".to_owned(),
         user_type: "external".to_owned(),
         version: "1".to_owned(),
-    }
-}
-
-fn text(text: &str) -> MessageBlock {
-    MessageBlock::Text {
-        text: text.to_owned(),
     }
 }
 
@@ -132,34 +125,19 @@ fn part_kind_names_match_the_serialized_part_types() {
 }
 
 #[test]
-fn message_payload_keeps_the_content_and_defaults_the_rest() {
-    let payload = MessagePayload::new(vec![text("hi")]);
-
-    assert_eq!(payload.content.len(), 1);
-    assert_eq!(payload.id, MessageId::default());
-    assert!(payload.usage.is_none());
-    assert!(!payload.synthesized && !payload.is_api_error);
-}
-
-#[test]
 fn entry_inputs_are_built_with_the_given_parts_and_default_flags() {
-    let conversation =
-        ConversationEntryInput::new(chain(), BTreeMap::new(), MessagePayload::new(Vec::new()));
-    assert_eq!(conversation.chain.cwd, "/tmp");
-    assert_eq!(conversation.message.content.len(), 0);
-    assert!(conversation.source_tool_assistant_uuid.is_none());
-    assert!(conversation.flags.is_meta.is_none());
-
     let system = SystemEntryInput::new(chain(), BTreeMap::new(), None);
     assert!(system.message.is_none());
-    assert!(system.source_tool_assistant_uuid.is_none());
     assert!(system.flags.is_meta.is_none());
 
     let provider =
         ProviderEntryInput::new(chain(), BTreeMap::new(), "steer".to_owned(), json!("继续"));
-    assert_eq!(provider.subtype, "steer");
-    assert_eq!(provider.content, json!("继续"));
-    assert_eq!(provider.part_kind, None, "a fresh entry is not shown");
+    assert_eq!(provider.message.provider_type, "steer");
+    assert_eq!(provider.message.content, json!("继续"));
+    assert_eq!(
+        provider.message.part_kind, None,
+        "a fresh entry is not shown"
+    );
 
     let init = SessionInitEntryInput::new(
         chain(),
@@ -203,7 +181,7 @@ fn a_built_entry_serializes_as_the_same_json_as_a_literal_one() {
     let value = serde_json::to_value(&built).unwrap();
 
     assert_eq!(value["type"], "attachment");
-    assert_eq!(value["subtype"], "steer");
-    assert_eq!(value["content"], "继续");
+    assert_eq!(value["message"]["type"], "steer");
+    assert_eq!(value["message"]["content"], "继续");
     assert_eq!(value["cwd"], "/tmp");
 }

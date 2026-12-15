@@ -542,7 +542,8 @@ pub(crate) fn install_command_execute(
                     else {
                         return Ok(decision);
                     };
-                    if let PreToolDecision::Deny { reason } = merge_outcomes(&response.plugins) {
+                    if let PreToolDecision::Deny { reason, .. } = merge_outcomes(&response.plugins)
+                    {
                         let reason = if reason.trim().is_empty() {
                             "blocked by extension".to_owned()
                         } else {
@@ -935,7 +936,7 @@ async fn permission_ask(
     };
     match permission_decision(&response.plugins) {
         PreToolDecision::Allow => Ok(AskResolution::Allow),
-        PreToolDecision::Deny { reason } => Ok(AskResolution::Rejected { reason }),
+        PreToolDecision::Deny { reason, .. } => Ok(AskResolution::Rejected { reason }),
         PreToolDecision::Ask { .. } => Err(ToolRuntimeError::Unavailable),
     }
 }
@@ -1125,6 +1126,7 @@ fn permission_decision(outcomes: &[PluginOutcome]) -> PreToolDecision {
                     .clone()
                     .unwrap_or_else(|| failed.plugin_id.clone())
             ),
+            code: None,
         };
     }
     merge_outcomes(outcomes)
@@ -1167,14 +1169,15 @@ fn strict_decision(
         DecisionKind::Allow => PreToolDecision::Allow,
         DecisionKind::Deny => PreToolDecision::Deny {
             reason: reason.unwrap_or_else(|| "extension denied the call".to_owned()),
+            code: None,
         },
         DecisionKind::Ask => PreToolDecision::Ask {
             reason: reason.unwrap_or_else(|| "extension requires approval".to_owned()),
         },
     };
     match (current, next) {
-        (PreToolDecision::Deny { reason }, _) | (_, PreToolDecision::Deny { reason }) => {
-            PreToolDecision::Deny { reason }
+        (denied @ PreToolDecision::Deny { .. }, _) | (_, denied @ PreToolDecision::Deny { .. }) => {
+            denied
         }
         (PreToolDecision::Ask { reason }, _) | (_, PreToolDecision::Ask { reason }) => {
             PreToolDecision::Ask { reason }

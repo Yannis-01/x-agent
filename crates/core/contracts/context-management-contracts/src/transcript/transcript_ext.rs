@@ -8,9 +8,9 @@ use serde_json::Value;
 use crate::context::context_token_meter::NormalizedTokenUsage;
 use crate::session::ParentType;
 use crate::transcript::transcript::{
-    ChainEntryInput, ConversationEntryInput, EntryType, MessageFlags, MessagePayload,
-    OperationEntryInput, OperationKind, PartKind, ProviderEntryInput, SessionInitEntryInput,
-    SystemEntryInput, UsagePayload,
+    ChainEntryInput, EntryType, MessageFlags, OperationEntryInput, OperationKind, PartKind,
+    ProviderEntryInput, ProviderMessage, SessionInitEntryInput, SystemEntryInput, SystemMessage,
+    UsagePayload,
 };
 
 // 普通条目只在这里声明一次磁盘标签；读写两侧使用同一份映射。
@@ -85,21 +85,6 @@ pub trait EntryTypeExt: Sized + Copy {
     fn disk_tag(self) -> Option<(&'static str, Option<&'static str>)>;
 }
 
-/// 构造消息条目的 `message`。
-pub trait MessagePayloadExt: Sized {
-    /// 用内容块构造消息内容，其余字段取默认值。
-    fn new(content: Vec<crate::session::MessageBlock>) -> Self;
-}
-
-impl MessagePayloadExt for MessagePayload {
-    fn new(content: Vec<crate::session::MessageBlock>) -> Self {
-        Self {
-            content,
-            ..Self::default()
-        }
-    }
-}
-
 /// 转录里的 token 用量与上下文用量之间的换算。
 pub trait UsagePayloadExt: Sized {
     /// 由一次模型响应的用量构造转录里的用量。
@@ -154,24 +139,6 @@ impl PartKindExt for PartKind {
     }
 }
 
-/// 构造调用方提供的 user、assistant、tool 消息条目。
-pub trait ConversationEntryInputExt: Sized {
-    /// 用链信息、扩展元数据和消息内容构造条目，其余字段取默认值。
-    fn new(chain: ChainEntryInput, meta: BTreeMap<String, Value>, message: MessagePayload) -> Self;
-}
-
-impl ConversationEntryInputExt for ConversationEntryInput {
-    fn new(chain: ChainEntryInput, meta: BTreeMap<String, Value>, message: MessagePayload) -> Self {
-        Self {
-            chain,
-            meta,
-            flags: MessageFlags::default(),
-            message,
-            source_tool_assistant_uuid: None,
-        }
-    }
-}
-
 /// 构造操作条目：对消息视图的一次编辑。
 pub trait OperationEntryInputExt: Sized {
     /// 用链信息、操作种类和操作载荷构造条目。
@@ -211,7 +178,7 @@ pub trait SystemEntryInputExt: Sized {
     fn new(
         chain: ChainEntryInput,
         meta: BTreeMap<String, Value>,
-        message: Option<MessagePayload>,
+        message: Option<SystemMessage>,
     ) -> Self;
 }
 
@@ -219,14 +186,13 @@ impl SystemEntryInputExt for SystemEntryInput {
     fn new(
         chain: ChainEntryInput,
         meta: BTreeMap<String, Value>,
-        message: Option<MessagePayload>,
+        message: Option<SystemMessage>,
     ) -> Self {
         Self {
             chain,
             meta,
             flags: MessageFlags::default(),
             message,
-            source_tool_assistant_uuid: None,
         }
     }
 }
@@ -252,9 +218,12 @@ impl ProviderEntryInputExt for ProviderEntryInput {
         Self {
             chain,
             meta,
-            subtype,
-            content,
-            part_kind: None,
+            message: ProviderMessage {
+                provider_type: subtype,
+                content,
+                part_kind: None,
+                message_id: None,
+            },
         }
     }
 }

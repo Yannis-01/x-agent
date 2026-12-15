@@ -346,6 +346,9 @@ pub(crate) async fn mount_runtime_facade(
         .map_err(io::Error::other)?;
     let store = runtime.service::<AgentKernelRunStoreService>().ok();
     let bindings = host_adapter::BindingBuilder::new(facts).map_err(io::Error::other)?;
+    let sessions = runtime
+        .service::<context_management_contracts::session::service::SessionService>()
+        .map_err(io::Error::other)?;
     let host_contexts = runtime
         .service::<codeagent_plugin_agent_kernel::AgentKernelHostContextService>()
         .map_err(io::Error::other)?;
@@ -369,6 +372,7 @@ pub(crate) async fn mount_runtime_facade(
             call_contexts,
         )
         .with_host_contexts(host_contexts.contexts.clone())
+        .with_session_history(sessions)
         .with_workspace_resolver(workspace_resolver),
     );
     // 交互式语义来自进程启动方式（与 v2 Runtime 同源）：启动上下文服务缺席时

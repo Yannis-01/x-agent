@@ -17,7 +17,8 @@ fn ut_strict_decision_prefers_deny_then_ask() {
     assert_eq!(
         deny,
         PreToolDecision::Deny {
-            reason: "blocked".to_owned()
+            reason: "blocked".to_owned(),
+            code: None,
         }
     );
 }

@@ -35,6 +35,7 @@ pub fn evaluate_tool_before(
         {
             return PreToolDecision::Deny {
                 reason: "shell command targets parent workspace outside active worktree".into(),
+                code: None,
             };
         }
     }
@@ -50,6 +51,7 @@ pub fn evaluate_tool_before(
                     reason: format!(
                         "tool argument '{key}' targets path outside active session worktree"
                     ),
+                    code: None,
                 };
             }
         }

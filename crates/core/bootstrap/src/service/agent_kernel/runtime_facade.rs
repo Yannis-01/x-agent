@@ -56,8 +56,8 @@ use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 
 use super::host_adapter::{
-    HostAdapterError, HostPromptDisposition, KernelHostAdapter, control_operation_id,
-    prompt_fingerprint, prompt_key_for, visibility_for_state,
+    HostAdapterError, HostPromptDisposition, KernelHostAdapter, PromptAgentContext,
+    control_operation_id, prompt_fingerprint, prompt_key_for, visibility_for_state,
 };
 
 /// v2 RunId 与内核 RunId 是不同标识域：公开载荷沿用 v2 标识类型，值为内核 run_id
@@ -573,7 +573,9 @@ impl KernelAgentRuntimeFacade {
             instance_id,
             disposition,
         };
-        if let Some(run) = &kernel_run {
+        if !receipt.replayed
+            && let Some(run) = &kernel_run
+        {
             entry.current_run = Some(run.clone());
             entry.visibility = VisibilityStatus::Busy;
             entry.loop_status = LoopStatus::Running;
@@ -984,17 +986,17 @@ impl AgentRuntimeApi for KernelAgentRuntimeFacade {
                     .ok_or(AgentError::InstanceFaulted)?;
                 (entry.identity.clone(), entry.generation)
             };
-            self.adapter
-                .prepare_loop_context(
-                    prepared_identity.0,
-                    prepared_identity.1,
-                    options.clone(),
-                    self.interactive,
-                )
-                .map_err(map_host_error)?;
             let receipt = self
                 .adapter
-                .prompt(request, None)
+                .prompt_with_context(
+                    request,
+                    None,
+                    Some(PromptAgentContext {
+                        identity: prepared_identity.0,
+                        generation: prepared_identity.1,
+                        interactive: self.interactive,
+                    }),
+                )
                 .await
                 .map_err(map_host_error)?;
             let mut state = self.lock()?;
@@ -1067,7 +1069,7 @@ impl AgentRuntimeApi for KernelAgentRuntimeFacade {
                 };
                 let snapshot = self
                     .adapter
-                    .snapshot(run_id.clone())
+                    .snapshot_for_turn(&info.turn_id, run_id.clone())
                     .await
                     .map_err(map_host_error)?;
                 if let RunState::Terminated(terminal) = snapshot.state {

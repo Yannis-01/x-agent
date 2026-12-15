@@ -10,9 +10,7 @@
 
 use context_management_contracts::session::AttachmentMessageExt;
 use context_management_contracts::session::MessageExt;
-use context_management_contracts::transcript::{
-    ConversationEntryInputExt, MessagePayloadExt, SystemEntryInputExt,
-};
+use context_management_contracts::transcript::SystemEntryInputExt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -23,13 +21,14 @@ use codeagent_plugin_session_management::codeagent::session::codec::message_entr
 use codeagent_plugin_session_management::codeagent::transcript_jsonl::{
     JsonlStore, JsonlStoreConfig,
 };
-use context_management_contracts::session::{AttachmentMessage, Message, MessageBlock, MessageId};
+use context_management_contracts::session::{AttachmentMessage, Message, MessageId};
 use context_management_contracts::transcript::JSONL_BACKEND_KIND;
 use context_management_contracts::transcript::transcript::{
-    AppendReceipt, ChainEntryInput, ConversationEntryInput, EntryInput, EntryRecord, EntryType,
-    EntryValue, KvFilter, MessagePayload, MessageType, ReadDirection, ReadOptions, ReadParams,
-    ReadRange, RevertAnchor, RevertBoundaryInput, SystemEntryInput, TranscriptError,
-    TranscriptMessageInput, TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
+    AppendReceipt, AssistantEntryInput, AssistantMessage, ChainEntryInput, EntryInput, EntryRecord,
+    EntryType, EntryValue, KvFilter, MessagePart, MessageType, ReadDirection, ReadOptions,
+    ReadParams, ReadRange, RevertAnchor, RevertBoundaryInput, SystemEntryInput, SystemMessage,
+    TranscriptError, TranscriptMessageInput, TranscriptStoreBackend, TranscriptSummary,
+    TranscriptTarget,
 };
 use core_contracts::SessionId;
 use serde_json::{Value, json};
@@ -310,30 +309,40 @@ fn message_input(
     text: &str,
 ) -> EntryInput {
     let chain = chain_input(cwd, uuid, second);
-    let payload = MessagePayload::new(vec![MessageBlock::Text {
+    let text_part = || MessagePart::Text {
         text: text.to_owned(),
-    }]);
+    };
     let message = match kind {
-        MessageType::User => TranscriptMessageInput::User(conversation_entry(chain, payload)),
-        MessageType::Assistant => {
-            TranscriptMessageInput::Assistant(conversation_entry(chain, payload))
-        }
+        MessageType::User => crate::support::transcript_user_entry(chain, text),
+        MessageType::Assistant => TranscriptMessageInput::Assistant(AssistantEntryInput {
+            chain,
+            message: AssistantMessage {
+                id: MessageId::default(),
+                kind: "message".to_owned(),
+                role: "assistant".to_owned(),
+                content: vec![text_part()],
+                provider_id: None,
+                model_id: None,
+                metadata: None,
+                usage: None,
+                is_api_error: false,
+                stop_reason: None,
+                model_response_id: None,
+                synthesized: false,
+            },
+        }),
         MessageType::System => TranscriptMessageInput::System(SystemEntryInput::new(
             chain,
             Default::default(),
-            Some(payload),
+            Some(SystemMessage {
+                id: MessageId::default(),
+                content: vec![text_part()],
+                synthesized: false,
+            }),
         )),
-        MessageType::Tool | MessageType::Attachment | MessageType::Extension => {
-            unreachable!("测试条目只覆盖 user、assistant 与 system 消息")
-        }
-        MessageType::Operation => unreachable!("测试条目只覆盖 user、assistant 与 system 消息"),
+        _ => unreachable!("测试条目只覆盖 user、assistant 与 system 消息"),
     };
     EntryInput::TranscriptMessage(Box::new(message))
-}
-
-/// 一条会话消息条目：链信息加消息内容，其余可选字段取默认值。
-fn conversation_entry(chain: ChainEntryInput, payload: MessagePayload) -> ConversationEntryInput {
-    ConversationEntryInput::new(chain, Default::default(), payload)
 }
 
 /// brief 指定的用户消息辅助（时间戳固定在 `:00`）。
@@ -581,15 +590,8 @@ async fn create_then_append_writes_flat_camel_case_line_and_returns_receipt() {
     assert_eq!(line["userType"], "external");
     assert_eq!(line["version"], "1");
     assert_eq!(line["timestamp"], "2026-12-01T12:00:00.000Z");
-    // 消息信封只带消息标识与内容块；内容块以 part_type 判别，不再写 role。
-    assert!(
-        line["message"].get("role").is_none(),
-        "message envelope carries no role: {line}"
-    );
-    assert_eq!(
-        line["message"]["content"],
-        json!([{ "part_type": "text", "text": "hi" }])
-    );
+    assert_eq!(line["message"]["role"], "user");
+    assert_eq!(line["message"]["content"], "hi");
     assert!(line.get("chain").is_none(), "chain 必须扁平");
     for key in [
         "isMeta",
@@ -686,18 +688,18 @@ async fn attachment_entries_land_as_type_attachment_with_a_top_level_payload() {
     let lines = lines(&session_file(home.path(), working_dir(), session.as_str()));
     assert_eq!(lines.len(), 1);
     let line = &lines[0];
-    // 附件条目：type=attachment、提供方类型在顶层 subtype、载荷在顶层 content，没有 message 信封。
+    // 附件的提供方类型和载荷由消息信封携带。
     assert_eq!(line["type"], "attachment");
     assert_eq!(line["uuid"], "att-1");
-    assert_eq!(line["subtype"], "date_change");
-    assert_eq!(line["content"], content);
-    assert!(line.get("message").is_none(), "no envelope: {line}");
+    assert_eq!(line["message"]["type"], "date_change");
+    assert_eq!(line["message"]["content"], content);
+    assert!(line.get("content").is_none(), "{line}");
 
     // 读回：附件条目属于消息类，按修订序返回。
     let records = read(&store, &session_target(&session), &ReadParams::default()).await;
     assert_eq!(uuids(&records), ["att-1"]);
-    assert_eq!(records[0].entry["subtype"], "date_change");
-    assert_eq!(records[0].entry["content"], content);
+    assert_eq!(records[0].entry["message"]["type"], "date_change");
+    assert_eq!(records[0].entry["message"]["content"], content);
 }
 
 #[tokio::test]
@@ -1064,10 +1066,7 @@ async fn duplicate_uuid_skips_write_and_returns_original_receipt() {
     let file = session_file(home.path(), working_dir(), session.as_str());
     let on_disk = lines(&file);
     assert_eq!(on_disk.len(), 1);
-    assert_eq!(
-        on_disk[0]["message"]["content"],
-        json!([{ "part_type": "text", "text": "a" }])
-    );
+    assert_eq!(on_disk[0]["message"]["content"], "a");
     let records = read(&store, &session_target(&session), &ReadParams::default()).await;
     assert_eq!(uuids(&records), ["u-1"]);
 

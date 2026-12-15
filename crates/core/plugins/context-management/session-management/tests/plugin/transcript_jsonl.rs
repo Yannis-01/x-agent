@@ -5,7 +5,6 @@
 //! 后端配置用 `tempfile::tempdir()` 作 `config_home`；生产写队列参数固定。
 
 use codeagent_plugin_session_management::ContextServiceSnapshot;
-use context_management_contracts::transcript::{ConversationEntryInputExt, MessagePayloadExt};
 use std::convert::Infallible;
 use std::future::ready;
 use std::path::Path;
@@ -20,14 +19,12 @@ use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::{
     TranscriptJsonl, TranscriptJsonlApplyError, TranscriptJsonlPrepareError,
 };
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session::MessageBlock;
 use context_management_contracts::transcript::JSONL_BACKEND_KIND;
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::transcript::{
-    AppendReceipt, ChainEntryInput, ConversationEntryInput, DeleteReport, EntryInput, EntryRecord,
-    EntryValue, MessagePayload, OperationId, ReadParams, Revision, StoreError, TranscriptApi,
-    TranscriptError, TranscriptMessageInput, TranscriptStoreBackend, TranscriptSummary,
-    TranscriptTarget,
+    AppendReceipt, ChainEntryInput, DeleteReport, EntryInput, EntryRecord, EntryValue, OperationId,
+    ReadParams, Revision, StoreError, TranscriptApi, TranscriptError, TranscriptStoreBackend,
+    TranscriptSummary, TranscriptTarget,
 };
 use cordis_plugin_sdk::{
     FiberHandle, FiberSnapshot, FiberState, GenerationId, InjectSpec, LifecycleError, Plugin,
@@ -44,27 +41,22 @@ fn config(home: &Path) -> JsonlStoreConfig {
 
 /// 一条用户消息；`uuid` 缺省，由后端生成并经回执返回。
 fn user_input(cwd: &str, text: &str) -> EntryInput {
-    EntryInput::TranscriptMessage(Box::new(TranscriptMessageInput::User(
-        ConversationEntryInput::new(
-            ChainEntryInput {
-                uuid: None,
-                timestamp: "2026-12-02T00:00:00.000Z".into(),
-                is_sidechain: false,
-                cwd: cwd.to_owned(),
-                user_type: "external".into(),
-                version: "1".into(),
-            },
-            Default::default(),
-            MessagePayload::new(vec![MessageBlock::Text {
-                text: text.to_owned(),
-            }]),
-        ),
+    EntryInput::TranscriptMessage(Box::new(crate::support::transcript_user_entry(
+        ChainEntryInput {
+            uuid: None,
+            timestamp: "2026-12-02T00:00:00.000Z".into(),
+            is_sidechain: false,
+            cwd: cwd.to_owned(),
+            user_type: "external".into(),
+            version: "1".into(),
+        },
+        text,
     )))
 }
 
-/// 单个文本块的消息内容在磁盘上的形态（内容块以 `part_type` 判别）。
+/// 单个用户文本块在转录里写成字符串。
 fn text_content(text: &str) -> EntryValue {
-    serde_json::json!([{ "part_type": "text", "text": text }])
+    serde_json::json!(text)
 }
 
 /// 断言再注册一个**配置不同**的 jsonl 后端被拒：服务里已经有同类后端，且配置指纹不相等（R35）。

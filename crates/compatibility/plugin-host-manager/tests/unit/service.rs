@@ -14,7 +14,7 @@ fn call(method: &str, session: &str) -> ServiceCall {
             invoke: None,
             frame: None,
         },
-        service_seq: "sc-1".to_owned(),
+        service_seq: 1,
         call_id: "hook-1".to_owned(),
     }
 }

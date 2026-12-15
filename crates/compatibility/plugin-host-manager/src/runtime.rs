@@ -23,7 +23,7 @@ const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(8);
 
 type PendingMap = HashMap<u64, oneshot::Sender<JsonRpcFrame>>;
 /// SDK 反向调用按（单元代次, `serviceSeq`）登记：新单元从头编号，与旧单元在途的调用互不相认。
-type ServiceKey = (u64, String);
+type ServiceKey = (u64, u64);
 type ServicePendingMap = HashMap<ServiceKey, ServiceCall>;
 /// SDK 调用的 `callId` 也按单元代次登记：旧单元的调用结束时只删自己那一代的索引。
 type ServiceCallIdMap = HashMap<(u64, String), ServiceKey>;
@@ -597,6 +597,7 @@ impl SidecarBridge {
                         &EventTruncated {
                             plugin_id,
                             cursor: event.id.clone(),
+                            through: event.id.clone(),
                             dropped_count: 0,
                             reason: "field.too.large".to_owned(),
                         },
@@ -623,6 +624,7 @@ impl SidecarBridge {
                             &EventTruncated {
                                 plugin_id,
                                 cursor: dropped.id.clone(),
+                                through: dropped.id.clone(),
                                 dropped_count: 1,
                                 reason: "queue.overflow".to_owned(),
                             },
@@ -645,50 +647,57 @@ impl SidecarBridge {
     }
 
     pub async fn abort(&self, scope: AbortScope, call_id: &str) -> Result<(), SidecarError> {
+        let _gate = self.shared.generation_gate.read().await;
         if !self.shared.is_ready().await {
             return Ok(());
         }
-        let params = AbortRequest {
-            call_id: call_id.to_owned(),
-            scope,
-        };
-        match scope {
+        let generation = self.shared.generation.load(Ordering::Acquire);
+        let request_id = match scope {
             AbortScope::Hook | AbortScope::Tool => {
-                let id = self.shared.call_pending.lock().await.remove(call_id);
-                if let Some(id) = id
-                    && let Some(sender) = self.shared.take_pending(id).await
-                {
-                    let _ = sender.send(JsonRpcFrame::error_reply(
-                        Some(id),
-                        external_wire::boundary::STALE,
-                        "stale",
-                        "frame.stale",
-                    ));
-                }
+                let Some(id) = self.shared.call_pending.lock().await.remove(call_id) else {
+                    return Ok(());
+                };
+                let Some(sender) = self.shared.take_pending(id).await else {
+                    return Ok(());
+                };
+                let _ = sender.send(JsonRpcFrame::error_reply(
+                    Some(id),
+                    external_wire::boundary::STALE,
+                    "stale",
+                    "frame.stale",
+                ));
+                id
             }
             AbortScope::Sdk => {
-                let generation = self.shared.generation.load(Ordering::Acquire);
                 let index = (generation, call_id.to_owned());
-                if let Some(key) = self.shared.service_call_ids.lock().await.remove(&index)
-                    && let Some(call) = self.shared.service_pending.lock().await.remove(&key)
-                {
-                    send_service_result(
-                        &self.shared,
-                        ServiceResult {
-                            service_seq: call.service_seq,
-                            ok: false,
-                            value: None,
-                            error: Some(ServiceErrorBody {
-                                code: "frame.stale".to_owned(),
-                                message: "SDK call aborted".to_owned(),
-                                detail: None,
-                            }),
-                        },
-                    )
-                    .await;
-                }
+                let Some(key) = self.shared.service_call_ids.lock().await.remove(&index) else {
+                    return Ok(());
+                };
+                let Some(call) = self.shared.service_pending.lock().await.remove(&key) else {
+                    return Ok(());
+                };
+                send_service_result(
+                    &self.shared,
+                    ServiceResult {
+                        service_seq: call.service_seq,
+                        ok: false,
+                        value: None,
+                        error: Some(ServiceErrorBody {
+                            code: "frame.stale".to_owned(),
+                            message: "SDK call aborted".to_owned(),
+                            detail: None,
+                        }),
+                    },
+                )
+                .await;
+                call.service_seq
             }
-        }
+        };
+        let params = AbortRequest {
+            call_id: call_id.to_owned(),
+            request_id,
+            scope,
+        };
         self.shared
             .send_notification(METHOD_SIGNAL_ABORT, &params)
             .await
@@ -887,12 +896,15 @@ impl SidecarBridge {
 
     /// 补投停在 `remaining` 开头：每个插件收到一条 `event/truncated`，起点是它第一条没补投的事件。
     async fn truncate_replay(&self, remaining: &[EventNotify]) {
-        let mut dropped: Vec<(String, String, u64)> = Vec::new();
+        let mut dropped: Vec<(String, String, String, u64)> = Vec::new();
         for event in remaining {
             for plugin_id in self.replay_targets(event).await {
-                match dropped.iter_mut().find(|(id, _, _)| *id == plugin_id) {
-                    Some((_, _, count)) => *count += 1,
-                    None => dropped.push((plugin_id, event.id.clone(), 1)),
+                match dropped.iter_mut().find(|(id, _, _, _)| *id == plugin_id) {
+                    Some((_, _, through, count)) => {
+                        through.clone_from(&event.id);
+                        *count += 1;
+                    }
+                    None => dropped.push((plugin_id, event.id.clone(), event.id.clone(), 1)),
                 }
             }
         }
@@ -900,7 +912,7 @@ impl SidecarBridge {
             plugins = dropped.len(),
             "event.replay_stalled: unit stopped acknowledging replayed events"
         );
-        for (plugin_id, cursor, dropped_count) in dropped {
+        for (plugin_id, cursor, through, dropped_count) in dropped {
             let _ = self
                 .shared
                 .send_notification(
@@ -908,6 +920,7 @@ impl SidecarBridge {
                     &EventTruncated {
                         plugin_id,
                         cursor,
+                        through,
                         dropped_count,
                         reason: "replay.stalled".to_owned(),
                     },
@@ -921,6 +934,7 @@ impl SidecarBridge {
             protocol_versions: vec![PROTOCOL_VERSION.to_owned()],
             ecosystem: "codeagent".to_owned(),
             debug: false,
+            security_plugin_ids: None,
             workspace: self.shared.policy.workspace.to_string().into(),
             adapters: vec![AdapterDeclaration {
                 ecosystem: "codeagent".to_owned(),
@@ -1329,28 +1343,28 @@ async fn handle_frame(
             let abort: AbortRequest = serde_json::from_value(params).map_err(|error| {
                 SidecarError::kind(SidecarErrorKind::InvalidRequest).with_detail(error.to_string())
             })?;
-            if abort.scope == AbortScope::Sdk
-                && let Some(key) = shared
-                    .service_call_ids
-                    .lock()
-                    .await
-                    .remove(&(generation, abort.call_id.clone()))
-                && let Some(call) = shared.service_pending.lock().await.remove(&key)
-            {
-                send_service_result(
-                    shared,
-                    ServiceResult {
-                        service_seq: call.service_seq,
-                        ok: false,
-                        value: None,
-                        error: Some(ServiceErrorBody {
-                            code: "frame.stale".to_owned(),
-                            message: "SDK call aborted".to_owned(),
-                            detail: None,
-                        }),
-                    },
-                )
-                .await;
+            if abort.scope == AbortScope::Sdk {
+                let key = (generation, abort.request_id);
+                let mut pending = shared.service_pending.lock().await;
+                if pending
+                    .get(&key)
+                    .is_some_and(|call| call.call_id == abort.call_id)
+                {
+                    let call = pending.remove(&key).expect("matched an in-flight call");
+                    let mut call_ids = shared.service_call_ids.lock().await;
+                    let index = (generation, abort.call_id);
+                    if call_ids.get(&index) == Some(&key) {
+                        call_ids.remove(&index);
+                    }
+                    drop(call_ids);
+                    drop(pending);
+                    send_service_result_for(
+                        shared,
+                        generation,
+                        service_error(&call, "frame.stale", "SDK call aborted"),
+                    )
+                    .await;
+                }
             }
             Ok(())
         }
@@ -1377,7 +1391,7 @@ async fn reject_request(
 }
 
 async fn handle_service_call(shared: Arc<RuntimeShared>, call: ServiceCall, generation: u64) {
-    let key: ServiceKey = (generation, call.service_seq.clone());
+    let key: ServiceKey = (generation, call.service_seq);
     let mut service_pending = shared.service_pending.lock().await;
     if service_pending.len() >= MAX_SERVICE_INFLIGHT {
         drop(service_pending);
@@ -1388,13 +1402,13 @@ async fn handle_service_call(shared: Arc<RuntimeShared>, call: ServiceCall, gene
     if service_pending.contains_key(&key) {
         return;
     }
-    service_pending.insert(key.clone(), call.clone());
+    service_pending.insert(key, call.clone());
     let index = (generation, call.call_id.clone());
     shared
         .service_call_ids
         .lock()
         .await
-        .insert(index.clone(), key.clone());
+        .insert(index.clone(), key);
     drop(service_pending);
     let grants = shared
         .registry
@@ -1481,7 +1495,7 @@ async fn send_service_result(shared: &RuntimeShared, result: ServiceResult) {
 
 fn service_error(call: &ServiceCall, code: &str, message: &str) -> ServiceResult {
     ServiceResult {
-        service_seq: call.service_seq.clone(),
+        service_seq: call.service_seq,
         ok: false,
         value: None,
         error: Some(ServiceErrorBody {

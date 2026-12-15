@@ -59,6 +59,7 @@ async fn common_before_ask_and_guards_run_on_frozen_input_before_any_search_effe
                             Ok(match mode {
                                 0 => PreToolDecision::Deny {
                                     reason: "before refused".into(),
+                                    code: None,
                                 },
                                 1 | 3 => PreToolDecision::Ask {
                                     reason: "one call only".into(),

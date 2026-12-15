@@ -124,7 +124,11 @@ fn all_methods() -> Vec<&'static str> {
 }
 
 fn initialize_response(id: u64) -> String {
-    initialize_with(id, json!(all_methods()), "0.2")
+    initialize_with(
+        id,
+        json!(all_methods()),
+        external_wire::boundary::PROTOCOL_VERSION,
+    )
 }
 
 fn initialize_with(id: u64, methods: Value, version: &str) -> String {
@@ -471,7 +475,7 @@ async fn ut_hook_patch_and_tool_budget_are_forwarded() {
 }
 
 #[tokio::test]
-async fn ut_event_and_abort_use_contract_methods() {
+async fn ut_event_notification_and_unbound_abort_use_contract_methods() {
     let transport = MockTransport::new(handler(Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0))));
     let bridge = SidecarBridge::start(policy(), transport.clone())
         .await
@@ -494,12 +498,10 @@ async fn ut_event_and_abort_use_contract_methods() {
     bridge.notify_event(unregistered).await.unwrap();
     bridge.abort(AbortScope::Hook, "c-1").await.unwrap();
     let sent = transport.sent().await;
-    let event_frame: Value = serde_json::from_str(&sent[sent.len() - 2]).unwrap();
-    let abort_frame: Value = serde_json::from_str(&sent[sent.len() - 1]).unwrap();
-    assert_eq!(event_frame["method"], "event/notify");
-    assert_eq!(event_frame["params"]["type"], "message.created");
-    assert_eq!(abort_frame["method"], "signal/abort");
-    assert_eq!(abort_frame["params"]["scope"], "hook");
+    let events = sent_with(&sent, "event/notify");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["params"]["type"], "message.created");
+    assert!(sent_with(&sent, "signal/abort").is_empty());
 }
 
 #[tokio::test]
@@ -606,7 +608,7 @@ async fn ut_sdk_service_call_routes_and_returns_result() {
             "method": "promptAsync",
             "args": {"sessionID": "s-1", "prompt": "hello"},
             "ctx": {"sessionID": "s-1", "agentID": "main", "frame": "callback"},
-            "serviceSeq": "sc-1",
+            "serviceSeq": 1,
             "callId": "c-1"
         }
     })
@@ -664,7 +666,7 @@ async fn ut_sdk_abort_rejects_pending_service_call() {
                     "method": "promptAsync",
                     "args": {"sessionID": "s-1", "prompt": "hello"},
                     "ctx": {"sessionID": "s-1"},
-                    "serviceSeq": "sc-abort",
+                    "serviceSeq": 42,
                     "callId": "c-sdk-abort"
                 }
             })
@@ -687,6 +689,7 @@ async fn ut_sdk_abort_rejects_pending_service_call() {
             });
         if let Some(result) = result {
             assert!(!result.ok);
+            assert_eq!(result.service_seq, 42);
             assert_eq!(result.error.unwrap().code, "frame.stale");
             break;
         }
@@ -696,6 +699,12 @@ async fn ut_sdk_abort_rejects_pending_service_call() {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    let sent = transport.sent().await;
+    let aborts = sent_with(&sent, "signal/abort");
+    assert_eq!(aborts.len(), 1);
+    assert_eq!(aborts[0]["params"]["requestId"], 42);
+    assert_eq!(aborts[0]["params"]["callId"], "c-sdk-abort");
+    assert_eq!(aborts[0]["params"]["scope"], "sdk");
     bridge.shutdown().await.unwrap();
 }
 
@@ -921,7 +930,7 @@ fn service_call(call_id: &str) -> String {
             "method": "promptAsync",
             "args": {"sessionID": "s-1", "prompt": "hello"},
             "ctx": {"sessionID": "s-1"},
-            "serviceSeq": "sc-1",
+            "serviceSeq": 1,
             "callId": call_id
         }
     })
@@ -1019,7 +1028,11 @@ async fn ut_handshake_rejects_a_unit_without_required_methods() {
                         .into_iter()
                         .filter(|method| *method != "tool/execute")
                         .collect();
-                    vec![initialize_with(id, json!(methods), "0.2")]
+                    vec![initialize_with(
+                        id,
+                        json!(methods),
+                        external_wire::boundary::PROTOCOL_VERSION,
+                    )]
                 }
                 _ => Vec::new(),
             }

@@ -5,9 +5,7 @@
 
 use crate::support;
 
-use context_management_contracts::transcript::{
-    ConversationEntryInputExt, EntryTypeExt, MessagePayloadExt,
-};
+use context_management_contracts::transcript::EntryTypeExt;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,16 +13,14 @@ use std::sync::atomic::Ordering;
 
 use codeagent_plugin_session_management::codeagent::session::events::SessionEventSink;
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session::MessageBlock;
 use context_management_contracts::session::session::{
     SessionCloseReason, SessionClosedPayload, SessionCreatedPayload, SessionRestoreSource,
     SessionStateRestoredPayload,
 };
 use context_management_contracts::session::session_meta::{SessionMetaApi, SetSessionMetaParams};
 use context_management_contracts::transcript::transcript::{
-    ConversationEntryInput, DeleteReport, EntryRecord, EntryType, EntryValue, MessagePayload,
-    ReadDirection, ReadRange, StoreError, TranscriptError, TranscriptMessageInput,
-    TranscriptStoreBackend,
+    DeleteReport, EntryRecord, EntryType, EntryValue, ReadDirection, ReadRange, StoreError,
+    TranscriptError, TranscriptMessageInput, TranscriptStoreBackend,
 };
 use support::*;
 
@@ -92,13 +88,7 @@ fn resolve<T>(future: BoxFuture<'_, T>) -> T {
 /// `EntryInput::TranscriptMessage` 的内层输入：HEAD 写入形态，链字段仍在 `chain` 子对象里，
 /// 其余可选字段为 `null`。
 fn user_input(chain: ChainEntryInput, text: &str) -> TranscriptMessageInput {
-    TranscriptMessageInput::User(ConversationEntryInput::new(
-        chain,
-        Default::default(),
-        MessagePayload::new(vec![MessageBlock::Text {
-            text: text.to_owned(),
-        }]),
-    ))
+    support::transcript_user_entry(chain, text)
 }
 
 /// `EntryInput::TranscriptMessage` 落到后端时的 JSON。`EntryInput` 本身不可序列化，
@@ -245,7 +235,7 @@ fn append_lifts_chain_fields_and_links_each_entry_to_the_chain_tail() {
     assert_eq!(entries[0]["userType"], "external");
     assert_eq!(entries[0]["session_id"], "s");
     assert_eq!(entries[0]["type"], "user");
-    assert_eq!(entries[0]["message"]["content"][0]["text"], "m1");
+    assert_eq!(entries[0]["message"]["content"], "m1");
     // 缺省 uuid 生成 v4，调用方给出的 uuid 原样保留，回执带回实际采用的 uuid。
     assert_eq!(first.uuid, entries[0]["uuid"].as_str().unwrap());
     assert!(uuid::Uuid::parse_str(&first.uuid).is_ok_and(|uuid| uuid.get_version_num() == 4));
@@ -881,7 +871,7 @@ fn transcript_service_routes_to_the_backend_under_the_jsonl_kind() {
     assert!(stored[0].get("chain").is_none());
     assert_eq!(stored[0]["type"], "user");
     assert_eq!(stored[0]["timestamp"], "t1");
-    assert_eq!(stored[0]["message"]["content"][0]["text"], "m1");
+    assert_eq!(stored[0]["message"]["content"], "m1");
     assert_eq!(receipt.uuid, stored[0]["uuid"].as_str().unwrap());
     assert_eq!(
         (receipt.revision, receipt.receipt_id.as_str()),

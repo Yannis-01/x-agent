@@ -215,18 +215,29 @@ async fn create_session(
 }
 
 async fn prompt(address: SocketAddr, session: &str, text: &str) -> (u16, Value) {
+    prompt_with_id(address, session, text, None).await
+}
+
+async fn prompt_with_id(
+    address: SocketAddr,
+    session: &str,
+    text: &str,
+    message_id: Option<&str>,
+) -> (u16, Value) {
     let model = script_model();
-    let body = json!({
+    let mut body = json!({
         "parts": [{ "type": "text", "text": text }],
         "model": { "providerID": model.provider_id.unwrap_or_default(), "modelID": model.model_id },
-    })
-    .to_string();
+    });
+    if let Some(message_id) = message_id {
+        body["messageID"] = json!(message_id);
+    }
     let (status, body) = http_raw(
         address,
         post(
             address,
             &format!("/api/v2/session/{session}/prompt_async"),
-            &body,
+            &body.to_string(),
         ),
     )
     .await
@@ -1004,8 +1015,10 @@ async fn sdv_e2e_restart_completed_facts_survive() {
     readiness(address).await;
     create_session(address, session, dir.path(), "default").await;
     let mut stream = open_stream(address, dir.path()).await;
-    let (status, receipt) = prompt(address, session, "do it").await;
+    let message_id = "msg-restart-durable-input";
+    let (status, receipt) = prompt_with_id(address, session, "do it", Some(message_id)).await;
     assert_eq!(status, 202, "receipt: {receipt}");
+    assert_eq!(receipt["message_id"], message_id);
     let run_id = receipt["prompt_id"].as_str().expect("run id").to_owned();
     let asked = next_event(&mut stream, "permission.asked").await;
     let id = asked["properties"]["id"]
@@ -1030,6 +1043,13 @@ async fn sdv_e2e_restart_completed_facts_survive() {
         snapshot.state
     );
     let kinds: Vec<_> = facts.iter().map(|f| f.fact.kind()).collect();
+    assert!(matches!(
+        &facts[0].fact,
+        core_contracts::agent_kernel::DurableFact::RunAdmitted {
+            confirmed_input: Some(input),
+            ..
+        } if input.conversation_id.as_str() == session && input.revision.0 > 0
+    ));
     assert!(
         kinds.contains(&core_contracts::agent_kernel::FactKind::ModelResponseCommitted),
         "reply fact survives: {kinds:?}"
@@ -1048,11 +1068,44 @@ async fn sdv_e2e_restart_completed_facts_survive() {
     );
 
     // 重开服务：同一数据目录可继续接纳新输入（耐久存储不阻断新 Run）。
-    let server_b = start(dir.path(), vec![text_round("next run")], vec![]).await;
+    let server_b = start(
+        dir.path(),
+        vec![
+            tool_round(
+                "will ask again",
+                &[("call-2", "KernelProbe", json!({"x": 2}))],
+            ),
+            text_round("next run done"),
+        ],
+        vec![mutating_probe(counter.clone())],
+    )
+    .await;
     readiness(server_b.address).await;
+    let mut stream_b = open_stream(server_b.address, dir.path()).await;
     let (status, receipt_b) = prompt(server_b.address, session, "again").await;
     assert_eq!(status, 202, "reopen service accepts new input: {receipt_b}");
+    assert_ne!(receipt_b["prompt_id"], run_id);
+    let asked_b = next_event(&mut stream_b, "permission.asked").await;
+    let approval_b = asked_b["properties"]["id"].as_str().expect("next ask id");
+
+    let (status, replayed) =
+        prompt_with_id(server_b.address, session, "do it", Some(message_id)).await;
+    assert_eq!(status, 202, "same input replays after restart: {replayed}");
+    assert_eq!(replayed["prompt_id"], run_id);
+
+    let (status, conflict) =
+        prompt_with_id(server_b.address, session, "changed", Some(message_id)).await;
+    assert_eq!(
+        status, 409,
+        "same message ID with different body: {conflict}"
+    );
+    assert_eq!(server_b.sends.load(Ordering::SeqCst), 1);
+    let (status, _) = reply_permission(server_b.address, dir.path(), approval_b, "once").await;
+    assert_eq!(status, 200);
     wait_idle(server_b.address, session).await;
+    assert_eq!(server_b.sends.load(Ordering::SeqCst), 2);
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
+    drop(stream_b);
     stop(server_b).await;
 }
 

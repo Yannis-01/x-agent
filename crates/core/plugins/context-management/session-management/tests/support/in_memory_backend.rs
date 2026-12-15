@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use codeagent_plugin_session_management::codeagent::session::codec::{Projected, project};
 use codeagent_plugin_session_management::codeagent::transcript_jsonl::{ReplayOptions, replay};
 use context_management_contracts::BoxFuture;
+use context_management_contracts::session::{Message, MessageBlock};
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, DeleteReport, EntryRecord, EntryType, EntryValue, OperationId, ReadDirection,
     ReadParams, Revision, SubSessionSummary, TranscriptError, TranscriptStoreBackend,
@@ -837,16 +838,16 @@ fn summarize(session_id: &SessionId, transcript: &SessionTranscript) -> Transcri
         .count() as u64;
     let first_prompt = live
         .iter()
-        .filter(|entry| entry["type"] == "user")
-        .find_map(|entry| {
-            entry["message"]["content"].as_array().and_then(|blocks| {
-                blocks
-                    .iter()
-                    .find(|block| block["part_type"] == "text")
-                    .and_then(|block| block["text"].as_str())
-            })
-        })
-        .map(str::to_owned);
+        .filter(|entry| entry["isMeta"] != true && entry["is_meta"] != true)
+        .find_map(|entry| match project(entry) {
+            Projected::Message(Message::User(body)) => {
+                body.content.into_iter().find_map(|block| match block {
+                    MessageBlock::Text { text } if !text.is_empty() => Some(text),
+                    _ => None,
+                })
+            }
+            _ => None,
+        });
     TranscriptSummary {
         session_id: session_id.clone(),
         file_size,

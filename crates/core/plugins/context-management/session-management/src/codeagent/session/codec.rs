@@ -3,8 +3,8 @@
 
 use context_management_contracts::session::MessageExt;
 use context_management_contracts::transcript::{
-    ConversationEntryInputExt, OperationEntryInputExt, ProviderEntryInputExt,
-    SessionInitEntryInputExt, SystemEntryInputExt, UsagePayloadExt,
+    OperationEntryInputExt, ProviderEntryInputExt, SessionInitEntryInputExt, SystemEntryInputExt,
+    UsagePayloadExt,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,9 +15,10 @@ use context_management_contracts::session::{
     MessageId, ParentType, PartKind,
 };
 use context_management_contracts::transcript::transcript::{
-    ChainEntryInput, ConversationEntryInput, EntryInput, EntryValue, MessagePayload,
-    OperationEntryInput, OperationKind, ProviderEntryInput, SessionInitEntryInput,
-    SystemEntryInput, TranscriptMessageInput, UsagePayload,
+    AssistantEntryInput, AssistantMessage, ChainEntryInput, EntryInput, EntryValue, MessageFlags,
+    MessagePart, OperationEntryInput, OperationKind, ProviderEntryInput, SessionInitEntryInput,
+    SystemEntryInput, SystemMessage, TranscriptMessageInput, UsagePayload, UserContent,
+    UserEntryInput, UserMessage,
 };
 use core_contracts::{SessionId, WorkspaceId};
 use serde_json::{Value, json};
@@ -49,8 +50,6 @@ const USER_TYPE: &str = "external";
 
 /// 条目类别的判别字段。
 const TYPE: &str = "type";
-/// 旧文件里内容块的判别字段；读侧兼容，写入只用 `part_type`。
-const LEGACY_BLOCK_TYPE: &str = "type";
 /// 子类别的判别字段：system 条目用它区分边界、init 和普通系统消息，会话消息用它记录来源细分。
 const SUBTYPE: &str = "subtype";
 /// 静音标记的顶层字段：落盘只写 `true`，缺省即「不静音」。
@@ -63,6 +62,7 @@ const CONTENT: &str = "content";
 const PART_KIND: &str = "partKind";
 /// 附件和扩展条目的消息标识字段。
 const MESSAGE_ID: &str = "messageId";
+const IS_USER_PROMPT: &str = "isUserPrompt";
 
 /// 从 init 条目恢复的会话上下文。
 #[derive(Debug, Clone)]
@@ -115,11 +115,7 @@ pub fn init_entry(
 
 /// 把 `Message` 编码为转录条目。
 ///
-/// 条目顶层的 `type` 是消息的类型；附件和扩展把 `subtype`（提供方类型）和 `content`（元数据）写在顶层，
-/// 并带上消息标识 `messageId`，
-/// 其余消息把内容写进 `message`。两个边界写成 `type=system` 加边界 `subtype`。消息头的扩展元数据
-/// 平铺到条目顶层，读取时由 [`project`] 收回到消息头。
-/// 静音标记同样是顶层字段（`isMute`）：只对静音消息写 `true`，读取时由 [`restored_head`] 还原。
+/// 新记录使用消息协议形态。读取时由 [`project`] 兼容此前的落盘形态。
 pub fn message_entry(message: &Message, cwd: &Path) -> TranscriptMessageInput {
     let head = message.head();
     let chain = chain_input(Some(head.uuid.clone()), &head.timestamp, cwd);
@@ -150,7 +146,6 @@ pub fn message_entry(message: &Message, cwd: &Path) -> TranscriptMessageInput {
         }
         Message::Attachment(body) | Message::Extension(body) => {
             // 消息标识随条目落盘：恢复时沿用，不按位置重新编号，客户端持有的标识不会指向别的消息。
-            meta.insert(MESSAGE_ID.to_owned(), json!(head.id.0));
             let entry = provider_entry(chain, meta, body);
             if matches!(message, Message::Attachment(_)) {
                 TranscriptMessageInput::Attachment(entry)
@@ -167,58 +162,112 @@ pub fn message_entry(message: &Message, cwd: &Path) -> TranscriptMessageInput {
             {
                 meta.insert(SUBTYPE.to_owned(), json!(subtype));
             }
-            let payload = payload(head, body);
+            let payload = SystemMessage {
+                id: head.id.clone(),
+                content: body.content.iter().map(message_part).collect(),
+                synthesized: body.synthesized,
+            };
             TranscriptMessageInput::System(SystemEntryInput::new(chain, meta, Some(payload)))
         }
-        Message::User(body) => conversation_entry(chain, meta, head, body, |entry| {
-            TranscriptMessageInput::User(entry)
-        }),
-        Message::Assistant(body) => conversation_entry(chain, meta, head, body, |entry| {
-            TranscriptMessageInput::Assistant(entry)
-        }),
-        Message::Tool(body) => conversation_entry(chain, meta, head, body, |entry| {
-            TranscriptMessageInput::Tool(entry)
-        }),
+        Message::User(body) | Message::Tool(body) => {
+            copy_subtype(&mut meta, body);
+            let is_prompt = meta
+                .remove(IS_USER_PROMPT)
+                .and_then(|value| value.as_bool());
+            let tool = matches!(message, Message::Tool(_));
+            let content = match body.content.as_slice() {
+                [MessageBlock::Text { text }] if !tool => UserContent::Text(text.clone()),
+                blocks => UserContent::Parts(blocks.iter().map(message_part).collect()),
+            };
+            if tool && !is_tool_result(&body.content) {
+                meta.insert("codeagentMessageKind".to_owned(), json!("tool"));
+            }
+            TranscriptMessageInput::User(UserEntryInput {
+                chain,
+                meta,
+                flags: MessageFlags::default(),
+                is_user_prompt: !tool && is_prompt == Some(true),
+                message: UserMessage {
+                    id: head.id.clone(),
+                    role: "user".to_owned(),
+                    content,
+                    synthesized: body.synthesized,
+                    metadata: None,
+                },
+            })
+        }
+        Message::Assistant(body) => {
+            copy_subtype(&mut meta, body);
+            TranscriptMessageInput::Assistant(AssistantEntryInput {
+                chain,
+                message: AssistantMessage {
+                    id: head.id.clone(),
+                    kind: "message".to_owned(),
+                    role: "assistant".to_owned(),
+                    content: body.content.iter().map(message_part).collect(),
+                    provider_id: optional_text(meta.get("providerId")),
+                    model_id: optional_text(meta.get("modelId")),
+                    metadata: (!meta.is_empty()).then_some(meta),
+                    usage: body.usage.map(UsagePayloadExt::from_usage),
+                    is_api_error: body.is_api_error,
+                    stop_reason: body.stop_reason.clone(),
+                    model_response_id: body.model_response_id.clone(),
+                    synthesized: body.synthesized,
+                },
+            })
+        }
     }
 }
 
 /// 边界的转录内容：只带消息标识，内容为空。
-fn boundary_payload(head: &MessageHead) -> MessagePayload {
-    MessagePayload {
+fn boundary_payload(head: &MessageHead) -> SystemMessage {
+    SystemMessage {
         id: head.id.clone(),
-        ..MessagePayload::default()
+        content: Vec::new(),
+        synthesized: false,
     }
 }
 
-/// 会话消息的转录内容：消息标识、内容块和模型响应的元数据。
-fn payload(head: &MessageHead, body: &ConversationMessage) -> MessagePayload {
-    MessagePayload {
-        id: head.id.clone(),
-        content: body.content.clone(),
-        model_response_id: body.model_response_id.clone(),
-        usage: body.usage.map(UsagePayloadExt::from_usage),
-        synthesized: body.synthesized,
-        is_api_error: body.is_api_error,
-        stop_reason: body.stop_reason.clone(),
+fn message_part(block: &MessageBlock) -> MessagePart {
+    match block {
+        MessageBlock::Text { text } => MessagePart::Text { text: text.clone() },
+        MessageBlock::Thinking { thinking } => MessagePart::Thinking {
+            thinking: thinking.clone(),
+        },
+        MessageBlock::ToolUse { id, name, input } => MessagePart::ToolUse {
+            id: id.to_string(),
+            name: name.clone(),
+            input: input.clone(),
+        },
+        MessageBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+        } => MessagePart::ToolResult {
+            tool_use_id: tool_use_id.to_string(),
+            content: content.clone(),
+            is_error: *is_error,
+        },
+        MessageBlock::Image { value } => MessagePart::Image {
+            value: value.clone(),
+        },
+        MessageBlock::Document { value } => MessagePart::Document {
+            value: value.clone(),
+        },
     }
 }
 
-/// 编码 user、assistant、tool 消息；来源细分（`command`、`hook_result`）写在条目顶层的 `subtype`。
-fn conversation_entry(
-    chain: ChainEntryInput,
-    mut meta: BTreeMap<String, Value>,
-    head: &MessageHead,
-    body: &ConversationMessage,
-    wrap: impl FnOnce(ConversationEntryInput) -> TranscriptMessageInput,
-) -> TranscriptMessageInput {
+fn copy_subtype(meta: &mut BTreeMap<String, Value>, body: &ConversationMessage) {
     if let Some(subtype) = &body.subtype {
         meta.insert(SUBTYPE.to_owned(), json!(subtype));
     }
-    wrap(ConversationEntryInput::new(
-        chain,
-        meta,
-        payload(head, body),
-    ))
+}
+
+fn is_tool_result(blocks: &[MessageBlock]) -> bool {
+    !blocks.is_empty()
+        && blocks
+            .iter()
+            .all(|block| matches!(block, MessageBlock::ToolResult { .. }))
 }
 
 /// 操作条目：`type=operation`，顶层 `subtype` 是操作种类。
@@ -342,7 +391,7 @@ fn conversation_from_disk(entry: &EntryValue, kind: &str) -> Option<Message> {
     let body = ConversationMessage {
         head: restored_head(entry, MessageId(text_or_empty(message.get("id")))),
         // 来源细分：user、assistant、tool 只认 `command` 和 `hook_result`，system 消息带任意非保留值。
-        subtype: match entry.get(SUBTYPE).and_then(Value::as_str) {
+        subtype: match entry_metadata_field(entry, SUBTYPE).and_then(Value::as_str) {
             Some(subtype @ (COMMAND_SUBTYPE | HOOK_RESULT_SUBTYPE)) => Some(subtype.to_owned()),
             Some(subtype) if kind == "system" && !is_reserved_subtype(subtype) => {
                 Some(subtype.to_owned())
@@ -353,7 +402,7 @@ fn conversation_from_disk(entry: &EntryValue, kind: &str) -> Option<Message> {
         model_response_id: optional_text(message.get("modelResponseId")),
         usage: message
             .get("usage")
-            .and_then(|usage| serde_json::from_value::<UsagePayload>(usage.clone()).ok())
+            .and_then(read_usage)
             .map(UsagePayloadExt::into_usage),
         synthesized: message
             .get("synthesized")
@@ -366,10 +415,30 @@ fn conversation_from_disk(entry: &EntryValue, kind: &str) -> Option<Message> {
         stop_reason: optional_text(message.get("stopReason")),
     };
     Some(match kind {
+        "user"
+            if entry.get("codeagentMessageKind").and_then(Value::as_str) == Some("tool")
+                || (entry.get(IS_USER_PROMPT).and_then(Value::as_bool) != Some(true)
+                    && is_tool_result(&body.content)) =>
+        {
+            Message::Tool(body)
+        }
         "user" => Message::User(body),
         "assistant" => Message::Assistant(body),
         "tool" => Message::Tool(body),
         _ => Message::System(body),
+    })
+}
+
+fn read_usage(value: &Value) -> Option<UsagePayload> {
+    if let Ok(usage) = serde_json::from_value(value.clone()) {
+        return Some(usage);
+    }
+    // Historical records encoded the token counters in camel case.
+    Some(UsagePayload {
+        input_tokens: value.get("inputTokens")?.as_u64()?,
+        output_tokens: value.get("outputTokens")?.as_u64()?,
+        cache_creation_input_tokens: value.get("cacheCreationInputTokens")?.as_u64()?,
+        cache_read_input_tokens: value.get("cacheReadInputTokens")?.as_u64()?,
     })
 }
 
@@ -381,18 +450,22 @@ fn provider_entry(
 ) -> ProviderEntryInput {
     let mut entry =
         ProviderEntryInput::new(chain, meta, body.subtype.clone(), body.content.clone());
-    entry.part_kind = body.part_kind;
+    entry.message.part_kind = body.part_kind;
+    entry.message.message_id = Some(body.head.id.0.clone());
     entry
 }
 
-/// 附件或扩展条目 → 会话消息；要求顶层带 `subtype` 和 `content`；`partKind`、`messageId` 可省略，
-/// 没有 `messageId` 时标识为空，由恢复流程按会话 ID 与视图位置补 UUID v4。
+/// 从消息信封或历史的顶层载荷恢复附件和扩展。
 fn provider_from_disk(entry: &EntryValue, extension: bool) -> Option<Message> {
+    let (payload, subtype_key) = match entry.get("message") {
+        Some(message) if message.is_object() => (message, TYPE),
+        _ => (entry, SUBTYPE),
+    };
     let body = AttachmentMessage {
-        head: restored_head(entry, MessageId(text_or_empty(entry.get(MESSAGE_ID)))),
-        subtype: entry.get(SUBTYPE)?.as_str()?.to_owned(),
-        content: entry.get(CONTENT)?.clone(),
-        part_kind: entry
+        head: restored_head(entry, MessageId(text_or_empty(payload.get(MESSAGE_ID)))),
+        subtype: payload.get(subtype_key)?.as_str()?.to_owned(),
+        content: payload.get(CONTENT)?.clone(),
+        part_kind: payload
             .get(PART_KIND)
             .and_then(|kind| serde_json::from_value::<PartKind>(kind.clone()).ok()),
     };
@@ -420,11 +493,16 @@ fn restored_head(entry: &EntryValue, id: MessageId) -> MessageHead {
 ///
 /// 该字段属于结构字段（见 [`message_meta`] 的 `STRUCTURAL`），不会被收进消息头的扩展元数据。
 fn entry_is_mute(entry: &EntryValue) -> bool {
-    entry
-        .get(MUTE)
-        .or_else(|| entry.get(MUTE_SNAKE))
+    entry_metadata_field(entry, MUTE)
+        .or_else(|| entry_metadata_field(entry, MUTE_SNAKE))
         .and_then(Value::as_bool)
         .unwrap_or(false)
+}
+
+fn entry_metadata_field<'a>(entry: &'a Value, key: &str) -> Option<&'a Value> {
+    entry
+        .get(key)
+        .or_else(|| entry.get("message")?.get("metadata")?.get(key))
 }
 
 /// 把转录条目顶层的非结构字段收回消息头的扩展元数据：链信息、类别标签、消息体和 init 记录的
@@ -455,17 +533,19 @@ fn message_meta(entry: &Value) -> BTreeMap<String, Value> {
         "permissionMode",
         "workspaceId",
         "parentSessionId",
+        "codeagentMessageKind",
     ];
-    entry
-        .as_object()
-        .map(|fields| {
-            fields
-                .iter()
-                .filter(|(key, value)| !value.is_null() && !STRUCTURAL.contains(&key.as_str()))
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect()
-        })
-        .unwrap_or_default()
+    let message_meta = entry
+        .get("message")
+        .and_then(|message| message.get("metadata"));
+    message_meta
+        .and_then(Value::as_object)
+        .into_iter()
+        .chain(entry.as_object())
+        .flat_map(|fields| fields.iter())
+        .filter(|(key, value)| !value.is_null() && !STRUCTURAL.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 /// 权限模式在转录中的名称。
@@ -600,13 +680,13 @@ pub fn with_block_tag(block: &Value) -> Value {
     if block.get("part_type").is_some() {
         return block.clone();
     }
-    let Some(kind) = block.get(LEGACY_BLOCK_TYPE) else {
+    let Some(kind) = block.get(TYPE) else {
         return block.clone();
     };
     let Some(mut fields) = block.as_object().cloned() else {
         return block.clone();
     };
-    fields.remove(LEGACY_BLOCK_TYPE);
+    fields.remove(TYPE);
     fields.insert("part_type".to_owned(), kind.clone());
     Value::Object(fields)
 }
