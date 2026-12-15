@@ -141,13 +141,11 @@ fn builtin_harness() -> String {
     .to_string()
 }
 
-/// 内置段的环境信息（`ContextPrompt::new` 注册的 `env_info_simple`）：cwd 与当天日期。
+/// 内置段的环境信息（`ContextPrompt::new` 注册的 `env_info_simple`）：只有 cwd。
+///
+/// 当天日期不写进系统提示词，改由 context-attachments 的 `date_change` 附件注入。
 fn builtin_env(cwd: Option<&str>) -> String {
-    format!(
-        "Working directory: {}\nToday's date: {}",
-        cwd.unwrap_or("unknown"),
-        chrono::Local::now().date_naive()
-    )
+    format!("Working directory: {}", cwd.unwrap_or("unknown"))
 }
 
 /// 期望的完整提示词：可选模板 + 产品前言 + harness + 测试段（按 priority 输出顺序）+ 环境信息。

@@ -6,7 +6,7 @@ use context_management_contracts::session::MessageExt;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use agent_runtime_contracts::services::execution_and_scheduling::{
@@ -65,11 +65,6 @@ type ModelCache = Arc<Mutex<HashMap<SessionId, HashMap<String, AdapterMessage>>>
 type Serializers = Arc<Mutex<HashMap<String, Arc<dyn AttachmentSerializeService>>>>;
 /// 静态段登记表：句柄 ID、段名与附件生成函数。
 type Sections = Arc<Mutex<Vec<(u64, String, Arc<StaticAttachmentProvider>)>>>;
-/// 自留项的会话状态：最近一次已发布的本地日期（`date_change` 只在跨日时发布一次）。
-/// 跨日通知的进程级状态：插件按代次重建，实例内状态随旧代次一起失效，
-/// 而跨日判定必须在同一会话的所有代次之间保持一致，因此状态挂在进程上。
-static DATE_STATE: OnceLock<Mutex<HashMap<SessionId, chrono::NaiveDate>>> = OnceLock::new();
-
 /// 附件消息写入会话的失败原因。
 #[derive(Clone, Debug)]
 pub enum SessionWriteError {
@@ -117,11 +112,6 @@ impl From<SessionWriteError> for SessionError {
             SessionWriteError::Internal(reason) => Self::Internal(reason),
         }
     }
-}
-
-/// 跨日通知状态句柄。
-fn date_state() -> &'static Mutex<HashMap<SessionId, chrono::NaiveDate>> {
-    DATE_STATE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// 一次附件收集的公共输入：各 `on_*` 入口把 loop 生命周期数据归一化成它。
@@ -204,6 +194,11 @@ pub struct ContextAttachments {
     serializers: Serializers,
     model_cache: ModelCache,
     sections: Sections,
+    /// 日期附件"当天只落一条"的并发预留位：写入前抢占、写失败释放。
+    ///
+    /// 它只在当前插件实例内有效：跨日判定以会话里最后一条日期附件为准（会话日志是跨代次
+    /// 一致的事实来源），实例重建后预留位自然清空，不会把上一代次的结论带进来。
+    date_state: Arc<Mutex<HashMap<SessionId, chrono::NaiveDate>>>,
     next_id: Arc<AtomicU64>,
     session: Arc<SessionService>,
     run: PluginRunContext,
@@ -247,6 +242,7 @@ impl ContextAttachments {
             serializers: Arc::default(),
             model_cache: Arc::default(),
             sections: Arc::default(),
+            date_state: Arc::default(),
             next_id: Arc::default(),
             session,
             run,
@@ -284,18 +280,18 @@ impl ContextAttachments {
             .map(|_| ())
     }
 
-    /// 按收集载荷算出本次的自留项。自留项属于主线程附件组（设计 §1688），子代理轮次不产出；
-    /// 它们只在生命周期的三个收集时机产出，组装期收集不产出。
+    /// 按收集载荷算出本次的自留项。只在生命周期的三个收集时机产出，组装期收集不产出。
+    ///
+    /// 日期提醒对主线程与子代理都产出：系统提示词不再注入日期，子代理会话同样需要知道"今天"。
+    /// 用量类自留项仍只属于主线程附件组（设计 §1688），子代理轮次不产出。
     pub(crate) fn self_retained_for(
         &self,
         payload: &AttachmentCollectPayload,
     ) -> Vec<AttachmentMessage> {
-        if payload.query_source.0 != MAIN_QUERY_SOURCE
-            || matches!(
-                payload.phase,
-                AttachmentCollectPhase::ContextAssembly { .. }
-            )
-        {
+        if matches!(
+            payload.phase,
+            AttachmentCollectPhase::ContextAssembly { .. }
+        ) {
             return Vec::new();
         }
         self.self_retained(
@@ -303,6 +299,7 @@ impl ContextAttachments {
             &payload.model,
             &payload.messages,
             &payload.phase,
+            payload.query_source.0 == MAIN_QUERY_SOURCE,
         )
     }
 
@@ -368,9 +365,9 @@ impl ContextAttachments {
     }
 
     /// 抢占「今天已发布」的预留位：成功返回 true，今天已发布过返回 false。
-    /// 只在真正要写这条跨日通知时调用，避免预留成功但没写入。
-    fn reserve_date(session_id: &SessionId, today: chrono::NaiveDate) -> bool {
-        let mut state = Self::locked(date_state());
+    /// 只在真正要写这条日期附件时调用，避免预留成功但没写入。
+    fn reserve_date(&self, session_id: &SessionId, today: chrono::NaiveDate) -> bool {
+        let mut state = Self::locked(&self.date_state);
         if state
             .get(session_id)
             .copied()
@@ -383,8 +380,8 @@ impl ContextAttachments {
     }
 
     /// 释放预留：只有当前记录仍是本次预占的日期时才撤销，避免抹掉更晚的预留。
-    fn release_date(session_id: &SessionId, today: chrono::NaiveDate) {
-        let mut state = Self::locked(date_state());
+    fn release_date(&self, session_id: &SessionId, today: chrono::NaiveDate) {
+        let mut state = Self::locked(&self.date_state);
         if state
             .get(session_id)
             .copied()
@@ -406,7 +403,7 @@ impl ContextAttachments {
             // 跨日通知在写入前抢占当天预留位：并发时机里只有抢到的那一份会落盘，
             // 本次写入失败不留状态，后续时机仍可补发。
             let reserved = match date {
-                Some(today) if Self::reserve_date(session_id, today) => Some(today),
+                Some(today) if self.reserve_date(session_id, today) => Some(today),
                 Some(_) => continue,
                 None => None,
             };
@@ -419,7 +416,7 @@ impl ContextAttachments {
                 Ok(_) => written += 1,
                 Err(error) => {
                     if let Some(today) = reserved {
-                        Self::release_date(session_id, today);
+                        self.release_date(session_id, today);
                     }
                     let error = map_append_error(error);
                     tracing::error!(
@@ -555,7 +552,7 @@ impl ContextAttachments {
 
     /// `session/next/closed` 订阅入口：丢弃该会话的自留项日期状态与附件消息缓存。
     pub fn on_session_closed(&self, session_id: &SessionId) {
-        Self::locked(date_state()).remove(session_id);
+        Self::locked(&self.date_state).remove(session_id);
         Self::locked(&self.model_cache).remove(session_id);
     }
 
