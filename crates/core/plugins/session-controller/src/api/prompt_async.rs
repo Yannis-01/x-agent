@@ -262,8 +262,8 @@ async fn submit_prompt(
     // 系统提示词不经实例配置表达，而是写进会话上下文，见下面的 `apply_system_prompt`。
     let mut options = AgentOptions::new(AgentId::new(session_id.to_owned()), "main");
     options.agent_type = agent_type(agent);
-    options.model = model.map(|model| ModelRef::new(model.provider_id, model.model_id));
-    options.tool_policy = tool_policy(tools, allowed_tools);
+    options.presenter.model = model.map(|model| ModelRef::new(model.provider_id, model.model_id));
+    options.presenter.tool_policy = tool_policy(tools, allowed_tools);
     // 有 `agent` 时实例配置由定义补全：系统提示、工具约束与模型都从这里带进 Runtime。
     apply_definition(generation, session_id, &mut options)?;
     // 权限模式与系统提示词都在受理前写入：本次输入的第一个 Turn 就按新配置执行。

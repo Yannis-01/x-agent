@@ -114,7 +114,8 @@ impl SessionProfiles {
         {
             return Err(AgentError::ConfigError);
         }
-        let chosen = options.model.get_or_insert_with(|| profile.model.clone());
+        let presenter = &mut options.presenter;
+        let chosen = presenter.model.get_or_insert_with(|| profile.model.clone());
         if chosen.model != profile.model.model
             || (!chosen.provider.is_empty() && chosen.provider != profile.model.provider)
         {
@@ -122,7 +123,7 @@ impl SessionProfiles {
         }
         chosen.provider.clone_from(&profile.model.provider);
         // The text-only provider does not grant ambient process-wide extension authority.
-        let policy = options.tool_policy.get_or_insert_with(Default::default);
+        let policy = presenter.tool_policy.get_or_insert_with(Default::default);
         if policy.allow.as_ref().is_some_and(|tools| !tools.is_empty()) {
             return Err(AgentError::AgentOptionsConflict);
         }

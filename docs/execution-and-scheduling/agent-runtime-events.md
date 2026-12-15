@@ -115,9 +115,9 @@
 
 ### 4.1 emit 通知
 
-共 22 个。
+共 23 个。
 
-**Agent 实例（9 个）**
+**Agent 实例（10 个）**
 
 | 事件名                                  | 类型                        | 业务含义                       | 发布时机                      |
 | ------------------------------------ | ------------------------- | -------------------------- | ------------------------- |
@@ -130,6 +130,7 @@
 | `agent-runtime/agent.disposing`      | `AgentDisposingEvent`     | Agent 进入关闭流程，不再受理新输入       | 关闭请求被受理时                  |
 | `agent-runtime/agent.disposed`       | `AgentDisposedEvent`      | Agent 已关闭，worker 已退出       | 关闭流程排空完成时                 |
 | `agent-runtime/agent.status_changed` | `AgentStatusChangedEvent` | Agent 的对外状态变了：空闲、忙碌或等待用户操作 | 对外状态发生变化时，包括没有状态机迁移的场景    |
+| `agent-runtime/agent.loop_start`     | `AgentLoopStartEvent`     | 一次 Run 即将进入 Loop，载荷是实例上下文（含呈现快照） | worker 发布启动迁移后、调用 `LoopHandle::run()` 之前；以 parallel 分发 |
 
 **Loop（3 个）**
 
@@ -471,6 +472,24 @@ pub struct QueueConsumed {
 | `submission_id` | 提交标识；与受理回执里的 `commandUuid` 相同   |
 | `queued_at_ms`  | 受理时刻的 Unix 毫秒；输入在两条队列间转移时保持不变   |
 
+### 5.10 Loop 开始
+
+```rust,ignore
+pub struct AgentLoopStart {
+    pub session_id: SessionId,
+    pub submission_id: SubmissionId,
+    pub agent_context: AgentContext,
+}
+```
+
+`agent-runtime/agent.loop_start` 的载荷是这次 Run 的实例上下文，与 `LoopInput.agent_context` 是同一份快照：
+
+- `session_id` 和 `submission_id` 用来把事件归因到具体的提交；外层同样填了 `session_id`。
+- `agent_context.presenter` 是受理时冻结的配置快照：工具策略与模型参与运行期决策（模型选择、工具可达性），其余字段与 `agent.md` 的 frontmatter 同名（`mcpServers`、`skills`、`hooks`、`effort`、`memory`、`permissionMode`、`maxTurns`、`initialPrompt`）只用于展示；每个字段都可选，`None` 表示定义或请求没有声明，订阅方不得自行补全。
+- `agent_context` 里的身份、模型和工具策略与运行期使用的一致；订阅方不需要再查询运行时。
+
+业务订阅方注册 `AgentLoopStartEvent` 的监听器读取自己关心的字段；发布方以 parallel 分发并等待监听器完成，监听器返回的值被忽略，也不参与调度决策。
+
 ## 6. 发布约定
 
 ### 6.1 规则
@@ -509,7 +528,7 @@ LoopEnd
 | ----------- | ------------------------------------------------------------------------------------------------ |
 | 创建实例        | `agent.created`                                                                                  |
 | 受理输入，对外状态变化 | `agent.status_changed`                                                                           |
-| 启动 Run      | `agent.started` → `loop.started` → `agent.status_changed`（状态有变化时）→ `loop.stage`（从 `LoopStart` 起） |
+| 启动 Run      | `agent.started` → `loop.started` → `agent.status_changed`（状态有变化时）→ `agent-runtime/agent.loop_start` → `loop.stage`（从 `LoopStart` 起） |
 | 中止 Run      | `agent.aborting` → `loop.aborting` → `agent.status_changed`（状态有变化时）                              |
 | Run 结算      | `agent.completed` → `agent.status_changed`（状态有变化时）                                               |
 | Run 未能启动 | `agent.completed`。Loop 创建失败或启动前被取消时，没有任何 Loop 事件 |

@@ -16,6 +16,7 @@ use agent_coordination_contracts::subagent::{
     CallerContext, DispatchInput, RecoveryCandidateErrorType, RecoveryCandidateStatus,
     SubagentForm, SubagentStatus,
 };
+use agent_runtime_contracts::execution_and_scheduling::AgentPresenter;
 
 use chrono::{DateTime, Utc};
 
@@ -70,11 +71,15 @@ fn plan(agent_id: &str, parent_session: &str) -> DispatchPlan {
         form: SubagentForm::Sync,
         definition_name: "reviewer".to_owned(),
         system_prompt: "You review changes.".to_owned(),
-        tool_policy: None,
-        model: None,
-        permission_mode: None,
+        presenter: AgentPresenter {
+            tool_policy: None,
+            model: None,
+            permission_mode: None,
+            max_turns: None,
+
+            ..AgentPresenter::default()
+        },
         isolation: None,
-        max_turns: None,
         cwd: None,
         input: DispatchInput {
             description: "review".to_owned(),

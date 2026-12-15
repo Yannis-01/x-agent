@@ -227,11 +227,14 @@ async fn tool_policy_filters_the_tools_provided_by_the_context() {
     )
     .await;
     let agent_context = agent_runtime_contracts::execution_and_scheduling::AgentContext {
-        tool_policy: Some(ToolPolicy {
-            allow: None,
-            deny: vec!["Glob".into()],
-            ..ToolPolicy::default()
-        }),
+        presenter: agent_runtime_contracts::execution_and_scheduling::AgentPresenter {
+            tool_policy: Some(ToolPolicy {
+                allow: None,
+                deny: vec!["Glob".into()],
+                ..ToolPolicy::default()
+            }),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let report = LoopEngine::new()

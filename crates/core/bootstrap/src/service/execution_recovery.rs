@@ -31,6 +31,35 @@ use tool_receipts::{ReceiptLookup, SessionReceipts, ToolReceipt};
 pub(in crate::service) mod work_items;
 type JournalState = (String, String, Option<String>, String, bool);
 const WINDOW: i64 = 1800;
+// Older journals stored model and tool policy directly on AgentOptions. Reading
+// them with the new defaults would silently drop restrictions on a resumed run.
+fn decode_request(payload: &[u8]) -> Result<RunAgentRequest, Error> {
+    let mut input: serde_json::Value =
+        serde_json::from_slice(payload).map_err(|_| Error::UnsafeResume)?;
+    let options = input
+        .get_mut("agent_options")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or(Error::UnsafeResume)?;
+    let layout = (
+        options.contains_key("presenter"),
+        options.remove("model"),
+        options.remove("tool_policy"),
+    );
+    let mut request: RunAgentRequest =
+        serde_json::from_value(input).map_err(|_| Error::UnsafeResume)?;
+    match layout {
+        (true, None, None) => {}
+        (false, Some(model), Some(tool_policy)) => {
+            let presenter = &mut request.agent_options.presenter;
+            presenter.model = serde_json::from_value(model).map_err(|_| Error::UnsafeResume)?;
+            presenter.tool_policy =
+                serde_json::from_value(tool_policy).map_err(|_| Error::UnsafeResume)?;
+        }
+        _ => return Err(Error::UnsafeResume),
+    }
+    Ok(request)
+}
+
 fn unavailable(_: rusqlite::Error) -> Error {
     Error::Unavailable
 }
@@ -416,8 +445,7 @@ impl Journal {
             )
             .map_err(unavailable)
         })?;
-        let req: RunAgentRequest =
-            serde_json::from_slice(&bytes).map_err(|_| Error::UnsafeResume)?;
+        let req = decode_request(&bytes)?;
         if req.session_id != key.session_id {
             return Err(Error::UnsafeResume);
         }
@@ -558,7 +586,7 @@ impl Journal {
             }
             for (id, sub, attempt, payload, seq, workspace) in pending {
                 cursor = seq;
-                let Ok(input) = serde_json::from_slice::<RunAgentRequest>(&payload) else {
+                let Ok(input) = decode_request(&payload) else {
                     continue;
                 };
                 let sid = &input.session_id;
@@ -785,8 +813,7 @@ fn save_turn(
         )
         .map_err(unavailable)?
         .ok_or(Error::UnsafeResume)?;
-    let mut req: RunAgentRequest =
-        serde_json::from_slice(&bytes).map_err(|_| Error::UnsafeResume)?;
+    let mut req = decode_request(&bytes)?;
     if req.session_id != key.session_id
         || point.digest.is_empty()
         || !plain_text(&req.prompt)
@@ -933,8 +960,7 @@ impl AgentRecoveryApi for Journal {
                     .optional()
                     .map_err(unavailable)?;
                 let saved = saved.ok_or(Error::StaleAttempt)?;
-                let admitted: RunAgentRequest =
-                    serde_json::from_slice(&saved).map_err(|_| Error::UnsafeResume)?;
+                let admitted = decode_request(&saved)?;
                 if &admitted != request {
                     return Err(Error::UnsafeResume);
                 }

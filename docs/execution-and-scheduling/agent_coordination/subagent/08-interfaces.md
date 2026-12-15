@@ -50,7 +50,7 @@
 | 被调用方 | `DefinitionLayer`（服务 `codeagent.subagent.catalog`） |
 | 方法签名 | `fn resolve_definition<'a>(&'a self, agent_type: Option<&'a str>, caller: &'a CallerContext) -> BoxFuture<'a, Result<ResolvedDefinition, AgentCoordinationError>>` |
 | 入参 | `agent_type: Option<&str>`（`None` 走内置 `general-purpose`）；`caller` 目前不参与解析，保留为调用方一路带下去的形状 |
-| 出参 | `Result<ResolvedDefinition, AgentCoordinationError>`（定义名/系统提示/工具策略/模型/权限模式/后台标志/最大轮次） |
+| 出参 | `Result<ResolvedDefinition, AgentCoordinationError>`（定义名/系统提示词/配置快照 `presenter`/隔离/后台标志） |
 | 异常约定 | AgentTypeNotFound / AgentModeNotSubagent / CatalogueUnavailable / UnsupportedModelAlias |
 | 备注 | mode 只接受 subagent/all；`Primary` 拒绝且不回退通用代理；每次派发都按当前目录重新解析，不缓存 |
 
@@ -77,7 +77,7 @@
 | 调用方 | `SubagentCoordinator::execution(form)` |
 | 被调用方 | 各形态实现各自注入：`execute_sync::SyncExecution` / `execute_background::BackgroundExecution` / `execute_fork::ForkExecution`（`tracked` 为继承型，`silent` 为静默 fork） |
 | 方法签名 | `fn execute<'a>(&'a self, plan: DispatchPlan) -> BoxFuture<'a, Result<DispatchResult, AgentCoordinationError>>` |
-| 入参 | plan: DispatchPlan（含父会话 ID、父 agent ID、子代理 ID、深度、形态、模型、工具策略、权限模式、隔离方式、`max_turns`） |
+| 入参 | plan: DispatchPlan（含父会话 ID、父 agent ID、子代理 ID、深度、形态、配置快照 `presenter`、隔离方式） |
 | 出参 | `Result<DispatchResult, AgentCoordinationError>` |
 | 异常约定 | 上游失败按 `crate::error` 映射；执行侧取消 → `Cancelled`，失败 → `Runtime`；继承型缺后台能力 → `BackgroundUnavailable`，分叉持久化失败 → `Internal` |
 | 备注 | 普通子代理 `create_session(session_id=agent_id)`，继承型 `fork_session`；后台/继承型 `TaskRuntimePort::register`，同步不登记；四种形态都按 `plan.isolation` 决定是否建立隔离副本：能力检查先于建会话/分叉，子会话建好后建立，运行收场后收尾。继承型结果里的 `workspace_path`/`workspace_branch` 只在请求隔离时有值，且同时有值或同时为 `None` |

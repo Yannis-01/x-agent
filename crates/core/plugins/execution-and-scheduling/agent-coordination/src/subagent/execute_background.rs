@@ -364,7 +364,7 @@ pub(crate) async fn run_background(
         agent_options,
     );
     // 轮次预算属于单次 Run：`None` 保持不额外限制。
-    request.limits.max_turns = plan.max_turns;
+    request.limits.max_turns = plan.presenter.max_turns;
     runtime
         .api
         .run_agent(request)

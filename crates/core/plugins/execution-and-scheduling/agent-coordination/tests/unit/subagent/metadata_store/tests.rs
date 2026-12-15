@@ -11,6 +11,7 @@
 #[allow(dead_code)]
 mod fake_services;
 
+use agent_runtime_contracts::execution_and_scheduling::AgentPresenter;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -340,11 +341,15 @@ fn the_metadata_record_is_projected_from_the_dispatch_plan() {
         form: SubagentForm::Sync,
         definition_name: "reviewer".to_owned(),
         system_prompt: "You review changes.".to_owned(),
-        tool_policy: None,
-        model: None,
-        permission_mode: None,
+        presenter: AgentPresenter {
+            tool_policy: None,
+            model: None,
+            permission_mode: None,
+            max_turns: None,
+
+            ..AgentPresenter::default()
+        },
         isolation: None,
-        max_turns: None,
         cwd: None,
         input: DispatchInput {
             description: "review".to_owned(),

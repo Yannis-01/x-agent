@@ -52,11 +52,11 @@ fn ut_headless_options_use_session_and_run_fields() {
 
     let options = agent_options(&request, "session");
     assert_eq!(options.agent_type, "reviewer");
-    let model = options.model.unwrap();
+    let model = options.presenter.model.unwrap();
     assert_eq!(model.provider, "acme");
     assert_eq!(model.model, "llm-x");
     assert_eq!(options.system_prompt, "Custom system prompt.");
-    let policy = options.tool_policy.unwrap();
+    let policy = options.presenter.tool_policy.unwrap();
     assert_eq!(policy.allow, Some(vec!["Read".into()]));
     assert_eq!(policy.deny, vec!["Bash".to_owned()]);
     assert!(options.extras.is_empty());

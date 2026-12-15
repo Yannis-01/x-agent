@@ -35,6 +35,73 @@ fn tool(j: &Journal, k: &Key, evidence: ToolEvidence) -> Result<RecoveryReceipt,
 }
 
 #[test]
+fn queued_legacy_request_preserves_model_and_tool_restrictions_after_restart() {
+    use agent_runtime_contracts::execution_and_scheduling::{ModelRef, ToolPolicy};
+
+    let dir = tempfile::tempdir().unwrap();
+    let old = Journal::open(dir.path()).unwrap();
+    let key = queue(&old, "session", "input", "ws");
+    let mut expected = request("session");
+    expected.agent_options.presenter.model = Some(ModelRef::new("provider", "model"));
+    expected.agent_options.presenter.tool_policy = Some(ToolPolicy {
+        allow: Some(vec!["Read".into()]),
+        deny: vec!["Bash".into()],
+        allow_background: Some(false),
+        ..Default::default()
+    });
+    let mut legacy = serde_json::to_value(&expected).unwrap();
+    let options = legacy["agent_options"].as_object_mut().unwrap();
+    options.remove("presenter");
+    let presenter = &expected.agent_options.presenter;
+    options.insert("model".into(), serde_json::json!(presenter.model));
+    options.insert(
+        "tool_policy".into(),
+        serde_json::json!(presenter.tool_policy),
+    );
+    let payload = serde_json::to_vec(&legacy).unwrap();
+    old.transaction(|db| {
+        db.execute(
+            "UPDATE inputs SET payload=? WHERE submission='input'",
+            [payload],
+        )
+        .map_err(unavailable)
+    })
+    .unwrap();
+    drop(old);
+
+    let new = Journal::open(dir.path()).unwrap();
+    let ticket = new.apply(Op::Claim { key }).unwrap().key;
+    let restored = new.request(&ticket).unwrap();
+    assert_eq!(restored, expected);
+    let accept = |input: &RunAgentRequest| {
+        new.admit(
+            input,
+            &ticket.submission_id,
+            Some("ws"),
+            true,
+            Some(&ticket),
+        )
+    };
+    assert_eq!(accept(&request("session")), Err(Error::UnsafeResume));
+    assert_eq!(accept(&restored), Ok(ticket.clone()));
+    assert_eq!(accept(&restored), Err(Error::StaleAttempt));
+}
+
+#[test]
+fn recovery_rejects_mixed_or_incomplete_agent_option_layouts() {
+    let mut saved = serde_json::to_value(request("session")).unwrap();
+    let options = &mut saved["agent_options"];
+    options["tool_policy"] = serde_json::json!({"allow": []});
+    let decode = |value: &serde_json::Value| decode_request(&serde_json::to_vec(value).unwrap());
+    assert_eq!(decode(&saved), Err(Error::UnsafeResume));
+    saved["agent_options"]
+        .as_object_mut()
+        .unwrap()
+        .remove("presenter");
+    assert_eq!(decode(&saved), Err(Error::UnsafeResume));
+}
+
+#[test]
 fn two_claimants_cannot_deliver_the_same_input_or_change_its_scope() {
     let dir = tempfile::tempdir().unwrap();
     let old = Journal::open(dir.path()).unwrap();

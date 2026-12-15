@@ -63,6 +63,44 @@ fn bindings(rotated: Arc<AtomicBool>) -> SessionProfiles {
 }
 
 #[tokio::test]
+async fn profile_pins_model_and_tool_limits_without_replacing_the_presenter() {
+    use agent_runtime_contracts::execution_and_scheduling::{AgentError, ToolPolicy};
+
+    let profiles = bindings(Arc::new(AtomicBool::new(false)));
+    with_model_route_principal(Some(RequestPrincipal::Launcher), async {
+        let mut input = request();
+        input.agent_options.presenter.max_turns = Some(3);
+        profiles.bind_request(&mut input).unwrap();
+        let presenter = &input.agent_options.presenter;
+        assert_eq!(presenter.max_turns, Some(3));
+        assert_eq!(
+            presenter.model,
+            Some(ModelRef::new("provider", "same-model"))
+        );
+        let policy = presenter.tool_policy.as_ref().unwrap();
+        assert_eq!(policy.allow, Some(Vec::new()));
+        assert_eq!(policy.allow_background, Some(false));
+
+        let mut wrong_model = request();
+        wrong_model.agent_options.presenter.model = Some(ModelRef::new("other", "same-model"));
+        assert_eq!(
+            profiles.bind_request(&mut wrong_model),
+            Err(AgentError::AgentOptionsConflict)
+        );
+        let mut with_tools = request();
+        with_tools.agent_options.presenter.tool_policy = Some(ToolPolicy {
+            allow: Some(vec!["Read".into()]),
+            ..ToolPolicy::default()
+        });
+        assert_eq!(
+            profiles.bind_request(&mut with_tools),
+            Err(AgentError::AgentOptionsConflict)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn recovery_never_adopts_another_generation_or_an_unbound_request() {
     let rotated = Arc::new(AtomicBool::new(false));
     let profiles = bindings(rotated.clone());
