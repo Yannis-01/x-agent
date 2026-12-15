@@ -263,7 +263,8 @@ impl Session {
             );
         }
         gate.armed = false;
-        // ⑥ 登记完成，发布 `created`；订阅方失败不外溢到发布方。
+        // ⑥ 登记完成，发布 `created` 并等待订阅方：订阅方在创建返回前跑 hook、写会话消息，
+        // 不等待会让首轮"读修订再追加"与它们并发抢修订。订阅方失败不外溢到发布方。
         let handle = SessionHandle {
             context,
             generation,
@@ -275,11 +276,14 @@ impl Session {
             .as_deref()
             .unwrap_or(Path::new(""))
             .to_path_buf();
-        self.inner.events.created(SessionCreatedPayload {
-            session_id,
-            cwd,
-            params,
-        });
+        self.inner
+            .events
+            .created(SessionCreatedPayload {
+                session_id,
+                cwd,
+                params,
+            })
+            .await;
         Ok(handle)
     }
 

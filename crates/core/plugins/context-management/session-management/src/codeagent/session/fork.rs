@@ -125,17 +125,21 @@ impl Session {
                 .await?;
             (copied, Some(path))
         };
-        // 登记之后发布 `session/created`：订阅方此时已能读到会话与历史。
-        self.inner.events.created(SessionCreatedPayload {
-            session_id: target_session_id.clone(),
-            cwd: init.cwd.clone(),
-            params: fork_params(
-                source_session_id,
-                options.mode,
-                options.agent_id.as_deref(),
-                parent_type,
-            ),
-        });
+        // 登记之后发布 `session/created` 并等待订阅方：订阅方此时已能读到会话与历史，
+        // 它们的创建期写入（hook、日期附件等）要在返回前完成。
+        self.inner
+            .events
+            .created(SessionCreatedPayload {
+                session_id: target_session_id.clone(),
+                cwd: init.cwd.clone(),
+                params: fork_params(
+                    source_session_id,
+                    options.mode,
+                    options.agent_id.as_deref(),
+                    parent_type,
+                ),
+            })
+            .await;
         self.register_custom_title(&target_session_id, options.custom_title.as_deref())
             .await;
         Ok(ForkOutcome {
