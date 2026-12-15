@@ -1,5 +1,5 @@
 use super::{EventVisibility, PublicEventCatalog};
-use agent_event_journal::EventJournal;
+use agent_event_journal::{BatchAppend, EventJournal};
 use core_contracts::sse_event::{
     EventAppendError, EventAppendInput, EventAppendReceipt, EventRegistration, ServerEvent,
     SseEventBusObservation,
@@ -27,6 +27,15 @@ pub trait SseEventBusBackend: Send + Sync + 'static {
         issued_at: i64,
         input: EventAppendInput,
     ) -> Result<EventAppendReceipt, EventAppendError>;
+    /// 排进统一写入队列；`reply` 为空表示发布方不等待结果。
+    fn enqueue_publication(
+        &self,
+        request: BatchAppend,
+        reply: Option<super::bus::ReplySink>,
+    ) -> Result<(), EventAppendError>;
+    /// 生成一个带总线代次身份的发布键和当前时间。
+    fn next_publication_key(&self) -> Result<(String, i64), EventAppendError>;
+    fn write_queue_stats(&self) -> super::bus::WriteQueueStats;
     fn is_retired(&self) -> bool;
     fn retirement(&self) -> tokio::sync::watch::Receiver<bool>;
     fn subscribe(&self) -> broadcast::Receiver<ServerEvent>;
@@ -39,39 +48,7 @@ pub struct SseEventBusService {
     output: Option<super::OutputConverter>,
     catalog: PublicEventCatalog,
     backend: Arc<dyn SseEventBusBackend>,
-    queue: Arc<tokio::sync::Semaphore>,
     counters: Arc<Counters>,
-}
-
-/// 总线自身的异步写入通道。`append_async` 的调用方按调用顺序进入这里，
-/// 由一个阻塞线程依次写入，避免每次发布各自 `spawn_blocking` 时后发先至。
-static ASYNC_WRITE_SENDER: std::sync::OnceLock<
-    std::sync::mpsc::SyncSender<Box<dyn FnOnce() + Send>>,
-> = std::sync::OnceLock::new();
-
-/// 与 [`SseEventBusService::new`] 中的并发上限保持一致。
-const ASYNC_WRITE_QUEUE_CAPACITY: usize = 1024;
-
-fn enqueue_async_write(write: impl FnOnce() + Send + 'static) -> Result<(), EventAppendError> {
-    let sender = ASYNC_WRITE_SENDER.get_or_init(|| {
-        let (sender, receiver) =
-            std::sync::mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(ASYNC_WRITE_QUEUE_CAPACITY);
-        std::thread::Builder::new()
-            .name("sse-bus-async-writer".into())
-            .spawn(move || {
-                for write in receiver {
-                    write();
-                }
-            })
-            .expect("spawn sse bus async writer");
-        sender
-    });
-    sender
-        .try_send(Box::new(write))
-        .map_err(|error| match error {
-            std::sync::mpsc::TrySendError::Full(_) => EventAppendError::Busy,
-            std::sync::mpsc::TrySendError::Disconnected(_) => EventAppendError::Unavailable,
-        })
 }
 
 impl SseEventBusService {
@@ -80,7 +57,6 @@ impl SseEventBusService {
             output: None,
             catalog: PublicEventCatalog::default(),
             backend,
-            queue: Arc::new(tokio::sync::Semaphore::new(128)),
             counters: Arc::default(),
         }
     }
@@ -123,7 +99,8 @@ impl SseEventBusService {
     pub fn observation(&self) -> SseEventBusObservation {
         SseEventBusObservation {
             active_streams: self.counters.active.load(Ordering::Relaxed),
-            queued_operations: 128usize.saturating_sub(self.queue.available_permits()),
+            // 统一写入队列的真实排队深度；正在提交的批次不占队列。
+            queued_operations: self.backend.write_queue_stats().queued,
             streaming_channels: 0,
             notifications: self.counters.notifications.load(Ordering::Relaxed),
             mapping_dropped_rate_limited: 0,
@@ -132,6 +109,11 @@ impl SseEventBusService {
             mapping_dropped_panicked: 0,
             lagged_receivers: self.counters.lagged.load(Ordering::Relaxed),
         }
+    }
+
+    /// 写入队列的观测快照：排队深度、容量、提交条数和批次数。
+    pub fn write_queue_stats(&self) -> super::bus::WriteQueueStats {
+        self.backend.write_queue_stats()
     }
     pub fn stream_registration(&self) -> Result<EventRegistration, EventAppendError> {
         if self.is_retired() {
@@ -161,19 +143,22 @@ impl SseEventBusService {
         &self,
         input: EventAppendInput,
     ) -> Result<EventAppendReceipt, EventAppendError> {
-        let permit = self
-            .queue
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| EventAppendError::Busy)?;
-        let service = self.clone();
-        let (written, receipt) = tokio::sync::oneshot::channel();
-        enqueue_async_write(move || {
-            let _permit = permit;
-            let _ = written.send(service.append(input));
-        })
-        ?;
-        receipt.await.map_err(|_| EventAppendError::Unavailable)?
+        let (publication_key, issued_at) = self.backend.next_publication_key()?;
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let reply: super::bus::ReplySink = Box::new(move |result| {
+            let _ = sender.send(result);
+        });
+        self.backend.enqueue_publication(
+            BatchAppend {
+                workspace: None,
+                publication_key,
+                issued_at,
+                input,
+            },
+            Some(reply),
+        )?;
+        // 等待批次刷盘期间当前任务让出线程；失败结果与同步路径一致。
+        receiver.await.map_err(|_| EventAppendError::Unavailable)?
     }
     pub fn accept_sync(
         &self,
@@ -182,10 +167,6 @@ impl SseEventBusService {
         issued_at: i64,
         input: EventAppendInput,
     ) -> Result<EventAppendReceipt, EventAppendError> {
-        let _permit = self
-            .queue
-            .try_acquire()
-            .map_err(|_| EventAppendError::Busy)?;
         self.catalog.validate(workspace.as_deref(), &input)?;
         let receipt = self
             .backend

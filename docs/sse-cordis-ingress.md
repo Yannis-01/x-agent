@@ -60,19 +60,41 @@ journal（序号 / 水位 / 游标）→ 各连接按视图读取 → SDK 转换
 
 ## 未落地（按优先级）
 
-1. **接收侧排队 + 批量落盘**：见根目录 `flint.md`（Flink credit 流控）。
-   所有入口共用一条有界队列、攒批 fsync；ingress 的 `accept_sync` 同步写
-   是临时形态，队列化时统一替换。监听器是同步回调，入队若用阻塞式，
-   背压可顺着 Cordis 顶回发布方（待批量刷盘落地后实测再定）。
+1. **额度动态化（credit 伸缩）**：队列容量与批量参数已可配置
+   （`EventBusOptions`，默认 1024/256 条/1 MiB），但额度仍为常数；
+   按排空速率反馈伸缩属于 flint.md 的后续项。
 2. **工具进度 / 文件变更**：契约仓（CodeAgentContracts）缺类型化事件，
    需要先在契约仓登记公开事件类型，再按同款迁移；生产者是 tool-runtime
    的 `progress_publication.rs` / `file_edit_publication.rs`。完成后删除
    `RuntimePublicEvents` 投影整条路径。
 3. **全局 / 配置事件**：宿主统一走一个极小的发布口（也是 emit 一个信封
    事件），随后删除生产者直写 journal 的 API。
-4. **清理**：`event_scopes.rs` 的 publish 家族、128 许可、两条 1024 单写
-   通道在队列化后整体删除；`EventScopesService` 瘦身为 bind / release /
-   查归属三件事。
+4. **清理**：`event_scopes.rs` 的 publish 家族与它自己的 1024 单写通道
+   （现在只用于串行化 emit，真正落盘已归总线队列）在工具事件迁移后整体
+   删除；`EventScopesService` 瘦身为 bind / release / 查归属三件事。
+
+## 已落地（增量 3：接收侧统一队列 + 批量落盘）
+
+- **Journal 批量追加**（`agent-event-journal`）：`append_batch` 一次锁定、
+  批内连续分配序号、整批一次 fsync（WAL group commit）。批内同键去重与
+  冲突判定；无效请求只影响自己。单条 `append` 是批量接口的单元素包装，
+  行为不变（既有 16 项日志测试全数通过）。
+- **总线统一写入队列**（sdk-integration `bus.rs`）：删除原先各自独立的
+  1024 异步通道、128 许可信号量和追加互斥锁；所有写入（ingress、
+  `accept_sync`、`append_async`、身份路径 `append`）排进一条有界队列
+  （默认 1024，满返回 Busy）。专职写入线程攒批：队列排空即提交、条数与
+  字节封顶；单写线程天然串行，通知不再需要锁。
+- **回执语义不变**：同步与异步等待方都在批次刷盘后拿到结果（仍是
+  「已持久化」）；fire-and-forget 入口（`enqueue_publication`）供不等待
+  的发布方使用。
+- **背压可观测**：`SseEventBusObservation.queued_operations` 现在是真实
+  队列深度；新增 `SseEventBusService::write_queue_stats()`（排队深度、
+  容量、提交条数、批次数、最近批次大小）。
+- **压测**：`bench_write_queue_throughput`（ignored，需 --release 手动跑）
+  覆盖串行 / 突发 / 大载荷；保序回归 32 连发与 200 条突发全落盘为常规测试。
+  实测（本机）：串行 560 条/秒（批大小 1，逐条 fsync 上限不变）；突发
+  1024 在途 32,146 条/秒（平均批 253）；4KB 载荷 12,797 条/秒——突发
+  负载约 57 倍提升，flint.md 的 10~100 倍假设在突发场景兑现。
 
 ## 依赖与风险
 

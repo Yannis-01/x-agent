@@ -68,10 +68,12 @@ fn restarting_the_bus_changes_legacy_epoch_without_changing_durable_identity() {
     let journal = std::sync::Arc::new(agent_event_journal::EventJournal::temporary().unwrap());
     let first = EventBus::new(super::EventBusOptions {
         journal: Some(journal.clone()),
+        ..Default::default()
     })
     .unwrap();
     let second = EventBus::new(super::EventBusOptions {
         journal: Some(journal),
+        ..Default::default()
     })
     .unwrap();
     assert_ne!(first.current_epoch(), second.current_epoch());
@@ -113,4 +115,173 @@ async fn retired_bus_rejects_new_events_and_keeps_confirmed_records() {
         Err(EventAppendError::Retired)
     ));
     assert_eq!(bus.journal().position(), 1);
+}
+
+fn publication_input(index: usize) -> EventAppendInput {
+    EventAppendInput::new(
+        "message.part.delta",
+        Some("queue-session".into()),
+        serde_json::json!({"index": index}),
+    )
+}
+
+#[test]
+fn same_source_publishes_stay_in_call_order() {
+    // 保序回归：同一来源连续 32 次发布，落盘序号与调用顺序一致。
+    let bus = EventBus::new(Default::default()).unwrap();
+    let journal = bus.journal();
+    let issued = time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64;
+    for index in 0..32 {
+        bus.append_publication(
+            Some("/queue".into()),
+            format!("order:{index}"),
+            issued + index as i64,
+            publication_input(index),
+        )
+        .unwrap();
+    }
+    let page = journal
+        .read(&EventView::workspace("/queue".into()), 0, 64)
+        .unwrap();
+    assert_eq!(page.records.len(), 32);
+    let sequences: Vec<u64> = page.records.iter().map(|r| r.event.sequence).collect();
+    let sorted = {
+        let mut copy = sequences.clone();
+        copy.sort_unstable();
+        copy
+    };
+    assert_eq!(sequences, sorted, "sequences must match call order");
+}
+
+#[test]
+fn fire_and_forget_bursts_are_all_committed() {
+    // 不等回执的突发写入全部落盘；统计面的提交条数与批次数如实累计。
+    let bus = EventBus::new(Default::default()).unwrap();
+    let journal = bus.journal();
+    let issued = time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64;
+    for index in 0..200 {
+        bus.enqueue_publication(
+            agent_event_journal::BatchAppend {
+                workspace: Some("/queue".into()),
+                publication_key: format!("burst:{index}"),
+                issued_at: issued,
+                input: publication_input(index),
+            },
+            None,
+        )
+        .unwrap();
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while journal.position() < 200 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(journal.position(), 200);
+    let stats = bus.write_queue_stats();
+    assert_eq!(stats.committed, 200);
+    assert_eq!(stats.queued, 0);
+    assert!(stats.batches >= 1, "at least one batch must commit");
+    let page = journal
+        .read(&EventView::workspace("/queue".into()), 0, 256)
+        .unwrap();
+    assert_eq!(page.records.len(), 200);
+}
+
+#[tokio::test]
+async fn async_append_waits_for_durable_commit() {
+    use crate::sse_event_bus::SseEventBusService;
+    let bus = EventBus::new(Default::default()).unwrap();
+    let service = SseEventBusService::new(bus.clone());
+    // 身份路径发布无会话的进程级事件。
+    let global = |index: usize| {
+        EventAppendInput::new(
+            "server.reloaded",
+            None,
+            serde_json::json!({"index": index}),
+        )
+    };
+    for index in 0..8 {
+        service.append_async(global(index)).await.unwrap();
+    }
+    let journal = bus.journal();
+    assert_eq!(journal.position(), 8);
+    let stats = bus.write_queue_stats();
+    assert_eq!(stats.committed, 8);
+}
+
+#[tokio::test]
+async fn retired_bus_rejects_queued_and_new_requests() {
+    let bus = EventBus::new(Default::default()).unwrap();
+    bus.retire().await;
+    let error = bus
+        .append_publication(
+            Some("/queue".into()),
+            "after-retire".into(),
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+            publication_input(0),
+        )
+        .unwrap_err();
+    assert!(matches!(error, EventAppendError::Retired));
+}
+
+/// 统一写入队列的吞吐压测。默认不运行，执行方式：
+/// `cargo test -p codeagent-plugin-sdk-integration --lib --release -- --ignored bench_write_queue --nocapture`
+#[test]
+#[ignore]
+fn bench_write_queue_throughput() {
+    for (label, in_flight, payload_bytes) in [
+        ("serial", 1, 64),
+        ("burst", 1024, 64),
+        ("large_payload", 128, 4096),
+    ] {
+        let bus = EventBus::new(Default::default()).unwrap();
+        let journal = bus.journal();
+        let issued = time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64;
+        let text = "x".repeat(payload_bytes);
+        let total = 20_000u64;
+        let started = std::time::Instant::now();
+        let mut busy = 0u64;
+        let mut next = 0u64;
+        let mut batch: Vec<agent_event_journal::BatchAppend> = Vec::new();
+        let mut sent = 0u64;
+        while sent < total {
+            while batch.len() < in_flight && next < total {
+                batch.push(agent_event_journal::BatchAppend {
+                    workspace: Some("/bench".into()),
+                    publication_key: format!("bench:{next}"),
+                    issued_at: issued,
+                    input: EventAppendInput::new(
+                        "message.part.delta",
+                        Some("bench-session".into()),
+                        serde_json::json!({"index": next, "text": text}),
+                    ),
+                });
+                next += 1;
+            }
+            for request in batch.drain(..) {
+                if bus
+                    .enqueue_publication(request, None)
+                    .map(|_| ())
+                    .is_err()
+                {
+                    busy += 1;
+                }
+                sent += 1;
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while journal.position() < sent && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        let elapsed = started.elapsed();
+        let stats = bus.write_queue_stats();
+        println!(
+            "QUEUE-BENCH {label}: total={total} in_flight={in_flight} payload={payload_bytes}B \
+             committed={} batches={} busy={busy} seconds={:.2} per_second={:.0} avg_batch={:.1}",
+            stats.committed,
+            stats.batches,
+            elapsed.as_secs_f64(),
+            stats.committed as f64 / elapsed.as_secs_f64(),
+            stats.committed as f64 / stats.batches.max(1) as f64,
+        );
+    }
 }

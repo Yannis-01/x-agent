@@ -207,6 +207,7 @@ async fn task_notifications_use_bound_scopes_without_sql_or_global_fallback() {
                 scopes: Some(Arc::new(scopes.clone())),
                 options: EventBusOptions {
                     journal: Some(journal.clone()),
+                    ..Default::default()
                 },
             },
         )
