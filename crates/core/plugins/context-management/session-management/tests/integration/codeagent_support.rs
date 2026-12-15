@@ -591,21 +591,22 @@ fn list_transcripts_summarizes_the_live_chain_and_reports_touched_times() {
     resolve(backend.create_transcripts(&untouched, Path::new("."), None)).unwrap();
 
     let summaries = resolve(backend.list_transcripts(None)).unwrap();
-    // 按 updated_at 升序排列，相同时按会话 ID 排序。
+    // 按 updated_at 升序排列，相同时按会话 ID 排序；新建转录带创建时刻的修改时间，
+    // 因此 touched 到 42 的会话排在前面。
     let ids: Vec<&str> = summaries
         .iter()
         .map(|summary| summary.session_id.as_str())
         .collect();
-    assert_eq!(ids, ["empty", "s"]);
-    let bare = &summaries[0];
+    assert_eq!(ids, ["s", "empty"]);
+    let bare = &summaries[1];
     assert_eq!(
-        (
-            bare.file_size,
-            bare.message_count,
-            bare.created_at,
-            bare.updated_at
-        ),
-        (0, 0, 0, 0)
+        (bare.file_size, bare.message_count, bare.created_at),
+        (0, 0, 0)
+    );
+    assert!(
+        bare.updated_at > 42,
+        "新建空转录的修改时间是创建时刻：{}",
+        bare.updated_at
     );
     assert_eq!(bare.first_prompt, None);
 
@@ -614,7 +615,7 @@ fn list_transcripts_summarizes_the_live_chain_and_reports_touched_times() {
         .iter()
         .map(|entry| serde_json::to_vec(entry).unwrap().len() as u64)
         .sum();
-    let live = &summaries[1];
+    let live = &summaries[0];
     assert_eq!(live.session_id, sid);
     assert_eq!(live.file_size, expected_size);
     assert_eq!(live.message_count, 2);
@@ -627,7 +628,7 @@ fn list_transcripts_summarizes_the_live_chain_and_reports_touched_times() {
             .iter()
             .map(|summary| summary.session_id.as_str())
             .collect::<Vec<_>>(),
-        ["empty"]
+        ["s"]
     );
 }
 

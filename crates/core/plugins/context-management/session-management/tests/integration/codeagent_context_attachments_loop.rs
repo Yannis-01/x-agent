@@ -232,11 +232,12 @@ async fn a_real_run_collects_every_hook_point_and_injects_them_into_the_request(
         ],
         "请求顺序：会话里的用户输入提交与轮次开始附件 → 写在会话末尾的组装期附件"
     );
-    // 自留项只在主线程发布：本次 Run 的来源是 main，日期附件恰好出现一次。
+    // 自留项只在主线程发布：本次 Run 的来源是 main，日期提醒恰好出现一次（面向模型时被
+    // system-reminder 包裹，按正文特征识别）。
     assert_eq!(
         request_user_texts(call)
             .iter()
-            .filter(|text| text.starts_with("Today's date is now "))
+            .filter(|text| text.contains("Today's date is"))
             .count(),
         1,
         "自留的 date_change 只对主线程发布一次"

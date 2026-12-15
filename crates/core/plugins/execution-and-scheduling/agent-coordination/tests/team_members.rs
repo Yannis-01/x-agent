@@ -129,7 +129,11 @@ async fn spawning_a_member_returns_before_the_round_settles() {
         Some(&serde_json::Value::String("member".to_owned()))
     );
     assert_eq!(
-        options.model.as_ref().map(|model| model.provider.as_str()),
+        options
+            .presenter
+            .model
+            .as_ref()
+            .map(|model| model.provider.as_str()),
         Some("main")
     );
 

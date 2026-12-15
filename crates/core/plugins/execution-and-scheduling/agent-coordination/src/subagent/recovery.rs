@@ -354,7 +354,7 @@ impl RecoveryLayer {
         );
         // 轮次预算按记录里的计划重建：续命是同一身份上的新一次 Run，预算不能因为恢复
         // 而悄悄消失；跨重启读回的记录不保留这个字段（台账不落盘它），保持不额外限制。
-        request.limits.max_turns = record.plan.max_turns;
+        request.limits.max_turns = record.plan.presenter.max_turns;
         let receipt = match self.runtime.api.run_agent(request).await {
             Ok(receipt) => receipt,
             Err(error) => {
