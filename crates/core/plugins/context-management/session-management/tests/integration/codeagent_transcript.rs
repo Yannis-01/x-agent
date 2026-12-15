@@ -10,8 +10,8 @@ use context_management_contracts::session::MessageBlock;
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, ChainEntryInput, ConversationEntryInput, DeleteReport, EntryInput, EntryRecord,
     EntryValue, MessagePayload, OperationId, ReadParams, RevertAnchor, RevertBoundaryInput,
-    Revision, StoreError, TranscriptApi, TranscriptError, TranscriptMessageInput,
-    TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
+    Revision, SessionInitEntryInput, StoreError, TranscriptApi, TranscriptError,
+    TranscriptMessageInput, TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
 };
 use core_contracts::SessionId;
 
@@ -270,9 +270,13 @@ struct TestBackend {
     /// 配置指纹；`None` 表示后端不提供（等价于 trait 的默认实现）。
     fingerprint: Option<String>,
     created_sessions: Arc<Mutex<Vec<SessionId>>>,
+    /// 每次 `create_transcripts` 的会话与落点目录。
+    created_locations: Arc<Mutex<Vec<(SessionId, PathBuf)>>>,
     flushed_sessions: Arc<Mutex<Vec<SessionId>>>,
     /// 每次 `relocate_transcript` 的会话与目标工作目录。
     relocated: Arc<Mutex<Vec<(SessionId, PathBuf)>>>,
+    /// 每次 `delete_transcript` 的会话。
+    deleted_sessions: Arc<Mutex<Vec<SessionId>>>,
     appended: Arc<Mutex<Vec<EntryValue>>>,
 }
 
@@ -286,8 +290,10 @@ impl TestBackend {
             kind,
             fingerprint: fingerprint.map(str::to_owned),
             created_sessions: Arc::default(),
+            created_locations: Arc::default(),
             flushed_sessions: Arc::default(),
             relocated: Arc::default(),
+            deleted_sessions: Arc::default(),
             appended: Arc::default(),
         }
     }
@@ -305,13 +311,17 @@ impl TranscriptStoreBackend for TestBackend {
     fn create_transcripts<'a>(
         &'a self,
         session_id: &'a SessionId,
-        _working_directory: &'a Path,
+        working_directory: &'a Path,
         _parent_session_id: Option<SessionId>,
     ) -> BoxFuture<'a, Result<(), TranscriptError>> {
         self.created_sessions
             .lock()
             .unwrap()
             .push(session_id.clone());
+        self.created_locations
+            .lock()
+            .unwrap()
+            .push((session_id.clone(), working_directory.to_path_buf()));
         Box::pin(ready(Ok(())))
     }
 
@@ -369,6 +379,10 @@ impl TranscriptStoreBackend for TestBackend {
         session_id: &'a SessionId,
         await_deletion: bool,
     ) -> BoxFuture<'a, Result<DeleteReport, TranscriptError>> {
+        self.deleted_sessions
+            .lock()
+            .unwrap()
+            .push(session_id.clone());
         Box::pin(ready(Ok(DeleteReport {
             session_id: session_id.as_str().to_string(),
             unflushed_count: 0,
@@ -400,4 +414,138 @@ fn resolve<T>(mut future: BoxFuture<'_, T>) -> T {
         Poll::Ready(value) => value,
         Poll::Pending => panic!("test backend should resolve immediately"),
     }
+}
+
+/// 链信息：只有 `cwd` 与时间戳在两个条目的断言里能区分开。
+fn chain(cwd: &str, timestamp: &str) -> ChainEntryInput {
+    ChainEntryInput {
+        uuid: None,
+        timestamp: timestamp.to_owned(),
+        is_sidechain: false,
+        cwd: cwd.to_owned(),
+        user_type: "external".to_owned(),
+        version: "1".to_owned(),
+    }
+}
+
+/// 一条 init 条目（`type=system` + `subtype=init`）。
+fn init_input(cwd: &str) -> EntryInput {
+    EntryInput::SessionInit(SessionInitEntryInput {
+        chain: chain(cwd, "2026-12-01T12:00:00.000Z"),
+        permission_mode: Some("default".to_owned()),
+        workspace_id: None,
+        parent_session_id: None,
+        parent_type: None,
+    })
+}
+
+/// 一条可辨识的非 init 条目：回退边界。
+fn boundary_input() -> EntryInput {
+    EntryInput::RevertBoundary(RevertBoundaryInput {
+        chain: chain("/w", "2026-12-01T12:00:01.000Z"),
+        anchor: None,
+    })
+}
+
+/// `create_session` 只登记 init：第一次写入时才建转录，并先写 init 再写本次条目。
+#[test]
+fn a_deferred_init_is_materialized_right_before_the_first_entry() {
+    let transcript = Transcript::new();
+    let backend = TestBackend::new("jsonl");
+    let created = Arc::clone(&backend.created_locations);
+    let appended = Arc::clone(&backend.appended);
+    transcript.register_store(Box::new(backend)).unwrap();
+    let session = SessionId::from("deferred");
+    transcript.pending_inits().defer(
+        &session,
+        PathBuf::from("/project"),
+        None,
+        init_input("/project"),
+    );
+    // 登记本身不碰后端。
+    assert!(created.lock().unwrap().is_empty());
+    assert!(appended.lock().unwrap().is_empty());
+
+    resolve(transcript.append_entry(&session, boundary_input(), None, None)).unwrap();
+    assert_eq!(
+        created.lock().unwrap().as_slice(),
+        [(session.clone(), PathBuf::from("/project"))].as_slice()
+    );
+    let entries = appended.lock().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["subtype"], "init");
+    assert_eq!(entries[0]["cwd"], "/project");
+    assert_eq!(entries[1]["subtype"], "revert_boundary");
+
+    // 已落盘：后续写入不再重新建转录、不再补 init。
+    drop(entries);
+    resolve(transcript.append_entry(&session, boundary_input(), None, None)).unwrap();
+    assert_eq!(created.lock().unwrap().len(), 1);
+    assert_eq!(appended.lock().unwrap().len(), 3);
+}
+
+/// 待落盘会话的读、flush、迁移、删除都不建转录文件，也不报路由缺失。
+#[test]
+fn a_pending_session_answers_operations_without_touching_the_backend() {
+    let transcript = Transcript::new();
+    let backend = TestBackend::new("jsonl");
+    let created = Arc::clone(&backend.created_locations);
+    let flushed = Arc::clone(&backend.flushed_sessions);
+    let relocated = Arc::clone(&backend.relocated);
+    let removed = Arc::clone(&backend.deleted_sessions);
+    transcript.register_store(Box::new(backend)).unwrap();
+    let session = SessionId::from("pending");
+    let pending = transcript.pending_inits();
+    pending.defer(
+        &session,
+        PathBuf::from("/project"),
+        None,
+        init_input("/project"),
+    );
+
+    // 读：空转录，不是 BackendUnavailable。
+    let records = resolve(transcript.read_events(
+        &TranscriptTarget::Session(session.clone()),
+        &ReadParams::default(),
+    ))
+    .unwrap();
+    assert!(records.is_empty());
+    // flush / 迁移：成功且不碰后端（迁移只改登记里的落点）。
+    resolve(transcript.flush(&session)).unwrap();
+    resolve(transcript.relocate_transcript(&session, Path::new("/moved"))).unwrap();
+    assert!(flushed.lock().unwrap().is_empty());
+    assert!(relocated.lock().unwrap().is_empty());
+    assert!(created.lock().unwrap().is_empty());
+    // 删除：丢弃登记，删除请求照常路由到已选后端，但从未建过转录。
+    let report = resolve(transcript.delete_transcript(&session, true)).unwrap();
+    assert_eq!(report.session_id, session.as_str());
+    assert!(!pending.is_pending(&session));
+    assert_eq!(
+        removed.lock().unwrap().as_slice(),
+        std::slice::from_ref(&session)
+    );
+    assert!(created.lock().unwrap().is_empty());
+}
+
+/// 多后端下待落盘会话还没有选型：删除不能因为「路由不到」失败，按「没有删除任何文件」返回。
+#[test]
+fn deleting_a_pending_session_succeeds_without_a_routable_backend() {
+    let transcript = Transcript::new();
+    transcript
+        .register_store(Box::new(TestBackend::new("jsonl")))
+        .unwrap();
+    transcript
+        .register_store(Box::new(TestBackend::new("sqlite")))
+        .unwrap();
+    let session = SessionId::from("pending");
+    let pending = transcript.pending_inits();
+    pending.defer(
+        &session,
+        PathBuf::from("/project"),
+        None,
+        init_input("/project"),
+    );
+    let report = resolve(transcript.delete_transcript(&session, true)).unwrap();
+    assert_eq!(report.file_removed, Some(false));
+    assert!(!pending.is_pending(&session));
 }

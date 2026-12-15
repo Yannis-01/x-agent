@@ -487,15 +487,17 @@ async fn real_session_projection_never_reaches_the_transcript() {
     let tokens = Arc::new(AtomicU64::new(41_000_u64));
     let dir = tempfile::tempdir().unwrap();
     let backend = crate::support::InMemoryBackend::new();
+    let (transcript, pending) = crate::support::transcript_service_with_pending(&backend);
     let session = Arc::new(
         codeagent_plugin_session_management::codeagent::session::Session::new(
-            crate::support::transcript_service(&backend),
+            transcript,
             crate::support::meta_service().0,
             Arc::new(crate::support::RecordingEventSink {
                 events: Arc::default(),
                 fail: Arc::default(),
             }),
             crate::support::test_config(dir.path()),
+            pending,
         ),
     );
     root.plugin(RealSessionPlugin, session.clone())

@@ -10,9 +10,10 @@
 //!   "探测不到"写成 `null` 会让调用方把"不确定"当成"确定没有分支"。
 //! - 触发时机：会话创建（`session-meta/create`）、会话恢复（`session/state-restored`）、
 //!   工作目录切换（`session/cwd_change`）、进入 / 退出隔离 Worktree（`session/worktree_enter`
-//!   / `session/worktree_exit`）。进入 Worktree 时分支由 Worktree 记录直接给出，不必再跑一次
-//!   git。会话存活期间在 CodeAgent 之外换分支不会触发上述时点，下一次目录 / Worktree 变化或
-//!   会话恢复时才刷新。
+//!   / `session/worktree_exit`），以及会话落盘后的第一条消息（`message/created`，补写被跳过的
+//!   记账写入）。进入 Worktree 时分支由 Worktree 记录直接给出，不必再跑一次 git。会话存活期间在
+//!   CodeAgent 之外换分支不会触发上述时点，下一次目录 / Worktree 变化或会话恢复时才刷新。
+//! - 会话还没有落盘（只有 init 登记、磁盘上没有转录）时一律跳过：记账写入不制造空会话文件。
 //! - 幂等：写入前先读当前值，相同则不落盘，避免每轮次或每次目录事件都追加一条
 //!   `MetadataChanged`。
 //!
@@ -31,6 +32,8 @@ use context_management_contracts::session::session_meta_gitbranch::{
 use core_contracts::SessionId;
 use git_contracts::{GitProvider, GitService};
 
+use crate::codeagent::transcript::PendingInits;
+
 /// 日志 target。
 const LOG_TARGET: &str = "codeagent_session_meta_gitbranch";
 
@@ -46,16 +49,28 @@ pub fn branch_value(branch: Option<&str>) -> MetaValue {
 pub struct SessionMetaGitBranch {
     meta: Arc<SessionMetaService>,
     git: Option<Arc<GitService>>,
+    /// 待落盘的会话初始化登记表：还没有落盘的会话写不了元数据事实，先跳过。
+    pending: PendingInits,
 }
 
 impl SessionMetaGitBranch {
     /// 建立分支组件；git 服务缺席时不探测，也不写任何值。
-    pub fn new(meta: Arc<SessionMetaService>, git: Option<Arc<GitService>>) -> Self {
-        Self { meta, git }
+    ///
+    /// `pending` 用来识别「还没有落盘的会话」：这类会话的记账写入会先跳过，等第一条消息把会话
+    /// 落盘之后再补写（见插件适配层对 `message/created` 的订阅）。
+    pub fn new(
+        meta: Arc<SessionMetaService>,
+        git: Option<Arc<GitService>>,
+        pending: PendingInits,
+    ) -> Self {
+        Self { meta, git, pending }
     }
 
     /// 按目录探测当前分支并写入；探测不到（git 服务缺席或调用失败）时保持元数据不动。
     pub async fn refresh(&self, session_id: &SessionId, directory: &Path) {
+        if self.defer_if_unmaterialized(session_id) {
+            return;
+        }
         let Some(branch) = self.lookup(directory).await else {
             return;
         };
@@ -64,7 +79,45 @@ impl SessionMetaGitBranch {
 
     /// 已知分支时直接写入：进入隔离 Worktree 的分支由 Worktree 记录给出。
     pub async fn record(&self, session_id: &SessionId, branch: Option<&str>) {
+        if self.defer_if_unmaterialized(session_id) {
+            return;
+        }
         self.write(session_id, branch).await;
+    }
+
+    /// 只在会话还没有分支记录时探测并写入：用于会话落盘后的第一条消息补写。
+    ///
+    /// 先读当前值，已有值（含"已判定没有分支"的 `null`）就什么都不做，因此每条消息只多一次内存
+    /// 投影读，不会每轮都跑一次 git 探测。
+    pub async fn refresh_if_absent(&self, session_id: &SessionId, directory: &Path) {
+        match self.stored(session_id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => self.refresh(session_id, directory).await,
+            Err(error) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = session_id.as_str(),
+                    error = ?error,
+                    "session_git_branch_read_failed"
+                );
+            }
+        }
+    }
+
+    /// 会话还没有落盘时跳过本次记账写入并按「稍后补写」返回 `true`。
+    ///
+    /// 元数据事实写进转录会把空会话的文件建出来，而记账写入不该制造会话文件；分支在会话落盘
+    /// 之后的第一条消息由适配层补写。
+    fn defer_if_unmaterialized(&self, session_id: &SessionId) -> bool {
+        if !self.pending.is_pending(session_id) {
+            return false;
+        }
+        tracing::debug!(
+            target: LOG_TARGET,
+            session_id = session_id.as_str(),
+            "session_git_branch_deferred_until_materialized"
+        );
+        true
     }
 
     /// 探测目录所在仓库的当前分支。

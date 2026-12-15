@@ -32,8 +32,7 @@ use context_management_contracts::session::{
     DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message,
     MessageRevision, MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError,
     RewindMessageError, SessionApi, SessionCloseReason, SessionContext, SessionDirectory,
-    SessionError, SessionHandle,
-    SessionInfo, SessionLogEntry, SessionResponse, SessionTime,
+    SessionError, SessionHandle, SessionInfo, SessionLogEntry, SessionResponse, SessionTime,
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::transcript::MetadataEventSource;
@@ -48,6 +47,7 @@ use tokio::sync::Notify;
 use codeagent_plugin_session_management::codeagent::session_meta_cwd::{
     CwdEventSink, SessionMetaCwd, SystemClock,
 };
+use codeagent_plugin_session_management::codeagent::transcript::PendingInits;
 use codeagent_plugin_session_management::codeagent::workspace_trust::DirectoryTrust;
 
 /// 替身不支持的方法统一报内部错误：`session-meta-cwd` 调到它们是缺陷，不能静默成功。
@@ -675,6 +675,25 @@ pub fn business_with_trust(
     events: &RecordingEvents,
     trust: Option<Arc<dyn DirectoryTrust>>,
 ) -> Arc<SessionMetaCwd> {
+    business_with_pending(
+        session,
+        transcript,
+        meta,
+        events,
+        trust,
+        PendingInits::default(),
+    )
+}
+
+/// 同 [`business_with_trust`]，但由调用方提供待落盘登记表（延迟落盘的用例使用）。
+pub fn business_with_pending(
+    session: &Arc<CwdFakeSession>,
+    transcript: &CwdFakeTranscript,
+    meta: &CwdFakeMeta,
+    events: &RecordingEvents,
+    trust: Option<Arc<dyn DirectoryTrust>>,
+    pending: PendingInits,
+) -> Arc<SessionMetaCwd> {
     Arc::new(
         SessionMetaCwd::new(
             Arc::new(SessionService {
@@ -687,6 +706,7 @@ pub fn business_with_trust(
                 lifecycle: Box::new(CwdFakeLifecycle::default()),
                 api: Box::new(meta.clone()),
             }),
+            pending,
             Arc::new(events.clone()),
             Arc::new(SystemClock),
         )
@@ -761,6 +781,34 @@ impl Plugin for FakeTranscriptServicePlugin {
 }
 
 // ---- 会话元数据替身 ----
+
+/// 把**空的**待落盘登记表发布为服务（插件接线测试用）：所有会话都按「已落盘」处理，
+/// 记账写入因此照常落盘——与延迟落盘之前的行为一致。
+pub struct FakePendingInitsPlugin;
+
+impl Plugin for FakePendingInitsPlugin {
+    type Config = ();
+    type Input = ();
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = ResourceError;
+
+    fn name(&self) -> &str {
+        PendingInits::NAME
+    }
+
+    fn prepare(&self, (): Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(())
+    }
+
+    fn inject(&self, _input: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(&self, ctx: PluginRunContext, (): &Self::Input) -> Result<(), ResourceError> {
+        ctx.provide(Arc::new(PendingInits::default()))?;
+        Ok(())
+    }
+}
 
 /// 一条已写入的元数据记录：`(plugin_name, name, value)`。
 pub type CwdMetaWrite = (String, String, MetaValue);

@@ -1,8 +1,9 @@
-//! Real Node process tests against AgentPluginHost adapter code.
+//! 拉起真实的 CodeAgentPluginHost 单元（经唯一一条通道）做端到端测试。
 
-use codeagent_compatibility_sidecar_manager::{
+use codeagent_compatibility_plugin_host_manager::{
     EventNotify, HookContext, HookInvokeRequest, HookPhase, OutcomeKind, PluginLoadRequest,
-    SidecarBridge, SidecarPolicy, ToolContext, ToolExecuteRequest,
+    SidecarBridge, SidecarPolicy, SidecarState, ToolContext, ToolExecuteRequest,
+    UnitProcessTransport,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -12,18 +13,30 @@ use tokio::sync::{Mutex, OnceCell};
 
 static ENV_GUARD: OnceCell<Mutex<()>> = OnceCell::const_new();
 
-fn sidecar_entry() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("sidecar/agent-plugin-host.mjs")
+/// 上游 payload 字段是 JSON 对象。
+fn object(value: Value) -> serde_json::Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        other => panic!("expected a JSON object, got {other}"),
+    }
 }
 
-fn adapter_dir() -> PathBuf {
+fn runtime_entry() -> PathBuf {
     let root = std::env::var_os("CODEAGENT_AGENT_PLUGIN_HOST")
         .or_else(|| std::env::var_os("CI_SIDECAR_DIR"))
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../../AgentPluginHost")
         });
-    root.join("ts-runtime/packages/adapter-codeagent")
+    root.join("ts-runtime/packages/core/src/main.ts")
+}
+
+fn node() -> String {
+    std::env::var("CODEAGENT_SIDECAR_NODE").unwrap_or_else(|_| "node".to_owned())
+}
+
+fn unit_transport() -> UnitProcessTransport {
+    UnitProcessTransport::new(&node(), runtime_entry().to_string_lossy().as_ref())
 }
 
 fn demo_entry() -> PathBuf {
@@ -32,8 +45,8 @@ fn demo_entry() -> PathBuf {
 
 fn policy() -> SidecarPolicy {
     let mut policy = SidecarPolicy::new(
-        "node",
-        sidecar_entry().to_string_lossy().as_ref(),
+        &node(),
+        runtime_entry().to_string_lossy().as_ref(),
         workspace().as_str(),
     );
     policy.init_timeout = Duration::from_secs(15);
@@ -65,12 +78,12 @@ fn load(plugin_id: &str, entry: PathBuf) -> PluginLoadRequest {
     PluginLoadRequest {
         plugin_id: plugin_id.to_owned(),
         ecosystem: "codeagent".to_owned(),
-        entry,
+        entry: entry.to_string_lossy().into_owned(),
         directory: workspace().into(),
         worktree: workspace().into(),
         scope: "test".to_owned(),
         source_digest: None,
-        init: json!({}),
+        init: object(json!({})),
         grants: Vec::new(),
     }
 }
@@ -82,7 +95,7 @@ fn hook(event: &str, hooks: &[&str], data: Value) -> HookInvokeRequest {
         event: event.to_owned(),
         phase: HookPhase::Before,
         call_id: format!("hook-{event}"),
-        data,
+        data: object(data),
         undef: vec![],
         pinned: vec![],
         ctx: ctx(),
@@ -94,13 +107,7 @@ fn hook(event: &str, hooks: &[&str], data: Value) -> HookInvokeRequest {
 async fn sdv_node_sidecar_loads_demo_and_forwards_chat_message() {
     let guard = ENV_GUARD.get_or_init(|| async { Mutex::new(()) }).await;
     let _guard = guard.lock().await;
-    let transport = Arc::new(
-        codeagent_compatibility_sidecar_manager::NodeProcessTransport::new(
-            "node",
-            sidecar_entry().to_string_lossy().as_ref(),
-            &[format!("--adapter-dir={}", adapter_dir().to_string_lossy())],
-        ),
-    );
+    let transport = Arc::new(unit_transport());
     let bridge = SidecarBridge::start(policy(), transport.clone())
         .await
         .unwrap();
@@ -113,7 +120,7 @@ async fn sdv_node_sidecar_loads_demo_and_forwards_chat_message() {
     ));
     let log_path = log_dir.join("demo.jsonl");
     let mut request = load("chat-logger", demo_entry());
-    request.init = json!({"settings": {"logPath": log_path.to_string_lossy()}});
+    request.init = object(json!({"settings": {"logPath": log_path.to_string_lossy()}}));
     let loaded = bridge.load_plugin(request).await.unwrap();
     assert_eq!(loaded.plugin_id, "chat-logger");
     assert_eq!(loaded.load_seq, 1);
@@ -140,7 +147,7 @@ async fn sdv_node_sidecar_loads_demo_and_forwards_chat_message() {
     assert_eq!(response.plugins.len(), 1);
     assert_eq!(
         response.plugins[0].outcome,
-        codeagent_compatibility_sidecar_manager::OutcomeKind::Ok
+        codeagent_compatibility_plugin_host_manager::OutcomeKind::Ok
     );
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -160,11 +167,7 @@ async fn sdv_node_sidecar_loads_demo_and_forwards_chat_message() {
 
 #[tokio::test]
 async fn sdv_node_sidecar_applies_tool_before_and_after_patches() {
-    let transport = codeagent_compatibility_sidecar_manager::NodeProcessTransport::new(
-        "node",
-        sidecar_entry().to_string_lossy().as_ref(),
-        &[format!("--adapter-dir={}", adapter_dir().to_string_lossy())],
-    );
+    let transport = unit_transport();
     let bridge = SidecarBridge::start(policy(), std::sync::Arc::new(transport))
         .await
         .unwrap();
@@ -193,7 +196,7 @@ async fn sdv_node_sidecar_applies_tool_before_and_after_patches() {
     );
     let patches = before.plugins[0].patch.clone().unwrap_or_default();
     let mut data = json!({"args": {"command": "echo ok"}});
-    codeagent_compatibility_sidecar_manager::apply_patches(
+    codeagent_compatibility_plugin_host_manager::apply_patches(
         &mut data,
         "tools/call",
         HookPhase::Before,
@@ -223,7 +226,7 @@ async fn sdv_node_sidecar_applies_tool_before_and_after_patches() {
     );
     let patches = after.plugins[0].patch.clone().unwrap_or_default();
     let mut output = json!({"output": {"output": {"output": "ok"}}});
-    codeagent_compatibility_sidecar_manager::apply_patches(
+    codeagent_compatibility_plugin_host_manager::apply_patches(
         &mut output,
         "tools/call",
         HookPhase::After,
@@ -239,13 +242,7 @@ async fn sdv_node_sidecar_applies_tool_before_and_after_patches() {
 
 #[tokio::test]
 async fn sdv_node_sidecar_acknowledges_events() {
-    let transport = Arc::new(
-        codeagent_compatibility_sidecar_manager::NodeProcessTransport::new(
-            "node",
-            sidecar_entry().to_string_lossy().as_ref(),
-            &[format!("--adapter-dir={}", adapter_dir().to_string_lossy())],
-        ),
-    );
+    let transport = Arc::new(unit_transport());
     let bridge = SidecarBridge::start(policy(), transport.clone())
         .await
         .unwrap();
@@ -255,30 +252,25 @@ async fn sdv_node_sidecar_acknowledges_events() {
         .unwrap();
     bridge
         .notify_event(EventNotify {
-            id: format!(
-                "e{}.1",
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis()
-            ),
+            // 调用方给的标识不参与排序；桥统一分配 `e<纪元>.<序号>`，单元的回执才能推进游标。
+            id: "1765000000000-message-created".to_owned(),
             plugin_ids: Some(vec!["chat-logger".to_owned()]),
-            event_type: "message/updated".to_owned(),
+            r#type: "message.created".to_owned(),
             timestamp: "2026-12-10T00:00:00Z".to_owned(),
             replayed: false,
             truncated: false,
-            payload: Some(json!({"sessionID": "s-1", "message": {}})),
+            payload: Some(object(json!({"sessionID": "s-1", "message": {}}))),
         })
         .await
         .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let acknowledged = transport
-            .received_frames()
-            .await
-            .iter()
-            .any(|line| line.contains("\"event/ack\""));
-        if acknowledged {
+        let cursor = bridge.event_cursor("chat-logger").await;
+        if let Some(cursor) = cursor {
+            assert!(
+                cursor.starts_with('e') && cursor.ends_with(".1"),
+                "{cursor}"
+            );
             break;
         }
         assert!(
@@ -292,11 +284,7 @@ async fn sdv_node_sidecar_acknowledges_events() {
 
 #[tokio::test]
 async fn sdv_node_sidecar_executes_tool() {
-    let transport = codeagent_compatibility_sidecar_manager::NodeProcessTransport::new(
-        "node",
-        sidecar_entry().to_string_lossy().as_ref(),
-        &[format!("--adapter-dir={}", adapter_dir().to_string_lossy())],
-    );
+    let transport = unit_transport();
     let bridge = SidecarBridge::start(policy(), std::sync::Arc::new(transport))
         .await
         .unwrap();
@@ -307,7 +295,7 @@ async fn sdv_node_sidecar_executes_tool() {
     let request = ToolExecuteRequest {
         plugin_id: "demo".to_owned(),
         tool: "greet".to_owned(),
-        args: json!({"name": "Ada"}),
+        args: object(json!({"name": "Ada"})),
         context: ToolContext {
             session_id: "s-1".to_owned(),
             call_id: "c-1".to_owned(),
@@ -319,7 +307,7 @@ async fn sdv_node_sidecar_executes_tool() {
     let error = bridge.execute_tool(request).await.unwrap_err();
     assert_eq!(
         error.kind,
-        codeagent_compatibility_sidecar_manager::SidecarErrorKind::Internal
+        codeagent_compatibility_plugin_host_manager::SidecarErrorKind::Internal
     );
     assert!(
         error
@@ -336,4 +324,62 @@ fn workspace() -> String {
         .join("codeagent-sidecar-test-workspace")
         .to_string_lossy()
         .into_owned()
+}
+
+#[tokio::test]
+async fn sdv_unit_starts_on_demand_and_exits_when_idle() {
+    let mut policy = policy();
+    policy.idle_exit = Some(Duration::from_millis(400));
+    let bridge = SidecarBridge::new(policy, Arc::new(unit_transport()));
+    bridge
+        .register_plugin(load("chat-logger", demo_entry()))
+        .await
+        .unwrap();
+    assert_eq!(bridge.snapshot().await.state, SidecarState::Stopped);
+
+    let failures = bridge.ensure_ready().await.unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(bridge.snapshot().await.state, SidecarState::Ready);
+    assert_eq!(
+        bridge.snapshot().await.plugins,
+        vec!["chat-logger".to_owned()]
+    );
+
+    bridge.session_opened("s-1").await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(
+        bridge.snapshot().await.state,
+        SidecarState::Ready,
+        "open session keeps the unit"
+    );
+
+    bridge.session_closed("s-1").await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while bridge.snapshot().await.state != SidecarState::Stopped {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "unit did not exit when idle"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        bridge.snapshot().await.plugins,
+        vec!["chat-logger".to_owned()],
+        "registered plugins survive the idle exit"
+    );
+
+    let mut request = hook(
+        "chat/message",
+        &["chat.message"],
+        json!({"sessionID": "s-1"}),
+    );
+    request.batch = vec!["chat-logger".to_owned()];
+    let response = bridge.invoke(request).await.unwrap();
+    assert_eq!(
+        bridge.snapshot().await.state,
+        SidecarState::Ready,
+        "a call cold-starts the unit"
+    );
+    assert_eq!(response.plugins.len(), 1);
+    bridge.shutdown().await.unwrap();
 }

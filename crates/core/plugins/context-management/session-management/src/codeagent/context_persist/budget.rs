@@ -9,10 +9,12 @@
 //! - 有模型窗口时：`max(75_000, min(125_000, 0.5 × (contextWindow − maxOutputTokens)))`；
 //! - 没有模型窗口时退回 `MAX_TOOL_RESULTS_PER_MESSAGE_CHARS = 200_000`。
 //!
-//! # TODO
+//! # 无需动作
 //!
-//! 每消息预算的上限与分组是纯函数；实际执行由 `turn` 模块在轮末扫描会话视图时驱动
-//! （消息组直接从 `MessageView` 派生，不再依赖事件载荷）。
+//! NOTE(context-persist-budget)：每消息预算的上限与消息分组是纯函数，执行时机由 `turn` 模块在
+//! 轮末扫描会话视图时驱动（消息组直接从 `MessageView` 派生），本模块不需要自己的事件订阅或调度
+//! 入口，因此无需动作。若将来轮末扫描改为由事件载荷驱动、或预算口径不再能从 `MessageView`
+//! 派生，回看此处重新评估是否要引入事件接线。
 
 use std::collections::{BTreeMap, HashSet};
 

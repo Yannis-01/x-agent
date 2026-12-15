@@ -14,6 +14,31 @@ desktop = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(desktop)
 
 
+class SidecarAssetTests(unittest.TestCase):
+    def test_collected_plugin_host_sources_pass_the_release_layout(self):
+        import tempfile
+
+        import release_assets
+
+        with tempfile.TemporaryDirectory() as root:
+            packages = Path(root) / "ts-runtime" / "packages"
+            files = {
+                "core": ["src/main.ts", "src/channel.ts"],
+                "adapter-codeagent": ["src/worker.ts"],
+                # protocol 的入口导入 ajv standalone 生成的校验代码 validate.js。
+                "protocol": ["src/boundary.ts", "src/validate.js"],
+            }
+            for package, sources in files.items():
+                (packages / package / "src").mkdir(parents=True)
+                (packages / package / "package.json").write_text("{}")
+                for relative in sources:
+                    (packages / package / relative).write_text("export {};\n")
+            names = sorted(desktop.collect_sidecar_assets(Path(root)))
+        self.assertIn("resources/sidecar/protocol/src/validate.js", names)
+        rejected = [name for name in names if not release_assets.resource_name(name)]
+        self.assertEqual(rejected, [])
+
+
 class DesktopBuildEnvironmentTests(unittest.TestCase):
     def test_pr_and_release_do_not_inherit_each_others_build_identity(self):
         host, pr = "CODEAGENT_BUILD", "CODEAGENT_PR_BUILD"

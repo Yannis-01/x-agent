@@ -73,7 +73,6 @@ pub use plugin_state_init::initialize_local_worker_state;
 pub(crate) mod plugin_admin_runtime;
 mod plugin_supervision;
 mod rate_limit;
-mod runtime_events;
 mod runtime_maintenance;
 mod runtime_plugins;
 pub(crate) use agent_kernel::AgentKernelActivation;

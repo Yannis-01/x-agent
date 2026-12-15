@@ -645,6 +645,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "boundary-wire"
+version = "0.1.0"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ecfe505fd3ef212f8d84e2ffc4dc3010e9cea688"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "bs58"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -817,14 +827,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "codeagent-compatibility-sidecar-manager"
+name = "codeagent-compatibility-plugin-host-manager"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "external-wire",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1411,7 +1424,7 @@ version = "0.1.0"
 dependencies = [
  "agent-runtime-contracts",
  "cmdline-contracts",
- "codeagent-compatibility-sidecar-manager",
+ "codeagent-compatibility-plugin-host-manager",
  "codeagent-plugin-observability-service",
  "codeagent-plugin-tool-runtime",
  "context-management-contracts 0.1.0",
@@ -2069,6 +2082,7 @@ dependencies = [
  "agent-event-journal",
  "agent-plugin-http",
  "agent-runtime-activity",
+ "agent-runtime-contracts",
  "axum",
  "codeagent-plugin-http-server",
  "codeagent-plugin-identity-and-credentials",
@@ -2983,7 +2997,7 @@ dependencies = [
  "cli-framework",
  "cmdline-contracts",
  "cmdline-host",
- "codeagent-compatibility-sidecar-manager",
+ "codeagent-compatibility-plugin-host-manager",
  "codeagent-extension-assets",
  "codeagent-plugin-agent-coordination",
  "codeagent-plugin-agent-kernel",
@@ -3780,12 +3794,14 @@ dependencies = [
 name = "external-wire"
 version = "0.1.0"
 dependencies = [
+ "boundary-wire",
  "core-proto",
  "hyper-util",
  "prost",
  "prost-build",
  "protoc-bin-vendored",
  "protoc-bin-vendored-win32",
+ "serde_json",
  "tokio",
  "tokio-stream",
  "tonic",
