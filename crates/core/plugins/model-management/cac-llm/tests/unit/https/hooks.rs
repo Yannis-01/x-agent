@@ -51,7 +51,7 @@ fn context() -> CallContext {
 /// 在独立插件纤维里注册监听，返回同一作用域的 hook 入口。
 ///
 /// 返回的 [`FiberHandle`] 必须活到断言结束；监听随纤维退役一起撤销。
-async fn mount_hooks(
+pub(super) async fn mount_hooks(
     root: &Context,
     register: impl FnOnce(&PluginRunContext) -> Result<(), io::Error> + Send + 'static,
 ) -> (Arc<crate::hooks::ModelHookBus>, FiberHandle) {

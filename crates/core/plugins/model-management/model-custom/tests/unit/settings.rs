@@ -279,6 +279,40 @@ fn provider_request_options_are_scoped_and_enterprise_auto_targets_are_ignored()
 }
 
 #[test]
+fn custom_chat_keeps_protocol_fallback_budget_unless_retries_are_explicitly_disabled() {
+    use codeagent_plugin_cac_llm::HttpsModelGateway;
+    for (retry, attempts) in [
+        (None, 2),
+        (Some(serde_json::json!({"enabled":false})), 1),
+        (Some(serde_json::json!({"maxRetries":0})), 1),
+        (Some(serde_json::json!({"maxRetries":2})), 3),
+    ] {
+        let mut settings = serde_json::json!({"enterprise":{"providers":{"gateway":{
+            "apiBaseUrl":"https://gateway.example/v1","apiKey":"fixture","mainModel":"hy4",
+            "smallModel":"known","modelDefaults":{"known":{"thinkingFormat":"openai"}}
+        }}}});
+        let known_attempts = if retry.is_none() { 1 } else { attempts };
+        if let Some(retry) = retry {
+            settings["enterprise"]["providers"]["gateway"]["retry"] = retry;
+        }
+        let (_, registrations) = CustomSettings::parse(Some(settings.to_string().as_bytes()), None)
+            .unwrap()
+            .prepare_models_with_request_options(
+                |_, url, key, _| Ok(Arc::new(HttpsModelGateway::new(url, key)?)),
+                |_| panic!("the fixture uses a plaintext credential"),
+                false,
+                false,
+                |profile| profile == "openai-chat",
+            )
+            .unwrap()
+            .unwrap();
+        let models = &registrations[0].adapters;
+        assert_eq!(models["hy4"].retry_max_attempts().get(), attempts);
+        assert_eq!(models["known"].retry_max_attempts().get(), known_attempts);
+    }
+}
+
+#[test]
 fn model_settings_register_authoritative_capabilities_with_per_field_precedence() {
     let user = br#"{"enterprise":{
         "modelCapabilities":{"org/main":{"contextWindow":8192,"maxOutputTokens":80}},

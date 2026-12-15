@@ -84,7 +84,7 @@ impl HttpsModelProvider {
         }
     }
 
-    fn builtin_thinking(&self) -> Option<(ThinkingFormat, bool)> {
+    pub(super) fn builtin_thinking(&self) -> Option<(ThinkingFormat, bool)> {
         if self.endpoint.port_u16().is_some_and(|port| port != 443) {
             return None;
         }

@@ -115,6 +115,7 @@ fn ut_replay_boundaries() {
             signal: Default::default(),
         };
         let snapshot = Snapshot {
+            decision: None,
             model: "model".into(),
             call: Arc::new(call),
             controls: Default::default(),

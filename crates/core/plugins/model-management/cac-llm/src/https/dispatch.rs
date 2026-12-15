@@ -2,10 +2,12 @@
 
 use super::{HttpsModelProvider, ResponseFormat};
 use crate::hooks::{self, TerminalOutcome, filter_chunk};
+use crate::reasoning_policy::AgentPreference;
 use crate::transport::{CONNECT_TIMEOUT, HttpTransport, model_request};
 use agent_model_inference_support::RequestBodyDebug;
 use agent_model_inference_support::observation::Truncation;
 use cac_llm_contracts::ModelRequestView;
+use cac_llm_contracts::request_log::{AttemptEvent, observe_attempt};
 use core_contracts::{
     CallContext, CancellationToken, ErrorCategory, KernelMessage, KernelModelRequest, ModelAction,
     ModelAdapter, ModelChunk, ModelChunkStream, ModelContentBlock, ModelFailure, ModelRef,
@@ -117,6 +119,11 @@ impl HttpsModelProvider {
         format: ResponseFormat,
     ) -> Result<EncodedRequest, CallFailure> {
         let context = self.encode_context(budget, format)?;
+        if let Some(agent) = AgentPreference::current()
+            && agent.model.model_id == self.model
+        {
+            agent.encoded(&context.controls);
+        }
         if self.codec.builtin == Some(super::HttpsModelProtocol::OpenAiChat) {
             let thinking = self.chat_thinking(&context)?;
             agent_codec_openai_chat::OpenAiChatCodec::encode_with_thinking(call, &context, thinking)
@@ -250,13 +257,14 @@ impl HttpsModelProvider {
         debug: RequestBodyDebug,
         attempt: u32,
         signal: &CancellationToken,
+        agent: Option<&AgentPreference>,
     ) -> Result<
         (
             model_access_contracts::inference::FrameStream,
             DecodeContext,
             Option<u16>,
         ),
-        ModelFailure,
+        (ModelFailure, bool),
     > {
         let streaming = encoded.streaming;
         let active = {
@@ -296,19 +304,26 @@ impl HttpsModelProvider {
         let mut frames = transport
             .send(encoded, &timers, &signal)
             .await
-            .map_err(|error| map_send_failure(codec, error))?;
+            .map_err(|error| {
+                let rejected = matches!((&error, agent), (SendFailure::Raw(raw), Some(agent))
+                    if self.rejected_preference(agent,raw));
+                (map_send_failure(codec, error), rejected)
+            })?;
         let status = frames.status_code;
         if let Some(first) = frames.frames.next().await {
             match first {
                 Ok(frame) => {
                     if let FirstFrameClass::Failure(failure) = codec.classify_first_frame(&frame) {
-                        return Err(preserve_status(failure.terminal, status));
+                        return Err((preserve_status(failure.terminal, status), false));
                     }
                     frames.frames =
                         Box::pin(stream::once(async { Ok(frame) }).chain(frames.frames));
                 }
                 Err(raw) => {
-                    return Err(preserve_status(codec.normalize_error(raw).terminal, status));
+                    return Err((
+                        preserve_status(codec.normalize_error(raw).terminal, status),
+                        false,
+                    ));
                 }
             }
         }
@@ -378,10 +393,22 @@ fn hooked_stream(
             let mut attempt = 1_u32;
             let mut pending_request: Option<ModelRequestView> = None;
             let mut pending_call: Option<AdapterCall> = None;
+            let agent = AgentPreference::matching(&context, &provider.model)
+                .filter(|_| provider.codec.builtin.is_some());
             loop {
                 agent_model_inference_support::observation::reset_attempt_diagnostics();
+                let (attempt_provider, overrides) = match agent.as_deref() {
+                    Some(agent) => {
+                        let (selected, controls) = provider.agent_attempt(agent);
+                        (selected, Some(controls))
+                    }
+                    None => (std::borrow::Cow::Borrowed(&provider), None),
+                };
+                if attempt > 1 && agent.is_some() {
+                    observe_attempt(AttemptEvent::Start);
+                }
                 let attempt_stream = run_attempt(
-                    &provider,
+                    &attempt_provider,
                     codec.clone(),
                     &source,
                     &context,
@@ -394,9 +421,14 @@ fn hooked_stream(
                     pending_call.take(),
                     status_slot.clone(),
                 );
-                let (mut chunks, retry) = agent_model_inference_support::with_provider_mapper(
+                let future = agent_model_inference_support::with_provider_mapper(
                     provider.error_mapper.clone(), attempt_stream,
-                ).await;
+                );
+                let (mut chunks, retry) = match overrides {
+                    Some(overrides) => overrides.scope(future).await,
+                    None => future.await,
+                };
+                let mut visible = false;
                 while let Some(mut chunk) = agent_model_inference_support::with_provider_mapper(
                     provider.error_mapper.clone(), chunks.next(),
                 ).await {
@@ -404,6 +436,11 @@ fn hooked_stream(
                         let mut diagnostics = failure.diagnostics().copied().unwrap_or_default();
                         diagnostics.attempt = std::num::NonZeroU32::new(attempt);
                         failure.set_diagnostics(diagnostics);
+                    }
+                    if !visible && let Some(agent) = &agent
+                        && !matches!(chunk, Chunk::Start(_) | Chunk::Finish(_)) {
+                        agent.mark_visible();
+                        visible = true;
                     }
                     yield chunk;
                 }
@@ -413,7 +450,7 @@ fn hooked_stream(
                     .take();
                 match next {
                     Some(AttemptRetry { request, call }) => {
-                        pending_request = Some(request);
+                        pending_request = request;
                         pending_call = call;
                         attempt += 1;
                         continue;
@@ -427,7 +464,8 @@ fn hooked_stream(
 }
 
 struct AttemptRetry {
-    request: ModelRequestView,
+    // 两者均为空表示按原始输入和恢复后的控制项重新编码，不复用被拒绝的请求体。
+    request: Option<ModelRequestView>,
     call: Option<AdapterCall>,
 }
 
@@ -469,11 +507,20 @@ async fn run_attempt(
     {
         Ok(opened) => opened,
         Err(AttemptAction::Finish(failure)) => return (finish_stream(failure), retry),
+        Err(AttemptAction::Fallback) => {
+            *retry.lock().unwrap() = Some(AttemptRetry {
+                request: None,
+                call: None,
+            });
+            return (empty_stream(), retry);
+        }
         Err(AttemptAction::Retry { request, call }) => {
             *retry
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                Some(AttemptRetry { request, call });
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(AttemptRetry {
+                request: Some(request),
+                call,
+            });
             return (empty_stream(), retry);
         }
     };
@@ -542,7 +589,7 @@ async fn run_attempt(
                 *slot
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                    Some(AttemptRetry { request, call });
+                    Some(AttemptRetry { request: Some(request), call });
             }
         }
     });
@@ -566,6 +613,7 @@ struct OpenedAttempt {
 }
 
 enum AttemptAction {
+    Fallback,
     Retry {
         request: ModelRequestView,
         call: Option<AdapterCall>,
@@ -614,36 +662,58 @@ async fn open_attempt(
         call = Some(original.clone());
     }
     let mut view = ModelRequestView::from_encoded(&encoded);
+    let mut modified = retried_with_request;
     if let Some(bus) = bus {
-        let original_view = view.clone();
         let resolution = bus
-            .before(model, purpose, attempt, &encoded, call.as_ref(), signal)
+            .before(model, purpose, attempt, &view, call.as_ref(), signal)
             .await
             .map_err(AttemptAction::Finish)?;
-        if resolution.call_modified
-            && let Some(new_call) = resolution.call.clone()
-        {
+        // waterfall 会原样返回输入。先区分直接改写的请求，再比较结构化调用重编码后的结果。
+        let rewritten = resolution.request.filter(|request| request != &view);
+        if let Some(new_call) = resolution.call {
             encoded = encode_for_source(provider, codec, source, context, &new_call)
                 .map_err(AttemptAction::Finish)?;
             call = Some(new_call);
-            view = ModelRequestView::from_encoded(&encoded);
+            let reencoded = ModelRequestView::from_encoded(&encoded);
+            modified |= reencoded != view;
+            view = reencoded;
         }
-        if resolution.request != original_view {
-            encoded = apply_request_view(encoded, resolution.request.clone())
-                .map_err(AttemptAction::Finish)?;
-            view = resolution.request;
+        if let Some(request) = rewritten {
+            modified = true;
+            encoded =
+                apply_request_view(encoded, request.clone()).map_err(AttemptAction::Finish)?;
+            view = request;
         }
         bus.started(model, attempt, &view, signal);
         if attempt > 1 {
             bus.retried(model, purpose, attempt, &view, signal);
         }
     }
-    if signal.is_cancelled() {
+    if signal.is_cancelled()
+        || context.is_cancelled()
+        || call.as_ref().is_some_and(|call| call.signal.is_cancelled())
+    {
         return Err(AttemptAction::Finish(ErrorCategory::Cancelled.into()));
+    }
+    let agent = AgentPreference::matching(context, &provider.model)
+        .filter(|_| provider.codec.builtin.is_some());
+    if let Some(agent) = &agent {
+        if agent.fallback() && !context.model_route_still_current() {
+            return Err(AttemptAction::Finish(ErrorCategory::Unavailable.into()));
+        }
+        agent.sent(context);
     }
     let debug = attempt_debug(provider, call.as_ref());
     match provider
-        .open_frames(codec, encoded, context.clone(), debug, attempt, signal)
+        .open_frames(
+            codec,
+            encoded,
+            context.clone(),
+            debug,
+            attempt,
+            signal,
+            agent.as_deref().filter(|_| !modified),
+        )
         .await
     {
         Ok((frames, decode, status)) => Ok(OpenedAttempt {
@@ -653,13 +723,10 @@ async fn open_attempt(
             view,
             call,
         }),
-        Err(error) => {
+        Err((error, rejected)) => {
             let failure = CallFailure::from(error);
-            let Some(bus) = bus else {
-                return Err(AttemptAction::Finish(failure));
-            };
-            match bus
-                .failed(
+            let outcome = if let Some(bus) = bus {
+                bus.failed(
                     model,
                     purpose,
                     attempt,
@@ -667,10 +734,24 @@ async fn open_attempt(
                     call.as_ref(),
                     failure,
                     signal,
-                    attempt <= MAX_HOOK_RETRIES,
+                    allow_hook_retry(attempt),
                 )
                 .await
-            {
+            } else {
+                Ok(TerminalOutcome::Done(failure))
+            };
+            match outcome {
+                Ok(TerminalOutcome::Done(_))
+                    if rejected
+                        && !signal.is_cancelled()
+                        && !context.is_cancelled()
+                        && !call.as_ref().is_some_and(|c| c.signal.is_cancelled())
+                        && Instant::now() < context.deadline
+                        && context.model_route_still_current()
+                        && agent.is_some_and(|a| a.allow_fallback()) =>
+                {
+                    Err(AttemptAction::Fallback)
+                }
                 Ok(TerminalOutcome::Done(failure)) => Err(AttemptAction::Finish(failure)),
                 Ok(TerminalOutcome::Retry { request, call }) => {
                     Err(AttemptAction::Retry { request, call })
@@ -679,6 +760,10 @@ async fn open_attempt(
             }
         }
     }
+}
+
+fn allow_hook_retry(attempt: u32) -> bool {
+    attempt <= MAX_HOOK_RETRIES && AgentPreference::current().is_none_or(|agent| agent.can_retry())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -706,7 +791,7 @@ async fn settle_attempt(
                         call,
                         reply,
                         signal,
-                        attempt <= MAX_HOOK_RETRIES,
+                        allow_hook_retry(attempt),
                     )
                     .await
                 }
@@ -737,7 +822,7 @@ async fn settle_attempt(
                         call,
                         failure,
                         signal,
-                        attempt <= MAX_HOOK_RETRIES,
+                        allow_hook_retry(attempt),
                     )
                     .await
                 }

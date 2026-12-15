@@ -30,6 +30,7 @@ enum AttemptItem {
 pub(super) struct RetryAdapter {
     inner: Arc<dyn ModelAdapter>,
     max_retries: u32,
+    max_attempts: NonZeroU32,
     capabilities: ModelSettingsCapabilities,
     roles: Vec<ModelRole>,
     publication_revision: Option<[u8; 32]>,
@@ -38,17 +39,30 @@ pub(super) struct RetryAdapter {
 impl RetryAdapter {
     #[cfg(test)]
     pub(super) fn wrap(inner: Arc<dyn ModelAdapter>, max_retries: u32) -> Arc<dyn ModelAdapter> {
-        Self::configured(inner, max_retries, Default::default(), Vec::new(), None)
+        Self::configured(
+            inner,
+            Some(max_retries),
+            Default::default(),
+            Vec::new(),
+            None,
+        )
     }
 
     pub(super) fn configured(
         inner: Arc<dyn ModelAdapter>,
-        max_retries: u32,
+        configured_retries: Option<u32>,
         capabilities: ModelSettingsCapabilities,
         roles: Vec<ModelRole>,
         publication_revision: Option<[u8; 32]>,
     ) -> Arc<dyn ModelAdapter> {
+        // 省略 retry 时保留内层的协议回退预算，但不启用网络错误重试。显式禁用则只发一次。
+        let max_retries = configured_retries.unwrap_or(0);
+        let max_attempts = match configured_retries {
+            None => inner.retry_max_attempts(),
+            Some(count) => NonZeroU32::new(count.saturating_add(1)).expect("at least one attempt"),
+        };
         if max_retries == 0
+            && max_attempts == inner.retry_max_attempts()
             && capabilities == ModelSettingsCapabilities::default()
             && roles.is_empty()
             && publication_revision.is_none()
@@ -58,6 +72,7 @@ impl RetryAdapter {
             Arc::new(Self {
                 inner,
                 max_retries,
+                max_attempts,
                 capabilities,
                 roles,
                 publication_revision,
@@ -236,7 +251,7 @@ impl ModelAdapter for RetryAdapter {
     }
 
     fn retry_max_attempts(&self) -> NonZeroU32 {
-        NonZeroU32::new(self.max_retries.saturating_add(1)).expect("at least one attempt")
+        self.max_attempts
     }
 
     fn protocol_profile(&self) -> Option<&str> {
