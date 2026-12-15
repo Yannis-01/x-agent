@@ -14,6 +14,7 @@ use crate::{
 };
 use codeagent_plugin_configuration_and_feature_flags::Runtime;
 use codeagent_plugin_session_management::storage::{LinkedApprovalState, SqliteStore};
+use authorization_and_approval_contracts::RuntimeApprovalStoreError;
 use core_contracts::{CallContext, CancellationToken, SessionId, TurnId, TurnState};
 use std::{
     io,
@@ -287,7 +288,9 @@ impl<D: DispatchRuntime> DispatchBackend for HostDispatch<'_, D> {
         .await;
     }
     fn reject_renewal(&self, queued: QueuedRenewal) {
-        let _ = queued.reply.send(Err(TurnRunnerError::NotActive));
+        let _ = queued
+            .reply
+            .send(Err(RuntimeApprovalStoreError::StateConflict));
     }
 }
 
@@ -371,7 +374,9 @@ async fn renewal_job(
             .renew(state, queued.command, limits, shutdown)
             .await
     };
-    let _ = queued.reply.send(result);
+    let _ = queued
+        .reply
+        .send(result.map_err(RuntimeApprovalStoreError::from));
 }
 
 struct Completion {
