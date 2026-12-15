@@ -10,8 +10,8 @@ use codeagent_plugin_tool_runtime::{
     ToolRuntimeLimits, ToolRuntimeProviderPlugin,
 };
 use codeagent_plugin_tool_shell::{
-    ShellExecutorConfig, ShellExecutorPlugin, ShellExecutorPluginConfig, ShellForegroundConfig,
-    ShellForegroundOptions, ShellForegroundPlugin,
+    PowerShellEdition, ShellExecutorConfig, ShellExecutorPlugin, ShellExecutorPluginConfig,
+    ShellForegroundConfig, ShellForegroundOptions, ShellForegroundPlugin,
 };
 use cordis_plugin_sdk::*;
 use core_contracts::{CallContext, CancellationToken};
@@ -216,6 +216,10 @@ impl Fixture {
             cwd: root.path().to_owned(),
             env: Default::default(),
             output_limit_bytes: NonZeroUsize::new(65_536).unwrap(),
+            powershell_edition: PowerShellEdition::Unknown,
+            powershell_available: false,
+            entrypoint: None,
+            embedded_search_tools: None,
         };
         adjust(&mut options, &mut shell_config);
         let shell_owner = context

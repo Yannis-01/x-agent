@@ -9,6 +9,18 @@ use std::{path::Path, sync::Arc};
 use tool_execution_contracts::*;
 
 pub const WRITE_TOOL_NAME: &str = "Write";
+const WRITE_DESCRIPTION: &str = "Create a new file or completely overwrite an \
+existing one.\n\
+- Relative paths use the trusted working directory; new text uses LF line endings\n\
+- By default this tool creates absent targets and rejects existing files\n\
+- Before overwriting an existing file, it must be read with the Read tool in the \
+current session. Pass overwrite=true to replace it; this fails otherwise\n\
+- Overwrite re-reads the file version and replaces the file only if the version is \
+unchanged at publication and the file still matches what the session read; a \
+concurrent change is rejected and the file must be read again before retrying\n\
+- For modifications to existing files, prefer the Edit tool. It transmits only the \
+diff. Write is for creating new files or performing complete rewrites where the \
+entire content is replaced";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -98,6 +110,7 @@ pub(crate) fn definition(
     fs: crate::file_workflow::FileAccess,
     kia: Arc<dyn KiaFileInterceptor>,
     owner: GenerationCancellation,
+    require_read: bool,
     capabilities: Vec<ToolCapability>,
     rewrite: ToolInputRewriteRegistration,
     policy: ToolPolicyId,
@@ -105,7 +118,7 @@ pub(crate) fn definition(
     let (guard_options, guard_kia, guard_owner) = (options.clone(), kia.clone(), owner.clone());
     Ok(ToolDefinition::new(
         ToolName::new(WRITE_TOOL_NAME)?,
-        "Write a UTF-8 file from file_path and content. Relative paths use the trusted working directory; new text uses LF. By default this assembly atomically creates absent targets and rejects existing files. With overwrite=true, retained session observations and the publication version must match. On a conflict, read the file again before retrying. Returns a bounded diff.",
+        WRITE_DESCRIPTION,
         json!({"type":"object","additionalProperties":false,"required":["file_path","content"],"properties":{
             "file_path":{"type":"string","minLength":1},"content":{"type":"string"},
             "overwrite":{"type":"boolean"}}}),
@@ -113,7 +126,7 @@ pub(crate) fn definition(
         None, // Mutating calls remain Exclusive; no readonly/parallel assertion.
         Arc::new(move |execution| {
             let (options, fs, kia, owner) = (options.clone(), fs.clone(), kia.clone(), owner.clone());
-            Box::pin(async move { execute(&options, &fs, &kia, owner, execution).await })
+            Box::pin(async move { execute(&options, &fs, &kia, owner, require_read, execution).await })
         }),
         Arc::new(describe),
     )?.with_required_rewrites(vec![rewrite]).with_required_before(vec![policy])
@@ -184,6 +197,7 @@ async fn execute(
     access: &crate::file_workflow::FileAccess,
     kia: &Arc<dyn KiaFileInterceptor>,
     owner: GenerationCancellation,
+    require_read: bool,
     execution: ToolExecution,
 ) -> Result<ToolBodyOutput, ToolRuntimeError> {
     let input = parse(execution.prepared().effective_arguments())?;
@@ -214,6 +228,12 @@ async fn execute(
         return Ok(denied());
     }
     let reported_path = target.display_path().to_string_lossy().into_owned();
+    // 覆盖已有文件前，同一会话必须读过它；新建文件不受限制。
+    if input.overwrite && require_read && !access.retained(&control, &target) {
+        return known(
+            "File has not been read in this session; use the Read tool on it before overwriting it",
+        );
+    }
     let intent = if input.overwrite {
         match control.run(access.expected(&target, &control)).await? {
             Ok(Some(stat)) => FsWriteIntent::ReplaceIfVersion {

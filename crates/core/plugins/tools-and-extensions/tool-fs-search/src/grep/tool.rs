@@ -13,6 +13,22 @@ use std::{
 use tool_execution_contracts::*;
 
 pub const GREP_TOOL_NAME: &str = "Grep";
+const GREP_DESCRIPTION: &str = "A powerful search tool built on ripgrep.\n\
+Usage:\n\
+- For search tasks, Grep should ALWAYS be used. `grep` or `rg` must NEVER be \
+invoked as a Bash command. The Grep tool has been optimized for correct \
+permissions and access.\n\
+- Full regex syntax is supported (for example \"log.*Error\" or \"function\\s+\\w+\")\n\
+- Output modes: \"content\" displays matching lines, \"files_with_matches\" displays \
+only file paths, \"count\" displays match counts per file. mode is required\n\
+- pattern, path and mode are required. Paths are resolved from the trusted \
+working directory\n\
+- Results are paginated: head_limit defaults to 250 (0 means unlimited) and offset \
+defaults to 0. Use the offset to read further pages of a large result\n\
+- Pattern syntax: built on ripgrep (not grep). Literal braces need escaping: use \
+\"interface\\{\\}\" to find \"interface{}\" in Go code\n\
+- Patterns are matched within single lines only; multi-line matching is not \
+supported";
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -142,7 +158,7 @@ pub(crate) fn definition(
     let validating = options.clone();
     let definition = ToolDefinition::new(
         ToolName::new(GREP_TOOL_NAME)?,
-        "Search existing files with a regular expression. pattern, path and mode are required. Content, per-file counts, or newest matching files; head_limit defaults to 250 (0 means unlimited), offset defaults to 0. Paths are resolved from the trusted working directory.",
+        GREP_DESCRIPTION,
         json!({"type":"object","properties":{
             "pattern":{"type":"string","minLength":1},
             "path":{"type":"string","minLength":1},

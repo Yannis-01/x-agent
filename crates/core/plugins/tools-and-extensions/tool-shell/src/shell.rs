@@ -264,12 +264,14 @@ impl LocalShellExecutor {
             // A listener settled the call. The Shell layer applies its own
             // output limit to what the sandbox captured.
             sandbox::Started::Finished(mut outcome) => {
-            let (stdout, stdout_cut) = decode_tail(outcome.stdout.as_bytes(), request.output_limit_bytes);
-            let (stderr, stderr_cut) = decode_tail(outcome.stderr.as_bytes(), request.output_limit_bytes);
-            outcome.stdout = stdout;
-            outcome.stderr = stderr;
-            outcome.truncated = outcome.truncated || stdout_cut || stderr_cut;
-            return Ok(outcome);
+                let (stdout, stdout_cut) =
+                    decode_tail(outcome.stdout.as_bytes(), request.output_limit_bytes);
+                let (stderr, stderr_cut) =
+                    decode_tail(outcome.stderr.as_bytes(), request.output_limit_bytes);
+                outcome.stdout = stdout;
+                outcome.stderr = stderr;
+                outcome.truncated = outcome.truncated || stdout_cut || stderr_cut;
+                return Ok(outcome);
             }
         };
         if let Some(control) = control {
