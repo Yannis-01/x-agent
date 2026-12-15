@@ -1,5 +1,6 @@
 //! 处理本机服务启动和恢复。准备完成后才允许接纳请求。
 
+mod session_profiles;
 use super::public_events::{PublicEventAdapters, PublicEventAdaptersPlugin};
 use super::{
     LocalService, PersistenceService, ReasonCode, StatusFile, assembly_plan, backup_scheduler,
@@ -396,6 +397,9 @@ impl LocalService {
         let database_path = data_dir.join("db").join("codeagent.sqlite");
         let backup_directory = data_dir.join("backups");
         let service_data_dir = data_dir.clone();
+        // Discovery and HTTP must identify the same owner, including after credential renewal.
+        let mut boot_nonce = [0_u8; 16];
+        getrandom::fill(&mut boot_nonce).map_err(io::Error::other)?;
         let backup_profile = profile.backup.clone();
         let backup_status = backup_status::BackupStatus::default();
         let snapshot_wake = Arc::new(tokio::sync::Notify::new());
@@ -531,7 +535,13 @@ impl LocalService {
                     persistence.clone(),
                 )
                 .await?;
-            mount_sse_event_bus_at(&mut runtime, service_data_dir.join("events")).await?;
+            let live_progress = super::live_progress::LiveProgress::default();
+            mount_sse_event_bus_at(
+                &mut runtime,
+                service_data_dir.join("events"),
+                live_progress.clone(),
+            )
+            .await?;
             runtime
                 .mount_service::<_, crate::mock_runtime::recovery::RecoveryEvidenceService>(
                     crate::mock_runtime::recovery::RecoveryEvidencePlugin,
@@ -539,9 +549,30 @@ impl LocalService {
                 )
                 .await?;
             let mut state = ServerState::with_storage(store.clone());
+            state.host.boot_id = hex::encode(boot_nonce);
+            state.host.live_progress = live_progress;
             state.execution_host.agent_kernel_startup = agent_kernel_startup;
             let mut runtime_mounts = runtime_plugins::RuntimeMounts::default();
             state.bind_lifecycle_context(runtime.context());
+            if launch.is_interactive() {
+                let journal = super::execution_recovery::Journal::open(&service_data_dir)?
+                    .with_device_store(store.clone());
+                session_profiles::mount(
+                    &mut runtime,
+                    &service_data_dir,
+                    journal.requirements.clone(),
+                )
+                .await?;
+                use agent_runtime_contracts::services::execution_and_scheduling::AgentRecoveryService;
+                let service = Arc::new(AgentRecoveryService { api: Box::new(journal.clone()) });
+                runtime
+                    .mount_service::<_, AgentRecoveryService>(
+                        codeagent_plugin_agent_runtime::RecoveryPlugin,
+                        service,
+                    )
+                    .await?;
+                state.host.execution_recovery = Some(journal);
+            }
             let recovery = if recovered {
                 None
             } else {
@@ -1221,12 +1252,13 @@ pub async fn mount_sse_event_bus(
 ) -> io::Result<Arc<SseEventBusService>> {
     let journal =
         Arc::new(agent_event_journal::EventJournal::temporary().map_err(io::Error::other)?);
-    mount_sse_event_bus_with_journal(runtime, journal).await
+    mount_sse_event_bus_with_journal(runtime, journal, Default::default()).await
 }
 
 async fn mount_sse_event_bus_at(
     runtime: &mut BuiltinRuntime,
     directory: PathBuf,
+    live_progress: super::live_progress::LiveProgress,
 ) -> io::Result<Arc<SseEventBusService>> {
     let journal = tokio::task::spawn_blocking(move || {
         agent_event_journal::EventJournal::open(agent_event_journal::JournalOptions::new(directory))
@@ -1234,18 +1266,20 @@ async fn mount_sse_event_bus_at(
     .await
     .map_err(io::Error::other)?
     .map_err(io::Error::other)?;
-    mount_sse_event_bus_with_journal(runtime, Arc::new(journal)).await
+    mount_sse_event_bus_with_journal(runtime, Arc::new(journal), live_progress).await
 }
 
 async fn mount_sse_event_bus_with_journal(
     runtime: &mut BuiltinRuntime,
     journal: Arc<agent_event_journal::EventJournal>,
+    live_progress: super::live_progress::LiveProgress,
 ) -> io::Result<Arc<SseEventBusService>> {
     use core_runtime_services::event_scopes::EventScopesService;
     let scopes = runtime
         .service::<EventScopesService>()
         .map_err(io::Error::other)?;
     // 来源映射、模型保存端口与兼容发送头归同一插件代次，宿主只负责装配。
+    let preview = live_progress.clone();
     let mappings = Vec::new();
     let catalog = super::public_events::catalog_for(&mappings).map_err(io::Error::other)?;
     runtime
@@ -1255,7 +1289,11 @@ async fn mount_sse_event_bus_with_journal(
                 mappings,
                 runtime: Some(
                     core_runtime_services::runtime_public_events::RuntimePublicEvents {
-                        project: codeagent_plugin_sdk_integration::plugin::sdk_event_adapter::project_public_event,
+                        project: Arc::new(move |event| {
+                            let output = codeagent_plugin_sdk_integration::plugin::sdk_event_adapter::project_public_event(event)?;
+                            live_progress.record(event);
+                            Ok(output)
+                        }),
                     },
                 ),
             },
@@ -1287,6 +1325,7 @@ async fn mount_sse_event_bus_with_journal(
             },
         )
         .await?;
+    preview.bind(&service)?;
     // PR-5：以同一总线的 journal 与发布键去重发布内核生产 EventSink 服务槽。
     runtime
         .mount_service::<_, codeagent_plugin_agent_kernel::AgentKernelEventSinkService>(

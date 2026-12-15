@@ -234,3 +234,17 @@ pub fn result(value: &ToolInvocationResult) -> &ToolResult {
 pub fn paths(value: &ToolInvocationResult) -> Vec<String> {
     serde_json::from_value(result(value).structured.as_ref().unwrap()["paths"].clone()).unwrap()
 }
+
+/// Errors raised after execution began are sent through the after hook.
+pub fn assert_execution_failure(invocation: &ToolInvocationResult, expected: ToolRuntimeError) {
+    let out = result(invocation);
+    assert!(
+        out.is_error && !out.truncated && out.structured.is_none(),
+        "{out:?}"
+    );
+    if matches!(expected, ToolRuntimeError::Execution { .. }) {
+        assert!(out.content.starts_with(&expected.to_string()), "{out:?}");
+    } else {
+        assert_eq!(out.content, expected.to_string());
+    }
+}

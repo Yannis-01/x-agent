@@ -30,6 +30,14 @@ async fn credential_routes_keep_local_authorization_and_response_contract() {
     let mut state = ServerState::with_storage(store);
     state.auth_token = Some("launcher-fixture".into());
     state.devices = Some(credentials.clone());
+    let (sent, digests) = std::sync::mpsc::channel();
+    state.host.resident = Some(crate::service::host_activity::ResidentDevice {
+        device_id: "device".into(),
+        logout: Arc::new(move |digest| {
+            sent.send(digest.to_owned()).unwrap();
+            Err(std::io::Error::other("fixture discovery unavailable"))
+        }),
+    });
     let (stop, signal) = watch::channel(false);
     let address = "127.0.0.1:8765".parse().unwrap();
     let access = LocalAccess::new(
@@ -110,10 +118,15 @@ async fn credential_routes_keep_local_authorization_and_response_contract() {
             .status(),
         StatusCode::METHOD_NOT_ALLOWED
     );
+    assert!(digests.try_recv().is_err());
     let response = send(Method::POST, LOGOUT, first.expose_secret(), "{}".into())
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        digests.try_recv().unwrap(),
+        crate::device_credentials::token_digest(first.expose_secret())
+    );
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     assert!(
         credentials
@@ -142,6 +155,7 @@ async fn credential_routes_keep_local_authorization_and_response_contract() {
             .unwrap()
             .is_none()
     );
+    assert!(digests.try_recv().is_err());
     stop.send_replace(true);
     assert_eq!(
         send(

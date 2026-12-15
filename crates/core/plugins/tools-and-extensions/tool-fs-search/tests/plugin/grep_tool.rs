@@ -194,13 +194,13 @@ async fn actual_registered_grep_keeps_native_and_runtime_owners_until_controlled
                 &Err(ToolRuntimeError::Cancelled)
             ),
             1 => assert!(invocation.is_none()),
-            2 => assert_eq!(
-                invocation.unwrap().outcome(),
-                &Err(ToolRuntimeError::Timeout)
+            2 => crate::support::assert_execution_failure(
+                &invocation.unwrap(),
+                ToolRuntimeError::Timeout,
             ),
-            _ => assert_eq!(
-                invocation.unwrap().outcome(),
-                &Err(ToolRuntimeError::Unavailable)
+            _ => crate::support::assert_execution_failure(
+                &invocation.unwrap(),
+                ToolRuntimeError::Unavailable,
             ),
         }
         assert_eq!(original_cancelled, mode <= 1);

@@ -203,3 +203,48 @@ fn previous_database(data: &Path) -> PathBuf {
         .unwrap();
     db
 }
+
+#[test]
+fn interrupted_migration_pins_one_verified_image_until_successful_readiness() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = previous_database(temp.path());
+    let backups = temp.path().join("backups");
+    let fence = open_deletion_fence(path.parent().unwrap()).unwrap();
+    let store = open_startup_primary(&path, 1, &backups, &fence).unwrap();
+    fence.backfill_from_primary(&store).unwrap();
+    drop(store);
+    let before = fs::read(&path).unwrap();
+    let name = pending_backup(&backups).unwrap().unwrap();
+    assert!(open_startup_primary(&path, 1, &backups, &fence).is_err());
+    assert!(open_present_primary(&path, 1, &backups).is_err());
+    let recovered = recover_pending(temp.path(), &fence, &name).unwrap();
+    assert!(recovered.store.session_exists("existing").unwrap());
+    assert!(
+        recovered
+            .store
+            .create_workspace("blocked", "local-user", ".", "policy", NOW)
+            .is_err()
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(recover_pending(temp.path(), &fence, "../db").is_err());
+    assert_eq!(
+        pending_backup(&backups).unwrap().as_deref(),
+        Some(name.as_str())
+    );
+}
+
+#[test]
+fn ready_after_migration_allows_another_normal_boot_and_preserves_the_archive() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = previous_database(temp.path());
+    let backups = temp.path().join("backups");
+    let fence = open_deletion_fence(path.parent().unwrap()).unwrap();
+    drop(open_startup_primary(&path, 1, &backups, &fence).unwrap());
+    let name = pending_backup(&backups).unwrap().unwrap();
+    confirm_startup(&backups).unwrap();
+    assert!(pending_backup(&backups).unwrap().is_none());
+    assert!(backups.join(name).join(DATABASE_FILE).exists());
+    let store = open_startup_primary(&path, 1, &backups, &fence).unwrap();
+    assert!(store.session_exists("existing").unwrap());
+    assert!(pending_backup(&backups).unwrap().is_none());
+}

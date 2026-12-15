@@ -1,6 +1,6 @@
 //! Resolve the host's trusted identity for session approval decisions.
 
-use super::{StandaloneApprovalBackend, owner};
+use super::owner;
 use crate::ServerState;
 use axum::{http::HeaderMap, response::Response};
 pub(crate) use codeagent_plugin_authorization_and_approval::plugin::approval::decision::RuntimeDecision;
@@ -15,7 +15,7 @@ pub(crate) fn execute(
     actual_listener: bool,
 ) -> Response {
     execute_linked_decision(
-        &StandaloneApprovalBackend(state.clone()),
+        state,
         input,
         expected_approval,
         expected_session,

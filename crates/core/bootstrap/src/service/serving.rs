@@ -511,6 +511,19 @@ impl LocalService {
     ) -> io::Result<()> {
         self.require_no_wasi_routes()?;
         if !self.maintenance {
+            if self
+                .runtime
+                .service::<core_runtime_services::llm::profiles::SessionProfiles>()
+                .is_ok()
+                && self.runtime.service::<LlmRuntimeService>().is_err()
+            {
+                self.runtime
+                    .mount_service::<_, LlmRuntimeService>(
+                        LlmRuntimePlugin::for_session_profiles(),
+                        (),
+                    )
+                    .await?;
+            }
             let tool_runtime = self.tool_runtime();
             super::runtime_plugins::mount_agent_runtime(
                 &mut self.runtime,
@@ -534,7 +547,16 @@ impl LocalService {
             return self.serve(stop, None).await;
         }
         self.require_no_wasi_routes()?;
-        let catalog = fixed_provider_catalog(provider.model_ref(), Arc::new(provider.clone()))?;
+        self.publish_fixed_model(fixed_provider_catalog(
+            provider.model_ref(),
+            Arc::new(provider.clone()),
+        )?)
+        .await?;
+        self.serve_with_model(provider, gateway, stop).await
+    }
+
+    /// Publish the same fixed provider to the session loop and the turn scheduler.
+    pub(super) async fn publish_fixed_model(&mut self, catalog: LlmRuntime) -> io::Result<()> {
         if let Err(error) = self
             .runtime
             .mount_service::<_, LlmRuntimeService>(LlmRuntimePlugin::for_fixed_catalog(catalog), ())
@@ -543,7 +565,7 @@ impl LocalService {
             self.abort_startup(ReasonCode::RuntimeUnavailable).await;
             return Err(error);
         }
-        self.serve_with_model(provider, gateway, stop).await
+        Ok(())
     }
 
     /// 运行本机服务及注入的模型。调度器从已持久化的执行槽取任务。
@@ -1057,9 +1079,31 @@ impl LocalService {
             .map(|(issuer, jobs)| jobs.start_maintenance(issuer, self.maintenance))
             .transpose()?;
         let interrupted = ShutdownSignal(signal.clone());
+        self.state.host.host_config = Some(self.data_dir.join("host.json"));
+        let sdk_ready = self.readiness.sdk.is_some();
+        let monitor =
+            (self.state.host.resident.is_some() && !self.maintenance && !sdk_ready)
+                .then(|| super::host_activity::Monitor {
+                    state: self.state.clone(),
+                    teams: self
+                        .runtime
+                        .service::<agent_coordination_contracts::AgentCoordinationService>()
+                        .ok(),
+                    background: background.clone(),
+                    access: access.clone(),
+                    lock: self.instance_lock.clone(),
+                    config: self.data_dir.join("host.json"),
+                });
+        let idle = monitor.clone();
         let server_stop = shutdown.clone();
         let mut serving_stop = Box::pin(async move {
             tokio::select! {
+                () = async move {
+                    match idle {
+                        Some(monitor) => monitor.wait().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
                 () = stop => {}
                 () = wait_for_shutdown(Some(interrupted)) => {}
             }
@@ -1207,7 +1251,6 @@ impl LocalService {
                 )
                 .await?;
         }
-        let sdk_ready = self.readiness.sdk.is_some();
         let sdk_ready_token = self.readiness.sdk.map(|output| {
             self.state
                 .auth_token
@@ -1215,9 +1258,18 @@ impl LocalService {
                 .map(|token| (output, zeroize::Zeroizing::new(token)))
                 .ok_or_else(|| io::Error::other("SDK server requires a launcher credential"))
         });
+        let execution_recovery = self.state.host.execution_recovery.clone();
+        let agent_recovery = if !self.maintenance && !paused_on_start {
+            super::runtime_plugins::pending_agent_recovery(&self.state)?
+        } else {
+            None
+        };
+        let resident = self.state.host.resident.is_some();
         let (mut app, direct_routes) = build_router(
             RouterContext {
-                resident: self.state.resident_device_id.is_some(),
+                boot_id: self.state.host.boot_id.clone(),
+                monitor,
+                resident,
                 state: self.state,
                 transport: self.transport,
                 release_routes,
@@ -1297,8 +1349,13 @@ impl LocalService {
             app = app.layer(Extension(super::releases::Available));
         }
         app = app.layer(Extension(self.backup_status));
+        if resident {
+            crate::runtime::release_startup_memory();
+        }
         let (served, launcher_credential_tasks) = listen(
             ListenerStartup {
+                agent_recovery,
+                migration_backup: (!self.maintenance).then(|| self.data_dir.join("backups")),
                 http: self.http,
                 app,
                 address,
@@ -1334,6 +1391,7 @@ impl LocalService {
         .await;
         finish_serving(
             ShutdownTasks {
+                execution_recovery,
                 served,
                 backup,
                 scheduler,
@@ -1399,6 +1457,8 @@ async fn drain_serving_tasks(
 }
 
 struct RouterContext {
+    boot_id: String,
+    monitor: Option<super::host_activity::Monitor>,
     state: ServerState,
     transport: codeagent_plugin_configuration_and_feature_flags::Transport,
     release_routes: agent_plugin_http::HostRoutes,
@@ -1470,14 +1530,11 @@ fn declared_http_routes(maintenance: bool) -> &'static [agent_plugin_http::Decla
 #[path = "../../tests/unit/service/direct_routes.rs"]
 mod direct_routes_tests;
 
-fn sdk_host_routes(sdk_ready: bool, resident: bool) -> agent_plugin_http::HostRoutes<ServerState> {
+fn sdk_host_routes(
+    sdk_ready: bool,
+    resident: bool,
+) -> io::Result<agent_plugin_http::HostRoutes<ServerState>> {
     let mut sdk_routes = agent_plugin_http::HostRoutes::new();
-    if sdk_ready {
-        sdk_routes = sdk_routes.route(
-            stop_control::SDK_PATH,
-            agent_plugin_http::HostMethod::post(stop_control::sdk_shutdown),
-        );
-    }
     if resident || sdk_ready {
         sdk_routes = sdk_routes
             .route(
@@ -1489,7 +1546,23 @@ fn sdk_host_routes(sdk_ready: bool, resident: bool) -> agent_plugin_http::HostRo
                 agent_plugin_http::HostMethod::get(crate::sdk_health),
             );
     }
-    sdk_routes
+    if resident {
+        sdk_routes = sdk_routes
+            .route(
+                &codeagent_plugin_updates_and_operations::shared_host::routes::web_start()?,
+                agent_plugin_http::HostMethod::post(super::web_client::start)
+                    .layer(axum::extract::DefaultBodyLimit::max(1024)),
+            )
+            .route(
+                super::web_client::PAGE,
+                agent_plugin_http::HostMethod::get(super::web_client::page),
+            )
+            .route(
+                super::web_client::SCRIPT,
+                agent_plugin_http::HostMethod::get(super::web_client::script),
+            );
+    }
+    Ok(sdk_routes)
 }
 
 fn build_router(
@@ -1497,6 +1570,8 @@ fn build_router(
     health_observer: super::builtin_runtime::BuiltinRuntimeObserver,
 ) -> io::Result<(axum::Router, Vec<(axum::http::Method, String)>)> {
     let RouterContext {
+        boot_id,
+        monitor,
         state,
         transport,
         release_routes,
@@ -1525,41 +1600,58 @@ fn build_router(
         fixed_worker_health,
         maintenance,
     } = context;
+    let work_items = super::execution_recovery::work_items::routes(state.clone());
     let model_credential_routes = model_credentials::routes(state.clone());
     let credential_revocation_routes =
         credential_revocation::routes(state.devices.clone(), signal.clone());
     let plugin_emergency_routes =
         plugin_emergency::routes(state.storage.clone().filter(|_| !maintenance));
-    let local_routes = agent_plugin_http::HostRoutes::new()
-        .route(
-            stop_control::PATH,
-            agent_plugin_http::HostMethod::post(stop_control::request)
-                .layer(axum::extract::DefaultBodyLimit::max(128)),
-        )
-        .route(
-            manual_backup::PATH,
-            agent_plugin_http::HostMethod::post(manual_backup::create)
-                .layer(axum::extract::DefaultBodyLimit::max(2048)),
-        )
-        .route(
-            "/api/v1/sessions/{session_id}/backup",
-            agent_plugin_http::HostMethod::get(backup_status::get_session_backup),
-        )
-        .with_state(state.clone());
+    let execution_recovery = state.host.execution_recovery.clone();
+    let media_available = state.session_media().is_some() && state.session_service().is_some();
+    let cursor_available = transport.sse && state.sse_event_bus().is_some();
+    let control_routes = stop_control::routes(
+        stop_control::StopControl {
+            execution_recovery,
+            media_available,
+            monitor,
+            boot_id,
+            cursor_available,
+            maintenance,
+            signal: shutdown.clone(),
+            data_dir: data_dir.clone(),
+        },
+        sdk_ready,
+    );
+    let local_routes = codeagent_plugin_session_controller::shared::observation_routes(
+        agent_plugin_http::HostMethod::get(super::live_progress::read),
+        agent_plugin_http::HostMethod::get(super::media_content::download),
+    )
+    .route(
+        manual_backup::PATH,
+        agent_plugin_http::HostMethod::post(manual_backup::create)
+            .layer(axum::extract::DefaultBodyLimit::max(2048)),
+    )
+    .route(
+        "/api/v1/sessions/{session_id}/backup",
+        agent_plugin_http::HostMethod::get(backup_status::get_session_backup),
+    )
+    .with_state(state.clone());
     // Axum 从外向内执行后挂载的中间件。观测包住访问检查，访问检查先于业务处理器。
-    let sdk_routes = sdk_host_routes(sdk_ready, resident).with_state(state.clone());
+    let sdk_routes = sdk_host_routes(sdk_ready, resident)?.with_state(state.clone());
     let maintenance_routes =
         maintenance.then(|| crate::notifications::maintenance_routes(state.clone()));
     let app = router_with_transport(state, transport, false)
         .merge(release_routes)
         .merge(sdk_routes)
         .merge(local_routes)
+        .merge(control_routes)
         .merge(diagnostics::routes())
         .merge(manual_health::routes())
         .merge(operator_maintenance::routes())
         .merge(credential_revocation_routes)
         .merge(plugin_emergency_routes)
         .merge(hot_profile::routes())
+        .merge(work_items)
         .merge(model_credential_routes);
     plugin_http.declare_routes(declared_http_routes(maintenance))?;
     let app = match maintenance_routes {
@@ -1567,21 +1659,18 @@ fn build_router(
         None => app,
     };
     let (app, direct_routes) = app.into_parts();
-    let app = plugin_http
-        .0
-        .clone()
-        .with_host_routes(edge.protect(app))?
-        .layer(Extension(health_observer))
-        .layer(Extension(
-            crate::observability::event_connections::EventBacklog::default(),
-        ))
-        .layer(Extension(health_check))
-        .layer(Extension(ShutdownSignal(signal.clone())))
-        .layer(Extension(stop_control::StopControl(shutdown.clone())))
-        .layer(Extension(deletion_fence))
-        .layer(Extension(manual_backup))
-        .layer(Extension(diagnostics));
-    let mut app = codeagent_plugin_http_server::middleware::apply(
+    let app = plugin_http.0.clone().with_host_routes(edge.protect(app))?;
+    let backlog = crate::observability::event_connections::EventBacklog::default();
+    let app = with_extensions(app, move |ext| {
+        ext.insert(diagnostics.clone());
+        ext.insert(manual_backup.clone());
+        ext.insert(deletion_fence.clone());
+        ext.insert(ShutdownSignal(signal.clone()));
+        ext.insert(health_check.clone());
+        ext.insert(backlog.clone());
+        ext.insert(health_observer.clone());
+    });
+    let app = codeagent_plugin_http_server::middleware::apply(
         app,
         startup_directory,
         move |request, next| access::check(access.clone(), request, next),
@@ -1590,38 +1679,57 @@ fn build_router(
             crate::observability::record_http(status, elapsed);
         },
     );
-    if sdk_ready {
-        app = app.layer(Extension(access::SdkHealthRoutes));
-    }
-    if let Some(operator_control) = operator_control {
-        app = app.layer(Extension(operator_control));
-    }
-    if let Some(inventory) = plugin_inventory {
-        app = app.layer(Extension(inventory));
-    }
-    if let Some(available) = diagnostics_available {
-        app = app.layer(Extension(available));
-    }
-    if let Some(profile) = hot_profile {
-        app = app.layer(Extension(profile));
-    }
-    app = app.layer(Extension(notices));
-    if desktop_notifications {
-        app = app.layer(Extension(crate::DesktopDeliveryDirectory(data_dir.clone())));
-    }
-    if !plugin_admins.is_empty() {
-        app = app.layer(Extension(plugin_admins));
-    }
-    if let Some(health) = fixed_worker_health {
-        app = app.layer(Extension(health));
-    }
-    if let Some(wasi) = wasi_online {
-        app = app.layer(Extension(wasi));
-    }
+    let desktop = desktop_notifications.then_some(crate::DesktopDeliveryDirectory(data_dir));
+    let admins = (!plugin_admins.is_empty()).then_some(plugin_admins);
+    let app = with_extensions(app, move |ext| {
+        if let Some(wasi) = &wasi_online {
+            ext.insert(wasi.clone());
+        }
+        if let Some(health) = &fixed_worker_health {
+            ext.insert(health.clone());
+        }
+        if let Some(admins) = &admins {
+            ext.insert(admins.clone());
+        }
+        if let Some(desktop) = &desktop {
+            ext.insert(desktop.clone());
+        }
+        ext.insert(notices.clone());
+        if let Some(profile) = &hot_profile {
+            ext.insert(profile.clone());
+        }
+        if let Some(available) = &diagnostics_available {
+            ext.insert(available.clone());
+        }
+        if let Some(inventory) = &plugin_inventory {
+            ext.insert(inventory.clone());
+        }
+        if let Some(control) = &operator_control {
+            ext.insert(control.clone());
+        }
+        if sdk_ready {
+            ext.insert(access::SdkHealthRoutes);
+        }
+    });
     Ok((app, direct_routes))
 }
 
+// 鉴权前后的扩展分开注入。每个阶段只保留一份上下文，避免路由数量乘以所有扩展的大小。
+pub(super) fn with_extensions(
+    app: axum::Router,
+    insert: impl Fn(&mut axum::http::Extensions) + Send + Sync + 'static,
+) -> axum::Router {
+    let insert = Arc::new(insert);
+    app.layer(axum::middleware::map_request(
+        move |mut request: axum::extract::Request| {
+            insert(request.extensions_mut());
+            std::future::ready(request)
+        },
+    ))
+}
+
 struct ShutdownTasks {
+    execution_recovery: Option<super::execution_recovery::Journal>,
     served: io::Result<()>,
     backup: Option<credential_jobs::Completion>,
     scheduler: Option<Arc<SchedulerService>>,
@@ -1645,6 +1753,7 @@ async fn finish_serving(
     stop_on_drop: shutdown::StopOnDrop,
 ) -> io::Result<()> {
     let ShutdownTasks {
+        execution_recovery,
         served,
         backup,
         scheduler,
@@ -1735,7 +1844,14 @@ async fn finish_serving(
         ReasonCode::ShutdownFailed
     };
     tracing::debug!(phase = ?LifecyclePhase::ReleaseInstance, "Core lifecycle phase entered");
-    let published = status_file.publish(reason).map(|_| ());
+    let published = status_file.publish(reason).and_then(|_| {
+        if reason == ReasonCode::Stopped
+            && let Some(journal) = execution_recovery
+        {
+            journal.confirm_shutdown()?;
+        }
+        Ok(())
+    });
     // 已接收请求、最终快照和状态发布完成后，下一实例才可取得锁。
     drop(instance_lock);
     drop(stop_on_drop);
@@ -1863,6 +1979,8 @@ fn start_background_tasks(
 }
 
 struct ListenerStartup {
+    agent_recovery: Option<super::runtime_plugins::PendingAgentRecovery>,
+    migration_backup: Option<std::path::PathBuf>,
     http: Arc<core_runtime_services::http_server::HttpServerService>,
     app: axum::Router,
     address: std::net::SocketAddr,
@@ -1889,6 +2007,8 @@ async fn listen(
     serving_stop: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<(io::Result<()>, Vec<credential_jobs::Completion>)> {
     let ListenerStartup {
+        agent_recovery,
+        migration_backup,
         http,
         app,
         address,
@@ -1928,9 +2048,19 @@ async fn listen(
             .transpose()?;
         let stop_primary_on_shutdown = stop_primary.clone();
         async {
-            if let Some(token) = sdk_ready_token {
-                let (output, token) = token?;
+            let ready = sdk_ready_token.transpose()?;
+            // The restored turn can immediately ask for permission. Claim it once
+            // after reattachment and plugin startup, before publishing readiness.
+            if let Some(resume) = agent_recovery {
+                resume.await?;
+            }
+            if let Some((output, token)) = ready {
                 output.publish(address, token)?;
+            }
+            // The socket is already bound. All fallible preparation, including
+            // credential renewal and SDK readiness, must precede confirmation.
+            if let Some(backups) = migration_backup {
+                super::backup_recovery::confirm_startup(&backups)?;
             }
             if let Some(observer) = route_inventory {
                 if !observer.is_closed() {

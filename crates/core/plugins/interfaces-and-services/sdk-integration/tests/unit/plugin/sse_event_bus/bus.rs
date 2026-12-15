@@ -213,13 +213,29 @@ async fn async_append_waits_for_durable_commit() {
             serde_json::json!({"index": index}),
         )
     };
-    for index in 0..8 {
-        service.append_async(global(index)).await.unwrap();
-    }
     let journal = bus.journal();
-    assert_eq!(journal.position(), 8);
-    let stats = bus.write_queue_stats();
-    assert_eq!(stats.committed, 8);
+    assert!(matches!(
+        service.append_async(global(0)).await,
+        Err(EventAppendError::InvalidContext)
+    ));
+    assert_eq!(journal.position(), 0);
+    service
+        .register_catalog("server.reloaded", crate::sse_event_bus::EventVisibility::Process)
+        .unwrap();
+    for index in 0..8 {
+        let receipt = service.append_async(global(index)).await.unwrap();
+        assert_eq!(receipt.event.sequence, index as u64 + 1);
+        assert_eq!(journal.position(), receipt.event.sequence);
+    }
+    // 批次统计在最后一条回执送达后更新。
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while bus.write_queue_stats().committed < 8 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(bus.write_queue_stats().committed, 8);
 }
 
 #[tokio::test]
@@ -300,4 +316,69 @@ fn bench_write_queue_throughput() {
             stats.committed as f64 / stats.batches.max(1) as f64,
         );
     }
+}
+
+#[test]
+fn batched_retries_share_receipts_and_publish_progress_once_before_broadcast() {
+    use super::{WriteEntry, commit_batch};
+    use std::sync::{Arc, Mutex};
+
+    let bus = EventBus::new(Default::default()).unwrap();
+    let mut subscriber = bus.subscribe();
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let observed = trace.clone();
+    bus.add_listener(Box::new(move |event| {
+        observed.lock().unwrap().push(("notify", event.sequence));
+    }));
+    let issued_at = time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let entries = [1, 1, 2, 1]
+        .into_iter()
+        .map(|index| {
+            let recorded = trace.clone();
+            let writes = bus.activity.clone();
+            let reply = tx.clone();
+            WriteEntry {
+                request: agent_event_journal::BatchAppend {
+                    workspace: Some("/queue".into()),
+                    publication_key: format!("progress:{index}"),
+                    issued_at,
+                    input: publication_input(index),
+                },
+                reply: Some(Box::new(move |result| {
+                    reply.send(result.unwrap().event.sequence).unwrap();
+                })),
+                on_commit: Some(Box::new(move || {
+                    assert_eq!(writes.in_flight(), 1);
+                    recorded.lock().unwrap().push(("progress", index as u64));
+                })),
+                approx_bytes: 64,
+                queued_at: std::time::Instant::now(),
+            }
+        })
+        .collect();
+    let count = commit_batch(
+        entries,
+        &bus.journal,
+        &bus.broadcast,
+        &bus.listeners,
+        &bus.activity,
+        &bus.stats,
+    );
+    assert_eq!(count, 2);
+    assert_eq!(bus.activity.in_flight(), 0);
+    assert_eq!(bus.journal.position(), 2);
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), [1, 1, 2, 1]);
+    assert_eq!(
+        *trace.lock().unwrap(),
+        [
+            ("progress", 1),
+            ("notify", 1),
+            ("progress", 2),
+            ("notify", 2)
+        ]
+    );
+    assert_eq!(subscriber.try_recv().unwrap().sequence, 1);
+    assert_eq!(subscriber.try_recv().unwrap().sequence, 2);
+    assert!(subscriber.try_recv().is_err());
 }

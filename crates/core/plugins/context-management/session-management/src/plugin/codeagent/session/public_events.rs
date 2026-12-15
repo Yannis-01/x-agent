@@ -17,7 +17,7 @@ use context_management_contracts::session::service::{
 };
 use context_management_contracts::session::session_meta::MetaChangedEntry;
 use context_management_contracts::session::session_revert::events::MessageRemovedPayload;
-use context_management_contracts::session::{Message, MessageExt};
+use context_management_contracts::session::{Message, MessageBlock, MessageExt};
 use context_management_contracts::session_management::compact::{
     CompactBoundary, CompactTrigger, CompactionDelta, CompactionEnded, CompactionStarted,
     SessionCompacted,
@@ -294,36 +294,12 @@ fn mappings() -> Vec<ErasedMapping> {
     // 追加成功发 `message.created`：消息内容由随后的 `message.part.*` 事件携带。
     let message_created = {
         let sessions = Arc::clone(&sessions);
-        EventMapping::<MessageCreatedEvent>::new(
+        EventMapping::<MessageCreatedEvent>::many(
             "message_created",
-            &["message.created"],
+            &["message.created", "message.part.updated"],
             EventVisibility::Workspace,
             move |payload| {
-                let session_id = payload.session_id.as_str();
-                let message = &payload.message;
-                // 客户端按 parentID 把助手消息归到一轮：父消息是开始这一轮的用户输入或工具结果。
-                // 请求组装期写进会话的附件和扩展消息（日期、上一轮用量、技能清单等）属于同一次
-                // 请求，不改变归属——把它们记成父消息会让客户端把回复归到附件上，那一轮就被判成
-                // 没有回答。
-                let starts_turn = matches!(message, Message::User(_) | Message::Tool(_));
-                if starts_turn {
-                    sessions.note_user_message(session_id, &message.head().id.0);
-                }
-                let parent_id = matches!(message, Message::Assistant(_))
-                    .then(|| sessions.parent_for_assistant(session_id))
-                    .flatten();
-                let mut notification_payload = serde_json::json!({ "sessionID": session_id });
-                // system 角色没有可表达的消息头；`message.created` 拿不到可显示内容时没有通知。
-                notification_payload["info"] =
-                    message_info(message, session_id, parent_id.as_deref())?;
-                Some(Notification {
-                    event_type: "message.created",
-                    scope: NotificationScope::Session {
-                        session_id: session_id.to_owned(),
-                    },
-                    parent_session_id: None,
-                    payload: notification_payload,
-                })
+                created_notifications(&sessions, payload.session_id.as_str(), &payload.message)
             },
         )
         .into()
@@ -785,6 +761,63 @@ fn mirror_top_level_field(info: &mut serde_json::Value, name: &str, text: &str) 
     }
 }
 
+fn created_notifications(
+    sessions: &SessionFactsCache,
+    session_id: &str,
+    message: &Message,
+) -> Vec<Notification> {
+    // 客户端按 parentID 把助手消息归到一轮：父消息是开始这一轮的用户输入或工具结果。
+    // 请求组装期写进会话的附件和扩展消息（日期、上一轮用量、技能清单等）属于同一次
+    // 请求，不改变归属——把它们记成父消息会让客户端把回复归到附件上，那一轮就被判成
+    // 没有回答。
+    let parent_id = matches!(message, Message::Assistant(_))
+        .then(|| sessions.parent_for_assistant(session_id))
+        .flatten();
+    let Some(info) = message_info(message, session_id, parent_id.as_deref()) else {
+        return Vec::new();
+    };
+    let head = message.head();
+    if matches!(message, Message::User(_) | Message::Tool(_)) {
+        sessions.note_user_message(session_id, &head.id.0);
+    }
+    let scope = || NotificationScope::Session {
+        session_id: session_id.to_owned(),
+    };
+    let mut events = vec![Notification {
+        event_type: "message.created",
+        scope: scope(),
+        parent_session_id: None,
+        payload: serde_json::json!({ "sessionID": session_id, "info": info }),
+    }];
+    // 用户输入没有模型增量。仅补发可持久化的用户正文，片段标识与历史查询一致。
+    if matches!(message, Message::User(_))
+        && head.is_persist
+        && head
+            .meta
+            .get("isCompactSummary")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+    {
+        for (index, block) in message.blocks().iter().enumerate() {
+            if let MessageBlock::Text { text } = block {
+                let part =
+                    crate::codeagent::session::view::text_part(session_id, &head.id.0, index, text);
+                events.push(Notification {
+                    event_type: "message.part.updated",
+                    scope: scope(),
+                    parent_session_id: None,
+                    payload: serde_json::json!({
+                        "sessionID": session_id,
+                        "part": part,
+                        "time": now_ms(),
+                    }),
+                });
+            }
+        }
+    }
+    events
+}
+
 /// `message.created` 与 `message.removed` 的 `info`。
 ///
 /// 结构与 SDK 契约里的 `UserMessage` / `AssistantMessage` 一致：`id`、`sessionID`、`role` 直接放在
@@ -795,6 +828,9 @@ fn message_info(
     session_id: &str,
     parent_id: Option<&str>,
 ) -> Option<serde_json::Value> {
+    if message.head().is_mute {
+        return None;
+    }
     let role = match message {
         Message::System(_) | Message::CompactBoundary(_) | Message::RevertBoundary(_) => {
             return None;

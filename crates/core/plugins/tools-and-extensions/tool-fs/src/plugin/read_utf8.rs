@@ -62,7 +62,7 @@ impl Plugin for ReadUtf8Plugin {
         let fs = context.service_snapshot::<FileSystemService>()?;
         let definition = read_utf8::definition(
             Arc::new(config.options.clone()),
-            fs,
+            fs.into(),
             config.kia.clone(),
             context.cancellation(),
             config.required_capabilities.clone(),

@@ -114,6 +114,16 @@ pub fn router(state: ServerState) -> Router {
     )
 }
 
+// Axum 为每个处理器留存一份路由状态。仅在请求提取 State 时生成业务视图。
+#[derive(Clone)]
+struct RouteState(std::sync::Arc<ServerState>);
+
+impl axum::extract::FromRef<RouteState> for ServerState {
+    fn from_ref(state: &RouteState) -> Self {
+        (*state.0).clone()
+    }
+}
+
 fn router_with_transport(
     state: ServerState,
     transport: codeagent_plugin_configuration_and_feature_flags::Transport,
@@ -148,6 +158,7 @@ fn router_with_transport(
             }
         },
     );
+    let state = RouteState(std::sync::Arc::new(state));
     // 集中维护所有版本化路由，确保各消费端使用同一协议表面。
     let mut routes = agent_plugin_http::HostRoutes::new()
         .route("/health", agent_plugin_http::HostMethod::get(health))
@@ -157,8 +168,8 @@ fn router_with_transport(
             ),
         )
         .merge(plugin_admin::routes())
-        .merge(approval::pending_routes(state.clone()))
-        .merge(approval::renewal::routes(state.clone()))
+        .merge(approval::pending_routes(state.0.clone()))
+        .merge(approval::renewal::routes(state.0.clone()))
         .route(
             "/api/v1/status",
             agent_plugin_http::HostMethod::get(get_status),
@@ -167,7 +178,7 @@ fn router_with_transport(
         // 独立路由没有 HTTP 插件代次，直接合并生命周期处理器；托管模式由插件代次登记。
         routes = routes
             .merge(lifecycle)
-            .merge(approval::standalone_routes(state.clone()))
+            .merge(approval::standalone_routes(state.0.clone()))
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 standalone_identity,

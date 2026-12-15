@@ -16,6 +16,24 @@ use crate::plugin::sdk_event_adapter::{part_delta, part_updated, tool_call_part_
 
 const LOG_TARGET: &str = "sdk_integration::sse_event_bus::ingress";
 
+/// 成功写入且经过可见性与归属校验的运行进度。仅在同步回调期间借用领域事件。
+#[derive(Clone, Copy)]
+pub enum AcceptedProgress<'a> {
+    Chunk(&'a ev::LlmChunkReceived),
+    Block(&'a ev::LlmBlockReceived),
+    ToolCompleted(&'a ev::ToolCallCompleted),
+}
+
+impl<'a> AcceptedProgress<'a> {
+    fn session_id(self) -> &'a str {
+        match self {
+            Self::Chunk(chunk) => chunk.session_id.as_str(),
+            Self::Block(block) => block.session_id.as_str(),
+            Self::ToolCompleted(tool) => tool.session_id.as_str(),
+        }
+    }
+}
+
 /// 接收一个公开的模型分片：投影后落盘。
 pub(super) fn chunk(
     scopes: &Arc<EventScopesService>,
@@ -26,7 +44,14 @@ pub(super) fn chunk(
         reject("chunk_payload_not_serializable");
         return;
     };
-    append(scopes, service, event, "message.part.delta", properties);
+    append(
+        scopes,
+        service,
+        event,
+        "message.part.delta",
+        properties,
+        AcceptedProgress::Chunk(&event.properties),
+    );
 }
 
 /// 接收一个公开的内容块状态：不可渲染的内容不发。
@@ -42,7 +67,14 @@ pub(super) fn block(
         reject("block_payload_not_serializable");
         return;
     };
-    append(scopes, service, event, "message.part.updated", properties);
+    append(
+        scopes,
+        service,
+        event,
+        "message.part.updated",
+        properties,
+        AcceptedProgress::Block(&event.properties),
+    );
 }
 
 /// 接收一个公开的工具调用结束状态：被跳过和结果未知时不发。
@@ -58,7 +90,14 @@ pub(super) fn tool_completed(
         reject("tool_payload_not_serializable");
         return;
     };
-    append(scopes, service, event, "message.part.updated", properties);
+    append(
+        scopes,
+        service,
+        event,
+        "message.part.updated",
+        properties,
+        AcceptedProgress::ToolCompleted(&event.properties),
+    );
 }
 
 /// 共用落盘路径：可见性门禁、会话目录解析归属、追加并接受失败报警。
@@ -68,6 +107,7 @@ fn append<P>(
     event: &EventEnvelope<P>,
     event_type: &str,
     properties: serde_json::Value,
+    progress: AcceptedProgress<'_>,
 ) {
     if event.visibility != ev::EventVisibility::Public {
         return;
@@ -76,6 +116,10 @@ fn append<P>(
         reject("event_without_session");
         return;
     };
+    if session_id != progress.session_id() {
+        reject("event_session_mismatch");
+        return;
+    }
     // 归属只信宿主签发的会话目录：会话未绑定或已释放的事件直接丢弃。
     let Some(workspace) = scopes
         .0
@@ -87,7 +131,13 @@ fn append<P>(
     };
     let input = EventAppendInput::new(event_type, Some(session_id), properties);
     if service
-        .accept_sync(Some(workspace), event.uuid.clone(), issued_at(), input)
+        .accept(
+            Some(workspace),
+            event.uuid.clone(),
+            issued_at(),
+            input,
+            Some(progress),
+        )
         .is_err()
     {
         tracing::warn!(target: LOG_TARGET, "public_event_append_rejected");

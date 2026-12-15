@@ -23,7 +23,7 @@ struct Table {
     registrations: HashMap<(Method, Arc<str>), (RegisteredRoute, Route)>,
     methods: HashMap<Method, matchit::Router<Route>>,
     operations: HashMap<(&'static str, &'static str), (Route, &'static RouteDeclaration)>,
-    declared: HashMap<Method, matchit::Router<&'static DeclaredRoute>>,
+    declared: DeclaredRoutes,
 }
 
 type Routes = Mutex<Table>;
@@ -47,6 +47,33 @@ impl Route {
     }
 }
 
+/// Immutable method and path matcher shared by access checks and plugin fallback dispatch.
+#[derive(Default)]
+pub struct DeclaredRoutes(HashMap<Method, matchit::Router<&'static DeclaredRoute>>);
+
+impl DeclaredRoutes {
+    pub fn new(routes: impl IntoIterator<Item = &'static DeclaredRoute>) -> io::Result<Self> {
+        let mut declared: HashMap<Method, matchit::Router<&'static DeclaredRoute>> = HashMap::new();
+        for route in routes {
+            declared
+                .entry(route.method.clone())
+                .or_default()
+                .insert(route.path, route)
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "duplicate or conflicting declared HTTP route",
+                    )
+                })?;
+        }
+        Ok(Self(declared))
+    }
+
+    pub fn get(&self, method: &Method, path: &str) -> Option<&'static DeclaredRoute> {
+        Some(*self.0.get(method)?.at(path).ok()?.value)
+    }
+}
+
 impl PluginHttpRoutes {
     pub(crate) fn inventory(&self) -> Vec<RegisteredRoute> {
         let table = self.0.lock().unwrap();
@@ -66,20 +93,11 @@ impl PluginHttpRoutes {
     /// registration. Active registrations always take precedence over these
     /// declarations, so mounting a plugin replaces its fallback without a
     /// duplicate route ever reaching Axum.
-    pub fn declare_routes(&self, routes: &'static [DeclaredRoute]) -> io::Result<()> {
-        let mut declared: HashMap<Method, matchit::Router<&'static DeclaredRoute>> = HashMap::new();
-        for route in routes {
-            declared
-                .entry(route.method.clone())
-                .or_default()
-                .insert(route.path, route)
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "duplicate or conflicting declared HTTP route",
-                    )
-                })?;
-        }
+    pub fn declare_routes(
+        &self,
+        routes: impl IntoIterator<Item = &'static DeclaredRoute>,
+    ) -> io::Result<()> {
+        let declared = DeclaredRoutes::new(routes)?;
         self.0.lock().unwrap().declared = declared;
         Ok(())
     }
@@ -213,7 +231,7 @@ impl PluginHttpRoutes {
 
     fn declared_response(&self, method: &Method, path: &str) -> Option<Response> {
         let table = self.0.lock().unwrap();
-        let route = table.declared.get(method)?.at(path).ok()?.value;
+        let route = table.declared.get(method, path)?;
         Some(route.unavailable_response())
     }
 }

@@ -34,7 +34,9 @@ use process::run_main;
 #[path = "cli/flag_file.rs"]
 mod flag_file;
 #[path = "cli/headless.rs"]
-mod headless;
+pub(crate) mod headless;
+#[path = "cli/host_command.rs"]
+mod host_command;
 #[cfg(test)]
 #[path = "../tests/unit/cli/tests/inspector.rs"]
 mod inspector_cli_tests;
@@ -53,10 +55,22 @@ mod platform_stop;
 mod plugin_state_init;
 #[path = "cli/plugin_trust.rs"]
 mod plugin_trust;
+#[path = "cli/private_runs.rs"]
+mod private_runs;
 #[path = "cli/product_releases.rs"]
 mod product_releases;
 #[path = "cli/resident.rs"]
 mod resident;
+
+pub(crate) fn installed_version() -> &'static str {
+    option_env!("CODEAGENT3_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+pub(crate) fn build_commit() -> Option<&'static str> {
+    option_env!("CODEAGENT_BUILD_COMMIT")
+        .or(option_env!("CODEAGENT_PR_BUILD_COMMIT"))
+        .filter(|s| !s.is_empty())
+}
 #[path = "../../../../clients/agent-client-sdk/rust/src/resident/data_dir.rs"]
 mod resident_data_dir;
 #[path = "cli/revoke_plugin.rs"]
@@ -71,6 +85,8 @@ mod service_manager;
 mod session_recovery;
 #[path = "cli/settings_args.rs"]
 mod settings_args;
+#[path = "cli/shared_headless.rs"]
+mod shared_headless;
 #[cfg(test)]
 #[path = "../tests/unit/cli/tests/wasi_cli.rs"]
 mod wasi_cli_tests;
@@ -613,6 +629,26 @@ async fn run_service(
         settings
     };
     let sdk_mode = sdk.is_some();
+    let mut bind = bind;
+    if resident_mode || managed_service {
+        let status = codeagent_plugin_updates_and_operations::shared_host::status(&data_dir)?;
+        if !status.control.desired_running {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "shared host explicitly stopped; use host start",
+            ));
+        }
+        if let Some(expected) = status.control.endpoint {
+            if bind.port() == 0 {
+                bind = expected;
+            } else if bind != expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "shared host endpoint conflicts with durable control",
+                ));
+            }
+        }
+    }
     if resident_mode && (!bind.ip().is_loopback() || managed_service || sdk_mode) {
         return Err(io::Error::other("invalid resident listener mode"));
     }
@@ -866,11 +902,10 @@ async fn run_service(
     if let Some(feature_flags) = feature_flags {
         assembly = assembly.with_feature_flag_factory(feature_flags);
     }
-    let mut service = AssemblyRequest::new(&data_dir, bind, bearer.as_str())
+    let request = AssemblyRequest::new(&data_dir, bind, bearer.as_str())
         .with_profile(profile.clone())
-        .with_assembly(assembly)
-        .open(prepare_runtime, prepare)
-        .await?;
+        .with_assembly(assembly);
+    let mut service = Box::pin(request.open(prepare_runtime, prepare)).await?;
     if let Some(key) = checkpoint_key {
         service = service.with_checkpoint_key(key);
     }
@@ -887,13 +922,17 @@ async fn run_service(
     for launcher in launchers {
         service = service.with_launcher_credential_renewal(move || launcher.publish_initial());
     }
-    let mut resident_stop = None;
-    if resident_mode || (managed_service && service.device_credentials().is_some()) {
-        let (next, signal) = resident::publish(service, &data_dir, managed_service)?;
-        service = next;
-        resident_stop = signal;
-    }
+    let (mut service, resident_stop, publication) =
+        if resident_mode || (managed_service && service.device_credentials().is_some()) {
+            resident::prepare(service, &data_dir, managed_service)?
+        } else {
+            (service, None, None)
+        };
+    let (abort_start, failed_start) = tokio::sync::oneshot::channel();
     let stop = async move {
+        let stop = async move {
+            tokio::select! { _ = failed_start => {}, () = stop => {} }
+        };
         match resident_stop {
             Some(signal) => tokio::select! {()=signal.wait()=>{},()=stop=>{}},
             None => stop.await,
@@ -909,8 +948,7 @@ async fn run_service(
             let (halt, halted) = tokio::sync::oneshot::channel();
             let sessions = service.session_service()?;
             let context = service.cordis_context();
-            let address = service.local_addr()?;
-            tokio::spawn(headless::drive(sessions, context, address, hook, halt));
+            tokio::spawn(headless::drive(sessions, context, hook, halt));
             Some(halted)
         }
         None => None,
@@ -948,7 +986,21 @@ async fn run_service(
         drop(notify_terminal);
     };
     observability.ready();
-    service.drive_cli(custom_models, provider, stop).await
+    let mut serve = Box::pin(service.drive_cli(custom_models, provider, stop));
+    if let Some(publication) = publication {
+        tokio::select! {
+            biased;
+            result = &mut serve => return result,
+            ready = publication.after_ready() => if let Err(error) = ready {
+                let _ = abort_start.send(());
+                serve.await?;
+                return Err(error);
+            }
+        }
+    }
+    let result = serve.await;
+    drop(abort_start);
+    result
 }
 
 /// Dispatch default product commands and service arguments on the caller's runtime.
@@ -961,6 +1013,12 @@ pub async fn dispatch(
     version: &str,
 ) -> io::Result<u8> {
     let args = extract_inspector(args.into_iter().collect())?;
+    if let Some(args) = host_command::arguments(&args) {
+        let args = args.to_vec();
+        return tokio::task::spawn_blocking(move || host_command::run(&args))
+            .await
+            .map_err(io::Error::other)?;
+    }
     if let Some(code) = prepare_update_task(&args) {
         return Ok(code);
     }

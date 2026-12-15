@@ -5,8 +5,9 @@ pub mod plugin;
 pub mod v2;
 
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
-pub use plugin::{Activation, AgentRuntimePlugin};
+pub use plugin::{Activation, AgentRuntimePlugin, RecoveryPlugin};
 pub use v2::loop_runtime::{DefaultLoopFactory, LOG_TARGET};
+pub use v2::runtime::recovery::{DeviceAdmission, device_admission, with_device_admission};
 pub use v2::runtime::{AgentHandle, AgentRuntime, AgentRuntimeController};
 pub use v2::{QueueConsumed, QueueConsumedEvent, QueueSnapshot, QueueSnapshotEvent, QueuedInput};
 pub mod dispatch_supervisor;

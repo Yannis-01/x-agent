@@ -504,6 +504,44 @@ async fn run_input_with_listeners<T: Clone>(
     (recorded, report)
 }
 
+#[tokio::test]
+async fn display_hook_is_awaited_before_each_delta_without_rewriting_the_source() {
+    use agent_runtime_contracts::services::execution_and_scheduling::events::MessageDisplayWaterfall;
+
+    let (chunks, report) = run_with_listeners(text_stream, |ctx| {
+        ctx.on(Listener::<MessageDisplayWaterfall>::around(
+            |_, input, _| {
+                Box::pin(async move {
+                    tokio::task::yield_now().await;
+                    Ok(Some(input.delta.to_uppercase()))
+                })
+            },
+        ))
+        .unwrap();
+        let chunks = Arc::new(Mutex::new(Vec::new()));
+        let sink = chunks.clone();
+        ctx.on(Listener::<LlmChunkReceivedEvent>::sync(move |_, event| {
+            let chunk = event.properties;
+            sink.lock()
+                .unwrap()
+                .push((chunk.chunk, chunk.display_delta));
+            Ok(())
+        }))
+        .unwrap();
+        chunks
+    })
+    .await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(
+        chunks,
+        [
+            ("hello ".to_owned(), Some("HELLO ".to_owned())),
+            ("world".to_owned(), Some("WORLD".to_owned())),
+        ]
+    );
+}
+
 /// 正文块：开始时发一条文字为空的完整状态，每个增量各发一个小块事件，完成时发带完整文字的
 /// 完整状态。
 #[tokio::test]

@@ -79,6 +79,7 @@ impl Session {
         let context = entry.context.clone();
         let generation = entry.generation;
         let session_id = context.session_id.clone();
+        let _opening = self.inner.archive_gate.opening(&session_id)?;
         // ④ 同步登记：ID 已登记则拒绝，不登记半初始化条目。
         if self.register(entry)?.is_some() {
             return Err(already_registered());
@@ -323,6 +324,7 @@ impl Session {
         cwd: Option<PathBuf>,
         parent_session_id: Option<&SessionId>,
     ) -> Result<SessionHandle, SessionError> {
+        let _opening = self.inner.archive_gate.opening(session_id)?;
         // ① 已登记：幂等返回其句柄，不重发事件，忽略 cwd 覆写。已标记 `disposed` 的条目正在
         //    销毁、即将从注册表移除，不交出它的句柄：按未登记（NotFound）处理。
         if let Some(handle) = self.registered_live_handle(session_id)? {

@@ -131,5 +131,8 @@ fn attachment_budget(context_window: u64) -> u64 {
 
 /// 附件消息去重键：提供方类型加元数据的文本表示；元数据相同的两条附件消息视为重复。
 fn dedupe_key(attachment: &AttachmentMessage) -> String {
+    if attachment.subtype == attachment_subtype::STEER && !attachment.head.id.0.is_empty() {
+        return format!("steer-submission|{}", attachment.head.id.0);
+    }
     format!("{}|{}", attachment.subtype, attachment.content)
 }

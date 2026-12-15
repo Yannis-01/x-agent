@@ -117,7 +117,16 @@ enum RouteSource<'a> {
     },
 }
 
+/// A dedicated host can bind one fixed model without a selection store.
+/// Losing a dynamic selector must never turn into a global default.
+#[derive(Clone, Copy)]
+pub(crate) enum SessionDefault {
+    RequireSelection,
+    FixedCatalog,
+}
+
 struct CatalogScope<'a> {
+    session_default: SessionDefault,
     catalog: &'a LlmRuntime,
     selector: Option<CatalogSelector<'a>>,
     routes: Option<&'a ModelRouteScope>,
@@ -154,7 +163,15 @@ impl<'a> ScopedModelRuntime<'a> {
         context: CallContext,
         codecs: CodecRegistry,
     ) -> Self {
-        Self::for_catalog_with_session_models(catalog, selector, routes, context, codecs, None)
+        Self::for_catalog_with_session_models(
+            catalog,
+            selector,
+            routes,
+            context,
+            codecs,
+            None,
+            SessionDefault::RequireSelection,
+        )
     }
 
     pub(crate) fn for_catalog_with_session_models(
@@ -164,10 +181,12 @@ impl<'a> ScopedModelRuntime<'a> {
         context: CallContext,
         codecs: CodecRegistry,
         session_models: Option<&'a ServiceRef<TranscriptModelSelector>>,
+        session_default: SessionDefault,
     ) -> Self {
         Self {
             request_log: None,
             source: RouteSource::Catalog(CatalogScope {
+                session_default,
                 catalog,
                 selector: selector.map(CatalogSelector::Borrowed),
                 routes,
@@ -318,8 +337,17 @@ impl CatalogScope<'_> {
                     None => selector.initial_model(admission),
                 })
                 .map_err(|_| MODEL_UNAVAILABLE)?,
-            (None, Some(_)) => return Err(MODEL_UNAVAILABLE),
-            (None, None) => self
+            (None, Some(_))
+                if !matches!(self.session_default, SessionDefault::FixedCatalog)
+                    || target.route.is_some()
+                    || !matches!(
+                        SessionModelFallback::for_call(context),
+                        Some(SessionModelFallback::Initial)
+                    ) =>
+            {
+                return Err(MODEL_UNAVAILABLE);
+            }
+            (None, _) => self
                 .routes
                 .map_or_else(
                     || self.catalog.effective_default(),

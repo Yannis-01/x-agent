@@ -2,7 +2,7 @@
 
 use super::{CliHost, invalid};
 use codeagent_plugin_updates_and_operations::service_manager::resident::{
-    self as plugin, ResidentRequest,
+    self as plugin, ResidentAction, ResidentRequest,
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -49,8 +49,13 @@ pub(in super::super) fn run(
     }
     plugin::run(
         ResidentRequest {
-            ensure,
-            stopping,
+            action: if stopping {
+                ResidentAction::StopUnmanaged
+            } else if ensure {
+                ResidentAction::Connect
+            } else {
+                ResidentAction::Refresh
+            },
             directory: &dir,
             timeout: startup_timeout,
         },
@@ -59,19 +64,42 @@ pub(in super::super) fn run(
     )
 }
 
-/// Uses the same locking, ownership checks and discovery as the SDK helper.
-pub(in super::super) fn connect(dir: &Path) -> io::Result<Connection> {
+pub(in super::super) use plugin::is_managed;
+
+fn request(dir: &Path, action: ResidentAction<'_>) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
     let mut bytes = zeroize::Zeroizing::new(Vec::new());
     plugin::run(
         ResidentRequest {
-            ensure: true,
-            stopping: false,
+            action,
             directory: dir,
             timeout: Duration::from_secs(30),
         },
         &mut *bytes,
         &CliHost,
     )?;
+    Ok(bytes)
+}
+
+/// Only a fresh user gesture may consume an existing stop. Capture the revision
+/// before waiting for the lifecycle lock so a newer stop always wins.
+pub(in super::super) enum Open {
+    Automatic,
+    Interactive,
+}
+
+pub(in super::super) fn connect(dir: &Path, source: Open) -> io::Result<Connection> {
+    let resume = match source {
+        Open::Automatic => ResidentAction::Connect,
+        Open::Interactive => {
+            let current = codeagent_plugin_updates_and_operations::shared_host::status(dir)?;
+            if current.control.desired_running {
+                ResidentAction::Connect
+            } else {
+                ResidentAction::OpenStopped(current.revision)
+            }
+        }
+    };
+    let bytes = request(dir, resume)?;
     #[derive(serde::Deserialize)]
     #[serde(untagged)]
     enum Reply {
@@ -102,8 +130,44 @@ impl Drop for Connection {
     }
 }
 
+pub(in super::super) fn manage(
+    dir: &Path,
+    start: bool,
+    expected: Option<u64>,
+    expected_boot: Option<&str>,
+) -> io::Result<()> {
+    let action = if start {
+        ResidentAction::Start(expected)
+    } else {
+        ResidentAction::Stop {
+            expected,
+            expected_boot,
+        }
+    };
+    let reply = request(dir, action)?;
+    if start {
+        let response: serde_json::Value = serde_json::from_slice(&reply)?;
+        if response.get("protocol").and_then(|value| value.as_u64()) != Some(1) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "shared host did not become ready",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(in super::super) fn restart(dir: &Path, expected: Option<u64>) -> io::Result<()> {
+    let output = request(dir, ResidentAction::Restart(expected))?;
+    let reply: serde_json::Value = serde_json::from_slice(&output)?;
+    if reply["protocol"] != 1 {
+        return Err(io::Error::other("restarted host did not become ready"));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
-fn stdout_pipe() -> io::Result<bool> {
+pub(in super::super) fn stdout_pipe() -> io::Result<bool> {
     use std::os::{fd::AsFd, unix::fs::FileTypeExt};
     Ok(
         std::fs::File::from(io::stdout().as_fd().try_clone_to_owned()?)
@@ -114,7 +178,7 @@ fn stdout_pipe() -> io::Result<bool> {
 }
 
 #[cfg(windows)]
-fn stdout_pipe() -> io::Result<bool> {
+pub(in super::super) fn stdout_pipe() -> io::Result<bool> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
     // SAFETY: stdout retains ownership of the handle for the duration of this call.

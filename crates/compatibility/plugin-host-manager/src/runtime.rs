@@ -68,7 +68,11 @@ impl SidecarPolicy {
     }
 }
 
+/// 宿主在每次跨会话边界时核验插件与会话的当前授权。
+pub type SessionFilter = dyn Fn(&str, &str) -> bool + Send + Sync;
+
 struct RuntimeShared {
+    sessions: Option<Arc<SessionFilter>>,
     policy: SidecarPolicy,
     transport: Arc<dyn SidecarTransport>,
     state: RwLock<SidecarState>,
@@ -111,6 +115,43 @@ struct RuntimeShared {
 }
 
 impl RuntimeShared {
+    fn allows(&self, plugin: &str, session: &str) -> bool {
+        self.sessions
+            .as_ref()
+            .is_none_or(|check| !session.is_empty() && session != "*" && check(plugin, session))
+    }
+
+    fn allows_event(&self, plugin: &str, event: &EventNotify) -> bool {
+        self.sessions.is_none()
+            || event
+                .payload
+                .as_ref()
+                .and_then(|payload| payload.get("sessionID")?.as_str())
+                .is_some_and(|session| self.allows(plugin, session))
+    }
+
+    fn allows_call(&self, call: &ServiceCall) -> bool {
+        let session = &call.ctx.session_id;
+        self.sessions.is_none()
+            || (self.allows(&call.plugin_id, session)
+                && ["sessionID", "sessionId"].iter().all(|field| {
+                    call.args
+                        .get(*field)
+                        .is_none_or(|value| value.as_str() == Some(session.as_str()))
+                }))
+    }
+
+    fn allows_registered(&self, requests: &[PluginLoadRequest], session: &str) -> bool {
+        self.sessions.is_none()
+            || requests.iter().any(|request| {
+                self.allows(&request.plugin_id, session)
+                    && request
+                        .grants
+                        .iter()
+                        .any(|grant| grant.session_ids.iter().any(|id| id == session))
+            })
+    }
+
     async fn take_pending(&self, id: u64) -> Option<oneshot::Sender<JsonRpcFrame>> {
         self.pending.lock().await.remove(&id)
     }
@@ -204,7 +245,17 @@ impl Clone for SidecarBridge {
 impl SidecarBridge {
     /// 建好桥但不拉起单元；第一次需要单元的调用（或 [`Self::ensure_ready`]）时拉起。
     pub fn new(policy: SidecarPolicy, transport: Arc<dyn SidecarTransport>) -> Self {
+        Self::new_scoped(policy, transport, None)
+    }
+
+    /// 登记宿主的会话过滤器，按需拉起与重启都沿用它。
+    pub fn new_scoped(
+        policy: SidecarPolicy,
+        transport: Arc<dyn SidecarTransport>,
+        sessions: Option<Arc<SessionFilter>>,
+    ) -> Self {
         let shared = Arc::new(RuntimeShared {
+            sessions,
             state: RwLock::new(SidecarState::Stopped),
             registry: Mutex::new(PluginRegistry::default()),
             declared_hooks: std::sync::RwLock::new(HashMap::new()),
@@ -237,6 +288,10 @@ impl SidecarBridge {
         });
         spawn_idle_watcher(&shared);
         SidecarBridge { shared }
+    }
+
+    pub fn is_session_scoped(&self) -> bool {
+        self.shared.sessions.is_some()
     }
 
     /// 建好桥并立即拉起单元、完成握手。
@@ -300,19 +355,44 @@ impl SidecarBridge {
         }
     }
 
-    /// 标记一个会话已打开；有打开的会话时单元不空闲退出。
-    pub async fn session_opened(&self, session_id: &str) {
+    /// 只为有权使用插件的会话拉起和保留单元。
+    pub async fn session_opened(&self, session_id: &str) -> bool {
+        if self.is_session_scoped()
+            && !self
+                .shared
+                .allows_registered(&self.shared.load_requests.lock().await, session_id)
+        {
+            return false;
+        }
         self.shared
             .open_sessions
             .lock()
             .await
             .insert(session_id.to_owned());
+        true
     }
 
     /// 标记一个会话已关闭，空闲计时从此刻起算。
     pub async fn session_closed(&self, session_id: &str) {
-        self.shared.open_sessions.lock().await.remove(session_id);
-        self.shared.touch().await;
+        if self.shared.open_sessions.lock().await.remove(session_id) {
+            self.shared.touch().await;
+        }
+    }
+
+    /// 登记的授权是上限。每次拉起时取交集，已撤销全部授权的插件跳过装载。
+    fn filter_load_request(&self, request: &mut PluginLoadRequest) -> bool {
+        if !self.is_session_scoped() {
+            return true;
+        }
+        for grant in &mut request.grants {
+            grant
+                .session_ids
+                .retain(|id| self.shared.allows(&request.plugin_id, id));
+        }
+        request
+            .grants
+            .iter()
+            .any(|grant| !grant.session_ids.is_empty())
     }
 
     async fn cold_start(&self) -> Result<Vec<(String, SidecarError)>, SidecarError> {
@@ -325,7 +405,10 @@ impl SidecarBridge {
         self.initialize().await?;
         let requests = self.shared.load_requests.lock().await.clone();
         let mut failures = Vec::new();
-        for request in requests {
+        for mut request in requests {
+            if !self.filter_load_request(&mut request) {
+                continue;
+            }
             match self.load_now(&request).await {
                 Ok(_) => self.restore_event_cursor(&request.plugin_id).await,
                 Err(error) => failures.push((request.plugin_id.clone(), error)),
@@ -376,6 +459,14 @@ impl SidecarBridge {
     }
 
     async fn idle_now(&self) -> bool {
+        if self.is_session_scoped() {
+            let requests = self.shared.load_requests.lock().await;
+            self.shared
+                .open_sessions
+                .lock()
+                .await
+                .retain(|session| self.shared.allows_registered(&requests, session));
+        }
         self.shared.active_requests.load(Ordering::SeqCst) == 0
             && self.shared.pending.lock().await.is_empty()
             && self.shared.service_pending.lock().await.is_empty()
@@ -415,6 +506,19 @@ impl SidecarBridge {
     }
 
     fn check_entry(&self, request: &PluginLoadRequest) -> Result<(), SidecarError> {
+        if self.is_session_scoped() {
+            let mut sessions = request
+                .grants
+                .iter()
+                .flat_map(|grant| &grant.session_ids)
+                .peekable();
+            if sessions.peek().is_none()
+                || sessions.any(|id| !self.shared.allows(&request.plugin_id, id))
+            {
+                return Err(SidecarError::kind(SidecarErrorKind::InvalidRequest)
+                    .with_detail("unscoped extension grant"));
+            }
+        }
         if !self.shared.policy.allowed_entries.is_empty()
             && !self
                 .shared
@@ -453,6 +557,10 @@ impl SidecarBridge {
     }
 
     pub async fn tools(&self) -> Vec<crate::protocol::PluginTool> {
+        // 工具目录在进程内共享，不发布会话私有工具。
+        if self.is_session_scoped() {
+            return Vec::new();
+        }
         let registry = self.shared.registry.lock().await;
         registry
             .sorted()
@@ -484,6 +592,7 @@ impl SidecarBridge {
         &self,
         request: &PluginLoadRequest,
     ) -> Result<PluginLoadResponse, SidecarError> {
+        self.check_entry(request)?;
         let response: PluginLoadResponse = self
             .request_now(
                 METHOD_PLUGIN_LOAD,
@@ -505,6 +614,7 @@ impl SidecarBridge {
         let params = PluginUnloadRequest {
             plugin_id: plugin_id.to_owned(),
         };
+        let _active = self.begin_request().await?;
         let _: Value = self
             .request(
                 METHOD_PLUGIN_UNLOAD,
@@ -532,13 +642,17 @@ impl SidecarBridge {
 
     /// 有没有已登记的插件声明了这个事件与阶段的 hook。只读内存里的清单，不拉起单元。
     pub fn listens(&self, event: &str, phase: HookPhase) -> bool {
+        self.listens_for_session(event, phase, "")
+    }
+
+    pub fn listens_for_session(&self, event: &str, phase: HookPhase, session_id: &str) -> bool {
         self.shared.declared_hooks.read().is_ok_and(|declared| {
-            declared
-                .values()
-                .flatten()
-                .any(|(declared_event, declared_phase)| {
-                    declared_event == event && *declared_phase == phase
-                })
+            declared.iter().any(|(plugin, hooks)| {
+                self.shared.allows(plugin, session_id)
+                    && hooks.iter().any(|(declared_event, declared_phase)| {
+                        declared_event == event && *declared_phase == phase
+                    })
+            })
         })
     }
 
@@ -546,31 +660,81 @@ impl SidecarBridge {
         &self,
         mut request: HookInvokeRequest,
     ) -> Result<HookInvokeResponse, SidecarError> {
+        if self.is_session_scoped()
+            && !request
+                .batch
+                .iter()
+                .any(|id| self.shared.allows(id, &request.ctx.session_id))
+        {
+            return Ok(HookInvokeResponse {
+                plugins: Vec::new(),
+            });
+        }
+        let _active = self.begin_request().await?;
+        if self.is_session_scoped() {
+            // 拉起期间插件可能加载失败或被撤权，不能把空批次交给单元广播。
+            let registry = self.shared.registry.lock().await;
+            request.batch.retain(|id| {
+                registry.contains(id) && self.shared.allows(id, &request.ctx.session_id)
+            });
+            if request.batch.is_empty() {
+                return Ok(HookInvokeResponse {
+                    plugins: Vec::new(),
+                });
+            }
+        }
         if request.call_id.is_empty() {
             request.call_id = format!("hook-{}", self.next_request_id().await);
         }
         let timeout = Duration::from_millis(request.budget_ms.max(1));
-        self.request(
-            METHOD_HOOK_INVOKE,
-            &request,
-            timeout,
-            Some((request.call_id.clone(), AbortScope::Hook)),
-        )
-        .await
+        let mut response: HookInvokeResponse = self
+            .request(
+                METHOD_HOOK_INVOKE,
+                &request,
+                timeout,
+                Some((request.call_id.clone(), AbortScope::Hook)),
+            )
+            .await?;
+        if self.is_session_scoped() {
+            response.plugins.retain(|outcome| {
+                request.batch.contains(&outcome.plugin_id)
+                    && self
+                        .shared
+                        .allows(&outcome.plugin_id, &request.ctx.session_id)
+            });
+        }
+        Ok(response)
     }
 
     pub async fn execute_tool(
         &self,
         request: ToolExecuteRequest,
     ) -> Result<ToolExecuteResponse, SidecarError> {
+        let check_session = || {
+            if self
+                .shared
+                .allows(&request.plugin_id, &request.context.session_id)
+            {
+                Ok(())
+            } else {
+                Err(SidecarError::kind(SidecarErrorKind::InvalidRequest)
+                    .with_detail("extension outside session scope"))
+            }
+        };
+        check_session()?;
+        let _active = self.begin_request().await?;
+        check_session()?;
         let timeout = Duration::from_millis(request.budget_ms.max(1));
-        self.request(
-            METHOD_TOOL_EXECUTE,
-            &request,
-            timeout,
-            Some((request.context.call_id.clone(), AbortScope::Tool)),
-        )
-        .await
+        let response = self
+            .request(
+                METHOD_TOOL_EXECUTE,
+                &request,
+                timeout,
+                Some((request.context.call_id.clone(), AbortScope::Tool)),
+            )
+            .await?;
+        check_session()?;
+        Ok(response)
     }
 
     /// 投递旁听事件，事件标识由桥统一分配。单元不在线时只进缓冲，不为事件拉起单元；单元下次拉起后补投。
@@ -581,11 +745,33 @@ impl SidecarBridge {
         }
         // 与补投共用缓冲锁：判在线、写出与入缓冲之间，单元不会从补投切到在线。
         let mut buffer = self.shared.event_buffer.lock().await;
+        let online = self.shared.is_ready().await;
+        if self.is_session_scoped() {
+            // 离线时尚无清单，只缓冲此刻已登记且获授权的目标。补投时再次核验。
+            let mut targets = if online {
+                self.shared.registry.lock().await.plugin_ids()
+            } else {
+                self.shared
+                    .load_requests
+                    .lock()
+                    .await
+                    .iter()
+                    .map(|r| r.plugin_id.clone())
+                    .collect()
+            };
+            targets.retain(|id| {
+                event.plugin_ids.as_ref().is_none_or(|ids| ids.contains(id))
+                    && self.shared.allows_event(id, &event)
+            });
+            if targets.is_empty() {
+                return Ok(());
+            }
+            event.plugin_ids = Some(targets);
+        }
         let sequence = self.shared.event_sequence.fetch_add(1, Ordering::AcqRel) + 1;
         event.id = format!("e{}.{sequence}", self.shared.event_epoch);
         event.replayed = false;
         event.truncated = truncate_oversized_fields(&mut event.payload);
-        let online = self.shared.is_ready().await;
         if event.truncated && online {
             let all_plugins = self.shared.registry.lock().await.plugin_ids();
             let targets = event.plugin_ids.clone().unwrap_or(all_plugins);
@@ -613,10 +799,15 @@ impl SidecarBridge {
         if buffer.len() == MAX_EVENT_BUFFER {
             let dropped = buffer.pop_front();
             *self.shared.last_event_id.lock().await = Some(event.id.clone());
-            if let Some(dropped) = dropped {
+            if let Some(dropped) = dropped
+                && online
+            {
                 let all_plugins = self.shared.registry.lock().await.plugin_ids();
-                let targets = dropped.plugin_ids.unwrap_or(all_plugins);
+                let targets = dropped.plugin_ids.clone().unwrap_or(all_plugins);
                 for plugin_id in targets {
+                    if !self.shared.allows_event(&plugin_id, &dropped) {
+                        continue;
+                    }
                     let _ = self
                         .shared
                         .send_notification(
@@ -638,7 +829,8 @@ impl SidecarBridge {
     }
 
     pub async fn notify_truncated(&self, notification: EventTruncated) -> Result<(), SidecarError> {
-        if !self.shared.is_ready().await {
+        // 单独的游标不携带可信的会话标识。
+        if self.is_session_scoped() || !self.shared.is_ready().await {
             return Ok(());
         }
         self.shared
@@ -727,6 +919,7 @@ impl SidecarBridge {
 
     pub async fn restart(&self, _reason: RestartReason) -> Result<(), SidecarError> {
         let _guard = self.shared.start_lock.lock().await;
+        *self.shared.state.write().await = SidecarState::Restarting;
         self.retire_reader().await;
         self.shared.transport.shutdown().await?;
         self.shared
@@ -801,21 +994,11 @@ impl SidecarBridge {
         self.spawn_reader().await;
         self.initialize().await?;
         let requests = self.shared.load_requests.lock().await.clone();
-        for request in requests {
-            let response: PluginLoadResponse = self
-                .request_now(
-                    METHOD_PLUGIN_LOAD,
-                    &request,
-                    self.shared.policy.request_timeout,
-                    None,
-                )
-                .await?;
-            if response.plugin_id != request.plugin_id {
-                return Err(SidecarError::kind(SidecarErrorKind::InvalidRequest)
-                    .with_detail("plugin id mismatch"));
+        for mut request in requests {
+            if !self.filter_load_request(&mut request) {
+                continue;
             }
-            self.grant_after_manifest(&request.plugin_id, &request.grants)
-                .await?;
+            self.load_now(&request).await?;
             self.restore_event_cursor(&request.plugin_id).await;
         }
         self.replay_events().await;
@@ -830,13 +1013,17 @@ impl SidecarBridge {
         let events: Vec<EventNotify> = buffer.iter().cloned().collect();
         let mut outstanding = VecDeque::new();
         for (index, event) in events.iter().enumerate() {
-            let targets = self.replay_targets(event).await;
+            let mut targets = self.replay_targets(event).await;
             if targets.is_empty() {
                 continue;
             }
             if !self.wait_replay_window(&mut outstanding).await {
                 self.truncate_replay(&events[index..]).await;
                 break;
+            }
+            targets.retain(|id| self.shared.allows_event(id, event));
+            if targets.is_empty() {
+                continue;
             }
             outstanding.push_back((event.id.clone(), targets.clone()));
             let mut replayed = event.clone();
@@ -861,9 +1048,10 @@ impl SidecarBridge {
         candidates
             .into_iter()
             .filter(|plugin_id| {
-                registry
-                    .get(plugin_id)
-                    .is_some_and(|plugin| replay_after_cursor(&event.id, &plugin.event_cursor))
+                self.shared.allows_event(plugin_id, event)
+                    && registry
+                        .get(plugin_id)
+                        .is_some_and(|plugin| replay_after_cursor(&event.id, &plugin.event_cursor))
             })
             .collect()
     }
@@ -983,7 +1171,13 @@ impl SidecarBridge {
         id
     }
 
-    /// 需要单元的请求：单元不在线时先拉起。
+    /// 占用空闲计数后拉起单元，调用者在握手结束后核验会话权限。
+    async fn begin_request(&self) -> Result<ActiveRequest, SidecarError> {
+        let active = ActiveRequest::enter(&self.shared);
+        self.ensure_ready().await?;
+        Ok(active)
+    }
+
     async fn request<TRequest: serde::Serialize, TResult: serde::de::DeserializeOwned>(
         &self,
         method: &str,
@@ -991,15 +1185,9 @@ impl SidecarBridge {
         request_timeout: Duration,
         call_id: Option<(String, AbortScope)>,
     ) -> Result<TResult, SidecarError> {
-        // 调用方丢弃这个 future（截止或取消）时计数也随守卫归还，空闲退出不被卡住。
-        let _active = ActiveRequest::enter(&self.shared);
-        let result = match self.ensure_ready().await {
-            Ok(_) => {
-                self.request_now(method, params, request_timeout, call_id)
-                    .await
-            }
-            Err(error) => Err(error),
-        };
+        let result = self
+            .request_now(method, params, request_timeout, call_id)
+            .await;
         self.shared.touch().await;
         result
     }
@@ -1427,7 +1615,18 @@ async fn handle_service_call(shared: Arc<RuntimeShared>, call: ServiceCall, gene
         .await;
         return;
     };
-    if let Err(error) = validate_grant(&call, &grants) {
+    let verify_scope = || {
+        if shared.allows_call(&call) {
+            Ok(())
+        } else {
+            Err(ServiceErrorBody {
+                code: "session.out_of_scope".into(),
+                message: "extension outside session scope".into(),
+                detail: None,
+            })
+        }
+    };
+    if let Err(error) = verify_scope().and_then(|()| validate_grant(&call, &grants)) {
         shared.service_pending.lock().await.remove(&key);
         shared.service_call_ids.lock().await.remove(&index);
         send_service_result_for(
@@ -1455,6 +1654,11 @@ async fn handle_service_call(shared: Arc<RuntimeShared>, call: ServiceCall, gene
         .await;
         return;
     };
+    if shared.generation.load(Ordering::Acquire) != generation {
+        shared.service_pending.lock().await.remove(&key);
+        shared.service_call_ids.lock().await.remove(&index);
+        return;
+    }
     let call_result = timeout(shared.policy.request_timeout, router.call(call.clone())).await;
     if shared.service_pending.lock().await.remove(&key).is_none() {
         shared.service_call_ids.lock().await.remove(&index);
@@ -1462,7 +1666,7 @@ async fn handle_service_call(shared: Arc<RuntimeShared>, call: ServiceCall, gene
     }
     shared.service_call_ids.lock().await.remove(&index);
     let result = match call_result {
-        Ok(result) => result,
+        Ok(result) => verify_scope().and(result),
         Err(_) => Err(ServiceErrorBody {
             code: "frame.stale".to_owned(),
             message: "SDK service call timed out".to_owned(),

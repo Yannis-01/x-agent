@@ -34,7 +34,7 @@ async fn maintenance_recovery_serves_without_permission_business_dependencies() 
             .session_exists("maintenance-session")
             .unwrap()
     );
-    service.bind_resident_sdk_device("maintenance-test-device".into());
+    service.bind_resident_sdk_device("maintenance-test-device".into(), |_| Ok(()));
     let context = service.runtime.context();
     let address = service.local_addr().unwrap();
     let (stop, stopping) = tokio::sync::oneshot::channel();

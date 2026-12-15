@@ -18,6 +18,7 @@ pub use task_jobs_contracts::{
 
 /// 插件配置：注册表参数、输出根目录与事件出口。
 pub struct TaskJobsPluginConfig {
+    pub activity: super::registry::JobActivity,
     /// 后台能力总开关。
     pub enabled: bool,
     pub max_running_per_session: usize,
@@ -74,6 +75,7 @@ impl Plugin for TaskJobsPlugin {
             config.registry_config(),
             config.events.clone(),
         ));
+        config.activity.bind(&registry);
         let retired = registry.clone();
         context
             .defer("task-jobs", move || async move {

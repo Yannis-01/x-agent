@@ -12,6 +12,7 @@ use tokio::sync::{oneshot, watch};
 
 /// 一个登记在册的任务。
 pub struct JobRecord {
+    pub(super) lease: Mutex<Option<Arc<super::registry::JobLease>>>,
     id: JobId,
     spec: JobSpec,
     pub(super) status: Mutex<JobStatus>,
@@ -56,12 +57,14 @@ impl JobRecord {
         status: JobStatus,
         output: Option<super::output::OutputFile>,
         done: oneshot::Sender<()>,
+        lease: Option<Arc<super::registry::JobLease>>,
     ) -> Self {
         let (status_tx, _) = watch::channel(status);
         Self {
             id,
             spec,
             status: Mutex::new(status),
+            lease: Mutex::new(lease),
             status_waiters: status_tx,
             process: Mutex::new(None),
             output: Mutex::new(output),

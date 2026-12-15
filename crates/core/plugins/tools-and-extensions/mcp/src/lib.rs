@@ -17,6 +17,7 @@ mod events;
 mod http;
 mod plugin;
 mod registry;
+pub use registry::receipts;
 mod reload;
 mod stdio_launcher;
 mod store;
@@ -41,6 +42,7 @@ pub struct McpConfig {
     /// 用户级和项目本地服务器所在的全局状态文件。为空时是用户主目录下的 `.cac.json`。
     /// 它只用于向接口报告配置文件的位置；读写由配置插件完成。
     global_store: Option<PathBuf>,
+    receipts: Option<Arc<dyn receipts::ReceiptJournal>>,
 }
 
 impl McpConfig {
@@ -52,7 +54,15 @@ impl McpConfig {
             launcher,
             tool_scope: ToolAuthority::new().root_scope(),
             global_store: None,
+            receipts: None,
         }
+    }
+
+    /// Bind the host journal for negotiated operation receipts.
+    #[must_use]
+    pub fn with_receipts(mut self, journal: Arc<dyn receipts::ReceiptJournal>) -> Self {
+        self.receipts = Some(journal);
+        self
     }
 
     /// 改用宿主签发的工具作用域。

@@ -43,6 +43,7 @@ use tool_execution_contracts::{
     ToolRegistryChangedEvent, ToolRegistryChangedNotice, ToolResultEvent, ToolResultNotice,
     ToolRunningEvent, ToolRunningNotice,
 };
+mod approval;
 pub(crate) mod execution;
 
 pub(crate) struct RuntimeEngine {
@@ -329,6 +330,7 @@ impl RuntimeEngine {
             self.registry
                 .bind_info(&call.call.name, call.context.access())
         })?;
+        approval::check_source(&info)?;
         let source = info.source.clone();
         let _ = call.info.set(Arc::new(info));
         let _ = call.observed_registration.set(Arc::new(
@@ -574,6 +576,7 @@ impl RuntimeEngine {
             PreToolDecision::Ask { .. } if failed => return Err(ToolRuntimeError::Unavailable),
             PreToolDecision::Ask { .. } => {
                 if !call.kernel_approved.load(Ordering::Acquire) {
+                    approval::bind(call, &input, &ask_reasons)?;
                     let ask_input = Arc::new(ToolAskInput::new(input.clone(), ask_reasons));
                     let resolution = call
                         .diagnostics
@@ -613,6 +616,7 @@ impl RuntimeEngine {
             PreToolDecision::Allow if failed => return Err(ToolRuntimeError::Unavailable),
             PreToolDecision::Allow => {}
         }
+        approval::require_fresh_permission()?;
         let guards = self.registry.guards_snapshot(&entry.registration)?;
         for guard in entry.definition.guards() {
             call.boundary(self)?;
@@ -726,6 +730,18 @@ impl RuntimeEngine {
                 .notice(RuntimeNotificationKind::Running, false),
         );
         call.boundary(self)?;
+        if let (Some(admit), Some(session)) = (
+            &self.host.dispatch_admission,
+            &call.context.request().session_id,
+        ) && !admit(
+            session.as_str(),
+            call.context.request().request_id.as_str(),
+            call.call.call_id.as_str(),
+            call.call.name.as_str(),
+            call.effective.get().expect("prepared arguments").as_ref(),
+        ) {
+            return Err(ToolRuntimeError::InvalidPreparation);
+        }
         let output = call
             .diagnostics
             .observe(
@@ -1458,6 +1474,7 @@ impl ToolGateway for RuntimeEngine {
         context: ToolCallContext,
     ) -> ToolPreparationFuture<'a> {
         Box::pin(async move {
+            let transfer = approval::Transfer::capture();
             let call = self.new_call(call, context)?;
             let permit = match self.require_active().and_then(|_| {
                 self.host.reserve(
@@ -1482,7 +1499,9 @@ impl ToolGateway for RuntimeEngine {
                 call.owner.clone(),
                 async move {
                     let mut ready = Some(ready);
-                    let outcome = worker_owner.work(&running_call, &mut ready).await;
+                    let outcome = transfer
+                        .run(worker_owner.work(&running_call, &mut ready))
+                        .await;
                     running_call.finish(&worker_owner, outcome).await;
                     drop(ready);
                 },

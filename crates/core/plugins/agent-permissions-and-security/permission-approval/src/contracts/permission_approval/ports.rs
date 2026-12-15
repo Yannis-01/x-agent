@@ -35,18 +35,12 @@ pub trait ManagePermissionApproval: Send + Sync {
         q: ListPendingPermissionsQuery,
     ) -> ApprovalFuture<'_, PendingPermissions>;
     /// SDK HTTP 接口 permission.reply：允许一次、始终允许或拒绝。
-    /// 返回 true 表示成功；同一个请求重复回复也返回 true。
+    /// 首次决定与同一决定的幂等重试返回 true。相反决定或变更已提交的回复返回冲突。
     /// 请求不存在返回 NotFound，请求已取消或过期返回 Gone。
     fn reply_permission(&self, command: ReplyPermission) -> ApprovalFuture<'_, bool> {
         Box::pin(async move {
-            let current = self.get_permission_ask(command.request_id.clone()).await?;
-            match current.state {
-                AskState::Cancelled | AskState::Expired => {
-                    return Err(ApprovalError::Gone(current.state));
-                }
-                AskState::Approved | AskState::Rejected => return Ok(true),
-                AskState::Pending => {}
-            }
+            // Replay and finalization must be decided in the same transaction.
+            // Reading the terminal state first would accept an opposite decision.
             let choice = command.reply.unwrap_or(ReplyChoice::Reject);
             self.reply_permission_approval(ReplyAsk {
                 request_id: command.request_id,
@@ -56,6 +50,12 @@ pub trait ManagePermissionApproval: Send + Sync {
             })
             .await
             .map(|_| true)
+            .map_err(|err| match err {
+                ApprovalError::AlreadyFinalized(
+                    state @ (AskState::Cancelled | AskState::Expired),
+                ) => ApprovalError::Gone(state),
+                other => other,
+            })
         })
     }
     /// Observe until the request and any effect are complete.

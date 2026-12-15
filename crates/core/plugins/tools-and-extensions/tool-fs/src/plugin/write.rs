@@ -61,7 +61,7 @@ impl Plugin for WritePlugin {
         let fs = context.service_snapshot::<FileSystemService>()?;
         let definition = write::definition(
             Arc::new(config.options.clone()),
-            fs,
+            fs.into(),
             config.kia.clone(),
             context.cancellation(),
             config.required_capabilities.clone(),

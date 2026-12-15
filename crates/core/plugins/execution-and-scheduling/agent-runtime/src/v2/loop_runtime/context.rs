@@ -71,6 +71,11 @@ pub(super) struct LoopInternal {
     ///
     /// 它随运行报告交出去，监听器用它从会话里定位这次 Run 的消息。
     pub(super) first_message_id: Option<String>,
+    /// The launcher grants one execution attempt through the dispatch boundary.
+    pub(super) recovery_attempt: Option<u64>,
+    pub(super) resumed_call: Option<super::tool_batch::ToolCall>,
+    pub(super) approval: Option<core_runtime_services::recovery::ApprovalBridge>,
+    pub(super) handed_off: bool,
     /// 最近一个已结算轮次的助手文字回复；该轮没有文字回复时为空。
     pub(super) last_reply: Option<String>,
 }
@@ -110,6 +115,10 @@ impl LoopContext {
                     interruption_notice_written: false,
                 },
                 first_message_id: None,
+                recovery_attempt: None,
+                resumed_call: None,
+                approval: None,
+                handed_off: false,
                 last_reply: None,
             },
             pending_notice: None,

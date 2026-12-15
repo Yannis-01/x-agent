@@ -35,6 +35,11 @@ async fn bind_access(
         launcher,
         instance_lease: access.instance_lease(),
     });
+    if let Some(device) = access.resident_device() {
+        request
+            .extensions_mut()
+            .insert(revocation_http::OnLogout(device.logout.clone()));
+    }
     next.run(request).await
 }
 

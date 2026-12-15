@@ -4,6 +4,25 @@
 
 客户端工厂需要显式传入应用 ID 和 API Key。调用方可用 `sdk_app_id()` 和 `sdk_api_key()` 读取默认值。API Key 由运行时配置提供。
 
+## 选择本机执行方式
+
+新代码通过 `connect().await?` 连接默认共享宿主。需要指定目录时，使用 `connect_with(ConnectionMode::Shared(options))` 并传入 `ResidentOptions`。显式端点使用 `ConnectionMode::Attach(ClientOptions)`，失败后不会启动其他宿主。共享与直连模式的 `close().await?` 只释放客户端。新入口在独立模式下等待私有子进程退出，保留运行目录。旧 `ServerHandle::close` 仍在后台等待子进程退出。
+
+例如，脚本用独立子进程执行，结束时等待该子进程退出。
+
+```rust
+use codeagent_sdk::{ConnectionMode, ServerOptions, connect_with};
+
+let options = ServerOptions::new(std::env::current_dir()?, config_root);
+let connection = connect_with(ConnectionMode::Standalone(options)).await?;
+let health = connection.client.global_health().await?;
+connection.close().await?;
+```
+
+上例的 `config_root` 是用户配置根路径。每次在其 `runs/sdk-*` 下创建独立目录。关闭子进程后保留数据。旧版显式启动 API 继续按调用者提供的配置目录启动，已有应用可以按需迁移。
+
+## 兼容启动入口
+
 `create_code_agent_server` 启动服务并返回 `ServerHandle`。一次完成启动和客户端创建时，v2 使用 `create_code_agent`，v1 使用 `v1::create_code_agent`。同一个服务句柄可分别调用 `client()`、`client_v1()`、`data_client()` 和 `data_client_v1()`。
 
 `ClientOptions.base_url` 接受服务根地址或对应版本的 API 前缀，例如 `http://127.0.0.1:8765` 或 `http://127.0.0.1:8765/api/v2`。地址中的查询、片段或凭据会触发配置错误。
@@ -46,7 +65,7 @@ options.directory = Some(codeagent_sdk::Directory::Fixed(workspace));
 let client = codeagent_sdk::v2::create_code_agent_client_data(options).await?;
 ```
 
-应用退出时释放客户端即可。手动停止按需宿主使用 `codeagent resident-stop --data-dir <绝对路径>`。已通过 `service-install` 注册的目录继续由系统服务管理器启动和停止，保留其部署配置。宿主重启后再次调用 `connect_or_start_resident` 获取新客户端。
+应用退出时释放客户端即可。手动停止按需宿主使用 `codeagent resident-stop --data-dir <绝对路径>`。手动停止后，自动连接会被拒绝。先对同一目录执行 `codeagent start --data-dir <绝对路径>` 解除停机意图，再重新连接。已通过 `service-install` 注册的目录继续由系统服务管理器启动和停止，保留其部署配置。宿主重启后再次调用 `connect_or_start_resident` 获取新客户端。
 
 Windows 进程级回归需在允许 breakaway 的终端执行编译后的测试程序，避免 Cargo 测试 Job 的限制，见[原生宿主验收](../../../docs/local-development.md#windows-共享宿主测试)。
 

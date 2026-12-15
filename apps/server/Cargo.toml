@@ -204,6 +204,9 @@
 [ "dev-dependencies"."codeagent-plugin-model-access" ]
 "path" = "../../crates/core/plugins/model-management/model-access"
 
+[dev-dependencies.codeagent-plugin-cac-llm]
+path = "../../crates/core/plugins/model-management/cac-llm"
+
 [ "dev-dependencies"."codeagent-plugin-runtime-diagnostics" ]
 "path" = "../../crates/core/plugins/infrastructure/runtime-diagnostics"
 

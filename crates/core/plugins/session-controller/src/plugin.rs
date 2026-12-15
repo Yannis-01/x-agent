@@ -95,6 +95,7 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             .optional::<SubagentCatalogService>()
             // 定义里的角色别名由选模服务按会话解析；缺席时别名按不可用拒绝。
             .optional::<ModelSelector>()
+            .optional::<core_runtime_services::llm::profiles::SessionProfiles>()
             .optional::<TranscriptModelWriter>()
             // 更新会话里的权限模式由权限插件切换；没有挂载时该字段按服务不可用处理。
             .optional::<SessionPermissionModeSwitchService>()
@@ -182,17 +183,18 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
         registrar.register(&ctx, agent_plugin_http::Method::POST, ABORT_PATH, {
             let generation = Arc::clone(&generation);
             move |principal: Option<axum::extract::Extension<RequestPrincipal>>,
-                  path: axum::extract::Path<String>| {
+                  path: axum::extract::Path<String>, headers: axum::http::HeaderMap| {
                 let generation = Arc::clone(&generation);
-                async move { api::abort::abort(generation.active(), principal, path).await }
+                async move { api::abort::abort(generation.active(), principal, path, headers).await }
             }
         })?;
         // 只读查询没有请求体与路径参数：鉴权后的调用者直接拿到全部实例的忙闲投影。
         registrar.register(&ctx, agent_plugin_http::Method::GET, SESSION_STATUS_PATH, {
             let generation = Arc::clone(&generation);
-            move |principal: Option<axum::extract::Extension<RequestPrincipal>>| {
+            move |principal: Option<axum::extract::Extension<RequestPrincipal>>,
+                  headers: axum::http::HeaderMap| {
                 let generation = Arc::clone(&generation);
-                async move { api::status::status(generation.active(), principal).await }
+                async move { api::status::status(generation.active(), principal, headers).await }
             }
         })?;
         // 子代理子会话列表：v1 与 v2 各注册一次，处理相同。只读查询没有请求体，

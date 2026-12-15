@@ -40,6 +40,11 @@ impl FileControl {
             poll,
         }
     }
+    pub(super) fn bound_session(&self) -> Option<&str> {
+        super::session_cwd(&self.origin)?;
+        Some(self.origin.session_id()?.as_str())
+    }
+
     pub(crate) fn signal(&self) -> &CancellationToken {
         &self.private
     }
@@ -120,7 +125,7 @@ impl FileControl {
         let decisions: Vec<KiaFileDecision> = self
             .run(kia.intercept_files(KiaFilesRequest {
                 context,
-                main_cwd: cwd.to_owned(),
+                main_cwd: super::session_cwd(&self.origin).unwrap_or(cwd).to_owned(),
                 files: vec![PathBuf::from(path)],
             }))
             .await?

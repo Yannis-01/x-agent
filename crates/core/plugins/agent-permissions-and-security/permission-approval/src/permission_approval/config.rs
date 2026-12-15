@@ -151,6 +151,8 @@ pub trait KernelApprovalBridge: Send + Sync {
 /// Dependency injection for the independent plugin.
 #[derive(Clone)]
 pub struct ApprovalConfig {
+    /// A private headless process cannot collect an interactive decision.
+    pub interactive: bool,
     /// Optional host-owned kernel approval routing.
     pub kernel_bridge: Option<Arc<dyn KernelApprovalBridge>>,
     /// Business bounds.
@@ -175,6 +177,7 @@ pub struct ApprovalConfig {
 impl Default for ApprovalConfig {
     fn default() -> Self {
         Self {
+            interactive: true,
             kernel_bridge: None,
             limits: ApprovalLimits::default(),
             clock: Arc::new(SystemClock::default()),

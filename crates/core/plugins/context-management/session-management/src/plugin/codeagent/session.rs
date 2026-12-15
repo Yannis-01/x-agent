@@ -135,6 +135,20 @@ impl Service for SessionDirectoryLookup {
 }
 
 impl SessionDirectoryLookup {
+    /// 后台写者与会话打开共用准入门。清理已开始时，调用方不能再启动作业。
+    pub fn protect_from_cleanup(&self, id: &SessionId) -> Option<Box<dyn Send + Sync>> {
+        self.0
+            .inner
+            .archive_gate
+            .opening(id)
+            .ok()
+            .map(|g| Box::new(g) as Box<dyn Send + Sync>)
+    }
+
+    pub(super) fn archive_gate(&self) -> crate::codeagent::session_gate::ArchiveGate {
+        self.0.inner.archive_gate.clone()
+    }
+
     /// 仅供同一插件包内的 worktree 生命周期使用，不执行普通 `cd` 的项目数据迁移。
     pub(crate) fn change_worktree_cwd(
         &self,

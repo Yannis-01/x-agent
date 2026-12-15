@@ -17,6 +17,7 @@ use agent_runtime_contracts::{
 use authorization_and_approval_contracts::RuntimeApprovalStore;
 use axum::http::HeaderMap;
 use codeagent_plugin_authorization_and_approval::gateway::CapabilityGateway;
+use codeagent_plugin_permission_approval::contracts::services::permission_approval::PermissionApprovalService;
 use codeagent_plugin_session_management::storage::{SqliteStore, StorageError};
 use codeagent_plugin_session_management::turn_storage::SqliteTurnAdmissionService;
 use core_contracts::{ModelRouteScope, TurnLifecycleStore};
@@ -74,10 +75,10 @@ enum PolicyBinding {
 #[derive(Clone)]
 pub struct ServerState {
     pub app: SharedState,
+    pub(crate) host: crate::service::host_activity::HostLifecycle,
     managed_app: Option<Arc<AppService>>,
     pub auth_token: Option<String>,
     pub(crate) devices: Option<DeviceCredentials>,
-    pub(crate) resident_device_id: Option<Arc<str>>,
     /// 配置后，Session 和 Turn 接纳会同步写入 SQLite。
     pub storage: Option<SqliteStore>,
     runtime_approval: Option<Arc<crate::approval::store::RuntimeApprovalService>>,
@@ -223,9 +224,9 @@ impl ServerState {
         Self {
             app: Arc::new(Mutex::new(app)),
             managed_app: None,
+            host: Default::default(),
             auth_token: None,
             devices: None,
-            resident_device_id: None,
             storage: None,
             runtime_approval: None,
             tool_runtime: None,
@@ -267,6 +268,52 @@ impl ServerState {
         let mut state = Self::with_storage(storage);
         state.app = Arc::new(Mutex::new(app));
         Ok(state)
+    }
+
+    pub(crate) fn agent_runtime(
+        &self,
+    ) -> Option<Arc<agent_runtime_contracts::services::AgentRuntimeService>> {
+        let context = self.lifecycle_context()?;
+        let reference = context
+            .get::<agent_runtime_contracts::services::AgentRuntimeService>()
+            .ok()?;
+        Some(reference.trace(context).original().clone())
+    }
+
+    pub(crate) fn session_service(
+        &self,
+    ) -> Option<Arc<context_management_contracts::session::service::SessionService>> {
+        let context = self.lifecycle_context()?;
+        let reference = context
+            .get::<context_management_contracts::session::service::SessionService>()
+            .ok()?;
+        Some(reference.trace(context).original().clone())
+    }
+
+    pub(crate) fn session_media(
+        &self,
+    ) -> Option<Arc<context_management_contracts::session::service::SessionMediaService>> {
+        let context = self.lifecycle_context()?;
+        let reference = context
+            .get::<context_management_contracts::session::service::SessionMediaService>()
+            .ok()?;
+        Some(reference.trace(context).original().clone())
+    }
+
+    pub(crate) fn permission_approval(&self) -> Option<Arc<PermissionApprovalService>> {
+        let context = self.lifecycle_context()?;
+        let reference = context.get::<PermissionApprovalService>().ok()?;
+        Some(reference.trace(context).original().clone())
+    }
+
+    pub(crate) fn ask_user_question(
+        &self,
+    ) -> Option<Arc<codeagent_plugin_tool_ask_user::AskUserQuestionService>> {
+        let context = self.lifecycle_context()?;
+        let reference = context
+            .get::<codeagent_plugin_tool_ask_user::AskUserQuestionService>()
+            .ok()?;
+        Some(reference.trace(context).original().clone())
     }
 
     /// 当前代次的任务注册表；未装配后台任务插件时返回 `None`。
@@ -734,7 +781,7 @@ impl ServerState {
         matches!(
             identity,
             RequestIdentity::Device { device_id, .. }
-                if self.resident_device_id.as_deref() == Some(device_id.as_str())
+                if self.host.resident.as_ref().is_some_and(|r| r.device_id.as_ref() == device_id.as_str())
         ) && !headers.contains_key(axum::http::header::ORIGIN)
             && !headers
                 .keys()

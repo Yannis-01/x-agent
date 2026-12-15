@@ -61,7 +61,7 @@ impl Plugin for EditPlugin {
         let fs = context.service_snapshot::<FileSystemService>()?;
         let definition = edit::definition(
             Arc::new(config.options.clone()),
-            fs,
+            fs.into(),
             config.kia.clone(),
             context.cancellation(),
             config.required_capabilities.clone(),

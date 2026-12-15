@@ -13,6 +13,7 @@ pub mod public_events;
 pub mod runtime_public_events;
 pub use lifecycle::*;
 pub mod llm;
+pub mod recovery;
 
 pub mod maintenance;
 pub use maintenance::*;

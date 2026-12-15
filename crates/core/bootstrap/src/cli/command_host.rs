@@ -84,6 +84,9 @@ use crate::{
     service::builtin_runtime::BuiltinRuntime,
 };
 
+#[path = "command_host/worktree.rs"]
+mod worktree;
+
 const INTERRUPT_GRACE: Duration = Duration::from_secs(1);
 
 #[cfg(test)]
@@ -145,7 +148,8 @@ async fn run_prepared(
     let login = platform_login::LoginInterruption::new();
     let (exit, requests) = AppExit::channel();
     let (ready, state) = ReadyController::channel();
-    let host = CmdlineHostConfig::new(args, exit, state);
+    let host = CmdlineHostConfig::new(worktree::normalize(args), exit, state);
+    let private = super::private_runs::Delivery::default();
     let result = async {
         Box::pin(assemble(
             &mut runtime,
@@ -154,6 +158,7 @@ async fn run_prepared(
             options,
             draining.clone(),
             &login,
+            private.clone(),
         ))
         .await?;
         let completion = async {
@@ -199,6 +204,11 @@ async fn run_prepared(
             "CodeAgent command cleanup error: {error}"
         );
     }
+    if matches!(result, Ok(0))
+        && let Some(record) = private.get().cloned()
+    {
+        let _ = tokio::task::spawn_blocking(move || record.delivered()).await;
+    }
     result
 }
 
@@ -209,17 +219,13 @@ async fn assemble(
     options: CommandOptions,
     draining: Arc<AtomicBool>,
     login: &platform_login::LoginInterruption,
+    private: super::private_runs::Delivery,
 ) -> io::Result<()> {
     let extension = take_extension();
-    runtime
+    let args = runtime
         .mount_service::<_, CmdlineArgs>(CmdlineHostPlugin, host)
         .await?;
-    let default_terminal = runtime
-        .context()
-        .get::<CmdlineArgs>()
-        .map_err(io::Error::other)?
-        .call(|args, _| is_default_shared_terminal(args.as_slice(), &options))
-        .map_err(io::Error::other)?;
+    let implicit_tui = is_default_shared_terminal(args.as_slice(), &options);
     runtime
         .mount_service::<_, CommandRegistry>(
             CliPlugin,
@@ -246,11 +252,24 @@ async fn assemble(
             return Err(io::Error::other("CLI TUI command group did not activate"));
         }
     }
-    // No arguments can select a management command. Keep terminal execution in
-    // the command plugins, without retaining unrelated command hosts until exit.
-    if default_terminal {
-        return platform_login::register(runtime, extension, login).await;
+    // Empty product argv selects only the TUI fallback. Keep normal dispatch,
+    // pre-execution interception and login on both paths.
+    if !implicit_tui {
+        Box::pin(register_explicit_commands(
+            runtime, launcher, version, options, private,
+        ))
+        .await?;
     }
+    platform_login::register(runtime, extension, login).await
+}
+
+async fn register_explicit_commands(
+    runtime: &mut BuiltinRuntime,
+    launcher: Arc<Launcher>,
+    version: &str,
+    options: CommandOptions,
+    private: super::private_runs::Delivery,
+) -> io::Result<()> {
     runtime
         .mount_service::<_, ServerLaunchService>(
             ServerLaunchPlugin,
@@ -440,7 +459,11 @@ async fn assemble(
     runtime
         .mount_service::<_, HeadlessService>(
             HeadlessHostPlugin,
-            Arc::new(HeadlessRunner(options.build, options.settings)) as Arc<dyn HeadlessBackend>,
+            Arc::new(HeadlessRunner {
+                build: options.build,
+                settings: options.settings,
+                private,
+            }) as Arc<dyn HeadlessBackend>,
         )
         .await?;
     let headless = PluginId::from(HEADLESS_PLUGIN_ID);
@@ -478,7 +501,7 @@ async fn assemble(
     if runtime.settled_state(&id).await? != Some(FiberState::Active) {
         return Err(io::Error::other("CLI flag command group did not activate"));
     }
-    platform_login::register(runtime, extension, login).await
+    Ok(())
 }
 
 /// Starts the same server as the legacy `serve` entry, in this process.
@@ -518,19 +541,36 @@ impl ServerLaunchBackend for Launcher {
 }
 
 impl LocalTuiHost for Launcher {
+    fn external_server_configured(&self) -> bool {
+        // The environment plugin lives in the service we are deciding whether to start.
+        ["CODEAGENT_SERVER_URL", "CODEAGENT_DEV_SERVER_URL"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some())
+    }
+
     fn run(
         &self,
         mut terminal: TerminalClient,
         mode: LocalCoreMode,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + '_>> {
         Box::pin(async move {
+            if let Some(name) = terminal.worktree() {
+                let checkout = worktree::create(std::env::current_dir()?, name.to_owned()).await?;
+                terminal.bind_workspace(&checkout);
+            }
             let lease = self.settings.data_directory()?;
             let directory = lease.path;
             terminal.set_flag_settings_path(self.settings.path.as_deref());
             if mode == LocalCoreMode::Shared && !self.settings.startup.is_active() {
+                use super::service_manager::resident::Open;
+                let open = if terminal.opens_interactively() {
+                    Open::Interactive
+                } else {
+                    Open::Automatic
+                };
                 let shared_directory = directory.clone();
                 let connection = tokio::task::spawn_blocking(move || {
-                    super::service_manager::resident::connect(&directory)
+                    super::service_manager::resident::connect(&directory, open)
                 })
                 .await
                 .map_err(io::Error::other)??;
@@ -540,17 +580,20 @@ impl LocalTuiHost for Launcher {
                     &shared_directory,
                     &std::env::current_exe()?,
                 )?;
+                crate::runtime::release_startup_memory();
                 return terminal.run(std::future::pending()).await;
             }
-            crate::service::create_data_dir(&directory)?;
-            let launch = ServerLaunch::new(
-                Some(directory.canonicalize()?),
-                Some("127.0.0.1"),
-                Some("0"),
-                None,
-                None,
-            )
-            .map_err(|error| io::Error::other(error.to_string()))?;
+            // 显式设置已由带锁的独立槽位隔离，复用该槽位保留它自己的历史。
+            let data_dir = if self.settings.startup.is_active() {
+                directory
+            } else {
+                super::private_runs::Run::create(&directory)?
+                    .path()
+                    .canonicalize()?
+            };
+            let launch =
+                ServerLaunch::new(Some(data_dir), Some("127.0.0.1"), Some("0"), None, None)
+                    .map_err(|error| io::Error::other(error.to_string()))?;
             let mut options = sdk_serve::launch_options(launch)?;
             options.settings = self.settings.as_ref().clone();
             let (ready, listening) = tokio::sync::oneshot::channel();
@@ -1416,18 +1459,62 @@ impl PluginCheckBackend for PackageVerifier {
     }
 }
 /// Runs one prompt on the service assembled the same way as the server start.
-struct HeadlessRunner(BuildMetadata, Arc<LaunchSettings>);
+struct HeadlessRunner {
+    build: BuildMetadata,
+    settings: Arc<LaunchSettings>,
+    private: super::private_runs::Delivery,
+}
 
 impl HeadlessBackend for HeadlessRunner {
-    fn run(&self, request: HeadlessRequest) -> HeadlessRun {
-        let build = self.0;
-        let settings = self.1.clone();
+    fn run(&self, mut request: HeadlessRequest) -> HeadlessRun {
+        let build = self.build;
+        let private = self.private.clone();
+        let settings = self.settings.clone();
         Box::pin(async move {
-            let lease = settings.data_directory()?;
+            let shared = request.execution_mode
+                == codeagent_plugin_cli_headless_commands::ExecutionMode::Shared;
+            if shared && settings.startup.is_active() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "per-invocation settings require a private Core",
+                ));
+            }
+            if let Some(name) = request.worktree.take() {
+                if request.sdk_url.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--worktree requires a local Core connection",
+                    ));
+                }
+                let root = request
+                    .cwd
+                    .take()
+                    .ok_or_else(|| io::Error::other("missing worktree source directory"))?;
+                request.cwd = Some(worktree::create(root, name).await?);
+            }
+            if shared {
+                return super::shared_headless::run(request).await;
+            }
+            let root = super::resident_data_dir::default_data_dir()?;
+            let record =
+                tokio::task::spawn_blocking(move || super::private_runs::Run::create(&root))
+                    .await
+                    .map_err(io::Error::other)??;
+            let data_dir = record.path().to_owned();
+            let _ = private.set(record.clone());
             let launch =
-                ServerLaunch::new(Some(lease.path), Some("127.0.0.1"), Some("0"), None, None)
+                ServerLaunch::new(Some(data_dir), Some("127.0.0.1"), Some("0"), None, None)
                     .map_err(|error| io::Error::other(error.to_string()))?;
             let mut options = sdk_serve::launch_options(launch)?;
+            if let Some(address) = request.model_address.take() {
+                let (_, model) = request.model.as_ref().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "missing model for private provider",
+                    )
+                })?;
+                options.model_provider = Some((address, model.clone()));
+            }
             options.settings = settings.as_ref().clone();
             let (done, finished) = tokio::sync::oneshot::channel();
             Box::pin(super::run_service(
@@ -1435,7 +1522,11 @@ impl HeadlessBackend for HeadlessRunner {
                 None,
                 false,
                 None,
-                Some(super::headless::Hook { request, done }),
+                Some(super::headless::Hook {
+                    request,
+                    done,
+                    record,
+                }),
                 build,
             ))
             .await?;

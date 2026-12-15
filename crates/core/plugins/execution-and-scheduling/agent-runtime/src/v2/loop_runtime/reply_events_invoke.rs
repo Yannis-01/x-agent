@@ -115,7 +115,10 @@ impl<'a> ReplyEventEmitter<'a> {
     pub(super) async fn on_chunk(&mut self, chunk: &Chunk) {
         match chunk {
             Chunk::Start(header) => self.begin_response(header),
-            Chunk::BlockStart { block_index, r#type } => {
+            Chunk::BlockStart {
+                block_index,
+                r#type,
+            } => {
                 self.block_started(*block_index, r#type);
             }
             Chunk::TextDelta { block_index, text } => {
@@ -245,7 +248,10 @@ impl<'a> ReplyEventEmitter<'a> {
     fn block_started_at_ms(&mut self, block_index: u32) -> u64 {
         // 适配器没有给出响应开始标记时，这条消息在第一个内容块分片到达时才被认定。
         self.announce_started("");
-        *self.started_blocks.entry(block_index).or_insert_with(now_ms)
+        *self
+            .started_blocks
+            .entry(block_index)
+            .or_insert_with(now_ms)
     }
 
     /// 内容块开始分片：登记开始时间，并按块类型发布空状态。
@@ -270,7 +276,7 @@ impl<'a> ReplyEventEmitter<'a> {
     /// 内容块完成时发布它的完整状态，并记下工具调用所在的内容块。
     ///
     /// 块在此之前的分片里没有出现过时，开始时间取当前时间，所以这样的块起止时间相同。
-    fn block_completed(&mut self, block_index: u32, block: &ContentBlock) {
+    pub(super) fn block_completed(&mut self, block_index: u32, block: &ContentBlock) {
         let started_at_ms = self.block_started_at_ms(block_index);
         let ended_at_ms = now_ms();
         if let ContentBlock::ToolUse { id, .. } = block {
