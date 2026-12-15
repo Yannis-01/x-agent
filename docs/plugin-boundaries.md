@@ -19,8 +19,8 @@ crates/
     plugins/<L1>/<L2>/               # 每个已交付 L2 唯一一个 Plugin Crate
     plugins/session-controller/      # 面向宿主的编排插件直接位于 plugins/ 下，不占业务域
   compatibility/
-    external-wire/                  # 当前 Worker Protobuf 编译与传输类型
-    sidecar-manager/                # CodeAgent 扩展 sidecar 的通用运行时（协议、进程、patch 与标准事件面）
+    external-wire/                  # 当前 Worker Protobuf 编译与传输类型；边界契约 C-B 的通道分帧与编解码（boundary）
+    plugin-host-manager/            # 插件宿主单元的拉起、监督与空闲回收，单元请求的分发、patch 与标准事件面
     ecosystem-registry/             # 以下为待实现技术模块的说明，非空 Cargo crate
     dsh-cordis-adapter/
     opencode-adapter/
@@ -82,7 +82,7 @@ Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plu
 | `tools-and-extensions` | `mcp` | `codeagent-plugin-mcp` | MVP，读取各作用域的 MCP 服务器配置，连接启用的服务器并把它们的工具登记到 Tool Runtime；发布 `codeagent.mcp`，提供连接管理与工具调用 |
 | `tools-and-extensions` | `plugin_management` | `codeagent-plugin-plugin-management` | MVP，管理以 `.cac-plugin/plugin.json` 为核心的目录型插件：解析插件与市场清单，维护安装记录和市场注册表，支持用户、项目、本地三个安装范围以及启用和禁用，把已启用插件携带的技能、命令和子代理提供给各自的目录、把它携带的 MCP 服务器登记到 `codeagent.mcp`，发布 `codeagent.plugin.management`；远程来源的市场、签名包和 Worker/Wasm 运行时不属于本插件 |
 | `tools-and-extensions` | `extension_management` | `codeagent-plugin-extension-management` | MVP |
-| `tools-and-extensions` | `ecosystem_compatibility` | `codeagent-plugin-ecosystem-compatibility` | MVP，把 CodeAgent 扩展脚本经 Node sidecar 接入 Core 事件，消费标准事件的 patch 与 decision；通用 sidecar 运行时在 `crates/compatibility/sidecar-manager` |
+| `tools-and-extensions` | `ecosystem_compatibility` | `codeagent-plugin-ecosystem-compatibility` | MVP，把 CodeAgent 扩展脚本经 Node sidecar 接入 Core 事件，消费标准事件的 patch 与 decision；通用 sidecar 运行时在 `crates/compatibility/plugin-host-manager` |
 | `execution-and-scheduling` | `task_management` | `—` | 仅预留契约 |
 | `execution-and-scheduling` | `execution_plans` | `codeagent-plugin-execution-plans` | MVP，已交付 goal（目标闭环）能力：用户为会话设置目标后，模型被自动续推直到目标达成、暂停或预算用完；源码在 `crates/core/plugins/execution-and-scheduling/goal/`，作为该 crate 的一部分，计划功能尚未实现 |
 | `execution-and-scheduling` | `agent_coordination` | `—` | 仅预留契约 |

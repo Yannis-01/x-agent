@@ -29,8 +29,8 @@ fn ut_load_request_uses_file_stem_and_parent() {
     fs::write(&entry, "").unwrap();
     let request = load_request(&entry, "test-workspace", "demo".to_owned());
     assert_eq!(request.plugin_id, "demo");
-    assert_eq!(request.directory, directory.path());
-    assert_eq!(request.worktree, directory.path());
+    assert_eq!(request.directory, directory.path().to_string_lossy());
+    assert_eq!(request.worktree, directory.path().to_string_lossy());
 }
 
 #[test]
@@ -62,4 +62,15 @@ fn ut_discovery_collects_user_and_project_scripts() {
     assert_eq!(entries.len(), 2);
     assert!(entries[0].ends_with("user.ts"));
     assert!(entries[1].ends_with("project.ts"));
+}
+
+#[test]
+fn ut_idle_exit_accepts_only_the_configured_range() {
+    // SAFETY: 只有本用例读写该环境变量。
+    unsafe { std::env::set_var(IDLE_EXIT_ENV, "120") };
+    assert_eq!(idle_exit(), Duration::from_secs(120));
+    unsafe { std::env::set_var(IDLE_EXIT_ENV, "5") };
+    assert_eq!(idle_exit(), Duration::from_secs(DEFAULT_IDLE_EXIT_SECS));
+    unsafe { std::env::remove_var(IDLE_EXIT_ENV) };
+    assert_eq!(idle_exit(), Duration::from_secs(DEFAULT_IDLE_EXIT_SECS));
 }

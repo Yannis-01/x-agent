@@ -1,4 +1,4 @@
-//! CodeAgent Core sidecar runtime for TypeScript extension hooks.
+//! 内核一侧的插件宿主单元管理：按需拉起与空闲回收单元进程，经唯一一条通道分发边界协议。
 
 pub mod patch;
 pub mod protocol;
@@ -19,8 +19,9 @@ pub use protocol::{
     SidecarErrorKind, SidecarSnapshot, SidecarState, ToolContext, ToolDeclaration,
     ToolExecuteRequest, ToolExecuteResponse,
 };
+pub use protocol::{CapabilityReport, HookDecision, PluginUnloadRequest};
 pub use registry::{LoadedPlugin, PluginRegistry};
-pub use runtime::{SidecarBridge, SidecarPolicy};
+pub use runtime::{DEFAULT_IDLE_EXIT_SECS, IDLE_EXIT_RANGE_SECS, SidecarBridge, SidecarPolicy};
 pub use service::SidecarServiceRouter;
 pub use standard::{STANDARD_EVENTS, StandardEvent, standard_event, standard_mode};
-pub use transport::{NodeProcessTransport, SidecarTransport};
+pub use transport::{CHANNEL_PIPE_ENV, SidecarTransport, UnitProcessTransport};
