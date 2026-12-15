@@ -27,15 +27,23 @@ pub trait SseEventBusBackend: Send + Sync + 'static {
         issued_at: i64,
         input: EventAppendInput,
     ) -> Result<EventAppendReceipt, EventAppendError>;
-    /// 排进统一写入队列；`reply` 为空表示发布方不等待结果。
+    /// 排进统一写入队列：容量已满时阻塞等待（背压）；`reply` 为空表示不等结果。
     fn enqueue_publication(
         &self,
         request: BatchAppend,
-        reply: Option<super::bus::ReplySink>,
+        reply: Option<super::write_queue::ReplySink>,
     ) -> Result<(), EventAppendError>;
+    /// 异步版入队：满了转到阻塞线程池等待容量。
+    fn enqueue_publication_async(
+        &self,
+        request: BatchAppend,
+        reply: Option<super::write_queue::ReplySink>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), EventAppendError>> + Send>,
+    >;
     /// 生成一个带总线代次身份的发布键和当前时间。
     fn next_publication_key(&self) -> Result<(String, i64), EventAppendError>;
-    fn write_queue_stats(&self) -> super::bus::WriteQueueStats;
+    fn write_queue_stats(&self) -> super::write_queue::WriteQueueStats;
     fn is_retired(&self) -> bool;
     fn retirement(&self) -> tokio::sync::watch::Receiver<bool>;
     fn subscribe(&self) -> broadcast::Receiver<ServerEvent>;
@@ -111,8 +119,8 @@ impl SseEventBusService {
         }
     }
 
-    /// 写入队列的观测快照：排队深度、容量、提交条数和批次数。
-    pub fn write_queue_stats(&self) -> super::bus::WriteQueueStats {
+    /// 写入队列的观测快照：排队深度、在途容量、提交条数、批次数与背压等待。
+    pub fn write_queue_stats(&self) -> super::write_queue::WriteQueueStats {
         self.backend.write_queue_stats()
     }
     pub fn stream_registration(&self) -> Result<EventRegistration, EventAppendError> {
@@ -145,19 +153,21 @@ impl SseEventBusService {
     ) -> Result<EventAppendReceipt, EventAppendError> {
         let (publication_key, issued_at) = self.backend.next_publication_key()?;
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        let reply: super::bus::ReplySink = Box::new(move |result| {
+        let reply: super::write_queue::ReplySink = Box::new(move |result| {
             let _ = sender.send(result);
         });
-        self.backend.enqueue_publication(
-            BatchAppend {
-                workspace: None,
-                publication_key,
-                issued_at,
-                input,
-            },
-            Some(reply),
-        )?;
-        // 等待批次刷盘期间当前任务让出线程；失败结果与同步路径一致。
+        // 队列满了转阻塞池等待容量（背压），不占异步工作线程。
+        self.backend
+            .enqueue_publication_async(
+                BatchAppend {
+                    workspace: None,
+                    publication_key,
+                    issued_at,
+                    input,
+                },
+                Some(reply),
+            )
+            .await?;
         receiver.await.map_err(|_| EventAppendError::Unavailable)?
     }
     pub fn accept_sync(

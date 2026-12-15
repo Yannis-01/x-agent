@@ -1,5 +1,6 @@
 use super::super::service::SseEventBusBackend;
 use super::EventBus;
+use crate::sse_event_bus::EventBusOptions;
 use agent_event_journal::EventView;
 use core_contracts::sse_event::{EventAppendError, EventAppendInput};
 
@@ -154,9 +155,22 @@ fn same_source_publishes_stay_in_call_order() {
 }
 
 #[test]
-fn fire_and_forget_bursts_are_all_committed() {
-    // 不等回执的突发写入全部落盘；统计面的提交条数与批次数如实累计。
-    let bus = EventBus::new(Default::default()).unwrap();
+fn fire_and_forget_bursts_wait_when_full_and_all_commit() {
+    // 满了就等（背压）：用只睡一次的监听器卡住首个批次，制造满队；
+    // 发布方必须等待容量而不是被拒收，最终全部落盘。
+    let bus = EventBus::new(EventBusOptions {
+        write_queue_capacity: 4,
+        write_queue_min_capacity: 4,
+        ..Default::default()
+    })
+    .unwrap();
+    let slept = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate = slept.clone();
+    bus.add_listener(Box::new(move |_| {
+        if !gate.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    }));
     let journal = bus.journal();
     let issued = time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64;
     for index in 0..200 {
@@ -171,15 +185,15 @@ fn fire_and_forget_bursts_are_all_committed() {
         )
         .unwrap();
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while journal.position() < 200 && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert_eq!(journal.position(), 200);
+    assert_eq!(journal.position(), 200, "all burst events must commit");
     let stats = bus.write_queue_stats();
     assert_eq!(stats.committed, 200);
     assert_eq!(stats.queued, 0);
-    assert!(stats.batches >= 1, "at least one batch must commit");
+    assert!(stats.waits > 0, "backpressure must have engaged at least once");
     let page = journal
         .read(&EventView::workspace("/queue".into()), 0, 256)
         .unwrap();
@@ -239,7 +253,7 @@ fn bench_write_queue_throughput() {
         let text = "x".repeat(payload_bytes);
         let total = 20_000u64;
         let started = std::time::Instant::now();
-        let mut busy = 0u64;
+        let mut rejected = 0u64;
         let mut next = 0u64;
         let mut batch: Vec<agent_event_journal::BatchAppend> = Vec::new();
         let mut sent = 0u64;
@@ -258,12 +272,13 @@ fn bench_write_queue_throughput() {
                 next += 1;
             }
             for request in batch.drain(..) {
+                // 满了就等：过载走背压，不拒收。
                 if bus
                     .enqueue_publication(request, None)
                     .map(|_| ())
                     .is_err()
                 {
-                    busy += 1;
+                    rejected += 1;
                 }
                 sent += 1;
             }
@@ -276,9 +291,10 @@ fn bench_write_queue_throughput() {
         let stats = bus.write_queue_stats();
         println!(
             "QUEUE-BENCH {label}: total={total} in_flight={in_flight} payload={payload_bytes}B \
-             committed={} batches={} busy={busy} seconds={:.2} per_second={:.0} avg_batch={:.1}",
+             committed={} batches={} waits={} rejected={rejected} seconds={:.2} per_second={:.0} avg_batch={:.1}",
             stats.committed,
             stats.batches,
+            stats.waits,
             elapsed.as_secs_f64(),
             stats.committed as f64 / elapsed.as_secs_f64(),
             stats.committed as f64 / stats.batches.max(1) as f64,

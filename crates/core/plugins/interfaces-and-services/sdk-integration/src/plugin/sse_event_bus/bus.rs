@@ -1,3 +1,7 @@
+use super::write_queue::{
+    BoundedQueue, CreditController, ReplySink, WriteEntry, WriterStats, approx_request_bytes,
+    park_blocking,
+};
 use super::{epoch::EpochManager, service::SseEventBusBackend};
 use agent_event_journal::{BatchAppend, EventJournal, JournalError};
 use core_contracts::sse_event::{
@@ -5,9 +9,12 @@ use core_contracts::sse_event::{
 };
 use std::sync::{
     Arc, RwLock,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
+
+pub use super::write_queue::WriteQueueStats;
 
 pub const BROADCAST_CAPACITY: usize = 4096;
 
@@ -16,29 +23,15 @@ pub const BROADCAST_CAPACITY: usize = 4096;
 /// 监听器在写入线程上执行，不得发布新事件（会等待自己造成死锁）。
 pub type EventListener = Box<dyn Fn(&ServerEvent) + Send + Sync>;
 
-/// 接收侧统一写入队列的观测快照。
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct WriteQueueStats {
-    /// 当前排队条数（不含正在提交的批次）。
-    pub queued: usize,
-    pub capacity: usize,
-    /// 提交成功的累计条数（按事件计）。
-    pub committed: u64,
-    /// 提交批次的累计次数。
-    pub batches: u64,
-    /// 最近一个批次的条数。
-    pub last_batch: usize,
-}
-
-/// 回执回传：同步等待或异步回调都经由它。
-pub(crate) type ReplySink =
-    Box<dyn FnOnce(Result<EventAppendReceipt, EventAppendError>) + Send>;
-
 #[derive(Clone)]
 pub struct EventBusOptions {
     pub journal: Option<Arc<EventJournal>>,
-    /// 统一写入队列容量；满时发布得到 Busy。
+    /// 在途额度的上限与初始值；满了等待（背压），不拒收。
     pub write_queue_capacity: usize,
+    /// 在途额度的下限。
+    pub write_queue_min_capacity: usize,
+    /// 目标等待时间：额度按「排空速率 × 目标等待」伸缩（Little 定律）。
+    pub write_queue_target_wait: Duration,
     /// 单个提交批次的条数上限。
     pub write_batch_max_records: usize,
     /// 单个提交批次的字节上限（按载荷估算）。
@@ -50,25 +43,12 @@ impl Default for EventBusOptions {
         Self {
             journal: None,
             write_queue_capacity: 1024,
+            write_queue_min_capacity: 16,
+            write_queue_target_wait: Duration::from_millis(250),
             write_batch_max_records: 256,
             write_batch_max_bytes: 1024 * 1024,
         }
     }
-}
-
-/// 写入队列中的一条请求。
-struct WriteEntry {
-    request: BatchAppend,
-    reply: Option<ReplySink>,
-    approx_bytes: usize,
-}
-
-#[derive(Default)]
-struct WriterStats {
-    queued: AtomicUsize,
-    committed: AtomicU64,
-    batches: AtomicU64,
-    last_batch: AtomicUsize,
 }
 
 pub struct EventBus {
@@ -81,16 +61,7 @@ pub struct EventBus {
     retirement: tokio::sync::watch::Sender<bool>,
     generation: Option<cordis_plugin_sdk::GenerationCancellation>,
     activity: agent_runtime_activity::DetachedWrites,
-    writer: WriteQueue,
-}
-
-/// 进程内唯一的写入队列：所有总线追加都排进这里，由一个专职线程攒批提交。
-///
-/// 单写线程天然串行，原先用于串行化追加与通知的互斥锁不再需要；回执在
-/// 批次刷盘后回传，语义仍是「已持久化」。
-struct WriteQueue {
-    sender: std::sync::mpsc::SyncSender<WriteEntry>,
-    capacity: usize,
+    queue: Arc<BoundedQueue>,
     stats: Arc<WriterStats>,
 }
 
@@ -114,12 +85,11 @@ impl EventBus {
         let listeners: Arc<RwLock<Vec<Arc<dyn Fn(&ServerEvent) + Send + Sync>>>> =
             Arc::default();
         let stats = Arc::new(WriterStats::default());
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<WriteEntry>(
-            options.write_queue_capacity.max(1),
-        );
+        let queue = BoundedQueue::new(options.write_queue_capacity, stats.clone());
         // 门禁与宿主共用同一实例：retire 关闸后写入线程整批拒绝新请求。
         let activity = agent_runtime_activity::DetachedWrites::default();
-        // 专职写入线程：攒批（条数/字节封顶，队列排空即提交）后一次刷盘。
+        // 专职写入线程：攒批（条数/字节封顶，队列排空即提交）后一次刷盘，
+        // 并按排空速率调节在途额度。
         std::thread::Builder::new()
             .name("sse-bus-event-writer".into())
             .spawn({
@@ -128,11 +98,17 @@ impl EventBus {
                 let listeners = listeners.clone();
                 let activity = activity.clone();
                 let stats = stats.clone();
+                let queue = queue.clone();
                 let max_records = options.write_batch_max_records.max(1);
                 let max_bytes = options.write_batch_max_bytes.max(1);
+                let mut credit = CreditController::new(
+                    options.write_queue_min_capacity,
+                    options.write_queue_capacity,
+                    options.write_queue_target_wait,
+                );
                 move || {
                     writer_loop(
-                        receiver,
+                        queue,
                         journal,
                         broadcast,
                         listeners,
@@ -140,6 +116,7 @@ impl EventBus {
                         stats,
                         max_records,
                         max_bytes,
+                        credit,
                     );
                 }
             })
@@ -154,11 +131,8 @@ impl EventBus {
             retirement: tokio::sync::watch::channel(false).0,
             generation,
             activity,
-            writer: WriteQueue {
-                sender,
-                capacity: options.write_queue_capacity.max(1),
-                stats,
-            },
+            queue,
+            stats,
         }))
     }
 
@@ -202,7 +176,8 @@ impl EventBus {
         })
     }
 
-    /// 把一条追加排进唯一写入队列；`reply` 为空表示发布方不等结果。
+    /// 把一条追加排进唯一写入队列：容量已满时原地等待（背压）。
+    /// `reply` 为空表示发布方不等结果。
     fn enqueue(&self, request: BatchAppend, reply: Option<ReplySink>) -> Result<(), EventAppendError> {
         if self.is_retired() {
             return Err(EventAppendError::Retired);
@@ -211,19 +186,10 @@ impl EventBus {
             approx_bytes: approx_request_bytes(&request),
             request,
             reply,
+            queued_at: Instant::now(),
         };
-        self.writer.stats.queued.fetch_add(1, Ordering::Release);
-        match self.writer.sender.try_send(entry) {
-            Ok(()) => Ok(()),
-            Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                self.writer.stats.queued.fetch_sub(1, Ordering::Release);
-                Err(EventAppendError::Busy)
-            }
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                self.writer.stats.queued.fetch_sub(1, Ordering::Release);
-                Err(EventAppendError::Unavailable)
-            }
-        }
+        // 等待容量是设计好的背压；调用方负责在 tokio 环境下先腾挪任务。
+        self.queue.push_blocking(entry)
     }
 
     /// 排队并同步等待批次刷盘的回执。
@@ -236,19 +202,23 @@ impl EventBus {
         let reply: ReplySink = Box::new(move |result| {
             let _ = sender.send(result);
         });
-        self.enqueue(request, Some(reply))?;
-        receiver
-            .recv()
-            .map_err(|_| EventAppendError::Unavailable)?
+        park_blocking(move || {
+            self.enqueue(request, Some(reply))?;
+            receiver
+                .recv()
+                .map_err(|_| EventAppendError::Unavailable)?
+        })
     }
 
     fn queue_stats(&self) -> WriteQueueStats {
         WriteQueueStats {
-            queued: self.writer.stats.queued.load(Ordering::Acquire),
-            capacity: self.writer.capacity,
-            committed: self.writer.stats.committed.load(Ordering::Acquire),
-            batches: self.writer.stats.batches.load(Ordering::Acquire),
-            last_batch: self.writer.stats.last_batch.load(Ordering::Acquire),
+            queued: self.stats.queued.load(Ordering::Acquire),
+            capacity: self.queue.capacity(),
+            committed: self.stats.committed.load(Ordering::Acquire),
+            batches: self.stats.batches.load(Ordering::Acquire),
+            last_batch: self.stats.last_batch.load(Ordering::Acquire),
+            waits: self.stats.waits.load(Ordering::Acquire),
+            drain_per_second: self.stats.drain_per_second.load(Ordering::Acquire),
         }
     }
 
@@ -267,9 +237,16 @@ impl EventBus {
     }
 }
 
+impl Drop for EventBus {
+    fn drop(&mut self) {
+        // 最后一个引用消失：关闭队列唤醒写线程，清尾后退出，线程不泄漏。
+        self.queue.close();
+    }
+}
+
 /// 写入线程主循环：阻塞等第一条，随后尽量收满一批（队列排空即提交）。
 fn writer_loop(
-    receiver: std::sync::mpsc::Receiver<WriteEntry>,
+    queue: Arc<BoundedQueue>,
     journal: Arc<EventJournal>,
     broadcast: Arc<RwLock<Option<broadcast::Sender<ServerEvent>>>>,
     listeners: Arc<RwLock<Vec<Arc<dyn Fn(&ServerEvent) + Send + Sync>>>>,
@@ -277,32 +254,24 @@ fn writer_loop(
     stats: Arc<WriterStats>,
     max_records: usize,
     max_bytes: usize,
+    mut credit: CreditController,
 ) {
-    while let Ok(first) = receiver.recv() {
-        let mut entries = vec![first];
-        let mut bytes = entries[0].approx_bytes;
-        while entries.len() < max_records && bytes < max_bytes {
-            match receiver.try_recv() {
-                Ok(entry) => {
-                    bytes += entry.approx_bytes;
-                    entries.push(entry);
-                }
-                Err(_) => break,
-            }
-        }
+    while let Some(entries) = queue.pop_batch(max_records, max_bytes) {
         stats.queued.fetch_sub(entries.len(), Ordering::Release);
-        commit_batch(
-            entries,
-            &journal,
-            &broadcast,
-            &listeners,
-            &activity,
-            &stats,
-        );
+        let started = Instant::now();
+        let committed = commit_batch(entries, &journal, &broadcast, &listeners, &activity, &stats);
+        // 先放行等待的发布方，再调节额度：等待者能立刻用上释放的容量。
+        queue.release_space();
+        let capacity = credit.observe_batch(committed, started.elapsed());
+        queue.set_capacity(capacity);
+        stats
+            .drain_per_second
+            .store(credit.rate() as u64, Ordering::Release);
     }
 }
 
 /// 提交一个批次：一次锁定、一次刷盘；回执在持久化之后回传。
+/// 返回本批次新增事实的条数。
 fn commit_batch(
     entries: Vec<WriteEntry>,
     journal: &Arc<EventJournal>,
@@ -310,13 +279,13 @@ fn commit_batch(
     listeners: &Arc<RwLock<Vec<Arc<dyn Fn(&ServerEvent) + Send + Sync>>>>,
     activity: &agent_runtime_activity::DetachedWrites,
     stats: &Arc<WriterStats>,
-) {
+) -> usize {
     // 退役后整批拒绝；已领许可的在途批次照常完成（close_and_drain 会等它）。
     if activity.admit().is_none() {
         for entry in entries {
             reply(entry.reply, Err(EventAppendError::Retired));
         }
-        return;
+        return 0;
     }
     let previous = journal.position();
     let mut requests = Vec::with_capacity(entries.len());
@@ -340,6 +309,7 @@ fn commit_batch(
     stats.committed.fetch_add(committed as u64, Ordering::Release);
     stats.batches.fetch_add(1, Ordering::Release);
     stats.last_batch.store(committed, Ordering::Release);
+    committed
 }
 
 fn reply(sink: Option<ReplySink>, result: Result<EventAppendReceipt, EventAppendError>) {
@@ -381,29 +351,6 @@ fn notify(
     }
 }
 
-/// 请求体量的粗略估算：只用于批次的字节封顶，不精确。
-fn approx_request_bytes(request: &BatchAppend) -> usize {
-    128
-        + request.publication_key.len()
-        + request.input.event_type.len()
-        + approx_payload_bytes(&request.input.payload)
-}
-
-fn approx_payload_bytes(value: &serde_json::Value) -> usize {
-    match value {
-        serde_json::Value::String(text) => text.len() + 2,
-        serde_json::Value::Object(fields) => fields
-            .iter()
-            .map(|(key, value)| key.len() + 2 + approx_payload_bytes(value))
-            .sum::<usize>()
-            + 16,
-        serde_json::Value::Array(items) => {
-            items.iter().map(approx_payload_bytes).sum::<usize>() + 8
-        }
-        _ => 8,
-    }
-}
-
 impl SseEventBusBackend for EventBus {
     fn journal(&self) -> Arc<EventJournal> {
         self.journal.clone()
@@ -441,7 +388,23 @@ impl SseEventBusBackend for EventBus {
         request: BatchAppend,
         reply: Option<ReplySink>,
     ) -> Result<(), EventAppendError> {
-        self.enqueue(request, reply)
+        park_blocking(move || self.enqueue(request, reply))
+    }
+    fn enqueue_publication_async(
+        &self,
+        request: BatchAppend,
+        reply: Option<ReplySink>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), EventAppendError>> + Send>,
+    > {
+        let queue = self.queue.clone();
+        let entry = WriteEntry {
+            approx_bytes: approx_request_bytes(&request),
+            request,
+            reply,
+            queued_at: Instant::now(),
+        };
+        Box::pin(async move { queue.push_async(entry).await })
     }
     fn next_publication_key(&self) -> Result<(String, i64), EventAppendError> {
         let sequence = self
