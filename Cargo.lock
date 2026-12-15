@@ -2246,6 +2246,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tool-execution-contracts",
+ "tracing",
 ]
 
 [[package]]

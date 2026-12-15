@@ -25,6 +25,7 @@ use agent_coordination_contracts::subagent::{
     SubagentMetadataStore,
 };
 use agent_runtime_contracts::execution_and_scheduling::AgentError;
+use agent_runtime_contracts::execution_and_scheduling::AgentPresenter;
 use context_management_contracts::session::{ForkMode, ForkOptions, ForkOutcome};
 use core_contracts::{AgentId, CancellationToken, SessionId};
 use fs_contracts::FileSystemService;
@@ -181,11 +182,15 @@ fn plan() -> DispatchPlan {
         form: SubagentForm::InheritFork,
         definition_name: "reviewer".to_owned(),
         system_prompt: "You review changes.".to_owned(),
-        tool_policy: None,
-        model: None,
-        permission_mode: None,
+        presenter: AgentPresenter {
+            tool_policy: None,
+            model: None,
+            permission_mode: None,
+            max_turns: None,
+
+            ..AgentPresenter::default()
+        },
         isolation: None,
-        max_turns: None,
         cwd: None,
         input: DispatchInput {
             description: "review".to_owned(),

@@ -180,7 +180,7 @@ async fn section_closure_may_reenter_registration_during_evaluation() {
 }
 
 #[tokio::test]
-async fn simple_mode_returns_minimal_prompt_with_cwd_and_date() {
+async fn simple_mode_returns_minimal_prompt_with_cwd() {
     let (_runtime, prompt) = direct_prompt().await;
     let _guard = env_lock().await;
     let counter = Arc::new(AtomicUsize::new(0));
@@ -200,9 +200,9 @@ async fn simple_mode_returns_minimal_prompt_with_cwd_and_date() {
 
     let segments = segments.unwrap();
     assert_eq!(segments.len(), 1);
-    let today = chrono::Local::now().date_naive().to_string();
     assert!(segments[0].contains("CodeAgent"));
     assert!(segments[0].contains("/w"));
-    assert!(segments[0].contains(&today));
+    // 日期不写进系统提示词：极简模式的提示词只描述产品与工作目录。
+    assert!(!segments[0].contains("Today's date"));
     assert_eq!(counter.load(Ordering::SeqCst), 0);
 }

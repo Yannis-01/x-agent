@@ -6,6 +6,7 @@
 //! 截断用例钉住边界（恰好等于上限、上限加一、多字节字符、上限为零）：通知预算的边界一旦
 //! 差一个字符，调用方看到的摘要就会带上多余的省略号或被截掉一个字符。
 
+use agent_runtime_contracts::execution_and_scheduling::AgentPresenter;
 use std::time::Duration;
 
 use agent_coordination_contracts::AgentCoordinationError;
@@ -132,11 +133,15 @@ fn plan(agent_id: &str, parent_session: &str) -> DispatchPlan {
         form: SubagentForm::Sync,
         definition_name: "reviewer".to_owned(),
         system_prompt: "You review changes.".to_owned(),
-        tool_policy: None,
-        model: None,
-        permission_mode: None,
+        presenter: AgentPresenter {
+            tool_policy: None,
+            model: None,
+            permission_mode: None,
+            max_turns: None,
+
+            ..AgentPresenter::default()
+        },
         isolation: None,
-        max_turns: None,
         cwd: None,
         input: DispatchInput {
             description: "review".to_owned(),

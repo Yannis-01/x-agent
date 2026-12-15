@@ -10,7 +10,9 @@ fn test_thresholds() -> PressureThresholds {
 }
 
 use agent_runtime_contracts::execution_and_scheduling::ModelRef as AgentModelRef;
-use agent_runtime_contracts::execution_and_scheduling::{AgentContext, AgentPresenter, LoopPayload};
+use agent_runtime_contracts::execution_and_scheduling::{
+    AgentContext, AgentPresenter, LoopPayload,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopLifecycleHook, LoopLifecycleStage,

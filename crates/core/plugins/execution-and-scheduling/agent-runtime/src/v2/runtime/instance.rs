@@ -233,13 +233,12 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             extras: (!options.extras.is_empty()).then(|| options.extras.clone()),
             // 发起来源与受理时保持一致，供装配与适配阶段识别 compact 等实例。
             source: (!options.source.is_empty()).then(|| options.source.clone()),
-            // 受理时冻结的展示字段；未指定模型时 `presenter.model` 保持 `None`，
-            // Loop 请求阶段据此不提交模型目标，交由模型服务解析。
-            presenter: options.presenter.clone(),
             interactive: self.interactive,
             // 索引在受理时登记过本代理：自根向下建树，并把本次 Run 的节点标成当前。
             // 未登记（理论上的旧实例/空标识）时保持未知，不合成根节点。
             inheritance_tree: self.inheritance.lock().unwrap().tree_for(&options.agent_id),
+            // 配置快照随选项冻结：工具策略、模型与展示字段都在这里，同一实例的 Run 共享。
+            presenter: options.presenter.clone(),
         }
     }
     /// 状态机动作：校验通过才变更；返回本次迁移（Agent 事件 + 前后对外状态），

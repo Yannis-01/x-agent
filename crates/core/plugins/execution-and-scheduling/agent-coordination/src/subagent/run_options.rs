@@ -1,12 +1,12 @@
 //! 把一份派发计划翻译成运行时的 [`AgentOptions`]。
 //!
 //! 各执行形态与续命共用这一份装配：来源固定为 [`SOURCE`]，执行形态由
-//! [`DispatchPlan::form`] 写进 `agent_kind`，后台与两种 fork 在工具策略上关闭后台能力
-//! （`ToolPolicy::allow_background`）。执行层不再各自拼选项，运行时只按这些字段工作。
+//! [`DispatchPlan::form`] 写进 `agent_kind`，配置快照（工具策略、模型、权限模式与展示字段）
+//! 由计划携带，执行层原样放进 `presenter`。执行层不再各自拼选项，运行时只按这些字段工作。
 
 use agent_coordination_contracts::subagent::SubagentForm;
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentId as RuntimeAgentId, AgentKind, AgentOptions, AgentPresenter, ToolPolicy,
+    AgentId as RuntimeAgentId, AgentKind, AgentOptions,
 };
 
 use super::types::DispatchPlan;
@@ -25,10 +25,10 @@ const GENERAL_PURPOSE: &str = "general-purpose";
 /// 字段一一对应：身份取计划里的标识（标识类型不同，只换类型不改值）；`agent_type` 取请求
 /// 原始值，未声明时按通用代理；系统提示原样透传；`extras` 留空，因为定义层目前不产生扩展值；
 /// `source` 固定 [`SOURCE`]，使实例复用比较能识别来源；`agent_kind` 按 [`DispatchPlan::form`]
-/// 取形态，运行时会把它带进事件；工具策略在定义给出的名单上按形态关闭后台能力，见
-/// [`tool_policy_for`]。
+/// 取形态，运行时会把它带进事件。
 ///
-/// 模型在计划里已经是运行期形状（含推理强度与输出上限），这里只做克隆，不再跨契约转换。
+/// 配置快照原样取 [`DispatchPlan::presenter`]：工具策略、模型、权限模式与展示字段都已在
+/// 派发层写回本次实际生效的值，这里不再逐项拼装。
 ///
 /// 各执行形态共用这一份翻译：后台原样使用，两种 fork 只覆写 `agent_id` 与 `parent_agent_id`
 /// （子会话由分叉产生）。
@@ -48,12 +48,9 @@ pub(crate) fn agent_options(plan: &DispatchPlan) -> AgentOptions {
         agent_kind: Some(agent_kind(plan.form)),
         system_prompt: plan.system_prompt.clone(),
         extras: Default::default(),
-        presenter: AgentPresenter {
-            tool_policy: tool_policy_for(plan),
-            model: plan.model.clone(),
-            ..Default::default()
-        },
         source: SOURCE.to_owned(),
+        // 配置快照由派发计划携带：工具策略、模型、权限模式与展示字段都已在派发层写回。
+        presenter: plan.presenter.clone(),
     }
 }
 
@@ -66,23 +63,6 @@ fn agent_kind(form: SubagentForm) -> AgentKind {
         // 运行时没有「静默」这一档：静默 fork 复用 fork 的形态。
         SubagentForm::SilentFork => AgentKind::InheritFork,
     }
-}
-
-/// 计划里的工具策略，再按形态写入后台能力：后台与继承型 fork 子代理不得把调用转到后台。
-///
-/// 同步形态原样返回（`None` 保持 `None`），不给工具面增加任何约束；另外两种形态在定义给出
-/// 的策略上写 `allow_background = Some(false)`，没有策略时补一份空策略来承载这个能力位。
-fn tool_policy_for(plan: &DispatchPlan) -> Option<ToolPolicy> {
-    let mut policy = plan.tool_policy.clone();
-    if matches!(
-        plan.form,
-        SubagentForm::Background | SubagentForm::InheritFork | SubagentForm::SilentFork
-    ) {
-        policy
-            .get_or_insert_with(ToolPolicy::default)
-            .allow_background = Some(false);
-    }
-    policy
 }
 
 #[cfg(test)]

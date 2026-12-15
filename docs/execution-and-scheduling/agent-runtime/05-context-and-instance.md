@@ -25,13 +25,11 @@ pub struct AgentContext {
     /// 派发形态：None = 主代理，Some = 同步 / 后台 / 继承型 fork 子代理
     pub agent_kind: Option<AgentKind>,
 
-    // 扩展与工具名单（来自 AgentOptions，未声明时为 None）
+    // 扩展与配置快照（来自 AgentOptions，未声明时为 None）
     pub system_prompt: String,
     pub extras: Option<AgentExtras>,
-    pub tool_policy: Option<ToolPolicy>,
-
-    // 模型快照：来自 AgentOptions；未指定时为 None，不注入运行时默认值
-    pub model: Option<ModelRef>,
+    /// 工具策略、模型与定义里的展示字段；空快照表示都没有声明
+    pub presenter: AgentPresenter,
 }
 
 pub type AgentExtras = BTreeMap<String, Value>;
@@ -54,7 +52,7 @@ flowchart LR
     subgraph IN["AgentOptions · 调用方"]
         A1["agentId / parentAgentId<br/>agentName / agentType"]
         A2["systemPrompt / extras"]
-        A3["model / toolPolicy"]
+        A3["presenter<br/>model / toolPolicy / 展示字段"]
     end
     subgraph CFG["RuntimeConfig · 插件配置"]
         C1["默认工具策略"]
@@ -78,9 +76,8 @@ flowchart LR
 | `agentOptions` | `agent_id`、`parent_agent_id`、`agent_name`、`agent_type` | 原样写入，字符串去首尾空白；`parent_agent_id == agent_id` 拒绝 |
 | `agentOptions` | `agent_kind` | 派发形态的标签，由调用方定义；未声明时为 `None`（主代理）。原样写进冻结快照与生命周期事件，Runtime 只透传、不解释取值（子代理派发层写同步 / 后台 / 继承型 fork） |
 | `agentOptions` | `system_prompt` | 原样写入；允许为空，表示只用 Loop 的装配规则 |
-| `agentOptions` | `tool_policy` | 规范化 allow / deny（去重、排序、剔除空名）；缺省 `allow = None`、`deny` 为空 |
+| `agentOptions` | `presenter` | 准入阶段按字段合并（非空即刷新）；`AgentContext` 在**每个 Run 开始时**按当前配置现拼，因此刷新从下一个 Run 起生效。其中 `tool_policy` 规范化 allow / deny（去重、排序、剔除空名），缺省 `allow = None`、`deny` 为空；`model` 未声明时保持 `None`，由模型服务在请求阶段解析会话选择或部署默认模型；其余定义展示字段原样写入 |
 | `agentOptions` | `extras` | 非空时原样写入，空对象保持 `None`；键必须带命名空间前缀（如 `module.key`） |
-| `agentOptions` | `model` | 准入阶段按「非空即刷新」写入实例配置；`AgentContext` 在**每个 Run 开始时**按当前配置现拼，因此刷新从下一个 Run 起生效。未声明时保持 `None`，由模型服务在请求阶段解析会话选择或部署默认模型 |
 | `runAgent` | `session_id` | 路由参数写入 `identity.session_id`，同时作为会话插件查找键 |
 | Runtime | `agent_instance_id` | 每次实例创建分配 Runtime 内唯一字符串，写入 `identity.agent_instance_id`；同一 Session 的新实例代际不同 |
 | Runtime | `runtime_id` | 插件激活时分配，写入 `identity.runtime_id` |

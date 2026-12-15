@@ -859,8 +859,8 @@ async fn resuming_reuses_the_recorded_options_and_closes_the_ledger() {
     );
     assert_eq!(resumed_request.prompt, Prompt::text("continue the review"));
     // 轮次预算按记录里的计划重建：续命是同一身份上的新一次 Run，上限不能悄悄消失。
-    assert_eq!(plan.max_turns, Some(7));
-    assert_eq!(resumed_request.limits.max_turns, plan.max_turns);
+    assert_eq!(plan.presenter.max_turns, Some(7));
+    assert_eq!(resumed_request.limits.max_turns, plan.presenter.max_turns);
     let expected = AgentOptions {
         agent_id: RuntimeAgentId::from(plan.agent_id.as_str()),
         parent_agent_id: plan
@@ -877,12 +877,7 @@ async fn resuming_reuses_the_recorded_options_and_closes_the_ledger() {
         agent_kind: Some(AgentKind::Sync),
         system_prompt: plan.system_prompt.clone(),
         extras: Default::default(),
-        presenter: AgentPresenter {
-            tool_policy: plan.tool_policy.clone(),
-            // 模型在计划里已经是运行期形状，续命原样复用。
-            model: plan.model.clone(),
-            ..Default::default()
-        },
+        presenter: plan.presenter.clone(),
         source: "subagent".to_owned(),
     };
     assert_eq!(resumed_request.agent_options, expected);

@@ -150,12 +150,7 @@ fn result_agent_id(result: &DispatchResult) -> &AgentId {
 /// 不认识的名称不猜：返回 `None`，让子会话保持既有默认模式回退。
 fn permission_mode_name(mode: String) -> Option<String> {
     match mode.as_str() {
-        "default" => Some("default".to_owned()),
-        "plan" => Some("plan".to_owned()),
-        "acceptEdits" => Some("accept_edits".to_owned()),
-        "dontAsk" => Some("dont_ask".to_owned()),
-        "bypassPermissions" => Some("bypass_permissions".to_owned()),
-        "auto" => Some("auto".to_owned()),
+        "default" | "plan" | "acceptEdits" | "dontAsk" | "bypassPermissions" | "auto" => Some(mode),
         _ => None,
     }
 }
@@ -380,6 +375,7 @@ impl Subagent for SubagentCoordinator {
             //     旋钮，覆盖模型时保留定义里的取值——调用方换的是模型，没有要求换思考配置。
             if let Some(model) = input.model.as_deref() {
                 let effort = resolved
+                    .presenter
                     .model
                     .as_ref()
                     .and_then(|resolved| resolved.reasoning_effort.clone());
@@ -388,17 +384,17 @@ impl Subagent for SubagentCoordinator {
                 if let (Some(effort), Some(model)) = (effort, resolved_model.as_mut()) {
                     model.reasoning_effort.get_or_insert(effort);
                 }
-                resolved.model = resolved_model;
+                resolved.presenter.model = resolved_model;
             }
             // 权限继承只发生在定义未声明模式的分支：调用方显式值已在工具输入层被拒绝，
             // 定义声明的模式也不能被父会话悄悄放宽或收紧。
-            if input.permission_mode.is_none() && resolved.permission_mode.is_none() {
+            if input.permission_mode.is_none() && resolved.presenter.permission_mode.is_none() {
                 if let Some(query) = self.ports.parent_permission_mode.as_ref() {
                     let parent_mode = query
                         .get_session_permission_mode(caller.session_id.to_string())
                         .await
                         .ok();
-                    resolved.permission_mode = parent_mode.and_then(permission_mode_name);
+                    resolved.presenter.permission_mode = parent_mode.and_then(permission_mode_name);
                 }
             }
             // 2. 形态判定 + 门控：被拒绝的请求不产生计划、不占槽位，也不创建会话。

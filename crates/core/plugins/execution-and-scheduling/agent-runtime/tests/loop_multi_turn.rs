@@ -227,7 +227,7 @@ async fn tool_policy_filters_the_tools_provided_by_the_context() {
     )
     .await;
     let agent_context = agent_runtime_contracts::execution_and_scheduling::AgentContext {
-        presenter: AgentPresenter {
+        presenter: agent_runtime_contracts::execution_and_scheduling::AgentPresenter {
             tool_policy: Some(ToolPolicy {
                 allow: None,
                 deny: vec!["Glob".into()],

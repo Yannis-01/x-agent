@@ -97,6 +97,20 @@ pub fn tool_names(entries: &[String]) -> BTreeSet<String> {
         .collect()
 }
 
+/// 资产声明的工具规则中，需要交给权限模块的部分：`allowed-tools` 的全部条目，
+/// 以及 `disallowed-tools` 里带有参数条件的条目。
+///
+/// 只有工具名的禁用条目已经通过 [`restrict`] 从发给模型的工具清单里剔除，
+/// 不在这里重复；带有参数条件的条目无法在工具清单里区分，只能由权限模块拒绝。
+pub fn permission_rules(allowed: &[String], disallowed: &[String]) -> (Vec<String>, Vec<String>) {
+    let deny = disallowed
+        .iter()
+        .filter(|entry| entry.contains('('))
+        .cloned()
+        .collect();
+    (allowed.to_vec(), deny)
+}
+
 /// 登记一条工具限制。`entries` 是文件头里 `disallowed-tools` 的原始写法。
 ///
 /// 其中没有可以限制的工具名称时，什么都不记录。

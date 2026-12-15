@@ -379,16 +379,10 @@ pub struct ResolvedDefinition {
     pub definition_name: String,
     /// 定义给出的系统提示词；执行层原样使用
     pub system_prompt: String,
-    /// 定义给出的工具策略；`None` 表示不施加白名单或禁用限制
-    pub tool_policy: Option<ToolPolicy>,
-    /// 定义给出的模型；`None` 表示沿用宿主默认
-    pub model: Option<ModelRef>,
-    /// 定义给出的会话权限模式（`snake_case` 名称）
-    pub permission_mode: Option<String>,
+    /// 配置快照：工具策略、模型、权限模式与 agent.md 的展示字段；派发层会写回实际生效值
+    pub presenter: AgentPresenter,
     /// 定义给出的隔离方式；当前只支持临时 git worktree
     pub isolation: Option<IsolationMode>,
-    /// 本次运行的最大轮次；`None` 表示不额外限制
-    pub max_turns: Option<u32>,
     /// 定义是否要求后台执行（与请求的 `run_mode` 一起参与形态判定）
     pub background: bool,
 }

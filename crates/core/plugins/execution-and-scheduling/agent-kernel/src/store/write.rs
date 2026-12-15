@@ -248,12 +248,14 @@ fn apply_projection(
                 run.state = RunState::WaitingExternal;
             }
         }
-        // 恢复等待只记录“已提交的准备暂时无法在门前重建”，不改变调用阶段，也不隐含执行效果。
         DurableFact::PreparationDeferred { call_id, .. } => {
+            // 预闸门恢复等待：调用在准备阶段就已登记；投影只保证槽位存在，不把调用推进到
+            // 已执行或结果未知的状态。
             check_id(call_id.as_str())?;
-            if !draft.calls.contains_key(&(run_id.clone(), call_id.clone())) {
-                return Err(invalid("deferral references an unknown call"));
-            }
+            draft
+                .calls
+                .entry((run_id.clone(), call_id.clone()))
+                .or_insert_with(CallSlot::new);
         }
         DurableFact::ToolOutcomeCommitted {
             call_id,

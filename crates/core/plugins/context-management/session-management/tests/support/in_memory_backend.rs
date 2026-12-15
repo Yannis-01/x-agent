@@ -302,8 +302,15 @@ impl TranscriptStoreBackend for InMemoryBackend {
             if state.fail_create {
                 return Err(io_error(session_id, "create_transcripts forced to fail"));
             }
-            // 已有转录直接复用，不改动条目。
-            state.sessions.entry(session_id.clone()).or_default();
+            // 已有转录直接复用，不改动条目。新建转录带创建时刻的修改时间：真实存储按文件
+            // 修改时间给出，创建期的清理扫描因此不会把刚建的会话当成过期。
+            state
+                .sessions
+                .entry(session_id.clone())
+                .or_insert_with(|| SessionTranscript {
+                    updated_at: current_millis(),
+                    ..SessionTranscript::default()
+                });
             state.created.push(session_id.clone());
             Ok(())
         })))
@@ -590,6 +597,15 @@ fn io_error(session_id: &SessionId, reason: &str) -> TranscriptError {
     }
 }
 
+/// 当前 epoch 毫秒：模拟真实存储为新建转录记录的文件修改时间。
+fn current_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
 /// 按读取参数筛选条目，结果恒按修订升序。
 ///
 /// 先按 v2 规则重放（内容条目 + 操作条目）得到当前视图，再依次应用 `range` 闭区间、
@@ -785,9 +801,9 @@ fn sub_summaries(state: &State, limit: Option<u32>) -> Vec<SubSessionSummary> {
 /// 单个会话的摘要。
 ///
 /// `file_size` 是全部条目（含死分支）的序列化字节和；`message_count` 与 `first_prompt`
-/// 只看当前链上可达的条目。`updated_at` 取 [`InMemoryBackend::touch`] 设定的值；
-/// `created_at` 是首条条目写入那一刻的 `updated_at` 快照（写入前没有 `touch` 则为 0），
-/// 之后的写入与 `touch` 不改动它。
+/// 只看当前链上可达的条目。`updated_at` 新建时为创建时刻，之后取
+/// [`InMemoryBackend::touch`] 设定的值；`created_at` 是首条条目写入那一刻的 `updated_at`
+/// 快照，之后的写入与 `touch` 不改动它。
 fn summarize(session_id: &SessionId, transcript: &SessionTranscript) -> TranscriptSummary {
     let file_size = transcript
         .entries

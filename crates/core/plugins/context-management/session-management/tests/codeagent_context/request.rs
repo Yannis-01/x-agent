@@ -810,7 +810,7 @@ async fn session_attachment_message_reaches_the_request_as_user_text() {
         session_attachment_message(
             "date",
             attachment_subtype::DATE_CHANGE,
-            serde_json::json!("Today's date is now 2026-12-08."),
+            serde_json::json!("Today's date is 2026-12-08."),
         ),
         msg_with_text("m1", Message::User, "hello"),
     ]);
@@ -830,7 +830,13 @@ async fn session_attachment_message_reaches_the_request_as_user_text() {
 
     // 附件正文经登记的序列化服务作为用户侧文本进入请求；请求里没有模型接入层不接受的扩展块。
     assert_eq!(request.messages.len(), 2);
-    assert_adapter_attachment_message(&request.messages[0], "Today's date is now 2026-12-08.");
+    // 日期提醒面向模型时包一层 system-reminder，并提醒模型不要向用户复述这次系统注入。
+    assert_adapter_attachment_message(
+        &request.messages[0],
+        "<system-reminder>\nToday's date is 2026-12-08.\n\
+         DO NOT mention this to user explicitly because they are already aware.\n\
+         </system-reminder>",
+    );
     assert_adapter_text_message(&request.messages[1], Role::User, "hello");
     assert!(request.messages.iter().all(|message| {
         !matches!(

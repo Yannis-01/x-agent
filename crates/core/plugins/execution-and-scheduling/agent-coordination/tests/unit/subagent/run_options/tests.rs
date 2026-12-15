@@ -7,6 +7,7 @@
 use super::agent_options;
 use agent_coordination_contracts::subagent::{CallerContext, DispatchInput, SubagentForm};
 use agent_runtime_contracts::execution_and_scheduling::AgentKind;
+use agent_runtime_contracts::execution_and_scheduling::AgentPresenter;
 use core_contracts::{AgentId, SessionId};
 
 use crate::subagent::types::DispatchPlan;
@@ -26,20 +27,30 @@ fn plan() -> DispatchPlan {
         form: SubagentForm::Sync,
         definition_name: "reviewer".to_owned(),
         system_prompt: "You review changes.".to_owned(),
-        tool_policy: None,
-        model: None,
-        permission_mode: None,
+        presenter: AgentPresenter {
+            tool_policy: None,
+            model: None,
+            permission_mode: None,
+            max_turns: None,
+
+            ..AgentPresenter::default()
+        },
         isolation: None,
-        max_turns: None,
         cwd: None,
         input: DispatchInput::default(),
     }
 }
 
-/// `agent_options` 把执行形态写进 `agent_kind`，并只在后台与 fork 上关闭工具的后台能力。
+/// `agent_options` 把执行形态写进 `agent_kind`，配置快照由计划原样携带。
 #[test]
-fn agent_options_carry_the_form_and_its_background_capability() {
+fn agent_options_carry_the_form_and_the_plan_snapshot() {
     let mut plan = plan();
+    plan.presenter.tool_policy = Some(
+        agent_runtime_contracts::execution_and_scheduling::ToolPolicy {
+            allow_background: None,
+            ..Default::default()
+        },
+    );
     for (form, expected) in [
         (SubagentForm::Sync, AgentKind::Sync),
         (SubagentForm::Background, AgentKind::Background),
@@ -54,37 +65,35 @@ fn agent_options_carry_the_form_and_its_background_capability() {
             options.source, "subagent",
             "the source stays the single subagent origin"
         );
-        let allow_background = options
-            .presenter.tool_policy
-            .as_ref()
-            .and_then(|policy| policy.allow_background);
-        let expected_background = match form {
-            SubagentForm::Sync => None,
-            SubagentForm::Background | SubagentForm::InheritFork | SubagentForm::SilentFork => {
-                Some(false)
-            }
-        };
-        assert_eq!(allow_background, expected_background, "{form:?}");
+        assert_eq!(
+            options.presenter, plan.presenter,
+            "the execution layer copies the plan snapshot verbatim"
+        );
         assert_eq!(options.agent_id.as_str(), plan.agent_id.as_str());
         assert_eq!(options.agent_name, plan.definition_name);
     }
 }
 
-/// 定义层给出的工具名单原样保留，后台能力只追加在它之上。
+/// 计划里的工具策略原样保留，派发层写回的后台能力位不再被覆盖。
 #[test]
-fn the_definition_tool_policy_is_kept_besides_the_background_capability() {
+fn the_plan_tool_policy_is_kept_verbatim() {
     let mut plan = plan();
     plan.form = SubagentForm::Background;
-    plan.tool_policy = Some(
+    plan.presenter.tool_policy = Some(
         agent_runtime_contracts::execution_and_scheduling::ToolPolicy {
             allow: Some(vec!["read".to_owned()]),
             deny: vec!["write".to_owned()],
+            allow_background: Some(false),
             ..Default::default()
         },
     );
 
     let options = agent_options(&plan);
-    let policy = options.presenter.tool_policy.expect("the assembled policy exists");
+    assert_eq!(options.presenter, plan.presenter);
+    let policy = options
+        .presenter
+        .tool_policy
+        .expect("the plan policy is kept");
     assert_eq!(policy.allow.as_deref(), Some(&["read".to_owned()][..]));
     assert_eq!(policy.deny, vec!["write".to_owned()]);
     assert_eq!(policy.allow_background, Some(false));
