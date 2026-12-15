@@ -14,8 +14,6 @@ use super::time::parse_iso8601_millis;
 
 /// 条目类别判别字段。
 pub const TYPE: &str = "type";
-/// v2 版本头行的 `type` 取值。
-pub const TYPE_FORMAT: &str = "format";
 /// v2 操作条目的 `type` 取值。
 pub const TYPE_OP: &str = "op";
 /// 操作条目的 `type` 取值：顶层 `subtype` 是操作种类。
@@ -24,6 +22,8 @@ pub const TYPE_OPERATION: &str = "operation";
 pub const TYPE_BRANCH: &str = "branch";
 /// 当前磁盘格式版本。
 pub const FORMAT_VERSION: u64 = 2;
+/// 文件格式版本字段：写在文件第一条条目上，取值见 [`FORMAT_VERSION`]。
+pub const FORMAT: &str = "format";
 /// 分支基线指针行：指向的父会话 ID。
 pub const PARENT_SESSION_ID: &str = "parentSessionId";
 /// 分支基线指针行：父会话的基线边界（只取修订小于该值的父记录）。
@@ -70,14 +70,12 @@ pub fn entry_type(value: &EntryValue) -> Option<EntryType> {
     EntryType::from_disk(disk_type, subtype)
 }
 
-/// v2 的记录分类：版本头 / 操作条目 / 消息条目 / 元数据条目。
+/// v2 的记录分类：分支基线指针 / 操作条目 / 消息条目 / 元数据条目。
 ///
-/// `format` 与 `op` 是 v2 新增的顶层类别，契约的 `EntryType::from_disk` 不认识它们；
+/// `branch` 与 `op` 是 v2 新增的顶层类别，契约的 `EntryType::from_disk` 不认识它们；
 /// 分类必须在调用契约之前完成，否则整行会被当成未知条目丢弃。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordKind {
-    /// `{"type":"format","version":2}` 版本头。
-    Format,
     /// `{"type":"branch","parentSessionId":…,"parentRevision":…}` 分支基线指针。
     Branch,
     /// `{"type":"op","op":{…}}` 操作条目。
@@ -93,7 +91,6 @@ pub fn record_kind(value: &EntryValue) -> Option<RecordKind> {
     let disk_type = value.get(TYPE)?.as_str()?;
     let subtype = value.get(SUBTYPE).and_then(Value::as_str);
     match (disk_type, subtype) {
-        (TYPE_FORMAT, _) => Some(RecordKind::Format),
         (TYPE_BRANCH, _) => Some(RecordKind::Branch),
         // `type=operation` 是操作条目；`op` 与 `system`+`v2op` 是升级前的两种写法。
         (TYPE_OPERATION, _) => Some(RecordKind::Op),
@@ -129,9 +126,18 @@ pub fn branch_head(value: &EntryValue) -> Option<BranchHead> {
 pub fn branch_entry(parent_session_id: &str, parent_revision: u64) -> EntryValue {
     serde_json::json!({
         TYPE: TYPE_BRANCH,
+        FORMAT: FORMAT_VERSION,
         PARENT_SESSION_ID: parent_session_id,
         PARENT_REVISION: parent_revision,
     })
+}
+
+/// 条目声明的文件格式版本：文件第一条条目带 `format` 时给出，缺失或不是数字时返回 `None`。
+///
+/// 版本号写在文件第一条条目上（普通会话是 init 条目，分支会话是基线指针，克隆或子代理文件是
+/// 第一条复制/写入的条目），不再单占一行。
+pub fn format_version(value: &EntryValue) -> Option<u64> {
+    value.get(FORMAT).and_then(Value::as_u64)
 }
 
 /// 剥离顶层值为 null 的键；嵌套对象内的 null 与其他取值原样保留，非对象值原样返回。

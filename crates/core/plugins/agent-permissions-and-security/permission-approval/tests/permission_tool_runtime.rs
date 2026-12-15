@@ -423,6 +423,7 @@ async fn sdv_before_waterfall_keeps_the_stricter_result() {
         &runtime.context(),
         "test.deny-later",
         || tool_execution_contracts::PreToolDecision::Deny {
+            code: None,
             reason: "another listener denied".into(),
         },
     )

@@ -1,12 +1,11 @@
 //! JSONL 文件的创建与崩溃半行修复。阻塞文件操作只在线程池内执行。
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use tokio::task::spawn_blocking;
 
-use super::super::format::{FORMAT_VERSION, TYPE, TYPE_FORMAT};
 use super::super::write_engine::create_private_dir_all;
 
 /// 修复末尾半行时反向扫描的读取块大小。
@@ -19,33 +18,24 @@ pub(super) async fn ensure_transcript_file(file: PathBuf) -> io::Result<bool> {
         .unwrap_or_else(|error| Err(io::Error::other(format!("repair task failed: {error}"))))
 }
 
-/// 创建或复用会话文件：确保项目目录存在（unix 0o700）；文件不存在则新建
-/// （unix 0o600，写入 v2 版本头，返回 `true`），已存在则修复末尾半行（返回 `false`）。
-/// 已存在的空文件补写版本头，避免「无版本头的旧文件」被当成 v2 追加。
+/// 创建或复用会话文件：确保项目目录存在（unix 0o700）；文件不存在则新建空文件（unix 0o600，
+/// 返回 `true`），已存在则修复末尾半行（返回 `false`）。
+///
+/// 文件格式版本写在第一条条目上，不单独占一行：新建的空文件在下一次写入时由写入侧补上
+/// （见 `enqueue_entry`），这里不写任何内容。
 fn create_transcript_file(file: &Path) -> io::Result<bool> {
     if let Some(project_dir) = file.parent() {
         create_private_dir_all(project_dir)?;
     }
     match open_session_file(file, true) {
-        Ok(mut new_file) => {
-            new_file.write_all(&version_header())?;
-            Ok(true)
-        }
+        Ok(_new_file) => Ok(true),
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            let mut file = open_session_file(file, false)?;
+            let file = open_session_file(file, false)?;
             repair_trailing_partial_line(&file)?;
-            if file.metadata()?.len() == 0 {
-                file.write_all(&version_header())?;
-            }
             Ok(false)
         }
         Err(error) => Err(error),
     }
-}
-
-/// v2 版本头行：`{"type":"format","version":2}`，末尾换行。
-pub(super) fn version_header() -> Vec<u8> {
-    format!("{{\"{TYPE}\":\"{TYPE_FORMAT}\",\"version\":{FORMAT_VERSION}}}\n").into_bytes()
 }
 
 /// 以读写方式打开会话文件；`create_new` 时新建（unix 下新文件 0o600）。

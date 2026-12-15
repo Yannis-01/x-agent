@@ -102,7 +102,8 @@ fn disk_message(index: usize, role: &str, text: &str) -> serde_json::Value {
         "uuid": format!("u{index}"),
         "timestamp": "t",
         "cwd": "/w",
-        "message": {"id": format!("m{index}"), "content": [{"part_type": "text", "text": text}]},
+        "message": {"id": format!("m{index}"), "role": role, "content": [{"type": "text", "text": text}]},
+        "isUserPrompt": role == "user",
     })
 }
 

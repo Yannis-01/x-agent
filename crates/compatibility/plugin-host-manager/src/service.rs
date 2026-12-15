@@ -30,7 +30,7 @@ pub fn validate_grant(
             detail: None,
         });
     }
-    if call.service_seq.trim().is_empty() {
+    if call.service_seq == 0 {
         return Err(ServiceErrorBody {
             code: "invalid_request".to_owned(),
             message: "serviceSeq is empty".to_owned(),

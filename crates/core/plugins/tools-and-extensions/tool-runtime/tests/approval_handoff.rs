@@ -74,6 +74,7 @@ async fn dispatch_requires_a_fresh_allow_for_the_same_prepared_tool() {
                     let decision = match mode.load(Ordering::SeqCst) {
                         1 => PreToolDecision::Allow,
                         2 => PreToolDecision::Deny {
+                            code: None,
                             reason: "access revoked".into(),
                         },
                         3 => PreToolDecision::Ask {

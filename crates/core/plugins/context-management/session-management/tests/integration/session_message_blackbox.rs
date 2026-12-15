@@ -135,7 +135,11 @@ fn without_injected_date(labels: Vec<String>) -> Vec<String> {
 fn entries_without_injected_date(entries: Vec<Value>) -> Vec<Value> {
     entries
         .into_iter()
-        .filter(|entry| entry["subtype"] != INJECTED_DATE_SUBTYPE)
+        // 日期提醒是附件条目：提供方类型在顶层（旧形态）或内层 `message.type`（新形态）。
+        .filter(|entry| {
+            entry["subtype"] != INJECTED_DATE_SUBTYPE
+                && entry["message"]["type"] != INJECTED_DATE_SUBTYPE
+        })
         .collect()
 }
 
@@ -173,11 +177,11 @@ fn describe(messages: &[Message]) -> Vec<String> {
         .collect()
 }
 
-/// 会话文件：`{config_home}/projects/{sanitize(cwd)}/{session_id}.jsonl`。
+/// 会话文件：`{config_home}/projects/{sanitize(cwd)}/{session_id}.v2.jsonl`。
 fn session_file(home: &Path, cwd: &Path, session: &SessionId) -> PathBuf {
     home.join("projects")
         .join(sanitize_path(&support::stored_cwd(cwd)))
-        .join(format!("{session}.jsonl"))
+        .join(format!("{session}.v2.jsonl"))
 }
 
 /// 磁盘上的全部条目行（已剥离 v2 版本头）。
@@ -201,11 +205,12 @@ fn entry<'a>(entries: &'a [Value], id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("message {id} is on disk: {entries:?}"))
 }
 
-/// 磁盘上指定提供方类型的附件条目。
+/// 磁盘上指定提供方类型的附件条目的内层 `message`（提供方类型就是它的 `type`）。
 fn attachments<'a>(entries: &'a [Value], subtype: &str) -> Vec<&'a Value> {
     entries
         .iter()
-        .filter(|entry| entry["type"] == "attachment" && entry["subtype"] == subtype)
+        .filter(|entry| entry["type"] == "attachment" && entry["message"]["type"] == subtype)
+        .map(|entry| &entry["message"])
         .collect()
 }
 
@@ -231,8 +236,15 @@ fn conversation() -> Vec<Message> {
         .head_mut()
         .meta
         .insert("isCompactSummary".into(), json!(true));
+    let mut prompt = support::user_message("msg-1", "帮我看看这个文件");
+    prompt
+        .conversation_mut()
+        .expect("a user message has a conversation body")
+        .head
+        .meta
+        .insert("isUserPrompt".into(), json!(true));
     vec![
-        support::user_message("msg-1", "帮我看看这个文件"),
+        prompt,
         support::message(
             "msg-2",
             Message::Assistant,
@@ -383,12 +395,17 @@ async fn every_message_kind_keeps_its_shape_on_disk_and_after_a_restart() {
     let file = session_file(home.path(), &workspace, &session_id);
     let raw = fs::read_to_string(&file).expect("the session file exists");
     for line in raw.lines() {
-        for legacy in ["\"role\"", "\"kind\"", "\"partType\""] {
+        let value: Value = serde_json::from_str(line).expect("each line is JSON");
+        for legacy in ["role", "kind", "partType"] {
             assert!(
-                !line.contains(legacy),
-                "no entry carries the legacy field {legacy}: {line}"
+                value.get(legacy).is_none(),
+                "no entry carries the legacy top-level field {legacy}: {line}"
             );
         }
+        assert!(
+            !line.contains("\"part_type\""),
+            "content blocks are discriminated by `type`: {line}"
+        );
     }
     let entries = entries_without_injected_date(disk_entries(&file));
     assert_eq!(entries.len(), 10_usize, "init 加 9 条消息: {entries:?}");
@@ -405,36 +422,44 @@ async fn every_message_kind_keeps_its_shape_on_disk_and_after_a_restart() {
 
     let user = entry(&entries, "msg-1");
     assert_eq!(user["type"], "user");
+    assert_eq!(user["message"]["role"], "user");
+    assert_eq!(user["message"]["content"], "帮我看看这个文件");
     assert_eq!(
-        user["message"]["content"],
-        json!([{ "part_type": "text", "text": "帮我看看这个文件" }])
+        user["isUserPrompt"], true,
+        "the submitted prompt is marked: {user}"
     );
-    assert!(user["message"].get("role").is_none(), "{user}");
 
     let assistant = entry(&entries, "msg-2");
     assert_eq!(assistant["type"], "assistant");
+    assert_eq!(assistant["message"]["role"], "assistant");
+    assert_eq!(assistant["message"]["type"], "message");
     assert_eq!(
         assistant["message"]["content"],
         json!([
-            { "part_type": "text", "text": "我来读" },
-            { "part_type": "tool_use", "id": "a", "name": "read", "input": { "path": "a.txt" } }
+            { "type": "text", "text": "我来读" },
+            { "type": "tool_use", "id": "a", "name": "read", "input": { "path": "a.txt" } }
         ])
     );
 
     let tool = entry(&entries, "msg-3");
-    assert_eq!(tool["type"], "tool");
+    assert_eq!(
+        tool["type"], "user",
+        "tool results are user entries: {tool}"
+    );
+    assert!(tool.get("isUserPrompt").is_none(), "{tool}");
     assert_eq!(
         tool["message"]["content"],
         json!([{
-            "part_type": "tool_result",
+            "type": "tool_result",
             "tool_use_id": "a",
-            "content": "文件内容",
-            "is_error": false
+            "content": "文件内容"
         }])
     );
 
     assert_eq!(entry(&entries, "msg-4")["subtype"], "command");
+    assert!(entry(&entries, "msg-4").get("isUserPrompt").is_none());
     assert_eq!(entry(&entries, "msg-5")["subtype"], "hook_result");
+    assert!(entry(&entries, "msg-5").get("isUserPrompt").is_none());
 
     let summary = entry(&entries, "msg-9");
     assert_eq!(summary["agentName"], "reviewer");
@@ -447,14 +472,16 @@ async fn every_message_kind_keeps_its_shape_on_disk_and_after_a_restart() {
         .iter()
         .find(|entry| entry["type"] == "extension")
         .expect("the extension message is on disk");
-    assert_eq!(extension["subtype"], "memory");
-    assert_eq!(extension["content"], json!({ "note": "记住这一点" }));
-    assert!(extension.get("message").is_none(), "{extension}");
+    assert_eq!(extension["message"]["type"], "memory");
+    assert_eq!(
+        extension["message"]["content"],
+        json!({ "note": "记住这一点" })
+    );
+    assert!(extension.get("subtype").is_none(), "{extension}");
 
     let steers = attachments(&entries, "steer");
     assert_eq!(steers.len(), 1_usize, "{entries:?}");
     assert_eq!(steers[0]["content"], "先看这个");
-    assert!(steers[0].get("message").is_none(), "{}", steers[0]);
 
     let files = attachments(&entries, "file");
     assert_eq!(files.len(), 1_usize, "{entries:?}");
@@ -1124,28 +1151,6 @@ async fn the_model_request_after_a_restart_follows_the_stored_messages() {
     second.shutdown().await;
 }
 
-/// 消息接口里每条消息的「角色:文本片段」，按消息顺序。
-fn listed_texts(body: &Value) -> Vec<String> {
-    body["data"]
-        .as_array()
-        .expect("data is an array")
-        .iter()
-        .map(|message| {
-            let text = message["parts"]
-                .as_array()
-                .expect("every message carries its parts")
-                .iter()
-                .filter_map(|part| part["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            format!(
-                "{}:{text}",
-                message["info"]["role"].as_str().unwrap_or_default()
-            )
-        })
-        .collect()
-}
-
 /// 视图里每条消息的「类别:消息标识」；边界与附件同样带标识。
 async fn ids_of(process: &Process, session_id: &SessionId) -> Vec<String> {
     process
@@ -1197,11 +1202,10 @@ fn legacy_message(index: usize, role: &str, text: &str, cwd: &str) -> Value {
     })
 }
 
-/// 升级前写出的会话文件：init 是 `isMeta=true`、会话上下文在 `message` 里的系统记录，内容块以
-/// `type` 判别。重启后消息内容、会话上下文、消息接口和模型请求都按原样恢复；旧格式的附件条目
-/// （`type=attachment`，载荷在顶层 `attachment`）不在恢复范围内。
+/// 升级前写出的会话文件：首行是独立的版本头，消息体是自定义信封。格式版本改为写在首条条目上
+/// 之后，这种文件不再被识别：重启后打开会话按「不支持的格式」失败，而不是读出半截历史。
 #[tokio::test]
-async fn a_transcript_written_before_this_change_is_still_read_after_a_restart() {
+async fn a_transcript_written_before_this_change_is_rejected_after_a_restart() {
     let home = tempfile::tempdir().unwrap();
     let workspace = home.path().join("workspace");
     fs::create_dir_all(&workspace).unwrap();
@@ -1213,15 +1217,14 @@ async fn a_transcript_written_before_this_change_is_still_read_after_a_restart()
     // 会话文件随第一条消息落盘（create 只登记待落盘的 init），这里需要一份真实的文件。
     append(&first, &session_id, support::user_message("msg-1", "hello")).await;
     first.shutdown().await;
-    // 版本头由转录层维护，升级前的文件同样带着它；这里沿用当前版本写出的版本头。
     let file = session_file(home.path(), &workspace, &session_id);
     let header = fs::read_to_string(&file)
         .expect("the session file exists")
         .lines()
         .next()
-        .expect("the first line is the format header")
+        .expect("the first line declares the format version")
         .to_owned();
-    assert!(header.contains("\"format\""), "{header}");
+    assert!(header.contains("\"format\":2"), "{header}");
     let cwd = workspace.to_string_lossy();
     let init = json!({
         "_codeagentRevision": 0_u64,
@@ -1243,16 +1246,7 @@ async fn a_transcript_written_before_this_change_is_still_read_after_a_restart()
         "userType": "external",
         "uuid": "e63c419b-7292-4e52-9127-711bacfaf5dd",
     });
-    let legacy_attachment = json!({
-        "_codeagentRevision": 5_u64,
-        "cwd": cwd,
-        "attachment": {"type": "date_change", "content": "2026-12-03"},
-        "isSidechain": false,
-        "timestamp": "2026-12-03T02:49:23.000Z",
-        "type": "attachment",
-        "userType": "external",
-        "uuid": "00000000-0000-4000-8000-000000000005",
-    });
+    // 升级前的文件把格式版本单独写成第一行，其余行是自定义信封的消息条目。
     let lines = [
         init,
         legacy_message(
@@ -1262,74 +1256,24 @@ async fn a_transcript_written_before_this_change_is_still_read_after_a_restart()
             &cwd,
         ),
         legacy_message(2_usize, "assistant", "NOTED", &cwd),
-        legacy_message(
-            3_usize,
-            "user",
-            "What is my name? Reply with only the name.",
-            &cwd,
-        ),
-        legacy_message(4_usize, "assistant", "Dana", &cwd),
-        legacy_attachment,
     ];
     fs::write(
         &file,
-        std::iter::once(format!("{header}\n"))
+        std::iter::once("{\"type\":\"format\",\"version\":2}\n".to_owned())
             .chain(lines.iter().map(|line| format!("{line}\n")))
             .collect::<String>(),
     )
     .unwrap();
 
-    let routes = support::http::RecordedRoutes::default();
-    let second = boot(home.path(), Some(routes.clone())).await;
-    assert_eq!(
-        disk_entries(&file).len(),
-        lines.len(),
-        "the header is stripped and every legacy entry is kept on disk"
-    );
-    assert_eq!(
-        describe_restored(&second, &session_id).await,
-        [
-            "user:msg-1:[Text { text: \"My name is Dana. Reply with exactly: NOTED\" }]",
-            "assistant:msg-2:[Text { text: \"NOTED\" }]",
-            "user:msg-3:[Text { text: \"What is my name? Reply with only the name.\" }]",
-            "assistant:msg-4:[Text { text: \"Dana\" }]",
-        ],
-        "the message content is read from the legacy blocks and the legacy attachment is dropped"
-    );
-
-    // 会话上下文来自旧 init 记录里的 `message`。
-    let sessions = second.sessions();
-    assert_eq!(sessions.api.get_create_cwd(&session_id).unwrap(), workspace);
-    assert_eq!(
-        sessions.api.get_workspace_id(&session_id).unwrap(),
-        Some(core_contracts::WorkspaceId::from("ws-legacy"))
-    );
-
-    // 消息接口与模型请求都带着恢复出来的对话。
-    support::http::wait_for_routes(&routes, SESSION_ROUTES).await;
-    let (status, body) = list_messages(&routes, &session_id).await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(
-        listed_texts(&body),
-        [
-            "user:My name is Dana. Reply with exactly: NOTED",
-            "assistant:NOTED",
-            "user:What is my name? Reply with only the name.",
-            "assistant:Dana",
-        ]
-    );
-    let context = second
-        .root
-        .service_snapshot::<ContextService>()
-        .expect("the context plugin publishes its service");
-    assert_eq!(
-        without_injected_date(labels(&request(&context, &session_id).await.messages)),
-        [
-            "user:My name is Dana. Reply with exactly: NOTED",
-            "assistant:NOTED",
-            "user:What is my name? Reply with only the name.",
-            "assistant:Dana",
-        ]
+    let second = boot(home.path(), None).await;
+    let restored = second
+        .sessions()
+        .api
+        .open_session(&session_id, None, None)
+        .await;
+    assert!(
+        restored.is_err(),
+        "a pre-change transcript is not read as the current format: {restored:?}"
     );
     second.shutdown().await;
 }
@@ -1492,25 +1436,25 @@ async fn a_turn_reaches_the_model_again_after_a_restart() {
             format!(
                 "{}/{}",
                 entry["type"].as_str().unwrap_or("?"),
-                entry["subtype"].as_str().unwrap_or("none")
+                entry["message"]["type"].as_str().unwrap_or("none")
             )
         })
         .collect::<Vec<_>>();
     assert_eq!(
         kinds,
         [
-            "system/init",
+            "system/none",
             "attachment/date_change",
             "user/none",
             "attachment/note",
-            "assistant/none",
+            "assistant/message",
             "attachment/note",
         ],
         "the run writes the prompt, the attachments and the reply in session order: {entries:?}"
     );
     assert_eq!(
         entry(&entries, "reply-1")["message"]["content"],
-        json!([{ "part_type": "text", "text": "ok" }]),
+        json!([{ "type": "text", "text": "ok" }]),
         "the reply is stored under the message id of the model response"
     );
 

@@ -17,7 +17,8 @@ use super::{
     ChainRuntime, JsonlStore, Target, delete_fenced, initialize, io_error, is_initialized,
 };
 use crate::codeagent::transcript_jsonl::format::{
-    AGENT_ID, INTERNAL_REVISION, IS_SIDECHAIN, UUID, encode_line, normalize_entry,
+    AGENT_ID, FORMAT, FORMAT_VERSION, INTERNAL_REVISION, IS_SIDECHAIN, UUID, encode_line,
+    normalize_entry,
 };
 use crate::codeagent::transcript_jsonl::identity::{IdentityOutcome, assign_identity};
 use crate::codeagent::transcript_jsonl::time;
@@ -32,6 +33,8 @@ struct QueuedWrite {
     receiver: oneshot::Receiver<Result<(), String>>,
     receipt: AppendReceipt,
     recorded_uuid: Option<String>,
+    /// 这条条目声明了文件格式版本：写失败时由下一条重新声明。
+    declared_format: bool,
 }
 
 impl JsonlStore {
@@ -250,11 +253,17 @@ impl JsonlStore {
             rt.identity.recorded.insert(uuid.clone(), revision);
         }
         let mut value = normalize_entry(value);
+        // 文件的第一条条目声明格式版本：空文件由这次写入补上，之后不再写。
+        let declared_format = rt.format_pending;
         if let Value::Object(fields) = &mut value {
             fields.insert(INTERNAL_REVISION.to_owned(), Value::from(revision));
+            if declared_format {
+                fields.insert(FORMAT.to_owned(), Value::from(FORMAT_VERSION));
+            }
         }
         let line = encode_line(&value);
         rt.revision += 1;
+        rt.format_pending = false;
         let receipt =
             super::receipt_for(session_id, revision, uuid.clone().unwrap_or(generated_uuid));
         let receiver = self.engine.enqueue(file.to_path_buf(), line);
@@ -262,6 +271,7 @@ impl JsonlStore {
             receiver,
             receipt,
             recorded_uuid: uuid,
+            declared_format,
         }))
     }
 
@@ -278,6 +288,7 @@ impl JsonlStore {
             receiver,
             receipt,
             recorded_uuid,
+            declared_format,
         } = write;
         match receiver.await {
             Ok(Ok(())) => {
@@ -291,14 +302,14 @@ impl JsonlStore {
                 Ok(receipt)
             }
             Ok(Err(reason)) => {
-                super::forget_uuid(runtime, recorded_uuid.as_deref());
+                super::rollback_failed_append(runtime, recorded_uuid.as_deref(), declared_format);
                 if self.is_deleted(session_id) {
                     return Err(delete_fenced(session_id));
                 }
                 Err(io_error(session_id, reason))
             }
             Err(error) => {
-                super::forget_uuid(runtime, recorded_uuid.as_deref());
+                super::rollback_failed_append(runtime, recorded_uuid.as_deref(), declared_format);
                 Err(io_error(
                     session_id,
                     format!("write receipt dropped: {error}"),

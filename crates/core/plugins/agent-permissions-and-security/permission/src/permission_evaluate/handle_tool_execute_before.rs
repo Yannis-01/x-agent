@@ -51,6 +51,7 @@ pub fn pre_tool_decision(decision: &PermissionDecision) -> PreToolDecision {
     match decision {
         PermissionDecision::Allow { .. } => PreToolDecision::Allow,
         PermissionDecision::Deny { reasons } => PreToolDecision::Deny {
+            code: None,
             reason: reasons.join("；"),
         },
         PermissionDecision::Ask(details) => PreToolDecision::Ask {

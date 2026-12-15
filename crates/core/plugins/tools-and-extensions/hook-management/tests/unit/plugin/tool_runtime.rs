@@ -115,7 +115,7 @@ fn stop_loop_without_a_decision_denies_the_tool_with_the_stop_reason() {
     batch.results[0].stop_reason = Some("stop requested by hook".into());
 
     match before_decision(&batch) {
-        PreToolDecision::Deny { reason } => {
+        PreToolDecision::Deny { reason, .. } => {
             assert_eq!(reason, "stop requested by hook");
         }
         _ => panic!("continue:false must deny the current tool call"),

@@ -72,10 +72,12 @@ use core_contracts::SessionId;
 
 use super::format::{FORMAT_VERSION, entry_type};
 use super::identity::{IdentityState, identity_state_from_records};
-use super::layout::{Layout, SUBAGENTS_DIR, validate_agent_id, validate_session_id};
+use super::layout::{
+    Layout, SUBAGENTS_DIR, TRANSCRIPT_SUFFIX, validate_agent_id, validate_session_id,
+};
 use super::lite;
 use super::load::{LoadCache, LoadedTranscript};
-use super::replay::{ReplayError, ReplayOptions, replay};
+use super::replay::{ReplayOptions, replay};
 use super::write_engine::{FLUSH_INTERVAL, MAX_CHUNK_BYTES, WriteEngine};
 
 const LOG_TARGET: &str = "codeagent_transcript_jsonl";
@@ -103,11 +105,13 @@ struct ChainRuntime {
     identity: IdentityState,
     /// 是否已从盘上重建过。
     initialized: bool,
+    /// 文件还没有任何条目：下一条写出的条目要带上格式版本。
+    format_pending: bool,
 }
 
 impl ChainRuntime {
     /// 首次访问时用 `loaded` 重建修订与链状态；已初始化则不动。
-    /// 从盘上重建写侧状态；文件没有 v2 版本头时返回 `false`（拒绝升级旧格式）。
+    /// 从盘上重建写侧状态；文件第一条条目没有当前格式版本时返回 `false`（拒绝升级旧格式）。
     fn initialize(&mut self, loaded: &LoadedTranscript) -> bool {
         if self.initialized {
             return true;
@@ -115,6 +119,8 @@ impl ChainRuntime {
         if !loaded.records.is_empty() && loaded.format != Some(FORMAT_VERSION) {
             return false;
         }
+        // 空文件（含刚创建、尚无条目的文件）由本次写入补格式版本。
+        self.format_pending = loaded.records.is_empty();
         self.revision = loaded.revision();
         // branch 形态的目标文件自身只有头部指针：写入侧从父会话的基线边界续号，父子修订不重复。
         if let Some(branch) = loaded.branch() {
@@ -134,10 +140,19 @@ fn initialize(runtime: &Mutex<ChainRuntime>, loaded: &LoadedTranscript) -> bool 
     runtime.lock().unwrap().initialize(loaded)
 }
 
-/// 写失败后的回滚：只撤销 `recorded` 里的 uuid（游标不回退）。
-fn forget_uuid(runtime: &Mutex<ChainRuntime>, uuid: Option<&str>) {
+/// 写失败后的回滚：撤销 `recorded` 里的 uuid（游标不回退）；失败条目声明过格式版本时，
+/// 让下一条条目重新声明——这条条目没有完整落盘，文件仍然缺格式版本。
+fn rollback_failed_append(
+    runtime: &Mutex<ChainRuntime>,
+    uuid: Option<&str>,
+    declared_format: bool,
+) {
+    let mut runtime = runtime.lock().unwrap();
     if let Some(uuid) = uuid {
-        runtime.lock().unwrap().identity.recorded.remove(uuid);
+        runtime.identity.recorded.remove(uuid);
+    }
+    if declared_format {
+        runtime.format_pending = true;
     }
 }
 
@@ -171,7 +186,7 @@ impl SessionState {
     /// 对采纳的会话同样可用）。
     fn agent_file(dir: &Path, agent_id: &str) -> PathBuf {
         dir.join(SUBAGENTS_DIR)
-            .join(format!("agent-{agent_id}.jsonl"))
+            .join(format!("agent-{agent_id}{TRANSCRIPT_SUFFIX}"))
     }
 
     /// 取得（必要时创建）子代理 `agent_id` 的写入目标；调用方须先校验 `agent_id`。
@@ -493,7 +508,7 @@ impl JsonlStore {
         project_dir
             .join(parent_session_id.as_str())
             .join(SUBAGENTS_DIR)
-            .join(format!("agent-{}.jsonl", session_id.as_str()))
+            .join(format!("agent-{}{TRANSCRIPT_SUFFIX}", session_id.as_str()))
     }
 
     /// `flush` 的主体：**不取**迁移锁，供已经持写锁的迁移直接复用（读锁重入会自锁）。
@@ -705,7 +720,7 @@ impl TranscriptStoreBackend for JsonlStore {
                 TranscriptTarget::SubSession { session_id, .. } => session_id,
                 TranscriptTarget::Agent { session_id, .. } => session_id,
             };
-            // 非空文件必须带 v2 版本头；空文件没有历史，按空视图返回。
+            // 非空文件的第一条条目必须声明当前格式版本；空文件没有历史，按空视图返回。
             if !loaded.records.is_empty() && loaded.format != Some(FORMAT_VERSION) {
                 return Err(unsupported_format(session_id, loaded.format));
             }
@@ -721,12 +736,7 @@ impl TranscriptStoreBackend for JsonlStore {
             } else {
                 std::borrow::Cow::Borrowed(&loaded.records)
             };
-            let replayed = replay(records.as_ref(), &options).map_err(|error| match error {
-                ReplayError::UnsupportedFormat { found } => TranscriptError::BackendError {
-                    session_id: session_id.as_str().to_owned(),
-                    reason: format!("unsupported transcript format version: {found:?}"),
-                },
-            })?;
+            let replayed = replay(records.as_ref(), &options);
             for diagnostic in &replayed.diagnostics {
                 tracing::debug!(
                     target: LOG_TARGET,
@@ -857,7 +867,7 @@ fn session_dir_of(file: &Path, session_id: &SessionId) -> PathBuf {
 fn is_agent_file_name(file: &Path) -> bool {
     file.file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with("agent-") && name.ends_with(".jsonl"))
+        .is_some_and(|name| name.starts_with("agent-") && name.ends_with(TRANSCRIPT_SUFFIX))
 }
 
 /// 子代理会话转录的父会话 ID：`{project_dir}/{parent_session_id}/subagents/agent-{session_id}.jsonl`
@@ -867,7 +877,7 @@ fn is_agent_file_name(file: &Path) -> bool {
 /// 旧形态按「不属于该父会话」处理。
 fn sub_session_parent<'a>(file: &'a Path, session_id: &SessionId) -> Option<&'a str> {
     let name = file.file_name()?.to_str()?;
-    if name != format!("agent-{}.jsonl", session_id.as_str()) {
+    if name != format!("agent-{}{TRANSCRIPT_SUFFIX}", session_id.as_str()) {
         return None;
     }
     let subagents = file.parent()?;
@@ -984,7 +994,7 @@ fn unavailable(session_id: &SessionId) -> TranscriptError {
     }
 }
 
-/// 文件没有 v2 版本头（或是别的版本）：按损坏处理，拒绝读写。
+/// 文件第一条条目没有声明当前格式版本（或是别的版本）：按损坏处理，拒绝读写。
 fn unsupported_format(session_id: &SessionId, found: Option<u64>) -> TranscriptError {
     TranscriptError::BackendError {
         session_id: session_id.as_str().to_owned(),

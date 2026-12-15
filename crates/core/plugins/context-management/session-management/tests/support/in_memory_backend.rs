@@ -622,9 +622,7 @@ fn select_records(transcript: &SessionTranscript, params: &ReadParams) -> Vec<En
         post_compact_only: params.opts.post_compact_only,
         keep_pre_compact: params.opts.keep_pre_compact,
     };
-    let replayed = replay(&records_of(transcript), &options)
-        .map(|replayed| replayed.records)
-        .unwrap_or_default();
+    let replayed = replay(&records_of(transcript), &options).records;
     let mut records: Vec<EntryRecord> = replayed
         .into_iter()
         .filter(|record| (from..=to).contains(&record.revision))
@@ -816,14 +814,10 @@ fn summarize(session_id: &SessionId, transcript: &SessionTranscript) -> Transcri
         .sum();
     // 当前视图（v2 重放结果）；`file_size` 仍按全文件计。
     let live: Vec<EntryValue> = replay(&records_of(transcript), &ReplayOptions::default())
-        .map(|replayed| {
-            replayed
-                .records
-                .into_iter()
-                .map(|record| record.entry)
-                .collect()
-        })
-        .unwrap_or_default();
+        .records
+        .into_iter()
+        .map(|record| record.entry)
+        .collect();
     let message_count = live
         .iter()
         .filter(|entry| {
@@ -838,13 +832,14 @@ fn summarize(session_id: &SessionId, transcript: &SessionTranscript) -> Transcri
     let first_prompt = live
         .iter()
         .filter(|entry| entry["type"] == "user")
-        .find_map(|entry| {
-            entry["message"]["content"].as_array().and_then(|blocks| {
-                blocks
-                    .iter()
-                    .find(|block| block["part_type"] == "text")
-                    .and_then(|block| block["text"].as_str())
-            })
+        .find_map(|entry| match &entry["message"]["content"] {
+            // 纯文本用户消息把内容写成字符串；多块消息才写成内容块数组。
+            serde_json::Value::String(text) => Some(text.as_str()),
+            serde_json::Value::Array(blocks) => blocks
+                .iter()
+                .find(|block| block["type"] == "text")
+                .and_then(|block| block["text"].as_str()),
+            _ => None,
         })
         .map(str::to_owned);
     TranscriptSummary {
