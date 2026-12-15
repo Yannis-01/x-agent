@@ -52,5 +52,8 @@ fn ut_missing_capability_is_grant_missing() {
 fn ut_method_outside_whitelist_is_rejected() {
     let request = call("deleteSession", "s-1");
     let error = validate_grant(&request, &[grant("s-1")]).unwrap_err();
-    assert_eq!(error.code, "sdk.method_not_whitelisted");
+    assert_eq!(
+        error.code,
+        external_wire::boundary::REASON_SERVICE_NOT_OFFERED
+    );
 }

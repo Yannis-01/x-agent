@@ -4,7 +4,7 @@
 use agent_runtime_contracts::execution_and_scheduling::Phase;
 use agent_runtime_contracts::services::execution_and_scheduling::LoopPhaseHook;
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopPhaseWaterfall;
-use codeagent_compatibility_plugin_host_manager::{PluginTool, SidecarBridge};
+use codeagent_compatibility_plugin_host_manager::{PluginTool, SidecarBridge, SidecarError};
 use context_management_contracts::session::service::{SessionClosedEvent, SessionCreatedEvent};
 use context_management_contracts::session::session::{SessionClosedPayload, SessionCreatedPayload};
 use cordis_plugin_sdk::{Listener, PluginRunContext};
@@ -43,21 +43,9 @@ impl UnitActivation {
     /// 确保单元就绪，并让登记的工具与单元这次报告的一致：首次就绪时登记；之后某个插件加载恢复或失败、
     /// 工具声明变化时，撤下旧登记再按新声明登记。单元退出或拉起失败时工具保留，工具调用会重新拉起单元。
     pub(crate) async fn ensure(&self) {
-        match self.bridge.ensure_ready().await {
-            Ok(failures) => {
-                for (plugin_id, error) in failures {
-                    tracing::warn!(
-                        target: LOG_TARGET,
-                        plugin_id = %plugin_id,
-                        error = ?error,
-                        "CodeAgent extension load failed"
-                    );
-                }
-            }
-            Err(error) => {
-                tracing::warn!(target: LOG_TARGET, error = ?error, "CodeAgent extension unit unavailable");
-                return;
-            }
+        if let Err(error) = self.bridge.ensure_ready().await {
+            warn_sidecar_failure(&error, "CodeAgent extension unit unavailable", None);
+            return;
         }
         let declarations = self.bridge.tools().await;
         let mut tools = self.tools.lock().await;
@@ -89,6 +77,27 @@ impl UnitActivation {
         }
     }
 }
+
+pub(super) fn warn_sidecar_failure(
+    error: &SidecarError,
+    message: &'static str,
+    plugin_id: Option<&str>,
+) {
+    tracing::warn!(
+        target: LOG_TARGET,
+        {
+            "plugin.id" = plugin_id,
+            "error.type" = ?error.kind,
+            "rpc.error_code" = error.json_rpc.as_deref().map(|rpc| rpc.code),
+            "rpc.reason_code" = error.registered_reason(),
+        },
+        "{message}"
+    );
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/plugin_activation.rs"]
+mod tests;
 
 pub(crate) fn install(
     context: &PluginRunContext,

@@ -118,7 +118,11 @@ impl Plugin for ExtensionSidecarPlugin {
             .defer("extension-sidecar-shutdown", move || async move {
                 activation.shutdown().await;
                 if let Err(error) = bridge.shutdown().await {
-                    tracing::warn!(target: LOG_TARGET, error = ?error, "extension sidecar shutdown failed");
+                    activation::warn_sidecar_failure(
+                        &error,
+                        "extension sidecar shutdown failed",
+                        None,
+                    );
                 }
                 Ok::<_, io::Error>(())
             })

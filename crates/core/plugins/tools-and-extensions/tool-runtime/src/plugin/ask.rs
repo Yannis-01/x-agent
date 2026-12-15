@@ -32,10 +32,9 @@ impl Plugin for ToolAskHandlerPlugin {
         context: PluginRunContext,
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        let layer = Arc::new(());
         context.on_listen::<ToolAskEvent, _>(ListenerOptions::global(), move |registration| {
             let kind = registration.kind();
-            let layer = layer.clone();
+            let layer = Arc::new(());
             Ok(registration.wrap_async(move |call| {
                 crate::runtime::ask::intercept_layer(layer.clone(), kind, call)
             }))

@@ -1232,6 +1232,18 @@ const EXAMPLE: &str = "codeagent_plugin_environment_management::EnvironmentManag
                 else:
                     self.assertTrue(any(expected in problem for problem in problems), problems)
 
+    def test_boundary_wire_uses_the_contracts_repository(self):
+        location = Path("crates/compatibility/external-wire")
+        for source in (CHECKER.CONTRACTS_REPOSITORY, CHECKER.CORDIS_REPOSITORY):
+            with self.subTest(source=source):
+                problems = CHECKER.dependency_problems(
+                    CHECKER.ROOT, location, "boundary-wire", {"git": source}, CHECKER.ROOT
+                )
+                if source == CHECKER.CONTRACTS_REPOSITORY:
+                    self.assertEqual(problems, [])
+                else:
+                    self.assertTrue(any("git dependency boundary-wire must come from" in problem for problem in problems))
+
     def test_wire_cannot_inherit_a_local_dependency_disguised_as_serde(self):
         root = self.fixture('serde = { workspace=true }', owner="crates/core/wire/core-wire")
         with (root / "Cargo.toml").open("a", encoding="utf-8") as output:
