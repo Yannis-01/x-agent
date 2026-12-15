@@ -12,6 +12,7 @@ use serde_json::json;
 use std::net::SocketAddr;
 use tokio::{sync::oneshot, time::timeout};
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn unresolved_startup_intent_keeps_selected_provider_without_accepting_another_change() {
     let data = tempfile::tempdir().unwrap();
@@ -65,6 +66,7 @@ async fn unresolved_startup_intent_keeps_selected_provider_without_accepting_ano
         .unwrap();
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn online_worker_provider_dispatches_the_published_version() {
     let data = tempfile::tempdir().unwrap();

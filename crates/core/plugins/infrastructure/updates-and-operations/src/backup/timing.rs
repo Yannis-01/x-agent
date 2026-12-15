@@ -7,6 +7,7 @@ use std::{
     fs::{self, File, Metadata},
     io::{self, Read},
     path::Path,
+    sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -105,3 +106,29 @@ fn invalid() -> io::Error {
 #[cfg(test)]
 #[path = "../../tests/unit/backup/timing/tests.rs"]
 mod tests;
+
+/// 装配方只传入通过镜像校验的恢复起点，其他启动只读取已落盘的观测。
+pub async fn observe(
+    directory: &Path,
+    started: Option<Instant>,
+    instance_lock: Arc<File>,
+) -> Option<BackupRecoveryTiming> {
+    let timing = started.and_then(completed);
+    let directory = directory.to_owned();
+    match tokio::task::spawn_blocking(move || {
+        let _guard = instance_lock;
+        load_or_publish(&directory, timing, |path, contents| {
+            crate::status_file::write_private_file(path, ".backup-recovery-", contents)
+        })
+    })
+    .await
+    .map_err(io::Error::other)
+    .and_then(|result| result)
+    {
+        Ok(record) => record,
+        Err(error) => {
+            tracing::warn!(kind = ?error.kind(), "backup recovery timing history unavailable");
+            None
+        }
+    }
+}

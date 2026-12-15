@@ -3,6 +3,9 @@
 //! 协议转换和持久幂等语义由本插件持有；宿主鉴权中间件已经完成令牌与浏览器校验，
 //! 处理器只读取请求扩展里的身份，不重复校验令牌。
 
+mod renewal;
+pub use renewal::{CANDIDATES_PATH, RenewalHttpBackend, renewal_routes};
+
 use crate::plugin::approval::decision::{
     ApprovalHttpError, ApprovalInputError, DecisionOwner, RuntimeDecision, accepted,
     commit_runtime_decision, current_unix_time, hash, is_runtime_approval_id, parse_decision,
@@ -18,9 +21,8 @@ use authorization_and_approval_contracts::{
 use axum::{
     Json, Router,
     extract::{Extension, Path, rejection::JsonRejection},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::post,
 };
 use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::capability::{
@@ -739,6 +741,12 @@ pub(crate) fn register(
 
 /// 独立 `core_bootstrap::router` 使用的路由表；与插件激活时登记的处理器完全相同。
 pub fn standalone_routes(backend: Arc<dyn ApprovalHttpBackend>) -> Router {
+    standalone_host_routes(backend).into_router()
+}
+
+pub fn standalone_host_routes(
+    backend: Arc<dyn ApprovalHttpBackend>,
+) -> agent_plugin_http::HostRoutes {
     let evaluate = HttpState {
         backend: backend.clone(),
     };
@@ -746,10 +754,10 @@ pub fn standalone_routes(backend: Arc<dyn ApprovalHttpBackend>) -> Router {
         backend: backend.clone(),
     };
     let authorize = HttpState { backend };
-    Router::new()
+    agent_plugin_http::HostRoutes::new()
         .route(
             EVALUATE_PATH,
-            post(
+            agent_plugin_http::HostMethod::post(
                 move |principal: Option<Extension<RequestPrincipal>>,
                       input: Result<Json<CapabilityHttpRequest>, JsonRejection>| {
                     let evaluate = evaluate.clone();
@@ -763,7 +771,7 @@ pub fn standalone_routes(backend: Arc<dyn ApprovalHttpBackend>) -> Router {
         )
         .route(
             RESPOND_PATH,
-            post(
+            agent_plugin_http::HostMethod::post(
                 move |principal: Option<Extension<RequestPrincipal>>,
                       device: Option<Extension<DeviceIdentity>>,
                       Path(approval_id): Path<String>,
@@ -784,7 +792,7 @@ pub fn standalone_routes(backend: Arc<dyn ApprovalHttpBackend>) -> Router {
         )
         .route(
             AUTHORIZE_PATH,
-            post(
+            agent_plugin_http::HostMethod::post(
                 move |principal: Option<Extension<RequestPrincipal>>,
                       Path(approval_id): Path<String>,
                       input: Result<Json<CapabilityHttpRequest>, JsonRejection>| {
@@ -801,4 +809,52 @@ pub fn standalone_routes(backend: Arc<dyn ApprovalHttpBackend>) -> Router {
                 },
             ),
         )
+}
+
+/// Mount the pending read at the host boundary. `Listener` is a trusted request
+/// extension inserted by the host, and the resolver verifies read credentials.
+pub fn pending_routes<Listener: Clone + Send + Sync + 'static>(
+    backend: Arc<dyn ApprovalHttpBackend>,
+    resolve_subject: impl Fn(&HeaderMap, bool) -> Option<String> + Send + Sync + 'static,
+) -> agent_plugin_http::HostRoutes {
+    let resolve_subject = Arc::new(resolve_subject);
+    agent_plugin_http::HostRoutes::new().route(
+        "/api/v1/sessions/{session_id}/approval",
+        agent_plugin_http::HostMethod::get(
+            move |access: Option<Extension<Listener>>,
+                  headers: HeaderMap,
+                  Path(session_id): Path<String>| {
+                let backend = backend.clone();
+                let resolve_subject = resolve_subject.clone();
+                async move {
+                    let actual_listener = access.is_some();
+                    let result = tokio::task::spawn_blocking(move || {
+                        let subject = resolve_subject(&headers, actual_listener).ok_or(
+                            ApprovalHttpError::Launcher(
+                                StatusCode::UNAUTHORIZED,
+                                "Bearer token required",
+                            ),
+                        )?;
+                        let store = backend.store().ok_or(ApprovalHttpError::Unavailable)?;
+                        let approval = store.pending(&session_id, &subject)?;
+                        if approval
+                            .as_ref()
+                            .is_some_and(|value| !is_runtime_approval_id(&value.approval_id))
+                        {
+                            return Err(ApprovalHttpError::Unavailable);
+                        }
+                        Ok(approval)
+                    })
+                    .await
+                    .unwrap_or(Err(ApprovalHttpError::Unavailable));
+                    match result {
+                        Ok(approval) => {
+                            ([(header::CACHE_CONTROL, "no-store")], Json(approval)).into_response()
+                        }
+                        Err(error) => error.into_response(),
+                    }
+                }
+            },
+        ),
+    )
 }

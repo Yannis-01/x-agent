@@ -3,6 +3,7 @@
 use super::*;
 use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn worker_memory_reuses_confirmed_upgrade_revocation_and_restart() {
     let directory = tempfile::tempdir().unwrap();

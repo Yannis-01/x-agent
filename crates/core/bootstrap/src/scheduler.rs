@@ -5,7 +5,7 @@ use crate::mock_runtime::agent_loop::{
 };
 use crate::mock_runtime::application::TurnSnapshot;
 use crate::{
-    ServerState, TurnPersistenceError,
+    ServerState,
     approval::renewal::QueuedRenewal,
     memory_ranker::MemoryRanker,
     model_inference::BoundTurnRuntime,
@@ -13,9 +13,8 @@ use crate::{
     turn_runner::{PendingApproval, TurnRunOutcome, TurnRunnerError},
 };
 use codeagent_plugin_configuration_and_feature_flags::Runtime;
-use codeagent_plugin_session_management::storage::{
-    LinkedApprovalState, SqliteStore, StorageError,
-};
+use codeagent_plugin_session_management::storage::{LinkedApprovalState, SqliteStore};
+use authorization_and_approval_contracts::RuntimeApprovalStoreError;
 use core_contracts::{CallContext, CancellationToken, SessionId, TurnId, TurnState};
 use std::{
     io,
@@ -29,9 +28,7 @@ mod approval_expiry;
 mod approval_ready;
 mod dispatch;
 use codeagent_plugin_agent_runtime::{
-    dispatch_supervisor::{
-        self, DispatchApprovals, DispatchBackend, DispatchOutcome, DispatchTurn,
-    },
+    dispatch_supervisor::{self, DispatchApprovals, DispatchBackend, DispatchResult, DispatchTurn},
     maintenance,
 };
 use dispatch::{CatalogDispatch, DispatchRuntime, StaticDispatch};
@@ -120,6 +117,16 @@ impl<P: KernelModelProvider, G: KernelTextGateway> TurnScheduler<P, G> {
         settings: SchedulerSettings,
         shutdown: watch::Receiver<bool>,
     ) -> io::Result<()> {
+        self.run_with_maintenance(state, None, settings, shutdown).await
+    }
+
+    pub(crate) async fn run_with_maintenance(
+        &self,
+        state: ServerState,
+        maintenance_dispatch: Option<MaintenanceDispatch>,
+        settings: SchedulerSettings,
+        shutdown: watch::Receiver<bool>,
+    ) -> io::Result<()> {
         let store = state.storage.as_ref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -151,6 +158,7 @@ impl<P: KernelModelProvider, G: KernelTextGateway> TurnScheduler<P, G> {
         };
         supervise(
             state,
+            maintenance_dispatch.as_ref(),
             settings,
             self.checkpoint_key.as_ref(),
             shutdown,
@@ -162,6 +170,7 @@ impl<P: KernelModelProvider, G: KernelTextGateway> TurnScheduler<P, G> {
 
 pub(crate) async fn run_model_catalog<G: KernelTextGateway>(
     state: ServerState,
+    maintenance_dispatch: Option<MaintenanceDispatch>,
     catalog: Arc<model_access_contracts::services::LlmRuntime>,
     gateway: G,
     settings: SchedulerSettings,
@@ -176,6 +185,7 @@ pub(crate) async fn run_model_catalog<G: KernelTextGateway>(
     };
     supervise(
         state,
+        maintenance_dispatch.as_ref(),
         settings,
         checkpoint_key.as_ref(),
         shutdown,
@@ -186,6 +196,7 @@ pub(crate) async fn run_model_catalog<G: KernelTextGateway>(
 
 async fn supervise(
     state: ServerState,
+    maintenance_dispatch: Option<&MaintenanceDispatch>,
     settings: SchedulerSettings,
     checkpoint_key: Option<&CheckpointSealKey>,
     shutdown: watch::Receiver<bool>,
@@ -209,7 +220,7 @@ async fn supervise(
             expiry: approval_expiry::ApprovalExpiry::new(checkpoint_key),
             ready: checkpoint_key.map(|_| approval_ready::ApprovalReady::default()),
         },
-        state.maintenance_dispatch.as_ref(),
+        maintenance_dispatch,
         checkpoint_key.and_then(|key| state.reapprovals.attach(key)),
         shutdown,
         settings.drain_timeout,
@@ -251,7 +262,7 @@ impl<D: DispatchRuntime> DispatchBackend for HostDispatch<'_, D> {
     ) -> (
         HostTurn,
         Option<LinkedApprovalState>,
-        DispatchOutcome<PendingApproval>,
+        DispatchResult<PendingApproval>,
     ) {
         let completion = execute_turn(
             self.dispatch,
@@ -263,8 +274,8 @@ impl<D: DispatchRuntime> DispatchBackend for HostDispatch<'_, D> {
             approval,
         )
         .await;
-        let outcome = classify_completion(&completion.turn, completion.approval, completion.result);
-        (HostTurn(completion.turn), completion.approval, outcome)
+        let result = crate::turn_runner::dispatch_result(completion.result);
+        (HostTurn(completion.turn), completion.approval, result)
     }
     async fn renew(&self, queued: QueuedRenewal, shutdown: watch::Receiver<bool>) {
         renewal_job(
@@ -277,7 +288,9 @@ impl<D: DispatchRuntime> DispatchBackend for HostDispatch<'_, D> {
         .await;
     }
     fn reject_renewal(&self, queued: QueuedRenewal) {
-        let _ = queued.reply.send(Err(TurnRunnerError::NotActive));
+        let _ = queued
+            .reply
+            .send(Err(RuntimeApprovalStoreError::StateConflict));
     }
 }
 
@@ -361,59 +374,9 @@ async fn renewal_job(
             .renew(state, queued.command, limits, shutdown)
             .await
     };
-    let _ = queued.reply.send(result);
-}
-
-fn classify_completion(
-    turn: &TurnSnapshot,
-    approval: Option<LinkedApprovalState>,
-    result: Result<Option<TurnRunOutcome>, TurnRunnerError>,
-) -> DispatchOutcome<PendingApproval> {
-    match result {
-        Ok(None | Some(TurnRunOutcome::Completed { .. })) => DispatchOutcome::Released,
-        Ok(Some(TurnRunOutcome::WaitingApproval(pending))) => {
-            if pending.is_durable() {
-                DispatchOutcome::Released
-            } else {
-                DispatchOutcome::WaitingApproval(pending)
-            }
-        }
-        // 人工维护结束后，尚未取得执行权的 Turn 仍可按原版本开始。
-        Err(TurnRunnerError::Shutdown) => DispatchOutcome::Released,
-        Err(error) => {
-            // 内核不可用时尚未领取作业，可按原版本退避重试。已决审批的临时存储
-            // 故障也按等待版本重试，续跑事务若已提交则原版本无法再次派发。
-            let retry = matches!(&error, TurnRunnerError::KernelUnavailable)
-                    || (approval.is_some()
-                        && matches!(
-                            &error,
-                            TurnRunnerError::PinnedRouteUnavailable
-                                | TurnRunnerError::CheckpointStorage(
-                                    authorization_and_approval_contracts::RuntimeApprovalStoreError::Unavailable
-                                        | authorization_and_approval_contracts::RuntimeApprovalStoreError::WriteContention
-                                        | authorization_and_approval_contracts::RuntimeApprovalStoreError::OutcomeUnknown
-                                )
-                                | TurnRunnerError::Storage(
-                                    StorageError::Sqlite(_) | StorageError::Conflict(_)
-                                )
-                                | TurnRunnerError::Persistence(TurnPersistenceError::Storage(
-                                    StorageError::Sqlite(_) | StorageError::Conflict(_)
-                                ))
-                        ));
-            let failure = match error {
-                TurnRunnerError::NotActive
-                | TurnRunnerError::AlreadyClaimed
-                | TurnRunnerError::KernelUnavailable
-                | TurnRunnerError::PinnedRouteUnavailable
-                | TurnRunnerError::Kernel(_) => None,
-                other => {
-                    tracing::warn!(turn_id = %turn.turn_id, error = %other, "scheduled turn could not complete");
-                    Some(io::Error::other(other))
-                }
-            };
-            DispatchOutcome::Blocked { retry, failure }
-        }
-    }
+    let _ = queued
+        .reply
+        .send(result.map_err(RuntimeApprovalStoreError::from));
 }
 
 struct Completion {

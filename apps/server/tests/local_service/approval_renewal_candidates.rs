@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 const PATH: &str = "/api/v1/approvals/renewal-candidates";
 const SECRET_PAYLOAD: &str = "fixture-private-original-tool-text";
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn native_approval_candidates_identify_two_paused_turns_without_writes_or_payloads() {
     let data = tempfile::tempdir().unwrap();

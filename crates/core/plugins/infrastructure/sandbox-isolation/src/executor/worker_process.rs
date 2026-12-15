@@ -558,6 +558,25 @@ impl RunningWorker {
             .flatten()
     }
 
+    /// Wait for the selected startup milestone and retire the process on failure.
+    pub async fn complete_startup(self, awaiting_restore: bool) -> std::io::Result<Self> {
+        if awaiting_restore {
+            if let Err(error) = self.wait_for_state_channel().await {
+                let _ = self.stop().await;
+                return Err(std::io::Error::other(error));
+            }
+        } else {
+            let readiness = self.candidate().wait_for_startup().await;
+            if readiness != core_runtime_services::worker_host::rpc::WorkerReadiness::Ready {
+                let outcome = self.stop().await.err().map(|error| error.kind());
+                return Err(std::io::Error::other(format!(
+                    "isolated Worker failed its startup handshake or probe ({readiness:?}, {outcome:?})"
+                )));
+            }
+        }
+        Ok(self)
+    }
+
     /// 候选仅凭双向认证获得状态准备通道。普通 Invoke 在此阶段仍不可用。
     pub async fn wait_for_state_channel(&self) -> Result<(), RemoteError> {
         if self.restore_ready.is_none() {

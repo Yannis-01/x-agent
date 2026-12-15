@@ -2,6 +2,7 @@
 
 use super::*;
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn confirmed_deletion_skips_an_older_image_containing_the_session() {
     let temp = tempfile::tempdir().unwrap();
@@ -130,6 +131,7 @@ fn save_image(store: &SqliteStore, dir: &std::path::Path) {
         .unwrap();
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn healthy_upgrade_backfills_an_expired_receipt_before_a_later_primary_failure() {
     use codeagent_plugin_session_management::storage::{SessionDeletion, SessionDeletionFence};

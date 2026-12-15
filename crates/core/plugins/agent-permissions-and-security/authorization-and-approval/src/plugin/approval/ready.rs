@@ -35,8 +35,8 @@ impl ReadyApprovals {
         let Some(task) = &mut self.task else {
             return std::future::pending().await;
         };
-        if let Ok(Ok(ready)) = task.await {
-            self.resolved = ready
+        self.resolved = match task.await {
+            Ok(Ok(ready)) => ready
                 .into_iter()
                 .map(|entry| {
                     (
@@ -44,8 +44,10 @@ impl ReadyApprovals {
                         (entry.waiting_version, entry.state),
                     )
                 })
-                .collect();
-        }
+                .collect(),
+            // A failed read cannot authorize dispatch from an earlier scan.
+            _ => HashMap::new(),
+        };
         self.task = None;
     }
 

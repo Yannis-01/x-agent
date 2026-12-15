@@ -89,7 +89,8 @@ impl EventBacklog {
         let heads: BTreeMap<_, _> = sessions
             .into_iter()
             .zip(values)
-            .filter_map(|(session, head)| Some((session, head?)))
+            // 没有持久事件头的会话（例如只写转录的 V2 会话）待办为 0，同样参与采样。
+            .map(|(session, head)| (session, head.unwrap_or(0)))
             .collect();
         let active = self.0.lock().ok()?;
         let mut by_transport = [TransportBacklog::default(); Transport::ALL.len()];
