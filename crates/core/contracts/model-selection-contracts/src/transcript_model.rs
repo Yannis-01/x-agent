@@ -18,6 +18,10 @@ pub enum TranscriptModelError {
 pub type TranscriptModelFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<ModelRef>, TranscriptModelError>> + Send + 'a>>;
 
+/// Resolved by the host using a registered workspace, never a caller-supplied root.
+pub type LauncherRouteFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<ModelRouteScope>, ModelSelectionError>> + Send + 'a>>;
+
 /// Reads persisted model selections for transcript-backed sessions.
 pub trait TranscriptModelReader: Send + Sync {
     /// Returns the selected model, or `None` for an existing session with no saved selection.
@@ -79,6 +83,11 @@ pub enum SessionModelRequest {
 }
 
 pub trait TranscriptModelSelect: Send + Sync {
+    /// For a local launcher session with no durable route, use the recorded creation directory.
+    fn launcher_session_routes<'a>(&'a self, _id: &'a SessionId) -> LauncherRouteFuture<'a> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn select<'a>(
         &'a self,
         session_id: &'a SessionId,

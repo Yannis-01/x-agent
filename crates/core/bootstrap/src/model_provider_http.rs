@@ -36,7 +36,11 @@ impl ProviderManagement {
         settings: ServiceRef<ModelProviderSettings>,
         document: Document,
     ) -> io::Result<Self> {
-        let providers = ManagedProviders::new(
+        let (additional, flag) = settings
+            .call(|service, _| service.startup_model_layers())
+            .map_err(io::Error::other)?
+            .map_err(|_| io::Error::other("model settings unavailable"))?;
+        let providers = ManagedProviders::with_startup_layers(
             document,
             ProviderManagementPolicy {
                 valid_base_url: HttpsModelGateway::is_supported_base_url,
@@ -49,6 +53,8 @@ impl ProviderManagement {
                 profile_available: |profile| HttpsCodecRegistry::builtins().contains(profile),
                 protect_credential: protect_settings_model_credential,
             },
+            additional,
+            flag,
         )?;
         Ok(Self {
             settings,
@@ -113,10 +119,18 @@ impl ProviderManagement {
         file: Option<&ProjectModelSettings>,
     ) -> Result<Option<Document>, SettingsError> {
         let Some(file) = file else { return Ok(None) };
-        self.settings
-            .call(|service, _| service.project_snapshot(file))
+        let (shared, local) = self
+            .settings
+            .call(|service, _| {
+                Ok::<_, SettingsError>((
+                    service.project_selectors(file)?,
+                    service.project_snapshot(file)?,
+                ))
+            })
+            .map_err(|_| settings_unavailable())??;
+        self.providers
+            .project_inputs(shared, local)
             .map_err(|_| settings_unavailable())
-            .and_then(|result| result)
     }
 }
 

@@ -8,9 +8,7 @@ use configuration_and_feature_flags_contracts::{
     settings::{FieldSpec, Registration, WritableSource},
 };
 use cordis_plugin_sdk::sdk::PropertyContextExt;
-use cordis_plugin_sdk::{
-    FiberState, InjectSpec, Plugin, PluginRunContext, Runtime, ServiceVisibility,
-};
+use cordis_plugin_sdk::{FiberState, Plugin, PluginRunContext, Runtime, ServiceVisibility};
 use core_contracts::{ModelRef, ModelRole, ModelRouteScope};
 use core_runtime_services::http_server::{
     HttpServerService, NativeResidentClient, RequestPrincipal,
@@ -130,41 +128,6 @@ impl Plugin for ModelSelectionFixture {
     }
 }
 
-/// 真实 `SettingsPlugin` 的委托夹具。
-///
-/// 生产装配由组合根决定依赖声明；这里补上模型选择依赖，使路由可以验证
-/// 通过 `ModelSelector` 读写偏好的行为，其余生命周期与路由登记全部走真实实现。
-struct SettingsFixture;
-
-impl Plugin for SettingsFixture {
-    type Config = <SettingsPlugin as Plugin>::Config;
-    type Input = <SettingsPlugin as Plugin>::Input;
-    type PrepareError = <SettingsPlugin as Plugin>::PrepareError;
-    type ApplyError = <SettingsPlugin as Plugin>::ApplyError;
-
-    fn name(&self) -> &str {
-        SettingsPlugin.name()
-    }
-
-    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
-        SettingsPlugin.prepare(config)
-    }
-
-    fn inject(&self, _input: &Self::Input) -> InjectSpec {
-        InjectSpec::none()
-            .optional::<HttpServerService>()
-            .optional::<ModelSelector>()
-    }
-
-    async fn apply(
-        &self,
-        ctx: PluginRunContext,
-        input: &Self::Input,
-    ) -> Result<(), Self::ApplyError> {
-        SettingsPlugin.apply(ctx, input).await
-    }
-}
-
 async fn start_with_paths(
     home_dir: PathBuf,
     user_dir: PathBuf,
@@ -182,15 +145,9 @@ async fn start_with_paths(
         .await
         .expect("HTTP server plugin");
     http.ready().await.expect("HTTP server ready");
-    let preference = PreferenceBackend::default();
-    let selector = Arc::new(ModelSelector::new(preference.clone()));
-    context
-        .plugin(ModelSelectionFixture, selector)
-        .await
-        .expect("model selection fixture");
     let settings = context
         .plugin(
-            SettingsFixture,
+            SettingsPlugin,
             Some(SettingsPaths {
                 home_dir,
                 user_dir,
@@ -201,6 +158,16 @@ async fn start_with_paths(
         .expect("settings plugin");
     settings.ready().await.expect("settings plugin ready");
     assert_eq!(settings.state().state, FiberState::Active);
+    // Match production: the selection service is published after the settings routes.
+    let preference = PreferenceBackend::default();
+    let selector = Arc::new(ModelSelector::new(preference.clone()));
+    context
+        .plugin(ModelSelectionFixture, selector)
+        .await
+        .expect("model selection fixture")
+        .ready()
+        .await
+        .unwrap();
     let router = context
         .reflect()
         .get::<HttpServerService>(ServiceVisibility::Published)

@@ -9,7 +9,7 @@ pub use http::{
     DeclaredUnavailable, HTTP_ROUTES, ModelCatalogQuery, ProvidersReadCheck, RefreshFuture,
     RefreshPublisher, TranscriptScopeResolver,
 };
-pub use plugin::{ModelSelectionPlugin, SelectionConfig};
+pub use plugin::{ModelSelectionPlugin, SelectionConfig, with_launcher_project};
 pub use session_model_selection::{TranscriptModelError, TranscriptModelStore};
 
 mod descriptor;

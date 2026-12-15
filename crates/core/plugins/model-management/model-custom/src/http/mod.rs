@@ -1178,9 +1178,10 @@ fn v2_management_error(error: ProviderManagementError) -> Response {
     };
     let status = match error {
         StoreError::NotFound => StatusCode::NOT_FOUND,
-        StoreError::BuiltIn | StoreError::LegacyReadOnly | StoreError::ProjectOverride => {
-            StatusCode::FORBIDDEN
-        }
+        StoreError::BuiltIn
+        | StoreError::LegacyReadOnly
+        | StoreError::ProjectOverride
+        | StoreError::FlagOverride => StatusCode::FORBIDDEN,
         StoreError::AlreadyExists => StatusCode::CONFLICT,
         StoreError::InvalidRequest => StatusCode::BAD_REQUEST,
         StoreError::InvalidDocument | StoreError::CredentialUnavailable => {

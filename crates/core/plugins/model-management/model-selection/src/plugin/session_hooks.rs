@@ -2,8 +2,12 @@
 
 use super::Selection;
 use context_management_contracts::session::{
-    service::{SessionInfoGetEvent, session_meta::SessionMetaCreateEvent},
-    session_meta::MetaCreatePayload,
+    service::{
+        MessageCreatedEvent, SessionClosedEvent, SessionDeletedEvent, SessionInfoGetEvent,
+        session_meta::{SessionMetaChangePostEvent, SessionMetaCreateEvent},
+    },
+    session::{MessageCreatedPayload, SessionClosedPayload, SessionDeletedPayload},
+    session_meta::{MetaChangePayload, MetaCreatePayload},
 };
 use cordis_plugin_sdk::{
     CallbackError, Listener, ListenerOptions, PluginRunContext, ResourceError,
@@ -17,6 +21,7 @@ use std::sync::Arc;
 pub(super) fn mount(
     context: &PluginRunContext,
     selection: &Arc<Selection>,
+    models: &crate::TranscriptModelStore,
 ) -> Result<(), ResourceError> {
     let creator = selection.clone();
     context.on(
@@ -35,6 +40,54 @@ pub(super) fn mount(
         })
         .options(ListenerOptions::global()),
     )?;
+
+    // A title or another durable metadata change can materialize the transcript
+    // before the first message. Never cause another write for our own update.
+    let store = models.clone();
+    context.on(Listener::<SessionMetaChangePostEvent>::new(
+        move |_, payload: MetaChangePayload| {
+            let store = store.clone();
+            async move {
+                if payload.plugin_name != crate::PLUGIN_ID {
+                    store
+                        .materialized(&payload.session_id)
+                        .await
+                        .map_err(|_| CallbackError::new("failed to persist initial model"))?;
+                }
+                Ok(())
+            }
+        },
+    )
+    .options(ListenerOptions::global()))?;
+    let store = models.clone();
+    context.on(Listener::<MessageCreatedEvent>::new(
+        move |_, payload: MessageCreatedPayload| {
+            let store = store.clone();
+            async move {
+                store
+                    .materialized(&payload.session_id)
+                    .await
+                    .map_err(|_| CallbackError::new("failed to persist initial model"))
+            }
+        },
+    )
+    .options(ListenerOptions::global()))?;
+    let store = models.clone();
+    context.on(Listener::<SessionClosedEvent>::observer(
+        move |_, payload: SessionClosedPayload| {
+            store.forget(&payload.session_id);
+            async { Ok(()) }
+        },
+    )
+    .options(ListenerOptions::global()))?;
+    let store = models.clone();
+    context.on(Listener::<SessionDeletedEvent>::observer(
+        move |_, payload: SessionDeletedPayload| {
+            store.forget(&payload.session_id);
+            async { Ok(()) }
+        },
+    )
+    .options(ListenerOptions::global()))?;
 
     let reader = selection.clone();
     context.on(
