@@ -10,22 +10,26 @@ use std::sync::{Arc, Mutex};
 
 use agent_runtime_contracts::execution_and_scheduling::Phase;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
-    EventEnvelope, LoopStageEvent,
+    AgentLoopStart, AgentLoopStartEvent, EventEnvelope, LoopStageEvent,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
 };
-use context_management_contracts::ToolCatalogService;
 use context_management_contracts::context::message_adapter::{
     MessageAdapterRegistration, MessageAdapterService,
 };
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextPromptService, ContextService, ContextTokenMeterService,
 };
+use context_management_contracts::context::system_prompt_request::{
+    SystemPromptRequest, SYSTEM_PROMPT_REQUEST_KEY,
+};
+use context_management_contracts::context::ContextContextApi;
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionCreatedEvent, SessionInfoGetEvent, SessionService,
     SessionStateRestoredEvent,
 };
+use context_management_contracts::ToolCatalogService;
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
     ServiceLookupError,
@@ -107,6 +111,7 @@ impl Plugin for ContextPlugin {
         register_recovery(&context, &api)?;
         register_usage(&context, &api)?;
         register_tool_phase(&context, &api)?;
+        register_system_prompt(&context, &api)?;
         register_session_usage(&context, &session)?;
         let service = Arc::new(ContextService {
             api: Box::new((*api).clone()),
@@ -188,6 +193,59 @@ fn register_usage(context: &PluginRunContext, api: &Arc<Context>) -> Result<(), 
 ///
 /// `Before(ToolExecution)` 登记本轮回复里的调用；`After(ToolExecution)` 与运行/轮次收尾
 /// 清除登记。上下文组装据此把在途调用从请求里移除，而不是补成“结果丢失”。
+fn register_system_prompt(
+    context: &PluginRunContext,
+    api: &Arc<Context>,
+) -> Result<(), ResourceError> {
+    context.on(Listener::<AgentLoopStartEvent>::observer({
+        let api = Arc::clone(api);
+        move |_, envelope: EventEnvelope<AgentLoopStart>| {
+            let api = Arc::clone(&api);
+            async move {
+                let start = envelope.properties;
+                let request = start
+                    .agent_context
+                    .extras
+                    .as_ref()
+                    .and_then(|extras| extras.get(SYSTEM_PROMPT_REQUEST_KEY))
+                    .and_then(|value| {
+                        serde_json::from_value::<SystemPromptRequest>(value.clone()).ok()
+                    })
+                    .filter(|request| !request.is_empty());
+                let Some(request) = request else {
+                    return Ok(());
+                };
+                if write_system_prompt(&api, &start.session_id, &request)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(target: LOG_TARGET, "system_prompt_write_failed_at_loop_start");
+                }
+                Ok(())
+            }
+        }
+    })
+    .options(ListenerOptions::global()))?;
+    Ok(())
+}
+
+/// 依次调用 `set_system_prompt` 与 `append_system_prompt`：替换先于追加，没传的一项不触碰。
+async fn write_system_prompt(
+    api: &Context,
+    session_id: &core_contracts::SessionId,
+    request: &SystemPromptRequest,
+) -> Result<(), context_management_contracts::context::ViewError> {
+    if let Some(system) = request.system.as_ref() {
+        api.set_system_prompt(session_id, Some(system.clone()))
+            .await?;
+    }
+    if let Some(append) = request.append.as_ref() {
+        api.append_system_prompt(session_id, Some(append.clone()))
+            .await?;
+    }
+    Ok(())
+}
+
 fn register_tool_phase(
     context: &PluginRunContext,
     api: &Arc<Context>,

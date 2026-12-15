@@ -138,10 +138,7 @@ async fn create(
                 .ok_or_else(|| invalid_request("permission_mode is not a known permission mode"))?,
         ),
     };
-    let session_id = match body.session_id {
-        Some(value) => Some(SessionId::from(value)),
-        None => None,
-    };
+    let session_id = body.session_id.map(SessionId::from);
     let workspace = query.workspace.or(body.workspace_id);
     let routes = principal.map(|principal| match principal {
         RequestPrincipal::Launcher => None,
