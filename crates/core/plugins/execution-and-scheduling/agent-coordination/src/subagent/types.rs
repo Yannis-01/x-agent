@@ -15,8 +15,7 @@ use agent_coordination_contracts::ports::TaskId;
 use agent_coordination_contracts::subagent::{
     CallerContext, DispatchInput, IsolationMode, SubagentForm, SubagentStatus,
 };
-use agent_runtime_contracts::execution_and_scheduling::ModelRef;
-use agent_runtime_contracts::runtime::ToolPolicy;
+use agent_runtime_contracts::execution_and_scheduling::AgentPresenter;
 use chrono::{DateTime, Utc};
 use core_contracts::{AgentId, SessionId};
 
@@ -92,25 +91,15 @@ pub struct DispatchPlan {
     pub definition_name: String,
     /// 计划里的系统提示词：调用方显式值优先，否则取定义；执行层原样使用，不再拼装。
     pub system_prompt: String,
-    /// 定义给出的工具策略；`None` 表示不施加白名单或禁用限制。
-    pub tool_policy: Option<ToolPolicy>,
-    /// 定义给出的模型（运行期形状，含推理强度与输出上限）；`None` 表示沿用宿主默认。
+    /// 定义声明的配置快照：工具策略、模型、权限模式与 agent.md 的展示字段。
     ///
-    /// 运行期形状而不是模型域的 [`core_contracts::ModelRef`]：继承型 fork 要原样复用父会话
-    /// 的推理强度与单次输出上限，模型域引用表达不了这两项。
-    pub model: Option<ModelRef>,
+    /// 派发层已把实际生效的工具策略、模型、权限模式与轮次写回快照，执行层直接把它放进
+    /// `AgentOptions.presenter`，不再逐字段取值。
+    pub presenter: AgentPresenter,
     /// 调用方显式指定的工作目录；`None` 表示跟随父会话/宿主默认。
     pub cwd: Option<PathBuf>,
-    /// 定义给出的会话权限模式（`snake_case` 名称）；`None` 表示回退会话默认模式，具体取
-    /// 哪个由会话/宿主决定。
-    pub permission_mode: Option<String>,
     /// 请求的隔离方式；当前只支持临时 git worktree。
     pub isolation: Option<IsolationMode>,
-    /// 本次运行的最大轮次；`None` 表示不额外限制。
-    ///
-    /// 执行层把它写进 `RunAgentRequest.limits` 的 `max_turns`，由 Runtime 的 Loop 在本次
-    /// Run 内执行。
-    pub max_turns: Option<u32>,
     /// 派发请求的原始输入，执行层据此构造任务说明与注册名。
     pub input: DispatchInput,
 }

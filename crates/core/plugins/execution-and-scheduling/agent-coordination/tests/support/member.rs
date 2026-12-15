@@ -27,8 +27,8 @@ use agent_coordination_contracts::team::{
     TeamManifest,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentId as RuntimeAgentId, AgentOptions, ModelRef, RunAgentRequest, UsageSummary,
-    VisibilityStatus,
+    AgentId as RuntimeAgentId, AgentOptions, AgentPresenter, ModelRef, RunAgentRequest,
+    UsageSummary, VisibilityStatus,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use chrono::Utc;
@@ -430,11 +430,11 @@ impl MemberHarness {
             agent_kind: None,
             system_prompt: format!("You lead the {tag} team."),
             extras: Default::default(),
-            presenter: agent_runtime_contracts::execution_and_scheduling::AgentPresenter {
-                model: Some(ModelRef::new("main", "model-x")),
-                ..Default::default()
-            },
             source: "primary".to_owned(),
+            presenter: AgentPresenter {
+                model: Some(ModelRef::new("main", "model-x")),
+                ..AgentPresenter::default()
+            },
         }
     }
 

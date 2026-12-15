@@ -24,6 +24,7 @@ use agent_coordination_contracts::subagent::{
     CallerContext, DispatchInput, SubagentForm, SubagentMetadataStore, SubagentStatus,
 };
 use agent_coordination_contracts::{SubagentWorkspacePort, WorkspaceLease};
+use agent_runtime_contracts::execution_and_scheduling::AgentPresenter;
 use agent_runtime_contracts::execution_and_scheduling::{AgentError, LoopOutcome, SubmissionId};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use core_contracts::{AgentId, CancellationToken, SessionId};
@@ -167,11 +168,15 @@ fn plan(agent_id: &AgentId, parent_session: &SessionId) -> DispatchPlan {
         form: SubagentForm::Background,
         definition_name: "reviewer".to_owned(),
         system_prompt: "You review changes.".to_owned(),
-        tool_policy: None,
-        model: None,
-        permission_mode: None,
+        presenter: AgentPresenter {
+            tool_policy: None,
+            model: None,
+            permission_mode: None,
+            max_turns: None,
+
+            ..AgentPresenter::default()
+        },
         isolation: None,
-        max_turns: None,
         cwd: None,
         input: DispatchInput {
             description: "review".to_owned(),

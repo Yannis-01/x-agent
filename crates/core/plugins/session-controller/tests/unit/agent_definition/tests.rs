@@ -385,6 +385,94 @@ fn a_rejected_role_is_unavailable() {
 
 #[test]
 fn a_numeric_effort_uses_its_decimal_value() {
+    use agent_runtime_contracts::execution_and_scheduling::AgentPresenterEffort;
+
     assert_eq!(effort_name(AgentEffort::Level(3)), "3");
     assert_eq!(effort_name(AgentEffort::Xhigh), "xhigh");
+    // 呈现快照保留定义里的数字形状，命名级别才写成字符串。
+    assert_eq!(
+        presenter_effort(AgentEffort::Level(3)),
+        AgentPresenterEffort::Level(3)
+    );
+    assert_eq!(
+        presenter_effort(AgentEffort::Xhigh),
+        AgentPresenterEffort::Name("xhigh".to_owned())
+    );
+}
+
+#[test]
+fn the_presenter_collects_the_definition_frontmatter() {
+    use agent_runtime_contracts::execution_and_scheduling::{
+        AgentPresenterEffort, AgentPresenterMcpServer,
+    };
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use subagent_management_contracts::{AgentMcpServer, AgentMemory, AgentPermissionMode};
+
+    let mut reviewer = definition("reviewer");
+    reviewer.config.mcp_servers = vec![
+        AgentMcpServer::Named("docs".to_owned()),
+        AgentMcpServer::Inline(BTreeMap::from([("command".to_owned(), json!("mcp-docs"))])),
+    ];
+    reviewer.config.skills = vec!["review".to_owned()];
+    reviewer.config.hooks = BTreeMap::from([("Stop".to_owned(), json!([{ "hooks": [] }]))]);
+    reviewer.config.effort = Some(AgentEffort::Max);
+    reviewer.config.memory = Some(AgentMemory::Project);
+    reviewer.config.permission_mode = Some(AgentPermissionMode::Plan);
+    reviewer.config.max_turns = Some(12);
+    reviewer.config.initial_prompt = Some("/review".to_owned());
+    reviewer.config.model = Some("acme/opus".to_owned());
+    let mut options = options(None, None);
+
+    apply(&mut options, "session-1", &reviewer, None).expect("the definition applies");
+
+    let presenter = options.presenter.clone();
+    assert_eq!(
+        presenter.mcp_servers,
+        Some(vec![
+            AgentPresenterMcpServer::Named("docs".to_owned()),
+            AgentPresenterMcpServer::Inline(BTreeMap::from([(
+                "command".to_owned(),
+                json!("mcp-docs")
+            )])),
+        ])
+    );
+    assert_eq!(presenter.skills, Some(vec!["review".to_owned()]));
+    assert_eq!(presenter.hooks, Some(reviewer.config.hooks.clone()));
+    assert_eq!(
+        presenter.effort,
+        Some(AgentPresenterEffort::Name("max".to_owned()))
+    );
+    assert_eq!(presenter.memory.as_deref(), Some("project"));
+    assert_eq!(presenter.permission_mode.as_deref(), Some("plan"));
+    assert_eq!(presenter.max_turns, Some(12));
+    assert_eq!(presenter.initial_prompt.as_deref(), Some("/review"));
+    // 运行期在用的工具策略与模型不重复进快照，仍从正式字段读取。
+    let model = options
+        .presenter
+        .model
+        .as_ref()
+        .expect("the definition model resolves");
+    assert_eq!(model.provider, "acme");
+    assert_eq!(model.model, "opus");
+    assert_eq!(model.reasoning_effort.as_deref(), Some("max"));
+    assert!(options.presenter.tool_policy.is_some());
+}
+
+#[test]
+fn a_bare_definition_leaves_the_optional_presenter_fields_unset() {
+    let mut options = options(None, None);
+
+    apply(&mut options, "session-1", &definition("reviewer"), None)
+        .expect("the definition applies");
+
+    let presenter = options.presenter.clone();
+    assert_eq!(presenter.mcp_servers, None);
+    assert_eq!(presenter.skills, None);
+    assert_eq!(presenter.hooks, None);
+    assert_eq!(presenter.effort, None);
+    assert_eq!(presenter.memory, None);
+    assert_eq!(presenter.permission_mode, None);
+    assert_eq!(presenter.max_turns, None);
+    assert_eq!(presenter.initial_prompt, None);
 }

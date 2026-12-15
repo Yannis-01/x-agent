@@ -16,6 +16,7 @@ use agent_coordination_contracts::subagent::{
     DispatchResult, IsolationMode, ResultOwner, Subagent, SubagentForm, SubagentMetadataLocation,
     SubagentStatus,
 };
+use agent_runtime_contracts::execution_and_scheduling::AgentPresenter;
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentError, AgentKind, ErrorPhase, LoopError, LoopErrorReason, LoopOutcome, NotProcessedReason,
 };
@@ -39,11 +40,15 @@ fn resolved_with_permission(mode: Option<&str>) -> ResolvedDefinition {
     ResolvedDefinition {
         definition_name: "reviewer".to_owned(),
         system_prompt: "You review changes.".to_owned(),
-        tool_policy: None,
-        model: None,
-        permission_mode: mode.map(str::to_owned),
+        presenter: AgentPresenter {
+            tool_policy: None,
+            model: None,
+            permission_mode: mode.map(str::to_owned),
+            max_turns: None,
+
+            ..AgentPresenter::default()
+        },
         isolation: None,
-        max_turns: None,
         background: false,
     }
 }
@@ -129,9 +134,12 @@ async fn a_sync_dispatch_runs_one_session_and_projects_the_report() {
         "the requested agent type is carried as-is"
     );
     assert_eq!(sent.agent_options.system_prompt, plan.system_prompt);
-    assert_eq!(sent.agent_options.presenter.tool_policy, plan.tool_policy);
+    assert_eq!(
+        sent.agent_options.presenter.tool_policy,
+        plan.presenter.tool_policy
+    );
     // 模型在计划里已经是运行期形状，执行层只做克隆。
-    assert_eq!(sent.agent_options.presenter.model, plan.model);
+    assert_eq!(sent.agent_options.presenter.model, plan.presenter.model);
     assert_eq!(sent.agent_options.source, "subagent");
     assert_eq!(
         sent.agent_options.agent_kind,
@@ -141,7 +149,7 @@ async fn a_sync_dispatch_runs_one_session_and_projects_the_report() {
     assert!(sent.agent_options.extras.is_empty());
     assert_eq!(sent.steer, None);
     // 定义里的轮次上限随计划进入运行请求，由 Runtime 的 Loop 执行；`None` 表示不额外限制。
-    assert_eq!(plan.max_turns, Some(7));
+    assert_eq!(plan.presenter.max_turns, Some(7));
     assert_eq!(sent.limits.max_turns, Some(7));
 }
 
@@ -174,8 +182,8 @@ async fn a_second_dispatch_with_different_agent_options_is_an_options_conflict()
     );
     assert_ne!(changed.system_prompt, plan.system_prompt);
     assert_eq!(changed.definition_name, plan.definition_name);
-    assert_eq!(changed.model, plan.model);
-    assert_eq!(changed.tool_policy, plan.tool_policy);
+    assert_eq!(changed.presenter.model, plan.presenter.model);
+    assert_eq!(changed.presenter.tool_policy, plan.presenter.tool_policy);
     assert_eq!(changed.input, plan.input);
 
     let error = harness
@@ -540,7 +548,7 @@ async fn background_registers_a_task_and_returns_without_waiting() {
     );
     assert_eq!(requests[0].steer, None);
     // 后台与同步同一口径：计划里的轮次上限写进本次 Run 的限额，交给 Runtime 的 Loop。
-    assert_eq!(requests[0].limits.max_turns, plan.max_turns);
+    assert_eq!(requests[0].limits.max_turns, plan.presenter.max_turns);
     assert_eq!(requests[0].prompt.text, "say hi");
     // 来源仍是统一的子代理来源，形态由 agent_kind 区分，后台能力写在工具策略里。
     assert_eq!(requests[0].agent_options.source, "subagent");
@@ -822,7 +830,7 @@ async fn an_inherited_dispatch_runs_on_the_forked_session_in_the_background() {
     assert_eq!(sent.agent_options.agent_name, plan.definition_name);
     assert_eq!(sent.prompt.text, "say hi");
     // 继承型走后台的提交路径，轮次上限同样随 `limits` 交给 Runtime。
-    assert_eq!(sent.limits.max_turns, plan.max_turns);
+    assert_eq!(sent.limits.max_turns, plan.presenter.max_turns);
     // 继承型 fork 有独立的派发形态，与后台形态区分开，同样关闭后台能力。
     assert_eq!(sent.agent_options.source, "subagent");
     assert_eq!(sent.agent_options.agent_kind, Some(AgentKind::InheritFork));

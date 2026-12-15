@@ -13,19 +13,24 @@
 //!   定义不声明模型时沿用实例当前值。
 //!
 //! 定义里的 `mode`、`permissionMode`、`maxTurns`、`background`、`isolation`、`skills`、
-//! `mcpServers`、`hooks`、`initialPrompt` 在 [`AgentOptions`] 里没有对应字段：权限模式属于
-//! 会话级配置，轮次上限、隔离与后台语义属于子代理派发。这一层不解释它们，也不假装生效。
+//! `mcpServers`、`hooks`、`effort`、`memory`、`initialPrompt` 在运行期
+//! 没有对应通道：权限模式属于会话级配置，轮次上限、隔离与后台语义属于子代理派发。这一层
+//! 不解释它们，也不假装生效；只把定义里声明过的取值原样收进 [`AgentOptions::presenter`]
+//! 呈现快照，供 `agent-runtime/agent.loop_start` 的订阅方自行展示。
 //! `mode` 只约束"能不能作为子代理被派发"，不影响它作为主会话代理类型使用。
 //!
 //! 与 `agent_coordination` 的定义解析有意不共享代码：那边是子代理派发（按深度裁剪工具、
 //! 拒绝 `Primary` 定义、把别名失败当成派发失败），这里是主会话受理（不补派发工具、不按
 //! `mode` 过滤）。两份规则共用一段代码只会把两种语义缝在一起。
 
-use agent_runtime_contracts::execution_and_scheduling::{AgentOptions, ModelRef, ToolPolicy};
+use agent_runtime_contracts::execution_and_scheduling::{
+    AgentOptions, AgentPresenter, AgentPresenterEffort, AgentPresenterMcpServer, ModelRef,
+    ToolPolicy,
+};
 use core_contracts::ModelRole;
 use model_selection_contracts::services::ModelSelector;
 use std::collections::BTreeSet;
-use subagent_management_contracts::{AgentConfig, AgentDefinition, AgentEffort};
+use subagent_management_contracts::{AgentConfig, AgentDefinition, AgentEffort, AgentMcpServer};
 
 /// 定义里表示“沿用调用方默认模型”的标记：与未声明等价，不覆盖请求。
 const INHERIT_MODEL: &str = "inherit";
@@ -73,6 +78,8 @@ pub(crate) fn apply(
     if options.presenter.model.is_none() {
         options.presenter.model = resolve_model(&definition.config, session_id, selector)?;
     }
+    // 定义里的展示字段补进快照；工具策略与模型已经在上面的合并里落位。
+    presenter(&mut options.presenter, &definition.config);
     Ok(())
 }
 
@@ -202,6 +209,42 @@ fn effort_name(effort: AgentEffort) -> String {
         AgentEffort::Max => "max".to_owned(),
         AgentEffort::Xhigh => "xhigh".to_owned(),
         AgentEffort::Level(level) => level.to_string(),
+    }
+}
+
+/// 把定义里声明过的展示字段补进配置快照；未声明的保持 `None`。
+///
+/// 工具策略与模型是运行期旋钮，由调用方在合并阶段单独写入，这里不覆盖它们。
+fn presenter(snapshot: &mut AgentPresenter, config: &AgentConfig) {
+    snapshot.mcp_servers = (!config.mcp_servers.is_empty()).then(|| {
+        config
+            .mcp_servers
+            .iter()
+            .map(presenter_mcp_server)
+            .collect()
+    });
+    snapshot.skills = (!config.skills.is_empty()).then(|| config.skills.clone());
+    snapshot.hooks = (!config.hooks.is_empty()).then(|| config.hooks.clone());
+    snapshot.effort = config.effort.map(presenter_effort);
+    snapshot.memory = config.memory.map(|memory| memory.as_str().to_owned());
+    snapshot.permission_mode = config.permission_mode.map(|mode| mode.as_str().to_owned());
+    snapshot.max_turns = config.max_turns;
+    snapshot.initial_prompt = config.initial_prompt.clone();
+}
+
+/// 推理强度的呈现取值：命名级别和数字级别保留定义里的形状，不提前统一成字符串。
+fn presenter_effort(effort: AgentEffort) -> AgentPresenterEffort {
+    match effort {
+        AgentEffort::Level(level) => AgentPresenterEffort::Level(level),
+        named => AgentPresenterEffort::Name(effort_name(named)),
+    }
+}
+
+/// 把定义里的一项 MCP 服务器翻译成呈现快照里的同一语义。
+fn presenter_mcp_server(server: &AgentMcpServer) -> AgentPresenterMcpServer {
+    match server {
+        AgentMcpServer::Named(name) => AgentPresenterMcpServer::Named(name.clone()),
+        AgentMcpServer::Inline(config) => AgentPresenterMcpServer::Inline(config.clone()),
     }
 }
 

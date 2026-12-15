@@ -10,7 +10,9 @@ fn test_thresholds() -> PressureThresholds {
 }
 
 use agent_runtime_contracts::execution_and_scheduling::ModelRef as AgentModelRef;
-use agent_runtime_contracts::execution_and_scheduling::{AgentContext, LoopPayload};
+use agent_runtime_contracts::execution_and_scheduling::{
+    AgentContext, AgentPresenter, LoopPayload,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopLifecycleHook, LoopLifecycleStage,
@@ -264,7 +266,7 @@ async fn before_turn_start_projects_and_marks_the_cycle() {
         stage: LoopLifecycleStage::BeforeTurnStart,
         payload: LoopPayload {
             agent_context: Arc::new(AgentContext {
-                presenter: agent_runtime_contracts::execution_and_scheduling::AgentPresenter {
+                presenter: AgentPresenter {
                     model: Some(agent_model()),
                     ..Default::default()
                 },
@@ -530,7 +532,7 @@ async fn real_session_projection_never_reaches_the_transcript() {
         stage: LoopLifecycleStage::BeforeTurnStart,
         payload: LoopPayload {
             agent_context: Arc::new(AgentContext {
-                presenter: agent_runtime_contracts::execution_and_scheduling::AgentPresenter {
+                presenter: AgentPresenter {
                     model: Some(agent_model()),
                     ..Default::default()
                 },

@@ -19,6 +19,7 @@ use std::convert::Infallible;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use agent_plugin_http::Method;
 use axum::{body::Body, extract::Request};
@@ -36,11 +37,12 @@ use context_management_contracts::context::service::context_attachments::{
     AttachmentCollectEvent, ContextAttachmentsService,
 };
 use context_management_contracts::session::AttachmentMessageExt;
+use context_management_contracts::session::service::SessionCreatedEvent;
 use context_management_contracts::session::session::{
     ForkMode, ForkOptions, MessageAnchor, MessageRange,
 };
 use context_management_contracts::session::{
-    AttachmentMessage, Message, MessageBlock, MessageId, SessionError,
+    AttachmentMessage, Message, MessageBlock, MessageId, SessionCreatedPayload, SessionError,
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::{QuerySource, ToolCallId};
@@ -108,11 +110,41 @@ fn canonical(value: &Value) -> Value {
     }
 }
 
+/// 会话运行期注入的日期提醒（`date_change` 附件）。
+///
+/// 本文件的用例关注消息种类、顺序与标识，统一把它从视图、条目与请求简写里滤掉；日期注入本身
+/// 由 `session_attachment_blackbox`、`codeagent_context_attachments` 与 bootstrap 黑盒覆盖。
+const INJECTED_DATE_SUBTYPE: &str = "date_change";
+
+/// 一条消息是否为注入的日期提醒。
+fn is_injected_date(message: &Message) -> bool {
+    message
+        .provider()
+        .is_some_and(|body| body.subtype == INJECTED_DATE_SUBTYPE)
+}
+
+/// 请求简写里去掉注入的日期提醒（正文随当天变化）。
+fn without_injected_date(labels: Vec<String>) -> Vec<String> {
+    labels
+        .into_iter()
+        .filter(|label| !label.contains("Today's date is"))
+        .collect()
+}
+
+/// 磁盘条目里去掉注入的日期提醒条目。
+fn entries_without_injected_date(entries: Vec<Value>) -> Vec<Value> {
+    entries
+        .into_iter()
+        .filter(|entry| entry["subtype"] != INJECTED_DATE_SUBTYPE)
+        .collect()
+}
+
 /// 视图里每条消息的简写：会话消息写「类别[来源细分]:消息标识:内容块」，附件与扩展写
-/// 「类别/提供方类型:元数据」，边界只写类别。
+/// 「类别/提供方类型:元数据」，边界只写类别；注入的日期提醒不计入。
 fn describe(messages: &[Message]) -> Vec<String> {
     messages
         .iter()
+        .filter(|message| !is_injected_date(message))
         .map(|message| {
             let kind = match message {
                 Message::System(_) => "system",
@@ -246,6 +278,91 @@ fn described_conversation() -> Vec<String> {
     describe(&conversation())
 }
 
+/// 会话创建在返回前把日期附件写进会话：调用方拿到会话时它已经在视图里，因此随后首轮的
+/// 「先读修订、再以该修订追加」不会再与创建期写入抢修订。
+#[tokio::test]
+async fn session_creation_writes_the_date_attachment_before_returning() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let session_id = SessionId::from(SESSION_ID);
+
+    let first = boot(home.path(), None).await;
+    create_session(&first, &session_id, &workspace).await;
+
+    let messages = first
+        .sessions()
+        .api
+        .get_session_messages(&session_id, None)
+        .expect("the session has a message view")
+        .messages;
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| is_injected_date(message))
+            .count(),
+        1,
+        "create 返回前日期附件已落盘：{messages:?}"
+    );
+    first.shutdown().await;
+}
+
+/// 创建要等 `session/created` 的订阅方：订阅方在创建返回前写入的会话消息，调用方拿到会话时
+/// 已经能看到；不等它们，首轮"读修订再追加"就会与这些创建期写入并发。
+#[tokio::test]
+async fn session_creation_waits_for_created_subscribers() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let session_id = SessionId::from(SESSION_ID);
+
+    let mut first = boot(home.path(), None).await;
+    let sessions = first.sessions();
+    mount(
+        &mut first,
+        FunctionPlugin::new(
+            "test.slow-created-subscriber",
+            move |run: PluginRunContext, _: Arc<()>| {
+                let sessions = Arc::clone(&sessions);
+                run.on(Listener::<SessionCreatedEvent>::observer({
+                    let sessions = Arc::clone(&sessions);
+                    move |_, payload: SessionCreatedPayload| {
+                        let sessions = Arc::clone(&sessions);
+                        async move {
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            sessions
+                                .api
+                                .append_message(
+                                    &payload.session_id,
+                                    support::user_message("late-created", "late"),
+                                    None,
+                                )
+                                .await
+                                .expect("the subscriber writes after the delay");
+                            Ok(())
+                        }
+                    }
+                })
+                .options(ListenerOptions::global()))
+                    .expect("the listener registers");
+                async { Ok::<_, Infallible>(()) }
+            },
+        ),
+        (),
+    )
+    .await;
+
+    create_session(&first, &session_id, &workspace).await;
+
+    // create 返回后订阅方的写入已完成：它等待了这个 80ms 的订阅方。
+    let ids = ids_of(&first, &session_id).await;
+    assert!(
+        ids.iter().any(|id| id == "user:late-created"),
+        "创建等待订阅方完成：{ids:?}"
+    );
+    first.shutdown().await;
+}
+
 #[tokio::test]
 async fn every_message_kind_keeps_its_shape_on_disk_and_after_a_restart() {
     let home = tempfile::tempdir().unwrap();
@@ -273,7 +390,7 @@ async fn every_message_kind_keeps_its_shape_on_disk_and_after_a_restart() {
             );
         }
     }
-    let entries = disk_entries(&file);
+    let entries = entries_without_injected_date(disk_entries(&file));
     assert_eq!(entries.len(), 10_usize, "init 加 9 条消息: {entries:?}");
     let init = &entries[0];
     assert_eq!(init["type"], "system");
@@ -424,7 +541,11 @@ async fn a_rewind_before_a_restart_stays_rewound_after_it() {
     first.shutdown().await;
 
     // 盘上内容条目原样保留，末尾多一条回退操作。
-    let entries = disk_entries(&session_file(home.path(), &workspace, &session_id));
+    let entries = entries_without_injected_date(disk_entries(&session_file(
+        home.path(),
+        &workspace,
+        &session_id,
+    )));
     assert_eq!(entries.len(), 5_usize, "{entries:?}");
     assert_eq!(entries[4]["subtype"], "rewind");
 
@@ -474,7 +595,7 @@ async fn a_compacted_session_reads_boundary_then_summary_after_a_restart() {
 
     // 盘上是一条压缩操作；压缩边界是 `type=system`、`subtype=compact_boundary` 的条目。
     let file = session_file(home.path(), &workspace, &session_id);
-    let entries = disk_entries(&file);
+    let entries = entries_without_injected_date(disk_entries(&file));
     assert_eq!(entries.len(), 4_usize, "{entries:?}");
     assert_eq!(entries[3]["subtype"], "compact");
     assert!(
@@ -552,6 +673,7 @@ fn view_ids(process: &Process, session_id: &SessionId) -> Vec<String> {
         .expect("the session has a message view")
         .messages
         .iter()
+        .filter(|message| !is_injected_date(message))
         .map(|message| message.head().id.0.clone())
         .collect()
 }
@@ -653,7 +775,7 @@ async fn several_compactions_keep_the_message_endpoint_complete_while_the_model_
     let _ = context.api.create_session_context(&session_id).await;
     let assembled = request(&context, &session_id).await;
     assert_eq!(
-        labels(&assembled.messages),
+        without_injected_date(labels(&assembled.messages)),
         ["user:摘要三", "user:第四句"],
         "the model only sees the compacted list"
     );
@@ -975,7 +1097,7 @@ async fn the_model_request_after_a_restart_follows_the_stored_messages() {
         .expect("the context of the restored session is created");
     let assembled = request(&context, &session_id).await;
     assert_eq!(
-        labels(&assembled.messages),
+        without_injected_date(labels(&assembled.messages)),
         [
             "user:hello",
             "assistant:hi",
@@ -992,7 +1114,7 @@ async fn the_model_request_after_a_restart_follows_the_stored_messages() {
     register_serializer(&second, "steer", Box::new(SteerSerializer));
     register_serializer(&second, "file", Box::new(NameSerializer));
     let assembled = request(&context, &session_id).await;
-    let labels = labels(&assembled.messages);
+    let labels = without_injected_date(labels(&assembled.messages));
     assert_eq!(
         &labels[2..4],
         ["user:先看这个", "user:[file] a.txt"],
@@ -1033,6 +1155,7 @@ async fn ids_of(process: &Process, session_id: &SessionId) -> Vec<String> {
         .expect("the session has a message view")
         .messages
         .iter()
+        .filter(|message| !is_injected_date(message))
         .map(|message| {
             let kind = match message {
                 Message::System(_) => "system",
@@ -1200,7 +1323,7 @@ async fn a_transcript_written_before_this_change_is_still_read_after_a_restart()
         .service_snapshot::<ContextService>()
         .expect("the context plugin publishes its service");
     assert_eq!(
-        labels(&request(&context, &session_id).await.messages),
+        without_injected_date(labels(&request(&context, &session_id).await.messages)),
         [
             "user:My name is Dana. Reply with exactly: NOTED",
             "assistant:NOTED",

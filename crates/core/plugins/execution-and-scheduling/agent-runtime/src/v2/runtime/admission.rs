@@ -1,9 +1,9 @@
 //! 准入阶段的合并规则：把本次请求声明的配置合并到实例当前生效的配置上。
 //!
 //! 规则是「运行期旋钮非空即刷新、实例身份必须一致」：`model`、`tool_policy`、
-//! `agent_name`、`agent_type`、`agent_kind`、`system_prompt`、`source`、`extras` 非空就覆盖，
-//! 空值表示未声明、沿用当前值；`agent_id` 必须相等，`parent_agent_id` 一旦声明也必须相等。
-//! 身份字段的守护不在这里，而是由业务插件注册的准入监听器完成。
+//! `presenter`、`agent_name`、`agent_type`、`agent_kind`、`system_prompt`、`source`、`extras`
+//! 非空就覆盖，空值表示未声明、沿用当前值；`agent_id` 必须相等，`parent_agent_id` 一旦声明
+//! 也必须相等。身份字段的守护不在这里，而是由业务插件注册的准入监听器完成。
 
 use super::*;
 
@@ -46,12 +46,12 @@ pub(super) fn merge_options(
     })
 }
 
-/// Preserve undeclared presentation fields when a reused instance accepts new input.
-fn merge_presenter(
-    current: &agent_runtime_contracts::execution_and_scheduling::AgentPresenter,
-    requested: &agent_runtime_contracts::execution_and_scheduling::AgentPresenter,
-) -> agent_runtime_contracts::execution_and_scheduling::AgentPresenter {
-    agent_runtime_contracts::execution_and_scheduling::AgentPresenter {
+/// 逐字段合并配置快照：本次请求声明了就采用，未声明沿用实例当前值。
+///
+/// 快照里既有运行期旋钮（工具策略、模型），也有只用于展示的定义字段；整体替换会把
+/// 请求没有声明的展示字段清空，因此按字段合并。
+fn merge_presenter(current: &AgentPresenter, requested: &AgentPresenter) -> AgentPresenter {
+    AgentPresenter {
         tool_policy: requested
             .tool_policy
             .clone()

@@ -25,7 +25,7 @@ use agent_coordination_contracts::subagent::{
 use agent_coordination_contracts::team::{
     Identity, MailboxEntry, Member, MemberStatus, MembershipPointer, TeamManifest, TeamRole,
 };
-use agent_runtime_contracts::execution_and_scheduling::ModelRef;
+use agent_runtime_contracts::execution_and_scheduling::{AgentPresenter, ModelRef};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use chrono::Utc;
 use codeagent_plugin_agent_coordination::GateSettings;
@@ -1039,12 +1039,12 @@ pub fn plan(agent_id: &str, form: SubagentForm, task_prompt: &str) -> DispatchPl
         form,
         definition_name: "reviewer".to_owned(),
         system_prompt: "You are a reviewer.".to_owned(),
-        tool_policy: None,
-        model: Some(script_model()),
+        presenter: AgentPresenter {
+            model: Some(script_model()),
+            ..AgentPresenter::default()
+        },
         cwd: None,
-        permission_mode: None,
         isolation: None,
-        max_turns: None,
         input: DispatchInput {
             description: "sdv coordination task".to_owned(),
             task_prompt: task_prompt.to_owned(),

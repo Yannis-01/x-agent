@@ -1,7 +1,7 @@
 //! 准入阶段的配置合并规则：运行期旋钮非空即刷新，实例身份必须一致。
 
 use super::*;
-use agent_runtime_contracts::execution_and_scheduling::{ModelRef, ToolPolicy};
+use agent_runtime_contracts::execution_and_scheduling::{AgentPresenter, ModelRef, ToolPolicy};
 
 /// 一份带系统提示词的基线配置。
 fn base() -> AgentOptions {
@@ -126,6 +126,30 @@ fn an_undeclared_tool_policy_keeps_the_narrowed_one() {
             .tool_policy,
         declared.presenter.tool_policy,
         "a declared policy is adopted as-is"
+    );
+}
+
+#[test]
+fn a_presenter_is_merged_field_by_field() {
+    let mut current = base();
+    current.presenter.initial_prompt = Some("/keep".into());
+    let mut declared = base();
+    declared.presenter.max_turns = Some(9);
+    let merged = merge_options(&current, &declared).unwrap();
+    assert_eq!(
+        merged.presenter.max_turns,
+        Some(9),
+        "a declared field is adopted"
+    );
+    assert_eq!(
+        merged.presenter.initial_prompt,
+        Some("/keep".into()),
+        "an undeclared field keeps the snapshot of the instance"
+    );
+    assert_eq!(
+        merge_options(&base(), &base()).unwrap().presenter,
+        AgentPresenter::default(),
+        "two empty snapshots stay empty"
     );
 }
 

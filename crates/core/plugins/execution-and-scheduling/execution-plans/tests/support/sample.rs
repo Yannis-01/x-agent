@@ -92,10 +92,10 @@ pub fn input(outcome: LoopOutcome, origin: InputOrigin, cancelled: bool) -> RunC
             agent_kind: None,
             system_prompt: String::new(),
             extras: None,
-            presenter: Default::default(),
             source: None,
             interactive: true,
             inheritance_tree: None,
+            presenter: Default::default(),
         }),
         report: RunReport {
             run_id: "run-1".into(),
