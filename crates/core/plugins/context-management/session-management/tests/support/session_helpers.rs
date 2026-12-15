@@ -19,6 +19,7 @@ use codeagent_plugin_session_management::codeagent::session::config::{
     DEFAULT_BRAND, SessionConfig,
 };
 use codeagent_plugin_session_management::codeagent::session::events::SessionEventSink;
+use codeagent_plugin_session_management::codeagent::transcript::PendingInits;
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use context_management_contracts::BoxFuture;
 use context_management_contracts::ToolCallId;
@@ -186,8 +187,9 @@ pub struct RecordingEventSink {
 }
 
 impl SessionEventSink for RecordingEventSink {
-    fn created(&self, payload: SessionCreatedPayload) {
+    fn created<'a>(&'a self, payload: SessionCreatedPayload) -> BoxFuture<'a, ()> {
         self.record(RecordedEvent::Created(payload));
+        Box::pin(async {})
     }
 
     fn state_restored(&self, payload: SessionStateRestoredPayload) {
@@ -356,14 +358,26 @@ impl SessionMetaApi for FakeMetaApi {
 
 /// 把内存后端登记进真实的契约层 `Transcript`，再包装成 Cordis 服务句柄。
 pub fn transcript_service(backend: &InMemoryBackend) -> Arc<TranscriptService> {
+    transcript_service_with_pending(backend).0
+}
+
+/// 同 [`transcript_service`]，但把转录侧的待落盘 init 登记表一并交出。
+///
+/// 会话服务必须与转录服务把握同一份登记表（`create_session` 往里登记、`append_entry` 物化），
+/// 因此凡是构造 `Session` 的测试台都用这个入口。
+pub fn transcript_service_with_pending(
+    backend: &InMemoryBackend,
+) -> (Arc<TranscriptService>, PendingInits) {
     let transcript = Transcript::new();
     transcript
         .register_store(Box::new(backend.clone()))
         .expect("a fresh transcript accepts its first backend");
+    let pending = transcript.pending_inits();
     // 内存后端不实现派生，需要 fork 的测试直接用 JSONL 后端。
-    Arc::new(TranscriptService {
+    let service = Arc::new(TranscriptService {
         api: Box::new(transcript),
-    })
+    });
+    (service, pending)
 }
 
 /// 会话元数据服务句柄，以及与它共享同一份存储的假件。

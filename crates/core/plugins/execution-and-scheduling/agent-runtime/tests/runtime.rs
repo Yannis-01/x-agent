@@ -10,6 +10,10 @@ use codeagent_plugin_agent_runtime::{
 use codeagent_plugin_task_jobs::plugin::jobs::{TaskNotification, TaskNotificationProperties};
 use context_management_contracts::context::context_attachments::attachment_subtype;
 use context_management_contracts::session::MessageExt;
+use context_management_contracts::session::service::session::events::SessionClosedEvent;
+use context_management_contracts::session::session::events::{
+    SessionCloseReason, SessionClosedPayload,
+};
 use cordis_plugin_sdk::{Listener, Runtime};
 use core_contracts::SessionId;
 use futures_util::{StreamExt, stream};
@@ -108,6 +112,42 @@ async fn queued_run_without_llm_service_finishes_without_submission() {
     runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
+#[tokio::test]
+async fn session_closed_disposes_the_runtime_instance_for_that_session() {
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    support::loop_services::publish_session_backed_context(&host).await;
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeService>().unwrap();
+    let receipt = runtime
+        .api
+        .run_agent(request("closed-session", "hello"))
+        .await
+        .unwrap();
+    let report = runtime
+        .api
+        .wait_submission(&"closed-session".into(), &receipt.submission_id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        report.outcome,
+        SubmissionOutcome::Executed(run) if run.outcome == LoopOutcome::Completed
+    ));
+    context
+        .emit::<SessionClosedEvent>(SessionClosedPayload {
+            session_id: SessionId::new("closed-session"),
+            cwd: None,
+            reason: SessionCloseReason::UserRequest,
+        })
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(matches!(
+        runtime.api.status(&"closed-session".into()),
+        Err(AgentError::NotFound)
+    ));
+    runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
 /// 调用方未指定模型时实例快照保持 `None`，不把运行时默认值当作真实模型写进实例。
 #[tokio::test]
 async fn unspecified_model_stays_empty_in_the_instance_snapshot() {
@@ -115,7 +155,7 @@ async fn unspecified_model_stays_empty_in_the_instance_snapshot() {
     let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
     let receipt = runtime.run_agent(request("s", "hello")).await.unwrap();
     let control = calls.recv().await.unwrap();
-    assert_eq!(control.input.agent_context.model, None);
+    assert_eq!(control.input.agent_context.presenter.model, None);
     control.complete();
     runtime
         .get(&"s".into())
@@ -212,7 +252,7 @@ async fn model_target_and_output_limit_are_sent_for_a_specified_model() {
     let mut options = AgentOptions::new("agent".into(), "assistant");
     let mut selected = ModelRef::new(" provider ", " model ");
     selected.max_tokens = Some(64);
-    options.model = Some(selected);
+    options.presenter.model = Some(selected);
     let specified = runtime
         .api
         .run_agent(RunAgentRequest::new(
@@ -249,7 +289,7 @@ async fn model_target_and_output_limit_are_sent_for_a_specified_model() {
     }
 
     let mut invalid = AgentOptions::new("agent".into(), "assistant");
-    invalid.model = Some(ModelRef::new(" ", "model"));
+    invalid.presenter.model = Some(ModelRef::new(" ", "model"));
     assert_eq!(
         runtime
             .api
@@ -733,7 +773,7 @@ async fn admission_normalizes_tool_policy_and_distinguishes_expired_from_unknown
         },
     );
     let mut first_request = request("s", "same prompt");
-    first_request.agent_options.tool_policy = Some(ToolPolicy {
+    first_request.agent_options.presenter.tool_policy = Some(ToolPolicy {
         allow: Some(vec![" tool ".into(), "tool".into(), " ".into()]),
         deny: vec!["blocked".into()],
         ..ToolPolicy::default()
@@ -745,6 +785,7 @@ async fn admission_normalizes_tool_policy_and_distinguishes_expired_from_unknown
     let policy = first_call
         .input
         .agent_context
+        .presenter
         .tool_policy
         .as_ref()
         .expect("normalized tool policy");
@@ -760,6 +801,7 @@ async fn admission_normalizes_tool_policy_and_distinguishes_expired_from_unknown
     handle.wait(first.submission_id.clone()).await.unwrap();
     first_request
         .agent_options
+        .presenter
         .tool_policy
         .as_mut()
         .unwrap()

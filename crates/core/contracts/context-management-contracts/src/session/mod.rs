@@ -22,6 +22,8 @@ pub mod session_media;
 pub mod session_meta;
 #[path = "session-meta-cwd/mod.rs"]
 pub mod session_meta_cwd;
+#[path = "session-meta-gitbranch/mod.rs"]
+pub mod session_meta_gitbranch;
 #[path = "session-meta-tag/mod.rs"]
 pub mod session_meta_tag;
 #[path = "session-meta-title/mod.rs"]

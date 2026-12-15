@@ -5,12 +5,10 @@
 //! 结束时都发布回复结束事件，载荷说明是成功完成、被放弃还是失败：被自动重试取代的尝试
 //! 以被放弃结束，模型流出错和运行被中止以失败结束。
 //!
-//! 模型流只在响应开始时给出一个开始标记，没有逐块的开始标记，所以每个内容块按下面的
-//! 顺序产生事件：
-//!
-//! - 正文块或推理块的第一个小块到达时，先发布这个内容块的完整状态（文字为空）。
-//! - 每个增量分片各发布一个小块事件。
-//! - 完成分片到达时，发布该内容块的完整状态。
+//! 流分片与事件的对应关系：`Chunk::Start` 发布回复开始；`Chunk::BlockStart` 登记内容块
+//! 开始时间并按类型发布空状态；增量分片各发布一条小块事件；`Chunk::BlockCompleted` 发布
+//! 该内容块的完整状态。适配器不发块开始分片时，第一个内容块分片照常兜底：开始时间取
+//! 当时，空状态不再补发，块由完成分片收尾。
 //!
 //! 内部领域通知失败只记录日志；公开增量由宿主投影并沿执行 Scope 保存，确认失败会取消运行。
 
@@ -21,7 +19,9 @@ use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::Event as _;
 use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::{SessionId, TurnId};
-use model_access_contracts::inference::{BlockHeader, Chunk, ContentBlock, ReasoningDelta};
+use model_access_contracts::inference::{
+    BlockHeader, Chunk, ContentBlock, ContentBlockType, ReasoningDelta,
+};
 use std::collections::BTreeMap;
 
 /// 本次运行选定的模型和模式，写进回复开始和结束事件；没有指定时相应字段为空。
@@ -35,9 +35,6 @@ pub(super) struct ReplyModel {
 /// 一次 Run 内的模型回复事件发布器：认定助手消息，按内容块发布事件，并在尝试结束时收尾。
 pub(super) struct ReplyEventEmitter<'a> {
     plugin_ctx: &'a PluginRunContext,
-    // 保留真实执行来源，宿主投影不重新建立业务 Scope。
-    public_scope: Option<core_runtime_services::event_scopes::EventScopeBinding>,
-    cancellation: core_contracts::CancellationToken,
     session_id: SessionId,
     run_id: RunId,
     turn_id: TurnId,
@@ -70,13 +67,9 @@ impl<'a> ReplyEventEmitter<'a> {
         run_id: RunId,
         turn_id: TurnId,
         model: ReplyModel,
-        public_scope: Option<core_runtime_services::event_scopes::EventScopeBinding>,
-        cancellation: core_contracts::CancellationToken,
     ) -> Self {
         Self {
             plugin_ctx,
-            public_scope,
-            cancellation,
             session_id,
             run_id,
             turn_id,
@@ -116,39 +109,27 @@ impl<'a> ReplyEventEmitter<'a> {
     }
 
     /// 处理一个流分片并发布对应的事件；不产生事件的分片在这里被忽略。
+    ///
+    /// 分片与事件一一对应：`Start` → 回复开始、`BlockStart` → 内容块空状态、
+    /// 增量 → 小块事件、`BlockCompleted` → 内容块完整状态。
     pub(super) fn on_chunk(&mut self, chunk: &Chunk) {
         match chunk {
             Chunk::Start(header) => self.begin_response(header),
+            Chunk::BlockStart { block_index, r#type } => {
+                self.block_started(*block_index, r#type);
+            }
             Chunk::TextDelta { block_index, text } => {
-                let (started_at_ms, just_started) = self.begin_block(*block_index);
-                if just_started {
-                    self.emit_block(*block_index, started_at_ms, None, text_content(""));
-                }
                 self.emit_chunk(*block_index, ev::LlmChunkField::Text, text);
             }
             Chunk::ReasoningDelta { block_index, delta } => {
                 let ReasoningDelta::Thinking { text, .. } = delta;
-                let (started_at_ms, just_started) = self.begin_block(*block_index);
-                if just_started {
-                    self.emit_block(
-                        *block_index,
-                        started_at_ms,
-                        None,
-                        reasoning_content("", None),
-                    );
-                }
                 self.emit_chunk(*block_index, ev::LlmChunkField::Thinking, text);
             }
             Chunk::ToolCallDelta { block_index, delta } => {
-                let (..) = self.begin_block(*block_index);
-                self.emit_chunk(
-                    *block_index,
-                    ev::LlmChunkField::ToolInput,
-                    &delta.partial_json,
-                );
+                self.emit_chunk(*block_index, ev::LlmChunkField::ToolInput, &delta.partial_json);
             }
             Chunk::BlockCompleted { block_index, block } => {
-                self.complete_block(*block_index, block);
+                self.block_completed(*block_index, block);
             }
             _ => {}
         }
@@ -250,25 +231,40 @@ impl<'a> ReplyEventEmitter<'a> {
         }
     }
 
-    /// 返回内容块的开始时间，并说明这个分片是否是该块的第一个分片。
+    /// 返回内容块的开始时间。
     ///
-    /// 块第一次出现时把当前时间记为开始时间；之后沿用第一次记下的值。
-    fn begin_block(&mut self, block_index: u32) -> (u64, bool) {
+    /// 块第一次出现时把当前时间记为开始时间；之后沿用第一次记下的值。适配器没有给出
+    /// 块开始分片时，这条消息也在这里才被认定。
+    fn block_started_at_ms(&mut self, block_index: u32) -> u64 {
         // 适配器没有给出响应开始标记时，这条消息在第一个内容块分片到达时才被认定。
         self.announce_started("");
-        let mut just_started = false;
-        let started_at_ms = *self.started_blocks.entry(block_index).or_insert_with(|| {
-            just_started = true;
-            now_ms()
-        });
-        (started_at_ms, just_started)
+        *self.started_blocks.entry(block_index).or_insert_with(now_ms)
+    }
+
+    /// 内容块开始分片：登记开始时间，并按块类型发布空状态。
+    ///
+    /// 已经出现过的块是重复的开始分片，只保留第一次记下的时间，不再发布。工具调用块
+    /// 没有空状态：调用标识和参数要等块完成才有。
+    fn block_started(&mut self, block_index: u32, r#type: &ContentBlockType) {
+        if self.started_blocks.contains_key(&block_index) {
+            return;
+        }
+        let started_at_ms = self.block_started_at_ms(block_index);
+        let content = match r#type {
+            ContentBlockType::Text => Some(text_content("")),
+            ContentBlockType::Reasoning => Some(reasoning_content("", None)),
+            _ => None,
+        };
+        if let Some(content) = content {
+            self.emit_block(block_index, started_at_ms, None, content);
+        }
     }
 
     /// 内容块完成时发布它的完整状态，并记下工具调用所在的内容块。
     ///
     /// 块在此之前的分片里没有出现过时，开始时间取当前时间，所以这样的块起止时间相同。
-    fn complete_block(&mut self, block_index: u32, block: &ContentBlock) {
-        let (started_at_ms, _) = self.begin_block(block_index);
+    fn block_completed(&mut self, block_index: u32, block: &ContentBlock) {
+        let started_at_ms = self.block_started_at_ms(block_index);
         let ended_at_ms = now_ms();
         if let ContentBlock::ToolUse { id, .. } = block {
             self.tool_blocks.insert(
@@ -305,22 +301,20 @@ impl<'a> ReplyEventEmitter<'a> {
                 content,
             },
         };
-        let emitted = self.plugin_ctx.emit::<ev::LlmBlockReceivedEvent>(envelope(
+        // 公开内容块由总线在接收侧监听同一事件并落盘，发布方不等待持久化结果。
+        let event = envelope(
             ev::LlmBlockReceivedEvent::NAME,
             self.session_id.to_string(),
-            payload.clone(),
-        ));
-        // 内部事件照常广播；公开事件沿原 Scope 同步确认，失败会取消当前运行。
-        super::public_events::publish(
-            self.public_scope.as_ref(),
-            &self.cancellation,
-            self.plugin_ctx,
-            core_runtime_services::runtime_public_events::RuntimePublicEvent::Block(payload),
-        );
+            payload,
+        )
+        .with_visibility(ev::LlmBlockReceivedEvent::VISIBILITY);
+        let emitted = self.plugin_ctx.emit::<ev::LlmBlockReceivedEvent>(event);
         LoopEngine::report_emit_failure("loop.llm_block_received", emitted);
     }
 
     /// 发布一个小块；`field` 说明它属于内容块的哪一部分。
+    ///
+    /// 公开分片由总线在接收侧监听同一事件并落盘，发布方不等待持久化结果。
     fn emit_chunk(&self, block_index: u32, field: ev::LlmChunkField, chunk: &str) {
         let payload = ev::LlmChunkReceived {
             session_id: self.session_id.clone(),
@@ -330,19 +324,15 @@ impl<'a> ReplyEventEmitter<'a> {
             part_id: part_id(block_index),
             field,
             chunk: chunk.to_owned(),
+            display_delta: None,
         };
-        let emitted = self.plugin_ctx.emit::<ev::LlmChunkReceivedEvent>(envelope(
+        let event = envelope(
             ev::LlmChunkReceivedEvent::NAME,
             self.session_id.to_string(),
-            payload.clone(),
-        ));
-        // 内部事件照常广播；公开事件沿原 Scope 同步确认，失败会取消当前运行。
-        super::public_events::publish(
-            self.public_scope.as_ref(),
-            &self.cancellation,
-            self.plugin_ctx,
-            core_runtime_services::runtime_public_events::RuntimePublicEvent::Chunk(payload),
-        );
+            payload,
+        )
+        .with_visibility(ev::LlmChunkReceivedEvent::VISIBILITY);
+        let emitted = self.plugin_ctx.emit::<ev::LlmChunkReceivedEvent>(event);
         LoopEngine::report_emit_failure("loop.llm_chunk_received", emitted);
     }
 }

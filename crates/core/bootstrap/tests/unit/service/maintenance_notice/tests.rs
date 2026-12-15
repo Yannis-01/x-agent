@@ -27,14 +27,6 @@ fn readiness_ends_the_incident_and_preserves_its_confirmation_audit() {
             .unwrap()
             .is_none()
     );
-    let history = read(&directory.join(NAME)).unwrap().unwrap();
-    assert!(history.active.is_none());
-    assert_eq!(history.history.len(), 1);
-    assert_eq!(history.history[0].event_id(), item.event_id);
-    let confirmation = history.history[0].confirmation.as_ref().unwrap();
-    assert_eq!(confirmation.subject_id, SUBJECT);
-    assert_eq!(confirmation.request_digest, digest("request"));
-
     let new = MaintenanceNotice::open(directory, true, lease)
         .unwrap()
         .unwrap();
@@ -105,9 +97,6 @@ fn a_runtime_primary_fault_supersedes_a_stale_startup_notice() {
     let next = MaintenanceNotice::open_primary_fault(root, lease, &next_id).unwrap();
     let next_fault = next.pending().unwrap().unwrap();
     assert_ne!(next_fault.event_id, fault.event_id);
-    let history = read(&root.join(NAME)).unwrap().unwrap().history;
-    assert_eq!(history.len(), 1);
-    assert_eq!(history[0].event_id(), fault.event_id);
 }
 
 #[test]

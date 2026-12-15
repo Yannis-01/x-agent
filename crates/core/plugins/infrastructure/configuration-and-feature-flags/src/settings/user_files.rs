@@ -13,6 +13,18 @@ use tokio::sync::watch;
 const SCHEMA_FILE: &str = "settings.schema.json";
 
 impl SettingsEngine {
+    fn user_schema_reference(&self) -> Result<String, SettingsError> {
+        let root = &self.inner.paths.user_dir;
+        if let Some(target) = &self.inner.user_settings_override
+            && !target.is_in_directory(root)
+        {
+            return url::Url::from_file_path(root.join(SCHEMA_FILE))
+                .map(String::from)
+                .map_err(|()| SettingsError::InvalidTarget("invalid user schema path".into()));
+        }
+        Ok(format!("./{SCHEMA_FILE}"))
+    }
+
     pub(crate) async fn initialize_user_settings(&self) -> Result<(), SettingsError> {
         let engine = self.clone();
         let user = blocking(move || {
@@ -35,8 +47,10 @@ impl SettingsEngine {
             if missing {
                 let mut file = user.target.lock(WritableSource::User, LOCK_TIMEOUT)?;
                 if file.document().is_none() {
-                    let seed =
-                        Document::from([("$schema".into(), format!("./{SCHEMA_FILE}").into())]);
+                    let seed = Document::from([(
+                        "$schema".into(),
+                        engine.user_schema_reference()?.into(),
+                    )]);
                     match file.commit(seed.clone()) {
                         Ok(saved) => engine.publish(
                             &user,

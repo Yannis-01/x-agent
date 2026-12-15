@@ -6,7 +6,7 @@ use crate::{
     memory_ranker::{MemoryRanker, blocking_within},
 };
 use codeagent_plugin_memory_management::{
-    MemoryError, MemoryRetrieval, MemorySearchLimits, SqliteMemory,
+    MemoryError, MemoryRetrieval, MemorySearchLimits, MemoryService, SqliteMemory,
 };
 use codeagent_plugin_session_management::storage::SqliteStore;
 use core_contracts::{CallContext, CancellationToken};
@@ -70,11 +70,15 @@ pub(super) fn turn_memory(
     state: &ServerState,
     store: &SqliteStore,
 ) -> Option<Arc<dyn MemoryRetrieval>> {
-    if let Some(memory) = &state.managed_memory {
-        return Some(memory.clone());
+    if let Some(memory) = state
+        .lifecycle_context()
+        .and_then(|context| context.get::<MemoryService>().ok())
+        .and_then(|memory| memory.call(|service, _| service.clone()).ok())
+    {
+        return Some(Arc::new(memory));
     }
     // 独立执行夹具仍可直接使用调用者提供的存储。托管 Turn 只使用 Runtime 发布的能力。
-    if state.managed_kernel.is_some() {
+    if state.registered_kernel().is_some() {
         return None;
     }
     Some(Arc::new(SqliteMemory::new(store.clone())))
@@ -189,3 +193,7 @@ async fn retrieve(
     message.push(']');
     Some(KernelMessage::RetrievedContext(message))
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/turn_runner/context/tests.rs"]
+mod tests;

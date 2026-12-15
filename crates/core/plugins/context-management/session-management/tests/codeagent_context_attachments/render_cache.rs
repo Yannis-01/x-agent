@@ -57,11 +57,7 @@ struct SerializerHarness {
 
 /// 挂载 context-attachments，并为 `file` 登记序列化服务。
 async fn serializer_harness() -> SerializerHarness {
-    let env = EnvLock::Shared(
-        ENV_LOCK
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()),
-    );
+    let env = env_lock(false);
     let (runtime, root) = support::runtime();
     let (run, run_fiber) = support::plugin_run_context(&root).await;
     let calls = Arc::new(AtomicUsize::new(0_usize));
@@ -121,14 +117,16 @@ async fn string_content_without_a_registered_serializer_is_not_sent() {
 
 /// 自留项（上下文插件自己产生的文本附件）的序列化服务经登记接口登记：登记前转换失败，登记后
 /// 字符串内容作为一条用户侧文本发给模型，结果同样进入缓存；同一提供方类型不能重复登记。
+/// 日期提醒额外包一层 `system-reminder`，并提醒模型不要向用户复述这次系统注入。
 #[tokio::test]
 async fn the_plugins_own_text_attachments_are_sent_as_user_text() {
     let harness = serializer_harness().await;
     let session_id = SessionId::from("self-retained");
+    let date_content = "Today's date is 2026-12-10.";
     let attachment = attachment_message(
         "uuid-date",
         attachment_subtype::DATE_CHANGE,
-        json!("Today's date is now 2026-12-10."),
+        json!(date_content),
     );
 
     // 新建的附件服务没有预置任何序列化服务。
@@ -152,7 +150,11 @@ async fn the_plugins_own_text_attachments_are_sent_as_user_text() {
         AdapterMessage {
             role: Role::User,
             content: MessageContent::Text(text)
-        } if text == "Today's date is now 2026-12-10."
+        } if text == format!(
+            "<system-reminder>\n{date_content}\n\
+             DO NOT mention this to user explicitly because they are already aware.\n\
+             </system-reminder>"
+        )
     ));
     // 输出用量附件已移除，自留项只剩跨日通知与上下文用量两类文本附件。
     let usage = attachment_message(

@@ -754,7 +754,6 @@ async fn start_with_settings(
                 WorkspaceConfig {
                     database_path: dir.join("workspace_management.db"),
                     session_directory_source: None,
-                    trust_state_file: Some(dir.join("cac.json")),
                 },
             )
             .await

@@ -1,6 +1,7 @@
 //! 工作目录信任：确定信任范围，查询和设置信任状态，并收集项目级安全风险。
 //!
-//! 信任状态保存在用户主目录的全局状态文件（`.cac.json`）的
+//! 信任状态保存在用户主目录的全局状态文件（`~/.cac.json`）。这个文件全机只有一份，不在
+//! 任何项目目录里；目录只是它内部 `projects` 下的一项索引，即
 //! `projects[目录键].hasTrustDialogAccepted`。目录键是规范化后的路径：解析符号链接，回溯到
 //! Git 仓库根目录，统一使用 `/` 作为分隔符。信任一个目录等于信任它的全部子目录。
 //!
@@ -108,23 +109,10 @@ impl super::workspace::WorkspaceState {
     ) -> Result<TrustStateResponse, WorkspaceError> {
         self.check()?;
         let scope = scope(directory)?;
-        let store = &self.trust_store;
-        let accepted = scope.key.clone();
-        // 写入前先确认当前状态，已经是目标状态时不写磁盘。
-        let already = store
-            .is_trusted(&scope)
-            .await
-            .map_err(|_| WorkspaceError::Unavailable)?;
-        if already != trusted
-            && store
-                .update(move |projects| set_accepted(projects, &accepted, trusted))
-                .await
-                .is_err()
-        {
-            return Err(WorkspaceError::Unavailable);
-        }
+        self.trust_store.set_accepted(&scope.key, trusted).await?;
         // 并发的写入可能改变结果，以重新读取的状态为准。
-        let final_state = store
+        let final_state = self
+            .trust_store
             .is_trusted(&scope)
             .await
             .map_err(|_| WorkspaceError::Unavailable)?;
@@ -139,25 +127,6 @@ impl super::workspace::WorkspaceState {
             .await
             .map_err(|_| WorkspaceError::Unavailable)
     }
-}
-
-/// 在 `projects` 下写入一个目录的信任标记，返回文档是否有变化。
-fn set_accepted(projects: &mut serde_json::Value, key: &str, accepted: bool) -> bool {
-    let Some(projects) = projects.as_object_mut() else {
-        return false;
-    };
-    let entry = projects
-        .entry(key)
-        .or_insert_with(|| serde_json::Value::Object(Default::default()));
-    let Some(entry) = entry.as_object_mut() else {
-        return false;
-    };
-    let next = serde_json::Value::Bool(accepted);
-    if entry.get(ACCEPTED_FIELD) == Some(&next) {
-        return false;
-    }
-    entry.insert(ACCEPTED_FIELD.to_owned(), next);
-    true
 }
 
 fn state(trusted: bool, directory: &str, risks: Vec<TrustRiskItem>) -> TrustStateResponse {

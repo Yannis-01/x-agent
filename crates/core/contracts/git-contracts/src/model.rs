@@ -21,6 +21,8 @@ pub enum GitError {
     VerificationFailed(String),
     #[error("git command timed out")]
     CommandTimeout,
+    #[error("working tree diff exceeds the resource limit")]
+    DiffLimitExceeded,
     #[error("git command failed: {0}")]
     CommandFailed(String),
     #[error("worktree lock timed out")]

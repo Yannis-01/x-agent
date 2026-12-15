@@ -78,6 +78,13 @@ jobs:
             run: python3 -B .ci/package_desktop.py --platform linux-arm64 --output tmp/ci/packages
             log: package-linux-arm64.log
 
+      - id: win-installer-x64
+        name: Windows x64 Graphical Installer (NSIS + Tauri)
+        "on": [push, manual]
+        needs: [zip-win-x64]
+        run: python3 -B packaging/windows-installer/scripts/build_installer.py --desktop-zip-dir tmp/ci/packages --output-dir tmp/ci/packages --target-dir "${CARGO_TARGET_DIR:-target}/windows-installer"
+        log: package-windows-installer-x64.log
+
       - id: idle-memory-check
         name: 启动真实界面与空载内存检查
         needs: [zip-linux-x64]
@@ -97,56 +104,68 @@ jobs:
         with:
           paths: [tmp/ci/packages/codeagent-*.zip]
 
+      - name: 归档 Windows 图形化安装包
+        "on": [push, manual]
+        needs: [win-installer-x64]
+        uses: saveDist
+        with:
+          paths:
+            - tmp/ci/packages/CodeAgent-Setup-*.exe
+            - tmp/ci/packages/CodeAgent-Setup-*.sha256
+
   mr-quality:
     "on": [merge_request]
     needs: [prepare]
     steps:
-      # 暂时跳过 BotGate / BotMetric，默认按通过处理以缩短 PR 耗时
-      # - id: gate
-      #   uses: botGate
-      #   with:
-      #     version: "1.4.2"
-      #     profile: pr
-      #     scope: changed-packages-and-dependents
-      #     scope-fallback: workspace
-      #     compare-with: target-commit
-      #     exclude-components: [metric]
-      #     output: tmp/ci/botgate
-      #   fail-if: []
-      # - uses: botMetric
-      #   with:
-      #     version: "1.4.0"
-      #     scope: workspace
-      #     compare-with: target-commit
-      #     output: tmp/ci/botmetric
-      #   fail-if: []
-      # - name: 归档可用的质量诊断
-      #   uses: saveLogs
-      #   when: always
-      #   with:
-      #     paths: [tmp/ci/botgate, tmp/ci/botmetric]
-      #     if-missing: skip
-      - id: mr-report
-        name: 生成 MR 默认通过检查表
-        when: always
-        run: |
-          cat > tmp/ci/reports/mr.md <<'EOF'
-          <!-- CI_REPORT_V2: summary_owns_counts=1 review_table=1 -->
+      # 只拦截相对本次预合并目标提交新增的错误。已存在的问题和新增警告不阻塞。
+      - id: gate
+        uses: botGate
+        with:
+          version: "1.4.2"
+          profile: pr
+          scope: changed-packages-and-dependents
+          scope-fallback: workspace
+          compare-with: target-commit
+          exclude-components: [metric]
+          output: tmp/ci/botgate
+        fail-if:
+          - from: result.findings
+            where: {change: added, severity: error}
+            count: {gte: 1}
 
-          | BotGate | 已暂跳 | 🟢 默认通过 | — | 0s |
-          | BotMetric | 已暂跳 | 🟢 默认通过 | — | 0s |
-          EOF
-          : > tmp/ci/reports/wiki.md
+      # 全仓对比可发现与未修改文件重复的代码。即使 BotGate 发现错误也要独立运行。
+      - uses: botMetric
+        when: always
+        with:
+          version: "1.4.0"
+          scope: workspace
+          compare-with: target-commit
+          output: tmp/ci/botmetric
+        fail-if:
+          - from: result.findings
+            where: {change: added, severity: error}
+            count: {gte: 1}
+
+      - name: 归档增量检查诊断
+        uses: saveLogs
+        when: always
+        with:
+          paths: [tmp/ci/botgate, tmp/ci/botmetric]
+          if-missing: skip
+      - id: mr-report
+        name: 生成 PR 增量检查报告
+        when: always
+        env:
+          GATE_RC: ${{ steps.gate.outputs.exit-code }}
+          GATE_DUR: ${{ steps.gate.outputs.duration-seconds }}
+        run: >-
+          python3 -B .ci/mr_report.py tmp/ci/botgate "${GATE_RC:-}" "${GATE_DUR:-}" ""
+          --metric-dir tmp/ci/botmetric --added-only --expand-added > tmp/ci/reports/mr.md
       - uses: saveReport
         needs: [mr-report]
         when: always
         with:
           from: tmp/ci/reports/mr.md
-      # - id: wiki-section
-      #   name: 生成带北京时间的 Wiki 存量记录
-      #   needs: [mr-report]
-      #   when: always
-      #   run: bash .ci/wiki-section.sh tmp/ci/reports/stock.md tmp/ci/reports/wiki.md
 
   branch-quality:
     "on": [push, manual]
@@ -180,13 +199,3 @@ jobs:
         when: always
         with:
           from: tmp/ci/reports/branch.md
-
-publish:
-  wiki:
-    "on": [merge_request]
-    needs: [mr-quality.mr-report]
-    page: 代码规范问题.md
-    if-missing: create
-    insert: start
-    from: tmp/ci/reports/wiki.md
-    skip-empty: true

@@ -11,6 +11,7 @@ pub use agent_runtime_contracts::services::{
     AppRecoveryService, RecoveryEvidenceService, RecoveryEvidenceServiceBackend, RecoveryService,
     RecoveryServiceBackend, RecoveryServiceError, RecoveryStoreService,
 };
+pub use codeagent_plugin_updates_and_operations::recovery::RecoveryEvidencePlugin;
 
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
@@ -94,7 +95,6 @@ impl RecoveryCoordinator {
         Ok((plan, session_ids))
     }
 }
-
 fn build_actions(state: RecoveryState, turns: &[RecoverableTurn]) -> Vec<RecoveryAction> {
     turns
         .iter()
@@ -232,66 +232,6 @@ impl Plugin for RecoveryPlugin {
             storage,
             _cancellation: ctx.cancellation(),
         })))?;
-        Ok(())
-    }
-}
-
-struct ManagedRecoveryEvidenceService {
-    schema: String,
-    storage: Arc<RecoveryStoreService>,
-    _cancellation: GenerationCancellation,
-}
-
-impl RecoveryEvidenceServiceBackend for ManagedRecoveryEvidenceService {
-    fn scan(&self) -> Result<RecoveryEvidence, RecoveryServiceError> {
-        self.storage
-            .scan_recovery_evidence(&self.schema)
-            .map_err(RecoveryError::from)
-            .map_err(RecoveryServiceError::from)
-    }
-
-    fn scan_summary(&self) -> Result<RecoveryReport, RecoveryServiceError> {
-        self.storage
-            .scan_recovery(&self.schema)
-            .map_err(RecoveryError::from)
-            .map_err(RecoveryServiceError::from)
-    }
-}
-
-/// 只读恢复证据插件。
-pub struct RecoveryEvidencePlugin;
-
-impl Plugin for RecoveryEvidencePlugin {
-    type Config = String;
-    type Input = Self::Config;
-    type PrepareError = Infallible;
-    type ApplyError = RecoveryPluginError;
-
-    fn name(&self) -> &str {
-        RecoveryEvidenceService::NAME
-    }
-
-    fn prepare(&self, schema: Self::Config) -> Result<Self::Input, Self::PrepareError> {
-        Ok(schema)
-    }
-
-    fn inject(&self, _: &Self::Input) -> InjectSpec {
-        InjectSpec::none().require::<RecoveryStoreService>()
-    }
-
-    async fn apply(
-        &self,
-        ctx: PluginRunContext,
-        schema: &Self::Input,
-    ) -> Result<(), Self::ApplyError> {
-        let storage = ctx.service_snapshot::<RecoveryStoreService>()?;
-        ctx.provide(Arc::new(RecoveryEvidenceService::new(
-            ManagedRecoveryEvidenceService {
-                schema: schema.clone(),
-                storage,
-                _cancellation: ctx.cancellation(),
-            },
-        )))?;
         Ok(())
     }
 }

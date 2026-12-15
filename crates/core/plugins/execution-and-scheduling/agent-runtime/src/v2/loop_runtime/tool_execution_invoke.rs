@@ -31,12 +31,19 @@ impl LoopEngine {
         }
         .run_batch()
         .await;
+        // 结果写回批次：每个调用按它在批次里的位置得到一个结果。
+        let results: Vec<ToolResult> = results.into_iter().collect();
+        debug_assert_eq!(results.len(), ctx.turn().tools.calls.len());
+        for (index, result) in results.into_iter().enumerate() {
+            ctx.turn_mut().tools.set_result(index, result);
+        }
+        debug_assert!(ctx.turn().tools.is_settled());
         // 工具调用计数按模型给出的调用数量累计，与执行方式和单个调用的结果无关。
-        let count = u32::try_from(ctx.current_turn.tool_calls.len()).unwrap_or(u32::MAX);
-        ctx.payload.turn.tool_results = results;
-        ctx.current_turn.summary.usage.tool_calls = count;
-        ctx.current_turn.summary.tools_submitted = count;
-        ctx.report.usage.tool_calls = ctx.report.usage.tool_calls.saturating_add(count);
+        let count = u32::try_from(ctx.turn().tools.calls.len()).unwrap_or(u32::MAX);
+        let turn = ctx.turn_mut();
+        turn.summary.usage.tool_calls = count;
+        turn.summary.tools_submitted = count;
+        ctx.progress.record_tool_calls(count);
 
         // 会话服务是必需依赖：工具结果必须写入会话，下一轮的请求上下文才能读到。
         let Some(plugin_ctx) = self.plugin_ctx.as_ref() else {
@@ -46,9 +53,21 @@ impl LoopEngine {
             ));
         };
         let sessions = session_service(plugin_ctx)?;
-        let calls = ctx.current_turn.tool_calls.clone();
-        let results = ctx.payload.turn.tool_results.clone();
-        append_tool_results(ctx, &sessions, &calls, &results)
+        let calls = ctx
+            .turn()
+            .tools
+            .calls
+            .iter()
+            .map(|call| ContentBlock::ToolUse {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                input: call.arguments.clone(),
+                caller: None,
+                cache_control: None,
+            })
+            .collect::<Vec<_>>();
+        let results = ctx.turn().tools.results().expect("every tool call writes a result");
+        append_tool_results(ctx, &sessions, &calls, &results.into_iter().cloned().collect::<Vec<_>>())
             .await
             .map_err(|error| (LoopErrorReason::HandlerFailed, error))
     }
@@ -62,7 +81,7 @@ impl LoopEngine {
         index: usize,
     ) -> Option<(ToolCallRef<'a>, ev::BlockLocation)> {
         let call = tool_call_at(ctx, index)?;
-        let block = ctx.current_turn.tool_blocks.get(call.id).cloned()?;
+        let block = ctx.turn().tools.calls[index].location.clone()?;
         Some((call, block))
     }
 
@@ -80,7 +99,7 @@ impl LoopEngine {
             ev::ToolCallStarted {
                 session_id: ctx.input.session_id.clone(),
                 run_id: ctx.input.run_id.clone(),
-                turn_id: ctx.current_turn.summary.turn_id.clone(),
+                turn_id: ctx.turn().summary.turn_id.clone(),
                 call_id: call.id.to_owned(),
                 tool: call.name.to_owned(),
                 input: call.input.clone(),
@@ -110,7 +129,7 @@ impl LoopEngine {
         let payload = ev::ToolCallCompleted {
             session_id: ctx.input.session_id.clone(),
             run_id: ctx.input.run_id.clone(),
-            turn_id: ctx.current_turn.summary.turn_id.clone(),
+            turn_id: ctx.turn().summary.turn_id.clone(),
             call_id: call.id.to_owned(),
             tool: call.name.to_owned(),
             input: input.clone(),
@@ -118,27 +137,14 @@ impl LoopEngine {
             result: result.clone(),
             ended_at_ms: super::reply_events_invoke::now_ms(),
         };
-        let emitted = plugin_ctx.emit::<ev::ToolCallCompletedEvent>(envelope(
+        // 工具完成事件由总线在接收侧监听同一事件并落盘，发布方不等待持久化结果。
+        let event = envelope(
             ev::ToolCallCompletedEvent::NAME,
             ctx.input.session_id.to_string(),
-            payload.clone(),
-        ));
-        // 工具完成事件使用本轮派生的工具 Scope，关闭子 Scope 不影响父执行。
-        let scope = ctx
-            .public_event_scope
-            .as_ref()
-            .map(|scope| scope.tool(call.id.to_owned()));
-        super::public_events::publish(
-            scope.as_ref(),
-            &ctx.input.cancellation,
-            plugin_ctx,
-            core_runtime_services::runtime_public_events::RuntimePublicEvent::ToolCompleted(
-                payload,
-            ),
-        );
-        if let Some(scope) = scope {
-            scope.close();
-        }
+            payload,
+        )
+        .with_visibility(ev::ToolCallCompletedEvent::VISIBILITY);
+        let emitted = plugin_ctx.emit::<ev::ToolCallCompletedEvent>(event);
         Self::report_emit_failure("loop.tool_call_completed", emitted);
     }
 }
@@ -396,6 +402,8 @@ struct ToolCallRef<'a> {
     name: &'a str,
     /// 模型给出的调用参数。
     input: &'a serde_json::Value,
+    /// 调用所在内容块的消息标识；回复没有正常结束时为空。
+    message_id: Option<&'a str>,
 }
 
 /// 准备一个调用的结局。
@@ -456,10 +464,7 @@ impl BatchRuntime for LoopEngine {
                 call.id,
                 call.name,
                 call.input,
-                ctx.current_turn
-                    .tool_blocks
-                    .get(call.id)
-                    .map(|block| block.message_id.as_str()),
+                call.message_id,
             ),
         )
     }
@@ -488,28 +493,29 @@ impl BatchRuntime for LoopEngine {
 
 /// 取出本轮里下标为 `index` 的工具调用；下标超出本轮的调用数量时返回 `None`。
 fn tool_call_at(ctx: &LoopContext, index: usize) -> Option<ToolCallRef<'_>> {
-    match ctx.current_turn.tool_calls.get(index)? {
-        ContentBlock::ToolUse {
-            id, name, input, ..
-        } => Some(ToolCallRef { id, name, input }),
-        _ => unreachable!("tool calls only contain ToolUse blocks"),
-    }
+    let call = ctx.turn().tools.calls.get(index)?;
+    Some(ToolCallRef {
+        id: &call.id,
+        name: &call.name,
+        input: &call.arguments,
+        message_id: call.location.as_ref().map(|block| block.message_id.as_str()),
+    })
 }
 
 /// 按调用顺序取出本轮的工具调用。
 fn tool_calls(ctx: &LoopContext) -> Vec<ToolCallRef<'_>> {
-    ctx.current_turn
-        .tool_calls
+    ctx.turn()
+        .tools
+        .calls
         .iter()
-        .map(|block| match block {
-            ContentBlock::ToolUse {
-                id, name, input, ..
-            } => ToolCallRef { id, name, input },
-            _ => unreachable!("tool calls only contain ToolUse blocks"),
+        .map(|call| ToolCallRef {
+            id: &call.id,
+            name: &call.name,
+            input: &call.arguments,
+            message_id: call.location.as_ref().map(|block| block.message_id.as_str()),
         })
         .collect()
 }
-
 /// 服务调用出错时一个调用的结果；宿主上下文已失效或服务已撤下，这个调用没有办法再
 /// 取得结果。
 fn unavailable_result() -> ToolResult {

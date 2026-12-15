@@ -12,6 +12,7 @@ use cordis_plugin_sdk::{
     CallbackError, Context, DispatchMode, Event, EventRouting, GenerationCancellation, InjectSpec,
     Listener, ListenerOptions, Plugin, PluginRunContext,
 };
+use core_runtime_services::http_server::HttpServerService;
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use tool_execution_contracts::services::tool_runtime::{ToolAskEvent, ToolAskRequest};
 
@@ -23,20 +24,87 @@ impl Event for ProcessEffect {
     type Args = String;
     type Output = ();
 }
-// 发布一条带统一外层的权限通知事件；没有监听者时不做任何事。
+fn ask_state_name(state: AskState) -> &'static str {
+    match state {
+        AskState::Pending => "pending",
+        AskState::Approved => "approved",
+        AskState::Rejected => "rejected",
+        AskState::Cancelled => "cancelled",
+        AskState::Expired => "expired",
+    }
+}
+
+fn reply_name(reply: Option<ReplyChoice>) -> &'static str {
+    match reply {
+        None => "none",
+        Some(ReplyChoice::Once) => "once",
+        Some(ReplyChoice::Always) => "always",
+        Some(ReplyChoice::Reject) => "reject",
+    }
+}
+
+fn effect_state_name(state: &AlwaysEffectState) -> &'static str {
+    match state {
+        AlwaysEffectState::NotRequested => "not_requested",
+        AlwaysEffectState::Pending => "pending",
+        AlwaysEffectState::Applied { .. } => "applied",
+        AlwaysEffectState::NotApplied { .. } => "not_applied",
+        AlwaysEffectState::OutcomeUnknown { .. } => "outcome_unknown",
+    }
+}
+
+/// 一条已提交的审批事实：记录它的标识、状态和回复，供定位一次审批的来龙去脉。
+fn log_approval_fact(event: &ApprovalEvent) {
+    let (name, view): (&'static str, &AskRequestView) = match event {
+        ApprovalEvent::Asked(view) => ("approval_asked", view),
+        ApprovalEvent::Resolved(view) => ("approval_resolved", view),
+        ApprovalEvent::EffectResolved(view) => ("approval_effect_resolved", view),
+    };
+    tracing::info!(
+        target: crate::LOG_TARGET,
+        event = name,
+        request_id = %view.id,
+        session_id = view.scope.session.as_deref(),
+        call_id = view.correlation.operation_id.as_str(),
+        state = ask_state_name(view.state),
+        reply = reply_name(view.effective_reply),
+        downgraded = view.was_downgraded,
+        effect_state = effect_state_name(&view.effect_state),
+        "approval_fact"
+    );
+}
+
+// 发布一条带统一外层的权限通知事件；派发失败和监听器失败各记一条错误。
 fn emit<E: cordis_plugin_sdk::Event<Args = T, Output = ()>, T: Clone>(
     context: &Context,
     payload: T,
 ) {
-    if let Ok(dispatch) =
-        context.dispatch::<E>(EventRouting::Broadcast, payload, DispatchMode::Emit)
+    let dispatch = match context.dispatch::<E>(EventRouting::Broadcast, payload, DispatchMode::Emit)
     {
-        let _ = dispatch.emit_contained(|_| {});
+        Ok(dispatch) => dispatch,
+        Err(_) => {
+            tracing::error!(
+                target: crate::LOG_TARGET,
+                event = E::NAME,
+                error.type = "dispatch_rejected",
+                "approval_event_publish_failed"
+            );
+            return;
+        }
+    };
+    if let Err(_) = dispatch.emit_contained(|_| {}) {
+        tracing::error!(
+            target: crate::LOG_TARGET,
+            event = E::NAME,
+            error.type = "listener_failed",
+            "approval_event_publish_failed"
+        );
     }
 }
 struct CordisSink(Context);
 impl ApprovalEventSink for CordisSink {
     fn publish(&self, event: ApprovalEvent) {
+        log_approval_fact(&event);
         // 审批事实在这里转换成带统一外层的权限通知事件并发出。
         use crate::permission_approval::PermissionEvent;
         use permission_contracts::events::{
@@ -118,8 +186,9 @@ impl Plugin for PermissionApprovalPlugin {
         Ok(config)
     }
     /// 配置模块是可选依赖：挂载了就从它读取审批超时，没挂载就永不超时。
-    /// 权限插件的会话权限服务和规则编辑服务也是可选依赖：声明后，插件启动时它们如果已挂载就一定能取到，
-    /// “始终允许”的两种授权处理器依赖这两个服务。
+    /// 权限插件的会话权限服务、规则编辑服务和额外工作目录服务也是可选依赖：声明后，插件启动时它们
+    /// 如果已挂载就一定能取到；前两个供“始终允许”的授权处理器使用，第三个供 SDK 的工作目录接口使用。
+    /// HTTP 服务也是可选依赖：挂载时登记 SDK 权限接口，缺席时只发布服务。
     /// 模型服务不声明为依赖：声明会让插件在模型服务发布后无故重启，内存里的待审批请求随之丢失。
     /// 风险解释由独立的解释组件提供，它自己声明模型依赖。
     fn inject(&self, _: &Self::Input) -> InjectSpec {
@@ -132,6 +201,9 @@ impl Plugin for PermissionApprovalPlugin {
             .optional::<SettingsWriter>()
             .optional::<codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService>()
             .optional::<codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService>()
+            .optional::<codeagent_plugin_permission::contracts::services::permission::AdditionalDirectoriesService>()
+            .optional::<HttpServerService>()
+            .optional::<core_runtime_services::public_events::PublicEventMappingService>()
     }
     async fn apply(
         &self,
@@ -145,10 +217,14 @@ impl Plugin for PermissionApprovalPlugin {
             .service_snapshot::<configuration_and_feature_flags_contracts::services::ConfigSchemaRegistry>()
         {
             // 登记审批模块用到的配置项；没登记的配置项不会出现在读取结果里。
-            // TODO(配置插件接入)：登记失败目前没有日志出口，先忽略错误。
-            let _ = registry.register_fields(
+            if let Err(_) = registry.register_fields(
                 codeagent_plugin_permission::permission_evaluate::read_permission_settings::permission_field_registration(),
-            );
+            ) {
+                tracing::error!(
+                    target: crate::LOG_TARGET,
+                    "approval_config_fields_registration_failed"
+                );
+            }
         }
         if config.settings_reader.is_none()
             && let Ok(provider) = ctx
@@ -161,6 +237,12 @@ impl Plugin for PermissionApprovalPlugin {
             ));
         }
         let config = &config;
+        // 传输适配器在场时登记审批事件的公开投影；适配器缺席不影响审批服务本身。
+        if let Ok(registry) =
+            ctx.service_snapshot::<core_runtime_services::public_events::PublicEventMappingService>()
+        {
+            super::public_events::register(&ctx, &registry)?;
+        }
         // 配置里的默认超时：启动时读取 permissionWaitTimeoutMs，配置变更后重新读取。
         // 单独设置的默认超时优先于配置；配置里也没有时永不超时。
         let settings_timeout = crate::permission_approval::config::settings_timeout();
@@ -272,7 +354,12 @@ impl Plugin for PermissionApprovalPlugin {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 ticker.tick().await;
-                let _ = maintenance.maintenance().await;
+                if let Err(_) = maintenance.maintenance().await {
+                    tracing::error!(
+                        target: crate::LOG_TARGET,
+                        "approval_maintenance_failed"
+                    );
+                }
             }
         })
         .map_err(std::io::Error::other)?;
@@ -281,6 +368,16 @@ impl Plugin for PermissionApprovalPlugin {
             Arc::new(PermissionApprovalService::new(permission_approval.clone()));
         ctx.provide(approval_service.clone())
             .map_err(std::io::Error::other)?;
+        // SDK 权限接口随当前代次登记；HTTP 服务缺席时只发布服务，登记失败则阻止激活。
+        if let Ok(http) = ctx.service_snapshot::<HttpServerService>() {
+            let registrar = http.registrar_for(&ctx).map_err(std::io::Error::other)?;
+            crate::http::register(
+                &ctx,
+                &registrar,
+                approval_service.clone(),
+                ctx.context().clone(),
+            )?;
+        }
         // 同一后端再发布一个只读的待审批计数入口，供运行时判断等待是否全部结束。
         let pending_asks: Arc<dyn permission_contracts::CountPendingPermissionAsks> =
             approval_service;

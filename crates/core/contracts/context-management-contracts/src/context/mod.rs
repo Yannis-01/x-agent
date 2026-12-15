@@ -10,6 +10,10 @@ pub mod context_btw;
 pub mod context_budget;
 #[path = "context-dtb/mod.rs"]
 pub mod context_dtb;
+#[path = "context-history-prune/mod.rs"]
+pub mod context_history_prune;
+#[path = "context-loopdetect/mod.rs"]
+pub mod context_loopdetect;
 #[path = "context-persist/mod.rs"]
 pub mod context_persist;
 #[path = "context-prompt-llm/mod.rs"]
@@ -22,5 +26,7 @@ pub mod context_prompt_suggestion;
 pub mod context_recap;
 #[path = "context-usage/mod.rs"]
 pub mod context_usage;
+#[path = "message-adapter/mod.rs"]
+pub mod message_adapter;
 
 pub mod service;

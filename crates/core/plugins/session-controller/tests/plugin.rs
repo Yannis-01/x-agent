@@ -21,7 +21,7 @@ use context_management_contracts::context::context_token_meter::NormalizedTokenU
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::context::{
     ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData, RequestContext,
-    ViewError,
+    RequestContextOption, ViewError,
 };
 use context_management_contracts::session::service::{
     SessionArchiveService, SessionMetaCwdService, SessionMetaService, SessionMetaTagService,
@@ -1219,9 +1219,9 @@ async fn prompt_async_accepts_input() {
     );
     assert_eq!(options.agent_name, "main");
     assert!(options.agent_type.is_empty());
-    assert!(options.tool_policy.is_none());
+    assert!(options.presenter.tool_policy.is_none());
     assert!(
-        options.model.is_none(),
+        options.presenter.model.is_none(),
         "a request without a model must leave it unset"
     );
 }
@@ -1242,7 +1242,7 @@ async fn prompt_async_forwards_the_requested_model_to_the_runtime() {
     let runs = host.runtime.runs.lock().expect("runs lock");
     let (_, _, options) = &runs[0];
     assert_eq!(
-        options.model,
+        options.presenter.model,
         Some(ModelRef::new("provider", "model")),
         "the requested model must reach the runtime unchanged"
     );
@@ -1270,7 +1270,7 @@ async fn prompt_async_accepts_a_second_model_for_the_same_session() {
     let runs = host.runtime.runs.lock().expect("runs lock");
     assert_eq!(runs.len(), 2);
     assert_eq!(
-        runs[1].2.model,
+        runs[1].2.presenter.model,
         Some(ModelRef::new("provider", "model-b")),
         "the runtime is the only place that decides how a changed model is applied"
     );
@@ -1693,7 +1693,7 @@ async fn tool_switches_are_mapped_into_the_tool_policy() {
     let (_, _, options) = &runs[0];
     // 只给开关表时，显式启用的工具构成白名单，未提及的工具不可用。
     assert_eq!(
-        options.tool_policy,
+        options.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(vec!["edit".to_owned()]),
             deny: vec!["bash".to_owned()],
@@ -1719,7 +1719,7 @@ async fn allowlist_is_authoritative_and_deny_overrides_it() {
     let runs = host.runtime.runs.lock().expect("runs lock");
     let (_, _, options) = &runs[0];
     assert_eq!(
-        options.tool_policy,
+        options.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(vec!["bash".to_owned(), "read".to_owned()]),
             deny: vec!["bash".to_owned()],
@@ -1744,7 +1744,7 @@ async fn empty_allowlist_disables_every_tool() {
     let runs = host.runtime.runs.lock().expect("runs lock");
     let (_, _, options) = &runs[0];
     assert_eq!(
-        options.tool_policy,
+        options.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(Vec::new()),
             deny: Vec::new(),
@@ -1779,14 +1779,14 @@ async fn agent_selects_the_definition() {
     assert_eq!(options.agent_name, "main");
     assert_eq!(options.system_prompt, "You are the reviewer agent.");
     assert_eq!(
-        options.tool_policy,
+        options.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(vec!["Grep".to_owned(), "Read".to_owned()]),
             deny: vec!["Bash".to_owned()],
             ..ToolPolicy::default()
         })
     );
-    assert_eq!(options.model, Some(ModelRef::new("acme", "opus")));
+    assert_eq!(options.presenter.model, Some(ModelRef::new("acme", "opus")));
 }
 
 /// 请求的白名单与定义的白名单取交集，黑名单取并集。
@@ -1814,7 +1814,7 @@ async fn request_tools_are_intersected_with_the_definition() {
     let runs = host.runtime.runs.lock().expect("runs lock");
     let (_, _, options) = &runs[0];
     assert_eq!(
-        options.tool_policy,
+        options.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(vec!["Read".to_owned()]),
             deny: vec!["Bash".to_owned(), "Grep".to_owned()],
@@ -1885,8 +1885,8 @@ async fn blank_agent_leaves_the_instance_type_empty() {
     let (_, _, options) = &runs[0];
     assert!(options.agent_type.is_empty());
     assert!(options.system_prompt.is_empty());
-    assert_eq!(options.tool_policy, None);
-    assert_eq!(options.model, None);
+    assert_eq!(options.presenter.tool_policy, None);
+    assert_eq!(options.presenter.model, None);
 }
 
 /// 状态接口直接读 `snapshot.agent_state.status`，本层不做任何判定。
@@ -2468,6 +2468,7 @@ impl ContextContextApi for FakeSessionContext {
         _: Option<MessageRevision>,
         model: core_contracts::ModelRef,
         query_source: QuerySource,
+        _: Option<RequestContextOption>,
     ) -> BoxFuture<'a, Result<RequestContext, ViewError>> {
         Box::pin(async move {
             Ok(RequestContext {
@@ -2710,5 +2711,207 @@ async fn prompt_async_reports_unavailable_when_the_context_write_fails() {
 
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body_json(response).await["code"], "unavailable");
+    assert!(host.runtime.runs.lock().expect("runs lock").is_empty());
+}
+
+/// 权限切换替身收到的请求：会话与目标模式。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ModeSwitch {
+    session: String,
+    mode: String,
+}
+
+/// 权限插件的切换服务替身：记录收到的切换；`reject` 为真时拒绝目标模式。
+#[derive(Clone, Default)]
+struct FakePermissionSwitch {
+    switches: Arc<std::sync::Mutex<Vec<ModeSwitch>>>,
+    reject: bool,
+}
+
+impl FakePermissionSwitch {
+    /// 记录下来的切换，按发生顺序。
+    fn switches(&self) -> Vec<ModeSwitch> {
+        self.switches.lock().expect("switches lock").clone()
+    }
+}
+
+impl permission_contracts::SwitchSessionPermissionMode for FakePermissionSwitch {
+    fn switch_session_permission_mode<'a>(
+        &'a self,
+        switch: permission_contracts::SessionModeSwitch,
+    ) -> BoxFuture<'a, Result<String, permission_contracts::SessionModeSwitchError>> {
+        Box::pin(async move {
+            self.switches
+                .lock()
+                .expect("switches lock")
+                .push(ModeSwitch {
+                    session: switch.session,
+                    mode: switch.mode,
+                });
+            if self.reject {
+                return Err(permission_contracts::SessionModeSwitchError::Rejected(
+                    "fake plugin refused the mode".to_owned(),
+                ));
+            }
+            Ok("default".to_owned())
+        })
+    }
+}
+
+/// 把权限切换替身发布为当前代次的 `SessionPermissionModeSwitchService`。
+struct PermissionSwitchPlugin;
+
+impl Plugin for PermissionSwitchPlugin {
+    type Config = Arc<FakePermissionSwitch>;
+    type Input = Self::Config;
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        "test.session_controller.permission_switch"
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Infallible> {
+        Ok(config)
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(&self, ctx: PluginRunContext, service: &Self::Input) -> io::Result<()> {
+        ctx.provide(Arc::new(
+            permission_contracts::SessionPermissionModeSwitchService::new(Arc::new(
+                (**service).clone(),
+            )),
+        ))
+        .map_err(io::Error::other)?;
+        Ok(())
+    }
+}
+
+/// 在挂载会话路由之前发布权限切换替身。
+async fn mount_fake_permission_switch(host: &Host, service: Arc<FakePermissionSwitch>) {
+    host.host
+        .context()
+        .plugin(PermissionSwitchPlugin, service)
+        .await
+        .expect("permission switch plugin")
+        .ready()
+        .await
+        .expect("permission switch ready");
+}
+
+/// 带 `permission_mode` 的请求体；字段名取自 `core-wire` 的 `PromptAsyncRequest`。
+fn prompt_body_with_permission_mode(text: &str, mode: &str) -> String {
+    let mut body = serde_json::json!({ "parts": [{ "type": "text", "text": text }] });
+    body["permission_mode"] = serde_json::Value::from(mode);
+    body.to_string()
+}
+
+/// 输入里的 `permission_mode` 经共享契约交给权限插件，目标会话就是路径里的会话；
+/// 切换完成后输入才被 Runtime 受理。
+#[tokio::test]
+async fn prompt_async_switches_the_session_permission_mode_before_the_runtime_accepts() {
+    let host = start().await;
+    let service = Arc::new(FakePermissionSwitch::default());
+    mount_fake_permission_switch(&host, Arc::clone(&service)).await;
+    host.mount().await;
+
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            PROMPT_PATH,
+            &prompt_body_with_permission_mode("hello", "plan"),
+        )
+        .await;
+
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        service.switches(),
+        vec![ModeSwitch {
+            session: SESSION.to_owned(),
+            mode: "plan".to_owned(),
+        }]
+    );
+    assert_eq!(host.runtime.runs.lock().expect("runs lock").len(), 1);
+}
+
+/// 契约里的模式取值原样成为权限插件记录的模式 ID，不做别名映射。
+#[tokio::test]
+async fn prompt_async_forwards_the_contract_permission_mode_text() {
+    let host = start().await;
+    let service = Arc::new(FakePermissionSwitch::default());
+    mount_fake_permission_switch(&host, Arc::clone(&service)).await;
+    host.mount().await;
+
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            PROMPT_PATH,
+            &prompt_body_with_permission_mode("hello", "acceptEdits"),
+        )
+        .await;
+
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(service.switches()[0].mode, "acceptEdits");
+}
+
+/// 不带 `permission_mode` 的输入完全不触碰权限服务：没有挂载时也照常受理。
+#[tokio::test]
+async fn prompt_async_without_a_permission_mode_does_not_need_the_permission_service() {
+    let host = start().await;
+    let service = Arc::new(FakePermissionSwitch::default());
+    mount_fake_permission_switch(&host, Arc::clone(&service)).await;
+    host.mount().await;
+
+    let response = host
+        .send(axum::http::Method::POST, PROMPT_PATH, &prompt_body("hello"))
+        .await;
+
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert!(service.switches().is_empty());
+}
+
+/// 带 `permission_mode` 但宿主没有挂载权限插件：按能力缺席拒绝，输入不交给 Runtime。
+#[tokio::test]
+async fn prompt_async_reports_unavailable_when_the_permission_service_is_missing() {
+    let host = start().await;
+    host.mount().await;
+
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            PROMPT_PATH,
+            &prompt_body_with_permission_mode("hello", "plan"),
+        )
+        .await;
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_json(response).await["code"], "unavailable");
+    assert!(host.runtime.runs.lock().expect("runs lock").is_empty());
+}
+
+/// 权限插件拒绝目标模式：按无效请求拒绝，输入不交给 Runtime。
+#[tokio::test]
+async fn prompt_async_reports_validation_when_the_permission_plugin_rejects_the_mode() {
+    let host = start().await;
+    let service = Arc::new(FakePermissionSwitch {
+        reject: true,
+        ..FakePermissionSwitch::default()
+    });
+    mount_fake_permission_switch(&host, Arc::clone(&service)).await;
+    host.mount().await;
+
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            PROMPT_PATH,
+            &prompt_body_with_permission_mode("hello", "plan"),
+        )
+        .await;
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(response).await["code"], "validation");
     assert!(host.runtime.runs.lock().expect("runs lock").is_empty());
 }

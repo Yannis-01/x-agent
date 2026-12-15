@@ -140,7 +140,7 @@ impl GateSettings {
             MAX_RUNNING_SUBAGENTS_VARIABLE,
             DISABLE_BACKGROUND_TASKS_VARIABLE,
         ] {
-            if let Ok(value) = std::env::var(variable) {
+            if let Ok(value) = crate::env_access::ENVIRONMENT.var(variable) {
                 values.push((variable, value));
             }
         }

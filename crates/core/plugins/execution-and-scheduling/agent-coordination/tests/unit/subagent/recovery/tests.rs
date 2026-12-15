@@ -16,6 +16,7 @@ use agent_coordination_contracts::subagent::{
     CallerContext, DispatchInput, RecoveryCandidateErrorType, RecoveryCandidateStatus,
     SubagentForm, SubagentStatus,
 };
+use agent_runtime_contracts::execution_and_scheduling::AgentPresenter;
 
 use chrono::{DateTime, Utc};
 
@@ -70,11 +71,15 @@ fn plan(agent_id: &str, parent_session: &str) -> DispatchPlan {
         form: SubagentForm::Sync,
         definition_name: "reviewer".to_owned(),
         system_prompt: "You review changes.".to_owned(),
-        tool_policy: None,
-        model: None,
-        permission_mode: None,
+        presenter: AgentPresenter {
+            tool_policy: None,
+            model: None,
+            permission_mode: None,
+            max_turns: None,
+
+            ..AgentPresenter::default()
+        },
         isolation: None,
-        max_turns: None,
         cwd: None,
         input: DispatchInput {
             description: "review".to_owned(),
@@ -271,6 +276,46 @@ async fn a_record_that_is_still_live_in_this_process_is_not_a_crashed_candidate(
         candidates.is_empty(),
         "a subagent that is still running in this process is not a recovery candidate"
     );
+}
+
+#[tokio::test]
+async fn resuming_a_record_filed_under_another_parent_session_reports_the_missing_record() {
+    let rig = rig();
+    // 记录属于另一个父会话：同一子代理标识在别的父会话下不构成这条续命的对象。
+    insert(
+        &rig.layer,
+        "agent-1",
+        "other",
+        SubagentStatus::Failed,
+        Some("rate_limit"),
+        None,
+        Some(Utc::now()),
+    );
+
+    let error = rig
+        .layer
+        .resume_stopped(
+            &SessionId::from("parent"),
+            &AgentId::from("agent-1"),
+            "continue",
+        )
+        .await
+        .expect_err("a record filed under another parent session cannot be resumed from here");
+    assert_eq!(error.code(), "session_record_missing");
+
+    // 没有碰任何上游：越界的续命不应打开会话，也不该提交运行。
+    assert!(rig.session.opened_sessions().is_empty());
+    assert!(rig.runtime.requests().is_empty());
+
+    // 另一父会话下的记录保持原状：没有被重新打开成 `Running`，也没有被占位。
+    let untouched = rig
+        .layer
+        .gate
+        .record(&AgentId::from("agent-1"))
+        .expect("a record");
+    assert_eq!(untouched.status, SubagentStatus::Failed);
+    assert!(!untouched.terminating);
+    assert!(untouched.terminal_at.is_some());
 }
 
 #[tokio::test]
@@ -764,5 +809,106 @@ async fn a_settled_resume_is_no_longer_a_recovery_candidate() {
     assert!(
         candidates.is_empty(),
         "a resume-induced failure is not auto-retried"
+    );
+}
+
+#[tokio::test]
+async fn a_completed_record_can_be_continued_by_a_delivery() {
+    let rig = rig();
+    insert(
+        &rig.layer,
+        "agent-1",
+        "parent",
+        SubagentStatus::Completed,
+        None,
+        Some("done"),
+        Some(Utc::now()),
+    );
+
+    let delivered = rig
+        .layer
+        .deliver(
+            &SessionId::from("parent"),
+            &AgentId::from("agent-1"),
+            "one more pass",
+        )
+        .await
+        .expect("a finished subagent accepts another round");
+
+    assert_eq!(delivered.status, SubagentStatus::Running);
+    assert!(!delivered.queued, "a finished record starts a new round");
+    assert!(!delivered.submission_id.is_empty());
+    // 投递只看受理：它不等待这一轮的终态，因此后台监控台账仍是唯一的结算方。
+    assert_eq!(
+        rig.runtime.wait_calls(),
+        0,
+        "delivery never waits for the run"
+    );
+    let record = rig
+        .layer
+        .gate
+        .record(&AgentId::from("agent-1"))
+        .expect("a record");
+    assert_eq!(record.status, SubagentStatus::Running);
+    assert!(
+        record.terminal_at.is_none(),
+        "a new round clears the terminal time"
+    );
+}
+
+#[tokio::test]
+async fn delivering_to_a_pending_record_is_refused() {
+    let rig = rig();
+    insert(
+        &rig.layer,
+        "agent-1",
+        "parent",
+        SubagentStatus::Pending,
+        None,
+        None,
+        None,
+    );
+
+    let error = rig
+        .layer
+        .deliver(
+            &SessionId::from("parent"),
+            &AgentId::from("agent-1"),
+            "hello",
+        )
+        .await
+        .expect_err("a pending record has no run to queue onto");
+    assert_eq!(error.code(), "internal");
+    assert!(rig.runtime.requests().is_empty());
+    assert!(rig.session.opened_sessions().is_empty());
+}
+
+#[tokio::test]
+async fn resuming_a_completed_record_starts_a_new_round() {
+    let rig = rig();
+    insert(
+        &rig.layer,
+        "agent-1",
+        "parent",
+        SubagentStatus::Completed,
+        None,
+        Some("done"),
+        Some(Utc::now()),
+    );
+
+    let resumed = rig
+        .layer
+        .resume_stopped(
+            &SessionId::from("parent"),
+            &AgentId::from("agent-1"),
+            "continue",
+        )
+        .await
+        .expect("a completed record is a settled record");
+    assert_eq!(resumed.status, SubagentStatus::Completed);
+    assert_eq!(
+        rig.runtime.requests().len(),
+        1,
+        "the resume submits one run"
     );
 }

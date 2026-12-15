@@ -1,0 +1,44 @@
+{
+  "id": "codeagent.airgap.extensions",
+  "display_name": "Air-Gapped Enterprise Extensions",
+  "api_version": 1,
+  "priority": 100,
+  "components": [
+    {
+      "id": "corp_ca",
+      "name_zh": "企业内网根证书包",
+      "name_en": "Enterprise Root CA Bundle",
+      "desc_zh": "预置内网 TLS 根证书链，供本地服务与内网网关安全通信使用",
+      "desc_en": "Preload enterprise TLS root CA chain for intranet HTTPS endpoints",
+      "size_mb": 1.2,
+      "required": true,
+      "default_selected": true,
+      "payload_zip": "components/corp_ca.zip",
+      "target_subdir": "extensions/corp_ca"
+    },
+    {
+      "id": "offline_sandbox",
+      "name_zh": "内网离线沙箱",
+      "name_en": "Offline Isolated Sandbox",
+      "desc_zh": "无外网访问权限的本地受控执行沙箱与命令审计组件",
+      "desc_en": "Air-gapped local execution sandbox with command auditing",
+      "size_mb": 64.0,
+      "required": false,
+      "default_selected": true,
+      "payload_zip": "components/offline_sandbox.zip",
+      "target_subdir": "extensions/offline_sandbox"
+    },
+    {
+      "id": "intranet_gateway",
+      "name_zh": "内网网关适配插件",
+      "name_en": "Intranet Gateway Adapter",
+      "desc_zh": "对接企业内部大模型网关、鉴权凭据与离线知识库索引",
+      "desc_en": "Adapter for enterprise LLM gateway, SSO credentials, and offline index",
+      "size_mb": 18.5,
+      "required": false,
+      "default_selected": true,
+      "payload_zip": "components/intranet_gateway.zip",
+      "target_subdir": "extensions/intranet_gateway"
+    }
+  ]
+}

@@ -151,6 +151,7 @@ impl ContextBtw {
                 None,
                 model,
                 QuerySource(super::request::QUERY_SOURCE.to_owned()),
+                None,
             )
             .await
             .map_err(|error| {

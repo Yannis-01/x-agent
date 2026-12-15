@@ -2,13 +2,18 @@
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
-    LoopContinuationWaterfall, LoopLifecycleWaterfall, LoopPhaseWaterfall, LoopStageEvent,
+    LoopContinuationWaterfall, LoopLifecycleWaterfall, LoopLlmRequestPreArgs,
+    LoopLlmRequestPreWaterfall, LoopPhaseWaterfall, LoopStageEvent,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::*;
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use cordis_plugin_sdk::{CallbackError, Event, Listener, PluginRunContext};
 use core_contracts::{CancellationToken, ErrorCategory, ModelFailure, ModelFailureDetail, TurnId};
-use model_access_contracts::inference::{self, Chunk, CoreError, LlmRuntimeApi};
+use futures_util::stream;
+use model_access_contracts::inference::{
+    self, AdapterCall, AdapterMessage, Chunk, ContentBlock, CoreError, LlmRuntimeApi,
+    MessageContent, PreparedCall, Role, SystemBlock,
+};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -551,42 +556,23 @@ async fn stream_without_result_is_an_error_not_a_final_answer() {
     assert_eq!(r.turns[0].stop_reason, None);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
-/// 同一个错误连续出现：只重试一次，第二次不再询问扩展。
+/// 同一个错误连续出现：扩展每次都可以要求续推，引擎不再按错误原因限制次数。
 #[tokio::test]
-async fn same_error_is_not_retried_twice() {
-    let (_runtime, plugin_ctx) = model_context(failure_with_usage()).await;
-    let calls = count_continuations(&plugin_ctx);
-    retry_every_error(&plugin_ctx);
-    let handle = LoopEngine::new()
-        .with_plugin_ctx(plugin_ctx)
-        .create(input())
-        .unwrap();
-    let r = handle.run().await;
-    assert_eq!(r.outcome, LoopOutcome::Failed);
-    assert_eq!(r.turns.len(), 2);
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    // 只有第一次出错时形成了“重试”的决定，它确实进入了下一轮。
-    assert_eq!(r.continuation_history.len(), 1);
-    assert!(r.continuation_history[0].started_next_turn);
-}
-
-/// 重试的那一轮换成了另一种错误：重新获得一次重试机会。
-#[tokio::test]
-async fn different_error_gets_a_new_retry() {
-    // 第 1 轮超时，第 2、3 轮都是内部错误。
+async fn the_same_error_can_be_retried_again() {
+    // 前两次请求都以同一个原因失败，第三次给出最终答复。
     let model = TestModel({
         let requests = AtomicUsize::new(0);
         move |_| {
             let nth = requests.fetch_add(1, Ordering::SeqCst) + 1;
             Ok(prepared(move |_| {
-                let category = if nth == 1 {
-                    ErrorCategory::Timeout
+                let chunks = if nth <= 2 {
+                    let error = ModelFailure::from(core_contracts::ErrorCategory::Internal)
+                        .with_usage(Some(inference::ModelUsage::default()));
+                    vec![Chunk::Finish(Err(error.into()))]
                 } else {
-                    ErrorCategory::Internal
+                    vec![final_answer()]
                 };
-                let error =
-                    ModelFailure::from(category).with_usage(Some(inference::ModelUsage::default()));
-                futures_util::stream::iter([Chunk::Finish(Err(error.into()))]).boxed()
+                futures_util::stream::iter(chunks).boxed()
             }))
         }
     });
@@ -598,9 +584,40 @@ async fn different_error_gets_a_new_retry() {
         .create(input())
         .unwrap();
     let r = handle.run().await;
-    assert_eq!(r.outcome, LoopOutcome::Failed);
+    assert_eq!(r.outcome, LoopOutcome::Completed);
     assert_eq!(r.turns.len(), 3);
+    // 前两轮出错时各询问一次，第三轮正常结束再询问一次。
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(r.continuation_history.len(), 3);
+    // 同一个错误照样续推了两次，两次都实际进入了下一轮。
+    assert_eq!(r.turns[0].errors[0].reason, r.turns[1].errors[0].reason);
+    assert!(r.continuation_history[0].is_continue && r.continuation_history[0].started_next_turn);
+    assert!(r.continuation_history[1].is_continue && r.continuation_history[1].started_next_turn);
+    assert!(!r.continuation_history[2].is_continue);
+}
+
+/// 同一错误可以连续重试，只有续推次数预算能让它停下。
+#[tokio::test]
+async fn the_continuation_limit_stops_repeated_retries() {
+    let (_runtime, plugin_ctx) = model_context(failure_with_usage()).await;
+    let calls = count_continuations(&plugin_ctx);
+    retry_every_error(&plugin_ctx);
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(limited(LoopLimits {
+            max_continuations: Some(1),
+            ..Default::default()
+        }))
+        .unwrap();
+    let r = handle.run().await;
+    assert_eq!(r.outcome, LoopOutcome::Stopped);
+    assert_eq!(r.stop_reason, Some(StopReason::MaxContinuations));
+    assert_eq!(r.turns.len(), 2);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(r.continuation_history.len(), 2);
+    assert!(r.continuation_history.iter().all(|record| record.is_continue));
+    assert!(r.continuation_history[0].started_next_turn);
+    assert!(!r.continuation_history[1].started_next_turn);
 }
 
 /// 结算钩子失败后，扩展要求重试且重试成功：运行完成。
@@ -1196,4 +1213,62 @@ async fn a_run_without_a_host_context_fails_before_the_first_turn() {
     let error = &r.errors[0];
     assert_eq!(error.phase, ErrorPhase::LoopStart);
     assert_eq!(error.reason, LoopErrorReason::HandlerFailed);
+}
+
+/// LLM 请求前置 waterfall：订阅方可以在提交模型前改写本轮请求投影，模型必须收到改写结果。
+#[tokio::test]
+async fn llm_request_pre_waterfall_rewrites_the_prepared_request() {
+    let model = TestModel(|_| -> Result<PreparedCall, CoreError> {
+        Ok(prepared(|call: AdapterCall| {
+            assert_eq!(
+                call.system,
+                vec![SystemBlock {
+                    text: "overridden system".into(),
+                    cache_control: None,
+                }]
+            );
+            assert_eq!(
+                call.messages,
+                vec![AdapterMessage {
+                    role: Role::User,
+                    content: MessageContent::Text("overridden message".into()),
+                }]
+            );
+            assert!(call.tools.is_empty());
+            stream::iter(vec![reply(
+                vec![ContentBlock::Text {
+                    text: "ok".into(),
+                    citations: None,
+                    cache_control: None,
+                }],
+                1,
+            )])
+            .boxed()
+        }))
+    });
+    let (_runtime, plugin_ctx) = model_context(model).await;
+    plugin_ctx
+        .on::<LoopLlmRequestPreWaterfall>(Listener::around(
+            |_, mut args: LoopLlmRequestPreArgs, next| {
+                Box::pin(async move {
+                    args.request.system_prompt = vec![SystemBlock {
+                        text: "overridden system".into(),
+                        cache_control: None,
+                    }];
+                    args.request.messages = vec![AdapterMessage {
+                        role: Role::User,
+                        content: MessageContent::Text("overridden message".into()),
+                    }];
+                    next.run(args).await
+                })
+            },
+        ))
+        .unwrap();
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap();
+    let report = handle.run().await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(report.turns.len(), 1);
 }

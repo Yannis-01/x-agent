@@ -58,6 +58,10 @@ struct CreateBody {
     #[serde(default)]
     set_current_as_parent: bool,
     dispose_session_id: Option<String>,
+    // `disablePersistence`（结构体统一走小驼峰）为真时新会话只存在于进程内存：不写转录、不可恢复、
+    // 不出现在会话列表里；缺省为假，保持既有落盘行为。
+    #[serde(default)]
+    disable_persistence: bool,
 }
 
 #[cfg(test)]
@@ -139,22 +143,22 @@ async fn create(
         None => None,
     };
     let workspace = query.workspace.or(body.workspace_id);
+    let routes = principal.map(|principal| match principal {
+        RequestPrincipal::Launcher => None,
+        RequestPrincipal::Device { owner_id } => {
+            Some(ModelRouteScope::new(owner_id, workspace.clone()))
+        }
+    });
     let (selection, legacy_model) = match body.model {
         Some(CreateModel::Selection(model)) => {
-            let routes = match principal {
-                Some(RequestPrincipal::Launcher) => None,
-                Some(RequestPrincipal::Device { owner_id }) => {
-                    Some(ModelRouteScope::new(owner_id, workspace.clone()))
-                }
-                None => {
-                    return Err(ApiError::new(
-                        StatusCode::UNAUTHORIZED,
-                        ApiErrorCode::Unauthorized,
-                        "session creation requires authentication",
-                    )
-                    .expect("unauthorized error supports HTTP 401"));
-                }
-            };
+            let routes = routes.ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    ApiErrorCode::Unauthorized,
+                    "session creation requires authentication",
+                )
+                .expect("unauthorized error supports HTTP 401")
+            })?;
             let model = ModelRef {
                 provider_id: Some(model.provider_id),
                 model_id: model.id,
@@ -174,7 +178,22 @@ async fn create(
             (Some((writer, model)), None)
         }
         Some(CreateModel::Legacy(model)) => (None, Some(model)),
-        None => (None, None),
+        None => {
+            // 创建事件没有调用方身份。在这里按当前用户和工作区解析默认值，
+            // 避免设备会话误用 Launcher 的个人默认；目录尚未就绪时仍允许创建空会话。
+            let selection = match (routes, context.get::<TranscriptModelWriter>()) {
+                (Some(routes), Ok(writer)) => writer
+                    .call_async(
+                        move |service, _| async move { service.0.initial_model(routes).await },
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|model| (writer, model)),
+                _ => None,
+            };
+            (selection, None)
+        }
     };
     let title = params.get("title").cloned();
     let created = sessions
@@ -190,7 +209,7 @@ async fn create(
             permission_mode,
             set_current_as_parent: body.set_current_as_parent,
             dispose_session_id: id(body.dispose_session_id),
-            disable_persistence: false,
+            disable_persistence: body.disable_persistence,
             params,
         })
         .await
@@ -199,9 +218,9 @@ async fn create(
         let session_id = created.context.session_id.clone();
         let selected = model.clone();
         let result = writer
-            .call_async(
-                move |service, _| async move { service.0.set(&session_id, &selected).await },
-            )
+            .call_async(move |service, _| async move {
+                service.0.initialize(&session_id, &selected).await
+            })
             .await;
         if !matches!(result, Ok(Ok(()))) {
             if sessions
@@ -224,7 +243,9 @@ async fn create(
         .await
         .map_err(session_error)?;
     let mut response = session_json(&response);
-    if let Some(model) = selected_model {
+    if let Some(model) = selected_model
+        && model.provider_id.is_some()
+    {
         response["model"] =
             serde_json::json!({ "providerID": model.provider_id, "id": model.model_id });
     }

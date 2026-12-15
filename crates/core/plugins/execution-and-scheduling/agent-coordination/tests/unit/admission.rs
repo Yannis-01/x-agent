@@ -62,7 +62,7 @@ fn a_different_identity_is_a_conflict() {
 #[test]
 fn a_different_model_is_not_an_identity_conflict() {
     let mut requested = team_options();
-    requested.model = Some(ModelRef::new("provider", "model-b"));
+    requested.presenter.model = Some(ModelRef::new("provider", "model-b"));
     requested.system_prompt = "new instructions".into();
     assert!(
         !identity_conflict(&team_options(), &requested),

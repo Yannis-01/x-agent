@@ -24,6 +24,12 @@
 //! [`SubagentResults::settle_background`]、[`SubagentResults::settle_background_classified`] 与
 //! [`ResultLayer::begin_resume`]）。
 //!
+//! 父会话不只是找文件用的目录名，也是**查询范围与归属**：内存里挂在别的父会话下的同名记录同样
+//! 不属于这次查询（[`DispatchGate::record_in`]），否则“越界的标识按不存在处理”就只对已经落盘
+//! 的记录成立。终止链路需要一个例外来遵守自己的契约——不属于调用方的标识回答 `NotOwner` 而不是
+//! `AgentNotFound`——它走只回答一个布尔事实的
+//! [`SubagentResults::is_owned_by_another_session`]，看不到记录内容。
+//!
 //! 另一类入口**只读内存**，签名里也没有父会话：终态通知、失败分类、任务编号与提交标识
 //! （[`SubagentResults::notify_terminal`]、[`SubagentResults::classify_failure`]、
 //! [`SubagentResults::attach_task`]、[`SubagentResults::attach_submission`] 与
@@ -297,6 +303,21 @@ pub trait SubagentResults: Send + Sync {
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<DispatchRecord, AgentCoordinationError>>;
 
+    /// 该子代理是否登记在**别的**父会话名下（终止前的归属判定）。
+    ///
+    /// 记录按父会话定位（[`SubagentResults::record`]）：越界的标识在读取处就被当成“没有这条
+    /// 记录”。终止链路需要一个例外来遵守自己的契约——不属于调用方的标识回答
+    /// [`AgentCoordinationError::NotOwner`]，而不是 `AgentNotFound`。本方法只回答这一个布尔
+    /// 事实，**不返回记录内容**：越界的调用方只该知道这条标识不归自己，不该看到别的会话记录里的
+    /// 提示词与摘要。
+    ///
+    /// 只读本进程内存：记录一收场就离开内存，那时本来也没有可中断的对象，终止按“没有记录”处理。
+    fn is_owned_by_another_session<'a>(
+        &'a self,
+        parent_session: &'a SessionId,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, bool>;
+
     /// 写入或清掉一条记录的失败分类。
     ///
     /// 协调器在一次派发失败时按 [`AgentCoordinationError::code`] 写入稳定分类，成功时不写。
@@ -502,17 +523,18 @@ impl ResultLayer {
     /// 只在台账确实由**本次**调用写入终态之后调用：重复的终态通知不改台账，也不该改写元数据。
     /// 写失败只记告警（[`record_terminal_metadata`]），元数据是展示用的落盘副本，不改写台账里
     /// 已经成立的终态。必须在记录从内存删除**之前**调用。
+    ///
+    /// 元数据位置按 `(父会话, 子代理)` 定位：父会话取**本次收场**的那一份，而不是再按标识从
+    /// 内存里反查——反查会命中别的父会话下的同名记录，把终态写到不归这次的元数据文件里。
     async fn persist_terminal_metadata(
         &self,
+        parent_session: &SessionId,
         agent_id: &AgentId,
         status: SubagentStatus,
         end_time: chrono::DateTime<Utc>,
     ) {
-        let Some(record) = self.gate.record(agent_id) else {
-            return;
-        };
         let location = SubagentMetadataLocation {
-            parent_session_id: record.plan.parent_session_id,
+            parent_session_id: parent_session.clone(),
             agent_id: agent_id.clone(),
         };
         record_terminal_metadata(self.metadata_store.as_ref(), &location, status, end_time).await;
@@ -520,14 +542,17 @@ impl ResultLayer {
 
     /// 读一条记录：内存优先（活跃记录），否则读盘并做重启投影。
     ///
-    /// 盘上那条记录按父会话定位（`{session_data_dir(parent_session)}/subagents/agent-<id>.ledger.json`）。
+    /// 记录按 `(父会话, 子代理)` 定位：内存里挂在别的父会话下的记录不属于这次查询（见
+    /// [`DispatchGate::record_in`]），只有这条定位规则成立，“父会话就是查询范围”才不是一句空话。
+    /// 盘上那条记录同样按父会话定位（`{session_data_dir(parent_session)}/subagents/agent-<id>.ledger.json`），
+    /// 因此内存未命中时读的也是同一个父会话的台账。
     /// 返回值第二项表示它是否来自本进程内存；终态写盘后据此决定要不要从内存删除。
     async fn load(
         &self,
         parent_session: &SessionId,
         agent_id: &AgentId,
     ) -> Result<Option<(DispatchRecord, bool)>, AgentCoordinationError> {
-        if let Some(record) = self.gate.record(agent_id) {
+        if let Some(record) = self.gate.record_in(parent_session, agent_id) {
             return Ok(Some((record, true)));
         }
         let Some(ledger) = &self.ledger else {
@@ -546,7 +571,7 @@ impl ResultLayer {
         parent_session: &SessionId,
         agent_id: &AgentId,
     ) -> Result<Option<(DispatchRecord, bool)>, AgentCoordinationError> {
-        if let Some(record) = self.gate.record(agent_id) {
+        if let Some(record) = self.gate.record_in(parent_session, agent_id) {
             return Ok(Some((record, true)));
         }
         Ok(ledger
@@ -589,9 +614,12 @@ impl ResultLayer {
     }
 
     /// 终态写盘后把记录移出内存（没有持久化台账时保持原行为）。
-    fn forget_terminal(&self, agent_id: &AgentId) {
+    ///
+    /// 只删**本次收场的父会话**下的那一条：同一标识在别的父会话下的记录是另一份事实（见
+    /// [`DispatchGate::remove_record_in`]）。
+    fn forget_terminal(&self, parent_session: &SessionId, agent_id: &AgentId) {
         if self.ledger.is_some() {
-            self.gate.remove_record(agent_id);
+            self.gate.remove_record_in(parent_session, agent_id);
         }
     }
 
@@ -644,7 +672,8 @@ impl ResultLayer {
         terminal.sort_by_key(|record| record.terminal_at.unwrap_or(record.updated_at));
         let excess = terminal.len() - SILENT_CAP_PER_SESSION;
         for record in terminal.into_iter().take(excess) {
-            self.gate.remove_record(&record.plan.agent_id);
+            self.gate
+                .remove_record_in(parent_session, &record.plan.agent_id);
         }
     }
 
@@ -678,19 +707,21 @@ impl ResultLayer {
     ) -> Result<(), AgentCoordinationError> {
         let now = Utc::now();
         let Some(ledger) = &self.ledger else {
-            let claimed = self.gate.update_record(agent_id, |record| {
-                if !record_is_terminal(record) {
-                    return Err(AgentCoordinationError::Internal {
-                        detail: ALREADY_RUNNING_DETAIL.to_owned(),
-                    });
-                }
-                record.status = SubagentStatus::Running;
-                record.terminal_at = None;
-                record.summary = None;
-                record.terminating = false;
-                record.updated_at = now;
-                Ok(())
-            });
+            let claimed = self
+                .gate
+                .update_record_in(parent_session, agent_id, |record| {
+                    if !record_is_terminal(record) {
+                        return Err(AgentCoordinationError::Internal {
+                            detail: ALREADY_RUNNING_DETAIL.to_owned(),
+                        });
+                    }
+                    record.status = SubagentStatus::Running;
+                    record.terminal_at = None;
+                    record.summary = None;
+                    record.terminating = false;
+                    record.updated_at = now;
+                    Ok(())
+                });
             return match claimed {
                 Some(result) => result,
                 None => Err(AgentCoordinationError::AgentNotFound {
@@ -934,7 +965,8 @@ impl SubagentResults for ResultLayer {
                     record.summary = summary;
                     record.updated_at = now;
                     record.terminal_at = Some(now);
-                    Ok(())
+                    // 元数据位置用记录自己的归属：收场类入口只认内存里的活记录，不再按标识反查。
+                    Ok(record.plan.parent_session_id.clone())
                 });
                 return match stored {
                     None => Err(AgentCoordinationError::AgentNotFound {
@@ -947,8 +979,9 @@ impl SubagentResults for ResultLayer {
                         );
                         Ok(())
                     }
-                    Some(Ok(())) => {
-                        self.persist_terminal_metadata(agent_id, status, now).await;
+                    Some(Ok(parent_session)) => {
+                        self.persist_terminal_metadata(&parent_session, agent_id, status, now)
+                            .await;
                         Ok(())
                     }
                 };
@@ -973,8 +1006,14 @@ impl SubagentResults for ResultLayer {
                 // 这样删除前到达的并发读取不会看到“内存 Running、磁盘 Failed”的短暂分裂。
                 self.gate
                     .upsert_record(&record.plan.parent_session_id, record.clone());
-                self.persist_terminal_metadata(agent_id, status, now).await;
-                self.forget_terminal(agent_id);
+                self.persist_terminal_metadata(
+                    &record.plan.parent_session_id,
+                    agent_id,
+                    status,
+                    now,
+                )
+                .await;
+                self.forget_terminal(&record.plan.parent_session_id, agent_id);
                 record.plan.parent_session_id.clone()
             };
             self.prune(&parent_session).await;
@@ -1103,6 +1142,19 @@ impl SubagentResults for ResultLayer {
         })
     }
 
+    /// 见 [`SubagentResults::is_owned_by_another_session`]：只读本进程内存里的归属，不返回内容。
+    fn is_owned_by_another_session<'a>(
+        &'a self,
+        parent_session: &'a SessionId,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            self.gate
+                .record(agent_id)
+                .is_some_and(|record| record.plan.parent_session_id != *parent_session)
+        })
+    }
+
     /// 见 [`SubagentResults::classify_failure`]。
     fn classify_failure<'a>(
         &'a self,
@@ -1171,13 +1223,15 @@ impl SubagentResults for ResultLayer {
     ) -> BoxFuture<'a, Result<TerminationClaim, AgentCoordinationError>> {
         Box::pin(async move {
             let Some(ledger) = &self.ledger else {
-                let claimed = self.gate.update_record(agent_id, |record| {
-                    if record_is_terminal(record) {
-                        return TerminationClaim::AlreadyTerminal(record.status);
-                    }
-                    record.terminating = true;
-                    TerminationClaim::Claimed
-                });
+                let claimed = self
+                    .gate
+                    .update_record_in(parent_session, agent_id, |record| {
+                        if record_is_terminal(record) {
+                            return TerminationClaim::AlreadyTerminal(record.status);
+                        }
+                        record.terminating = true;
+                        TerminationClaim::Claimed
+                    });
                 return claimed.ok_or_else(|| AgentCoordinationError::AgentNotFound {
                     agent_id: agent_id.to_string(),
                 });
@@ -1194,10 +1248,12 @@ impl SubagentResults for ResultLayer {
             if record_is_terminal(&record) || !live {
                 return Ok(TerminationClaim::AlreadyTerminal(record.status));
             }
-            let claimed = self.gate.update_record(agent_id, |record| {
-                record.terminating = true;
-                TerminationClaim::Claimed
-            });
+            let claimed = self
+                .gate
+                .update_record_in(parent_session, agent_id, |record| {
+                    record.terminating = true;
+                    TerminationClaim::Claimed
+                });
             claimed.ok_or_else(|| AgentCoordinationError::AgentNotFound {
                 agent_id: agent_id.to_string(),
             })
@@ -1258,31 +1314,35 @@ impl SubagentResults for ResultLayer {
 
     /// 见 [`SubagentResults::release_termination`]：尚未收场时清掉 `terminating`。
     ///
-    /// 认领只存在于内存（记录一收场就离开内存），盘上没有可回滚的认领：父会话参数只用于与其它
-    /// 入口保持同一形状，本方法不读盘。
+    /// 认领只存在于内存（记录一收场就离开内存），盘上没有可回滚的认领：本方法因此不读盘。父会话
+    /// 仍然是**范围**——它与其他按 `(父会话, 子代理)` 定位的入口一致，越界的释放改不到别的会话
+    /// 下的记录，缺记录时按幂等处理。
     fn release_termination<'a>(
         &'a self,
-        _parent_session: &'a SessionId,
+        parent_session: &'a SessionId,
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
         Box::pin(async move {
             if self.ledger.is_some() {
                 // 有持久化台账时，记录可能已经落盘并从内存消失；没有可释放的认领按幂等处理。
-                if let Some(record) = self.gate.record(agent_id)
+                if let Some(record) = self.gate.record_in(parent_session, agent_id)
                     && !record_is_terminal(&record)
                 {
-                    self.gate.update_record(agent_id, |record| {
-                        record.terminating = false;
-                    });
+                    self.gate
+                        .update_record_in(parent_session, agent_id, |record| {
+                            record.terminating = false;
+                        });
                 }
                 return Ok(());
             }
-            let released = self.gate.update_record(agent_id, |record| {
-                // 与认领同一口径：已经收场的记录不再改；未收场时无条件清掉落空认领（幂等）。
-                if !record_is_terminal(record) {
-                    record.terminating = false;
-                }
-            });
+            let released = self
+                .gate
+                .update_record_in(parent_session, agent_id, |record| {
+                    // 与认领同一口径：已经收场的记录不再改；未收场时无条件清掉落空认领（幂等）。
+                    if !record_is_terminal(record) {
+                        record.terminating = false;
+                    }
+                });
             released.ok_or_else(|| AgentCoordinationError::AgentNotFound {
                 agent_id: agent_id.to_string(),
             })
@@ -1335,77 +1395,77 @@ impl SubagentResults for ResultLayer {
             // 静默记录：无任务可结算，只把终态写回内存记录并做保留淘汰。
             //
             // TODO(silent-result-summary): `summary` 已按 [`RESULT_MAX_CHARS`] 截断；静默 fork
-            // 的调用方若要完整正文，需要读子会话转录或为该形态单独放宽上限。
+            // 的子会话不写转录、没有正文可回读，调用方要拿完整正文只能靠为该形态单独放宽上限
+            // 或另存内存正文。
             if self.is_silent_record(agent_id) {
-                let parent_session = self
+                let settled = self
                     .gate
-                    .record(agent_id)
-                    .map(|record| record.plan.parent_session_id.clone());
-                let settled = self.gate.update_record(agent_id, |record| {
-                    if record_is_terminal(record) {
-                        return BackgroundSettlement::AlreadyTerminal;
-                    }
-                    if !reports_on_current_run(record, submission) {
-                        return BackgroundSettlement::Stale;
-                    }
-                    if record.terminating {
-                        record.status = SubagentStatus::Terminated;
-                        record.summary = Some(TERMINATED_BY_CALLER.to_owned());
-                        record.error_type = None;
+                    .update_record_in(parent_session, agent_id, |record| {
+                        if record_is_terminal(record) {
+                            return BackgroundSettlement::AlreadyTerminal;
+                        }
+                        if !reports_on_current_run(record, submission) {
+                            return BackgroundSettlement::Stale;
+                        }
+                        if record.terminating {
+                            record.status = SubagentStatus::Terminated;
+                            record.summary = Some(TERMINATED_BY_CALLER.to_owned());
+                            record.error_type = None;
+                            record.updated_at = now;
+                            record.terminal_at = Some(now);
+                            return BackgroundSettlement::Terminated;
+                        }
+                        record.status = status;
+                        record.summary = summary;
+                        record.error_type = if status == SubagentStatus::Completed {
+                            None
+                        } else {
+                            error_type.map(str::to_owned)
+                        };
                         record.updated_at = now;
                         record.terminal_at = Some(now);
-                        return BackgroundSettlement::Terminated;
-                    }
-                    record.status = status;
-                    record.summary = summary;
-                    record.error_type = if status == SubagentStatus::Completed {
-                        None
-                    } else {
-                        error_type.map(str::to_owned)
-                    };
-                    record.updated_at = now;
-                    record.terminal_at = Some(now);
-                    BackgroundSettlement::Reported
-                });
+                        BackgroundSettlement::Reported
+                    });
                 let settlement = settled.ok_or_else(|| AgentCoordinationError::AgentNotFound {
                     agent_id: agent_id.to_string(),
                 })?;
                 if !matches!(
                     settlement,
                     BackgroundSettlement::AlreadyTerminal | BackgroundSettlement::Stale
-                ) && let Some(parent_session) = parent_session
-                {
-                    self.trim_silent(&parent_session);
+                ) {
+                    self.trim_silent(parent_session);
                 }
                 return Ok(settlement);
             }
             let Some(ledger) = &self.ledger else {
-                let settled = self.gate.update_record(agent_id, |record| {
-                    if record_is_terminal(record) {
-                        return BackgroundSettlement::AlreadyTerminal;
-                    }
-                    if !reports_on_current_run(record, submission) {
-                        return BackgroundSettlement::Stale;
-                    }
-                    if record.terminating {
-                        record.status = SubagentStatus::Terminated;
-                        record.summary = Some(TERMINATED_BY_CALLER.to_owned());
-                        record.error_type = None;
+                let settled = self
+                    .gate
+                    .update_record_in(parent_session, agent_id, |record| {
+                        if record_is_terminal(record) {
+                            return BackgroundSettlement::AlreadyTerminal;
+                        }
+                        if !reports_on_current_run(record, submission) {
+                            return BackgroundSettlement::Stale;
+                        }
+                        if record.terminating {
+                            record.status = SubagentStatus::Terminated;
+                            record.summary = Some(TERMINATED_BY_CALLER.to_owned());
+                            record.error_type = None;
+                            record.updated_at = now;
+                            record.terminal_at = Some(now);
+                            return BackgroundSettlement::Terminated;
+                        }
+                        record.status = status;
+                        record.summary = summary;
+                        record.error_type = if status == SubagentStatus::Completed {
+                            None
+                        } else {
+                            error_type.map(str::to_owned)
+                        };
                         record.updated_at = now;
                         record.terminal_at = Some(now);
-                        return BackgroundSettlement::Terminated;
-                    }
-                    record.status = status;
-                    record.summary = summary;
-                    record.error_type = if status == SubagentStatus::Completed {
-                        None
-                    } else {
-                        error_type.map(str::to_owned)
-                    };
-                    record.updated_at = now;
-                    record.terminal_at = Some(now);
-                    BackgroundSettlement::Reported
-                });
+                        BackgroundSettlement::Reported
+                    });
                 let settlement = settled.ok_or_else(|| AgentCoordinationError::AgentNotFound {
                     agent_id: agent_id.to_string(),
                 })?;
@@ -1418,7 +1478,8 @@ impl SubagentResults for ResultLayer {
                     } else {
                         status
                     };
-                    self.persist_terminal_metadata(agent_id, written, now).await;
+                    self.persist_terminal_metadata(parent_session, agent_id, written, now)
+                        .await;
                 }
                 return Ok(settlement);
             };
@@ -1468,8 +1529,14 @@ impl SubagentResults for ResultLayer {
                 } else {
                     status
                 };
-                self.persist_terminal_metadata(agent_id, written, now).await;
-                self.forget_terminal(agent_id);
+                self.persist_terminal_metadata(
+                    &record.plan.parent_session_id,
+                    agent_id,
+                    written,
+                    now,
+                )
+                .await;
+                self.forget_terminal(&record.plan.parent_session_id, agent_id);
                 (settlement, record.plan.parent_session_id.clone())
             };
             self.prune(&parent_session).await;

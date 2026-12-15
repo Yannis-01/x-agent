@@ -41,6 +41,24 @@ impl AgentRuntimeController<DefaultLoopFactory> {
         }
         Self::assemble(ctx, RuntimeConfig::default(), loop_factory)
     }
+
+    /// 产品装配使用更小的进程内报告窗口；会话关闭监听会释放实例，
+    /// 保留报告只需要覆盖短期重连，不再常驻一小时历史。
+    pub fn with_low_footprint_config(
+        ctx: PluginRunContext,
+        tool_authority: Option<Arc<ToolAuthority>>,
+    ) -> Result<Self, AgentError> {
+        let mut loop_factory = DefaultLoopFactory::new().with_plugin_ctx(ctx.clone());
+        if let Some(authority) = tool_authority {
+            loop_factory = loop_factory.with_tool_authority(authority);
+        }
+        let runtime_config = RuntimeConfig {
+            outcome_capacity: 32,
+            outcome_retention: std::time::Duration::from_secs(300),
+            ..RuntimeConfig::default()
+        };
+        Self::assemble(ctx, runtime_config, loop_factory)
+    }
 }
 
 impl<F> AgentRuntimeController<F>
@@ -353,6 +371,7 @@ where
                 // 调用方没有声明工具名单时，用运行时默认策略补全；合并规则不会替它补。
                 let mut agent_options = agent_options;
                 agent_options
+                    .presenter
                     .tool_policy
                     .get_or_insert_with(|| runtime_config.default_tool_policy.clone());
                 let agent_instance = AgentInstance::new(AgentInstanceAssembly {
@@ -464,7 +483,7 @@ fn normalize_request(request: &mut RunAgentRequest) -> Result<(), AgentError> {
     }
     // 调用方未指定模型时保持为空：模型由模型服务按会话选择或部署默认值解析，
     // Runtime 不注入 `default_model` 这类占位快照，避免把它当成真实模型传给下游。
-    if let Some(model) = &mut agent_options.model {
+    if let Some(model) = &mut agent_options.presenter.model {
         // 模型目标的两个字段都必填：provider 是路由的一部分，空串无法路由到任何接入；
         // 模型标识同样必填。
         model.provider = model.provider.trim().to_owned();
@@ -489,7 +508,7 @@ fn normalize_request(request: &mut RunAgentRequest) -> Result<(), AgentError> {
         values.sort();
         values.dedup()
     }
-    if let Some(policy) = &mut agent_options.tool_policy {
+    if let Some(policy) = &mut agent_options.presenter.tool_policy {
         names(&mut policy.deny);
         if let Some(allow) = &mut policy.allow {
             names(allow)

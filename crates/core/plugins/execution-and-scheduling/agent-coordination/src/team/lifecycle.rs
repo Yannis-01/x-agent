@@ -191,9 +191,9 @@ use agent_coordination_contracts::team::{
     MembershipPointer, StructuredMessage, TeamManifest, TeamRole,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentError, AgentExtras, AgentId as RuntimeAgentId, AgentOptions, LoopOutcome, ModelRef,
-    NotProcessedReason, Prompt, RunAgentRequest, RunReport, SubmissionId, SubmissionOutcome,
-    UsageSummary, VisibilityStatus,
+    AgentError, AgentExtras, AgentId as RuntimeAgentId, AgentOptions, AgentPresenter, LoopOutcome,
+    ModelRef, NotProcessedReason, Prompt, RunAgentRequest, RunReport, SubmissionId,
+    SubmissionOutcome, UsageSummary, VisibilityStatus,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use chrono::{DateTime, Utc};
@@ -417,9 +417,10 @@ impl LifecycleLayer {
     ///
     /// leader 的冻结选项不在这里给：它的来路是协调器（[`LifecycleLayer::set_leader_options`]）。
     ///
-    /// `task_runtime` 是任务登记簿端口：每一轮受理后按它登记一条任务、结算时按它写终态。宿主没有
-    /// 任务注册表时装配注入 [`DisabledTaskRuntime`](crate::ports::DisabledTaskRuntime)，本层先看
-    /// [`TaskRuntimePort::is_available`] 再决定是否登记——不可用时行为与接线之前完全一致。
+    /// `task_runtime` 是任务登记簿端口：每一轮受理后按它登记一条任务、结算时按它写终态。注册表
+    /// 是必需依赖，装配只注入 [`TaskJobsRuntime`](crate::ports::TaskJobsRuntime)，它恒报可用；本层
+    /// 仍先看 [`TaskRuntimePort::is_available`] 再决定是否登记，那是端口契约的自述能力，生产实现
+    /// 不会说"不可用"。
     pub fn new(
         runtime: Arc<AgentRuntimeService>,
         session: Arc<SessionService>,
@@ -687,6 +688,9 @@ impl LifecycleInner {
         let registration = TaskRegistration {
             kind: TaskKind::LocalAgent,
             description: format!("{} round", member.name),
+            // 成员一轮一个任务，但同一个成员会跑很多轮：用成员代理标识当编号会在第二轮撞上
+            // 在册记录（登记簿按编号去重），因此这里交回登记簿分配，编号写进名册供终止使用。
+            task_id: None,
             root_session_id: leader_session.clone(),
             owner_session_id: leader_session.clone(),
             parent_session_id: Some(leader_session.clone()),
@@ -695,8 +699,10 @@ impl LifecycleInner {
             // 任务台账按成员名展示（见 `description`），不借用子代理的 `agent_type` 属性。
             attributes: serde_json::Map::new(),
             counts_as_subagent: false,
+            // 成员轮次是后台推进的，不是前台同步交付。
+            foreground: false,
         };
-        let task_id = match self.task_runtime.register(registration) {
+        let task_id = match self.task_runtime.register(registration, None) {
             Ok(receipt) => receipt.handle.task_id,
             Err(error) => {
                 tracing::warn!(
@@ -1131,10 +1137,12 @@ fn member_options(member: &Member, caller_agent: &AgentId, team_name: &str) -> A
         agent_kind: None,
         system_prompt: TEAM_SYSTEM_PROMPT.to_owned(),
         extras: member_extras(member, team_name),
-        // 成员不额外收窄工具名单：本期由权限模式与 leader 的装配决定。
-        tool_policy: None,
-        model: member_model(member.model.as_ref()),
+        // 团队成员没有 agent.md 定义：快照只带成员模型，其余展示字段为空。
         source: TEAM_SOURCE.to_owned(),
+        presenter: AgentPresenter {
+            model: member_model(member.model.as_ref()),
+            ..AgentPresenter::default()
+        },
     }
 }
 
@@ -1177,9 +1185,9 @@ pub(crate) fn leader_options(
             (EXTRA_COLOR.to_owned(), extra_color),
             (EXTRA_ROLE.to_owned(), Value::String(LEADER_ROLE.to_owned())),
         ]),
-        tool_policy: None,
-        model: None,
         source: TEAM_SOURCE.to_owned(),
+        // leader 的配置快照由主会话首轮装配决定；本层没有依据补全。
+        presenter: AgentPresenter::default(),
     }
 }
 

@@ -1,5 +1,5 @@
 //! Generation admission; actual OS ownership and bounded capacity belong to Host.
-use crate::LocalSubprocessExecutor;
+use crate::{LocalStreamingProcessLauncher, LocalSubprocessExecutor};
 use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
 use std::{
     collections::BTreeSet,
@@ -12,8 +12,9 @@ use std::{
     },
 };
 use subprocess_contracts::{
-    SubprocessEnvironment, SubprocessError, SubprocessExecutor, SubprocessExecutorService,
-    SubprocessFuture, SubprocessHandle, SubprocessSpec,
+    StreamingFuture, StreamingProcess, StreamingProcessError, StreamingProcessLauncher,
+    StreamingProcessSpec, SubprocessEnvironment, SubprocessError, SubprocessExecutor,
+    SubprocessExecutorService, SubprocessFuture, SubprocessHandle, SubprocessSpec,
 };
 
 /// One generation's admission and receipts; it never owns native resources.
@@ -64,18 +65,38 @@ impl Plugin for LocalSubprocessExecutorPlugin {
         let scope = ScopeGate::new();
         let retiring_scope = scope.clone();
         let retiring_view = view.clone();
+        let generation = ctx.cancellation();
         ctx.defer("effect", move || async move {
             retiring_scope.close();
             retiring_view.retire_scope(&retiring_scope).await
         })
         .map_err(io::Error::other)?;
-        ctx.provide(Arc::new(SubprocessExecutorService::new(ScopedView {
+        let service = SubprocessExecutorService::new(ScopedView {
             view: view.clone(),
+            scope: scope.clone(),
+            generation: generation.clone(),
+        })
+        .with_streaming(Arc::new(ScopedStreaming {
+            inner: LocalStreamingProcessLauncher,
             scope,
-            generation: ctx.cancellation(),
-        })))
-        .map_err(io::Error::other)?;
+            generation,
+        }));
+        ctx.provide(Arc::new(service)).map_err(io::Error::other)?;
         Ok(())
+    }
+}
+
+struct ScopedStreaming {
+    inner: LocalStreamingProcessLauncher,
+    scope: Arc<ScopeGate>,
+    generation: GenerationCancellation,
+}
+impl StreamingProcessLauncher for ScopedStreaming {
+    fn start(&self, spec: StreamingProcessSpec) -> StreamingFuture<'_, Box<dyn StreamingProcess>> {
+        if self.generation.is_cancelled() || self.scope.closed.load(Ordering::Acquire) {
+            return Box::pin(async { Err(StreamingProcessError::Unavailable) });
+        }
+        self.inner.start(spec)
     }
 }
 struct ScopedView {

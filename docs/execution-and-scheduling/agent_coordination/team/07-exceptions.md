@@ -4,7 +4,7 @@
 
 ### 6. 异常场景设计
 
-**实现状态**：✅ Team 侧错误映射已落地（`AgentCoordinationError`，32 个变体 + 稳定 `code()`）；`TaskService` 未落地（🟡），相关分支按 `TaskRuntimePort::is_available` 降级。下表是实际处理规则。
+**实现状态**：✅ Team 侧错误映射已落地（`AgentCoordinationError`，32 个变体 + 稳定 `code()`）；任务侧已落地（`TaskJobsService` 是必需依赖，`TaskRuntimePort` 由 `TaskJobsRuntime` 适配且 `is_available()` 恒为 `true`）。下表是实际处理规则。
 
 #### 6.1 错误类型与上游映射
 
@@ -69,7 +69,7 @@
 | 系统错误 | 任务输出读取失败/越界 | `TaskRuntimePort::output_ref(&TaskHandle)` 只返回受控 `OutputRef`；越界、重解析点、超限（单次 8 MB、文件上限 5 GB）一律拒绝并给截断标记，不返回未经校验的裸路径 |
 | 系统错误 | 附件未登记序列化服务 | 3 个团队附件类型必须在 `prepare` 阶段完成 `register_attachment_serialize_service`；漏登记时附件不进入模型请求，按"本轮不注入该附件 + 记日志"降级，禁止静默丢弃成员汇报 |
 | 系统错误 | session-meta 写入时会话非 Active | 返回 `AgentCoordinationError::Meta`（上游 `MetaError::NotActive`）；成员归属指针必须在派生后、`run_agent` 前写入（此时会话 Active）；写入失败按"成员无持久身份"降级：仅内存名册可查，重启后不可恢复，记日志不重试风暴 |
-| 系统错误 | 任务注册表缺席（`TaskJobsService` 未发布） | 降级：成员每一轮不调用 `register`、不依赖 `task.subagent_idle`，`MemberInfo::task_id` 与名册 `task_id` 保持 `None`；成员并发计数由团队内存名册维护，成员一轮工作仅会话转录可查。服务在位时同一处按轮 `register` + 结算 `finish`，降级与接入对模型透明 |
+| 系统错误 | 任务注册表缺席（`TaskJobsService` 未发布） | 不适用：任务注册表是**必需依赖**，缺席时代次停在 `Pending`、不进入 `apply`，成员轮次不会发生（`DisabledTaskRuntime` 桩已删除）。服务在位时成员每一轮 `register` + 结算 `finish`，对模型透明 |
 | 系统错误 | 三个团队工具注册/注销失败 | `prepare` 阶段注册失败 → 激活失败（返回 `AgentCoordinationError::Runtime`），不进入应用态；`dispose` 阶段 `unregister` + `drain_registration`，失败只记日志 |
 | 用户输入错误 | 创建团队时团队名为空或非法字符 | 返回 `AgentCoordinationError::MissingField`（`field = "name"`），SDK 400；团队名同时用于目录名，必须做路径安全校验（拒绝 `..`、分隔符、保留名）；冲突时按合并设计生成唯一名称 |
 | 用户输入错误 | 成员名重复或超出扁平名册限制 | 返回 `AgentCoordinationError::MemberExists`（F-TC-05） |
@@ -89,7 +89,7 @@
 | 安全类异常 | 团队级允许路径越界 | 派生成员时把允许路径转成会话内允许规则；绝对/相对路径按"该目录下全量匹配"展开，不做前缀外的隐式放宽；成员按 leader 模式、白名单与团队授权取交集再扣除拒绝项 |
 | 安全类异常 | 成员消息内容注入（进入 leader 上下文或 SSE） | 成员消息一律按纯文本处理：进入附件前转义控制字符与消息边界标记，不拼接可执行指令片段；SSE `message_text` 只承载文本；协议消息按 schema 校验，缺字段即拒绝（F-TC-10） |
 | 安全类异常 | 终止/关闭的归属校验 | 终止、关闭、强制终止前校验三件事：`(team_name, member_name)` 与目标会话的 `membership` 指针双向一致、目标会话 `parent_session_id` 等于本团队 leader 会话、目标属于本团队名册；任一不匹配即拒绝，避免跨团队误杀（F-TC-18） |
-| 安全类异常 | 隔离区（成员工作副本）清理误删 | 工作副本目录存在未提交变更时不删除，保留目录并在结果里报告路径与原因；`session-worktree` 当前为桩（"not implemented"），本期不产生真实工作副本，规则保留 |
+| 安全类异常 | 隔离区（成员工作副本）清理误删 | 工作副本目录存在未提交变更时不删除，保留目录并在结果里报告路径与原因；会话级 `session-worktree` 已按这条规则实现（有变更保留），团队派生成员当前不建立副本，规则保留 |
 | 安全类异常 | 身份缺失者获得负责人能力 | 已知放宽（F-TC-05）：无成员身份但持有团队上下文者按 leader 处理；成员身份由会话恢复阶段用 `membership` 指针补齐；明确未知成员返回"身份未解析" |
 | 系统负载 | 多成员同时空闲汇报 | 每收件人独立邮箱 + 按序追加 + `seq` 单调，写不排队；唤醒侧受 `max_pending_inputs = 64` 约束，超限走 `QueueFull` 降级 |
 | 系统负载 | 大量孤儿团队堆积（历史崩溃遗留） | 启动只回收能解析、非当前会话、无活跃分屏成员且超过默认 7 天的档案；先处理已登记工作树再清团队目录；单个团队失败不阻塞其他（F-TC-19） |

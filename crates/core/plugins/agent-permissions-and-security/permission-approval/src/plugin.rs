@@ -2,4 +2,5 @@
 pub mod factory;
 pub mod permission_approval;
 pub mod permission_explanation;
+mod public_events;
 pub use factory::{Activation, Factory};

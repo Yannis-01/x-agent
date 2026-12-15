@@ -1,46 +1,25 @@
-pub(crate) use agent_runtime_contracts::services::TurnLifecycleService;
-pub(crate) use codeagent_plugin_session_management::turn_storage::TurnLifecyclePlugin;
-// 通过 Cordis 发布可信 Turn 原子提交端口，应用负责迁移计划与快照触发。
+//! Turn 生命周期提交的宿主侧编排。
+//!
+//! 纯映射与快照触发已归入会话管理插件。这里只保留组合根私有部分：
+//! 从 `ServerState` 解析当前代次的 `TurnLifecycleStore`、记录终态指标，
+//! 并在提交成功后触发阈值快照。
+//!
+//! 进一步迁移需要契约化两类能力：
+//! 1. 中性的当前代次生命周期端口解析，替代 `ServerState::turn_lifecycle`；
+//! 2. 提交后的终态观测与快照触发钩子，替代 `turn_metrics` 和宿主持有的存储句柄。
 
-use super::{TurnPersistenceError, after_transition_snapshot, capture};
+use super::TurnPersistenceError;
 use crate::mock_runtime::application::TurnTransition;
 use crate::{ServerState, observability::turn_metrics};
 use codeagent_plugin_session_management::storage::StorageError;
+use codeagent_plugin_session_management::turn_storage::{backend_storage_error, durable_write};
 use core_contracts::{
-    DurableTurnTransition, DurableTurnVersion, PublicModelError, TurnControlCommand,
-    TurnControlReceipt, TurnLifecycleError, TurnLifecycleErrorKind,
+    PublicModelError, TurnControlCommand, TurnControlReceipt, TurnLifecycleError,
 };
-
-#[cfg(test)]
-use core_contracts::TurnLifecycleStore;
-#[cfg(test)]
-use std::sync::Arc;
 
 impl From<TurnLifecycleError> for TurnPersistenceError {
     fn from(error: TurnLifecycleError) -> Self {
         backend_storage_error(error).into()
-    }
-}
-
-fn backend_storage_error(error: TurnLifecycleError) -> StorageError {
-    let kind = error.kind();
-
-    // SQLite 诊断沿用原始错误。替换后端的语义只取稳定类别，避免透出驱动详情。
-    if let Some(original) = error
-        .into_source()
-        .and_then(|source| source.downcast::<StorageError>().ok())
-    {
-        return *original;
-    }
-
-    match kind {
-        TurnLifecycleErrorKind::IdempotencyConflict => StorageError::DuplicateIdempotency,
-        TurnLifecycleErrorKind::StateConflict => StorageError::TurnConflict,
-        TurnLifecycleErrorKind::SessionRecoveryRequired => StorageError::SessionRecoveryRequired,
-        TurnLifecycleErrorKind::WriteContention => StorageError::WriteContention,
-        TurnLifecycleErrorKind::Unavailable => {
-            StorageError::Recovery("Turn lifecycle service is unavailable".into())
-        }
     }
 }
 
@@ -129,22 +108,9 @@ pub(crate) fn persist_runtime_turn_state(
 }
 
 fn capture_snapshot(state: &ServerState, transition: &TurnTransition) {
-    if let Some(store) = state.storage.as_ref() {
-        capture(after_transition_snapshot(store, transition));
-    }
-}
-
-pub(crate) fn durable_write(transition: &TurnTransition) -> DurableTurnTransition<'_> {
-    DurableTurnTransition {
-        turn_id: transition.before.turn_id.as_str(),
-        session_id: transition.before.session_id.as_str(),
-        before: DurableTurnVersion {
-            state: transition.before.state,
-            version: transition.before.state_version,
-        },
-        after: DurableTurnVersion {
-            state: transition.after.state,
-            version: transition.after.state_version,
-        },
+    if let Some(store) = state.storage.as_ref()
+        && let Err(error) = store.capture_turn_transition_snapshot(transition)
+    {
+        tracing::warn!(%error, "threshold snapshot capture failed after durable Turn transition");
     }
 }

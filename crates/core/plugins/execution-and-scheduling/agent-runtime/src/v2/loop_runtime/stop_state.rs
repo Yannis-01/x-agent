@@ -1,11 +1,13 @@
-//! 一次运行的停止状态：登记中断、停止和失败，并保存错误重试的记录。
+//! 一次运行的停止状态：登记中断、停止和失败。
 
-use agent_runtime_contracts::execution_and_scheduling::{LoopErrorReason, LoopOutcome, StopReason};
+use agent_runtime_contracts::execution_and_scheduling::{LoopOutcome, StopReason};
 
 /// 一次运行的停止状态。三个标记分别记录是否中断、是否停止、是否失败；
 /// 运行结束时按中断、停止、失败的顺序取第一个命中的作为运行结果。
 ///
 /// 中断需要覆盖其他原因，而停止和失败登记后不再改变，所以三个标记分开保存。
+/// 这里不记录“上一轮重试的是哪个错误”：是否重试完全由续推扩展决定，
+/// 限次只来自轮数和续推次数预算。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::v2::loop_runtime) struct StopState {
     /// 运行期间是否收到过外部中断。
@@ -14,8 +16,6 @@ pub(in crate::v2::loop_runtime) struct StopState {
     stop_reason: Option<StopReason>,
     /// 是否已经因为出错且没有重试而停止。
     failed: bool,
-    /// 下一轮正在重试的错误；引擎决定重试时记下，该轮结算后清空。
-    retrying: Option<LoopErrorReason>,
 }
 
 impl StopState {
@@ -65,21 +65,6 @@ impl StopState {
         } else {
             LoopOutcome::Completed
         }
-    }
-
-    /// 记录引擎决定重试某个错误；随后的一轮是对该错误的重试。
-    pub(super) fn retrying(&mut self, reason: LoopErrorReason) {
-        self.retrying = Some(reason);
-    }
-
-    /// 返回本轮的错误是否是对同一个错误的重试：同一个错误最多重试一次。
-    pub(super) fn already_retried(&self, reason: LoopErrorReason) -> bool {
-        self.retrying == Some(reason)
-    }
-
-    /// 一轮结算后调用：无论这一轮结果如何，重试到此结束，之后不再视为重复重试。
-    pub(super) fn turn_settled(&mut self) {
-        self.retrying = None;
     }
 }
 

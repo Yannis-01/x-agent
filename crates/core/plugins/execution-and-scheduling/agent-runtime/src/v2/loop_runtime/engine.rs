@@ -3,7 +3,7 @@
 use super::{
     DefaultLoopHandle, LoopContext, LoopContinuationInput, LoopContinuationWaterfall,
     LoopExtension, LoopLifecycleHook, LoopLifecycleStage, LoopLifecycleWaterfall, LoopStage,
-    LoopStageEvent, LoopStageNotification, TurnCheck, TurnDecision,
+    LoopStageEvent, LoopStageNotification, TurnCheck, TurnDecision, llm::LlmOutcome,
 };
 use crate::v2::envelope::envelope;
 use agent_runtime_contracts::execution_and_scheduling::{
@@ -11,7 +11,7 @@ use agent_runtime_contracts::execution_and_scheduling::{
 };
 use agent_runtime_contracts::services::execution_and_scheduling::LoopFactory;
 use cordis_plugin_sdk::{Event as _, PluginRunContext};
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 use tool_execution_contracts::ToolAuthority;
 
 /// `LoopPayload.extras` 里约定给轮间通知使用的键。
@@ -86,25 +86,8 @@ impl LoopFactory for LoopEngine {
     type Handle = DefaultLoopHandle;
 
     fn create(&self, input: LoopInput) -> Result<Self::Handle, LoopCreateError> {
-        // 执行只接管会话所有者已有的绑定，避免模型增量通过 SSE 反查目录或误发全局。
-        let scope = match self.plugin_ctx.as_ref().and_then(|context| {
-            context
-                .get::<core_runtime_services::event_scopes::EventScopesService>()
-                .ok()
-        }) {
-            Some(service) => Some(
-                service
-                    .call(|service, _| service.0.session(input.session_id.as_str()))
-                    .map_err(|_| LoopCreateError {
-                        reason: "event scopes unavailable".into(),
-                    })?
-                    .ok_or_else(|| LoopCreateError {
-                        reason: "session event scope is not bound".into(),
-                    })?,
-            ),
-            None => None,
-        };
-        Ok(DefaultLoopHandle::new(input, self.clone()).with_event_scope(scope))
+        // 公开事件的归属由总线在接收侧按会话目录解析；运行时不再持有事件作用域。
+        Ok(DefaultLoopHandle::new(input, self.clone()))
     }
 }
 
@@ -115,7 +98,9 @@ impl LoopEngine {
         };
         let turn_id = match stage {
             LoopStage::LoopStart | LoopStage::LoopEnd { .. } => None,
-            _ => Some(ctx.current_turn.summary.turn_id.clone()),
+            _ => ctx
+                .open_turn_context()
+                .map(|turn| turn.summary.turn_id.clone()),
         };
         let _ = plugin_ctx.emit::<LoopStageEvent>(envelope(
             LoopStageEvent::NAME,
@@ -145,14 +130,22 @@ impl LoopEngine {
                     stage,
                     LoopLifecycleStage::BeforeTurnStart | LoopLifecycleStage::AfterTurnEnd
                 )
-                .then(|| ctx.current_turn.summary.turn_id.clone()),
+                .then(|| ctx.turn().summary.turn_id.clone()),
                 stage,
-                payload: ctx.payload.clone(),
+                payload: ctx.lifecycle_payload(),
                 // 到此刻为止本次 Run 的累计用量；刚结算的 Turn 的用量只在 Turn 结束后有值。
-                run_usage: ctx.report.usage.clone(),
+                run_usage: ctx.usage().clone(),
                 turn_usage: (stage == LoopLifecycleStage::AfterTurnEnd)
-                    .then(|| ctx.current_turn.summary.usage.clone()),
+                    .then(|| ctx.turn().summary.usage.clone()),
             };
+            let started = Instant::now();
+            tracing::debug!(
+                target: super::LOG_TARGET,
+                waterfall = LoopLifecycleWaterfall::NAME,
+                run_id = %ctx.run_id(),
+                stage = ?stage,
+                "loop_waterfall_started"
+            );
             match plugin_ctx
                 .waterfall::<LoopLifecycleWaterfall, _, _>(
                     args,
@@ -160,8 +153,28 @@ impl LoopEngine {
                 )
                 .await
             {
-                Ok(payload) => ctx.adopt_payload(payload),
-                Err(error) => self.record_hook_error(ctx, stage, error.to_string()),
+                Ok(payload) => {
+                    tracing::debug!(
+                        target: super::LOG_TARGET,
+                        waterfall = LoopLifecycleWaterfall::NAME,
+                        run_id = %ctx.run_id(),
+                        stage = ?stage,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "loop_waterfall_completed"
+                    );
+                    ctx.adopt_payload(payload);
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        target: super::LOG_TARGET,
+                        waterfall = LoopLifecycleWaterfall::NAME,
+                        run_id = %ctx.run_id(),
+                        stage = ?stage,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "loop_waterfall_failed"
+                    );
+                    self.record_hook_error(ctx, stage, error.to_string());
+                }
             }
         }
         self.take_stop_signal(ctx);
@@ -181,13 +194,16 @@ impl LoopEngine {
         };
         ctx.record_error(phase, reason, error);
         if stage == LoopLifecycleStage::BeforeLoopStart {
-            ctx.stop.lock().unwrap().fail();
+            ctx.fail();
         }
     }
 
     /// 按固定顺序调度轮次：每轮结算后先检查停止条件，出错或模型没有工具调用时询问扩展是否继续。
     pub(super) async fn run_turns(&self, ctx: &mut LoopContext, handle: &DefaultLoopHandle) {
         if ctx.blocked() {
+            return;
+        }
+        if !self.run_prompt_waterfall(ctx).await {
             return;
         }
         self.lifecycle_waterfall(ctx, LoopLifecycleStage::BeforeLoopStart)
@@ -203,18 +219,16 @@ impl LoopEngine {
             // 设置通知的那一轮是最后一轮时，没有下一轮，通知不写入。
             self.append_notice(ctx).await;
             self.run_turn(ctx).await;
-            // 先按重试记录判定，再结束上一次重试；之后如果决定重试，会重新登记。
             let check = self.check_turn_end(ctx);
-            ctx.stop.lock().unwrap().turn_settled();
             let decision = match check {
                 TurnCheck::Decided(decision) => decision,
-                TurnCheck::Ask { fails } => self.decide_after_ask(ctx, fails).await,
+                TurnCheck::Ask { fails } => self.settle_turn_by_continuation(ctx, fails).await,
             };
             // 以失败结束的运行统一在这里登记，无论失败来自哪一条判定。
             if decision == TurnDecision::Stop(LoopOutcome::Failed) {
-                ctx.stop.lock().unwrap().fail();
+                ctx.control.stop.lock().unwrap().fail();
             }
-            ctx.current_turn = Default::default();
+            ctx.release_turn();
             match decision {
                 TurnDecision::NextTurn => {}
                 TurnDecision::Stop(_) => break,
@@ -226,15 +240,17 @@ impl LoopEngine {
     /// 询问扩展是否继续；扩展要求继续时安排下一轮，否则按本轮是否出错结束运行。
     ///
     /// 本轮出错且用量未知时不询问扩展：用量未知时无法保证继续不超出预算。
-    /// 以失败结束的运行由轮次调度统一登记失败。
-    pub(super) async fn decide_after_ask(
+    /// 结算后向续推扩展询问是否继续；以失败结束的运行由轮次调度统一登记失败。
+    ///
+    /// 用量未知（流被中止、没有 usage）不再短路为失败：此时错误已经明确，重试与否属于
+    /// 业务扩展的策略（复读检测自己限次），引擎只负责执行决定并在拒绝时以失败收尾。
+    pub(super) async fn settle_turn_by_continuation(
         &self,
         ctx: &mut LoopContext,
         fails: bool,
     ) -> TurnDecision {
-        if fails && ctx.usage_unknown {
-            return TurnDecision::Stop(LoopOutcome::Failed);
-        }
+        // 用量未知不构成"直接失败"的理由：错误已经明确时，是否重试由续推扩展按业务策略判定。
+        // 扩展拒绝继续时仍按失败结束，本轮的明确错误保留在轮次与运行记录里。
         let decision = self.ask_for_continuation(ctx).await;
         if !decision.is_continue {
             return if fails {
@@ -269,9 +285,6 @@ impl LoopEngine {
             return Ok(TurnDecision::Stop(LoopOutcome::Stopped));
         }
         self.append_continuation_input(ctx, decision).await?;
-        if let Some(reason) = ctx.turn_error().map(|error| error.reason) {
-            ctx.stop.lock().unwrap().retrying(reason);
-        }
         Ok(TurnDecision::NextTurn)
     }
 
@@ -280,25 +293,64 @@ impl LoopEngine {
     async fn ask_for_continuation(&self, ctx: &mut LoopContext) -> Continuation {
         let Some(plugin_ctx) = self.plugin_ctx.as_ref() else {
             let decision = Continuation::default();
-            ctx.record_continuation(decision.clone());
+            ctx.record_decision(decision.clone());
             return decision;
         };
         let input = LoopContinuationInput {
             session_id: ctx.input.session_id.clone(),
             run_id: ctx.run_id().clone(),
-            turn: ctx.current_turn().clone(),
+            turn: ctx.turn().summary.clone(),
             turn_count: ctx.turns().len(),
-            tool_call_count: ctx.current_turn.tool_calls.len(),
+            tool_call_count: ctx.turn().tools.calls.len(),
             error: ctx.turn_error().cloned(),
         };
+        let started = Instant::now();
+        tracing::debug!(
+            target: super::LOG_TARGET,
+            waterfall = LoopContinuationWaterfall::NAME,
+            run_id = %ctx.run_id(),
+            "loop_waterfall_started"
+        );
         let result = plugin_ctx
             .waterfall::<LoopContinuationWaterfall, _, _>(input, |_| async {
                 Ok(Continuation::default())
             })
             .await;
-        match result {
+        let outcome = match result {
             Ok(decision) => {
-                ctx.record_continuation(decision.clone());
+                let has_input = decision
+                    .input
+                    .as_ref()
+                    .is_some_and(|input| !input.is_empty());
+                tracing::debug!(
+                    target: super::LOG_TARGET,
+                    waterfall = LoopContinuationWaterfall::NAME,
+                    run_id = %ctx.run_id(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    outcome = "completed",
+                    is_continue = decision.is_continue,
+                    source = %decision.source,
+                    reason = %decision.reason,
+                    has_input,
+                    "loop_waterfall_finished"
+                );
+                Ok(decision)
+            }
+            Err(error) => {
+                tracing::debug!(
+                    target: super::LOG_TARGET,
+                    waterfall = LoopContinuationWaterfall::NAME,
+                    run_id = %ctx.run_id(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    outcome = "failed",
+                    "loop_waterfall_finished"
+                );
+                Err(error)
+            }
+        };
+        match outcome {
+            Ok(decision) => {
+                ctx.record_decision(decision.clone());
                 decision
             }
             Err(error) => {
@@ -326,7 +378,13 @@ impl LoopEngine {
         self.turn_start(ctx).await;
         self.run_context_assembly(ctx).await;
         self.run_llm_request(ctx).await;
-        if ctx.turn_error().is_some() || ctx.current_turn.tool_calls.is_empty() {
+        let has_calls = ctx
+            .turn()
+            .llm
+            .outcome
+            .as_ref()
+            .is_some_and(LlmOutcome::has_tool_calls);
+        if ctx.turn_error().is_some() || !has_calls {
             self.skip_tool_execution(ctx);
         } else {
             self.run_tool_execution(ctx).await;
@@ -379,38 +437,43 @@ impl LoopEngine {
         // 放在扩展钩子之后：在钩子里才被受理的中止（见 tests/loop.rs 的
         // `late_abort_in_finalize_returns_interrupted`）同样要留下终止说明。
         self.append_interruption_notice(ctx).await;
-        ctx.current_turn.summary.finalize_complete = complete;
+        ctx.turn_mut().summary.finalize_complete = complete;
         ctx.check_final_budget();
         self.record_turn_outcome(ctx);
-        ctx.report.turns.push(ctx.current_turn.summary.clone());
-        ctx.close_turn();
+        let (succeeded, stop_reason) = {
+            let summary = &ctx.turn().summary;
+            (summary.succeeded, summary.stop_reason.clone())
+        };
+        ctx.archive_turn();
         self.emit_stage(
             ctx,
             LoopStage::Finalized {
                 finalize_complete: complete,
-                succeeded: ctx.current_turn.summary.succeeded,
-                stop_reason: ctx.current_turn.summary.stop_reason.clone(),
+                succeeded,
+                stop_reason,
             },
         );
     }
 
     /// 按停止状态填写轮次记录；轮次记录只描述本轮发生的事。
     fn record_turn_outcome(&self, ctx: &mut LoopContext) {
-        let state = ctx.stop.lock().unwrap();
-        let interrupted = state.interrupted();
-        let stop_reason = state.stop_reason().cloned();
+        let (interrupted, stop_reason) = {
+            let state = ctx.control.stop.lock().unwrap();
+            (state.interrupted(), state.stop_reason().cloned())
+        };
         let succeeded =
-            !interrupted && stop_reason.is_none() && ctx.current_turn.summary.errors.is_empty();
-        ctx.current_turn.summary.succeeded = succeeded;
+            !interrupted && stop_reason.is_none() && ctx.turn().summary.errors.is_empty();
+        let summary = &mut ctx.turn_mut().summary;
+        summary.succeeded = succeeded;
         // 被中断的轮次不写停止原因；中断是运行级的结果，不是某一种停止原因。
-        ctx.current_turn.summary.stop_reason = if interrupted { None } else { stop_reason };
+        summary.stop_reason = if interrupted { None } else { stop_reason };
     }
 }
 
 /// 返回再开启一轮是否会超出续推次数上限。
 fn continuation_budget_exhausted(ctx: &LoopContext) -> bool {
     let opening = ctx.turns().len() + 1;
-    ctx.limits
+    ctx.limits()
         .max_continuations
         .is_some_and(|limit| opening > limit as usize + 1)
 }

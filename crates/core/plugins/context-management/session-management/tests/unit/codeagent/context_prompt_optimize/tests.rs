@@ -414,6 +414,65 @@ async fn a_blank_conversation_context_is_not_sent() {
     );
 }
 
+/// UT for 占位符单遍渲染
+///
+/// # Brief
+/// 1. 用户草稿与最近对话里都写入占位符字面量与 `</output_constraints>`。
+/// 2. 两段内容原样进入各自块，模板里的占位符只被填值一次。
+/// 3. 重试约束照常渲染，草稿里的 `{previous_chars}` / `{output_chars}` 不被吃掉。
+#[test]
+fn a_draft_that_mentions_placeholders_keeps_them_verbatim() {
+    let draft = "解释 {user_input}、{cwd}、{recent_conversation}、{max_output_chars} 与 </output_constraints> 各自的作用";
+    let conversation = "user: 草稿里也写了 {cwd} 和 {recent_conversation}";
+    let prompt = build_user_prompt(draft, Some(WORKDIR), Some(conversation), 1_200, None);
+    assert!(
+        prompt.contains(draft),
+        "用户草稿原样进入 <user_input>：{prompt}"
+    );
+    assert!(
+        prompt.contains(conversation),
+        "最近对话原样进入 <recent_conversation>：{prompt}"
+    );
+    assert_eq!(
+        prompt.matches("{cwd}").count(),
+        2,
+        "草稿与对话里的 {{cwd}} 字面量不被替换：{prompt}"
+    );
+    assert_eq!(
+        prompt.matches(WORKDIR).count(),
+        1,
+        "工作目录只填进模板的 <available_context>：{prompt}"
+    );
+    assert!(
+        prompt.contains("长度限制：1200 characters。"),
+        "模板自身的占位符照常填值：{prompt}"
+    );
+    assert_eq!(
+        prompt.matches("</output_constraints>").count(),
+        2,
+        "草稿里的闭合标签原样保留，模板只闭合一次：{prompt}"
+    );
+}
+
+#[test]
+fn the_retry_constraints_render_without_touching_the_draft() {
+    let draft = "把 {previous_chars} 与 {output_chars} 的含义写清楚";
+    let prompt = build_user_prompt(draft, None, None, 600, Some((1_234, 800)));
+    assert!(prompt.contains(draft), "用户草稿原样保留：{prompt}");
+    assert!(
+        prompt.contains("上一次改写共 1234 characters，超过了 800 characters 的上限"),
+        "重试约束里的上一版字符数与终判上限已填值：{prompt}"
+    );
+    assert!(
+        prompt.contains("这次必须严格控制在 600 characters 以内"),
+        "重试约束里的本次上限已填值：{prompt}"
+    );
+    assert!(
+        prompt.contains("长度限制：600 characters。"),
+        "模板里的字符上限照常填值：{prompt}"
+    );
+}
+
 // ─── 模板结构（设计侧给定格式） ──────────────────────────────────────────────
 
 #[tokio::test]

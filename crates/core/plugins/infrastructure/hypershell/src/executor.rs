@@ -107,17 +107,31 @@ impl SubprocessExecutor for HypershellExecutor {
 
     fn spawn(&self, spec: SubprocessSpec) -> Result<Arc<dyn SubprocessHandle>, SubprocessError> {
         spec.validate()?;
+        let session = self.daemon.session().clone();
+        Ok(self.spawn_in(session, spec, None)? as Arc<dyn SubprocessHandle>)
+    }
+}
+
+impl HypershellExecutor {
+    /// 在指定的策略会话里提交任务，并按 `restrictions` 收紧文件系统范围。
+    pub fn spawn_in(
+        &self,
+        session: crate::daemon::PolicySession,
+        spec: SubprocessSpec,
+        restrictions: Option<crate::protocol::JobRestrictions>,
+    ) -> Result<Arc<JobHandle>, SubprocessError> {
         let argv = encode_argv(&spec)?;
         let cwd = utf8(&spec.cwd, "cwd")?;
         let stdin = Self::encode_stdin(&spec.stdin)?;
         let env = Self::encode_env(&spec.env);
         let max_output_bytes = capture_budget(&spec)?;
-        let session = self.daemon.session().clone();
 
         let handle = Arc::new(JobHandle {
             daemon: Arc::clone(&self.daemon),
             poll_timeout_ms: self.poll_timeout_ms,
             merge_output: spec.merge_output,
+            restrictions,
+            summary: Mutex::new(None),
             state: Mutex::new(JobState::Submitting),
             advanced: tokio::sync::Notify::new(),
         });
@@ -126,7 +140,15 @@ impl SubprocessExecutor for HypershellExecutor {
         let submitting = Arc::clone(&handle);
         tokio::spawn(async move {
             let outcome = submitting
-                .submit(session, argv, cwd, env, stdin, max_output_bytes)
+                .submit(
+                    session,
+                    argv,
+                    cwd,
+                    env,
+                    stdin,
+                    max_output_bytes,
+                    submitting.restrictions.clone(),
+                )
                 .await;
             match outcome {
                 Ok(job_id) => {
@@ -197,10 +219,14 @@ enum JobState {
     Failed(SubprocessError),
 }
 
-struct JobHandle {
+/// 一次已提交的 HyperShell 任务。
+pub struct JobHandle {
     daemon: Arc<HypershellDaemon>,
+    /// 任务结束时沙箱报告的摘要。
+    summary: Mutex<Option<JobSummary>>,
     poll_timeout_ms: u64,
     merge_output: bool,
+    restrictions: Option<crate::protocol::JobRestrictions>,
     state: Mutex<JobState>,
     advanced: tokio::sync::Notify,
 }
@@ -218,6 +244,7 @@ impl JobHandle {
         env: Option<BTreeMap<String, String>>,
         stdin: Option<String>,
         max_output_bytes: Option<u64>,
+        restrictions: Option<crate::protocol::JobRestrictions>,
     ) -> Result<String, SubprocessError> {
         let response = self
             .daemon
@@ -231,6 +258,7 @@ impl JobHandle {
                 stdin,
                 timeout_ms: None,
                 max_output_bytes,
+                restrictions,
             })
             .await
             .map_err(|error| SubprocessError::Spawn {
@@ -286,6 +314,8 @@ impl JobHandle {
             match response {
                 crate::protocol::Response::JobPending { .. } => continue,
                 crate::protocol::Response::JobDone { result, .. } => {
+                    *self.summary.lock().expect("hypershell job summary poisoned") =
+                        Some(JobSummary::from(&result));
                     let outcome = self.to_outcome(result);
                     self.set_state(|state| {
                         *state = JobState::Done(Box::new(outcome.clone()));
@@ -327,6 +357,39 @@ impl JobHandle {
             signal: None,
             stdout: captured(stdout),
             stderr: captured(stderr),
+        }
+    }
+}
+
+impl JobHandle {
+    /// 任务结束后沙箱报告的摘要；任务未结束时为 None。
+    pub fn summary(&self) -> Option<JobSummary> {
+        self.summary
+            .lock()
+            .expect("hypershell job summary poisoned")
+            .clone()
+    }
+}
+
+/// 任务结束时 HyperShell 报告的摘要。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JobSummary {
+    /// 结束原因的名称，例如 exited、timeout、output_limit。
+    pub reason: Option<String>,
+    /// 整个进程树是否已回收。
+    pub reaped: Option<bool>,
+}
+
+impl From<&crate::protocol::JobResult> for JobSummary {
+    fn from(result: &crate::protocol::JobResult) -> Self {
+        Self {
+            reason: result
+                .reason
+                .as_ref()
+                .and_then(|reason| reason.get("kind"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            reaped: result.reaped,
         }
     }
 }

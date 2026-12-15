@@ -187,6 +187,7 @@ impl LoopEngine {
         let policy = ctx
             .input
             .agent_context
+            .presenter
             .tool_policy
             .clone()
             .unwrap_or_default();
@@ -214,17 +215,20 @@ impl LoopEngine {
         let run_id = ctx.run_id().to_string();
         let mut context = CallContext::new(
             RequestId::new(run_id.clone()),
-            TraceId::new(run_id),
+            TraceId::new(run_id.clone()),
             std::time::Instant::now() + TOOL_DEADLINE,
             SubjectId::from(crate::PLUGIN_ID),
         );
         context.session_id = Some(ctx.input.session_id.clone());
         // 继承树属于这次调用：工具运行时据此把权限询问路由回根节点会话。
         context.inheritance_tree = ctx.inheritance_tree().cloned();
-        context.turn_id = Some(ctx.current_turn.summary.turn_id.clone());
+        context.turn_id = ctx
+            .open_turn_context()
+            .map(|turn| turn.summary.turn_id.clone());
         context.agent_instance_id = Some(ctx.input.agent_instance_id.to_string());
+        context.run_id = Some(run_id);
         context.tool_message_id = message_id.map(str::to_owned);
-        context.cancellation_token = ctx.input.cancellation.clone();
+        context.cancellation_token = ctx.control.cancellation.clone();
         // 工具策略关闭后台能力时（后台与 fork 子代理），工具调用不得转后台。
         context.allow_background = super::allow_background(&ctx.input);
         context

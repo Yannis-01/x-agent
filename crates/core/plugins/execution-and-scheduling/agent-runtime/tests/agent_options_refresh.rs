@@ -10,20 +10,20 @@ use support::gated::Fixture;
 async fn a_different_model_reaches_the_next_run() {
     let fixture = Fixture::start(true).await;
     let mut first = fixture.request("hello");
-    first.agent_options.model = Some(ModelRef::new("provider", "model-a"));
+    first.agent_options.presenter.model = Some(ModelRef::new("provider", "model-a"));
     fixture.run_to_completion(first).await;
     let mut second = fixture.request("again");
-    second.agent_options.model = Some(ModelRef::new("provider", "model-b"));
+    second.agent_options.presenter.model = Some(ModelRef::new("provider", "model-b"));
     fixture.run_to_completion(second).await;
 
     let recorded = fixture.recorded();
     assert_eq!(recorded.len(), 2);
     assert_eq!(
-        recorded[0].agent_context.model,
+        recorded[0].agent_context.presenter.model,
         Some(ModelRef::new("provider", "model-a"))
     );
     assert_eq!(
-        recorded[1].agent_context.model,
+        recorded[1].agent_context.presenter.model,
         Some(ModelRef::new("provider", "model-b")),
         "the refreshed model must reach the next run"
     );
@@ -39,12 +39,12 @@ async fn a_different_model_reaches_the_next_run() {
 async fn the_running_run_keeps_its_own_model() {
     let fixture = Fixture::start(false).await;
     let mut first = fixture.request("hello");
-    first.agent_options.model = Some(ModelRef::new("provider", "model-a"));
+    first.agent_options.presenter.model = Some(ModelRef::new("provider", "model-a"));
     let first_receipt = fixture.runtime.run_agent(first).await.unwrap();
     fixture.gate.wait_started().await;
 
     let mut second = fixture.request("again");
-    second.agent_options.model = Some(ModelRef::new("provider", "model-b"));
+    second.agent_options.presenter.model = Some(ModelRef::new("provider", "model-b"));
     second.steer = Some(false);
     let second_receipt = fixture.runtime.run_agent(second).await.unwrap();
     assert_eq!(
@@ -63,12 +63,12 @@ async fn the_running_run_keeps_its_own_model() {
     handle.wait(second_receipt.submission_id).await.unwrap();
     let recorded = fixture.recorded();
     assert_eq!(
-        recorded[0].agent_context.model,
+        recorded[0].agent_context.presenter.model,
         Some(ModelRef::new("provider", "model-a")),
         "the running run keeps the model it started with"
     );
     assert_eq!(
-        recorded[1].agent_context.model,
+        recorded[1].agent_context.presenter.model,
         Some(ModelRef::new("provider", "model-b"))
     );
     fixture
@@ -101,7 +101,7 @@ async fn an_empty_system_prompt_does_not_clear_the_instance_prompt() {
 async fn an_undeclared_tool_policy_keeps_the_narrowed_one() {
     let fixture = Fixture::start(true).await;
     let mut first = fixture.request("hello");
-    first.agent_options.tool_policy = Some(ToolPolicy {
+    first.agent_options.presenter.tool_policy = Some(ToolPolicy {
         allow: Some(vec!["bash".into()]),
         deny: Vec::new(),
         ..ToolPolicy::default()
@@ -111,7 +111,7 @@ async fn an_undeclared_tool_policy_keeps_the_narrowed_one() {
 
     let recorded = fixture.recorded();
     assert_eq!(
-        recorded[1].agent_context.tool_policy,
+        recorded[1].agent_context.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(vec!["bash".into()]),
             deny: Vec::new(),

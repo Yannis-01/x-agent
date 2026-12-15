@@ -175,10 +175,11 @@ impl Service for WorkspaceService {
     const NAME: &'static str = "codeagent.workspace.management";
 }
 
-/// 信任状态的存储位置，即用户主目录下的全局状态文件。
+/// 信任状态的读写入口：经配置模块访问用户主目录下的全局状态文件。
 #[derive(Clone)]
 pub(crate) struct TrustStore {
-    pub(crate) path: PathBuf,
+    pub(crate) provider: configuration_and_feature_flags_contracts::services::SettingsProvider,
+    pub(crate) writer: configuration_and_feature_flags_contracts::services::SettingsWriter,
 }
 
 /// 一个插件代次持有的登记库与写入串行化。
@@ -221,6 +222,11 @@ impl WorkspaceService {
         let details = Details::from_request(request);
         let _write = self.state.write.lock().await;
         let record = self.state.ensure(&root, &details).await?;
+        tracing::info!(
+            target: crate::LOG_TARGET,
+            workspace_id = record.id.as_str(),
+            "workspace_registered"
+        );
         Ok(response(&record))
     }
 
@@ -306,7 +312,14 @@ impl WorkspaceService {
         directory: impl AsRef<Path>,
         trusted: bool,
     ) -> Result<TrustStateResponse, WorkspaceError> {
-        self.state.set_trust(directory.as_ref(), trusted).await
+        let response = self.state.set_trust(directory.as_ref(), trusted).await?;
+        tracing::info!(
+            target: crate::LOG_TARGET,
+            scope = "directory",
+            trusted = response.trusted,
+            "workspace_trust_changed"
+        );
+        Ok(response)
     }
 
     /// 对应 `workspaces.trust.get`：按 Workspace 标识查询其目录的信任状态和安全风险。
@@ -325,7 +338,15 @@ impl WorkspaceService {
         trusted: bool,
     ) -> Result<TrustStateResponse, WorkspaceError> {
         let directory = self.workspace_directory(workspace_id).await?;
-        self.state.set_trust(&directory, trusted).await
+        let response = self.state.set_trust(&directory, trusted).await?;
+        tracing::info!(
+            target: crate::LOG_TARGET,
+            scope = "workspace",
+            workspace_id,
+            trusted = response.trusted,
+            "workspace_trust_changed"
+        );
+        Ok(response)
     }
 
     /// 目录是否已信任。其他模块需要在运行时判断信任时调用这个方法。
@@ -344,6 +365,13 @@ impl WorkspaceService {
         let id = WorkspaceId::parse(workspace_id).ok_or(WorkspaceError::InvalidId)?;
         let _write = self.state.write.lock().await;
         let removed = self.state.repository.delete_workspace(id.as_str()).await?;
+        if removed {
+            tracing::info!(
+                target: crate::LOG_TARGET,
+                workspace_id = id.as_str(),
+                "workspace_deleted"
+            );
+        }
         removed.then_some(()).ok_or(WorkspaceError::NotFound)
     }
 

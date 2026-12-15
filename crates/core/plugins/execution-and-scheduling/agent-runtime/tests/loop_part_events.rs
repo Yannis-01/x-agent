@@ -4,8 +4,8 @@
 #[path = "support/loop_services.rs"]
 mod loop_services;
 
-#[path = "loop_part_events/scoped.rs"]
-mod scoped;
+#[path = "loop_part_events/public_envelopes.rs"]
+mod public_envelopes;
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
@@ -106,7 +106,7 @@ fn limited(limits: LoopLimits) -> LoopInput {
     LoopInput { limits, ..input() }
 }
 
-/// 一段正文块的模型流：响应开始、两个增量、块完成、成功终态。
+/// 一段正文块的模型流：响应开始、块开始、两个增量、块完成、成功终态。
 fn text_stream() -> Vec<Chunk> {
     let text = ContentBlock::Text {
         text: "hello world".into(),
@@ -115,6 +115,10 @@ fn text_stream() -> Vec<Chunk> {
     };
     vec![
         start(1),
+        Chunk::BlockStart {
+            block_index: 0,
+            r#type: model_access_contracts::inference::ContentBlockType::Text,
+        },
         Chunk::TextDelta {
             block_index: 0,
             text: "hello ".into(),
@@ -259,7 +263,7 @@ async fn response_start_announces_the_assistant_message_once() {
 async fn assistant_message_start_carries_the_configured_model_and_mode() {
     let mut configured = limited(turn_cap());
     let agent_context = Arc::make_mut(&mut configured.agent_context);
-    agent_context.model = Some(ModelRef {
+    agent_context.presenter.model = Some(ModelRef {
         provider: "first".into(),
         model: "model-a".into(),
         ..Default::default()
@@ -286,6 +290,10 @@ async fn each_retry_attempt_announces_its_own_assistant_message() {
     fn retried_stream() -> Vec<Chunk> {
         vec![
             start_as(1, "attempt-1"),
+            Chunk::BlockStart {
+                block_index: 0,
+                r#type: model_access_contracts::inference::ContentBlockType::Text,
+            },
             Chunk::BlockCompleted {
                 block_index: 0,
                 block: ContentBlock::Text {
@@ -295,6 +303,10 @@ async fn each_retry_attempt_announces_its_own_assistant_message() {
                 },
             },
             start_as(2, "attempt-2"),
+            Chunk::BlockStart {
+                block_index: 0,
+                r#type: model_access_contracts::inference::ContentBlockType::Text,
+            },
             Chunk::BlockCompleted {
                 block_index: 0,
                 block: ContentBlock::Text {
@@ -318,12 +330,21 @@ async fn each_retry_attempt_announces_its_own_assistant_message() {
 
     let started: Vec<&str> = seen.started.iter().map(|entry| entry.0.as_str()).collect();
     assert_eq!(started, ["attempt-1", "attempt-2"]);
+    // 每次尝试的正文块各有一条空状态和一条完成状态。
     let blocks: Vec<(&str, &str)> = seen
         .blocks
         .iter()
         .map(|(message_id, ..)| (message_id.as_str(), "Text"))
         .collect();
-    assert_eq!(blocks, [("attempt-1", "Text"), ("attempt-2", "Text")]);
+    assert_eq!(
+        blocks,
+        [
+            ("attempt-1", "Text"),
+            ("attempt-1", "Text"),
+            ("attempt-2", "Text"),
+            ("attempt-2", "Text")
+        ]
+    );
     assert_eq!(
         seen.outcomes(),
         [("attempt-1", "Abandoned"), ("attempt-2", "Completed")]
@@ -337,6 +358,10 @@ async fn a_retried_attempt_ends_as_abandoned() {
     fn partial_then_retried_stream() -> Vec<Chunk> {
         vec![
             start_as(1, "attempt-1"),
+            Chunk::BlockStart {
+                block_index: 0,
+                r#type: model_access_contracts::inference::ContentBlockType::Text,
+            },
             Chunk::TextDelta {
                 block_index: 0,
                 text: "partial".into(),
@@ -394,6 +419,10 @@ async fn a_failed_attempt_ends_as_failed() {
     fn failed_after_a_block() -> Vec<Chunk> {
         vec![
             start(1),
+            Chunk::BlockStart {
+                block_index: 0,
+                r#type: model_access_contracts::inference::ContentBlockType::Text,
+            },
             Chunk::BlockCompleted {
                 block_index: 0,
                 block: ContentBlock::Text {
@@ -746,6 +775,7 @@ fn stream_without_block_start() -> Vec<Chunk> {
 
 /// 没有响应开始标记时也要有一个非空的消息标识，且同一次回复的所有内容块共用：空标识会让
 /// 写回会话的每个内容块各自被编号成一条消息，客户端按回复归属时就只剩第一块。
+/// 块开始分片也不发时，空状态不再补发：每个块只有完成事件，起止时间相同。
 #[tokio::test]
 async fn blocks_without_a_start_marker_share_one_message_id() {
     let (seen, report) = run_with(stream_without_block_start).await;
@@ -754,8 +784,8 @@ async fn blocks_without_a_start_marker_share_one_message_id() {
     assert_eq!(seen.started.len(), 1, "{:?}", seen.started);
     let message_id = &seen.started[0].0;
     assert!(!message_id.is_empty(), "{:?}", seen.started);
-    // 每个正文块各有一条开始状态和一条完成状态。
-    assert_eq!(seen.blocks.len(), 4, "{:?}", seen.blocks);
+    // 没有块开始分片：每个正文块只有一条完成状态。
+    assert_eq!(seen.blocks.len(), 2, "{:?}", seen.blocks);
     assert!(
         seen.blocks.iter().all(|block| &block.0 == message_id),
         "{:?}",

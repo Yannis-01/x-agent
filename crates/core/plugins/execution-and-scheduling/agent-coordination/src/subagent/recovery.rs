@@ -94,10 +94,10 @@ use std::sync::Arc;
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::subagent::{
     BoxFuture, RecoveryAttempt, RecoveryCandidate, RecoveryCandidateErrorType,
-    RecoveryCandidateStatus, RecoveryPipelineResult, ResumeResult, SubagentMetadataStore,
-    SubagentStatus,
+    RecoveryCandidateStatus, RecoveryPipelineResult, ResumeResult, SubagentMessageResult,
+    SubagentMetadataStore, SubagentStatus,
 };
-use agent_runtime_contracts::execution_and_scheduling::{Prompt, RunAgentRequest};
+use agent_runtime_contracts::execution_and_scheduling::{Prompt, RunAgentReceipt, RunAgentRequest};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::session::SessionError;
 use context_management_contracts::session::service::SessionService;
@@ -107,7 +107,8 @@ use crate::subagent::gating::DispatchGate;
 use crate::subagent::ledger_store::{LedgerStoreLayer, PROCESS_CRASHED, project_restart};
 use crate::subagent::outcome::{RUN_FAILED, START_FAILED, project_outcome};
 use crate::subagent::result::{
-    ALREADY_RUNNING_DETAIL, RESULT_MAX_CHARS, ResultLayer, SubagentResults, truncate_tail,
+    ALREADY_RUNNING_DETAIL, RESULT_MAX_CHARS, ResultLayer, SubagentResults, record_is_terminal,
+    truncate_tail,
 };
 use crate::subagent::run_options::agent_options;
 
@@ -120,7 +121,7 @@ const RESUME_PROMPT: &str = "Continue the interrupted task from where it stopped
 /// 没有摘要时的固定文案（设计里写“无输出”）。
 const NO_OUTPUT_SUMMARY: &str = "no output";
 
-/// 恢复层端口：续命、候选查询与批量恢复。
+/// 恢复层端口：续命、投递、候选查询与批量恢复。
 ///
 /// 对象安全（返回 [`BoxFuture`]）；实现是 [`RecoveryLayer`]。本 trait 不派发新子代理，也不
 /// 终止：它只在既有子代理身份上续跑。
@@ -145,6 +146,22 @@ pub trait SubagentRecovery: Send + Sync {
         agent_id: &'a AgentId,
         message: &'a str,
     ) -> BoxFuture<'a, Result<ResumeResult, AgentCoordinationError>>;
+
+    /// 给一个**已经收场**的子代理追加一条输入，受理即返回（不等待终态）。
+    ///
+    /// 与 [`SubagentRecovery::resume_stopped`] 的区别只有一处：续命是恢复链路的同步动作，要等
+    /// 这一轮跑完才返回终态；投递是主代理继续驱动子代理的异步动作，受理即返回，终态由后台监控
+    /// 台账或下一次查询结算。
+    ///
+    /// 前置条件、失败约定与状态影响与 [`SubagentRecovery::resume_stopped`] 完全一致（记录必须
+    /// 已经收场；任何失败都把记录结算回终态）。`Pending`/`Running` 的记录不属于这里——运行中的
+    /// 输入排队由协调器直接交给运行时。
+    fn deliver<'a>(
+        &'a self,
+        parent_session: &'a SessionId,
+        agent_id: &'a AgentId,
+        message: &'a str,
+    ) -> BoxFuture<'a, Result<SubagentMessageResult, AgentCoordinationError>>;
 
     /// 列出一个父会话下可以恢复的候选，按台账顺序（子代理标识）返回。
     ///
@@ -261,6 +278,105 @@ impl RecoveryLayer {
             );
         }
     }
+
+    /// 续命与投递共用的前半段：校验终态 → 占位 → 打开既有子会话 → 提交一轮输入。
+    ///
+    /// 返回这次运行的会话标识与受理回执；调用方决定要不要等终态——续命等到收场，投递只看受理。
+    ///
+    /// 只有已经收场的子代理能续命：运行中的应该走“收消息继续”，Pending 的还没开始。这一层
+    /// 检查给出精确原因；随后的 `begin_resume` 再做一次，并顺手占位。
+    ///
+    /// 收场的三种终态都放行：`Completed` 的记录是“继续一个跑完的子代理”（主代理投递消息走
+    /// 这条），`Failed`/`Terminated` 是“重试一次失败或被中断的运行”。三者都是同一子代理身份
+    /// 上的新一次运行，与恢复候选的过滤口径无关——候选只挑可自动重试的失败类型，投递不设这个
+    /// 限制。
+    ///
+    /// 任何一步失败都把记录结算回 `Failed` + `start_failed` 并原样返回错误，不会把它悬在
+    /// `Running` 上。
+    async fn open_and_submit(
+        &self,
+        parent_session: &SessionId,
+        agent_id: &AgentId,
+        message: &str,
+    ) -> Result<(SessionId, RunAgentReceipt), AgentCoordinationError> {
+        let results = self.results();
+        let record = match results.record(parent_session, agent_id).await {
+            Ok(record) => record,
+            // 内存与磁盘都没有这条记录：从未登记，或已被每会话 20 条上限淘汰。
+            Err(AgentCoordinationError::AgentNotFound { .. }) => {
+                return Err(AgentCoordinationError::SessionRecordMissing {
+                    agent_id: agent_id.to_string(),
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        // 运行中与 `begin_resume` 报同一个固定 `detail`：并发的第二次续命无论在哪一步被拒，
+        // 调用方拿到的都是“已经在跑”，而不是两个含义相近却互不相认的句子。
+        if !record_is_terminal(&record) {
+            return Err(if record.status == SubagentStatus::Running {
+                AgentCoordinationError::Internal {
+                    detail: ALREADY_RUNNING_DETAIL.to_owned(),
+                }
+            } else {
+                AgentCoordinationError::Internal {
+                    detail: format!(
+                        "agent {agent_id} is {:?} and cannot be resumed",
+                        record.status
+                    ),
+                }
+            });
+        }
+
+        // 占位：并发到达的第二次续命会在这里失败，而不是在同一身份上再开一条运行。
+        results.begin_resume(parent_session, agent_id).await?;
+
+        // 打开既有子会话：`session_id = agent_id` 是派发层的约定。
+        let session_id = SessionId::from(agent_id.as_str());
+        if let Err(error) = self.session.api.open_session(&session_id, None, None).await {
+            let error = match error {
+                // 记录还在但子会话没了：对调用方而言同样是“记录不可用”，不是全新代理。
+                SessionError::NotFound => AgentCoordinationError::SessionRecordMissing {
+                    agent_id: agent_id.to_string(),
+                },
+                other => crate::error::session_error(agent_id, other),
+            };
+            // 运行没有开始：结算成 `Failed` + `start_failed`，别把记录悬在 `Running` 上。
+            self.settle_failure(agent_id, START_FAILED).await;
+            return Err(error);
+        }
+
+        // 选项必须与首次派发逐字段一致：运行时对同一实例做整体比较，差一个字段就是
+        // `AgentOptionsConflict`，用户看到的是“续命失败”而不是配置漂移。
+        let mut request = RunAgentRequest::new(
+            session_id.clone(),
+            Prompt::text(message),
+            agent_options(&record.plan),
+        );
+        // 轮次预算按记录里的计划重建：续命是同一身份上的新一次 Run，预算不能因为恢复
+        // 而悄悄消失；跨重启读回的记录不保留这个字段（台账不落盘它），保持不额外限制。
+        request.limits.max_turns = record.plan.presenter.max_turns;
+        let receipt = match self.runtime.api.run_agent(request).await {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                self.settle_failure(agent_id, START_FAILED).await;
+                return Err(crate::error::agent_error(error));
+            }
+        };
+        // 受理之后立刻把新的提交标识写回台账：续命是同一身份上的新一次运行，旧的标识已经
+        // 属于上一次尝试，这里必须换成这一次的。写台账失败只记 WARN——运行已经受理，缺一个
+        // 编号不该让续命报错。
+        if let Err(error) = results
+            .attach_submission(agent_id, receipt.submission_id.as_str())
+            .await
+        {
+            tracing::warn!(
+                agent_id = %agent_id,
+                code = error.code(),
+                "the resumed submission could not be recorded in the dispatch ledger"
+            );
+        }
+        Ok((session_id, receipt))
+    }
 }
 
 impl SubagentRecovery for RecoveryLayer {
@@ -272,86 +388,9 @@ impl SubagentRecovery for RecoveryLayer {
         message: &'a str,
     ) -> BoxFuture<'a, Result<ResumeResult, AgentCoordinationError>> {
         Box::pin(async move {
-            let results = self.results();
-            let record = match results.record(parent_session, agent_id).await {
-                Ok(record) => record,
-                // 内存与磁盘都没有这条记录：从未登记，或已被每会话 20 条上限淘汰。
-                Err(AgentCoordinationError::AgentNotFound { .. }) => {
-                    return Err(AgentCoordinationError::SessionRecordMissing {
-                        agent_id: agent_id.to_string(),
-                    });
-                }
-                Err(error) => return Err(error),
-            };
-            // 只有已停止的子代理能续命：运行中的应该走“收消息继续”，Pending 的还没开始。
-            // 这一层检查给出精确原因；随后的 `begin_resume` 再做一次，并顺手占位。
-            //
-            // 运行中与 `begin_resume` 报同一个固定 `detail`：并发的第二次续命无论在哪一步被拒，
-            // 调用方拿到的都是“已经在跑”，而不是两个含义相近却互不相认的句子。
-            if !is_stopped(record.status) {
-                return Err(if record.status == SubagentStatus::Running {
-                    AgentCoordinationError::Internal {
-                        detail: ALREADY_RUNNING_DETAIL.to_owned(),
-                    }
-                } else {
-                    AgentCoordinationError::Internal {
-                        detail: format!(
-                            "agent {agent_id} is {:?} and cannot be resumed",
-                            record.status
-                        ),
-                    }
-                });
-            }
-
-            // 占位：并发到达的第二次续命会在这里失败，而不是在同一身份上再开一条运行。
-            results.begin_resume(parent_session, agent_id).await?;
-
-            // 打开既有子会话：`session_id = agent_id` 是派发层的约定。
-            let session_id = SessionId::from(agent_id.as_str());
-            if let Err(error) = self.session.api.open_session(&session_id, None, None).await {
-                let error = match error {
-                    // 记录还在但子会话没了：对调用方而言同样是“记录不可用”，不是全新代理。
-                    SessionError::NotFound => AgentCoordinationError::SessionRecordMissing {
-                        agent_id: agent_id.to_string(),
-                    },
-                    other => crate::error::session_error(agent_id, other),
-                };
-                // 运行没有开始：结算成 `Failed` + `start_failed`，别把记录悬在 `Running` 上。
-                self.settle_failure(agent_id, START_FAILED).await;
-                return Err(error);
-            }
-
-            // 选项必须与首次派发逐字段一致：运行时对同一实例做整体比较，差一个字段就是
-            // `AgentOptionsConflict`，用户看到的是“续命失败”而不是配置漂移。
-            let receipt = match self
-                .runtime
-                .api
-                .run_agent(RunAgentRequest::new(
-                    session_id.clone(),
-                    Prompt::text(message),
-                    agent_options(&record.plan),
-                ))
-                .await
-            {
-                Ok(receipt) => receipt,
-                Err(error) => {
-                    self.settle_failure(agent_id, START_FAILED).await;
-                    return Err(crate::error::agent_error(error));
-                }
-            };
-            // 受理之后立刻把新的提交标识写回台账：续命是同一身份上的新一次运行，旧的标识已经
-            // 属于上一次尝试，这里必须换成这一次的。写台账失败只记 WARN——运行已经受理，缺一个
-            // 编号不该让续命报错。
-            if let Err(error) = results
-                .attach_submission(agent_id, receipt.submission_id.as_str())
-                .await
-            {
-                tracing::warn!(
-                    agent_id = %agent_id,
-                    code = error.code(),
-                    "the resumed submission could not be recorded in the dispatch ledger"
-                );
-            }
+            let (session_id, receipt) = self
+                .open_and_submit(parent_session, agent_id, message)
+                .await?;
             let report = match self
                 .runtime
                 .api
@@ -370,6 +409,7 @@ impl SubagentRecovery for RecoveryLayer {
             //
             // 状态、摘要与分类都来自 [`project_outcome`]：后台监控台账用的是同一个投影，一次运行
             // 不会因为“谁在等它”而在台账上落地成两个不同的终态。
+            let results = self.results();
             let projection = project_outcome(&report.outcome);
             if let Err(error) = results.classify(agent_id, projection.error_type).await {
                 tracing::warn!(
@@ -396,6 +436,27 @@ impl SubagentRecovery for RecoveryLayer {
                 agent_id: agent_id.clone(),
                 submission_id: receipt.submission_id.as_str().to_owned(),
                 status,
+            })
+        })
+    }
+
+    /// 见 [`SubagentRecovery::deliver`]。
+    fn deliver<'a>(
+        &'a self,
+        parent_session: &'a SessionId,
+        agent_id: &'a AgentId,
+        message: &'a str,
+    ) -> BoxFuture<'a, Result<SubagentMessageResult, AgentCoordinationError>> {
+        Box::pin(async move {
+            // 投递只到“受理”为止：这一轮的终态由后台监控台账或下一次查询结算，工具调用不等它。
+            let (_session_id, receipt) = self
+                .open_and_submit(parent_session, agent_id, message)
+                .await?;
+            Ok(SubagentMessageResult {
+                agent_id: agent_id.clone(),
+                status: SubagentStatus::Running,
+                queued: false,
+                submission_id: receipt.submission_id.as_str().to_owned(),
             })
         })
     }
@@ -505,11 +566,6 @@ impl SubagentRecovery for RecoveryLayer {
             })
         })
     }
-}
-
-/// 记录状态是否“已停止”，也就是可续命。
-fn is_stopped(status: SubagentStatus) -> bool {
-    matches!(status, SubagentStatus::Failed | SubagentStatus::Terminated)
 }
 
 /// 台账里的 `error_type` → 恢复候选的失败类型；不在映射表里的值不构成候选。

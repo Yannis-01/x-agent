@@ -144,13 +144,20 @@ def resource_name(name):
         return False
     return (name in REQUIRED or bool(re.fullmatch(r"migrations/[0-9]{3}_[a-z0-9_]+\.sql", name))
             or name.startswith("proto/codeagent/v1/") and name.endswith(".proto")
-            or name.startswith("schemas/codeagent/v1/") and name.endswith(".schema.json"))
+            or name.startswith("schemas/codeagent/v1/") and name.endswith(".schema.json")
+            or name.startswith("resources/sidecar/") and name.endswith((".ts", ".js", ".mjs", ".json")))
 
 
 def validate_layout(names, target, *, tui=False, format_version=1):
     if tui:
-        if format_version != 1 or sorted(names) != sorted(tui_executable_names(target)):
-            raise ReleaseError("TUI archives require exactly the product entry and the independent TUI")
+        if len(names) != len(set(names)):
+            raise ReleaseError("unexpected, missing, duplicate, or unsafe release entries")
+        binaries = set(tui_executable_names(target))
+        files = set(names)
+        if format_version != 1 or not binaries <= files:
+            raise ReleaseError("TUI archives require the product entry and the independent TUI")
+        if any(name not in binaries and not resource_name(name) for name in files):
+            raise ReleaseError("unexpected entries in TUI archive")
         return
     binaries = executable_names(target, format_version=format_version)
     tools = executable_names(target, with_update_tools=True, format_version=format_version) - binaries

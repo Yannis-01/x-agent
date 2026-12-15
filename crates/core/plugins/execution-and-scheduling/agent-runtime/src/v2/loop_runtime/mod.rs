@@ -7,14 +7,16 @@ mod decision;
 mod engine;
 mod extensions;
 mod handle;
+mod llm;
 mod llm_request_invoke;
 pub(crate) mod log;
 mod phases;
-mod public_events;
+mod prompt_waterfall;
 mod reply_events_invoke;
 mod session_append_invoke;
 mod stop_state;
 mod tool_batch;
+mod turn;
 mod tool_execution_invoke;
 mod tool_runtime;
 
@@ -23,7 +25,8 @@ pub use agent_runtime_contracts::execution_and_scheduling::{
     Continuation, InputOrigin, LoopLimits, LoopPayload, LoopTurn, Phase, PhaseResult,
 };
 pub use agent_runtime_contracts::services::execution_and_scheduling::events::{
-    LoopContinuationWaterfall, LoopLifecycleWaterfall, LoopPhaseWaterfall, LoopStageEvent,
+    LoopContinuationWaterfall, LoopLifecycleWaterfall, LoopPhaseWaterfall, LoopPromptWaterfall,
+    LoopStageEvent,
 };
 pub use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopContinuationInput, LoopLifecycleHook, LoopLifecycleStage, LoopPhaseHook, LoopStage,
@@ -49,6 +52,7 @@ pub type DefaultLoopFactory = LoopEngine;
 fn allow_background(input: &LoopInput) -> bool {
     input
         .agent_context
+        .presenter
         .tool_policy
         .as_ref()
         .and_then(|policy| policy.allow_background)

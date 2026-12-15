@@ -172,6 +172,14 @@ impl CommandGroupBackend for TuiCommand {
 }
 
 impl TerminalClient {
+    /// Inherit only the selected file path, including an explicit empty selection.
+    pub fn set_flag_settings_path(&mut self, path: Option<&Path>) {
+        self.command.env(
+            "CODEAGENT3_FLAG_SETTINGS_PATH",
+            path.map(Path::as_os_str).unwrap_or_default(),
+        );
+    }
+
     /// Pass the authenticated listener to this child alone. The token never enters argv.
     pub fn connect(&mut self, address: std::net::SocketAddr, token: &str) -> io::Result<()> {
         self.command

@@ -4,7 +4,7 @@
 
 ## 1. 构建并使用隔离数据目录启动
 
-先运行 `cargo build --locked --config net.git-fetch-with-cli=true -p codeagent-core --bin codeagent`。SSH 凭据须能读取 AtomGit 契约仓。验证已有 Settings 时沿用原来的配置目录，使用新的 `--data-dir` 隔离会话和实例状态。执行管理写入测试前，将 `CODEAGENT3_CONFIG_DIR` 指到专用配置目录，避免修改日常配置。
+先运行 `cargo build --locked --config net.git-fetch-with-cli=true -p codeagent-core --bin codeagent`。SSH 凭据须能读取 GitCode 上的契约仓和 Cordis 仓。验证已有 Settings 时沿用原来的配置目录，使用新的 `--data-dir` 隔离会话和实例状态。执行管理写入测试前，将 `CODEAGENT3_CONFIG_DIR` 指到专用配置目录，避免修改日常配置。
 
 ```powershell
 $testRoot = Join-Path (Resolve-Path target).Path ('manual-model-' + [guid]::NewGuid().ToString('N'))
@@ -30,6 +30,7 @@ function Invoke-CoreModelTest {
 
 ```powershell
 $env:CODEAGENT3_CONFIG_DIR = Join-Path $testRoot 'config'
+$env:CODEAGENT3_SETTINGS_DIR = $env:CODEAGENT3_CONFIG_DIR
 New-Item -ItemType Directory -Path $env:CODEAGENT3_CONFIG_DIR | Out-Null
 $env:MODEL_SMOKE_KEY = Read-Host '输入验证网关的 API Key' -MaskInput
 ```
@@ -138,11 +139,12 @@ Receive-Job $stream -Keep
 
 ```powershell
 # 以下命令在 Core 仓库根目录执行。
-cargo test --offline --locked -p codeagent-plugin-session-management --test storage_migrations
+cargo test --offline --locked -p codeagent-plugin-session-management --test integration storage_migrations::
 cargo test --offline --locked -p codeagent-plugin-model-custom -p codeagent-plugin-model-providers -p codeagent-plugin-cac-llm
-cargo test --offline --locked -p core-bootstrap --lib --test model_catalog
-cargo test --offline --locked -p codeagent-core --test model_stream_signals -- --include-ignored
-cargo test --offline --locked -p codeagent-core --test rust_sdk
+cargo test --offline --locked -p core-bootstrap --lib
+cargo test --offline --locked -p core-bootstrap --test integration model_catalog::
+cargo test --offline --locked -p codeagent-core --test integration model_stream_signals:: -- --include-ignored
+cargo test --offline --locked -p codeagent-core --test integration rust_sdk::
 
 # 可选真实 Rust 流测试。文件须含可直读的 fixture 凭据。
 $env:CODEAGENT_TEST_MODEL_SETTINGS = "$env:USERPROFILE/.cac/settings.json"

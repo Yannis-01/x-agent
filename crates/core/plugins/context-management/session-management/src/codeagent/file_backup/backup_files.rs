@@ -167,6 +167,49 @@ pub fn changes_for(old: &str, new: &str) -> Changes {
     build_hunks(&lcs_ops(&old_lines, &new_lines))
 }
 
+/// 快照预览保留每行的结束符（区分 CRLF、LF 和末行无换行）。先剔除两端不必展示
+/// 的公共行，再沿用历史记录的 LCS 与 hunk 分组。超出预算时不把整文件误计为重写。
+pub(super) fn preview_changes(old: &str, new: &str, cells: &mut usize) -> Option<Changes> {
+    const MAX_LINES: usize = 32_768;
+    let lines = |s: &str| {
+        s.bytes()
+            .filter(|&byte| byte == b'\n')
+            .take(MAX_LINES + 1)
+            .count()
+    };
+    if lines(old) > MAX_LINES || lines(new) > MAX_LINES {
+        return None;
+    }
+    let before: Vec<_> = old.split_inclusive('\n').collect();
+    let after: Vec<_> = new.split_inclusive('\n').collect();
+    let common = before
+        .iter()
+        .zip(&after)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let start = common.saturating_sub(HUNK_CONTEXT_LINES);
+    let suffix = before[common..]
+        .iter()
+        .rev()
+        .zip(after[common..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count()
+        .saturating_sub(HUNK_CONTEXT_LINES);
+    let left = &before[start..before.len() - suffix];
+    let right = &after[start..after.len() - suffix];
+    let cost = (left.len() + 1).saturating_mul(right.len() + 1);
+    if cost > DIFF_CELL_LIMIT || cost > *cells {
+        return None;
+    }
+    *cells -= cost;
+    let mut changes = build_hunks(&lcs_ops(left, right));
+    for hunk in &mut changes.hunks {
+        hunk.old_start += to_u32(start);
+        hunk.new_start += to_u32(start);
+    }
+    Some(changes)
+}
+
 /// 编辑脚本的一步。
 enum Op<'a> {
     /// 两边都有的一行（保留上下文）。

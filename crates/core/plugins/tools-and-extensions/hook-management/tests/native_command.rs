@@ -384,6 +384,120 @@ async fn session_environment_file_is_returned_without_evaluating_it_in_the_kerne
     );
     fiber.dispose().await.unwrap();
 }
+/// Reads the session environment through the `tool.environment` event, as the
+/// tool runtime does before a tool starts a process.
+async fn contributed_environment(runtime: &Runtime, session: &str) -> BTreeMap<String, String> {
+    let collected = runtime
+        .context()
+        .with_event_routing(cordis_plugin_sdk::EventRouting::Broadcast)
+        .events()
+        .dispatch::<tool_execution_contracts::ToolEnvironmentEvent>(
+            cordis_plugin_sdk::DispatchMode::Waterfall,
+            tool_execution_contracts::ToolEnvironmentRequest::new(
+                Arc::new(policy_input(session)),
+                tool_execution_contracts::ToolEnvironmentContribution::new(),
+            ),
+        )
+        .unwrap()
+        .waterfall(|_| async { Ok(tool_execution_contracts::ToolEnvironmentContribution::new()) })
+        .await
+        .unwrap();
+    let mut entries = BTreeMap::new();
+    for (name, value) in collected.entries() {
+        if let Some(value) = value.as_ref() {
+            entries.insert(name.clone(), value.clone());
+        }
+    }
+    entries
+}
+
+/// The call a contribution is collected for. The session is all the hook
+/// contributor reads from it.
+fn policy_input(session: &str) -> tool_execution_contracts::ToolPolicyInput {
+    let mut request = core_contracts::CallContext::new(
+        "request".into(),
+        "trace".into(),
+        std::time::Instant::now() + Duration::from_secs(3),
+        "subject".into(),
+    );
+    request.session_id = Some(session.into());
+    let authority = tool_execution_contracts::ToolAuthority::new();
+    let caller = authority
+        .caller("agent".into(), session.into(), vec![])
+        .unwrap();
+    let name = tool_execution_contracts::ToolName::new("Bash").unwrap();
+    let registration =
+        tool_execution_contracts::ToolRegistration::new(authority.root_scope(), name.clone(), 1);
+    tool_execution_contracts::ToolPolicyInput::new(
+        Arc::new(tool_execution_contracts::ToolCall {
+            call_id: "call".into(),
+            name,
+            arguments: json!({}),
+        }),
+        caller.reference(),
+        Arc::new(tool_execution_contracts::ToolInvocationRegistration::new(
+            registration.reference(),
+            tool_execution_contracts::ToolSourceId::new("fixture").unwrap(),
+        )),
+        Arc::new(json!({})),
+        tool_execution_contracts::ToolCancellationView::new(request.cancellation_token.clone()),
+        tool_execution_contracts::ToolCallOrigin::from_context(&request),
+    )
+}
+
+#[tokio::test]
+async fn session_environment_is_contributed_to_tool_calls_without_being_evaluated() {
+    #[cfg(windows)]
+    let session_start = r#"[IO.File]::WriteAllText($env:CODEAGENT3_ENV_FILE,"export FROM_SCRIPT=ready`nREFERENCED=`$HOME`nrun_command=`$(whoami)"); '{}'"#;
+    #[cfg(unix)]
+    let session_start = r#"printf 'export FROM_SCRIPT=ready\nREFERENCED=$HOME\nrun_command=$(whoami)' > "$CODEAGENT3_ENV_FILE"; printf '{}'"#;
+    #[cfg(windows)]
+    let setup = r#"@{hookSpecificOutput=@{hookEventName='Setup';env_delta=@{FROM_DELTA='delta'}}}|ConvertTo-Json -Depth 4 -Compress"#;
+    #[cfg(unix)]
+    let setup = r#"printf '{"hookSpecificOutput":{"hookEventName":"Setup","env_delta":{"FROM_DELTA":"delta"}}}'"#;
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let _executor = mount_executor(&runtime).await;
+    let ctx = runtime.context();
+    let fiber = ctx
+        .plugin(
+            CodeAgentHooksPlugin,
+            CodeAgentHooksConfig::native(
+                Arc::new(Services),
+                vec![
+                    registration("Setup", command(setup)),
+                    registration("SessionStart", command(session_start)),
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+    let service = ctx.service_snapshot::<CodeAgentHooksService>().unwrap();
+    service
+        .0
+        .execute(request("Setup", Duration::from_secs(10)))
+        .await
+        .unwrap();
+    service
+        .0
+        .execute(request("SessionStart", Duration::from_secs(10)))
+        .await
+        .unwrap();
+    assert_eq!(
+        contributed_environment(&runtime, "native-test").await,
+        BTreeMap::from([
+            ("FROM_DELTA".to_owned(), "delta".to_owned()),
+            ("FROM_SCRIPT".to_owned(), "ready".to_owned()),
+        ])
+    );
+    assert!(
+        contributed_environment(&runtime, "another-session")
+            .await
+            .is_empty(),
+        "one session's environment is not contributed to another"
+    );
+    fiber.dispose().await.unwrap();
+}
+
 #[tokio::test]
 async fn plugin_path_expansion_is_scoped_and_preserves_spaces() {
     let dir = tempfile::Builder::new()

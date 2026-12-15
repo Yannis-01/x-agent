@@ -8,10 +8,12 @@
 //! `question.reject` operations.
 
 mod descriptor;
+mod http;
 mod plugin;
 mod question;
 
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
+pub use http::HTTP_ROUTES;
 pub use plugin::{
     AskUserQuestionConfig, AskUserQuestionService, AskUserQuestionToolPlugin, Factory,
 };

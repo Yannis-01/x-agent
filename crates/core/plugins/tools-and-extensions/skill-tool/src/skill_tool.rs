@@ -12,11 +12,14 @@
 //!
 //! This module is Cordis-free so the tool can be unit-tested directly.
 
+use cordis_plugin_sdk::sdk::PropertyContextExt;
+use permission_contracts::ApplyRunPermissionRules;
 use serde_json::{Value, json};
 use skill_command_contracts::{
     Caller, CommandCatalogService, ExtensionError, SkillCatalogService, SlashCommandOrigin,
     SlashCommandRegistryService,
 };
+use std::sync::Arc;
 use tool_execution_contracts::{ToolExecutionMode, ToolName, ToolRuntimeError};
 
 use crate::search::{Document, SKILL_SEARCH_TOOL_NAME};
@@ -136,8 +139,13 @@ fn owner_of(sources: &Sources, name: &str) -> Owner {
 /// `user-only` state, for example.
 ///
 /// The Skill tool is called from the model's turn and has no working directory of
-/// its own, so the catalogues look in the process working directory.
-fn resolve(sources: &Sources, name: &str) -> Result<String, ExtensionError> {
+/// its own, so the catalogues look in the process working directory. The hooks in
+/// the frontmatter are registered on `session_id` when it is known.
+fn resolve(
+    sources: &Sources,
+    name: &str,
+    session_id: Option<&str>,
+) -> Result<Loaded, ExtensionError> {
     let not_found = || Err(ExtensionError::NotFound(name.to_owned()));
     match owner_of(sources, name) {
         // The name is a command's: only the command catalogue may answer, and
@@ -146,35 +154,37 @@ fn resolve(sources: &Sources, name: &str) -> Result<String, ExtensionError> {
         // command is deleted, while the listing still shows the command.
         Owner::Command => match &sources.commands {
             Some(commands) => commands
-                .load_for(name, Caller::Model, None)
-                .map(|definition| definition.content),
+                .load_for_session(name, Caller::Model, None, session_id)
+                .map(IntoLoaded::into_loaded),
             None => not_found(),
         },
         // The name is a skill's, for the same reason.
         Owner::Skill => match &sources.skills {
             Some(skills) => skills
-                .load_for(name, Caller::Model, None)
-                .map(|definition| definition.content),
+                .load_for_session(name, Caller::Model, None, session_id)
+                .map(IntoLoaded::into_loaded),
             None => not_found(),
         },
         // No side is known to own the name: the catalogues decide, with the
         // command catalogue first and a fallback to the skill catalogue only
         // on an explicit "not found". Any other failure is returned as is.
         Owner::Unassigned => match &sources.commands {
-            Some(commands) => match commands.load_for(name, Caller::Model, None) {
-                Ok(definition) => Ok(definition.content),
-                Err(ExtensionError::NotFound(_)) => match &sources.skills {
-                    Some(skills) => skills
-                        .load_for(name, Caller::Model, None)
-                        .map(|definition| definition.content),
-                    None => not_found(),
-                },
-                Err(error) => Err(error),
-            },
+            Some(commands) => {
+                match commands.load_for_session(name, Caller::Model, None, session_id) {
+                    Ok(definition) => Ok(IntoLoaded::into_loaded(definition)),
+                    Err(ExtensionError::NotFound(_)) => match &sources.skills {
+                        Some(skills) => skills
+                            .load_for_session(name, Caller::Model, None, session_id)
+                            .map(IntoLoaded::into_loaded),
+                        None => not_found(),
+                    },
+                    Err(error) => Err(error),
+                }
+            }
             None => match &sources.skills {
                 Some(skills) => skills
-                    .load_for(name, Caller::Model, None)
-                    .map(|definition| definition.content),
+                    .load_for_session(name, Caller::Model, None, session_id)
+                    .map(IntoLoaded::into_loaded),
                 None => not_found(),
             },
         },
@@ -206,16 +216,91 @@ fn to_runtime_error(error: ExtensionError) -> ToolRuntimeError {
     }
 }
 
+/// A loaded asset as the tool hands it back: the body, the shell its inline
+/// commands run in, and the directory they run from.
+pub struct Loaded {
+    /// The body of the skill or command.
+    pub content: String,
+    /// The shell the frontmatter asks for; bash when it does not say.
+    pub shell: codeagent_extension_assets::Shell,
+    /// The directory of the asset. Relative paths in it are resolved from here.
+    pub directory: std::path::PathBuf,
+    /// The tools the asset withholds from the model while it is followed.
+    pub disallowed_tools: Vec<String>,
+    /// The tools the asset lets run without asking while it is followed.
+    pub allowed_tools: Vec<String>,
+}
+
+/// Both catalogues hand back a definition; this is the part the tool uses.
+trait IntoLoaded {
+    fn into_loaded(self) -> Loaded;
+}
+
+impl IntoLoaded for skill_command_contracts::SkillDefinition {
+    fn into_loaded(self) -> Loaded {
+        Loaded {
+            shell: self
+                .summary
+                .fields
+                .policy
+                .shell
+                .unwrap_or(codeagent_extension_assets::Shell::Bash),
+            content: self.content,
+            directory: self.directory,
+            disallowed_tools: self.summary.fields.policy.disallowed_tools,
+            allowed_tools: self.summary.fields.policy.allowed_tools,
+        }
+    }
+}
+
+impl IntoLoaded for skill_command_contracts::CommandDefinition {
+    fn into_loaded(self) -> Loaded {
+        Loaded {
+            shell: self
+                .summary
+                .fields
+                .policy
+                .shell
+                .unwrap_or(codeagent_extension_assets::Shell::Bash),
+            content: self.content,
+            directory: self.directory,
+            disallowed_tools: self.summary.fields.policy.disallowed_tools,
+            allowed_tools: self.summary.fields.policy.allowed_tools,
+        }
+    }
+}
+
 /// Everything the executor needs, captured by the registration.
 #[derive(Clone)]
 pub struct SkillTool {
     sources: Sources,
+    /// Runs the inline commands of a loaded asset. Without it the body is
+    /// returned as it is written.
+    inline: Option<Arc<skill_command_contracts::InlineShell>>,
+    /// 查找运行级规则服务的上下文；权限插件未挂载时技能声明的规则不生效。
+    context: Option<cordis_plugin_sdk::Context>,
 }
 
 impl SkillTool {
     /// Creates the tool over the given skill and command sources.
     pub fn new(sources: Sources) -> Self {
-        Self { sources }
+        Self {
+            sources,
+            inline: None,
+            context: None,
+        }
+    }
+
+    /// 查找运行级规则服务；不调用时技能的 `allowed-tools` 不生效。
+    pub fn with_run_rules(mut self, context: Option<cordis_plugin_sdk::Context>) -> Self {
+        self.context = context;
+        self
+    }
+
+    /// Run the inline commands of a loaded asset before its body reaches the model.
+    pub fn with_inline(mut self, inline: skill_command_contracts::InlineShell) -> Self {
+        self.inline = Some(Arc::new(inline));
+        self
     }
 
     /// `(name, description, input_schema)` for `ToolDefinition::new`.
@@ -233,8 +318,27 @@ impl SkillTool {
     }
 
     /// Run one call. The body is returned as text so the model reads it as
-    /// instructions to follow.
-    pub fn execute(&self, arguments: &Value) -> Result<String, ToolRuntimeError> {
+    /// instructions to follow. The hooks in the frontmatter of the loaded asset
+    /// are registered on `session_id`; they are skipped when it is `None`.
+    pub fn execute(
+        &self,
+        arguments: &Value,
+        session_id: Option<&str>,
+    ) -> Result<String, ToolRuntimeError> {
+        self.load(arguments, session_id)
+            .map(|loaded| loaded.content)
+    }
+
+    /// Run one call and hand back the loaded asset, before its inline commands
+    /// run. [`Self::execute`] is this method followed by keeping only the body.
+    ///
+    /// Loading registers the tools the asset withholds (`disallowed-tools`) for
+    /// the rest of the run that is following it, when `session_id` is given.
+    pub fn load(
+        &self,
+        arguments: &Value,
+        session_id: Option<&str>,
+    ) -> Result<Loaded, ToolRuntimeError> {
         let name = arguments
             .get("name")
             .and_then(Value::as_str)
@@ -244,17 +348,112 @@ impl SkillTool {
                 name: ToolName::new(SKILL_TOOL_NAME).expect("SKILL_TOOL_NAME is a valid tool name"),
                 detail: "argument `name` must be a non-empty string".to_owned(),
             })?;
-        match resolve(&self.sources, name) {
-            Ok(body) => {
+        match resolve(&self.sources, name, session_id) {
+            Ok(loaded) => {
+                // The tools the asset withholds from the model are removed from the
+                // remaining model requests of the run that is following it.
+                if let Some(session_id) = session_id {
+                    skill_command_contracts::tool_policy::restrict(
+                        session_id,
+                        skill_command_contracts::tool_policy::Scope::CurrentRun,
+                        &loaded.disallowed_tools,
+                    );
+                }
                 // 记下这次使用：模型加载了这个技能或命令。一分钟内重复加载只记一次。
                 codeagent_extension_assets::usage::record_usage(name);
-                // TODO(其他模块)：技能的 `allowed-tools`、`disallowed-tools`、`hooks` 等
-                // 字段在模型加载技能后应当生效，等权限和钩子模块提供作用域规则与临时
-                // 注册的能力后在这里应用。
-                Ok(body)
+                // TODO(其他模块)：技能的 `model`、`effort`、`context`、`agent` 等字段在模型
+                // 加载技能后应当生效，等对话运行时和子代理模块提供对应的能力后在这里应用。
+                // `allowed-tools` 和 `disallowed-tools` 已经生效，见 [`Self::load`] 和
+                // [`Self::register_run_rules`]。
+                // 文件头里的 `hooks` 已经生效：它随加载登记到了会话上。正文里的
+                // 内联命令由插件的执行入口在 `expand` 里执行。
+                Ok(loaded)
             }
             Err(error) => Err(to_runtime_error(error)),
         }
+    }
+}
+
+impl SkillTool {
+    /// 把加载的资产声明的工具规则登记到这次运行上。
+    ///
+    /// `allowed-tools` 登记为允许规则：列出的工具在这次运行里免确认。`disallowed-tools`
+    /// 里带有参数条件的写法登记为拒绝规则；只有工具名的写法已经由工具清单剔除处理，
+    /// 不重复登记。权限插件没有挂载时什么都不做。
+    pub async fn register_run_rules(
+        &self,
+        loaded: &Loaded,
+        session_id: Option<&str>,
+        run_id: Option<&str>,
+    ) {
+        let (Some(context), Some(session_id), Some(run_id)) = (&self.context, session_id, run_id)
+        else {
+            return;
+        };
+        let (allow, deny) = skill_command_contracts::tool_policy::permission_rules(
+            &loaded.allowed_tools,
+            &loaded.disallowed_tools,
+        );
+        let rules = permission_contracts::RunPermissionRules {
+            session: session_id.to_owned(),
+            run: run_id.to_owned(),
+            allow,
+            deny,
+        };
+        if rules.allow.is_empty() && rules.deny.is_empty() {
+            return;
+        }
+        let count = rules.allow.len() + rules.deny.len();
+        // The permission plugin publishes its service in its own scope. A plain
+        // `get` does not find it there, so look the service up among the
+        // published ones, the way the hook and shell services are looked up.
+        let Some(service) = context
+            .reflect()
+            .get::<permission_contracts::RunPermissionRulesService>(
+                cordis_plugin_sdk::ServiceVisibility::Published,
+            )
+            .ok()
+            .flatten()
+        else {
+            tracing::warn!(
+                rules = count,
+                "the permission plugin is not mounted; the tool rules of the asset were not registered"
+            );
+            return;
+        };
+        match service.apply_run_permission_rules(rules).await {
+            Ok(receipt) if receipt.skipped == 0 => {}
+            Ok(receipt) => tracing::warn!(
+                rules = count,
+                applied = receipt.applied,
+                skipped = receipt.skipped,
+                "some tool rules of the asset are written incorrectly and were skipped"
+            ),
+            Err(error) => tracing::warn!(
+                rules = count,
+                error = ?error,
+                "the tool rules of the asset could not be registered"
+            ),
+        }
+    }
+
+    /// Run the inline commands of a loaded asset and return its body with
+    /// their output in place of the commands. Without an executor, or when
+    /// the body has no inline command, the body is returned unchanged.
+    pub async fn expand(
+        &self,
+        loaded: Loaded,
+        session_id: Option<&str>,
+    ) -> Result<String, ToolRuntimeError> {
+        let Some(inline) = &self.inline else {
+            return Ok(loaded.content);
+        };
+        inline
+            .expand(&loaded.content, loaded.shell, &loaded.directory, session_id)
+            .await
+            .map_err(|error| ToolRuntimeError::Execution {
+                detail: error.to_string(),
+            })
     }
 }
 
@@ -316,7 +515,8 @@ impl SkillSearchTool {
             }
         }
         if let Some(skills) = &self.sources.skills {
-            for skill in skills.list().unwrap_or_default() {
+            // A conditional skill that is not activated yet is not searchable.
+            for skill in skills.list_available().unwrap_or_default() {
                 if !skill.invocable_by_model() {
                     continue;
                 }

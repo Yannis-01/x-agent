@@ -7,13 +7,16 @@
 mod support;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::ports::{TaskKind, TaskTerminalStatus};
 use agent_coordination_contracts::subagent::{
-    DispatchResult, ResultOwner, Subagent, SubagentForm, SubagentStatus,
+    DispatchResult, IsolationMode, ResultOwner, Subagent, SubagentForm, SubagentMetadataLocation,
+    SubagentStatus,
 };
+use agent_runtime_contracts::execution_and_scheduling::AgentPresenter;
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentError, AgentKind, ErrorPhase, LoopError, LoopErrorReason, LoopOutcome, NotProcessedReason,
 };
@@ -23,10 +26,11 @@ use core_contracts::{AgentId, SessionId};
 use subagent_management_contracts::{
     AgentConfig, AgentDefinition, AgentPermissionMode, AgentSource,
 };
+use support::harness::FixedParentMode;
 
 use codeagent_plugin_agent_coordination::subagent::definition::ResolvedDefinition;
 use codeagent_plugin_agent_coordination::subagent::result::SubagentResults;
-use support::fake_services::{FakeTaskRuntime, default_usage};
+use support::fake_services::{FakeTaskRuntime, FakeWorkspace, default_usage};
 use support::harness::{
     Harness, background_input, caller, inherit_input, input, input_for, silent_input,
 };
@@ -36,11 +40,15 @@ fn resolved_with_permission(mode: Option<&str>) -> ResolvedDefinition {
     ResolvedDefinition {
         definition_name: "reviewer".to_owned(),
         system_prompt: "You review changes.".to_owned(),
-        tool_policy: None,
-        model: None,
-        permission_mode: mode.map(str::to_owned),
+        presenter: AgentPresenter {
+            tool_policy: None,
+            model: None,
+            permission_mode: mode.map(str::to_owned),
+            max_turns: None,
+
+            ..AgentPresenter::default()
+        },
         isolation: None,
-        max_turns: None,
         background: false,
     }
 }
@@ -126,9 +134,12 @@ async fn a_sync_dispatch_runs_one_session_and_projects_the_report() {
         "the requested agent type is carried as-is"
     );
     assert_eq!(sent.agent_options.system_prompt, plan.system_prompt);
-    assert_eq!(sent.agent_options.tool_policy, plan.tool_policy);
+    assert_eq!(
+        sent.agent_options.presenter.tool_policy,
+        plan.presenter.tool_policy
+    );
     // 模型在计划里已经是运行期形状，执行层只做克隆。
-    assert_eq!(sent.agent_options.model, plan.model);
+    assert_eq!(sent.agent_options.presenter.model, plan.presenter.model);
     assert_eq!(sent.agent_options.source, "subagent");
     assert_eq!(
         sent.agent_options.agent_kind,
@@ -137,6 +148,9 @@ async fn a_sync_dispatch_runs_one_session_and_projects_the_report() {
     );
     assert!(sent.agent_options.extras.is_empty());
     assert_eq!(sent.steer, None);
+    // 定义里的轮次上限随计划进入运行请求，由 Runtime 的 Loop 执行；`None` 表示不额外限制。
+    assert_eq!(plan.presenter.max_turns, Some(7));
+    assert_eq!(sent.limits.max_turns, Some(7));
 }
 
 #[tokio::test]
@@ -168,8 +182,8 @@ async fn a_second_dispatch_with_different_agent_options_is_an_options_conflict()
     );
     assert_ne!(changed.system_prompt, plan.system_prompt);
     assert_eq!(changed.definition_name, plan.definition_name);
-    assert_eq!(changed.model, plan.model);
-    assert_eq!(changed.tool_policy, plan.tool_policy);
+    assert_eq!(changed.presenter.model, plan.presenter.model);
+    assert_eq!(changed.presenter.tool_policy, plan.presenter.tool_policy);
     assert_eq!(changed.input, plan.input);
 
     let error = harness
@@ -359,6 +373,57 @@ async fn every_definition_permission_mode_survives_the_definition_layer() {
 }
 
 #[tokio::test]
+async fn an_undeclared_subagent_mode_inherits_the_parent_session_mode() {
+    // 定义未声明模式且调用方没有显式覆盖时，父会话当前模式是唯一的继承来源。
+    let definitions = vec![AgentDefinition {
+        name: "inherits-mode".to_owned(),
+        description: "Runs without a declared mode".to_owned(),
+        source: AgentSource::Project,
+        path: String::new(),
+        system_prompt: "You inherit permissions.".to_owned(),
+        config: AgentConfig::default(),
+    }];
+    let mut harness = Harness::with_definitions(definitions);
+    harness.parent_permission_mode = Some(Arc::new(FixedParentMode("bypassPermissions")));
+    let subagent = harness.coordinator();
+    subagent
+        .dispatch(input_for(Some("inherits-mode"), "one"), caller())
+        .await
+        .expect("the fake runtime completes the inherited-mode dispatch");
+    assert_eq!(
+        harness
+            .session
+            .created_sessions()
+            .last()
+            .and_then(|params| params.permission_mode),
+        Some(PermissionMode::BypassPermissions)
+    );
+}
+
+#[tokio::test]
+async fn a_declared_subagent_mode_wins_over_the_parent_session_mode() {
+    // 子代理定义声明模式时保持定义值，父会话模式不能悄悄放宽或收紧它。
+    let definitions = vec![definition_with_permission(
+        "default-mode",
+        AgentPermissionMode::Default,
+    )];
+    let harness = Harness::with_definitions(definitions);
+    let subagent = harness.coordinator();
+    subagent
+        .dispatch(input_for(Some("default-mode"), "one"), caller())
+        .await
+        .expect("the fake runtime completes the declared-mode dispatch");
+    assert_eq!(
+        harness
+            .session
+            .created_sessions()
+            .last()
+            .and_then(|params| params.permission_mode),
+        Some(PermissionMode::Default)
+    );
+}
+
+#[tokio::test]
 async fn an_unrequested_agent_type_falls_back_to_general_purpose_in_the_run_options() {
     let harness = Harness::new();
 
@@ -482,6 +547,8 @@ async fn background_registers_a_task_and_returns_without_waiting() {
         SessionId::from(plan.agent_id.as_str())
     );
     assert_eq!(requests[0].steer, None);
+    // 后台与同步同一口径：计划里的轮次上限写进本次 Run 的限额，交给 Runtime 的 Loop。
+    assert_eq!(requests[0].limits.max_turns, plan.presenter.max_turns);
     assert_eq!(requests[0].prompt.text, "say hi");
     // 来源仍是统一的子代理来源，形态由 agent_kind 区分，后台能力写在工具策略里。
     assert_eq!(requests[0].agent_options.source, "subagent");
@@ -492,6 +559,7 @@ async fn background_registers_a_task_and_returns_without_waiting() {
     assert_eq!(
         requests[0]
             .agent_options
+            .presenter
             .tool_policy
             .as_ref()
             .and_then(|policy| policy.allow_background),
@@ -741,6 +809,7 @@ async fn an_inherited_dispatch_runs_on_the_forked_session_in_the_background() {
                 at_anchor: None,
                 custom_title: None,
                 full: None,
+                disable_persistence: false,
             },
         )]
     );
@@ -760,11 +829,14 @@ async fn an_inherited_dispatch_runs_on_the_forked_session_in_the_background() {
     );
     assert_eq!(sent.agent_options.agent_name, plan.definition_name);
     assert_eq!(sent.prompt.text, "say hi");
+    // 继承型走后台的提交路径，轮次上限同样随 `limits` 交给 Runtime。
+    assert_eq!(sent.limits.max_turns, plan.presenter.max_turns);
     // 继承型 fork 有独立的派发形态，与后台形态区分开，同样关闭后台能力。
     assert_eq!(sent.agent_options.source, "subagent");
     assert_eq!(sent.agent_options.agent_kind, Some(AgentKind::InheritFork));
     assert_eq!(
         sent.agent_options
+            .presenter
             .tool_policy
             .as_ref()
             .and_then(|policy| policy.allow_background),
@@ -844,11 +916,15 @@ async fn a_silent_fork_runs_on_the_forked_session_without_persistent_traces() {
     };
     assert_eq!(silent.agent_id, AgentId::from("forked-session"));
 
-    // 分叉请求：clone 形态，子代理标识即分叉出来的会话标识。
+    // 分叉请求：clone 形态、不落盘；子代理标识即分叉出来的会话标识。
     let forks = harness.session.fork_calls();
     assert_eq!(forks.len(), 1);
     assert_eq!(forks[0].0, caller.session_id);
     assert!(forks[0].1.agent_id.is_some());
+    assert!(
+        forks[0].1.disable_persistence,
+        "a silent fork keeps its child session in memory"
+    );
 
     // 运行落在分叉出来的会话上，工具面关闭后台能力。
     let requests = harness.runtime.requests();
@@ -861,11 +937,14 @@ async fn a_silent_fork_runs_on_the_forked_session_without_persistent_traces() {
     assert_eq!(
         requests[0]
             .agent_options
+            .presenter
             .tool_policy
             .as_ref()
             .and_then(|policy| policy.allow_background),
         Some(false)
     );
+    // 静默 fork 也走同一条提交路径：定义里的 `maxTurns: 7` 不会被静默丢掉。
+    assert_eq!(requests[0].limits.max_turns, Some(7));
 
     // 持久化副作用一个都不发生：没有任务登记、没有 meta 文件、列表看不到。
     assert!(harness.tasks.registrations().is_empty());
@@ -930,5 +1009,144 @@ async fn a_silent_fork_can_be_terminated_through_the_same_entry() {
     assert_eq!(
         harness.runtime.aborts(),
         vec![SessionId::from("forked-session")]
+    );
+}
+
+/// 等隔离工作副本出现收尾记录；最多两秒，超时即判定用例失败而不是继续等。
+async fn released(workspace: &FakeWorkspace) -> Vec<SessionId> {
+    for _ in 0..200 {
+        let releases = workspace.releases();
+        if !releases.is_empty() {
+            return releases;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the isolation worktree was never released");
+}
+
+#[tokio::test]
+async fn a_sync_dispatch_with_isolation_provisions_and_releases_a_worktree() {
+    // 同步形态也真的隔离：子会话建好之后建副本，运行收场（这里是完成）后立刻收尾。
+    let workspace = FakeWorkspace::available();
+    let harness = Harness::with_workspace(false, FakeTaskRuntime::disabled(), workspace.clone());
+    let mut request = input("say hi");
+    request.isolation = Some(IsolationMode::Worktree);
+
+    harness
+        .dispatch_sync(request, caller())
+        .await
+        .expect("the fake runtime completes the run");
+    let plan = harness.last_plan().expect("a dispatch produces a plan");
+    let child = SessionId::from(plan.agent_id.as_str());
+
+    assert_eq!(
+        workspace.creations(),
+        vec![child.clone()],
+        "the worktree is created for the child session"
+    );
+    assert_eq!(
+        workspace.releases(),
+        vec![child.clone()],
+        "the sync form releases its worktree before returning"
+    );
+
+    // 元数据里的路径是这次运行的真实副本：同步结果没有工作区字段，父级按元数据查找。
+    let metadata = harness
+        .metadata()
+        .read_metadata(&SubagentMetadataLocation {
+            parent_session_id: plan.parent_session_id.clone(),
+            agent_id: plan.agent_id.clone(),
+        })
+        .await
+        .expect("the metadata is readable")
+        .expect("the sync dispatch persists the metadata");
+    assert!(
+        metadata.worktree_path.is_some(),
+        "the isolation path is recorded in the metadata"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_sync_run_still_releases_its_worktree() {
+    // 运行失败也要收尾：副本没有被交付，不能留在盘上无人认领。
+    let workspace = FakeWorkspace::available();
+    let harness = Harness::with_workspace(false, FakeTaskRuntime::disabled(), workspace.clone());
+    harness.runtime.script_run_outcome(
+        LoopOutcome::Failed,
+        Some(""),
+        vec![LoopError {
+            turn_id: None,
+            phase: ErrorPhase::ModelRequest,
+            reason: LoopErrorReason::HandlerFailed,
+            message: "the model request failed".to_owned(),
+            retryable: false,
+        }],
+        default_usage(),
+    );
+    let mut request = input("say hi");
+    request.isolation = Some(IsolationMode::Worktree);
+
+    harness
+        .dispatch_sync(request, caller())
+        .await
+        .expect_err("a failed run is not a success");
+    let plan = harness.last_plan().expect("a dispatch produces a plan");
+    assert_eq!(
+        workspace.releases(),
+        vec![SessionId::from(plan.agent_id.as_str())],
+        "the failed sync run still releases its worktree"
+    );
+}
+
+#[tokio::test]
+async fn a_background_dispatch_provisions_a_worktree_and_releases_it_on_settle() {
+    // 后台形态：受理即返回，副本的收尾交给后台监控台账，运行收场时才发生。
+    let workspace = FakeWorkspace::available();
+    let harness = Harness::with_workspace(true, FakeTaskRuntime::available(), workspace.clone());
+    let mut request = background_input();
+    request.isolation = Some(IsolationMode::Worktree);
+
+    harness
+        .dispatch_background(request, caller())
+        .await
+        .expect("the fake runtime accepts the background run");
+    let plan = harness.last_plan().expect("a dispatch produces a plan");
+    let child = SessionId::from(plan.agent_id.as_str());
+
+    assert_eq!(workspace.creations(), vec![child.clone()]);
+    assert_eq!(
+        released(&workspace).await,
+        vec![child],
+        "the background run releases its worktree once the run settles"
+    );
+    assert_eq!(
+        harness.tasks.finishes().len(),
+        1,
+        "the task is settled exactly once"
+    );
+}
+
+#[tokio::test]
+async fn a_background_isolation_creation_failure_stops_before_the_run_starts() {
+    // 建立副本失败：按派发失败报出，不提交运行、不登记任务。
+    let workspace = FakeWorkspace::available();
+    workspace.script_create_failure();
+    let harness = Harness::with_workspace(true, FakeTaskRuntime::available(), workspace);
+    let mut request = background_input();
+    request.isolation = Some(IsolationMode::Worktree);
+
+    let error = harness
+        .dispatch_background(request, caller())
+        .await
+        .expect_err("a failed worktree creation fails the dispatch");
+    assert!(matches!(error, AgentCoordinationError::Internal { .. }));
+    assert!(
+        harness.runtime.requests().is_empty(),
+        "no run is submitted without a worktree"
+    );
+    assert_eq!(
+        harness.tasks.register_attempts(),
+        0,
+        "no task is registered for a run that never started"
     );
 }

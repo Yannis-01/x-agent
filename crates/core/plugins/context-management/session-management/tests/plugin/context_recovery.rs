@@ -179,6 +179,7 @@ async fn a_closed_session_is_forgotten_by_the_context_and_restored_on_its_next_u
             None,
             support::model_ref("test-model"),
             QuerySource("main".into()),
+            None,
         )
         .await
         .unwrap();

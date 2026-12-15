@@ -1,0 +1,10 @@
+[package]
+name = "codeagent-stub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lightweight runnable CodeAgent fallback binary used when full Core/TUI binaries are not staged"
+
+[[bin]]
+name = "codeagent-stub"
+path = "src/main.rs"

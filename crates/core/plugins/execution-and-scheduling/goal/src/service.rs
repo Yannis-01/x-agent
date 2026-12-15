@@ -35,7 +35,8 @@ use agent_runtime_contracts::execution_and_scheduling::{
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::SessionId;
-use context_management_contracts::session::service::SessionMetaService;
+use context_management_contracts::session::service::{SessionMetaService, SessionService};
+use context_management_contracts::session::{AttachmentMessage, AttachmentMessageExt, Message};
 
 use crate::goal::accounting::{BudgetCheck, USAGE_WRITE_THRESHOLD, check_budget};
 use crate::goal::clock::{self, Clock};
@@ -89,6 +90,8 @@ pub struct GoalService {
     started_at_ms: u64,
     /// Agent Runtime 的服务句柄。为空时不能提交输入（[`SubmitError::Unavailable`]）。
     runtime: Option<Arc<AgentRuntimeService>>,
+    /// 会话消息服务。goal 的第一轮输入需要写入静音附件，为空时不能提交输入。
+    session: Option<Arc<SessionService>>,
     /// 目标写入成功之后调用的通知，用来发布目标更新事件。为空时不发布。
     ///
     /// 通知收到会话标识和写入之后的目标；清除时目标为 `None`。会话标识不能从目标上取：清除时
@@ -234,6 +237,10 @@ pub enum SubmitError {
     Cleared,
     /// Runtime 因为其他原因没有受理这条输入，例如会话不存在、运行时正在关闭、排队已满。
     Runtime(AgentError),
+    /// 会话消息服务不在位，goal 无法写入模型可见的上下文附件。
+    ContextUnavailable,
+    /// goal 上下文附件写入会话失败，运行没有启动。
+    ContextWrite,
 }
 
 /// 提交输入的类别：目标的第一次运行（设计 9.2.2 节）。
@@ -337,6 +344,7 @@ impl GoalService {
             clock,
             started_at_ms,
             runtime: None,
+            session: None,
             notifier: Mutex::new(None),
             sessions: Mutex::new(HashMap::new()),
         }
@@ -352,6 +360,12 @@ impl GoalService {
     /// 指定 Agent Runtime：[`GoalService::submit`] 向它提交输入。
     pub fn with_runtime(mut self, runtime: Arc<AgentRuntimeService>) -> Self {
         self.runtime = Some(runtime);
+        self
+    }
+
+    /// 指定会话消息服务：[`GoalService::submit`] 把 goal 上下文写成静音附件。
+    pub fn with_session(mut self, session: Arc<SessionService>) -> Self {
+        self.session = Some(session);
         self
     }
 
@@ -409,6 +423,9 @@ impl GoalService {
         let Some(runtime) = &self.runtime else {
             return Err(GoalError::Submit(SubmitError::Unavailable));
         };
+        let Some(message_service) = &self.session else {
+            return Err(GoalError::Submit(SubmitError::ContextUnavailable));
+        };
         // 目标刚刚写入成功，这里读不到它只可能是写入之后被清除了（例如用户从另一个入口清除
         // 了它）。读写本身没有失败，所以不返回存储错误，也不返回“没有目标”。
         let Some(goal) = self.load(session).await? else {
@@ -422,10 +439,12 @@ impl GoalService {
             .latest_evaluation
             .as_ref()
             .map(|evaluation| evaluation.reason.as_str());
-        let text = continuation_prompt(&goal, latest_reason);
+        let context = continuation_prompt(&goal, latest_reason);
+        self.append_goal_context(message_service, session, &context)
+            .await?;
         let mut request = RunAgentRequest::new(
             session.clone(),
-            Prompt::text(text),
+            Prompt::text(goal.objective.clone()),
             AgentOptions::new(AgentId::new(session.to_string()), "main"),
         );
         request.steer = Some(false);
@@ -439,6 +458,29 @@ impl GoalService {
                 AgentError::AgentOptionsConflict => GoalError::Submit(SubmitError::OptionsConflict),
                 other => GoalError::Submit(SubmitError::Runtime(other)),
             })
+    }
+
+    /// 把模型需要的 goal 上下文写成一条静音附件。
+    ///
+    /// 附件正文沿用续推模板：目标文本仍按不可信数据包装，用量与运行规则也保持不变。静音
+    /// 标记让它不广播消息事件；用户看到的第一条输入仍是自己的目标原文。
+    async fn append_goal_context(
+        &self,
+        message_service: &Arc<SessionService>,
+        session: &SessionId,
+        context: &str,
+    ) -> Result<(), GoalError> {
+        let attachment = AttachmentMessage::text(
+            crate::goal::attachments::GOAL_CONTEXT,
+            context,
+        )
+        .with_is_mute(true);
+        message_service
+            .api
+            .append_message(session, Message::Attachment(attachment), None)
+            .await
+            .map(|_| ())
+            .map_err(|_| GoalError::Submit(SubmitError::ContextWrite))
     }
 
     /// 当前时间（毫秒）。

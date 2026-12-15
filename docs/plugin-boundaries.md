@@ -10,7 +10,7 @@ SSE 事件总线的职责、发布确认和恢复协议见 [实现详设](sse-ev
 apps/server/                 # 薄进程入口、可执行文件集成测试
 crates/
   core/
-    bootstrap/                       # 选择实现、装配、HTTP 路由及关停
+    bootstrap/                       # 选择实现、装配、宿主自有路由及关停
       src/runtime.rs                 # 私有 Tokio 初始化、执行与退出支撑
     contracts/
       core-runtime-services/          # Core 专有的类型化 Service：HTTP 监听、edge/worker_host 端口与生命周期
@@ -19,9 +19,9 @@ crates/
     plugins/<L1>/<L2>/               # 每个已交付 L2 唯一一个 Plugin Crate
     plugins/session-controller/      # 面向宿主的编排插件直接位于 plugins/ 下，不占业务域
   compatibility/
-    external-wire/                  # 当前 Worker Protobuf 编译与传输类型
+    external-wire/                  # 当前 Worker Protobuf 编译与传输类型；边界契约 C-B 的通道分帧与编解码（boundary）
+    plugin-host-manager/            # 插件宿主单元的拉起、监督与空闲回收，单元请求的分发、patch 与标准事件面
     ecosystem-registry/             # 以下为待实现技术模块的说明，非空 Cargo crate
-    sidecar-manager/
     dsh-cordis-adapter/
     opencode-adapter/
     claude-code-adapter/
@@ -51,7 +51,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 
 业务插件归属下表中的一个 L1 业务域，目录为 `crates/core/plugins/<L1>/<L2>/`。协调多个业务域、直接面向宿主的编排插件不占业务域，直接放在 `crates/core/plugins/<L2>/`；这类位置由 `scripts/check_plugin_boundaries.py` 的 `ROOT_LEVEL_PLUGINS` 逐个登记，未登记的扁平目录仍被门禁拒绝。
 
-当前 Core 清单登记 59 个 L2 插件位置，其中 53 个有实现 crate，6 个预留 ID。技能、命令、斜杠命令、`Skill` 工具、扩展上下文和子代理定义由 `skill_management`、`command_management`、`slash_command`、`skill_tool`、`extension_context` 和 `subagent_management` 六个插件交付，MCP 客户端由 `mcp` 插件交付；目录型 Agent 插件的安装、市场与启停由 `plugin_management` 交付，它与管理签名 Worker/Wasm 包的 `extension_management` 是两类对象。插件实现随相应入口和配置装配。 `contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
+Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plugins.json) 为准。技能、命令、斜杠命令、`Skill` 工具、扩展上下文和子代理定义由 `skill_management`、`command_management`、`slash_command`、`skill_tool`、`extension_context` 和 `subagent_management` 六个插件交付，MCP 客户端由 `mcp` 插件交付；目录型 Agent 插件的安装、市场与启停由 `plugin_management` 交付，它与管理签名 Worker/Wasm 包的 `extension_management` 是两类对象。插件实现随相应入口和配置装配。 `contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
 
 产品 CLI 使用 `crates/common/cmdline-host` 和 `crates/common/cli-framework` 两个独立的 L0 插件。它们从各自的 `src/plugin.rs` 导出 Cordis 适配，复用 `crates/core/contracts/cmdline-contracts` 中的公共接口。CodeAgent 的版本和帮助由独立 L2 插件 `cli_flag_commands` 提供，`serve` 命令及其启动请求、Service 槽由独立 L2 插件 `cli_serve_commands` 提供，`plugin validate` 由独立 L2 插件 `cli_plugin_commands` 提供。
 `codeagent` 挂载 `cli_tui_commands` 作为交互入口。该插件转交原始交互参数，启动独立 CodeAgentTUI 进程并管理它的生命周期。
@@ -82,7 +82,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `tools-and-extensions` | `mcp` | `codeagent-plugin-mcp` | MVP，读取各作用域的 MCP 服务器配置，连接启用的服务器并把它们的工具登记到 Tool Runtime；发布 `codeagent.mcp`，提供连接管理与工具调用 |
 | `tools-and-extensions` | `plugin_management` | `codeagent-plugin-plugin-management` | MVP，管理以 `.cac-plugin/plugin.json` 为核心的目录型插件：解析插件与市场清单，维护安装记录和市场注册表，支持用户、项目、本地三个安装范围以及启用和禁用，把已启用插件携带的技能、命令和子代理提供给各自的目录、把它携带的 MCP 服务器登记到 `codeagent.mcp`，发布 `codeagent.plugin.management`；远程来源的市场、签名包和 Worker/Wasm 运行时不属于本插件 |
 | `tools-and-extensions` | `extension_management` | `codeagent-plugin-extension-management` | MVP |
-| `tools-and-extensions` | `ecosystem_compatibility` | `—` | 仅预留契约 |
+| `tools-and-extensions` | `ecosystem_compatibility` | `codeagent-plugin-ecosystem-compatibility` | MVP，把 CodeAgent 扩展脚本经 Node sidecar 接入 Core 事件，消费标准事件的 patch 与 decision；通用 sidecar 运行时在 `crates/compatibility/plugin-host-manager` |
 | `execution-and-scheduling` | `task_management` | `—` | 仅预留契约 |
 | `execution-and-scheduling` | `execution_plans` | `codeagent-plugin-execution-plans` | MVP，已交付 goal（目标闭环）能力：用户为会话设置目标后，模型被自动续推直到目标达成、暂停或预算用完；源码在 `crates/core/plugins/execution-and-scheduling/goal/`，作为该 crate 的一部分，计划功能尚未实现 |
 | `execution-and-scheduling` | `agent_coordination` | `—` | 仅预留契约 |
@@ -97,11 +97,21 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `interfaces-and-services` | `cli_serve_commands` | `codeagent-plugin-cli-serve-commands` | MVP |
 | `interfaces-and-services` | `cli_plugin_commands` | `codeagent-plugin-cli-plugin-commands` | MVP |
 | `interfaces-and-services` | `cli_headless_commands` | `codeagent-plugin-cli-headless-commands` | MVP |
+| `interfaces-and-services` | `cli_system_commands` | `codeagent-plugin-cli-system-commands` | MVP |
+| `interfaces-and-services` | `cli_mcp_commands` | `codeagent-plugin-cli-mcp-commands` | MVP |
+| `interfaces-and-services` | `cli_agent_commands` | `codeagent-plugin-cli-agent-commands` | MVP |
+| `interfaces-and-services` | `cli_skill_commands` | `codeagent-plugin-cli-skill-commands` | MVP |
+| `interfaces-and-services` | `cli_command_commands` | `codeagent-plugin-cli-command-commands` | MVP |
+| `interfaces-and-services` | `cli_session_commands` | `codeagent-plugin-cli-session-commands` | MVP |
+| `interfaces-and-services` | `cli_model_commands` | `codeagent-plugin-cli-model-commands` | MVP |
+| `interfaces-and-services` | `cli_update_commands` | `codeagent-plugin-cli-update-commands` | MVP |
 | `interfaces-and-services` | `cli_tui_commands` | `codeagent-plugin-cli-tui-commands` | MVP |
 | `agent-permissions-and-security` | `authorization_and_approval` | `codeagent-plugin-authorization-and-approval` | MVP，企业仓库拆分待办 |
 | `agent-permissions-and-security` | `security_checks` | `codeagent-plugin-security-checks` | MVP，企业仓库拆分待办 |
 | `agent-permissions-and-security` | `permission` | `codeagent-plugin-permission` | MVP |
 | `agent-permissions-and-security` | `permission_approval` | `codeagent-plugin-permission-approval` | MVP |
+| `agent-permissions-and-security` | `sandbox_orchestration` | `codeagent-plugin-sandbox-orchestration` | MVP，监听工具执行事件，按沙箱配置决定命令是否进沙箱，并把沙箱配置和会话目录范围整理成统一参数 |
+| `infrastructure` | `environment_management` | `codeagent-plugin-environment-management` | [环境变量注册、读取与分作用域写入](../crates/core/plugins/infrastructure/environment-management/README.md) |
 | `infrastructure` | `configuration_and_feature_flags` | `codeagent-plugin-configuration-and-feature-flags` | MVP |
 | `infrastructure` | `updates_and_operations` | `codeagent-plugin-updates-and-operations` | MVP |
 | `infrastructure` | `plugin_framework` | `codeagent-plugin-plugin-framework` | MVP |
@@ -111,13 +121,14 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `infrastructure` | `storage` | `codeagent-plugin-storage` | 通过 `StorageService` 提供 SQLite、JSONL 和普通文件基础操作 |
 | `infrastructure` | `workspace_management` | `codeagent-plugin-workspace-management` | 以会话主工作目录登记 Workspace，通过会话创建与删除事件及启动对账维护会话关联；`WorkspaceService` 是插件对外的标准协议，其中 `create_workspace`、`list_workspaces`、`get_workspace` 与 HTTP 契约 `workspaces.create/list/get` 共用入参和出参类型；`find_files` 对应契约 `find.files`，在指定目录、已登记的 Workspace 目录或宿主解析的请求工作目录下按文件名和相对路径检索，遍历遵守 `.gitignore` 并跳过隐藏文件和构建产物目录，结果按相关度排序后截断；挂载失败不阻断启动；工作目录信任按 Git 仓库根目录记录在 `~/.cac.json`，提供按目录的 `workspaces.trust.query`、`workspaces.trust.update`（公开）和按标识的 `workspaces.trust.get`、`workspaces.trust.set`（内部），查询返回 16 项项目级安全风险，设置信任不触发配置应用或 MCP 加载 |
 | `infrastructure` | `sandbox_isolation` | `codeagent-plugin-sandbox-isolation` | MVP |
+| `infrastructure` | `hypershell` | `codeagent-plugin-hypershell` | MVP，沙箱执行插件：选择本机的沙箱程序（HyperShell 或 WinRestrictedSandbox），把统一参数转换成该沙箱的格式并运行命令。它与 `sandbox_isolation` 无关：后者承载的是插件工作进程和 WASM 宿主 |
 | `infrastructure` | `runtime_diagnostics` | `codeagent-plugin-runtime-diagnostics` | MVP |
 | `infrastructure` | `debug_sessions` | `codeagent-plugin-debug-sessions` | MVP |
 | `infrastructure` | `identity_and_credentials` | `codeagent-plugin-identity-and-credentials` | MVP，企业仓库拆分待办 |
 | `infrastructure` | `kia_checks` | `—` | 仅预留契约 |
 | `observability` | `observability_service` | `codeagent-plugin-observability-service` | MVP |
 | `infrastructure` | `local_subprocess_executor` | `codeagent-plugin-local-subprocess-executor` | MVP |
-| —（根层） | `session_controller` | `codeagent-plugin-session-controller` | MVP，`prompt_async`、`abort` 与只读 `status`、`history`、`children` 五条会话控制路由；`children` 按会话服务枚举下级会话，经 `SubagentMetadataService`（agent-coordination 发布，按请求解析）判定子代理并取 `parentID`，经 `SessionMetaService` 取 `firstPrompt`，响应保持 `SessionArray` 契约；同一 crate 另有独立代次的 `session-prompt-history` 组件承载输入历史（`history.jsonl`） |
+| —（根层） | `session_controller` | `codeagent-plugin-session-controller` | MVP，`prompt_async`、`abort` 与只读 `status`、`history`、`children` 五条会话控制路由；`children` 按会话服务枚举下级会话，经 `SubagentMetadataService`（agent-coordination 发布，按请求解析）判定子代理并取 `parentID`，经 `SessionMetaService` 取 `firstPrompt`，响应保持 `SessionArray` 契约；同一 crate 另有独立代次的 `session-prompt-history` 组件承载输入历史（`history.jsonl`），以及仅在 `--inspector <port>` 时启动的回环 inspector 页面宿主和内部 network 页面（订阅模型请求前置 Waterfall 与 LLM 事件） |
 
 合并到同一 L2 的组件保留职责模块：会话包含 `sessions/turn_storage/storage`；Agent Runtime 包含 `agent_loop/application/effects/recovery`；后台任务包含 `background/scheduler`；SDK 接入包含 `edge/events/notifications/sse_event_bus`（SSE 事件总线：汇聚、per-session 积压、回放与两条事件流端点的流适配）；授权包含 `gateway/approval`；隔离包含 `executor/worker_host/wasm_host`。组件 Cordis 类型仍用于兼容现有装配，描述符和工厂统一归属父 L2，不再用多个 crate 冒充一个 L2。
 
@@ -169,8 +180,40 @@ flowchart TD
 
 操作错误与释放回执分开：`wait/terminate` 的成功证明范围已释放，错误只结算操作；已确认释放仍可返回原操作错误并归还槽位，不能把任意错误都解释为 Unknown。Windows 与真实 Linux 组件套件已验证这些行为；macOS 尚无真实运行证据。依赖 procfs 核验退出时，缺少 NSpid 等观测前提会拒绝确认并报告错误；不能据已验环境宣称所有内核和权限配置都已覆盖。此 provider 的定位是普通工具进程底座，不能替代沙箱隔离。
 
-bootstrap 提供内置 HTTP 路由和本地服务鉴权策略，并在宿主完成恢复后发布 SDK ready 消息。
-独立的 `http_server` 插件持有监听端口和当前代次的动态路由表，并为内置和动态路由统一装配请求观测、JSON 字符集、panic 错误响应、宿主访问策略及工作目录解析中间件。宿主提供鉴权策略并消费状态码和耗时，用于诊断和遥测。业务插件通过 `HttpRegistrar` 注册接口，Cordis 在业务插件退役时撤销对应路由。动态 WebSocket 路由使用 HTTP 插件导出的 `ManagedWebSocketUpgrade`，业务插件或 HTTP 服务退役时会取消并等待升级回调释放资源。普通停机会结束 SSE 订阅和动态 WebSocket 回调，并等待已接纳的普通 HTTP 写请求结束。
+### HTTP 接口归属
+
+HTTP 路由与处理器归所属插件，不归 bootstrap。插件把处理器放在自己的 `src/http/`，在 `apply` 中从 `HttpServerService` 取得 `HttpRegistrar`，用 `register` 或 `register_contract` 登记 handler：
+
+```rust
+registrar.register(ctx, Method::GET, "/api/v2/plugin", list_plugins)?;
+```
+
+提供 HTTP 接口的插件同时导出 `HTTP_ROUTES: &[DeclaredRoute]`，为未挂载时仍需对外保留的路由声明方法、路径、插件 ID 和不可用提示。宿主在组装路由前汇总这些声明并交给 `HttpServerService::declare_routes`；没有活动注册时，这些路由返回 503。声明只描述路由，不包含处理器：
+
+```rust
+pub const HTTP_ROUTES: &[DeclaredRoute] = &[
+    DeclaredRoute {
+        method: Method::GET,
+        path: "/api/v2/plugin",
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: "plugin management is not mounted",
+    },
+];
+```
+
+宿主访问中间件在请求到达插件 handler 前完成令牌校验和浏览器 CSRF 检查，并把鉴别结果以 `RequestPrincipal` 写入请求扩展。插件 handler 只读取该结果，例如 `Option<Extension<RequestPrincipal>>`，不再接触令牌；资源级授权由插件自己判断，例如只允许 `RequestPrincipal::Launcher` 的管理操作。未配置任何鉴权的服务把所有请求鉴别为启动器。
+
+独立的 `http_server` 插件持有监听端口和当前代次的动态路由表，为宿主路由和动态插件路由统一装配请求观测、JSON 字符集、panic 错误响应、宿主访问策略及工作目录解析中间件。宿主提供鉴权策略并消费状态码和耗时，用于诊断和遥测。Cordis 在业务插件退役时撤销对应路由。动态 WebSocket 路由使用 HTTP 插件导出的 `ManagedWebSocketUpgrade`，业务插件或 HTTP 服务退役时会取消并等待升级回调释放资源。普通停机会结束 SSE 订阅和动态 WebSocket 回调，并等待已接纳的普通 HTTP 写请求结束。
+
+`bootstrap` 仍保留尚未迁出的宿主路由，包括会话、Turn、审批、模型、凭据与运维接口；业务插件的路由与处理器应随插件交付，不再向组合根添加业务路由。`scripts/check_plugin_boundaries.py` 的 `bootstrap_scope_problems` 对此做棘轮检查：`bootstrap/src` 中的 `/api/` 字符串字面量、`bootstrap/src/lib.rs` 中的 `.route(` 调用，以及 `ServerState`、`LocalService` 的字段数量都不得超过既有基线。迁移完成后应下调基线，不能以提高基线的方式放行新增路由。
+
+把接口从 bootstrap 迁到插件时：
+
+1. 在插件 crate 的 `src/http/` 实现处理器和请求、响应转换，业务逻辑继续调用插件自己的服务或端口。
+2. 在插件 `apply` 中按 `HttpServerService` 是否可用取得 `HttpRegistrar` 并登记 handler；HTTP 服务缺席时只发布业务服务，登记失败则让激活失败。
+3. 在插件根导出 `HTTP_ROUTES`，为未挂载时仍需保留的路由声明 `DeclaredRoute`；宿主会汇总并登记为 503 fallback。
+4. 从 bootstrap 删除对应 handler、路由注册和 `/api/` 字面量；如果迁移的是内置契约，按 OpenAPI 导出规则移除原清单条目。
+5. 运行 `python -B scripts/check_plugin_boundaries.py`，确认路由指标没有增长；迁移完成后下调对应基线。
 
 插件可以按 `v2/assets/assets_from_oc_migrate.rs` 的格式定义 `SdkContract` 常量。声明以 `SdkContract::v1(id)` 或 `SdkContract::v2(id)` 指定版本。插件初始化时将它和 HTTP handler 一起注册。
 
@@ -210,7 +253,7 @@ SDK 先向 `GET /api/v2/sdk/operations/tickets.get` 取得 HTTP 方法和路径�
 
 ```sh
 cargo test --locked -p codeagent-plugin-configuration-and-feature-flags
-cargo test --locked -p codeagent-core --test feature_flags
+cargo test --locked -p codeagent-core --test integration feature_flags::
 ```
 
 SDK 自身的测试在独立仓的固定提交检出中执行 `cargo test --locked`。

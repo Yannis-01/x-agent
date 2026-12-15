@@ -10,7 +10,7 @@ use crate::persistence::{TurnLifecyclePlugin, TurnLifecycleService};
 use crate::{
     ServerState,
     notifications::{NotificationPlugin, NotificationService},
-    side_effects::{EffectLedgerPlugin, EffectLedgerService},
+    side_effects::EffectLedgerService,
     turn_runner::{TurnContextPlugin, TurnContextService},
     turns::{TurnAdmissionPlugin, TurnAdmissionService},
 };
@@ -18,20 +18,22 @@ use agent_coordination_contracts::AgentCoordinationService;
 use agent_runtime_contracts::services::AgentRuntimeService;
 use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
 use codeagent_plugin_configuration_and_feature_flags::{
-    FeatureFlagsPlugin, ProfilePlugin, ProfileService, PublishedProfile, ToolIsolationMode,
+    FeatureFlagsPlugin, ProfilePlugin, ProfileService, PublishedProfile,
     feature_flags::config_from_process,
 };
+use codeagent_plugin_environment_management::{EnvironmentManagementPlugin, EnvironmentProvider};
 use codeagent_plugin_extension_context::ExtensionContextPlugin;
 use codeagent_plugin_extension_management::{
-    HostCompatibility, PluginManagerPlugin, PluginManagerService,
+    HostCompatibility, PluginInventoryPlugin, PluginInventoryService, PluginInventorySource,
+    PluginManagerPlugin, PluginManagerService, TrustedKeyRing,
 };
 use codeagent_plugin_git::{GitPlugin, GitPluginConfig};
-use codeagent_plugin_mcp::{McpConfig, McpPlugin};
 use codeagent_plugin_memory_management::{MemoryService, SqliteMemoryPlugin};
 use codeagent_plugin_plugin_management::{PluginConfig, PluginManagementPlugin};
 use codeagent_plugin_sandbox_isolation::executor::{ExecutorPlugin, ExecutorService};
 use codeagent_plugin_sandbox_isolation::wasm_host::{WasiHostPlugin, WasiHostService, WasmLimits};
 use codeagent_plugin_sandbox_isolation::worker_host::{WorkerHostPlugin, WorkerHostService};
+use codeagent_plugin_session_management::codeagent::context_history_prune::PressureThresholds;
 use codeagent_plugin_session_management::codeagent::context_token_meter::ContextTokenMeter;
 use codeagent_plugin_session_management::codeagent::file_backup::FileBackupConfig;
 use codeagent_plugin_session_management::codeagent::session::config::SessionConfig;
@@ -43,10 +45,17 @@ use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlug
 use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_llm::CompactLlmPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_prepare::CompactPreparePlugin;
+use codeagent_plugin_session_management::plugin::codeagent::compact_range::{
+    CompactRangeConfig, CompactRangePlugin,
+};
 use codeagent_plugin_session_management::plugin::codeagent::compact_reactive::CompactReactivePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_btw::ContextBtwPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context_dtb::ContextDtbPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context_history_prune::ContextHistoryPrunePlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context_loopdetect::ContextLoopdetectPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context_persist::ContextPersistPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt_optimize::ContextPromptOptimizePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt_suggestion::ContextPromptSuggestionPlugin;
@@ -66,12 +75,14 @@ use codeagent_plugin_session_management::plugin::codeagent::session_media::{
 };
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_cwd::SessionMetaCwdPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_meta_gitbranch::SessionMetaGitBranchPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_tag::SessionMetaTagPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_title::SessionMetaTitlePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_revert::SessionRevertPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_statusline::SessionStatuslinePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::TranscriptJsonl;
 use codeagent_plugin_session_management::storage::SessionDeletionFence;
+use codeagent_plugin_session_management::turn_storage::EffectLedgerPlugin;
 use codeagent_plugin_session_management::turn_storage::SqliteTurnAdmissionService;
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
 use codeagent_plugin_skill_tool::{SkillToolConfig, SkillToolPlugin};
@@ -89,23 +100,24 @@ use codeagent_plugin_tool_task::{TaskToolConfig, TaskToolPlugin, TaskToolService
 use codeagent_plugin_tool_worktree::{WorktreeToolConfig, WorktreeToolPlugin, WorktreeToolService};
 use codeagent_plugin_workspace_management::{WorkspaceConfig, WorkspacePlugin, WorkspaceService};
 use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
+use context_management_contracts::context::context_dtb::DynamicTurnConfig;
 use context_management_contracts::context::service::{
-    ContextAttachmentsService, ContextBtwService, ContextPromptOptimizeService,
+    ContextAttachmentsService, ContextBtwService, ContextDtbService, ContextHistoryPruneService,
+    ContextLoopdetectService, ContextPersistService, ContextPromptOptimizeService,
     ContextPromptService, ContextPromptSuggestionService, ContextRecapService, ContextService,
     ContextTokenMeterService,
 };
 use context_management_contracts::session::service::{
     FileBackupService, SessionArchiveService, SessionHistoryService, SessionMediaService,
-    SessionMetaCwdService,
-    SessionMetaService, SessionMetaTagService, SessionMetaTitleService, SessionRevertService,
-    SessionService, SessionWorktreeService,
+    SessionMetaCwdService, SessionMetaService, SessionMetaTagService, SessionMetaTitleService,
+    SessionRevertService, SessionService, SessionWorktreeService,
 };
 use context_management_contracts::session_management::service::compact::{
-    CompactAutoService, CompactLlmService, CompactPrepareService, CompactReactiveService,
-    CompactService,
+    CompactAutoService, CompactLlmService, CompactPrepareService, CompactRangeService,
+    CompactReactiveService, CompactService,
 };
 use context_management_contracts::transcript::service::TranscriptService;
-use cordis_rs::{FiberState, Service};
+use cordis_rs::{DispatchError, FiberState, Service};
 use core_contracts::PluginId;
 use fs_contracts::services::FileSystemService;
 use git_contracts::GitService;
@@ -114,10 +126,12 @@ use plugin_management_contracts::PluginManagementService;
 use skill_command_contracts::{
     CommandCatalogService, SkillCatalogService, SlashCommandRegistryService,
 };
-use std::{io, path::Path, sync::Arc, time::Duration};
+use std::{collections::HashMap, io, path::Path, sync::Arc, time::Duration};
 use subagent_management_contracts::SubagentCatalogService;
 use task_jobs_contracts::{JobEvent, JobEventType};
 
+mod extension_sidecar;
+mod extension_sidecar_sdk;
 mod file_system;
 mod storage;
 mod tool_runtime;
@@ -180,28 +194,8 @@ async fn retire_skill_command(
     Ok(())
 }
 
-/// 由启动 Profile 的 sandbox 节构造 hypershell provider 配置。
-/// None = 未使能（off，或 preferred 未提供 binary）：走本地 provider。
-/// trusted 层已校验：required 必有绝对 binary；数值在界内。
-fn hypershell_binding(
-    profile: &codeagent_plugin_configuration_and_feature_flags::Profile,
-    cwd: &Path,
-) -> Option<codeagent_plugin_hypershell::HypershellConfig> {
-    let sandbox = &profile.sandbox;
-    if sandbox.tool_isolation == ToolIsolationMode::Off {
-        return None;
-    }
-    let binary = sandbox.binary.clone()?;
-    Some(codeagent_plugin_hypershell::HypershellConfig {
-        binary,
-        profile: sandbox.policy_profile.clone(),
-        policy_source: None,
-        workspace: cwd.to_path_buf(),
-        poll_timeout_ms: u64::from(sandbox.poll_timeout_ms),
-        max_in_flight: std::num::NonZeroUsize::new(sandbox.max_in_flight as usize)
-            .expect("validated by the profile layer"),
-        shutdown_grace: Duration::from_secs(sandbox.shutdown_grace_seconds),
-    })
+fn nonzero(value: usize) -> std::num::NonZeroUsize {
+    std::num::NonZeroUsize::new(value).expect("nonzero limit")
 }
 
 pub(super) async fn mount(
@@ -210,26 +204,37 @@ pub(super) async fn mount(
     profile: Option<PublishedProfile>,
     data_dir: &Path,
     _deletion_fence: SessionDeletionFence,
+    flag_settings_path: Option<&Path>,
     feature_flags: super::FeatureFlagStartup,
+    package_trust: Option<TrustedKeyRing>,
 ) -> io::Result<()> {
+    runtime
+        .mount_service::<_, EnvironmentProvider>(
+            EnvironmentManagementPlugin,
+            EnvironmentManagementPlugin::process_config(),
+        )
+        .await?;
     let tool_cwd = profile
         .as_ref()
         .and_then(|p| p.current().profile.fs.cwd.clone())
         .unwrap_or(std::env::current_dir()?);
-    // 沙箱使能判定：required/preferred 且 binary 已配置才走 hypershell provider；
-    // 未配置（preferred 无 binary）或 off 时维持本地 provider。
-    let hypershell = profile
-        .as_ref()
-        .and_then(|p| hypershell_binding(&p.current().profile, &tool_cwd));
     if let Some(profile) = profile {
         let snapshot = profile.current();
         runtime
             .mount_service::<_, ProfileService>(ProfilePlugin::new(), profile)
             .await?;
-        state.file_system = Some(file_system::mount(runtime, &snapshot.profile).await?);
+        file_system::mount(runtime, &snapshot.profile).await?;
     }
-    state.storage_service = Some(storage::mount(runtime).await?);
+    let storage_service = storage::mount(runtime).await?;
     state.tool_runtime = Some(Arc::new(tool_runtime::mount(runtime).await?));
+    // 特性开关先于工具装配发布：task-list 工具把它声明为可选依赖，提供方晚于
+    // 消费方挂载会让运行内核重启已经 Active 的工具插件。
+    let mut config = config_from_process(crate::PRODUCT_VERSION);
+    config.provider = feature_flags.provider;
+    config.refresh_interval = feature_flags.refresh_interval.or(config.refresh_interval);
+    runtime
+        .mount_service::<_, FeatureFlagSdk>(FeatureFlagsPlugin, config)
+        .await?;
     // 注册表先于工具装配：Bash 的后台入口要拿到端口，工具才对外承诺该参数。
     let jobs_context = runtime.context();
     let task_jobs = runtime
@@ -247,96 +252,51 @@ pub(super) async fn mount(
             },
         )
         .await?;
-    state.bind_task_jobs(task_jobs.clone());
+    let jobs_registry = state
+        .task_jobs()
+        .unwrap_or_else(|| task_jobs.clone())
+        .registry()
+        .clone();
     let (assembly, subprocess_host) = tools::mount(
         runtime,
         state.tool_runtime.as_ref().expect("tool runtime"),
         &tool_cwd,
-        Some(task_jobs.registry().clone()),
+        Some(jobs_registry),
         data_dir,
-        state.storage_service.clone(),
-        hypershell,
+        Some(storage_service),
+        flag_settings_path,
     )
     .await?;
     state.tool_assembly = Some(assembly);
     state.subprocess_host = Some(subprocess_host);
-    // MCP 客户端把服务器的工具登记到工具运行时，所以放在运行时之后挂载。项目级
-    // 配置和子进程的工作目录与其他工具的工作目录一致。stdio 服务器由装配层启动：
-    // 工具与扩展域的插件不直接创建进程，可执行文件交给子进程执行器解析。
-    // 它还要先于扩展上下文插件上线：上下文里的 MCP 服务器清单在激活时取得
-    // MCP 服务的句柄。
-    let subprocess = runtime
-        .service::<subprocess_contracts::SubprocessExecutorService>()
-        .map_err(io::Error::other)?;
-    let mcp_config = McpConfig::new(
-        &tool_cwd,
-        Arc::new(crate::mcp_stdio::LocalStdioLauncher::new(subprocess)),
-    )
-    .with_tool_scope(
-        state
-            .tool_runtime
-            .as_ref()
-            .expect("tool runtime")
-            .authority
-            .root_scope(),
-    );
-    let mcp = runtime
-        .mount_service::<_, McpService>(McpPlugin, mcp_config)
-        .await?;
-    state.bind_mcp(mcp);
-    let mut config = config_from_process(crate::PRODUCT_VERSION);
-    config.provider = feature_flags.provider;
-    config.refresh_interval = feature_flags.refresh_interval.or(config.refresh_interval);
-    runtime
-        .mount_service::<_, FeatureFlagSdk>(FeatureFlagsPlugin, config)
-        .await?;
+    // MCP 客户端在 tools::mount 内紧随子进程执行器挂载：它把服务器的工具登记到
+    // 工具运行时，且必须先于消费它的 codeagent.tool.mcp.resources 上线。管理接口
+    // 由 MCP 插件自己登记，宿主不再保存服务句柄。
     runtime
         .mount_service::<_, GitService>(GitPlugin, GitPluginConfig::default())
         .await?;
     mount_context(runtime, state, data_dir).await?;
-    // Workspace 登记是可有可无的能力：挂载失败只记录，不阻断其余服务启动。
-    match runtime
-        .mount_service::<_, WorkspaceService>(
-            WorkspacePlugin,
-            WorkspaceConfig {
-                database_path: data_dir.join("workspace_management.db"),
-                session_directory_source: None,
-                trust_state_file: None,
-            },
+    if runtime
+        .mount_service::<_, cac_llm_contracts::services::RequestLog>(
+            codeagent_plugin_cac_llm::LlmRequestPlugin,
+            codeagent_plugin_cac_llm::LlmRequestPlugin::enabled_from_env(),
         )
         .await
-        .and_then(|_| {
-            runtime
-                .context()
-                .get::<WorkspaceService>()
-                .map_err(io::Error::other)
-        }) {
-        Ok(workspaces) => state.workspaces = Some(workspaces),
-        Err(error) => {
-            // 存储层的错误文本可能带出本机路径，这里只记录错误类别。
-            tracing::warn!(
-                target: "codeagent_workspace_management",
-                error_kind = ?error.kind(),
-                "workspace_management_unavailable"
-            );
-            runtime
-                .unmount(&PluginId::from(WorkspaceService::NAME))
-                .await?;
-        }
+        .is_err()
+    {
+        tracing::warn!("model request recorder is unavailable");
     }
     let storage = runtime
         .service::<codeagent_plugin_session_management::storage::SqliteStore>()
         .map_err(io::Error::other)?;
     // Slash-command registry first: skill/command plugins register `/<name>`
     // into it while applying.
-    let slash_commands = runtime
+    runtime
         .mount_service::<_, SlashCommandRegistryService>(SlashCommandPlugin, ())
         .await?;
-    state.bind_slash_commands(slash_commands);
-    let skills = runtime
+    runtime
         .mount_service::<_, SkillCatalogService>(SkillPlugin, SkillConfig::for_data_dir(data_dir))
         .await?;
-    state.bind_skills(skills);
     // 工作目录只用来定位项目级命令。解析不出它时只停用项目级来源，
     // 不能让整段装配失败：后面还有会话、Turn 等服务要在这里挂载。
     let command_config = match std::env::current_dir() {
@@ -346,10 +306,9 @@ pub(super) async fn mount(
             CommandConfig::without_project_root()
         }
     };
-    let commands = runtime
+    runtime
         .mount_service::<_, CommandCatalogService>(CommandPlugin, command_config)
         .await?;
-    state.bind_commands(commands);
     // 子代理定义目录只读取定义文件，不依赖其他插件。项目级目录同样来自
     // 当前工作目录；解析不出时只停用项目级来源。
     let subagent_config = match std::env::current_dir() {
@@ -362,19 +321,17 @@ pub(super) async fn mount(
             SubagentConfig::without_project_root()
         }
     };
-    let subagents = runtime
+    runtime
         .mount_service::<_, SubagentCatalogService>(SubagentManagementPlugin, subagent_config)
         .await?;
-    state.bind_subagents(subagents);
     // 目录型 Agent 插件的管理放在三个扩展目录之后挂载：它向这三个目录登记
     // 已启用的插件携带的技能、命令和子代理。安装记录、市场和缓存的根目录取自
     // 环境变量或者用户主目录。解析不出当前目录时本进程不提供插件管理。
     match PluginConfig::from_env() {
         Ok(plugin_config) => {
-            let plugins = runtime
+            runtime
                 .mount_service::<_, PluginManagementService>(PluginManagementPlugin, plugin_config)
                 .await?;
-            state.bind_plugins(plugins);
         }
         Err(error) => {
             tracing::warn!(error = %error, "plugin management is not mounted");
@@ -385,21 +342,19 @@ pub(super) async fn mount(
     let assembly =
         mount_skill_command(runtime, state.tool_runtime.as_ref().expect("tool runtime")).await?;
     state.skill_command_assembly = Some(assembly);
-    let notifications = runtime
+    runtime
         .mount_service::<_, NotificationService>(NotificationPlugin, storage.clone())
         .await?;
-    state.bind_notification_inbox(notifications);
-    let lifecycle = runtime
+    runtime
         .mount_service::<_, TurnLifecycleService>(TurnLifecyclePlugin, storage.clone())
         .await?;
-    state.bind_turn_lifecycle(lifecycle);
     let approval = runtime
         .mount_service::<_, RuntimeApprovalService>(RuntimeApprovalPlugin, storage.clone())
         .await?;
     state.bind_runtime_approval(approval);
     // 问答与审批一样只在进程内保存待答复状态：等待方随进程消失，重启后不存在
     // 仍然可答复的卡片。提问、答复与拒绝经宿主事件总线通知客户端。
-    let question = runtime
+    runtime
         .mount_service::<_, AskUserQuestionService>(
             AskUserQuestionToolPlugin,
             AskUserQuestionConfig {
@@ -423,13 +378,16 @@ pub(super) async fn mount(
             },
         )
         .await?;
-    state.bind_ask_user_question(question);
     // 任务工具是独立的 L2：只依赖注册表端口，由它自己向工具运行时登记。
     runtime
         .mount_service::<_, TaskToolService>(
             TaskToolPlugin,
             TaskToolConfig {
-                jobs: task_jobs.registry().clone(),
+                jobs: state
+                    .task_jobs()
+                    .unwrap_or_else(|| task_jobs.clone())
+                    .registry()
+                    .clone(),
                 tool_scope: state
                     .tool_runtime
                     .as_ref()
@@ -450,23 +408,30 @@ pub(super) async fn mount(
             },
         )
         .await?;
-    let ledger = runtime
+    runtime
         .mount_service::<_, EffectLedgerService>(EffectLedgerPlugin, storage.clone())
         .await?;
-    state.bind_effect_ledger(ledger);
-    let admission = runtime
+    runtime
         .mount_service::<_, SqliteTurnAdmissionService>(TurnAdmissionPlugin, storage.clone())
         .await?;
-    state.bind_turn_admission(admission);
-    let context = runtime
+    runtime
         .mount_service::<_, TurnContextService>(TurnContextPlugin, storage.clone())
         .await?;
-    state.bind_turn_context(context);
     runtime
         .mount_service::<_, SnapshotCaptureService>(SnapshotCapturePlugin, storage)
         .await?;
     runtime
         .mount_service::<_, PluginManagerService>(PluginManagerPlugin, HostCompatibility::default())
+        .await?;
+    // 清单路由由扩展管理插件自己登记；信任根缺席时仍挂载插件并报告未配置。
+    let inventory = package_trust
+        .map(|trust| PluginInventorySource::open(data_dir, trust))
+        .transpose()
+        .map_err(|error| {
+            io::Error::new(error.kind(), "could not open installed plugin inventory")
+        })?;
+    runtime
+        .mount_service::<_, PluginInventoryService>(PluginInventoryPlugin, inventory)
         .await?;
     runtime
         .mount_service::<_, WorkerHostService>(WorkerHostPlugin, ())
@@ -477,31 +442,35 @@ pub(super) async fn mount(
     runtime
         .mount_service::<_, WasiHostService>(WasiHostPlugin, WasmLimits::default())
         .await?;
-    state.managed_memory = Some(
-        runtime
-            .mount_service::<_, MemoryService>(SqliteMemoryPlugin, ())
-            .await?,
-    );
+    runtime
+        .mount_service::<_, MemoryService>(SqliteMemoryPlugin, ())
+        .await?;
     Ok(())
 }
 
 /// 加载权限插件和审批插件：SDK 的权限接口、工具执行前的权限判断和"始终允许"都由它们提供。
 /// 权限插件先加载，审批插件启动时会使用它发布的服务。
 ///
-/// 两个插件都把模型服务声明为依赖，模型服务发布后会重启并重新发布服务，连带依赖它们的审批插件
-/// 再次重启。服务入口在模型服务发布之后再调用这里，它们各自只启动一次；挂载时取得的服务实例
-/// 也就是之后一直有效的实例。
+/// 两个插件都把模型服务声明为可选依赖，因此模型路径下必须在模型服务发布之后调用。本函数
+/// 由 `mount_agent_runtime` 在 session-controller 与 agent-coordination 之前调用，让这两个
+/// 消费方在首次激活时就能解析到权限服务；`serve_inner` 还会再调用一次，函数按权限服务
+/// 是否在册做幂等保护。挂载时取得的服务实例也就是之后一直有效的实例。
 pub(super) async fn mount_permissions(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
 ) -> io::Result<()> {
-    use codeagent_plugin_permission::contracts::services::permission::AdditionalDirectoriesService;
     use codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService;
-    use codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService;
     use codeagent_plugin_permission_approval::PermissionExplanationPlugin;
     use codeagent_plugin_permission_approval::contracts::services::permission_approval::{
         ExplainPermissionService, PermissionApprovalService,
     };
+
+    // 本函数现在由 mount_agent_runtime 在 session-controller 之前调用；serve_inner 还会
+    // 再调用一次。以权限栈最后发布的解释服务为标记，整套权限插件已经在册时直接返回，
+    // 避免重复挂载同一个插件 ID。
+    if runtime.context().get::<ExplainPermissionService>().is_ok() {
+        return Ok(());
+    }
 
     // 工具运行时已挂载时，把它的授权范围交给权限插件，权限插件据此登记 plan 模式的两个工具。
     let permission_config = codeagent_plugin_permission::PermissionConfig {
@@ -517,11 +486,31 @@ pub(super) async fn mount_permissions(
             permission_config,
         )
         .await?;
-    // 规则编辑服务只在配置模块可读写时提供；没有它时，规则接口和"始终允许"写入规则不可用。
-    let rules = runtime.service::<EditPermissionRulesService>().ok();
-    // 额外工作目录服务由权限插件始终发布；没有挂载权限插件时相应接口返回服务不可用。
-    let directories = runtime.service::<AdditionalDirectoriesService>().ok();
-    let approval = runtime
+    // 沙箱执行插件始终挂载：进不进沙箱由业务插件按沙箱配置在每条命令创建进程时决定。业务插件依赖权限插件和执行插件发布的服务，所以放在它们之后。
+    runtime
+        .mount_service::<_, sandbox_execution_contracts::SandboxRuntimeService>(
+            codeagent_plugin_hypershell::SandboxRuntimePlugin,
+            codeagent_plugin_hypershell::SandboxRuntimeConfig {
+                programs_directory: None,
+                state_directory: None,
+                poll_timeout_ms: 200,
+                max_in_flight: nonzero(64),
+                shutdown_grace: Duration::from_secs(10),
+            },
+        )
+        .await?;
+    runtime
+        .mount(
+            PluginId::from("codeagent.sandbox.orchestration"),
+            codeagent_plugin_sandbox_orchestration::SandboxOrchestrationPlugin,
+            codeagent_plugin_sandbox_orchestration::SandboxOrchestrationConfig {
+                // 后台命令的输出上限，与传给命令工具的值相同。
+                output_limit_bytes: nonzero(65_536),
+                max_in_flight: nonzero(64),
+            },
+        )
+        .await?;
+    runtime
         .mount_service::<_, PermissionApprovalService>(
             codeagent_plugin_permission_approval::PermissionApprovalPlugin,
             codeagent_plugin_permission_approval::ApprovalConfig::default(),
@@ -531,15 +520,11 @@ pub(super) async fn mount_permissions(
     runtime
         .mount_service::<_, ExplainPermissionService>(PermissionExplanationPlugin, ())
         .await?;
-    let explainer = runtime.service::<ExplainPermissionService>().ok();
-    state.bind_permission_services(approval, rules, directories);
-    state.bind_permission_explainer(explainer);
-    // 上面的实例只代表挂载时的代次；接口每次请求都通过上下文解析当前的服务。
-    state.bind_permission_context(runtime.context());
     Ok(())
 }
 
-/// 挂载 context/session 组件栈：transcript -> meta -> session -> prompt -> token-meter -> attachments -> context。
+/// 挂载 context/session 组件栈：transcript -> meta -> session -> workspace -> media ->
+/// token-meter -> context-persist -> ... -> prompt -> attachments -> context -> compact。
 pub(super) async fn mount_context(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
@@ -572,7 +557,7 @@ pub(super) async fn mount_context(
             },
         )
         .await?;
-    let session_service = runtime
+    runtime
         .mount_service::<_, SessionService>(
             SessionPlugin,
             SessionConfig {
@@ -581,7 +566,37 @@ pub(super) async fn mount_context(
             },
         )
         .await?;
-    state.bind_session_service(session_service);
+    // Workspace 登记是可有可无的能力：挂载失败只记录，不阻断其余服务启动。
+    // 它必须先于 session-meta-cwd 与 session-worktree 发布：两者把 WorkspaceService
+    // 声明为可选依赖，晚发布会触发重启。Workspace 自身要求 SessionService 已就绪。
+    match runtime
+        .mount_service::<_, WorkspaceService>(
+            WorkspacePlugin,
+            WorkspaceConfig {
+                database_path: data_dir.join("workspace_management.db"),
+                session_directory_source: None,
+            },
+        )
+        .await
+        .and_then(|_| {
+            runtime
+                .context()
+                .get::<WorkspaceService>()
+                .map_err(io::Error::other)
+        }) {
+        Ok(_) => {}
+        Err(error) => {
+            // 存储层的错误文本可能带出本机路径，这里只记录错误类别。
+            tracing::warn!(
+                target: "codeagent_workspace_management",
+                error_kind = ?error.kind(),
+                "workspace_management_unavailable"
+            );
+            runtime
+                .unmount(&PluginId::from(WorkspaceService::NAME))
+                .await?;
+        }
+    }
     // 会话媒体组件只依赖配置根目录：媒体落在 `{config_home}/projects/*/<sid>/media/`，与会话
     // 数据目录一致。它不消费会话服务，放在会话服务之后只为逻辑顺序。
     runtime
@@ -593,6 +608,17 @@ pub(super) async fn mount_context(
             },
         )
         .await?;
+    // 计量服务先于 context-persist、附件插件与 context 插件发布：三者都把它声明为
+    // 可选依赖，晚发布会触发重启。计量服务自身没有服务依赖，可以在这里安全发布。
+    runtime
+        .mount_service::<_, ContextTokenMeterService>(ContextTokenMeter::new(), ())
+        .await?;
+    // 工具结果落盘依赖会话媒体服务与计量服务：两者都是可选依赖，必须在
+    // context-persist 之前发布，避免晚发布触发重启。它订阅 `PostToolUse`，并向
+    // 媒体服务注册工具结果目录的 1 GiB 空间策略。
+    runtime
+        .mount_service::<_, ContextPersistService>(ContextPersistPlugin, ())
+        .await?;
     // 分叉端点在自己的运行代次里注册 HTTP 路由，并把历史端口 `SessionForkService` 转发到
     // 会话插件；放在会话服务之后挂载，它解析 `SessionService` 才有值。
     runtime
@@ -602,21 +628,18 @@ pub(super) async fn mount_context(
             (),
         )
         .await?;
-    state.session_directories = Some(
-        runtime
-            .context()
-            .get::<SessionDirectoryLookup>()
-            .map_err(io::Error::other)?,
-    );
+    runtime
+        .context()
+        .get::<SessionDirectoryLookup>()
+        .map_err(io::Error::other)?;
     // 工作目录切换由 session-meta-cwd 插件提供：它依赖会话与转录服务，
     // 而会话路由把它声明为必选依赖，所以必须在路由挂载之前发布。
     runtime
         .mount_service::<_, SessionMetaCwdService>(SessionMetaCwdPlugin, ())
         .await?;
-    // 可逆行为历史 → 文件备份 → 会话回退：三者按依赖顺序挂载。
-    // session-history 只在内存登记 effects、回退时合并各服务的 SQLite 查询；file-backup 注册
-    // file 变更服务并订阅 `PostToolUse` / `tool.execute.result`；session-revert 在 compact 之后
-    // 挂载，保证 `summarize` / `summarize_up_to` 能拿到 `CompactService`。
+    // 可逆行为历史 → 文件备份：两者按依赖顺序挂载。session-history 只在内存登记 effects、
+    // 回退时合并各服务的 SQLite 查询；file-backup 注册 file 变更服务并订阅 `PostToolUse` /
+    // `tool.execute.result`。session-revert 另由 `mount_agent_runtime` 在对话运行时发布后挂载。
     runtime
         .mount_service::<_, SessionHistoryService>(SessionHistoryPlugin, ())
         .await?;
@@ -640,6 +663,15 @@ pub(super) async fn mount_context(
     runtime
         .mount_service::<_, SessionMetaTagService>(SessionMetaTagPlugin, ())
         .await?;
+    // 分支插件把会话工作目录的当前 git 分支写成会话元数据，供会话对象的 `gitBranch` 投影；
+    // 它依赖会话与 session-meta，git 服务缺席时不探测、不写值，插件照常激活。
+    runtime
+        .mount(
+            core_contracts::PluginId::from("codeagent.session-meta-gitbranch"),
+            SessionMetaGitBranchPlugin,
+            (),
+        )
+        .await?;
     // 归档插件提供归档、删除编排与过期清理，并注册删除会话的端点；它依赖会话服务与标签
     // 服务，把标题服务（删除前等待标题生成）与 HTTP 服务声明为可选依赖。
     runtime
@@ -661,43 +693,162 @@ pub(super) async fn mount_context(
     runtime
         .mount_service::<_, SessionWorktreeService>(SessionWorktree, ())
         .await?;
-    runtime
-        .mount_service::<_, ContextPromptService>(ContextPromptPlugin, ())
-        .await?;
-    // 计量服务先于附件插件发布：附件插件把它声明为可选依赖，晚发布会让框架重启附件插件，
-    // 下面留给宿主的句柄随之指向不再服务的旧实例。
-    runtime
-        .mount_service::<_, ContextTokenMeterService>(ContextTokenMeter::new(), ())
-        .await?;
-    let attachments = runtime
-        .mount_service::<_, ContextAttachmentsService>(ContextAttachmentsPlugin, ())
-        .await?;
-    // 保留附件服务的句柄：上下文注入把可用资产清单登记为它的静态附件段，
-    // 联调和测试需要通过它确认清单确实进入了每次请求。
-    state.bind_context_attachments(attachments);
-    runtime
-        .mount_service::<_, ContextService>(ContextPlugin, ())
-        .await?;
-    runtime
-        .mount_service::<_, CompactService>(CompactPlugin, ())
-        .await?;
-    runtime
-        .mount_service::<_, SessionRevertService>(SessionRevertPlugin, ())
-        .await?;
-    runtime
-        .mount_service::<_, CompactAutoService>(
-            CompactAutoPlugin,
-            codeagent_plugin_session_management::codeagent::compact_auto::AutoCompactConfig::default(),
-        )
-        .await?;
+    // 上下文提示与压缩段由默认装配声明驱动：顺序只来自 `default_plan.rs` 中的条目，
+    // 动作表按插件 ID 索引，不写顺序。
+    let plan = super::default_plan::plan();
+    let segment = super::default_plan::context_compaction_segment(&plan).ok_or_else(|| {
+        io::Error::other("the default plan does not declare the context and compaction segment")
+    })?;
+    let compact_range_tool_scope = state
+        .tool_runtime
+        .as_ref()
+        .map(|tools| tools.authority.root_scope());
+    let mut actions: super::plan_executor::MountActions<BuiltinRuntime> = HashMap::new();
+    actions.insert(
+        PluginId::from(ContextPromptService::NAME),
+        super::plan_executor::action::<BuiltinRuntime, _>(|runtime| {
+            Box::pin(async move {
+                runtime
+                    .mount_service::<_, ContextPromptService>(ContextPromptPlugin, ())
+                    .await?;
+                Ok(())
+            })
+        }),
+    );
+    // 发送前历史裁剪：订阅 `pre/context` 旁路评估压力并投影旧工具结果（投影不落盘），
+    // 并订阅 `compact/completed` 重置裁剪周期。它把计量服务声明为可选依赖，所以必须排在
+    // 计量服务之后。TODO(context-history-prune): `pre/context` 的决策没有消息覆盖字段，
+    // 投影结果暂时无法回写给发送链，只经服务 API 与遥测可见。
+    actions.insert(
+        PluginId::from(ContextHistoryPruneService::NAME),
+        super::plan_executor::action::<BuiltinRuntime, _>(|runtime| {
+            Box::pin(async move {
+                runtime
+                    .mount_service::<_, ContextHistoryPruneService>(
+                        ContextHistoryPrunePlugin,
+                        PressureThresholds::from_environment(),
+                    )
+                    .await?;
+                Ok(())
+            })
+        }),
+    );
+    actions.insert(
+        PluginId::from(ContextAttachmentsService::NAME),
+        super::plan_executor::action::<BuiltinRuntime, _>(|runtime| {
+            Box::pin(async move {
+                runtime
+                    .mount_service::<_, ContextAttachmentsService>(ContextAttachmentsPlugin, ())
+                    .await?;
+                Ok(())
+            })
+        }),
+    );
+    actions.insert(
+        PluginId::from(ContextLoopdetectService::NAME),
+        super::plan_executor::action::<BuiltinRuntime, _>(|runtime| {
+            Box::pin(async move {
+                runtime
+                    .mount_service::<_, ContextLoopdetectService>(ContextLoopdetectPlugin, ())
+                    .await?;
+                Ok(())
+            })
+        }),
+    );
+    actions.insert(
+        PluginId::from(ContextService::NAME),
+        super::plan_executor::action::<BuiltinRuntime, _>(|runtime| {
+            Box::pin(async move {
+                runtime
+                    .mount_service::<_, ContextService>(ContextPlugin, ())
+                    .await?;
+                Ok(())
+            })
+        }),
+    );
+    actions.insert(
+        PluginId::from(CompactService::NAME),
+        super::plan_executor::action::<BuiltinRuntime, _>(|runtime| {
+            Box::pin(async move {
+                runtime
+                    .mount_service::<_, CompactService>(CompactPlugin, ())
+                    .await?;
+                Ok(())
+            })
+        }),
+    );
+    // 区间压缩依赖会话（写入替换消息）与上下文（登记消息 id 适配器），并可选地把
+    // `range-compress` 工具登记到工具运行时；小模型看不到 id 标签也无从调用工具，
+    // 所以挂载点紧随上下文与 compact。
+    actions.insert(
+        PluginId::from(CompactRangeService::NAME),
+        super::plan_executor::action::<BuiltinRuntime, _>(move |runtime| {
+            Box::pin(async move {
+                runtime
+                    .mount_service::<_, CompactRangeService>(
+                        CompactRangePlugin,
+                        CompactRangeConfig::from_env().with_tool_scope(compact_range_tool_scope),
+                    )
+                    .await?;
+                Ok(())
+            })
+        }),
+    );
+    actions.insert(
+        PluginId::from(CompactAutoService::NAME),
+        super::plan_executor::action::<BuiltinRuntime, _>(|runtime| {
+            Box::pin(async move {
+                runtime
+                    .mount_service::<_, CompactAutoService>(
+                        CompactAutoPlugin,
+                        codeagent_plugin_session_management::codeagent::compact_auto::AutoCompactConfig::default(),
+                    )
+                    .await?;
+                Ok(())
+            })
+        }),
+    );
     // 响应式压缩与预备摘要只以 compact 服务为必需依赖；会话、计量与模型运行时是可选依赖，
     // 在各自晚于这里发布后由框架重启这两个插件。
-    runtime
-        .mount_service::<_, CompactReactiveService>(CompactReactivePlugin, ())
-        .await?;
-    runtime
-        .mount_service::<_, CompactPrepareService>(CompactPreparePlugin, ())
-        .await?;
+    actions.insert(
+        PluginId::from(CompactReactiveService::NAME),
+        super::plan_executor::action::<BuiltinRuntime, _>(|runtime| {
+            Box::pin(async move {
+                runtime
+                    .mount_service::<_, CompactReactiveService>(CompactReactivePlugin, ())
+                    .await?;
+                Ok(())
+            })
+        }),
+    );
+    actions.insert(
+        PluginId::from(CompactPrepareService::NAME),
+        super::plan_executor::action::<BuiltinRuntime, _>(|runtime| {
+            Box::pin(async move {
+                runtime
+                    .mount_service::<_, CompactPrepareService>(CompactPreparePlugin, ())
+                    .await?;
+                Ok(())
+            })
+        }),
+    );
+    // 动态工具预算（context-dtb）只订阅四个 hook 事件、不依赖其他服务，配置默认关闭
+    // （`DynamicTurnConfig::default().enabled == false`），因此挂载本身不改变既有行为。
+    actions.insert(
+        PluginId::from(ContextDtbService::NAME),
+        super::plan_executor::action::<BuiltinRuntime, _>(|runtime| {
+            Box::pin(async move {
+                runtime
+                    .mount_service::<_, ContextDtbService>(
+                        ContextDtbPlugin,
+                        DynamicTurnConfig::default(),
+                    )
+                    .await?;
+                Ok(())
+            })
+        }),
+    );
+    super::plan_executor::execute(runtime, segment, &mut actions).await?;
     Ok(())
 }
 
@@ -709,54 +860,81 @@ pub(super) async fn mount_compact_llm(runtime: &mut BuiltinRuntime) -> io::Resul
     Ok(())
 }
 
-/// 挂载依赖模型的 context 侧 LLM 服务：提示词优化、下一步建议、会话回顾、旁路提问。
-///
-/// 四者都把 `LlmRuntime` 与 HTTP 服务声明为可选依赖（旁路提问另外把 `ContextService` 也声明为
-/// 可选）：Cordis 只在
-/// `apply` 时解析一次可选依赖，因此必须在模型运行时、权限插件与会话服务都已发布之后挂载，
-/// 否则它们会以"没有模型目录"的代次常驻。`mount_permissions` 之后是满足这一点的最早位置。
-///
-/// HTTP 服务在场时四个插件各自注册端点（`/api/v2/global/optimize-prompt`、
-/// `/api/v2/session/{id}/suggestion`、`/api/v2/session/{id}/recap`、
-/// `/api/v2/session/{id}/side-question`）；缺席时只发布服务。
-pub(super) async fn mount_context_llm_services(runtime: &mut BuiltinRuntime) -> io::Result<()> {
-    runtime
-        .mount_service::<_, ContextPromptOptimizeService>(ContextPromptOptimizePlugin, ())
-        .await?;
-    runtime
-        .mount_service::<_, ContextPromptSuggestionService>(ContextPromptSuggestionPlugin, ())
-        .await?;
-    runtime
-        .mount_service::<_, ContextRecapService>(ContextRecapPlugin, ())
-        .await?;
-    runtime
-        .mount_service::<_, ContextBtwService>(ContextBtwPlugin, ())
-        .await?;
-    Ok(())
-}
+/// 在模型、权限与 HTTP 服务就绪后，按默认计划执行会话 HTTP 装配段。
+pub(super) async fn mount_session_http(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+    use super::plan_executor::{MountActions, action, execute};
 
-/// 挂载状态栏插件：它注册 `POST /api/v2/session/{session_id}/statusline`，简报里的权限模式与
-/// 上下文用量取自权限插件与计量服务；用户设置里配置了 `statusLine` 时，经子进程执行器执行
-/// 状态栏命令并返回它的标准输出。
-///
-/// 这些都是可选依赖，而 Cordis 只在 `apply` 时解析一次可选依赖，所以必须在权限插件、计量服务、
-/// 子进程执行器与 HTTP 服务都发布之后挂载；[`mount_context_llm_services`] 之后是满足这一点的
-/// 最早位置。
-/// 插件不发布服务，HTTP 服务缺席时没有任何效果，因此要求它进入 active 状态。
-pub(super) async fn mount_session_statusline(runtime: &mut BuiltinRuntime) -> io::Result<()> {
-    let state = runtime
-        .mount(
-            PluginId::from("session-statusline"),
-            SessionStatuslinePlugin,
-            (),
-        )
-        .await?;
-    if state != FiberState::Active {
-        return Err(io::Error::other(format!(
-            "built-in plugin session-statusline did not become active: {state:?}"
-        )));
-    }
-    Ok(())
+    let plan = super::default_plan::plan();
+    let segment = super::default_plan::session_http_segment(&plan).ok_or_else(|| {
+        io::Error::other("the default plan does not declare the session HTTP segment")
+    })?;
+    let mut actions = MountActions::<BuiltinRuntime>::new();
+    actions.insert(
+        PluginId::from(ContextPromptOptimizeService::NAME),
+        action(|runtime: &mut BuiltinRuntime| {
+            Box::pin(async move {
+                runtime
+                    .mount_service::<_, ContextPromptOptimizeService>(
+                        ContextPromptOptimizePlugin,
+                        (),
+                    )
+                    .await
+                    .map(|_| ())
+            })
+        }),
+    );
+    actions.insert(
+        PluginId::from(ContextPromptSuggestionService::NAME),
+        action(|runtime: &mut BuiltinRuntime| {
+            Box::pin(async move {
+                runtime
+                    .mount_service::<_, ContextPromptSuggestionService>(
+                        ContextPromptSuggestionPlugin,
+                        (),
+                    )
+                    .await
+                    .map(|_| ())
+            })
+        }),
+    );
+    actions.insert(
+        PluginId::from(ContextRecapService::NAME),
+        action(|runtime: &mut BuiltinRuntime| {
+            Box::pin(async move {
+                runtime
+                    .mount_service::<_, ContextRecapService>(ContextRecapPlugin, ())
+                    .await
+                    .map(|_| ())
+            })
+        }),
+    );
+    actions.insert(
+        PluginId::from(ContextBtwService::NAME),
+        action(|runtime: &mut BuiltinRuntime| {
+            Box::pin(async move {
+                runtime
+                    .mount_service::<_, ContextBtwService>(ContextBtwPlugin, ())
+                    .await
+                    .map(|_| ())
+            })
+        }),
+    );
+    actions.insert(
+        PluginId::from("session-statusline"),
+        action(|runtime: &mut BuiltinRuntime| {
+            Box::pin(async move {
+                runtime
+                    .mount(
+                        PluginId::from("session-statusline"),
+                        SessionStatuslinePlugin,
+                        (),
+                    )
+                    .await
+                    .map(|_| ())
+            })
+        }),
+    );
+    execute(runtime, segment, &mut actions).await
 }
 
 /// 挂载可写服务使用的对话运行时：先发布宿主模型服务，再发布 Runtime 服务。
@@ -777,18 +955,40 @@ pub(super) async fn mount_v2(
 /// 运行时把模型服务声明为代次依赖，后发布的模型服务会把它连带回收。
 /// 会话路由在运行时之后挂载，自身不发布服务，随插件代次注册和撤销。
 ///
-/// 运行时可能在模型服务上线后重新挂载，所以每次挂载都把新的句柄交给
-/// `state`，斜杠命令的会话命令入口用它提交提示词。
+/// 运行时可能在模型服务上线后重新挂载；斜杠命令的会话命令入口在请求时
+/// 经运行上下文解析当前代次，不缓存句柄。
 pub(super) async fn mount_agent_runtime(
     runtime: &mut BuiltinRuntime,
     tool_runtime: Option<&ToolRuntimeHandle>,
     state: &mut ServerState,
     data_dir: &Path,
 ) -> io::Result<()> {
-    let service = mount_v2(runtime, tool_runtime).await?;
-    state.bind_agent_runtime(service);
+    mount_v2(runtime, tool_runtime).await?;
+    // 提供方先于消费方：权限插件发布 session-controller 与 agent-coordination 的可选依赖，
+    // 必须先于二者挂载，避免依赖晚发布导致重启。
+    mount_permissions(runtime, state).await?;
+    // session-revert 把 AgentRuntimeService 与 ModelSelector 声明为可选依赖，必须在
+    // 对话运行时发布之后挂载。
+    mount_session_revert(runtime).await?;
+    // task-list 的可选依赖（声明式 Hooks、FeatureFlagSdk）在 open 阶段晚于工具装配
+    // 发布，因此把它的挂载推迟到 serve 阶段，确保提供方已经就绪。
+    if let Some(tools) = tool_runtime {
+        tools::mount_task_list(runtime, tools, data_dir).await?;
+    }
+    // agent-coordination 发布 SubagentMetadataService，而 session-controller 把它声明为
+    // 可选依赖：先挂协同插件，再挂会话控制器。
+    mount_agent_coordination(runtime, tool_runtime, data_dir).await?;
     mount_session_controller(runtime, data_dir).await?;
-    mount_agent_coordination(runtime, tool_runtime, data_dir).await
+    extension_sidecar::mount_extension_sidecar(runtime, state, data_dir).await
+}
+
+/// 挂载 session-revert。它的可选依赖包括 AgentRuntimeService 与 ModelSelector，
+/// 必须在对话运行时（以及模型路径下的选模服务）发布之后调用。
+async fn mount_session_revert(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+    runtime
+        .mount_service::<_, SessionRevertService>(SessionRevertPlugin, ())
+        .await?;
+    Ok(())
 }
 
 /// 挂载 Agent 协同插件：把 `Agent`/`TeamCreate`/`TeamDelete`/`SendMessage` 注册进同一个工具目录，
@@ -942,10 +1142,25 @@ pub(super) async fn retire(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
 ) -> io::Result<()> {
+    // 先关闭入口并等写入线程排空，进入只读恢复后不能再追加请求。
+    runtime
+        .unmount(&PluginId::from(
+            cac_llm_contracts::services::RequestLog::NAME,
+        ))
+        .await?;
     // 插件管理向 MCP 客户端登记了插件携带的服务器，必须先于它卸载，移除
     // 服务器时 MCP 客户端还在。
     runtime
         .unmount(&PluginId::from(PluginManagementService::NAME))
+        .await?;
+    // 沙箱业务插件监听命令工具的创建进程事件，必须先于命令工具的执行插件和工具运行时卸载；执行插件紧随其后。
+    runtime
+        .unmount(&PluginId::from("codeagent.sandbox.orchestration"))
+        .await?;
+    runtime
+        .unmount(&PluginId::from(
+            sandbox_execution_contracts::SandboxRuntimeService::NAME,
+        ))
         .await?;
     // MCP 客户端持有工具运行时里的登记，必须先于运行时卸载，才能逐项注销。
     runtime.unmount(&PluginId::from(McpService::NAME)).await?;
@@ -954,6 +1169,10 @@ pub(super) async fn retire(
     if let Some(assembly) = state.skill_command_assembly.take() {
         retire_skill_command(runtime, assembly).await?;
     }
+    // task-list 工具在 serve 阶段晚于其余工具挂载，退役时先于 open 阶段的工具装配卸载。
+    runtime
+        .unmount(&PluginId::from("codeagent.tools.task-list"))
+        .await?;
     if let Some(assembly) = state.tool_assembly.take() {
         tools::retire(runtime, assembly).await?;
     }
@@ -1007,6 +1226,7 @@ pub(super) async fn retire(
         AppService::NAME,
         ToolTelemetryService::NAME,
         StorageTelemetryService::NAME,
+        EnvironmentProvider::NAME,
     ] {
         runtime.unmount(&PluginId::from(name)).await?;
     }
@@ -1017,38 +1237,95 @@ pub(super) async fn retire(
 ///
 /// 注册表产出的属性已经带有归属与投递提示（`TaskEventRouting`，以 `_jobs` 前缀字段
 /// 序列化）；这里按事件类型还原成强类型属性后发布，SSE 映射负责剥离内部字段。
+#[derive(Debug)]
+enum TaskEventEmitError {
+    InvalidPayload,
+    Dispatch(DispatchError),
+}
+
+impl From<serde_json::Error> for TaskEventEmitError {
+    fn from(_: serde_json::Error) -> Self {
+        Self::InvalidPayload
+    }
+}
+
+impl From<DispatchError> for TaskEventEmitError {
+    fn from(error: DispatchError) -> Self {
+        Self::Dispatch(error)
+    }
+}
+
 fn emit_task_event(context: &cordis_rs::Context, event: &JobEvent) {
     let result = match event.event_type {
         JobEventType::Started => {
             serde_json::from_value::<TaskStartedProperties>(event.properties.clone())
-                .map_err(|error| error.to_string())
+                .map_err(TaskEventEmitError::from)
                 .and_then(|properties| {
                     context
                         .emit::<TaskStarted>(properties)
-                        .map_err(|error| error.to_string())
+                        .map_err(TaskEventEmitError::from)
                 })
         }
         JobEventType::Progress => {
             serde_json::from_value::<TaskProgressProperties>(event.properties.clone())
-                .map_err(|error| error.to_string())
+                .map_err(TaskEventEmitError::from)
                 .and_then(|properties| {
                     context
                         .emit::<TaskProgress>(properties)
-                        .map_err(|error| error.to_string())
+                        .map_err(TaskEventEmitError::from)
                 })
         }
         JobEventType::Notification => {
             serde_json::from_value::<TaskNotificationProperties>(event.properties.clone())
-                .map_err(|error| error.to_string())
+                .map_err(TaskEventEmitError::from)
                 .and_then(|properties| {
                     context
                         .emit::<TaskNotification>(properties)
-                        .map_err(|error| error.to_string())
+                        .map_err(TaskEventEmitError::from)
                 })
         }
     };
     if let Err(error) = result {
-        tracing::warn!(target: "codeagent_background_jobs", %error, "task_event_emit_failed");
+        let error_type = match &error {
+            TaskEventEmitError::InvalidPayload => "invalid_payload",
+            TaskEventEmitError::Dispatch(error) => task_event_dispatch_error_type(error),
+        };
+        tracing::warn!(
+            target: crate::observability::LOCAL_BACKGROUND_JOBS_TARGET,
+            event_type = ?event.event_type,
+            error.type = error_type,
+            "task_event_emit_failed"
+        );
+    }
+}
+
+/// Cordis 派发错误的稳定分类；取值与 Agent Runtime 的事件派发日志保持一致。
+fn task_event_dispatch_error_type(error: &DispatchError) -> &'static str {
+    /// Cordis 把回调的 panic 转成错误时使用的固定文字。
+    const CALLBACK_PANICKED: &str = "event callback panicked";
+    let callback = |failures: &[cordis_plugin_sdk::CallbackFailure]| {
+        if failures
+            .iter()
+            .any(|failure| failure.error.to_string() == CALLBACK_PANICKED)
+        {
+            "listener_panicked"
+        } else {
+            "listener_failed"
+        }
+    };
+    match error {
+        DispatchError::Callbacks(failures) => callback(failures),
+        DispatchError::Terminal(error) if error.to_string() == CALLBACK_PANICKED => {
+            "listener_panicked"
+        }
+        DispatchError::Terminal(_) => "listener_failed",
+        DispatchError::WrongMode { .. } => "wrong_mode",
+        DispatchError::UnsupportedListener { .. } => "unsupported_listener",
+        DispatchError::Check { .. } => "dispatch_check_failed",
+        DispatchError::InvalidEventName => "invalid_event_name",
+        DispatchError::ForeignRuntime => "foreign_runtime",
+        DispatchError::EventTypeConflict(_) => "event_type_conflict",
+        DispatchError::SequenceExhausted => "sequence_exhausted",
     }
 }
 

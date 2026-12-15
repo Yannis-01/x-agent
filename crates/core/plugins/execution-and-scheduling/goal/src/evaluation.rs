@@ -1,4 +1,4 @@
-//! goal 的评估器与暂停验证器：两次旁路的小模型调用，以及把它们的结论应用到目标上的三个纯函数。
+//! goal 的评估器与暂停验证器：两次旁路的模型调用，以及把它们的结论应用到目标上的三个纯函数。
 //!
 //! - 评估器回答“从对话里的证据看，目标是否已经达成”。模型声明完成之后、这次 Run 正常结束时调用
 //!   （设计 7.2 节）。
@@ -755,7 +755,7 @@ pub fn circuit_broken(goal: &Goal) -> bool {
 // ---------------------------------------------------------------------------
 
 /// 日志 target。
-const LOG_TARGET: &str = "codeagent_execution_goal";
+use crate::LOG_TARGET;
 
 /// 用一次旁路的模型调用回答的评估器。
 pub struct ModelGoalEvaluator {
@@ -767,8 +767,7 @@ pub struct ModelGoalEvaluator {
 impl ModelGoalEvaluator {
     /// 用生成文本的模型调用构造。
     ///
-    /// `role` 是评估和暂停验证使用的模型角色，没有缺省值：设计 7.1.2 节要求按小模型角色
-    /// （[`ModelRole::Small`]）查询模型，装配时把它写在这里，评估器每次调用时都会带上它。
+    /// `role` 是评估和暂停验证使用的模型角色，没有缺省值：装配时把它写在这里，评估器每次调用时都会带上它。
     pub fn new(model: Arc<dyn CompleteModelText>, role: ModelRole) -> Self {
         Self { model, role }
     }

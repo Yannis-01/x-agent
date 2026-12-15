@@ -10,6 +10,7 @@ plugin_id = "tool_deferred_discovery"
 logical_plugins = ["tool_deferred_discovery"]
 
 [dependencies]
+environment-management-contracts = { workspace = true }
 core-contracts = { workspace = true }
 cordis-plugin-sdk = { workspace = true }
 core-plugin-catalog = { path = "../../../../../crates/core/contracts/core-plugin-catalog" }

@@ -1,11 +1,11 @@
 //! WebSocket 订阅持久事实和连接内实时信号，分别推进各自的序号。
 
 use super::{
-    EventReadError, EventReader,
+    EventReadError, EventReader, QuarantineHandler, QuarantineOutcome,
     controls::{Command, ControlSession, wait_for_read_revocation},
     transient,
 };
-use crate::browser_socket::{BrowserLease, PROTOCOL, invalid_ticket};
+use crate::browser_socket::{BrowserConnection, BrowserLease, PROTOCOL, invalid_ticket};
 use crate::observability::event_connections::{self, Connection, EventBacklog, Transport};
 use crate::service::LocalAccess;
 use crate::service::{ShutdownSignal, wait_for_shutdown};
@@ -17,7 +17,7 @@ use axum::{
         Path, Query, State,
         ws::{Message, WebSocket},
     },
-    http::{HeaderMap, HeaderValue},
+    http::{Extensions, HeaderMap, HeaderValue},
     response::{IntoResponse, Response},
 };
 use core_runtime_services::edge::ManagedWebSocketUpgrade as WebSocketUpgrade;
@@ -81,11 +81,7 @@ pub(crate) async fn stream_events_websocket(
                 })
                 .into_response()
         }
-        Err(error) => {
-            error
-                .response_for_headers(&state, &session_id, &headers, None)
-                .await
-        }
+        Err(error) => error.response_for_headers().await,
     }
 }
 
@@ -94,23 +90,20 @@ pub(crate) async fn stream_events_browser_websocket(
     State(state): State<ServerState>,
     Path(session_id): Path<String>,
     Query(query): Query<EventQuery>,
-    headers: HeaderMap,
     (stop, edge, operations): StreamStops,
-    (access, backlog): (
+    (access, backlog, connection): (
         Option<Extension<LocalAccess>>,
         Option<Extension<EventBacklog>>,
+        Option<Extension<BrowserConnection>>,
     ),
 ) -> Response {
     let Some(Extension(access)) = access else {
         return invalid_ticket();
     };
-    let Some((lease, owner)) = access
-        .browser_tickets
-        .redeem(&state, &session_id, &headers)
-        .await
-    else {
+    let Some(Extension(connection)) = connection else {
         return invalid_ticket();
     };
+    let BrowserConnection { lease, owner } = connection;
     match open_owned_subscription(
         &state,
         &session_id,
@@ -136,12 +129,10 @@ pub(crate) async fn stream_events_browser_websocket(
             })
             .into_response(),
         Err(error) if error.is_cursor_error() => {
-            let Some(owner): Option<String> = lease.authorized_owner().await else {
+            if lease.authorized_owner().await.is_none() {
                 return invalid_ticket();
-            };
-            error
-                .response_for_owner(&state, &session_id, Some(owner.as_str()), None)
-                .await
+            }
+            error.response_for_owner().await
         }
         Err(error) => error.into_response(),
     }
@@ -180,11 +171,34 @@ async fn open_owned_subscription(
     owner: String,
     can_quarantine: bool,
 ) -> Result<Subscription, EventReadError> {
-    let reader = EventReader::open(state, session_id, query, last_event_id, can_quarantine).await?;
+    let store = state
+        .storage
+        .clone()
+        .ok_or(EventReadError::MissingStorage)?;
+    let source = state.verified_event_reader(&store);
+    let quarantine: QuarantineHandler = if can_quarantine {
+        let store = store.clone();
+        Arc::new(move |_, issue| match store.quarantine_session(issue) {
+            Ok(Some(_)) => QuarantineOutcome::Isolated,
+            Ok(None) => QuarantineOutcome::Stale,
+            Err(_) => QuarantineOutcome::Unavailable,
+        })
+    } else {
+        Arc::new(|_, _| QuarantineOutcome::NotAllowed)
+    };
+    let reader = EventReader::open(
+        source,
+        session_id,
+        query,
+        last_event_id,
+        &Extensions::new(),
+        quarantine,
+    )
+    .await?;
     let live = state.transients.subscribe(owner, session_id.to_owned());
     // 首次读取在升级或发送 SSE 响应头之前执行，仍能返回普通 HTTP 错误。
     let pending = reader
-        .read_after(reader.after_sequence, reader.limit)
+        .read_after(reader.after_sequence, reader.limit, &Extensions::new())
         .await?;
     Ok(Subscription {
         durable_poll: pending
@@ -269,7 +283,11 @@ impl Subscription {
             }
             let events = self
                 .reader
-                .read_after(self.reader.after_sequence, self.reader.limit)
+                .read_after(
+                    self.reader.after_sequence,
+                    self.reader.limit,
+                    &Extensions::new(),
+                )
                 .await
                 .map_err(|error| {
                     let message = match error {

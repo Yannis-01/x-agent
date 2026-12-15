@@ -5,10 +5,16 @@
 //! 工具加载正文。本插件向 `ContextAttachmentsService` 注册一个静态附件段；
 //! 每次组装请求时重新求值，因此目录变化无需重新注册即可反映到请求中。
 //!
-//! 注入由附件服务的一个静态附件段完成：每次收集时从斜杠注册表（或两个目录）读出当前可用的
-//! 扩展，产出一个 `skill_listing` 附件，内容是清单文本，在界面上显示为文本片段。附件只保存这一
-//! 份文本，本插件为它登记序列化服务，把清单作为一条用户侧文本消息放进请求。
-//! 清单只列名称和描述：正文在某一项被使用时才通过 `Skill` 工具进入上下文，
+//! 注入由附件服务的三个静态附件段完成，每段各自产出一份清单文本，在界面上显示为
+//! 文本片段。附件只保存这一份文本，本插件为它们登记序列化服务，把每份清单作为一条
+//! 用户侧文本消息放进请求。三类清单各自独立成段，段与段之间互不影响：某一类没有
+//! 内容时只省略那一段，其余各段照常产出。三段按下列顺序排列：
+//!
+//! - [`SECTION_NAME`]：当前可用的技能与命令。
+//! - [`MCP_SECTION_NAME`]：已连接的 MCP 服务器和各自的工具数。
+//! - [`AGENT_SECTION_NAME`]：可以派发的子代理。
+//!
+//! 技能与命令清单只列名称和描述：正文在某一项被使用时才通过 `Skill` 工具进入上下文，
 //! 每次请求不携带任何正文。只列出模型可以调用的扩展；每条描述最多
 //! 250 个字符。
 //!
@@ -21,15 +27,14 @@
 //! 两种情况下，清单中全部描述的总长度都不超过 [`MAX_LISTING_CHARS`] 个字符。
 //! 超出时，超出的部分由每条描述平均分摊截断；截断到头的描述只剩名称。
 //!
-//! 清单之后列出已连接的 MCP 服务器和各自的工具数。MCP 工具本身已经登记为普通
-//! 工具，这一段只告诉模型有哪些服务器、它们的工具以 `mcp__<服务器名>__` 开头。
-//! MCP 服务是可选依赖，与其他来源一样在激活时取得句柄，所以宿主要先挂载 MCP
-//! 插件，再挂载本插件。
+//! MCP 工具本身已经登记为普通工具，这一段只告诉模型有哪些服务器、它们的工具以
+//! `mcp__<服务器名>__` 开头。MCP 服务是可选依赖，与其他来源一样在激活时取得句柄，
+//! 所以宿主要先挂载 MCP 插件，再挂载本插件。
 //!
-//! 清单最后列出可以派发的子代理，只有名称和描述，取自子代理目录。派发工具
-//! 的说明不列出可用的子代理，模型据此得知有哪些子代理可以委托。内置、插件、
-//! 项目级和用户级的定义都在目录里：插件携带的子代理由插件管理登记，随插件的
-//! 启停出现和消失。`mode` 为 `primary` 的定义不能作为子代理派发，不列出。
+//! 子代理清单只有名称和描述，取自子代理目录。派发工具的说明不列出可用的子代理，
+//! 模型据此得知有哪些子代理可以委托。内置、插件、项目级和用户级的定义都在目录里：
+//! 插件携带的子代理由插件管理登记，随插件的启停出现和消失。`mode` 为 `primary`
+//! 的定义不能作为子代理派发，不列出。
 //! 全部描述的总长度不超过 [`MAX_AGENT_LISTING_CHARS`] 个字符。子代理目录也是
 //! 可选依赖，同样在激活时取得句柄。
 //!
@@ -52,8 +57,14 @@ use skill_command_contracts::{
 use std::{convert::Infallible, io, sync::Arc};
 use subagent_management_contracts::{AgentMode, AgentSource, SubagentCatalogService};
 
-/// 静态附件段的名称。附件服务按名称去重，因此同一运行时内是唯一的。
+/// 技能与命令清单所在的静态附件段的名称。附件服务按名称去重，因此同一运行时内是唯一的。
 pub const SECTION_NAME: &str = "available_extensions";
+
+/// 已连接的 MCP 服务器清单所在的静态附件段的名称。
+pub const MCP_SECTION_NAME: &str = "connected_mcp_servers";
+
+/// 子代理清单所在的静态附件段的名称。
+pub const AGENT_SECTION_NAME: &str = "available_subagents";
 
 /// 一条描述在清单中的最大长度（字符数）。超出时截断并加上省略标记。
 pub const MAX_LISTING_DESC_CHARS: usize = 250;
@@ -118,7 +129,8 @@ pub fn describe(description: &str, when_to_use: Option<&str>) -> String {
 /// 清单中全部描述的总长度上限（字符数）。环境变量
 /// `SLASH_COMMAND_TOOL_CHAR_BUDGET` 设置了绝对值时，以它为准。
 pub fn listing_budget() -> usize {
-    std::env::var_os(CHAR_BUDGET_VARIABLE)
+    crate::env_access::ENVIRONMENT
+        .var_os(CHAR_BUDGET_VARIABLE)
         .and_then(|value| value.into_string().ok())
         .and_then(|value| value.trim().parse::<usize>().ok())
         .unwrap_or(MAX_LISTING_CHARS)
@@ -231,7 +243,8 @@ pub fn collect(
         }
     }
     if let Some(skills) = skills {
-        for skill in skills.list().unwrap_or_default() {
+        // A conditional skill that is not activated yet is not offered to the model.
+        for skill in skills.list_available().unwrap_or_default() {
             if !skill.listed_for_model() {
                 continue;
             }
@@ -366,43 +379,46 @@ pub fn render_agents(entries: &[Entry]) -> String {
     out
 }
 
-/// 当前模型可以调用的扩展、已连接的 MCP 服务器和可派发的子代理，已渲染成
-/// 附件文本。
-fn current_listing(
+/// 当前模型可以调用的技能与命令，已渲染成附件文本。没有可用的扩展时返回空串。
+fn extension_listing(
     registry: Option<&SlashCommandRegistryService>,
     skills: Option<&SkillCatalogService>,
     commands: Option<&CommandCatalogService>,
-    mcp: Option<&McpService>,
-    agents: Option<&SubagentCatalogService>,
 ) -> String {
-    let mut listing = String::new();
     let entries = collect(skills, commands, registry);
-    if !entries.is_empty() {
-        listing.push_str(&render(&entries));
-        if skills.is_some_and(|skills| skills.skill_search_enabled()) {
-            listing.push_str(SEARCH_NOTE);
-        }
+    if entries.is_empty() {
+        return String::new();
     }
-    if let Some(mcp) = mcp {
-        let servers = mcp.connected_servers();
-        if !servers.is_empty() {
-            if !listing.is_empty() {
-                listing.push('\n');
-            }
-            listing.push_str(&render_mcp(&servers));
-        }
-    }
-    // 子代理目录在每次求值时重新查询，定义文件和插件的启停变化自动生效。
-    if let Some(catalog) = agents {
-        let agents = render_agents(&collect_agents(catalog));
-        if !agents.is_empty() {
-            if !listing.is_empty() {
-                listing.push('\n');
-            }
-            listing.push_str(&agents);
-        }
+    let mut listing = render(&entries);
+    if skills.is_some_and(|skills| skills.skill_search_enabled()) {
+        listing.push_str(SEARCH_NOTE);
     }
     listing
+}
+
+/// 已连接的 MCP 服务器，已渲染成附件文本。没有连接的服务器时返回空串。
+fn mcp_listing(mcp: Option<&McpService>) -> String {
+    mcp.map(|mcp| render_mcp(&mcp.connected_servers()))
+        .unwrap_or_default()
+}
+
+/// 可以派发的子代理，已渲染成附件文本。没有可用的子代理时返回空串。
+///
+/// 子代理目录在每次求值时重新查询，定义文件和插件的启停变化自动生效。
+fn agent_listing(agents: Option<&SubagentCatalogService>) -> String {
+    agents
+        .map(|catalog| render_agents(&collect_agents(catalog)))
+        .unwrap_or_default()
+}
+
+/// 把一段清单文本变成一条附件消息。清单为空时返回空向量，此时不产出附件，
+/// 避免往请求里塞一条空消息。
+fn listing_attachment(subtype: &'static str, listing: String) -> Vec<AttachmentMessage> {
+    if listing.is_empty() {
+        Vec::new()
+    } else {
+        vec![AttachmentMessage::text(subtype, listing)]
+    }
 }
 
 /// 扩展上下文插件：把当前可用的技能和命令、已连接的 MCP 服务器和可派发的
@@ -462,8 +478,9 @@ impl Plugin for ExtensionContextPlugin {
             .ok()
             .map(|arc| (*arc).clone());
 
-        // 第一步：登记清单附件的序列化服务。同一提供方类型只允许登记一次；已经登记过说明
-        // 本进程里另有一个实例在负责技能列表，此时不重复登记，也不视为错误。
+        // 第一步：登记清单附件的序列化服务。三段清单共用同一个附件类型，所以只登记一次。
+        // 同一提供方类型只允许登记一次；已经登记过说明本进程里另有一个实例在负责
+        // 技能列表，此时不重复登记，也不视为错误。
         match attachments.api.register_attachment_serialize_service(
             attachment_subtype::SKILL_LISTING,
             Box::new(SkillListingSerializer),
@@ -473,38 +490,58 @@ impl Plugin for ExtensionContextPlugin {
             Err(error) => return Err(io::Error::other(format!("{error:?}"))),
         }
 
-        // 第二步：登记静态附件段。每次请求重新求值，目录和连接变化自动生效。
-        let handle = attachments
-            .api
-            .register_static_section(
-                SECTION_NAME,
+        // 第二步：登记三个静态附件段。每段在自己的闭包里按请求重新求值，目录和连接
+        // 变化自动生效；某一段没有内容时只省略那一段，不影响其余两段。
+        //
+        // 后面某一段登记失败时，先把已经登记的各段注销再返回错误。否则它们会留在
+        // 服务里，而本插件已经激活失败，没有人再负责注销它们。
+        let register = |name: &'static str, listing: Box<dyn Fn() -> String + Send + Sync>| {
+            attachments.api.register_static_section(
+                name,
                 Arc::new(move |_context: &AttachmentContext| {
-                    let listing = current_listing(
-                        registry.as_ref(),
-                        skills.as_ref(),
-                        commands.as_ref(),
-                        mcp.as_ref(),
-                        agents.as_ref(),
-                    );
-                    // 没有可用扩展时不产出附件，避免往请求里塞一条空消息。
-                    if listing.is_empty() {
-                        return Ok(Vec::new());
-                    }
-                    Ok(vec![AttachmentMessage::text(
+                    Ok(listing_attachment(
                         attachment_subtype::SKILL_LISTING,
-                        listing,
-                    )])
+                        listing(),
+                    ))
                 }),
             )
-            .map_err(|error| io::Error::other(format!("{error:?}")))?;
+        };
+        let extension = register(SECTION_NAME, {
+            let (registry, skills, commands) = (registry.clone(), skills.clone(), commands.clone());
+            Box::new(move || {
+                extension_listing(registry.as_ref(), skills.as_ref(), commands.as_ref())
+            })
+        });
+        let mcp = register(MCP_SECTION_NAME, {
+            let mcp = mcp.clone();
+            Box::new(move || mcp_listing(mcp.as_ref()))
+        });
+        let agent = register(AGENT_SECTION_NAME, {
+            let agents = agents.clone();
+            Box::new(move || agent_listing(agents.as_ref()))
+        });
+        let mut handles = Vec::with_capacity(3);
+        for result in [extension, mcp, agent] {
+            match result {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    for handle in handles {
+                        let _ = attachments.api.unregister_static_section(handle);
+                    }
+                    return Err(io::Error::other(format!("{error:?}")));
+                }
+            }
+        }
 
-        // AttachmentSectionHandle 不是 RAII 句柄：drop 不会注销。取消时显式调
-        // unregister_static_section，否则插件释放后附件段会一直留在服务里。
+        // 第三步：取消时注销全部附件段。AttachmentSectionHandle 不是 RAII 句柄：drop
+        // 不会注销，不显式调用的话插件释放后附件段会一直留在服务里。
         let cancellation = context.cancellation();
         context
             .spawn_task(async move {
                 cancellation.cancelled().await;
-                let _ = attachments.api.unregister_static_section(handle);
+                for handle in handles {
+                    let _ = attachments.api.unregister_static_section(handle);
+                }
             })
             .map_err(io::Error::other)?;
         Ok(())

@@ -61,6 +61,12 @@ async fn the_session_data_dir_is_where_the_transcript_lives() {
         })
         .await
         .unwrap();
+    // 会话文件随第一条消息落盘（create 只登记待落盘的 init）。
+    sessions
+        .api
+        .append_message(&session_id, support::user_message("msg-1", "hello"), None)
+        .await
+        .unwrap();
 
     // 数据目录与转录文件同在 `projects/<sanitize(cwd)>` 下：目录名就是会话 ID。
     let project_dir = home.path().join("projects").join(sanitize_path(&work));
@@ -96,6 +102,107 @@ async fn the_session_data_dir_is_where_the_transcript_lives() {
         !project_dir.join(format!("{SESSION}.jsonl")).exists(),
         "旧项目目录下不应再留转录"
     );
+}
+
+/// 空会话不落盘：创建之后没有文件；`cd` 只改落点、不建文件；第一条消息把转录建在新目录下。
+#[tokio::test]
+async fn an_empty_session_writes_no_file_even_after_cd() {
+    let home = tempfile::tempdir().unwrap();
+    let work = directory(home.path(), "work");
+    let mut stack = support::mount::mount_stack(home.path(), None, None).await;
+    stack.fibers.push(
+        stack
+            .runtime
+            .context()
+            .spawn(PreparedPlugin::prepare(SessionMetaCwdPlugin, ()).unwrap())
+            .await
+            .unwrap(),
+    );
+    let sessions = stack.service::<SessionService>();
+    let transcript = stack.service::<TranscriptService>();
+    let session_id = SessionId::from(SESSION);
+    sessions
+        .api
+        .create_session(CreateSessionParams {
+            session_id: Some(session_id.clone()),
+            cwd: Some(work.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let created_project = home.path().join("projects").join(sanitize_path(&work));
+    let created_file = created_project.join(format!("{SESSION}.jsonl"));
+    assert!(!created_file.exists(), "创建会话不得写转录文件");
+
+    // `cd` 只更新待落盘的落点：两个项目目录下都不应有文件。
+    let next = directory(home.path(), "next");
+    stack
+        .service::<SessionMetaCwdService>()
+        .api
+        .set_cwd(&session_id, next.clone(), true)
+        .await
+        .unwrap();
+    let moved_project = home.path().join("projects").join(sanitize_path(&next));
+    let moved_file = moved_project.join(format!("{SESSION}.jsonl"));
+    assert!(
+        !created_file.exists() && !moved_file.exists(),
+        "cd 之后仍不应有文件"
+    );
+
+    // 第一条消息落盘：转录建在切换后的项目目录下，init 在最前。
+    sessions
+        .api
+        .append_message(&session_id, support::user_message("msg-1", "hello"), None)
+        .await
+        .unwrap();
+    wait_for_transcript(&transcript, &session_id, &moved_file).await;
+    assert!(!created_file.exists(), "旧项目目录下不应留文件");
+    let first = std::fs::read_to_string(&moved_file).unwrap();
+    assert!(
+        first.contains("\"subtype\":\"init\""),
+        "首条记录应是 init: {first}"
+    );
+}
+
+/// 删除会话连带清掉会话数据目录：`delete_session` 返回后数据目录与主转录文件都不在。
+#[tokio::test]
+async fn deleting_a_session_removes_its_data_dir() {
+    let home = tempfile::tempdir().unwrap();
+    let work = directory(home.path(), "work");
+    let stack = support::mount::mount_stack(home.path(), None, None).await;
+    let sessions = stack.service::<SessionService>();
+    let transcript = stack.service::<TranscriptService>();
+    let session_id = SessionId::from(SESSION);
+    sessions
+        .api
+        .create_session(CreateSessionParams {
+            session_id: Some(session_id.clone()),
+            cwd: Some(work.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // 会话文件随第一条消息落盘（create 只登记待落盘的 init）。
+    sessions
+        .api
+        .append_message(&session_id, support::user_message("msg-1", "hello"), None)
+        .await
+        .unwrap();
+
+    let project_dir = home.path().join("projects").join(sanitize_path(&work));
+    let transcript_file = project_dir.join(format!("{SESSION}.jsonl"));
+    wait_for_transcript(&transcript, &session_id, &transcript_file).await;
+    let data_dir = sessions.api.get_session_data_dir(&session_id).unwrap();
+    assert_eq!(data_dir, project_dir.join(SESSION));
+    // 数据目录里放一份子代理记录：它与目录一起随删除消失。
+    let subagents = data_dir.join("subagents");
+    std::fs::create_dir_all(&subagents).unwrap();
+    std::fs::write(subagents.join("agent-a.ledger.json"), b"{}").unwrap();
+
+    sessions.api.delete_session(&session_id).await.unwrap();
+    assert!(!data_dir.exists(), "删除会话必须连带清掉数据目录");
+    assert!(!transcript_file.exists(), "删除会话必须清掉主转录文件");
 }
 
 #[tokio::test]

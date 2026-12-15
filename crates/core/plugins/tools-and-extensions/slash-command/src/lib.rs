@@ -7,14 +7,16 @@
 //! 注册表自带一条内置命令 [`ReloadCommand`]（`/reload`）：它与宿主的
 //! `POST /server/reload` 接口派发同一个事件，让用户在对话输入里直接触发重载。
 
+mod http;
 mod plugin;
 mod registry;
 mod reload;
 
+pub use http::HTTP_ROUTES;
 pub use plugin::SlashCommandPlugin;
 pub use registry::SlashCommandRegistry;
 pub use reload::{RELOAD_COMMAND_NAME, ReloadCommand, ReloadInvocation, parse_reload_arguments};
 
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
-pub use plugin::{Activation, Factory};
+pub use plugin::{Activation, Factory, TurnSubmissionPublisher};

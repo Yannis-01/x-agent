@@ -6,8 +6,9 @@
 
 > **实现状态（2026-12-09）**：🟡 本节按合并设计 §2.9 口径定稿；兼容环境变量由宿主统一解析，团队不自行解析、不另设读取点。
 > 任务侧已接通：服务槽 `TaskJobsService`（`codeagent.execution.task-jobs`）在契约仓
-> `task-jobs-contracts::services`，协同插件内用 `ports/task_jobs.rs::TaskJobsRuntime` 适配；槽缺席时退回
-> `DisabledTaskRuntime`。团队的 REST 与事件（见 [接口](12-interfaces.md) / [SSE](13-events-and-sse.md)）均已落地。
+> `task-jobs-contracts::services`，协同插件内用 `ports/task_jobs.rs::TaskJobsRuntime` 适配；它是**必需依赖**
+> （`.require`），槽缺席时代次停在 `Pending`、不进入装配（`DisabledTaskRuntime` 桩已删除）。
+> 团队的 REST 与事件（见 [接口](12-interfaces.md) / [SSE](13-events-and-sse.md)）均已落地。
 
 配置分三类，**不混用**：能力开关（兼容启动参数/环境变量，任一开启即启用）、团队侧 settings 强类型字段（行为参数）、任务侧配额（**通知预算未落地**，归属附件注入路径按轮计数，团队只消费结果、不读取）。
 
@@ -61,8 +62,8 @@
 （`TaskJobsRegistry::live_count` 只看 job 是否终态），而成员轮次的 `owner` 是 leader 会话。因此
 成员轮次**会占用 leader 会话的 `max_running_per_session` 配额**，与子代理共享同一条额度；这是与
 "不占子代理并发槽位"不同的第二重口径，不要混读。
-`TaskJobsService` 缺席时成员轮次不登记任务（`MemberInfo::task_id` 为 `None`，见 team/18 §2.1 降级
-第 1 条），并发口径不变。成员轮次**登记被拒只记一条 WARN**（`task_id` 按 `None` 处理、本轮继续，
+`TaskJobsService` 是必需依赖，缺席时代次停在 `Pending`、不进入装配（见 team/18 §2.1 第 1 条），
+并发口径不变。成员轮次**登记被拒只记一条 WARN**（`task_id` 按 `None` 处理、本轮继续，
 见 team/18 §2.1 降级第 0 条），不把任务侧错误上抛给成员派发的调用方；只有子代理派发侧的
 `QuotaExhausted` 才映射为"并发超限"。也就是说配额耗尽时两种形态的处理不对称：子代理派发失败，
 成员轮次则降级为 `task_id = None` 继续跑。`TaskRuntimePort` 的实现在插件内（`TaskJobsRuntime`），
@@ -97,7 +98,7 @@
 2. 配额取有效正整数；非法值（负数、非数字、空串）**回退默认并对该配置项记录一次告警**——同一次进程生命周期内同一配置项只告警一次，不逐次刷屏。
 3. 硬上限是规格目标（如通知预算封顶 32,000 / 200 / 160,000）；**预算本身未落地**（见第 6 节），落地时配置试图超过上限按上限生效并告警一次。
 4. 团队总开关缺失或非法时按"关闭"处理，并记 `team switch unreadable`（WARN，与第 2 条第 2 点共用限频）。
-5. 后台总开关优先于自动切换（`CODEAGENT3_DISABLE_BACKGROUND_TASKS` / `CODEAGENT3_AUTO_BACKGROUND_TASKS` 等 Task 侧开关）：这些开关只影响任务注册表，团队不参与判定；`TaskJobsService` 缺席时成员轮次**仍按后台推进**（不登记任务、不发 `task.*`，只走成员台账与会话转录）。服务在位时成员每轮都登记任务并结算；注册表侧的后台开关不由团队判断——团队只探测 `TaskRuntimePort::is_available`。
+5. 后台总开关优先于自动切换（`CODEAGENT3_DISABLE_BACKGROUND_TASKS` / `CODEAGENT3_AUTO_BACKGROUND_TASKS` 等 Task 侧开关）：这些开关只影响任务注册表，团队不参与判定；`TaskJobsService` 是必需依赖，缺席时代次停在 `Pending`、不进入装配，因此**没有**“不登记任务、只走成员台账”的降级形态（`DisabledTaskRuntime` 桩已删除）。服务在位时成员每轮都登记任务并结算；注册表侧的后台开关不由团队判断——`TaskRuntimePort::is_available` 恒为 `true`，它只是端口自述能力，不是降级开关。
 
 ### 8. 待落地清单
 

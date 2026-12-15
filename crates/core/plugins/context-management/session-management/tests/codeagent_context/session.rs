@@ -6,14 +6,17 @@ use codeagent_plugin_session_management::codeagent::session::Session;
 async fn second_submission_restores_closed_session_history() {
     let dir = tempfile::tempdir().unwrap();
     let config = support::test_config(dir.path());
+    let (transcript, pending) =
+        support::transcript_service_with_pending(&support::InMemoryBackend::new());
     let session = Session::new(
-        support::transcript_service(&support::InMemoryBackend::new()),
+        transcript,
         support::meta_service().0,
         Arc::new(support::RecordingEventSink {
             events: Arc::default(),
             fail: Arc::default(),
         }),
         config,
+        pending,
     );
     let (_runtime, root) = support::runtime();
     let published_session = session.clone();
@@ -76,7 +79,7 @@ async fn second_submission_restores_closed_session_history() {
         .await
         .unwrap();
     let request = handle
-        .get_request_context(&id, None, model(), query_source())
+        .get_request_context(&id, None, model(), query_source(), None)
         .await
         .unwrap();
 

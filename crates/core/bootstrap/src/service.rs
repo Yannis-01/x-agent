@@ -22,6 +22,7 @@ use std::{
 };
 
 mod access;
+mod assembly_plan;
 mod attachment_scheduler;
 mod audit_retention;
 mod backup_catalog;
@@ -40,18 +41,19 @@ pub use builtin_persistence::{
 };
 pub(crate) mod backup_status;
 mod backup_timing;
-mod context_events;
 mod credential_jobs;
 mod credential_revocation;
 pub(crate) mod critical_kernel;
 pub(crate) mod critical_policy;
 mod critical_services;
+mod default_plan;
 mod desktop_delivery;
 mod diagnostics;
 mod edge_plugin;
 pub(crate) mod event_scopes;
 mod file_maintenance;
 mod hook_host;
+mod host_assembly;
 mod hot_profile;
 pub(crate) mod maintenance_credentials;
 pub(crate) mod maintenance_notice;
@@ -60,6 +62,7 @@ pub(crate) mod manual_health;
 pub(crate) mod model_credentials;
 mod online_provider;
 pub(crate) mod operator_maintenance;
+mod plan_executor;
 pub mod platform_login;
 mod plugin_admin_recovery;
 mod plugin_emergency;
@@ -69,7 +72,6 @@ pub use plugin_state_init::initialize_local_worker_state;
 pub(crate) mod plugin_admin_runtime;
 mod plugin_supervision;
 mod rate_limit;
-mod runtime_events;
 mod runtime_maintenance;
 mod runtime_plugins;
 pub(crate) use runtime_plugins::SkillCommandAssembly;
@@ -80,14 +82,16 @@ mod session_recovery;
 pub use session_recovery::confirm_local_session_recovery;
 mod scheduler_plugin;
 mod serving;
-pub(crate) mod settings_model_credentials;
+#[cfg(test)]
 pub(crate) use serving::SETTINGS_MODEL_CONNECTIONS;
+pub(crate) mod settings_model_credentials;
 mod shutdown;
 mod snapshot_worker;
 mod startup;
+pub use host_assembly::{AssemblyContext, HostAssembly, HostMount};
 pub use startup::FeatureFlagStartup;
+pub(crate) use startup::FeatureFlagStartupFactory;
 pub use startup::mount_sse_event_bus;
-pub(crate) use startup::{FeatureFlagStartupFactory, TrustedStartupPlugins};
 mod startup_resources;
 mod status_file;
 pub(crate) mod stop_control;
@@ -107,6 +111,55 @@ pub(crate) use credential_revocation::CanLogout;
 pub(crate) use diagnostics::Available as DiagnosticsAvailable;
 pub(crate) use shutdown::{ShutdownSignal, wait_for_shutdown};
 pub use status_file::{ReasonCode, ServiceState, ServiceStatus, StatusFile};
+
+fn resolve_file_system(state: &ServerState) -> Option<fs_contracts::services::FileSystemService> {
+    state
+        .lifecycle_context()
+        .and_then(|context| {
+            context
+                .get::<fs_contracts::services::FileSystemService>()
+                .ok()
+        })
+        .and_then(|service| service.call(|service, _| service.clone()).ok())
+}
+
+fn resolve_storage_service(
+    state: &ServerState,
+) -> Option<std::sync::Arc<storage_contracts::services::StorageService>> {
+    let context = state.lifecycle_context()?;
+    let reference = context
+        .get::<storage_contracts::services::StorageService>()
+        .ok()?;
+    Some(reference.trace(context).original().clone())
+}
+
+fn resolve_context_attachments(
+    state: &ServerState,
+) -> Option<Arc<context_management_contracts::context::service::ContextAttachmentsService>> {
+    let context = state.lifecycle_context()?;
+    let reference = context
+        .get::<context_management_contracts::context::service::ContextAttachmentsService>()
+        .ok()?;
+    Some(reference.trace(context).original().clone())
+}
+
+fn resolve_artifact_gateway(state: &ServerState) -> Option<crate::ArtifactGateway> {
+    let context = state.lifecycle_context()?;
+    let reference = context.get::<crate::ArtifactGateway>().ok()?;
+    let service = reference.trace(context).original().clone();
+    Some(service.as_ref().clone())
+}
+
+fn resolve_manual_model_probe(
+    state: &ServerState,
+) -> Option<codeagent_plugin_model_providers::LoopbackModelProbe> {
+    let context = state.lifecycle_context()?;
+    let reference = context
+        .get::<codeagent_plugin_model_providers::LoopbackModelService>()
+        .ok()?;
+    let service = reference.trace(context).original().clone();
+    Some(service.probe_handle())
+}
 
 /// 持有监听端口和数据目录的实例锁。先恢复已提交状态，再处理请求。
 pub struct LocalService {
@@ -144,7 +197,6 @@ pub struct LocalService {
     authenticated_user_profile: Option<Arc<AuthenticatedUserProfilePublisher>>,
     pre_ready_status: Option<ServiceStatus>,
     startup_reason: ReasonCode,
-    manual_model_probe: Option<codeagent_plugin_model_providers::LoopbackModelProbe>,
     startup_profile_publication:
         Option<codeagent_plugin_configuration_and_feature_flags::PublishedProfile>,
     plugin_inventory: Option<InstalledPluginInventory>,
@@ -152,7 +204,6 @@ pub struct LocalService {
     plugin_admin: Option<plugin_admin_runtime::PluginAdminRuntime>,
     wasi_memory: Option<Arc<crate::wasi_memory::WasiMemory>>,
     wasi_online: Option<wasi_online::WasiOnline>,
-    artifact_gateway: crate::ArtifactGateway,
     checkpoint_key: Option<CheckpointSealKey>,
     deletion_fence: SessionDeletionFence,
 }
@@ -193,12 +244,12 @@ impl LocalService {
 
     /// Obtain the filesystem service for trusted, already authorized callers.
     pub fn file_system(&self) -> Option<fs_contracts::services::FileSystemService> {
-        self.state.file_system.clone()
+        resolve_file_system(&self.state)
     }
 
     /// Obtain the storage service for trusted, already authorized callers.
     pub fn storage(&self) -> Option<std::sync::Arc<storage_contracts::services::StorageService>> {
-        self.state.storage_service.clone()
+        resolve_storage_service(&self.state)
     }
 
     /// 已装配的工具运行时；可信调用方可在运行中的服务里注册工具和策略。
@@ -213,7 +264,7 @@ impl LocalService {
         &self,
     ) -> Option<Arc<context_management_contracts::context::service::ContextAttachmentsService>>
     {
-        self.state.context_attachments.clone()
+        resolve_context_attachments(&self.state)
     }
 
     /// 为已授权的宿主调用方提供模型推理句柄。
@@ -237,9 +288,8 @@ impl LocalService {
         {
             return None;
         }
-        let defaults = self
-            .runtime
-            .context()
+        let services = self.runtime.context();
+        let defaults = services
             .get::<model_providers_contracts::model_defaults::ModelCallDefaults>()
             .ok();
         Some(
@@ -251,7 +301,8 @@ impl LocalService {
                 routes,
                 context,
             )
-            .with_call_defaults(defaults),
+            .with_call_defaults(defaults)
+            .with_request_log(services.get().ok()),
         )
     }
 
@@ -266,7 +317,7 @@ impl LocalService {
 
     /// 获取在服务发布就绪前装配的写入入口。维护模式保留默认拒绝网关。
     pub fn artifact_gateway(&self) -> crate::ArtifactGateway {
-        self.artifact_gateway.clone()
+        resolve_artifact_gateway(&self.state).unwrap_or_default()
     }
 
     /// 获取当前 Cordis 代次发布的对话 Runtime；业务入口由 `AgentRuntimeApi` 提供。

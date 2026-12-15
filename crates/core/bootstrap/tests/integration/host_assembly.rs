@@ -1,0 +1,920 @@
+//! 宿主装配扩展的启动时机、服务可见性与失败回收。
+
+use codeagent_plugin_configuration_and_feature_flags::Profile;
+use configuration_and_feature_flags_contracts::services::feature_flags::{
+    AttributeBackend, AttributeCollector, AttributeStore, FeatureAttributes, FeatureEvaluation,
+    FeatureFlagBackend, FeatureFlagSdk, FeatureRegistry, FeatureRegistryBackend, FeatureSource,
+    OverrideBackend, OverrideLevel, OverrideStore, UnknownFeatureAttribute,
+};
+use cordis_rs::{FiberState, InjectSpec, Plugin, PluginRunContext, Service};
+use core_assembly::{Batch, PlanEntry};
+use core_bootstrap::{AssemblyContext, HostAssembly, HostMount, LocalService};
+use core_contracts::PluginId;
+use std::{
+    collections::BTreeSet,
+    convert::Infallible,
+    future::Future,
+    io,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::{oneshot, watch},
+    time::timeout,
+};
+
+const PROVIDER_ID: &str = "test.host-assembly.provider";
+const CONSUMER_ID: &str = "test.host-assembly.consumer";
+const REPLACEMENT_SKILL_TOOL_NAME: &str = "test.host-assembly.replacement-skill-tool";
+const REPLACEMENT_FEATURE_FLAGS_NAME: &str = "test.host-assembly.replacement-feature-flags";
+const REPLACEMENT_SESSION_CONTROLLER_NAME: &str =
+    "test.host-assembly.replacement-session-controller";
+const REPLACEMENT_FLAG: &str = "test.host-assembly.replacement-flag";
+const DEADLINE: Duration = Duration::from_secs(120);
+
+struct TestService;
+
+impl Service for TestService {
+    const NAME: &'static str = PROVIDER_ID;
+}
+
+struct ProviderPlugin;
+
+impl Plugin for ProviderPlugin {
+    type Config = ();
+    type Input = ();
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        PROVIDER_ID
+    }
+
+    fn prepare(&self, _: ()) -> Result<(), Infallible> {
+        Ok(())
+    }
+
+    async fn apply(&self, ctx: PluginRunContext, _: &()) -> io::Result<()> {
+        ctx.provide(Arc::new(TestService))
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+}
+
+struct ConsumerPlugin {
+    resolved: Arc<AtomicBool>,
+}
+
+impl Plugin for ConsumerPlugin {
+    type Config = ();
+    type Input = ();
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        CONSUMER_ID
+    }
+
+    fn prepare(&self, _: ()) -> Result<(), Infallible> {
+        Ok(())
+    }
+
+    fn inject(&self, _: &()) -> InjectSpec {
+        InjectSpec::none().require::<TestService>()
+    }
+
+    async fn apply(&self, ctx: PluginRunContext, _: &()) -> io::Result<()> {
+        ctx.get::<TestService>().map_err(io::Error::other)?;
+        self.resolved.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+struct MountProvider {
+    order: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl HostMount for MountProvider {
+    fn mount<'a>(
+        self: Box<Self>,
+        context: &'a mut AssemblyContext<'_>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            self.order.lock().unwrap().push("pre");
+            let handle = context
+                .mount(PluginId::from(PROVIDER_ID), ProviderPlugin, ())
+                .await?;
+            handle.ready().await.map_err(io::Error::other)?;
+            Ok(())
+        })
+    }
+}
+
+struct ConsumeProvider {
+    order: Arc<Mutex<Vec<&'static str>>>,
+    resolved: Arc<AtomicBool>,
+}
+
+impl HostMount for ConsumeProvider {
+    fn mount<'a>(
+        self: Box<Self>,
+        context: &'a mut AssemblyContext<'_>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            self.order.lock().unwrap().push("post");
+            let handle = context
+                .mount(
+                    PluginId::from(CONSUMER_ID),
+                    ConsumerPlugin {
+                        resolved: self.resolved.clone(),
+                    },
+                    (),
+                )
+                .await?;
+            handle.ready().await.map_err(io::Error::other)?;
+            assert!(self.resolved.load(Ordering::SeqCst));
+            Ok(())
+        })
+    }
+}
+
+struct FailPre;
+
+impl HostMount for FailPre {
+    fn mount<'a>(
+        self: Box<Self>,
+        _context: &'a mut AssemblyContext<'_>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move { Err(io::Error::other("host pre-assembly failed")) })
+    }
+}
+
+struct ObserveToolRuntime {
+    order: Arc<Mutex<Vec<&'static str>>>,
+    label: &'static str,
+    expected: bool,
+}
+
+impl HostMount for ObserveToolRuntime {
+    fn mount<'a>(
+        self: Box<Self>,
+        context: &'a mut AssemblyContext<'_>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            self.order.lock().unwrap().push(self.label);
+            assert_eq!(
+                context.state().tool_runtime().is_some(),
+                self.expected,
+                "unexpected tool runtime state at {}",
+                self.label
+            );
+            Ok(())
+        })
+    }
+}
+
+struct NoopMount;
+
+impl HostMount for NoopMount {
+    fn mount<'a>(
+        self: Box<Self>,
+        _context: &'a mut AssemblyContext<'_>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move { Ok(()) })
+    }
+}
+
+struct ReplacementSkillTool;
+
+impl Plugin for ReplacementSkillTool {
+    type Config = ();
+    type Input = ();
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        REPLACEMENT_SKILL_TOOL_NAME
+    }
+
+    fn prepare(&self, _: ()) -> Result<(), Infallible> {
+        Ok(())
+    }
+
+    async fn apply(&self, _: PluginRunContext, _: &()) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct MountReplacementSkillTool;
+
+impl HostMount for MountReplacementSkillTool {
+    fn mount<'a>(
+        self: Box<Self>,
+        context: &'a mut AssemblyContext<'_>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let handle = context
+                .mount(
+                    PluginId::from(codeagent_plugin_skill_tool::PLUGIN_ID),
+                    ReplacementSkillTool,
+                    (),
+                )
+                .await?;
+            handle.ready().await.map_err(io::Error::other)?;
+            Ok(())
+        })
+    }
+}
+
+struct ReplacementFeatureFlags;
+
+impl FeatureFlagBackend for ReplacementFeatureFlags {
+    fn evaluate(&self, key: &str, _: &FeatureAttributes) -> Option<FeatureEvaluation> {
+        (key == REPLACEMENT_FLAG).then(|| {
+            FeatureEvaluation::new(
+                serde_json::Value::Bool(true),
+                FeatureSource::Override(OverrideLevel::Process),
+            )
+        })
+    }
+
+    fn subscribe(&self) -> watch::Receiver<u64> {
+        watch::channel(0).1
+    }
+}
+
+struct NoopOverrides;
+
+impl OverrideBackend for NoopOverrides {
+    fn set(&self, _: &str, _: serde_json::Value, _: OverrideLevel) {}
+
+    fn clear(&self, _: &str, _: OverrideLevel) {}
+}
+
+struct NoopAttributes;
+
+impl AttributeBackend for NoopAttributes {
+    fn set_attribute(&self, _: &str, _: serde_json::Value) {}
+
+    fn delete_attribute(&self, _: &str) {}
+
+    fn register_attribute_collector(&self, _: &str, _: AttributeCollector) {}
+
+    fn unregister_attribute_collector(&self, _: &str) {}
+
+    fn get_attribute_key(&self, name: &str) -> Result<&'static str, UnknownFeatureAttribute> {
+        Err(UnknownFeatureAttribute(name.to_owned()))
+    }
+}
+
+struct NoopFeatureRegistry;
+
+impl FeatureRegistryBackend for NoopFeatureRegistry {
+    fn register_feature(&self, _: &str, _: serde_json::Value) {}
+
+    fn unregister_feature(&self, _: &str) {}
+}
+
+struct ReplacementFeatureFlagsPlugin;
+
+impl Plugin for ReplacementFeatureFlagsPlugin {
+    type Config = ();
+    type Input = ();
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        REPLACEMENT_FEATURE_FLAGS_NAME
+    }
+
+    fn prepare(&self, _: ()) -> Result<(), Infallible> {
+        Ok(())
+    }
+
+    async fn apply(&self, ctx: PluginRunContext, _: &()) -> io::Result<()> {
+        ctx.provide(Arc::new(FeatureFlagSdk::new(Arc::new(
+            ReplacementFeatureFlags,
+        ))))
+        .map_err(io::Error::other)?;
+        ctx.provide(Arc::new(OverrideStore::new(Arc::new(NoopOverrides))))
+            .map_err(io::Error::other)?;
+        ctx.provide(Arc::new(AttributeStore::new(Arc::new(NoopAttributes))))
+            .map_err(io::Error::other)?;
+        ctx.provide(Arc::new(FeatureRegistry::new(Arc::new(
+            NoopFeatureRegistry,
+        ))))
+        .map_err(io::Error::other)?;
+        Ok(())
+    }
+}
+
+struct MountReplacementFeatureFlags;
+
+impl HostMount for MountReplacementFeatureFlags {
+    fn mount<'a>(
+        self: Box<Self>,
+        context: &'a mut AssemblyContext<'_>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let handle = context
+                .mount(
+                    PluginId::from(FeatureFlagSdk::NAME),
+                    ReplacementFeatureFlagsPlugin,
+                    (),
+                )
+                .await?;
+            handle.ready().await.map_err(io::Error::other)?;
+            Ok(())
+        })
+    }
+}
+
+struct ReplacementSessionController;
+
+impl Plugin for ReplacementSessionController {
+    type Config = ();
+    type Input = ();
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        REPLACEMENT_SESSION_CONTROLLER_NAME
+    }
+
+    fn prepare(&self, _: ()) -> Result<(), Infallible> {
+        Ok(())
+    }
+
+    async fn apply(&self, _: PluginRunContext, _: &()) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct MountReplacementSessionController;
+
+impl HostMount for MountReplacementSessionController {
+    fn mount<'a>(
+        self: Box<Self>,
+        context: &'a mut AssemblyContext<'_>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let handle = context
+                .mount(
+                    PluginId::from(codeagent_plugin_session_controller::PLUGIN_ID),
+                    ReplacementSessionController,
+                    (),
+                )
+                .await?;
+            handle.ready().await.map_err(io::Error::other)?;
+            Ok(())
+        })
+    }
+}
+
+async fn health_ready(address: std::net::SocketAddr) -> io::Result<bool> {
+    let mut stream = TcpStream::connect(address).await?;
+    stream
+        .write_all(
+            format!("GET /health HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await?;
+    let response = String::from_utf8_lossy(&response);
+    let (headers, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| io::Error::other("incomplete health response"))?;
+    Ok(headers.starts_with("HTTP/1.1 200")
+        && serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|value| value.get("status")?.as_str().map(str::to_owned))
+            .is_some_and(|status| status == "ready"))
+}
+
+async fn wait_until_ready(address: std::net::SocketAddr) {
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    loop {
+        match timeout(Duration::from_secs(5), health_ready(address)).await {
+            Ok(Ok(true)) => return,
+            _ => {}
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "server did not start serving within {DEADLINE:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn pre_assembly_provider_is_resolvable_in_post_and_service_serves() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let resolved = Arc::new(AtomicBool::new(false));
+    let assembly = HostAssembly::default()
+        .with_pre_assembly(MountProvider {
+            order: order.clone(),
+        })
+        .with_post_assembly(ConsumeProvider {
+            order: order.clone(),
+            resolved: resolved.clone(),
+        });
+
+    let service = LocalService::open_with_assembly(
+        &data_dir.path().canonicalize().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        "local-test-token",
+        &Profile::default(),
+        assembly,
+    )
+    .await
+    .unwrap();
+
+    // 两个钩子都在 open 返回前执行，且 pre 先于 post。
+    assert_eq!(*order.lock().unwrap(), vec!["pre", "post"]);
+    assert!(resolved.load(Ordering::SeqCst));
+    service.serve_until(std::future::ready(())).await.unwrap();
+}
+
+#[tokio::test]
+async fn pre_assembly_failure_releases_the_listener() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let error = LocalService::open_with_assembly(
+        &data_dir.path().canonicalize().unwrap(),
+        addr,
+        "local-test-token",
+        &Profile::default(),
+        HostAssembly::default().with_pre_assembly(FailPre),
+    )
+    .await
+    .err()
+    .expect("pre-assembly failure must abort startup");
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+
+    std::net::TcpListener::bind(addr).expect("startup failure must release the listener");
+}
+
+#[tokio::test]
+async fn mount_entries_run_in_plan_order() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let assembly = HostAssembly::default()
+        .with_mount(
+            PlanEntry::new("test.host-assembly.before-default", Batch::Domain)
+                .requires("bootstrap.core"),
+            ObserveToolRuntime {
+                order: order.clone(),
+                label: "before-default",
+                expected: false,
+            },
+        )
+        .with_mount(
+            PlanEntry::new("test.host-assembly.after-default", Batch::Orchestration)
+                .requires("bootstrap.default"),
+            ObserveToolRuntime {
+                order: order.clone(),
+                label: "after-default",
+                expected: true,
+            },
+        );
+
+    let service = LocalService::open_with_assembly(
+        &data_dir.path().canonicalize().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        "local-test-token",
+        &Profile::default(),
+        assembly,
+    )
+    .await
+    .unwrap();
+
+    // 依赖 bootstrap.core 的条目先于默认装配，依赖 bootstrap.default 的条目在其后。
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec!["before-default", "after-default"]
+    );
+    service.serve_until(std::future::ready(())).await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_required_service_fails_startup() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let error = LocalService::open_with_assembly(
+        &data_dir.path().canonicalize().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        "local-test-token",
+        &Profile::default(),
+        HostAssembly::default().with_mount(
+            PlanEntry::new("test.host-assembly.missing-provider", Batch::Domain)
+                .requires("test.host-assembly.missing-service"),
+            NoopMount,
+        ),
+    )
+    .await
+    .err()
+    .expect("a missing provider must abort startup");
+
+    let message = error.to_string();
+    assert!(message.contains("test.host-assembly.missing-provider"));
+    assert!(message.contains("test.host-assembly.missing-service"));
+}
+
+#[tokio::test]
+async fn replacement_unmounts_default_and_mounts_host_implementation() {
+    let default_dir = tempfile::tempdir().unwrap();
+    let default_service = LocalService::open(
+        &default_dir.path().canonicalize().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        "host-assembly-default-token",
+    )
+    .await
+    .unwrap();
+    let default_names: BTreeSet<String> = default_service
+        .native_plugin_loader()
+        .unwrap()
+        .entries()
+        .into_iter()
+        .map(|entry| entry.plugin_name.to_string())
+        .collect();
+    default_service
+        .serve_until(std::future::ready(()))
+        .await
+        .unwrap();
+    assert!(
+        default_names.contains("codeagent.skill.tool"),
+        "skill tool must be part of the default assembly, saw {default_names:?}"
+    );
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let service = LocalService::open_with_assembly(
+        &data_dir.path().canonicalize().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        "local-test-token",
+        &Profile::default(),
+        HostAssembly::default().with_replacement(
+            codeagent_plugin_skill_tool::PLUGIN_ID,
+            MountReplacementSkillTool,
+        ),
+    )
+    .await
+    .unwrap();
+    let loader = service.native_plugin_loader().unwrap();
+    let address = service.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let serving = tokio::spawn(async move {
+        service
+            .serve_until(async {
+                let _ = stopped.await;
+            })
+            .await
+    });
+    wait_until_ready(address).await;
+
+    let entries = loader.entries();
+    let names: BTreeSet<String> = entries
+        .iter()
+        .map(|entry| entry.plugin_name.to_string())
+        .collect();
+    assert!(
+        names.contains(REPLACEMENT_SKILL_TOOL_NAME),
+        "replacement implementation must be mounted, saw {names:?}"
+    );
+    assert!(
+        !names.contains("codeagent.skill.tool"),
+        "default implementation must be unmounted, saw {names:?}"
+    );
+    assert!(
+        entries.iter().any(|entry| {
+            entry.key.as_ref() == codeagent_plugin_skill_tool::PLUGIN_ID
+                && entry.plugin_name.as_ref() == REPLACEMENT_SKILL_TOOL_NAME
+        }),
+        "replacement must keep the default plugin ID"
+    );
+
+    let _ = stop.send(());
+    let result = timeout(DEADLINE, serving)
+        .await
+        .unwrap_or_else(|_| panic!("replacement host did not stop within {DEADLINE:?}"))
+        .unwrap_or_else(|error| panic!("replacement serve task panicked: {error}"));
+    assert!(
+        result.is_ok(),
+        "replacement host must shut down cleanly: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn replacement_keeps_service_resolvable_for_default_consumers() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let service = LocalService::open_with_assembly(
+        &data_dir.path().canonicalize().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        "local-test-token",
+        &Profile::default(),
+        HostAssembly::default()
+            .with_replacement(FeatureFlagSdk::NAME, MountReplacementFeatureFlags),
+    )
+    .await
+    .unwrap();
+
+    // 受信任调用方经运行内核解析到替代实现，而不是组合根缓存的旧代次。
+    let flags = service
+        .feature_flags()
+        .expect("replacement feature flags must be resolvable");
+    assert!(flags.get_feature_value::<bool>(REPLACEMENT_FLAG, false));
+
+    let loader = service.native_plugin_loader().unwrap();
+    let address = service.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let serving = tokio::spawn(async move {
+        service
+            .serve_until(async {
+                let _ = stopped.await;
+            })
+            .await
+    });
+    wait_until_ready(address).await;
+
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    loop {
+        let active = loader.entries().iter().any(|entry| {
+            entry.key.as_ref() == "codeagent.tools.task-list"
+                && entry
+                    .fiber
+                    .as_ref()
+                    .is_some_and(|fiber| fiber.state == FiberState::Active)
+        });
+        if active {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "default task-list consumer did not become active within {DEADLINE:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let entries = loader.entries();
+    let replacement = entries
+        .iter()
+        .find(|entry| entry.key.as_ref() == FeatureFlagSdk::NAME)
+        .expect("replacement feature flags entry");
+    assert_eq!(
+        replacement.plugin_name.as_ref(),
+        REPLACEMENT_FEATURE_FLAGS_NAME
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry.plugin_name.as_ref() == FeatureFlagSdk::NAME)
+    );
+
+    // task-list 是 serve 阶段挂载的默认消费者；它必须用替代实现正常激活。
+    let task_list = entries
+        .iter()
+        .find(|entry| entry.key.as_ref() == "codeagent.tools.task-list")
+        .expect("default task-list consumer");
+    assert_eq!(
+        task_list.fiber.as_ref().map(|fiber| fiber.state),
+        Some(FiberState::Active)
+    );
+
+    let _ = stop.send(());
+    let result = timeout(DEADLINE, serving)
+        .await
+        .unwrap_or_else(|_| panic!("service replacement host did not stop within {DEADLINE:?}"))
+        .unwrap_or_else(|error| panic!("service replacement serve task panicked: {error}"));
+    assert!(
+        result.is_ok(),
+        "service replacement host must shut down cleanly: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn replacing_an_unknown_default_plugin_fails_startup() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let missing = "test.host-assembly.missing-default";
+    let error = LocalService::open_with_assembly(
+        &data_dir.path().canonicalize().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        "local-test-token",
+        &Profile::default(),
+        HostAssembly::default().with_replacement(missing, NoopMount),
+    )
+    .await
+    .err()
+    .expect("replacing an unknown plugin must abort startup");
+
+    let message = error.to_string();
+    assert!(
+        message.contains(missing),
+        "error must name the missing plugin ID: {message}"
+    );
+}
+
+#[tokio::test]
+async fn replacing_the_same_default_plugin_twice_fails_startup() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let error = LocalService::open_with_assembly(
+        &data_dir.path().canonicalize().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        "local-test-token",
+        &Profile::default(),
+        HostAssembly::default()
+            .with_replacement(codeagent_plugin_skill_tool::PLUGIN_ID, NoopMount)
+            .with_replacement(codeagent_plugin_skill_tool::PLUGIN_ID, NoopMount),
+    )
+    .await
+    .err()
+    .expect("replacing the same plugin twice must abort startup");
+
+    let message = error.to_string();
+    assert!(
+        message.contains(codeagent_plugin_skill_tool::PLUGIN_ID),
+        "error must name the duplicated plugin ID: {message}"
+    );
+}
+
+#[tokio::test]
+async fn replacement_of_serve_phase_default_is_deferred_until_serving() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let service = LocalService::open_with_assembly(
+        &data_dir.path().canonicalize().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        "local-test-token",
+        &Profile::default(),
+        HostAssembly::default().with_replacement(
+            codeagent_plugin_session_controller::PLUGIN_ID,
+            MountReplacementSessionController,
+        ),
+    )
+    .await
+    .unwrap();
+    let loader = service.native_plugin_loader().unwrap();
+    let address = service.local_addr().unwrap();
+
+    // open 阶段结束时服务阶段插件尚未挂载，替换声明被保留到服务阶段。
+    let open_names: BTreeSet<String> = loader
+        .entries()
+        .into_iter()
+        .map(|entry| entry.plugin_name.to_string())
+        .collect();
+    assert!(
+        !open_names.contains(codeagent_plugin_session_controller::PLUGIN_ID),
+        "session_controller must only be mounted in the serve phase, saw {open_names:?}"
+    );
+
+    let (stop, stopped) = oneshot::channel();
+    let serving = tokio::spawn(async move {
+        service
+            .serve_until(async {
+                let _ = stopped.await;
+            })
+            .await
+    });
+    wait_until_ready(address).await;
+
+    let entries = loader.entries();
+    let names: BTreeSet<String> = entries
+        .iter()
+        .map(|entry| entry.plugin_name.to_string())
+        .collect();
+    assert!(
+        names.contains(REPLACEMENT_SESSION_CONTROLLER_NAME),
+        "replacement implementation must be mounted, saw {names:?}"
+    );
+    assert!(
+        !names.contains(codeagent_plugin_session_controller::PLUGIN_ID),
+        "default implementation must be unmounted, saw {names:?}"
+    );
+    assert!(
+        entries.iter().any(|entry| {
+            entry.key.as_ref() == codeagent_plugin_session_controller::PLUGIN_ID
+                && entry.plugin_name.as_ref() == REPLACEMENT_SESSION_CONTROLLER_NAME
+        }),
+        "replacement must keep the default plugin ID"
+    );
+
+    let _ = stop.send(());
+    let result = timeout(DEADLINE, serving)
+        .await
+        .unwrap_or_else(|_| panic!("replacement host did not stop within {DEADLINE:?}"))
+        .unwrap_or_else(|error| panic!("replacement serve task panicked: {error}"));
+    assert!(
+        result.is_ok(),
+        "replacement host must shut down cleanly: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn replacements_cover_open_and_serve_phase_defaults() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let service = LocalService::open_with_assembly(
+        &data_dir.path().canonicalize().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        "local-test-token",
+        &Profile::default(),
+        HostAssembly::default()
+            .with_replacement(
+                codeagent_plugin_skill_tool::PLUGIN_ID,
+                MountReplacementSkillTool,
+            )
+            .with_replacement(
+                codeagent_plugin_session_controller::PLUGIN_ID,
+                MountReplacementSessionController,
+            ),
+    )
+    .await
+    .unwrap();
+    let loader = service.native_plugin_loader().unwrap();
+    let address = service.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let serving = tokio::spawn(async move {
+        service
+            .serve_until(async {
+                let _ = stopped.await;
+            })
+            .await
+    });
+    wait_until_ready(address).await;
+
+    let entries = loader.entries();
+    let names: BTreeSet<String> = entries
+        .iter()
+        .map(|entry| entry.plugin_name.to_string())
+        .collect();
+    assert!(
+        names.contains(REPLACEMENT_SKILL_TOOL_NAME),
+        "open-phase replacement must be mounted, saw {names:?}"
+    );
+    assert!(
+        names.contains(REPLACEMENT_SESSION_CONTROLLER_NAME),
+        "serve-phase replacement must be mounted, saw {names:?}"
+    );
+    assert!(
+        !names.contains("codeagent.skill.tool"),
+        "open-phase default must be unmounted, saw {names:?}"
+    );
+    assert!(
+        !names.contains(codeagent_plugin_session_controller::PLUGIN_ID),
+        "serve-phase default must be unmounted, saw {names:?}"
+    );
+
+    let _ = stop.send(());
+    let result = timeout(DEADLINE, serving)
+        .await
+        .unwrap_or_else(|_| panic!("mixed replacement host did not stop within {DEADLINE:?}"))
+        .unwrap_or_else(|error| panic!("mixed replacement serve task panicked: {error}"));
+    assert!(
+        result.is_ok(),
+        "mixed replacement host must shut down cleanly: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn replacement_absent_in_both_phases_fails_before_serving() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let missing = "codeagent.event-http";
+    let mut profile = Profile::default();
+    // 关闭 SSE 后该服务阶段默认插件不会挂载；它仍在默认计划内，因此 open 阶段
+    // 只把替换留到服务阶段，由第二趟报告未匹配。
+    profile.transport.sse = false;
+    let service = LocalService::open_with_assembly(
+        &data_dir.path().canonicalize().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        "local-test-token",
+        &profile,
+        HostAssembly::default().with_replacement(missing, NoopMount),
+    )
+    .await
+    .unwrap();
+    let address = service.local_addr().unwrap();
+
+    // 未匹配的替换声明不会阻塞 open；两趟结束后仍找不到默认插件才在服务前失败。
+    let error = timeout(DEADLINE, service.serve_until(std::future::pending()))
+        .await
+        .unwrap_or_else(|_| panic!("unmatched replacement did not fail within {DEADLINE:?}"))
+        .err()
+        .expect("an unmatched replacement must abort startup before serving");
+    assert!(
+        error.to_string().contains(missing),
+        "error must name the missing plugin ID: {error}"
+    );
+    assert!(
+        !matches!(
+            timeout(Duration::from_secs(2), health_ready(address)).await,
+            Ok(Ok(true))
+        ),
+        "failed replacement host must not report ready"
+    );
+}

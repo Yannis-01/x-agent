@@ -129,7 +129,11 @@ async fn spawning_a_member_returns_before_the_round_settles() {
         Some(&serde_json::Value::String("member".to_owned()))
     );
     assert_eq!(
-        options.model.as_ref().map(|model| model.provider.as_str()),
+        options
+            .presenter
+            .model
+            .as_ref()
+            .map(|model| model.provider.as_str()),
         Some("main")
     );
 
@@ -888,6 +892,14 @@ async fn a_member_round_registers_one_task_owned_by_the_leader_session() {
     assert!(
         !registration.counts_as_subagent,
         "team members do not count toward the session's subagent budget"
+    );
+    assert!(
+        registration.task_id.is_none(),
+        "a member runs many rounds: the id is per round, not the member agent id"
+    );
+    assert!(
+        !registration.foreground,
+        "a member round is advanced in the background, not delivered synchronously"
     );
     assert_eq!(
         info.task_id,

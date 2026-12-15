@@ -40,6 +40,8 @@ use support::fake_services::{
     FakeToolRuntime, agent_runtime_service, catalogue_service, session_meta_service,
     session_service, storage_service, tool_runtime_service,
 };
+use support::fake_task_jobs::FakeTaskJobs;
+use task_jobs_contracts::services::TaskJobsService;
 
 /// 五条团队路由与两条恢复路由的路径模板；顺序与设计 §7.7 的表一致。
 const ROUTES: [(&str, &str); 7] = [
@@ -87,7 +89,7 @@ impl HttpHarness {
         }
     }
 
-    /// 挂载八个必需服务、HTTP 服务器替身与被测插件。
+    /// 挂载九个必需服务、HTTP 服务器替身与被测插件。
     async fn mount(&mut self) -> io::Result<()> {
         let runtime = Runtime::new(tokio::runtime::Handle::current());
         let context = runtime.context();
@@ -113,6 +115,12 @@ impl HttpHarness {
         .await?;
         mount_service(&context, storage_service(DiskJsonl::new())).await?;
         mount_service(&context, http_service(&self.http)).await?;
+        // 任务注册表是必需依赖：路由用例不关心任务，但装配要求它必须在位。
+        mount_service(
+            &context,
+            Arc::new(TaskJobsService::new(Arc::new(FakeTaskJobs::new()))),
+        )
+        .await?;
         let config = AgentCoordinationConfig {
             tool_authority: Arc::new(ToolAuthority::new()),
             teams_root: self.directory.path().join("teams"),

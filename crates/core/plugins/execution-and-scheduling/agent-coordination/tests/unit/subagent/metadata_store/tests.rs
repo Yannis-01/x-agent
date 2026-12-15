@@ -11,6 +11,7 @@
 #[allow(dead_code)]
 mod fake_services;
 
+use agent_runtime_contracts::execution_and_scheduling::AgentPresenter;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -340,11 +341,15 @@ fn the_metadata_record_is_projected_from_the_dispatch_plan() {
         form: SubagentForm::Sync,
         definition_name: "reviewer".to_owned(),
         system_prompt: "You review changes.".to_owned(),
-        tool_policy: None,
-        model: None,
-        permission_mode: None,
+        presenter: AgentPresenter {
+            tool_policy: None,
+            model: None,
+            permission_mode: None,
+            max_turns: None,
+
+            ..AgentPresenter::default()
+        },
         isolation: None,
-        max_turns: None,
         cwd: None,
         input: DispatchInput {
             description: "review".to_owned(),
@@ -354,7 +359,7 @@ fn the_metadata_record_is_projected_from_the_dispatch_plan() {
         },
     };
 
-    let metadata = metadata_for(&plan, fixture_time("2026-12-10T12:00:00Z"));
+    let metadata = metadata_for(&plan, fixture_time("2026-12-10T12:00:00Z"), None);
     assert_eq!(metadata.agent_type.as_deref(), Some("reviewer"));
     assert_eq!(metadata.nested_agent_depth, Some(2));
     assert_eq!(metadata.description.as_deref(), Some("review"));
@@ -370,13 +375,20 @@ fn the_metadata_record_is_projected_from_the_dispatch_plan() {
     // 运行中的子代理没有终态：这两个字段由收场回写，不在派发时编造。
     assert_eq!(metadata.status, None);
     assert_eq!(metadata.end_time, None);
-    // 隔离工作区还没落地：计划里没有工作区，元数据也不编造一个。
+    // 未请求隔离时不编造工作区：字段整个不出现，读方据此判断“没有隔离”。
     assert_eq!(metadata.worktree_path, None);
+
+    // 请求隔离时写真实路径：路径来自执行层建立的那份副本，不是从计划推导的。
+    let worktree = std::path::Path::new("/worktrees/agent-1");
+    assert_eq!(
+        metadata_for(&plan, fixture_time("2026-12-10T12:00:00Z"), Some(worktree)).worktree_path,
+        Some(worktree.to_path_buf())
+    );
 
     // 空描述按"没有"处理，不写成空串。
     plan.input.description.clear();
     assert_eq!(
-        metadata_for(&plan, fixture_time("2026-12-10T12:00:00Z")).description,
+        metadata_for(&plan, fixture_time("2026-12-10T12:00:00Z"), None).description,
         None
     );
 }

@@ -27,7 +27,7 @@
 | `ParentSessionState.running: u32` | - | u32 | 该父会话当前运行子代理数（上限 10），随 `GateSlot` 释放递减 |
 | `ParentSessionState.records: BTreeMap<AgentId, DispatchRecord>` | agentId | DispatchRecord | 派发台账（`plan` 快照 + 状态 + submission/task/摘要/失败类型/时间戳）；终态之后仍保留 |
 | `DispatchGate.counters.depths: HashMap<AgentId, u32>` | 子代理 ID | u32 | 每子代理深度台账，供下一次派发算 `depth + 1` |
-| `DispatchPlan` | - | 结构体 | 一次派发的执行计划：`agent_id`/`caller`/`parent_session_id`/`parent_agent_id`/`depth`/`form`/定义快照/模型/工具策略/权限模式/隔离/`max_turns`/原始输入 |
+| `DispatchPlan` | - | 结构体 | 一次派发的执行计划：`agent_id`/`caller`/`parent_session_id`/`parent_agent_id`/`depth`/`form`/系统提示词/配置快照（`presenter`：模型、工具策略、权限模式与展示字段）/隔离/原始输入 |
 
 > 恢复候选**不再是**独立字段：它由 `records` 里**状态为 `Failed` 且 `error_type ∈ {rate_limit, api_error,
 > no_response_requested}`** 的记录算出（推荐/手动由"此后是否已有成功终态"决定）；`Terminated` 记录可续命但
@@ -164,7 +164,7 @@ hooks:
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `agentType` | `string?` | 派发请求里的代理类型；未声明（走通用代理）时不出现 |
-| `worktreePath` | `string?` | 隔离工作区路径；默认不隔离时**不出现**（`session-worktree` 未落地，见 §3.1.6.12） |
+| `worktreePath` | `string?` | 隔离工作副本路径；只在请求隔离且副本建立成功时出现（见 §3.1.6.12），默认不隔离时**不出现** |
 | `nestedAgentDepth` | `number?` | 嵌套深度：主会话直接派发为 1，每嵌套一层加一 |
 | `description` | `string?` | 派发时的任务描述；空描述按"没有"处理 |
 | `parentID` | `string?` | 派发所属的父会话标识；让文件脱离目录也能自描述归属 |
@@ -238,7 +238,7 @@ hooks:
 
 - 运行期状态：一律查 `AgentRuntimeService.status/list`，由 `AgentInstance` 的状态机负责；
 - 任务状态/终态/输出位置：任务运行时端口 `TaskRuntimePort`（`register/mark_running/output_ref/progress/finish/stop`）；
-  Task 插件落地前注入 `DisabledTaskRuntime`，不登记任务、不发 `task.*`；
+  唯一实现 `TaskJobsRuntime` 把端口映射到任务注册表（必需依赖），登记、进度、终态与终止都写真实台账；
 - **恢复候选来源**：持久化派发台账（`{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json`），不是父会话转录、也不是任务运行归档；
   内存未命中时回读；每个父会话最多保留 20 条终态记录，被淘汰的标识按“从未登记”处理；
 - 上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`，属于候选并可续命；
