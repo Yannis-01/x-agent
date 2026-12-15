@@ -518,7 +518,7 @@ async fn context_limit_can_recover_with_known_usage() {
     assert!(!r.continuation_history[1].is_continue);
 }
 
-/// 模型请求出错且没有报告用量：结果为失败，不登记预算停止，也不询问扩展。
+/// 模型请求出错且没有报告用量：重试与否交给扩展决定；扩展不要求继续时失败。
 #[tokio::test]
 async fn failed_request_without_usage_fails_the_run() {
     let (_runtime, plugin_ctx) = model_context(failure()).await;
@@ -532,12 +532,12 @@ async fn failed_request_without_usage_fails_the_run() {
     assert_eq!(r.stop_reason, None);
     assert_eq!(r.usage.model_requests, 1);
     assert!(r.turns[0].finalize_complete);
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 /// 模型流没有任何结果就结束：记为出错，不能当成最终答复。
 ///
-/// 这种请求没有报告用量，出错后不再询问扩展，所以也没有续推记录。
+/// 这种请求没有报告用量，但错误已经明确；是否重试仍由扩展决定。
 #[tokio::test]
 async fn stream_without_result_is_an_error_not_a_final_answer() {
     let model = TestModel(|_| Ok(prepared(|_| futures_util::stream::empty().boxed())));
@@ -554,7 +554,7 @@ async fn stream_without_result_is_an_error_not_a_final_answer() {
     assert!(!r.turns[0].succeeded);
     assert_eq!(r.turns[0].errors[0].reason, LoopErrorReason::HandlerFailed);
     assert_eq!(r.turns[0].stop_reason, None);
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 /// 同一个错误连续出现：扩展每次都可以要求续推，引擎不再按错误原因限制次数。
 #[tokio::test]
@@ -705,7 +705,9 @@ async fn handler_after_and_finalize_errors_are_retained_in_order() {
             LoopErrorReason::FinalizeIncomplete
         ]
     );
-    assert!(r.continuation_history.is_empty());
+    // 即便没有续推监听器要求继续，引擎也会向扩展询问一次并记录默认不继续。
+    assert_eq!(r.continuation_history.len(), 1);
+    assert!(!r.continuation_history[0].is_continue);
 }
 
 /// 前置链失败后不提交模型，后置链仍收到本阶段结果。
