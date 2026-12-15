@@ -1,9 +1,9 @@
 //! Core 事件与标准 sidecar 事件之间的映射，以及 patch/decision 的消费。
 
-use agent_runtime_contracts::execution_and_scheduling::{LoopPayload, Phase};
+use agent_runtime_contracts::execution_and_scheduling::{AgentContext, LoopPayload, Phase};
 use agent_runtime_contracts::services::execution_and_scheduling::LoopPhaseHook;
-use agent_runtime_contracts::services::execution_and_scheduling::events::LoopPhaseWaterfall;
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
+use agent_runtime_contracts::services::execution_and_scheduling::events::LoopPhaseWaterfall;
 use agent_runtime_contracts::services::execution_and_scheduling::loop_events::{
     LoopLifecycleHook, LoopLifecycleStage,
 };
@@ -30,8 +30,12 @@ use context_management_contracts::DecisionAction;
 use context_management_contracts::context::context_prompt::TransformHookInput;
 use context_management_contracts::context::service::context_prompt::SystemPromptTransformEvent;
 use context_management_contracts::session::service::SessionInfoGetEvent;
-use context_management_contracts::session_management::compact::PreCompactPayload;
-use context_management_contracts::session_management::service::compact::CompactPreCompactEvent;
+use context_management_contracts::session_management::compact::{
+    CompactTrigger, PostCompactPayload, PreCompactPayload,
+};
+use context_management_contracts::session_management::service::compact::{
+    CompactPostCompactEvent, CompactPreCompactEvent,
+};
 use cordis_plugin_sdk::{Listener, PluginRunContext};
 use core_contracts::KernelMessage;
 use core_contracts::sse_event::ServerEvent;
@@ -405,7 +409,7 @@ pub(crate) fn install_model_request(
     Ok(())
 }
 
-pub(crate) fn install_subagent_start(
+pub(crate) fn install_subagent_lifecycle(
     context: &PluginRunContext,
     bridge: &SidecarBridge,
 ) -> io::Result<()> {
@@ -415,10 +419,16 @@ pub(crate) fn install_subagent_start(
             move |_, hook: LoopLifecycleHook, next| {
                 let bridge = bridge.clone();
                 Box::pin(async move {
-                    if hook.stage == LoopLifecycleStage::BeforeLoopStart
-                        && hook.payload.agent_context.parent_agent_id.is_some()
-                    {
-                        notify_subagent_start(&bridge, &hook);
+                    if hook.payload.agent_context.parent_agent_id.is_some() {
+                        match hook.stage {
+                            LoopLifecycleStage::BeforeLoopStart => {
+                                notify_subagent_start(&bridge, &hook);
+                            }
+                            LoopLifecycleStage::BeforeLoopEnd => {
+                                notify_subagent_after(&bridge, &hook);
+                            }
+                            _ => {}
+                        }
                     }
                     next.run(hook).await
                 })
@@ -436,17 +446,7 @@ fn notify_subagent_start(bridge: &SidecarBridge, hook: &LoopLifecycleHook) {
         .as_ref()
         .map(|prompt| prompt.text.clone())
         .unwrap_or_default();
-    let tools =
-        serde_json::to_value(&agent.presenter.tool_policy).unwrap_or_else(|_| json!({}));
-    let metadata = serde_json::to_value(agent.extras.clone().unwrap_or_default())
-        .unwrap_or_else(|_| json!({}));
-    let data = json!({
-        "agentId": agent.agent_id.as_str(),
-        "prompt": prompt,
-        "tools": tools,
-        "agentType": agent.agent_type,
-        "metadata": metadata,
-    });
+    let data = subagent_start_data(agent, &prompt);
     let session_id = hook.session_id.to_string();
     let agent_id = agent.agent_id.as_str().to_owned();
     let bridge = bridge.clone();
@@ -462,6 +462,58 @@ fn notify_subagent_start(bridge: &SidecarBridge, hook: &LoopLifecycleHook) {
         )
         .await;
     });
+}
+
+fn notify_subagent_after(bridge: &SidecarBridge, hook: &LoopLifecycleHook) {
+    let agent = &hook.payload.agent_context;
+    let result = json!({
+        "response": hook.payload.turn.model_response,
+        "toolResults": serde_json::to_value(&hook.payload.turn.tool_results)
+            .unwrap_or_else(|_| json!([])),
+    });
+    let data = subagent_after_data(agent, result);
+    let session_id = hook.session_id.to_string();
+    let agent_id = agent.agent_id.as_str().to_owned();
+    let bridge = bridge.clone();
+    tokio::spawn(async move {
+        let _ = invoke_hook(
+            &bridge,
+            "subagent/execute",
+            HookPhase::After,
+            data,
+            &session_id,
+            Some(&agent_id),
+            DEFAULT_BUDGET_MS,
+        )
+        .await;
+    });
+}
+
+fn subagent_start_data(agent: &AgentContext, prompt: &str) -> Value {
+    let tools = serde_json::to_value(agent.presenter.tool_policy.clone().unwrap_or_default())
+        .unwrap_or_else(|_| json!({}));
+    let metadata = serde_json::to_value(agent.extras.clone().unwrap_or_default())
+        .unwrap_or_else(|_| json!({}));
+    json!({
+        "agentId": agent.agent_id.as_str(),
+        "prompt": prompt,
+        "tools": tools,
+        "agentType": agent.agent_type,
+        "metadata": metadata,
+    })
+}
+
+fn subagent_after_data(agent: &AgentContext, result: Value) -> Value {
+    let metadata = serde_json::to_value(agent.extras.clone().unwrap_or_default())
+        .unwrap_or_else(|_| json!({}));
+    json!({
+        "sessionID": agent.identity.session_id.to_string(),
+        "agentId": agent.agent_id.as_str(),
+        "parentAgentId": agent.parent_agent_id.as_ref().map(|id| id.as_str()),
+        "agentType": agent.agent_type,
+        "result": result,
+        "metadata": metadata,
+    })
 }
 
 async fn model_request_hooks(bridge: &SidecarBridge, args: &mut ModelRequestBeforeArgs) {
@@ -1026,6 +1078,74 @@ pub(crate) fn install_session_compacting(
         ))
         .map_err(io::Error::other)?;
     Ok(())
+}
+
+pub(crate) fn install_compaction_autocontinue(
+    context: &PluginRunContext,
+    bridge: &SidecarBridge,
+) -> io::Result<()> {
+    let bridge = bridge.clone();
+    context
+        .on(Listener::<CompactPostCompactEvent>::around(
+            move |_, payload: PostCompactPayload, next| {
+                let bridge = bridge.clone();
+                Box::pin(async move {
+                    notify_compaction_autocontinue(&bridge, &payload);
+                    next.run(payload).await
+                })
+            },
+        ))
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+fn notify_compaction_autocontinue(bridge: &SidecarBridge, payload: &PostCompactPayload) {
+    let session_id = payload.session_id.to_string();
+    let data = compaction_autocontinue_data(
+        &session_id,
+        compact_trigger_name(payload.trigger),
+        &payload.summary,
+        payload.candidate.pre_compact_token_count,
+        payload.candidate.post_compact_token_count,
+        payload.messages.len(),
+    );
+    let bridge = bridge.clone();
+    tokio::spawn(async move {
+        let _ = invoke_hook(
+            &bridge,
+            "session/compact",
+            HookPhase::After,
+            data,
+            &session_id,
+            None,
+            DEFAULT_BUDGET_MS,
+        )
+        .await;
+    });
+}
+
+fn compaction_autocontinue_data(
+    session_id: &str,
+    trigger: &str,
+    summary: &str,
+    pre_tokens: u64,
+    post_tokens: u64,
+    message_count: usize,
+) -> Value {
+    json!({
+        "sessionID": session_id,
+        "trigger": trigger,
+        "summary": summary,
+        "overflow": pre_tokens.saturating_sub(post_tokens),
+        "messageCount": message_count,
+    })
+}
+
+fn compact_trigger_name(trigger: CompactTrigger) -> &'static str {
+    match trigger {
+        CompactTrigger::Manual => "manual",
+        CompactTrigger::Auto | CompactTrigger::Reactive => "auto",
+    }
 }
 
 pub(crate) fn install_session_info(

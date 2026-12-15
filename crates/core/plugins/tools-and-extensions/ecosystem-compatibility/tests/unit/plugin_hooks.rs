@@ -59,6 +59,64 @@ fn ut_compacting_instructions_follow_legacy_join_semantics() {
 }
 
 #[test]
+fn ut_subagent_start_data_maps_extension_fields() {
+    use agent_runtime_contracts::execution_and_scheduling::{AgentContext, AgentId, ToolPolicy};
+
+    let mut agent = AgentContext::default();
+    agent.agent_id = AgentId::from("agent-1");
+    agent.agent_type = "reviewer".to_owned();
+    agent.presenter.tool_policy = Some(ToolPolicy {
+        allow: Some(vec!["read".to_owned()]),
+        deny: Vec::new(),
+        allow_background: None,
+    });
+
+    let data = subagent_start_data(&agent, "review the patch");
+
+    assert_eq!(data["agentId"], json!("agent-1"));
+    assert_eq!(data["prompt"], json!("review the patch"));
+    assert_eq!(
+        data["tools"],
+        json!({"allow": ["read"], "deny": [], "allow_background": null})
+    );
+    assert_eq!(data["agentType"], json!("reviewer"));
+    assert_eq!(data["metadata"], json!({}));
+}
+
+#[test]
+fn ut_subagent_after_data_maps_result_context() {
+    use agent_runtime_contracts::execution_and_scheduling::{AgentContext, AgentId};
+    use core_contracts::SessionId;
+
+    let mut agent = AgentContext::default();
+    agent.identity.session_id = SessionId::from("session-1");
+    agent.agent_id = AgentId::from("agent-1");
+    agent.parent_agent_id = Some(AgentId::from("parent-1"));
+    agent.agent_type = "reviewer".to_owned();
+
+    let data = subagent_after_data(&agent, json!({"output": "done"}));
+
+    assert_eq!(data["sessionID"], json!("session-1"));
+    assert_eq!(data["agentId"], json!("agent-1"));
+    assert_eq!(data["parentAgentId"], json!("parent-1"));
+    assert_eq!(data["agentType"], json!("reviewer"));
+    assert_eq!(data["result"], json!({"output": "done"}));
+    assert_eq!(data["metadata"], json!({}));
+}
+
+#[test]
+fn ut_compaction_autocontinue_data_is_notification_only() {
+    let data = compaction_autocontinue_data("session-1", "auto", "summary", 120, 40, 12);
+
+    assert_eq!(data["sessionID"], json!("session-1"));
+    assert_eq!(data["trigger"], json!("auto"));
+    assert_eq!(data["summary"], json!("summary"));
+    assert_eq!(data["overflow"], json!(80));
+    assert_eq!(data["messageCount"], json!(12));
+    assert!(data.get("enabled").is_none());
+}
+
+#[test]
 fn ut_shell_env_view_round_trips_strings_and_removals() {
     let mut env = BTreeMap::new();
     env.insert(OsString::from("PATH"), Some(OsString::from("C:/bin")));

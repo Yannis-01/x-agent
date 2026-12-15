@@ -102,8 +102,8 @@ impl Plugin for ExtensionSidecarPlugin {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar model request setup failed");
             return Err(error);
         }
-        if let Err(error) = hooks::install_subagent_start(&context, &config.bridge) {
-            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar subagent start setup failed");
+        if let Err(error) = hooks::install_subagent_lifecycle(&context, &config.bridge) {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar subagent lifecycle setup failed");
             return Err(error);
         }
         if let Err(error) = hooks::install_model_response(&context, &config.bridge) {
@@ -116,6 +116,10 @@ impl Plugin for ExtensionSidecarPlugin {
         }
         if let Err(error) = hooks::install_session_compacting(&context, &config.bridge) {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar compact setup failed");
+            return Err(error);
+        }
+        if let Err(error) = hooks::install_compaction_autocontinue(&context, &config.bridge) {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar compact autocontinue setup failed");
             return Err(error);
         }
         if let Err(error) = hooks::install_session_info(&context, &config.bridge) {
