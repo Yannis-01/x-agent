@@ -29,16 +29,16 @@ struct Mounted {
     /// 持有运行时以维持插件生命周期；随测试进程结束一并释放。
     _runtime: Runtime,
     service: Arc<ToolRuntimeService>,
-    authority: ToolAuthority,
+    authority: Arc<ToolAuthority>,
     questions: Arc<AskUserQuestionService>,
 }
 
 /// 挂载真实的工具运行时，再挂载问答插件；授权范围由这里交给插件。
 async fn mount() -> Result<Mounted, Box<dyn std::error::Error>> {
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let host = Arc::new(
         ToolRuntimeHost::new(
-            authority.verifier(),
+            Arc::clone(&authority),
             limits(),
             tokio::runtime::Handle::current(),
             support::test_recorder(),

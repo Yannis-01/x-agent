@@ -10,7 +10,7 @@ use tool_execution_contracts::{ToolAccessPolicy, ToolAuthority, ToolSchemaQuery,
 
 #[tokio::test]
 async fn retire_tools_removes_registered_custom_tools() {
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let recorder = OperationRecordsHost::new(OperationRecordLimits {
         max_operations: NonZeroUsize::new(16).unwrap(),
         max_active: NonZeroUsize::new(8).unwrap(),
@@ -22,7 +22,7 @@ async fn retire_tools_removes_registered_custom_tools() {
     .recorder();
     let host = Arc::new(
         ToolRuntimeHost::new(
-            authority.verifier(),
+            Arc::clone(&authority),
             ToolRuntimeLimits {
                 max_json_depth: NonZeroUsize::new(32).unwrap(),
                 cancellation_poll: Duration::from_millis(2),

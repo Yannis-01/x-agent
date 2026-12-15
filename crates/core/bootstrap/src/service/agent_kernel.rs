@@ -393,10 +393,9 @@ const TOOL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
 ///
 /// 与 v2 一致的边界：
 ///
-/// - 清单来自 `ToolCatalogService`，即 v2 给模型下发工具清单的同一来源，返回
-///   运行时当前可见的全部工具。实例级 allow/deny 不在这里应用（见
-///   tool-runtime `plugin/catalog.rs`），由工具运行时在调用时按该 Agent 的
-///   工具策略裁决。
+/// - 清单来自 `ToolCatalogService`，即 v2 给模型下发工具清单的同一来源。这里
+///   不针对某个代理实例（`agent` 传 `None`），返回会话级可见的全部工具；实例级
+///   allow/deny 由工具运行时在调用时按该 Agent 登记的策略裁决。
 /// - 清单里的每个工具都登记为“权限由工具运行时原有流程负责”（legacy permission
 ///   path）：内核只决定调用*何时*可以继续（一次性许可、不盲目重跑），
 ///   是否可以继续仍由工具运行时的 Before → Ask → Guards 决定，与 v2 相同。
@@ -423,7 +422,7 @@ pub(crate) fn real_assembly(
     };
     let tools = catalog
         .api
-        .list_tools(&probe_session, &model)
+        .list_tools(&probe_session, None, &model)
         .map_err(|error| {
             io::Error::other(format!("kernel tool catalog is unavailable: {error:?}"))
         })?;

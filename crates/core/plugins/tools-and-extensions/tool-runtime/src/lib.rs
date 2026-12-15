@@ -15,8 +15,8 @@ pub use plugin::{
 };
 mod runtime;
 pub use runtime::{
-    DiscoveryError, DiscoveryReceipt, LOG_TARGET, LocalToolRegistry, ToolPresentation,
-    ToolRuntimeHost, ToolRuntimeLimits,
+    AgentPolicyRegistry, DiscoveryError, DiscoveryReceipt, LOG_TARGET, LocalToolRegistry,
+    ToolPresentation, ToolRuntimeHost, ToolRuntimeLimits,
 };
 
 pub mod kernel_tool_port;

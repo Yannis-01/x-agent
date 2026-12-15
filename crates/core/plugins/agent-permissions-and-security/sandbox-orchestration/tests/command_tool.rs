@@ -29,7 +29,7 @@ use tool_execution_contracts::{
 /// 挂载后的各个组件；测试结束前一直持有。
 struct Mounted {
     service: Arc<ToolRuntimeService>,
-    authority: ToolAuthority,
+    authority: Arc<ToolAuthority>,
     jobs: Arc<TaskJobsRegistry>,
     _owners: Vec<FiberHandle>,
     _host: Arc<ToolRuntimeHost>,
@@ -69,10 +69,10 @@ fn nonzero(value: usize) -> NonZeroUsize {
 }
 
 async fn mount(runtime: Arc<FakeRuntime>, directory: PathBuf) -> Mounted {
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let host = Arc::new(
         ToolRuntimeHost::new(
-            authority.verifier(),
+            Arc::clone(&authority),
             ToolRuntimeLimits {
                 max_json_depth: nonzero(32),
                 cancellation_poll: Duration::from_millis(2),

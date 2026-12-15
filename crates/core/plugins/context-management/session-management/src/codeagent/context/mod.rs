@@ -44,6 +44,7 @@ use context_management_contracts::context::{
     SystemMessageEdit, TokenCategory, TokenDetails, ViewError,
 };
 // 静态段的旧字段 `collect_type` 仍是必填字段，只有构造请求上下文时需要这个已被弃用的枚举。
+use agent_runtime_contracts::execution_and_scheduling::runtime::AgentIdentity;
 use context_management_contracts::QuerySource;
 use context_management_contracts::ToolCatalogService;
 #[allow(deprecated)]
@@ -320,7 +321,12 @@ impl Inner {
     }
 
     /// 工具清单：经 tools 域的目录服务查询；服务缺席记一次 debug 并返回空清单。
-    fn tools(&self, session_id: &SessionId, model: &ModelRef) -> Vec<ToolSchema> {
+    fn tools(
+        &self,
+        session_id: &SessionId,
+        agent: Option<&AgentIdentity>,
+        model: &ModelRef,
+    ) -> Vec<ToolSchema> {
         let catalog = match service_snapshot::<ToolCatalogService>(&self.run) {
             Ok(catalog) => catalog,
             Err(error) => {
@@ -336,7 +342,7 @@ impl Inner {
                 return Vec::new();
             }
         };
-        match catalog.api.list_tools(session_id, model) {
+        match catalog.api.list_tools(session_id, agent, model) {
             Ok(tools) => tools,
             Err(error) => {
                 tracing::warn!(

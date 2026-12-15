@@ -21,10 +21,10 @@ fn limits() -> ToolRuntimeLimits {
 }
 
 async fn runtime() -> (Runtime, Arc<ToolAuthority>, Arc<ToolRuntimeService>) {
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let host = Arc::new(
         ToolRuntimeHost::new(
-            authority.verifier(),
+            Arc::clone(&authority),
             limits(),
             tokio::runtime::Handle::current(),
             fixture_recorder(),
@@ -44,7 +44,7 @@ async fn runtime() -> (Runtime, Arc<ToolAuthority>, Arc<ToolRuntimeService>) {
         .ok()
         .flatten()
         .unwrap();
-    (runtime, Arc::new(authority), service)
+    (runtime, authority, service)
 }
 
 fn fixture_recorder() -> OperationRecorder {

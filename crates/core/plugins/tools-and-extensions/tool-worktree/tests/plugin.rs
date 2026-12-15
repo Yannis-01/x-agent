@@ -40,11 +40,11 @@ fn limits() -> ToolRuntimeLimits {
     }
 }
 
-async fn mount_dependencies() -> (Runtime, ToolAuthority, FiberHandle, FiberHandle) {
-    let authority = ToolAuthority::new();
+async fn mount_dependencies() -> (Runtime, Arc<ToolAuthority>, FiberHandle, FiberHandle) {
+    let authority = Arc::new(ToolAuthority::new());
     let host = Arc::new(
         ToolRuntimeHost::new(
-            authority.verifier(),
+            Arc::clone(&authority),
             limits(),
             tokio::runtime::Handle::current(),
             recorder(),
