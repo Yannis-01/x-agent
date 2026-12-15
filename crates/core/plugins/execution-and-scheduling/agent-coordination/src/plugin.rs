@@ -13,20 +13,30 @@
 //! 2.1 **装配进度上报表**：`SubagentProgress` 持有"子会话 → 任务句柄"的表，并在本代次挂两个全局
 //!    监听器（工具调用完成、轮次结束），按轮把进度写进任务登记簿。监听器登记失败只记 WARN：
 //!    进度是旁路能力，缺了它后台与继承型照样可派发。
-//! 3. **发布服务槽**：`context.provide(AgentCoordinationService { subagent, team })`。
-//! 4. **注册四个工具**：`Agent` 恒注册；`TeamCreate`/`TeamDelete`/`SendMessage` 只在团队特性
+//! 3. **子代理各层 + 执行形态 + 任务运行时端口**：定义、门控、派发、三种执行形态、派发台账与
+//!    后台监控台账；任务注册表是必需依赖，端口直接映射到真实登记簿。
+//! 4. **团队六层 + 协调器**：档案、邮箱、身份、位置、生命周期、关闭协调器与孤儿回收器按端口
+//!    组装；同一代次的静态段求值与协调器共享一份名册缓存。
+//! 4.1 **订阅会话销毁**：`SessionClosedEvent` / `SessionDeletedEvent` 到达时收尾该会话登记的团队
+//!    （终止成员、删团队目录、清缓存）。监听器注册失败只记 WARN：会话销毁本身不能因为团队收尾
+//!    装不上而失败。
+//! 5. **发布服务槽**：`context.provide(AgentCoordinationService { subagent, team })`。
+//! 6. **注册四个工具**：`Agent` 恒注册；`TeamCreate`/`TeamDelete`/`SendMessage` 只在团队特性
 //!    开关打开时注册。`SendMessage` 同时服务团队邮箱与既有子代理：给了团队名走邮箱，省略团队名
 //!    按子代理的标识或注册名投递（运行中排队、已收场开新一轮）。开关的取值口径是"只有显式关闭
 //!    才算关闭"：未配置（含开关服务缺席）按打开处理，开关服务缺席时另记一条 WARN。团队特性关闭时
 //!    `Agent` 的团队分支固定拒绝（`feature_disabled`），不会走到建队/派生。四个回执留着给清理用。
-//! 5. **注册静态段与序列化器**：上下文附件服务在位时登记团队名册静态段与三个序列化器（名册、
+//! 7. **注册静态段与序列化器**：上下文附件服务在位时登记团队名册静态段与三个序列化器（名册、
 //!    邮箱、存活状态）。序列化器重复登记按幂等处理，第二代的 `apply` 不会因此失败。
-//! 6. **注册两个动态 Mapper**：附件服务在位时把邮箱（`TurnStart`）与存活状态（`ContextAssembly`）
+//! 8. **注册两个动态 Mapper**：附件服务在位时把邮箱（`TurnStart`）与存活状态（`ContextAssembly`）
 //!    挂到 `context/attachments` waterfall 上；失败只降级。
-//! 7. **注册七条 REST**：五条团队 + 两条子代理恢复（见 [`crate::http`]）；路由按代次生效，代次
+//! 9. **注册七条 REST**：五条团队 + 两条子代理恢复（见 [`crate::http`]）；路由按代次生效，代次
 //!    退役即不可达，因此不需要额外的注销回执。
-//! 8. **登记一个有序 defer**：注销工具 → 排空注册 → 取消并 join 成员轮次与后台监控 → 注销静态段 →
+//! 10. **登记一个有序 defer**：注销工具 → 排空注册 → 取消并 join 成员轮次与后台监控 → 注销静态段 →
 //!    清缓存。
+//! 11. **装配期全量回收孤儿团队**：`apply` 时本进程还没有会话，因此用 `sweep_all`（不排除任何
+//!    会话）扫一次团队根目录，删除"可解析 + 无活跃成员 + 超过保留期"的团队。回收放在代次拥有的
+//!    任务里执行，代次退役会取消它，不阻塞装配；失败只记 WARN。
 //!
 //! # 为什么取 `Arc` 而不是 `ServiceRef`
 //!
@@ -37,9 +47,6 @@
 //!
 //! # 不做的事
 //!
-//! - **不启动孤儿团队回收**：`apply` 里没有"当前会话"，`OrphanSweeper` 的判据（可解析、不属
-//!   当前会话、无活跃成员、超过保留期）只能由宿主在确认没有别的活跃会话时调用
-//!   `cleanup_orphan_teams`。装配只把回收器交给团队协调器。
 //! - **不接审批桥接与成员模式切换**：`PendingPermissionAsksService`、
 //!   `SessionPermissionModeSwitchService`、`SessionPermissionModeQueryService` 仍在
 //!   [`inject`](Plugin::inject) 里声明（装配期解析一次以暴露缺席事实），但本代次没有消费者；
@@ -58,9 +65,13 @@ use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeSer
 use configuration_and_feature_flags_contracts::FeatureFlagSdk;
 use context_management_contracts::context::service::context_attachments::ContextAttachmentsService;
 use context_management_contracts::session::service::{
-    SessionMetaService, SessionService, SessionWorktreeService,
+    SessionClosedEvent, SessionDeletedEvent, SessionMetaService, SessionService,
+    SessionWorktreeService,
 };
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
+use context_management_contracts::session::session::{SessionClosedPayload, SessionDeletedPayload};
+use cordis_plugin_sdk::{
+    CallbackError, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service,
+};
 use core_runtime_services::http_server::HttpServerService;
 use core_runtime_services::lifecycle::LaunchContextService;
 use core_runtime_services::public_events::PublicEventMappingService;
@@ -415,11 +426,17 @@ impl Plugin for AgentCoordinationPlugin {
             },
             cache.clone(),
         ));
-        let team_port: Arc<dyn AgentTeam> = team;
+        let team_port: Arc<dyn AgentTeam> = Arc::<TeamCoordinator>::clone(&team);
         // 存活状态 Mapper 要看的是同一份团队端口（同一个协调器实例）。
         let mapper_team: Arc<dyn AgentTeam> = Arc::clone(&team_port);
         // HTTP 层还要一份团队端口：工具定义会拿走 `team_port` 的最后一份，路由需要自己的克隆。
         let http_team = Arc::clone(&team_port);
+
+        // 4.1 会话销毁清理：本会话登记的团队由这两个事件收尾（三时机里的第一时机）。注册失败只
+        //     记 WARN：团队收尾是旁路能力，不能让会话关闭本身失败。
+        if register_session_cleanup(&context, Arc::clone(&team)).is_err() {
+            tracing::warn!("the team session cleanup listeners could not be registered");
+        }
 
         // 5. 发布服务槽：此后本代次对外可见。
         context
@@ -597,6 +614,27 @@ impl Plugin for AgentCoordinationPlugin {
                 "the agent coordination cleanup could not be registered",
             ));
         }
+
+        // 11. 启动期孤儿回收（三时机里的"下次启动"）：本进程还没有会话，因此不排除任何会话。
+        //     回收跑在代次拥有的任务里：代次退役会取消它，装配本身不等一次目录扫描。
+        let sweep_team = Arc::clone(&team);
+        let sweep = context.spawn_task(async move {
+            match sweep_team.sweep_orphans_as().await {
+                Ok(deleted) if !deleted.is_empty() => {
+                    tracing::info!(
+                        teams = deleted.len(),
+                        "orphan teams were reclaimed at startup"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(code = error.code(), "the startup orphan team sweep failed");
+                }
+            }
+        });
+        if sweep.is_err() {
+            tracing::warn!("the startup orphan team sweep could not be scheduled");
+        }
         Ok(())
     }
 }
@@ -642,6 +680,67 @@ fn team_enabled(flags: Option<&FeatureFlagSdk>) -> bool {
             );
             true
         }
+    }
+}
+
+/// 订阅两个会话销毁事件：在该会话关闭或删除后收尾它登记的团队。
+///
+/// 两个事件都可能到达（删除通常伴随一次关闭），收尾本身幂等（见
+/// [`TeamCoordinator::reclaim_session_teams_as`]）。监听器是全局的：团队属于哪个会话由档案里的
+/// `leader_session` 决定，不能按注册代次的会话过滤。
+fn register_session_cleanup(
+    context: &PluginRunContext,
+    team: Arc<TeamCoordinator>,
+) -> Result<(), io::Error> {
+    let closed = Arc::clone(&team);
+    context
+        .on::<SessionClosedEvent>(
+            Listener::observer(move |_, payload: SessionClosedPayload| {
+                let team = Arc::clone(&closed);
+                async move {
+                    reclaim_session_teams(&team, &payload.session_id).await;
+                    Ok::<(), CallbackError>(())
+                }
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map_err(|_| {
+            io::Error::other("the team session closed listener could not be registered")
+        })?;
+    context
+        .on::<SessionDeletedEvent>(
+            Listener::observer(move |_, payload: SessionDeletedPayload| {
+                let team = Arc::clone(&team);
+                async move {
+                    reclaim_session_teams(&team, &payload.session_id).await;
+                    Ok::<(), CallbackError>(())
+                }
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map_err(|_| {
+            io::Error::other("the team session deleted listener could not be registered")
+        })?;
+    Ok(())
+}
+
+/// 收尾一个会话登记的团队；失败只记一条 WARN。
+///
+/// 事件是通知型的：收尾失败不能让会话关闭/删除的调用方失败，也不重试——下一次启动的扫描会继续
+/// 处理残留目录。
+async fn reclaim_session_teams(team: &TeamCoordinator, session_id: &core_contracts::SessionId) {
+    match team.reclaim_session_teams_as(session_id).await {
+        Ok(reclaimed) if !reclaimed.is_empty() => tracing::info!(
+            session_id = session_id.as_str(),
+            teams = reclaimed.len(),
+            "the teams of a closed session were reclaimed"
+        ),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(
+            session_id = session_id.as_str(),
+            code = error.code(),
+            "the teams of a closed session could not be reclaimed"
+        ),
     }
 }
 

@@ -1044,6 +1044,98 @@ impl TeamCoordinator {
         Ok(swept)
     }
 
+    /// 装配期全量回收孤儿团队：直接转交 [`OrphanSweeper::sweep_all`]。
+    ///
+    /// 与 [`TeamCoordinator::cleanup_orphan_teams_as`] 的差别只有一个：没有"当前会话"可以排除。
+    /// 插件装配（activation）时本进程还没有会话，因此这正是"下次启动"那次清理；保留期（默认
+    /// 7 天）与"无活跃成员"是它防误删的全部边界。同一进程里重新装配本插件时，这个前提不再成立，
+    /// 宿主需要保证没有别的活跃会话（见 [`recovery`] 的模块文档）。
+    pub(crate) async fn sweep_orphans_as(&self) -> Result<Vec<String>, AgentCoordinationError> {
+        let swept = self.ports.sweeper.sweep_all().await?;
+        // 与显式调用同一口径：删掉的团队可能还留在 leader 身份缓存里。
+        self.cache.clear_leader_identities();
+        Ok(swept)
+    }
+
+    /// 收尾一个正在销毁的会话登记的全部团队：终止成员，再整目录删除。
+    ///
+    /// 这是"三时机"里的**会话销毁**：与解散（[`TeamCoordinator::disband_team_as`]）的区别是
+    /// 不等成员收场、不看保留期——会话已经没用了，成员实例也不值得再等。步骤：
+    ///
+    /// 1. 列档案，筛出 `leader_session == session_id` 的团队；读不出档案的团队**不处理**（保留
+    ///    原件，留给启动期扫描与运维），同一个会话名下的一支团队失败不影响其它团队。
+    /// 2. 逐个 [`ShutdownCoordinator::terminate`]：取消在途轮次、`abort`、`dispose`、收敛名册/
+    ///    身份指针/任务终态。`abort`/`dispose` 报 `NotFound`/`Disposed`（实例已被宿主释放）记
+    ///    DEBUG，其余失败记 WARN；两种情况都补一次 [`ShutdownCoordinator::converge`]（`terminate`
+    ///    在中断/释放失败时会提前返回），目录仍然要删。
+    /// 3. 整目录删除（`TeamPaths::remove_team_dir`，`NotFound` 视为已达成）；失败只记 WARN，
+    ///    该团队留给启动期扫描。
+    /// 4. 无论删除成败，都丢掉该会话的名册快照、leader 身份缓存与该团队的识别色计数。
+    ///
+    /// **幂等**：两个会话事件（closed、deleted）可能先后到达，也可能并发；第二次列档案时已删的
+    /// 团队不再出现，目录删除本身也把 `NotFound` 当成功。返回本次确认收尾的团队名（按扫描顺序）。
+    pub(crate) async fn reclaim_session_teams_as(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Vec<String>, AgentCoordinationError> {
+        let manifests = self.ports.archive.list().await?;
+        let mut reclaimed = Vec::new();
+        for manifest in manifests {
+            if manifest.leader_session.as_ref() != Some(session_id) {
+                continue;
+            }
+            // 成员先收场：会话正在销毁，协商已经没有意义，只做强制终止；失败不阻止删目录。
+            for member in &manifest.members {
+                if let Err(error) = self
+                    .ports
+                    .shutdown
+                    .terminate(&manifest.name, &member.name)
+                    .await
+                {
+                    if expected_teardown_failure(&error) {
+                        // 宿主（agent-runtime）自己也订阅了同一个事件，实例可能已经被它释放。
+                        // 这不是故障：名册/指针/任务仍有下文那次收敛要收尾。
+                        tracing::debug!(
+                            team_name = %manifest.name,
+                            member_name = %member.name,
+                            code = error.code(),
+                            "a member instance was already gone when its session was closing"
+                        );
+                    } else {
+                        tracing::warn!(
+                            team_name = %manifest.name,
+                            member_name = %member.name,
+                            code = error.code(),
+                            "a team member could not be terminated while its session was closing"
+                        );
+                    }
+                    // `terminate` 在 `abort`/`dispose` 失败时提前返回，三处收敛没有执行；
+                    // 这里补一次（各项失败由收敛层自己记日志），免得成员任务一直停在 Running。
+                    let _ = self
+                        .ports
+                        .shutdown
+                        .converge(&manifest.name, &member.name)
+                        .await;
+                }
+            }
+            match self.ports.paths.remove_team_dir(&manifest.name) {
+                Ok(()) => reclaimed.push(manifest.name.clone()),
+                Err(error) => {
+                    tracing::warn!(
+                        team_name = %manifest.name,
+                        kind = ?error.kind(),
+                        "a team directory could not be removed while its session was closing"
+                    );
+                }
+            }
+            self.cache.clear(session_id);
+            // 团队已经不在：leader 身份反查的缓存也必须丢掉，否则下一次反查还会回答"它是 leader"。
+            self.cache.forget_leader_identity(session_id);
+            lock(&self.color_index).remove(&manifest.name);
+        }
+        Ok(reclaimed)
+    }
+
     /// 对一支团队的每个成员做一次存活观测，返回每个成员的报告。
     ///
     /// 团队名先按单段路径名校验，不合法返回 `Internal { detail: "invalid team name" }`。
@@ -1595,6 +1687,20 @@ fn not_leader() -> AgentCoordinationError {
     AgentCoordinationError::Internal {
         detail: NOT_LEADER.to_owned(),
     }
+}
+
+/// 团队收尾时"实例已经不在"的两类运行时错误。
+///
+/// 会话销毁可能先于团队收尾释放实例：本插件与 `agent-runtime` 都订阅 `SessionClosedEvent`，
+/// 监听器顺序没有约定。`abort`/`dispose` 报 `NotFound`/`Disposed` 因此是正常形状，不是故障；
+/// 只对其它失败记 WARN（见 [`TeamCoordinator::reclaim_session_teams_as`]）。
+fn expected_teardown_failure(error: &AgentCoordinationError) -> bool {
+    matches!(
+        error,
+        AgentCoordinationError::Runtime { detail }
+            if detail.as_str() == AgentError::NotFound.code()
+                || detail.as_str() == AgentError::Disposed.code()
+    )
 }
 
 /// 名册三次都没被确认时的固定错误。
