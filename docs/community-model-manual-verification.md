@@ -82,55 +82,39 @@ $probe = Invoke-CoreModelTest POST "/api/v1/model-providers/$route/test" @{ mode
 $probe | Select-Object ok, text, elapsed_ms, reason, error
 if (-not $probe.ok) { throw 'Probe 未收到可见回复' }
 
-$session = 'model-' + [guid]::NewGuid().ToString('N')
-$sessionUrl = "/api/v1/sessions/$session"
-Invoke-CoreModelTest POST '/api/v1/sessions' @{ session_id = $session } | Out-Null
-$requestId = [guid]::NewGuid().ToString('N')
-$body = @{
-    request_id = $requestId
-    idempotency_key = $requestId
-    input = 'Reply with only the word Hello.'
-    model = @{ provider_id = $provider; model_id = $model }
+$created = Invoke-CoreModelTest POST '/api/v2/session' @{}
+$session = $created.id
+$sessionUrl = "/api/v2/session/$session"
+$choice = @{ providerID = $provider; id = $model }
+$selected = Invoke-CoreModelTest PATCH $sessionUrl @{ model = $choice }
+$detail = Invoke-CoreModelTest GET $sessionUrl
+foreach ($view in @($selected, $detail)) {
+    if ($view.model.providerID -ne $provider -or $view.model.id -ne $model) {
+        throw '会话模型与选择不一致'
+    }
 }
-$receipt = Invoke-CoreModelTest POST "$sessionUrl/turns" $body
+
+# 不传本轮模型，验证服务端使用会话选择。通过测试网关请求记录核对实际模型。
+$body = @{ parts = @(@{ type = 'text'; text = 'Reply with only the word Hello.' }) }
+Invoke-CoreModelTest POST "$sessionUrl/prompt_async" $body | Out-Null
 $deadline = [DateTime]::UtcNow.AddSeconds(60)
-$terminal = $null
-while ([DateTime]::UtcNow -lt $deadline -and -not $terminal) {
-    $page = Invoke-CoreModelTest GET "$sessionUrl/events"
-    $terminal = $page.events | Where-Object {
-        $_.turn_id -eq $receipt.turn_id -and
-        $_.event_type -in 'TurnCompleted', 'TurnFailed', 'TurnSuspended'
-    } | Select-Object -First 1
-    if (-not $terminal) { Start-Sleep -Milliseconds 250 }
-}
-if ($terminal.event_type -ne 'TurnCompleted') { throw "Turn 未完成：$($terminal.event_type)" }
-$messageId = ($terminal.payload_json | ConvertFrom-Json).output_message_id
-$message = Invoke-CoreModelTest GET "$sessionUrl/messages/$([uri]::EscapeDataString($messageId))"
-if ([string]::IsNullOrWhiteSpace($message.text)) { throw '没有持久化的模型正文' }
-$message.text
+do {
+    Start-Sleep -Milliseconds 250
+    $page = Invoke-CoreModelTest GET "$sessionUrl/message"
+    $text = $page.data | Where-Object { $_.info.role -eq 'assistant' } |
+        ForEach-Object { $_.parts } | Where-Object { $_.type -eq 'text' } |
+        ForEach-Object { $_.text }
+} until ($text -or [DateTime]::UtcNow -ge $deadline)
+if (-not $text) { throw '没有收到持久化的助手正文' }
+$text
 ```
 
-通过标准为 Probe `ok: true`、Turn 到达 `TurnCompleted`、消息 API 返回非空正文。Probe 失败时记录 `reason`，收到上游错误时再记录脱敏的 `error.code` 和 `error.status`。连接故障可以没有上游状态。停止和失败依同一个会话检查，避免误把别的 Turn 结果当成当前回复。
-
-要验证实时推送，在创建会话后、提交 Turn 前启动下列读取任务。看到 `server.connected` 后继续提交 Turn。完成后再次读取任务输出，按 `properties.sessionID` 匹配当前会话，检查 `message.part.delta` 拼接后的正文与持久化消息一致，并收到带持久游标的 `task.completed`。
-
-```powershell
-$stream = Start-Job -ArgumentList "$base/api/v1/event?session_id=$session", $token -ScriptBlock {
-    param($url, $testToken)
-    curl.exe --silent --no-buffer --max-time 90 -H "Authorization: Bearer $testToken" $url
-}
-Receive-Job $stream -Keep
-# 完成 Turn 后，再次执行 Receive-Job $stream -Keep。
-# 验证结束后，停止读取并移除临时任务。
-# Stop-Job $stream; Remove-Job $stream
-```
-
-要验收失败投影，用测试网关在已建立的 HTTP 200 流中发送限流错误。确认终态是 `TurnFailed`，并从其 `payload_json` 读取 `model_error`。预期 `code` 为 `rate_limited`、`status` 为实际收到的 200、`message` 为脱敏提示。事件只结束该 Turn，同一事件可经 SSE 重放。
+以 Probe 成功、网关收到所选模型的请求、会话消息中有非空正文为通过条件。Probe 失败时记录脱敏的错误码和状态。若需查看实时事件，在提交消息前订阅 `GET /api/v2/event`，按当前会话 ID 核对消息增量。
 
 ## 3. 验证选模和接入管理
 
-- 将上一步完全相同的 `$body` 再次提交。比较两次 `turn_id`。用原幂等键改 `model` 后应返回 409。
-- 使用 `PUT /api/v1/sessions/{id}/model` 发送 `{"selection":{"kind":"fixed","model":{"provider_id":"lab","model_id":"你的模型 ID"}}}`。再发送 `{"selection":{"kind":"default"}}` 恢复当前默认。单次覆盖和同值重复选择不得产生额外的 `ModelSwitched`。
+- 用同一数据目录重启 Core，重新读取 `GET /api/v2/session/{id}`，核对 `model.providerID` 和 `model.id`。单次覆盖用 `prompt_async` 的 `model.providerID` 与 `model.modelID`，执行后会话选择应保持不变。
+- 用 `Invoke-CoreModelTest PATCH $sessionUrl @{ model = $null }` 恢复当前默认模型，再用 GET 复核。持久切模只允许启动器或受信任的本机常驻客户端。切模请求单独提交，和标题、标签等字段混传应返回 400，原选择不变。
 - 在隔离配置目录中执行 `POST /api/v1/model-providers`，请求体示例为 `{"provider_id":"fixture","apiBaseUrl":"https://gateway.example/v1","protocol":"openai-chat"}`。用 `PUT /api/v1/model-providers/fixture/model` 和 `{"model":"测试模型 ID"}` 设置主模型。用 `PATCH /api/v1/model-providers/fixture` 和 `{"disabled":true}` 停用，用 `DELETE /api/v1/model-providers/fixture` 清理接入。GET 管理列表检查来源和配置状态。若测试换钥，在 Windows 上用 `PUT /api/v1/model-providers/fixture/credential`，将凭据值通过变量以 `credential_ref` 字段提交。磁盘应出现 DPAPI 密文，列表只返回配置状态。
 - 使用两个**已经登记且有访问权**的工作区，在各自的 `.cac/settings.local.json` 配置同名接入。分别带 `?workspace=<可信工作区 ID>` 请求目录和 Probe。验证各自解析到自己的模型和协议。让其中一个项目条目缺少凭据，确认它不会借用用户级同名凭据。对被项目覆盖的接入发管理请求，确认返回 `provider_project_override` 且文件和生效配置不变。
 - 使用能够统计物理请求的模拟网关验证重试。省略 `retry` 时发一次。设 `"retry":{"enabled":true,"maxRetries":2}`，让网关在首个可见增量前返回 429，再返回成功。Probe 仍只发一次。有可见正文或已核验用量后失败时不重放。

@@ -291,29 +291,17 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
     );
     assert_session_model(address, ID, "first", "model-a").await;
 
-    let path = format!("/api/v1/sessions/{ID}/model");
-    let (status, before) = request(address, "GET", &path, None).await;
-    assert_eq!(status, 200, "{before}");
-    assert_eq!(
-        before["model_selection"],
-        json!({"provider_id":"first","model_id":"model-a"})
-    );
-
+    let path = format!("/api/v2/session/{ID}");
     let target = json!({"provider_id":"second","model_id":"model-b"});
-    let (status, selected) = request(
+    // 接入标识为空时由目录解析，响应返回完整的接入与模型。
+    set_selection(
         address,
-        "PUT",
-        &path,
-        Some(json!({"selection":{"kind":"fixed","model":{
-            "provider_id": "", "model_id": "model-b"
-        }}})),
+        ID,
+        json!({"providerID": "", "id": "model-b"}),
+        "second",
+        "model-b",
     )
     .await;
-    assert_eq!(status, 200, "{selected}");
-    assert_eq!(selected["model_selection"], target);
-    let (status, after) = request(address, "GET", &path, None).await;
-    assert_eq!(status, 200, "{after}");
-    assert_eq!(after, selected);
     assert_session_model(address, ID, "second", "model-b").await;
 
     let selector = context.get::<ModelSelector>().unwrap();
@@ -400,33 +388,23 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
         .unwrap();
     assert_eq!(serde_json::to_value(prepared_model).unwrap(), target);
 
-    let (status, unavailable) = request(
-        address,
-        "PUT",
-        &path,
-        Some(json!({"selection":{"kind":"fixed","model":{
-            "provider_id": "second", "model_id": "unknown"
-        }}})),
-    )
-    .await;
-    assert_eq!(status, 400, "{unavailable}");
+    let (status, updated) = request(address, "PATCH", &path, Some(json!({"title": "kept"}))).await;
+    assert_eq!(status, 200, "{updated}");
+    assert_session_model(address, ID, "second", "model-b").await;
+    for invalid in [
+        json!({"model":{"providerID":"second","id":"unknown"}}),
+        json!({"model":null,"title":"must not apply"}),
+        json!({"model":{"provider_id":"first","model_id":"model-a"}}),
+        json!({"model":{"providerID":"first","id":"model-a","extra":true}}),
+    ] {
+        let (status, body) = request(address, "PATCH", &path, Some(invalid)).await;
+        assert_eq!(status, 400, "{body}");
+    }
     let (status, retained) = request(address, "GET", &path, None).await;
     assert_eq!(status, 200, "{retained}");
-    assert_eq!(retained["model_selection"], target);
+    assert_eq!(retained["title"], "kept");
     assert_session_model(address, ID, "second", "model-b").await;
-
-    let (status, restored) = request(
-        address,
-        "PUT",
-        &path,
-        Some(json!({"selection":{"kind":"default"}})),
-    )
-    .await;
-    assert_eq!(status, 200, "{restored}");
-    assert_eq!(restored, before);
-    let (status, after_restore) = request(address, "GET", &path, None).await;
-    assert_eq!(status, 200, "{after_restore}");
-    assert_eq!(after_restore, restored);
+    set_selection(address, ID, Value::Null, "first", "model-a").await;
     assert_session_model(address, ID, "first", "model-a").await;
 
     stop.send(()).unwrap();
@@ -448,7 +426,7 @@ async fn current_repairs_missing_metadata_without_creating_unknown_sessions() {
     assert_eq!(status, 200, "{created}");
     let selector = context.get::<ModelSelector>().unwrap();
     let metadata = context.get::<SessionMetaService>().unwrap();
-    for entry in ["current", "model", "detail"] {
+    for entry in ["current", "detail"] {
         metadata
             .call_async(|service, _| async move {
                 service
@@ -473,18 +451,8 @@ async fn current_repairs_missing_metadata_without_creating_unknown_sessions() {
                 .unwrap()
                 .model;
             assert_eq!(model.model_id, "model-a");
-        } else if entry == "detail" {
-            assert_session_model(address, ID, "first", "model-a").await;
         } else {
-            let (status, body) = request(
-                address,
-                "GET",
-                &format!("/api/v1/sessions/{ID}/model"),
-                None,
-            )
-            .await;
-            assert_eq!(status, 200, "{body}");
-            assert_eq!(body["model_selection"]["model_id"], "model-a");
+            assert_session_model(address, ID, "first", "model-a").await;
         }
         let value = timeout(DEADLINE, async {
             loop {
@@ -513,7 +481,13 @@ async fn current_repairs_missing_metadata_without_creating_unknown_sessions() {
         assert_eq!(value["model_id"], "model-a");
         assert_eq!(value["provider_id"], "first");
     }
-    let missing = "/api/v1/sessions/00000000-0000-4000-8000-000000000099/model";
+    let missing = "/api/v2/session/00000000-0000-4000-8000-000000000099";
+    assert_eq!(
+        request(address, "PATCH", missing, Some(json!({"model":null})))
+            .await
+            .0,
+        404
+    );
     assert_eq!(request(address, "GET", missing, None).await.0, 404);
     drop(context);
     stop.send(()).unwrap();
@@ -634,20 +608,10 @@ async fn transcript_create_and_unversioned_metadata_ignore_conflicting_legacy_ro
         (session_id, session_created_at_ms, provider_id, model_id) VALUES (?1, ?2, 'second', 'model-b')",
         rusqlite::params![ID, created]).unwrap();
     drop(db);
-    let path = format!("/api/v1/sessions/{ID}/model");
-    let (status, saved) = request(address, "GET", &path, None).await;
-    assert_eq!(status, 200, "{saved}");
-    assert_eq!(saved["model_selection"]["model_id"], "model-a");
-    let (_, body) = request(address, "GET", &detail, None).await;
+    let (status, body) = request(address, "GET", &detail, None).await;
+    assert_eq!(status, 200, "{body}");
     assert_eq!(body["model"], json!({"providerID":"first","id":"model-a"}));
-    let (status, result) = request(
-        address,
-        "PUT",
-        &path,
-        Some(json!({"selection":{"kind":"default"}})),
-    )
-    .await;
-    assert_eq!(status, 200, "{result}");
+    set_selection(address, ID, Value::Null, "first", "model-a").await;
     assert_session_model(address, ID, "first", "model-a").await;
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
@@ -751,27 +715,19 @@ async fn fork_preserves_model_at_cut_and_isolates_subsequent_switches() {
 }
 
 async fn switch_model(address: SocketAddr, id: &str, model: &Value) {
-    let (status, body) = request(
+    let provider = model["provider_id"].as_str().unwrap();
+    let id_in_catalog = model["model_id"].as_str().unwrap();
+    set_selection(
         address,
-        "PUT",
-        &format!("/api/v1/sessions/{id}/model"),
-        Some(json!({"selection": {"kind": "fixed", "model": model}})),
+        id,
+        json!({"providerID":provider,"id":id_in_catalog}),
+        provider,
+        id_in_catalog,
     )
     .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(&body["model_selection"], model);
 }
 
 async fn assert_model_views(address: SocketAddr, id: &str, model: &Value) {
-    let (status, body) = request(
-        address,
-        "GET",
-        &format!("/api/v1/sessions/{id}/model"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(&body["model_selection"], model);
     assert_session_model(
         address,
         id,
@@ -824,33 +780,13 @@ async fn new_session_persists_structured_model_selection() {
     assert_eq!(session["model"], selected);
     let id = session["id"].as_str().unwrap();
     assert_session_model(address, id, "second", "model-b").await;
-    let (status, stored) = request(
-        address,
-        "GET",
-        &format!("/api/v1/sessions/{id}/model"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{stored}");
-    assert_eq!(
-        stored["model_selection"],
-        json!({"provider_id": "second", "model_id": "model-b"})
-    );
-
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 
-    // 重启后尚未打开该会话，详情应读取转录，PUT 也应能离线修改。
+    // 重启后尚未打开该会话，详情应读取转录，PATCH 也应能离线修改。
     let (address, stop, server) = start(data.path(), listener.local_addr().unwrap()).await;
     assert_session_model(address, id, "second", "model-b").await;
-    let (status, restored) = request(
-        address,
-        "PUT",
-        &format!("/api/v1/sessions/{id}/model"),
-        Some(json!({"selection":{"kind":"default"}})),
-    )
-    .await;
-    assert_eq!(status, 200, "{restored}");
+    set_selection(address, id, Value::Null, "first", "model-a").await;
     assert_session_model(address, id, "first", "model-a").await;
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
@@ -979,9 +915,7 @@ async fn session_switch_routes_v2_inference_and_survives_restart() {
     set_selection(
         address,
         &session,
-        json!({"kind":"fixed","model":{
-            "provider_id":"second","model_id":"model-b"
-        }}),
+        json!({"providerID":"second","id":"model-b"}),
         "second",
         "model-b",
     )
@@ -1052,7 +986,7 @@ async fn personal_preference_initializes_only_new_v2_sessions() {
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 
-    let (address, stop, server, context) =
+    let (address, stop, server, _context) =
         start_with_upstream_probe(directory.path(), endpoint).await;
     let (status, persisted) = request(address, "GET", DEFAULT_MODEL, None).await;
     assert_eq!(status, 200, "{persisted}");
@@ -1100,14 +1034,7 @@ async fn explicit_v2_model_target_and_restored_default_route_inference() {
     )
     .await;
     for _ in 0..2 {
-        set_selection(
-            address,
-            &session,
-            json!({"kind":"default"}),
-            "second",
-            "model-b",
-        )
-        .await;
+        set_selection(address, &session, Value::Null, "second", "model-b").await;
     }
     assert_inference(
         &context,
@@ -1183,16 +1110,14 @@ async fn set_selection(
 ) {
     let (status, response) = request(
         address,
-        "PUT",
-        &format!("/api/v1/sessions/{session}/model"),
-        Some(json!({"selection": selection})),
+        "PATCH",
+        &format!("/api/v2/session/{session}"),
+        Some(json!({"model": selection})),
     )
     .await;
     assert_eq!(status, 200, "{response}");
-    assert_eq!(
-        response["model_selection"],
-        json!({"provider_id":provider,"model_id":model})
-    );
+    assert_eq!(response["id"], session);
+    assert_eq!(response["model"], json!({"providerID":provider,"id":model}));
 }
 
 async fn infer(

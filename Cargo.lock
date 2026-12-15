@@ -3208,6 +3208,7 @@ dependencies = [
  "linkme",
  "matchit",
  "model-providers-contracts",
+ "model-selection-contracts",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -5189,7 +5190,10 @@ dependencies = [
  "agent-runtime-contracts",
  "cordis-rs",
  "core-contracts",
+ "core-wire",
  "model-access-contracts",
+ "schemars 1.2.3",
+ "serde",
 ]
 
 [[package]]

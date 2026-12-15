@@ -16,11 +16,11 @@ use context_management_contracts::session::service::{
     SessionArchiveService, SessionMetaCwdService, SessionService,
 };
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
-use core_runtime_services::public_events::PublicEventMappingService;
 use core_runtime_services::inspector::InspectorConfig;
 use core_runtime_services::inspector::InspectorConfigService;
-use model_selection_contracts::TranscriptModelWriter;
+use core_runtime_services::public_events::PublicEventMappingService;
 use model_selection_contracts::services::ModelSelector;
+use model_selection_contracts::{TranscriptModelSelector, TranscriptModelWriter};
 use permission_contracts::{SessionPermissionModeQueryService, SessionPermissionModeSwitchService};
 use std::{convert::Infallible, io, sync::Arc};
 use subagent_management_contracts::SubagentCatalogService;
@@ -96,6 +96,7 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             // 定义里的角色别名由选模服务按会话解析；缺席时别名按不可用拒绝。
             .optional::<ModelSelector>()
             .optional::<TranscriptModelWriter>()
+            .optional::<TranscriptModelSelector>()
             // 更新会话里的权限模式由权限插件切换；没有挂载时该字段按服务不可用处理。
             .optional::<SessionPermissionModeSwitchService>()
             // 创建会话的响应带当前生效的权限模式，向权限插件查询；没有挂载时省略该字段。
