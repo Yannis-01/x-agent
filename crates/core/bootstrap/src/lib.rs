@@ -12,18 +12,15 @@ mod runtime;
 use crate::mock_runtime::application::AppError;
 use axum::{
     Extension, Json, Router,
-    extract::{Path, Request, State},
+    extract::{Request, State},
     http::{HeaderMap, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
-    routing::{get, post},
 };
-use core_runtime_services::http_server::{DeviceIdentity, RequestPrincipal};
-use codeagent_plugin_authorization_and_approval::gateway::{
-    ApprovalResponse, GatewayError,
-};
+use codeagent_plugin_authorization_and_approval::gateway::ApprovalResponse;
 use codeagent_plugin_session_management::storage::{RuntimeStorageFault, SqliteStore};
 use core_contracts::ErrorCategory;
+use core_runtime_services::http_server::{DeviceIdentity, RequestPrincipal};
 use std::time::SystemTime;
 
 mod approval;
@@ -53,9 +50,12 @@ mod wasi_tool;
 pub use plugin_inventory::InstalledPluginInventory;
 pub use wasi_memory::WasiMemoryBinding;
 pub use wasi_tool::{WasiTextBinding, WasiTextCatalog, WasiTextGateway};
-mod server_lifecycle;
 mod service;
-pub use service::{AssemblyContext, HostAssembly, HostMount};
+pub use core_assembly as assembly_plan;
+pub use service::{
+    AssembleError, AssemblyContext, AssemblyPlanError, AssemblyRequest, HostAssembly, HostMount,
+    LocalServiceProfile, RegisteredRoute, RunningCore, ShutdownError, ShutdownReason, assemble,
+};
 pub use service::{
     BuiltinPersistenceAction, BuiltinPersistencePhase, BuiltinPersistencePreview,
     BuiltinPersistenceStatus, BuiltinPluginStatus, BuiltinPluginTarget,
@@ -95,15 +95,14 @@ pub use persistence::TurnPersistenceError;
 
 pub fn router(state: ServerState) -> Router {
     let recovery = state.storage.clone().map(|store| {
-        std::sync::Arc::new(agent_runtime_contracts::services::RecoveryStoreService::new(
-            store,
-        ))
+        std::sync::Arc::new(agent_runtime_contracts::services::RecoveryStoreService::new(store))
     });
     router_with_transport(
         state,
         codeagent_plugin_configuration_and_feature_flags::Transport::default(),
         true,
     )
+    .into_router()
     .merge(
         codeagent_plugin_updates_and_operations::recovery::standalone_routes(
             recovery,
@@ -116,34 +115,55 @@ fn router_with_transport(
     state: ServerState,
     transport: codeagent_plugin_configuration_and_feature_flags::Transport,
     standalone_approval: bool,
-) -> Router {
+) -> agent_plugin_http::HostRoutes {
+    let context = state.lifecycle_context();
+    let event_context = context.clone();
+    let auth_token = state.auth_token.clone();
+    let devices = state.devices.clone();
+    let lifecycle = codeagent_plugin_http_server::server_lifecycle::routes(
+        context,
+        move |headers| {
+            ServerState::identify_with_credentials(
+                auth_token.as_deref(),
+                devices.as_ref(),
+                headers,
+                device_credentials::TokenScope::Write,
+            )
+            .is_some()
+        },
+        move |event: codeagent_plugin_http_server::LifecycleEvent| {
+            use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
+            if let Some(context) = &event_context
+                && let Ok(bus) = context.get::<SseEventBusService>()
+            {
+                let input = core_contracts::sse_event::EventAppendInput::new(
+                    event.event_type,
+                    None,
+                    event.payload,
+                );
+                let _ = bus.call(|service, _| service.append(input));
+            }
+        },
+    );
     // 集中维护所有版本化路由，确保各消费端使用同一协议表面。
-    let mut routes = Router::new()
-        .route("/health", get(health))
-        .route(
-            "/api/v1/sessions/{session_id}/turns",
-            post(turns::submit_turn),
+    let mut routes = agent_plugin_http::HostRoutes::new()
+        .route("/health", agent_plugin_http::HostMethod::get(health))
+        .merge(
+            codeagent_plugin_sdk_integration::capabilities::host_routes().route_layer(
+                axum::middleware::from_fn_with_state(state.clone(), bind_capabilities),
+            ),
         )
-        .route("/api/v1/turns/{turn_id}/cancel", post(turns::cancel_turn))
-        .route("/api/v1/turns/{turn_id}/resume", post(turns::resume_turn))
-        .route("/api/v1/capabilities", get(get_capabilities))
-        .route("/api/v1/server/reload", post(server_lifecycle::reload))
-        .route("/api/v2/server/reload", post(server_lifecycle::reload))
-        .route("/api/v1/instance/dispose", post(server_lifecycle::dispose))
-        .route("/api/v2/instance/dispose", post(server_lifecycle::dispose))
         .merge(plugin_admin::routes())
-        .route(approval::owner::READ_PATH, get(approval::owner::pending))
+        .merge(approval::pending_routes(state.clone()))
+        .merge(approval::renewal::routes(state.clone()))
         .route(
-            "/api/v1/approvals/{approval_id}/renew",
-            post(approval::renewal::request),
-        )
-        .route(
-            approval::renewal::CANDIDATES_PATH,
-            get(approval::renewal::list_candidates),
-        )
-        .route("/api/v1/status", get(get_status));
+            "/api/v1/status",
+            agent_plugin_http::HostMethod::get(get_status),
+        );
     if standalone_approval {
+        // 独立路由没有 HTTP 插件代次，直接合并生命周期处理器；托管模式由插件代次登记。
         routes = routes
+            .merge(lifecycle)
             .merge(approval::standalone_routes(state.clone()))
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
@@ -151,11 +171,10 @@ fn router_with_transport(
             ));
     }
     if transport.websocket {
-        routes = routes
-            .route(
-                "/api/v1/sessions/{session_id}/events/ws",
-                get(events::stream_events_websocket),
-            );
+        routes = routes.route(
+            "/api/v1/sessions/{session_id}/events/ws",
+            agent_plugin_http::HostMethod::get(events::stream_events_websocket),
+        );
     }
     routes.layer(Extension(transport)).with_state(state)
 }
@@ -166,9 +185,10 @@ async fn standalone_identity(
     next: Next,
 ) -> Response {
     let mut request = request;
-    if let Some(identity) =
-        state.identify(request.headers(), crate::device_credentials::TokenScope::Write)
-    {
+    if let Some(identity) = state.identify(
+        request.headers(),
+        crate::device_credentials::TokenScope::Write,
+    ) {
         match identity {
             RequestIdentity::Launcher => {
                 request.extensions_mut().insert(RequestPrincipal::Launcher);
@@ -180,9 +200,10 @@ async fn standalone_identity(
                 request.extensions_mut().insert(RequestPrincipal::Device {
                     owner_id: owner_id.clone(),
                 });
-                request
-                    .extensions_mut()
-                    .insert(DeviceIdentity { owner_id, device_id });
+                request.extensions_mut().insert(DeviceIdentity {
+                    owner_id,
+                    device_id,
+                });
             }
         }
     }
@@ -229,55 +250,28 @@ fn validation_response(detail: &str, request_id: Option<&str>) -> axum::response
     (StatusCode::BAD_REQUEST, Json(error)).into_response()
 }
 
-async fn get_capabilities(
+async fn bind_capabilities(
     State(state): State<ServerState>,
     Extension(transport): Extension<codeagent_plugin_configuration_and_feature_flags::Transport>,
     diagnostics: Option<Extension<service::DiagnosticsAvailable>>,
     manual_health: Option<Extension<service::manual_health::Context>>,
     release: Option<Extension<service::releases::Available>>,
     access: Option<Extension<service::LocalAccess>>,
-) -> Json<CapabilitiesResponse> {
-    let mut transports = vec!["http"];
-    if transport.websocket {
-        transports.push("websocket");
-    }
-    if transport.sse {
-        transports.push("sse");
-    }
-    let mut features = vec![
-        "sessions",
-        "turns",
-        "prompt_async",
-        "session_abort",
-        "durable_events",
-        "event_cursor",
-        "notification_inbox",
-        "plugin_routing",
-        "recovery_report",
-    ];
-    if state.storage.is_some() {
-        features.extend(["session_catalog", "session_branches"]);
-    }
-    if diagnostics.is_some() {
-        features.push("diagnostics_export");
-    }
-    if manual_health.is_some() {
-        features.push("manual_health_check");
-    }
-    if release.is_some() {
-        features.extend([
-            updates_and_operations_contracts::wire::FEATURE,
-            updates_and_operations_contracts::wire::APPLY_FEATURE,
-        ]);
-    }
-    if transport.websocket && access.is_some() && state.devices.is_some() {
-        features.push("browser_websocket_events");
-    }
-    Json(CapabilitiesResponse {
-        protocol_version: "codeagent.v1",
-        transports,
-        features,
-    })
+    mut request: Request,
+    next: Next,
+) -> Response {
+    use codeagent_plugin_sdk_integration::capabilities::CapabilityInputs;
+
+    request.extensions_mut().insert(CapabilityInputs {
+        websocket: transport.websocket,
+        sse: transport.sse,
+        storage: state.storage.is_some(),
+        diagnostics: diagnostics.is_some(),
+        manual_health: manual_health.is_some(),
+        release: release.is_some(),
+        browser_identity: access.is_some() && state.devices.is_some(),
+    });
+    next.run(request).await
 }
 
 #[derive(Clone)]

@@ -14,7 +14,7 @@ use super::{
     hot_profile, maintenance_credentials, maintenance_notice, manual_backup, manual_health,
     model_credentials, operator_maintenance, plugin_admin_runtime, plugin_emergency,
     plugin_supervision, report_status, runtime_maintenance,
-    scheduler_plugin::{DrainError, LaunchScheduler, SchedulerPlugin, SchedulerService},
+    scheduler_plugin::{DrainError, LaunchScheduler, SchedulerInput, SchedulerPlugin, SchedulerService},
     scoped_operator_token, shutdown, snapshot_worker, stop_control, wait_for_shutdown,
     worker_startup,
 };
@@ -40,6 +40,7 @@ use configuration_and_feature_flags_contracts::settings::{Document, SettingsErro
 use context_management_contracts::session::service::{SessionMetaService, SessionService};
 use core_contracts::ModelRef;
 use core_runtime_services::llm::LlmRuntimeService;
+use core_runtime_services::shutdown::LifecyclePhase;
 use model_access_contracts::{ModelSelectionError, services::LlmRuntime};
 use model_providers_contracts::model_defaults::SettingsModelGateway;
 use model_selection_contracts::services::ModelSelector;
@@ -49,7 +50,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use storage_contracts::services::StorageService;
 use tokio::sync::watch;
 
 use super::settings_model_credentials;
@@ -268,7 +268,7 @@ impl LocalService {
             None => custom,
         };
         let workspace = Arc::new(crate::model_provider_http::ModelWorkspaceAccess(
-            self.state.clone(),
+            (&self.state).into(),
         ));
         let custom = custom.with_http(match &management {
             Some(management) => management.http_config(workspace, SETTINGS_MODEL_CONNECTIONS),
@@ -296,18 +296,20 @@ impl LocalService {
                 settings_model_credentials::decrypt,
                 settings_profile_available,
             ));
-            models.bind_project_snapshots(snapshots.clone());
+            models.bind_project_snapshots(snapshots);
             let source = management.published_settings();
             let project_settings = management.clone();
-            self.state.model_settings_loader = Some(Arc::new(move |scope, root| {
+            if let Err(error) = models.bind_project_settings_loader(move |models, scope, root| {
                 models.load_project_settings(&runtime, &source, scope, root, |project| {
                     model_settings_document(
                         ProjectModelSettings::resolve(project)
                             .and_then(|file| project_settings.project_document(Some(&file))),
                     )
                 })
-            }));
-            self.state.model_provider_management = Some(management);
+            }) {
+                self.abort_startup(ReasonCode::InvalidConfiguration).await;
+                return Err(error);
+            }
         }
         Box::pin(self.serve_with_registered_models(catalog, gateway, stop)).await
     }
@@ -323,21 +325,13 @@ impl LocalService {
             return Err(io::Error::other("model selection requires session storage"));
         };
         let context = self.runtime.context();
-        let transcript_models = async {
-            let storage = context.get::<StorageService>().map_err(io::Error::other)?;
+        let transcript_models = (|| {
             let sessions = context.get::<SessionService>().map_err(io::Error::other)?;
             let metadata = context
                 .get::<SessionMetaService>()
                 .map_err(io::Error::other)?;
-            let path = self.data_dir.join("db").join("codeagent.sqlite");
-            let database = storage
-                .call_async(|service, _| async move { service.open_database(path).await })
-                .await
-                .map_err(io::Error::other)?
-                .map_err(io::Error::other)?;
-            Ok::<_, io::Error>(TranscriptModelStore::new(database, sessions, metadata))
-        }
-        .await;
+            Ok::<_, io::Error>(TranscriptModelStore::new(sessions, metadata))
+        })();
         let transcript_models = match transcript_models {
             Ok(store) => store,
             Err(error) => {
@@ -357,45 +351,36 @@ impl LocalService {
             .with_catalog_fallback(Arc::new(move |routes| {
                 codeagent_plugin_cac_llm::first_available_text_model(&transcript_catalog, routes)
             }));
-        // The serving scope owns the snapshot used by the published callbacks.
-        let catalog_state = Arc::new(self.state.clone());
-        let session_scope_state = Arc::downgrade(&catalog_state);
-        selection_config =
-            selection_config.with_session_scope(Arc::new(move |session_id, scope| {
-                let state = session_scope_state
-                    .upgrade()
-                    .ok_or(ModelSelectionError::Unavailable)?;
-                crate::model_scope::load_session_model_scope(&state, session_id, scope)
-            }));
-        let transcript_state = Arc::downgrade(&catalog_state);
+        let transcript_inputs = Arc::new(crate::model_scope::ModelScopeInputs::from(&self.state));
+        let transcript_scope = Arc::downgrade(&transcript_inputs);
         selection_config =
             selection_config.with_transcript_scope(Arc::new(move |session_id, owner| {
-                let state = transcript_state
+                let inputs = transcript_scope
                     .upgrade()
                     .ok_or(ModelSelectionError::Unavailable)?;
-                crate::model_http::transcript_model_routes(&state, session_id, owner)
+                crate::model_http::transcript_model_routes(&inputs, session_id, owner)
             }));
-        let reader_state = Arc::downgrade(&catalog_state);
+        let catalog_reader = Arc::new(self.state.model_catalog_reader());
+        let reader = Arc::downgrade(&catalog_reader);
         selection_config = selection_config.with_catalog_reader(Arc::new(move |scope| {
-            let state = reader_state.upgrade();
+            let reader = reader.upgrade();
             Box::pin(async move {
-                let state = state.ok_or_else(|| io::Error::other("model catalog host stopped"))?;
-                let (snapshot, declared) = state.model_catalog_snapshot(scope).await?;
-                Ok(state.catalog_read(snapshot, declared))
+                let reader = reader.ok_or_else(|| io::Error::other("model catalog host stopped"))?;
+                let (snapshot, declared) = reader.model_catalog_snapshot(scope).await?;
+                Ok(crate::ModelCatalogReader::catalog_read(snapshot, declared))
             })
         }));
-        let scope_state = Arc::downgrade(&catalog_state);
+        let scope_inputs = Arc::downgrade(&transcript_inputs);
         selection_config = selection_config.with_catalog_scope_resolver(Arc::new(
             move |caller: CatalogCaller<'_>, query, is_v2| {
-                let state = scope_state.upgrade();
+                let inputs = scope_inputs.upgrade();
                 let owner = caller.owner.map(str::to_owned);
                 let launcher = caller.launcher;
                 let native_resident = caller.native_resident;
                 let query = query.clone();
                 Box::pin(async move {
-                    state
-                        .ok_or(CatalogScopeError::Unavailable)?
-                        .resolve_plugin_catalog_scope(
+                    crate::model_http::resolve_catalog_scope(
+                            inputs.ok_or(CatalogScopeError::Unavailable)?.as_ref().clone(),
                             CatalogCaller {
                                 owner: owner.as_deref(),
                                 launcher,
@@ -435,15 +420,17 @@ impl LocalService {
                 }
             })
         }));
-        let providers_read_state = Arc::downgrade(&catalog_state);
+        let provider_credentials = Arc::new((self.state.auth_token.clone(), self.state.devices.clone()));
+        let providers_read_credentials = Arc::downgrade(&provider_credentials);
         selection_config = selection_config.with_providers_read_check(Arc::new(move |headers| {
-            providers_read_state.upgrade().is_some_and(|state| {
-                state
-                    .identify(
-                        headers,
-                        crate::device_credentials::TokenScope::ProvidersRead,
-                    )
-                    .is_some()
+            providers_read_credentials.upgrade().is_some_and(|credentials| {
+                ServerState::identify_with_credentials(
+                    credentials.0.as_deref(),
+                    credentials.1.as_ref(),
+                    headers,
+                    crate::device_credentials::TokenScope::ProvidersRead,
+                )
+                .is_some()
             })
         }));
         if let Ok(custom) = context.get::<CustomModels>() {
@@ -454,54 +441,31 @@ impl LocalService {
                     .map_err(|_| ModelSelectionError::Unavailable)
             });
         }
-        if let Some(management) = self.state.model_provider_management.clone() {
-            let default_management = management.clone();
-            let default_store = store.clone();
-            selection_config = selection_config
-                .with_named_defaults(
-                    move |model| {
-                        default_management
-                            .model_display_name(model)
-                            .map_err(|_| ModelSelectionError::Unavailable)
-                    },
-                    move |scope, model, name| {
-                        default_store.write_default_with_name(scope, model, name)
-                    },
-                )
-                .with_named_switch_history(
-                    move |routes| {
-                        management
-                            .model_display_names(routes)
-                            .map_err(|_| ModelSelectionError::Unavailable)
-                    },
-                    move |session_id, scope, model, previous_default, source, names| {
-                        store.write_session_with_names(
-                            session_id,
-                            scope,
-                            model,
-                            previous_default,
-                            source,
-                            &|model| {
-                                names
-                                    .get(model.provider_id.as_deref()?)?
-                                    .get(&model.model_id)
-                                    .cloned()
-                            },
-                        )
-                    },
-                );
-        }
-        let selector = match self
-            .runtime
-            .mount_service::<_, ModelSelector>(ModelSelectionPlugin, selection_config)
-            .await
-        {
-            Ok(service) => service,
+        let provider_settings = match self.state.model_provider_settings() {
+            Ok(settings) => settings,
             Err(error) => {
                 self.abort_startup(ReasonCode::RuntimeUnavailable).await;
                 return Err(error);
             }
         };
+        if let Some(management) = provider_settings {
+            selection_config = selection_config.with_named_defaults(
+                move |model| {
+                    management
+                        .model_display_name(None, model)
+                        .map_err(|_| ModelSelectionError::Unavailable)
+                },
+                move |scope, model, name| store.write_default_with_name(scope, model, name),
+            );
+        }
+        if let Err(error) = self
+            .runtime
+            .mount_service::<_, ModelSelector>(ModelSelectionPlugin, selection_config)
+            .await
+        {
+            self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+            return Err(error);
+        }
         if let Err(error) = self
             .runtime
             .mount_service::<_, LlmRuntimeService>(LlmRuntimePlugin, ())
@@ -523,12 +487,12 @@ impl LocalService {
         let gateway = self.bind_tool_gateway(gateway).await?;
         let settings = crate::scheduler::SchedulerSettings::from(&self.runtime_profile);
         let checkpoint_key = self.checkpoint_key.take();
-        self.state.bind_model_selector(selector);
         self.serve(
             stop,
-            Some(Box::new(move |state, signal| {
+            Some(Box::new(move |input, signal| {
                 Box::pin(crate::scheduler::run_model_catalog(
-                    state,
+                    input.state,
+                    input.maintenance_dispatch,
                     catalog,
                     gateway,
                     settings,
@@ -651,7 +615,7 @@ impl LocalService {
         .await?;
         self.serve(
             stop,
-            Some(Box::new(move |state, signal| {
+            Some(Box::new(move |input, signal| {
                 Box::pin(async move {
                     let mut scheduler = crate::scheduler::TurnScheduler::new(provider, gateway)
                         .with_provider_readiness(is_provider_active)
@@ -662,7 +626,9 @@ impl LocalService {
                     if let Some(ranker) = wasi_memory {
                         scheduler = scheduler.with_memory_ranker(ranker);
                     }
-                    scheduler.run(state, settings, signal).await
+                    scheduler
+                        .run_with_maintenance(input.state, input.maintenance_dispatch, settings, signal)
+                        .await
                 })
             })),
         )
@@ -682,32 +648,41 @@ impl LocalService {
     /// 按挂载、接纳、排空的顺序运行；任何写入任务均在释放实例租约前完成或停止接纳。
     async fn mount_http_services(
         runtime: &mut super::builtin_runtime::BuiltinRuntime,
+        data_dir: &std::path::Path,
     ) -> io::Result<()> {
-        let primitive = runtime
-            .mount_service::<_, core_runtime_services::CorePrimitivesService>(
+        let primitive = super::host_assembly::mount_serving_service::<
+            _,
+            core_runtime_services::CorePrimitivesService,
+        >(runtime, data_dir, || {
+            (
                 codeagent_plugin_core_primitives::CorePrimitivesPlugin,
                 agent_runtime_activity::DetachedWrites::default(),
             )
-            .await?;
+        })
+        .await?;
         runtime.bind_primitives(primitive);
         let debug_scope = runtime.health_observer();
-        runtime
-            .mount_service::<_, core_runtime_services::PluginFrameworkService>(
+        super::host_assembly::mount_serving_service::<
+            _,
+            core_runtime_services::PluginFrameworkService,
+        >(runtime, data_dir, || {
+            (
                 codeagent_plugin_plugin_framework::PluginFrameworkPlugin,
                 debug_scope,
             )
-            .await?;
-        runtime
-            .mount_service::<_, debug_sessions_contracts::DebugSessionsService>(
-                codeagent_plugin_debug_sessions::DebugSessionsPlugin,
-                (),
-            )
-            .await?;
-        runtime
-            .mount_service::<_, core_runtime_services::CliCommandsService>(
-                codeagent_plugin_cli_integration::CliIntegrationPlugin,
-                (),
-            )
+        })
+        .await?;
+        super::host_assembly::mount_serving_service::<
+            _,
+            debug_sessions_contracts::DebugSessionsService,
+        >(runtime, data_dir, || {
+            (codeagent_plugin_debug_sessions::DebugSessionsPlugin, ())
+        })
+        .await?;
+        super::host_assembly::mount_serving_service::<_, core_runtime_services::CliCommandsService>(runtime, data_dir,
+                || (codeagent_plugin_cli_integration::CliIntegrationPlugin,
+                (),),
+)
             .await?;
         Ok(())
     }
@@ -723,8 +698,11 @@ impl LocalService {
     ) -> io::Result<ServingServices> {
         let storage_watch = if !self.maintenance && self.state.storage.is_some() {
             Some(
-                self.runtime
-                    .mount_service::<_, runtime_maintenance::PrimaryWatchService>(
+                super::host_assembly::mount_serving_service::<
+                    _,
+                    runtime_maintenance::PrimaryWatchService,
+                >(&mut self.runtime, &self.data_dir, || {
+                    (
                         runtime_maintenance::PrimaryWatchPlugin,
                         runtime_maintenance::PrimaryWatchConfig {
                             data_dir: self.data_dir.clone(),
@@ -735,7 +713,8 @@ impl LocalService {
                         }
                         .into(),
                     )
-                    .await?,
+                })
+                .await?,
             )
         } else {
             None
@@ -862,7 +841,6 @@ impl LocalService {
         } else {
             None
         };
-        self.state.maintenance_dispatch = maintenance_dispatch.clone();
         Ok(MaintenanceStartup {
             operator_store,
             paused_on_start,
@@ -900,10 +878,13 @@ impl LocalService {
         stop: &watch::Receiver<bool>,
     ) -> io::Result<Option<Arc<FileMaintenanceService>>> {
         if enabled {
-            self.runtime
-                .mount_service::<_, FileMaintenanceService>(FileMaintenancePlugin, stop.clone())
-                .await
-                .map(Some)
+            super::host_assembly::mount_serving_service::<_, FileMaintenanceService>(
+                &mut self.runtime,
+                &self.data_dir,
+                || (FileMaintenancePlugin, stop.clone()),
+            )
+            .await
+            .map(Some)
         } else {
             Ok(None)
         }
@@ -917,7 +898,12 @@ impl LocalService {
         let artifact_gateway = self.artifact_gateway();
         // 恢复维护只保留诊断入口，未挂载配置服务，不能再启动依赖它的权限业务插件。
         if !self.maintenance {
-            super::runtime_plugins::mount_permissions(&mut self.runtime, &mut self.state).await?;
+            super::runtime_plugins::mount_permissions(
+                &mut self.runtime,
+                &mut self.state,
+                &self.data_dir,
+            )
+            .await?;
         }
         let startup_directory = std::env::current_dir().ok().map(Arc::from);
         let launcher_renewal_started = Instant::now();
@@ -1003,7 +989,7 @@ impl LocalService {
             emergency_publisher,
         } = prepare_listener(
             &self.http,
-            self.managed_plugin_emergency_publisher,
+            self.managed_plugin_emergency_publisher.take(),
             !self.launcher_credential_renewals.is_empty(),
         )?;
         let maintenance_credentials = self.managed_maintenance_credentials.then(|| {
@@ -1019,7 +1005,7 @@ impl LocalService {
         let access = access::LocalAccess::new(
             address,
             self.state.clone(),
-            self.bucket,
+            self.bucket.clone(),
             self.maintenance,
             self.instance_lock.clone(),
             signal.clone(),
@@ -1039,11 +1025,17 @@ impl LocalService {
             .map(backup_scheduler::BackupScheduler::retention_days);
         let backup = self
             .backup
+            .take()
             .zip(file_jobs.as_ref())
             .map(|(scheduler, jobs)| {
                 let backup_lock = self.instance_lock.clone();
                 jobs.start(|signal| {
-                    tokio::spawn(scheduler.run(signal, backup_lock, background.clone()))
+                    codeagent_plugin_updates_and_operations::backup::scheduler::spawn(
+                        scheduler,
+                        signal,
+                        backup_lock,
+                        background.clone(),
+                    )
                 })
             })
             .transpose()?;
@@ -1075,7 +1067,10 @@ impl LocalService {
         });
         if let Some(scheduler) = &scheduler {
             scheduler.start(
-                self.state.clone(),
+                SchedulerInput {
+                    state: self.state.clone(),
+                    maintenance_dispatch: maintenance_dispatch.clone(),
+                },
                 primary_signal.clone(),
                 self.instance_lock.clone(),
             )?;
@@ -1084,9 +1079,11 @@ impl LocalService {
             }
         }
         let operator_control = if operator_store.as_ref().zip(snapshots.as_ref()).is_some() {
-            let control = self
-                .runtime
-                .mount_service::<_, operator_maintenance::Control>(
+            let control = super::host_assembly::mount_serving_service::<
+                _,
+                operator_maintenance::Control,
+            >(&mut self.runtime, &self.data_dir, || {
+                (
                     operator_maintenance::ControlPlugin,
                     operator_maintenance::ControlConfig {
                         store: operator_store.clone().unwrap(),
@@ -1100,7 +1097,8 @@ impl LocalService {
                     }
                     .into(),
                 )
-                .await?;
+            })
+            .await?;
             Some(control.as_ref().clone())
         } else {
             None
@@ -1130,32 +1128,70 @@ impl LocalService {
         let reattachment_readiness = prepare_http_services(
             &mut self.runtime,
             &self.state,
+            &self.data_dir,
             self.builtin_reattachment.as_ref(),
         )
         .await?;
-        super::runtime_plugins::mount_session_http(&mut self.runtime).await?;
-        // goal 的 HTTP 路由、`/goal` 命令和模型评估同样只在 `apply` 时解析一次可选依赖，
-        // 所以也放在 HTTP 服务发布之后。
-        let tool_runtime = self.state.tool_runtime.clone();
-        super::runtime_plugins::mount_execution_plans(&mut self.runtime, tool_runtime.as_deref())
-            .await?;
-        if self.transport.sse {
-            self.runtime
-                .mount(
-                    core_contracts::PluginId::from("codeagent.event-http"),
-                    crate::events::http_plugin::Plugin,
-                    crate::events::http_plugin::config(self.state.clone()),
+        let replacements = async {
+            if !self.maintenance {
+                super::runtime_plugins::mount_session_http(&mut self.runtime, &self.data_dir)
+                    .await?;
+                // goal 的 HTTP 路由、`/goal` 命令和模型评估同样只在 `apply` 时解析一次可选依赖，
+                // 所以也放在 HTTP 服务发布之后。
+                let tool_runtime = self.state.tool_runtime.clone();
+                super::runtime_plugins::mount_execution_plans(
+                    &mut self.runtime,
+                    &self.data_dir,
+                    tool_runtime.as_deref(),
                 )
                 .await?;
-        }
-        if !self.maintenance {
-            // 服务阶段的默认插件已全部挂载；执行 open 阶段未匹配的替换声明。
-            super::host_assembly::finish_replacements(
-                &mut self.runtime,
-                &mut self.state,
-                &self.data_dir,
-            )
-            .await?;
+            }
+            if self.transport.sse {
+                let slot = "codeagent.event-http";
+                let replacement =
+                    super::host_assembly::take_serving_replacement(&self.runtime.context(), slot)?;
+                if let Some(replacement) = replacement {
+                    super::host_assembly::mount_selected_replacement(
+                        slot,
+                        replacement,
+                        &mut self.runtime,
+                        &self.data_dir,
+                    )
+                    .await?;
+                } else {
+                    self.runtime
+                        .mount(
+                            core_contracts::PluginId::from(slot),
+                            crate::events::http_plugin::Plugin,
+                            crate::events::http_plugin::config(self.state.clone()),
+                        )
+                        .await?;
+                }
+            }
+            if !self.maintenance {
+                super::host_assembly::finish_replacements(&self.runtime)?;
+            }
+            Ok::<(), io::Error>(())
+        };
+        {
+            let result = if self.readiness.assembly.is_some() {
+                tokio::select! {
+                    biased;
+                    () = &mut serving_stop => Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "core assembly cancelled before readiness",
+                    )),
+                    result = replacements => result,
+                }
+            } else {
+                replacements.await
+            };
+            if let Err(error) = result {
+                stop_primary.send_replace(true);
+                shutdown.send_replace(true);
+                self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                return Err(error);
+            }
         }
         let turn_submission_state = Arc::new(self.state.clone());
         if !self.maintenance {
@@ -1171,15 +1207,15 @@ impl LocalService {
                 )
                 .await?;
         }
-        let sdk_ready = self.sdk_ready.is_some();
-        let sdk_ready_token = self.sdk_ready.map(|output| {
+        let sdk_ready = self.readiness.sdk.is_some();
+        let sdk_ready_token = self.readiness.sdk.map(|output| {
             self.state
                 .auth_token
                 .clone()
                 .map(|token| (output, zeroize::Zeroizing::new(token)))
                 .ok_or_else(|| io::Error::other("SDK server requires a launcher credential"))
         });
-        let mut app = build_router(
+        let (mut app, direct_routes) = build_router(
             RouterContext {
                 resident: self.state.resident_device_id.is_some(),
                 state: self.state,
@@ -1229,6 +1265,34 @@ impl LocalService {
         )
         .await;
         let reattachment_incomplete = !matches!(&reattachment, Ok(true));
+        if !reattachment_incomplete
+            && std::env::var_os("CODEAGENT_BOOTSTRAP_ACCEPTANCE_TRACE").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        {
+            let plugins = self
+                .runtime
+                .health_observer()
+                .acceptance_inventory(&self.runtime.context());
+            match self.http.route_inventory() {
+                Ok(routes) => {
+                    let routes: Vec<_> = routes.iter().map(|route| serde_json::json!({
+                        "method": route.method.as_str(), "path": route.path.as_ref(),
+                        "owner": route.plugin_name.as_ref(), "operation": route.operation_id,
+                        "auth": route.auth.map(|auth| format!("{auth:?}")),
+                    })).collect();
+                    eprintln!(
+                        "bootstrap-acceptance-inventory {}",
+                        serde_json::json!({
+                            "plugins": plugins, "routes": routes,
+                            "direct_routes": direct_routes.iter().map(|(method, path)| (method.as_str(), path)).collect::<Vec<_>>(),
+                        })
+                    );
+                }
+                Err(error) => {
+                    eprintln!("bootstrap acceptance inventory failed: {:?}", error.kind())
+                }
+            }
+        }
         if release_available {
             app = app.layer(Extension(super::releases::Available));
         }
@@ -1239,6 +1303,8 @@ impl LocalService {
                 app,
                 address,
                 sdk_ready_token,
+                assembly_ready: self.readiness.assembly,
+                route_inventory: self.readiness.routes,
                 reattachment,
                 listener_lease,
                 launcher_renewal_started,
@@ -1251,9 +1317,11 @@ impl LocalService {
             serving_stop,
         )
         .await?;
+        tracing::debug!(phase = ?LifecyclePhase::StopAdmission, "Core lifecycle phase entered");
         drop(primary_stop_on_drop);
         let _ = shutdown.send(true);
         stop_primary.send_replace(true);
+        tracing::debug!(phase = ?LifecyclePhase::Drain, "Core lifecycle phase entered");
         drain_serving_tasks(
             launcher_credential_tasks,
             wasi_health,
@@ -1333,7 +1401,7 @@ async fn drain_serving_tasks(
 struct RouterContext {
     state: ServerState,
     transport: codeagent_plugin_configuration_and_feature_flags::Transport,
-    release_routes: axum::Router,
+    release_routes: agent_plugin_http::HostRoutes,
     sdk_ready: bool,
     resident: bool,
     edge: Arc<edge_plugin::EdgeService>,
@@ -1398,10 +1466,36 @@ fn declared_http_routes(maintenance: bool) -> &'static [agent_plugin_http::Decla
     })
 }
 
+#[cfg(test)]
+#[path = "../../tests/unit/service/direct_routes.rs"]
+mod direct_routes_tests;
+
+fn sdk_host_routes(sdk_ready: bool, resident: bool) -> agent_plugin_http::HostRoutes<ServerState> {
+    let mut sdk_routes = agent_plugin_http::HostRoutes::new();
+    if sdk_ready {
+        sdk_routes = sdk_routes.route(
+            stop_control::SDK_PATH,
+            agent_plugin_http::HostMethod::post(stop_control::sdk_shutdown),
+        );
+    }
+    if resident || sdk_ready {
+        sdk_routes = sdk_routes
+            .route(
+                "/api/v1/global/health",
+                agent_plugin_http::HostMethod::get(crate::sdk_health),
+            )
+            .route(
+                "/api/v2/global/health",
+                agent_plugin_http::HostMethod::get(crate::sdk_health),
+            );
+    }
+    sdk_routes
+}
+
 fn build_router(
     context: RouterContext,
     health_observer: super::builtin_runtime::BuiltinRuntimeObserver,
-) -> io::Result<axum::Router> {
+) -> io::Result<(axum::Router, Vec<(axum::http::Method, String)>)> {
     let RouterContext {
         state,
         transport,
@@ -1432,45 +1526,28 @@ fn build_router(
         maintenance,
     } = context;
     let model_credential_routes = model_credentials::routes(state.clone());
-    let credential_revocation_routes = credential_revocation::routes(state.clone());
+    let credential_revocation_routes =
+        credential_revocation::routes(state.devices.clone(), signal.clone());
     let plugin_emergency_routes =
         plugin_emergency::routes(state.storage.clone().filter(|_| !maintenance));
-    let local_routes = axum::Router::new()
+    let local_routes = agent_plugin_http::HostRoutes::new()
         .route(
             stop_control::PATH,
-            axum::routing::post(stop_control::request)
+            agent_plugin_http::HostMethod::post(stop_control::request)
                 .layer(axum::extract::DefaultBodyLimit::max(128)),
         )
         .route(
             manual_backup::PATH,
-            axum::routing::post(manual_backup::create)
+            agent_plugin_http::HostMethod::post(manual_backup::create)
                 .layer(axum::extract::DefaultBodyLimit::max(2048)),
         )
         .route(
             "/api/v1/sessions/{session_id}/backup",
-            axum::routing::get(backup_status::get_session_backup),
+            agent_plugin_http::HostMethod::get(backup_status::get_session_backup),
         )
         .with_state(state.clone());
     // Axum 从外向内执行后挂载的中间件。观测包住访问检查，访问检查先于业务处理器。
-    let mut sdk_routes = axum::Router::new();
-    if sdk_ready {
-        sdk_routes = sdk_routes.route(
-            stop_control::SDK_PATH,
-            axum::routing::post(stop_control::sdk_shutdown),
-        );
-    }
-    if resident || sdk_ready {
-        sdk_routes = sdk_routes
-            .route(
-                "/api/v1/global/health",
-                axum::routing::get(crate::sdk_health),
-            )
-            .route(
-                "/api/v2/global/health",
-                axum::routing::get(crate::sdk_health),
-            );
-    }
-    let sdk_routes = sdk_routes.with_state(state.clone());
+    let sdk_routes = sdk_host_routes(sdk_ready, resident).with_state(state.clone());
     let maintenance_routes =
         maintenance.then(|| crate::notifications::maintenance_routes(state.clone()));
     let app = router_with_transport(state, transport, false)
@@ -1489,6 +1566,7 @@ fn build_router(
         Some(routes) => app.merge(routes),
         None => app,
     };
+    let (app, direct_routes) = app.into_parts();
     let app = plugin_http
         .0
         .clone()
@@ -1540,7 +1618,7 @@ fn build_router(
     if let Some(wasi) = wasi_online {
         app = app.layer(Extension(wasi));
     }
-    Ok(app)
+    Ok((app, direct_routes))
 }
 
 struct ShutdownTasks {
@@ -1619,6 +1697,7 @@ async fn finish_serving(
         })
         .zip(snapshots)
     {
+        tracing::debug!(phase = ?LifecyclePhase::FinalizeStorage, "Core lifecycle phase entered");
         shutdown::finalize_storage(store, snapshots, instance_lock.clone(), final_backup).await
     } else {
         Ok(())
@@ -1627,6 +1706,7 @@ async fn finish_serving(
         Some(platform_login) => platform_login.close().await,
         None => Ok(()),
     };
+    tracing::debug!(phase = ?LifecyclePhase::Retire, "Core lifecycle phase entered");
     let disposed = runtime.shutdown().await.map_err(io::Error::other);
     // 各清理阶段已经执行完毕。合并结果时保留先发生阶段的错误。
     let result = served
@@ -1637,9 +1717,16 @@ async fn finish_serving(
         .and(attachment_gc_done)
         .and(audit_retention_done)
         .and(snapshot_checks_done)
-        .and(snapshotted)
-        .and(platform_login_done)
-        .and(disposed);
+        .map_err(|error| shutdown::phase_error(LifecyclePhase::Drain, error))
+        .and(
+            snapshotted
+                .map_err(|error| shutdown::phase_error(LifecyclePhase::FinalizeStorage, error)),
+        )
+        .and(
+            platform_login_done
+                .and(disposed)
+                .map_err(|error| shutdown::phase_error(LifecyclePhase::Retire, error)),
+        );
     let reason = if reattachment_incomplete {
         ReasonCode::BuiltinPersistenceUnavailable
     } else if result.is_ok() {
@@ -1647,11 +1734,16 @@ async fn finish_serving(
     } else {
         ReasonCode::ShutdownFailed
     };
+    tracing::debug!(phase = ?LifecyclePhase::ReleaseInstance, "Core lifecycle phase entered");
     let published = status_file.publish(reason).map(|_| ());
     // 已接收请求、最终快照和状态发布完成后，下一实例才可取得锁。
     drop(instance_lock);
     drop(stop_on_drop);
-    result.and(published)
+    let result = result.and(
+        published.map_err(|error| shutdown::phase_error(LifecyclePhase::ReleaseInstance, error)),
+    );
+    tracing::debug!(error = ?result.as_ref().err().map(shutdown::outcome), "Core shutdown completed");
+    result
 }
 
 struct PreparedListener {
@@ -1780,6 +1872,8 @@ struct ListenerStartup {
             zeroize::Zeroizing<String>,
         )>,
     >,
+    assembly_ready: Option<tokio::sync::oneshot::Sender<()>>,
+    route_inventory: Option<super::RouteInventorySender>,
     reattachment: io::Result<bool>,
     listener_lease: Option<Arc<std::net::TcpListener>>,
     launcher_renewal_started: Instant,
@@ -1799,6 +1893,8 @@ async fn listen(
         app,
         address,
         sdk_ready_token,
+        assembly_ready,
+        route_inventory,
         reattachment,
         listener_lease,
         launcher_renewal_started,
@@ -1835,6 +1931,15 @@ async fn listen(
             if let Some(token) = sdk_ready_token {
                 let (output, token) = token?;
                 output.publish(address, token)?;
+            }
+            if let Some(observer) = route_inventory {
+                if !observer.is_closed() {
+                    let _ = observer.send(http.route_inventory());
+                }
+            }
+            tracing::debug!(phase = ?LifecyclePhase::Readiness, "Core lifecycle phase entered");
+            if let Some(ready) = assembly_ready {
+                let _ = ready.send(());
             }
             http.0
                 .serve(
@@ -1911,6 +2016,7 @@ async fn complete_listener_startup(
 async fn prepare_http_services(
     runtime: &mut super::builtin_runtime::BuiltinRuntime,
     state: &ServerState,
+    data_dir: &std::path::Path,
     pending: Option<&super::builtin_persistence::PendingReattachment>,
 ) -> io::Result<io::Result<()>> {
     let reattachment_readiness = match pending {
@@ -1919,6 +2025,6 @@ async fn prepare_http_services(
         }
         None => Ok(()),
     };
-    LocalService::mount_http_services(runtime).await?;
+    LocalService::mount_http_services(runtime, data_dir).await?;
     Ok(reattachment_readiness)
 }

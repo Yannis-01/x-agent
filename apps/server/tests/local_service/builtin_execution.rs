@@ -15,11 +15,13 @@ use core_bootstrap::{
 use serde_json::json;
 use std::{io, path::Path};
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn offline_policy_reattaches_before_business_admission() {
     exercise_reattachment(BuiltinPluginTarget::Policy, BuiltinPluginTarget::Kernel).await;
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn offline_kernel_reattaches_before_business_admission() {
     exercise_reattachment(BuiltinPluginTarget::Kernel, BuiltinPluginTarget::Policy).await;

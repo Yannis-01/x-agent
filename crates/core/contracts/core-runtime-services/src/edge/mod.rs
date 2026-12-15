@@ -34,7 +34,7 @@ impl cordis_rs::Service for EdgeService {
     const NAME: &'static str = "codeagent.edge";
 }
 
-pub struct UpdateRoutesService(pub Router);
+pub struct UpdateRoutesService(pub agent_plugin_http::HostRoutes);
 
 impl cordis_rs::Service for UpdateRoutesService {
     const NAME: &'static str = "codeagent.edge.product_updates";

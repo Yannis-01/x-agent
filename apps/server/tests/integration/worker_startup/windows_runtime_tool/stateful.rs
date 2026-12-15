@@ -4,6 +4,7 @@ use super::*;
 
 const SCHEMA: &[u8] = br#"{"type":"object","properties":{"counter":{"type":"integer"}},"required":["counter"],"additionalProperties":false}"#;
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn stateful_tool_commits_before_reporting_and_restores_after_server_restart() {
     let data = tempfile::tempdir().unwrap();

@@ -9,6 +9,20 @@ pub use candidates::{ApprovalRenewalCandidate, ApprovalRenewalPage};
 
 pub use authorization_and_approval_contracts::{ApprovalRenewalCommand, ApprovalRenewalReceipt};
 
+/// 存储错误到续期结果契约的分类。HTTP 语义由审批插件按契约变体映射。
+impl From<StorageError> for authorization_and_approval_contracts::RuntimeApprovalStoreError {
+    fn from(error: StorageError) -> Self {
+        match error {
+            StorageError::NotFound(_) => Self::NotFound,
+            StorageError::TurnConflict => Self::StateConflict,
+            StorageError::DuplicateIdempotency => Self::IdempotencyConflict,
+            StorageError::SessionRecoveryRequired => Self::SessionRecoveryRequired,
+            StorageError::WriteContention => Self::WriteContention,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
 impl SqliteStore {
     /// 相同命令重试返回原结果，即使新审批已进入后续状态。
     pub fn replay_approval_renewal(

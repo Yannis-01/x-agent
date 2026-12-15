@@ -53,10 +53,12 @@ impl<G: KernelTextGateway> OnlineDispatch<G> {
     pub(crate) async fn run(
         &self,
         state: ServerState,
+        maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
         shutdown: watch::Receiver<bool>,
     ) -> io::Result<()> {
         supervise(
             state,
+            maintenance_dispatch.as_ref(),
             self.settings,
             self.checkpoint_key.as_ref(),
             shutdown,

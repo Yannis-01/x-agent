@@ -66,8 +66,7 @@ impl HostMount for MountProductMarker {
 /// 演示按 ID 替换服务阶段才挂载的默认插件。
 ///
 /// 这里由产品宿主重新挂载默认实现，保持输入历史端点可用；产品实现应发布原插件
-/// 对外的服务与路由。`session-prompt-history` 在服务阶段才挂载，因此替换会保留到
-/// 服务阶段全部默认插件挂载完成之后、开始接纳请求之前执行。
+/// 对外的服务与路由。服务阶段会在 `session-prompt-history` 槽位直接执行选中的工厂。
 struct MountProductPromptHistory;
 
 impl HostMount for MountProductPromptHistory {

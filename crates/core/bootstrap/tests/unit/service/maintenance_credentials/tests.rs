@@ -120,7 +120,7 @@ async fn native_scoped_token_can_acknowledge_without_authenticated_database() {
     .with_maintenance_credentials(Some(credentials));
     // 与生产装配一致：维护模式下业务通知路由由插件的维护告警入口接管。
     let app = crate::router(state.clone())
-        .merge(crate::notifications::maintenance_routes(state))
+        .merge(crate::notifications::maintenance_routes(state).into_router())
         .layer(Extension(notices))
         .layer(Extension(ServiceState::Maintenance))
         .layer(middleware::from_fn(move |req, next| {

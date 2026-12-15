@@ -106,6 +106,53 @@ async fn pre_context_mapper_rewrites_tools_and_messages_that_reach_assembly() {
 }
 
 #[tokio::test]
+async fn pre_context_mapper_added_tool_use_is_backfilled() {
+    let fake = Arc::new(support::FakeSession::new());
+    fake.set_messages(vec![msg("m1", Message::User)]);
+    let (_runtime, root, context) = mounted(fake.clone()).await;
+    let s = SessionId::from("s");
+    // pre 改写后的消息是本次装配的权威输入：mapper 追加的未配对调用同样要补结果。
+    let _mapper = subscribe(
+        &root,
+        Listener::<ContextPreContextEvent>::mapper(|_, mut payload| async move {
+            payload.messages.push(block_message(
+                "pre-tool",
+                Message::Assistant,
+                MessageBlock::ToolUse {
+                    id: ToolCallId::new("call-pre"),
+                    name: "echo".into(),
+                    input: serde_json::json!({}),
+                },
+            ));
+            Ok(payload)
+        }),
+    )
+    .await;
+    let handle = context.api.create_session_context(&s).await.unwrap();
+
+    let request = handle
+        .get_request_context(&s, None, model(), query_source(), None)
+        .await
+        .unwrap();
+
+    assert_eq!(request.messages.len(), 3);
+    assert!(matches!(
+        &request.messages[2].content,
+        MessageContent::Blocks(blocks) if matches!(
+            blocks.as_slice(),
+            [ContentBlock::ToolResult {
+                tool_use_id,
+                content: Some(MessageContent::Text(text)),
+                is_error: Some(true),
+                ..
+            }] if tool_use_id == "call-pre" && text == "tool result lost"
+        )
+    ));
+    // 回填只在本次请求里，不写会话。
+    assert_eq!(fake.messages_snapshot().len(), 1);
+}
+
+#[tokio::test]
 async fn pre_context_return_short_circuits_assembly_and_post() {
     let fake = Arc::new(support::FakeSession::new());
     fake.set_messages(vec![msg("m1", Message::User)]);

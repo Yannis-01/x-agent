@@ -1,5 +1,5 @@
 use super::BuiltinRuntime;
-use axum::Router;
+
 use codeagent_plugin_sdk_integration::plugin::updates::UpdateRoutesPlugin;
 use codeagent_plugin_updates_and_operations::{ReleaseQueryConfig, ReleaseQueryPlugin};
 use core_runtime_services::edge::UpdateRoutesService;
@@ -18,7 +18,7 @@ pub(super) async fn routes(
     config: Option<ReleaseQueryConfig>,
     profile: Option<Arc<AuthenticatedUserProfilePublisher>>,
     shutdown: watch::Sender<bool>,
-) -> io::Result<Router> {
+) -> io::Result<agent_plugin_http::HostRoutes> {
     if let Some(config) = config {
         if let Some(profile) = profile {
             runtime

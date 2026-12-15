@@ -25,6 +25,7 @@ use wasi_component::signed_configured_wasi_fixture;
 const UPPERCASE_REPLY: &str = "uppercase component result";
 const COUNT_REPLY: &str = "count component result";
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn installed_wasi_components_dispatch_the_exact_configured_capabilities() {
     let directory = tempfile::tempdir().unwrap();

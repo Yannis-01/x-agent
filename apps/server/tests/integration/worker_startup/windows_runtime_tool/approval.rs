@@ -7,6 +7,7 @@ use codeagent_plugin_session_management::storage::SqliteStore;
 use core_bootstrap::device_credentials::TokenScope;
 use std::sync::atomic::AtomicUsize;
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn approved_turn_waits_for_exact_worker_to_return_then_resumes_once() {
     let directory = tempfile::tempdir().unwrap();

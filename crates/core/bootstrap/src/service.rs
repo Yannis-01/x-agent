@@ -22,7 +22,13 @@ use std::{
 };
 
 mod access;
+mod assemble;
 mod assembly_plan;
+pub use assemble::{
+    AssembleError, AssemblyRequest, LocalServiceProfile, RunningCore, ShutdownError,
+    ShutdownReason, assemble,
+};
+pub use assembly_plan::AssemblyPlanError;
 mod attachment_scheduler;
 mod audit_retention;
 mod backup_catalog;
@@ -74,8 +80,6 @@ mod plugin_supervision;
 mod rate_limit;
 mod runtime_maintenance;
 mod runtime_plugins;
-pub(crate) use runtime_plugins::SkillCommandAssembly;
-pub(crate) use runtime_plugins::ToolAssembly;
 pub(crate) use runtime_plugins::ToolRuntimeHandle;
 mod scoped_operator_token;
 mod session_recovery;
@@ -172,11 +176,8 @@ pub struct LocalService {
     instance_lock: Arc<File>,
     platform_login: Option<platform_login::PlatformLoginMount>,
     runtime: BuiltinRuntime,
-    // The subprocess host owns the native worker pool. Its executor view only
-    // holds a Weak reference, so the owner must outlive the tool plugins.
-    #[allow(dead_code)]
-    subprocess_host: Option<Arc<codeagent_plugin_local_subprocess_executor::LocalSubprocessHost>>,
-    sdk_ready: Option<crate::cli::sdk_serve::ReadyOutput>,
+    runtime_mounts: runtime_plugins::RuntimeMounts,
+    readiness: StartupReadiness,
     transport: Transport,
     bucket: rate_limit::TokenBucket,
     status_file: StatusFile,
@@ -208,9 +209,31 @@ pub struct LocalService {
     deletion_fence: SessionDeletionFence,
 }
 
+pub use core_runtime_services::http_server::RegisteredRoute;
+
+type RouteInventorySender = tokio::sync::oneshot::Sender<io::Result<Vec<RegisteredRoute>>>;
+
+#[derive(Default)]
+struct StartupReadiness {
+    sdk: Option<crate::cli::sdk_serve::ReadyOutput>,
+    assembly: Option<tokio::sync::oneshot::Sender<()>>,
+    routes: Option<RouteInventorySender>,
+}
+
 type PersistenceService = SqliteStore;
 
 impl LocalService {
+    /// Sample active plugin HTTP registrations at listener readiness.
+    /// The receiver closes if startup exits before reaching that point.
+    /// Host router literals and inactive 503 declarations are outside this inventory.
+    pub fn observe_route_inventory(
+        &mut self,
+    ) -> tokio::sync::oneshot::Receiver<io::Result<Vec<RegisteredRoute>>> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        self.readiness.routes = Some(send);
+        receive
+    }
+
     pub(crate) fn bind_resident_sdk_device(&mut self, device_id: String) {
         self.state.resident_device_id = Some(Arc::from(device_id));
     }
@@ -295,9 +318,7 @@ impl LocalService {
         Some(
             crate::model_inference::catalog_runtime(
                 self.state.model_catalog()?,
-                self.state
-                    .model_selector()
-                    .map(|selector| selector as &dyn model_access_contracts::ModelSelectionBackend),
+                self.state.model_selector(),
                 routes,
                 context,
             )
@@ -362,7 +383,7 @@ impl LocalService {
     }
 
     pub(crate) fn enable_sdk_ready(&mut self, output: crate::cli::sdk_serve::ReadyOutput) {
-        self.sdk_ready = Some(output);
+        self.readiness.sdk = Some(output);
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {

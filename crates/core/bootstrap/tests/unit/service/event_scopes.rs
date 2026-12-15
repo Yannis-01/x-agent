@@ -133,6 +133,7 @@ async fn first_scoped_event_is_confirmed_without_any_sqlite_session() {
                 scopes: Some(Arc::new(scopes.clone())),
                 options: EventBusOptions {
                     journal: Some(journal.clone()),
+                    ..Default::default()
                 },
             },
         )

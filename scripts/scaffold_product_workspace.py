@@ -22,6 +22,7 @@ import argparse
 import contextlib
 import io
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -39,17 +40,21 @@ DEFAULT_DEFINITION = checker.DEFAULT_DEFINITION
 INVALID_FIXTURE = checker.INVALID_FIXTURE
 CORE_BOOTSTRAP = ROOT / "crates" / "core" / "bootstrap"
 
+SKILL_FIXTURE = ROOT / "contracts/product-definitions/fixtures/f07-skill-replacement.rs"
+
 MAIN_RS = """\
 //! 产品入口：用 AgentCore 的 `core-bootstrap` 装配并运行产品宿主。
 //!
 //! 本文件只提交默认装配计划，产品启用的插件由
 //! `crates/product-bootstrap/Cargo.toml` 的 `[features]` 选择。脚手架为每个
 //! 启用插件的实现 crate 声明 optional 依赖，并把 `plugin_<plugin_id>` feature
-//! 加入 `default`；在装配钩子里用 `#[cfg(feature = "plugin_<plugin_id>")]`
+//! 加入 `default`，回环模型示例由 `plugin_model_providers` 显式启用。装配钩子用 `#[cfg(feature = "plugin_<plugin_id>")]`
 //! 追加或替换插件。按需启用 feature 即可裁剪制品。
 
-use core_bootstrap::{HostAssembly, LocalService};
-use std::{io, time::Duration};
+use core_bootstrap::{AssemblyRequest, HostAssembly, ShutdownReason, assemble};
+use std::time::Duration;
+#[cfg(feature = "plugin_model_providers")]
+use std::io;
 
 #[cfg(feature = "plugin_model_providers")]
 use core_bootstrap::{AssemblyContext, HostMount};
@@ -67,8 +72,13 @@ impl HostMount for MountLoopbackModel {
         context: &'a mut AssemblyContext<'_>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + 'a>> {
         Box::pin(async move {
+            let probe_addr = std::env::var("PRODUCT_MODEL_PROBE_ADDR")
+                .ok()
+                .map(|address| address.parse::<std::net::SocketAddr>())
+                .transpose()
+                .map_err(io::Error::other)?;
             let provider = codeagent_plugin_model_providers::LoopbackModelProvider::new(
-                "127.0.0.1:1".parse().unwrap(),
+                probe_addr.unwrap_or_else(|| "127.0.0.1:1".parse().unwrap()),
                 "product-loopback",
                 None,
             )
@@ -81,6 +91,17 @@ impl HostMount for MountLoopbackModel {
                 )
                 .await?;
             handle.ready().await.map_err(io::Error::other)?;
+            if probe_addr.is_some() {
+                let probe = context
+                    .get::<codeagent_plugin_model_providers::LoopbackModelService>()
+                    .map_err(io::Error::other)?
+                    .call(|provider, _| provider.probe_handle())
+                    .map_err(io::Error::other)?;
+                probe.probe_health(None).await.map_err(|category| {
+                    io::Error::other(format!("product model health probe failed: {category:?}"))
+                })?;
+                println!("product loopback model probe succeeded");
+            }
             Ok(())
         })
     }
@@ -98,7 +119,7 @@ fn product_assembly(assembly: HostAssembly) -> HostAssembly {
 }
 
 #[tokio::main]
-async fn main() -> io::Result<()> {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = tempfile::tempdir()?;
 
     // 产品装配替换点（追加插件）：
@@ -112,19 +133,69 @@ async fn main() -> io::Result<()> {
     // `#[cfg(feature = "plugin_<plugin_id>")]` 分支里追加或替换插件。
     let assembly = product_assembly(HostAssembly::default());
 
-    let service = LocalService::open_with_assembly(
-        &data_dir.path().canonicalize()?,
-        "127.0.0.1:0".parse().unwrap(),
+    let request = AssemblyRequest::new(
+        data_dir.path().canonicalize()?,
+        "127.0.0.1:0".parse()?,
         "product-bootstrap-token",
-        // 参数类型固定为 configuration 插件发布的 Profile。
-        // 需要产品专属运行 Profile 时，显式依赖该插件 crate 并在此构造。
-        &Default::default(),
-        assembly,
     )
-    .await?;
+    .with_assembly(assembly);
+    let request = if std::env::var_os("PRODUCT_HOST_SETTINGS_MODELS").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        request.with_settings_models()
+    } else {
+        request
+    };
+    if let Some(scenario) = std::env::var_os("PRODUCT_HOST_ACCEPTANCE_FAILURE") {
+        use core_bootstrap::{AssembleError, AssemblyPlanError};
+        use core_bootstrap::assembly_plan::{Batch, PlanEntry, PlanError};
+        struct RejectedMount;
+        impl core_bootstrap::HostMount for RejectedMount {
+            fn mount<'a>(
+                self: Box<Self>,
+                _: &'a mut core_bootstrap::AssemblyContext<'_>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'a>> {
+                panic!("invalid plan invoked its mount factory")
+            }
+        }
+        let path = data_dir.path().canonicalize()?;
+        let mut assembly = product_assembly(HostAssembly::default());
+        let listener = match scenario.to_str() {
+            Some("startup_failure") => Some(std::net::TcpListener::bind("127.0.0.1:0")?),
+            Some("missing_dependency") => {
+                assembly = assembly.with_mount(
+                    PlanEntry::new("test.f03.consumer", Batch::Domain).requires("test.f03.absent"),
+                    RejectedMount,
+                );
+                None
+            }
+            _ => return Err("unknown product acceptance failure scenario".into()),
+        };
+        let address = match &listener {
+            Some(listener) => listener.local_addr()?,
+            None => "127.0.0.1:0".parse()?,
+        };
+        let result = assemble(AssemblyRequest::new(&path, address, "product-bootstrap-token")
+            .with_assembly(assembly)).await;
+        let failure = match (scenario.to_str(), result) {
+            (Some("startup_failure"), Err(AssembleError::Open(error)))
+                if error.kind() == std::io::ErrorKind::AddrInUse => "Open(AddrInUse)",
+            (Some("missing_dependency"), Err(AssembleError::Plan(AssemblyPlanError::Invalid(
+                PlanError::MissingProvider { plugin_id, service },
+            )))) if plugin_id.as_str() == "test.f03.consumer" && service == "test.f03.absent" =>
+                "Plan(MissingProvider)",
+            _ => return Err("unexpected typed Core acceptance result".into()),
+        };
+        eprintln!("product acceptance failure {failure}");
+        return Err(failure.into());
+    }
+    let core = assemble(request).await?;
 
-    println!("product host listening on http://{}", service.local_addr()?);
-    service.serve_until(shutdown_signal()).await?;
+    println!("product host listening on http://{}", core.local_addr()?);
+    tokio::select! {
+        () = shutdown_signal() => core.shutdown(ShutdownReason::Requested).await?,
+        result = core.wait() => result?,
+    }
     println!("product host stopped");
     Ok(())
 }
@@ -276,13 +347,29 @@ def render_root_manifest(product):
     return "\n".join(lines) + "\n"
 
 
-def plugin_dependency_lines(core_root, catalog, features):
+def pinned_git_dependency(source, field):
+    match = re.fullmatch(r"git\+(ssh|https)://([^\s?#]+)#([0-9a-fA-F]{40})", source)
+    if match is None:
+        raise CoreBootstrapError(f"sources.{field}: expected git+ssh or git+https with a full commit SHA")
+    scheme, location, revision = match.groups()
+    return f"git = {toml_string(f'{scheme}://{location}')}, rev = {toml_string(revision)}"
+
+
+def plugin_dependency_lines(core_root, catalog, features, git_sources=None):
     """Render one optional dependency per enabled plugin with a catalog package."""
     lines = []
     for plugin in features["plugins"]:
         plugin_id = plugin["plugin_id"]
         entry = catalog[plugin_id]
         package = entry.get("package")
+        if git_sources is not None:
+            implementation = plugin["implementation"]
+            source = git_sources["agent_core" if implementation == package else "enterprise_plugins"]
+            dependency = feature_generator.crate_dependency_name(implementation)
+            lines.append(
+                f"{dependency} = {{ package = {toml_string(implementation)}, {source}, optional = true }}"
+            )
+            continue
         if not isinstance(package, str) or not package:
             lines.append(
                 f"# 插件 '{plugin_id}' 是预留槽位，目录清单未提供 package，"
@@ -308,7 +395,7 @@ def plugin_dependency_lines(core_root, catalog, features):
     return lines
 
 
-def render_crate_manifest(core_bootstrap, core_root, catalog, features):
+def render_crate_manifest(core_bootstrap, core_root, catalog, features, git_sources=None):
     lines = [
         "[package]",
         'name = "product-bootstrap"',
@@ -318,7 +405,9 @@ def render_crate_manifest(core_bootstrap, core_root, catalog, features):
         "",
         "[dependencies]",
     ]
-    if core_bootstrap is None:
+    if git_sources is not None:
+        lines.append(f"core-bootstrap = {{ {git_sources['agent_core']}, default-features = false }}")
+    elif core_bootstrap is None:
         lines.extend(
             [
                 "# 未提供 --core-bootstrap，core-bootstrap 的路径依赖尚未写入。",
@@ -327,7 +416,7 @@ def render_crate_manifest(core_bootstrap, core_root, catalog, features):
         )
     else:
         lines.append(
-            f"core-bootstrap = {{ path = {toml_string(core_bootstrap.as_posix())} }}"
+            f"core-bootstrap = {{ path = {toml_string(core_bootstrap.as_posix())}, default-features = false }}"
         )
     lines.extend(
         [
@@ -335,7 +424,7 @@ def render_crate_manifest(core_bootstrap, core_root, catalog, features):
             'tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }',
         ]
     )
-    if core_bootstrap is not None:
+    if core_bootstrap is not None or git_sources is not None:
         lines.extend(
             [
                 "",
@@ -343,21 +432,24 @@ def render_crate_manifest(core_bootstrap, core_root, catalog, features):
                 "# 每个 plugin_<plugin_id> feature 只启用对应的 dep:<crate>。",
             ]
         )
-        lines.extend(plugin_dependency_lines(core_root, catalog, features))
+        lines.extend(plugin_dependency_lines(core_root, catalog, features, git_sources))
     lines.extend(
         [
             "",
             "[features]",
         ]
     )
-    if core_bootstrap is None:
+    if core_bootstrap is None and git_sources is None:
         lines.append(
             "# 提供 --core-bootstrap 后，脚手架会按产品定义生成 default 与 plugin_<plugin_id>。"
         )
     else:
         lines.append("# 以下内容复用 generate_product_features.py 的生成逻辑，请勿手工编辑。")
         rendered = feature_generator.render_features(features)
-        lines.append(rendered.split("[features]\n", 1)[1].rstrip("\n"))
+        plugin_features = rendered.split("[features]\n", 1)[1].rstrip("\n")
+        plugin_features = plugin_features.replace('    "plugin_model_providers",' + "\n", "", 1)
+        lines.append(plugin_features.replace('default = [', 'default = [\n    "core-tool-lsp",', 1))
+        lines.append('core-tool-lsp = ["core-bootstrap/default-tool-lsp"]')
     return "\n".join(lines) + "\n"
 
 
@@ -380,7 +472,7 @@ def render_readme(product):
 
 2. 产品插件依赖与 feature：
 
-   脚手架在给出 `--core-bootstrap` 时，已按产品定义为每个启用插件写入 optional 依赖，并生成完整的 `[features]`：`default` 列出全部 `plugin_<plugin_id>`，每个 feature 只启用对应的 `dep:<crate>`。修改产品定义后，重新生成脚手架（目标目录需为空），或执行：
+   脚手架在给出 `--core-bootstrap` 或 `--fixed-git` 时，已按产品定义为每个启用插件写入 optional 依赖，并生成完整的 `[features]`：`default` 列出默认启用的 `plugin_<plugin_id>`，回环模型示例 `plugin_model_providers` 需要显式启用，每个 `plugin_<plugin_id>` feature 启用对应的 `dep:<crate>`。`core-tool-lsp` 默认开启并转发给 Core，关闭默认 feature 后可按需启用。修改产品定义后，重新生成脚手架（目标目录需为空），或执行：
 
    ```sh
    python -B "$AGENTCORE/scripts/generate_product_features.py" products/{product_id}.toml --output build/{product_id}.features.toml
@@ -409,7 +501,7 @@ def render_readme(product):
 
 ## 当前限制
 
-- 现有公开接口只支持在默认装配计划之前或之后追加插件；按 `plugin_id` 替换默认实现尚未开放。
+- 使用 `HostAssembly::with_replacement` 按默认装配 ID 替换实现，参照 `crates/core/bootstrap/examples/product_host.rs`。生成的示例入口只接线回环模型追加。
 - 不能删除默认计划中的必需条目，也不能关闭依赖检查、跳过就绪屏障或在就绪后追加条目。
 - `--core-bootstrap` 写入的是开发用路径依赖。发布构建必须恢复为产品定义锁定的提交或内部 Registry 版本。
 
@@ -427,13 +519,27 @@ def write_text(path, text):
         stream.write(text)
 
 
-def write_scaffold(target, definition_path, product, crate_manifest):
+def add_skill_fixture_manifest(crate_manifest, core_root):
+    dependencies = checker.load_toml(core_root / "Cargo.toml")["workspace"]["dependencies"]
+    declarations = []
+    for package in ("cordis-rs", "core-contracts"):
+        source = dependencies[package]
+        fields = [f"{key} = {toml_string(source[key])}" for key in ("git", "branch", "tag", "rev")
+                  if key in source]
+        declarations.append(f"{package} = {{ {', '.join(fields)} }}")
+    crate_manifest = crate_manifest.replace(
+        "[dependencies]\n", "[dependencies]\n" + "\n".join(declarations) + "\n", 1,
+    )
+    return crate_manifest + '\n[[bin]]\nname = "codeagent-f07-skill-replacement"\npath = "src/main.rs"\n'
+
+
+def write_scaffold(target, definition_path, product, crate_manifest, main_rs=MAIN_RS):
     write_text(target / "Cargo.toml", render_root_manifest(product))
     write_text(
         target / "crates" / "product-bootstrap" / "Cargo.toml",
         crate_manifest,
     )
-    write_text(target / "crates" / "product-bootstrap" / "src" / "main.rs", MAIN_RS)
+    write_text(target / "crates" / "product-bootstrap" / "src" / "main.rs", main_rs)
     write_text(target / "README.md", render_readme(product))
     write_text(target / ".gitignore", GITIGNORE)
 
@@ -442,8 +548,11 @@ def write_scaffold(target, definition_path, product, crate_manifest):
     shutil.copyfile(definition_path, products_dir / f"{product['id']}.toml")
 
 
-def generate(definition_path, target, core_bootstrap_path, catalog_path=DEFAULT_CATALOG):
+def generate(definition_path, target, core_bootstrap_path, catalog_path=DEFAULT_CATALOG, *, fixed_git=False, skill_fixture=False):
     """Validate the definition and write the product workspace. Return an exit code."""
+    if skill_fixture and (core_bootstrap_path is None or fixed_git):
+        print("error: --f07-skill-replacement requires --core-bootstrap", file=sys.stderr)
+        return 2
     try:
         catalog = checker.load_catalog(catalog_path)
         document = checker.load_toml(definition_path)
@@ -484,7 +593,12 @@ def generate(definition_path, target, core_bootstrap_path, catalog_path=DEFAULT_
 
     try:
         core_root = resolve_core_root(core_bootstrap) if core_bootstrap is not None else None
-        crate_manifest = render_crate_manifest(core_bootstrap, core_root, catalog, features)
+        git_sources = (
+            {field: pinned_git_dependency(document["sources"][field], field)
+             for field in ("agent_core", "enterprise_plugins")}
+            if fixed_git else None
+        )
+        crate_manifest = render_crate_manifest(core_bootstrap, core_root, catalog, features, git_sources)
     except CoreBootstrapError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
@@ -497,7 +611,11 @@ def generate(definition_path, target, core_bootstrap_path, catalog_path=DEFAULT_
         return 2
 
     try:
-        write_scaffold(target, definition_path, product, crate_manifest)
+        main_rs = MAIN_RS
+        if skill_fixture:
+            crate_manifest = add_skill_fixture_manifest(crate_manifest, core_root)
+            main_rs = SKILL_FIXTURE.read_text(encoding="utf-8")
+        write_scaffold(target, definition_path, product, crate_manifest, main_rs)
     except OSError as error:
         print(
             f"error: {checker.display_path(target)}: cannot write scaffold: "
@@ -506,7 +624,7 @@ def generate(definition_path, target, core_bootstrap_path, catalog_path=DEFAULT_
         )
         return 2
 
-    if core_bootstrap is None:
+    if core_bootstrap is None and not fixed_git:
         print(
             "error: --core-bootstrap is required; the generated manifests contain "
             "a placeholder path dependency.",
@@ -576,6 +694,43 @@ def run_self_test(catalog_path, core_bootstrap_path):
         expect(code == 0, f"valid definition should generate a workspace, got exit code {code}")
         if code != 0:
             return 1
+
+        skill = temp / "skill"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = generate(DEFAULT_DEFINITION, skill, core_bootstrap, catalog_path, skill_fixture=True)
+            rejected = generate(DEFAULT_DEFINITION, temp / "invalid-skill", None, catalog_path,
+                                fixed_git=True, skill_fixture=True)
+        expect(rejected == 2 and not (temp / "invalid-skill").exists(),
+               "skill fixture requires a local Core checkout")
+        expect(code == 0, f"skill fixture should generate, got exit code {code}")
+        if code == 0:
+            crate = skill / "crates/product-bootstrap"
+            manifest = checker.load_toml(crate / "Cargo.toml")
+            expect(manifest["bin"] == [{"name": "codeagent-f07-skill-replacement", "path": "src/main.rs"}],
+                   "skill fixture must have a distinct executable name")
+            expect((crate / "src/main.rs").read_text(encoding="utf-8") == SKILL_FIXTURE.read_text(encoding="utf-8"),
+                   "skill fixture source must be copied verbatim")
+
+        fixed = temp / "fixed"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = generate(DEFAULT_DEFINITION, fixed, None, catalog_path, fixed_git=True)
+        expect(code == 0, f"fixed Git scaffold should generate, got exit code {code}")
+        if code == 0:
+            manifest = tomllib.loads((fixed / "crates/product-bootstrap/Cargo.toml").read_text(encoding="utf-8"))
+            core_url, core_rev = document["sources"]["agent_core"].removeprefix("git+").split("#")
+            dependencies = manifest["dependencies"]
+            expect(dependencies["core-bootstrap"] == {"git": core_url, "rev": core_rev, "default-features": False},
+                   "bootstrap must use the declared Core revision")
+            for name, dep in dependencies.items():
+                if name.startswith("codeagent_plugin_"):
+                    expect(dep.get("git") == core_url and dep.get("rev") == core_rev and "path" not in dep,
+                           f"{name} must be pinned to Core without a path dependency")
+        try:
+            pinned_git_dependency("git+https://example.invalid/core#main", "agent_core")
+        except CoreBootstrapError:
+            pass
+        else:
+            expect(False, "fixed Git inputs must reject branch names")
 
         product_file = target / "products" / f"{product_id}.toml"
         bootstrap_dir = target / "crates" / "product-bootstrap"
@@ -653,17 +808,25 @@ def run_self_test(catalog_path, core_bootstrap_path):
             for plugin in features["plugins"]
         ]
         expect(
-            default_features == expected_feature_names,
-            "features.default should list every enabled plugin feature in plugin ID order",
+            default_features == [
+                "core-tool-lsp",
+                *(name for name in expected_feature_names if name != "plugin_model_providers"),
+            ],
+            "features.default should list default plugin features in plugin ID order and omit the opt-in loopback provider",
         )
 
         plugin_features = {
-            name: value for name, value in features_table.items() if name != "default"
+            name: value for name, value in features_table.items() if name not in {"default", "core-tool-lsp"}
         }
         expect(
             len(plugin_features) == implementation_count,
             "feature count should equal the enabled implementation count "
             f"({implementation_count})",
+        )
+
+        expect(
+            features_table.get("core-tool-lsp") == ["core-bootstrap/default-tool-lsp"],
+            "product should control the default LSP implementation",
         )
 
         optional_dependencies = {
@@ -711,8 +874,11 @@ def run_self_test(catalog_path, core_bootstrap_path):
         main_rs = (bootstrap_dir / "src" / "main.rs").read_text(encoding="utf-8")
         expect("HostAssembly" in main_rs, "main.rs should use HostAssembly")
         expect(
-            "LocalService::open_with_assembly" in main_rs,
-            "main.rs should open the service with an assembly",
+            "assemble(request).await?" in main_rs
+            and ".with_assembly(assembly)" in main_rs
+            and "core.shutdown(ShutdownReason::Requested).await?" in main_rs
+            and "core.wait()" in main_rs,
+            "main.rs should assemble the configured host and shut it down through RunningCore",
         )
         expect(
             '#[cfg(feature = "plugin_model_providers")]' in main_rs,
@@ -825,27 +991,37 @@ def main(argv=None):
         default=DEFAULT_CATALOG,
         help="core plugin catalog JSON (default: contracts/core-plugins.json)",
     )
-    parser.add_argument(
+    source_mode = parser.add_mutually_exclusive_group()
+    source_mode.add_argument(
         "--core-bootstrap",
         type=Path,
         help="path to the AgentCore core-bootstrap crate for a development path dependency",
+    )
+    source_mode.add_argument(
+        "--fixed-git", action="store_true",
+        help="use the full Git revisions declared in sources.agent_core and sources.enterprise_plugins",
     )
     parser.add_argument(
         "--self-test",
         action="store_true",
         help="generate the bundled example in a temporary directory and check the guards",
     )
+    parser.add_argument(
+        "--f07-skill-replacement", action="store_true",
+        help="generate the standalone skill slot probe using a local Core checkout",
+    )
     args = parser.parse_args(argv)
 
     if args.self_test:
-        if args.definition is not None or args.target is not None:
-            parser.error("--self-test does not accept a definition or target")
+        if args.definition is not None or args.target is not None or args.fixed_git or args.f07_skill_replacement:
+            parser.error("--self-test does not accept a definition, target or a fixture/source mode")
         return run_self_test(args.catalog, args.core_bootstrap or CORE_BOOTSTRAP)
 
     if args.definition is None or args.target is None:
         parser.error("a definition path and target directory are required unless --self-test is used")
 
-    return generate(args.definition, args.target, args.core_bootstrap, args.catalog)
+    return generate(args.definition, args.target, args.core_bootstrap, args.catalog, fixed_git=args.fixed_git,
+                    skill_fixture=args.f07_skill_replacement)
 
 
 if __name__ == "__main__":

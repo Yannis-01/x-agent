@@ -188,6 +188,7 @@ async fn open_owned_subscription(
     };
     let reader = EventReader::open(
         source,
+        state.lifecycle_context().as_ref(),
         session_id,
         query,
         last_event_id,
@@ -196,6 +197,8 @@ async fn open_owned_subscription(
     )
     .await?;
     let live = state.transients.subscribe(owner, session_id.to_owned());
+    // V2 公开事件只走事件总线；会话订阅同时监听总线并按会话过滤。
+    let public = state.sse_event_bus().map(|bus| bus.subscribe());
     // 首次读取在升级或发送 SSE 响应头之前执行，仍能返回普通 HTTP 错误。
     let pending = reader
         .read_after(reader.after_sequence, reader.limit, &Extensions::new())
@@ -207,6 +210,7 @@ async fn open_owned_subscription(
         reader,
         pending: pending.into_iter(),
         live: Some(live),
+        public,
         attempts: AttemptBoundaries::default(),
         ended: false,
     })
@@ -217,6 +221,7 @@ struct Subscription {
     pending: IntoIter<EventView>,
     durable_poll: Option<Instant>,
     live: Option<transient::Receiver>,
+    public: Option<tokio::sync::broadcast::Receiver<core_contracts::sse_event::ServerEvent>>,
     attempts: AttemptBoundaries,
     ended: bool,
 }
@@ -224,13 +229,14 @@ struct Subscription {
 enum StreamFrame {
     Durable(Box<EventView>),
     Transient(transient::Frame),
+    Public(core_contracts::sse_event::ServerEvent),
 }
 
 impl StreamFrame {
     fn durable_sequence(&self) -> Option<i64> {
         match self {
             Self::Durable(event) => Some(event.sequence),
-            Self::Transient(_) => None,
+            Self::Transient(_) | Self::Public(_) => None,
         }
     }
 }
@@ -265,20 +271,42 @@ impl Subscription {
             }
             // 实时流不能重置查询时钟。即使一直收到 Token，也按时读取持久事实。
             if let Some(deadline) = self.durable_poll {
-                if let Some(live) = &mut self.live {
-                    tokio::select! {
-                        biased;
-                        () = sleep_until(deadline) => {}
-                        signal = live.recv() => match signal {
-                            Some(signal) if self.attempts.accepts(&signal) => {
-                                return Ok(StreamFrame::Transient(signal));
-                            }
-                            Some(_) => continue,
-                            None => { self.live = None; continue; }
+                let session = self.reader.session_id.clone();
+                let live = &mut self.live;
+                let public = &mut self.public;
+                tokio::select! {
+                    biased;
+                    () = sleep_until(deadline) => {}
+                    signal = async {
+                        match live {
+                            Some(receiver) => receiver.recv().await,
+                            None => std::future::pending().await,
                         }
-                    }
-                } else {
-                    sleep_until(deadline).await;
+                    } => match signal {
+                        Some(signal) if self.attempts.accepts(&signal) => {
+                            return Ok(StreamFrame::Transient(signal));
+                        }
+                        Some(_) => continue,
+                        None => {
+                            *live = None;
+                            continue;
+                        }
+                    },
+                    event = async {
+                        match public {
+                            Some(receiver) => receiver.recv().await.ok(),
+                            None => std::future::pending().await,
+                        }
+                    } => match event {
+                        Some(event) if event.session_id.as_deref() == Some(session.as_str()) => {
+                            return Ok(StreamFrame::Public(event));
+                        }
+                        Some(_) => continue,
+                        None => {
+                            *public = None;
+                            continue;
+                        }
+                    },
                 }
             }
             let events = self
@@ -406,6 +434,18 @@ async fn send_websocket_events(
                         let Some(sequence) = last_stream_sequence.checked_add(1) else { return; };
                         last_stream_sequence = sequence;
                         serde_json::to_string(&frame.wire_at(sequence))
+                    }
+                    StreamFrame::Public(event) => {
+                        let Some(sequence) = last_stream_sequence.checked_add(1) else { return; };
+                        last_stream_sequence = sequence;
+                        serde_json::to_string(&serde_json::json!({
+                            "id": event.id,
+                            "sequence": sequence,
+                            "type": event.event_type,
+                            "session_id": event.session_id,
+                            "payload": event.payload,
+                            "created_at": event.created_at,
+                        }))
                     }
                 };
                 let Ok(payload) = payload else { return; };

@@ -26,9 +26,7 @@ use codeagent_plugin_sandbox_isolation::executor::{
     ExecutorService, RunningWorker, WorkerInvocationMode, WorkerProcessError, WorkerStateSnapshot,
     WorkerStateStartup,
 };
-use codeagent_plugin_sandbox_isolation::worker_host::rpc::{
-    ReadOnlyWorker, WorkerReadError, WorkerReadiness,
-};
+use codeagent_plugin_sandbox_isolation::worker_host::rpc::{ReadOnlyWorker, WorkerReadError};
 use codeagent_plugin_session_management::storage::SqliteStore;
 use std::{
     io,
@@ -895,20 +893,7 @@ impl WorkerLauncher {
             })
             .await
             .map_err(io::Error::other)??;
-        if awaiting_restore {
-            if let Err(error) = worker.wait_for_state_channel().await {
-                let _ = worker.stop().await;
-                return Err(io::Error::other(error));
-            }
-        } else {
-            let readiness = worker.candidate().wait_for_startup().await;
-            if readiness != WorkerReadiness::Ready {
-                let outcome = worker.stop().await.err().map(|error| error.kind());
-                return Err(io::Error::other(format!(
-                    "isolated Worker failed its startup handshake or probe ({readiness:?}, {outcome:?})"
-                )));
-            }
-        }
+        let worker = worker.complete_startup(awaiting_restore).await?;
         if !self.manager_available() {
             let _ = worker.stop().await;
             return Err(io::Error::other("plugin manager is unavailable"));

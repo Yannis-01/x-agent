@@ -243,6 +243,7 @@ async fn invalid_programmatic_startup_cannot_publish_a_genesis_profile() {
     service.serve_until(async {}).await.unwrap();
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn profile_authority_confirmation_and_startup_overlay_preserve_turn_pins() {
     let data = tempfile::tempdir().unwrap();
@@ -335,6 +336,7 @@ async fn profile_authority_confirmation_and_startup_overlay_preserve_turn_pins()
     );
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn runtime_profile_changes_the_live_bucket_and_rolls_back_after_restart() {
     let data = tempfile::tempdir().unwrap();

@@ -2,7 +2,6 @@
 
 use super::builtin_runtime::BuiltinRuntime;
 use super::startup::{FeatureFlagStartup, FeatureFlagStartupFactory};
-use crate::ServerState;
 use codeagent_plugin_configuration_and_feature_flags::StartupSettings;
 use codeagent_plugin_extension_management::TrustedKeyRing;
 use codeagent_plugin_hook_management::CodeAgentHooksConfig;
@@ -151,7 +150,10 @@ impl HostAssembly {
 
     /// 按插件 ID 替换一个默认实现。
     ///
-    /// 替换条目在 `bootstrap.default_plugins` 之后执行：组合根先卸载
+    /// 特性开关、Skill 工具、任务清单工具、SSE 事件、会话控制器、输入历史和会话 HTTP 装配段在对应默认挂载点选择实现。
+    /// 特性开关替代工厂须发布 `FeatureFlagSdk`。
+    ///
+    /// 其余替换条目在 `bootstrap.default_plugins` 之后执行：组合根先卸载
     /// `default_plugin_id` 对应的默认实现，再运行 `mount` 挂载替代实现。
     /// 替代实现必须发布原插件对外的服务；卸载默认实现后，依赖它的插件由运行内核
     /// 按既有机制重新解析或重启。
@@ -225,7 +227,7 @@ pub(super) struct PendingReplacement {
 
 /// 承载 open 阶段未匹配的替换声明。
 ///
-/// 组合根把它发布为进程级 Cordis 服务，服务阶段经 [`ServerState::lifecycle_context`]
+/// 组合根把它发布为进程级 Cordis 服务，服务阶段经运行时上下文
 /// 取回，因此不需要给 `LocalService` 或 `ServerState` 增加字段。
 pub(super) struct PendingReplacements {
     entries: Mutex<Vec<PendingReplacement>>,
@@ -236,6 +238,17 @@ impl PendingReplacements {
         Self {
             entries: Mutex::new(entries),
         }
+    }
+
+    fn take_slot(&self, slot: &str) -> Option<Box<dyn HostMount>> {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let index = entries
+            .iter()
+            .position(|entry| entry.default_plugin_id.as_str() == slot)?;
+        Some(entries.remove(index).mount)
     }
 
     fn take(&self) -> Vec<PendingReplacement> {
@@ -278,7 +291,6 @@ pub trait HostMount: Send {
 /// 宿主装配钩子可见的上下文；不暴露 bootstrap 私有的运行时实现。
 pub struct AssemblyContext<'a> {
     runtime: &'a mut BuiltinRuntime,
-    state: &'a mut ServerState,
     data_dir: &'a Path,
 }
 
@@ -298,9 +310,11 @@ impl AssemblyContext<'_> {
         self.runtime.unmount(id).await
     }
 
-    /// 当前已装配的服务器状态，宿主可据此补充与默认插件兼容的绑定。
-    pub fn state(&mut self) -> &mut ServerState {
-        self.state
+    /// 读取已经发布的类型化服务。服务访问遵守 Cordis 的作用域与退役规则。
+    pub fn get<S: cordis_rs::Service>(
+        &self,
+    ) -> Result<cordis_rs::ServiceRef<S>, cordis_rs::ServiceLookupError> {
+        self.runtime.context().get::<S>()
     }
 
     /// 本次启动的数据目录。
@@ -309,57 +323,81 @@ impl AssemblyContext<'_> {
     }
 }
 
-impl ServerState {
-    /// 当前已装配的工具运行时；宿主用它判断默认运行插件是否已经挂载。
-    pub fn tool_runtime(&self) -> Option<Arc<crate::service::ToolRuntimeHandle>> {
-        self.tool_runtime.clone()
-    }
-}
-
 pub(super) async fn run_host_mount(
     mount: Box<dyn HostMount>,
     runtime: &mut BuiltinRuntime,
-    state: &mut ServerState,
     data_dir: &Path,
 ) -> io::Result<()> {
     let mut context = AssemblyContext {
         runtime: &mut *runtime,
-        state: &mut *state,
         data_dir,
     };
     mount.mount(&mut context).await
 }
 
-/// 服务阶段的默认插件全部挂载后，执行 open 阶段未匹配的替换声明。
-pub(super) async fn finish_replacements(
+/// A selected factory must settle the declared slot before assembly continues.
+pub(super) async fn mount_selected_replacement(
+    slot: &str,
+    mount: Box<dyn HostMount>,
     runtime: &mut BuiltinRuntime,
-    state: &mut ServerState,
     data_dir: &Path,
 ) -> io::Result<()> {
-    let Some(context) = state.lifecycle_context() else {
-        return Ok(());
-    };
-    let pending = match context.get::<PendingReplacements>() {
+    run_host_mount(mount, runtime, data_dir).await?;
+    let state = runtime.settled_state(&PluginId::from(slot)).await?;
+    if state != Some(cordis_rs::FiberState::Active) {
+        return Err(io::Error::other(format!(
+            "replacement for `{slot}` did not activate the declared slot: {state:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Resolve a replacement before executing a serving-stage default factory.
+pub(super) fn take_serving_replacement(
+    context: &cordis_rs::Context,
+    slot: &str,
+) -> io::Result<Option<Box<dyn HostMount>>> {
+    match context.get::<PendingReplacements>() {
+        Ok(service) => service
+            .call(|pending, _| pending.take_slot(slot))
+            .map_err(io::Error::other),
+        Err(cordis_rs::ServiceLookupError::Missing { .. }) => Ok(None),
+        Err(error) => Err(io::Error::other(error)),
+    }
+}
+
+/// Mount a serving-stage service at its declared slot. The bootstrap consumer
+/// receives the selected generation's service, including when a host supplies it.
+pub(super) async fn mount_serving_service<P: cordis_rs::Plugin, S: cordis_rs::Service>(
+    runtime: &mut BuiltinRuntime,
+    data_dir: &Path,
+    default: impl FnOnce() -> (P, P::Config),
+) -> io::Result<std::sync::Arc<S>> {
+    if let Some(mount) = take_serving_replacement(&runtime.context(), S::NAME)? {
+        mount_selected_replacement(S::NAME, mount, runtime, data_dir).await?;
+        return runtime.service::<S>().map_err(io::Error::other);
+    }
+    let (plugin, config) = default();
+    runtime.mount_service::<P, S>(plugin, config).await
+}
+
+/// Reject a replacement whose slot was disabled or has no serving factory.
+pub(super) fn finish_replacements(runtime: &BuiltinRuntime) -> io::Result<()> {
+    let pending = match runtime.context().get::<PendingReplacements>() {
         Ok(service) => service
             .call(|pending, _| pending.take())
             .map_err(io::Error::other)?,
         Err(cordis_rs::ServiceLookupError::Missing { .. }) => return Ok(()),
         Err(error) => return Err(io::Error::other(error)),
     };
-    for PendingReplacement {
-        default_plugin_id,
-        mount,
-    } in pending
-    {
-        if !runtime.unmount(&default_plugin_id).await? {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "cannot replace plugin `{default_plugin_id}`: no mounted plugin has that ID"
-                ),
-            ));
-        }
-        run_host_mount(mount, runtime, state, data_dir).await?;
+    if let Some(entry) = pending.first() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "cannot replace plugin `{}`: no enabled replacement slot in this configuration",
+                entry.default_plugin_id
+            ),
+        ));
     }
     Ok(())
 }

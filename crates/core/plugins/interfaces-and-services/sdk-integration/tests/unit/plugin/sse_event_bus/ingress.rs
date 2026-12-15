@@ -62,6 +62,7 @@ fn service(journal: &Arc<EventJournal>) -> SseEventBusService {
         .unwrap();
     let bus = EventBus::new(EventBusOptions {
         journal: Some(journal.clone()),
+        ..Default::default()
     })
     .unwrap();
     SseEventBusService::new(bus).with_catalog(catalog)

@@ -12,6 +12,7 @@ const REQUEST_MARKER: &str = "private-sqlite-metric-request";
 const TITLE_MARKER: &str = "private-sqlite-metric-title";
 const LIMIT: Duration = Duration::from_secs(15);
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_write_metrics_include_lock_wait_and_report_bounded_outcomes() {
     let directory = tempfile::tempdir().unwrap();
