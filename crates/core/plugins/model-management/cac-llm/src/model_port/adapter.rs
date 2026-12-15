@@ -664,7 +664,7 @@ fn content_block_from_value(
     }
 }
 
-/// 语义投影（摘要覆盖）：只含文本与思考正文，不含传输类型。
+/// 绑定有序内容块，包括结构化内容的实际载荷。
 fn project_blocks_json(blocks: &[ModelBlock]) -> Vec<serde_json::Value> {
     blocks
         .iter()
@@ -675,6 +675,7 @@ fn project_blocks_json(blocks: &[ModelBlock]) -> Vec<serde_json::Value> {
                 "kind": "content",
                 "content_kind": content.kind,
                 "text": content.text.clone().unwrap_or_default(),
+                "payload": content.payload,
             }),
         })
         .collect()

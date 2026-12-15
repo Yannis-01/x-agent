@@ -626,12 +626,20 @@ impl Journal {
                 .transaction(|db| {
                     let mut q = db
                         .prepare(
-                            "SELECT session,submission,attempt,payload,seq,workspace FROM inputs AS pending
-                WHERE (phase='consumed' OR (phase='queued' AND EXISTS (
-                    SELECT 1 FROM inputs AS active WHERE active.session=pending.session AND active.workspace=pending.workspace
-                     AND active.boot=pending.boot AND active.phase='running' AND active.seq<pending.seq)))
-                AND boot<>? AND payload IS NOT NULL
-                AND created BETWEEN unixepoch()-? AND unixepoch() AND seq>? ORDER BY seq LIMIT 16",
+                            "SELECT h.session,h.submission,h.attempt,h.payload,pending.seq,h.workspace
+                FROM legacy_recovery_archive AS h
+                JOIN inputs AS pending ON pending.session=h.session AND pending.submission=h.submission
+                    AND pending.attempt=h.attempt AND pending.boot=h.boot
+                WHERE pending.phase='needs_review' AND h.boot<>? AND h.payload IS NOT NULL
+                    AND (h.original_phase='consumed' OR (h.original_phase='queued' AND EXISTS (
+                        SELECT 1 FROM legacy_recovery_archive AS active
+                        JOIN inputs AS i ON i.session=active.session AND i.submission=active.submission
+                            AND i.attempt=active.attempt
+                        WHERE active.session=h.session AND active.workspace=h.workspace
+                            AND active.boot=h.boot AND active.original_phase='running' AND i.seq<pending.seq
+                    )))
+                    AND pending.created BETWEEN unixepoch()-? AND unixepoch() AND pending.seq>?
+                ORDER BY pending.seq LIMIT 16",
                         )
                         .map_err(unavailable)?;
                     q.query_map(params![self.boot, self.window, cursor], |row| {
@@ -711,7 +719,7 @@ impl Journal {
                 }
                 self.transaction(|db| {
                 db.execute("UPDATE inputs SET phase='finished',payload=NULL,boot=''
-                    WHERE session=? AND submission=? AND attempt=? AND phase IN ('consumed','queued') AND boot<>?",
+                    WHERE session=? AND submission=? AND attempt=? AND phase='needs_review' AND boot<>?",
                     params![id,sub,attempt,self.boot]).map_err(unavailable)?;
                 Ok(())
             }).map_err(|_| io::Error::other("confirm applied session attachment"))?;

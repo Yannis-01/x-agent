@@ -1042,6 +1042,98 @@ async fn wait_for_transcript_source(path: &std::path::Path, fact_ids: &[String])
     .expect("one transcript record per source fact, in commit order");
 }
 
+#[tokio::test]
+async fn sdv_kernel_cutover_restores_steer_attachment_once_without_running_it() {
+    use agent_runtime_contracts::execution_and_scheduling::{
+        AgentOptions, Prompt, RunAgentRequest,
+    };
+    use core_contracts::SessionId;
+    use rusqlite::{Connection, params};
+
+    let dir = tempfile::tempdir().unwrap();
+    let session = "b11b34aa-a912-4102-baa4-dfe2373dd321";
+    let marker = "steer-attachment-from-retired-runtime";
+    let server = start(dir.path(), vec![text_round("session created")], Vec::new()).await;
+    readiness(server.address).await;
+    create_session(server.address, session, dir.path(), "default").await;
+    assert_eq!(
+        prompt(server.address, session, "original prompt").await.0,
+        202
+    );
+    wait_idle(server.address, session).await;
+    stop(server).await;
+
+    let db_path = dir.path().join("execution-recovery.db");
+    let workspace =
+        core_runtime_services::event_scopes::normalize_workspace(&dir.path().to_string_lossy())
+            .unwrap();
+    let mut request = RunAgentRequest::new(
+        SessionId::new(session),
+        Prompt::text(marker),
+        AgentOptions::new("agent".into(), "assistant"),
+    );
+    request.steer = Some(true);
+    let payload = serde_json::to_vec(&request).unwrap();
+    {
+        let db = Connection::open(&db_path).unwrap();
+        db.execute(
+            "INSERT INTO inputs(session,submission,attempt,boot,phase,workspace,payload,delivered)
+             VALUES(?,'legacy-steer',1,'retired-boot','consumed',?,?,1)",
+            params![session, workspace, payload],
+        )
+        .unwrap();
+    }
+
+    let transcript = transcript_file(dir.path(), session);
+    for restart in 0..2 {
+        if restart == 1 {
+            // Simulate a crash after the JSONL append and before the journal acknowledgement.
+            let db = Connection::open(&db_path).unwrap();
+            assert_eq!(
+                db.execute(
+                    "UPDATE inputs SET phase='needs_review',boot='retired-boot'
+                     WHERE submission='legacy-steer' AND phase='finished'",
+                    [],
+                )
+                .unwrap(),
+                1
+            );
+        }
+        let server = start(dir.path(), Vec::new(), Vec::new()).await;
+        readiness(server.address).await;
+        timeout(DEADLINE, async {
+            loop {
+                let restored = std::fs::read_to_string(&transcript).unwrap();
+                let count = restored
+                    .lines()
+                    .filter(|line| line.contains(marker))
+                    .count();
+                assert!(count <= 1, "legacy attachment duplicated");
+                if count == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("restore archived attachment");
+        assert_eq!(server.sends.load(Ordering::SeqCst), 0);
+        stop(server).await;
+    }
+
+    let db = Connection::open(&db_path).unwrap();
+    let archived: (String, String, Vec<u8>) = db
+        .query_row(
+            "SELECT i.phase,h.original_phase,h.payload FROM inputs AS i
+             JOIN legacy_recovery_archive AS h USING(session,submission,attempt)
+             WHERE i.submission='legacy-steer'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(archived, ("finished".into(), "consumed".into(), payload));
+}
+
 /// 场景 7a：重启恢复——已完成 Run 的耐久事实跨硬杀存活（重开 RunStore 续读）。
 #[tokio::test]
 async fn sdv_e2e_restart_completed_facts_survive() {
