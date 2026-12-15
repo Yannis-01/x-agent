@@ -338,20 +338,19 @@ pub(super) fn task_event_mappings() -> Vec<ErasedMapping> {
 /// 不经过会话存储；与任务通知一致，只沿会话已有的 Scope 绑定发布。
 pub(super) fn todo_event_mappings() -> Vec<ErasedMapping> {
     use codeagent_plugin_tool_task_list::{TodoUpdated, TodoUpdatedProperties};
+    use core_domain_events::EventEnvelope;
     vec![
         EventMapping::<TodoUpdated>::new(
             "todo_updated",
             &["todo.updated"],
             codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
-            move |properties| {
-                let TodoUpdatedProperties { session_id, .. } = properties;
+            move |event: &EventEnvelope<TodoUpdatedProperties>| {
+                let session_id = event.session_id.clone()?;
                 Some(Notification {
                     event_type: "todo.updated",
-                    scope: NotificationScope::Session {
-                        session_id: session_id.clone(),
-                    },
+                    scope: NotificationScope::Session { session_id },
                     parent_session_id: None,
-                    payload: serde_json::to_value(properties).ok()?,
+                    payload: serde_json::to_value(&event.properties).ok()?,
                 })
             },
         )
@@ -365,21 +364,22 @@ pub(super) fn todo_event_mappings() -> Vec<ErasedMapping> {
 /// 与权限审批一致，问答状态只存在于进程内的挂起表，事件直接来自工具插件，
 /// 不经过会话存储，因此这里不需要读库，只用会话目录决定通知范围。
 pub(super) fn question_event_mappings() -> Vec<ErasedMapping> {
-    use codeagent_plugin_tool_ask_user::{QuestionAsked, QuestionRejected, QuestionReplied};
-    fn notification<E>(
+    use codeagent_plugin_tool_ask_user::{
+        QuestionAsked, QuestionAskedProperties, QuestionRejected, QuestionRejectedProperties,
+        QuestionReplied, QuestionRepliedProperties,
+    };
+    use core_domain_events::EventEnvelope;
+    fn notification<P: serde::Serialize>(
         event_type: &'static str,
-        session_id: String,
-        payload: serde_json::Value,
-    ) -> Option<Notification>
-    where
-        E: cordis_rs::Event<Output = ()>,
-    {
+        event: &EventEnvelope<P>,
+    ) -> Option<Notification> {
+        let session_id = event.session_id.clone()?;
         let scope = NotificationScope::Session { session_id };
         Some(Notification {
             event_type,
             scope,
             parent_session_id: None,
-            payload,
+            payload: serde_json::to_value(&event.properties).ok()?,
         })
     }
     let asked = {
@@ -387,12 +387,8 @@ pub(super) fn question_event_mappings() -> Vec<ErasedMapping> {
             "question_asked",
             &["question.asked"],
             codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
-            move |properties| {
-                notification::<QuestionAsked>(
-                    "question.asked",
-                    properties.session_id.clone(),
-                    serde_json::to_value(properties).ok()?,
-                )
+            move |event: &EventEnvelope<QuestionAskedProperties>| {
+                notification("question.asked", event)
             },
         )
         .into()
@@ -402,12 +398,8 @@ pub(super) fn question_event_mappings() -> Vec<ErasedMapping> {
             "question_replied",
             &["question.replied"],
             codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
-            move |properties| {
-                notification::<QuestionReplied>(
-                    "question.replied",
-                    properties.session_id.clone(),
-                    serde_json::to_value(properties).ok()?,
-                )
+            move |event: &EventEnvelope<QuestionRepliedProperties>| {
+                notification("question.replied", event)
             },
         )
         .into()
@@ -417,12 +409,8 @@ pub(super) fn question_event_mappings() -> Vec<ErasedMapping> {
             "question_rejected",
             &["question.rejected"],
             codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
-            move |properties| {
-                notification::<QuestionRejected>(
-                    "question.rejected",
-                    properties.session_id.clone(),
-                    serde_json::to_value(properties).ok()?,
-                )
+            move |event: &EventEnvelope<QuestionRejectedProperties>| {
+                notification("question.rejected", event)
             },
         )
         .into()

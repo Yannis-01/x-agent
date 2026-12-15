@@ -6,12 +6,13 @@
 
 use crate::question::{
     AskUserQuestionTool, NoopQuestionEvents, PendingQuestionStore, QuestionAsked,
-    QuestionAskedProperties, QuestionEvents, QuestionOrigin, QuestionRejected,
+    QuestionAskedProperties, QuestionEvent, QuestionEvents, QuestionOrigin, QuestionRejected,
     QuestionRejectedProperties, QuestionReplied, QuestionRepliedProperties,
 };
 use cordis_plugin_sdk::{
     Context, DispatchMode, Event, EventRouting, InjectSpec, Plugin, PluginRunContext, Service,
 };
+use core_domain_events::EventEnvelope;
 use std::sync::Arc;
 use tool_execution_contracts::{ScopeKey, ToolCatalog, ToolRegistrationOptions};
 
@@ -81,14 +82,34 @@ struct CordisQuestionEvents(Context);
 
 impl QuestionEvents for CordisQuestionEvents {
     fn asked(&self, event: QuestionAskedProperties) {
+        let session_id = event.session_id.clone();
+        let event = envelope::<QuestionAsked>(&session_id, event);
         emit::<QuestionAsked, _>(&self.0, event);
     }
     fn replied(&self, event: QuestionRepliedProperties) {
+        let session_id = event.session_id.clone();
+        let event = envelope::<QuestionReplied>(&session_id, event);
         emit::<QuestionReplied, _>(&self.0, event);
     }
     fn rejected(&self, event: QuestionRejectedProperties) {
+        let session_id = event.session_id.clone();
+        let event = envelope::<QuestionRejected>(&session_id, event);
         emit::<QuestionRejected, _>(&self.0, event);
     }
+}
+
+/// Wraps the properties of one question event in the unified envelope, using the
+/// session the event belongs to.
+fn envelope<E: QuestionEvent>(
+    session_id: &str,
+    properties: E::Properties,
+) -> EventEnvelope<E::Properties> {
+    E::envelope(
+        super::event_envelope::now_event_id(),
+        super::event_envelope::now_rfc3339(),
+        session_id,
+        properties,
+    )
 }
 
 /// 发布一条问答通知事件；没有监听者时不做任何事。

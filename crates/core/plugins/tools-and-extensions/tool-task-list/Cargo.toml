@@ -13,6 +13,7 @@ source_components = ["agent-plugins-tool"]
 [dependencies]
 configuration-and-feature-flags-contracts = { workspace = true }
 core-contracts.workspace = true
+core-domain-events.workspace = true
 cordis-plugin-sdk.workspace = true
 core-plugin-catalog.path = "../../../../../crates/core/contracts/core-plugin-catalog"
 hook-management-contracts.workspace = true

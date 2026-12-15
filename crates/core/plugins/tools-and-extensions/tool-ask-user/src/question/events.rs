@@ -5,7 +5,11 @@
 
 use super::model::{PendingQuestion, PendingQuestionAgent, PendingQuestionTool};
 use cordis_plugin_sdk::Event;
+pub use core_domain_events::{EventEnvelope, EventVisibility};
 use serde::Serialize;
+
+/// The source written to the envelope of every `question.*` event.
+pub const EVENT_SOURCE: &str = "tool-ask-user";
 
 /// 事件时间戳：从 Unix 纪元起经过的微秒数。
 pub type EventTimestamp = u64;
@@ -183,26 +187,68 @@ impl From<&PendingQuestionTool> for QuestionTool {
     }
 }
 
-/// 一次提问开始等待用户答复。
-pub struct QuestionAsked;
-impl Event for QuestionAsked {
-    const NAME: &'static str = "question.asked";
-    type Args = QuestionAskedProperties;
-    type Output = ();
+/// A `question.*` event carried in the unified envelope. Visibility and source
+/// are fixed by the event type; a publisher cannot change them.
+///
+/// The publisher generates the id and the timestamp and hands both to
+/// [`Self::envelope`]; the contract never generates ids or reads process state.
+pub trait QuestionEvent: Event<Output = ()> {
+    /// Business properties of the event.
+    type Properties;
+
+    /// Builds the envelope for an event owned by `session_id`.
+    fn envelope(
+        event_id: String,
+        timestamp: String,
+        session_id: &str,
+        properties: Self::Properties,
+    ) -> EventEnvelope<Self::Properties>;
 }
 
-/// 用户提交了答案。
-pub struct QuestionReplied;
-impl Event for QuestionReplied {
-    const NAME: &'static str = "question.replied";
-    type Args = QuestionRepliedProperties;
-    type Output = ();
+/// Defines a `question.*` notification carried in the unified envelope.
+macro_rules! notification {
+    ($(#[$meta:meta])* $name:ident => $event:literal, $args:ty) => {
+        $(#[$meta])*
+        pub struct $name;
+
+        impl Event for $name {
+            const NAME: &'static str = $event;
+            type Args = EventEnvelope<$args>;
+            type Output = ();
+        }
+
+        impl QuestionEvent for $name {
+            type Properties = $args;
+
+            fn envelope(
+                event_id: String,
+                timestamp: String,
+                session_id: &str,
+                properties: Self::Properties,
+            ) -> EventEnvelope<Self::Properties> {
+                EventEnvelope::new(event_id, $event, timestamp, properties)
+                    .with_visibility(EventVisibility::Public)
+                    .with_source(EVENT_SOURCE)
+                    .with_session_id(session_id)
+            }
+        }
+    };
 }
 
-/// 用户拒绝回答，或系统以拒绝收口。
-pub struct QuestionRejected;
-impl Event for QuestionRejected {
-    const NAME: &'static str = "question.rejected";
-    type Args = QuestionRejectedProperties;
-    type Output = ();
-}
+notification!(
+    /// 一次提问开始等待用户答复。
+    QuestionAsked => "question.asked",
+    QuestionAskedProperties
+);
+
+notification!(
+    /// 用户提交了答案。
+    QuestionReplied => "question.replied",
+    QuestionRepliedProperties
+);
+
+notification!(
+    /// 用户拒绝回答，或系统以拒绝收口。
+    QuestionRejected => "question.rejected",
+    QuestionRejectedProperties
+);

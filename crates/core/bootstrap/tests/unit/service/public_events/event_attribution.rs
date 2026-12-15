@@ -261,7 +261,9 @@ async fn todo_updates_use_bound_scopes_without_sql_or_global_fallback() {
     use codeagent_plugin_sdk_integration::sse_event_bus::{
         EventBusOptions, SseEventBusConfig, SseEventBusPlugin,
     };
-    use codeagent_plugin_tool_task_list::{TodoUpdated, TodoUpdatedItem, TodoUpdatedProperties};
+    use codeagent_plugin_tool_task_list::{
+        TaskListEvent, TodoUpdated, TodoUpdatedItem, TodoUpdatedProperties,
+    };
     use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
     use std::sync::Arc;
 
@@ -322,10 +324,13 @@ async fn todo_updates_use_bound_scopes_without_sql_or_global_fallback() {
             owner: None,
         }],
     };
-    context
-        .parallel::<TodoUpdated>(properties("bound"))
-        .await
-        .unwrap();
+    let envelope = TodoUpdated::envelope(
+        "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e21".into(),
+        "2026-12-08T02:08:00.407Z".into(),
+        "bound",
+        properties("bound"),
+    );
+    context.parallel::<TodoUpdated>(envelope).await.unwrap();
     let records = journal
         .read(&EventView::workspace(workspace), 0, 64)
         .unwrap()
@@ -346,7 +351,13 @@ async fn todo_updates_use_bound_scopes_without_sql_or_global_fallback() {
         }),
         "the public payload is exactly the event schema"
     );
-    let _ = context.parallel::<TodoUpdated>(properties("unbound")).await;
+    let unbound = TodoUpdated::envelope(
+        "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e22".into(),
+        "2026-12-08T02:08:00.408Z".into(),
+        "unbound",
+        properties("unbound"),
+    );
+    let _ = context.parallel::<TodoUpdated>(unbound).await;
     assert_eq!(journal.position(), 1);
     assert_eq!(
         journal
