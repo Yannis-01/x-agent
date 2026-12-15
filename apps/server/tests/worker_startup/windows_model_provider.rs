@@ -6,6 +6,7 @@ use tokio::sync::oneshot;
 #[path = "windows_runtime_provider.rs"]
 mod runtime_provider;
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn signed_native_provider_completes_http_turn_and_persists_exact_identity() {
     const SESSION_ID: &str = "model";

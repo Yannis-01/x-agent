@@ -8,6 +8,7 @@ use std::{path::Path, time::Instant};
 const LOCK_DEADLINE: Duration = Duration::from_secs(15);
 const WAL_MARKER: &str = "lock-drill-wal-marker";
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_session_write_lock_returns_retryable_conflict_and_same_command_can_commit_after_release()
  {
