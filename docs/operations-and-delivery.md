@@ -95,18 +95,15 @@ cargo run --locked -p codeagent-core --bin codeagent -- `
   --data-dir "$env:TEMP/codeagent-model-l0" --bind 127.0.0.1:18765 --model-config model-config.json
 ```
 
-使用启动器令牌或有 `providers:read` 权限的令牌访问 `GET /api/v2/config/providers`。Rust SDK 可用 `ModelCatalogClient::from_token` 直接读取目录，连接时无需访问通用能力接口。从列表取得模型 ID 后，可用有会话写权限的令牌调用 `PUT /api/v1/sessions/{session_id}/model`。下方请求将当前会话切至网关目录里的 `glm-5.3-flash`。
+使用启动器令牌或有 `providers:read` 权限的令牌访问 `GET /api/v2/config/providers`。Rust SDK 可用 `ModelCatalogClient::from_token` 直接读取目录，连接时无需访问通用能力接口。从列表取得模型 ID 后，启动器或受信任的本机常驻客户端可通过 `PATCH /api/v2/session/{sessionID}` 切换已有会话的模型。单独提交 `model` 字段，例如将当前会话切至网关目录里的 `glm-5.3-flash`。
 
 ```json
 {
-  "selection": {
-    "kind": "fixed",
-    "model": { "provider_id": "volcano", "model_id": "glm-5.3-flash" }
-  }
+  "model": { "providerID": "volcano", "id": "glm-5.3-flash" }
 }
 ```
 
-会话快照中的 `model_selection` 反映已保存的选择。下一次接纳的 Turn 使用新选择。排队中的 Turn 与恢复执行的 Turn 沿用接纳时的绑定。迁移旧直连实例前先排空已接纳的 Turn；重用数据目录时，可在旧会话里手动选一个网关模型，再提交新 Turn。验收时用 `turn_id` 对照本机 `codeagent_https_model` 日志，核对实际出站主机、模型和上游 HTTP 状态。
+用 `GET /api/v2/session/{sessionID}` 读取已保存的 `model.providerID` 和 `model.id`。PATCH 传 `{"model":null}` 恢复当前默认模型，省略字段则保留会话选择。单次请求通过 `prompt_async` 传入的模型仅用于本次执行。迁移旧直连实例前先排空已接纳的 Turn；重用数据目录时，可在旧会话里手动选一个网关模型，再提交新 Turn。验收时用 `turn_id` 对照本机 `codeagent_https_model` 日志，核对实际出站主机、模型和上游 HTTP 状态。
 
 可信启动器可从系统凭据库读取每个数据目录独立持有的检查点签名密钥，通过 `CODEAGENT_CHECKPOINT_SEAL_KEY` 注入服务进程。密钥为随机 32 字节的 64 位十六进制值，重启同一实例时使用相同值。格式错误会中止启动并记录脱敏的 `invalid_credential`。配置密钥后，后台调度器可封存等待审批的纯文本步骤，保存的记录仍须通过主体、版本、签名和当前权限校验才能续跑。
 

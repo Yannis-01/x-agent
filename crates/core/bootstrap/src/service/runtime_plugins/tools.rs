@@ -148,6 +148,7 @@ pub(super) async fn mount(
             cwd,
             jobs.clone(),
             flag_settings_path,
+            powershell.as_deref(),
         ));
     }
     if powershell.is_some() {
@@ -156,6 +157,7 @@ pub(super) async fn mount(
             cwd,
             None,
             flag_settings_path,
+            powershell.as_deref(),
         ));
     }
     if !shells.is_empty() {
@@ -399,10 +401,16 @@ pub(super) async fn mount_task_list(
     data_dir: &Path,
 ) -> io::Result<()> {
     let slot = "codeagent.tools.task-list";
-    if let Some(replacement) = super::super::host_assembly::take_serving_replacement(
-        &runtime.context(), slot,
-    )? {
-        return super::super::host_assembly::mount_selected_replacement(slot, replacement, runtime, data_dir).await;
+    if let Some(replacement) =
+        super::super::host_assembly::take_serving_replacement(&runtime.context(), slot)?
+    {
+        return super::super::host_assembly::mount_selected_replacement(
+            slot,
+            replacement,
+            runtime,
+            data_dir,
+        )
+        .await;
     }
     let id = PluginId::from(slot);
     if runtime
@@ -457,6 +465,7 @@ fn shell_tool(
     cwd: &Path,
     jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
     flag_settings_path: Option<&Path>,
+    powershell: Option<&std::ffi::OsStr>,
 ) -> ShellToolConfig {
     ShellToolConfig {
         kind,
@@ -476,10 +485,27 @@ fn shell_tool(
             )]
             .into(),
             output_limit_bytes: nonzero(65_536),
+            powershell_edition: powershell
+                .map(codeagent_plugin_tool_shell::PowerShellEdition::from_executable)
+                .unwrap_or(codeagent_plugin_tool_shell::PowerShellEdition::Unknown),
+            powershell_available: powershell.is_some(),
+            // Plugins cannot read the host environment; these two feed the
+            // conditional sections of the Bash description.
+            entrypoint: process_value("CODEAGENT3_ENTRYPOINT"),
+            embedded_search_tools: process_value("EMBEDDED_SEARCH_TOOLS"),
         },
         jobs,
         required_before: Vec::new(),
     }
+}
+
+/// A set, non-empty process variable. Read here rather than in the plugin so
+/// the boundary gate keeps plugins free of host environment access.
+fn process_value(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 async fn mount_one<P: Plugin>(
@@ -581,11 +607,21 @@ fn find_bash() -> Option<std::ffi::OsString> {
 fn find_powershell() -> Option<std::ffi::OsString> {
     #[cfg(windows)]
     {
-        std::env::var_os("SystemRoot")
-            .map(std::path::PathBuf::from)
-            .map(|root| root.join("System32/WindowsPowerShell/v1.0/powershell.exe"))
-            .filter(|path| path.is_file())
-            .map(|path| path.into_os_string())
+        // Prefer PowerShell 7+ the same way the CLI does; the edition then
+        // follows from the binary name for the version-specific prompt.
+        let pwsh = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .filter(|path| path.is_absolute())
+            .find_map(|directory| {
+                let path = directory.join("pwsh.exe");
+                path.is_file().then(|| path.into_os_string())
+            });
+        pwsh.or_else(|| {
+            std::env::var_os("SystemRoot")
+                .map(std::path::PathBuf::from)
+                .map(|root| root.join("System32/WindowsPowerShell/v1.0/powershell.exe"))
+                .filter(|path| path.is_file())
+                .map(|path| path.into_os_string())
+        })
     }
     #[cfg(not(windows))]
     {

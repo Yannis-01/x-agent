@@ -11,8 +11,8 @@ use codeagent_plugin_tool_runtime::{
     ToolRuntimeHost, ToolRuntimeLimits, ToolRuntimeProviderPlugin,
 };
 use codeagent_plugin_tool_shell::{
-    ShellExecutorConfig, ShellExecutorPlugin, ShellExecutorPluginConfig, ShellForegroundOptions,
-    ShellToolConfig, ToolShellConfig, ToolShellPlugin,
+    PowerShellEdition, ShellExecutorConfig, ShellExecutorPlugin, ShellExecutorPluginConfig,
+    ShellForegroundOptions, ShellToolConfig, ToolShellConfig, ToolShellPlugin,
 };
 use cordis_plugin_sdk::{FiberHandle, PreparedPlugin, Runtime};
 use core_contracts::CallContext;
@@ -162,6 +162,10 @@ async fn mount(runtime: Arc<FakeRuntime>, directory: PathBuf) -> Mounted {
                             cwd: directory.clone(),
                             env: Default::default(),
                             output_limit_bytes: nonzero(65_536),
+                            powershell_edition: PowerShellEdition::Unknown,
+                            powershell_available: false,
+                            entrypoint: None,
+                            embedded_search_tools: None,
                         },
                         jobs: Some(jobs.clone()),
                         required_before: Vec::new(),

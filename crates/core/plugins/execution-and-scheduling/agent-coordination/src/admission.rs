@@ -19,7 +19,7 @@ use cordis_plugin_sdk::{Listener, PluginRunContext};
 /// 其它实例（宿主装配的主会话）直接放行。
 pub fn owns(options: &AgentOptions) -> bool {
     options.source == crate::team::lifecycle::TEAM_SOURCE
-        || options.source == crate::subagent::run_options::SOURCE
+        || options.source == crate::subagent::execution::options::SOURCE
         || options
             .extras
             .contains_key(crate::team::lifecycle::EXTRA_TEAM)

@@ -11,7 +11,7 @@ use std::{
     num::NonZeroUsize,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -48,6 +48,19 @@ pub struct ShellForegroundOptions {
     pub cwd: PathBuf,
     pub env: SubprocessEnvironment,
     pub output_limit_bytes: NonZeroUsize,
+    /// Which PowerShell interpreter the host selected; only the PowerShell
+    /// prompt reads it.
+    pub powershell_edition: crate::powershell::PowerShellEdition,
+    /// Whether the host also registered the PowerShell tool; only the Bash
+    /// prompt reads it.
+    pub powershell_available: bool,
+    /// The entry point the host identified, such as `cli` or `sdk-ts`. Only
+    /// the Bash prompt reads it. Plugins must not read the process
+    /// environment themselves, so the host supplies the value.
+    pub entrypoint: Option<String>,
+    /// Raw `EMBEDDED_SEARCH_TOOLS` value supplied by the host; `Some` with a
+    /// falsy string still means off. Only the Bash prompt reads it.
+    pub embedded_search_tools: Option<String>,
 }
 impl ShellForegroundOptions {
     pub(crate) fn validate(&self, kind: ShellKind) -> Result<(), ToolRuntimeError> {
@@ -82,8 +95,6 @@ struct Input {
     description: Option<String>,
     #[serde(default, rename = "run_in_background")]
     run_in_background: bool,
-    #[serde(rename = "dangerouslyDisableSandbox")]
-    disable_sandbox: Option<bool>,
 }
 fn invalid(kind: ShellKind, detail: impl Into<String>) -> ToolRuntimeError {
     ToolRuntimeError::InvalidInput {
@@ -98,7 +109,7 @@ fn parse(
     background_available: bool,
     value: &Value,
 ) -> Result<Input, ToolRuntimeError> {
-    for field in ["timeout", "description", "dangerouslyDisableSandbox"] {
+    for field in ["timeout", "description"] {
         if value.get(field).is_some_and(Value::is_null) {
             return Err(invalid(
                 kind,
@@ -107,8 +118,9 @@ fn parse(
         }
     }
     let input: Input = serde_json::from_value(value.clone()).map_err(|_| {
-        invalid(kind,
-            "expected command, optional numeric timeout, description and dangerouslyDisableSandbox only",
+        invalid(
+            kind,
+            "expected command, optional numeric timeout, description and run_in_background only",
         )
     })?;
     if input.command.is_empty()
@@ -126,15 +138,6 @@ fn parse(
         .is_some_and(|value| !value.is_number())
     {
         return Err(invalid(kind, "timeout must be a number when present"));
-    }
-    if input.disable_sandbox == Some(true) {
-        return Err(invalid(
-            kind,
-            format!(
-                "sandbox override is unavailable in this foreground {} assembly",
-                tool_name(kind)
-            ),
-        ));
     }
     if input.run_in_background && kind != ShellKind::Bash {
         return Err(invalid(
@@ -175,16 +178,25 @@ pub(crate) fn prepare(
                 })
         })
         .unwrap_or(default_timeout);
-    let mut prepared =
-        json!({"command":input.command,"timeout":timeout,"dangerouslyDisableSandbox":false});
+    let mut prepared = json!({"command":input.command,"timeout":timeout});
     prepared["run_in_background"] = json!(input.run_in_background);
     if let Some(description) = input.description {
         prepared["description"] = json!(description);
     }
     Ok(prepared)
 }
+/// The arguments every command tool accepts. Closed: a name the model invents
+/// is rejected here instead of reaching a policy or the executor.
+fn command_schema() -> Value {
+    json!({"type":"object","additionalProperties":false,"required":["command"],"properties":{
+        "command":{"type":"string","minLength":1,"maxLength":10000},
+        "timeout":{"type":"number"},"description":{"type":"string"},
+        "run_in_background":{"type":"boolean"}
+    }})
+}
+
 pub(crate) fn definition(
-    declaration: (ShellKind, &'static str),
+    declaration: (ShellKind, String),
     options: Arc<ShellForegroundOptions>,
     shell: Arc<ShellExecutorService>,
     jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
@@ -197,11 +209,7 @@ pub(crate) fn definition(
     let definition = ToolDefinition::new(
         ToolName::new(tool_name(kind))?,
         description,
-        json!({"type":"object","additionalProperties":false,"required":["command"],"properties":{
-            "command":{"type":"string","minLength":1,"maxLength":10000},
-            "timeout":{"type":"number"},"description":{"type":"string"},"dangerouslyDisableSandbox":{"type":"boolean"},
-            "run_in_background":{"type":"boolean"}
-        }}),
+        command_schema(),
         capabilities,
         None,
         Arc::new(move |execution| {
@@ -239,6 +247,9 @@ struct Output {
     /// 后台启动成功后的任务编号；前台结果没有这个字段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task_id: Option<String>,
+    /// 后台任务的输出文件；注册表创建它，进程直接写入。前台结果没有这个字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "is_false")]
     background: bool,
     exit_code: Option<i32>,
@@ -546,7 +557,7 @@ async fn execute(
             returned=&mut result=>match returned {
                 Ok(outcome) => break outcome,
                 Err(ShellError::Unavailable) if kind == ShellKind::PowerShell => return Ok(ToolBodyOutput::Produced(ToolRawOutput::new(serde_json::to_value(Output {
-                    preflight_unavailable: true, task_id: None, background: false, exit_code: None, signal: None, stdout: String::new(), stderr: String::new(), truncated: false, timed_out: false, cancelled: false, command_name: None, restarted_after_timeout: false,
+                    preflight_unavailable: true, task_id: None, output_file: None, background: false, exit_code: None, signal: None, stdout: String::new(), stderr: String::new(), truncated: false, timed_out: false, cancelled: false, command_name: None, restarted_after_timeout: false,
                     execution: ShellExecution::Local,
                 }).map_err(|_| ToolRuntimeError::Execution { detail: "unable to describe preflight result".into() })?))),
                 Err(error) => return Err(shell_error(error)),
@@ -586,6 +597,7 @@ async fn execute(
     let output = Output {
         preflight_unavailable: false,
         task_id: None,
+        output_file: None,
         background: false,
         exit_code: outcome.exit_code,
         signal: outcome.signal,
@@ -641,6 +653,9 @@ async fn start_background(
         cancellation: core_contracts::CancellationToken::new(),
     };
     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    // 注册表在启动闭包里创建输出文件；把它带出闭包，结果才能告诉模型去哪里读。
+    let output_file = Arc::new(OnceLock::new());
+    let launch_output_file = Arc::clone(&output_file);
     let launch_result = jobs.start(
         task_jobs_contracts::JobSpec {
             kind: task_jobs_contracts::JobKind::Process,
@@ -667,6 +682,7 @@ async fn start_background(
         Box::new(move |launch| {
             // The registry created the output file; the child writes into it
             // directly so an unbounded producer never grows parent memory.
+            let _ = launch_output_file.set(launch.output_path.clone());
             let request = ShellRequest {
                 output_file: launch.output_path.clone(),
                 cancellation: launch.cancellation.clone(),
@@ -704,6 +720,7 @@ async fn start_background(
     let raw = serde_json::to_value(Output {
         preflight_unavailable: false,
         task_id: Some(id.to_string()),
+        output_file: output_file.get().cloned().flatten(),
         background: true,
         exit_code: None,
         signal: None,
@@ -745,6 +762,14 @@ impl task_jobs_contracts::ProcessRange for ShellJobProcess {
     }
 }
 
+fn output_file(output: &Output) -> String {
+    output
+        .output_file
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default()
+}
+
 fn describe_output(kind: ShellKind, raw: &ToolRawOutput) -> Result<ToolResult, ToolRuntimeError> {
     let output: Output =
         serde_json::from_value(raw.value().clone()).map_err(|_| ToolRuntimeError::Execution {
@@ -758,16 +783,21 @@ fn describe_output(kind: ShellKind, raw: &ToolRawOutput) -> Result<ToolResult, T
         };
         let content = if output.restarted_after_timeout {
             format!(
-                "Command exceeded the foreground timeout and was restarted in the background with task ID {task_id}. It is running from the beginning; output produced before the restart is not part of this task. You will be notified when it completes. Use TaskOutput to read its output and TaskStop to stop it."
+                "Command exceeded the foreground timeout and was restarted in the background with task ID {task_id}. It is running from the beginning; output produced before the restart is not part of this task. You will be notified when it completes. Output file: {}. Use Read on that file to inspect the output and TaskStop to stop the task.",
+                output_file(&output)
             )
         } else {
-            format!("Command running in background with task ID {task_id}.")
+            format!(
+                "Command running in background with task ID {task_id}. Output file: {}",
+                output_file(&output)
+            )
         };
         return Ok(ToolResult {
             content,
             structured: Some(json!({
                 "status": "background",
                 "task_id": task_id,
+                "output_file": output_file(&output),
                 "background": true,
                 "exit_code": null,
                 "stdout": "",

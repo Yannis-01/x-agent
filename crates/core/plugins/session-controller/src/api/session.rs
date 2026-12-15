@@ -271,7 +271,7 @@ async fn effective_permission_mode(context: &Context, session_id: &SessionId) ->
         .map(|_| mode)
 }
 
-fn model_selection_unavailable() -> ApiError {
+pub(super) fn model_selection_unavailable() -> ApiError {
     ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         ApiErrorCode::ServiceUnavailable,

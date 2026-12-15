@@ -62,8 +62,8 @@ pub(super) fn mount(
     Ok(())
 }
 
-// Use the existing snapshot when present. On a first read, let the same
-// authorized selector as GET /model confirm the session and persist the choice.
+// Use the existing snapshot when present. On a first read, let the selector
+// confirm the session and persist the current default.
 async fn response_model(reader: &Selection, body: &mut Value) -> Option<ModelRef> {
     use crate::session_model_selection::decode_model;
     if let Some(value) = body.pointer("/metadata/current_model") {

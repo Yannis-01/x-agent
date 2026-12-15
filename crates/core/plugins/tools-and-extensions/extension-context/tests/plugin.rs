@@ -9,9 +9,14 @@
 //! 与运行上下文，而技能列表的注入不读写会话，替身足以验证本插件的注册行为与每次请求的求值
 //! 结果。
 
+use agent_runtime_contracts::execution_and_scheduling::AgentContext;
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    AgentDisposedEvent, AgentLifecycle, AgentLoopStart, AgentLoopStartEvent, EventEnvelope,
+};
 use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
 use codeagent_plugin_extension_context::{
-    AGENT_SECTION_NAME, ExtensionContextPlugin, MCP_SECTION_NAME, SECTION_NAME,
+    AGENT_SECTION_NAME, DEFINITION_SECTION_NAME, ExtensionContextPlugin, MCP_SECTION_NAME,
+    SECTION_NAME,
 };
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
 use codeagent_plugin_subagent_management::{AgentCatalog, SubagentConfig};
@@ -22,8 +27,11 @@ use context_management_contracts::context::context_attachments::{
 };
 use context_management_contracts::context::service::context_attachments::ContextAttachmentsService;
 use context_management_contracts::session::{AttachmentMessage, AttachmentMessageExt, PartKind};
+use cordis_plugin_sdk::Event as _;
 use cordis_plugin_sdk::sdk::PropertyContextExt;
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Runtime, ServiceVisibility};
+use cordis_plugin_sdk::{
+    DispatchMode, EventRouting, InjectSpec, Plugin, PluginRunContext, Runtime, ServiceVisibility,
+};
 use core_contracts::structured_model::AdapterMessage;
 use core_contracts::{ModelRef, SessionId};
 use std::path::Path;
@@ -512,10 +520,16 @@ async fn a_second_serializer_registration_for_skill_listings_is_refused() {
 async fn each_listing_owns_its_own_section() {
     let f = fixture(true, true).await;
     let attachments = f.attachments();
-    // Three listings live in three independent sections, in a fixed order.
+    // The definition of the running agent comes first; the three listings follow in a
+    // fixed order, each in its own section.
     assert_eq!(
         attachments.section_names(),
-        vec![SECTION_NAME, MCP_SECTION_NAME, AGENT_SECTION_NAME]
+        vec![
+            DEFINITION_SECTION_NAME,
+            SECTION_NAME,
+            MCP_SECTION_NAME,
+            AGENT_SECTION_NAME
+        ]
     );
     // The service rejects a second section under a taken name, which proves
     // each of ours is registered.
@@ -1026,4 +1040,185 @@ async fn a_missing_subagent_catalogue_leaves_the_listing_unchanged() {
     );
     let text = listing(&attachments).unwrap();
     assert!(text.contains("`/safe-edit`: Edit with care"), "{text}");
+}
+
+// ---- 代理定义：系统提示与预先载入的技能 ----
+
+/// 代理定义那一段的开头。
+const ROLE_HEADER: &str = "你这次的身份和工作方式";
+
+/// 运行时在一次循环开始时发出的实例配置：代理类型、系统提示，以及定义要求预先
+/// 载入的技能。
+fn agent_context(session: &str, agent_type: &str, skills: &[&str]) -> AgentContext {
+    serde_json::from_value(serde_json::json!({
+        "identity": {
+            "runtime_id": "runtime",
+            "session_id": session,
+            "agent_instance_id": "instance",
+        },
+        "generation": 1,
+        "agent_id": "agent",
+        "parent_agent_id": "agent",
+        "agent_name": "name",
+        "agent_type": agent_type,
+        "system_prompt": "You review changes carefully.",
+        "presenter": { "skills": skills },
+    }))
+    .unwrap()
+}
+
+/// 像运行时一样，发出一次“循环即将开始”的通知。
+async fn loop_starts(runtime: &Runtime, agent_context: &AgentContext) {
+    let session = agent_context.identity.session_id.clone();
+    let envelope = EventEnvelope::new(
+        "event-1".to_owned(),
+        AgentLoopStartEvent::NAME,
+        "2026-12-15T00:00:00.000Z".to_owned(),
+        AgentLoopStart {
+            session_id: session.clone(),
+            submission_id: serde_json::from_value(serde_json::json!("submission-1")).unwrap(),
+            agent_context: agent_context.clone(),
+        },
+    )
+    .with_session_id(session.to_string());
+    runtime
+        .context()
+        .with_event_routing(EventRouting::Broadcast)
+        .events()
+        .dispatch::<AgentLoopStartEvent>(DispatchMode::Parallel, envelope)
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+}
+
+/// 像运行时一样，发出一次“代理实例已关闭”的通知。
+async fn agent_disposed(runtime: &Runtime, session: &str) {
+    let lifecycle: AgentLifecycle = serde_json::from_value(serde_json::json!({
+        "identity": {
+            "runtime_id": "runtime",
+            "session_id": session,
+            "agent_instance_id": "instance",
+        },
+        "agent_state": {
+            "status": "Idle",
+            "loop_status": "Idle",
+            "agent_status": "Disposed",
+        },
+        "run_id": null,
+        "agent_kind": null,
+    }))
+    .unwrap();
+    let envelope = EventEnvelope::new(
+        "event-2".to_owned(),
+        AgentDisposedEvent::NAME,
+        "2026-12-15T00:00:01.000Z".to_owned(),
+        lifecycle,
+    )
+    .with_session_id(session.to_owned());
+    runtime
+        .context()
+        .with_event_routing(EventRouting::Broadcast)
+        .events()
+        .dispatch::<AgentDisposedEvent>(DispatchMode::Parallel, envelope)
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+}
+
+/// 这个会话本次请求里的代理定义那一段；没有时为 `None`。
+fn definition(attachments: &FakeAttachments, session: &str) -> Option<String> {
+    // `collect_type` 是契约里暂时保留的弃用字段，构造时仍然必须填写。
+    #[allow(deprecated)]
+    let context = AttachmentContext {
+        session_id: SessionId::from(session),
+        collect_type:
+            context_management_contracts::context::context_attachments::CollectType::TurnStart,
+        messages: Vec::new(),
+        context_window: 200_000,
+        model: ModelRef {
+            provider_id: Some("test".into()),
+            model_id: "test-model".into(),
+        },
+    };
+    attachments
+        .static_attachments(&context)
+        .expect("the static sections are assembled")
+        .into_iter()
+        .filter(|attachment| attachment.subtype == attachment_subtype::SKILL_LISTING)
+        .map(|attachment| attachment.content.as_str().unwrap_or_default().to_owned())
+        .find(|text| text.starts_with(ROLE_HEADER))
+}
+
+#[tokio::test]
+async fn the_definition_of_the_running_agent_is_injected_into_its_own_session() {
+    let user = tempfile::TempDir::new().unwrap();
+    let (f, _catalogue) = fixture_with_agents(true, &user.path().join("agents")).await;
+    let session = "extension-context-test";
+    let attachments = f.attachments();
+
+    // 代理开始之前，没有代理定义那一段。
+    assert!(definition(&attachments, session).is_none());
+    let before = listing_attachments(&attachments).len();
+
+    // 定义要求预先载入一个存在的技能和一个不存在的技能。
+    let context = agent_context(session, "reviewer", &["safe-edit", "missing-skill"]);
+    loop_starts(&f._runtime, &context).await;
+
+    let first_definition = definition(&attachments, session).expect("the definition is attached");
+    assert!(
+        first_definition.contains("You review changes carefully."),
+        "{first_definition}"
+    );
+    assert!(
+        first_definition.contains("### safe-edit\nBody.\n"),
+        "the body of the declared skill is preloaded: {first_definition}"
+    );
+    assert!(
+        !first_definition.contains("missing-skill"),
+        "a skill that does not exist is ignored: {first_definition}"
+    );
+    // 代理定义那一段排在本插件其余各段之前。
+    assert_eq!(listing_attachments(&attachments).len(), before + 1);
+    let first = listing_attachments(&attachments)
+        .first()
+        .expect("the definition comes first")
+        .content
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(first.starts_with(ROLE_HEADER), "{first}");
+    // 技能与命令清单、子代理清单照常产出，内容不与代理定义混在一起。
+    assert!(
+        listing(&attachments).is_some(),
+        "the extension listing stays"
+    );
+    assert!(
+        section(&attachments, AGENT_HEADER).is_some(),
+        "the subagent listing stays"
+    );
+
+    // 同一个实例再次运行：技能不重复载入。
+    loop_starts(&f._runtime, &context).await;
+    let again = definition(&attachments, session).expect("the definition stays");
+    assert_eq!(again.matches("### safe-edit").count(), 1, "{again}");
+
+    // 其他会话看不到这个代理的定义。
+    assert!(definition(&attachments, "another-session").is_none());
+
+    // 代理实例关闭之后，记录被清除。
+    agent_disposed(&f._runtime, session).await;
+    assert!(definition(&attachments, session).is_none());
+    assert_eq!(listing_attachments(&attachments).len(), before);
+}
+
+#[tokio::test]
+async fn a_main_session_without_a_definition_gets_nothing_injected() {
+    let f = fixture(true, true).await;
+    let session = "extension-context-test";
+
+    // 普通的主会话没有代理类型；它的系统提示不是来自定义，不注入。
+    loop_starts(&f._runtime, &agent_context(session, "", &[])).await;
+    assert!(definition(&f.attachments(), session).is_none());
 }

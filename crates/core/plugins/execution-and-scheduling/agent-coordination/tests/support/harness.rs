@@ -40,18 +40,16 @@ use codeagent_plugin_agent_coordination::GateSettings;
 use codeagent_plugin_agent_coordination::subagent::definition::{
     DefinitionLayer, ResolvedDefinition, SubagentDefinition,
 };
+use codeagent_plugin_agent_coordination::subagent::dispatch::gate::DispatchGate;
 use codeagent_plugin_agent_coordination::subagent::dispatch::{DispatchLayer, SubagentDispatch};
-use codeagent_plugin_agent_coordination::subagent::execute_sync::{
-    SubagentExecution, SyncExecution,
-};
-use codeagent_plugin_agent_coordination::subagent::gating::DispatchGate;
+use codeagent_plugin_agent_coordination::subagent::execution::{SubagentExecution, SyncExecution};
 use codeagent_plugin_agent_coordination::subagent::recovery::RecoveryLayer;
 use codeagent_plugin_agent_coordination::subagent::result::{
     BackgroundSettlement, ResultLayer, SubagentResults, TerminationClaim,
 };
 use codeagent_plugin_agent_coordination::subagent::types::{DispatchPlan, DispatchRecord};
 use codeagent_plugin_agent_coordination::subagent::{
-    BackgroundExecution, BackgroundLedger, ForkExecution, MetadataStoreLayer, SubagentCoordinator,
+    Activations, BackgroundExecution, ForkExecution, MetadataStoreLayer, SubagentCoordinator,
     SubagentPorts, SubagentProgress,
 };
 
@@ -93,8 +91,8 @@ pub struct Harness {
     /// 结果层通知脚本：下一次 `notify_terminal` 是否失败。
     refuse_notify: Arc<AtomicBool>,
     /// 后台监控台账：异步形态受理后由它等终态并结算；用例可经
-    /// [`Harness::background_ledger`] 取同一份来做取消与 join 断言。
-    background_ledger: Arc<BackgroundLedger>,
+    /// [`Harness::activations`] 取同一份来做取消与 join 断言。
+    activations: Arc<Activations>,
     /// 进度上报表：后台与继承型受理时登记、监控台账收场时删除；本装配里的事件监听器不挂，
     /// 用例直接调内部入口观察它的行为。
     progress: Arc<SubagentProgress>,
@@ -227,12 +225,7 @@ impl Harness {
         let task_runtime: Arc<dyn TaskRuntimePort> = Arc::new(tasks.clone());
         let progress = Arc::new(SubagentProgress::new(Arc::clone(&task_runtime)));
         let workspace_port: Arc<dyn SubagentWorkspacePort> = Arc::new(workspace.clone());
-        let background_ledger = Arc::new(BackgroundLedger::new(
-            CancellationToken::new(),
-            Arc::clone(&task_runtime),
-            Arc::clone(&progress),
-            Arc::clone(&workspace_port),
-        ));
+        let activations = Arc::new(Activations::new(CancellationToken::new()));
         Self {
             runtime: runtime.clone(),
             session: session.clone(),
@@ -252,7 +245,7 @@ impl Harness {
             ),
             results,
             refuse_notify,
-            background_ledger,
+            activations,
             progress,
             runtime_service,
             session_service,
@@ -286,12 +279,12 @@ impl Harness {
         self.refuse_notify.store(true, Ordering::SeqCst);
     }
 
-    /// 后台监控台账：与本装配的后台/继承型执行共用同一份。
+    /// 在途 activation 表：与本装配的后台/继承型执行共用同一份。
     ///
     /// 用例用它做两件事：等监控任务把记录结算成终态，或在代次退出场景里 `cancel_all` + `drain`
     /// 断言 join 真的发生。
-    pub fn background_ledger(&self) -> Arc<BackgroundLedger> {
-        Arc::clone(&self.background_ledger)
+    pub fn activations(&self) -> Arc<Activations> {
+        Arc::clone(&self.activations)
     }
 
     /// 进度上报表：与后台、继承型执行和监控台账共用同一份。
@@ -348,7 +341,7 @@ impl Harness {
                 self.session_service.clone(),
                 Arc::new(self.tasks.clone()),
                 Arc::clone(&self.results),
-                Arc::clone(&self.background_ledger),
+                Arc::clone(&self.activations),
                 Arc::clone(&self.progress),
                 Arc::clone(&self.metadata),
                 self.workspace_port(),
@@ -377,7 +370,7 @@ impl Harness {
             self.session_service.clone(),
             Arc::new(self.tasks.clone()),
             Arc::clone(&self.results),
-            Arc::clone(&self.background_ledger),
+            Arc::clone(&self.activations),
             Arc::clone(&self.progress),
             Arc::clone(&self.metadata),
             self.workspace_port(),
@@ -390,7 +383,7 @@ impl Harness {
             self.runtime_service.clone(),
             self.session_service.clone(),
             Arc::clone(&self.results),
-            Arc::clone(&self.background_ledger),
+            Arc::clone(&self.activations),
             self.workspace_port(),
         )
     }
@@ -509,7 +502,7 @@ impl Harness {
             self.session_service.clone(),
             Arc::new(self.tasks.clone()),
             Arc::clone(&self.results),
-            Arc::clone(&self.background_ledger),
+            Arc::clone(&self.activations),
             Arc::clone(&self.progress),
             Arc::clone(&self.metadata),
             self.workspace_port(),

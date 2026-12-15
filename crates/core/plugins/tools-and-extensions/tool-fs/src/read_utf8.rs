@@ -15,6 +15,25 @@ use std::{
 use tool_execution_contracts::*;
 
 pub const READ_TOOL_NAME: &str = "Read";
+const READ_DESCRIPTION: &str = "Read a UTF-8 text file from the local filesystem. \
+Any path on the machine can be attempted; a non-existent file returns an error \
+rather than failing silently.\n\
+- By default, up to 2000 lines are read starting from the beginning of the file. \
+An optional line offset and limit can be provided (especially handy for lengthy \
+files), but omitting these parameters so that the entire file is read is \
+generally recommended\n\
+- Results are displayed in cat -n format (line number, then a tab), where line \
+numbers start at 1\n\
+- Only UTF-8 text is supported. Images, PDFs and Jupyter notebooks are not \
+supported by this tool\n\
+- A single response holds at most 256 KiB of text. A longer range is cut short \
+and the result reports that more lines remain; continue from the reported offset. \
+The pages parameter is unavailable in this text-only assembly\n\
+- Do NOT re-read a file you just edited to verify the change\n\
+- Only files can be read, not directories. Use the Bash tool (`ls`) to inspect \
+directories\n\
+- Reading a file is required before Write may overwrite it or Edit may modify it. \
+If the file has changed since it was read, read it again before editing";
 pub const READ_BYTE_LIMIT: usize = 256 * 1024;
 pub const READ_DEFAULT_LINES: u32 = 2000;
 
@@ -115,7 +134,7 @@ pub(crate) fn definition(
 ) -> Result<ToolDefinition, ToolRuntimeError> {
     Ok(ToolDefinition::new(
         ToolName::new(READ_TOOL_NAME)?,
-        "Read UTF-8 text as numbered lines. file_path is required; offset is 1-based, limit defaults to 2000. This text-only assembly supports complete lines up to 256 KiB and verified small token budgets; pages and media formats are unavailable. A changed file must be read again before editing.",
+        READ_DESCRIPTION,
         json!({"type":"object","additionalProperties":false,"required":["file_path"],"properties":{
             "file_path":{"type":"string","minLength":1},"offset":{"type":"number"},"limit":{"type":"number"},"pages":{"type":"string"}}}),
         capabilities, Some(Arc::new(|_| Ok(ToolExecutionMode::Parallel))),

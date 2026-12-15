@@ -116,6 +116,8 @@ async fn per_call_workspaces_freeze_relative_paths_and_preserve_version_checks()
         )
     };
     assert!(!result(f.invoke_in("b", &b, read()).await.as_ref()).is_error);
+    // Overwrite requires a prior Read in the overwriting session, so "other" reads first.
+    assert!(!result(f.invoke_in("other", &b, read()).await.as_ref()).is_error);
     let other = f.invoke_in("other", &b, overwrite("beta\nelsewhere")).await;
     assert!(!result(&other).is_error);
     for operation in [edit("beta"), overwrite("lost")] {
