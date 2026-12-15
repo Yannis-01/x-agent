@@ -2,8 +2,9 @@
 //!
 //! 本模块只声明“后台任务对协同层提供什么”。真实的登记簿是 `task-jobs` 的
 //! `TaskJobs`：它持有任务状态、输出文件与终止闭包，但不执行任务；协同层经本端口登记、
-//! 回报进度、结算与终止，端口的实现（适配器）由插件提供，宿主没有注册表时注入一个恒返回
-//! [`TaskError::Unavailable`] 的桩。
+//! 回报进度、结算与终止，端口的实现（适配器）由插件提供。注册表服务是协同插件的**必需
+//! 依赖**，因此生产实现恒报可用（[`TaskRuntimePort::is_available`] 为 `true`）；端口仍保留
+//! 这个自述能力，供 provider 在其它宿主里如实回答。
 //!
 //! 端口是同步的：这里的每个方法只是一次台账写入或状态推进，不做执行等待，也就不需要
 //! `BoxFuture`。任务的推进由执行层负责（后台子代理跑在自己的轮次里，团队成员跑在
@@ -25,10 +26,12 @@
 //! - `AgentTeam` 用它登记成员轮次，并在关闭、删除团队或终止成员时请求终止；端口不可用
 //!   时团队不登记任务、不发 `task.*` 通知，成员推进改由插件内的成员台账承担。
 //!
-//! 任务编号与子代理标识不是一回事：[`TaskId`] 是任务登记簿分配的任务编号，`AgentId`
-//! 是子会话标识；未登记任务时任务编号一律为 `None`，不得用 `AgentId` 冒充。
+//! 任务编号与子代理标识在这里是**同一个值**：协同层登记时把子代理标识（= 子会话标识）作为
+//! 生产方指定的编号传下去，任务台账、`task.*` 事件与子会话因此共用同一个键；未登记任务时
+//! 任务编号一律为 `None`。
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use agent_runtime_contracts::UsageSummary;
 use core_contracts::SessionId;
@@ -184,11 +187,11 @@ pub struct TaskRegistration {
     /// 适配器只把该值显式丢弃。保留字段是为了让派发链路继续表达“这次登记属于子代理还是团队成员”，
     /// 等登记簿恢复该概念或换成按任务计数时再接上；在那之前不得据此断言任何计数行为。
     pub counts_as_subagent: bool,
-    /// 以前台形态登记：记录已入册，但不进入任务列表、也不发 `task.started`。
+    /// 以前台形态登记：任务在前台运行（结果由调用方同步取得）。
     ///
-    /// 结束时仍发一条带 `foreground` 标记的 `task.notification`，说明结果已经由调用方同步拿到，
-    /// 运行时不应再把它当作新输入投递。同步派发填 `true`；后台与继承型 fork 是异步交付，填
-    /// `false`。
+    /// 前台与后台任务在登记事件、任务列表与进度上报上一致，区别只有收场通知带 `foreground`
+    /// 标记，运行时因此不再把它当作新输入投递。同步派发填 `true`；后台与继承型 fork 是异步
+    /// 交付，填 `false`。
     pub foreground: bool,
 }
 
@@ -297,6 +300,17 @@ pub enum CancelOrigin {
     Crash,
 }
 
+/// 取消钩子：登记簿受理停止请求时同步调用。
+///
+/// 登记时给出钩子的任务登记为 `Termination::CancelClosure`，通用任务取消接口
+/// （`POST /api/v2/task/{id}/cancel`、`TaskStop` 工具）因此可用；未给出时登记为不可停止，
+/// 通用取消按契约返回 `UnsupportedType`。
+///
+/// 钩子只做**运行侧**的事（中断 Run、释放实例、结算派发台账），**不写任务终态**——登记簿在
+/// 调用之后立刻把任务结算成 `Terminated`，并按来源发出带 `cancelled` 标记的通知。闭包是同步
+/// 的：需要异步工作的实现必须自己 `spawn`，不能阻塞，也不能假设调用方处在异步上下文里。
+pub type CancelHook = Arc<dyn Fn(CancelOrigin) + Send + Sync>;
+
 /// 后台任务输出文件的引用。
 ///
 /// 登记簿在登记时创建输出文件，任务结束时写入终态结果；派发链路把同一个位置写进后台
@@ -314,7 +328,7 @@ pub struct OutputRef {
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum TaskError {
-    /// 宿主没有可用的任务运行时（注册表服务缺席，或本代次已退出）。
+    /// 宿主没有可用的任务运行时（本代次已退出，或 provider 自述不可用）。
     ///
     /// 它不是异常，语义取决于出现的位置：在能力探测阶段看到它（
     /// [`TaskRuntimePort::is_available`] 返回 `false`）是降级信号，后台派发按同步执行、团队不
@@ -347,9 +361,9 @@ pub enum TaskError {
 
 /// 任务运行时端口：登记、回报进度、结算与终止后台任务。
 ///
-/// 实现方是宿主侧的适配器（把本端口映射到 `task-jobs` 的注册表）；注册表服务缺席时由
-/// 插件注入一个恒不可用的桩，因此调用方必须先看 [`TaskRuntimePort::is_available`] 再决定
-/// 是否降级，不能假设方法可用。
+/// 实现方是宿主侧的适配器（把本端口映射到 `task-jobs` 的注册表）。注册表服务是协同插件的
+/// 必需依赖，装配只会注入真实适配器；调用方仍应先看 [`TaskRuntimePort::is_available`] 再决定
+/// 是否降级——那是端口对自身能力的自述，契约不假设实现一定可用。
 ///
 /// 端口是同步的，只做台账写入与状态推进：任务本身的执行由调用方（后台子代理轮次、
 /// 团队成员轮次）推进，登记簿不会反过来启动或等待执行。
@@ -364,7 +378,8 @@ pub trait TaskRuntimePort: Send + Sync {
     ///
     /// 返回 `false` 表示本宿主不提供后台任务：后台派发按同步执行（`actual_form` 为
     /// `Sync`，不发 `task.*`），继承型在建立分叉之前就被拒绝；团队降级为不登记任务，
-    /// 成员推进只由插件内的成员台账承担。
+    /// 成员推进只由插件内的成员台账承担。协同插件的生产实现
+    /// （`TaskJobsRuntime`）恒为 `true`，这条语义只在其它 provider 如实回答时可达。
     fn is_available(&self) -> bool;
 
     /// 登记一次任务并占用配额。
@@ -382,9 +397,15 @@ pub trait TaskRuntimePort: Send + Sync {
     /// 走到登记，后台派发在那之前就降级同步；已经看到可用、登记却被拒时，端口是在同一次派发里
     /// 反悔，调用方**不回退降级**（回退会重走一遍已完成的准备步骤，把真实故障伪装成别的错误），
     /// 而是按任务侧真实失败报出。
+    ///
+    /// `cancel` 决定这次登记**能不能被通用任务取消接口停止**：给出 [`CancelHook`] 时登记为
+    /// `Termination::CancelClosure`，停止请求会同步调用钩子、随后由登记簿把任务结算成
+    /// `Terminated`；给出 `None` 时登记为不可停止，通用取消按契约返回 `UnsupportedType`
+    /// （HTTP 409），停止只能走生产方自己的终止路径。
     fn register(
         &self,
         registration: TaskRegistration,
+        cancel: Option<CancelHook>,
     ) -> Result<TaskRegistrationReceipt, TaskError>;
 
     /// 回报一次进度。

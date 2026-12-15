@@ -376,3 +376,27 @@ fn v1_model_list_is_published_with_the_existing_catalog_contract() {
         catalog["responses"]["200"]["content"]
     );
 }
+
+#[test]
+fn only_v2_session_update_supports_nullable_model_without_changing_other_fields() {
+    let v1 = export_openapi(Version::V1).unwrap();
+    let v2 = export_openapi(Version::V2).unwrap();
+    let patch = &v2["paths"]["/session/{sessionID}"]["patch"]["requestBody"];
+    assert_eq!(
+        patch["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/SessionUpdateRequestV2"
+    );
+    let schema = &v2["components"]["schemas"]["SessionUpdateRequestV2"];
+    assert_eq!(schema["dependentSchemas"]["model"]["maxProperties"], 1);
+    assert_eq!(schema["additionalProperties"], false);
+    assert!(schema.get("required").is_none());
+    let mut fields = schema["properties"].clone();
+    let target = fields.as_object_mut().unwrap().remove("model").unwrap();
+    assert_eq!(
+        fields,
+        v1["components"]["schemas"]["SessionUpdateRequest"]["properties"]
+    );
+    assert_eq!(target["type"], serde_json::json!(["object", "null"]));
+    assert_eq!(target["required"], serde_json::json!(["providerID", "id"]));
+    assert_eq!(target["additionalProperties"], false);
+}

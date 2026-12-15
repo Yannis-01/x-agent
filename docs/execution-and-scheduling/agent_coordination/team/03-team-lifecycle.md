@@ -6,7 +6,7 @@
 
 ### 1. 核心流程图——团队创建与成员派生流程（成员登记为后台任务）
 
-> **实现状态**：✅ 建队与成员派生的编排链已落地（`ToolRuntimeService`、`Subagent` 端口、`SessionService`、`SessionMetaService`、`AgentRuntimeService` 均 ✅）；团队侧（档案/邮箱/身份/生命周期/成员台账/关闭/回收/存活/审批桥接）同样 ✅。**未落地**只有：任务登记一侧依赖的 Task 插件 `TaskService`（服务名 `codeagent.execution.task`，包 `agent-task`，本轮以 `TaskRuntimePort` + `DisabledTaskRuntime` 占位），以及 13 类事件、5 个 REST、fork、分屏、工作副本隔离、附件瀑布 Mapper。任务侧未落地时按本节第 12 条降级。
+> **实现状态**：✅ 建队与成员派生的编排链已落地（`ToolRuntimeService`、`Subagent` 端口、`SessionService`、`SessionMetaService`、`AgentRuntimeService` 均 ✅）；团队侧（档案/邮箱/身份/生命周期/成员台账/关闭/回收/存活/审批桥接）同样 ✅。**未落地**只有：13 类事件、5 个 REST、fork、分屏、工作副本隔离、附件瀑布 Mapper。任务登记一侧已由任务注册表 `TaskJobsService`（服务名 `codeagent.execution.task-jobs`，包 `codeagent-plugin-task-jobs`）提供，插件内以 `TaskRuntimePort` + `TaskJobsRuntime` 适配；它是必需依赖（2026-12-14 起），`DisabledTaskRuntime` 桩已删除。
 
 ```mermaid
 flowchart TD

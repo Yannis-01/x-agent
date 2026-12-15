@@ -7,14 +7,15 @@ use super::super::{
 use super::{Action, Command, Control, Failure, Phase, State};
 use crate::{ErrorResponse, write_json::WriteJson};
 use axum::{
-    Extension, Json, Router,
+    Extension, Json,
     extract::DefaultBodyLimit,
     http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+};
+use codeagent_plugin_updates_and_operations::maintenance_command::{
+    CommandIntent, CommandRejection, classify,
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 const PATH: &str = "/api/v1/admin/maintenance";
 const ENTER: &str = "/api/v1/admin/maintenance/enter";
@@ -25,11 +26,17 @@ pub(in crate::service) fn is_route(method: &Method, path: &str) -> bool {
         || (*method == Method::POST && matches!(path, ENTER | EXIT))
 }
 
-pub(in crate::service) fn routes() -> Router {
-    Router::new()
-        .route(PATH, get(status))
-        .route(ENTER, post(transition).layer(Extension(Action::Enter)))
-        .route(EXIT, post(transition).layer(Extension(Action::Exit)))
+pub(in crate::service) fn routes() -> agent_plugin_http::HostRoutes {
+    agent_plugin_http::HostRoutes::new()
+        .route(PATH, agent_plugin_http::HostMethod::get(status))
+        .route(
+            ENTER,
+            agent_plugin_http::HostMethod::post(transition).layer(Extension(Action::Enter)),
+        )
+        .route(
+            EXIT,
+            agent_plugin_http::HostMethod::post(transition).layer(Extension(Action::Exit)),
+        )
         .layer(DefaultBodyLimit::max(2048))
 }
 
@@ -62,27 +69,28 @@ async fn transition(
     let Some(Extension(control)) = control else {
         return failure(Failure::Unavailable);
     };
-    let valid_identity = |value: &str| {
-        !value.trim().is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+    let digest = match classify(
+        &command.request_id,
+        &command.idempotency_key,
+        command.confirmation_token.as_deref(),
+    ) {
+        Err(CommandRejection::InvalidIdentity) => {
+            return crate::validation_response("invalid maintenance command identity", None);
+        }
+        Err(CommandRejection::InvalidToken) => return failure(Failure::Conflict),
+        Ok(CommandIntent::Confirm { digest }) => digest,
+        Ok(CommandIntent::Preview) => {
+            return match control.preview(action, command).await {
+                Ok((token, expires)) => respond(
+                    StatusCode::ACCEPTED,
+                    json!({
+                        "state": "confirmation_required", "confirmation_token": token, "expires_in_seconds": expires,
+                    }),
+                ),
+                Err(error) => failure(error),
+            };
+        }
     };
-    if !valid_identity(&command.request_id) || !valid_identity(&command.idempotency_key) {
-        return crate::validation_response("invalid maintenance command identity", None);
-    }
-    let Some(token) = &command.confirmation_token else {
-        return match control.preview(action, command).await {
-            Ok((token, expires)) => respond(
-                StatusCode::ACCEPTED,
-                json!({
-                    "state": "confirmation_required", "confirmation_token": token, "expires_in_seconds": expires,
-                }),
-            ),
-            Err(error) => failure(error),
-        };
-    };
-    if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return failure(Failure::Conflict);
-    }
-    let digest = hex::encode(Sha256::digest(token));
     let Some(permit) = access.admit_emergency_write() else {
         return failure(Failure::Unavailable);
     };

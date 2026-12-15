@@ -28,7 +28,8 @@ use providers::Providers;
 
 const TARGET: &str = "codeagent_observability";
 pub(crate) const LOCAL_SECURITY_TARGET: &str = "codeagent_security";
-pub(crate) const LOCAL_WORKER_DEPENDENCY_TARGET: &str = "codeagent_worker_dependencies";
+pub(crate) const LOCAL_EXTENSION_SIDECAR_TARGET: &str = "codeagent_extension_sidecar";
+pub(crate) use codeagent_plugin_runtime_diagnostics::worker_dependencies::LOCAL_WORKER_DEPENDENCY_TARGET;
 pub(crate) const LOCAL_WASI_DEPENDENCY_TARGET: &str = "codeagent_wasi_dependencies";
 static HTTP: OnceLock<HttpMetrics> = OnceLock::new();
 
@@ -203,11 +204,17 @@ fn is_local_diagnostic(metadata: &tracing::Metadata<'_>) -> bool {
         metadata.target(),
         TARGET
             | LOCAL_SECURITY_TARGET
+            | LOCAL_EXTENSION_SIDECAR_TARGET
             | LOCAL_WORKER_DEPENDENCY_TARGET
             | LOCAL_WASI_DEPENDENCY_TARGET
             | codeagent_plugin_cac_llm::HTTPS_MODEL_REQUEST_TARGET
+            | codeagent_plugin_permission::LOG_TARGET
+            | codeagent_plugin_permission_approval::LOG_TARGET
+            | codeagent_plugin_workspace_management::LOG_TARGET
+            | codeagent_plugin_sandbox_isolation::LOG_TARGET
             | codeagent_plugin_session_management::codeagent::context_attachments::LOG_TARGET
             | codeagent_plugin_session_management::codeagent::model_service::WINDOW_LOG_TARGET
+            | codeagent_plugin_execution_plans::LOG_TARGET
     )
 }
 

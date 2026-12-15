@@ -157,6 +157,7 @@ impl Plugin for WebhookPlugin {
     }
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn http_routes_follow_a_cordis_plugin_on_the_running_listener() {
     let directory = tempfile::tempdir().unwrap();

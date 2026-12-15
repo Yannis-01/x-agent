@@ -50,10 +50,12 @@ impl<G: KernelTextGateway> NativeDispatch<G> {
     pub(crate) async fn run(
         &self,
         state: ServerState,
+        maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
         shutdown: watch::Receiver<bool>,
     ) -> io::Result<()> {
         supervise(
             state,
+            maintenance_dispatch.as_ref(),
             self.settings,
             self.checkpoint_key.as_ref(),
             shutdown,
@@ -109,7 +111,7 @@ impl<G: KernelTextGateway> DispatchRuntime for NativeDispatch<G> {
             .text_provider_identity()
             .map(|identity| TextObservation::new(store.clone(), identity));
         let provider = provider_for_turn(selected.model_ref(), Arc::new(selected.clone()));
-        let runtime = BoundTurnRuntime(&provider);
+        let runtime = BoundTurnRuntime::new(&provider, state);
         let mut runner = state
             .turn_runner(&selected, &self.gateway)?
             .with_model_runtime(&runtime);

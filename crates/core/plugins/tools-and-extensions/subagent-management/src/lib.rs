@@ -12,11 +12,13 @@ mod builtin;
 mod catalog;
 mod definition;
 mod edit;
+mod http;
 mod plugin;
 mod reload;
 
 pub use builtin::{BuiltinAgentProvider, BuiltinConfig};
 pub use catalog::{AgentCatalog, FileSystemAgentProvider, SubagentConfig};
+pub use http::HTTP_ROUTES;
 pub use plugin::SubagentManagementPlugin;
 
 mod descriptor;

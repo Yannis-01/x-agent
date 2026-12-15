@@ -1,6 +1,7 @@
 use super::*;
 use crate::support::{
-    InMemoryBackend, RecordingEventSink, meta_service, stored_cwd, test_config, transcript_service,
+    InMemoryBackend, RecordingEventSink, meta_service, stored_cwd, test_config,
+    transcript_service_with_pending,
 };
 use context_management_contracts::session::session::SessionApi;
 
@@ -15,7 +16,7 @@ struct Harness {
 fn harness() -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let backend = InMemoryBackend::new();
-    let transcript = transcript_service(&backend);
+    let (transcript, pending) = transcript_service_with_pending(&backend);
     let (meta, _) = meta_service();
     let sink = RecordingEventSink {
         events: Arc::default(),
@@ -26,6 +27,7 @@ fn harness() -> Harness {
         meta,
         Arc::new(sink.clone()),
         test_config(dir.path()),
+        pending,
     );
     Harness {
         _dir: dir,
@@ -284,7 +286,7 @@ async fn a_workspace_with_only_an_id_reports_the_pending_workspace_table() {
         created_at_ms: 0,
         permission_mode: PermissionMode::Default,
         disable_persistence: true,
-        init_uuid: None,
+        parent_type: None,
         disposed: false,
         write_lock: Arc::default(),
     });

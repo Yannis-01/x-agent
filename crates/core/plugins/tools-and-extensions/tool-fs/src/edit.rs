@@ -143,7 +143,7 @@ fn denied() -> ToolBodyOutput {
 }
 pub(crate) fn definition(
     options: Arc<WriteOptions>,
-    fs: Arc<FileSystemService>,
+    fs: crate::file_workflow::FileAccess,
     kia: Arc<dyn KiaFileInterceptor>,
     owner: GenerationCancellation,
     capabilities: Vec<ToolCapability>,
@@ -190,13 +190,14 @@ pub(crate) fn definition(
 
 async fn execute(
     options: &WriteOptions,
-    fs: &FileSystemService,
+    access: &crate::file_workflow::FileAccess,
     kia: &Arc<dyn KiaFileInterceptor>,
     owner: GenerationCancellation,
     execution: ToolExecution,
 ) -> Result<ToolBodyOutput, ToolRuntimeError> {
     let input = parse(execution.prepared().effective_arguments())?;
     let path = Path::new(&input.file_path);
+    let fs = &access.storage;
     let request = execution.prepared().context().request();
     let control = FileControl::new(
         ToolCallOrigin::from_context(request),
@@ -220,7 +221,7 @@ async fn execute(
         return Ok(denied());
     }
     let reported_path = target.display_path().to_string_lossy().into_owned();
-    let guard = match control.run(fs.stat(&target, control.signal())).await? {
+    let guard = match control.run(access.expected(&target, &control)).await? {
         Ok(Some(stat)) => FsMutationGuard::IfVersion(stat.version),
         Ok(None) => return known("File does not exist; Edit requires an existing file"),
         Err(error) => return fs_error(error),
@@ -240,6 +241,12 @@ async fn execute(
     // Edit only replaces content of an existing file, so the operation is
     // always a change. The file is already committed; a report the Runtime
     // cannot accept must not fail a call the model would then retry.
+    access.observe(
+        &control,
+        &target,
+        outcome.version.clone(),
+        Some(&outcome.after),
+    );
     let _ = execution.report_file_edit(ToolFileEdit::Changed {
         path: reported_path,
     });

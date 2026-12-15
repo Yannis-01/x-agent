@@ -4,7 +4,9 @@ use super::{LoopContext, LoopEngine, LoopPhaseHook, LoopPhaseWaterfall, LoopStag
 use agent_runtime_contracts::execution_and_scheduling::{
     LoopErrorReason, Phase, PhaseRecord, PhaseResult, SkipReason,
 };
+use cordis_plugin_sdk::Event as _;
 use futures_util::future::BoxFuture;
+use std::time::Instant;
 
 /// 一个阶段的业务调用结果：成功，或携带错误原因和说明的失败。
 type HandlerResult = Result<(), (LoopErrorReason, String)>;
@@ -52,13 +54,13 @@ impl LoopEngine {
         tracing::debug!(
             target: super::LOG_TARGET,
             phase = ?Phase::ToolExecution,
-            turn_id = %ctx.current_turn.summary.turn_id,
+            turn_id = %ctx.turn().summary.turn_id,
             "phase_started"
         );
         tracing::debug!(
             target: super::LOG_TARGET,
             phase = ?Phase::ToolExecution,
-            turn_id = %ctx.current_turn.summary.turn_id,
+            turn_id = %ctx.turn().summary.turn_id,
             result = ?Some(PhaseResult::NotExecuted),
             skipped = ?skipped.as_ref(),
             "phase_finished"
@@ -76,14 +78,14 @@ impl LoopEngine {
         tracing::debug!(
             target: super::LOG_TARGET,
             phase = ?phase,
-            turn_id = %ctx.current_turn.summary.turn_id,
+            turn_id = %ctx.turn().summary.turn_id,
             "phase_started"
         );
         if let Some(skipped) = self.skip_reason(ctx) {
             tracing::debug!(
                 target: super::LOG_TARGET,
                 phase = ?phase,
-                turn_id = %ctx.current_turn.summary.turn_id,
+                turn_id = %ctx.turn().summary.turn_id,
                 result = ?Some(PhaseResult::NotExecuted),
                 skipped = ?Some(&skipped),
                 "phase_finished"
@@ -122,13 +124,45 @@ impl LoopEngine {
         tracing::debug!(
             target: super::LOG_TARGET,
             phase = ?phase,
-            turn_id = %ctx.current_turn.summary.turn_id,
+            turn_id = %ctx.turn().summary.turn_id,
             result = ?Some(result),
             skipped = ?skipped.as_ref(),
             "phase_finished"
         );
         self.record_phase(ctx, phase, result, skipped);
+        if phase == Phase::ModelRequest {
+            // 请求提交后只留下摘要：记录这次逻辑请求的标识，便于关联模型服务的调用记录。
+            if let Some(request_id) = ctx.turn().llm.request.request_id() {
+                tracing::debug!(
+                    target: super::LOG_TARGET,
+                    turn_id = %ctx.turn().summary.turn_id,
+                    request_id = %request_id,
+                    "model_request_submitted"
+                );
+            }
+        }
 
+        if !ctx.internal.handed_off {
+            self.complete_phase(ctx, phase, result).await;
+        }
+    }
+
+    pub(super) async fn resume_tool_execution(&self, ctx: &mut LoopContext) {
+        let phase = Phase::ToolExecution;
+        let result = match self.tool_execution(ctx).await {
+            Ok(()) => PhaseResult::Completed,
+            Err((reason, detail)) => {
+                ctx.record_error(phase.into(), reason, detail);
+                PhaseResult::Failed
+            }
+        };
+        if !ctx.internal.handed_off {
+            self.record_phase(ctx, phase, result, None);
+            self.complete_phase(ctx, phase, result).await;
+        }
+    }
+
+    async fn complete_phase(&self, ctx: &mut LoopContext, phase: Phase, result: PhaseResult) {
         for ext in &self.extensions {
             if let Err(error) = ext.after(phase, result, ctx).await {
                 ctx.record_error(phase.into(), LoopErrorReason::AfterHook, error);
@@ -146,7 +180,7 @@ impl LoopEngine {
         result: PhaseResult,
         skipped: Option<SkipReason>,
     ) {
-        ctx.current_turn.summary.phases.push(PhaseRecord {
+        ctx.turn_mut().summary.phases.push(PhaseRecord {
             phase,
             result,
             skipped,
@@ -177,7 +211,7 @@ impl LoopEngine {
     ///
     /// 已经停止时按停止状态说明原因；本轮已有错误时说明是前面的错误导致的。
     fn skip_reason(&self, ctx: &LoopContext) -> Option<SkipReason> {
-        let state = ctx.stop.lock().unwrap();
+        let state = ctx.control.stop.lock().unwrap();
         if state.interrupted() {
             return Some(SkipReason::Cancelled);
         }
@@ -200,29 +234,43 @@ impl LoopEngine {
         let args = LoopPhaseHook {
             session_id: ctx.input.session_id.clone(),
             run_id: ctx.run_id().clone(),
-            turn_id: ctx.current_turn.summary.turn_id.clone(),
+            turn_id: ctx.turn().summary.turn_id.clone(),
             phase,
             result,
-            payload: ctx.payload.clone(),
+            payload: ctx.phase_payload(),
         };
+        let started = Instant::now();
+        tracing::debug!(
+            target: super::LOG_TARGET,
+            waterfall = LoopPhaseWaterfall::NAME,
+            run_id = %ctx.run_id(),
+            turn_id = %ctx.turn().summary.turn_id,
+            phase = ?phase,
+            stage = if result.is_some() { "after" } else { "before" },
+            "loop_waterfall_started"
+        );
         let payload = plugin_ctx
             .waterfall::<LoopPhaseWaterfall, _, _>(args, |args| async move { Ok(args.payload) })
             .await
             .map_err(|error| error.to_string())?;
+        tracing::debug!(
+            target: super::LOG_TARGET,
+            waterfall = LoopPhaseWaterfall::NAME,
+            run_id = %ctx.run_id(),
+            turn_id = %ctx.turn().summary.turn_id,
+            phase = ?phase,
+            stage = if result.is_some() { "after" } else { "before" },
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "loop_waterfall_completed"
+        );
         ctx.adopt_payload(payload);
         Ok(())
     }
 
     fn emit_phase_result(&self, ctx: &LoopContext) {
-        let record = ctx
-            .current_turn
-            .summary
-            .phases
-            .last()
-            .expect("phase result was recorded");
-        let error = ctx
-            .current_turn
-            .summary
+        let summary = &ctx.turn().summary;
+        let record = summary.phases.last().expect("phase result was recorded");
+        let error = summary
             .errors
             .iter()
             .find(|error| error.phase == record.phase.into())
@@ -236,8 +284,8 @@ impl LoopEngine {
                 error,
                 tool_call_count: (record.phase == Phase::ModelRequest
                     && record.result == PhaseResult::Completed
-                    && ctx.current_turn.summary.model_submitted)
-                    .then_some(ctx.current_turn.tool_calls.len()),
+                    && summary.model_submitted)
+                    .then_some(ctx.turn().tools.calls.len()),
             },
         );
     }

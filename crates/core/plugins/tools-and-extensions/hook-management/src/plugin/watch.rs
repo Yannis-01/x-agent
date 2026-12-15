@@ -4,7 +4,6 @@ use crate::hooks::HooksHandle;
 use context_management_contracts::session::service::{SessionClosedEvent, SessionService};
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ServiceRef};
 use core_contracts::CancellationToken;
-use fs_contracts::services::file_system::FileSystemService;
 use fs_contracts::{FsTarget, FsTargetKey, FsWatchCallback};
 use hook_management_contracts::ExecuteCodeAgentHookRequest;
 use serde_json::json;
@@ -16,22 +15,24 @@ use std::time::Duration;
 struct Entry {
     _handle: fs_contracts::FsWatchHandle,
     token: CancellationToken,
+    /// Last observed existence, used to distinguish add/change/unlink.
+    existed: bool,
 }
 
 /// 按 (session, path) 管理订阅；失效回调跑 FileChanged hook。
 pub(super) struct WatchRegistry {
-    fs: Option<ServiceRef<FileSystemService>>,
+    ctx: PluginRunContext,
     entries: Mutex<HashMap<(String, PathBuf), Entry>>,
     tx: tokio::sync::mpsc::UnboundedSender<(String, PathBuf)>,
 }
 
 impl WatchRegistry {
     pub(super) fn new(
-        fs: Option<ServiceRef<FileSystemService>>,
+        ctx: PluginRunContext,
         tx: tokio::sync::mpsc::UnboundedSender<(String, PathBuf)>,
     ) -> Self {
         Self {
-            fs,
+            ctx,
             entries: Mutex::new(HashMap::new()),
             tx,
         }
@@ -39,7 +40,12 @@ impl WatchRegistry {
 
     /// 同步某会话的订阅集合：新增路径订阅、移除路径关闭。
     pub(super) async fn sync(self: &Arc<Self>, session: &str, paths: &[String]) {
-        let Some(fs) = self.fs.clone() else {
+        // fs 服务可能晚于本插件挂载，按次惰性解析，避免 apply 时快照为 None 导致永久 no-op。
+        let Some(fs) = self
+            .ctx
+            .get::<fs_contracts::services::file_system::FileSystemService>()
+            .ok()
+        else {
             return;
         };
         let wanted: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
@@ -87,6 +93,7 @@ impl WatchRegistry {
                     Entry {
                         _handle: handle,
                         token,
+                        existed: path.exists(),
                     },
                 );
             }
@@ -97,6 +104,23 @@ impl WatchRegistry {
         if let Some(entry) = self.entries.lock().unwrap().remove(key) {
             entry.token.cancel();
         }
+    }
+
+    /// Convert the watcher's existence-free callback into Claude's event kind.
+    pub(super) fn observed_event(&self, session: &str, path: &std::path::Path) -> &'static str {
+        let exists = path.exists();
+        let previous = {
+            let mut entries = self.entries.lock().unwrap();
+            match entries.get_mut(&(session.to_owned(), path.to_path_buf())) {
+                Some(entry) => {
+                    let previous = entry.existed;
+                    entry.existed = exists;
+                    previous
+                }
+                None => exists,
+            }
+        };
+        classify_file_event(previous, exists)
     }
 
     /// 会话结束关闭其全部订阅。
@@ -115,17 +139,24 @@ impl WatchRegistry {
     }
 }
 
+fn classify_file_event(previous_existed: bool, exists: bool) -> &'static str {
+    match (previous_existed, exists) {
+        (false, true) => "add",
+        (_, false) => "unlink",
+        _ => "change",
+    }
+}
+
 pub(super) fn register(
     ctx: &PluginRunContext,
     engine: &HooksHandle,
-    sessions: Option<ServiceRef<SessionService>>,
+    _sessions: Option<ServiceRef<SessionService>>,
     registry: Arc<WatchRegistry>,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<(String, PathBuf)>,
 ) -> std::io::Result<()> {
     // 失效回调经 channel 交给独立 current-thread worker：call_async 的 future 非 Send，
     // 不能进 tokio::spawn；worker 内 block_on 不要求 Send。
     let worker_engine = engine.clone();
-    let worker_sessions = sessions;
     let worker_registry = Arc::clone(&registry);
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -134,12 +165,17 @@ pub(super) fn register(
             .expect("watch worker runtime");
         runtime.block_on(async move {
             while let Some((session, path)) = rx.recv().await {
-                let event = if path.exists() { "change" } else { "unlink" };
+                let event = worker_registry.observed_event(&session, &path);
+                // hook 配置按会话 cwd 解析；被改文件路径只作为入参 file_path。
+                let cwd = worker_engine
+                    .0
+                    .session_cwd(&session)
+                    .unwrap_or_else(|| path.parent().unwrap_or(&path).to_path_buf());
                 let request = ExecuteCodeAgentHookRequest {
                     invocation_id: None,
                     recheck: None,
                     hook_name: "FileChanged".into(),
-                    cwd: path.clone(),
+                    cwd: cwd.clone(),
                     session_id: session.clone(),
                     input: json!({ "file_path": path, "event": event }),
                     managed: false,
@@ -147,23 +183,30 @@ pub(super) fn register(
                     budget: Duration::from_secs(10),
                     non_interactive: true,
                 };
-                let batch = super::event_result(&worker_engine, request).await;
-                super::tool_runtime::emit_context_reminder(
-                    worker_sessions.as_ref(),
+                let batch = super::event_result(&worker_engine, request.clone()).await;
+                if worker_engine
+                    .0
+                    .deliver_notification(&request, batch.clone())
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("hook.notification_delivery_failed");
+                }
+                worker_engine.0.hook_contexts.record(
                     &session,
                     "FileChanged",
                     &batch.additional_contexts,
-                )
-                .await;
+                );
                 let paths: Vec<String> = batch
                     .results
                     .iter()
                     .filter_map(|r| r.effects.watch_paths.clone())
                     .flatten()
                     .collect();
-                if !paths.is_empty() {
-                    worker_registry.sync(&session, &paths).await;
-                }
+                // watch 集合 = 静态 matcher 路径 + 动态 watchPaths；始终同步以保留静态路径。
+                let mut wanted = worker_engine.0.file_changed_static_paths(&session, &cwd);
+                wanted.extend(paths);
+                worker_registry.sync(&session, &wanted).await;
             }
         });
     });
@@ -178,3 +221,7 @@ pub(super) fn register(
         .map_err(std::io::Error::other)?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/plugin/watch.rs"]
+mod tests;

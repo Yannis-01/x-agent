@@ -25,6 +25,9 @@ workspace = true
 [dependencies.agent-runtime-contracts]
 workspace = true
 
+[dependencies.session-controller-contracts]
+workspace = true
+
 [dependencies.core-contracts]
 workspace = true
 
@@ -50,7 +53,7 @@ workspace = true
 
 [dependencies.tokio]
 version = "1"
-features = ["rt", "sync"]
+features = ["net", "rt", "sync"]
 
 [dev-dependencies.tokio]
 version = "1"

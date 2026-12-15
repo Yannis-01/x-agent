@@ -1,21 +1,29 @@
-//! HTTP 和会话 WebSocket 共用同一 Turn 接纳协调器及中立存储命令。
+//! Turn 接纳的 HTTP 适配与宿主协调。
+//!
+//! 中立接纳计划已归入会话管理插件的 `turn_storage::admission_plan`。这里保留
+//! 组合根私有的部分：请求认证与传输映射、模型选择与 Provider 身份解析、凭据
+//! 作用域读取，以及经模型目录固定 Provider 后提交事务。
+//!
+//! 进一步迁移需要契约化一个接纳编排端口：接收已认证的提交、会话与分支，由
+//! 所属插件完成模型选择、Provider 固定和接纳提交；当前这些能力分散在
+//! `ServerState` 的模型目录、模型选择器与凭据状态中。
 
 use crate::mock_runtime::application::{AppError, TurnSnapshot, TurnTransition};
 use crate::{
     ErrorResponse, RequestIdentity, ServerState, SubmitTurnRequest, TurnResponse,
-    app_error_response, validation_response, write_json::WriteJson,
+    app_error_response, validation_response,
 };
 use agent_runtime_contracts::{
-    AdmissionModel, AdmissionPromotion, AdmissionProvider, AdmissionVersion, TurnAdmissionError,
-    TurnAdmissionPlan, TurnAdmissionReceipt, TurnAdmissionRequest, TurnAdmissionScope,
-    TurnAdmissionWrite,
+    AdmissionModel, AdmissionVersion, TurnAdmissionError, TurnAdmissionReceipt,
+    TurnAdmissionRequest, TurnAdmissionScope, TurnAdmissionWrite,
 };
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use codeagent_plugin_session_management::turn_storage::{admission_plan, admission_version};
 use core_contracts::{
     IdempotencyKey, KernelModelProvider, ModelRef, ModelRouteScope, RequestId, SessionId,
     SubmitTurn,
@@ -25,24 +33,6 @@ use model_access_contracts::{ModelSelectionBackend, ModelSelectionError};
 mod backend;
 pub(crate) use backend::{TurnAdmissionPlugin, TurnAdmissionService};
 
-pub(crate) async fn submit_turn(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-    WriteJson(input): WriteJson<SubmitTurnRequest>,
-) -> Response {
-    let Some(identity) = state.identify(&headers, crate::device_credentials::TokenScope::Write)
-    else {
-        return problem(
-            StatusCode::UNAUTHORIZED,
-            "permission_denied",
-            "Bearer token required",
-            false,
-            None,
-        );
-    };
-    execute_submit(&state, &identity, session_id, input)
-}
 
 pub(crate) fn execute_submit(
     state: &ServerState,
@@ -51,8 +41,8 @@ pub(crate) fn execute_submit(
     input: SubmitTurnRequest,
 ) -> Response {
     let request_id = input.request_id.clone();
-    let backend = state.turn_admission();
-    if let Some(backend) = backend
+    let backend = state.resolve_turn_admission();
+    if let Some(backend) = backend.as_deref()
         && let Err(error) = backend.check_admission_health()
     {
         return store_problem(error, &request_id);
@@ -88,7 +78,7 @@ pub(crate) fn execute_submit(
     let Ok(mut app) = state.lock_app() else {
         return store_problem(TurnAdmissionError::Unavailable(None), &request_id);
     };
-    if let Some(backend) = backend {
+    if let Some(backend) = backend.as_deref() {
         match backend.inspect_admission(TurnAdmissionRequest {
             scope,
             branch_id,
@@ -122,13 +112,13 @@ pub(crate) fn execute_submit(
             model.as_ref(),
         )
     }) {
-        Ok(snapshot) => accepted(snapshot.turn_id.to_string(), version(&snapshot)),
+        Ok(snapshot) => accepted(snapshot.turn_id.to_string(), admission_version(&snapshot)),
         Err(AdmissionError::Replayed(receipt)) => accepted(receipt.turn_id, receipt.version),
         Err(
             AdmissionError::Application(AppError::QueueFull)
             | AdmissionError::Store(TurnAdmissionError::QueueFull),
         ) => {
-            let capacity = backend.map_or(app.queue_limit(), |backend| {
+            let capacity = backend.as_deref().map_or(app.queue_limit(), |backend| {
                 backend.queue_capacity().min(app.queue_limit())
             });
             let mut error = ErrorResponse::new("queue_full", "session queue is full", true)
@@ -178,14 +168,18 @@ fn resolve_model(
     let session_id = submission.session_id.as_str();
     let route_scope = crate::model_scope::load_session_model_scope(state, session_id, scope)
         .map_err(admission_model_error)?;
-    let choice = codeagent_plugin_model_selection::choose_for_turn(
+    let choice = if let Some(requested) = submission.model.as_ref() {
+        codeagent_plugin_model_selection::choose_for_turn(None, session_id, scope, Some(requested))
+    } else {
         state
             .model_selector()
-            .map(|selector| selector as &dyn ModelSelectionBackend),
-        session_id,
-        scope,
-        submission.model.as_ref(),
-    )
+            .ok_or(ModelSelectionError::Unavailable)
+            .and_then(|selector| {
+                selector
+                    .call(|selector, _| selector.current(session_id, scope))
+                    .map_err(|_| ModelSelectionError::Unavailable)?
+            })
+    }
     .map_err(admission_model_error)?;
     let selected = choice.model;
     let identity =
@@ -193,10 +187,12 @@ fn resolve_model(
             .and_then(|provider| provider.approval_provider_identity())
             .ok_or(TurnAdmissionError::Conflict)?;
     let model_name = state
-        .model_provider_management
-        .as_ref()
-        .map(|management| management.model_display_name_for(route_scope.as_ref(), &selected))
-        .transpose()
+        .model_provider_settings()
+        .and_then(|settings| {
+            settings
+                .map(|settings| settings.model_display_name(route_scope.as_ref(), &selected))
+                .transpose()
+        })
         .map_err(|error| TurnAdmissionError::Unavailable(Some(Box::new(error))))?
         .flatten();
     Ok(Some(ResolvedAdmission {
@@ -232,32 +228,21 @@ fn commit(
             .as_ref()
             .and_then(|select| select()),
     };
-    let provider = identity.as_ref().map(|identity| AdmissionProvider {
-        plugin_id: identity.plugin_id.as_ref(),
-        plugin_version: identity.plugin_version.as_ref(),
-        config_digest: identity.config_digest,
-    });
-    let plan = TurnAdmissionPlan {
+    let plan = admission_plan(
         request,
-        turn_id: turn.turn_id.as_str(),
-        version: version(turn),
-        promotion: promotion.map(|transition| AdmissionPromotion {
-            turn_id: transition.before.turn_id.as_str(),
-            session_id: transition.before.session_id.as_str(),
-            before: version(&transition.before),
-            after: version(&transition.after),
-        }),
-        model_credential_scope: state
-            .model_credentials
-            .as_ref()
-            .map(|credentials| credentials.scope()),
-        provider,
-        model: model.map(|model| AdmissionModel {
+        turn,
+        promotion,
+        identity.as_ref(),
+        model.map(|model| AdmissionModel {
             selected: &model.selected,
             expected: model.expected.as_ref(),
             expected_revision: model.expected_revision,
         }),
-    };
+        state
+            .model_credentials
+            .as_ref()
+            .map(|credentials| credentials.scope()),
+    );
     let write = match model {
         Some(model) => state
             .model_catalog()
@@ -282,13 +267,6 @@ fn commit(
         }
         // 不将本次新生成的内存计划应用到原请求已经持久化的队列。
         TurnAdmissionWrite::Replayed(receipt) => Err(AdmissionError::Replayed(receipt)),
-    }
-}
-
-fn version(turn: &TurnSnapshot) -> AdmissionVersion {
-    AdmissionVersion {
-        state: turn.state,
-        version: turn.state_version,
     }
 }
 
@@ -376,3 +354,7 @@ fn problem(
     }
     (status, Json(response)).into_response()
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/turns/admission/tests.rs"]
+mod tests;

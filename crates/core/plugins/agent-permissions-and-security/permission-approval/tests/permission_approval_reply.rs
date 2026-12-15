@@ -545,3 +545,167 @@ async fn sdv_approval_timeout_from_settings() {
     );
     owner.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn pending_transition_owns_transfer_reply_expiry_and_cancel() {
+    use core_runtime_services::recovery::{ApprovalBridge, ApprovalStatus, with_approval_bridge};
+    let rt = runtime();
+    let (owner, clock, m) = mount_with(&rt.context(), ApprovalLimits::default(), None, false).await;
+    for action in [
+        "transfer",
+        "allow",
+        "reject",
+        "cancel",
+        "expiry",
+        "abort",
+        "not-journaled",
+    ] {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let output = recorded.clone();
+        let bridge = ApprovalBridge::new(None, move |proof| {
+            output.lock().unwrap().push(proof.clone());
+            if proof.is_some() {
+                if action == "not-journaled" {
+                    ApprovalStatus::Invalid
+                } else {
+                    ApprovalStatus::Pending
+                }
+            } else if action == "transfer" {
+                ApprovalStatus::Transferred
+            } else {
+                ApprovalStatus::Resolved
+            }
+        });
+        let proof = json!({"session":"s", "workspace":"w", "subject":"alice", "id":action});
+        assert!(bridge.bind_ask(
+            proof.clone(),
+            std::time::Instant::now() + Duration::from_secs(30)
+        ));
+        let mut pending = request(action);
+        pending.correlation.category = "tool.execute".into();
+        pending.timeout = Some(Duration::from_secs(2));
+        let receipt = with_approval_bridge(Some(bridge.clone()), m.create_permission_ask(pending))
+            .await
+            .unwrap();
+        let id = receipt.request.id;
+        let original = recorded.lock().unwrap()[0].clone().unwrap();
+        assert_eq!(original["tool"], proof);
+        assert_eq!(original["approval_id"], id);
+        assert_eq!(original["expires_ms"], receipt.request.deadline_at);
+        assert!(!bridge.admitted());
+        match action {
+            "abort" => {
+                assert!(bridge.disarm());
+                let reply = m
+                    .reply_permission_approval(reply(&id, "after-cancel", ReplyChoice::Once))
+                    .await;
+                assert!(matches!(
+                    reply,
+                    Err(ApprovalError::AlreadyFinalized(AskState::Cancelled))
+                ));
+                assert!(bridge.status() == ApprovalStatus::Resolved);
+                assert!(!bridge.admitted());
+            }
+            "transfer" => {
+                let reply = m
+                    .reply_permission_approval(reply(&id, "late", ReplyChoice::Once))
+                    .await;
+                assert!(matches!(
+                    reply,
+                    Err(ApprovalError::AlreadyFinalized(AskState::Cancelled))
+                ));
+                assert!(bridge.status() == ApprovalStatus::Transferred);
+                assert_eq!(
+                    m.wait_permission_approval(id).await.unwrap().state,
+                    AskState::Cancelled
+                );
+            }
+            "expiry" => {
+                clock.advance(2_001);
+                assert_eq!(state(&m, &id).await.state, AskState::Expired);
+            }
+            "cancel" => {
+                m.cancel_scope_permission_asks(receipt.request.scope)
+                    .await
+                    .unwrap();
+                assert_eq!(state(&m, &id).await.state, AskState::Cancelled);
+            }
+            _ => {
+                let choice = if action == "reject" {
+                    ReplyChoice::Reject
+                } else {
+                    ReplyChoice::Once
+                };
+                let result = m
+                    .reply_permission_approval(reply(&id, "ok", choice))
+                    .await
+                    .unwrap();
+                assert!(result.applied);
+                assert_eq!(
+                    result.request.state,
+                    if action == "reject" {
+                        AskState::Rejected
+                    } else {
+                        AskState::Approved
+                    }
+                );
+            }
+        }
+        assert_eq!(bridge.admitted(), action == "allow");
+        assert_eq!(
+            recorded.lock().unwrap().len(),
+            if action == "not-journaled" { 1 } else { 2 }
+        );
+    }
+    owner.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn restored_pending_requires_matching_live_context_and_new_atomic_receipt() {
+    use core_runtime_services::recovery::{ApprovalBridge, ApprovalStatus, with_approval_bridge};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    let rt = runtime();
+    let (owner, _, m) = mount_with(&rt.context(), ApprovalLimits::default(), None, false).await;
+    let wall = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    for action in ["mismatch", "expired", "store_error", "approved"] {
+        let proof = json!({"session":"s", "workspace":"w", "subject":"alice", "id":action});
+        let saved = json!({"tool":proof, "approval_id":"previous", "expires_ms": if action == "expired" { wall - 1 } else { wall + 5000 }});
+        let bridge = ApprovalBridge::new(Some(saved), move |proof| match proof {
+            Some(_) if action == "store_error" => ApprovalStatus::Invalid,
+            Some(_) => ApprovalStatus::Pending,
+            None => ApprovalStatus::Resolved,
+        });
+        if action == "mismatch" {
+            assert!(!bridge.bind_ask(
+                json!({"id":"altered"}),
+                Instant::now() + Duration::from_secs(60)
+            ));
+            assert!(bridge.status() == ApprovalStatus::Invalid);
+            continue;
+        }
+        assert!(bridge.bind_ask(proof, Instant::now() + Duration::from_secs(60)));
+        let mut ask = request(action);
+        ask.correlation.category = "tool.execute".into();
+        let result = with_approval_bridge(Some(bridge.clone()), m.create_permission_ask(ask)).await;
+        assert!(!bridge.admitted());
+        if action == "approved" {
+            let receipt = result.unwrap();
+            assert!(receipt.created && receipt.request.id != "previous");
+            assert!(receipt.request.deadline_at - receipt.request.created_at <= 5000);
+            m.reply_permission_approval(reply(&receipt.request.id, "fresh", ReplyChoice::Once))
+                .await
+                .unwrap();
+            assert!(bridge.admitted());
+        } else {
+            assert!(result.is_err());
+        }
+        assert_eq!(
+            m.count_pending_permission_asks("s".into()).await.unwrap(),
+            0
+        );
+    }
+    owner.dispose().await.unwrap();
+}

@@ -6,7 +6,8 @@ use crate::SessionId;
 ///
 /// `input_usage` / `output_usage` / `cache_usage` 取自最近一次模型回复的 API usage；
 /// `cache_usage` 是缓存写入与缓存命中之和。`estimate_total_usage` 是包含本轮新增消息的
-/// 上下文总量估算：没有可用模型时退回最近一次 API usage 的合计。
+/// 上下文总量估算：没有可用模型时退回最近一次 API usage 的合计。`context_window` 是该会话
+/// 当前模型声明的窗口上限，与 `/context` 报告的口径一致；解析不到窗口时是 0。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextUsage {
     /// 产生这次用量的会话。
@@ -19,4 +20,6 @@ pub struct ContextUsage {
     pub cache_usage: u64,
     /// 包含本轮新增消息的上下文总量估算。
     pub estimate_total_usage: u64,
+    /// 当前模型的上下文窗口上限；解析不到时为 0，客户端按「窗口未知」处理。
+    pub context_window: u64,
 }

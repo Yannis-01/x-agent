@@ -34,16 +34,44 @@ pub(super) async fn run(access: LocalAccess, request: Request, next: Next) -> Re
     let Some(permit) = access.business_writes.admit_at(epoch) else {
         return write_rejection(writes_paused());
     };
+    let turn = match super::super::execution_recovery::work_items::prepare(
+        &access.state,
+        &mut parts,
+        &bytes,
+    )
+    .await
+    {
+        Ok(turn) => turn,
+        Err(response) => return response,
+    };
+    let managed_write = parts
+        .extensions
+        .remove::<std::sync::Arc<super::super::execution_recovery::work_items::MutationLease>>();
     parts.extensions.insert(access);
     let principal = parts
         .extensions
         .get::<core_runtime_services::http_server::RequestPrincipal>()
         .cloned();
+    let device = match &principal {
+        Some(core_runtime_services::http_server::RequestPrincipal::Device { owner_id }) => parts
+            .headers
+            .get("authorization")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .map(|token| codeagent_plugin_agent_runtime::DeviceAdmission {
+                owner: owner_id.clone(),
+                digest: crate::device_credentials::token_digest(token),
+            }),
+        _ => None,
+    };
     let request = Request::from_parts(parts, Body::from(bytes));
     // 客户端断开后，已接纳的持久写入仍计入排空。
     tokio::spawn(async move {
-        let _permit = permit;
-        core_runtime_services::llm::with_model_route_principal(principal, next.run(request)).await
+        let _permit = (permit, managed_write);
+        let serve =
+            core_runtime_services::llm::with_model_route_principal(principal, next.run(request));
+        let serve = codeagent_plugin_agent_runtime::with_device_admission(device, serve);
+        core_runtime_services::recovery::with_work_item_turn(turn, serve).await
     })
     .await
     .unwrap_or_else(|_| write_rejection(writes_paused()))

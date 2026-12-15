@@ -12,6 +12,7 @@ use configuration_and_feature_flags_contracts::services::{
 use cordis_plugin_sdk::{
     CallbackError, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service,
 };
+use core_runtime_services::http_server::HttpServerService;
 use mcp_contracts::McpService;
 use plugin_management_contracts::{PluginError, PluginManagementService};
 use skill_command_contracts::{CommandCatalogService, SkillCatalogService};
@@ -58,6 +59,7 @@ impl Plugin for PluginManagementPlugin {
             .optional::<CommandCatalogService>()
             .optional::<SubagentCatalogService>()
             .optional::<McpService>()
+            .optional::<HttpServerService>()
     }
 
     async fn apply(
@@ -110,11 +112,16 @@ impl Plugin for PluginManagementPlugin {
                 )
                 .map_err(unavailable)?;
         }
-        context
-            .provide(Arc::new(PluginManagementService::new(SharedPluginCatalog(
-                catalog.clone(),
-            ))))
-            .map_err(unavailable)?;
+        let service = Arc::new(PluginManagementService::new(SharedPluginCatalog(
+            catalog.clone(),
+        )));
+        context.provide(service.clone()).map_err(unavailable)?;
+        // 路由随当前代次登记；HTTP 服务缺席时只发布服务，登记失败则阻止激活。
+        if let Ok(http) = context.service_snapshot::<HttpServerService>() {
+            let registrar = http.registrar_for(&context).map_err(unavailable)?;
+            crate::http::register(&context, &registrar, service.as_ref().clone())
+                .map_err(unavailable)?;
+        }
         // `server.reload`：重新读取安装记录，重新登记已启用插件携带的组件，
         // 并报告结果，见 `reload` 模块。
         crate::reload::mount(&context, Arc::clone(&catalog))?;

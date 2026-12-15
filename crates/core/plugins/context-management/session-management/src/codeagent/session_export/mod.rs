@@ -123,7 +123,8 @@ pub const ENV_EXPORT_SUBAGENTS: &str = "CODEAGENT3_EXPORT_SUBAGENTS";
 
 /// 子代理附录开关：变量存在且值非空、不等于 `"0"`、不等于 `"false"` 时为真；读时生效。
 pub fn subagents_enabled() -> bool {
-    std::env::var(ENV_EXPORT_SUBAGENTS)
+    crate::env_access::ENVIRONMENT
+        .var(ENV_EXPORT_SUBAGENTS)
         .is_ok_and(|value| !value.is_empty() && value != "0" && value != "false")
 }
 

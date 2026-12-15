@@ -1,139 +1,48 @@
-//! 本机短期凭据注销和可信启动器的设备撤销入口。
+//! Adapt the local access checks to the identity plugin's HTTP routes.
 
 use super::{LocalAccess, stop_control::TrustedLauncher};
-use crate::{
-    ErrorResponse, ServerState, device_credentials::CredentialError, write_json::WriteJson,
-};
 use axum::{
-    Extension, Json, Router,
-    extract::{DefaultBodyLimit, Path, State},
-    http::{HeaderMap, StatusCode, header},
-    response::{IntoResponse, Response},
-    routing::post,
+    Extension,
+    extract::Request,
+    middleware::{self, Next},
+    response::Response,
 };
-use serde::Deserialize;
+use codeagent_plugin_identity_and_credentials::{
+    DeviceCredentials,
+    revocation_http::{self, RevocationAccess},
+};
+use tokio::sync::watch;
 
-pub(super) const LOGOUT: &str = "/api/v1/auth/logout";
-pub(super) const REVOKE_DEVICE: &str = "/api/v1/auth/devices/{device_id}/revoke";
+pub(super) use revocation_http::{LOGOUT, REVOKE_DEVICE, forbidden};
 
 #[derive(Clone, Copy)]
 pub(crate) struct CanLogout;
 
-pub(super) fn routes(state: ServerState) -> Router {
-    Router::new()
-        .route(LOGOUT, post(logout))
-        .route(REVOKE_DEVICE, post(revoke_device))
-        .layer(DefaultBodyLimit::max(128))
-        .with_state(state)
+pub(super) fn routes(
+    credentials: Option<DeviceCredentials>,
+    shutdown: watch::Receiver<bool>,
+) -> agent_plugin_http::HostRoutes {
+    revocation_http::routes(credentials, shutdown).route_layer(middleware::from_fn(bind_access))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Logout {}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RevokeDevice {
-    confirm: bool,
-}
-
-async fn logout(
-    State(state): State<ServerState>,
+async fn bind_access(
     Extension(access): Extension<LocalAccess>,
-    headers: HeaderMap,
-    WriteJson(_): WriteJson<Logout>,
+    mut request: Request,
+    next: Next,
 ) -> Response {
-    let Some(credentials) = state.devices else {
-        return unavailable();
-    };
-    let lease = access.instance_lease();
-    let result = tokio::task::spawn_blocking(move || {
-        let _lease = lease;
-        let mut values = headers.get_all(header::AUTHORIZATION).iter();
-        let secret = values
-            .next()
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "));
-        match secret {
-            Some(secret) if values.next().is_none() => credentials.revoke_presented(secret),
-            _ => Ok(false),
-        }
-    })
-    .await;
-    match result {
-        Ok(Ok(true)) => done(),
-        Ok(Ok(false)) => forbidden(),
-        _ => unavailable(),
+    let launcher = request.extensions().get::<TrustedLauncher>().is_some();
+    request.extensions_mut().insert(RevocationAccess {
+        launcher,
+        instance_lease: access.instance_lease(),
+    });
+    if let Some(device) = access.resident_device() {
+        request
+            .extensions_mut()
+            .insert(revocation_http::OnLogout(device.logout.clone()));
     }
+    next.run(request).await
 }
 
-async fn revoke_device(
-    State(state): State<ServerState>,
-    Extension(access): Extension<LocalAccess>,
-    launcher: Option<Extension<TrustedLauncher>>,
-    Path(device_id): Path<String>,
-    WriteJson(command): WriteJson<RevokeDevice>,
-) -> Response {
-    if launcher.is_none() {
-        return forbidden();
-    }
-    if !command.confirm {
-        return failure(
-            StatusCode::BAD_REQUEST,
-            "validation",
-            "device revocation requires confirmation",
-        );
-    }
-    let Some(credentials) = state.devices else {
-        return unavailable();
-    };
-    let lease = access.instance_lease();
-    let result = tokio::task::spawn_blocking(move || {
-        let _lease = lease;
-        credentials.revoke_local_device(&device_id)
-    })
-    .await;
-    match result {
-        // 同一目标重复提交无需辨别不存在和已撤销，撤销审计只记录真实变化。
-        Ok(Ok(_)) => done(),
-        Ok(Err(CredentialError::InvalidDevice)) => failure(
-            StatusCode::BAD_REQUEST,
-            "validation",
-            "device identity is invalid",
-        ),
-        _ => unavailable(),
-    }
-}
-
-fn done() -> Response {
-    (
-        StatusCode::NO_CONTENT,
-        [(header::CACHE_CONTROL, "no-store")],
-    )
-        .into_response()
-}
-
-pub(super) fn forbidden() -> Response {
-    failure(
-        StatusCode::FORBIDDEN,
-        "permission_denied",
-        "credential action is not authorized",
-    )
-}
-
-fn unavailable() -> Response {
-    failure(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "unavailable",
-        "credential revocation is unavailable",
-    )
-}
-
-fn failure(status: StatusCode, code: &str, detail: &str) -> Response {
-    (
-        status,
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(ErrorResponse::new(code, detail, status.is_server_error()).with_status(status)),
-    )
-        .into_response()
-}
+#[cfg(test)]
+#[path = "../../tests/unit/service/credential_revocation/tests.rs"]
+mod tests;

@@ -6,7 +6,7 @@ use std::{
     net::SocketAddr,
 };
 
-pub(super) const USAGE: &str = "codeagent serve [--config-dir <path>] [--host <loopback>] [--port <port>] [--settings <profile.yaml>] [--skip-safe-check] [--token <token>]";
+pub(super) const USAGE: &str = "codeagent serve [--config-dir <path>] [--host <loopback>] [--port <port>] [--inspector <port>] [--settings <profile.yaml>] [--skip-safe-check] [--token <token>]";
 
 /// Parses the arguments of the raw `codeagent serve` entry.
 pub(super) fn options(args: impl Iterator<Item = OsString>) -> io::Result<Option<super::Options>> {
@@ -14,6 +14,7 @@ pub(super) fn options(args: impl Iterator<Item = OsString>) -> io::Result<Option
     let mut data_dir = None;
     let mut host = None;
     let mut port = None;
+    let mut inspector = None;
     let mut settings = None;
     let mut token = None;
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, USAGE);
@@ -28,6 +29,15 @@ pub(super) fn options(args: impl Iterator<Item = OsString>) -> io::Result<Option
             }
             Some("--port") if port.is_none() => {
                 port = Some(args.next().ok_or_else(invalid)?);
+            }
+            Some("--inspector") if inspector.is_none() => {
+                let value = args.next().ok_or_else(invalid)?;
+                let port = value
+                    .to_str()
+                    .and_then(|port| port.parse::<u16>().ok())
+                    .ok_or_else(invalid)?;
+                super::set_inspector_port(port)?;
+                inspector = Some(port);
             }
             Some("--settings") if settings.is_none() => {
                 settings = Some(args.next().ok_or_else(invalid)?);
@@ -136,7 +146,7 @@ pub(crate) fn write_ready(address: SocketAddr, token: &str) -> io::Result<()> {
             token,
         },
         pid: std::process::id(),
-        version: env!("CARGO_PKG_VERSION"),
+        version: crate::cli::installed_version(),
     };
     let mut stdout = io::stdout().lock();
     serde_json::to_writer(&mut stdout, &ready).map_err(io::Error::other)?;

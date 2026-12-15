@@ -10,6 +10,9 @@
 //! [`approval`] 声明审批答复的选择、失败与转交端口：协同层不决定 Allow/Deny，只把 leader 的
 //! 答复原样交给审批服务，审批服务缺席时按不可用拒绝。
 //!
+//! [`workspace`] 声明隔离工作副本端口：子代理请求隔离时按它建副本、拿路径、收尾；宿主没有这项
+//! 能力时按不可用拒绝，不静默退回共享工作目录。
+//!
 //! 本 crate 只放公共契约：不使用 `std::fs`，不依赖任何插件 crate。
 
 #![warn(missing_docs)]
@@ -21,6 +24,7 @@ pub mod ports;
 pub mod services;
 pub mod subagent;
 pub mod team;
+pub mod workspace;
 
 pub use approval::{
     ApprovalChoice, ApprovalReplyError, ApprovalReplyPort, UnavailableApprovalReply,
@@ -40,3 +44,4 @@ pub use team::{
     MemberInfo, MemberOperationResult, ModeChangeResult, SendMessageRequest, SendMessageResult,
     SetMemberModesRequest, TeamInfo, TeamManifest, TeamSummary,
 };
+pub use workspace::{DisabledWorkspace, SubagentWorkspacePort, WorkspaceLease, WorkspaceRelease};

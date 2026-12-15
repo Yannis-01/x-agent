@@ -6,7 +6,7 @@ use super::{
 use agent_runtime_activity::DetachedWritePermit;
 use configuration_and_feature_flags_contracts::{
     services::settings_events::ChangeOrigin,
-    settings::{Document, SettingsError, SettingsValue, WritableSource},
+    settings::{ConfigSource, Document, SettingsError, SettingsValue, WritableSource},
 };
 use std::{path::Path, sync::Arc};
 use tokio::sync::OwnedMutexGuard;
@@ -60,6 +60,9 @@ fn snapshot(disk: &Disk) -> Result<Option<Document>, SettingsError> {
 
 impl SettingsEngine {
     pub(crate) fn user_model_settings(&self) -> Result<Option<Document>, SettingsError> {
+        if !self.inner.startup.allows(ConfigSource::User) {
+            return Ok(None);
+        }
         let state = self.state();
         let user = state.global_user.as_ref().ok_or_else(unavailable)?;
         let record = state
@@ -73,6 +76,10 @@ impl SettingsEngine {
         &self,
         project: &ProjectModelSettings,
     ) -> Result<Option<Document>, SettingsError> {
+        // ProjectModelSettings resolves the project's .cac/settings.local.json.
+        if !self.inner.startup.allows(ConfigSource::Local) {
+            return Ok(None);
+        }
         // Discovery may precede workspace loading. Once a baseline exists,
         // keep using it while a new project edit is pending or was rejected.
         let target = &project.0;
@@ -86,6 +93,11 @@ impl SettingsEngine {
         &self,
         permit: DetachedWritePermit,
     ) -> Result<ModelProviderWrite, SettingsError> {
+        if !self.inner.startup.allows(ConfigSource::User) {
+            return Err(SettingsError::SourceDisabled {
+                source: ConfigSource::User,
+            });
+        }
         let layer = self.state().global_user.clone().ok_or_else(unavailable)?;
         let gate = self.gate(layer.target.path()).lock_owned().await;
         let engine = self.clone();

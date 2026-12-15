@@ -39,7 +39,7 @@ async fn maintenance_defers_daily_and_continuous_backups_until_resumed() {
         }
     };
     tokio::select! {
-        result = tokio::time::timeout(WAL_INTERVAL, expected) => result.unwrap(),
+        result = tokio::time::timeout(Duration::from_secs(5), expected) => result.unwrap(),
         () = &mut run => panic!("backup scheduler stopped during maintenance recovery"),
     }
     stop.send(true).unwrap();

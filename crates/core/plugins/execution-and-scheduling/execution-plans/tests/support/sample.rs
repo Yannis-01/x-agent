@@ -1,10 +1,11 @@
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentContext, AgentId, AgentOptions, InputOrigin, LoopOutcome, RunReport, UsageSummary,
+    AgentContext, AgentId, AgentOptions, AgentPresenter, InputOrigin, LoopOutcome, RunReport,
+    UsageSummary,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::events::RunContinuationInput;
 use codeagent_plugin_execution_plans::goal::state::{Goal, GoalStatus};
 use context_management_contracts::session::{
-    Message, MessageBlock, MessageId, MessageKind, MessageRole,
+    ConversationMessage, Message, MessageBlock, MessageHead, MessageId,
 };
 use core_contracts::CancellationToken;
 use std::sync::Arc;
@@ -38,22 +39,25 @@ pub fn sample_goal_with_status(status: GoalStatus) -> Goal {
 
 /// 一条助手文本消息，标识是 `uuid`。评估器和暂停验证器读它来构造证据。
 pub fn assistant_message(uuid: &str, text: &str) -> Message {
-    Message {
-        id: MessageId(String::new()),
-        uuid: uuid.to_owned(),
-        role: MessageRole::Assistant,
-        kind: MessageKind::Conversation,
-        content: vec![MessageBlock::Text(text.to_owned())],
-        timestamp: String::new(),
+    Message::Assistant(ConversationMessage {
+        head: MessageHead {
+            id: MessageId(String::new()),
+            uuid: uuid.to_owned(),
+            timestamp: String::new(),
+            is_persist: true,
+            is_mute: false,
+            meta: Default::default(),
+        },
+        subtype: None,
+        content: vec![MessageBlock::Text {
+            text: text.to_owned(),
+        }],
         model_response_id: None,
         usage: None,
         synthesized: false,
         is_api_error: false,
         stop_reason: None,
-        is_persist: true,
-        is_mute: false,
-        meta: Default::default(),
-    }
+    })
 }
 
 /// 一组助手文本消息：`texts` 里的每一段文字一条，标识依次是 `m0`、`m1`……
@@ -86,13 +90,13 @@ pub fn input(outcome: LoopOutcome, origin: InputOrigin, cancelled: bool) -> RunC
             agent_name: "main".into(),
             agent_type: String::new(),
             mode: None,
+            agent_kind: None,
             system_prompt: String::new(),
             extras: None,
-            tool_policy: None,
-            model: None,
             source: None,
             interactive: true,
             inheritance_tree: None,
+            presenter: Default::default(),
         }),
         report: RunReport {
             run_id: "run-1".into(),

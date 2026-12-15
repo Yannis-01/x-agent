@@ -5,7 +5,6 @@ use codeagent_plugin_cac_llm::{CodecRegistry, ScopedModelRuntime, provider_for_t
 use codeagent_plugin_model_providers::LoopbackModelService;
 use core_contracts::{CallContext, KernelModelRequest, ModelRouteScope};
 use model_access_contracts::{
-    ModelSelectionBackend,
     inference::LlmRuntimeApi,
     services::{LlmRuntime, ModelProviderService},
 };
@@ -13,20 +12,33 @@ use std::sync::Arc;
 
 pub(crate) fn catalog_runtime<'a>(
     catalog: &'a LlmRuntime,
-    selector: Option<&'a dyn ModelSelectionBackend>,
+    selector: Option<cordis_rs::ServiceRef<model_selection_contracts::services::ModelSelector>>,
     routes: Option<&'a ModelRouteScope>,
     context: CallContext,
 ) -> ScopedModelRuntime<'a> {
     ScopedModelRuntime::for_catalog(
         catalog,
-        selector,
+        None,
         routes,
         context,
         CodecRegistry::https_builtins(),
     )
+    .with_model_selector(selector)
 }
 
-pub(crate) struct BoundTurnRuntime<'a>(pub &'a ModelProviderService);
+pub(crate) struct BoundTurnRuntime<'a> {
+    provider: &'a ModelProviderService,
+    request_log: Option<cordis_rs::ServiceRef<cac_llm_contracts::services::RequestLog>>,
+}
+
+impl<'a> BoundTurnRuntime<'a> {
+    pub(crate) fn new(provider: &'a ModelProviderService, state: &crate::ServerState) -> Self {
+        Self {
+            provider,
+            request_log: state.lifecycle_context().and_then(|ctx| ctx.get().ok()),
+        }
+    }
+}
 
 pub(crate) fn bound_loopback_provider(provider: &LoopbackModelService) -> ModelProviderService {
     provider_for_turn(provider.model_ref(), Arc::new(provider.clone()))
@@ -38,12 +50,15 @@ impl TurnModelRuntime for BoundTurnRuntime<'_> {
         request: &KernelModelRequest<'_>,
         context: CallContext,
     ) -> Box<dyn LlmRuntimeApi + '_> {
-        Box::new(ScopedModelRuntime::for_turn(
-            self.0,
-            request,
-            context,
-            CodecRegistry::https_builtins(),
-            Some(crate::observability::component::observe_model_stream),
-        ))
+        Box::new(
+            ScopedModelRuntime::for_turn(
+                self.provider,
+                request,
+                context,
+                CodecRegistry::https_builtins(),
+                Some(crate::observability::component::observe_model_stream),
+            )
+            .with_request_log(self.request_log.clone()),
+        )
     }
 }

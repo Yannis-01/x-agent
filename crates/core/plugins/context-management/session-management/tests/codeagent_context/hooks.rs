@@ -1,262 +1,6 @@
 use super::*;
 
 #[tokio::test]
-async fn pre_context_final_overrides_system_prompt_and_tools() {
-    let (_runtime, root, context) = mounted(Arc::new(support::FakeSession::new())).await;
-    let s = SessionId::from("s");
-    let _hook = subscribe(
-        &root,
-        Listener::<ContextPreContextEvent>::sync(|_, _| {
-            Ok(PreContextDecision {
-                action: DecisionAction::Final,
-                system_message_edits: vec![
-                    SystemMessageEdit::Override(vec![system_block("X")]),
-                    SystemMessageEdit::Append(vec![system_block("Y")]),
-                ],
-                additional_attachments: vec![],
-                tools_override: Some(vec![tool_schema()]),
-            })
-        }),
-    )
-    .await;
-    let handle = context.api.create_session_context(&s).await.unwrap();
-
-    let request = handle
-        .get_request_context(&s, None, model(), query_source())
-        .await
-        .unwrap();
-
-    assert_eq!(system_texts(&request), ["X", "Y"]);
-    assert_eq!(request.tools.len(), 1);
-}
-
-#[tokio::test]
-async fn pre_context_abort_returns_empty_context() {
-    let fake = Arc::new(support::FakeSession::new());
-    fake.set_messages(vec![msg("m1", Message::User)]);
-    let (_runtime, root, context) = mounted(fake.clone()).await;
-    // 挂载工具目录：Abort 后工具清单必须真的清空，而不是"本来就没工具"。
-    let _catalog = root
-        .plugin(
-            FakeCatalogPlugin,
-            FakeCatalogConfig::new(vec![tool()], Arc::new(Mutex::new(Vec::new()))),
-        )
-        .await
-        .unwrap();
-    let s = SessionId::from("s");
-    let _hook = subscribe(
-        &root,
-        Listener::<ContextPreContextEvent>::sync(|_, _| {
-            Ok(PreContextDecision {
-                action: DecisionAction::Abort,
-                system_message_edits: vec![],
-                additional_attachments: vec![],
-                tools_override: Some(vec![tool_schema(), tool_schema()]),
-            })
-        }),
-    )
-    .await;
-    let handle = context.api.create_session_context(&s).await.unwrap();
-
-    let request = handle
-        .get_request_context(&s, None, model(), query_source())
-        .await
-        .unwrap();
-
-    assert!(request.system.is_empty());
-    assert!(request.messages.is_empty());
-    // Abort 与 Final 互斥：工具清单清空，`tools_override` 不生效。
-    assert!(request.tools.is_empty());
-    assert_eq!(request.session_id, s);
-    assert_eq!(request.revision.revision_id, fake.revision().to_string());
-    assert_eq!(request.model, model());
-}
-
-#[tokio::test]
-async fn pre_context_error_fails_open() {
-    let fake = Arc::new(support::FakeSession::new());
-    fake.set_messages(vec![
-        msg("m1", Message::User),
-        msg("m2", Message::Assistant),
-    ]);
-    let (_runtime, root, context) = mounted(fake.clone()).await;
-    let s = SessionId::from("s");
-    // 记录订阅方确实被轮询：fail-open 必须是"出错后放行"，而不是"从未调用"。
-    let polls = Arc::new(Mutex::new(0_usize));
-    let count = Arc::clone(&polls);
-    let _hook = subscribe(
-        &root,
-        Listener::<ContextPreContextEvent>::sync(move |_, _| {
-            *count.lock().unwrap() += 1;
-            Err(CallbackError::new("boom"))
-        }),
-    )
-    .await;
-    let handle = context.api.create_session_context(&s).await.unwrap();
-
-    let request = handle
-        .get_request_context(&s, None, model(), query_source())
-        .await
-        .unwrap();
-
-    assert_eq!(*polls.lock().unwrap(), 1);
-    assert_default_assembly(&request, &fake, &s);
-}
-
-#[tokio::test]
-async fn post_context_final_overrides_system_prompt_and_tools() {
-    let (_runtime, root, context) = mounted(Arc::new(support::FakeSession::new())).await;
-    let s = SessionId::from("s");
-    let _hook = subscribe(
-        &root,
-        Listener::<ContextPostContextEvent>::sync(|_, _| {
-            Ok(PostContextDecision {
-                action: DecisionAction::Final,
-                system_message_edits: vec![SystemMessageEdit::Override(vec![system_block("P")])],
-                additional_attachments: vec![],
-                tools_override: Some(vec![tool_schema()]),
-            })
-        }),
-    )
-    .await;
-    let handle = context.api.create_session_context(&s).await.unwrap();
-
-    let request = handle
-        .get_request_context(&s, None, model(), query_source())
-        .await
-        .unwrap();
-
-    assert_eq!(system_texts(&request), ["P"]);
-    assert_eq!(request.tools.len(), 1);
-}
-
-#[tokio::test]
-async fn post_context_abort_is_ignored() {
-    let fake = Arc::new(support::FakeSession::new());
-    fake.set_messages(vec![
-        msg("m1", Message::User),
-        msg("m2", Message::Assistant),
-    ]);
-    let (_runtime, root, context) = mounted(fake.clone()).await;
-    let s = SessionId::from("s");
-    let _hook = subscribe(
-        &root,
-        Listener::<ContextPostContextEvent>::sync(|_, _| {
-            Ok(PostContextDecision {
-                action: DecisionAction::Abort,
-                system_message_edits: vec![SystemMessageEdit::Override(vec![system_block(
-                    "dropped",
-                )])],
-                additional_attachments: vec![attachment("dropped.txt")],
-                tools_override: Some(vec![tool_schema()]),
-            })
-        }),
-    )
-    .await;
-    let handle = context.api.create_session_context(&s).await.unwrap();
-
-    let request = handle
-        .get_request_context(&s, None, model(), query_source())
-        .await
-        .unwrap();
-
-    assert_default_assembly(&request, &fake, &s);
-}
-
-#[tokio::test]
-async fn post_context_error_fails_open() {
-    let fake = Arc::new(support::FakeSession::new());
-    fake.set_messages(vec![
-        msg("m1", Message::User),
-        msg("m2", Message::Assistant),
-    ]);
-    let (_runtime, root, context) = mounted(fake.clone()).await;
-    let s = SessionId::from("s");
-    // 记录订阅方确实被轮询：fail-open 必须是"出错后放行"，而不是"从未调用"。
-    let polls = Arc::new(Mutex::new(0_usize));
-    let count = Arc::clone(&polls);
-    let _hook = subscribe(
-        &root,
-        Listener::<ContextPostContextEvent>::sync(move |_, _| {
-            *count.lock().unwrap() += 1;
-            Err(CallbackError::new("boom"))
-        }),
-    )
-    .await;
-    let handle = context.api.create_session_context(&s).await.unwrap();
-
-    let request = handle
-        .get_request_context(&s, None, model(), query_source())
-        .await
-        .unwrap();
-
-    assert_eq!(*polls.lock().unwrap(), 1);
-    assert_default_assembly(&request, &fake, &s);
-}
-
-#[tokio::test]
-async fn get_usage_returns_latest_nonzero_usage() {
-    let fake = Arc::new(support::FakeSession::new());
-    let usage = NormalizedTokenUsage {
-        input_tokens: 10,
-        ..NormalizedTokenUsage::default()
-    };
-    let mut recorded = msg("a1", Message::Assistant);
-    body(&mut recorded).usage = Some(usage);
-    let mut unfinished = msg("a2", Message::Assistant);
-    body(&mut unfinished).usage = Some(NormalizedTokenUsage::default());
-    let mut synthesized = msg("a3", Message::Assistant);
-    body(&mut synthesized).usage = Some(NormalizedTokenUsage {
-        input_tokens: 99,
-        ..NormalizedTokenUsage::default()
-    });
-    body(&mut synthesized).synthesized = true;
-    fake.set_messages(vec![recorded, unfinished, synthesized]);
-    let (_runtime, root, context) =
-        mounted_with_setup(fake.clone(), FakePrompt::new("SYS"), |root| async move {
-            root.plugin(
-                FakeMeterPlugin,
-                Arc::new(FakeMeter::working(0, 0, 0, 100_000).with_last_usage(usage)),
-            )
-            .await
-            .unwrap();
-        })
-        .await;
-    let s = SessionId::from("s");
-    let handle = context.api.create_session_context(&s).await.unwrap();
-
-    // 用量由 meter 提供：context 只转发。
-    assert_eq!(handle.get_usage(&s, None).await.unwrap(), Some(usage));
-}
-
-#[tokio::test]
-async fn get_usage_returns_none_without_usage() {
-    let fake = Arc::new(support::FakeSession::new());
-    fake.set_messages(vec![
-        msg("m1", Message::User),
-        msg("a1", Message::Assistant),
-    ]);
-    let (_runtime, root, context) =
-        mounted_with_setup(fake.clone(), FakePrompt::new("SYS"), |root| async move {
-            root.plugin(
-                FakeMeterPlugin,
-                Arc::new(FakeMeter::working(0, 0, 0, 100_000)),
-            )
-            .await
-            .unwrap();
-        })
-        .await;
-    let s = SessionId::from("s");
-    let handle = context.api.create_session_context(&s).await.unwrap();
-
-    assert_eq!(handle.get_usage(&s, None).await.unwrap(), None);
-    assert!(matches!(
-        handle.get_usage(&SessionId::from("ghost"), None).await,
-        Err(ViewError::SessionNotFound)
-    ));
-}
-
-#[tokio::test]
 async fn pre_context_payload_carries_messages_tools_model_and_query_source() {
     let fake = Arc::new(support::FakeSession::new());
     fake.set_messages(vec![
@@ -296,6 +40,7 @@ async fn pre_context_payload_carries_messages_tools_model_and_query_source() {
             None,
             crate::support::model_ref("model-x"),
             source.clone(),
+            None,
         )
         .await
         .unwrap();
@@ -305,14 +50,192 @@ async fn pre_context_payload_carries_messages_tools_model_and_query_source() {
         .unwrap()
         .take()
         .expect("pre_context subscriber was not invoked");
+    assert_eq!(payload.session_id, s);
+    assert_eq!(payload.revision, None);
     assert_eq!(payload.model, crate::support::model_ref("model-x"));
     assert_eq!(payload.query_source, source);
-    assert_eq!(payload.session_id, s);
-    // 订阅方看到的是即将组装的输入：消息与工具清单都要在场。
-    // payload 携带模型适配器格式，无法与快照的 Debug 投影直接比较，按条数与内容核对。
+    // 订阅方看到的是即将装配的输入：原始会话消息与工具清单都要在场。
     assert_eq!(payload.messages.len(), 2);
     assert_eq!(payload.tools.len(), 1);
     assert_eq!(payload.tools[0].name, tool().name);
+}
+
+#[tokio::test]
+async fn pre_context_mapper_rewrites_tools_and_messages_that_reach_assembly() {
+    let fake = Arc::new(support::FakeSession::new());
+    fake.set_messages(vec![msg("m1", Message::User)]);
+    let prompt = FakePrompt::new("SYS");
+    let (_runtime, root, context) = mounted_with_setup(fake, prompt.clone(), |root| async move {
+        root.plugin(
+            FakeCatalogPlugin,
+            FakeCatalogConfig::new(vec![tool()], Arc::new(Mutex::new(Vec::new()))),
+        )
+        .await
+        .unwrap();
+    })
+    .await;
+    let s = SessionId::from("s");
+    // mapper 改的是装配输入：删掉工具、追加一条用户消息。
+    let _mapper = subscribe(
+        &root,
+        Listener::<ContextPreContextEvent>::mapper(|_, mut payload| async move {
+            payload.tools.clear();
+            payload.messages.push(msg("extra", Message::User));
+            Ok(payload)
+        }),
+    )
+    .await;
+    let handle = context.api.create_session_context(&s).await.unwrap();
+
+    let request = handle
+        .get_request_context(&s, None, model(), query_source(), None)
+        .await
+        .unwrap();
+
+    // 请求与系统提示生成都用 mapper 改写后的工具清单。
+    assert!(request.tools.is_empty());
+    assert!(
+        prompt
+            .seen()
+            .expect("prompt was assembled")
+            .tools
+            .is_empty()
+    );
+    // 消息在原始会话消息之后追加上去。
+    assert_eq!(request.messages.len(), 2);
+}
+
+#[tokio::test]
+async fn pre_context_mapper_added_tool_use_is_backfilled() {
+    let fake = Arc::new(support::FakeSession::new());
+    fake.set_messages(vec![msg("m1", Message::User)]);
+    let (_runtime, root, context) = mounted(fake.clone()).await;
+    let s = SessionId::from("s");
+    // pre 改写后的消息是本次装配的权威输入：mapper 追加的未配对调用同样要补结果。
+    let _mapper = subscribe(
+        &root,
+        Listener::<ContextPreContextEvent>::mapper(|_, mut payload| async move {
+            payload.messages.push(block_message(
+                "pre-tool",
+                Message::Assistant,
+                MessageBlock::ToolUse {
+                    id: ToolCallId::new("call-pre"),
+                    name: "echo".into(),
+                    input: serde_json::json!({}),
+                },
+            ));
+            Ok(payload)
+        }),
+    )
+    .await;
+    let handle = context.api.create_session_context(&s).await.unwrap();
+
+    let request = handle
+        .get_request_context(&s, None, model(), query_source(), None)
+        .await
+        .unwrap();
+
+    assert_eq!(request.messages.len(), 3);
+    assert!(matches!(
+        &request.messages[2].content,
+        MessageContent::Blocks(blocks) if matches!(
+            blocks.as_slice(),
+            [ContentBlock::ToolResult {
+                tool_use_id,
+                content: Some(MessageContent::Text(text)),
+                is_error: Some(true),
+                ..
+            }] if tool_use_id == "call-pre" && text == "tool result lost"
+        )
+    ));
+    // 回填只在本次请求里，不写会话。
+    assert_eq!(fake.messages_snapshot().len(), 1);
+}
+
+#[tokio::test]
+async fn pre_context_return_short_circuits_assembly_and_post() {
+    let fake = Arc::new(support::FakeSession::new());
+    fake.set_messages(vec![msg("m1", Message::User)]);
+    let (_runtime, root, context) = mounted(fake.clone()).await;
+    let s = SessionId::from("s");
+    let fixed = RequestContext {
+        session_id: s.clone(),
+        revision: MessageRevision {
+            revision_id: fake.revision().to_string(),
+        },
+        model: model(),
+        query_source: query_source(),
+        system: vec![system_block("RET")],
+        messages: Vec::new(),
+        tools: vec![tool_schema()],
+    };
+    let returned = fixed.clone();
+    let _hook = subscribe(
+        &root,
+        Listener::<ContextPreContextEvent>::around(move |_, _, _| {
+            let returned = returned.clone();
+            Box::pin(async move { Ok(PreContextDecision::Return(returned)) })
+        }),
+    )
+    .await;
+    let post_polls = Arc::new(Mutex::new(0_usize));
+    let counted = Arc::clone(&post_polls);
+    let _post = subscribe(
+        &root,
+        Listener::<ContextPostContextEvent>::sync(move |_, _| {
+            *counted.lock().unwrap() += 1;
+            Ok(PostContextDecision {
+                action: DecisionAction::Final,
+                system_message_edits: Vec::new(),
+                additional_attachments: Vec::new(),
+                tools_override: None,
+            })
+        }),
+    )
+    .await;
+    let handle = context.api.create_session_context(&s).await.unwrap();
+
+    let request = handle
+        .get_request_context(&s, None, model(), query_source(), None)
+        .await
+        .unwrap();
+
+    assert_eq!(system_texts(&request), ["RET"]);
+    assert!(request.messages.is_empty());
+    assert_eq!(request.tools.len(), 1);
+    // 短路后 post/context 不再发布。
+    assert_eq!(*post_polls.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn pre_context_error_fails_open() {
+    let fake = Arc::new(support::FakeSession::new());
+    fake.set_messages(vec![
+        msg("m1", Message::User),
+        msg("m2", Message::Assistant),
+    ]);
+    let (_runtime, root, context) = mounted(fake.clone()).await;
+    let s = SessionId::from("s");
+    // 记录订阅方确实被轮询：fail-open 必须是"出错后放行"，而不是"从未调用"。
+    let polls = Arc::new(Mutex::new(0_usize));
+    let count = Arc::clone(&polls);
+    let _hook = subscribe(
+        &root,
+        Listener::<ContextPreContextEvent>::sync(move |_, _| {
+            *count.lock().unwrap() += 1;
+            Err(CallbackError::new("boom"))
+        }),
+    )
+    .await;
+    let handle = context.api.create_session_context(&s).await.unwrap();
+
+    let request = handle
+        .get_request_context(&s, None, model(), query_source(), None)
+        .await
+        .unwrap();
+
+    assert_eq!(*polls.lock().unwrap(), 1);
+    assert_default_assembly(&request, &fake, &s);
 }
 
 #[tokio::test]
@@ -332,7 +255,7 @@ async fn pre_context_pass_through_around_subscriber_keeps_the_default_request() 
     let handle = context.api.create_session_context(&s).await.unwrap();
 
     let request = handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
 
@@ -354,7 +277,7 @@ async fn pre_context_subscriber_returning_no_decision_fails_open() {
     let handle = context.api.create_session_context(&s).await.unwrap();
 
     let request = handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
 
@@ -362,144 +285,96 @@ async fn pre_context_subscriber_returning_no_decision_fails_open() {
 }
 
 #[tokio::test]
-async fn pre_context_around_subscriber_aborts_without_consulting_downstream() {
-    let fake = Arc::new(support::FakeSession::new());
-    fake.set_messages(vec![msg("m1", Message::User)]);
-    // 挂载工具目录：Abort 后工具清单必须真的是被清空的。
-    let (_runtime, root, context) =
-        mounted_with_setup(fake, FakePrompt::new("SYS"), |root| async move {
-            root.plugin(
-                FakeCatalogPlugin,
-                FakeCatalogConfig::new(vec![tool()], Arc::new(Mutex::new(Vec::new()))),
-            )
-            .await
-            .unwrap();
-        })
-        .await;
+async fn post_context_final_overrides_system_prompt_and_tools() {
+    let (_runtime, root, context) = mounted(Arc::new(support::FakeSession::new())).await;
     let s = SessionId::from("s");
-    // around 订阅方不调用 `next` 即短路：后面的订阅方与链尾都不再执行。
-    let _aborting = subscribe(
+    let _hook = subscribe(
         &root,
-        Listener::<ContextPreContextEvent>::around(|_, _, _| {
-            Box::pin(async move {
-                Ok(PreContextDecision {
-                    action: DecisionAction::Abort,
-                    system_message_edits: vec![],
-                    additional_attachments: vec![],
-                    tools_override: None,
-                })
+        Listener::<ContextPostContextEvent>::sync(|_, _| {
+            Ok(PostContextDecision {
+                action: DecisionAction::Final,
+                system_message_edits: vec![
+                    SystemMessageEdit::Override(vec![system_block("X")]),
+                    SystemMessageEdit::Append(vec![system_block("Y")]),
+                ],
+                additional_attachments: vec![],
+                tools_override: Some(vec![tool_schema()]),
             })
         }),
     )
     .await;
+    let handle = context.api.create_session_context(&s).await.unwrap();
+
+    let request = handle
+        .get_request_context(&s, None, model(), query_source(), None)
+        .await
+        .unwrap();
+
+    assert_eq!(system_texts(&request), ["X", "Y"]);
+    assert_eq!(request.tools.len(), 1);
+}
+
+#[tokio::test]
+async fn post_context_abort_is_ignored() {
+    let fake = Arc::new(support::FakeSession::new());
+    fake.set_messages(vec![
+        msg("m1", Message::User),
+        msg("m2", Message::Assistant),
+    ]);
+    let (_runtime, root, context) = mounted(fake.clone()).await;
+    let s = SessionId::from("s");
+    let _hook = subscribe(
+        &root,
+        Listener::<ContextPostContextEvent>::sync(|_, _| {
+            Ok(PostContextDecision {
+                action: DecisionAction::Abort,
+                system_message_edits: vec![SystemMessageEdit::Override(vec![system_block(
+                    "dropped",
+                )])],
+                additional_attachments: vec![attachment("dropped.txt")],
+                tools_override: Some(vec![tool_schema()]),
+            })
+        }),
+    )
+    .await;
+    let handle = context.api.create_session_context(&s).await.unwrap();
+
+    let request = handle
+        .get_request_context(&s, None, model(), query_source(), None)
+        .await
+        .unwrap();
+
+    assert_default_assembly(&request, &fake, &s);
+}
+
+#[tokio::test]
+async fn post_context_error_fails_open() {
+    let fake = Arc::new(support::FakeSession::new());
+    fake.set_messages(vec![
+        msg("m1", Message::User),
+        msg("m2", Message::Assistant),
+    ]);
+    let (_runtime, root, context) = mounted(fake.clone()).await;
+    let s = SessionId::from("s");
+    // 记录订阅方确实被轮询：fail-open 必须是"出错后放行"，而不是"从未调用"。
     let polls = Arc::new(Mutex::new(0_usize));
-    let counted = Arc::clone(&polls);
-    let _downstream = subscribe(
+    let count = Arc::clone(&polls);
+    let _hook = subscribe(
         &root,
-        Listener::<ContextPreContextEvent>::sync(move |_, _| {
-            *counted.lock().unwrap() += 1;
-            Ok(PreContextDecision {
-                action: DecisionAction::Final,
-                system_message_edits: vec![],
-                additional_attachments: vec![],
-                tools_override: None,
-            })
+        Listener::<ContextPostContextEvent>::sync(move |_, _| {
+            *count.lock().unwrap() += 1;
+            Err(CallbackError::new("boom"))
         }),
     )
     .await;
     let handle = context.api.create_session_context(&s).await.unwrap();
 
     let request = handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
 
-    assert_eq!(*polls.lock().unwrap(), 0);
-    assert!(request.system.is_empty());
-    assert!(request.messages.is_empty());
-    assert!(request.tools.is_empty());
-}
-
-#[tokio::test]
-async fn pre_context_around_subscriber_wraps_a_downstream_decision() {
-    let fake = Arc::new(support::FakeSession::new());
-    fake.set_messages(vec![msg("m1", Message::User)]);
-    let (_runtime, root, context) = mounted(fake.clone()).await;
-    let s = SessionId::from("s");
-    // 外层订阅方先放行，再在下游决策之上追加自己的修改。
-    let _wrapper = subscribe(
-        &root,
-        Listener::<ContextPreContextEvent>::around(|_, payload, next| {
-            Box::pin(async move {
-                let mut decision = next.run(payload).await?;
-                decision
-                    .system_message_edits
-                    .push(SystemMessageEdit::Append(vec![system_block("wrapped")]));
-                Ok(decision)
-            })
-        }),
-    )
-    .await;
-    let _inner = subscribe(
-        &root,
-        Listener::<ContextPreContextEvent>::sync(|_, _| {
-            Ok(PreContextDecision {
-                action: DecisionAction::Final,
-                system_message_edits: vec![SystemMessageEdit::Override(vec![system_block("X")])],
-                additional_attachments: vec![],
-                tools_override: None,
-            })
-        }),
-    )
-    .await;
-    let handle = context.api.create_session_context(&s).await.unwrap();
-
-    let request = handle
-        .get_request_context(&s, None, model(), query_source())
-        .await
-        .unwrap();
-
-    assert_eq!(system_texts(&request), ["X", "wrapped"]);
-    // 外层只改了系统提示词：会话消息仍是默认组装。
-    assert_eq!(request.messages.len(), fake.messages_snapshot().len());
-}
-
-#[tokio::test]
-async fn pre_context_mapper_rewrite_reaches_downstream_subscribers_only() {
-    let fake = Arc::new(support::FakeSession::new());
-    fake.set_messages(vec![msg("m1", Message::User)]);
-    let (_runtime, root, context) = mounted(fake.clone()).await;
-    let s = SessionId::from("s");
-    let seen: Arc<Mutex<Option<usize>>> = Arc::new(Mutex::new(None));
-    let capture = Arc::clone(&seen);
-    // mapper 对载荷的改写只传给下游订阅方，不改变请求：要改变请求必须通过决策的覆盖项。
-    let _mapper = subscribe(
-        &root,
-        Listener::<ContextPreContextEvent>::mapper(|_, mut payload| async move {
-            payload.messages.clear();
-            Ok(payload)
-        }),
-    )
-    .await;
-    let _downstream = subscribe(
-        &root,
-        Listener::<ContextPreContextEvent>::around(move |_, payload, next| {
-            let capture = Arc::clone(&capture);
-            Box::pin(async move {
-                *capture.lock().unwrap() = Some(payload.messages.len());
-                next.run(payload).await
-            })
-        }),
-    )
-    .await;
-    let handle = context.api.create_session_context(&s).await.unwrap();
-
-    let request = handle
-        .get_request_context(&s, None, model(), query_source())
-        .await
-        .unwrap();
-
-    assert_eq!(*seen.lock().unwrap(), Some(0));
+    assert_eq!(*polls.lock().unwrap(), 1);
     assert_default_assembly(&request, &fake, &s);
 }
 
@@ -527,7 +402,7 @@ async fn post_context_around_subscriber_finalizes_the_request() {
     let handle = context.api.create_session_context(&s).await.unwrap();
 
     let request = handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
 

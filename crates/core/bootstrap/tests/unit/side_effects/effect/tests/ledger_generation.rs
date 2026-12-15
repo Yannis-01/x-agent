@@ -1,7 +1,7 @@
 //! Cordis 退役后，新派发不能绕过已绑定的账本。
 
 use super::*;
-use crate::side_effects::{EffectLedgerPlugin, EffectLedgerService};
+use codeagent_plugin_session_management::turn_storage::EffectLedgerPlugin;
 use cordis_rs::{FiberHandle, PreparedPlugin, Runtime};
 use std::sync::Arc;
 
@@ -11,6 +11,7 @@ async fn retired_ledger_never_publishes_an_approved_effect() {
     let store = state.storage.as_ref().unwrap().clone();
     let (_runtime, fiber) = mount(&mut state, store.clone()).await;
     fiber.dispose().await.unwrap();
+    state.disable_policy();
 
     let result = dispatch(
         &state,
@@ -83,6 +84,7 @@ async fn startup_reconciliation_does_not_read_evidence_with_a_retired_ledger() {
     assert_eq!(probe.0.get(), 1);
 
     fiber.dispose().await.unwrap();
+    state.disable_policy();
     crate::side_effects::recovery::settle_confirmed_effects(&state, &probe);
     assert_eq!(probe.0.get(), 1);
 }
@@ -114,13 +116,6 @@ async fn mount(state: &mut ServerState, store: SqliteStore) -> (Runtime, FiberHa
     let context = runtime.context();
     let prepared = PreparedPlugin::prepare(EffectLedgerPlugin, Arc::new(store)).unwrap();
     let fiber = context.spawn(prepared).await.unwrap();
-    state.bind_effect_ledger(
-        context
-            .get::<EffectLedgerService>()
-            .unwrap()
-            .trace(context.clone())
-            .original()
-            .clone(),
-    );
+    state.bind_lifecycle_context(context.clone());
     (runtime, fiber)
 }

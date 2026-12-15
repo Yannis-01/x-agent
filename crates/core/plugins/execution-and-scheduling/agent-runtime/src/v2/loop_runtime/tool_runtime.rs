@@ -71,7 +71,39 @@ impl LoopEngine {
                 Some("policy_denied"),
             )));
         }
-        let request = self.tool_request_context(ctx, message_id);
+        let mut request = self.tool_request_context(ctx, message_id);
+        if let Some(bridge) = &ctx.internal.approval
+            && bridge.resume().is_some()
+        {
+            let Some(deadline) = bridge.resume_deadline() else {
+                bridge.invalidate();
+                return None;
+            };
+            request.deadline = request.deadline.min(deadline);
+        }
+        // Freeze the session's working directory before rewrite and approval. A
+        // shared process may serve several checkouts at the same time.
+        let directory = self
+            .plugin_ctx
+            .as_ref()
+            .and_then(|plugin| super::session_append_invoke::session_service(plugin).ok())
+            .and_then(|sessions| {
+                sessions
+                    .call(|service, _| service.api.get_cwd(&ctx.input.session_id))
+                    .ok()
+            })
+            .and_then(Result::ok);
+        let Some(path) = directory
+            .as_deref()
+            .filter(|path| path.is_absolute())
+            .and_then(|path| path.to_str())
+        else {
+            return Some(PreparedSlot::Settled(rejected(
+                "The session working directory is unavailable",
+                Some("missing_workspace"),
+            )));
+        };
+        request.workspace_id = Some(core_contracts::WorkspaceId::new(path.to_owned()));
         let call_context = match ToolCallContext::new(request, policy) {
             Ok(call_context) => call_context,
             Err(error) => {
@@ -86,9 +118,16 @@ impl LoopEngine {
             name: tool_name,
             arguments: input.clone(),
         };
+        let approval = ctx.internal.approval.clone();
         let prepared = match access
             .service
-            .call_async(move |service, _| async move { service.prepare(call, call_context).await })
+            .call_async(move |service, _| async move {
+                core_runtime_services::recovery::with_approval_bridge(
+                    approval,
+                    service.prepare(call, call_context),
+                )
+                .await
+            })
             .await
         {
             Ok(Ok(preparation)) => preparation,
@@ -187,6 +226,7 @@ impl LoopEngine {
         let policy = ctx
             .input
             .agent_context
+            .presenter
             .tool_policy
             .clone()
             .unwrap_or_default();
@@ -214,17 +254,20 @@ impl LoopEngine {
         let run_id = ctx.run_id().to_string();
         let mut context = CallContext::new(
             RequestId::new(run_id.clone()),
-            TraceId::new(run_id),
+            TraceId::new(run_id.clone()),
             std::time::Instant::now() + TOOL_DEADLINE,
             SubjectId::from(crate::PLUGIN_ID),
         );
         context.session_id = Some(ctx.input.session_id.clone());
         // 继承树属于这次调用：工具运行时据此把权限询问路由回根节点会话。
         context.inheritance_tree = ctx.inheritance_tree().cloned();
-        context.turn_id = Some(ctx.current_turn.summary.turn_id.clone());
+        context.turn_id = ctx
+            .open_turn_context()
+            .map(|turn| turn.summary.turn_id.clone());
         context.agent_instance_id = Some(ctx.input.agent_instance_id.to_string());
+        context.run_id = Some(run_id);
         context.tool_message_id = message_id.map(str::to_owned);
-        context.cancellation_token = ctx.input.cancellation.clone();
+        context.cancellation_token = ctx.control.cancellation.clone();
         // 工具策略关闭后台能力时（后台与 fork 子代理），工具调用不得转后台。
         context.allow_background = super::allow_background(&ctx.input);
         context

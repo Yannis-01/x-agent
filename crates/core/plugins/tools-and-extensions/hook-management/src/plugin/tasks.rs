@@ -24,7 +24,11 @@ impl TaskHookBridge {
             invocation_id: None,
             recheck: None,
             hook_name: event.to_owned(),
-            cwd: std::env::current_dir().unwrap_or_else(|_| ".".into()),
+            cwd: self
+                .engine
+                .0
+                .session_cwd(session)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into())),
             session_id: session.to_owned(),
             input: serde_json::json!({
                 "task_id": task.id,

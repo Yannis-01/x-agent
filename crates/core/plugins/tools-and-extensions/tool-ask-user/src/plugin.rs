@@ -1,6 +1,7 @@
 //! Cordis adapter entry for the `tool_ask_user` L2 plugin.
 
 mod event_envelope;
+mod public_events;
 mod question;
 
 pub use question::{AskUserQuestionConfig, AskUserQuestionService, AskUserQuestionToolPlugin};

@@ -22,6 +22,8 @@ use std::{
 struct CommandInvocation {
     /// 执行正文里的内联命令；没有配置时正文原样提交。
     inline: Option<Arc<skill_command_contracts::InlineShell>>,
+    /// 执行文件头写了 `context: fork` 的正文；没有配置时在当前对话中执行。
+    subtasks: Option<Arc<dyn skill_command_contracts::SubtaskRunner>>,
     catalog: Arc<CommandCatalogService>,
     name: Arc<str>,
 }
@@ -53,12 +55,34 @@ impl SlashCommandHandler for CommandInvocation {
                 })?;
             // 记下这次使用：用户显式调用了这个命令。一分钟内重复调用只记一次。
             codeagent_extension_assets::usage::record_usage(&self.name);
-            // TODO(其他模块)：`definition.summary.fields.policy` 里的 `allowed-tools`、
-            // `disallowed-tools`、`model`、`effort`、`context`、`agent`
-            // 已经解析，但要让它们生效，需要权限、对话运行时和子代理
-            // 模块提供对应的能力。清单见 `codeagent_extension_assets::policy` 的说明。
-            // 等它们提供后，在提交之前应用这些字段：临时放宽或收紧工具规则，覆盖本轮
-            // 的模型，或者在分叉的子代理中运行。
+            // 文件头的 `context`：写成 `fork` 时，正文交给一个独立的子代理执行，见下面
+            // 的 `subtask::execute`。只有正文在当前会话里执行时，下面登记的工具规则才属于
+            // 接下来的那一次运行。
+            let policy = &definition.summary.fields.policy;
+            let fork = policy.context == codeagent_extension_assets::RunContext::Fork;
+            if !fork && let Some(session_id) = context.session_id {
+                // 文件头的 `disallowed-tools`：正文作为接下来的一次运行提交，那一次运行
+                // 里发给模型的工具清单不包含这些工具。
+                skill_command_contracts::tool_policy::restrict(
+                    session_id,
+                    skill_command_contracts::tool_policy::Scope::NextRun,
+                    &policy.disallowed_tools,
+                );
+                // 文件头的 `allowed-tools`，以及 `disallowed-tools` 里带有参数条件的写法：
+                // 登记为接下来那一次运行的权限规则，等运行开始时由技能插件交给权限
+                // 模块，见 `skill_command_contracts::tool_policy`。
+                let (allow, deny) = skill_command_contracts::tool_policy::permission_rules(
+                    &policy.allowed_tools,
+                    &policy.disallowed_tools,
+                );
+                skill_command_contracts::tool_policy::queue_permission_rules(
+                    session_id, allow, deny,
+                );
+            }
+            // TODO(其他模块)：`policy` 里的 `model`、`effort` 已经解析，但要让它们生效，
+            // 需要对话运行时提供只对一次运行有效的设置。`allowed-tools`、
+            // `disallowed-tools`、`context` 和 `agent` 已经生效，见这里和下面。清单见
+            // `codeagent_extension_assets::policy` 的说明。
             let arguments = split_arguments(raw_args);
             let command_directory = definition.directory.to_string_lossy().replace('\\', "/");
             let mut variables = vec![(SKILL_DIR_VARIABLE, command_directory.as_str())];
@@ -96,7 +120,29 @@ impl SlashCommandHandler for CommandInvocation {
                     })?,
                 None => content,
             };
-            Ok(SlashCommandResult::Submit(content))
+            // 文件头的 `context: fork` 和 `agent`：正文交给子代理执行，结果随后回到这个
+            // 会话；没有会话时退回到在当前对话中执行。其他情况下正文照常提交。
+            let execution = skill_command_contracts::subtask::execute(
+                self.subtasks.as_deref(),
+                context.session_id,
+                skill_command_contracts::subtask::ForkCall {
+                    fork,
+                    kind: "命令",
+                    name: &self.name,
+                    description: &definition.summary.description,
+                    agent_type: policy.agent.as_deref(),
+                },
+                content,
+            )
+            .await;
+            Ok(match execution {
+                skill_command_contracts::subtask::Execution::Inline(content) => {
+                    SlashCommandResult::Submit(content)
+                }
+                skill_command_contracts::subtask::Execution::HandedOver(text) => {
+                    SlashCommandResult::Text(text)
+                }
+            })
         })
     }
 }
@@ -107,6 +153,7 @@ impl SlashCommandHandler for CommandInvocation {
 pub struct CommandSlashSync {
     registered: Mutex<Vec<SlashCommandRegistration>>,
     inline: Option<Arc<skill_command_contracts::InlineShell>>,
+    subtasks: Option<Arc<dyn skill_command_contracts::SubtaskRunner>>,
 }
 
 impl CommandSlashSync {
@@ -118,6 +165,15 @@ impl CommandSlashSync {
     /// 登记的斜杠命令在提交正文之前执行其中的内联命令。
     pub fn with_inline(mut self, inline: Arc<skill_command_contracts::InlineShell>) -> Self {
         self.inline = Some(inline);
+        self
+    }
+
+    /// 登记的斜杠命令把文件头写了 `context: fork` 的正文交给子代理执行。
+    pub fn with_subtasks(
+        mut self,
+        subtasks: Arc<dyn skill_command_contracts::SubtaskRunner>,
+    ) -> Self {
+        self.subtasks = Some(subtasks);
         self
     }
 
@@ -179,6 +235,7 @@ impl CommandSlashSync {
                 skill_command_contracts::SlashCommandOrigin::Command,
                 Arc::new(CommandInvocation {
                     inline: self.inline.clone(),
+                    subtasks: self.subtasks.clone(),
                     catalog: catalog.clone(),
                     name: Arc::from(name.as_str()),
                 }),

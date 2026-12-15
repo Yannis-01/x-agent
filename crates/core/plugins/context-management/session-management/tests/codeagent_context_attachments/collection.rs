@@ -102,7 +102,7 @@ async fn payload_carries_session_messages_source_and_prompt() {
 }
 
 #[tokio::test]
-async fn subagent_source_skips_self_retained_items() {
+async fn subagent_source_only_skips_usage_attachments() {
     let harness = harness_with_meter(
         false,
         FakeMeter {
@@ -134,9 +134,17 @@ async fn subagent_source_skips_self_retained_items() {
 
     let messages = harness.fake.messages_snapshot();
     assert_eq!(attachment_texts(&messages), vec!["collected"]);
-    assert!(
-        !messages.iter().any(is_self_retained),
-        "子代理轮次不注入自留项"
+    // 系统提示词不再注入日期，子代理会话同样需要"今天"：日期提醒照常注入。
+    assert_eq!(
+        attachment_count(&messages, attachment_subtype::DATE_CHANGE),
+        1,
+        "子代理会话同样收到日期提醒"
+    );
+    // 用量类自留项仍只属于主线程。
+    assert_eq!(
+        attachment_count(&messages, attachment_subtype::TOKEN_USAGE),
+        0,
+        "子代理轮次不注入用量类自留项"
     );
 }
 
@@ -195,8 +203,6 @@ async fn cancelled_run_skips_dynamic_collection() {
 
 #[tokio::test]
 async fn usage_attachments_are_injected_once_per_turn_at_turn_start() {
-    // `token_usage` 默认关闭这一行为读进程级环境变量，断言前统一持锁串行。
-    let _env = support::env_lock::env_lock();
     let usage = NormalizedTokenUsage {
         output_tokens: 7_u64,
         ..NormalizedTokenUsage::default()
@@ -268,16 +274,12 @@ fn attachment_count(messages: &[Message], subtype: &str) -> usize {
 
 #[tokio::test]
 async fn token_usage_is_injected_once_per_turn_only_when_enabled() {
-    let _env = support::env_lock::env_lock();
-    let _switch = EnableTokenUsage;
-    // SAFETY: 本用例持有环境变量锁，串行改动进程级开关。
-    unsafe { std::env::set_var("CODEAGENT3_ENABLE_TOKEN_USAGE_ATTACHMENT", "1") };
     let usage = NormalizedTokenUsage {
         output_tokens: 7,
         ..NormalizedTokenUsage::default()
     };
     let harness = harness_with_meter(
-        false,
+        true,
         FakeMeter {
             per_message_tokens: 10,
             window: Some(1_000),
@@ -285,6 +287,9 @@ async fn token_usage_is_injected_once_per_turn_only_when_enabled() {
         },
     )
     .await;
+    let _switch = EnableTokenUsage;
+    // SAFETY: harness 持有独占环境锁，开关守卫先于 harness 释放。
+    unsafe { std::env::set_var("CODEAGENT3_ENABLE_TOKEN_USAGE_ATTACHMENT", "1") };
     let session = SessionId::from("token-usage-switch");
     harness.fake.register(&session);
 
@@ -341,6 +346,168 @@ async fn date_change_is_not_repeated_across_collection_phases() {
     );
 }
 
+/// 会话里日期附件的正文，按消息顺序。
+fn date_change_texts(messages: &[Message]) -> Vec<String> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Attachment(body) if body.subtype == attachment_subtype::DATE_CHANGE => {
+                body.content.as_str().map(ToString::to_string)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// 一条历史日期附件：模拟恢复/重启后会话日志里已有的日期，判定只看它的正文日期。
+fn logged_date_message(date: chrono::NaiveDate) -> Message {
+    Message::Attachment(
+        AttachmentMessage::text(
+            attachment_subtype::DATE_CHANGE,
+            format!("Today's date is {date}."),
+        )
+        .with_is_mute(true),
+    )
+}
+
+/// 会话里还没有日期附件：首次注入用首日口径，明确不说"日期已变"。
+#[tokio::test]
+async fn the_first_date_attachment_does_not_announce_a_change() {
+    let harness = harness(false).await;
+    let session = SessionId::from("date-first");
+    harness.fake.register(&session);
+
+    harness
+        .attachments
+        .on_collect_request(user_prompt_request(&session))
+        .await
+        .unwrap();
+
+    let today = chrono::Local::now().date_naive();
+    let notices = date_change_texts(&harness.fake.messages_snapshot());
+    assert_eq!(notices, vec![format!("Today's date is {today}.")]);
+    let written = harness
+        .fake
+        .messages_snapshot()
+        .into_iter()
+        .find(|message| is_attachment_of(message, attachment_subtype::DATE_CHANGE))
+        .expect("the first date attachment is written");
+    assert!(written.head().is_mute, "日期提醒是静音附件");
+}
+
+/// 会话日志里已经有一份今天的日期（插件代次重建/恢复后重新判定）：不再重复写入。
+#[tokio::test]
+async fn a_logged_date_for_today_suppresses_the_notice() {
+    let harness = harness(false).await;
+    let session = SessionId::from("date-logged-today");
+    harness.fake.register(&session);
+    harness
+        .fake
+        .set_messages(vec![logged_date_message(chrono::Local::now().date_naive())]);
+
+    harness
+        .attachments
+        .on_collect_request(user_prompt_request(&session))
+        .await
+        .unwrap();
+    harness
+        .attachments
+        .on_collect_request(turn_start_request(&session))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        date_change_texts(&harness.fake.messages_snapshot()).len(),
+        1,
+        "同一天的日期附件只保留恢复出来的那一条"
+    );
+}
+
+/// 会话日志里的日期是更早一天：注入变化口径的通知。
+#[tokio::test]
+async fn a_logged_date_from_an_earlier_day_announces_the_change() {
+    let harness = harness(false).await;
+    let session = SessionId::from("date-logged-earlier");
+    harness.fake.register(&session);
+    let today = chrono::Local::now().date_naive();
+    let yesterday = today - chrono::Duration::days(1);
+    harness
+        .fake
+        .set_messages(vec![logged_date_message(yesterday)]);
+
+    harness
+        .attachments
+        .on_collect_request(user_prompt_request(&session))
+        .await
+        .unwrap();
+
+    let notices = date_change_texts(&harness.fake.messages_snapshot());
+    let expected = format!("The date has changed. Today's date is now {today}.");
+    assert_eq!(
+        notices.last().map(String::as_str),
+        Some(expected.as_str()),
+        "跨日通知用变化口径：{notices:?}"
+    );
+}
+
+/// 会话创建：没有日期附件时写首日正文，明确不说"日期已变"。
+#[tokio::test]
+async fn session_creation_writes_the_first_date_wording() {
+    let harness = harness(false).await;
+    let session = SessionId::from("create-date-first");
+    harness.fake.register(&session);
+
+    harness.attachments.on_session_created(&session).await;
+
+    let today = chrono::Local::now().date_naive();
+    let notices = date_change_texts(&harness.fake.messages_snapshot());
+    assert_eq!(notices, vec![format!("Today's date is {today}.")]);
+    let written = harness
+        .fake
+        .messages_snapshot()
+        .into_iter()
+        .find(|message| is_attachment_of(message, attachment_subtype::DATE_CHANGE))
+        .expect("the creation date attachment is written");
+    assert!(written.head().is_mute, "日期提醒是静音附件");
+}
+
+/// 会话创建：会话里已有今天的日期（例如 fork 复制的历史）时不重复注入。
+#[tokio::test]
+async fn session_creation_skips_a_logged_date_for_today() {
+    let harness = harness(false).await;
+    let session = SessionId::from("create-date-today");
+    harness.fake.register(&session);
+    harness
+        .fake
+        .set_messages(vec![logged_date_message(chrono::Local::now().date_naive())]);
+
+    harness.attachments.on_session_created(&session).await;
+
+    assert_eq!(
+        date_change_texts(&harness.fake.messages_snapshot()).len(),
+        1,
+        "同一天不重复注入"
+    );
+}
+
+/// 会话创建：会话里是更早一天时按变化口径补一条。
+#[tokio::test]
+async fn session_creation_announces_a_change_for_an_earlier_log() {
+    let harness = harness(false).await;
+    let session = SessionId::from("create-date-earlier");
+    harness.fake.register(&session);
+    let today = chrono::Local::now().date_naive();
+    harness
+        .fake
+        .set_messages(vec![logged_date_message(today - chrono::Duration::days(1))]);
+
+    harness.attachments.on_session_created(&session).await;
+
+    let notices = date_change_texts(&harness.fake.messages_snapshot());
+    let expected = format!("The date has changed. Today's date is now {today}.");
+    assert_eq!(notices.last().map(String::as_str), Some(expected.as_str()));
+}
+
 #[tokio::test]
 async fn collect_attachments_returns_results_without_writing_the_session() {
     let harness = harness(false).await;
@@ -366,6 +533,7 @@ async fn collect_attachments_returns_results_without_writing_the_session() {
 
 #[tokio::test]
 async fn loop_lifecycle_hook_collects_and_writes_attachments() {
+    let _env = env_lock(false);
     let (runtime, root) = support::runtime();
     let fake = Arc::new(FakeSession::new());
     let session = SessionId::from("s");

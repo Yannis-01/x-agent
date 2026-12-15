@@ -11,11 +11,13 @@ logical_plugins = ["hook_management"]
 source_components = ["codeagent-declarative-hooks"]
 
 [dependencies]
+environment-management-contracts = { workspace = true }
 configuration-and-feature-flags-contracts = { workspace = true }
 context-management-contracts = { workspace = true }
 tool-execution-contracts = { workspace = true }
 codeagent-plugin-tool-runtime = { path = "../tool-runtime" }
 hook-management-contracts = { workspace = true }
+session-controller-contracts = { workspace = true }
 mcp-contracts = { workspace = true }
 permission-contracts = { workspace = true }
 fs-contracts = { workspace = true }
@@ -25,6 +27,7 @@ model-access-contracts = { workspace = true }
 agent-runtime-contracts = { workspace = true }
 subprocess-contracts = { workspace = true }
 core-contracts = { workspace = true }
+core-domain-events = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
 core-runtime-services = { path = "../../../contracts/core-runtime-services" }
 cordis-plugin-sdk = { workspace = true }

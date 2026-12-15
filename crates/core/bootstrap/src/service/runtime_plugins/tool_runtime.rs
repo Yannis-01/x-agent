@@ -31,7 +31,15 @@ pub struct ToolRuntimeHandle {
 }
 
 /// 挂载工具运行时；这里只提供技术默认限额，作用域与必需策略由调用方按需配置。
+#[cfg(test)]
 pub(super) async fn mount(runtime: &mut BuiltinRuntime) -> io::Result<ToolRuntimeHandle> {
+    mount_with_recovery(runtime, None).await
+}
+
+pub(super) async fn mount_with_recovery(
+    runtime: &mut BuiltinRuntime,
+    journal: Option<crate::service::execution_recovery::Journal>,
+) -> io::Result<ToolRuntimeHandle> {
     let authority = ToolAuthority::new();
     let host = ToolRuntimeHost::new(
         authority.verifier(),
@@ -40,6 +48,14 @@ pub(super) async fn mount(runtime: &mut BuiltinRuntime) -> io::Result<ToolRuntim
         recorder()?,
     )
     .map_err(io::Error::other)?;
+    let host = match journal {
+        Some(journal) => host
+            .with_dispatch_admission(move |sid, run, call, name, args| {
+                journal.admit_effect(sid, run, call, name, args)
+            })
+            .map_err(io::Error::other)?,
+        None => host,
+    };
     let id = PluginId::from(ToolRuntimeService::NAME);
     runtime
         .mount(id, ToolRuntimeProviderPlugin, Arc::new(host))

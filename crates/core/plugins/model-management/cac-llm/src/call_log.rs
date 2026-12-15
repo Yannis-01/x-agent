@@ -53,6 +53,25 @@ pub(super) fn observe_stream(
     })
 }
 
+pub(super) fn query_source(context: &CallContext, purpose: CallPurpose) -> &'static str {
+    let plugin = context.plugin_id.as_ref().map(|id| id.as_str());
+    match purpose {
+        CallPurpose::Primary => "sdk",
+        CallPurpose::Compaction => "compact",
+        CallPurpose::Title => "title",
+        CallPurpose::Auxiliary => match plugin {
+            Some("session-meta-title") => "title",
+            Some("context-recap") => "recap",
+            Some("context-prompt-suggestion") => "prompt_suggestion",
+            Some("context-prompt-optimize") => "prompt_optimize",
+            _ => "auxiliary",
+        },
+        CallPurpose::AutoClassifier => "auto_classifier",
+        CallPurpose::Probe => "probe",
+        _ => "unknown",
+    }
+}
+
 pub(super) struct CallLog<'a> {
     model: &'a ModelRef,
     context: &'a CallContext,
@@ -121,22 +140,7 @@ impl<'a> CallLog<'a> {
     fn finish(&mut self, outcome: &str, error_type: Option<&str>) {
         self.finished = true;
         let usage = self.usage.as_ref();
-        let plugin = self.context.plugin_id.as_ref().map(|id| id.as_str());
-        let source = match self.purpose {
-            CallPurpose::Primary => "sdk",
-            CallPurpose::Compaction => "compact",
-            CallPurpose::Title => "title",
-            CallPurpose::Auxiliary => match plugin {
-                Some("session-meta-title") => "title",
-                Some("context-recap") => "recap",
-                Some("context-prompt-suggestion") => "prompt_suggestion",
-                Some("context-prompt-optimize") => "prompt_optimize",
-                _ => "auxiliary",
-            },
-            CallPurpose::AutoClassifier => "auto_classifier",
-            CallPurpose::Probe => "probe",
-            _ => "unknown",
-        };
+        let source = query_source(self.context, self.purpose);
         let wire = self.wire.snapshot();
         let ttft = (wire.streaming != Some(false))
             .then(|| {
@@ -155,7 +159,7 @@ impl<'a> CallLog<'a> {
             response_model_id = self.response_model_id.as_deref(),
             session_id = self.context.session_id.as_ref().map(|id| id.as_str()),
             turn_id = self.context.turn_id.as_ref().map(|id| id.as_str()),
-            caller_plugin_id = plugin,
+            caller_plugin_id = self.context.plugin_id.as_ref().map(|id| id.as_str()),
             agentId = self.agent_id.as_deref(),
             duration = millis(self.started.elapsed()),
             ttft,

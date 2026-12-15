@@ -1,0 +1,11 @@
+{
+  "name": "codeagent-installer-ui",
+  "version": "2.4.0",
+  "private": true,
+  "scripts": {
+    "build:css": "tailwindcss -i src/input.css -o dist/styles/app.css --minify"
+  },
+  "devDependencies": {
+    "tailwindcss": "^3.4.17"
+  }
+}

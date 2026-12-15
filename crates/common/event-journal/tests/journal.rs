@@ -460,6 +460,41 @@ fn record_limit_bounds_the_index_and_expires_evicted_cursors() {
 }
 
 #[test]
+fn record_eviction_keeps_each_workspace_index_independent() {
+    let directory = TempDir::new().unwrap();
+    let mut options = JournalOptions::new(directory.path().into());
+    options.max_records = 3;
+    options.segment_bytes = 200;
+    let journal = EventJournal::open(options.clone()).unwrap();
+    let view_a = EventView::workspace("/a".into());
+    let view_b = EventView::workspace("/b".into());
+    let old_issued = now();
+    for sequence in 0..6 {
+        let workspace = if sequence % 2 == 0 { "/a" } else { "/b" };
+        let issued = if sequence == 0 { old_issued } else { now() };
+        journal
+            .append(
+                Some(workspace.into()),
+                sequence.to_string(),
+                issued,
+                input("delta"),
+            )
+            .unwrap();
+    }
+    assert_eq!(journal.position(), 6);
+    assert_eq!(journal.read(&view_a, 3, 64).unwrap().records.len(), 1);
+    assert_eq!(journal.read(&view_b, 3, 64).unwrap().records.len(), 2);
+    assert!(matches!(
+        journal.append(Some("/a".into()), "0".into(), old_issued, input("delta")),
+        Err(JournalError::PublicationExpired)
+    ));
+    drop(journal);
+    let reopened = EventJournal::open(options).unwrap();
+    assert_eq!(reopened.read(&view_a, 3, 64).unwrap().records.len(), 1);
+    assert_eq!(reopened.read(&view_b, 3, 64).unwrap().records.len(), 2);
+}
+
+#[test]
 fn failed_rotation_never_acknowledges_or_reuses_the_writer() {
     let directory = TempDir::new().unwrap();
     let mut options = JournalOptions::new(directory.path().into());
@@ -539,4 +574,88 @@ fn acknowledged_delta_survives_forced_process_termination() {
     assert_eq!(page.records[0].event.id, receipt.id);
     assert_eq!(page.records[0].event.sequence, receipt.sequence);
     assert_eq!(page.records[0].event.payload, receipt.payload);
+}
+
+fn batch(text: &str, key: &str) -> agent_event_journal::BatchAppend {
+    agent_event_journal::BatchAppend {
+        workspace: Some("/a".into()),
+        publication_key: key.into(),
+        issued_at: now(),
+        input: input(text),
+    }
+}
+
+#[test]
+fn batch_append_assigns_sequential_sequences_and_advances_watermark_once() {
+    let directory = TempDir::new().unwrap();
+    let journal = EventJournal::open(JournalOptions::new(directory.path().into())).unwrap();
+    let requests: Vec<_> = (0..5).map(|index| batch(&format!("t{index}"), &format!("k{index}"))).collect();
+    let results = journal.append_batch(requests);
+    for result in &results {
+        if let Err(error) = result {
+            panic!("batch error: {error:?}");
+        }
+    }
+    let sequences: Vec<u64> = results
+        .iter()
+        .map(|result| result.as_ref().unwrap().event.sequence)
+        .collect();
+    assert_eq!(sequences, vec![1, 2, 3, 4, 5]);
+    assert_eq!(journal.position(), 5);
+    let page = journal.read(&EventView::global(None), 0, 64).unwrap();
+    assert_eq!(page.records.len(), 5);
+    assert_eq!(page.records[2].event.payload["text"], "t2");
+}
+
+#[test]
+fn batch_append_deduplicates_repeated_keys_inside_one_batch() {
+    let directory = TempDir::new().unwrap();
+    let journal = EventJournal::open(JournalOptions::new(directory.path().into())).unwrap();
+    let first = batch("same", "key");
+    let second = batch("same", "key");
+    let conflicting = batch("other", "key");
+    let results = journal.append_batch(vec![first, second, conflicting]);
+    assert_eq!(journal.position(), 1);
+    assert!(results[0].as_ref().unwrap().event.sequence == 1);
+    // 同键同摘要：与首条共命运，回执指向同一条记录。
+    assert_eq!(
+        results[1].as_ref().unwrap().event.id,
+        results[0].as_ref().unwrap().event.id
+    );
+    // 同键不同摘要：冲突。
+    assert!(matches!(
+        results[2],
+        Err(JournalError::PublicationConflict)
+    ));
+}
+
+#[test]
+fn batch_append_isolates_invalid_requests() {
+    let directory = TempDir::new().unwrap();
+    let journal = EventJournal::open(JournalOptions::new(directory.path().into())).unwrap();
+    let mut broken = batch("bad", "broken");
+    broken.input.payload = serde_json::Value::String("not-an-object".into());
+    let valid = batch("good", "valid");
+    let results = journal.append_batch(vec![broken, valid]);
+    assert!(matches!(results[0], Err(JournalError::InvalidPublication)));
+    assert!(results[1].is_ok());
+    assert_eq!(journal.position(), 1);
+    let page = journal.read(&EventView::global(None), 0, 8).unwrap();
+    assert_eq!(page.records[0].event.payload["text"], "good");
+}
+
+#[test]
+fn batch_retry_hits_return_existing_receipts_without_new_records() {
+    let directory = TempDir::new().unwrap();
+    let journal = EventJournal::open(JournalOptions::new(directory.path().into())).unwrap();
+    journal
+        .append_batch(vec![batch("first", "retry-key")])
+        .pop()
+        .unwrap()
+        .unwrap();
+    let results = journal.append_batch(vec![batch("first", "retry-key"), batch("next", "next-key")]);
+    assert!(results[0].is_ok());
+    assert_eq!(results[0].as_ref().unwrap().event.sequence, 1);
+    assert_eq!(results[1].as_ref().unwrap().event.sequence, 2);
+    assert_eq!(journal.position(), 2);
 }

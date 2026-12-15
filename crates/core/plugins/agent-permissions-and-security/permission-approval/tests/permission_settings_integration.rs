@@ -78,6 +78,7 @@ async fn sdv_settings_from_configuration_plugin() {
     std::fs::create_dir_all(&extra_dir).unwrap();
     let runtime = runtime();
     let root = runtime.context();
+    let environment = support::permission_evaluate::mount_environment(&root).await;
     let settings = root
         .spawn(PreparedPlugin::prepare(SettingsPlugin, Some(paths)).unwrap())
         .await
@@ -186,6 +187,7 @@ async fn sdv_settings_from_configuration_plugin() {
 
     permission.dispose().await.unwrap();
     settings.dispose().await.unwrap();
+    environment.dispose().await.unwrap();
     let _ = std::fs::remove_dir_all(&root_dir);
     let _ = std::fs::remove_dir_all(&extra_dir);
 }
@@ -1028,6 +1030,7 @@ async fn sdv_default_mode_accepts_the_short_bypass_name() {
         );
         let runtime = runtime();
         let root = runtime.context();
+        let environment = support::permission_evaluate::mount_environment(&root).await;
         let settings = root
             .spawn(PreparedPlugin::prepare(SettingsPlugin, Some(paths)).unwrap())
             .await
@@ -1067,6 +1070,7 @@ async fn sdv_default_mode_accepts_the_short_bypass_name() {
 
         permission.dispose().await.unwrap();
         settings.dispose().await.unwrap();
+        environment.dispose().await.unwrap();
     }
 }
 

@@ -12,8 +12,8 @@
 //! | 输入长度 | 不截断 |
 //!
 //! 与 permission 的版本另有一处不同：模型角色不是适配器的构造参数，而是每次调用的参数
-//! （[`CompleteModelText::complete_text`]）。goal 的评估器和暂停验证器必须按小模型角色查询模型，角色
-//! 作为调用参数就没有“装配时忘记设置”的可能。
+//! （[`CompleteModelText::complete_text`]）。goal 的评估器和暂停验证器使用的角色由装配方给出，角色
+//! 作为调用参数就没有“调用时漏掉”的可能。
 //!
 //! 日志和错误里只有调用的结果类别和出错的阶段，不含提示词、证据和模型的回复。
 
@@ -22,9 +22,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agent_runtime_contracts::TurnAdmissionScope;
 use cordis_plugin_sdk::Context;
-use core_contracts::{CallContext, CancellationToken, ModelRef, ModelRole};
+use core_contracts::{CallContext, CancellationToken, ModelRole};
 use futures_util::StreamExt;
 use model_access_contracts::{
     LlmRuntimeService, ModelSelectionBackend, ModelSelectionError,
@@ -33,6 +32,7 @@ use model_access_contracts::{
         ModelTargetOptions, PrepareCallOptions, Role, SystemBlock,
     },
 };
+use model_selection_contracts::services::ModelSelector;
 
 /// 文本生成结果；失败时只有出错的类别，没有模型原文。
 pub type ModelTextFuture<'a> =
@@ -100,7 +100,7 @@ pub trait CompleteModelText: Send + Sync {
     /// 生成一段文本。
     ///
     /// `role` 是这次调用使用的模型角色：实现按它向模型选择服务查询要用的模型。角色由调用方每次
-    /// 给出，不放在实现的构造参数里，调用方因此无法漏掉它（设计 7.1.2 节要求按小模型角色查询）。
+    /// 给出，不放在实现的构造参数里，调用方因此无法漏掉它。
     /// `session` 用来确定模型角色查询的范围。模型不可用、调用失败、超时、返回的内容不是文本，
     /// 或 `cancel` 在模型返回之前被取消时，返回错误。
     fn complete_text<'a>(
@@ -124,12 +124,28 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// 调用上下文的来源标识。
 const SOURCE: &str = "goal.model";
 
+/// goal 模型调用的日志 target。
+const LOG_TARGET: &str = "codeagent_execution_goal";
+
+/// 模型角色的固定类别名，用于日志，不记录提示词或响应。
+fn model_role_name(role: ModelRole) -> &'static str {
+    match role {
+        ModelRole::Main => "main",
+        ModelRole::Small => "small",
+        ModelRole::Deep => "deep",
+        ModelRole::Vl => "vl",
+        ModelRole::Classifier => "classifier",
+    }
+}
+
 /// 通过模型服务生成文本：系统提示加用户内容，不带工具，收集回复里的文本。
 ///
 /// 每次调用要用的模型角色由调用方在 [`CompleteModelText::complete_text`] 里给出。
 #[derive(Clone)]
 pub struct ModelServiceTextCompletion {
     context: Context,
+    /// 装配时钉住的模型选择服务。缺席时按角色阶段不可用报告。
+    selector: Option<Arc<ModelSelector>>,
     /// 单次调用的最长等待时间。
     timeout: Duration,
     /// 调用用途：模型运行时据此选择截止时间策略。
@@ -143,9 +159,18 @@ impl ModelServiceTextCompletion {
     pub fn new(context: Context) -> Self {
         Self {
             context,
+            selector: None,
             timeout: DEFAULT_TIMEOUT,
             purpose: CallPurpose::Auxiliary,
         }
+    }
+
+    /// 设置装配时解析出的模型选择服务。
+    ///
+    /// 目标评估器会活过插件装配期，不能按调用边界持有 `ServiceRef`；这里钉住服务实例。
+    pub fn with_selector(mut self, selector: Option<Arc<ModelSelector>>) -> Self {
+        self.selector = selector;
+        self
     }
 
     /// 设置单次调用的最长等待时间。
@@ -175,39 +200,42 @@ impl ModelServiceTextCompletion {
 
 /// 按角色查询本次调用要用的模型；查询结果原样使用，调用方不做回退。
 async fn resolve_target(
-    context: &Context,
+    selector: &Arc<ModelSelector>,
     role: ModelRole,
     session: Option<&str>,
 ) -> Result<ModelTargetOptions, ModelTextError> {
     let role_unavailable = || ModelTextError::Unavailable {
         stage: ModelTextStage::Role,
     };
-    let selector = context
-        .get::<model_selection_contracts::services::ModelSelector>()
-        .map_err(|_| role_unavailable())?;
     let session = session.map(str::to_owned);
     let resolve = |session: Option<String>| {
-        let selector = selector.clone();
-        async move {
-            selector
-                .call_async(move |selector, _| async move {
-                    selector.resolve_role(
-                        role,
-                        session.as_deref(),
-                        Some(TurnAdmissionScope::Launcher),
-                    )
-                })
-                .await
+        let session = session;
+        async move { selector.resolve_role(role, session.as_deref(), None) }
+    };
+    let model = match resolve(session.clone()).await {
+        Err(ModelSelectionError::SessionNotFound) => {
+            tracing::debug!(
+                target: LOG_TARGET,
+                role = model_role_name(role),
+                "goal model role session not found; retrying without session"
+            );
+            resolve(None).await
+        }
+        other => other,
+    };
+    let model = match model {
+        Ok(model) => model,
+        Err(error) => {
+            tracing::warn!(
+                target: LOG_TARGET,
+                role = model_role_name(role),
+                error = ?error,
+                "goal model role resolution failed"
+            );
+            return Err(role_unavailable());
         }
     };
-    // 会话不被模型侧识别时，不带会话再查询一次；用哪个模型仍由模型侧决定。
-    match resolve(session.clone()).await {
-        Ok(Err(ModelSelectionError::SessionNotFound)) => resolve(None).await,
-        other => other,
-    }
-    .map_err(|_| role_unavailable())?
-    .map_err(|_| role_unavailable())
-    .map(|model: ModelRef| ModelTargetOptions {
+    Ok(ModelTargetOptions {
         route: model.provider_id.clone(),
         model_id: Some(model.model_id),
     })
@@ -223,11 +251,16 @@ async fn complete_with_runtime(
     signal: CancellationToken,
     target: ModelTargetOptions,
 ) -> Result<String, ModelTextError> {
-    let api = runtime
-        .bind(call, None)
-        .map_err(|_| ModelTextError::Unavailable {
+    let api = runtime.bind(call, None).map_err(|error| {
+        tracing::warn!(
+            target: LOG_TARGET,
+            error = ?error,
+            "goal model runtime bind failed"
+        );
+        ModelTextError::Unavailable {
             stage: ModelTextStage::Bind,
-        })?;
+        }
+    })?;
     let prepared = api
         .prepare_call(
             Some(PrepareCallOptions {
@@ -237,8 +270,15 @@ async fn complete_with_runtime(
             None,
         )
         .await
-        .map_err(|_| ModelTextError::Unavailable {
-            stage: ModelTextStage::Prepare,
+        .map_err(|error| {
+            tracing::warn!(
+                target: LOG_TARGET,
+                error = ?error,
+                "goal model call preparation failed"
+            );
+            ModelTextError::Unavailable {
+                stage: ModelTextStage::Prepare,
+            }
         })?;
     let request = AdapterCall {
         messages: vec![AdapterMessage {
@@ -267,7 +307,14 @@ async fn complete_with_runtime(
                 block: ContentBlock::Text { text, .. },
                 ..
             } => completed.get_or_insert_with(String::new).push_str(&text),
-            Chunk::Finish(Err(failure)) => return Err(call_failure(failure.category)),
+            Chunk::Finish(Err(failure)) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    error_category = ?failure.category,
+                    "goal model stream failed"
+                );
+                return Err(call_failure(failure.category));
+            }
             Chunk::Finish(Ok(reply)) => {
                 let mut text = String::new();
                 for block in reply.content {
@@ -290,7 +337,12 @@ async fn complete_with_runtime(
 
 /// `call_async` 在调用开始之前返回的错误：模型服务虽然登记在总线上，这次调用却没有被接受。
 /// 原因细节留在进程内，这里只按查找阶段不可用归类。
-fn lookup_unavailable<E>(_: E) -> Result<String, ModelTextError> {
+fn lookup_unavailable<E: std::fmt::Debug>(error: E) -> Result<String, ModelTextError> {
+    tracing::warn!(
+        target: LOG_TARGET,
+        error = ?error,
+        "goal model runtime call was rejected"
+    );
     Err(ModelTextError::Unavailable {
         stage: ModelTextStage::Lookup,
     })
@@ -320,7 +372,13 @@ impl CompleteModelText for ModelServiceTextCompletion {
                     stage: ModelTextStage::Lookup,
                 }
             })?;
-            let target = resolve_target(&self.context, role, session).await?;
+            let selector = self
+                .selector
+                .as_ref()
+                .ok_or_else(|| ModelTextError::Unavailable {
+                    stage: ModelTextStage::Role,
+                })?;
+            let target = resolve_target(selector, role, session).await?;
             let call = self.call_context();
             let (system, user) = (system.to_owned(), user.to_owned());
             let purpose = self.purpose;

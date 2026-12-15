@@ -3,6 +3,8 @@
 // 每个集成测试二进制只用到其中一部分装配。
 #![allow(dead_code)]
 
+use codeagent_plugin_configuration_and_feature_flags::SettingsPlugin;
+use codeagent_plugin_configuration_and_feature_flags::settings::SettingsPaths;
 use codeagent_plugin_storage::{StorageConfig, StoragePlugin};
 use codeagent_plugin_workspace_management::{
     Activation, Factory, SessionDirectory, SessionDirectorySource, WorkspaceConfig, WorkspaceError,
@@ -75,13 +77,27 @@ pub struct Harness {
     pub router: axum::Router,
     _http: cordis_plugin_sdk::FiberHandle,
     _storage: cordis_plugin_sdk::FiberHandle,
+    _settings: cordis_plugin_sdk::FiberHandle,
 }
 
 /// 启动运行时并挂载基础存储与 HTTP 服务。
 pub async fn start() -> Harness {
+    start_with_global_state(None).await
+}
+
+/// 启动运行时并挂载基础存储与 HTTP 服务；`global_state` 在挂载配置模块之前写入
+/// `.cac.json`，用来预置已有的全局状态。
+pub async fn start_with_global_state(global_state: Option<serde_json::Value>) -> Harness {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let context = runtime.context();
     let data = tempfile::tempdir().expect("data directory");
+    if let Some(state) = global_state {
+        std::fs::write(
+            data.path().join(".cac.json"),
+            serde_json::to_vec(&state).expect("serialize global state"),
+        )
+        .expect("seed global state");
+    }
     let storage = context
         .plugin(StoragePlugin, StorageConfig::default())
         .await
@@ -97,6 +113,18 @@ pub async fn start() -> Harness {
         .await
         .expect("HTTP server plugin");
     http.ready().await.expect("HTTP server ready");
+    // 信任状态经配置模块读写；它的主目录指向测试数据目录，不触碰用户主目录。
+    let settings = context
+        .plugin(
+            SettingsPlugin,
+            Some(SettingsPaths {
+                home_dir: data.path().to_owned(),
+                user_dir: data.path().join("user"),
+                additional_dir: None,
+            }),
+        )
+        .await
+        .expect("settings plugin");
     let router = context
         .reflect()
         .get::<HttpServerService>(ServiceVisibility::Published)
@@ -111,6 +139,7 @@ pub async fn start() -> Harness {
         router,
         _http: http,
         _storage: storage,
+        _settings: settings,
     }
 }
 
@@ -129,7 +158,6 @@ impl Harness {
                 WorkspaceConfig {
                     database_path: self.database(),
                     session_directory_source: Some(sessions),
-                    trust_state_file: Some(self.data.path().join("trust.json")),
                 },
             )
             .await

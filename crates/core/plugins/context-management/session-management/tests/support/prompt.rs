@@ -24,6 +24,8 @@ pub struct PromptState {
     seen: Mutex<Option<PromptOpts>>,
     /// 收到失效请求的会话；用于确认删除会话时缓存被清。
     invalidated: Mutex<Vec<SessionId>>,
+    /// 已注册的系统提示词段落；组装时按注册顺序求值并追加，名字供断言使用。
+    sections: Mutex<Vec<PromptSection>>,
 }
 
 /// 固定返回单段系统提示的 `ContextPromptApi` 假实现。
@@ -52,6 +54,7 @@ impl FakePrompt {
             fail_invalidate,
             seen: Mutex::new(None),
             invalidated: Mutex::new(Vec::new()),
+            sections: Mutex::new(Vec::new()),
         }))
     }
 
@@ -61,6 +64,17 @@ impl FakePrompt {
 
     pub fn invalidated(&self) -> Vec<SessionId> {
         self.0.invalidated.lock().unwrap().clone()
+    }
+
+    /// 已注册段落的段落名（按注册顺序）。
+    pub fn registered_sections(&self) -> Vec<String> {
+        self.0
+            .sections
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|section| section.name.clone())
+            .collect()
     }
 }
 
@@ -77,6 +91,16 @@ impl ContextPromptApi for FakePrompt {
         {
             sections.push(format!("CWD:{cwd}"));
         }
+        // 已注册段落按注册顺序求值：真实实现按 priority 排序，测试替身只关心段落文本。
+        sections.extend(
+            self.0
+                .sections
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|section| (section.get_prompt)(&opts))
+                .filter(|text| !text.is_empty()),
+        );
         Box::pin(async move { Ok(sections) })
     }
 
@@ -91,11 +115,12 @@ impl ContextPromptApi for FakePrompt {
         Ok(())
     }
 
-    fn register_section(
-        &self,
-        _section: PromptSection,
-    ) -> Result<PromptSectionHandle, PromptError> {
-        Ok(PromptSectionHandle { id: 1 })
+    fn register_section(&self, section: PromptSection) -> Result<PromptSectionHandle, PromptError> {
+        let mut sections = self.0.sections.lock().unwrap();
+        sections.push(section);
+        Ok(PromptSectionHandle {
+            id: sections.len() as u64,
+        })
     }
 
     fn unregister_section(&self, _handle: PromptSectionHandle) -> Result<(), PromptError> {

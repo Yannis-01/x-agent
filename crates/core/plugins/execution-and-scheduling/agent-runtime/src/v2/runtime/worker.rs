@@ -3,7 +3,10 @@
 use super::instance::{InstanceLifecycle, InstanceState, RunStage};
 use super::state::{Action, AgentAction, LoopAction};
 use super::*;
+use crate::v2::envelope::envelope;
 use crate::v2::queue::events as queue_events;
+use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+use cordis_plugin_sdk::Event as _;
 use std::sync::Weak;
 use tokio::sync::Notify;
 
@@ -63,9 +66,31 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                 };
                 (input, active_run.principal.clone())
             };
+            if recovery::checkpoint(
+                &agent_instance.ctx,
+                &input.session_id,
+                &input.submission_id,
+                Some(&input.run_id),
+                RecoveryPhase::Running,
+            )
+            .is_err()
+            {
+                settle_run(&agent_instance, Err(AgentError::SessionUnavailable)).await;
+                continue;
+            }
+            use core_runtime_services::llm::profiles::{PROFILE_IDENTITY, with_profile};
+            let pin = input
+                .agent_context
+                .extras
+                .as_ref()
+                .and_then(|extras| extras.get(PROFILE_IDENTITY)?.as_str())
+                .map(|profile| (input.session_id.as_str().to_owned(), profile.to_owned()));
             let task = tokio::spawn(core_runtime_services::llm::with_model_route_principal(
                 principal,
-                execute_run(agent_instance.clone(), loop_factory.clone(), input),
+                with_profile(
+                    pin,
+                    execute_run(agent_instance.clone(), loop_factory.clone(), input),
+                ),
             ));
             let result = task.await.unwrap_or(Err(AgentError::WorkerFaulted));
             settle_run(&agent_instance, result).await;
@@ -85,6 +110,10 @@ where
     if input.cancellation.is_cancelled() {
         return Ok(None);
     }
+    // Loop 开始事件要在输入被工厂拿走之前取出标识与上下文。
+    let session_id = input.session_id.clone();
+    let submission_id = input.submission_id.clone();
+    let agent_context = Arc::clone(&input.agent_context);
     let loop_handle = Arc::new(
         loop_factory
             .create(input)
@@ -132,6 +161,21 @@ where
             &events::project_status_change(&change),
         );
     }
+    // 通知型事件：Loop 即将开始，业务订阅方按会话与提交标识归因，读取实例上下文
+    // （含受理时冻结的呈现快照）自行处理。并行分发等待订阅方完成，但订阅方错误不阻断 Loop。
+    let loop_start = ev::AgentLoopStart {
+        session_id,
+        submission_id,
+        agent_context: (*agent_context).clone(),
+    };
+    let _ = agent_instance
+        .ctx
+        .parallel::<ev::AgentLoopStartEvent>(envelope(
+            ev::AgentLoopStartEvent::NAME,
+            agent_instance.session_id.to_string(),
+            loop_start,
+        ))
+        .await;
     Ok(Some(loop_handle.run().await))
 }
 
@@ -270,6 +314,25 @@ fn deliver_outcome<H: LoopHandle + 'static>(
             SubmissionOutcome::NotProcessed(NotProcessedReason::Faulted)
         }
     };
+    let phase = match &outcome {
+        SubmissionOutcome::NotProcessed(NotProcessedReason::Faulted) => RecoveryPhase::NeedsReview,
+        SubmissionOutcome::Executed(run) if !run.safe_exit => RecoveryPhase::NeedsReview,
+        SubmissionOutcome::Executed(_) if !abort_requested => RecoveryPhase::Finished,
+        _ => RecoveryPhase::Cancelled,
+    };
+    for sub in std::iter::once(&submission_id).chain(&consumed_steers) {
+        if recovery::checkpoint(
+            &agent_instance.ctx,
+            &identity.session_id,
+            sub,
+            Some(&run_id),
+            phase,
+        )
+        .is_err()
+        {
+            tracing::warn!("execution checkpoint pending reconciliation");
+        }
+    }
     let failed = match &outcome {
         SubmissionOutcome::Executed(run) if run.outcome == LoopOutcome::Failed => {
             Some(NotProcessedReason::Failed {

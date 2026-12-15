@@ -1,43 +1,66 @@
-//! 生命周期集成套件（骨架）。
+//! 执行插件的生命周期：配置校验，以及在没有沙箱程序时照常完成初始化。
 //!
-//! 前置条件：本插件登记进 contracts/core-plugins.json 并重新生成
-//! core-plugin-catalog 后，DESCRIPTOR 才可解析；真实用例还需
-//! HYPERSHELL_BIN 指向已构建的二进制。两者就绪前用例保持 ignore，
-//! 避免在门禁里产生伪失败。
+//! 本机没有 `hypershell.exe` 和 `wrsb.exe` 时，插件把沙箱报告为不可用，
+//! 但挂载成功，宿主可以正常启动。
 
-use std::{num::NonZeroUsize, path::PathBuf, time::Duration};
+use codeagent_plugin_hypershell::{SandboxRuntimeConfig, SandboxRuntimePlugin};
+use cordis_plugin_sdk::*;
+use sandbox_execution_contracts::{SandboxRunRequest, SandboxRuntime, SandboxRuntimeService, SandboxUnavailable};
+use std::{num::NonZeroUsize, path::PathBuf, sync::Arc, time::Duration};
 
-fn config(binary: PathBuf) -> codeagent_plugin_hypershell::HypershellConfig {
-    codeagent_plugin_hypershell::HypershellConfig {
-        binary,
-        profile: None,
-        policy_source: None,
-        workspace: std::env::temp_dir(),
+fn config() -> SandboxRuntimeConfig {
+    SandboxRuntimeConfig {
+        programs_directory: Some(std::env::temp_dir().join("codeagent-sandbox-missing").join("sandbox")),
+        state_directory: Some(std::env::temp_dir().join("codeagent-sandbox-test")),
         poll_timeout_ms: 200,
         max_in_flight: NonZeroUsize::new(8).expect("nonzero"),
         shutdown_grace: Duration::from_secs(5),
     }
 }
 
-#[test]
-fn prepare_rejects_relative_binary() {
-    let plugin = codeagent_plugin_hypershell::HypershellPlugin;
-    let mut invalid = config(PathBuf::from("hypershell"));
-    invalid.binary = PathBuf::from("hypershell");
-    let error = cordis_plugin_sdk::Plugin::prepare(&plugin, invalid).unwrap_err();
-    assert!(
-        error.to_string().contains("absolute path"),
-        "unexpected error: {error}"
-    );
+fn request() -> SandboxRunRequest {
+    SandboxRunRequest {
+        argv: vec![PathBuf::from(std::env::current_dir().unwrap()).join("shell").into_os_string()],
+        tool: sandbox_execution_contracts::CommandTool::PowerShell,
+        cwd: std::env::current_dir().unwrap(),
+        env: Default::default(),
+        stdin: None,
+        timeout: None,
+        max_output_bytes: 1,
+        restrictions: Default::default(),
+        cancellation: core_contracts::CancellationToken::new(),
+        audit_log_directory: None,
+    background: false,
+    }
 }
 
 #[test]
-#[ignore = "requires catalog registration and a built hypershell binary"]
-fn daemon_start_and_shutdown_roundtrip() {
-    // TODO(P1): 真实生命周期用例——
-    //  1. Factory::activate 挂载插件，Service 目录出现
-    //     codeagent.process.subprocess
-    //  2. spawn(echo) → wait() 拿到退出码 0 与 stdout
-    //  3. deactivate 后守护进程退出且报告成功
-    //  4. 退役后 resolve/spawn 返回 Unavailable
+fn prepare_rejects_an_invalid_configuration() {
+    let plugin = SandboxRuntimePlugin;
+    let mut invalid = config();
+    invalid.poll_timeout_ms = 1001;
+    assert!(Plugin::prepare(&plugin, invalid).is_err());
+    let mut zero_grace = config();
+    zero_grace.shutdown_grace = Duration::ZERO;
+    assert!(Plugin::prepare(&plugin, zero_grace).is_err());
+}
+
+#[tokio::test]
+async fn without_sandbox_programs_the_plugin_still_mounts_and_reports_them() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let context = runtime.context();
+    let owner = context
+        .plugin(SandboxRuntimePlugin, config())
+        .await
+        .expect("the plugin mounts without any sandbox program");
+    let service = context
+        .get::<SandboxRuntimeService>()
+        .expect("the runtime service is published");
+    let service = Arc::clone(service.trace(context.clone()).original());
+    assert_eq!(<SandboxRuntimeService as Service>::NAME, "codeagent.sandbox.runtime");
+    assert_eq!(
+        service.assess(Arc::new(request())).await,
+        Err(SandboxUnavailable::NotInstalled)
+    );
+    owner.dispose().await.unwrap();
 }

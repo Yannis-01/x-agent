@@ -77,13 +77,13 @@ sequenceDiagram
 
 7. **`team.inbox.message` 是唯一消息事件**：字段 `team_name` / `recipient_name` / `sender_name` / `message_text` / `timestamp`（全 `String`，`#[serde(deny_unknown_fields)]`）。该事件**没有 `sessionID` 字段**（13 类里多数有、它没有），界面只能按 `team_name` 归属，不能按会话过滤；当前**无发射方**、bootstrap 无 `EventMapping`、SSE 白名单未登记，三点都待补。事件按消息 ID 与档案版本去重，事件缺失时从邮箱重新读取；发布失败只记日志，不阻塞写入。
 
-8. **消息不触发成员启动（除规定的唤醒）**：v2 没有"任意投消息即唤醒成员"的机制。普通汇报在 leader 无运行中工作时才触发唤醒，摘要约 120 字符；发给其他成员的消息、协议类消息、以及 leader 正在执行时的来信都不唤醒，后者留待下一轮且不得丢失。向可恢复的异步代理发送时交给 Subagent 的续接入口校验归属（`Subagent::resume_stopped` → `Queued | Resumed`）。
+8. **消息不触发成员启动（除规定的唤醒）**：v2 没有"任意投消息即唤醒成员"的机制。普通汇报在 leader 无运行中工作时才触发唤醒，摘要约 120 字符；发给其他成员的消息、协议类消息、以及 leader 正在执行时的来信都不唤醒，后者留待下一轮且不得丢失。向可恢复的异步代理（子代理）发送时走 `Subagent::send_message` 的路由：运行中的记录排队到下一轮（`queued = true`），已收场的记录开新一轮（`SubagentRecovery::deliver`，受理即返回）；`Pending` 的记录固定拒绝。
 
 9. **通信不越团队边界**：单会话至多一支队伍（F-TC-02），路径中的 `<team>` 是硬边界；不存在跨团队通信，`sender` 必须是在册成员或 `"user"`（REST 的 `senderName` 缺省值）。共享工作清单按 team ID 独立存储，清单数字 ID 与运行时 Task ID 只能通过显式关联字段互查。
 
 ### 5. 核心时序图——成员空闲汇报与 leader 唤醒
 
-**实现状态**：✅ Team 侧已落地——成员 run settle 后由 `MemberLifecycle` 写档案 `Idle`、写邮箱 `idle_report`、按需唤醒 leader（后台轮次由 `MemberLedger` 记账；leader 的冻结选项由协调器在建队/恢复上下文时登记，因此唤醒是**生产装配里真的会发生的调用**，不是只在单元用例里可达）；Task 侧未落地（`TaskRuntimePort` + `DisabledTaskRuntime`）。`session.idle` 事件 ✅ 已落地。唤醒的断言落在 leader 会话上：`tests/plugin.rs` 的 `settling_a_member_round_wakes_the_idle_leader` 要求一条 `run_agent(leader_session, steer = Some(true))`。
+**实现状态**：✅ Team 侧已落地——成员 run settle 后由 `MemberLifecycle` 写档案 `Idle`、写邮箱 `idle_report`、按需唤醒 leader（后台轮次由 `MemberLedger` 记账；leader 的冻结选项由协调器在建队/恢复上下文时登记，因此唤醒是**生产装配里真的会发生的调用**，不是只在单元用例里可达）；Task 侧 ✅ 已落地（`TaskJobsService` 是必需依赖，插件内 `TaskRuntimePort` + `TaskJobsRuntime` 适配真实注册表）。`session.idle` 事件 ✅ 已落地。唤醒的断言落在 leader 会话上：`tests/plugin.rs` 的 `settling_a_member_round_wakes_the_idle_leader` 要求一条 `run_agent(leader_session, steer = Some(true))`。
 
 **团队与 leader 会话的来路（裁决 96）**：唤醒以团队名为入参，leader 会话由 `TeamArchive::load(team_name) → leader_session` 给出；档案没记录 leader 会话（旧档案/建队未完成）时跳过唤醒并记一条 WARN。`codeagent.team`/`membership` 指针**只服务成员身份**（成员会话反查团队、投递归属校验、审批绑定），**唤醒路径不读它**——leader 是主会话本身，把唤醒建在指针上等于要求宿主先写一条本不必要的身份事实。因此"宿主必须先写 leader 指针"这条前置条件**不存在**：集成用例只用档案，唤醒仍然可达。
 

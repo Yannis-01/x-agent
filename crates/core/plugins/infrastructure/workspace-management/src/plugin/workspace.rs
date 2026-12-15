@@ -4,6 +4,7 @@ use crate::http;
 use crate::plugin::listeners;
 use crate::repository::Repository;
 use crate::workspace::{SessionDirectorySource, WorkspaceService};
+use configuration_and_feature_flags_contracts::services::{SettingsProvider, SettingsWriter};
 use context_management_contracts::session::service::SessionService;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use core_runtime_services::http_server::HttpServerService;
@@ -17,8 +18,6 @@ pub struct WorkspaceConfig {
     pub database_path: PathBuf,
     /// 对账使用的会话目录来源；为 `None` 时使用会话服务。
     pub session_directory_source: Option<Arc<dyn SessionDirectorySource>>,
-    /// 保存工作目录信任状态的全局状态文件；为 `None` 时是用户主目录下的 `.cac.json`。
-    pub trust_state_file: Option<PathBuf>,
 }
 
 /// 发布 Workspace 服务，注册 HTTP 路由与会话事件监听，并在后台完成启动对账。
@@ -49,7 +48,10 @@ impl Plugin for WorkspacePlugin {
     fn inject(&self, config: &Self::Input) -> InjectSpec {
         let spec = InjectSpec::none()
             .require::<StorageService>()
-            .require::<HttpServerService>();
+            .require::<HttpServerService>()
+            // 信任状态保存在全局配置文件里，读写都经配置模块。
+            .require::<SettingsProvider>()
+            .require::<SettingsWriter>();
         if config.session_directory_source.is_some() {
             spec
         } else {
@@ -66,12 +68,18 @@ impl Plugin for WorkspacePlugin {
         let repository = Repository::new(storage, config.database_path.clone());
         // 表结构确认失败时不发布服务；装配方决定是否继续启动其余插件。
         repository.open().await.map_err(io::Error::other)?;
-        let trust_store = crate::workspace::TrustStore {
-            path: config
-                .trust_state_file
-                .clone()
-                .unwrap_or_else(crate::trust::store::default_state_file),
-        };
+        // 两个服务都持有内部状态的引用，取出拥有所有权的副本后随插件代次存活。
+        let provider = ctx
+            .get::<SettingsProvider>()
+            .map_err(io::Error::other)?
+            .call(|provider, _| provider.clone())
+            .map_err(io::Error::other)?;
+        let writer = ctx
+            .get::<SettingsWriter>()
+            .map_err(io::Error::other)?
+            .call(|writer, _| writer.clone())
+            .map_err(io::Error::other)?;
+        let trust_store = crate::workspace::TrustStore { provider, writer };
         let service = WorkspaceService::new(repository, ctx.cancellation(), trust_store);
         let state = service.state().clone();
 

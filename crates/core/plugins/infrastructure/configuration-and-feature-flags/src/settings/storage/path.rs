@@ -49,6 +49,12 @@ impl FileTarget {
     pub fn path(&self) -> &Path {
         &self.physical
     }
+    pub(in crate::settings) fn is_in_directory(&self, dir: &Path) -> bool {
+        canonical_if_missing(dir).is_ok_and(|root| self.parent() == root)
+    }
+    pub(in crate::settings) fn matches_path(&self, path: &Path) -> bool {
+        canonical_if_missing(path).is_ok_and(|file| self.path() == file)
+    }
     /// A generated sibling must never replace another file through a symlink.
     pub(in crate::settings) fn generated(root: &Path, name: &str) -> Result<Self, SettingsError> {
         let target = Self::resolve(root, Path::new(name))?;

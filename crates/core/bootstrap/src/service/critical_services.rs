@@ -43,11 +43,6 @@ pub(super) async fn mount_execution_services(
         .await
         .map_err(io::Error::other)?;
     require_active(runtime, &kernel_id).await?;
-    state.managed_kernel = Some(
-        runtime
-            .service::<KernelService>()
-            .map_err(io::Error::other)?,
-    );
     Ok(())
 }
 
@@ -74,9 +69,8 @@ pub(super) async fn verify_reattachment_target(
         BuiltinPluginTarget::Kernel => runtime.service::<KernelService>().is_ok_and(|service| {
             service.is_available()
                 && state
-                    .managed_kernel
-                    .as_ref()
-                    .is_some_and(|bound| Arc::ptr_eq(bound, &service))
+                    .registered_kernel()
+                    .is_some_and(|bound| Arc::ptr_eq(&bound, &service))
         }),
     };
     if !attached {
@@ -93,7 +87,6 @@ pub(super) async fn retire_execution_services(
     state: &mut ServerState,
 ) -> io::Result<()> {
     state.disable_policy();
-    state.managed_kernel = None;
     for name in [KernelService::NAME, PolicyService::NAME, PolicyRules::NAME] {
         runtime
             .unmount(&PluginId::from(name))

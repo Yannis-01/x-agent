@@ -76,7 +76,11 @@ fn deliver<H: LoopHandle + 'static>(
         return;
     };
     let text = notification_text(properties);
-    match instance.accept_muted_input(Prompt::text(text), QueueKind::Steer) {
+    match instance.accept_muted_input(
+        Prompt::text(text),
+        QueueKind::Steer,
+        core_runtime_services::recovery::notification_id(&properties.task_id.to_string()).into(),
+    ) {
         Ok(receipt) => tracing::debug!(
             target: crate::LOG_TARGET,
             session_id = %session_id,

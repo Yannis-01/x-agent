@@ -10,7 +10,7 @@ use context_management_contracts::{BoxFuture, SessionId};
 use cordis_plugin_sdk::ServiceRef;
 use std::sync::Arc;
 
-const LOG_TARGET: &str = "codeagent_workspace_management";
+use crate::LOG_TARGET;
 
 /// 用会话服务提供对账所需的会话目录。
 pub(crate) struct SessionServiceDirectory {
@@ -70,8 +70,11 @@ impl SessionDirectorySource for SessionServiceDirectory {
 
 /// 执行一次对账；任一步无法完成时结束本次对账并记录日志。
 pub(crate) async fn run(state: Arc<WorkspaceState>, source: Arc<dyn SessionDirectorySource>) {
+    let mut attached = 0usize;
+    let mut detached = 0usize;
     let result: Result<(), WorkspaceError> = async {
         let sessions = source.list_sessions().await?;
+        attached = sessions.len();
         for SessionDirectory { session_id, cwd } in sessions {
             if state.cancellation.is_cancelled() {
                 return Ok(());
@@ -90,12 +93,27 @@ pub(crate) async fn run(state: Arc<WorkspaceState>, source: Arc<dyn SessionDirec
                     .repository
                     .detach(&workspace_id, &session_id, &crate::clock::now())
                     .await?;
+                detached += 1;
             }
         }
         Ok(())
     }
     .await;
     if let Err(error) = result {
-        tracing::warn!(target: LOG_TARGET, error = %error, "workspace_reconciliation_stopped");
+        tracing::warn!(
+            target: LOG_TARGET,
+            error_type = crate::error_type(&error),
+            attached,
+            detached,
+            "workspace_reconciliation_stopped"
+        );
+    } else {
+        // 对账是后台维护任务，正常完成只记 DEBUG。
+        tracing::debug!(
+            target: LOG_TARGET,
+            attached,
+            detached,
+            "workspace_reconciliation_completed"
+        );
     }
 }

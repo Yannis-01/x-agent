@@ -8,7 +8,7 @@
 //! | 附件 | 提供方 | 注入面 | 落盘 |
 //! |---|---|---|---|
 //! | `skill_listing` | extension-context（技能清单） | 请求级静态段 | 否 |
-//! | `date_change` | context-attachments（跨日通知） | 写入会话的静音附件 | 是 |
+//! | `date_change` | context-attachments（首日 / 跨日日期提醒） | 写入会话的静音附件 | 是 |
 //! | `team_context` | agent-coordination（团队名册） | 请求级静态段 | 否 |
 //! | `teammate_heartbeat_status` | agent-coordination（成员存活状态） | 写入会话的附件 | 是 |
 //!
@@ -23,7 +23,7 @@ use agent_coordination_contracts::AgentCoordinationService;
 use agent_coordination_contracts::subagent::CallerContext;
 use agent_coordination_contracts::team::{AgentTeam, CreateMemberRequest, CreateTeamRequest};
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentOptions, Prompt, RunAgentRequest, SubmissionOutcome, ToolPolicy,
+    AgentOptions, AgentPresenter, Prompt, RunAgentRequest, SubmissionOutcome, ToolPolicy,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
@@ -60,8 +60,11 @@ const DEADLINE: Duration = Duration::from_secs(60);
 
 /// 技能清单附件的开头说明，与 extension-context 渲染清单时使用的一致。
 const LISTING_HEADER: &str = "可用扩展（技能与命令）";
-/// 跨日通知的开头。
-const DATE_NOTICE: &str = "Today's date is now";
+/// 日期提醒的正文开头：会话创建写首日日期，跨日写变化通知，正文都以这句开头。
+const DATE_NOTICE: &str = "Today's date is";
+/// 日期提醒面向模型时追加的约束：不要向用户复述这次系统注入。
+const DATE_REMINDER_NOTICE: &str =
+    "DO NOT mention this to user explicitly because they are already aware.";
 /// 团队名册附件的开头。
 const ROSTER_HEADER: &str = "Team context (the member roster the leader sees every turn):";
 /// 成员存活状态附件的开头。
@@ -324,11 +327,14 @@ impl Running {
         // 回环连接按内核协议应答，不带工具的请求才会到达它；本文件只验证附件的注入，
         // 所以给实例一个空白的工具名单。
         let options = AgentOptions {
-            tool_policy: Some(ToolPolicy {
-                allow: Some(Vec::new()),
-                deny: Vec::new(),
-                ..ToolPolicy::default()
-            }),
+            presenter: agent_runtime_contracts::execution_and_scheduling::AgentPresenter {
+                tool_policy: Some(ToolPolicy {
+                    allow: Some(Vec::new()),
+                    deny: Vec::new(),
+                    ..ToolPolicy::default()
+                }),
+                ..Default::default()
+            },
             ..AgentOptions::new(LEADER_AGENT.into(), "assistant")
         };
         let since = self.calls.0.lock().unwrap().len();
@@ -555,6 +561,13 @@ async fn context_attachment_types(running: &Running, session_id: &SessionId) -> 
 async fn skill_listing_and_date_notice_reach_the_model_and_the_session_surfaces() {
     let running = start().await;
     let session_id = running.create_session(SESSION).await;
+    // create 返回前订阅方已完成：日期附件已经落盘，随后首轮的写入不会再与它抢修订。
+    let created_entries = disk_entries(&session_file(running.directory.path(), &session_id));
+    assert_eq!(
+        attachments(&created_entries, "date_change").len(),
+        1_usize,
+        "create 返回前日期附件已落盘: {created_entries:?}"
+    );
     let turn = running.run_turn(&session_id).await;
 
     // 模型请求：技能清单是请求级的静态段，排在会话消息之前；跨日通知按会话消息进入请求；
@@ -571,8 +584,18 @@ async fn skill_listing_and_date_notice_reach_the_model_and_the_session_surfaces(
     );
     let notice = texts
         .iter()
-        .position(|text| text.starts_with(DATE_NOTICE))
+        .position(|text| text.contains(DATE_NOTICE))
         .unwrap_or_else(|| panic!("the date notice is in the request: {texts:?}"));
+    assert!(
+        texts[notice].starts_with("<system-reminder>"),
+        "日期提醒面向模型时被 system-reminder 包裹: {}",
+        texts[notice]
+    );
+    assert!(
+        texts[notice].contains(DATE_REMINDER_NOTICE),
+        "日期提醒强调不要向用户复述: {}",
+        texts[notice]
+    );
     assert_eq!(
         texts.last().map(String::as_str),
         Some(PROMPT),
@@ -601,6 +624,13 @@ async fn skill_listing_and_date_notice_reach_the_model_and_the_session_surfaces(
         notices[0]
     );
     assert!(
+        notices[0]["content"]
+            .as_str()
+            .is_some_and(|content| !content.contains("system-reminder")),
+        "落盘正文保持纯文本，包裹只发生在模型侧: {}",
+        notices[0]
+    );
+    assert!(
         attachments(&entries, "skill_listing").is_empty(),
         "the skill listing is request-level and is not persisted: {entries:?}"
     );
@@ -614,9 +644,7 @@ async fn skill_listing_and_date_notice_reach_the_model_and_the_session_surfaces(
     // 消息接口：跨日通知是静音附件，不让界面感知；技能清单不在消息列表里。
     let messages = message_texts(&running, &session_id).await;
     assert!(
-        messages
-            .iter()
-            .all(|(_, text)| !text.starts_with(DATE_NOTICE)),
+        messages.iter().all(|(_, text)| !text.contains(DATE_NOTICE)),
         "the muted date notice is not listed: {messages:?}"
     );
     assert!(

@@ -10,6 +10,22 @@
 
 ## 本地服务生命周期
 
+### 本机共享内核
+
+`codeagent status` 只查询本地状态，`codeagent start` 显式恢复共享服务，`codeagent stop` 先保存用户停机意图再请求排空。原有 `codeagent host status/start/stop` 写法仍可使用。管理命令接受绝对路径 `--data-dir`，启停还接受 `--expected-revision`。旧版本的 `host-control.json` 只在没有 `lifecycle.json` 时读取。新文件损坏时拒绝启动，不回退到过期记录。
+
+本机客户端用已有凭据请求 `POST /api/v1/host/handshake` 和 `GET /api/v1/host/status`。握手返回协商版本和已授权能力，缺少必需能力返回 426。只有可信启动器可提交 `POST /api/v1/host/stop`，需携带状态查询得到的 `boot_id`、`lifecycle_revision` 和 `confirm=true`。409 时先刷新状态并重新确认。202 表示停止已受理，退出以长锁释放为准。旧 SDK 的子进程关闭接口只停止该子进程。
+
+默认 `-p` 在 `runs/headless-*` 中使用私有状态。目录内的 `private-run-v1.json` 记录会话、提交和完成标识。仅在执行安全结束、服务排空且 CLI 成功交付后写入 `reclaim_candidate=true`。该标记仅供后续审查，当前没有自动删除策略。缺少记录、运行失败、输出中断或状态不明时保留全部数据。
+
+支持握手的客户端确认返回 `sse.cursor.v1` 后，在 `GET /api/v2/event` 使用 URL 编码的工作区绝对路径作为 `workspace` 并发送 `X-CodeAgent-Event-Cursor: v1`。先订阅再查询当前状态。事件应用成功后保存 SSE `id`，重连时通过 `Last-Event-ID` 续传。视图或工作区不匹配会返回 409。未请求此能力的客户端保留原事件格式。
+
+### 共享 Headless 等待
+
+`-p` 默认在独立内核运行；`-p --execution-mode shared` 使用共享宿主。共享提交的接纳等待上限为 30 秒，接纳成功后的结果等待上限为 1800 秒；当前没有独立的等待时限配置。结果等待超时只结束客户端等待，任务继续归宿主，错误提示包含 session/submission 标识。通过已授权客户端查询该任务后再决定是否重新提交，不能把等待超时当作任务失败而自动重交。
+
+共享接入的认证就绪探测为 `GET /api/v2/host/headless`：执行端口就绪返回 204，未授权返回 401，不可用返回 503。任务结果查询仍使用带 session/submission 标识的路径；不存在返回 404，运行时暂不可用返回 503。停止时挂起的结果等待返回 503，不阻止宿主排空。
+
 ### 启动
 
 ```text
@@ -79,18 +95,15 @@ cargo run --locked -p codeagent-core --bin codeagent -- `
   --data-dir "$env:TEMP/codeagent-model-l0" --bind 127.0.0.1:18765 --model-config model-config.json
 ```
 
-使用启动器令牌或有 `providers:read` 权限的令牌访问 `GET /api/v2/config/providers`。Rust SDK 可用 `ModelCatalogClient::from_token` 直接读取目录，连接时无需访问通用能力接口。从列表取得模型 ID 后，可用有会话写权限的令牌调用 `PUT /api/v1/sessions/{session_id}/model`。下方请求将当前会话切至网关目录里的 `glm-5.3-flash`。
+使用启动器令牌或有 `providers:read` 权限的令牌访问 `GET /api/v2/config/providers`。Rust SDK 可用 `ModelCatalogClient::from_token` 直接读取目录，连接时无需访问通用能力接口。从列表取得模型 ID 后，启动器或受信任的本机常驻客户端可通过 `PATCH /api/v2/session/{sessionID}` 切换已有会话的模型。单独提交 `model` 字段，例如将当前会话切至网关目录里的 `glm-5.3-flash`。
 
 ```json
 {
-  "selection": {
-    "kind": "fixed",
-    "model": { "provider_id": "volcano", "model_id": "glm-5.3-flash" }
-  }
+  "model": { "providerID": "volcano", "id": "glm-5.3-flash" }
 }
 ```
 
-会话快照中的 `model_selection` 反映已保存的选择。下一次接纳的 Turn 使用新选择。排队中的 Turn 与恢复执行的 Turn 沿用接纳时的绑定。迁移旧直连实例前先排空已接纳的 Turn；重用数据目录时，可在旧会话里手动选一个网关模型，再提交新 Turn。验收时用 `turn_id` 对照本机 `codeagent_https_model` 日志，核对实际出站主机、模型和上游 HTTP 状态。
+用 `GET /api/v2/session/{sessionID}` 读取已保存的 `model.providerID` 和 `model.id`。PATCH 传 `{"model":null}` 恢复当前默认模型，省略字段则保留会话选择。单次请求通过 `prompt_async` 传入的模型仅用于本次执行。迁移旧直连实例前先排空已接纳的 Turn；重用数据目录时，可在旧会话里手动选一个网关模型，再提交新 Turn。验收时用 `turn_id` 对照本机 `codeagent_https_model` 日志，核对实际出站主机、模型和上游 HTTP 状态。
 
 可信启动器可从系统凭据库读取每个数据目录独立持有的检查点签名密钥，通过 `CODEAGENT_CHECKPOINT_SEAL_KEY` 注入服务进程。密钥为随机 32 字节的 64 位十六进制值，重启同一实例时使用相同值。格式错误会中止启动并记录脱敏的 `invalid_credential`。配置密钥后，后台调度器可封存等待审批的纯文本步骤，保存的记录仍须通过主体、版本、签名和当前权限校验才能续跑。
 

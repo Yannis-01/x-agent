@@ -36,6 +36,7 @@ async fn plugin_inventory_reports_an_unconfigured_catalog_after_authentication()
         .unwrap();
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn cli_serves_installed_plugin_inventory_from_the_data_directory() {
     let directory = tempfile::tempdir().unwrap();

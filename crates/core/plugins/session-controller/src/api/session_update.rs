@@ -2,6 +2,7 @@
 //! 拥有该字段的领域服务，再把会话和各服务的实际结果组装成响应。
 //!
 //! 有写入路径的字段：
+//! - V2 专用的 `model` 单独提交，经模型选择服务设置或恢复默认模型；
 //! - `title`（rename）：经 `session-meta-title` 写成用户命名（`TitleSource::User`），沿用它的
 //!   占位标题与门控规则，响应里的标题是写入后的实际显示值；
 //! - `permission_mode`：经共享契约交给权限插件按会话切换，响应带上它返回的实际生效模式；
@@ -10,13 +11,14 @@
 //!
 //! `metadata` 与 `permission` 尚无写入路径，带这些字段的请求按无效请求拒绝，不返回未生效的
 //! 成功响应。
-//! 凭据校验由宿主统一完成，这里不判断调用者身份。
+//! 宿主负责鉴权。持久切模还要求启动器或本机常驻客户端身份。
 //!
 //! 同时带多个字段时，先确认每个字段所属的服务都可用，再按权限模式 → 标题 → 标签 → 归档的
 //! 顺序提交：排在前面的字段失败时后面的字段还没写。反向（后面的字段已写、更早的写入随后
 //! 失败）不会发生，但前面已写的字段在后续失败时仍然生效，此时响应是错误，客户端按失败重试即可。
 
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path};
+use axum::Extension;
 use context_management_contracts::session::service::SessionMetaTitleService;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::service::{
@@ -26,14 +28,18 @@ use context_management_contracts::session::session_archive::ArchiveError;
 use context_management_contracts::session::session_meta::MetaError;
 use context_management_contracts::session::session_meta_title::TitleSource;
 use core_contracts::SessionId;
+use core_runtime_services::http_server::{NativeResidentClient, RequestPrincipal};
 use core_wire::requests::prompt::PermissionModeInput;
 use core_wire::requests::session::SessionUpdateBody;
+use model_selection_contracts::SessionUpdateV2;
 use permission_contracts::{
     SessionModeSwitch, SessionPermissionModeSwitchService, SwitchSessionPermissionMode,
 };
 use std::{io, sync::Arc};
 
-/// 更新会话的 V1 与 V2 路径，处理相同。
+mod model;
+
+/// 两个版本共用普通更新字段，只有 V2 接受持久切模。
 const VERSIONS: [&str; 2] = ["/api/v1", "/api/v2"];
 
 /// 把更新会话的端点注册到当前运行代次的 HTTP 路由上，V1 与 V2 各注册一次。
@@ -50,11 +56,38 @@ pub fn register(
         http.register(ctx, Method::PATCH, &item, {
             let sessions = Arc::clone(&sessions);
             let context = context.clone();
-            move |Path(session_id): Path<String>, Json(body): Json<serde_json::Value>| {
+            move |Path(session_id): Path<String>,
+                  principal: Option<Extension<RequestPrincipal>>,
+                  native: Option<Extension<NativeResidentClient>>,
+                  Json(body): Json<serde_json::Value>| {
                 let sessions = Arc::clone(&sessions);
                 let context = context.clone();
                 async move {
-                    update(&sessions, &context, &session_id, body)
+                    let request = if prefix == "/api/v2" {
+                        let model_only = body.as_object().is_some_and(|fields| fields.len() == 1);
+                        let patch: SessionUpdateV2 = serde_json::from_value(body)
+                            .map_err(|_| invalid_request("invalid request body"))?;
+                        if let Some(model) = patch.model {
+                            if !model_only {
+                                return Err(invalid_request("model must be updated separately"));
+                            }
+                            return model::apply(
+                                &sessions,
+                                &context,
+                                SessionId::from(session_id),
+                                principal.map(|Extension(principal)| principal),
+                                native.is_some(),
+                                model,
+                            )
+                            .await
+                            .map(Json);
+                        }
+                        patch.fields
+                    } else {
+                        serde_json::from_value(body)
+                            .map_err(|_| invalid_request("invalid request body"))?
+                    };
+                    update(&sessions, &context, &session_id, request)
                         .await
                         .map(Json)
                 }
@@ -69,10 +102,8 @@ async fn update(
     sessions: &SessionService,
     context: &cordis_plugin_sdk::Context,
     session_id: &str,
-    body: serde_json::Value,
+    request: SessionUpdateBody,
 ) -> Result<serde_json::Value, ApiError> {
-    let request: SessionUpdateBody =
-        serde_json::from_value(body).map_err(|_| invalid_request("invalid request body"))?;
     if request.metadata.is_some() || request.permission.is_some() {
         return Err(invalid_request("session update field is not supported"));
     }

@@ -10,6 +10,10 @@ Core 创建 Cordis Runtime 后，先安装 `cordis-loader::LoaderPlugin`，再�
 
 初次安装失败时，Loader 回滚条目并返回错误，诊断保留在树快照的 `last_error`。修正配置后可以重试，不保留半安装条目。版本替换沿用 Loader 的候选准备、清理、安装和恢复流程；恢复不撤销外部业务副作用。
 
+### 登记 HTTP 路由
+
+插件如果对外提供 HTTP 接口，把路由与处理器放在插件自己的 `src/http/`，在 `apply` 中从 `HttpServerService` 取得 `HttpRegistrar` 登记 handler，并导出 `HTTP_ROUTES` 声明未挂载时仍需保留的 503 路由。具体步骤见[HTTP 接口归属](../plugin-boundaries.md#http-接口归属)。
+
 ## 平台登录与 Provider
 
 平台登录也进入同一棵 Loader 配置树：`platform-login` 提供登录管理和账号查询，`platform-login-provider-<代次>` 提供当前登录平台的实现。Provider 对象仍由可信发行版注入，由 `LoginProviderPlugin` 包成普通 Cordis 插件；本机服务与离线 `auth` 命令均通过 Loader 创建实例，不再由 `ServiceSlot` 另建实例。

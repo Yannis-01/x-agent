@@ -149,3 +149,85 @@ async fn a_directory_without_a_manifest_is_not_a_team() {
         "releasing a stray directory is an operator action, not a sweep action"
     );
 }
+
+/// Restart recovery detaches old in-process executions, not their team or history.
+#[tokio::test]
+async fn restart_reconciles_confirmed_orphans_once_and_preserves_live_and_external_members() {
+    use agent_coordination_contracts::team::{MemberStatus, TeamBackend};
+    use agent_runtime_contracts::execution_and_scheduling::{AgentError, VisibilityStatus};
+    let h = TeamHarness::new();
+    let store = h.archive();
+    let mut manifest = h.manifest_with_member("recover", 0, "busy");
+    manifest.members.push(h.member("awaiting"));
+    manifest.members.push(h.member("external"));
+    manifest.members[0].status = MemberStatus::Running;
+    manifest.members[1].status = MemberStatus::ShutdownRequested;
+    manifest.members[2].backend = TeamBackend::Tmux;
+    manifest.members[2].status = MemberStatus::Running;
+    let saved = store.save(manifest, 0).await.unwrap();
+    h.write_manifest_raw("corrupt", "{invalid");
+    let session = h.paths().team_dir("recover").join("mailbox.keep");
+    std::fs::write(&session, "do not remove").unwrap();
+    let fake = FakeAgentRuntime::new();
+    fake.script_status(VisibilityStatus::RequiresAction);
+    let runtime = agent_runtime_service(fake.clone());
+    assert_eq!(
+        store
+            .reconcile_in_process_members(&runtime, |_| false)
+            .await
+            .unwrap(),
+        0
+    );
+    fake.fail_status(AgentError::RuntimeClosed);
+    assert_eq!(
+        store
+            .reconcile_in_process_members(&runtime, |_| false)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(store.load("recover").await.unwrap(), saved);
+    fake.fail_status(AgentError::NotFound);
+    assert_eq!(
+        store
+            .reconcile_in_process_members(&runtime, |_| true)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(store.load("recover").await.unwrap(), saved);
+    fake.fail_status(AgentError::NotFound);
+    assert_eq!(
+        store
+            .reconcile_in_process_members(&runtime, |_| false)
+            .await
+            .unwrap(),
+        1
+    );
+    let first = store.load("recover").await.unwrap();
+    assert_eq!(first.members[0].status, MemberStatus::Idle);
+    assert_eq!(first.members[1], saved.members[1]);
+    assert_eq!(first.members[2], saved.members[2]);
+    fake.fail_status(AgentError::Disposed);
+    assert_eq!(
+        store
+            .reconcile_in_process_members(&runtime, |_| false)
+            .await
+            .unwrap(),
+        1
+    );
+    let second = store.load("recover").await.unwrap();
+    assert_eq!(second.revision, saved.revision + 2);
+    assert_eq!(second.members[1].status, MemberStatus::Idle);
+    assert_eq!(second.members[2], saved.members[2]);
+    assert_eq!(
+        store
+            .reconcile_in_process_members(&runtime, |_| false)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(store.load("recover").await.unwrap(), second);
+    assert_eq!(h.manifest_text("corrupt"), "{invalid");
+    assert_eq!(std::fs::read_to_string(session).unwrap(), "do not remove");
+}

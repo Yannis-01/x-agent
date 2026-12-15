@@ -1,11 +1,11 @@
 //! WebSocket 订阅持久事实和连接内实时信号，分别推进各自的序号。
 
 use super::{
-    EventReadError, EventReader,
+    EventReadError, EventReader, QuarantineHandler, QuarantineOutcome,
     controls::{Command, ControlSession, wait_for_read_revocation},
     transient,
 };
-use crate::browser_socket::{BrowserLease, PROTOCOL, invalid_ticket};
+use crate::browser_socket::{BrowserConnection, BrowserLease, PROTOCOL, invalid_ticket};
 use crate::observability::event_connections::{self, Connection, EventBacklog, Transport};
 use crate::service::LocalAccess;
 use crate::service::{ShutdownSignal, wait_for_shutdown};
@@ -17,7 +17,7 @@ use axum::{
         Path, Query, State,
         ws::{Message, WebSocket},
     },
-    http::{HeaderMap, HeaderValue},
+    http::{Extensions, HeaderMap, HeaderValue},
     response::{IntoResponse, Response},
 };
 use core_runtime_services::edge::ManagedWebSocketUpgrade as WebSocketUpgrade;
@@ -62,6 +62,10 @@ pub(crate) async fn stream_events_websocket(
         .is_none_or(|Extension(access)| !access.is_maintenance());
     match open_subscription(&state, &session_id, query, &headers, can_quarantine).await {
         Ok(subscription) => {
+            let lease = access.as_ref().and_then(|access| access.gate.enter());
+            if access.is_some() && lease.is_none() {
+                return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
             let controls = Arc::new(ControlSession {
                 state,
                 session_id,
@@ -70,7 +74,8 @@ pub(crate) async fn stream_events_websocket(
             });
             ws.max_frame_size(MAX_CLIENT_FRAME_SIZE)
                 .max_message_size(MAX_CLIENT_FRAME_SIZE)
-                .on_upgrade(move |socket| {
+                .on_upgrade(move |socket| async move {
+                    let _lease = lease;
                     send_websocket_events(
                         socket,
                         subscription,
@@ -78,14 +83,11 @@ pub(crate) async fn stream_events_websocket(
                         (stop.map(|extension| extension.0), edge, operations),
                         backlog.map(|extension| extension.0),
                     )
+                    .await
                 })
                 .into_response()
         }
-        Err(error) => {
-            error
-                .response_for_headers(&state, &session_id, &headers, None)
-                .await
-        }
+        Err(error) => error.response_for_headers().await,
     }
 }
 
@@ -94,22 +96,22 @@ pub(crate) async fn stream_events_browser_websocket(
     State(state): State<ServerState>,
     Path(session_id): Path<String>,
     Query(query): Query<EventQuery>,
-    headers: HeaderMap,
     (stop, edge, operations): StreamStops,
-    (access, backlog): (
+    (access, backlog, connection): (
         Option<Extension<LocalAccess>>,
         Option<Extension<EventBacklog>>,
+        Option<Extension<BrowserConnection>>,
     ),
 ) -> Response {
     let Some(Extension(access)) = access else {
         return invalid_ticket();
     };
-    let Some((lease, owner)) = access
-        .browser_tickets
-        .redeem(&state, &session_id, &headers)
-        .await
-    else {
+    let Some(Extension(connection)) = connection else {
         return invalid_ticket();
+    };
+    let BrowserConnection { lease, owner } = connection;
+    let Some(host_lease) = access.gate.enter() else {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     match open_owned_subscription(
         &state,
@@ -125,7 +127,8 @@ pub(crate) async fn stream_events_browser_websocket(
             .protocols([PROTOCOL])
             .max_frame_size(MAX_CLIENT_FRAME_SIZE)
             .max_message_size(MAX_CLIENT_FRAME_SIZE)
-            .on_upgrade(move |socket| {
+            .on_upgrade(move |socket| async move {
+                let _lease = host_lease;
                 send_websocket_events(
                     socket,
                     subscription,
@@ -133,15 +136,14 @@ pub(crate) async fn stream_events_browser_websocket(
                     (stop.map(|Extension(stop)| stop), edge, operations),
                     backlog.map(|extension| extension.0),
                 )
+                .await
             })
             .into_response(),
         Err(error) if error.is_cursor_error() => {
-            let Some(owner): Option<String> = lease.authorized_owner().await else {
+            if lease.authorized_owner().await.is_none() {
                 return invalid_ticket();
-            };
-            error
-                .response_for_owner(&state, &session_id, Some(owner.as_str()), None)
-                .await
+            }
+            error.response_for_owner().await
         }
         Err(error) => error.into_response(),
     }
@@ -180,11 +182,37 @@ async fn open_owned_subscription(
     owner: String,
     can_quarantine: bool,
 ) -> Result<Subscription, EventReadError> {
-    let reader = EventReader::open(state, session_id, query, last_event_id, can_quarantine).await?;
+    let store = state
+        .storage
+        .clone()
+        .ok_or(EventReadError::MissingStorage)?;
+    let source = state.verified_event_reader(&store);
+    let quarantine: QuarantineHandler = if can_quarantine {
+        let store = store.clone();
+        Arc::new(move |_, issue| match store.quarantine_session(issue) {
+            Ok(Some(_)) => QuarantineOutcome::Isolated,
+            Ok(None) => QuarantineOutcome::Stale,
+            Err(_) => QuarantineOutcome::Unavailable,
+        })
+    } else {
+        Arc::new(|_, _| QuarantineOutcome::NotAllowed)
+    };
+    let reader = EventReader::open(
+        source,
+        state.lifecycle_context().as_ref(),
+        session_id,
+        query,
+        last_event_id,
+        &Extensions::new(),
+        quarantine,
+    )
+    .await?;
     let live = state.transients.subscribe(owner, session_id.to_owned());
+    // V2 公开事件只走事件总线；会话订阅同时监听总线并按会话过滤。
+    let public = state.sse_event_bus().map(|bus| bus.subscribe());
     // 首次读取在升级或发送 SSE 响应头之前执行，仍能返回普通 HTTP 错误。
     let pending = reader
-        .read_after(reader.after_sequence, reader.limit)
+        .read_after(reader.after_sequence, reader.limit, &Extensions::new())
         .await?;
     Ok(Subscription {
         durable_poll: pending
@@ -193,6 +221,7 @@ async fn open_owned_subscription(
         reader,
         pending: pending.into_iter(),
         live: Some(live),
+        public,
         attempts: AttemptBoundaries::default(),
         ended: false,
     })
@@ -203,6 +232,7 @@ struct Subscription {
     pending: IntoIter<EventView>,
     durable_poll: Option<Instant>,
     live: Option<transient::Receiver>,
+    public: Option<tokio::sync::broadcast::Receiver<core_contracts::sse_event::ServerEvent>>,
     attempts: AttemptBoundaries,
     ended: bool,
 }
@@ -210,13 +240,14 @@ struct Subscription {
 enum StreamFrame {
     Durable(Box<EventView>),
     Transient(transient::Frame),
+    Public(core_contracts::sse_event::ServerEvent),
 }
 
 impl StreamFrame {
     fn durable_sequence(&self) -> Option<i64> {
         match self {
             Self::Durable(event) => Some(event.sequence),
-            Self::Transient(_) => None,
+            Self::Transient(_) | Self::Public(_) => None,
         }
     }
 }
@@ -251,25 +282,51 @@ impl Subscription {
             }
             // 实时流不能重置查询时钟。即使一直收到 Token，也按时读取持久事实。
             if let Some(deadline) = self.durable_poll {
-                if let Some(live) = &mut self.live {
-                    tokio::select! {
-                        biased;
-                        () = sleep_until(deadline) => {}
-                        signal = live.recv() => match signal {
-                            Some(signal) if self.attempts.accepts(&signal) => {
-                                return Ok(StreamFrame::Transient(signal));
-                            }
-                            Some(_) => continue,
-                            None => { self.live = None; continue; }
+                let session = self.reader.session_id.clone();
+                let live = &mut self.live;
+                let public = &mut self.public;
+                tokio::select! {
+                    biased;
+                    () = sleep_until(deadline) => {}
+                    signal = async {
+                        match live {
+                            Some(receiver) => receiver.recv().await,
+                            None => std::future::pending().await,
                         }
-                    }
-                } else {
-                    sleep_until(deadline).await;
+                    } => match signal {
+                        Some(signal) if self.attempts.accepts(&signal) => {
+                            return Ok(StreamFrame::Transient(signal));
+                        }
+                        Some(_) => continue,
+                        None => {
+                            *live = None;
+                            continue;
+                        }
+                    },
+                    event = async {
+                        match public {
+                            Some(receiver) => receiver.recv().await.ok(),
+                            None => std::future::pending().await,
+                        }
+                    } => match event {
+                        Some(event) if event.session_id.as_deref() == Some(session.as_str()) => {
+                            return Ok(StreamFrame::Public(event));
+                        }
+                        Some(_) => continue,
+                        None => {
+                            *public = None;
+                            continue;
+                        }
+                    },
                 }
             }
             let events = self
                 .reader
-                .read_after(self.reader.after_sequence, self.reader.limit)
+                .read_after(
+                    self.reader.after_sequence,
+                    self.reader.limit,
+                    &Extensions::new(),
+                )
                 .await
                 .map_err(|error| {
                     let message = match error {
@@ -388,6 +445,18 @@ async fn send_websocket_events(
                         let Some(sequence) = last_stream_sequence.checked_add(1) else { return; };
                         last_stream_sequence = sequence;
                         serde_json::to_string(&frame.wire_at(sequence))
+                    }
+                    StreamFrame::Public(event) => {
+                        let Some(sequence) = last_stream_sequence.checked_add(1) else { return; };
+                        last_stream_sequence = sequence;
+                        serde_json::to_string(&serde_json::json!({
+                            "id": event.id,
+                            "sequence": sequence,
+                            "type": event.event_type,
+                            "session_id": event.session_id,
+                            "payload": event.payload,
+                            "created_at": event.created_at,
+                        }))
                     }
                 };
                 let Ok(payload) = payload else { return; };

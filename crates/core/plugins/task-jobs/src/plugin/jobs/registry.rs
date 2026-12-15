@@ -45,6 +45,7 @@ pub struct TaskJobsRegistry {
 /// 注册表的自持有部分：派发的等待任务在插件退役后仍可能到达，经它提交结算。
 pub(super) struct Shared {
     jobs: Mutex<Jobs>,
+    activity: std::sync::OnceLock<JobActivity>,
     config: task_jobs_contracts::TaskJobsConfig,
     events: task_jobs_contracts::JobEvents,
     /// 退役后关闭准入：旧服务副本不能再启动任务。
@@ -70,6 +71,68 @@ impl Jobs {
     }
 }
 
+/// 宿主按作业的实际生命周期保活。会话清理可以先摘掉索引，不能提前释放在途结算。
+#[derive(Clone, Default)]
+pub struct JobActivity(Arc<Activity>);
+
+type Admission = dyn Fn(&SessionId) -> Option<Box<dyn Send + Sync>> + Send + Sync;
+
+#[derive(Default)]
+struct Activity {
+    current: Mutex<std::sync::Weak<Shared>>,
+    protect: Mutex<Option<Arc<Admission>>>,
+    live: std::sync::atomic::AtomicUsize,
+}
+
+pub(super) struct JobLease {
+    activity: JobActivity,
+    session: Option<Box<dyn Send + Sync>>,
+}
+
+impl Drop for JobLease {
+    fn drop(&mut self) {
+        drop(self.session.take());
+        self.activity.0.live.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl JobActivity {
+    pub(super) fn bind(&self, registry: &TaskJobsRegistry) {
+        registry.state.activity.get_or_init(|| self.clone());
+        *self.0.current.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&registry.state);
+    }
+
+    /// 在输出文件创建和派发之前获取会话租约。归档已独占时，拒绝本次派发。
+    pub fn protect_sessions(
+        &self,
+        acquire: impl Fn(&SessionId) -> Option<Box<dyn Send + Sync>> + Send + Sync + 'static,
+    ) {
+        *self.0.protect.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(acquire));
+    }
+
+    fn acquire(&self, owner: &SessionId) -> Result<JobLease, JobsError> {
+        let acquire = self
+            .0
+            .protect
+            .lock()
+            .map_err(|_| JobsError::Unavailable)?
+            .clone();
+        let session = acquire
+            .map(|f| f(owner).ok_or(JobsError::Unavailable))
+            .transpose()?;
+        self.0.live.fetch_add(1, Ordering::AcqRel);
+        Ok(JobLease {
+            activity: self.clone(),
+            session,
+        })
+    }
+
+    pub fn live_count(&self) -> Option<usize> {
+        let _registry = self.0.current.lock().ok()?.upgrade()?;
+        Some(self.0.live.load(Ordering::Acquire))
+    }
+}
+
 impl TaskJobsRegistry {
     pub fn new(
         config: task_jobs_contracts::TaskJobsConfig,
@@ -78,6 +141,7 @@ impl TaskJobsRegistry {
         Self {
             state: Arc::new(Shared {
                 jobs: Mutex::new(Jobs::default()),
+                activity: Default::default(),
                 config,
                 events,
                 accepting: AtomicBool::new(true),
@@ -236,7 +300,14 @@ impl TaskJobsRegistry {
             return;
         }
         let supervised = record.clone();
+        // 终止宽限期届满时可先向客户端结算，但进程可能仍在写。监督者持有同一租约直到 wait 返回。
+        let lease = record
+            .lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         tokio::spawn(async move {
+            let _lease = lease;
             let handle = supervised
                 .process
                 .lock()
@@ -368,6 +439,12 @@ impl Shared {
         if !record.settle(status, summary) {
             return false;
         }
+        // 首个终态独占租约，直到输出与终态通知全部处理完成。
+        let _lease = record
+            .lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         // 会话已清理的记录不再有读取方，结算后回收输出文件。
         if record.take_output_release() {
             let path = record
@@ -507,6 +584,12 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             Some(id) => id,
             None => Self::allocate_id(&jobs, &spec.label),
         };
+        let lease = self
+            .state
+            .activity
+            .get()
+            .map(|activity| activity.acquire(&spec.owner))
+            .transpose()?;
         let output = self.create_output(&id, &spec)?;
         let (done_tx, done_rx) = oneshot::channel::<()>();
         // 前台与后台任务在登记、可见性与事件上一致；前台形态只表示它尚未转为后台。
@@ -521,6 +604,7 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             initial_status,
             output,
             done_tx,
+            lease.map(Arc::new),
         ));
         let registration = {
             let shared = self.shared();
@@ -575,7 +659,13 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
                 .unwrap_or_else(|error| error.into_inner());
             jobs.remove(&id);
             drop(jobs);
-            record.settle(JobStatus::Terminated, None);
+            if record.settle(JobStatus::Terminated, None) {
+                record
+                    .lease
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+            }
             return Err(error);
         }
         self.state.emit_started(&record);

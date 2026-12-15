@@ -79,6 +79,12 @@ pub const GOAL_CLEARED: &str = "目标刚刚被删除。";
 /// Runtime 因为其他原因没有受理这条输入。
 pub const SUBMIT_FAILED: &str = "运行时没有受理启动请求。";
 
+/// 会话消息服务不在位，goal 上下文附件无法写入。
+pub const CONTEXT_UNAVAILABLE: &str = "会话消息服务当前不可用。";
+
+/// goal 上下文附件写入失败，运行没有启动。
+pub const CONTEXT_WRITE_FAILED: &str = "目标上下文没有写入成功。";
+
 /// 读写目标失败时的提示。
 ///
 /// 目标没有改动。不转述上游错误的原文：它可能含本机路径。
@@ -516,6 +522,8 @@ async fn start_run(
                 SubmitError::OptionsConflict => OPTIONS_CONFLICT,
                 SubmitError::Cleared => GOAL_CLEARED,
                 SubmitError::Runtime(_) => SUBMIT_FAILED,
+                SubmitError::ContextUnavailable => CONTEXT_UNAVAILABLE,
+                SubmitError::ContextWrite => CONTEXT_WRITE_FAILED,
             };
             Ok(format!("{saved}，但没有启动运行：{why}"))
         }

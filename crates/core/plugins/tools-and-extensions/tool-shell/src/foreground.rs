@@ -286,9 +286,6 @@ fn shell_error(error: ShellError) -> ToolRuntimeError {
     match error {
         ShellError::Unavailable => ToolRuntimeError::Unavailable,
         ShellError::Cancelled => ToolRuntimeError::Cancelled,
-        ShellError::SandboxRejected { .. } => ToolRuntimeError::Execution {
-            detail: error.to_string(),
-        },
         error => ToolRuntimeError::Execution {
             detail: error.to_string(),
         },
@@ -296,6 +293,18 @@ fn shell_error(error: ShellError) -> ToolRuntimeError {
 }
 
 /// Correlation the trusted runtime already holds for this call.
+fn working_directory(execution: &ToolExecution, options: &ShellForegroundOptions) -> PathBuf {
+    execution
+        .prepared()
+        .context()
+        .request()
+        .workspace_id
+        .as_ref()
+        .map(|id| PathBuf::from(id.as_str()))
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| options.cwd.clone())
+}
+
 fn call_origin(execution: &ToolExecution) -> ShellCallOrigin {
     let request = execution.prepared().context().request();
     ShellCallOrigin {
@@ -517,7 +526,7 @@ async fn execute(
         kind,
         script: input.command.clone(),
         origin: call_origin(&execution),
-        cwd: options.cwd.clone(),
+        cwd: working_directory(&execution, options),
         env: request_environment(&execution, &options.env),
         timeout: Some(Duration::from_millis(timeout)),
         output_limit_bytes: options.output_limit_bytes.get(),
@@ -622,7 +631,7 @@ async fn start_background(
         kind,
         script: command.clone(),
         origin: call_origin(execution),
-        cwd: options.cwd.clone(),
+        cwd: working_directory(execution, options),
         env: request_environment(execution, &options.env),
         // A background process has no foreground deadline; the registry owns it.
         timeout: None,

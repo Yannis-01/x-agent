@@ -4,15 +4,22 @@
 //! 一条输入不能把本层实例的身份改写成别的形状（改身份必须 `dispose` 后重建）。
 //! 判断口径是「本次请求声明的身份」对比「实例当前的身份」，而不是对比本层合成的期望值——
 //! 后者会把宿主装配的 leader 会话上的每一条用户输入都误拒。
+//!
+//! [`owns`] 与 [`identity_conflict`] 是公开的比较函数：v2 路径经准入 waterfall 消费它们；
+//! kernel 背书 facade（PR-9，core-bootstrap `runtime_facade`）不派发该 waterfall，直接复用
+//! 同一对函数做实例身份守护，两条提供方路径的拒绝口径因此逐字段一致。
 
 use agent_runtime_contracts::execution_and_scheduling::{AgentError, AgentOptions};
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::{Listener, PluginRunContext};
 
 /// 这个实例是否由本层装配：来源是团队或子代理，或带团队身份的 `extras` 键。
-fn owns(options: &AgentOptions) -> bool {
+///
+/// 公开供 kernel facade 复用（见模块文档）：只有本层装配的实例才受身份守护，
+/// 其它实例（宿主装配的主会话）直接放行。
+pub fn owns(options: &AgentOptions) -> bool {
     options.source == crate::team::lifecycle::TEAM_SOURCE
-        || options.source == crate::subagent::run_options::SOURCE
+        || options.source == crate::subagent::execution::options::SOURCE
         || options
             .extras
             .contains_key(crate::team::lifecycle::EXTRA_TEAM)
@@ -22,7 +29,9 @@ fn owns(options: &AgentOptions) -> bool {
 ///
 /// 只比身份字段：`model`、`system_prompt`、`tool_policy` 是运行期旋钮，由 Runtime 的默认合并规则刷新。
 /// `agent_kind` 是派发形态，子代理的三种形态在实例存续期内不会互换，因此算身份。
-fn identity_conflict(current: &AgentOptions, requested: &AgentOptions) -> bool {
+///
+/// 公开供 kernel facade 复用（见模块文档）：比较口径与 v2 准入监听逐字段一致。
+pub fn identity_conflict(current: &AgentOptions, requested: &AgentOptions) -> bool {
     current.agent_id != requested.agent_id
         || current.parent_agent_id != requested.parent_agent_id
         || current.agent_name != requested.agent_name

@@ -67,7 +67,11 @@ impl Plugin for ExamplePager {
 
 ## 打开工作区并读写配置
 
-首次启动时，配置插件在用户配置目录（可通过 `CODEAGENT3_CONFIG_DIR` 指定）补建缺失的 `settings.json`，初始内容仅包含指向 `./settings.schema.json` 的 `$schema`。若工作区回退到主目录，且用户配置与项目配置共用 `~/.cac`，项目层和项目本地层会标为缺失并拒绝写入，避免把用户文件当成项目文件。如果插件已接纳用户层配置，同一 Core 进程重启 Settings 时发现文件缺失，会按外部删除处理，审查通过后发布 `ConfigChanged`。
+宿主可用 `SettingsPlugin::with_startup_settings` 注入本次启动的 `StartupSettings`。工作区未显式提供 `flag_document` 时继承启动文档，显式提供时使用工作区的文档。绑定指定的文件来源会与启动时的来源范围取交集。空范围仍保留插件默认值和 Flag。Flag 排在其他层之后，已注册字段校验失败时整层无效，仅保留状态、哈希和诊断。全局公开视图也应用启动 Flag，用户层直接读写仍使用原始持久化文件。参见[启动参数与会话隔离](../../../../../docs/cli-framework.md#本次启动的设置)。
+
+Core 启动时按 `CODEAGENT3_SETTINGS_DIR`、`CODEAGENT3_CONFIG_DIR`、`~/.cac` 的顺序选择第一个非空目录，直接在该目录下读写和监听用户 `settings.json`。覆盖目录须为绝对路径。显式注入 `SettingsPaths` 的宿主仍按注入的路径工作。用户 `settings.local.json` 和 `settings.schema.json` 继续使用 `CODEAGENT3_CONFIG_DIR` 或默认的 `~/.cac`。项目配置、附加配置和 `~/.cac.json` 的路径保持不变。
+
+首次启动时，配置插件补建缺失的用户 `settings.json`，保留旧目录中的文件。初始内容仅包含 `$schema`，同目录时指向 `./settings.schema.json`，分目录时使用指向原配置目录中 Schema 的文件 URI。已有文件的 `$schema` 不会重写。工作区回退到主目录时，插件保护与用户层共用的文件，避免通过项目层写入用户配置。如果插件已接纳用户层配置，同一 Core 进程重启 Settings 时发现文件缺失，会按外部删除处理，审查通过后发布 `ConfigChanged`。
 
 插件导出的 `settings.schema.json` 带有标识生成方的 `$comment`，仅包含非私有的 `settings.json` 族字段，字段注册变化时会更新。目录里已有其他同名文件时，插件保留原文件并记录警告。旧版本生成的无标记 schema 也会保留。确认其用途后可将它移走，插件会自动重试导出。
 
@@ -92,3 +96,41 @@ impl Plugin for ExamplePager {
 保存项目本地配置时，模块会维护项目根目录的 `.gitignore`，分别按需确保 `.cac/settings.local.json` 与 `.cac.local.json` 被正确忽略。只有大小写会改变判断结果时，模块才调用 Git 查询该工作树实际生效的 `core.ignoreCase`。
 
 同一工作区句柄可以服务多个会话。新增声明或已接纳的文件变更会使相关工作区快照失效，下次读取可取得新视图。可参考[注册与投影测试](tests/settings_catalog.rs)和[工作区读写测试](tests/workspace_settings.rs)。
+
+## 远程开关
+
+同一个 `SettingsPlugin` 默认发布 `RemoteSettingsProvider` 和 `RemoteSettingsWriter`。每次挂载从版本 0 的空 JSON 对象开始，同一次挂载的所有工作区共享一份内存快照。远程键无需登记，也不会进入普通配置、`settings.schema.json`、`/config` 或本地文件。只有实际负责查询的插件需要实现网络请求、登录状态处理和重试。没有查询插件时，读取方可以直接使用自己的默认值。
+
+### 发布与读取
+
+发布方在 `inject` 中声明 `RemoteSettingsWriter` 依赖，查询成功后用 `replace` 提交完整对象。缺席的旧键会被删除，`null` 是保留在对象中的 JSON 值。查询失败时不调用写入接口，原快照会继续生效。成功返回空对象和调用 `clear()` 效果相同。多个发布方共享同一份数据，最后一次成功替换决定全部内容。
+
+读取方声明 `RemoteSettingsProvider` 依赖。顶层键按原文查找，点号和斜杠没有路径含义。`get` 获取原始值，`get_as::<T>` 解析为业务类型，`snapshot` 用于从同一版本读取多个键。专用开关和本地字段的对应关系由业务模块决定。要让远程值优先，使用 `get_or` 并传入本地生效值。远程明确下发的 `false` 或 `0` 会覆盖本地值，键缺失或类型不匹配才回退。服务不可用时返回错误。
+
+```rust
+use configuration_and_feature_flags_contracts::services::{
+    RemoteSettingsDocument, RemoteSettingsProvider, RemoteSettingsWriter,
+};
+use cordis_plugin_sdk::PluginRunContext;
+use std::error::Error;
+
+fn publish(ctx: &PluginRunContext, data: RemoteSettingsDocument) -> Result<u64, Box<dyn Error>> {
+    let writer = ctx.get::<RemoteSettingsWriter>()?;
+    Ok(writer.call(|w, _| w.replace(data))??)
+}
+
+fn feature_enabled(ctx: &PluginRunContext, local: bool) -> Result<bool, Box<dyn Error>> {
+    let reader = ctx.get::<RemoteSettingsProvider>()?;
+    Ok(reader.call(|r, _| r.get_or("example.enabled", local))??)
+}
+```
+
+### 感知更新
+
+需要热更新的模块先用 `ListenerOptions::global()` 监听 `RemoteSettingsChanged`（`settings.remote.changed`），再读取初始快照。通知包含本次发布的 `revision`、新增或修改的顶层键 `changed_keys` 及删除的顶层键 `removed_keys`。通过 `change.affects("example.enabled")` 过滤后，重新读取当前值。事件不带配置值，也不会触发普通的 `config.changed` 或文件审核钩子。可参考[远程配置集成测试](tests/plugin/remote_settings.rs)。
+
+相同内容的重复发布返回原版本，不发送事件。通知按版本顺序异步分发，回调读到的快照可能比事件更新。缓存业务状态时，应按快照版本防止旧值覆盖新值。每次重新绑定读取服务都要重读初始快照，从当前挂载的版本开始比较。插件卸载后，待分发的通知不再保证送达。
+
+回调应尽快返回，避免在回调中等待下一次通知。通知积压时，非空写入可能返回 `SettingsError::SourceBusy`，版本和数据保持不变，发布方可稍后重试最新结果。队列为清空配置预留一个位置。
+
+按账号查询时，发布方在切换账号时应终止旧请求并清空旧快照，避免延迟响应写回。插件卸载后旧服务停止接受读写，已取得的不可变快照仍可供在途调用使用。

@@ -6,17 +6,25 @@ mod launch_context;
 mod workspace_settings;
 
 use super::{LocalService, startup::TrustedStartupPlugins};
+use crate::ServerState;
 use crate::mock_runtime::agent_loop::{
     Budget, KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome,
 };
 use crate::observability::storage_metrics::StorageTelemetryService;
 use crate::observability::tool_metrics::ToolTelemetryService;
+use crate::service::builtin_runtime::BuiltinRuntime;
 use codeagent_plugin_configuration_and_feature_flags::Profile;
 use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
+use codeagent_plugin_fs::{FileSystemConfig, FileSystemPlugin};
+use codeagent_plugin_model_providers::{
+    LoopbackModelPlugin, LoopbackModelProvider, LoopbackModelService,
+};
 use codeagent_plugin_session_management::storage::WriteTransactionOutcome;
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
 use cordis_rs::Service;
 use core_contracts::CallContext;
 use core_contracts::PluginId;
+use fs_contracts::services::FileSystemService;
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering},
@@ -130,7 +138,7 @@ async fn configured_tool_telemetry_receives_real_outcome_until_retirement() {
     )
     .await
     .unwrap();
-    let gateway = service.artifact_gateway.clone();
+    let gateway = service.artifact_gateway();
     let call = TextToolCall {
         call_id: "private-tool-call".into(),
         operation: TextOperation::SaveArtifact,
@@ -191,4 +199,127 @@ async fn native_loader_is_installed_before_core_builtins_and_shuts_down_with_the
     assert!(context.get::<PluginLoader>().is_err());
     assert!(context.get::<TreeLoader>().is_err());
     assert!(context.get::<crate::service::PersistenceService>().is_err());
+}
+
+#[tokio::test]
+async fn file_system_handle_is_absent_without_the_mounted_service() {
+    let runtime = BuiltinRuntime::new();
+    let mut state = ServerState::default();
+    state.bind_lifecycle_context(runtime.context());
+    assert!(super::resolve_file_system(&state).is_none());
+}
+
+#[tokio::test]
+async fn file_system_handle_resolves_through_the_lifecycle_context() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut runtime = BuiltinRuntime::new();
+    runtime
+        .mount_service::<_, FileSystemService>(
+            FileSystemPlugin,
+            FileSystemConfig::new(directory.path()),
+        )
+        .await
+        .unwrap();
+    let mut state = ServerState::default();
+    state.bind_lifecycle_context(runtime.context());
+    assert!(super::resolve_file_system(&state).is_some());
+}
+
+#[tokio::test]
+async fn storage_handle_is_absent_without_the_mounted_service() {
+    let runtime = BuiltinRuntime::new();
+    let mut state = ServerState::default();
+    state.bind_lifecycle_context(runtime.context());
+    assert!(super::resolve_storage_service(&state).is_none());
+}
+
+#[tokio::test]
+async fn storage_handle_resolves_through_the_lifecycle_context() {
+    use codeagent_plugin_storage::{StorageConfig, StoragePlugin};
+    use storage_contracts::services::StorageService;
+
+    let mut runtime = BuiltinRuntime::new();
+    runtime
+        .mount_service::<_, StorageService>(StoragePlugin, StorageConfig::default())
+        .await
+        .unwrap();
+    let mut state = ServerState::default();
+    state.bind_lifecycle_context(runtime.context());
+    assert!(super::resolve_storage_service(&state).is_some());
+}
+
+struct TestArtifactGatewayPlugin;
+
+impl Plugin for TestArtifactGatewayPlugin {
+    type Config = crate::ArtifactGateway;
+    type Input = crate::ArtifactGateway;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = std::io::Error;
+
+    fn name(&self) -> &str {
+        "test.artifact-gateway"
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        gateway: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        ctx.provide(Arc::new(gateway.clone()))
+            .map_err(std::io::Error::other)?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn manual_model_probe_is_absent_without_service() {
+    let runtime = BuiltinRuntime::new();
+    let mut state = ServerState::default();
+    state.bind_lifecycle_context(runtime.context());
+    assert!(super::resolve_manual_model_probe(&state).is_none());
+}
+
+#[tokio::test]
+async fn manual_model_probe_resolves_the_registered_service() {
+    let provider =
+        LoopbackModelProvider::new("127.0.0.1:1".parse().unwrap(), "fixture", None).unwrap();
+    let mut runtime = BuiltinRuntime::new();
+    runtime
+        .mount_service::<_, LoopbackModelService>(LoopbackModelPlugin, provider)
+        .await
+        .unwrap();
+    let mut state = ServerState::default();
+    state.bind_lifecycle_context(runtime.context());
+    assert!(super::resolve_manual_model_probe(&state).is_some());
+}
+
+#[tokio::test]
+async fn artifact_gateway_is_absent_without_service() {
+    let runtime = BuiltinRuntime::new();
+    let mut state = ServerState::default();
+    state.bind_lifecycle_context(runtime.context());
+    assert!(super::resolve_artifact_gateway(&state).is_none());
+}
+
+#[tokio::test]
+async fn artifact_gateway_resolves_the_registered_service() {
+    let mut runtime = BuiltinRuntime::new();
+    runtime
+        .mount_service::<_, crate::ArtifactGateway>(
+            TestArtifactGatewayPlugin,
+            crate::ArtifactGateway::default(),
+        )
+        .await
+        .unwrap();
+    let mut state = ServerState::default();
+    state.bind_lifecycle_context(runtime.context());
+    assert!(super::resolve_artifact_gateway(&state).is_some());
 }

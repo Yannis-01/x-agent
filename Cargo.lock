@@ -101,6 +101,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-core-embedded"
+version = "0.1.0"
+dependencies = [
+ "agent-core-kernel",
+ "agent-core-spec",
+ "run-store-sqlite",
+]
+
+[[package]]
+name = "agent-core-kernel"
+version = "0.1.0"
+dependencies = [
+ "agent-core-spec",
+ "chrono",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+]
+
+[[package]]
+name = "agent-core-spec"
+version = "0.1.0"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ea63c6f517aaa0cd8fe29e0815733f066f4f95b2"
+dependencies = [
+ "futures-util",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "agent-event-journal"
 version = "0.1.0"
 dependencies = [
@@ -132,8 +165,10 @@ name = "agent-model-inference-support"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "chrono",
  "cordis-plugin-sdk",
  "core-contracts",
+ "environment-management-contracts",
  "futures-util",
  "http",
  "http-body-util",
@@ -142,6 +177,8 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tool-execution-contracts",
 ]
@@ -168,6 +205,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tower",
 ]
 
 [[package]]
@@ -197,8 +235,9 @@ dependencies = [
 [[package]]
 name = "agent-runtime-contracts"
 version = "0.2.0"
-source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git#25e18cc21c92964cbaa6f280cdda389758347726"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ea63c6f517aaa0cd8fe29e0815733f066f4f95b2"
 dependencies = [
+ "agent-core-spec",
  "authorization-and-approval-contracts",
  "cordis-rs",
  "core-contracts",
@@ -391,7 +430,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 [[package]]
 name = "authorization-and-approval-contracts"
 version = "0.2.0"
-source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git#25e18cc21c92964cbaa6f280cdda389758347726"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ea63c6f517aaa0cd8fe29e0815733f066f4f95b2"
 dependencies = [
  "cordis-rs",
  "core-contracts",
@@ -468,7 +507,7 @@ dependencies = [
 [[package]]
 name = "background-jobs-contracts"
 version = "0.2.0"
-source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git#25e18cc21c92964cbaa6f280cdda389758347726"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ea63c6f517aaa0cd8fe29e0815733f066f4f95b2"
 dependencies = [
  "cordis-rs",
  "futures-util",
@@ -607,6 +646,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "boundary-wire"
+version = "0.1.0"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ea63c6f517aaa0cd8fe29e0815733f066f4f95b2"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "bs58"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -640,6 +689,17 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+
+[[package]]
+name = "cac-llm-contracts"
+version = "0.1.0"
+dependencies = [
+ "cordis-rs",
+ "core-contracts",
+ "model-access-contracts",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "cc"
@@ -768,6 +828,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-compatibility-plugin-host-manager"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "external-wire",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "codeagent-core"
 version = "0.1.0"
 dependencies = [
@@ -779,6 +853,7 @@ dependencies = [
  "codeagent-plugin-agent-runtime",
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-background-jobs",
+ "codeagent-plugin-cac-llm",
  "codeagent-plugin-cli-integration",
  "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-core-primitives",
@@ -884,6 +959,7 @@ dependencies = [
  "core-plugin-catalog",
  "core-runtime-services",
  "core-wire",
+ "environment-management-contracts",
  "fs-contracts",
  "futures-util",
  "model-access-contracts",
@@ -906,16 +982,26 @@ dependencies = [
 name = "codeagent-plugin-agent-kernel"
 version = "0.1.0"
 dependencies = [
+ "agent-core-embedded",
+ "agent-core-kernel",
+ "agent-core-spec",
+ "agent-event-journal",
  "agent-runtime-contracts",
  "chrono",
+ "codeagent-plugin-agent-runtime",
+ "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
  "futures-util",
+ "model-access-contracts",
+ "run-store-sqlite",
+ "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tokio",
+ "tool-execution-contracts",
 ]
 
 [[package]]
@@ -930,6 +1016,7 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "core-wire",
  "futures-util",
  "model-access-contracts",
  "permission-contracts",
@@ -943,13 +1030,29 @@ dependencies = [
 name = "codeagent-plugin-authorization-and-approval"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
+ "agent-runtime-contracts",
  "authorization-and-approval-contracts",
+ "axum",
+ "chrono",
+ "codeagent-plugin-agent-kernel",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-security-checks",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
+ "core-wire",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "thiserror",
  "tokio",
+ "tower",
 ]
 
 [[package]]
@@ -977,10 +1080,16 @@ dependencies = [
  "async-stream",
  "axum",
  "bytes",
+ "cac-llm-contracts",
+ "chrono",
+ "codeagent-plugin-session-management",
+ "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "environment-management-contracts",
+ "flate2",
  "futures-util",
  "hex",
  "http",
@@ -992,14 +1101,51 @@ dependencies = [
  "model-access-contracts",
  "model-providers-contracts",
  "model-selection-contracts",
+ "rustls",
+ "rustls-native-certs",
+ "same-file",
+ "schannel",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror",
  "tokio",
  "tool-execution-contracts",
  "tracing",
  "uuid",
+ "webpki-roots",
+]
+
+[[package]]
+name = "codeagent-plugin-cli-agent-commands"
+version = "0.1.0"
+dependencies = [
+ "cli-framework",
+ "cmdline-contracts",
+ "cmdline-host",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde_json",
+ "subagent-management-contracts",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-cli-command-commands"
+version = "0.1.0"
+dependencies = [
+ "cli-framework",
+ "cmdline-contracts",
+ "cmdline-host",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde_json",
+ "skill-command-contracts",
+ "tokio",
 ]
 
 [[package]]
@@ -1020,12 +1166,18 @@ dependencies = [
 name = "codeagent-plugin-cli-headless-commands"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
+ "agent-runtime-contracts",
+ "axum",
  "cli-framework",
  "cmdline-contracts",
  "cmdline-host",
+ "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -1043,6 +1195,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-cli-mcp-commands"
+version = "0.1.0"
+dependencies = [
+ "cli-framework",
+ "cmdline-contracts",
+ "cmdline-host",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "mcp-contracts",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-cli-model-commands"
+version = "0.1.0"
+dependencies = [
+ "cli-framework",
+ "cmdline-contracts",
+ "cmdline-host",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "codeagent-plugin-cli-plugin-commands"
 version = "0.1.0"
 dependencies = [
@@ -1052,6 +1234,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "plugin-management-contracts",
  "serde",
  "serde_json",
  "tempfile",
@@ -1069,6 +1252,51 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-cli-session-commands"
+version = "0.1.0"
+dependencies = [
+ "cli-framework",
+ "cmdline-contracts",
+ "cmdline-host",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-cli-skill-commands"
+version = "0.1.0"
+dependencies = [
+ "cli-framework",
+ "cmdline-contracts",
+ "cmdline-host",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde_json",
+ "skill-command-contracts",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-cli-system-commands"
+version = "0.1.0"
+dependencies = [
+ "cli-framework",
+ "cmdline-contracts",
+ "cmdline-host",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-openapi",
+ "core-plugin-catalog",
+ "serde_json",
+ "tempfile",
  "tokio",
 ]
 
@@ -1091,20 +1319,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-cli-update-commands"
+version = "0.1.0"
+dependencies = [
+ "cli-framework",
+ "cmdline-contracts",
+ "cmdline-host",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "codeagent-plugin-command-management"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
+ "axum",
  "codeagent-extension-assets",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-slash-command",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "core-wire",
+ "environment-management-contracts",
+ "extension-management-contracts",
+ "serde_json",
  "skill-command-contracts",
  "tempfile",
  "thiserror",
  "tokio",
+ "tower",
  "tracing",
 ]
 
@@ -1112,27 +1362,42 @@ dependencies = [
 name = "codeagent-plugin-configuration-and-feature-flags"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
  "agent-runtime-activity",
+ "agent-runtime-contracts",
+ "axum",
+ "codeagent-plugin-http-server",
+ "codeagent-plugin-session-management",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
+ "core-wire",
  "getrandom 0.4.3",
  "gix-ignore",
+ "hex",
  "libc",
+ "model-access-contracts",
+ "model-selection-contracts",
  "notify",
  "rand 0.9.5",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "serde_yaml",
  "sha2 0.10.9",
+ "subtle",
  "sysinfo",
  "tempfile",
  "thiserror",
+ "time",
  "tokio",
+ "tower",
  "tracing",
+ "url",
  "windows-sys 0.61.2",
 ]
 
@@ -1159,6 +1424,41 @@ dependencies = [
  "core-runtime-services",
  "debug-sessions-contracts",
  "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-ecosystem-compatibility"
+version = "0.1.0"
+dependencies = [
+ "agent-runtime-contracts",
+ "cmdline-contracts",
+ "codeagent-compatibility-plugin-host-manager",
+ "codeagent-plugin-observability-service",
+ "codeagent-plugin-tool-runtime",
+ "context-management-contracts 0.1.0",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "core-runtime-services",
+ "goal-contracts",
+ "serde_json",
+ "shell-contracts",
+ "tokio",
+ "tool-execution-contracts",
+ "tracing",
+]
+
+[[package]]
+name = "codeagent-plugin-environment-management"
+version = "0.1.0"
+dependencies = [
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "environment-management-contracts",
+ "tokio",
+ "windows-sys 0.61.2",
+ "winreg",
 ]
 
 [[package]]
@@ -1195,6 +1495,7 @@ dependencies = [
 name = "codeagent-plugin-extension-context"
 version = "0.1.0"
 dependencies = [
+ "agent-runtime-contracts",
  "codeagent-extension-assets",
  "codeagent-plugin-command-management",
  "codeagent-plugin-session-management",
@@ -1205,6 +1506,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "environment-management-contracts",
  "mcp-contracts",
  "serde_json",
  "skill-command-contracts",
@@ -1217,11 +1519,16 @@ dependencies = [
 name = "codeagent-plugin-extension-management"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
  "agent-plugin-package",
  "agent-runtime-health",
+ "axum",
+ "codeagent-plugin-http-server",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
+ "core-wire",
  "ed25519-dalek",
  "hex",
  "plugin-framework-contracts",
@@ -1234,6 +1541,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tower",
  "windows-sys 0.61.2",
  "zip",
 ]
@@ -1268,8 +1576,10 @@ dependencies = [
  "core-plugin-catalog",
  "git-contracts",
  "notify",
+ "rustix",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1286,8 +1596,10 @@ dependencies = [
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
+ "core-domain-events",
  "core-plugin-catalog",
  "core-runtime-services",
+ "environment-management-contracts",
  "fs-contracts",
  "futures-util",
  "hex",
@@ -1300,6 +1612,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "session-controller-contracts",
  "sha2 0.10.9",
  "subprocess-contracts",
  "task-list-contracts",
@@ -1321,6 +1634,7 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "core-wire",
  "futures-util",
  "matchit",
  "mime",
@@ -1346,6 +1660,7 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "observability-service-contracts",
+ "sandbox-execution-contracts",
  "serde",
  "serde_json",
  "shell-contracts",
@@ -1354,6 +1669,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tool-execution-contracts",
+ "winreg",
 ]
 
 [[package]]
@@ -1361,12 +1677,15 @@ name = "codeagent-plugin-identity-and-credentials"
 version = "0.1.0"
 dependencies = [
  "agent-local-credentials",
+ "agent-plugin-http",
+ "axum",
  "cmdline-contracts",
  "codeagent-plugin-session-management",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-wire",
  "getrandom 0.4.3",
  "hex",
  "identity-and-credentials-contracts",
@@ -1378,6 +1697,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tracing",
  "url",
  "windows-sys 0.61.2",
  "zeroize",
@@ -1402,25 +1722,37 @@ dependencies = [
 name = "codeagent-plugin-mcp"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
+ "agent-runtime-contracts",
+ "axum",
  "codeagent-plugin-configuration-and-feature-flags",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-observability-service",
+ "codeagent-plugin-plugin-framework",
+ "codeagent-plugin-sdk-integration",
+ "codeagent-plugin-subagent-management",
  "codeagent-plugin-tool-runtime",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "core-wire",
+ "extension-management-contracts",
  "http",
  "mcp-contracts",
  "observability-service-contracts",
  "rmcp",
  "serde",
  "serde_json",
+ "subagent-management-contracts",
+ "subprocess-contracts",
  "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",
  "tool-execution-contracts",
+ "tower",
  "tracing",
 ]
 
@@ -1454,10 +1786,14 @@ dependencies = [
 name = "codeagent-plugin-model-custom"
 version = "0.1.0"
 dependencies = [
+ "agent-model-inference-support",
+ "agent-plugin-http",
  "agent-runtime-contracts",
  "async-stream",
  "axum",
+ "cac-llm-contracts",
  "codeagent-plugin-cac-llm",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-storage",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
@@ -1476,6 +1812,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tower",
  "tracing",
  "zeroize",
 ]
@@ -1503,6 +1840,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror",
  "tokio",
  "tool-execution-contracts",
@@ -1512,19 +1850,24 @@ dependencies = [
 name = "codeagent-plugin-model-selection"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
  "agent-runtime-activity",
  "agent-runtime-contracts",
- "codeagent-plugin-session-management",
+ "axum",
+ "codeagent-plugin-http-server",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
+ "core-wire",
  "model-access-contracts",
  "model-selection-contracts",
+ "serde",
  "serde_json",
- "storage-contracts",
- "tempfile",
  "tokio",
+ "tower",
+ "tracing",
 ]
 
 [[package]]
@@ -1544,15 +1887,20 @@ version = "0.1.0"
 dependencies = [
  "agent-runtime-contracts",
  "codeagent-plugin-cac-llm",
+ "codeagent-plugin-environment-management",
  "codeagent-plugin-model-access",
  "codeagent-plugin-model-providers",
  "codeagent-plugin-observability-service",
+ "codeagent-plugin-plugin-framework",
+ "codeagent-plugin-sdk-integration",
  "codeagent-plugin-tool-runtime",
  "configuration-and-feature-flags-contracts",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
+ "environment-management-contracts",
  "futures-util",
  "model-access-contracts",
  "model-selection-contracts",
@@ -1563,6 +1911,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tool-execution-contracts",
+ "tracing",
  "tree-sitter",
  "tree-sitter-bash",
  "tree-sitter-powershell",
@@ -1572,21 +1921,30 @@ dependencies = [
 name = "codeagent-plugin-permission-approval"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
  "agent-runtime-contracts",
+ "axum",
  "codeagent-plugin-cac-llm",
  "codeagent-plugin-configuration-and-feature-flags",
+ "codeagent-plugin-environment-management",
  "codeagent-plugin-fs",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-local-subprocess-executor",
  "codeagent-plugin-model-providers",
  "codeagent-plugin-observability-service",
  "codeagent-plugin-permission",
+ "codeagent-plugin-plugin-framework",
+ "codeagent-plugin-sdk-integration",
  "codeagent-plugin-tool-fs",
  "codeagent-plugin-tool-runtime",
  "codeagent-plugin-tool-shell",
  "configuration-and-feature-flags-contracts",
+ "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
+ "core-wire",
  "fs-contracts",
  "futures-util",
  "getrandom 0.3.4",
@@ -1601,6 +1959,8 @@ dependencies = [
  "thiserror",
  "tokio",
  "tool-execution-contracts",
+ "tower",
+ "tracing",
 ]
 
 [[package]]
@@ -1620,10 +1980,13 @@ dependencies = [
 name = "codeagent-plugin-plugin-management"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
+ "axum",
  "chrono",
  "codeagent-extension-assets",
  "codeagent-plugin-command-management",
  "codeagent-plugin-configuration-and-feature-flags",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-skill-management",
  "codeagent-plugin-subagent-management",
  "configuration-and-feature-flags-contracts",
@@ -1631,6 +1994,9 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "core-wire",
+ "environment-management-contracts",
+ "extension-management-contracts",
  "mcp-contracts",
  "plugin-management-contracts",
  "regex-lite",
@@ -1642,6 +2008,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tower",
  "tracing",
 ]
 
@@ -1654,8 +2021,13 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "futures-util",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tracing",
+ "zip",
 ]
 
 [[package]]
@@ -1688,11 +2060,36 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tower",
+ "tracing",
  "wasmtime",
  "wasmtime-wasi",
  "wat",
  "windows-sys 0.61.2",
  "zip",
+]
+
+[[package]]
+name = "codeagent-plugin-sandbox-orchestration"
+version = "0.1.0"
+dependencies = [
+ "codeagent-plugin-local-subprocess-executor",
+ "codeagent-plugin-observability-service",
+ "codeagent-plugin-task-jobs",
+ "codeagent-plugin-tool-runtime",
+ "codeagent-plugin-tool-shell",
+ "configuration-and-feature-flags-contracts",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "observability-service-contracts",
+ "permission-contracts",
+ "sandbox-execution-contracts",
+ "serde_json",
+ "shell-contracts",
+ "task-jobs-contracts",
+ "thiserror",
+ "tokio",
+ "tool-execution-contracts",
 ]
 
 [[package]]
@@ -1702,8 +2099,10 @@ dependencies = [
  "agent-event-journal",
  "agent-plugin-http",
  "agent-runtime-activity",
+ "agent-runtime-contracts",
  "axum",
  "codeagent-plugin-http-server",
+ "codeagent-plugin-identity-and-credentials",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
@@ -1713,7 +2112,9 @@ dependencies = [
  "flate2",
  "futures-util",
  "getrandom 0.4.3",
+ "hex",
  "http-body-util",
+ "identity-and-credentials-contracts",
  "matchit",
  "mime",
  "percent-encoding",
@@ -1721,11 +2122,13 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
+ "sha2 0.10.9",
  "time",
  "tokio",
  "tower",
  "tracing",
  "updates-and-operations-contracts",
+ "zeroize",
 ]
 
 [[package]]
@@ -1763,6 +2166,7 @@ dependencies = [
  "permission-contracts",
  "serde",
  "serde_json",
+ "session-controller-contracts",
  "subagent-management-contracts",
  "tempfile",
  "tokio",
@@ -1780,12 +2184,16 @@ dependencies = [
  "agent-runtime-contracts",
  "authorization-and-approval-contracts",
  "axum",
+ "cac-llm-contracts",
  "chrono",
  "codeagent-plugin-agent-runtime",
  "codeagent-plugin-configuration-and-feature-flags",
+ "codeagent-plugin-environment-management",
  "codeagent-plugin-git",
  "codeagent-plugin-http-server",
+ "codeagent-plugin-observability-service",
  "codeagent-plugin-storage",
+ "codeagent-plugin-tool-runtime",
  "codeagent-plugin-workspace-management",
  "configuration-and-feature-flags-contracts",
  "context-management-contracts 0.1.0",
@@ -1796,6 +2204,7 @@ dependencies = [
  "core-plugin-catalog",
  "core-runtime-services",
  "core-wire",
+ "environment-management-contracts",
  "flate2",
  "futures-core",
  "futures-executor",
@@ -1807,6 +2216,7 @@ dependencies = [
  "model-access-contracts",
  "model-providers-contracts",
  "model-selection-contracts",
+ "observability-service-contracts",
  "permission-contracts",
  "rusqlite",
  "rustc-hash",
@@ -1834,16 +2244,25 @@ dependencies = [
 name = "codeagent-plugin-skill-management"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
+ "agent-runtime-contracts",
+ "axum",
  "codeagent-extension-assets",
  "codeagent-plugin-command-management",
  "codeagent-plugin-configuration-and-feature-flags",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-slash-command",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "core-wire",
+ "environment-management-contracts",
+ "extension-management-contracts",
  "ignore",
+ "model-access-contracts",
+ "permission-contracts",
  "serde",
  "serde_json",
  "skill-command-contracts",
@@ -1851,6 +2270,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tool-execution-contracts",
+ "tower",
  "tracing",
 ]
 
@@ -1858,6 +2278,7 @@ dependencies = [
 name = "codeagent-plugin-skill-tool"
 version = "0.1.0"
 dependencies = [
+ "agent-runtime-contracts",
  "codeagent-extension-assets",
  "codeagent-plugin-command-management",
  "codeagent-plugin-hook-management",
@@ -1867,26 +2288,38 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "hook-management-contracts",
+ "model-access-contracts",
+ "permission-contracts",
  "serde_json",
  "shell-contracts",
  "skill-command-contracts",
  "tempfile",
  "tokio",
  "tool-execution-contracts",
+ "tracing",
 ]
 
 [[package]]
 name = "codeagent-plugin-slash-command"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
+ "agent-runtime-contracts",
+ "axum",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-skill-management",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "core-wire",
+ "extension-management-contracts",
+ "getrandom 0.4.3",
+ "serde_json",
  "skill-command-contracts",
  "tempfile",
  "tokio",
+ "tower",
  "tracing",
 ]
 
@@ -1914,16 +2347,22 @@ dependencies = [
 name = "codeagent-plugin-subagent-management"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
+ "axum",
  "codeagent-extension-assets",
+ "codeagent-plugin-http-server",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "core-wire",
+ "serde",
  "serde_json",
  "serde_yaml",
  "subagent-management-contracts",
  "tempfile",
  "tokio",
+ "tower",
  "tracing",
 ]
 
@@ -1931,10 +2370,18 @@ dependencies = [
 name = "codeagent-plugin-task-jobs"
 version = "0.1.0"
 dependencies = [
+ "agent-event-journal",
+ "agent-plugin-http",
+ "axum",
+ "codeagent-plugin-http-server",
+ "codeagent-plugin-plugin-framework",
+ "codeagent-plugin-sdk-integration",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
+ "core-wire",
  "futures-util",
  "getrandom 0.4.3",
  "hex",
@@ -1944,6 +2391,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tower",
  "tracing",
 ]
 
@@ -1951,12 +2399,19 @@ dependencies = [
 name = "codeagent-plugin-tool-ask-user"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
+ "axum",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-observability-service",
+ "codeagent-plugin-plugin-framework",
+ "codeagent-plugin-sdk-integration",
  "codeagent-plugin-tool-runtime",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-domain-events",
  "core-plugin-catalog",
+ "core-runtime-services",
+ "core-wire",
  "getrandom 0.4.3",
  "hex",
  "observability-service-contracts",
@@ -1965,6 +2420,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tool-execution-contracts",
+ "tower",
 ]
 
 [[package]]
@@ -1976,6 +2432,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "environment-management-contracts",
  "observability-service-contracts",
  "serde_json",
  "thiserror",
@@ -2087,6 +2544,9 @@ name = "codeagent-plugin-tool-runtime"
 version = "0.1.0"
 dependencies = [
  "agent-runtime-contracts",
+ "chrono",
+ "codeagent-plugin-agent-kernel",
+ "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-observability-service",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
@@ -2095,8 +2555,10 @@ dependencies = [
  "core-runtime-services",
  "futures-util",
  "observability-service-contracts",
+ "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror",
  "tokio",
  "tool-execution-contracts",
@@ -2151,13 +2613,17 @@ dependencies = [
 name = "codeagent-plugin-tool-task-list"
 version = "0.1.0"
 dependencies = [
+ "agent-event-journal",
  "codeagent-plugin-observability-service",
+ "codeagent-plugin-plugin-framework",
+ "codeagent-plugin-sdk-integration",
  "codeagent-plugin-tool-runtime",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-domain-events",
  "core-plugin-catalog",
+ "core-runtime-services",
  "hook-management-contracts",
  "libc",
  "observability-service-contracts",
@@ -2239,15 +2705,19 @@ dependencies = [
 name = "codeagent-plugin-updates-and-operations"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
  "agent-runtime-activity",
  "agent-runtime-contracts",
+ "axum",
  "chrono",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-session-management",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "core-wire",
  "ed25519-dalek",
  "futures-util",
  "getrandom 0.4.3",
@@ -2262,6 +2732,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "same-file",
+ "sdk-integration-contracts",
  "semver",
  "serde",
  "serde_json",
@@ -2269,7 +2740,9 @@ dependencies = [
  "subtle",
  "tar",
  "tempfile",
+ "time",
  "tokio",
+ "tower",
  "tracing",
  "updates-and-operations-contracts",
  "url",
@@ -2300,6 +2773,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "environment-management-contracts",
  "hex",
  "hmac",
  "reqwest 0.12.28",
@@ -2317,8 +2791,10 @@ version = "0.1.0"
 dependencies = [
  "agent-plugin-http",
  "axum",
+ "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-http-server",
  "codeagent-plugin-storage",
+ "configuration-and-feature-flags-contracts",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
@@ -2406,7 +2882,7 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 [[package]]
 name = "configuration-and-feature-flags-contracts"
 version = "0.2.0"
-source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git#25e18cc21c92964cbaa6f280cdda389758347726"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ea63c6f517aaa0cd8fe29e0815733f066f4f95b2"
 dependencies = [
  "cordis-rs",
  "futures-core",
@@ -2458,7 +2934,7 @@ dependencies = [
 [[package]]
 name = "context-management-contracts"
 version = "0.2.0"
-source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git#25e18cc21c92964cbaa6f280cdda389758347726"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ea63c6f517aaa0cd8fe29e0815733f066f4f95b2"
 dependencies = [
  "agent-runtime-contracts",
  "authorization-and-approval-contracts",
@@ -2481,7 +2957,7 @@ dependencies = [
 [[package]]
 name = "cordis-loader"
 version = "0.2.0"
-source = "git+ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git#fa148ddaa6baa54e44d23f3ae153d01e4afb6625"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git#d1b921b949f6af39039ea8d7833434a089d79404"
 dependencies = [
  "cordis-rs",
  "futures-util",
@@ -2497,7 +2973,7 @@ dependencies = [
 [[package]]
 name = "cordis-plugin-sdk"
 version = "0.2.0"
-source = "git+ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git#fa148ddaa6baa54e44d23f3ae153d01e4afb6625"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git#d1b921b949f6af39039ea8d7833434a089d79404"
 dependencies = [
  "cordis-rs",
 ]
@@ -2505,7 +2981,7 @@ dependencies = [
 [[package]]
 name = "cordis-rs"
 version = "0.3.0"
-source = "git+ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git#ed84beb1f4d62fc8f78b2042d4fdb4d31ff92c17"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git#d1b921b949f6af39039ea8d7833434a089d79404"
 dependencies = [
  "futures-util",
  "serde",
@@ -2513,6 +2989,13 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "core-assembly"
+version = "0.1.0"
+dependencies = [
+ "core-contracts",
 ]
 
 [[package]]
@@ -2530,25 +3013,40 @@ dependencies = [
  "authorization-and-approval-contracts",
  "axum",
  "background-jobs-contracts",
+ "base64 0.22.1",
+ "cac-llm-contracts",
+ "chrono",
  "cli-framework",
  "cmdline-contracts",
  "cmdline-host",
+ "codeagent-compatibility-plugin-host-manager",
  "codeagent-extension-assets",
  "codeagent-plugin-agent-coordination",
+ "codeagent-plugin-agent-kernel",
  "codeagent-plugin-agent-runtime",
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-background-jobs",
  "codeagent-plugin-cac-llm",
+ "codeagent-plugin-cli-agent-commands",
+ "codeagent-plugin-cli-command-commands",
  "codeagent-plugin-cli-flag-commands",
  "codeagent-plugin-cli-headless-commands",
  "codeagent-plugin-cli-integration",
+ "codeagent-plugin-cli-mcp-commands",
+ "codeagent-plugin-cli-model-commands",
  "codeagent-plugin-cli-plugin-commands",
  "codeagent-plugin-cli-serve-commands",
+ "codeagent-plugin-cli-session-commands",
+ "codeagent-plugin-cli-skill-commands",
+ "codeagent-plugin-cli-system-commands",
  "codeagent-plugin-cli-tui-commands",
+ "codeagent-plugin-cli-update-commands",
  "codeagent-plugin-command-management",
  "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-core-primitives",
  "codeagent-plugin-debug-sessions",
+ "codeagent-plugin-ecosystem-compatibility",
+ "codeagent-plugin-environment-management",
  "codeagent-plugin-execution-plans",
  "codeagent-plugin-extension-context",
  "codeagent-plugin-extension-management",
@@ -2572,6 +3070,7 @@ dependencies = [
  "codeagent-plugin-plugin-management",
  "codeagent-plugin-runtime-diagnostics",
  "codeagent-plugin-sandbox-isolation",
+ "codeagent-plugin-sandbox-orchestration",
  "codeagent-plugin-sdk-integration",
  "codeagent-plugin-security-checks",
  "codeagent-plugin-session-controller",
@@ -2606,14 +3105,15 @@ dependencies = [
  "cordis-loader",
  "cordis-plugin-sdk",
  "cordis-rs",
+ "core-assembly",
  "core-contracts",
- "core-domain-events",
  "core-runtime-services",
  "core-wire",
  "debug-sessions-contracts",
  "ed25519-dalek",
  "extension-management-contracts",
  "external-wire",
+ "flate2",
  "form_urlencoded",
  "fs-contracts",
  "futures-util",
@@ -2623,7 +3123,11 @@ dependencies = [
  "hex",
  "hook-management-contracts",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "identity-and-credentials-contracts",
+ "libc",
  "mcp-contracts",
  "model-access-contracts",
  "model-providers-contracts",
@@ -2640,6 +3144,7 @@ dependencies = [
  "ring",
  "rusqlite",
  "rustix",
+ "sandbox-execution-contracts",
  "sdk-integration-contracts",
  "serde",
  "serde_json",
@@ -2675,8 +3180,9 @@ dependencies = [
 [[package]]
 name = "core-contracts"
 version = "0.1.0"
-source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git#25e18cc21c92964cbaa6f280cdda389758347726"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ea63c6f517aaa0cd8fe29e0815733f066f4f95b2"
 dependencies = [
+ "agent-core-spec",
  "core-domain-events",
  "futures-core",
  "num-bigint",
@@ -2691,7 +3197,7 @@ dependencies = [
 [[package]]
 name = "core-domain-events"
 version = "0.1.0"
-source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git#25e18cc21c92964cbaa6f280cdda389758347726"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ea63c6f517aaa0cd8fe29e0815733f066f4f95b2"
 dependencies = [
  "serde",
 ]
@@ -2721,6 +3227,7 @@ dependencies = [
  "linkme",
  "matchit",
  "model-providers-contracts",
+ "model-selection-contracts",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -2736,12 +3243,13 @@ dependencies = [
 [[package]]
 name = "core-proto"
 version = "0.1.0"
-source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git#25e18cc21c92964cbaa6f280cdda389758347726"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ea63c6f517aaa0cd8fe29e0815733f066f4f95b2"
 
 [[package]]
 name = "core-runtime-services"
 version = "0.1.0"
 dependencies = [
+ "agent-event-journal",
  "agent-plugin-http",
  "agent-runtime-activity",
  "agent-runtime-contracts",
@@ -2758,12 +3266,13 @@ dependencies = [
  "thiserror",
  "tokio",
  "tonic",
+ "tracing",
 ]
 
 [[package]]
 name = "core-wire"
 version = "0.1.0"
-source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git#25e18cc21c92964cbaa6f280cdda389758347726"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ea63c6f517aaa0cd8fe29e0815733f066f4f95b2"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -3254,6 +3763,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "environment-management-contracts"
+version = "0.1.0"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ea63c6f517aaa0cd8fe29e0815733f066f4f95b2"
+dependencies = [
+ "cordis-rs",
+ "linkme",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3266,7 +3784,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3303,12 +3821,14 @@ dependencies = [
 name = "external-wire"
 version = "0.1.0"
 dependencies = [
+ "boundary-wire",
  "core-proto",
  "hyper-util",
  "prost",
  "prost-build",
  "protoc-bin-vendored",
  "protoc-bin-vendored-win32",
+ "serde_json",
  "tokio",
  "tokio-stream",
  "tonic",
@@ -3437,7 +3957,7 @@ dependencies = [
 [[package]]
 name = "fs-contracts"
 version = "0.2.0"
-source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git#25e18cc21c92964cbaa6f280cdda389758347726"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ea63c6f517aaa0cd8fe29e0815733f066f4f95b2"
 dependencies = [
  "cordis-rs",
  "core-contracts",
@@ -3880,6 +4400,7 @@ version = "0.1.0"
 dependencies = [
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
+ "core-domain-events",
  "mcp-contracts",
  "serde",
  "serde_json",
@@ -4189,7 +4710,7 @@ checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 [[package]]
 name = "identity-and-credentials-contracts"
 version = "0.2.0"
-source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git#25e18cc21c92964cbaa6f280cdda389758347726"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ea63c6f517aaa0cd8fe29e0815733f066f4f95b2"
 dependencies = [
  "cordis-rs",
  "futures-core",
@@ -4650,7 +5171,7 @@ dependencies = [
 [[package]]
 name = "model-access-contracts"
 version = "0.2.0"
-source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git#25e18cc21c92964cbaa6f280cdda389758347726"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ea63c6f517aaa0cd8fe29e0815733f066f4f95b2"
 dependencies = [
  "agent-runtime-contracts",
  "cordis-rs",
@@ -4688,7 +5209,10 @@ dependencies = [
  "agent-runtime-contracts",
  "cordis-rs",
  "core-contracts",
+ "core-wire",
  "model-access-contracts",
+ "schemars 1.2.3",
+ "serde",
 ]
 
 [[package]]
@@ -4880,7 +5404,7 @@ dependencies = [
 [[package]]
 name = "observability-service-contracts"
 version = "0.2.0"
-source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git#25e18cc21c92964cbaa6f280cdda389758347726"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ea63c6f517aaa0cd8fe29e0815733f066f4f95b2"
 dependencies = [
  "cordis-rs",
  "core-contracts",
@@ -4987,7 +5511,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5080,6 +5604,7 @@ dependencies = [
  "core-domain-events",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -5177,7 +5702,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 [[package]]
 name = "plugin-framework-contracts"
 version = "0.1.0"
-source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git#25e18cc21c92964cbaa6f280cdda389758347726"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ea63c6f517aaa0cd8fe29e0815733f066f4f95b2"
 dependencies = [
  "serde",
  "thiserror",
@@ -5504,7 +6029,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5790,6 +6315,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "run-store-sqlite"
+version = "0.1.0"
+dependencies = [
+ "agent-core-kernel",
+ "agent-core-spec",
+ "chrono",
+ "futures-util",
+ "rusqlite",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rusqlite"
 version = "0.32.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5834,7 +6372,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5926,6 +6464,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandbox-execution-contracts"
+version = "0.1.0"
+dependencies = [
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "thiserror",
+]
+
+[[package]]
 name = "schannel"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5992,7 +6539,7 @@ dependencies = [
 [[package]]
 name = "sdk-integration-contracts"
 version = "0.2.0"
-source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git#25e18cc21c92964cbaa6f280cdda389758347726"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ea63c6f517aaa0cd8fe29e0815733f066f4f95b2"
 dependencies = [
  "cordis-rs",
  "core-contracts",
@@ -6186,6 +6733,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "session-controller-contracts"
+version = "0.1.0"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ea63c6f517aaa0cd8fe29e0815733f066f4f95b2"
+dependencies = [
+ "cordis-rs",
+ "core-contracts",
+ "serde",
+]
+
+[[package]]
 name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6285,6 +6842,8 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 name = "skill-command-contracts"
 version = "0.1.0"
 dependencies = [
+ "agent-coordination-contracts",
+ "agent-runtime-contracts",
  "codeagent-extension-assets",
  "cordis-plugin-sdk",
  "cordis-rs",
@@ -6418,7 +6977,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "storage-contracts"
 version = "0.2.0"
-source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git#25e18cc21c92964cbaa6f280cdda389758347726"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ea63c6f517aaa0cd8fe29e0815733f066f4f95b2"
 dependencies = [
  "cordis-rs",
  "futures-core",
@@ -6594,7 +7153,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 [[package]]
 name = "task-jobs-contracts"
 version = "0.1.0"
-source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git#25e18cc21c92964cbaa6f280cdda389758347726"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ea63c6f517aaa0cd8fe29e0815733f066f4f95b2"
 dependencies = [
  "cordis-rs",
  "core-contracts",
@@ -6625,7 +7184,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6974,7 +7533,7 @@ dependencies = [
 [[package]]
 name = "tool-execution-contracts"
 version = "0.2.1"
-source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git#25e18cc21c92964cbaa6f280cdda389758347726"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ea63c6f517aaa0cd8fe29e0815733f066f4f95b2"
 dependencies = [
  "agent-runtime-contracts",
  "authorization-and-approval-contracts",
@@ -7282,6 +7841,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 name = "updates-and-operations-contracts"
 version = "0.1.0"
 dependencies = [
+ "agent-runtime-contracts",
  "cordis-rs",
  "futures-util",
  "serde",
@@ -7868,7 +8428,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

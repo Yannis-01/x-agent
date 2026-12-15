@@ -34,7 +34,7 @@ try {
 
     cargo +stable test --locked -p codeagent-plugin-updates-and-operations --test release_install windows_installer:: -- --include-ignored --skip windows_installer::windows_installer_requires_user_consent
     if ($LASTEXITCODE -ne 0) { throw "Windows installer compatibility tests failed" }
-    cargo +stable test --locked -p codeagent-core --test http_updates online::failed_windows_corefull_prepare_uses_the_signed_catalog_installer -- --ignored --exact
+    cargo +stable test --locked -p codeagent-core --test integration http_updates::online::failed_windows_corefull_prepare_uses_the_signed_catalog_installer -- --ignored --exact
     if ($LASTEXITCODE -ne 0) { throw "Windows installer catalog fallback test failed" }
 }
 finally {

@@ -125,8 +125,7 @@ async fn sequence_gap_requires_recovery_before_events_can_be_read() {
     let path = temp.path().join("events.sqlite");
     let store = SqliteStore::open(&path).unwrap();
     create_session(&store);
-    // 原生查询不依赖 SSE 插件，避免插件配置额外持有数据库文件句柄。
-    let app = crate::router(ServerState::with_storage(store.clone()));
+    let (mounted, app) = sse::router(ServerState::with_storage(store.clone())).await;
     append(&store, 1);
     append(&store, 2);
     rusqlite::Connection::open(path)
@@ -140,6 +139,10 @@ async fn sequence_gap_requires_recovery_before_events_can_be_read() {
     }
 
     drop(app);
+    mounted.adapter.dispose().await.unwrap();
+    mounted.reader.dispose().await.unwrap();
+    mounted.host.dispose().await.unwrap();
+    drop(mounted);
     drop(store);
     temp.close().unwrap();
 }

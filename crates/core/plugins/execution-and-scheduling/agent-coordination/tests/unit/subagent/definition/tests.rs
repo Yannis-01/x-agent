@@ -1,17 +1,18 @@
 //! 定义层的行为：目录查找与错误映射、内置兜底、工具策略（C3）与模型字符串映射。
 //!
 //! 这些用例驱动私有的 `DefinitionLayer` 字段与 `resolve_model`/`tools_for` 的边界，因此通过
-//! `src/subagent/definition.rs` 里的 `#[cfg(test)]` + `#[path]` 入口挂进 lib 测试目标。
+//! `src/subagent/definition/mod.rs` 里的 `#[cfg(test)]` + `#[path]` 入口挂进 lib 测试目标。
 //! 目录用最小假后端：定义目录只提供查询，写入与来源注册在派发链路上不被使用。
 
 use std::sync::Arc;
 
 use agent_runtime_contracts::TurnAdmissionScope;
-use core_contracts::{AgentId, ModelRouteScope, SessionId};
+use agent_runtime_contracts::runtime::ToolPolicy;
+use core_contracts::{AgentId, ModelRole, ModelRouteScope, SessionId};
 use model_access_contracts::{ModelSelectionBackend, ModelSelectionError, SessionModelChoice};
 use subagent_management_contracts::{
-    AgentCatalogError, AgentFields, AgentProvider, AgentProviderId, AgentSource,
-    SubagentCatalogBackend,
+    AgentCatalogError, AgentConfig, AgentDefinition, AgentEffort, AgentFields, AgentIsolation,
+    AgentPermissionMode, AgentProvider, AgentProviderId, AgentSource, SubagentCatalogBackend,
 };
 
 use super::*;
@@ -379,11 +380,11 @@ async fn no_agent_type_resolves_to_the_builtin_general_purpose_definition() {
 
     assert_eq!(resolved.definition_name, "general-purpose");
     assert_eq!(resolved, general_purpose());
-    assert!(resolved.tool_policy.is_none());
-    assert!(resolved.model.is_none());
-    assert!(resolved.permission_mode.is_none());
+    assert!(resolved.presenter.tool_policy.is_none());
+    assert!(resolved.presenter.model.is_none());
+    assert!(resolved.presenter.permission_mode.is_none());
     assert!(resolved.isolation.is_none());
-    assert!(resolved.max_turns.is_none());
+    assert!(resolved.presenter.max_turns.is_none());
     assert!(!resolved.background);
     assert!(!resolved.system_prompt.is_empty());
 }
@@ -509,7 +510,10 @@ async fn model_role_aliases_resolve_through_the_selection_service() {
             .resolve_definition(Some("reviewer"), &caller())
             .await
             .expect("the selection service resolves the alias");
-        let model = resolved.model.expect("the alias resolves to a model");
+        let model = resolved
+            .presenter
+            .model
+            .expect("the alias resolves to a model");
         assert_eq!(model.provider, "zhipu", "{alias}");
         assert_eq!(model.model, "glm5.4", "{alias}");
     }
@@ -527,7 +531,10 @@ async fn an_omitted_provider_from_the_selection_service_becomes_an_unspecified_p
         .resolve_definition(Some("reviewer"), &caller())
         .await
         .expect("the selection service resolves the alias");
-    let model = resolved.model.expect("the alias resolves to a model");
+    let model = resolved
+        .presenter
+        .model
+        .expect("the alias resolves to a model");
     // 模型域引用原样透传选模结果：省略接入保持空串，由模型接入层按模型标识解析。
     assert!(model.provider.is_empty());
     assert_eq!(model.model, "glm5.4");
@@ -563,26 +570,29 @@ fn a_model_string_with_an_empty_segment_is_a_missing_field() {
 }
 
 #[tokio::test]
-async fn every_permission_mode_maps_to_its_snake_case_name() {
+async fn every_permission_mode_maps_to_its_camel_case_name() {
     for (mode, expected) in [
         (AgentPermissionMode::Default, "default"),
         (AgentPermissionMode::Plan, "plan"),
-        (AgentPermissionMode::AcceptEdits, "accept_edits"),
-        (AgentPermissionMode::DontAsk, "dont_ask"),
-        (AgentPermissionMode::BypassPermissions, "bypass_permissions"),
+        (AgentPermissionMode::AcceptEdits, "acceptEdits"),
+        (AgentPermissionMode::DontAsk, "dontAsk"),
+        (AgentPermissionMode::BypassPermissions, "bypassPermissions"),
         (AgentPermissionMode::Auto, "auto"),
     ] {
         let mut reviewer = definition("reviewer");
         reviewer.config.permission_mode = Some(mode);
         let resolved = resolve_only(reviewer).await;
-        assert_eq!(resolved.permission_mode.as_deref(), Some(expected));
+        assert_eq!(
+            resolved.presenter.permission_mode.as_deref(),
+            Some(expected)
+        );
     }
 }
 
 #[tokio::test]
 async fn an_undeclared_permission_mode_stays_absent() {
     let resolved = resolve_only(definition("reviewer")).await;
-    assert!(resolved.permission_mode.is_none());
+    assert!(resolved.presenter.permission_mode.is_none());
     assert!(resolved.isolation.is_none());
 }
 
@@ -595,7 +605,7 @@ async fn background_and_max_turns_pass_through_from_the_definition() {
     let resolved = resolve_only(reviewer).await;
 
     assert!(resolved.background);
-    assert_eq!(resolved.max_turns, Some(12));
+    assert_eq!(resolved.presenter.max_turns, Some(12));
 }
 
 #[tokio::test]
@@ -630,7 +640,7 @@ async fn declared_tool_lists_become_the_tool_policy() {
     let resolved = resolve_only(reviewer).await;
 
     assert_eq!(
-        resolved.tool_policy,
+        resolved.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(vec!["read".to_owned()]),
             deny: vec!["Write".to_owned()],
@@ -646,7 +656,7 @@ async fn an_explicit_empty_whitelist_is_still_a_policy() {
     reviewer.config.tools = Some(Vec::new());
     let resolved = resolve_only(reviewer).await;
     assert_eq!(
-        resolved.tool_policy,
+        resolved.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(Vec::new()),
             deny: Vec::new(),
@@ -659,7 +669,7 @@ async fn an_explicit_empty_whitelist_is_still_a_policy() {
     reviewer.config.disallowed_tools = vec!["Agent".to_owned()];
     let resolved = resolve_only(reviewer).await;
     assert_eq!(
-        resolved.tool_policy,
+        resolved.presenter.tool_policy,
         Some(ToolPolicy {
             allow: None,
             deny: vec!["Agent".to_owned()],
@@ -680,7 +690,7 @@ async fn a_definition_without_tool_lists_has_no_tool_policy() {
 
     let resolved = resolve_only(reviewer).await;
 
-    assert!(resolved.tool_policy.is_none());
+    assert!(resolved.presenter.tool_policy.is_none());
 }
 
 #[tokio::test]
@@ -688,7 +698,7 @@ async fn a_definition_model_is_resolved_and_its_alias_failure_propagates() {
     let mut reviewer = definition("reviewer");
     reviewer.config.model = Some("zhipu/glm5".to_owned());
     let resolved = resolve_only(reviewer.clone()).await;
-    let model = resolved.model.expect("the model is explicit");
+    let model = resolved.presenter.model.expect("the model is explicit");
     assert_eq!(model.provider, "zhipu");
     assert_eq!(model.model, "glm5");
 
@@ -725,7 +735,7 @@ async fn a_definition_effort_rides_along_with_the_resolved_model() {
 
     let resolved = resolve_only(reviewer).await;
 
-    let model = resolved.model.expect("the model is explicit");
+    let model = resolved.presenter.model.expect("the model is explicit");
     assert_eq!(model.provider, "zhipu");
     assert_eq!(model.model, "glm5");
     assert_eq!(model.reasoning_effort.as_deref(), Some("high"));
@@ -742,6 +752,7 @@ async fn a_numeric_effort_level_is_carried_as_its_decimal_name() {
 
     assert_eq!(
         resolved
+            .presenter
             .model
             .expect("the model is explicit")
             .reasoning_effort

@@ -2,7 +2,7 @@
 //!
 //! 三者都是进程内状态；派发记录另有一份跨重启落盘副本
 //! （`{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json`，见
-//! [`crate::subagent::ledger_store`]），终态写盘后记录会从内存删除，读取/候选/续命按需回读。
+//! [`crate::subagent::result::ledger`]），终态写盘后记录会从内存删除，读取/候选/续命按需回读。
 //! 内存里的计划是完整的；落盘副本不保存 `system_prompt` / `task_prompt`，读回的是部分计划。
 //!
 //! 记录与计划的边界：派发层算完 [`DispatchPlan`] 就交给执行层，执行层不再回查定义目录；
@@ -15,8 +15,7 @@ use agent_coordination_contracts::ports::TaskId;
 use agent_coordination_contracts::subagent::{
     CallerContext, DispatchInput, IsolationMode, SubagentForm, SubagentStatus,
 };
-use agent_runtime_contracts::execution_and_scheduling::ModelRef;
-use agent_runtime_contracts::runtime::ToolPolicy;
+use agent_runtime_contracts::execution_and_scheduling::AgentPresenter;
 use chrono::{DateTime, Utc};
 use core_contracts::{AgentId, SessionId};
 
@@ -35,7 +34,7 @@ pub struct DispatchRecord {
     pub status: SubagentStatus,
     /// 终止方是否已经认领这次运行。
     ///
-    /// [`SubagentCoordinator::terminate`] 在 `abort`/`dispose` 之前把它置位；后台监控台账据此把
+    /// [`SubagentCoordinator::terminate`] 在 `abort`/`dispose` 之前把它置位；在途 activation 表据此把
     /// 收场写成 `Terminated`，而不是运行报告里的 `Completed`/`Failed`。置位与“是否已经收场”在
     /// 同一个写锁内完成（`ResultLayer::claim_termination`），因此一条记录不会既被终止方认领、
     /// 又被运行报告结算——这是竞态里唯一的裁决点。
@@ -92,22 +91,15 @@ pub struct DispatchPlan {
     pub definition_name: String,
     /// 计划里的系统提示词：调用方显式值优先，否则取定义；执行层原样使用，不再拼装。
     pub system_prompt: String,
-    /// 定义给出的工具策略；`None` 表示不施加白名单或禁用限制。
-    pub tool_policy: Option<ToolPolicy>,
-    /// 定义给出的模型（运行期形状，含推理强度与输出上限）；`None` 表示沿用宿主默认。
+    /// 定义声明的配置快照：工具策略、模型、权限模式与 agent.md 的展示字段。
     ///
-    /// 运行期形状而不是模型域的 [`core_contracts::ModelRef`]：继承型 fork 要原样复用父会话
-    /// 的推理强度与单次输出上限，模型域引用表达不了这两项。
-    pub model: Option<ModelRef>,
+    /// 派发层已把实际生效的工具策略、模型、权限模式与轮次写回快照，执行层直接把它放进
+    /// `AgentOptions.presenter`，不再逐字段取值。
+    pub presenter: AgentPresenter,
     /// 调用方显式指定的工作目录；`None` 表示跟随父会话/宿主默认。
     pub cwd: Option<PathBuf>,
-    /// 定义给出的会话权限模式（`snake_case` 名称）；`None` 表示回退会话默认模式，具体取
-    /// 哪个由会话/宿主决定。
-    pub permission_mode: Option<String>,
     /// 请求的隔离方式；当前只支持临时 git worktree。
     pub isolation: Option<IsolationMode>,
-    /// 本次运行的最大轮次；`None` 表示不额外限制。
-    pub max_turns: Option<u32>,
     /// 派发请求的原始输入，执行层据此构造任务说明与注册名。
     pub input: DispatchInput,
 }
@@ -122,7 +114,7 @@ impl DispatchPlan {
     }
 }
 
-/// 单个父会话的状态：运行计数、子代理记录表。锁外层持有（见 [`crate::subagent::gating`]）。
+/// 单个父会话的状态：运行计数、子代理记录表。锁外层持有（见 [`crate::subagent::dispatch::gate`]）。
 ///
 /// `running` 是门控占用的槽位数，随槽位释放递减；`records` 是台账，终态之后仍保留——
 /// 结果通知、终止与恢复都要读它，所以它不会随计数归零而清空。

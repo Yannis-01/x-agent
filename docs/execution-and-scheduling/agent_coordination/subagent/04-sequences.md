@@ -226,8 +226,8 @@ sequenceDiagram
 1. **继承父上下文**：`fork_session(父 agent_id, at_anchor=None, full=None)` 复制父会话可达消息并重写身份，
    子代理起点即 fork 出的消息链；不加载代理说明文件和版本库状态。
 2. **前置检查**（DispatchLayer.route_and_gate）：非交互式会话拒绝、继承型子代理内部再继承拒绝。
-3. **强制后台**：继承型一律后台；轮次上限属于 Loop 预算（`LoopLimits.max_turns`），当前 Runtime 接口
-   无法按 Run 注入，需 agent-runtime 扩展或按 `loop-stage` 事件计数后 `abort`（弱约束，见 §11.2.8）。
+3. **强制后台**：继承型一律后台；轮次上限属于 Loop 预算，随 `RunAgentRequest.limits.max_turns`
+   交给 Runtime 的 Loop 执行（同步、后台、继承型与静默 fork 同一口径）。
 4. **隔离可选（默认不隔离）**：fork 本身不改工作区，子代理沿用父会话的工作目录；只有派发参数
    显式要求隔离时才经会话工作区能力创建临时工作区，失败则任务失败、不回退主工作区。
 5. **标识来源**：fork 返回的新会话 ID 就是 fork 子代理的 `agent_id`（不再另行生成）；
@@ -241,6 +241,12 @@ sequenceDiagram
 > `session_id = agentId`，区别只在是否已有活动 Run、实例是否已被 dispose。
 > **恢复范围：只处理异步子代理**；同步子代理跟随父回合、fork 子代理随父会话，二者都不做恢复
 > （teammate 成员的恢复路由属团队文档）。
+>
+> **实现状态（2026-12-14）**：`Subagent::send_message` 已落地，路由与本节一致——`Running` 走
+> `run_agent(steer = Some(true))` 排队到下一轮，`Completed`/`Failed`/`Terminated` 走恢复层的
+> `deliver`（开新一轮、受理即返回，不等待终态），`Pending` 固定拒绝。续命 `resume_stopped`
+> 同样放行 `Completed`（“继续一个跑完的子代理”与“重试一次失败的运行”是同一个动作），差别只
+> 在它要等到这一轮收场。模型侧的入口是 `SendMessage` 省略 `team_name` 时的子代理分支。
 
 
 ```mermaid
@@ -338,7 +344,8 @@ sequenceDiagram
 2. **过滤由上下文装配承担**：未完成工具调用、孤立思考、空白内容由 agent_runtime 的上下文装配
    （`remove_incomplete_tools` 等）处理；子代理只在“续接提示”前做业务级校验（任务是否已放弃/过期）。
 3. **worktree 可选**：只有派发时要求隔离才涉及会话工作区；不存在“fork 强制临时工作区”的要求，
-   也不依赖 mtime 刷新（当前工作区能力见 §11.2.6）。
+   也不依赖 mtime 刷新。隔离已落地（见 §2.6）：副本按需建立，收场后按有无未提交变更保留或
+   删除；恢复续跑沿用同一副本（路径随会话状态恢复）。
 4. **定义还原**：按通知记录里的 `agentType` 还原定义；定义缺失或已变更时降级通用代理，并保持
    `parent_agent_id`/`agent_name` 不变，避免复用比较失败（`AgentOptionsConflict`）。
 
@@ -355,14 +362,14 @@ sequenceDiagram
 | 异常类别 | 异常描述 | 异常处理机制 |
 |---|---|---|
 | 系统错误 | 代理定义文件读取失败（权限不足/文件损坏） | 跳过该候选继续尝试下一来源，不直接报错；所有来源均不可用则降级通用代理 |
-| 系统错误 | 临时工作区创建失败（磁盘满/路径无效） | 继承型子代理任务失败并说明原因，不回退主工作区；Rust 侧返回 `AgentCoordinationError::Internal`（无专用变体）。**本轮隔离未落地**，继承型不建 worktree，因此这条路径当前不可达 |
+| 系统错误 | 临时工作区创建失败（磁盘满/路径无效） | 继承型子代理任务失败并说明原因，不回退主工作区；Rust 侧返回 `AgentCoordinationError::Internal`（无专用变体）。请求隔离时能力检查先于建会话/分叉，创建失败发生在会话已存在之后，因此会留下一个孤儿子会话（分叉不可回滚） |
 | 系统错误 | Rust 侧 panic（unwrap None / 数组越界） | worker 边界收敛为 `AgentError::WorkerFaulted` / `InstanceFaulted`，子代理按失败终态处理；不使用 `catch_unwind` |
 | 系统错误 | 事件发布失败（`ctx.emit` / SSE 映射） | 日志记录错误后继续，不阻塞主流程（fire-and-forget） |
 | 系统错误 | 会话记录读写失败（恢复时） | 拒绝恢复并说明原因（会话记录缺失） |
 | 系统错误 | LlmProvider 调用失败（限流/服务端错误） | 作为可恢复候选，任务标记失败，等待用户恢复 |
 | 用户输入错误 | 创建子代理时任务描述/说明缺失 | 校验拒绝，返回 `AgentCoordinationError::MissingField`，SDK 返回 400，一次列出缺失项 |
 | 用户输入错误 | 指定的代理类型不存在 | 拒绝创建并列出可用类型，返回 `AgentCoordinationError::AgentTypeNotFound` |
-| 用户输入错误 | 收件人格式非法（非纯名字或标识） | 拒绝，要求使用纯名字或标识 |
+| 用户输入错误 | 收件人格式非法（既不是团队名册名也不是子代理标识） | 拒绝，团队路径要求名册成员名，子代理路径要求标识 |
 | 用户输入错误 | 恢复时选择不在候选中的编号 | 拒绝并回显 |
 | 业务逻辑错误 | 嵌套深度超限（>5 层） | 拒绝启动，返回当前深度与上限，不创建任务 |
 | 业务逻辑错误 | 会话并发超限（>10） | 拒绝启动，返回当前运行数与上限，提示等待已有子代理完成或调高上限 |

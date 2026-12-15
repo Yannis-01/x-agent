@@ -45,6 +45,17 @@ impl StartupStorage {
         backup_status: BackupStatus,
     ) -> io::Result<Self> {
         let instance_lock = lock_data_dir(data_dir)?;
+        // Stop may commit while an unmanaged launcher is still initializing.
+        // Read after the owner lock without taking the lifecycle lock in reverse order.
+        if !codeagent_plugin_updates_and_operations::shared_host::status(data_dir)?
+            .control
+            .desired_running
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "shared host explicitly stopped; use host start",
+            ));
+        }
         let status_file = StatusFile::new(data_dir);
         let db_dir = data_dir.join("db");
         let database_path = db_dir.join("codeagent.sqlite");
@@ -69,7 +80,13 @@ impl StartupStorage {
             .inspect_err(|_| report_status(&status_file, ReasonCode::StorageUnavailable))?;
 
         let read_connections = usize::from(storage.sqlite_read_connections);
-        let opened = if builtin_reattachment.is_some() {
+        let pending = backup_recovery::pending_backup(&backup_directory)
+            .inspect_err(|_| report_status(&status_file, ReasonCode::RecoveryRequiresAttention))?;
+        let opened = if pending.is_some() {
+            Err(io::Error::other(
+                "startup after migration was not confirmed",
+            ))
+        } else if builtin_reattachment.is_some() {
             // 重挂接的目标必须是已验证的原主库。
             backup_recovery::open_present_primary(
                 &database_path,
@@ -77,7 +94,7 @@ impl StartupStorage {
                 &backup_directory,
             )
         } else {
-            backup_recovery::open_expected_primary(
+            backup_recovery::open_startup_primary(
                 &database_path,
                 read_connections,
                 &backup_directory,
@@ -117,7 +134,18 @@ impl StartupStorage {
                     ReasonCode::StorageUnavailable
                 };
                 let started = Instant::now();
-                let recovered = if builtin_reattachment.is_none()
+                let pending =
+                    backup_recovery::pending_backup(&backup_directory).inspect_err(|_| {
+                        report_status(&status_file, ReasonCode::RecoveryRequiresAttention)
+                    })?;
+                let recovered = if let Some(name) = pending {
+                    Some(
+                        backup_recovery::recover_pending(data_dir, &deletion_fence, &name)
+                            .inspect_err(|_| {
+                                report_status(&status_file, ReasonCode::RecoveryRequiresAttention)
+                            })?,
+                    )
+                } else if builtin_reattachment.is_none()
                     && backup_recovery::is_recoverable_open_failure(&error)
                 {
                     match backup_recovery::recover_with_deletion_fence(data_dir, &deletion_fence) {

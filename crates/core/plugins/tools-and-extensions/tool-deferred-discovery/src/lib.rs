@@ -23,3 +23,5 @@ pub use plugin::{Activation, DeferredToolsConfig, DeferredToolsPlugin, Factory, 
 pub use policy::EnvToolDeferralPolicy;
 pub use tool_deferred_discovery_contracts::ContextWindowReader;
 pub use tools::{Tools, execute_tool_definition, tool_search_definition};
+
+mod env_access;

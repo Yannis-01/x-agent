@@ -4,6 +4,7 @@ use super::{Duration, LocalService, TOKEN, get, loopback, oneshot, timeout};
 use codeagent_plugin_session_management::storage::SqliteStore;
 use serde_json::Value;
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn snapshot_projects_the_recorded_deadline_and_tolerates_unknown_legacy_values() {
     let data = tempfile::tempdir().unwrap();

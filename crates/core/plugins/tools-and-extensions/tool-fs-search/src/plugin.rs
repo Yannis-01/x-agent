@@ -49,13 +49,24 @@ impl Drop for SearchRegistration {
     }
 }
 
+/// Only host-provided absolute workspace paths may replace the installation root.
+pub(crate) fn workspace_path(
+    origin: &tool_execution_contracts::ToolCallOrigin,
+) -> Option<&std::path::Path> {
+    let path = std::path::Path::new(origin.workspace_id()?.as_str());
+    path.is_absolute().then_some(path)
+}
+
 /// Frozen effective Glob value for one bound definition. The composition root
 /// installs this through the shared Runtime's input rewriter.
 pub fn glob_rewriter(options: GlobOptions) -> ToolInputRewriter {
     Arc::new(move |input: Arc<ToolInputRewriteInput>| {
-        let options = options.clone();
+        let mut options = options.clone();
         Box::pin(async move {
             if input.is_required() {
+                if let Some(path) = workspace_path(input.origin()) {
+                    options.cwd = path.to_owned();
+                }
                 crate::glob::prepare(input.arguments().clone(), &options)
             } else {
                 Ok(input.arguments().clone())
@@ -67,9 +78,12 @@ pub fn glob_rewriter(options: GlobOptions) -> ToolInputRewriter {
 /// Frozen effective Grep value for one bound definition.
 pub fn grep_rewriter(options: GrepEngineOptions) -> ToolInputRewriter {
     Arc::new(move |input: Arc<ToolInputRewriteInput>| {
-        let options = options.clone();
+        let mut options = options.clone();
         Box::pin(async move {
             if input.is_required() {
+                if let Some(path) = workspace_path(input.origin()) {
+                    options.main_cwd = path.to_owned();
+                }
                 crate::grep::tool::prepare(input.arguments().clone(), &options)
             } else {
                 Ok(input.arguments().clone())

@@ -9,12 +9,18 @@
 //! 处理并留痕，不静默置空。
 
 mod hooks;
+mod message_adapter;
 mod report;
 pub(crate) mod request;
 mod serialize;
+pub(crate) mod session_usage;
+mod tool_phase;
+mod tool_result_backfill;
 mod usage;
 
+pub use message_adapter::{FnMessageAdapter, MessageAdapters};
 pub(crate) use request::adapter_messages;
+pub(crate) use tool_phase::ToolPhaseTracker;
 
 use context_management_contracts::session::MessageExt;
 use std::collections::{HashMap, HashSet};
@@ -23,6 +29,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use context_management_contracts::BoxFuture;
 use context_management_contracts::DecisionAction;
+use context_management_contracts::context::message_adapter::{
+    MessageAdapter, MessageAdapterRegistration,
+};
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextPostContextEvent, ContextPreContextEvent,
     ContextPromptService, ContextTokenMeterService,
@@ -31,8 +40,8 @@ use context_management_contracts::context::{
     AttachmentCollectPayload, AttachmentCollectPhase, AttachmentContext, CategoryItem,
     CategoryOpts, ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData,
     MessageBreakdown, NormalizedTokenUsage, PostContextDecision, PostContextPayload,
-    PreContextDecision, PreContextPayload, PromptOpts, RequestContext, SystemMessageEdit,
-    TokenCategory, TokenDetails, ViewError,
+    PreContextDecision, PreContextPayload, PromptOpts, RequestContext, RequestContextOption,
+    SystemMessageEdit, TokenCategory, TokenDetails, ViewError,
 };
 // 静态段的旧字段 `collect_type` 仍是必填字段，只有构造请求上下文时需要这个已被弃用的枚举。
 use context_management_contracts::QuerySource;
@@ -93,26 +102,57 @@ struct Inner {
     sessions: Mutex<HashSet<SessionId>>,
     /// 会话级系统提示词替换链；登记表与会话登记表同生命周期，释放上下文时一并清除。
     system_prompts: Mutex<HashMap<SessionId, SystemPromptOverride>>,
+    /// 模型侧消息适配器：会话消息转成模型消息之后求值，登记方由其他插件负责。
+    message_adapters: Arc<MessageAdapters>,
+    /// 工具执行阶段的在途调用：由 agent-runtime 的轮次阶段通知维护。
+    tool_phase: Arc<ToolPhaseTracker>,
     session: Arc<SessionService>,
     prompt: Arc<ContextPromptService>,
     run: PluginRunContext,
 }
 
 impl Context {
-    pub fn new(
+    pub(crate) fn new(
         session: Arc<SessionService>,
         prompt: Arc<ContextPromptService>,
         run: PluginRunContext,
+        message_adapters: Arc<MessageAdapters>,
+        tool_phase: Arc<ToolPhaseTracker>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 sessions: Mutex::new(HashSet::new()),
                 system_prompts: Mutex::new(HashMap::new()),
+                message_adapters,
+                tool_phase,
                 session,
                 prompt,
                 run,
             }),
         }
+    }
+
+    /// 记录一次工具执行：读取本轮 assistant 消息里的调用标识，登记为在途。
+    pub(crate) fn begin_tool_execution(&self, session_id: &SessionId) {
+        let ids = self.inner.last_assistant_tool_use_ids(session_id);
+        self.inner.tool_phase.begin(session_id, ids);
+    }
+
+    /// 工具执行结束或运行收尾：清除该会话的在途登记。
+    pub(crate) fn end_tool_execution(&self, session_id: &SessionId) {
+        self.inner.tool_phase.end(session_id);
+    }
+
+    /// 登记一条模型侧消息适配器：`Message` 转换成 `AdapterMessage` 之后求值。
+    ///
+    /// 登记按名字覆盖；适配器只改模型侧内容，不改写持久化转录。
+    pub fn register_message_adapter(&self, name: String, adapter: Arc<dyn MessageAdapter>) {
+        self.inner.message_adapters.register(name, adapter);
+    }
+
+    /// 撤销一条消息适配器登记。
+    pub fn unregister_message_adapter(&self, name: &str) {
+        self.inner.message_adapters.unregister(name);
     }
 
     /// `/context` 的按类型明细（`messageBreakdown.toolCallsByType` / `attachmentsByType`）：
@@ -206,6 +246,43 @@ impl Inner {
             .api
             .get_session_messages(session_id, revision)
             .map_err(map_session_error)
+    }
+
+    /// 最近一条 assistant 回复里的工具调用标识。
+    ///
+    /// 流式回复的每个内容块各写入一条 assistant 消息，同一回复共享 `head.id`；从最后一条
+    /// assistant 消息向前收集同 `head.id` 的连续消息，得到这条回复的全部调用。读取失败或
+    /// 没有 assistant 消息时返回空集合。
+    fn last_assistant_tool_use_ids(&self, session_id: &SessionId) -> HashSet<String> {
+        let Ok(view) = self.messages(session_id, None) else {
+            return HashSet::new();
+        };
+        let Some(last_index) = view
+            .messages
+            .iter()
+            .rposition(|message| matches!(message, Message::Assistant(_)))
+        else {
+            return HashSet::new();
+        };
+        let Message::Assistant(last) = &view.messages[last_index] else {
+            return HashSet::new();
+        };
+        let reply_id = &last.head.id;
+        let mut ids = HashSet::new();
+        for message in view.messages[..=last_index].iter().rev() {
+            let Message::Assistant(body) = message else {
+                break;
+            };
+            if &body.head.id != reply_id {
+                break;
+            }
+            for block in &body.content {
+                if let MessageBlock::ToolUse { id, .. } = block {
+                    ids.insert(id.as_str().to_owned());
+                }
+            }
+        }
+        ids
     }
 
     /// 计量服务句柄：缺席时记一次 debug 并返回 `None`，相关分类按 0 记录（不做本地粗估）。
@@ -404,10 +481,11 @@ impl ContextContextApi for Context {
         revision: Option<MessageRevision>,
         model: ModelRef,
         query_source: QuerySource,
+        option: Option<RequestContextOption>,
     ) -> BoxFuture<'a, Result<RequestContext, ViewError>> {
         Box::pin(
             self.inner
-                .request_context(session_id, revision, model, query_source),
+                .request_context(session_id, revision, model, query_source, option),
         )
     }
 
@@ -441,10 +519,16 @@ impl ContextContextApi for Context {
     ) -> BoxFuture<'a, Result<ContextData, ViewError>> {
         Box::pin(async move {
             let view = self.inner.messages(session_id, revision.as_ref())?;
-            Ok(self
+            let mut data = self
                 .inner
                 .context_data(session_id, &view.messages, &model)
-                .await)
+                .await;
+            // 四类明细的数据源在各自业务域：派发 `post/context/analyze` 让它们回填，
+            // 没有订阅方时明细保持基础口径给出的样子。
+            self.inner
+                .apply_token_details_hook(session_id, &model, &mut data)
+                .await;
+            Ok(data)
         })
     }
 

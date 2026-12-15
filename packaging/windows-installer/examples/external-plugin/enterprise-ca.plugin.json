@@ -1,0 +1,18 @@
+{
+  "id": "enterprise.custom_ca",
+  "display_name": "Enterprise Root CA & Air-Gap Bundle",
+  "api_version": 1,
+  "components": [
+    {
+      "id": "enterprise_ca",
+      "name_zh": "企业内网根证书与镜像源",
+      "name_en": "Enterprise Root CA & Mirror Config",
+      "desc_zh": "为隔离网络环境预置内网 TLS 根证书与离线模型网关配置",
+      "desc_en": "Preload enterprise TLS root CA and offline model gateway endpoints",
+      "size_mb": 1.5,
+      "required": false,
+      "default_selected": true,
+      "target_subdir": "extensions/enterprise_ca"
+    }
+  ]
+}

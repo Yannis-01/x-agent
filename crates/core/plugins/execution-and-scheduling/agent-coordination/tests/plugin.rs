@@ -12,7 +12,9 @@
 //!
 //! "必需服务缺席"用**空槽位**表达（[`ProvidesEmpty`]）：依赖门禁对空槽位放行，`apply` 才会真的
 //! 跑到取服务那一步；如果连槽位都不预留，框架会让插件停在 `Pending`，`apply` 根本不执行——那是
-//! 依赖门禁的行为，不是本插件的行为。
+//! 依赖门禁的行为，不是本插件的行为。任务注册表是唯一按"必需"钉住的依赖：
+//! `the_task_registry_is_a_required_dependency` 直接断言"不预留槽位 → 停在 `Pending`"，
+//! [`TaskJobsMount::Absent`] 只归这条用例使用。
 
 mod support;
 
@@ -24,8 +26,15 @@ use std::time::{Duration, Instant};
 use agent_coordination_contracts::AgentCoordinationService;
 use agent_coordination_contracts::subagent::{CallerContext, SubagentStatus};
 use agent_coordination_contracts::team::{CreateMemberRequest, CreateTeamRequest, MemberStatus};
-use agent_runtime_contracts::execution_and_scheduling::VisibilityStatus;
+use agent_runtime_contracts::execution_and_scheduling::{RunId, ToolResult, VisibilityStatus};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    self as ev, BlockLocation, EventEnvelope, LoopStageEvent, ToolCallCompleted,
+    ToolCallCompletedEvent,
+};
+use agent_runtime_contracts::services::execution_and_scheduling::{
+    LoopStage, LoopStageNotification,
+};
 use codeagent_plugin_task_jobs::plugin::jobs::{TaskJobsPlugin, TaskJobsPluginConfig};
 use context_management_contracts::QuerySource;
 use context_management_contracts::context::context_attachments::{
@@ -38,7 +47,8 @@ use context_management_contracts::session::PartKind;
 use context_management_contracts::session::service::{SessionMetaService, SessionService};
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{
-    Context, FiberHandle, FiberState, PreparedPlugin, Runtime, ServiceVisibility,
+    Context, Event as _, FiberHandle, FiberState, PreparedPlugin, Runtime, Service,
+    ServiceVisibility,
 };
 use core_contracts::{
     AgentId, CallContext, CancellationToken, ModelRef, RequestId, SessionId, SubjectId, ToolCallId,
@@ -49,7 +59,10 @@ use serde_json::{Value, json};
 use storage_contracts::StorageService;
 use subagent_management_contracts::SubagentCatalogService;
 use task_jobs_contracts::services::TaskJobsService;
-use task_jobs_contracts::{JobEvent, JobEventType, JobId, JobKind, JobStatus, OutputMode};
+use task_jobs_contracts::{
+    JobEvent, JobEventType, JobId, JobKind, JobStatus, OutputMode, StopCause, StopResult,
+    Termination,
+};
 use tempfile::TempDir;
 use tool_execution_contracts::{
     ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolGateway, ToolName, ToolOutcome,
@@ -109,7 +122,7 @@ struct PluginHarness {
     flags: FakeFeatureFlags,
     /// 任务注册表替身：脚本化登记结果与启动闭包给出的输出位置。
     task_jobs: FakeTaskJobs,
-    /// 任务注册表的挂载形状（见 [`TaskJobsMount`]）。
+    /// 任务注册表的挂载形状（见 [`TaskJobsMount`]）；默认挂替身，注册表是必需依赖。
     task_jobs_mount: TaskJobsMount,
     /// 真实任务注册表插件发布的服务槽：只在 [`TaskJobsMount::Real`] 下存在。
     published_task_jobs: Option<Arc<TaskJobsService>>,
@@ -142,11 +155,11 @@ struct PluginHarness {
 
 /// 任务注册表的挂载形状。
 ///
-/// 三种形状对应装配的三个分支：完全不挂（禁用桩、后台请求降级同步）、挂脚本化替身（断言适配器
-/// 发出的登记/结算形状）、挂真实 `task-jobs` 插件（验证适配器与真实注册表之间的接缝）。
+/// 注册表是必需依赖，因此常规用例必须挂一个：替身用于断言适配器发出的登记/结算形状，真实插件
+/// 用于验证适配器与真实注册表之间的接缝。`Absent` 只为"缺依赖时装配必须停住"这一条断言而留。
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum TaskJobsMount {
-    /// 不挂：任务运行时退回禁用桩。
+    /// 不挂：装配停在依赖等待，不进入 `apply`。
     Absent,
     /// 挂脚本化替身：只验证适配器发出的调用。
     Fake,
@@ -196,7 +209,7 @@ impl PluginHarness {
             attachments: FakeAttachments::new(),
             flags: FakeFeatureFlags::new(),
             task_jobs: FakeTaskJobs::new(),
-            task_jobs_mount: TaskJobsMount::Absent,
+            task_jobs_mount: TaskJobsMount::Fake,
             published_task_jobs: None,
             task_jobs_fiber: None,
             task_events: Arc::new(Mutex::new(Vec::new())),
@@ -249,6 +262,7 @@ impl PluginHarness {
             mount_service(&context, self.attachments.service()).await?;
         }
         match self.task_jobs_mount {
+            // 只给"缺必需依赖"的用例用：不发布服务槽，代次停在等待。
             TaskJobsMount::Absent => {}
             TaskJobsMount::Fake => {
                 mount_service(
@@ -261,6 +275,7 @@ impl PluginHarness {
                 let prepared = PreparedPlugin::prepare(
                     TaskJobsPlugin,
                     TaskJobsPluginConfig {
+                        activity: Default::default(),
                         enabled: true,
                         max_running_per_session: 4,
                         output_limit: 1024 * 1024,
@@ -544,6 +559,57 @@ async fn invoke_agent(harness: &PluginHarness, arguments: Value) -> Value {
         .as_ref()
         .expect("the produced payload is structured")
         .clone()
+}
+
+/// 按 agent-runtime 的发布方式给业务载荷套上统一外层：来源标签取运行时的 `SOURCE`，会话标识取自
+/// 载荷，事件名取事件类型的常量。
+fn runtime_event<T>(name: &'static str, session_id: &SessionId, properties: T) -> EventEnvelope<T> {
+    EventEnvelope::new(
+        "evt_agent_coordination_test",
+        name,
+        "2026-12-14T00:00:00.000Z",
+        properties,
+    )
+    .with_source(ev::SOURCE)
+    .with_session_id(session_id.to_string())
+}
+
+/// 一次工具调用完成的运行时事件；进度上报表据此记下"本轮最近工具"。
+fn tool_call_completed(session_id: &SessionId, tool: &str) -> EventEnvelope<ToolCallCompleted> {
+    runtime_event(
+        ToolCallCompletedEvent::NAME,
+        session_id,
+        ToolCallCompleted {
+            session_id: session_id.clone(),
+            run_id: RunId::new("run-1"),
+            turn_id: TurnId::new("turn-1"),
+            call_id: format!("call-{tool}"),
+            tool: tool.to_owned(),
+            input: json!({}),
+            block: BlockLocation {
+                message_id: "message-1".to_owned(),
+                part_id: "part-1".to_owned(),
+                started_at_ms: 0,
+            },
+            // 流量事件只用来驱动进度：结果内容不参与上报，这里取最简单的终态值。
+            result: ToolResult::Cancelled,
+            ended_at_ms: 0,
+        },
+    )
+}
+
+/// 一轮结束的运行时事件；进度上报表据此把这一轮写进任务登记簿。
+fn turn_end(session_id: &SessionId) -> EventEnvelope<LoopStageNotification> {
+    runtime_event(
+        LoopStageEvent::NAME,
+        session_id,
+        LoopStageNotification {
+            session_id: session_id.clone(),
+            run_id: RunId::new("run-1"),
+            turn_id: Some(TurnId::new("turn-1")),
+            stage: LoopStage::TurnEnd,
+        },
+    )
 }
 
 /// 只收集事件正文的 tracing 订阅器：用来断言固定诊断真的打出来了。
@@ -1022,38 +1088,34 @@ async fn a_tool_call_through_the_tool_runtime_dispatches_a_sync_subagent() {
 }
 
 #[tokio::test]
-async fn a_background_request_without_a_task_registry_degrades_to_sync() {
-    // 宿主没有任务注册表：装配注入禁用桩，后台请求按同步执行——降级语义不能被这次改造改掉。
+async fn the_task_registry_is_a_required_dependency() {
+    // 任务注册表没有降级形态：宿主没发布 `TaskJobsService` 时代次停在等待，而不是装出一个
+    // "看起来能派发、其实不登记"的协同层。
     let mut harness = PluginHarness::new();
-    harness.mount().await.expect("the assembly succeeds");
-    harness
-        .agent
-        .script_completed("the subagent finished in the foreground");
+    harness.task_jobs_mount = TaskJobsMount::Absent;
+    let fiber = harness.mount().await.expect("the fiber is admitted");
 
-    let payload = invoke_agent(
-        &harness,
-        json!({
-            "description": "review",
-            "prompt": "say hi",
-            "run_in_background": true
-        }),
-    )
-    .await;
-
+    let snapshot = fiber.state();
     assert_eq!(
-        payload["form"], "sync",
-        "without a registry the request degrades to a synchronous run: {payload}"
-    );
-    assert_eq!(
-        payload["content"],
-        "the subagent finished in the foreground"
+        snapshot.state,
+        FiberState::Pending,
+        "the generation waits for the registry instead of applying"
     );
     assert!(
-        payload["task_id"].is_null(),
-        "a degraded run registers no task"
+        snapshot
+            .missing_dependencies
+            .contains(&TaskJobsService::NAME),
+        "the registry is the missing dependency: {:?}",
+        snapshot.missing_dependencies
     );
-
-    harness.dispose().await;
+    assert!(
+        harness.published().is_none(),
+        "nothing is published while the required registry is missing"
+    );
+    assert!(
+        harness.tools.registered_names().is_empty(),
+        "no tool is registered while the required registry is missing"
+    );
 }
 
 #[tokio::test]
@@ -1100,7 +1162,289 @@ async fn a_sync_subagent_registers_a_foreground_task_with_the_agent_id() {
         JobKind::Managed,
         "the coordinated task is producer driven"
     );
+    // 同步子代理与后台同形地可见，因此也必须能被通用取消接口停止：登记带取消钩子。
+    assert_eq!(
+        spec.termination,
+        Termination::CancelClosure,
+        "a synchronous subagent is stoppable through the generic task API"
+    );
+    assert!(
+        spec.cancel.is_some(),
+        "the registered cancel closure is what interrupts the run"
+    );
 
+    harness.dispose().await;
+}
+
+#[tokio::test]
+async fn a_background_subagent_reports_progress_once_per_tool_turn() {
+    // task.progress 的唯一生产调用方是进度上报表：它观察子会话的工具调用与轮次事件，按轮把
+    // "最近一次工具"写进任务登记簿。用例经真实的 Cordis 上下文发事件，断言端口收到的入参。
+    let mut harness = PluginHarness::new();
+    harness.task_jobs_mount = TaskJobsMount::Fake;
+    harness.mount().await.expect("the assembly succeeds");
+    harness.agent.script_completed("the review is done");
+    // 运行停在"已受理、未收场"：进度表项在收场时删除，必须先让它活着才能观察上报。
+    harness.agent.hold_waits();
+
+    let payload = invoke_agent(
+        &harness,
+        json!({
+            "description": "explore",
+            "prompt": "explore the repository",
+            "run_in_background": true
+        }),
+    )
+    .await;
+    assert_eq!(payload["form"], "background", "{payload}");
+    let session = SessionId::from(
+        payload["agent_id"]
+            .as_str()
+            .expect("the payload names the subagent"),
+    );
+
+    // 一轮里两次工具调用 + 一次轮次结束：只在轮次结束时上报一次，工具名取这一轮的最后一次。
+    harness
+        .context()
+        .emit::<ToolCallCompletedEvent>(tool_call_completed(&session, "Bash"))
+        .expect("the tool-completed event is dispatched");
+    harness
+        .context()
+        .emit::<ToolCallCompletedEvent>(tool_call_completed(&session, "Read"))
+        .expect("the tool-completed event is dispatched");
+    harness
+        .context()
+        .emit::<LoopStageEvent>(turn_end(&session))
+        .expect("the turn-end event is dispatched");
+
+    let reports = harness.task_jobs.progress_reports();
+    assert_eq!(
+        reports.len(),
+        1,
+        "one tool turn produces exactly one progress report"
+    );
+    let (task_id, report) = &reports[0];
+    assert_eq!(
+        task_id.as_str(),
+        "task-1",
+        "the report targets the task handle the registry returned at registration"
+    );
+    assert_eq!(
+        report.last_tool_name.as_deref(),
+        Some("Read"),
+        "the report carries the last tool of the turn"
+    );
+    assert!(
+        report.description.is_none(),
+        "the port has no description to carry"
+    );
+    assert!(
+        report.usage.is_none(),
+        "the port has no usage to carry at progress time"
+    );
+
+    // 没有工具调用的轮次不上报；未跟踪的会话也不会产生任何上报。
+    harness
+        .context()
+        .emit::<LoopStageEvent>(turn_end(&session))
+        .expect("the turn-end event is dispatched");
+    harness
+        .context()
+        .emit::<LoopStageEvent>(turn_end(&SessionId::from(OTHER_SESSION)))
+        .expect("the turn-end event is dispatched");
+    assert_eq!(
+        harness.task_jobs.progress_reports().len(),
+        1,
+        "a turn without tool calls and a stranger session report nothing"
+    );
+
+    // 收场之后迟到的事件不再产生上报：表项由监控台账删除。
+    harness.agent.release_waits();
+    wait_until("the background run settles in the task registry", || {
+        !harness.task_jobs.finishes().is_empty()
+    })
+    .await;
+    harness
+        .context()
+        .emit::<ToolCallCompletedEvent>(tool_call_completed(&session, "Write"))
+        .expect("the tool-completed event is dispatched");
+    harness
+        .context()
+        .emit::<LoopStageEvent>(turn_end(&session))
+        .expect("the turn-end event is dispatched");
+    assert_eq!(
+        harness.task_jobs.progress_reports().len(),
+        1,
+        "a settled run reports no further progress"
+    );
+
+    harness.dispose().await;
+}
+
+#[tokio::test]
+async fn a_sync_subagent_reports_progress_through_its_foreground_task() {
+    // 同步前台与后台在进度上报上一致（登记簿的约定）：等待期间发轮次事件应当写进登记簿；
+    // 等待返回后表项随即删除，迟到事件不再上报。
+    let mut harness = PluginHarness::new();
+    harness.task_jobs_mount = TaskJobsMount::Fake;
+    harness.mount().await.expect("the assembly succeeds");
+    harness.agent.script_completed("the review is done");
+    harness.agent.hold_waits();
+
+    let driver = async {
+        wait_until(
+            "the synchronous run is waiting for its terminal state",
+            || harness.agent.in_flight_waits() >= 1,
+        )
+        .await;
+        let session = harness
+            .session
+            .created_sessions()
+            .first()
+            .and_then(|params| params.session_id.clone())
+            .expect("the child session carries its id");
+        harness
+            .context()
+            .emit::<ToolCallCompletedEvent>(tool_call_completed(&session, "Read"))
+            .expect("the tool-completed event is dispatched");
+        harness
+            .context()
+            .emit::<LoopStageEvent>(turn_end(&session))
+            .expect("the turn-end event is dispatched");
+        harness.agent.release_waits();
+        session
+    };
+    let (payload, session) = tokio::join!(
+        invoke_agent(
+            &harness,
+            json!({
+                "description": "review",
+                "prompt": "say hi"
+            }),
+        ),
+        driver
+    );
+    assert_eq!(payload["form"], "sync", "{payload}");
+
+    let reports = harness.task_jobs.progress_reports();
+    assert_eq!(
+        reports.len(),
+        1,
+        "the foreground task reports the tool turn like a background task"
+    );
+    assert_eq!(
+        reports[0].1.last_tool_name.as_deref(),
+        Some("Read"),
+        "the report carries the last tool of the turn"
+    );
+
+    // 等待已经返回：表项删除，迟到事件不再上报。
+    harness
+        .context()
+        .emit::<ToolCallCompletedEvent>(tool_call_completed(&session, "Bash"))
+        .expect("the tool-completed event is dispatched");
+    harness
+        .context()
+        .emit::<LoopStageEvent>(turn_end(&session))
+        .expect("the turn-end event is dispatched");
+    assert_eq!(
+        harness.task_jobs.progress_reports().len(),
+        1,
+        "a settled foreground run reports no further progress"
+    );
+
+    harness.dispose().await;
+}
+
+#[tokio::test]
+async fn cancelling_a_background_task_aborts_the_run_and_settles_both_ledgers() {
+    // 取消融合：通用任务取消接口直接调登记簿的 `stop`，生产方钩子负责中断 Run、释放实例并
+    // 结算派发台账；任务终态由登记簿自己写成 `Terminated`，不再借 `finish(Failed)` 表达。
+    let mut harness = PluginHarness::new();
+    harness.task_jobs_mount = TaskJobsMount::Real;
+    harness.mount().await.expect("the assembly succeeds");
+    harness.agent.script_completed("never observed");
+    let registry = harness.task_jobs_service();
+    let owner = SessionId::from(LEADER_SESSION);
+
+    harness.agent.hold_waits();
+    let payload = invoke_agent(
+        &harness,
+        json!({
+            "description": "explore",
+            "prompt": "explore the repository",
+            "run_in_background": true
+        }),
+    )
+    .await;
+    assert_eq!(payload["form"], "background", "{payload}");
+    let agent_id = payload["agent_id"]
+        .as_str()
+        .expect("the payload names the subagent")
+        .to_owned();
+
+    let stopped = registry
+        .registry()
+        .stop(&JobId::new(agent_id.clone()), StopCause::User)
+        .expect("the registry accepts the stop");
+    assert!(
+        matches!(stopped, StopResult::Requested),
+        "the first stop is accepted: {stopped:?}"
+    );
+
+    let job = registry
+        .registry()
+        .get(&JobId::new(agent_id.clone()))
+        .expect("the stopped task stays readable");
+    assert_eq!(
+        job.status,
+        JobStatus::Terminated,
+        "the registry settles the task itself: {job:?}"
+    );
+
+    let notification = harness.task_event(&agent_id, JobEventType::Notification);
+    assert_eq!(
+        notification.properties["status"], "stopped",
+        "a cancelled task reports the stopped terminal: {}",
+        notification.properties
+    );
+    assert_eq!(
+        notification.properties["cancelled"], true,
+        "a user cancel is flagged on the notification: {}",
+        notification.properties
+    );
+
+    // 钩子是异步的：等它中断 Run、释放实例并结算派发台账。
+    let mut waited = Duration::ZERO;
+    loop {
+        let aborted = harness
+            .agent
+            .aborts()
+            .iter()
+            .any(|session| session.as_str() == agent_id);
+        let disposed = harness
+            .agent
+            .disposes()
+            .iter()
+            .any(|session| session.as_str() == agent_id);
+        let record = harness
+            .service()
+            .subagent
+            .get_subagent_result(&owner, &AgentId::from(agent_id.as_str()))
+            .await
+            .expect("the dispatch ledger answers");
+        if aborted && disposed && record.status == SubagentStatus::Terminated {
+            break;
+        }
+        assert!(
+            waited < WAIT_TIMEOUT,
+            "timed out waiting for the cancel hook to interrupt the run"
+        );
+        tokio::time::sleep(WAIT_POLL).await;
+        waited += WAIT_POLL;
+    }
+
+    harness.agent.release_waits();
     harness.dispose().await;
 }
 
@@ -1108,7 +1452,6 @@ async fn a_sync_subagent_registers_a_foreground_task_with_the_agent_id() {
 async fn a_background_request_registers_the_task_in_the_mounted_registry() {
     // 注册表在位的宿主：装配选真实适配器，后台请求经注册表登记，任务编号回到工具载荷。
     let mut harness = PluginHarness::new();
-    harness.task_jobs_mount = TaskJobsMount::Fake;
     harness.mount().await.expect("the assembly succeeds");
 
     let payload = invoke_agent(

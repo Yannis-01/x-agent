@@ -1,5 +1,6 @@
 //! 请求上下文组装：会话消息、请求级附件、pre/post hook 的编排，以及会话消息到模型消息的转换。
 
+use super::tool_result_backfill::{backfill_missing_tool_results, remove_inflight_tool_uses};
 use super::*;
 use context_management_contracts::session::MessageExt;
 use model_access_contracts::inference::{
@@ -57,6 +58,7 @@ impl Inner {
         revision: Option<MessageRevision>,
         model: ModelRef,
         query_source: QuerySource,
+        option: Option<RequestContextOption>,
     ) -> Result<RequestContext, ViewError> {
         // 读取指定修订是精确快照，不触发收集。读取最新修订时，先把组装期收集到的附件写入
         // 会话，再取写入后的消息视图。
@@ -68,18 +70,39 @@ impl Inner {
                 .await;
             self.session_view(session_id, None).await?
         };
+        // 已解析的修订属于请求快照；pre 中的 revision 只读，不改变它。
+        let resolved_revision = view.revision.clone();
         let tools = self.tools(session_id, &model);
-        let base = self
-            .base_request(session_id, &model, &tools, view, query_source.clone())
-            .await?;
+        // pre 在装配之前发布：载荷是本次装配的输入，订阅方可改写输入或直接返回上下文。
         let payload = PreContextPayload {
             session_id: session_id.clone(),
+            revision: revision.clone(),
             model: model.clone(),
-            query_source,
-            messages: base.messages.clone(),
-            tools: base.tools.clone(),
+            query_source: query_source.clone(),
+            messages: view.messages.clone(),
+            tools: tools.clone(),
         };
-        self.apply_pre_context(base, payload).await
+        let inputs = match self.pre_context(payload).await {
+            Some(PreContextDecision::Continue(inputs)) => inputs,
+            Some(PreContextDecision::Return(context)) => return Ok(context),
+            // 分发失败：按 fail-open 保持默认输入。
+            None => PreContextPayload {
+                session_id: session_id.clone(),
+                revision,
+                model,
+                query_source,
+                messages: view.messages,
+                tools,
+            },
+        };
+        let mut inputs = inputs;
+        // `session_id` 只读：订阅方改写不影响本次装配与登记口径。
+        inputs.session_id = session_id.clone();
+        inputs.tools = apply_tools_option(inputs.tools, option.as_ref());
+        let request = self
+            .base_request(&inputs, resolved_revision, option.as_ref())
+            .await?;
+        self.apply_post_context(request).await
     }
 
     /// 会话的消息视图；会话未登记（例如进程重启后尚未加载）时先从转录恢复。
@@ -160,91 +183,79 @@ impl Inner {
         }
     }
 
-    /// 组装未被 hook 改写的请求：系统提示词、前置的静态附件、会话消息与工具清单。
+    /// 按 pre 载荷组装请求：系统提示词、前置的静态附件、会话消息与工具清单，并应用请求级覆盖项。
     async fn base_request(
         &self,
-        session_id: &SessionId,
-        model: &ModelRef,
-        tools: &[ToolSchema],
-        view: MessageView,
-        query_source: QuerySource,
+        inputs: &PreContextPayload,
+        revision: MessageRevision,
+        option: Option<&RequestContextOption>,
     ) -> Result<RequestContext, ViewError> {
         let mut system_prompt = self
             .prompt
             .api
-            .get_system_prompt(session_id, self.prompt_opts(session_id, model, tools))
+            .get_system_prompt(
+                &inputs.session_id,
+                self.prompt_opts(&inputs.session_id, &inputs.model, &inputs.tools),
+            )
             .await
             .map_err(|error| ViewError::Internal(format!("{error:?}")))?;
         // 会话级替换链在基线之后求值：替换整体取代基线，追加段接在末尾。
-        self.apply_system_prompt_override(session_id, &mut system_prompt);
+        self.apply_system_prompt_override(&inputs.session_id, &mut system_prompt);
+        let mut system = system_blocks(system_prompt);
+        // 请求级覆盖项在会话级替换链之后：调用方显式配置优先。
+        apply_system_option(&mut system, option);
         // 请求级附件（静态段 + 组装期收集）是请求级内容：每次组装都重新求值并前置，
         // 不写会话/transcript。会话消息与附件消息在此统一转换为模型适配器格式，
         // 内部各步骤只处理会话消息。
         let mut session_messages = self
-            .static_attachment_messages(session_id, model, &view.messages)
+            .static_attachment_messages(&inputs.session_id, &inputs.model, &inputs.messages)
             .await;
-        session_messages.extend(view.messages);
+        session_messages.extend(inputs.messages.iter().cloned());
+        let mut messages =
+            self.adapter_messages(&inputs.session_id, &inputs.query_source, session_messages);
+        apply_message_option(&mut messages, option);
+        // 工具执行期间的在途调用不属于已结算历史：从本次请求里移除，不能补成“结果丢失”。
+        let inflight = self.tool_phase.inflight();
+        if !inflight.is_empty() {
+            remove_inflight_tool_uses(&mut messages, &inflight);
+        }
+        let backfilled = backfill_missing_tool_results(&mut messages);
+        if backfilled > 0_usize {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = %inputs.session_id,
+                count = backfilled,
+                "tool_results_backfilled"
+            );
+        }
         Ok(RequestContext {
-            session_id: session_id.clone(),
-            revision: view.revision,
-            model: model.clone(),
-            query_source,
-            system: system_blocks(system_prompt),
-            messages: self.adapter_messages(session_id, session_messages),
-            tools: tools.to_vec(),
+            session_id: inputs.session_id.clone(),
+            revision,
+            model: inputs.model.clone(),
+            query_source: inputs.query_source.clone(),
+            system,
+            messages,
+            tools: inputs.tools.clone(),
         })
     }
 
     /// 会话消息与附件消息 → 模型消息；附件经 context-attachments 转换，缓存按会话区分。
+    ///
+    /// 转换完成后把 `(Message, AdapterMessage)` 交给登记的消息适配器改写模型侧内容；
+    /// 没有登记时结果与未引入 hook 前逐字一致。
     pub(super) fn adapter_messages(
         &self,
         session_id: &SessionId,
+        query_source: &QuerySource,
         messages: Vec<Message>,
     ) -> Vec<AdapterMessage> {
-        adapter_messages(messages, &*attachment_renderer(&self.run, session_id))
-    }
-
-    /// 发布 pre hook 并应用决策；Abort 清空提示词、消息与工具，Final 应用覆盖项。
-    async fn apply_pre_context(
-        &self,
-        mut request: RequestContext,
-        payload: PreContextPayload,
-    ) -> Result<RequestContext, ViewError> {
-        match self
-            .decide::<ContextPreContextEvent>(payload, || PreContextDecision {
-                action: DecisionAction::Final,
-                system_message_edits: Vec::new(),
-                additional_attachments: Vec::new(),
-                tools_override: None,
-            })
-            .await
-        {
-            Some(PreContextDecision {
-                action: DecisionAction::Abort,
-                ..
-            }) => {
-                request.system.clear();
-                request.messages.clear();
-                request.tools.clear();
-                return Ok(request);
-            }
-            Some(PreContextDecision {
-                action: DecisionAction::Final,
-                system_message_edits,
-                additional_attachments,
-                tools_override,
-            }) => {
-                self.apply_overrides(
-                    &mut request,
-                    &system_message_edits,
-                    tools_override.as_deref(),
-                    &additional_attachments,
-                );
-            }
-            // 分发失败：按 fail-open 保持默认组装。
-            None => {}
+        let renderer = attachment_renderer(&self.run, session_id);
+        let mut pairs = adapter_message_pairs(messages, &*renderer);
+        for (message, adapter) in &mut pairs {
+            self.message_adapters
+                .apply(session_id, query_source, message, adapter);
         }
-        self.apply_post_context(request).await
+        pairs.into_iter().map(|(_, adapter)| adapter).collect()
     }
 
     async fn apply_post_context(
@@ -264,7 +275,7 @@ impl Inner {
             additional_attachments,
             tools_override,
         }) = self
-            .decide::<ContextPostContextEvent>(payload, || PostContextDecision {
+            .decide::<ContextPostContextEvent>(payload, |_| PostContextDecision {
                 action: DecisionAction::Final,
                 system_message_edits: Vec::new(),
                 additional_attachments: Vec::new(),
@@ -362,6 +373,41 @@ fn system_blocks(prompt: Vec<String>) -> Vec<SystemBlock> {
         .collect()
 }
 
+/// 应用请求级工具覆盖：`override` 整体替换，`append` 接在末尾。
+fn apply_tools_option(
+    tools: Vec<ToolSchema>,
+    option: Option<&RequestContextOption>,
+) -> Vec<ToolSchema> {
+    let Some(option) = option else {
+        return tools;
+    };
+    let mut tools = option.tools_override.clone().unwrap_or(tools);
+    tools.extend(option.tools_append.iter().cloned());
+    tools
+}
+
+/// 应用请求级系统提示覆盖：`override` 整体替换，`append` 接在末尾。
+fn apply_system_option(system: &mut Vec<SystemBlock>, option: Option<&RequestContextOption>) {
+    let Some(option) = option else {
+        return;
+    };
+    if let Some(replacement) = &option.system_override {
+        *system = replacement.clone();
+    }
+    system.extend(option.system_append.iter().cloned());
+}
+
+/// 应用请求级消息覆盖：`override` 整体替换，`append` 接在末尾。
+fn apply_message_option(messages: &mut Vec<AdapterMessage>, option: Option<&RequestContextOption>) {
+    let Some(option) = option else {
+        return;
+    };
+    if let Some(replacement) = &option.message_override {
+        *messages = replacement.clone();
+    }
+    messages.extend(option.message_append.iter().cloned());
+}
+
 /// 附件到模型消息的转换：context-attachments 在场时委托它，缺席时附件和扩展消息都不发给模型。
 pub(crate) fn attachment_renderer<'a>(
     run: &'a PluginRunContext,
@@ -380,15 +426,18 @@ pub(crate) fn attachment_renderer<'a>(
 ///
 /// 流式回复的各个内容块按同一个消息标识分开存储；这里把它们合并成一条模型消息，使一批工具调用
 /// 留在同一条消息里。附件和扩展消息经 `attachments` 转换，转换失败的附件不进入请求。
-pub(crate) fn adapter_messages(
+/// 返回的配对用于在转换后求值消息适配器（见 [`super::message_adapter`]）。
+pub(crate) fn adapter_message_pairs(
     messages: Vec<Message>,
     attachments: &dyn AttachmentRenderer,
-) -> Vec<AdapterMessage> {
+) -> Vec<(Message, AdapterMessage)> {
     let mut messages = messages.into_iter().peekable();
-    let mut request = Vec::new();
+    let mut request = Vec::with_capacity(messages.size_hint().0);
     while let Some(mut message) = messages.next() {
         let Message::Assistant(body) = &mut message else {
-            request.extend(adapter_message(message, attachments));
+            if let Some(adapter) = adapter_message(&message, attachments) {
+                request.push((message, adapter));
+            }
             continue;
         };
         let id = body.head.id.clone();
@@ -401,16 +450,29 @@ pub(crate) fn adapter_messages(
                 }
             }
         }
-        request.extend(adapter_message(message, attachments));
+        if let Some(adapter) = adapter_message(&message, attachments) {
+            request.push((message, adapter));
+        }
     }
     request
 }
 
+/// 会话消息与附件消息 → 模型消息（丢弃配对的来源消息）。
+pub(crate) fn adapter_messages(
+    messages: Vec<Message>,
+    attachments: &dyn AttachmentRenderer,
+) -> Vec<AdapterMessage> {
+    adapter_message_pairs(messages, attachments)
+        .into_iter()
+        .map(|(_, adapter)| adapter)
+        .collect()
+}
+
 fn adapter_message(
-    message: Message,
+    message: &Message,
     attachments: &dyn AttachmentRenderer,
 ) -> Option<AdapterMessage> {
-    let role = match &message {
+    let role = match message {
         // 两个边界只标记历史中的位置，不进入模型消息。
         Message::CompactBoundary(_) | Message::RevertBoundary(_) => return None,
         Message::Attachment(body) | Message::Extension(body) => {

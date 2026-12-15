@@ -62,6 +62,11 @@ pub struct CompiledRuleSet {
     matchers: Arc<dyn GetPermissionRuleMatcher>,
 }
 impl CompiledRuleSet {
+    /// 这套规则里的原始规则，按存放顺序排列。
+    pub fn specs(&self) -> impl Iterator<Item = &RuleSpec> {
+        self.rules.iter().map(|rule| &rule.spec)
+    }
+
     /// 只用这一个作用域的规则判断一次请求。
     pub fn evaluate<'a>(&'a self, eval: &'a Evaluation) -> PermissionFuture<'a, VoteWithReason> {
         Box::pin(async move { evaluate_permission_rules(std::slice::from_ref(&self), eval).await })
@@ -204,6 +209,17 @@ pub fn session_rule_scope(session_id: &str) -> RuleScope {
         subject: "*".into(),
         workspace: None,
         session: session_id.to_owned(),
+        run: None,
+    }
+}
+
+/// 运行级规则的作用域：同一次运行内的工具调用共用一份规则。
+pub fn run_rule_scope(session_id: &str, run_id: &str) -> RuleScope {
+    RuleScope {
+        subject: "*".into(),
+        workspace: None,
+        session: session_id.to_owned(),
+        run: Some(run_id.to_owned()),
     }
 }
 
@@ -212,8 +228,18 @@ fn session_id_of(scope: &RuleScope) -> Option<String> {
     (!scope.session.is_empty()).then(|| scope.session.clone())
 }
 
+/// 作用域带运行时返回 `(会话 ID, 运行 ID)`；其余作用域没有运行。
+fn run_of(scope: &RuleScope) -> Option<(String, String)> {
+    match (&scope.run, session_id_of(scope)) {
+        (Some(run), Some(session)) if !run.is_empty() => Some((session, run.clone())),
+        _ => None,
+    }
+}
+
 /// 某个会话的规则数据，只保存在内存里。
 type SessionRuleMap = BTreeMap<String, RuleSetView>;
+/// 某次运行的规则数据，只保存在内存里；运行结束后由权限插件删除。
+type RunRuleMap = BTreeMap<(String, String), RuleSetView>;
 
 type RuleSnapshots = BTreeMap<RuleScope, Arc<CompiledRuleSet>>;
 type ChangeNotification =
@@ -226,6 +252,7 @@ pub struct ManagePermissionRules {
     write: tokio::sync::Mutex<()>,
     active: Mutex<RuleSnapshots>,
     sessions: Mutex<SessionRuleMap>,
+    runs: Mutex<RunRuleMap>,
     notify: Option<ChangeNotification>,
 }
 impl ManagePermissionRules {
@@ -237,6 +264,7 @@ impl ManagePermissionRules {
             write: tokio::sync::Mutex::new(()),
             active: Mutex::new(BTreeMap::new()),
             sessions: Mutex::new(BTreeMap::new()),
+            runs: Mutex::new(BTreeMap::new()),
             notify: None,
         }
     }
@@ -255,11 +283,17 @@ impl ManagePermissionRules {
             .lock()
             .map_err(|_| storage("session rules poisoned"))
     }
+    fn run_rules(&self) -> Result<MutexGuard<'_, RunRuleMap>, PermissionError> {
+        self.runs.lock().map_err(|_| storage("run rules poisoned"))
+    }
     /// 读取一个作用域的规则数据：会话级规则来自内存，其余作用域来自规则存储。
     async fn load(&self, scope: &RuleScope) -> Result<RuleSetView, PermissionError> {
-        match session_id_of(scope) {
-            Some(id) => Ok(self.session_rules()?.get(&id).cloned().unwrap_or_default()),
-            None => self.store.load(scope.clone()).await,
+        match run_of(scope) {
+            Some(key) => Ok(self.run_rules()?.get(&key).cloned().unwrap_or_default()),
+            None => match session_id_of(scope) {
+                Some(id) => Ok(self.session_rules()?.get(&id).cloned().unwrap_or_default()),
+                None => self.store.load(scope.clone()).await,
+            },
         }
     }
     /// 会话结束时删除该会话的全部规则；没有规则时也返回成功，不发出规则变更事件。
@@ -267,6 +301,26 @@ impl ManagePermissionRules {
         let _write = self.write.lock().await;
         self.session_rules()?.remove(session_id);
         self.active()?.remove(&session_rule_scope(session_id));
+        // 会话关闭时，它名下尚未结束的运行规则一并清除。
+        self.runs
+            .lock()
+            .map_err(|_| storage("run rules poisoned"))?
+            .retain(|(session, _), _| session != session_id);
+        self.active()?
+            .retain(|scope, _| !(scope.session == session_id && scope.run.is_some()));
+        Ok(())
+    }
+
+    /// 运行结束时删除这次运行的规则；没有规则时也返回成功，不发出规则变更事件。
+    pub async fn remove_run_rules(
+        &self,
+        session_id: &str,
+        run_id: &str,
+    ) -> Result<(), PermissionError> {
+        let _write = self.write.lock().await;
+        self.run_rules()?
+            .remove(&(session_id.to_owned(), run_id.to_owned()));
+        self.active()?.remove(&run_rule_scope(session_id, run_id));
         Ok(())
     }
     async fn compile(&self, view: &RuleSetView) -> Result<Arc<CompiledRuleSet>, PermissionError> {
@@ -306,10 +360,13 @@ impl ManagePermissionRules {
         scope: RuleScope,
     ) -> Result<Arc<CompiledRuleSet>, PermissionError> {
         let _write = self.write.lock().await;
-        // 会话级规则按会话 ID 取用，调用主体和工作区不参与。
-        let scope = match session_id_of(&scope) {
-            Some(id) => session_rule_scope(&id),
-            None => scope,
+        // 运行级规则按会话和运行取用，会话级规则按会话取用；调用主体和工作区不参与。
+        let scope = match run_of(&scope) {
+            Some((session, run)) => run_rule_scope(&session, &run),
+            None => match session_id_of(&scope) {
+                Some(id) => session_rule_scope(&id),
+                None => scope,
+            },
         };
         if let Some(snapshot) = self.active()?.get(&scope).cloned() {
             return Ok(snapshot);
@@ -329,11 +386,12 @@ impl ManagePermissionRules {
         let compiled = self.compile(&next).await?;
         let notified_rules = next.rules.clone();
         let version = next.revision;
-        let scope = match session_id_of(&scope) {
-            Some(id) => {
+        let scope = match run_of(&scope) {
+            Some((session, run)) => {
+                let key = (session.clone(), run.clone());
                 {
-                    let mut sessions = self.session_rules()?;
-                    if sessions.get(&id).map_or(0, |rules| rules.revision) != expected {
+                    let mut runs = self.run_rules()?;
+                    if runs.get(&key).map_or(0, |rules| rules.revision) != expected {
                         return Err(PermissionError::RevisionConflict);
                     }
                     if next.revision != revision(expected)? {
@@ -341,14 +399,31 @@ impl ManagePermissionRules {
                             "nonconsecutive rule revision".into(),
                         ));
                     }
-                    sessions.insert(id.clone(), next);
+                    runs.insert(key, next);
                 }
-                session_rule_scope(&id)
+                run_rule_scope(&session, &run)
             }
-            None => {
-                self.store.commit(scope.clone(), expected, next).await?;
-                scope
-            }
+            None => match session_id_of(&scope) {
+                Some(id) => {
+                    {
+                        let mut sessions = self.session_rules()?;
+                        if sessions.get(&id).map_or(0, |rules| rules.revision) != expected {
+                            return Err(PermissionError::RevisionConflict);
+                        }
+                        if next.revision != revision(expected)? {
+                            return Err(PermissionError::InvalidRequest(
+                                "nonconsecutive rule revision".into(),
+                            ));
+                        }
+                        sessions.insert(id.clone(), next);
+                    }
+                    session_rule_scope(&id)
+                }
+                None => {
+                    self.store.commit(scope.clone(), expected, next).await?;
+                    scope
+                }
+            },
         };
         self.active()?.insert(scope.clone(), compiled);
         if let Some(notify) = &self.notify {

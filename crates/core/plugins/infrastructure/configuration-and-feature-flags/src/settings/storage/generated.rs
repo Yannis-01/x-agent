@@ -44,7 +44,7 @@ impl FileTarget {
         let _lock = acquire(&dir, self.name(), LOCK_TIMEOUT).map_err(io_error)?;
         self.recheck()?;
         let existing = load(&dir, self.name()).map_err(io_error)?;
-        if let Some(raw) = &existing {
+        let _edit_guard = if let Some(raw) = &existing {
             if raw.bytes == bytes {
                 return Ok(SchemaExport::Current);
             }
@@ -60,8 +60,17 @@ impl FileTarget {
             {
                 return Err(io_error(std::io::ErrorKind::PermissionDenied.into()));
             }
-            dir.open_edit(self.name()).map_err(io_error)?;
+            Some(dir.open_edit(self.name()).map_err(io_error)?)
+        } else {
+            None
+        };
+        let baseline = load(&dir, self.name()).map_err(io_error)?;
+        if baseline.as_ref().map(|r| &r.bytes) != existing.as_ref().map(|r| &r.bytes) {
+            return Err(SettingsError::SourceBusy(
+                "schema changed before staging".into(),
+            ));
         }
+        let existing = baseline;
         let staged =
             publish::stage(&dir, existing.as_ref().map(|r| &r.file), &bytes).map_err(io_error)?;
         checked_entry(&dir, self, |live| {

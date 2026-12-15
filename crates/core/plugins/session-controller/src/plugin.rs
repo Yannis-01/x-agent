@@ -16,16 +16,56 @@ use context_management_contracts::session::service::{
     SessionArchiveService, SessionMetaCwdService, SessionService,
 };
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
-use model_selection_contracts::TranscriptModelWriter;
+use core_runtime_services::inspector::InspectorConfig;
+use core_runtime_services::inspector::InspectorConfigService;
+use core_runtime_services::public_events::PublicEventMappingService;
 use model_selection_contracts::services::ModelSelector;
+use model_selection_contracts::{TranscriptModelSelector, TranscriptModelWriter};
 use permission_contracts::{SessionPermissionModeQueryService, SessionPermissionModeSwitchService};
 use std::{convert::Infallible, io, sync::Arc};
 use subagent_management_contracts::SubagentCatalogService;
 
 mod factory;
 mod prompt_history;
+mod public_events;
 pub use factory::{Activation, Factory};
 pub use prompt_history::{PromptHistoryConfig, PromptHistoryPlugin};
+
+/// Publishes the host's inspector selection before the session-controller component starts.
+///
+/// The inspector itself stays inert unless this component carries a port.
+pub struct InspectorConfigPlugin;
+
+impl cordis_plugin_sdk::Plugin for InspectorConfigPlugin {
+    type Config = InspectorConfig;
+    type Input = InspectorConfig;
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        use cordis_plugin_sdk::Service as _;
+        InspectorConfigService::NAME
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
+    }
+
+    fn inject(&self, _input: &Self::Input) -> cordis_plugin_sdk::InjectSpec {
+        cordis_plugin_sdk::InjectSpec::none()
+    }
+
+    async fn apply(
+        &self,
+        context: cordis_plugin_sdk::PluginRunContext,
+        config: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        context
+            .provide(Arc::new(InspectorConfigService::new(*config)))
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+}
 
 /// 把会话输入、中止与状态查询接入 HTTP，并转交给 Agent Runtime。
 pub struct SessionControllerPlugin;
@@ -55,7 +95,9 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             .optional::<SubagentCatalogService>()
             // 定义里的角色别名由选模服务按会话解析；缺席时别名按不可用拒绝。
             .optional::<ModelSelector>()
+            .optional::<core_runtime_services::llm::profiles::SessionProfiles>()
             .optional::<TranscriptModelWriter>()
+            .optional::<TranscriptModelSelector>()
             // 更新会话里的权限模式由权限插件切换；没有挂载时该字段按服务不可用处理。
             .optional::<SessionPermissionModeSwitchService>()
             // 创建会话的响应带当前生效的权限模式，向权限插件查询；没有挂载时省略该字段。
@@ -78,6 +120,10 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             // 会话上下文：输入里的 `system` / `append_system_prompt` 写进它。由 context 插件发布，
             // 挂载晚于本插件，因此只在请求时解析；缺席时带这两个参数的输入按不可用拒绝。
             .optional::<ContextService>()
+            // 传输适配器在场时登记 `session.status` 的公开投影；缺席时状态事件仍照常发布。
+            .optional::<PublicEventMappingService>()
+            // Inspector 只在宿主显式传入 `--inspector <port>` 时发布；缺席时本插件不启动调试服务。
+            .optional::<InspectorConfigService>()
     }
 
     async fn apply(&self, ctx: cordis_plugin_sdk::PluginRunContext, _: &()) -> io::Result<()> {
@@ -138,17 +184,18 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
         registrar.register(&ctx, agent_plugin_http::Method::POST, ABORT_PATH, {
             let generation = Arc::clone(&generation);
             move |principal: Option<axum::extract::Extension<RequestPrincipal>>,
-                  path: axum::extract::Path<String>| {
+                  path: axum::extract::Path<String>, headers: axum::http::HeaderMap| {
                 let generation = Arc::clone(&generation);
-                async move { api::abort::abort(generation.active(), principal, path).await }
+                async move { api::abort::abort(generation.active(), principal, path, headers).await }
             }
         })?;
         // 只读查询没有请求体与路径参数：鉴权后的调用者直接拿到全部实例的忙闲投影。
         registrar.register(&ctx, agent_plugin_http::Method::GET, SESSION_STATUS_PATH, {
             let generation = Arc::clone(&generation);
-            move |principal: Option<axum::extract::Extension<RequestPrincipal>>| {
+            move |principal: Option<axum::extract::Extension<RequestPrincipal>>,
+                  headers: axum::http::HeaderMap| {
                 let generation = Arc::clone(&generation);
-                async move { api::status::status(generation.active(), principal).await }
+                async move { api::status::status(generation.active(), principal, headers).await }
             }
         })?;
         // 子代理子会话列表：v1 与 v2 各注册一次，处理相同。只读查询没有请求体，
@@ -172,10 +219,15 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             })?;
         }
 
+        if let Ok(registry) = ctx.service_snapshot::<PublicEventMappingService>() {
+            public_events::register(&ctx, &registry)?;
+        }
         // 会话状态通知与 HTTP 路由分开维护：见 `event` 模块。
         crate::event::mount(&ctx)?;
         // 实例处置的会话侧订阅者：列出目标会话并中止活动 Run，见 `instance_dispose` 模块。
         crate::instance_dispose::mount(&ctx)?;
+        // 开发者 inspector：只在宿主选中端口时启动独立回环服务；未开启时无监听、无事件订阅。
+        crate::inspector::mount(&ctx).await?;
         Ok(())
     }
 }

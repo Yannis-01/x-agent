@@ -17,7 +17,7 @@ fn deletion_invalidates_pre_delete_backup_positions_immediately() {
     status.record(backup.clone());
     status.record_wal_base(backup.clone());
     assert!(status.completed_at().is_some());
-    let mut before_deletion = status.position();
+    let before_deletion = status.positions.position(status.eligibility());
     assert_eq!(before_deletion.recoverable_sequence("living"), Some(0));
 
     let command = SessionDeletion {
@@ -32,9 +32,16 @@ fn deletion_invalidates_pre_delete_backup_positions_immediately() {
         .confirm_session_deletion_with_fence(command, &[3; 32], now, &[], &fence)
         .unwrap();
     assert!(status.completed_at().is_none());
-    assert!(status.position().wal_base.is_none());
-    before_deletion.retain_eligible(&status);
-    assert_eq!(before_deletion.recoverable_sequence("living"), None);
+    assert_eq!(status.diagnostic_times(), (None, None));
+    let report = before_deletion.session_status(
+        "living",
+        (None, Some("stale")),
+        status.eligibility(),
+        || true,
+    );
+    let json = serde_json::to_value(report).unwrap();
+    assert!(json["recoverable_cursor"].is_null());
+    assert!(json["possible_event_loss_window"].is_null());
 
     let new = store
         .create_backup(root.path().join("after.sqlite"))
@@ -51,6 +58,18 @@ fn deletion_invalidates_pre_delete_backup_positions_immediately() {
     finish.send(()).unwrap();
     publisher.join().unwrap();
     assert_eq!(status.completed_at(), Some(new.completed_at_unix_seconds));
-    assert_eq!(status.position().full.unwrap().sha256, new.sha256);
-    assert_eq!(status.position().wal_base.unwrap().sha256, new.sha256);
+    assert_eq!(
+        status
+            .positions
+            .position(status.eligibility())
+            .recoverable_sequence("deleted"),
+        None
+    );
+    assert_eq!(
+        status
+            .positions
+            .position(status.eligibility())
+            .recoverable_sequence("living"),
+        Some(0)
+    );
 }

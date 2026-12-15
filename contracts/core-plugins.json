@@ -123,8 +123,8 @@
       "plugin_id": "ecosystem_compatibility",
       "domain": "tools-and-extensions",
       "directory": "crates/core/plugins/tools-and-extensions/ecosystem-compatibility",
-      "package": null,
-      "delivery": "reserved"
+      "package": "codeagent-plugin-ecosystem-compatibility",
+      "delivery": "mvp"
     },
     {
       "plugin_id": "task_management",
@@ -204,10 +204,24 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "sandbox_orchestration",
+      "domain": "agent-permissions-and-security",
+      "directory": "crates/core/plugins/agent-permissions-and-security/sandbox-orchestration",
+      "package": "codeagent-plugin-sandbox-orchestration",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "configuration_and_feature_flags",
       "domain": "infrastructure",
       "directory": "crates/core/plugins/infrastructure/configuration-and-feature-flags",
       "package": "codeagent-plugin-configuration-and-feature-flags",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "environment_management",
+      "domain": "infrastructure",
+      "directory": "crates/core/plugins/infrastructure/environment-management",
+      "package": "codeagent-plugin-environment-management",
       "delivery": "mvp"
     },
     {
@@ -402,6 +416,62 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "cli_system_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-system-commands",
+      "package": "codeagent-plugin-cli-system-commands",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "cli_mcp_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-mcp-commands",
+      "package": "codeagent-plugin-cli-mcp-commands",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "cli_agent_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-agent-commands",
+      "package": "codeagent-plugin-cli-agent-commands",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "cli_skill_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-skill-commands",
+      "package": "codeagent-plugin-cli-skill-commands",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "cli_command_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-command-commands",
+      "package": "codeagent-plugin-cli-command-commands",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "cli_session_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-session-commands",
+      "package": "codeagent-plugin-cli-session-commands",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "cli_model_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-model-commands",
+      "package": "codeagent-plugin-cli-model-commands",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "cli_update_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-update-commands",
+      "package": "codeagent-plugin-cli-update-commands",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "session_controller",
       "domain": "session-controller",
       "directory": "crates/core/plugins/session-controller",
@@ -532,7 +602,7 @@
     "profiles",
     "tests",
     "crates/compatibility/ecosystem-registry",
-    "crates/compatibility/sidecar-manager",
+    "crates/compatibility/plugin-host-manager",
     "crates/compatibility/external-wire",
     "crates/compatibility/dsh-cordis-adapter",
     "crates/compatibility/opencode-adapter",

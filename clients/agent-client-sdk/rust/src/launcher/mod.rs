@@ -372,17 +372,22 @@ impl ServerHandle {
 
     /// Requests shutdown and signals the child. Reaping happens in the background.
     pub async fn close(&self) -> Result<(), LaunchError> {
+        self.stop_child(false).await
+    }
+
+    pub(crate) async fn stop_child(&self, wait_for_exit: bool) -> Result<(), LaunchError> {
         let (process, ready) = {
             let mut state = self.launcher.state.lock().unwrap();
             self.launcher.stopped.cancel();
             (state.process.take(), state.ready.clone())
         };
         if let Some(process) = process {
-            drop(
-                process
-                    .stop(&ready, self.launcher.options.on_log.as_ref())
-                    .await?,
-            );
+            let reaper = process
+                .stop(&ready, self.launcher.options.on_log.as_ref())
+                .await?;
+            if let (true, Some(reaper)) = (wait_for_exit, reaper) {
+                reaper.await.map_err(io::Error::other)??;
+            }
         }
         Ok(())
     }

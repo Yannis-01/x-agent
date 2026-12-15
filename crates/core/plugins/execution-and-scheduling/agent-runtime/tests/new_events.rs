@@ -11,7 +11,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeSer
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use codeagent_plugin_agent_runtime::AgentRuntimePlugin;
 use context_management_contracts::context::service::ContextService;
-use cordis_plugin_sdk::{InjectSpec, Listener, ListenerOptions, Runtime, ServiceLease};
+use cordis_plugin_sdk::{Event as _, InjectSpec, Listener, ListenerOptions, Runtime, ServiceLease};
 use futures_util::StreamExt;
 use model_access_contracts::inference::{Chunk, ContentBlock, LlmRuntimeApi};
 use std::sync::{Arc, Mutex};
@@ -121,6 +121,35 @@ async fn runtime_with_listeners(
                     ev::AgentCompletedEvent,
                     ev::AgentStatusChangedEvent,
                 );
+                // Loop 开始事件的载荷是实例上下文：核对会话、提交标识，再按序记录类型名。
+                let sink = seen.clone();
+                let session_id = expected_session.clone();
+                ctx.on(
+                    Listener::<ev::AgentLoopStartEvent>::sync(move |_, payload| {
+                        assert_eq!(
+                            payload.properties.session_id.to_string(),
+                            session_id,
+                            "the loop start payload carries the session of this run"
+                        );
+                        assert!(
+                            !payload.properties.submission_id.to_string().is_empty(),
+                            "the loop start payload carries the submission of this run"
+                        );
+                        assert_eq!(
+                            payload
+                                .properties
+                                .agent_context
+                                .identity
+                                .session_id
+                                .to_string(),
+                            session_id,
+                        );
+                        sink.lock().unwrap().push(payload.r#type.clone());
+                        Ok(())
+                    })
+                    .options(ListenerOptions::global()),
+                )
+                .unwrap();
                 async { Ok::<(), std::io::Error>(()) }
             },
         )
@@ -176,6 +205,8 @@ async fn runtime_events_are_published_in_order_with_the_envelope() {
             "agent-runtime/agent.created",
             "agent-runtime/agent.started",
             "agent-runtime/loop.started",
+            // 名称由契约定义，测试只按顺序核对，避免与契约版本耦合。
+            ev::AgentLoopStartEvent::NAME,
             "agent-runtime/loop.context_assembly_started",
             "agent-runtime/loop.context_assembly_completed",
             "agent-runtime/loop.llm_reply_started",

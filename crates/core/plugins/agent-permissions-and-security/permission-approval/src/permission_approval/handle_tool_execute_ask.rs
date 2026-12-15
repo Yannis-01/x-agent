@@ -21,6 +21,8 @@ pub struct ToolExecuteAskRequest {
     pub workspace: Option<String>,
     /// 会话标识。
     pub session: Option<String>,
+    /// 发起请求的 Turn 标识。
+    pub turn_id: Option<String>,
     /// 工具名。
     pub tool_name: String,
     /// 工具的输入参数。
@@ -165,6 +167,7 @@ fn always_allow_plan(request: &ToolExecuteAskRequest) -> AlwaysAuthorizationPlan
                 subject: request.subject.clone(),
                 workspace: request.workspace.clone(),
                 session: request.session.clone().unwrap_or_default(),
+                run: None,
             },
             // 写入配置不依赖内存规则的版本，这里固定为 0。
             "expected_revision": 0,
@@ -205,12 +208,65 @@ trait ResolveToolExecuteAsk: Send + Sync {
         request: ToolExecuteAskRequest,
     ) -> ToolExecuteAskResolution;
 }
-impl ResolveToolExecuteAsk for dyn ManagePermissionApproval {
+/// Only the invocation that created a pending request can withdraw it.
+/// A listener may remain alive on the Cordis executor after the caller aborts.
+struct PendingToolAsk(Option<Box<dyn FnOnce() + Send>>);
+
+impl PendingToolAsk {
+    fn new(owner: &Arc<dyn ManagePermissionApproval>, request_id: String) -> Self {
+        use core_runtime_services::recovery::{ApprovalStatus, approval_bridge};
+        let service = Arc::downgrade(owner);
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        let cancel = move || {
+            let (Some(runtime), Some(owner)) = (runtime, service.upgrade()) else {
+                return;
+            };
+            runtime.spawn(async move {
+                let result = owner.cancel_permission_ask(CancelAsk {
+                    request_id,
+                    command_id: "tool-withdrawn".into(),
+                }).await;
+                if !matches!(result, Ok(_) | Err(ApprovalError::AlreadyFinalized(_))) {
+                    tracing::warn!(target: crate::LOG_TARGET, "withdrawn tool approval could not be closed");
+                }
+            });
+        };
+        match approval_bridge() {
+            Some(bridge) if bridge.status() != ApprovalStatus::Initial => {
+                bridge.on_withdrawal(cancel);
+                Self(Some(Box::new(move || {
+                    bridge.disarm();
+                })))
+            }
+            _ => Self(Some(Box::new(cancel))),
+        }
+    }
+}
+
+impl Drop for PendingToolAsk {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.0.take() {
+            cancel();
+        }
+    }
+}
+
+impl ResolveToolExecuteAsk for Arc<dyn ManagePermissionApproval> {
     // 创建审批请求并等待用户回复，再把审批结果映射为工具运行时的询问结果。
     async fn handle_tool_execute_ask(
         &self,
         request: ToolExecuteAskRequest,
     ) -> ToolExecuteAskResolution {
+        // 事件入口：记录这次询问由哪个会话的哪次工具调用触发。工具参数和展示内容不记录。
+        tracing::info!(
+            target: crate::LOG_TARGET,
+            event = "tool.execute.ask",
+            session_id = request.session.as_deref(),
+            turn_id = request.turn_id.as_deref(),
+            call_id = %request.call_id,
+            tool_name = %request.tool_name,
+            "approval_ask_triggered"
+        );
         let scope = AskScope {
             subject: request.subject.clone(),
             workspace: request.workspace.clone(),
@@ -231,11 +287,33 @@ impl ResolveToolExecuteAsk for dyn ManagePermissionApproval {
             inheritance_tree: request.inheritance_tree.clone(),
         };
         let Ok(receipt) = self.create_permission_ask(create).await else {
+            tracing::error!(
+                target: crate::LOG_TARGET,
+                session_id = request.session.as_deref(),
+                call_id = %request.call_id,
+                error.type = "create_failed",
+                "approval_ask_unavailable"
+            );
             return ToolExecuteAskResolution::Unavailable;
         };
-        let Ok(view) = self.wait_permission_approval(receipt.request.id).await else {
+        let request_id = receipt.request.id;
+        let mut pending = if receipt.created {
+            PendingToolAsk::new(self, request_id.clone())
+        } else {
+            PendingToolAsk(None)
+        };
+        let Ok(view) = self.wait_permission_approval(request_id.clone()).await else {
+            tracing::error!(
+                target: crate::LOG_TARGET,
+                session_id = request.session.as_deref(),
+                call_id = %request.call_id,
+                request_id = %request_id,
+                error.type = "wait_failed",
+                "approval_ask_unavailable"
+            );
             return ToolExecuteAskResolution::Unavailable;
         };
+        pending.0 = None;
         match view.state {
             AskState::Approved => ToolExecuteAskResolution::Allow,
             AskState::Rejected => ToolExecuteAskResolution::Rejected {
@@ -261,6 +339,7 @@ pub(crate) fn tool_request(
         subject: origin.subject_id().to_string(),
         workspace: origin.workspace_id().map(|id| id.to_string()),
         session: Some(execution.caller().session_id().to_string()),
+        turn_id: origin.turn_id().map(|id| id.as_str().to_string()),
         tool_name: call.name.as_str().to_owned(),
         // 审批与 TUI 展示使用 rewrite waterfall 之后的有效入参。
         arguments: execution.effective_arguments().clone(),
