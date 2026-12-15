@@ -272,7 +272,8 @@ def compare_reports(current, baseline, root, base_root, base_sha):
         elif not (comparable_run(new_step, now) and comparable_run(old_step, before)):
             reason = "一侧缺少完整检查结果"
         elif (new_step.get("component") != old_step.get("component") or
-              current_paths.text(new_step.get("command")) != old_paths.text(old_step.get("command"))):
+              current_paths.text(new_step.get("cargoWorkspaceCommand", new_step.get("command"))) !=
+              old_paths.text(old_step.get("cargoWorkspaceCommand", old_step.get("command")))):
             reason = "两次执行的检查命令不同"
         else:
             reason = None

@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
+import subprocess
 
 
 EVENT = re.compile(rb"\[event seq=(\d+) stream=(stdout|stderr) at=[^\]]+\]\r?\n")
@@ -230,7 +232,13 @@ def detailed_diagnostics(step, output, root, cargo_target=None):
         return None
     if not isinstance(success, bool):
         return None
-    success = success and step.get("status", "passed") == "passed" and step.get("exitCode", 0) == 0
+    # BotGate can fail a step for warnings even when Cargo checked every target.
+    # Only Cargo's build-finished record and process outcome establish coverage;
+    # the gate's diagnostic policy must not erase a completed compilation.
+    success = (success and step.get("exitCode", 0) == 0
+               and step.get("status", "passed") in ("passed", "failed")
+               and step.get("failureClass") not in
+               ("timeout", "tool-missing", "infra-blocked", "network-failure", "flaky"))
     step["cargoCoverage"] = {"success": success, "observedTargets": sorted(observed),
                             "completedTargets": sorted(completed)}
     for item in diagnostics.values():
@@ -257,11 +265,49 @@ def detailed_diagnostics(step, output, root, cargo_target=None):
     return list(diagnostics.values())
 
 
-def enrich_reports(current, baseline, current_out, baseline_out, root, base_root, baseline_target=None):
+def workspace_doc_command(step, root):
+    """Recognize BotGate's expansion of the entire workspace, retaining every other flag."""
+    command = step.get("command") or []
+    try:
+        args = shlex.split(command) if isinstance(command, str) else list(command)
+        if args[:2] != ["cargo", "doc"]:
+            return None
+        remainder, packages = args[:2], []
+        index = 2
+        while index < len(args):
+            arg = args[index]
+            if arg in ("-p", "--package"):
+                index += 1
+                packages.append(args[index])
+            elif arg.startswith("--package="):
+                packages.append(arg.partition("=")[2])
+            elif arg in ("--", "--workspace", "--all", "--exclude", "--manifest-path") or arg.startswith(
+                    ("--exclude=", "--manifest-path=")):
+                return None
+            else:
+                remainder.append(arg)
+            index += 1
+        if not packages or len(set(packages)) != len(packages):
+            return None
+        metadata = json.loads(subprocess.check_output(
+            ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked", "--offline"],
+            cwd=root, stderr=subprocess.PIPE, timeout=30))
+        members = set(metadata["workspace_members"])
+        names = {p["name"] for p in metadata["packages"] if p["id"] in members}
+        if len(names) != len(members) or set(packages) != names:
+            return None
+        return [*remainder, "--workspace"]
+    except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError):
+        return None
+
+
+def enrich_reports(current, baseline, current_out, baseline_out, root, base_root, baseline_target=None,
+                   *, workspace=False):
     """Compare equivalent evidence on both sides, retaining native diagnostics on other steps."""
     for report in (current, baseline):
         for step in report.get("steps", []):
             step.pop("cargoGeneratedFiles", None)
+            step.pop("cargoWorkspaceCommand", None)
     target = root / (os.environ.get("CARGO_TARGET_DIR") or "target")
     old_steps = {s["name"]: s for s in baseline.get("steps", []) if s.get("phase") == "run"}
     for step in current.get("steps", []):
@@ -270,6 +316,15 @@ def enrich_reports(current, baseline, current_out, baseline_out, root, base_root
         other = old_steps.get(step["name"])
         if other is None:
             continue
+        if workspace and step.get("component") == other.get("component") == "doc-check":
+            # The pr profile expands workspace docs to -p for every member. Adding
+            # a crate changes that spelling, although both runs still check all
+            # of their own workspace. Verify the expansion against each checkout.
+            now_command = workspace_doc_command(step, root)
+            old_command = workspace_doc_command(other, base_root)
+            if now_command is not None and old_command is not None:
+                step["cargoWorkspaceCommand"] = now_command
+                other["cargoWorkspaceCommand"] = old_command
         if not any(s.get("rawLog") or "--message-format=json" in str(s.get("command", ""))
                    for s in (step, other)):
             continue
