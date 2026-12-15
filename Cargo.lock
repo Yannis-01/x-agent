@@ -2020,6 +2020,7 @@ dependencies = [
  "agent-event-journal",
  "agent-plugin-http",
  "agent-runtime-activity",
+ "agent-runtime-contracts",
  "axum",
  "codeagent-plugin-http-server",
  "codeagent-plugin-identity-and-credentials",

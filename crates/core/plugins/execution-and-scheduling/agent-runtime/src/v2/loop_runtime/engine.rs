@@ -86,25 +86,8 @@ impl LoopFactory for LoopEngine {
     type Handle = DefaultLoopHandle;
 
     fn create(&self, input: LoopInput) -> Result<Self::Handle, LoopCreateError> {
-        // 执行只接管会话所有者已有的绑定，避免模型增量通过 SSE 反查目录或误发全局。
-        let scope = match self.plugin_ctx.as_ref().and_then(|context| {
-            context
-                .get::<core_runtime_services::event_scopes::EventScopesService>()
-                .ok()
-        }) {
-            Some(service) => Some(
-                service
-                    .call(|service, _| service.0.session(input.session_id.as_str()))
-                    .map_err(|_| LoopCreateError {
-                        reason: "event scopes unavailable".into(),
-                    })?
-                    .ok_or_else(|| LoopCreateError {
-                        reason: "session event scope is not bound".into(),
-                    })?,
-            ),
-            None => None,
-        };
-        Ok(DefaultLoopHandle::new(input, self.clone()).with_event_scope(scope))
+        // 公开事件的归属由总线在接收侧按会话目录解析；运行时不再持有事件作用域。
+        Ok(DefaultLoopHandle::new(input, self.clone()))
     }
 }
 

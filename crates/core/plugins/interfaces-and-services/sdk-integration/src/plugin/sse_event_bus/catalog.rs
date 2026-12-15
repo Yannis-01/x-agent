@@ -22,10 +22,7 @@ impl PublicEventCatalog {
         {
             return Err(EventAppendError::InvalidContext);
         }
-        let mut entries = self
-            .0
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut entries = self.0.write().unwrap_or_else(|error| error.into_inner());
         if entries
             .get(&event_type)
             .is_some_and(|existing| *existing != visibility)
@@ -41,10 +38,7 @@ impl PublicEventCatalog {
         workspace: Option<&str>,
         input: &EventAppendInput,
     ) -> Result<(), EventAppendError> {
-        let entries = self
-            .0
-            .read()
-            .unwrap_or_else(|error| error.into_inner());
+        let entries = self.0.read().unwrap_or_else(|error| error.into_inner());
         if !entries
             .get(&input.event_type)
             .is_some_and(|visibility| visibility.allows(workspace.is_some()))
