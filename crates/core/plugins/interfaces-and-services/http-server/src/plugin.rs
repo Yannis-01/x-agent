@@ -1,14 +1,19 @@
 //! Listener and dynamic routes belonging to a single HTTP server generation.
 mod factory;
+use crate::server_lifecycle::{self, LifecycleRoutes};
 use crate::routes::PluginHttpRoutes;
 use agent_plugin_http::{ApiError, DeclaredRoute, HttpMount, HttpRegistrar};
 use agent_runtime_activity::DetachedWrites;
 use axum::{
     Router,
     extract::Request,
+    http::Method,
     response::{IntoResponse, Response},
 };
-use cordis_plugin_sdk::{GenerationCancellation, Plugin, PluginRunContext, Service};
+use cordis_plugin_sdk::{
+    Context, GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service,
+};
+use core_contracts::sse_event::EventAppendInput;
 use core_runtime_services::http_server::{HttpServer, HttpServerService, RegisteredRoute};
 pub use factory::{Activation, Factory};
 use futures_util::future::BoxFuture;
@@ -18,6 +23,68 @@ use std::{
     net::{SocketAddr, TcpListener},
     sync::{Arc, Mutex},
 };
+
+pub const LIFECYCLE_ROUTES_ID: &str = "codeagent.http.lifecycle-routes";
+
+/// 代次内登记 reload 与 dispose；独立宿主继续使用 [`server_lifecycle::routes`] 直接合并。
+#[derive(Clone)]
+pub struct LifecycleRoutesConfig {
+    pub context: Option<Context>,
+    pub allows_write: Arc<dyn Fn(&axum::http::HeaderMap) -> bool + Send + Sync>,
+    pub publish: Arc<dyn Fn(EventAppendInput) + Send + Sync>,
+}
+
+pub struct LifecycleRoutesPlugin {
+    pub config: LifecycleRoutesConfig,
+}
+
+impl Plugin for LifecycleRoutesPlugin {
+    type Config = ();
+    type Input = ();
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        LIFECYCLE_ROUTES_ID
+    }
+
+    fn prepare(&self, _: ()) -> Result<(), Infallible> {
+        Ok(())
+    }
+
+    fn inject(&self, _: &()) -> InjectSpec {
+        InjectSpec::none().require::<HttpServerService>()
+    }
+
+    async fn apply(&self, ctx: PluginRunContext, _: &()) -> io::Result<()> {
+        let http = ctx
+            .service_snapshot::<HttpServerService>()
+            .map_err(io::Error::other)?;
+        let registrar = http.registrar_for(&ctx)?;
+        let state = Arc::new(LifecycleRoutes::new(
+            self.config.context.clone(),
+            self.config.allows_write.clone(),
+            self.config.publish.clone(),
+        ));
+        for path in ["/api/v1/server/reload", "/api/v2/server/reload"] {
+            registrar.register(
+                &ctx,
+                Method::POST,
+                path,
+                axum::routing::post(server_lifecycle::reload).with_state(state.clone()),
+            )?;
+        }
+        for path in ["/api/v1/instance/dispose", "/api/v2/instance/dispose"] {
+            registrar.register(
+                &ctx,
+                Method::POST,
+                path,
+                axum::routing::post(server_lifecycle::dispose).with_state(state.clone()),
+            )?;
+        }
+        Ok(())
+    }
+}
 
 /// Reserve the port before the host opens or migrates its database.
 pub struct HttpServerPlugin {

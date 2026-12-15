@@ -27,11 +27,26 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-struct LifecycleRoutes {
+pub(crate) struct LifecycleRoutes {
     context: Option<Context>,
-    allows_write: Box<dyn Fn(&HeaderMap) -> bool + Send + Sync>,
-    publish: Box<dyn Fn(EventAppendInput) + Send + Sync>,
+    pub(crate) allows_write: Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>,
+    pub(crate) publish: Arc<dyn Fn(EventAppendInput) + Send + Sync>,
     reload_lock: tokio::sync::Mutex<()>,
+}
+
+impl LifecycleRoutes {
+    pub(crate) fn new(
+        context: Option<Context>,
+        allows_write: Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>,
+        publish: Arc<dyn Fn(EventAppendInput) + Send + Sync>,
+    ) -> Self {
+        Self {
+            context,
+            allows_write,
+            publish,
+            reload_lock: tokio::sync::Mutex::const_new(()),
+        }
+    }
 }
 
 /// Routes and reload serialization for one HTTP instance.
@@ -57,12 +72,11 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
             "/api/v2/instance/dispose",
             agent_plugin_http::HostMethod::post(dispose),
         )
-        .with_state(Arc::new(LifecycleRoutes {
+        .with_state(Arc::new(LifecycleRoutes::new(
             context,
-            allows_write: Box::new(allows_write),
-            publish: Box::new(publish),
-            reload_lock: tokio::sync::Mutex::const_new(()),
-        }))
+            Arc::new(allows_write),
+            Arc::new(publish),
+        )))
 }
 
 static RELOAD_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -140,7 +154,7 @@ async fn collect<E: Event>(
     }
 }
 
-async fn reload(
+pub(crate) async fn reload(
     State(state): State<Arc<LifecycleRoutes>>,
     headers: HeaderMap,
     Query(query): Query<ServerReloadQuery>,
@@ -285,7 +299,7 @@ async fn reload(
     (status, Json(ReloadResult { results })).into_response()
 }
 
-async fn dispose(
+pub(crate) async fn dispose(
     State(state): State<Arc<LifecycleRoutes>>,
     headers: HeaderMap,
     Query(query): Query<core_wire::requests::instance::InstanceDisposeQuery>,

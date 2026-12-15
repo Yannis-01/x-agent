@@ -160,7 +160,6 @@ fn router_with_transport(
                 axum::middleware::from_fn_with_state(state.clone(), bind_capabilities),
             ),
         )
-        .merge(lifecycle)
         .merge(plugin_admin::routes())
         .merge(approval::pending_routes(state.clone()))
         .merge(approval::renewal::routes(state.clone()))
@@ -169,7 +168,9 @@ fn router_with_transport(
             agent_plugin_http::HostMethod::get(get_status),
         );
     if standalone_approval {
+        // 独立路由没有 HTTP 插件代次，直接合并生命周期处理器；托管模式由插件代次登记。
         routes = routes
+            .merge(lifecycle)
             .merge(approval::standalone_routes(state.clone()))
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),

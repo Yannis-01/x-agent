@@ -734,6 +734,41 @@ impl LocalService {
                 .ready()
                 .await
                 .map_err(io::Error::other)?;
+            // 托管模式由 HTTP 代次登记 reload/dispose；独立路由仍由 router() 直接合并。
+            let lifecycle_context = runtime.context().clone();
+            let publish_context = lifecycle_context.clone();
+            let auth_token = state.auth_token.clone();
+            let devices = state.devices.clone();
+            runtime
+                .mount_handle(
+                    PluginId::from(codeagent_plugin_http_server::LIFECYCLE_ROUTES_ID),
+                    codeagent_plugin_http_server::LifecycleRoutesPlugin {
+                        config:
+                            codeagent_plugin_http_server::LifecycleRoutesConfig {
+                                context: Some(lifecycle_context),
+                                allows_write: Arc::new(move |headers| {
+                                    ServerState::identify_with_credentials(
+                                        auth_token.as_deref(),
+                                        devices.as_ref(),
+                                        headers,
+                                        crate::device_credentials::TokenScope::Write,
+                                    )
+                                    .is_some()
+                                }),
+                                publish: Arc::new(move |input| {
+                                    use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
+                                    if let Ok(bus) = publish_context.get::<SseEventBusService>() {
+                                        let _ = bus.call(|service, _| service.append(input));
+                                    }
+                                }),
+                            },
+                    },
+                    (),
+                )
+                .await?
+                .ready()
+                .await
+                .map_err(io::Error::other)?;
             Ok((state, runtime_mounts, maintenance, startup_profile, recovery_summary, http))
         }
         .await;

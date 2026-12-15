@@ -14,5 +14,8 @@ pub use agent_plugin_http::{
 pub use core_runtime_services::edge::ManagedWebSocketUpgrade;
 pub use core_runtime_services::http_server::HttpServerService;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
-pub use plugin::{Activation, Factory, HttpServerPlugin};
+pub use plugin::{
+    Activation, Factory, HttpServerPlugin, LIFECYCLE_ROUTES_ID, LifecycleRoutesConfig,
+    LifecycleRoutesPlugin,
+};
 pub use routes::PluginHttpRoutes;
