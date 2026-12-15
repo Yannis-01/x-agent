@@ -1213,6 +1213,55 @@ async fn assemble_waits_for_the_last_custom_mount() {
 }
 
 #[tokio::test]
+async fn cancelling_assemble_while_a_host_hook_is_pending_releases_startup_resources() {
+    use core_bootstrap::{AssemblyRequest, ShutdownReason, assemble};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let (entered, mount_started) = oneshot::channel();
+    let (resume, mount_released) = oneshot::channel();
+    let request = AssemblyRequest::new(&path, address, "local-test-token")
+        .with_assembly(HostAssembly::default().with_post_assembly(PausedHostMount {
+            entered,
+            resume: mount_released,
+        }));
+    let task = tokio::spawn(assemble(request));
+    mount_started.await.unwrap();
+    task.abort();
+    match task.await {
+        Err(error) => assert!(error.is_cancelled()),
+        Ok(_) => panic!("aborted assembly must not complete"),
+    }
+    drop(resume);
+
+    // 取消后监听端口由插件代次异步释放；同一地址与数据目录随后可以重启。
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if std::net::TcpListener::bind(address).is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("cancelled assembly must release the listener");
+    let restarted = timeout(
+        DEADLINE,
+        assemble(AssemblyRequest::new(&path, address, "local-test-token")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    timeout(DEADLINE, restarted.shutdown(ShutdownReason::Requested))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn missing_replacement_flag_service_releases_startup_resources() {
     use core_bootstrap::{AssembleError, AssemblyRequest, ShutdownReason, assemble};
 
