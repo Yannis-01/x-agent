@@ -173,8 +173,10 @@ async fn v2_events_reach_the_workspace_stream_and_release_the_connection() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().canonicalize().unwrap();
     let (core, addr, auth, workspace) = start(&path, SESSION).await;
-    let stream = "/api/v1/global/event".to_owned();
-    let _ = workspace;
+    let stream = format!(
+        "/api/v1/event?workspace={}",
+        percent_encode(&workspace)
+    );
     let mut sse = start_sse(addr, &stream, &auth).await;
     prompt(addr, &auth, SESSION).await;
     let mut seen = Vec::new();
