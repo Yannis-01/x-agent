@@ -255,14 +255,27 @@ async fn sdv_sdk_permission_explain_is_routed() {
 
 /// SDV for the working-directory routes.
 /// # Brief
-/// A directory added to a session without persisting is listed with the session source, removing it
-/// empties the list, removing it again is 404, a relative path is 400, and v1 has no such route.
+/// A directory added to a session without persisting is listed with the session source ahead of
+/// any configured directories, removing it drops it from the list, removing it again is 404, a
+/// relative path is 400, and v1 has no such route.
 #[tokio::test]
 async fn sdv_working_directory_routes() {
     let directory = tempfile::tempdir().unwrap();
     let (address, stop, server) = start(directory.path()).await;
     let route = "/api/v2/session/working-directory-test/working-directory";
     let path = directory.path().to_string_lossy().into_owned();
+
+    // 用户级配置里可能已有持久化目录，这里只关心本次添加的临时目录不在初始列表里。
+    let (status, listed) = request(address, None, "GET", route, None).await;
+    assert_eq!(status, 200, "{listed}");
+    let initial = listed["directories"]
+        .as_array()
+        .expect("directories is an array")
+        .clone();
+    assert!(
+        initial.iter().all(|item| item["path"] != path),
+        "{initial:?}"
+    );
 
     let (status, added) = request(
         address,
@@ -273,15 +286,60 @@ async fn sdv_working_directory_routes() {
     )
     .await;
     assert_eq!(status, 200, "{added}");
+    let items = added["directories"]
+        .as_array()
+        .expect("directories is an array");
+    assert_eq!(items.len(), initial.len() + 1, "{added}");
     assert_eq!(
-        added,
-        json!({"directories": [{"path": path, "source": "session"}]})
+        items[0],
+        json!({"path": path, "source": "session"}),
+        "{added}"
+    );
+    assert!(
+        items[1..].iter().all(|item| initial.contains(item)),
+        "{added}"
+    );
+
+    let (status, listed) = request(address, None, "GET", route, None).await;
+    assert_eq!(status, 200, "{listed}");
+    let items = listed["directories"]
+        .as_array()
+        .expect("directories is an array");
+    assert_eq!(items.len(), initial.len() + 1, "{listed}");
+    assert_eq!(
+        items[0],
+        json!({"path": path, "source": "session"}),
+        "{listed}"
+    );
+    assert!(
+        items[1..].iter().all(|item| initial.contains(item)),
+        "{listed}"
     );
 
     let (status, removed) =
         request(address, None, "DELETE", route, Some(json!({"path": path}))).await;
     assert_eq!(status, 200, "{removed}");
-    assert_eq!(removed, json!({"directories": []}));
+    assert_eq!(
+        removed["directories"].as_array().unwrap().len(),
+        initial.len(),
+        "{removed}"
+    );
+
+    let (status, listed) = request(address, None, "GET", route, None).await;
+    assert_eq!(status, 200, "{listed}");
+    assert_eq!(
+        listed["directories"].as_array().unwrap().len(),
+        initial.len(),
+        "{listed}"
+    );
+    assert!(
+        listed["directories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["path"] != path),
+        "{listed}"
+    );
 
     // 不存在的目录返回 404；相对路径返回 400。
     let (status, _) = request(address, None, "DELETE", route, Some(json!({"path": path}))).await;
@@ -296,7 +354,16 @@ async fn sdv_working_directory_routes() {
     .await;
     assert_eq!(status, 400);
 
-    // SDK 只在 v2 定义了这个接口。
+    // SDK 只在 v2 定义了这组接口。
+    let (status, _) = request(
+        address,
+        None,
+        "GET",
+        "/api/v1/session/working-directory-test/working-directory",
+        None,
+    )
+    .await;
+    assert_eq!(status, 404);
     let (status, _) = request(
         address,
         None,
