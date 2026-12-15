@@ -4,7 +4,7 @@
 //! facade(opt-in) → Cordis waterfall → 真实 ModelPortAdapter(脚本绑定) → 真实工具运行时
 //! → 原权限审批 → SSE/journal → 最终状态。复用 PR-6/PR-7 脚本模型夹具（真实四端口）。
 //!
-//! 装配复用生产路径 `LocalService::open_with_agent_kernel`＋`serve_with_model_catalog`，
+//! 装配复用生产路径 `LocalService::open_with_profile`＋`serve_with_model_catalog`，
 //! 仅在 serving 前经 `mount_plugin` 预发布脚本化 ModelPort 服务槽（内核 mount 检测到
 //! 已发布即不重复挂载目录提供方）。v2 不删除、不启用生产切流（facade 仅测试内 opt-in）。
 
@@ -20,9 +20,9 @@ use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
 use codeagent_plugin_configuration_and_feature_flags::Profile;
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use cordis_rs::Service as _;
-use core_bootstrap::{AgentKernelStartup, LocalService};
+use core_bootstrap::LocalService;
 use core_contracts::{ModelRef, PluginId};
-use fixtures::{ScriptedModelPortPlugin, scripted_model_port, text_round, tool_round};
+use fixtures::{ScriptedModelPortPlugin, text_round, tool_round};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -50,15 +50,11 @@ struct Server {
 async fn open_with_retry(directory: &std::path::Path) -> LocalService {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        match LocalService::open_with_agent_kernel(
+        match LocalService::open_with_profile(
             directory,
             "127.0.0.1:0".parse().expect("addr"),
             AUTH,
             &Profile::default(),
-            AgentKernelStartup {
-                enabled: true,
-                facade: true,
-            },
         )
         .await
         {
@@ -80,6 +76,15 @@ async fn start(
     rounds: Vec<Vec<model_access_contracts::inference::Chunk>>,
     tools: Vec<ToolDefinition>,
 ) -> Server {
+    start_observed(directory, rounds, tools, None).await
+}
+
+async fn start_observed(
+    directory: &std::path::Path,
+    rounds: Vec<Vec<model_access_contracts::inference::Chunk>>,
+    tools: Vec<ToolDefinition>,
+    observer: Option<fixtures::ModelObserver>,
+) -> Server {
     let mut service = open_with_retry(directory).await;
     if !tools.is_empty() {
         let runtime = service.tool_runtime().expect("tool runtime mounted");
@@ -98,7 +103,7 @@ async fn start(
                 .expect("register tool");
         }
     }
-    let (model_port, sends) = scripted_model_port(rounds);
+    let (model_port, sends) = fixtures::scripted_model_port_observed(rounds, observer);
     service
         .mount_plugin(
             PluginId::from(
@@ -215,18 +220,29 @@ async fn create_session(
 }
 
 async fn prompt(address: SocketAddr, session: &str, text: &str) -> (u16, Value) {
+    prompt_with_id(address, session, text, None).await
+}
+
+async fn prompt_with_id(
+    address: SocketAddr,
+    session: &str,
+    text: &str,
+    message_id: Option<&str>,
+) -> (u16, Value) {
     let model = script_model();
-    let body = json!({
+    let mut body = json!({
         "parts": [{ "type": "text", "text": text }],
         "model": { "providerID": model.provider_id.unwrap_or_default(), "modelID": model.model_id },
-    })
-    .to_string();
+    });
+    if let Some(message_id) = message_id {
+        body["messageID"] = json!(message_id);
+    }
     let (status, body) = http_raw(
         address,
         post(
             address,
             &format!("/api/v2/session/{session}/prompt_async"),
-            &body,
+            &body.to_string(),
         ),
     )
     .await
@@ -849,15 +865,11 @@ async fn start_gated(
     directory: &std::path::Path,
     rounds: Vec<Vec<Chunk>>,
 ) -> (Server, Arc<tokio::sync::Notify>) {
-    let mut service = LocalService::open_with_agent_kernel(
+    let mut service = LocalService::open_with_profile(
         directory,
         "127.0.0.1:0".parse().expect("addr"),
         AUTH,
         &Profile::default(),
-        AgentKernelStartup {
-            enabled: true,
-            facade: true,
-        },
     )
     .await
     .expect("open service");
@@ -988,6 +1000,37 @@ async fn reopen_run(
     (snapshot, history.facts)
 }
 
+fn transcript_file(directory: &std::path::Path, session: &str) -> std::path::PathBuf {
+    std::fs::read_dir(directory.join(".cac").join("projects"))
+        .expect("projects directory")
+        .map(|entry| entry.unwrap().path().join(format!("{session}.v2.jsonl")))
+        .find(|path| path.is_file())
+        .expect("session transcript")
+}
+
+fn transcript_source(line: &str) -> Option<String> {
+    let line: Value = serde_json::from_str(line).expect("a complete JSONL record");
+    line.get("source_fact_id")
+        .or_else(|| line.pointer("/message/metadata/source_fact_id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+async fn wait_for_transcript_source(path: &std::path::Path, fact_ids: &[String]) {
+    timeout(DEADLINE, async {
+        loop {
+            let raw = std::fs::read_to_string(path).expect("transcript");
+            let sources: Vec<_> = raw.lines().filter_map(transcript_source).collect();
+            if sources == fact_ids {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("one transcript record per source fact, in commit order");
+}
+
 /// 场景 7a：重启恢复——已完成 Run 的耐久事实跨硬杀存活（重开 RunStore 续读）。
 #[tokio::test]
 async fn sdv_e2e_restart_completed_facts_survive() {
@@ -1004,8 +1047,10 @@ async fn sdv_e2e_restart_completed_facts_survive() {
     readiness(address).await;
     create_session(address, session, dir.path(), "default").await;
     let mut stream = open_stream(address, dir.path()).await;
-    let (status, receipt) = prompt(address, session, "do it").await;
+    let message_id = "msg-restart-durable-input";
+    let (status, receipt) = prompt_with_id(address, session, "do it", Some(message_id)).await;
     assert_eq!(status, 202, "receipt: {receipt}");
+    assert_eq!(receipt["message_id"], message_id);
     let run_id = receipt["prompt_id"].as_str().expect("run id").to_owned();
     let asked = next_event(&mut stream, "permission.asked").await;
     let id = asked["properties"]["id"]
@@ -1017,12 +1062,9 @@ async fn sdv_e2e_restart_completed_facts_survive() {
     wait_idle(address, session).await;
     assert_eq!(counter.load(Ordering::SeqCst), 1);
 
-    // 硬杀进程（不走优雅收束），重开 RunStore：已提交事实必须存活。
-    server.server.abort();
-    let _ = server.server.await;
-    drop(server.stop);
+    // Shut down all writers before the fixture edits either durable store.
     drop(stream);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    stop(server).await;
     let (snapshot, facts) = reopen_run(dir.path(), &run_id).await;
     assert!(
         matches!(snapshot.state, RunState::Terminated(_)),
@@ -1030,6 +1072,13 @@ async fn sdv_e2e_restart_completed_facts_survive() {
         snapshot.state
     );
     let kinds: Vec<_> = facts.iter().map(|f| f.fact.kind()).collect();
+    assert!(matches!(
+        &facts[0].fact,
+        core_contracts::agent_kernel::DurableFact::RunAdmitted {
+            confirmed_input: Some(input),
+            ..
+        } if input.conversation_id.as_str() == session && input.revision.0 > 0
+    ));
     assert!(
         kinds.contains(&core_contracts::agent_kernel::FactKind::ModelResponseCommitted),
         "reply fact survives: {kinds:?}"
@@ -1047,13 +1096,210 @@ async fn sdv_e2e_restart_completed_facts_survive() {
         snapshot.state, kinds
     );
 
+    let projected: Vec<_> = facts
+        .iter()
+        .filter(|fact| {
+            matches!(
+                fact.fact.kind(),
+                core_contracts::agent_kernel::FactKind::ModelResponseCommitted
+                    | core_contracts::agent_kernel::FactKind::ToolOutcomeCommitted
+            )
+        })
+        .map(|fact| fact.fact_id.as_str().to_owned())
+        .collect();
+    let transcript = transcript_file(dir.path(), session);
+    wait_for_transcript_source(&transcript, &projected).await;
+
+    // Model the two export failure windows. The last fact is still only in
+    // RunStore. Earlier facts reached JSONL but lost the export checkpoint.
+    let raw = std::fs::read_to_string(&transcript).unwrap();
+    let last = projected.last().unwrap();
+    let kept: Vec<_> = raw
+        .lines()
+        .filter(|line| transcript_source(line).as_ref() != Some(last))
+        .collect();
+    assert_eq!(kept.len() + 1, raw.lines().count());
+    std::fs::write(&transcript, kept.join("\n") + "\n").unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("db/agent-kernel.sqlite")).unwrap();
+    let turn = &facts[0].turn_id;
+    assert_eq!(
+        db.execute(
+            "UPDATE kernel_transcript_export_checkpoint SET exported_through = 0 WHERE turn_id = ?1",
+            [turn.as_str()],
+        )
+        .unwrap(),
+        1,
+    );
+    drop(db);
+
+    // Restart in a fresh process so the JSONL backend's shared in-memory
+    // receipt table cannot conceal the simulated loss of the last append.
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+    let child = child
+        .args([
+            "--exact",
+            "sdv_e2e_transcript_export_recovery_worker",
+            "--ignored",
+        ])
+        .env("AGENTCORE_TEST_EXPORT_RECOVERY_DIR", dir.path())
+        .kill_on_drop(true)
+        .output();
+    let result = timeout(DEADLINE + Duration::from_secs(10), child)
+        .await
+        .expect("recovery subprocess timed out")
+        .expect("start recovery subprocess");
+    assert!(
+        result.status.success(),
+        "recovery failed: {} {}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr),
+    );
+    wait_for_transcript_source(&transcript, &projected).await;
+
     // 重开服务：同一数据目录可继续接纳新输入（耐久存储不阻断新 Run）。
-    let server_b = start(dir.path(), vec![text_round("next run")], vec![]).await;
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observer: fixtures::ModelObserver = {
+        let observed = Arc::clone(&observed);
+        Arc::new(move |call| {
+            use model_access_contracts::inference::{ContentBlock, MessageContent};
+            let text: Vec<String> = call
+                .messages
+                .iter()
+                .flat_map(|message| match &message.content {
+                    MessageContent::Text(text) => vec![text.clone()],
+                    MessageContent::Blocks(blocks) => blocks
+                        .iter()
+                        .filter_map(|block| {
+                            match block {
+                                ContentBlock::Text { text, .. } => Some(text.clone()),
+                                // Tool results are now native blocks; project their
+                                // text so the "result appears once" assertion holds.
+                                ContentBlock::ToolResult { content, .. } => content
+                                    .as_ref()
+                                    .and_then(|content| match content {
+                                        MessageContent::Text(text) => Some(text.clone()),
+                                        MessageContent::Blocks(blocks) => {
+                                            blocks.iter().find_map(|block| {
+                                                if let ContentBlock::Text { text, .. } = block {
+                                                    Some(text.clone())
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                        }
+                                    })
+                                    .map(|text| format!("call call-1: {text}")),
+                                _ => None,
+                            }
+                        })
+                        .collect(),
+                })
+                .collect();
+            observed.lock().unwrap().push(text);
+        })
+    };
+    let server_b = start_observed(
+        dir.path(),
+        vec![
+            tool_round(
+                "will ask again",
+                &[("call-2", "KernelProbe", json!({"x": 2}))],
+            ),
+            text_round("next run done"),
+        ],
+        vec![mutating_probe(counter.clone())],
+        Some(observer),
+    )
+    .await;
     readiness(server_b.address).await;
+    let store = codeagent_plugin_agent_kernel::SqliteRunStore::open(
+        dir.path().join("db/agent-kernel.sqlite"),
+    )
+    .unwrap();
+    assert_eq!(
+        store.transcript_export_checkpoint(turn).unwrap(),
+        facts.last().unwrap().commit_seq,
+    );
+    assert_eq!(server_b.sends.load(Ordering::SeqCst), 0);
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+    let mut stream_b = open_stream(server_b.address, dir.path()).await;
     let (status, receipt_b) = prompt(server_b.address, session, "again").await;
     assert_eq!(status, 202, "reopen service accepts new input: {receipt_b}");
+    assert_ne!(receipt_b["prompt_id"], run_id);
+    let asked_b = next_event(&mut stream_b, "permission.asked").await;
+    let approval_b = asked_b["properties"]["id"].as_str().expect("next ask id");
+
+    let (status, replayed) =
+        prompt_with_id(server_b.address, session, "do it", Some(message_id)).await;
+    assert_eq!(status, 202, "same input replays after restart: {replayed}");
+    assert_eq!(replayed["prompt_id"], run_id);
+
+    let (status, conflict) =
+        prompt_with_id(server_b.address, session, "changed", Some(message_id)).await;
+    assert_eq!(
+        status, 409,
+        "same message ID with different body: {conflict}"
+    );
+    assert_eq!(server_b.sends.load(Ordering::SeqCst), 1);
+    let (status, _) = reply_permission(server_b.address, dir.path(), approval_b, "once").await;
+    assert_eq!(status, 200);
     wait_idle(server_b.address, session).await;
+    assert_eq!(server_b.sends.load(Ordering::SeqCst), 2);
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
+    {
+        let calls = observed.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        for call in &*calls {
+            for text in ["do it", "done", "again"] {
+                assert_eq!(call.iter().filter(|item| item.as_str() == text).count(), 1);
+            }
+            assert_eq!(
+                call.iter()
+                    .filter(|item| item.starts_with("call call-1:"))
+                    .count(),
+                1
+            );
+        }
+        assert!(!calls[0].iter().any(|item| item.starts_with("call call-2:")));
+        assert_eq!(
+            calls[1]
+                .iter()
+                .filter(|item| item.starts_with("call call-2:"))
+                .count(),
+            1
+        );
+    }
+    drop(stream_b);
     stop(server_b).await;
+}
+
+#[tokio::test]
+#[ignore = "subprocess fixture for the transcript export recovery test"]
+async fn sdv_e2e_transcript_export_recovery_worker() {
+    let directory = std::path::PathBuf::from(
+        std::env::var_os("AGENTCORE_TEST_EXPORT_RECOVERY_DIR").expect("data directory"),
+    );
+    let tool_calls = Arc::new(AtomicUsize::new(0));
+    let server = start(&directory, vec![], vec![mutating_probe(tool_calls.clone())]).await;
+    readiness(server.address).await;
+    let store = codeagent_plugin_agent_kernel::SqliteRunStore::open(
+        directory.join("db/agent-kernel.sqlite"),
+    )
+    .unwrap();
+    timeout(DEADLINE, async {
+        while !store
+            .pending_transcript_exports(None, 1)
+            .unwrap()
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("export checkpoint catches up to committed facts");
+    assert_eq!(server.sends.load(Ordering::SeqCst), 0);
+    assert_eq!(tool_calls.load(Ordering::SeqCst), 0);
+    stop(server).await;
 }
 
 /// A real child process is needed: aborting a server task runs Cordis retirement
@@ -1425,15 +1671,11 @@ impl PreparedCallBackend for HistoryAwareBackend {
 }
 
 async fn start_history_aware(directory: &std::path::Path, tools: Vec<ToolDefinition>) -> Server {
-    let mut service = LocalService::open_with_agent_kernel(
+    let mut service = LocalService::open_with_profile(
         directory,
         "127.0.0.1:0".parse().expect("addr"),
         AUTH,
         &Profile::default(),
-        AgentKernelStartup {
-            enabled: true,
-            facade: true,
-        },
     )
     .await
     .expect("open service");

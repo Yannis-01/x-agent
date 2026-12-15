@@ -754,6 +754,7 @@ fn branch_pointer_does_not_occupy_a_revision_and_is_exposed() {
         Some(&BranchHead {
             parent_session_id: "parent".to_owned(),
             parent_revision: 9,
+            local_revision_base: 0,
         })
     );
     assert_eq!(

@@ -95,7 +95,6 @@ mod rate_limit;
 mod runtime_maintenance;
 mod runtime_plugins;
 pub(crate) use agent_kernel::AgentKernelActivation;
-pub use agent_kernel::AgentKernelStartup;
 pub(crate) use runtime_plugins::ToolRuntimeHandle;
 mod scoped_operator_token;
 mod session_recovery;

@@ -338,13 +338,21 @@ impl TranscriptApi for Transcript {
             // 待落盘的主转录还没有文件：按空转录答复，不把「还没落盘」说成路由缺失。
             if matches!(target, TranscriptTarget::Session(_)) && self.pending.is_pending(session_id)
             {
+                if params.opts.confirmed.is_some() {
+                    return Err(TranscriptError::BackendUnavailable {
+                        session_id: session_id.as_str().to_owned(),
+                    });
+                }
                 return Ok(Vec::new());
             }
             // 读不到历史与确实没有历史必须可区分：路由失败直接报错，不以空列表掩盖。
-            self.backend_for(session_id)
-                .await?
-                .read_events(target, params)
-                .await
+            let backend = self.backend_for(session_id).await?;
+            if params.opts.confirmed.is_some() && !backend.supports_confirmed_reads() {
+                return Err(TranscriptError::BackendUnavailable {
+                    session_id: session_id.as_str().to_owned(),
+                });
+            }
+            backend.read_events(target, params).await
         })
     }
 

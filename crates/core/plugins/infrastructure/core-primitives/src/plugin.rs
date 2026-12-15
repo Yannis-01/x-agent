@@ -1,9 +1,11 @@
 //! Own admission to Core plugin mounts and drain accepted mounts at retirement.
+pub mod recovery;
 use agent_runtime_activity::DetachedWrites;
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 use core_runtime_services::{CorePrimitivesBackend, CorePrimitivesService};
+pub use recovery::RecoveryPlugin;
 use std::{convert::Infallible, sync::Arc};
 pub struct CorePrimitivesPlugin;
 struct ScopedPrimitives {

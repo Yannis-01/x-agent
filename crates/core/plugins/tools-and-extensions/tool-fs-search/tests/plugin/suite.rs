@@ -1,5 +1,7 @@
 //! The suite plugin registers Glob and Grep from one Cordis generation and
 //! owns the rewriter each definition requires.
+use std::sync::Arc;
+
 use crate::{grep_support, runtime_support};
 use codeagent_plugin_tool_fs_search::{
     GLOB_TOOL_NAME, GREP_TOOL_NAME, GlobOptions, ToolFsSearchConfig, ToolFsSearchPlugin,

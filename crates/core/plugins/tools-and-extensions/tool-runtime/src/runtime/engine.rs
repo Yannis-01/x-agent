@@ -269,7 +269,8 @@ impl RuntimeEngine {
         let diagnostics = self.host.diagnostics.call();
         let signal = CancellationToken::new();
         let fused = (|| {
-            self.host.authority.validate_policy(context.access())?;
+            let access = context.resolved().ok_or(ToolRuntimeError::Unavailable)?;
+            self.host.authority.validate_policy(access)?;
             if call.call_id.is_empty() {
                 return Err(ToolRuntimeError::InvalidInput {
                     name: call.name.clone(),
@@ -278,7 +279,7 @@ impl RuntimeEngine {
             }
             let mut request = context.request().clone();
             request.cancellation_token = signal.clone();
-            ToolCallContext::new(request, context.access().clone())
+            ToolCallContext::new(request, access.clone())
         })();
         let fused = match fused {
             Ok(value) => value,

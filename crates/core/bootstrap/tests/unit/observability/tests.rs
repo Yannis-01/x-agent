@@ -151,7 +151,7 @@ fn sdv_observability_routes_agent_runtime_tracing_events_only_to_the_runtime_log
         ),
         || {
             tracing::info!(
-                target: codeagent_plugin_agent_runtime::LOG_TARGET,
+                target: crate::observability::AGENT_RUNTIME_LOG_TARGET,
                 "fixture runtime event"
             );
             tracing::info!(

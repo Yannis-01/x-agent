@@ -647,7 +647,7 @@ async fn run_permission_ask(
     bridge: SidecarBridge,
     core_answers: bool,
 ) -> Result<ToolOutcome, ToolRuntimeError> {
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let scope = authority.root_scope();
     let recorder = OperationRecordsHost::new(OperationRecordLimits {
         max_operations: NonZeroUsize::new(16).unwrap(),
@@ -660,7 +660,7 @@ async fn run_permission_ask(
     .recorder();
     let handle = tokio::runtime::Handle::current();
     let host = ToolRuntimeHost::new(
-        authority.verifier(),
+        Arc::clone(&authority),
         ToolRuntimeLimits::default(),
         handle.clone(),
         recorder,
