@@ -38,7 +38,7 @@ use core_wire::requests::prompt::PermissionModeInput;
 use permission_contracts::PERMISSION_MODE_META_NAME;
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -75,6 +75,8 @@ struct SessionFacts {
 #[derive(Clone, Default)]
 struct SessionEntry {
     cwd: PathBuf,
+    /// 最近一次对外发布的显示标题；关闭/删除通知用它补齐 `info.title`。
+    title: Option<String>,
     /// 创建时刻，Unix 毫秒。
     created_at: f64,
     /// 关闭时刻；`None` 表示会话仍打开。
@@ -143,6 +145,20 @@ impl SessionFactsCache {
         })
     }
 
+    /// 最近一次对外发布的显示标题；会话没登记过时没有标题。
+    fn title(&self, session_id: &str) -> Option<String> {
+        self.get(session_id)?.title
+    }
+
+    /// 记下本次对外发布的显示标题，供关闭/删除通知补齐 `info`。
+    fn set_title(&self, session_id: &str, title: &str) {
+        self.with(|sessions| {
+            if let Some(session) = sessions.get_mut(session_id) {
+                session.title = Some(title.to_owned());
+            }
+        });
+    }
+
     fn with<R>(&self, update: impl FnOnce(&mut HashMap<String, SessionEntry>) -> R) -> R {
         update(
             &mut *self
@@ -172,7 +188,9 @@ fn mappings() -> Vec<ErasedMapping> {
                 );
                 // 标题取创建请求里的 `title`，没有给出时用默认标题；随后的标题变更由
                 // `session.updated` 通知。
-                let title = requested_title(&payload.params);
+                let title = requested_title(&payload.params)
+                    .unwrap_or_else(|| DEFAULT_TITLE.to_owned());
+                sessions.set_title(payload.session_id.as_str(), &title);
                 let session_facts = sessions.facts(payload.session_id.as_str())?;
                 Some(Notification {
                     event_type: "session.created",
@@ -185,7 +203,7 @@ fn mappings() -> Vec<ErasedMapping> {
                         "info": session_info(
                             payload.session_id.as_str(),
                             &session_facts,
-                            title.as_deref().unwrap_or(DEFAULT_TITLE),
+                            &title,
                             &[],
                         ),
                     }),
@@ -228,17 +246,24 @@ fn mappings() -> Vec<ErasedMapping> {
             &["session.deleted"],
             EventVisibility::Workspace,
             move |payload| {
+                let session_id = payload.session_id.as_str();
                 // 关闭后会话不再可用：对外沿用 `session.deleted`，兼容既有客户端。
+                // 载荷按契约带完整 `info`：客户端按类型解码，缺字段会整条丢弃这个事件。
                 let notification = Notification {
                     event_type: "session.deleted",
                     scope: NotificationScope::Session {
-                        session_id: payload.session_id.as_str().to_owned(),
+                        session_id: session_id.to_owned(),
                     },
                     parent_session_id: None,
-                    payload: serde_json::json!({ "sessionID": payload.session_id.as_str() }),
+                    payload: session_deleted_payload(
+                        session_id,
+                        sessions.facts(session_id),
+                        payload.cwd.as_deref(),
+                        sessions.title(session_id).as_deref(),
+                    ),
                 };
                 // 保留显示缓存供紧接着的 session/next/deleted 使用，不改变业务 Scope 绑定。
-                sessions.close(payload.session_id.as_str());
+                sessions.close(session_id);
                 Some(notification)
             },
         )
@@ -423,6 +448,7 @@ fn mappings() -> Vec<ErasedMapping> {
             EventVisibility::Workspace,
             // 每次写入各发一条：通知带的是本次变更，合并会丢掉中间那次写入的键。
             move |payload| {
+                sessions.set_title(payload.session_id.as_str(), &payload.title);
                 let session_facts = sessions.facts(payload.session_id.as_str())?;
                 Some(Notification {
                     event_type: "session.updated",
@@ -633,6 +659,33 @@ fn requested_title(
         Some(serde_json::Value::String(title)) if !title.trim().is_empty() => Some(title.clone()),
         _ => None,
     }
+}
+
+/// `session.deleted` 的载荷。
+///
+/// 契约要求 `info` 是完整的会话结构：客户端按它解码，缺字段会连整个事件一起丢弃（删除就
+/// 感知不到）。会话此刻可能不在本代次的登记表里（服务重启后还没打开过），因此用关闭载荷
+/// 带回的 `cwd` 兜底，标题缺省用 [`DEFAULT_TITLE`]。
+fn session_deleted_payload(
+    session_id: &str,
+    facts: Option<SessionFacts>,
+    cwd: Option<&Path>,
+    title: Option<&str>,
+) -> serde_json::Value {
+    let title = title
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or(DEFAULT_TITLE);
+    let facts = facts.unwrap_or_else(|| SessionFacts {
+        directory: cwd
+            .map(|cwd| cwd.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        created_at: now_ms(),
+        updated_at: now_ms(),
+    });
+    serde_json::json!({
+        "sessionID": session_id,
+        "info": session_info(session_id, &facts, title, &[]),
+    })
 }
 
 /// `context/usage` → `session.updated` 的载荷。
