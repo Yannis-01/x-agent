@@ -1,17 +1,18 @@
 //! 定义层的行为：目录查找与错误映射、内置兜底、工具策略（C3）与模型字符串映射。
 //!
 //! 这些用例驱动私有的 `DefinitionLayer` 字段与 `resolve_model`/`tools_for` 的边界，因此通过
-//! `src/subagent/definition.rs` 里的 `#[cfg(test)]` + `#[path]` 入口挂进 lib 测试目标。
+//! `src/subagent/definition/mod.rs` 里的 `#[cfg(test)]` + `#[path]` 入口挂进 lib 测试目标。
 //! 目录用最小假后端：定义目录只提供查询，写入与来源注册在派发链路上不被使用。
 
 use std::sync::Arc;
 
 use agent_runtime_contracts::TurnAdmissionScope;
-use core_contracts::{AgentId, ModelRouteScope, SessionId};
+use agent_runtime_contracts::runtime::ToolPolicy;
+use core_contracts::{AgentId, ModelRole, ModelRouteScope, SessionId};
 use model_access_contracts::{ModelSelectionBackend, ModelSelectionError, SessionModelChoice};
 use subagent_management_contracts::{
-    AgentCatalogError, AgentFields, AgentPermissionMode, AgentProvider, AgentProviderId,
-    AgentSource, SubagentCatalogBackend,
+    AgentCatalogError, AgentConfig, AgentDefinition, AgentEffort, AgentFields, AgentIsolation,
+    AgentPermissionMode, AgentProvider, AgentProviderId, AgentSource, SubagentCatalogBackend,
 };
 
 use super::*;

@@ -312,7 +312,7 @@ async fn a_background_dispatch_is_recorded_as_running() {
     );
 
     // 代次退出：取消并 join 监控任务，不留下游离的等待。
-    let ledger = harness.background_ledger();
+    let ledger = harness.activations();
     ledger.cancel_all();
     ledger.drain().await;
 }
@@ -403,7 +403,7 @@ async fn terminating_a_foreign_agent_is_refused_without_touching_it() {
     );
     assert!(harness.runtime.aborts().is_empty());
 
-    let ledger = harness.background_ledger();
+    let ledger = harness.activations();
     ledger.cancel_all();
     ledger.drain().await;
 }
@@ -463,7 +463,7 @@ async fn terminating_a_live_agent_aborts_then_disposes_and_settles_the_ledger() 
     assert!(record.terminal_at.is_some());
 
     // 终止先写终态、监控任务被取消：不会再有一条结算把记录改回 `Completed`。
-    let ledger = harness.background_ledger();
+    let ledger = harness.activations();
     ledger.cancel_all();
     ledger.drain().await;
     let record = harness
@@ -528,7 +528,7 @@ async fn terminate_wins_the_settlement_race_when_the_run_report_arrives_during_a
         "a claimed termination is never settled through finish"
     );
 
-    harness.background_ledger().drain().await;
+    harness.activations().drain().await;
 }
 
 #[tokio::test]
@@ -1044,7 +1044,7 @@ async fn an_abort_failure_releases_the_claim_and_the_report_settles_the_run() {
         "the task was never stopped by the failed termination"
     );
 
-    harness.background_ledger().drain().await;
+    harness.activations().drain().await;
 }
 
 #[tokio::test]
@@ -1097,7 +1097,7 @@ async fn an_abort_failure_that_races_a_settled_claim_still_stops_the_task() {
         "the claimed termination is never settled through finish"
     );
 
-    harness.background_ledger().drain().await;
+    harness.activations().drain().await;
 }
 
 #[tokio::test]
@@ -1172,7 +1172,7 @@ async fn a_notify_failure_after_stop_keeps_the_termination_claim() {
         "a claimed termination is never settled through finish"
     );
 
-    harness.background_ledger().drain().await;
+    harness.activations().drain().await;
 }
 
 #[tokio::test]
@@ -1220,7 +1220,7 @@ async fn the_background_ledger_settles_an_accepted_background_run() {
     assert_eq!(record.summary.as_deref(), Some("done"));
     assert!(record.terminal_at.is_some());
 
-    harness.background_ledger().drain().await;
+    harness.activations().drain().await;
 }
 
 #[tokio::test]
@@ -1290,7 +1290,7 @@ async fn the_background_ledger_settles_an_accepted_inherited_run() {
     assert_eq!(record.summary.as_deref(), Some("done"));
     assert!(record.terminal_at.is_some());
 
-    harness.background_ledger().drain().await;
+    harness.activations().drain().await;
 }
 
 #[tokio::test]
@@ -1382,7 +1382,7 @@ async fn an_inherited_subagent_is_queried_and_terminated_by_the_id_the_agent_too
         "the record carries the termination summary"
     );
 
-    let ledger = harness.background_ledger();
+    let ledger = harness.activations();
     ledger.cancel_all();
     ledger.drain().await;
 }
@@ -1419,7 +1419,7 @@ async fn an_inherited_dispatch_forks_the_parent_session_with_the_clone_options()
     // 任务登记与后台形态同形：一次受理一次登记。
     assert_eq!(harness.tasks.register_count(), 1);
 
-    harness.background_ledger().drain().await;
+    harness.activations().drain().await;
 }
 
 #[tokio::test]

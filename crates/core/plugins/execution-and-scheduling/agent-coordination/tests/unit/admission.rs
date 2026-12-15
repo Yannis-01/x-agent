@@ -31,7 +31,7 @@ fn a_plain_prompt_is_not_owned_even_with_an_agent_name() {
 fn team_and_subagent_instances_are_owned() {
     assert!(owns(&team_options()));
     let mut subagent = AgentOptions::new("worker".into(), "worker");
-    subagent.source = crate::subagent::run_options::SOURCE.into();
+    subagent.source = crate::subagent::execution::options::SOURCE.into();
     subagent.agent_kind = Some(AgentKind::Background);
     assert!(owns(&subagent));
 }

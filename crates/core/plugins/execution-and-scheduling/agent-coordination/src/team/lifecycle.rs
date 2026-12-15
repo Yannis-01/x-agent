@@ -207,7 +207,7 @@ use super::identity::IdentityResolver;
 use super::lock;
 use super::mailbox::{Mailbox, NewMailboxEntry};
 use super::members::{MemberLedger, MemberRound, SettleFuture, join_rounds, stop_registered_task};
-use crate::subagent::execute_sync::permission_mode;
+use crate::subagent::execution::session::permission_mode;
 use crate::subagent::{WAKEUP_SUMMARY_MAX_CHARS, truncate_tail};
 
 /// 成员会话的代理类型名，同时写进 `CreateSessionParams.agent` 与 `AgentOptions.agent_type`。
@@ -852,7 +852,7 @@ impl LifecycleInner {
     /// 把这一轮的终态写进任务登记簿；这一轮没有登记任务（端口不可用或登记失败）时什么也不做。
     ///
     /// 返回值刻意丢弃：并发 `stop` 抢先时登记簿给出的是它自己的记录，把返回值当事实会制造第二个
-    /// 事实源（与后台监控台账同一口径）。失败只记 WARN——结算没有接收方，重试只会把同一条终态
+    /// 事实源（与在途 activation 表同一口径）。失败只记 WARN——结算没有接收方，重试只会把同一条终态
     /// 写两次；任务登记簿的收场不再阻塞名册与汇报。
     fn settle_task(
         &self,
