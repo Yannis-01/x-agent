@@ -265,7 +265,7 @@ async fn clone_copies_the_whole_context_and_keeps_the_source_intact() {
     assert_eq!(outcome.copied_records, 2, "两条消息记录被复制");
     assert!(transcript_path(&outcome).exists(), "目标转录已落盘");
     assert!(
-        transcript_path(&outcome).ends_with(format!("{}.jsonl", outcome.session_id.as_str())),
+        transcript_path(&outcome).ends_with(format!("{}.v2.jsonl", outcome.session_id.as_str())),
         "clone 的目标文件是会话主转录"
     );
     assert_eq!(
@@ -319,12 +319,12 @@ async fn branch_reads_the_parent_baseline_then_its_own_records() {
         Some("branch".to_owned())
     );
 
-    // 头部：版本头之后紧跟一行指向源会话的基线指针。
+    // 头部：第一行就是指向源会话的基线指针，它同时声明文件格式版本。
     let text = std::fs::read_to_string(transcript_path(&outcome)).unwrap();
     let mut lines = text.lines();
-    assert!(lines.next().unwrap().contains("\"format\""));
     let pointer = lines.next().expect("branch pointer line");
     assert!(pointer.contains("\"type\":\"branch\""));
+    assert!(pointer.contains("\"format\":2"));
     assert!(pointer.contains("\"parentSessionId\":\"11111111-1111-4111-8111-111111111111\""));
     assert!(pointer.contains("\"parentRevision\":"));
 
@@ -416,7 +416,7 @@ async fn agent_fork_stores_the_transcript_under_the_session_subagents_directory(
     let expected = Path::new(&project_dir)
         .join(source.as_str())
         .join("subagents")
-        .join(format!("agent-{}.jsonl", outcome.session_id.as_str()));
+        .join(format!("agent-{}.v2.jsonl", outcome.session_id.as_str()));
     assert_eq!(
         transcript_path(&outcome),
         expected,
@@ -556,9 +556,9 @@ async fn compacted_source_forks_from_the_compact_boundary_and_keeps_the_summary(
         !compact_text.contains(&compacted_uuid),
         "压缩前的原始记录不复制"
     );
-    // 版本头之后的第一条记录就是压缩边界 op（init 由登记那一步追加在末尾）：
+    // 第一条记录就是压缩边界 op，它同时声明文件格式版本（init 由登记那一步追加在末尾）：
     // 边界与摘要内联在 `with` 里，读取侧按「文件以 compact op 开头」只追加还原。
-    let mut lines = compact_text.lines().skip(1);
+    let mut lines = compact_text.lines();
     let head = lines.next().unwrap_or_default();
     assert!(
         head.contains("\"subtype\":\"compact\"") && head.contains("compact-boundary-op1"),
@@ -789,7 +789,7 @@ async fn an_in_memory_fork_writes_no_transcript_and_copies_the_source_view() {
     let project_dir = Path::new(&project_dir);
     assert!(
         !project_dir
-            .join(format!("{}.jsonl", outcome.session_id.as_str()))
+            .join(format!("{}.v2.jsonl", outcome.session_id.as_str()))
             .exists()
     );
     assert!(!project_dir.join(outcome.session_id.as_str()).exists());

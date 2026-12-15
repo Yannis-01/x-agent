@@ -429,7 +429,7 @@ fn seed_sub_session(h: &Harness, child: &SessionId, parent: &SessionId) {
                 "uuid": "child-1",
                 "timestamp": "2026-12-01T00:00:01.000Z",
                 "cwd": "/proj",
-                "message": {"role": "user", "content": [{"type": "text", "text": "child"}]},
+                "message": {"id": "child-msg", "role": "user", "content": [{"type": "text", "text": "child"}]},
             }),
         ],
     );

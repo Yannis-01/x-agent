@@ -5,9 +5,7 @@
 
 use crate::support;
 
-use context_management_contracts::transcript::{
-    ConversationEntryInputExt, EntryTypeExt, MessagePayloadExt,
-};
+use context_management_contracts::transcript::{EntryTypeExt, UserEntryInputExt, UserMessageExt};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,16 +13,15 @@ use std::sync::atomic::Ordering;
 
 use codeagent_plugin_session_management::codeagent::session::events::SessionEventSink;
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session::MessageBlock;
 use context_management_contracts::session::session::{
     SessionCloseReason, SessionClosedPayload, SessionCreatedPayload, SessionRestoreSource,
     SessionStateRestoredPayload,
 };
 use context_management_contracts::session::session_meta::{SessionMetaApi, SetSessionMetaParams};
+use context_management_contracts::session::{MessageBlock, MessageId};
 use context_management_contracts::transcript::transcript::{
-    ConversationEntryInput, DeleteReport, EntryRecord, EntryType, EntryValue, MessagePayload,
-    ReadDirection, ReadRange, StoreError, TranscriptError, TranscriptMessageInput,
-    TranscriptStoreBackend,
+    DeleteReport, EntryRecord, EntryType, EntryValue, ReadDirection, ReadRange, StoreError,
+    TranscriptError, TranscriptMessageInput, TranscriptStoreBackend, UserEntryInput, UserMessage,
 };
 use support::*;
 
@@ -92,12 +89,17 @@ fn resolve<T>(future: BoxFuture<'_, T>) -> T {
 /// `EntryInput::TranscriptMessage` 的内层输入：HEAD 写入形态，链字段仍在 `chain` 子对象里，
 /// 其余可选字段为 `null`。
 fn user_input(chain: ChainEntryInput, text: &str) -> TranscriptMessageInput {
-    TranscriptMessageInput::User(ConversationEntryInput::new(
+    TranscriptMessageInput::User(UserEntryInput::new(
         chain,
         Default::default(),
-        MessagePayload::new(vec![MessageBlock::Text {
-            text: text.to_owned(),
-        }]),
+        UserMessage::from_blocks(
+            MessageId::default(),
+            &[MessageBlock::Text {
+                text: text.to_owned(),
+            }],
+            false,
+        ),
+        false,
     ))
 }
 
@@ -125,7 +127,7 @@ fn disk_entry(index: usize, kind: &str, text: &str) -> EntryValue {
         "uuid": format!("u{index}"),
         "timestamp": "t",
         "cwd": "/w",
-        "message": {"content": [{"part_type": "text", "text": text}]},
+        "message": {"content": [{"type": "text", "text": text}]},
     })
 }
 
@@ -245,7 +247,7 @@ fn append_lifts_chain_fields_and_links_each_entry_to_the_chain_tail() {
     assert_eq!(entries[0]["userType"], "external");
     assert_eq!(entries[0]["session_id"], "s");
     assert_eq!(entries[0]["type"], "user");
-    assert_eq!(entries[0]["message"]["content"][0]["text"], "m1");
+    assert_eq!(entries[0]["message"]["content"], "m1");
     // 缺省 uuid 生成 v4，调用方给出的 uuid 原样保留，回执带回实际采用的 uuid。
     assert_eq!(first.uuid, entries[0]["uuid"].as_str().unwrap());
     assert!(uuid::Uuid::parse_str(&first.uuid).is_ok_and(|uuid| uuid.get_version_num() == 4));
@@ -555,7 +557,8 @@ fn transcript_message_select_covers_every_message_disk_type_but_not_boundaries()
         vec![
             serde_json::json!({"type":"user","uuid":"u","message":{"content":[]}}),
             serde_json::json!({"type":"assistant","uuid":"a","message":{"content":[]}}),
-            serde_json::json!({"type":"tool","uuid":"t0","message":{"content":[]}}),
+            // 工具结果是 `type=user` 加 `tool_result` 块，不再有顶层 `type=tool`。
+            serde_json::json!({"type":"user","uuid":"t0","message":{"content":[{"type":"tool_result","tool_use_id":"c","content":"ok"}]}}),
             serde_json::json!({"type":"system","subtype":null,"uuid":"s","message":{"content":[]}}),
             serde_json::json!({"type":"attachment","uuid":"t","subtype":"date_change","content":"2026-12-08"}),
             serde_json::json!({"type":"extension","uuid":"e","subtype":"skill_listing","content":"skills"}),
@@ -577,13 +580,13 @@ fn list_transcripts_summarizes_the_live_chain_and_reports_touched_times() {
     let entries = vec![
         // init 条目：独立的 `type=system` / `subtype=init` 记录，投影为 Init，不是消息。
         serde_json::json!({"type":"system","subtype":"init","uuid":"i","cwd":"/w"}),
-        serde_json::json!({"type":"user","uuid":"u","message":{"content":[{"part_type":"image","value":{"source":"a"}},{"part_type":"text","text":"hello"}]}}),
-        serde_json::json!({"type":"assistant","uuid":"a","message":{"content":[{"part_type":"text","text":"hi"}]}}),
+        serde_json::json!({"type":"user","uuid":"u","message":{"content":[{"type":"image","value":{"source":"a"}},{"type":"text","text":"hello"}]}}),
+        serde_json::json!({"type":"assistant","uuid":"a","message":{"content":[{"type":"text","text":"hi"}]}}),
         // 旧回退边界带锚点（指向助手消息）：只回退锚点之后的条目，前缀保留。
         serde_json::json!({"type":"system","subtype":"revert_boundary","uuid":"b","parentUuid":"a"}),
         serde_json::json!({"type":"custom-title","uuid":"c","customTitle":"x"}),
         // isMeta 的普通消息可以投影为 Message，但不计入消息数。
-        serde_json::json!({"type":"user","isMeta":true,"uuid":"meta","message":{"content":[{"part_type":"text","text":"/clear"}]}}),
+        serde_json::json!({"type":"user","isMeta":true,"uuid":"meta","message":{"content":[{"type":"text","text":"/clear"}]}}),
     ];
     backend.seed(&sid, entries.clone());
     backend.touch(&sid, 42);
@@ -712,7 +715,7 @@ fn reachable_entries_keep_every_content_entry_and_put_metadata_last() {
         vec![
             serde_json::json!({"type":"user","uuid":"u1","message":{"content":"hi"}}),
             serde_json::json!({"type":"custom-title","customTitle":"x"}),
-            serde_json::json!({"type":"assistant","uuid":"u2","message":{"content":[{"part_type":"text","text":"hello"}]}}),
+            serde_json::json!({"type":"assistant","uuid":"u2","message":{"content":[{"type":"text","text":"hello"}]}}),
         ],
     );
     assert_eq!(
@@ -881,7 +884,8 @@ fn transcript_service_routes_to_the_backend_under_the_jsonl_kind() {
     assert!(stored[0].get("chain").is_none());
     assert_eq!(stored[0]["type"], "user");
     assert_eq!(stored[0]["timestamp"], "t1");
-    assert_eq!(stored[0]["message"]["content"][0]["text"], "m1");
+    assert_eq!(stored[0]["message"]["role"], "user");
+    assert_eq!(stored[0]["message"]["content"], "m1");
     assert_eq!(receipt.uuid, stored[0]["uuid"].as_str().unwrap());
     assert_eq!(
         (receipt.revision, receipt.receipt_id.as_str()),

@@ -58,6 +58,7 @@ async fn common_before_ask_and_guards_run_on_frozen_input_before_any_search_effe
                         Box::pin(async move {
                             Ok(match mode {
                                 0 => PreToolDecision::Deny {
+                                    code: None,
                                     reason: "before refused".into(),
                                 },
                                 1 | 3 => PreToolDecision::Ask {

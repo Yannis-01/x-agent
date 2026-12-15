@@ -73,7 +73,7 @@ async fn the_session_data_dir_is_where_the_transcript_lives() {
     wait_for_transcript(
         &transcript,
         &session_id,
-        &project_dir.join(format!("{SESSION}.jsonl")),
+        &project_dir.join(format!("{SESSION}.v2.jsonl")),
     )
     .await;
     assert_eq!(
@@ -91,7 +91,7 @@ async fn the_session_data_dir_is_where_the_transcript_lives() {
         .unwrap();
     let moved_project = home.path().join("projects").join(sanitize_path(&next));
     assert!(
-        moved_project.join(format!("{SESSION}.jsonl")).is_file(),
+        moved_project.join(format!("{SESSION}.v2.jsonl")).is_file(),
         "cd 之后转录应在新工作目录的项目目录下"
     );
     assert_eq!(
@@ -99,7 +99,7 @@ async fn the_session_data_dir_is_where_the_transcript_lives() {
         moved_project.join(SESSION)
     );
     assert!(
-        !project_dir.join(format!("{SESSION}.jsonl")).exists(),
+        !project_dir.join(format!("{SESSION}.v2.jsonl")).exists(),
         "旧项目目录下不应再留转录"
     );
 }
@@ -132,7 +132,7 @@ async fn an_empty_session_writes_no_file_even_after_cd() {
         .unwrap();
 
     let created_project = home.path().join("projects").join(sanitize_path(&work));
-    let created_file = created_project.join(format!("{SESSION}.jsonl"));
+    let created_file = created_project.join(format!("{SESSION}.v2.jsonl"));
     assert!(!created_file.exists(), "创建会话不得写转录文件");
 
     // `cd` 只更新待落盘的落点：两个项目目录下都不应有文件。
@@ -144,7 +144,7 @@ async fn an_empty_session_writes_no_file_even_after_cd() {
         .await
         .unwrap();
     let moved_project = home.path().join("projects").join(sanitize_path(&next));
-    let moved_file = moved_project.join(format!("{SESSION}.jsonl"));
+    let moved_file = moved_project.join(format!("{SESSION}.v2.jsonl"));
     assert!(
         !created_file.exists() && !moved_file.exists(),
         "cd 之后仍不应有文件"
@@ -191,7 +191,7 @@ async fn deleting_a_session_removes_its_data_dir() {
         .unwrap();
 
     let project_dir = home.path().join("projects").join(sanitize_path(&work));
-    let transcript_file = project_dir.join(format!("{SESSION}.jsonl"));
+    let transcript_file = project_dir.join(format!("{SESSION}.v2.jsonl"));
     wait_for_transcript(&transcript, &session_id, &transcript_file).await;
     let data_dir = sessions.api.get_session_data_dir(&session_id).unwrap();
     assert_eq!(data_dir, project_dir.join(SESSION));

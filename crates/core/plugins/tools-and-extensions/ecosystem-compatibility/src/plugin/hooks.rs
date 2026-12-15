@@ -549,7 +549,8 @@ pub(crate) fn install_command_execute(
                     else {
                         return Ok(decision);
                     };
-                    if let PreToolDecision::Deny { reason } = merge_outcomes(&response.plugins) {
+                    if let PreToolDecision::Deny { reason, .. } = merge_outcomes(&response.plugins)
+                    {
                         let reason = if reason.trim().is_empty() {
                             "blocked by extension".to_owned()
                         } else {
@@ -949,7 +950,7 @@ async fn permission_ask(
     };
     match permission_decision(&response.plugins) {
         PreToolDecision::Allow => Ok(AskResolution::Allow),
-        PreToolDecision::Deny { reason } => Ok(AskResolution::Rejected { reason }),
+        PreToolDecision::Deny { reason, .. } => Ok(AskResolution::Rejected { reason }),
         PreToolDecision::Ask { .. } => Err(ToolRuntimeError::Unavailable),
     }
 }
@@ -1132,6 +1133,7 @@ fn permission_decision(outcomes: &[PluginOutcome]) -> PreToolDecision {
         .find(|outcome| outcome.outcome == OutcomeKind::Infrastructure)
     {
         return PreToolDecision::Deny {
+            code: None,
             reason: format!(
                 "extension permission hook failed: {}",
                 failed
@@ -1180,6 +1182,7 @@ fn strict_decision(
     let next = match kind {
         DecisionKind::Allow => PreToolDecision::Allow,
         DecisionKind::Deny => PreToolDecision::Deny {
+            code: None,
             reason: reason.unwrap_or_else(|| "extension denied the call".to_owned()),
         },
         DecisionKind::Ask => PreToolDecision::Ask {
@@ -1187,9 +1190,8 @@ fn strict_decision(
         },
     };
     match (current, next) {
-        (PreToolDecision::Deny { reason }, _) | (_, PreToolDecision::Deny { reason }) => {
-            PreToolDecision::Deny { reason }
-        }
+        (PreToolDecision::Deny { reason, code }, _)
+        | (_, PreToolDecision::Deny { reason, code }) => PreToolDecision::Deny { reason, code },
         (PreToolDecision::Ask { reason }, _) | (_, PreToolDecision::Ask { reason }) => {
             PreToolDecision::Ask { reason }
         }

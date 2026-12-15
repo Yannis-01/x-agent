@@ -679,6 +679,7 @@ async fn native_tool_before_waterfall_receives_hook_deny_and_ask() {
             result,
             if permission == "deny" {
                 PreToolDecision::Deny {
+                    code: None,
                     reason: reason.clone(),
                 }
             } else {

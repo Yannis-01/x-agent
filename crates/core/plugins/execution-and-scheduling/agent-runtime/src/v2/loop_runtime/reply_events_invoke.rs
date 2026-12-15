@@ -108,6 +108,18 @@ impl<'a> ReplyEventEmitter<'a> {
         &self.message_id
     }
 
+    /// 产出这次回复的提供方与模型标识：写入会话时挂到助手消息上，随转录落盘。
+    ///
+    /// 模型标识优先取回复开始时解析出的模型（含回退），还没有解析结果时退回本次运行选定的模型。
+    pub(super) fn model_identity(&self) -> (&str, &str) {
+        let model_id = if self.announced_model_id.is_empty() {
+            self.model.model_id.as_str()
+        } else {
+            self.announced_model_id.as_str()
+        };
+        (self.model.provider_id.as_str(), model_id)
+    }
+
     /// 处理一个流分片并发布对应的事件；不产生事件的分片在这里被忽略。
     ///
     /// 分片与事件一一对应：`Start` → 回复开始、`BlockStart` → 内容块空状态、
@@ -135,8 +147,7 @@ impl<'a> ReplyEventEmitter<'a> {
                     *block_index,
                     ev::LlmChunkField::ToolInput,
                     &delta.partial_json,
-                )
-                .await;
+                );
             }
             Chunk::BlockCompleted { block_index, block } => {
                 self.block_completed(*block_index, block);

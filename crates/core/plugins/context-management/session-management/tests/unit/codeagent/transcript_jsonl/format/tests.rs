@@ -406,7 +406,7 @@ fn branch_pointer_line_is_a_first_class_record() {
     );
     assert_eq!(
         String::from_utf8(encode_line(&value)).unwrap(),
-        "{\"type\":\"branch\",\"parentRevision\":7,\"parentSessionId\":\"11111111-1111-4111-8111-111111111111\"}\n"
+        "{\"type\":\"branch\",\"format\":2,\"parentRevision\":7,\"parentSessionId\":\"11111111-1111-4111-8111-111111111111\"}\n"
     );
     // 普通条目不是指针；指针缺字段时解析为 None。
     assert_eq!(branch_head(&json!({"type": "user", "uuid": "u1"})), None);
