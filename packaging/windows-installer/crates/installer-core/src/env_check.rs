@@ -15,7 +15,7 @@ use std::time::Duration;
 const DEFAULT_MIN_MEMORY_GB: u64 = 4;
 
 /// Runs the full environment check pipeline:
-/// 1. Built-in checks (`os`, `webview2`, `disk`, `memory`, `gpu_terminal`, `running_process`),
+/// 1. Built-in checks (`os`, `disk`, `memory`, `terminal`, `running_process`),
 ///    filtered by `profile.env_checks.disabled_keys` and configured by `overrides`.
 /// 2. Zero-code declarative checks (`profile.env_checks.custom_checks`).
 /// 3. Plugin-contributed `EnvCheckItem`s (replacing same-key entries in place or appending new ones).
@@ -52,9 +52,6 @@ pub fn run_env_check_pipeline(
     if !disabled.contains("os") {
         push_builtin("os", check_os());
     }
-    if !disabled.contains("webview2") {
-        push_builtin("webview2", check_webview2());
-    }
     if !disabled.contains("disk") {
         let ov = profile.and_then(|p| p.env_checks.overrides.get("disk"));
         let min_bytes = ov
@@ -68,8 +65,8 @@ pub fn run_env_check_pipeline(
         let min_gb = ov.and_then(|o| o.min_gb).unwrap_or(DEFAULT_MIN_MEMORY_GB);
         push_builtin("memory", check_memory(min_gb));
     }
-    if !disabled.contains("gpu_terminal") {
-        push_builtin("gpu_terminal", check_gpu_and_terminal());
+    if !disabled.contains("terminal") {
+        push_builtin("terminal", check_terminal());
     }
     if !disabled.contains("running_process") {
         push_builtin("running_process", check_running_processes());
@@ -489,53 +486,6 @@ fn check_os() -> EnvCheckItem {
     }
 }
 
-fn check_webview2() -> EnvCheckItem {
-    #[cfg(windows)]
-    {
-        if let Some(version) = detect_webview2_version() {
-            let detail_zh = format!("v{version} (Evergreen 通道)");
-            let detail_en = format!("v{version} (Evergreen channel)");
-            EnvCheckItem {
-                key: "webview2".to_string(),
-                label_zh: "WebView2 运行时".to_string(),
-                label_en: "WebView2 Runtime".to_string(),
-                detail_zh,
-                detail_en,
-                badge_zh: "已通过".to_string(),
-                badge_en: "Passed".to_string(),
-                status: EnvCheckStatus::Pass,
-                required: true,
-            }
-        } else {
-            EnvCheckItem {
-                key: "webview2".to_string(),
-                label_zh: "WebView2 运行时".to_string(),
-                label_en: "WebView2 Runtime".to_string(),
-                detail_zh: "未检测到 Microsoft Edge WebView2 Runtime".to_string(),
-                detail_en: "Microsoft Edge WebView2 Runtime not detected".to_string(),
-                badge_zh: "缺失".to_string(),
-                badge_en: "Missing".to_string(),
-                status: EnvCheckStatus::Fail,
-                required: true,
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        EnvCheckItem {
-            key: "webview2".to_string(),
-            label_zh: "WebView2 运行时".to_string(),
-            label_en: "WebView2 Runtime".to_string(),
-            detail_zh: "WebView 已就绪".to_string(),
-            detail_en: "WebView ready".to_string(),
-            badge_zh: "已通过".to_string(),
-            badge_en: "Passed".to_string(),
-            status: EnvCheckStatus::Pass,
-            required: true,
-        }
-    }
-}
-
 fn check_disk(target_install_dir: &Path, is_elevated: bool, required_bytes: u64) -> EnvCheckItem {
     let min_bytes = required_bytes.max(MIN_REQUIRED_BYTES);
     let min_mb = (min_bytes as f64 / (1024.0 * 1024.0)).ceil() as u64;
@@ -610,57 +560,29 @@ fn check_memory(min_gb: u64) -> EnvCheckItem {
     }
 }
 
-fn check_gpu_and_terminal() -> EnvCheckItem {
+fn check_terminal() -> EnvCheckItem {
     let has_wt = find_windows_terminal().is_some();
-    let term_zh = if has_wt {
-        "Windows Terminal 就绪"
-    } else {
-        "经典控制台宿主"
-    };
-    let term_en = if has_wt {
-        "Windows Terminal ready"
-    } else {
-        "Console host"
-    };
-
-    #[cfg(windows)]
-    {
-        if let Some(adapter) = detect_primary_gpu_name() {
-            EnvCheckItem {
-                key: "gpu_terminal".to_string(),
-                label_zh: "显示与终端能力".to_string(),
-                label_en: "Display & terminal".to_string(),
-                detail_zh: format!("Direct3D 12 ({adapter}) · {term_zh}"),
-                detail_en: format!("Direct3D 12 ({adapter}) · {term_en}"),
-                badge_zh: "已通过".to_string(),
-                badge_en: "Passed".to_string(),
-                status: EnvCheckStatus::Pass,
-                required: false,
-            }
-        } else {
-            EnvCheckItem {
-                key: "gpu_terminal".to_string(),
-                label_zh: "显示与终端能力".to_string(),
-                label_en: "Display & terminal".to_string(),
-                detail_zh: format!("软件渲染回退 · {term_zh}"),
-                detail_en: format!("Software fallback · {term_en}"),
-                badge_zh: "可选".to_string(),
-                badge_en: "Optional".to_string(),
-                status: EnvCheckStatus::Warn,
-                required: false,
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
+    if has_wt {
         EnvCheckItem {
-            key: "gpu_terminal".to_string(),
-            label_zh: "显示与终端能力".to_string(),
-            label_en: "Display & terminal".to_string(),
-            detail_zh: term_zh.to_string(),
-            detail_en: term_en.to_string(),
+            key: "terminal".to_string(),
+            label_zh: "终端环境".to_string(),
+            label_en: "Terminal environment".to_string(),
+            detail_zh: "已检测到 Windows Terminal (wt.exe)，可获得最佳 TUI 显示体验".to_string(),
+            detail_en: "Windows Terminal (wt.exe) detected for optimal TUI rendering".to_string(),
             badge_zh: "已通过".to_string(),
             badge_en: "Passed".to_string(),
+            status: EnvCheckStatus::Pass,
+            required: false,
+        }
+    } else {
+        EnvCheckItem {
+            key: "terminal".to_string(),
+            label_zh: "终端环境".to_string(),
+            label_en: "Terminal environment".to_string(),
+            detail_zh: "将使用系统经典控制台宿主（推荐安装 Windows Terminal）".to_string(),
+            detail_en: "Using Windows Console Host (Windows Terminal recommended)".to_string(),
+            badge_zh: "兼容".to_string(),
+            badge_en: "Compatible".to_string(),
             status: EnvCheckStatus::Pass,
             required: false,
         }
@@ -693,8 +615,8 @@ fn check_running_processes() -> EnvCheckItem {
                 key: "running_process".to_string(),
                 label_zh: "运行冲突检查".to_string(),
                 label_en: "Process conflict check".to_string(),
-                detail_zh: format!("检测到运行中的实例：{summary}，覆盖升级前建议先关闭"),
-                detail_en: format!("Running instances detected: {summary}. Close them before upgrading"),
+                detail_zh: format!("检测到运行中的实例：{summary}（安装时将自动关闭目标安装目录内的进程）"),
+                detail_en: format!("Running instances detected: {summary} (instances inside target install folder will be closed automatically)"),
                 badge_zh: "提示".to_string(),
                 badge_en: "Running".to_string(),
                 status: EnvCheckStatus::Warn,
@@ -870,46 +792,6 @@ fn read_physical_memory_bytes() -> Option<(u64, u64)> {
             None
         }
     }
-}
-
-#[cfg(windows)]
-pub fn detect_webview2_version() -> Option<String> {
-    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
-    let wow64 = r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
-    let native = r"SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
-    read_reg_string(HKEY_LOCAL_MACHINE, wow64, "pv")
-        .or_else(|| read_reg_string(HKEY_LOCAL_MACHINE, native, "pv"))
-        .or_else(|| read_reg_string(HKEY_CURRENT_USER, native, "pv"))
-        .filter(|v| !v.is_empty() && v != "0.0.0.0")
-}
-
-#[cfg(windows)]
-fn detect_primary_gpu_name() -> Option<String> {
-    use windows::Win32::Graphics::Gdi::{
-        EnumDisplayDevicesW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE,
-    };
-    unsafe {
-        let mut dev = DISPLAY_DEVICEW::default();
-        dev.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
-        let mut idx = 0u32;
-        while EnumDisplayDevicesW(None, idx, &mut dev, 0).as_bool() {
-            if (dev.StateFlags & DISPLAY_DEVICE_ACTIVE) != 0 {
-                let len = dev
-                    .DeviceString
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(dev.DeviceString.len());
-                let name = String::from_utf16_lossy(&dev.DeviceString[..len])
-                    .trim()
-                    .to_string();
-                if !name.is_empty() {
-                    return Some(name);
-                }
-            }
-            idx += 1;
-        }
-    }
-    None
 }
 
 #[cfg(windows)]

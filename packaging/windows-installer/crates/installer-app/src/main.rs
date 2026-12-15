@@ -44,7 +44,7 @@ struct Cli {
     #[arg(long, hide = true)]
     uninstall_worker: bool,
 
-    /// Also remove local data and cache directory during uninstall
+    /// Also remove user configuration directory during uninstall
     #[arg(long, hide = true)]
     remove_data: bool,
 
@@ -60,7 +60,7 @@ struct Cli {
     #[arg(long)]
     install_dir: Option<PathBuf>,
 
-    /// Override local data & cache directory
+    /// Override user configuration directory
     #[arg(long)]
     data_dir: Option<PathBuf>,
 
@@ -80,8 +80,8 @@ struct Cli {
     #[arg(long)]
     no_shortcut: bool,
 
-    /// Register background daemon auto-start on login
-    #[arg(long)]
+    /// Deprecated no-op flag retained for CLI compatibility
+    #[arg(long, hide = true)]
     auto_start: bool,
 
     /// Do not register Add/Remove Programs entry or copy uninstall.exe (useful for isolated tests)
@@ -290,7 +290,12 @@ fn build_silent_install_options(cli: &Cli, engine: &InstallerEngine) -> InstallO
     let data_dir = cli
         .data_dir
         .clone()
-        .or_else(|| existing.as_ref().map(|r| r.data_dir.clone()))
+        .or_else(|| {
+            existing
+                .as_ref()
+                .map(|r| r.data_dir.clone())
+                .filter(|p| !installer_core::paths::is_legacy_resident_default_dir(p))
+        })
         .unwrap_or(def_data);
 
     let selected_components = match &cli.components {
@@ -331,14 +336,8 @@ fn build_silent_install_options(cli: &Cli, engine: &InstallerEngine) -> InstallO
             .map(|r| r.added_to_path_dir.is_some())
             .unwrap_or(true)
     };
-    let auto_start = if cli.auto_start {
-        true
-    } else {
-        existing
-            .as_ref()
-            .map(|r| r.auto_start_name.is_some())
-            .unwrap_or(false)
-    };
+    let _ = cli.auto_start;
+    let auto_start = false;
 
     InstallOptions {
         install_dir,
@@ -679,6 +678,6 @@ mod tests {
         assert_eq!(opts.selected_components, vec!["sandbox".to_string()]);
         assert!(!opts.desktop_shortcut);
         assert!(opts.add_to_path);
-        assert!(opts.auto_start);
+        assert!(!opts.auto_start);
     }
 }
