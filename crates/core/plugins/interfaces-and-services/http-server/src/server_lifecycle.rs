@@ -8,7 +8,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use cordis_plugin_sdk::{Context, Dispatch, DispatchError, DispatchMode, Event, EventRouting};
-use core_contracts::sse_event::EventAppendInput;
 use core_runtime_services::server_lifecycle::{
     InstanceDisposeRequested, ReloadRequested, ReloadScope, ReloadType,
 };
@@ -27,10 +26,16 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+/// 生命周期处理器对外发布的事件；传输层投影由宿主完成。
+pub struct LifecycleEvent {
+    pub event_type: &'static str,
+    pub payload: serde_json::Value,
+}
+
 pub(crate) struct LifecycleRoutes {
     context: Option<Context>,
     pub(crate) allows_write: Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>,
-    pub(crate) publish: Arc<dyn Fn(EventAppendInput) + Send + Sync>,
+    pub(crate) publish: Arc<dyn Fn(LifecycleEvent) + Send + Sync>,
     reload_lock: tokio::sync::Mutex<()>,
 }
 
@@ -38,7 +43,7 @@ impl LifecycleRoutes {
     pub(crate) fn new(
         context: Option<Context>,
         allows_write: Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>,
-        publish: Arc<dyn Fn(EventAppendInput) + Send + Sync>,
+        publish: Arc<dyn Fn(LifecycleEvent) + Send + Sync>,
     ) -> Self {
         Self {
             context,
@@ -53,7 +58,7 @@ impl LifecycleRoutes {
 pub fn routes<S: Clone + Send + Sync + 'static>(
     context: Option<Context>,
     allows_write: impl Fn(&HeaderMap) -> bool + Send + Sync + 'static,
-    publish: impl Fn(EventAppendInput) + Send + Sync + 'static,
+    publish: impl Fn(LifecycleEvent) + Send + Sync + 'static,
 ) -> agent_plugin_http::HostRoutes<S> {
     agent_plugin_http::HostRoutes::new()
         .route(
@@ -290,11 +295,10 @@ pub(crate) async fn reload(
         if let Some(workspace) = workspace.clone() {
             payload.insert("workspace".into(), serde_json::Value::String(workspace));
         }
-        (state.publish)(EventAppendInput::new(
-            "server.reloaded",
-            None,
-            serde_json::Value::Object(payload),
-        ));
+        (state.publish)(LifecycleEvent {
+            event_type: "server.reloaded",
+            payload: serde_json::Value::Object(payload),
+        });
     }
     (status, Json(ReloadResult { results })).into_response()
 }
@@ -362,11 +366,10 @@ pub(crate) async fn dispose(
             "reason".into(),
             serde_json::Value::String("instance.dispose".into()),
         );
-        (state.publish)(EventAppendInput::new(
-            "server.instance.disposed",
-            None,
-            serde_json::Value::Object(payload),
-        ));
+        (state.publish)(LifecycleEvent {
+            event_type: "server.instance.disposed",
+            payload: serde_json::Value::Object(payload),
+        });
     }
     if !errors.is_empty() {
         tracing::warn!(

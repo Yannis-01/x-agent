@@ -755,9 +755,14 @@ impl LocalService {
                                     )
                                     .is_some()
                                 }),
-                                publish: Arc::new(move |input| {
+                                publish: Arc::new(move |event: codeagent_plugin_http_server::LifecycleEvent| {
                                     use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
                                     if let Ok(bus) = publish_context.get::<SseEventBusService>() {
+                                        let input = core_contracts::sse_event::EventAppendInput::new(
+                                            event.event_type,
+                                            None,
+                                            event.payload,
+                                        );
                                         let _ = bus.call(|service, _| service.append(input));
                                     }
                                 }),

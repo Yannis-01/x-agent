@@ -13,7 +13,6 @@ use axum::{
 use cordis_plugin_sdk::{
     Context, GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service,
 };
-use core_contracts::sse_event::EventAppendInput;
 use core_runtime_services::http_server::{HttpServer, HttpServerService, RegisteredRoute};
 pub use factory::{Activation, Factory};
 use futures_util::future::BoxFuture;
@@ -31,7 +30,7 @@ pub const LIFECYCLE_ROUTES_ID: &str = "codeagent.http.lifecycle-routes";
 pub struct LifecycleRoutesConfig {
     pub context: Option<Context>,
     pub allows_write: Arc<dyn Fn(&axum::http::HeaderMap) -> bool + Send + Sync>,
-    pub publish: Arc<dyn Fn(EventAppendInput) + Send + Sync>,
+    pub publish: Arc<dyn Fn(crate::server_lifecycle::LifecycleEvent) + Send + Sync>,
 }
 
 pub struct LifecycleRoutesPlugin {

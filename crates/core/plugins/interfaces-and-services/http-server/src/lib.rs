@@ -18,4 +18,5 @@ pub use plugin::{
     Activation, Factory, HttpServerPlugin, LIFECYCLE_ROUTES_ID, LifecycleRoutesConfig,
     LifecycleRoutesPlugin,
 };
+pub use server_lifecycle::LifecycleEvent;
 pub use routes::PluginHttpRoutes;
