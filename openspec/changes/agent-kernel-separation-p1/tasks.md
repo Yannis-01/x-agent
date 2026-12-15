@@ -7,12 +7,12 @@
 - [x] 1.3 迁移唯一循环及纯摘要库 — anchor: `agent-core-kernel/src/loop/driver.rs::LoopDriver` ← 原 `agent-kernel/src/loop/driver.rs::LoopDriver`。
 - [x] 1.4 实现宿主授权、持久事件和旧扩展转接 — anchor: `plugin/kernel_adapters` ← 原 `LoopDriver::decide_or_approve`、`publish`、`lifecycle_hook`。
 - [x] 1.5 验证无产品上下文宿主、真实持久恢复及门前/门后故障；保持旧扩展差分行为 — anchor: `tests`，参照 design.md Test Design。
-- [ ] 1.6 更新清单及默认分支契约依赖，提交配套契约 PR 与 !454；不合并 — anchor: `Cargo.toml` / `Cargo.lock`。
+- [x] 1.6 更新清单及默认分支契约依赖，提交配套契约 PR 与 !454；Core 本 PR 不合并 — anchor: `Cargo.toml` / `Cargo.lock`。AgentContracts !119 已由用户完成合并，正式锁定契约主线 ecfe505f。
 - [ ] 1.7 完成最终清理、格式、文档、全目标编译、布局、边界、契约和 CI 内存检查；只有实测通过才记录为通过 — anchor: `bot-gate.toml` / `.ci/ci.yml`。
 
 ## 2. 设计剩余交付项与发布依赖（未交付）
 
-- [ ] 2.1 配套 AgentContracts !119 经评审进入默认分支后，更新 Core Git 锁定；禁止提交本机路径覆盖。
+- [x] 2.1 配套 AgentContracts !119 经评审进入默认分支后，更新 Core Git 锁定；禁止提交本机路径覆盖。正式 `cargo metadata --locked --offline` 与 `cargo check --workspace --all-targets --locked --offline` 均通过。
 - [ ] 2.2 完整目标 v1：ConversationId 与输入块接纳、RunIntent、强类型字符串计数器、Active/Waiting 原因及 AuthorizationEnvelope；需要显式兼容迁移，当前保持旧序列化。
 - [x] 2.3a 门前令牌无法重建时提交 PreparationDeferred 并挂起，后续恢复不伪造 Failed 或门后 Unknown。
 - [x] 2.3b 公开审批查询及答复逐次核验当前认证主体；宿主恢复核验当前可信主体与持久绑定一致。
@@ -24,5 +24,7 @@
 - [ ] 2.7 完整旧标识、审批与许可版本迁移；未消费旧许可重新确认，Unknown 持续对账，兼容读取及保留策略经切流/回退验证后退役。
 
 2026-12-15 验证：受影响五插件全目标测试 854 项通过、0 失败、1 个辅助用例忽略；Bootstrap 内核范围最终回归 48 项通过；宿主适配、Facade、Coordination 最终集成回归合计 39 项通过；此前生产 E2E 14 项通过，原生嵌入与插件装配共享夹具 11 项通过。新接纳测试覆盖同键异输入/绑定冲突及重复恢复不重复派发；恢复测试覆盖跨主体拒绝且快照不变。最终全仓全目标 locked 编译通过；全仓文档生成成功，受影响八包开启 missing-docs 后无失效链接，三个新库无文档诊断。相对 master 的 219 个 Rust 文件逐文件格式检查通过。实际插件边界、测试布局和 SSOT 布局通过；边界检查器自身 93 项通过；BotMetric 比较无新增问题。均使用忽略的本地契约覆盖，不能据此宣称正式 CI 通过。配套契约 PR !119，提交 3b269e7。
+
+2026-12-15 正式依赖修复：!119 已进入契约默认分支，Core 的 20 个契约包统一锁定 ecfe505f，Cordis 提交保持不变。未使用本地覆盖的 locked 依赖解析、全仓全目标编译及五插件全目标测试通过（854 通过、0 失败、1 个辅助用例忽略）；相对当前 master@d1c1abd 的 227 个 Rust 文件逐文件格式检查通过。正式构建的 OpenAPI 程序已成功导出 v1、v2 和内部类型，并验证 Rust SDK 生成；布局、插件边界、Schema/Proto 检查及 OpenSpec 严格校验通过。全仓文档、宿主集成及 Linux CI 仍需完成最终验收，不以本机结果代替 Linux PSS。
 
 清理审查：删除本轮已失效的 extract_kernel.py、refactor_driver.py、fix_presenter_access.py 及误抓的登录页 ci-2287-console.log。联调配置、锁文件备份、测试证据及基线导出用于尚未关闭的正式依赖和 Linux CI 验收，继续保留在忽略目录；旧增量缓存已迁移保留，未删除用户原始工作区成果。
