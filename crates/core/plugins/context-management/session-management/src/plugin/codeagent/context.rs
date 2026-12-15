@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
+use agent_runtime_contracts::execution_and_scheduling::Phase;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
     EventEnvelope, LoopStageEvent,
 };
@@ -33,7 +34,7 @@ use core_runtime_services::http_server::HttpServerService;
 use model_access_contracts::LlmRuntimeService;
 use model_selection_contracts::services::ModelSelector;
 
-use crate::codeagent::context::{Context, MessageAdapters};
+use crate::codeagent::context::{Context, MessageAdapters, ToolPhaseTracker};
 
 /// 日志 target。
 const LOG_TARGET: &str = "codeagent_context";
@@ -95,14 +96,17 @@ impl Plugin for ContextPlugin {
         // 消息适配器登记表由本插件创建：一份交给 Context 在转换后求值，一份随服务发布给
         // 其他插件（例如 compact-range）登记改写函数。
         let message_adapters = Arc::new(MessageAdapters::default());
+        let tool_phase = Arc::new(ToolPhaseTracker::default());
         let api = Arc::new(Context::new(
             Arc::clone(&session),
             prompt,
             run,
             Arc::clone(&message_adapters),
+            Arc::clone(&tool_phase),
         ));
         register_recovery(&context, &api)?;
         register_usage(&context, &api)?;
+        register_tool_phase(&context, &api)?;
         register_session_usage(&context, &session)?;
         let service = Arc::new(ContextService {
             api: Box::new((*api).clone()),
@@ -176,6 +180,41 @@ fn register_usage(context: &PluginRunContext, api: &Arc<Context>) -> Result<(), 
             }
         }
     })
+    .options(ListenerOptions::global()))?;
+    Ok(())
+}
+
+/// 订阅轮次阶段，维护每个会话当前正在执行的工具调用标识。
+///
+/// `Before(ToolExecution)` 登记本轮回复里的调用；`After(ToolExecution)` 与运行/轮次收尾
+/// 清除登记。上下文组装据此把在途调用从请求里移除，而不是补成“结果丢失”。
+fn register_tool_phase(
+    context: &PluginRunContext,
+    api: &Arc<Context>,
+) -> Result<(), ResourceError> {
+    let api = Arc::clone(api);
+    context.on(Listener::<LoopStageEvent>::observer(
+        move |_, envelope: EventEnvelope<LoopStageNotification>| {
+            let payload = envelope.properties;
+            match payload.stage {
+                LoopStage::Before(Phase::ToolExecution) => {
+                    api.begin_tool_execution(&payload.session_id);
+                }
+                LoopStage::After {
+                    phase: Phase::ToolExecution,
+                    ..
+                }
+                | LoopStage::LoopStart
+                | LoopStage::TurnStart
+                | LoopStage::TurnEnd
+                | LoopStage::LoopEnd { .. } => {
+                    api.end_tool_execution(&payload.session_id);
+                }
+                _ => {}
+            }
+            async { Ok(()) }
+        },
+    )
     .options(ListenerOptions::global()))?;
     Ok(())
 }
