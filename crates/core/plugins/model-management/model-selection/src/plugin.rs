@@ -200,7 +200,6 @@ impl Plugin for ModelSelectionPlugin {
         context
             .provide(selector.clone())
             .map_err(io::Error::other)?;
-        let mut transcript_selector = None;
         if let Some(store) = &config.transcript_models {
             context
                 .provide(Arc::new(store.clone()))
@@ -214,10 +213,7 @@ impl Plugin for ModelSelectionPlugin {
             context
                 .provide(Arc::new(TranscriptModelWriter(transcript)))
                 .map_err(io::Error::other)?;
-            context
-                .provide(selector.clone())
-                .map_err(io::Error::other)?;
-            transcript_selector = Some(selector);
+            context.provide(selector).map_err(io::Error::other)?;
         }
         if let Ok(server) = context.service_snapshot::<HttpServerService>() {
             let registrar = server.registrar_for(&context).map_err(io::Error::other)?;
@@ -226,7 +222,6 @@ impl Plugin for ModelSelectionPlugin {
                 &registrar,
                 Arc::new(HttpState {
                     selector: selector.clone(),
-                    transcript: transcript_selector,
                     catalog: config.catalog.clone(),
                     context: context.context().clone().root(),
                     catalog_reader: config.catalog_reader.clone(),
@@ -356,7 +351,8 @@ impl TranscriptModelSelect for Selection {
                     .and_then(|resolve| resolve(routes.as_ref(), model))
                     .ok_or(ModelSelectionError::ModelUnavailable)?,
                 SessionModelRequest::RestoreDefault => {
-                    self.resolve_initial_model(routes, false).await?
+                    let model = self.resolve_initial_model(routes.clone(), false).await?;
+                    self.resolve_reference(routes.as_ref(), &model)?
                 }
             };
             let name = self.model_name(&model).map_err(transcript_error)?;

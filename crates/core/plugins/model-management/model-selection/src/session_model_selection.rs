@@ -175,7 +175,7 @@ impl TranscriptModelSession<'_> {
                 if active_only {
                     service.api.set_session_meta(params).await
                 } else {
-                    // PUT 也可作用于重启后还没有打开的历史会话。
+                    // 切模也可作用于重启后还没有打开的历史会话。
                     service.api.set_session_meta_detached(params).await
                 }
             })
