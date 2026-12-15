@@ -1,4 +1,4 @@
-//! Real plugin-route coverage for the model catalog, session selection and default model.
+//! Real plugin-route coverage for the model catalog and default model.
 
 use axum::{
     Router,
@@ -37,8 +37,6 @@ use std::{
 };
 use support::Preferences;
 use tower::ServiceExt;
-
-const OWNER: &str = "local-user";
 
 struct TestCatalog {
     default: ModelRef,
@@ -293,12 +291,6 @@ async fn body_json(response: Response) -> Value {
     serde_json::from_slice(&bytes).expect("body is JSON")
 }
 
-fn device(owner: &str) -> RequestPrincipal {
-    RequestPrincipal::Device {
-        owner_id: owner.into(),
-    }
-}
-
 #[tokio::test]
 async fn catalog_routes_require_an_authenticated_identity() {
     let fixture = start(true).await;
@@ -388,44 +380,24 @@ async fn v2_catalog_projects_declarations_and_merges_contributions() {
 }
 
 #[tokio::test]
-async fn session_selection_requires_a_trusted_local_caller() {
+async fn model_plugin_no_longer_serves_session_routes() {
     let fixture = start(true).await;
-
-    let (status, created, _) = request(
-        &fixture.router,
-        Method::GET,
-        "/api/v1/sessions/session/model",
-        Some(device(OWNER)),
-        false,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{created}");
-    let (status, selected, _) = request(
-        &fixture.router,
-        Method::PUT,
-        "/api/v1/sessions/session/model",
-        Some(device(OWNER)),
-        false,
-        Some(json!({
-            "selection": {
-                "kind": "fixed",
-                "model": {"provider_id": "second", "model_id": "model-b"}
-            }
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{selected}");
-    let (status, denied, _) = request(
-        &fixture.router,
-        Method::GET,
-        "/api/v1/sessions/session/model",
-        Some(device("other-owner")),
-        false,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{denied}");
+    let legacy = "/api/v1/sessions/session/model";
+    assert!(
+        codeagent_plugin_model_selection::HTTP_ROUTES
+            .iter()
+            .all(|route| !route.path.starts_with("/api/v1/sessions/"))
+    );
+    for method in [Method::GET, Method::PUT] {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(legacy)
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(RequestPrincipal::Launcher);
+        let response = fixture.router.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
 }
 
 #[tokio::test]

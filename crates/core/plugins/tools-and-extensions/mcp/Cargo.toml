@@ -11,6 +11,9 @@ logical_plugins = ["mcp"]
 
 [dependencies]
 agent-plugin-http = { path = "../../../../common/plugin-http" }
+# The inline MCP servers of an agent definition arrive through the runtime's
+# `agent.loop_start` notification.
+agent-runtime-contracts = { workspace = true }
 axum = "0.8"
 codeagent-plugin-tool-runtime = { path = "../tool-runtime" }
 configuration-and-feature-flags-contracts = { workspace = true }
@@ -26,6 +29,8 @@ rmcp = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 subprocess-contracts = { workspace = true }
+# The source of an agent definition decides whether its inline servers may be registered.
+subagent-management-contracts = { workspace = true }
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "process", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -33,11 +38,13 @@ tool-execution-contracts = { workspace = true }
 tracing = "0.1"
 
 [dev-dependencies]
+agent-runtime-contracts = { workspace = true }
 codeagent-plugin-configuration-and-feature-flags = { path = "../../infrastructure/configuration-and-feature-flags" }
 codeagent-plugin-http-server = { path = "../../interfaces-and-services/http-server" }
 codeagent-plugin-observability-service = { path = "../../observability/observability-service" }
 codeagent-plugin-plugin-framework = { path = "../../infrastructure/plugin-framework" }
 codeagent-plugin-sdk-integration = { path = "../../interfaces-and-services/sdk-integration" }
+codeagent-plugin-subagent-management = { path = "../subagent-management" }
 core-contracts = { workspace = true }
 observability-service-contracts = { workspace = true }
 tempfile = "3"

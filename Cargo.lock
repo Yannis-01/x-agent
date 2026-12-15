@@ -1495,6 +1495,7 @@ dependencies = [
 name = "codeagent-plugin-extension-context"
 version = "0.1.0"
 dependencies = [
+ "agent-runtime-contracts",
  "codeagent-extension-assets",
  "codeagent-plugin-command-management",
  "codeagent-plugin-session-management",
@@ -1722,12 +1723,14 @@ name = "codeagent-plugin-mcp"
 version = "0.1.0"
 dependencies = [
  "agent-plugin-http",
+ "agent-runtime-contracts",
  "axum",
  "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-http-server",
  "codeagent-plugin-observability-service",
  "codeagent-plugin-plugin-framework",
  "codeagent-plugin-sdk-integration",
+ "codeagent-plugin-subagent-management",
  "codeagent-plugin-tool-runtime",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
@@ -1742,6 +1745,7 @@ dependencies = [
  "rmcp",
  "serde",
  "serde_json",
+ "subagent-management-contracts",
  "subprocess-contracts",
  "tempfile",
  "thiserror",
@@ -3221,6 +3225,7 @@ dependencies = [
  "linkme",
  "matchit",
  "model-providers-contracts",
+ "model-selection-contracts",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -5202,7 +5207,10 @@ dependencies = [
  "agent-runtime-contracts",
  "cordis-rs",
  "core-contracts",
+ "core-wire",
  "model-access-contracts",
+ "schemars 1.2.3",
+ "serde",
 ]
 
 [[package]]
@@ -6832,6 +6840,8 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 name = "skill-command-contracts"
 version = "0.1.0"
 dependencies = [
+ "agent-coordination-contracts",
+ "agent-runtime-contracts",
  "codeagent-extension-assets",
  "cordis-plugin-sdk",
  "cordis-rs",

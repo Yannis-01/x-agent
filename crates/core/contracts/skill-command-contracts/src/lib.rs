@@ -33,10 +33,13 @@ pub mod frontmatter_hooks;
 /// 技能和命令正文里的内联命令：找出命令、执行并替换为输出。
 pub mod inline_shell;
 
+/// `context: fork`：把正文交给子代理执行，并把结果送回会话。
+pub mod subtask;
 /// 技能和命令执行期间对模型的工具限制，对应文件头的 `disallowed-tools`。
 pub mod tool_policy;
 
 pub use command_hooks::*;
 pub use frontmatter_hooks::*;
 pub use inline_shell::*;
+pub use subtask::*;
 pub use tool_policy::*;

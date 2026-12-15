@@ -1426,6 +1426,63 @@ async fn session_update_is_served_on_both_versions() {
     );
 }
 
+#[tokio::test]
+async fn model_update_restricts_access_before_resolving_the_selector() {
+    use axum::http::Method;
+    use core_runtime_services::http_server::NativeResidentClient;
+
+    let host = start().await;
+    host.mount().await;
+    let path = format!("/api/v2/session/{TITLE_SESSION}");
+    let restore = r#"{"model":null}"#;
+    let device = || RequestPrincipal::Device {
+        owner_id: "owner".into(),
+    };
+    // 测试宿主不提供选择服务。只有通过身份校验才应到达服务查询并返回 503。
+    for (principal, native, status) in [
+        (None, false, StatusCode::UNAUTHORIZED),
+        (Some(device()), false, StatusCode::NOT_FOUND),
+        (Some(device()), true, StatusCode::SERVICE_UNAVAILABLE),
+        (
+            Some(RequestPrincipal::Launcher),
+            false,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        let mut req = Request::builder()
+            .method(Method::PATCH)
+            .uri(&path)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(restore))
+            .unwrap();
+        if let Some(principal) = principal {
+            req.extensions_mut().insert(principal);
+        }
+        if native {
+            req.extensions_mut().insert(NativeResidentClient);
+        }
+        let response = host.router.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), status);
+    }
+    let v1 = format!("/api/v1/session/{TITLE_SESSION}");
+    assert_eq!(
+        host.send(Method::PATCH, &v1, restore).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    for body in [
+        r#"{"model":null,"tag":"mixed"}"#,
+        r#"{"model":{"providerID":"provider"}}"#,
+        r#"{"model":{"id":"model"}}"#,
+        r#"{"unknown":true}"#,
+    ] {
+        assert_eq!(
+            host.send(Method::PATCH, &path, body).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{body}"
+        );
+    }
+}
+
 /// 改名走 `PATCH /session/{sessionID}` 的 `title` 字段（core-wire 的 `SessionUpdateRequest`），
 /// 响应里的标题是写入后的实际值。
 #[tokio::test]
