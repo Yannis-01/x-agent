@@ -7,14 +7,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const MIN_REQUIRED_BYTES: u64 = 512 * 1024 * 1024;
 static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Resolves the default user configuration directory (e.g. `%USERPROFILE%\.cac`).
-pub fn default_config_dir(branding: &ProductBranding) -> PathBuf {
-    let home = std::env::var_os("USERPROFILE")
+/// Resolves the current user's home directory (`%USERPROFILE%` -> `%HOME%` -> `C:\Users\Public`).
+fn user_home_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"));
-    home.join(&branding.default_data_subpath)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"))
+}
+
+/// Resolves the default user configuration directory (e.g. `%USERPROFILE%\.cac`).
+pub fn default_config_dir(branding: &ProductBranding) -> PathBuf {
+    user_home_dir().join(&branding.default_data_subpath)
 }
 
 fn normalize_compare_path(path: &Path) -> String {
@@ -46,15 +50,58 @@ pub fn is_legacy_resident_default_dir(path: &Path) -> bool {
         .any(|cand| normalize_compare_path(cand) == norm)
 }
 
+/// Returns `true` when `D:\` exists as a fixed local drive and is writable by the current user.
+fn is_usable_d_drive(subpath: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+
+        const DRIVE_FIXED: u32 = 3;
+        let root = Path::new(r"D:\");
+        let wide: Vec<u16> = root
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let drive_type = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
+        if drive_type != DRIVE_FIXED || !root.is_dir() {
+            return false;
+        }
+        let target = root.join(subpath);
+        let probe_anchor = if target.is_dir() { &target } else { root };
+        probe_dir_writable(probe_anchor)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = subpath;
+        false
+    }
+}
+
+/// Resolves the default per-user install directory: `D:\<subpath>` when a writable local `D:\`
+/// drive is available, otherwise `<USERPROFILE>\<subpath>`.
+pub fn default_user_install_dir_with_d_drive_check<F>(
+    branding: &ProductBranding,
+    d_drive_available: F,
+) -> PathBuf
+where
+    F: FnOnce() -> bool,
+{
+    if d_drive_available() {
+        PathBuf::from(r"D:\").join(&branding.default_user_install_subpath)
+    } else {
+        user_home_dir().join(&branding.default_user_install_subpath)
+    }
+}
+
 /// Resolves default install and user configuration directories for the chosen scope.
 pub fn default_paths(scope: InstallScope, branding: &ProductBranding) -> (PathBuf, PathBuf) {
     let install_dir = match scope {
-        InstallScope::CurrentUser => {
-            let local_app = std::env::var_os("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public\AppData\Local"));
-            local_app.join(&branding.default_user_install_subpath)
-        }
+        InstallScope::CurrentUser => default_user_install_dir_with_d_drive_check(branding, || {
+            is_usable_d_drive(&branding.default_user_install_subpath)
+        }),
         InstallScope::AllUsers => {
             let program_files = std::env::var_os("ProgramFiles")
                 .map(PathBuf::from)
@@ -175,6 +222,24 @@ fn validate_windows_path_chars(raw: &str) -> Option<char> {
         }
     }
     None
+}
+
+/// Validates a candidate configuration directory (`data_dir`) for non-empty absolute path and legal characters.
+pub fn validate_config_dir(path: &Path) -> std::result::Result<(), (String, String)> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() || !path.is_absolute() {
+        return Err((
+            "请输入有效的绝对配置路径".to_string(),
+            "Please provide a valid absolute configuration path".to_string(),
+        ));
+    }
+    if let Some(bad) = validate_windows_path_chars(&raw) {
+        return Err((
+            format!("配置路径包含非法字符：{bad}"),
+            format!("Configuration path contains invalid character: {bad}"),
+        ));
+    }
+    Ok(())
 }
 
 fn is_protected_system_path(path: &Path) -> bool {

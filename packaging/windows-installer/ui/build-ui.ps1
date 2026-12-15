@@ -3,12 +3,6 @@ $ErrorActionPreference = "Stop"
 $uiRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Push-Location $uiRoot
 try {
-    if (-not (Test-Path "node_modules\tailwindcss")) {
-        Write-Host "Installing local Tailwind CSS devDependencies..."
-        npm install --no-audit --no-fund
-        if ($LASTEXITCODE -ne 0) { throw "npm install failed" }
-    }
-
     $dist = Join-Path $uiRoot "dist"
     if (Test-Path $dist) {
         Remove-Item -Recurse -Force $dist
@@ -16,9 +10,18 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $dist "styles") | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $dist "assets") | Out-Null
 
-    Write-Host "Compiling Tailwind CSS..."
-    npx tailwindcss -i "src\input.css" -o "dist\styles\app.css" --minify
-    if ($LASTEXITCODE -ne 0) { throw "tailwindcss build failed" }
+    $hasTailwind = Test-Path "node_modules\tailwindcss"
+    $npxCmd = Get-Command npx -ErrorAction SilentlyContinue
+    if ($hasTailwind -and $npxCmd) {
+        Write-Host "Compiling Tailwind CSS..."
+        npx tailwindcss -i "src\input.css" -o "dist\styles\app.css" --minify
+        if ($LASTEXITCODE -ne 0) { throw "tailwindcss build failed" }
+    } elseif (Test-Path "src\styles\app.css") {
+        Write-Host "Using checked-in precompiled CSS fallback (ui/src/styles/app.css)"
+        Copy-Item "src\styles\app.css" (Join-Path $dist "styles\app.css") -Force
+    } else {
+        throw "Neither Tailwind CSS (`ui\node_modules\tailwindcss` + `npx`) nor precompiled `src\styles\app.css` is available."
+    }
 
     Copy-Item "src\index.html" (Join-Path $dist "index.html") -Force
     Copy-Item "src\bridge.js" (Join-Path $dist "bridge.js") -Force

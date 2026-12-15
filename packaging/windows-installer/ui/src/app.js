@@ -5,9 +5,9 @@
   const STEPS_META = [
     { id: 1, title: "简介与欢迎" },
     { id: 2, title: "环境检测" },
-    { id: 3, title: "安装位置" },
-    { id: 4, title: "组件选择" },
-    { id: 5, title: "安装选项" },
+    { id: 3, title: "安装选项" },
+    { id: 4, title: "安装位置" },
+    { id: 5, title: "组件选择" },
     { id: 6, title: "安装进度" },
     { id: 7, title: "安装完成" },
   ];
@@ -44,7 +44,6 @@
     options: {
       desktopShortcut: true,
       addToPath: true,
-      autoStart: false,
     },
     installing: false,
     installProgress: 0,
@@ -91,6 +90,36 @@
 
   function getComponents() {
     return state.bootstrap?.components || [];
+  }
+
+  function hasOptionalComponents() {
+    return getComponents().length > 1;
+  }
+
+  function getActiveSteps() {
+    return hasOptionalComponents()
+      ? STEPS_META
+      : STEPS_META.filter((item) => item.id !== 5);
+  }
+
+  function getAdjacentStepId(currentId, delta) {
+    const active = getActiveSteps();
+    const idx = active.findIndex((item) => item.id === currentId);
+    if (idx < 0) return currentId;
+    const target = active[idx + delta];
+    return target ? target.id : currentId;
+  }
+
+  function validateConfigDir(raw) {
+    const val = String(raw || "").trim();
+    if (!val || !/^(?:[A-Za-z]:[\\/]|\\\\)/.test(val)) {
+      return "请输入有效的绝对配置路径";
+    }
+    const rest = /^[A-Za-z]:/.test(val) ? val.slice(2) : val;
+    if (/[<>"|?*:]/.test(rest)) {
+      return "配置路径包含非法字符";
+    }
+    return "";
   }
 
   function calcTotalSizeMB() {
@@ -184,8 +213,9 @@
     const list = document.getElementById("sidebarSteps");
     if (!list) return;
     const isUninstall = state.mode === "uninstall";
-    const stepsMeta = isUninstall ? UNINSTALL_STEPS_META : STEPS_META;
-    list.innerHTML = stepsMeta.map((item) => {
+    const stepsMeta = isUninstall ? UNINSTALL_STEPS_META : getActiveSteps();
+    list.innerHTML = stepsMeta.map((item, idx) => {
+      const displayNum = idx + 1;
       const isCurrent = state.step === item.id;
       const isCompleted = state.step > item.id;
       const disabled = isUninstall
@@ -196,7 +226,7 @@
         return `
           <li>
             <button type="button" ${disabled ? "disabled" : ""} data-action="go-step" data-step="${item.id}" class="w-full flex items-center gap-3 px-3 py-2 rounded-lg bg-skywash text-azuretext font-semibold text-left transition-colors">
-              <span class="badge-circle w-5 h-5 rounded-full bg-azure text-white text-[11px] font-semibold pointer-events-none">${item.id}</span>
+              <span class="badge-circle w-5 h-5 rounded-full bg-azure text-white text-[11px] font-semibold pointer-events-none">${displayNum}</span>
               <span class="whitespace-nowrap pointer-events-none">${t(item.title)}</span>
             </button>
           </li>`;
@@ -217,7 +247,7 @@
       return `
         <li>
           <button type="button" ${disabled ? "disabled" : ""} data-action="go-step" data-step="${item.id}" class="w-full flex items-center gap-3 px-3 py-2 rounded-lg text-slate-400 dark:text-slate-500 font-normal hover:bg-white/80 dark:hover:bg-white/5 hover:text-slate-600 dark:hover:text-slate-300 transition-colors text-left disabled:opacity-50 disabled:cursor-not-allowed">
-            <span class="badge-circle w-5 h-5 rounded-full bg-slate-100 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700/80 text-slate-400 dark:text-slate-500 text-[11px] pointer-events-none">${item.id}</span>
+            <span class="badge-circle w-5 h-5 rounded-full bg-slate-100 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700/80 text-slate-400 dark:text-slate-500 text-[11px] pointer-events-none">${displayNum}</span>
             <span class="whitespace-nowrap pointer-events-none">${t(item.title)}</span>
           </button>
         </li>`;
@@ -408,7 +438,7 @@
       const b = state.bootstrap?.branding;
       const envSubtitle = b?.env_check_subtitle_zh
         ? pickText(b.env_check_subtitle_zh, b.env_check_subtitle_en)
-        : t("自动核验操作系统、WebView2 运行时、磁盘可用空间与硬件加速。");
+        : t("自动核验操作系统、磁盘可用空间、系统内存、终端环境与运行进程状态。");
       const items = state.envItems;
       const passedCount = items.filter((i) => i.status === "pass").length;
       const failedRequired = hasRequiredEnvFailure();
@@ -485,125 +515,6 @@
     }
 
     if (state.step === 3) {
-      const disk = state.diskInfo || { drive: "C:", free_gb: 0, valid: true };
-      const freeGB = Number(disk.free_gb || 0);
-      const usagePercent = freeGB > 0 ? Math.max(4, Math.min(100, (Number(totalMB) / (freeGB * 1024)) * 100 * 18)).toFixed(2) : "100";
-      const diskStatusLabel = disk.valid ? t("空间充裕") : escapeHtml(pickText(disk.error_zh, disk.error_en) || t("空间不足"));
-      const diskStatusClass = disk.valid ? "text-successtext" : "text-red-600 dark:text-red-400";
-      const prevBanner = state.previousInstall
-        ? `<div class="mt-3 px-3.5 py-2 rounded-lg bg-skywash text-azuretext border border-azure/20 text-[12px] font-medium flex items-center gap-2">
-             <span class="w-1.5 h-1.5 rounded-full bg-azure shrink-0"></span>
-             <span>${t("已检测到本机已安装 v{version}，已自动恢复上次的目录、组件与选项配置。", { version: escapeHtml(state.previousInstall.version) })}</span>
-           </div>`
-        : "";
-
-      return `
-        <div class="${enterClass} flex flex-col h-full justify-between">
-          <div>
-            <div class="pb-4 border-b border-hairline">
-              <h2 class="text-[22px] font-bold tracking-tight text-ink">${t("安装位置")}</h2>
-              <p class="text-[13px] text-muted mt-1">${t("确认或修改安装目录与配置目录。")}</p>
-            </div>
-
-            ${prevBanner}
-
-            <div class="divide-y divide-hairline">
-              <div class="py-5">
-                <div class="flex items-center justify-between mb-2">
-                  <label class="text-[13.5px] font-semibold text-ink">${t("安装目录")}</label>
-                  <span class="text-[12px] text-subtle">${t("主程序与扩展二进制文件")}</span>
-                </div>
-                <div class="flex items-center gap-2.5">
-                  <input id="installDirInput" type="text" value="${escapeHtml(state.installDir)}" data-change="install-dir-input" class="flex-1 h-[40px] px-3.5 rounded-lg bg-surface border border-hairline text-[12.5px] text-ink font-mono focus:outline-none focus:border-azure" />
-                  <button type="button" data-action="browse-install-dir" class="btn-secondary-ca h-[40px] px-4 rounded-lg text-[13px] font-medium">${t("更改")}</button>
-                </div>
-              </div>
-
-              <div class="py-5">
-                <div class="flex items-center justify-between mb-2">
-                  <label class="text-[13.5px] font-semibold text-ink">${t("配置目录")}</label>
-                  <span class="text-[12px] text-subtle">${t("默认位于用户目录 .cac（settings.json、MCP 与技能）")}</span>
-                </div>
-                <div class="flex items-center gap-2.5">
-                  <input id="dataDirInput" type="text" value="${escapeHtml(state.dataDir)}" data-change="data-dir-input" class="flex-1 h-[40px] px-3.5 rounded-lg bg-surface border border-hairline text-[12.5px] text-ink font-mono focus:outline-none focus:border-azure" />
-                  <button type="button" data-action="browse-data-dir" class="btn-secondary-ca h-[40px] px-4 rounded-lg text-[13px] font-medium">${t("更改")}</button>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div class="pt-4 border-t border-hairline">
-            <div class="flex items-center justify-between text-[12.5px] mb-2 tabular-nums">
-              <div class="flex items-center gap-4">
-                <span class="text-muted">${t("磁盘 {drive} 剩余 {space}", { drive: `<strong id="diskDriveLabel" class="text-ink font-semibold">${escapeHtml(disk.drive)}</strong>`, space: `<strong id="diskFreeLabel" class="text-ink font-semibold">${freeGB.toFixed(1)} GB</strong>` })}</span>
-                <span class="text-slate-300">|</span>
-                <span class="text-muted">${t("预计占用 {size}", { size: `<strong class="text-azuretext font-semibold">${totalMB} MB</strong>` })}</span>
-              </div>
-              <span id="diskStatusLabel" class="text-[12px] ${diskStatusClass} font-medium">${diskStatusLabel}</span>
-            </div>
-            <div class="w-full h-1.5 rounded-full bg-surface overflow-hidden">
-              <div id="diskUsageBar" class="h-full rounded-full ${disk.valid ? "bg-azure" : "bg-red-500"}" style="width: ${usagePercent}%"></div>
-            </div>
-          </div>
-        </div>`;
-    }
-
-    if (state.step === 4) {
-      const comps = getComponents();
-      const rows = comps.map((comp) => {
-        const checked = comp.required || Boolean(state.selectedComponents[comp.id]);
-        const name = pickText(comp.name_zh, comp.name_en);
-        const desc = pickText(comp.desc_zh, comp.desc_en);
-        const sizeStr = comp.required
-          ? `${Number(comp.size_mb).toFixed(1)} MB`
-          : `+${Number(comp.size_mb).toFixed(1)} MB`;
-        const sizeCls = comp.required ? "text-ink" : checked ? "text-azuretext" : "text-subtle";
-
-        return `
-          <div class="py-3 flex items-center justify-between gap-4">
-            <div class="flex items-start gap-3 min-w-0">
-              <label class="inline-flex items-center ${comp.required ? "cursor-not-allowed" : "cursor-pointer"} mt-[2px]">
-                ${renderShadcnCheckbox({
-                  checked,
-                  disabled: comp.required,
-                  changeAction: comp.required ? "" : "toggle-component",
-                  dataAttrs: `data-component="${escapeHtml(comp.id)}"`,
-                })}
-              </label>
-              <div class="min-w-0">
-                <div class="flex items-center gap-2 leading-[20px]">
-                  <span class="text-[13.5px] font-semibold text-ink">${escapeHtml(name)}</span>
-                  ${comp.required ? `<span class="px-2 py-0.5 rounded-full bg-skywash text-azuretext text-[11px] leading-none font-medium">${t("随程序安装")}</span>` : ""}
-                </div>
-                <div class="text-[12px] text-muted mt-0.5 truncate">${escapeHtml(desc)}</div>
-              </div>
-            </div>
-            <span class="text-[12px] font-medium tabular-nums shrink-0 ${sizeCls}">${sizeStr}</span>
-          </div>`;
-      }).join("");
-
-      return `
-        <div class="${enterClass} flex flex-col h-full justify-between">
-          <div>
-            <div class="flex items-end justify-between pb-3.5 border-b border-hairline">
-              <div>
-                <h2 class="text-[22px] font-bold tracking-tight text-ink">${t("组件选择")}</h2>
-                <p class="text-[13px] text-muted mt-1">${t("必选基础组件随程序安装，其余模块可按需选择。")}</p>
-              </div>
-              <div class="text-right tabular-nums shrink-0">
-                <div class="text-[11.5px] text-subtle">${t("预计总占用")}</div>
-                <div class="text-[16px] font-bold text-azuretext">${totalMB} MB</div>
-              </div>
-            </div>
-
-            <div class="divide-y divide-hairline border-b border-hairline max-h-[340px] overflow-y-auto components-scroll">
-              ${rows}
-            </div>
-          </div>
-        </div>`;
-    }
-
-    if (state.step === 5) {
       const isUser = state.installScope === "current_user";
       const isAll = state.installScope === "all_users";
       return `
@@ -611,7 +522,7 @@
           <div>
             <div class="pb-4 border-b border-hairline">
               <h2 class="text-[22px] font-bold tracking-tight text-ink">${t("安装选项")}</h2>
-              <p class="text-[13px] text-muted mt-1">${t("设置用户安装范围与系统集成方式，确认后开始安装。")}</p>
+              <p class="text-[13px] text-muted mt-1">${t("设置安装范围与系统集成方式，下一步将确认安装位置。")}</p>
             </div>
 
             <div class="py-4 border-b border-hairline">
@@ -668,19 +579,127 @@
                   <div class="text-[12px] text-subtle mt-0.5">${t("支持在任意终端直接调用 CLI 命令")}</div>
                 </div>
               </label>
+            </div>
+          </div>
+        </div>`;
+    }
 
-              <label class="py-3 flex items-start gap-3 cursor-pointer">
-                ${renderShadcnCheckbox({
-                  checked: state.options.autoStart,
-                  changeAction: "toggle-option",
-                  dataAttrs: 'data-option="autoStart"',
-                  extraClass: "mt-[2px]",
-                })}
-                <div>
-                  <div class="text-[13.5px] leading-[20px] font-medium text-ink">${t("后台进程开机自启")}</div>
-                  <div class="text-[12px] text-subtle mt-0.5">${t("开机静默预热本地索引服务，降低首次启动延迟")}</div>
+    if (state.step === 4) {
+      const disk = state.diskInfo || { drive: "C:", free_gb: 0, valid: true };
+      const freeGB = Number(disk.free_gb || 0);
+      const usagePercent = freeGB > 0 ? Math.max(2, Math.min(100, (Number(totalMB) / (freeGB * 1024)) * 100)).toFixed(2) : "100";
+      const diskStatusLabel = disk.valid ? t("空间充裕") : escapeHtml(pickText(disk.error_zh, disk.error_en) || t("空间不足"));
+      const diskStatusClass = disk.valid ? "text-successtext" : "text-red-600 dark:text-red-400";
+      const configDirErr = validateConfigDir(state.dataDir);
+      const prevBanner = state.previousInstall
+        ? `<div class="mt-3 px-3.5 py-2 rounded-lg bg-skywash text-azuretext border border-azure/20 text-[12px] font-medium flex items-center gap-2">
+             <span class="w-1.5 h-1.5 rounded-full bg-azure shrink-0"></span>
+             <span>${t("已检测到本机已安装 v{version}，已自动恢复上次的目录、组件与选项配置。", { version: escapeHtml(state.previousInstall.version) })}</span>
+           </div>`
+        : "";
+
+      return `
+        <div class="${enterClass} flex flex-col h-full justify-between">
+          <div>
+            <div class="pb-4 border-b border-hairline">
+              <h2 class="text-[22px] font-bold tracking-tight text-ink">${t("安装位置")}</h2>
+              <p class="text-[13px] text-muted mt-1">${t("确认或修改安装目录与配置目录。")}</p>
+            </div>
+
+            ${prevBanner}
+
+            <div class="divide-y divide-hairline">
+              <div class="py-5">
+                <div class="flex items-center justify-between mb-2">
+                  <label class="text-[13.5px] font-semibold text-ink">${t("安装目录")}</label>
+                  <span class="text-[12px] text-subtle">${t("主程序与扩展二进制文件")}</span>
                 </div>
+                <div class="flex items-center gap-2.5">
+                  <input id="installDirInput" type="text" value="${escapeHtml(state.installDir)}" data-change="install-dir-input" class="flex-1 h-[40px] px-3.5 rounded-lg bg-surface border border-hairline text-[12.5px] text-ink font-mono focus:outline-none focus:border-azure" />
+                  <button type="button" data-action="browse-install-dir" class="btn-secondary-ca h-[40px] px-4 rounded-lg text-[13px] font-medium">${t("更改")}</button>
+                </div>
+              </div>
+
+              <div class="py-5">
+                <div class="flex items-center justify-between mb-2">
+                  <label class="text-[13.5px] font-semibold text-ink">${t("配置目录")}</label>
+                  <span class="text-[12px] text-subtle">${t("默认位于用户目录 .cac（settings.json、MCP 与技能）")}</span>
+                </div>
+                <div class="flex items-center gap-2.5">
+                  <input id="dataDirInput" type="text" value="${escapeHtml(state.dataDir)}" data-change="data-dir-input" class="flex-1 h-[40px] px-3.5 rounded-lg bg-surface border border-hairline text-[12.5px] text-ink font-mono focus:outline-none focus:border-azure" />
+                  <button type="button" data-action="browse-data-dir" class="btn-secondary-ca h-[40px] px-4 rounded-lg text-[13px] font-medium">${t("更改")}</button>
+                </div>
+                <div id="dataDirError" class="text-[12px] text-red-600 dark:text-red-400 mt-1 ${configDirErr ? "" : "hidden"}">${configDirErr ? escapeHtml(t(configDirErr)) : ""}</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="pt-4 border-t border-hairline">
+            <div class="flex items-center justify-between text-[12.5px] mb-2 tabular-nums">
+              <div class="flex items-center gap-4">
+                <span class="text-muted">${t("磁盘 {drive} 剩余 {space}", { drive: `<strong id="diskDriveLabel" class="text-ink font-semibold">${escapeHtml(disk.drive)}</strong>`, space: `<strong id="diskFreeLabel" class="text-ink font-semibold">${freeGB.toFixed(1)} GB</strong>` })}</span>
+                <span class="text-slate-300">|</span>
+                <span class="text-muted">${t("预计占用 {size}", { size: `<strong class="text-azuretext font-semibold">${totalMB} MB</strong>` })}</span>
+              </div>
+              <span id="diskStatusLabel" class="text-[12px] ${diskStatusClass} font-medium">${diskStatusLabel}</span>
+            </div>
+            <div class="w-full h-1.5 rounded-full bg-surface overflow-hidden">
+              <div id="diskUsageBar" class="h-full rounded-full ${disk.valid ? "bg-azure" : "bg-red-500"}" style="width: ${usagePercent}%"></div>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    if (state.step === 5) {
+      const comps = getComponents();
+      const rows = comps.map((comp) => {
+        const checked = comp.required || Boolean(state.selectedComponents[comp.id]);
+        const name = pickText(comp.name_zh, comp.name_en);
+        const desc = pickText(comp.desc_zh, comp.desc_en);
+        const sizeStr = comp.required
+          ? `${Number(comp.size_mb).toFixed(1)} MB`
+          : `+${Number(comp.size_mb).toFixed(1)} MB`;
+        const sizeCls = comp.required ? "text-ink" : checked ? "text-azuretext" : "text-subtle";
+
+        return `
+          <div class="py-3 flex items-center justify-between gap-4">
+            <div class="flex items-start gap-3 min-w-0">
+              <label class="inline-flex items-center ${comp.required ? "cursor-not-allowed" : "cursor-pointer"} mt-[2px]">
+                ${renderShadcnCheckbox({
+                  checked,
+                  disabled: comp.required,
+                  changeAction: comp.required ? "" : "toggle-component",
+                  dataAttrs: `data-component="${escapeHtml(comp.id)}"`,
+                })}
               </label>
+              <div class="min-w-0">
+                <div class="flex items-center gap-2 leading-[20px]">
+                  <span class="text-[13.5px] font-semibold text-ink">${escapeHtml(name)}</span>
+                  ${comp.required ? `<span class="px-2 py-0.5 rounded-full bg-skywash text-azuretext text-[11px] leading-none font-medium">${t("随程序安装")}</span>` : ""}
+                </div>
+                <div class="text-[12px] text-muted mt-0.5 truncate">${escapeHtml(desc)}</div>
+              </div>
+            </div>
+            <span class="text-[12px] font-medium tabular-nums shrink-0 ${sizeCls}">${sizeStr}</span>
+          </div>`;
+      }).join("");
+
+      return `
+        <div class="${enterClass} flex flex-col h-full justify-between">
+          <div>
+            <div class="flex items-end justify-between pb-3.5 border-b border-hairline">
+              <div>
+                <h2 class="text-[22px] font-bold tracking-tight text-ink">${t("组件选择")}</h2>
+                <p class="text-[13px] text-muted mt-1">${t("必选基础组件随程序安装，其余模块可按需选择。")}</p>
+              </div>
+              <div class="text-right tabular-nums shrink-0">
+                <div class="text-[11.5px] text-subtle">${t("预计总占用")}</div>
+                <div class="text-[16px] font-bold text-azuretext">${totalMB} MB</div>
+              </div>
+            </div>
+
+            <div class="divide-y divide-hairline border-b border-hairline max-h-[340px] overflow-y-auto components-scroll">
+              ${rows}
             </div>
           </div>
         </div>`;
@@ -852,18 +871,21 @@
       return;
     }
 
-    const primaryLabel = state.step === 5
+    const prevStep = getAdjacentStepId(state.step, -1);
+    const nextStep = getAdjacentStepId(state.step, 1);
+    const primaryLabel = nextStep === 6
       ? (needsElevation() ? t("请求管理员权限并安装") : (state.isUpgrade ? t("开始更新") : t("开始安装")))
       : t("继续");
+    const hasInvalidConfigDir = Boolean(validateConfigDir(state.dataDir));
     const nextDisabled =
       (state.step === 2 && (state.envChecking || hasRequiredEnvFailure())) ||
-      (state.step === 3 && state.diskInfo && !state.diskInfo.valid);
+      (state.step === 4 && ((state.diskInfo && !state.diskInfo.valid) || hasInvalidConfigDir));
 
     footer.innerHTML = `
-      <button type="button" data-action="go-step" data-step="${state.step - 1}" class="btn-secondary-ca h-[38px] px-5 rounded-lg text-[13.5px] font-medium">
+      <button type="button" data-action="go-step" data-step="${prevStep}" class="btn-secondary-ca h-[38px] px-5 rounded-lg text-[13.5px] font-medium">
         ${t("上一步")}
       </button>
-      <button type="button" ${nextDisabled ? "disabled" : ""} data-action="go-step" data-step="${state.step + 1}" class="btn-primary-ca h-[38px] px-7 rounded-lg text-[13.5px] font-medium">
+      <button type="button" ${nextDisabled ? "disabled" : ""} data-action="go-step" data-step="${nextStep}" class="btn-primary-ca h-[38px] px-7 rounded-lg text-[13.5px] font-medium">
         ${primaryLabel}
       </button>`;
   }
@@ -922,10 +944,10 @@
 
   function updateDiskFooterInPlace() {
     const disk = state.diskInfo;
-    if (!disk || state.step !== 3) return;
+    if (!disk || state.step !== 4) return;
     const totalMB = calcTotalSizeMB();
     const freeGB = Number(disk.free_gb || 0);
-    const usagePercent = freeGB > 0 ? Math.max(4, Math.min(100, (totalMB / (freeGB * 1024)) * 100 * 18)).toFixed(2) : "100";
+    const usagePercent = freeGB > 0 ? Math.max(2, Math.min(100, (totalMB / (freeGB * 1024)) * 100)).toFixed(2) : "100";
     const driveEl = document.getElementById("diskDriveLabel");
     const freeEl = document.getElementById("diskFreeLabel");
     const statusEl = document.getElementById("diskStatusLabel");
@@ -943,6 +965,17 @@
     renderFooter();
   }
 
+  function updateConfigDirValidationInPlace() {
+    if (state.step !== 4) return;
+    const errKey = validateConfigDir(state.dataDir);
+    const errEl = document.getElementById("dataDirError");
+    if (errEl) {
+      errEl.textContent = errKey ? t(errKey) : "";
+      errEl.classList.toggle("hidden", !errKey);
+    }
+    renderFooter();
+  }
+
   let diskCheckSeq = 0;
   async function refreshDiskInfo(fullRender = true) {
     const seq = ++diskCheckSeq;
@@ -950,7 +983,7 @@
       const info = await Bridge.inspectDiskSpace(state.installDir);
       if (seq !== diskCheckSeq) return;
       state.diskInfo = info;
-      if (state.step === 3) {
+      if (state.step === 4) {
         if (fullRender) renderApp(false);
         else updateDiskFooterInPlace();
       }
@@ -970,7 +1003,7 @@
       selected_components: selected,
       desktop_shortcut: state.options.desktopShortcut,
       add_to_path: state.options.addToPath,
-      auto_start: state.options.autoStart,
+      auto_start: false,
       upgrade: Boolean(state.isUpgrade),
       silent: false,
       register_uninstaller: true,
@@ -1122,6 +1155,35 @@
     if (state.installing) return;
     if (targetStep < 1 || targetStep > 7) return;
     if (state.step === 1 && !state.licenseAgreed && targetStep > 1) return;
+    if (targetStep === 5 && !hasOptionalComponents()) {
+      targetStep = state.step < 5 ? 6 : 4;
+    }
+    if (state.step === 4 && targetStep > 4) {
+      const cfgErr = validateConfigDir(state.dataDir);
+      if (cfgErr) {
+        updateConfigDirValidationInPlace();
+        showToast(cfgErr);
+        return;
+      }
+      if (state.diskInfo && !state.diskInfo.valid) {
+        showToast(pickText(state.diskInfo.error_zh, state.diskInfo.error_en) || "空间不足");
+        return;
+      }
+    }
+    if (targetStep === 6 && !state.installDone) {
+      if (!state.diskInfo || state.diskInfo.path !== state.installDir) {
+        await refreshDiskInfo(false);
+      }
+      const cfgErr = validateConfigDir(state.dataDir);
+      if (cfgErr) {
+        showToast(cfgErr);
+        return;
+      }
+      if (state.diskInfo && !state.diskInfo.valid) {
+        showToast(pickText(state.diskInfo.error_zh, state.diskInfo.error_en) || "空间不足");
+        return;
+      }
+    }
 
     const changed = state.step !== targetStep;
     state.step = targetStep;
@@ -1132,7 +1194,7 @@
         await rerunEnvCheck();
         return;
       }
-      if (targetStep === 3) {
+      if (targetStep === 4) {
         renderApp(changed);
         await refreshDiskInfo(false);
         return;
@@ -1291,6 +1353,7 @@
       case "data-dir-input":
         state.dataDir = el.value.trim();
         state.customDataDir = true;
+        updateConfigDirValidationInPlace();
         break;
       case "toggle-component": {
         const compId = el.dataset.component;
@@ -1349,6 +1412,7 @@
       } else if (kind === "data-dir-input") {
         state.dataDir = target.value.trim();
         state.customDataDir = true;
+        updateConfigDirValidationInPlace();
       }
     });
   }
@@ -1407,7 +1471,6 @@
 
       state.options.desktopShortcut = Boolean(prev.desktop_shortcut);
       state.options.addToPath = Boolean(prev.add_to_path);
-      state.options.autoStart = Boolean(prev.auto_start);
     } else {
       state.installDir = info.initial_install_dir || info.default_user_install_dir;
       state.dataDir = info.initial_data_dir || info.default_user_data_dir;
@@ -1427,7 +1490,6 @@
       state.installScope = o.scope;
       state.options.desktopShortcut = o.desktop_shortcut;
       state.options.addToPath = o.add_to_path;
-      state.options.autoStart = o.auto_start;
       for (const comp of info.components || []) {
         state.selectedComponents[comp.id] = comp.required || o.selected_components.includes(comp.id);
       }

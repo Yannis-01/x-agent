@@ -108,7 +108,6 @@ def find_makensis(installer_root: Path = INSTALLER_ROOT) -> Path:
         return Path(which)
     candidates = [
         installer_root / ".tools/nsis/makensis.exe",
-        installer_root.parent / "AgentInstaller/.tools/nsis/makensis.exe",
         Path(r"C:\Program Files (x86)\NSIS\makensis.exe"),
         Path(r"C:\Program Files\NSIS\makensis.exe"),
     ]
@@ -288,6 +287,32 @@ def read_version_from_desktop_zip(desktop_zip: Path) -> str | None:
     return None
 
 
+def resolve_wrsb_bin(wrsb_bin: Path | None, *, require_sandbox: bool = False) -> Path | None:
+    if wrsb_bin is None:
+        env_val = os.environ.get("WRSB_BIN", "").strip()
+        if not env_val:
+            if require_sandbox:
+                raise InstallerBuildError(
+                    "Sandbox program not found: pass --wrsb-bin <path to wrsb.exe> or set WRSB_BIN"
+                )
+            return None
+        wrsb_bin = Path(env_val)
+    resolved = wrsb_bin.resolve()
+    if not resolved.is_file():
+        raise InstallerBuildError(f"Sandbox binary not found: {resolved}")
+    if resolved.name.lower() != "wrsb.exe":
+        raise InstallerBuildError(f"The sandbox program must be named wrsb.exe: {resolved}")
+    sums = resolved.parent / "SHA256SUMS"
+    if sums.is_file():
+        first_line = sums.read_text(encoding="utf-8", errors="replace").splitlines()[0:1]
+        if first_line:
+            expected = first_line[0].split()[0].lower()
+            actual = sha256_file(resolved)
+            if actual != expected:
+                raise InstallerBuildError(f"SHA256 mismatch for the sandbox program: {resolved}")
+    return resolved
+
+
 def stage_payload(
     *,
     installer_root: Path,
@@ -299,6 +324,8 @@ def stage_payload(
     core_bin: Path | None,
     tui_bin: Path | None,
     tui_bridge_bin: Path | None,
+    wrsb_bin: Path | None = None,
+    require_sandbox: bool = False,
     include_sample_plugin: bool = False,
 ) -> dict:
     """Stage `core.zip`, profile plugins/components, and `payload-manifest.json`."""
@@ -387,6 +414,28 @@ def stage_payload(
             }
         ]
 
+        resolved_wrsb = resolve_wrsb_bin(wrsb_bin, require_sandbox=require_sandbox)
+        if resolved_wrsb is not None:
+            sandbox_stage = temp_stage / "comp_sandbox"
+            sandbox_stage.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(resolved_wrsb, sandbox_stage / "wrsb.exe")
+            for extra_name in ("LICENSE", "NOTICE"):
+                extra_file = resolved_wrsb.parent / extra_name
+                if extra_file.is_file():
+                    shutil.copy2(extra_file, sandbox_stage / extra_name)
+            sandbox_zip = payload_dir / "components/sandbox.zip"
+            sandbox_zip.parent.mkdir(parents=True, exist_ok=True)
+            zip_directory(sandbox_stage, sandbox_zip)
+            entries.append(
+                {
+                    "id": "sandbox",
+                    "rel_path": "components/sandbox.zip",
+                    "sha256": sha256_file(sandbox_zip),
+                    "size_bytes": sandbox_zip.stat().st_size,
+                    "unpacked_bytes": dir_size_bytes(sandbox_stage),
+                }
+            )
+
         seen_ids: set[str] = set()
         for mf in sorted((payload_dir / "plugins").glob("*.plugin.json")):
             parsed = json.loads(mf.read_text(encoding="utf-8-sig"))
@@ -394,6 +443,10 @@ def stage_payload(
                 comp_id = str(comp.get("id") or "").strip()
                 if not comp_id or comp_id in seen_ids:
                     continue
+                if comp_id == "sandbox":
+                    raise InstallerBuildError(
+                        f"Component id 'sandbox' is reserved for the built-in sandbox; remove it from {mf.name}."
+                    )
                 seen_ids.add(comp_id)
                 rel_zip = str(comp.get("payload_zip") or f"components/{comp_id}.zip").replace("\\", "/")
                 dest_zip = payload_dir / rel_zip
@@ -487,6 +540,8 @@ def build_windows_installer(
     desktop_zip_dir: Path | None = None,
     core_bin: Path | None = None,
     tui_bin: Path | None = None,
+    wrsb_bin: Path | None = None,
+    require_sandbox: bool = False,
     version: str | None = None,
     profile: str = "external",
     profile_dir: Path | None = None,
@@ -562,6 +617,8 @@ def build_windows_installer(
             core_bin=core_bin,
             tui_bin=tui_bin,
             tui_bridge_bin=tui_bridge_exe,
+            wrsb_bin=wrsb_bin,
+            require_sandbox=require_sandbox,
             include_sample_plugin=include_sample_plugin,
         )
         compile_nsis(
@@ -591,6 +648,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--core-bin", type=Path, help="Explicit path to codeagent.exe (if not using --desktop-zip)")
     parser.add_argument("--tui-bin", type=Path, help="Explicit path to codeagent-tui.exe (if not using --desktop-zip)")
+    parser.add_argument("--wrsb-bin", type=Path, help="Optional path to WinRestrictedSandbox wrsb.exe")
+    parser.add_argument("--require-sandbox", action="store_true", help="Fail if wrsb.exe is not provided")
     parser.add_argument("--version", help="Product version (defaults to desktop ZIP release.json or bootstrap Cargo.toml)")
     parser.add_argument("--profile", default="external", help="Installer profile under profiles/ (default: external)")
     parser.add_argument("--profile-dir", type=Path, help="Custom profile directory overriding --profile")
@@ -613,6 +672,8 @@ def main(argv: list[str] | None = None) -> int:
             desktop_zip_dir=args.desktop_zip_dir,
             core_bin=args.core_bin,
             tui_bin=args.tui_bin,
+            wrsb_bin=args.wrsb_bin,
+            require_sandbox=args.require_sandbox,
             version=args.version,
             profile=args.profile,
             profile_dir=args.profile_dir,

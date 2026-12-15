@@ -7,7 +7,8 @@ param(
     [string]$WrsbBin = "",
     [string]$PayloadDir = (Join-Path (Split-Path -Parent $PSScriptRoot) "payload"),
     [switch]$IncludeSamplePlugin,
-    [switch]$RequireRealProduct
+    [switch]$RequireRealProduct,
+    [switch]$RequireSandbox
 )
 
 $ErrorActionPreference = "Stop"
@@ -98,8 +99,10 @@ if ($WrsbBin) {
             throw "SHA256 mismatch for the sandbox program: $WrsbBin"
         }
     }
-} elseif ($RequireRealProduct) {
+} elseif ($RequireSandbox) {
     throw "Sandbox program not found: pass -WrsbBin <path to wrsb.exe>"
+} elseif ($RequireRealProduct) {
+    Write-Host "Optional WinRestrictedSandbox (wrsb.exe) not provided; packaging without optional sandbox component."
 }
 
 Write-Host "Staging payload (Profile: $ProfileDir, Core: $CoreBin, TUI: $TuiBin)..."

@@ -207,7 +207,7 @@ impl InstallerPlugin for WinRestrictedSandboxPlugin {
             }
             ServicePlan::Skip(reason) => warn(
                 ctx,
-                format!("未登记沙箱服务：{reason}"),
+                "未登记沙箱服务：仅在“为所有用户安装”模式下支持登记沙箱服务，命令将使用非提权模式运行".to_string(),
                 format!("The sandbox service was not registered: {reason}"),
             ),
         }
@@ -289,7 +289,10 @@ fn warn(ctx: &PluginContext<'_>, log_zh: String, log_en: String) {
 
 /// Runs one `wrsb.exe` service command and fails when it reports an error.
 fn run_wrsb(program: &Path, args: &[&str]) -> Result<()> {
-    let output = Command::new(program).args(args).output().map_err(|error| {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    crate::integration::hide_console_window(&mut cmd);
+    let output = cmd.output().map_err(|error| {
         InstallerError::IntegrationFailed(format!("starting the sandbox program failed: {error}"))
     })?;
     if output.status.success() {

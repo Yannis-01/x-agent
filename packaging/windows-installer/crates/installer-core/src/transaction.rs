@@ -5,11 +5,11 @@ use crate::integration::{
     add_to_path, create_desktop_shortcut, create_start_menu_shortcut, find_env_install_locations,
     find_registered_install_locations, hide_console_window, is_elevated, register_uninstaller,
     remove_auto_start, remove_desktop_shortcut, remove_env_var_if_matches, remove_from_path,
-    set_auto_start, set_env_var, stop_processes_in_dir, unregister_uninstaller,
+    set_env_var, stop_processes_in_dir, unregister_uninstaller,
 };
 use crate::paths::{
     default_paths, inspect_disk_space, is_default_config_dir, is_legacy_resident_default_dir,
-    MIN_REQUIRED_BYTES,
+    validate_config_dir, MIN_REQUIRED_BYTES,
 };
 use crate::payload::{verify_manifest_entries, PayloadManifest};
 use crate::plugin_manager::PluginManager;
@@ -51,7 +51,7 @@ impl InstallerEngine {
         let include_legacy = profile
             .as_ref()
             .map(|p| p.plugins.include_legacy_builtin_extensions)
-            .unwrap_or(true);
+            .unwrap_or(false);
         let include_sandbox = profile
             .as_ref()
             .map(|p| p.plugins.include_sandbox)
@@ -81,8 +81,8 @@ impl InstallerEngine {
         if let Some(m) = &manifest {
             if !m.version.trim().is_empty() {
                 branding.version = m.version.clone();
-                branding.build_label_zh = format!("v{} 正式版 · 64 位原生构建", m.version);
-                branding.build_label_en = format!("v{} release · 64-bit native build", m.version);
+                branding.build_label_zh = format!("v{} · Windows 64 位原生构建", m.version);
+                branding.build_label_en = format!("v{} · Windows 64-bit native build", m.version);
             }
             if let Some(core_entry) = m.entries.iter().find(|e| e.id == CORE_COMPONENT_ID) {
                 let bytes = if core_entry.unpacked_bytes > 0 {
@@ -160,6 +160,18 @@ impl InstallerEngine {
             self.default_paths(InstallScope::AllUsers).0,
             InstallScope::AllUsers,
         ));
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            candidates.push((
+                PathBuf::from(local_app).join(r"Programs\CodeAgent"),
+                InstallScope::CurrentUser,
+            ));
+        }
+        if let Some(program_files) = std::env::var_os("ProgramFiles").filter(|v| !v.is_empty()) {
+            candidates.push((
+                PathBuf::from(program_files).join("CodeAgent"),
+                InstallScope::AllUsers,
+            ));
+        }
         self.detect_previous_install_in_dirs(&candidates)
     }
 
@@ -268,6 +280,10 @@ impl InstallerEngine {
                     .error_en
                     .unwrap_or_else(|| "invalid install directory".to_string()),
             ));
+        }
+
+        if let Err((_, err_en)) = validate_config_dir(&options.data_dir) {
+            return Err(InstallerError::InvalidPath(err_en));
         }
 
         if (options.scope == InstallScope::AllUsers || disk_info.requires_elevation)
@@ -599,7 +615,7 @@ impl InstallerEngine {
         if options.desktop_shortcut && core_exe.is_file() {
             let lnk = create_desktop_shortcut(
                 &core_exe,
-                install_dir,
+                Path::new("%USERPROFILE%"),
                 &self.branding.app_name,
                 &self.branding.tagline_en,
                 shortcut_icon,
@@ -613,7 +629,7 @@ impl InstallerEngine {
         if options.register_uninstaller && core_exe.is_file() {
             let sm_lnk = create_start_menu_shortcut(
                 &core_exe,
-                install_dir,
+                Path::new("%USERPROFILE%"),
                 &self.branding.app_name,
                 &self.branding.app_name,
                 &self.branding.tagline_en,
@@ -624,18 +640,7 @@ impl InstallerEngine {
             tx.shortcuts.push(sm_lnk);
         }
 
-        let mut auto_start_name = None;
-        if options.auto_start && core_exe.is_file() {
-            let val_name = self.branding.product_id.clone();
-            let cmd = format!(
-                "\"{}\" serve --config-dir \"{}\"",
-                core_exe.display(),
-                data_dir.display()
-            );
-            set_auto_start(&val_name, &cmd, options.scope)?;
-            auto_start_name = Some(val_name.clone());
-            tx.auto_start = Some((val_name, options.scope));
-        }
+        let auto_start_name = None;
 
         let mut uninstall_reg_key = None;
         if options.register_uninstaller {
@@ -716,6 +721,19 @@ impl InstallerEngine {
         let mut installed_comp_ids = vec![CORE_COMPONENT_ID.to_string()];
         installed_comp_ids.extend(optional_selected.iter().map(|c| c.id.clone()));
 
+        if let Some(prev) = &previous_receipt {
+            if let Some(old_auto) = &prev.auto_start_name {
+                let _ = remove_auto_start(old_auto, prev.scope);
+            }
+            for old_comp in &prev.components {
+                if old_comp != CORE_COMPONENT_ID
+                    && !installed_comp_ids.iter().any(|id| id == old_comp)
+                {
+                    let _ = self.plugin_manager.run_uninstall_component(old_comp, prev);
+                }
+            }
+        }
+
         let receipt = InstalledReceipt {
             product_id: self.branding.product_id.clone(),
             version: self.branding.version.clone(),
@@ -757,7 +775,7 @@ impl InstallerEngine {
             "安装已完成，即将进入结果页...",
             "Installation complete. Opening results...",
             format!(
-                "{} v{} 正式版部署成功",
+                "{} v{} 部署成功",
                 self.branding.app_name, self.branding.version
             ),
             format!(
@@ -1124,7 +1142,6 @@ struct RollbackTracker {
     added_path: Option<(PathBuf, InstallScope)>,
     env_vars: Vec<(String, String, InstallScope)>,
     shortcuts: Vec<PathBuf>,
-    auto_start: Option<(String, InstallScope)>,
     uninstall_key: Option<(String, InstallScope)>,
 }
 
@@ -1137,7 +1154,6 @@ impl RollbackTracker {
             added_path: None,
             env_vars: Vec::new(),
             shortcuts: Vec::new(),
-            auto_start: None,
             uninstall_key: None,
         }
     }
@@ -1149,9 +1165,6 @@ impl RollbackTracker {
     fn rollback(&self) {
         if let Some((reg_key, scope)) = &self.uninstall_key {
             let _ = unregister_uninstaller(reg_key, *scope);
-        }
-        if let Some((name, scope)) = &self.auto_start {
-            let _ = remove_auto_start(name, *scope);
         }
         for lnk in &self.shortcuts {
             let _ = remove_desktop_shortcut(lnk);

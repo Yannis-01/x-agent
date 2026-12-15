@@ -92,46 +92,46 @@ impl Default for ProductBranding {
             app_name: "CodeAgent".to_string(),
             product_id: "CodeAgent".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
-            build_label_zh: format!("v{} 正式版 · 64 位原生构建", env!("CARGO_PKG_VERSION")),
-            build_label_en: format!("v{} release · 64-bit native build", env!("CARGO_PKG_VERSION")),
-            tagline_zh: "面向开发者的本地智能编程助手，原生轻量、按需扩展、数据本地优先。".to_string(),
-            tagline_en: "A lightweight coding assistant for developers, with optional extensions and a local-first approach.".to_string(),
+            build_label_zh: format!("v{} · Windows 64 位原生构建", env!("CARGO_PKG_VERSION")),
+            build_label_en: format!("v{} · Windows 64-bit native build", env!("CARGO_PKG_VERSION")),
+            tagline_zh: "面向开发者的本地智能编程助手，原生 Rust CLI & TUI，轻量高效、本地优先。".to_string(),
+            tagline_en: "Local-first AI coding assistant for developers, built as a fast native Rust CLI & TUI.".to_string(),
             publisher: "CodeAgent".to_string(),
             license_title_zh: "CodeAgent 软件许可协议".to_string(),
             license_title_en: "CodeAgent Software License Agreement".to_string(),
             license_sections: vec![
                 LicenseSection {
-                    title_zh: "1. 本地优先与数据隐私：".to_string(),
-                    title_en: "1. Local processing and data privacy. ".to_string(),
-                    body_zh: "CodeAgent 默认在您的本地设备运行代码索引、MCP 协议桥接与隔离沙箱，未经您的明确配置，不会将本地源代码上传至任何第三方服务器。".to_string(),
-                    body_en: "By default, CodeAgent runs code indexing, MCP bridging and sandboxed execution on your device. It does not upload local source code to third-party servers unless you explicitly configure it to do so.".to_string(),
+                    title_zh: "1. 本地运行与数据隐私：".to_string(),
+                    title_en: "1. Local execution and data privacy. ".to_string(),
+                    body_zh: "CodeAgent 默认在您的本地设备运行命令行内核 (CLI)、终端界面 (TUI) 与工具链，未经您的明确配置，不会将本地源代码上传至任何第三方服务器。".to_string(),
+                    body_en: "By default, CodeAgent runs its CLI engine, interactive TUI, and toolchain locally on your device. It does not upload local source code to third-party servers unless you explicitly configure it to do so.".to_string(),
                 },
                 LicenseSection {
                     title_zh: "2. 授权范围：".to_string(),
                     title_en: "2. Scope of the license. ".to_string(),
-                    body_zh: format!("您可在个人或企业开发环境中免费安装与使用 CodeAgent v{} 正式版及其内置开源组件，不得对安装包进行恶意篡改或二次打包分发。", env!("CARGO_PKG_VERSION")),
-                    body_en: format!("You may install and use CodeAgent v{} and its bundled open-source components free of charge in personal or enterprise development environments. You may not maliciously tamper with the installer or repackage it for redistribution.", env!("CARGO_PKG_VERSION")),
+                    body_zh: format!("您可在个人或企业开发环境中安装与使用 CodeAgent v{} 及其内置组件，不得对安装包进行恶意篡改或未授权二次打包分发。", env!("CARGO_PKG_VERSION")),
+                    body_en: format!("You may install and use CodeAgent v{} and its bundled components in personal or enterprise development environments. You may not maliciously tamper with the installer or repackage it for unauthorized redistribution.", env!("CARGO_PKG_VERSION")),
                 },
                 LicenseSection {
-                    title_zh: "3. 按需扩展组件：".to_string(),
-                    title_en: "3. Optional components. ".to_string(),
-                    body_zh: "浏览器自动化、语义索引、隔离执行与文档解析模块均遵循各自开源协议随安装器按需部署，您可随时在应用设置中卸载或更新。".to_string(),
-                    body_en: "Browser Automation, Semantic Indexing, Sandboxed Execution and Document Parsing can be installed as needed under their respective open-source licenses. You can remove or update them in the app settings.".to_string(),
+                    title_zh: "3. 配置目录与卸载说明：".to_string(),
+                    title_en: "3. Configuration and uninstallation. ".to_string(),
+                    body_zh: "用户配置、MCP 服务与技能资产默认保存在 %USERPROFILE%\\.cac 目录中；卸载程序默认保留该配置目录，您可在卸载确认页按需勾选清理。".to_string(),
+                    body_en: "User settings, MCP servers, and skill assets are stored in %USERPROFILE%\\.cac by default. Uninstalling preserves this configuration folder unless you choose to remove it.".to_string(),
                 },
             ],
-            default_user_install_subpath: "Programs\\CodeAgent".to_string(),
-            default_all_users_install_subpath: "CodeAgent".to_string(),
+            default_user_install_subpath: "CodeAgentCLI".to_string(),
+            default_all_users_install_subpath: "CodeAgentCLI".to_string(),
             default_data_subpath: ".cac".to_string(),
             core_executable_rel_path: "bin\\codeagent.exe".to_string(),
             tui_executable_rel_path: "bin\\tui\\codeagent-tui.exe".to_string(),
             core_size_mb: 42.8,
-            core_component_name_zh: "MCP 协议桥接".to_string(),
-            core_component_name_en: "MCP Bridge".to_string(),
-            core_component_desc_zh: "主程序核心与本地 Model Context Protocol 协议桥接".to_string(),
-            core_component_desc_en: "Core application and local Model Context Protocol bridge".to_string(),
-            runtime_badge_label: "WebView2".to_string(),
-            ecosystem_badge_zh: "MCP 协议".to_string(),
-            ecosystem_badge_en: "MCP".to_string(),
+            core_component_name_zh: "CodeAgent 核心程序".to_string(),
+            core_component_name_en: "CodeAgent Core".to_string(),
+            core_component_desc_zh: "包含 codeagent 命令行内核、交互式终端界面 (TUI) 与本地运行时".to_string(),
+            core_component_desc_en: "Core CLI engine (codeagent), interactive TUI, and local runtime".to_string(),
+            runtime_badge_label: "CLI + TUI".to_string(),
+            ecosystem_badge_zh: "MCP / Skills".to_string(),
+            ecosystem_badge_en: "MCP / Skills".to_string(),
             env_check_subtitle_zh: default_env_subtitle_zh(),
             env_check_subtitle_en: default_env_subtitle_en(),
             install_dir_env_var: default_install_dir_env_var(),
@@ -623,7 +623,7 @@ pub struct PluginProfileConfig {
 impl Default for PluginProfileConfig {
     fn default() -> Self {
         Self {
-            include_legacy_builtin_extensions: true,
+            include_legacy_builtin_extensions: false,
             include_sandbox: true,
             disabled_plugin_ids: Vec::new(),
             disabled_component_ids: Vec::new(),
@@ -631,16 +631,7 @@ impl Default for PluginProfileConfig {
     }
 }
 
-/// Returns current local wall-clock time formatted as `HH:MM:SS` without external dependencies.
+/// Returns current local wall-clock time formatted as `HH:MM:SS`.
 pub fn current_hhmmss() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let day_secs = secs % 86_400;
-    let h = day_secs / 3_600;
-    let m = (day_secs % 3_600) / 60;
-    let s = day_secs % 60;
-    format!("{h:02}:{m:02}:{s:02}")
+    chrono::Local::now().format("%H:%M:%S").to_string()
 }
