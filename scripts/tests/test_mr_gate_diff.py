@@ -238,20 +238,6 @@ class GateComparison(unittest.TestCase):
         self.assertEqual(reports["status"], "unavailable")
         self.assertEqual(len(reports["unclassified_findings"]), 1)
 
-    def test_verified_workspace_doc_expansion_compares_new_crates_without_weakening_flags(self):
-        canonical = ["cargo", "doc", "--no-deps", "--locked", "--workspace"]
-        old = step(diagnostic(message="existing docs"), name="doc-check", command="cargo doc -p app",
-                   cargoWorkspaceCommand=canonical, cargoCoverage={"success": True})
-        new = step(diagnostic(message="existing docs"), diagnostic(message="new docs", path="new.rs"),
-                   name="doc-check", command="cargo doc -p app -p kernel",
-                   cargoWorkspaceCommand=canonical, cargoCoverage={"success": True})
-        result = self.compare([old], [new])
-        self.assertEqual(result["status"], "compared")
-        self.assertEqual([r["message"] for r in result["existing_findings"]], ["existing docs"])
-        self.assertEqual([r["message"] for r in result["added_findings"]], ["new docs"])
-        new["cargoWorkspaceCommand"] = [*canonical, "--all-features"]
-        self.assertEqual(self.compare([old], [new])["status"], "unavailable")
-
     def test_many_diagnostics_reuse_changed_file_maps_across_steps(self):
         files = [f"file{i}.rs" for i in range(160)]
         paths = b"".join(b"M\0" + p.encode() + b"\0" for p in files)

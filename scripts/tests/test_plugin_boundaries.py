@@ -13,16 +13,6 @@ SPEC.loader.exec_module(CHECKER)
 
 
 class PluginBoundaries(unittest.TestCase):
-    def test_pure_kernel_rejects_host_framework_database_and_transport(self):
-        for package in ["cordis-plugin-sdk", "rusqlite", "sqlx", "core-contracts",
-                        "agent-runtime-contracts", "axum", "run-store-sqlite",
-                        "codeagent-plugin-tool-runtime"]:
-            with self.subTest(package=package):
-                self.assertTrue(CHECKER.pure_kernel_dependency_problems("agent-core-kernel", package))
-        for package in CHECKER.PURE_KERNEL_DEPENDENCIES:
-            self.assertEqual(CHECKER.pure_kernel_dependency_problems("agent-core-kernel", package), [])
-        self.assertEqual(CHECKER.pure_kernel_dependency_problems("run-store-sqlite", "rusqlite"), [])
-
     def test_removed_cordis_service_calls_are_rejected_in_every_rust_target(self):
         root = self.fixture(
             'cordis-plugin-sdk = { git="ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }'
@@ -464,22 +454,6 @@ fn example(ctx: &Context) { ctx.get::<Tools>(); ctx.reflect().get::<Tools>(visib
         manifest = root / owner / "Cargo.toml"
         with manifest.open("a", encoding="utf-8") as output:
             output.write(f"\n[{section}]\n{dependency}\n")
-        # Scope ratchets inspect the composition root even in dependency fixtures.
-        # Supply a valid minimal root instead of bypassing that production check.
-        bootstrap = root / CHECKER.BOOTSTRAP
-        source = root / CHECKER.BOOTSTRAP_SOURCE
-        source.mkdir(parents=True, exist_ok=True)
-        for relative, content in {
-            "lib.rs": "",
-            "models.rs": "pub struct ServerState {}",
-            "service.rs": "pub struct LocalService {}",
-        }.items():
-            path = source / relative
-            if not path.exists():
-                path.write_text(content, encoding="utf-8")
-        if not (bootstrap / "Cargo.toml").exists():
-            (bootstrap / "Cargo.toml").write_text(
-                '[package]\nname="core-bootstrap"\nversion="0.1.0"\n', encoding="utf-8")
         return root
 
     def sibling(self, root, name="CodeAgent-Cordis"):
@@ -714,32 +688,6 @@ fn run() {
                     self.assertEqual(problems, [])
                 else:
                     self.assertTrue(any("git dependency options must come from" in p for p in problems), problems)
-
-    def test_external_wire_accepts_only_official_boundary_contracts(self):
-        root = self.fixture(
-            "boundary-wire = { workspace = true }",
-            owner="crates/compatibility/external-wire",
-        )
-        manifest = root / "Cargo.toml"
-        workspace = manifest.read_text(encoding="utf-8") + "\n[workspace.dependencies]\n"
-        for package, repository, allowed in (
-            ("boundary-wire", CHECKER.CONTRACTS_REPOSITORY, True),
-            ("boundary-wire", CHECKER.CORDIS_REPOSITORY, False),
-            ("boundary-wire", "https://gitcode.com/rit-cac/CodeAgentContracts.git", False),
-            ("boundary-wire", "ssh://git@gitcode.com/other/CodeAgentContracts.git", False),
-            ("unapproved-contract", CHECKER.CONTRACTS_REPOSITORY, False),
-        ):
-            with self.subTest(package=package, repository=repository):
-                manifest.write_text(
-                    workspace + f'boundary-wire = {{ package = "{package}", git = "{repository}" }}\n',
-                    encoding="utf-8",
-                )
-                problems = CHECKER.check_boundaries(root)
-                if allowed:
-                    self.assertEqual(problems, [])
-                else:
-                    self.assertTrue(any("git dependency boundary-wire must come from" in p
-                                        for p in problems), problems)
 
     def test_environment_implementation_test_fixtures_are_excluded(self):
         owner = "crates/core/plugins/context-management/consumer"

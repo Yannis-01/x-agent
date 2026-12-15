@@ -229,7 +229,7 @@ CORDIS_PACKAGES = {"cordis-rs", "cordis-plugin-sdk", "cordis-loader"}
 CONTRACTS_REPOSITORY = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git"
 CONTRACTS_PACKAGES = {
     "agent-core-spec",
-    "core-contracts", "core-domain-events", "core-wire", "core-proto", "boundary-wire",
+    "core-contracts", "core-domain-events", "core-wire", "boundary-wire", "core-proto",
     "context-management-contracts", "agent-runtime-contracts", "tool-execution-contracts",
     "model-access-contracts", "configuration-and-feature-flags-contracts",
     "identity-and-credentials-contracts", "authorization-and-approval-contracts",
@@ -1194,18 +1194,6 @@ def bootstrap_scope_problems(root):
     return problems
 
 
-PURE_KERNEL_DEPENDENCIES = frozenset({
-    "agent-core-spec", "chrono", "futures-util", "serde", "serde_json", "sha2", "tokio",
-})
-
-
-def pure_kernel_dependency_problems(owner, package, production=True):
-    """Keep the execution state machine independent of hosts and persistence."""
-    if owner == "agent-core-kernel" and production and package not in PURE_KERNEL_DEPENDENCIES:
-        return [f"agent-core-kernel: pure execution kernel cannot depend on {package}"]
-    return []
-
-
 def check_boundaries(root):
     root = root.resolve()
     workspace_manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8-sig"))
@@ -1254,9 +1242,6 @@ def check_boundaries(root):
                 if isinstance(dependency, dict) and dependency.get("workspace"):
                     dependency, base = inherited[name], root
                 package, source = dependency_identity(name, dependency)
-                problems.extend(pure_kernel_dependency_problems(
-                    manifest.get("package", {}).get("name"), package, production,
-                ))
                 if is_flaghub_sdk(package, source):
                     if base == member:
                         problems.append(f"{location}: Core workspace must not depend on FlagHubSDK ({name})")

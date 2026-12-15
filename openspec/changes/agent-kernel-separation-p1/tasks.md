@@ -37,8 +37,8 @@
 
 本次清理审查：删除两份中间 Cargo 元数据快照，保留 #2399 复现、最终检查、回归和 PR 更新证据，供尚未关闭的 Linux CI 验收使用；既有基线检出与缓存仍需保留。
 
-对 master@d50a4733 原样源码归档运行完整 locked/offline 依赖解析，退出 101，确认缺失 Git source 的基线故障。master@0e697b2e 的 Cargo 清单和锁文件与该基线相同。CI 独立检出目标提交，并用 locked Cargo 生成基线 SDK，目标分支自身的锁文件故障仍会影响差量比较。
+对旧主线 master@d50a4733 和 master@0e697b2e 原样源码归档运行 locked 依赖解析，均退出 101。!546 随后合入 master@3b338e9d，补齐了主线的 boundary-wire 准入及 Git 来源。
 
-2026-12-15 将 !545 的 boundary-wire 依赖锁定、准入修复及回归统一由 !454 交付。!454 同步 master@0e697b2e，全部 21 个 CodeAgentContracts 包通过 Cargo.lock 统一到契约主线 ea63c6f5（!121），包括正式 Git 来源的 boundary-wire。Cordis 已锁定其主线 d1b921b9。新契约统一了内部 Loop 启动通知名，Core 分支没有引用旧通知名。!545 的历史测试和基线复现日志继续保留用于 CI 验收。
+2026-12-15 !454 同步已合入 !546 的 master@3b338e9d。全部 21 个 CodeAgentContracts 包锁定到 ea63c6f5（!121），Cordis 锁定到 d1b921b9。撤回本 PR 的 .ci 改动及相关脚本测试。scripts 只登记内核新增的正式契约包 agent-core-spec，宿主依赖限制由现有 sdv_static_boundary 测试验证。旧构建及门禁日志保留用于验收。
 
 扩大测试的历史结果也保留：81956b06 的 Bootstrap 全库 411 通过、14 失败、5 忽略，失败涉及旧会话路由及模型目录。独立检出 master@53caca93 并使用其原始 e32987aa 契约锁重建，全库 359 通过、15 失败、5 忽略；该次 14 个失败均在基线复现，旧的固定 CLI 插件计数已修正。这是该固定基线的归因结果，不代表本次新 master 的全库验收。既有产品 CLI 和共享 CLI 套件通过 Cargo 启动曾分别出现 1 项和 2 项 Windows 拒绝访问；最终直接执行同一 Cargo 生成的集成二进制，9 项全部通过。独立进程探针还验证了完整管理帮助和终端失败报告，不隐藏失败记录。Linux PSS 和新 CI 比较结果仍待验收，1.7、2.4 不勾选；不放宽阈值，不屏蔽诊断，不删除 Jenkins 阻断意见。临时进程夹具、失败日志及缓存用于上述未关闭验证，继续保留在忽略的 tmp/pr454 与既有 target 中。

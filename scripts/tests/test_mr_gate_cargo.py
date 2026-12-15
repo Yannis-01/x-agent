@@ -1,11 +1,8 @@
 import importlib.util
 import json
 from pathlib import Path
-import shutil
-import subprocess
 import tempfile
 import unittest
-from unittest import mock
 
 
 spec = importlib.util.spec_from_file_location("mr_gate_cargo", Path(__file__).resolve().parents[2] / ".ci/mr_gate_cargo.py")
@@ -78,73 +75,6 @@ class CargoDiagnostics(unittest.TestCase):
         cargo.enrich_reports(current, baseline, a, b, a.parent, b.parent)
         self.assertIn("comparisonUnavailable", current["steps"][0])
         self.assertNotIn("cargoCoverage", baseline["steps"][0])
-
-    def test_warning_policy_failure_keeps_successful_cargo_coverage(self):
-        for index, (status, exit_code, failure, expected) in enumerate([
-            ("failed", 0, "code-failure", True),
-            ("failed", 101, "code-failure", False),
-            ("timed-out", 0, "timeout", False),
-            ("failed", 0, "infra-blocked", False),
-        ]):
-            with self.subTest(status=status, exit_code=exit_code, failure=failure):
-                report, out = self.create_report(self.root / str(index), success=True)
-                step = report["steps"][0]
-                step.update(status=status, exitCode=exit_code, failureClass=failure)
-                rows = cargo.detailed_diagnostics(step, out, out.parent)
-                self.assertEqual(step["cargoCoverage"]["success"], expected)
-                self.assertEqual(cargo.absence_observed(rows[-1], step), expected)
-
-    @unittest.skipUnless(shutil.which("cargo"), "validates workspace selection with real Cargo metadata")
-    def test_workspace_doc_expansion_allows_added_members_but_preserves_policy_and_scope(self):
-        commands = []
-        for folder, names in (("base", ["app"]), ("current", ["app", "kernel"])):
-            checkout = self.root / folder
-            checkout.mkdir()
-            (checkout / "Cargo.toml").write_text(
-                '[workspace]\nresolver="2"\nmembers=' + json.dumps(names) + '\n')
-            for name in names:
-                package = checkout / name
-                (package / "src").mkdir(parents=True)
-                (package / "Cargo.toml").write_text(
-                    f'[package]\nname="{name}"\nversion="0.1.0"\nedition="2021"\n')
-                (package / "src/lib.rs").write_text("pub fn value() {}\n")
-            subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=checkout,
-                           check=True, capture_output=True)
-            report, output = self.create_report(checkout, component="doc-check", success=True)
-            step = report["steps"][0]
-            command = ["cargo", "doc", "--no-deps", "--locked", "--message-format=json"]
-            for name in names:
-                command.extend(["-p", name])
-            step["command"] = " ".join(command)
-            canonical = cargo.workspace_doc_command(step, checkout)
-            self.assertIsNotNone(canonical)
-            commands.append((report, output, checkout, canonical))
-        base, old_out, old_root, old_command = commands[0]
-        current, out, root, command = commands[1]
-        self.assertEqual(old_command, command)
-        cargo.enrich_reports(current, base, out, old_out, root, old_root, workspace=True)
-        self.assertEqual(current["steps"][0]["cargoWorkspaceCommand"], command)
-        self.assertEqual(base["steps"][0]["cargoWorkspaceCommand"], command)
-
-        step = current["steps"][0]
-        original = step["command"]
-        step["command"] += " --all-features"
-        self.assertNotEqual(cargo.workspace_doc_command(step, root), command)
-        for invalid in [original.replace(" -p kernel", ""), original + " --exclude app",
-                        original + " -p kernel", original + " --manifest-path Cargo.toml"]:
-            step["command"] = invalid
-            self.assertIsNone(cargo.workspace_doc_command(step, root))
-        step["command"] = original
-        # Package-scoped runs must not acquire workspace authority from a report.
-        cargo.enrich_reports(current, base, out, old_out, root, old_root)
-        self.assertNotIn("cargoWorkspaceCommand", step)
-
-    def test_unavailable_metadata_cannot_certify_workspace_command(self):
-        step = {"command": "cargo doc --no-deps -p app"}
-        for failure in (OSError("missing cargo"), subprocess.TimeoutExpired("cargo metadata", 30)):
-            with self.subTest(failure=type(failure).__name__):
-                with mock.patch.object(cargo.subprocess, "check_output", side_effect=failure):
-                    self.assertIsNone(cargo.workspace_doc_command(step, self.root))
 
     def test_source_diagnostics_replace_cargo_summary_and_preserve_manifest_warning(self):
         report, output = self.create_report(self.root)
