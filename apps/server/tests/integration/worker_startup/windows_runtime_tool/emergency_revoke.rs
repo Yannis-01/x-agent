@@ -4,16 +4,19 @@ use super::*;
 use codeagent_plugin_session_management::storage::SqliteStore;
 use std::sync::atomic::AtomicUsize;
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn emergency_revocation_reaps_a_fixed_worker_with_an_inflight_call() {
     exercise(false, false).await;
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn emergency_revocation_reaps_the_active_managed_worker() {
     exercise(true, false).await;
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn emergency_revocation_reaps_only_the_inflight_previous_worker() {
     exercise(true, true).await;

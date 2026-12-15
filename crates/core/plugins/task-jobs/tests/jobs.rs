@@ -486,6 +486,7 @@ async fn session_closed_event_stops_and_removes_that_sessions_jobs() {
             PreparedPlugin::prepare(
                 TaskJobsPlugin,
                 TaskJobsPluginConfig {
+                    activity: Default::default(),
                     enabled: true,
                     max_running_per_session: 2,
                     output_limit: 1024,
@@ -821,4 +822,82 @@ async fn a_promoted_task_no_longer_notifies_as_foreground() {
         .find(|event| event.event_type == JobEventType::Notification)
         .unwrap();
     assert_eq!(notification.properties["foreground"], false);
+}
+
+#[tokio::test]
+async fn removed_process_still_holds_activity_until_actual_exit_after_stop_grace() {
+    use codeagent_plugin_task_jobs::plugin::jobs::{
+        JobActivity, TaskJobsPlugin, TaskJobsPluginConfig, TaskJobsService,
+    };
+    use cordis_plugin_sdk::{PreparedPlugin, Runtime};
+    struct SlowExit(tokio::sync::Notify);
+    impl task_jobs_contracts::ProcessRange for SlowExit {
+        fn wait(&self) -> futures_util::future::BoxFuture<'_, std::io::Result<Option<i32>>> {
+            Box::pin(async {
+                self.0.notified().await;
+                Ok(Some(0))
+            })
+        }
+        fn terminate(&self) -> futures_util::future::BoxFuture<'_, std::io::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let dir = tempfile::tempdir().unwrap();
+    let (events, sink) = collector();
+    let activity = JobActivity::default();
+    let cfg = TaskJobsPluginConfig {
+        activity: activity.clone(),
+        enabled: true,
+        max_running_per_session: 2,
+        output_limit: 1024,
+        termination_grace: std::time::Duration::ZERO,
+        output_root: dir.path().to_path_buf(),
+        events: sink,
+    };
+    let fiber = ctx
+        .spawn(PreparedPlugin::prepare(TaskJobsPlugin, cfg).unwrap())
+        .await
+        .unwrap();
+    let jobs = ctx
+        .get::<TaskJobsService>()
+        .unwrap()
+        .call(|jobs, _| jobs.registry().clone())
+        .unwrap();
+    let process = Arc::new(SlowExit(tokio::sync::Notify::new()));
+    let handle = process.clone();
+    let id = jobs
+        .start(
+            spec("late", Termination::ProcessTree),
+            Box::new(move |ctx| {
+                ctx.process.register(handle);
+                Ok(())
+            }),
+        )
+        .unwrap();
+    jobs.cleanup_session(&SessionId::new("late"));
+    assert!(jobs.get(&id).is_none());
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.event_type == task_jobs_contracts::JobEventType::Notification)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(activity.live_count(), Some(1));
+    process.0.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while activity.live_count() != Some(0) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    fiber.dispose().await.unwrap();
 }

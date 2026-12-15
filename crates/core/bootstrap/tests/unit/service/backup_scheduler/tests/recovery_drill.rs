@@ -12,7 +12,6 @@ mod http;
 
 use domain::{assert_fixture, populate_domain_data, project};
 use http::{TOKEN, json_body, request};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -32,7 +31,6 @@ const LIMIT: Duration = Duration::from_secs(15);
 const NOW: &str = "2026-11-22T00:00:00Z";
 
 #[tokio::test]
-#[ignore = "v1 持久 Turn 已删除；mock 不执行 Turn，原用例等待 V2 宿主接入"]
 async fn recovery_drill_replays_fts5_attachments_gc_and_events_from_one_damaged_primary() {
     let fixture = tempfile::tempdir().unwrap();
     let data = fixture.path();
@@ -44,44 +42,96 @@ async fn recovery_drill_replays_fts5_attachments_gc_and_events_from_one_damaged_
     assert_eq!(count(&baseline, "SELECT COUNT(*) FROM attachments"), 0);
     drop(baseline);
 
+    let project_dir = data.join("work");
+    fs::create_dir(&project_dir).unwrap();
+    let directory: String =
+        form_urlencoded::byte_serialize(project_dir.to_str().unwrap().as_bytes()).collect();
+    let create = format!("/api/v2/session?directory={directory}");
+    let v2 = json_body(
+        &request(
+            live.address,
+            "POST",
+            &create,
+            r#"{"title":"Recovery drill"}"#,
+        )
+        .await,
+    );
+    let v2_id = v2["id"].as_str().unwrap();
+    let detail = format!("/api/v2/session/{v2_id}");
+    timeout(LIMIT, async {
+        loop {
+            let session = json_body(&request(live.address, "GET", &detail, "").await);
+            assert_eq!(session["id"], v2_id);
+            if session["title"] == "Recovery drill" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("V2 title should be projected before shutdown");
+
+    // V2 metadata and transcripts live outside the primary SQLite WAL.
+    // Seed the primary's own durable facts through its live writer.
+    live.store
+        .create_workspace(
+            "workspace-local",
+            "local-user",
+            project_dir.to_str().unwrap(),
+            "drill-policy",
+            NOW,
+        )
+        .unwrap();
     for session in [SESSION, OTHER] {
-        let response = request(
-            live.address,
-            "POST",
-            "/api/v1/sessions",
-            &serde_json::json!({"session_id":session}).to_string(),
-        )
-        .await;
-        assert!(response.starts_with("HTTP/1.1 201"), "{response}");
+        live.store
+            .create_session(session, "workspace-local", "drill-config", ELIGIBLE, NOW)
+            .unwrap();
     }
-    // 领域夹具和真实 HTTP 使用同一个写入器，全部进入已经建立的 WAL 代。
     let files = populate_domain_data(&live.store, data);
-    // 两次真实 HTTP 接纳写入领域事件。这里没有模型调度器，恢复只能读出原证据。
     for index in 1..=2 {
-        let response = request(
-            live.address,
-            "POST",
-            "/api/v1/sessions/drill-data/turns",
-            &serde_json::json!({
-                "request_id":format!("drill-{index}"),"idempotency_key":format!("drill-{index}"),
-                "input":format!("recovery fixture {index}"),"client_capabilities":[],
-            })
-            .to_string(),
-        )
-        .await;
-        assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+        let payload = serde_json::json!({"fixtureIndex":index}).to_string();
+        live.store
+            .append_event(
+                &format!("drill-{index}"),
+                SESSION,
+                None,
+                "message.saved",
+                1,
+                Some(&payload),
+                &hash(payload.as_bytes()),
+                None,
+                NOW,
+            )
+            .unwrap();
     }
-    let before = facts(live.address, 0).await;
-    let cursor = sequence(&before);
-    assert!(cursor > 1);
+    let before = live.store.read_events(SESSION, 0, 10).unwrap();
+    assert_eq!(
+        before
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    let cursor = before.last().unwrap().sequence;
     live.stop().await;
 
+    let metadata = data.join("session_meta.db");
+    let title = |path: &Path| -> String {
+        read_only(path)
+            .query_row(
+                "SELECT value FROM session_meta WHERE session_id=?1 AND name='custom_title'",
+                [v2_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let persisted_title = title(&metadata);
     let primary = data.join(DATABASE);
     let original = read_only(&primary);
     let expected = project(&original);
     assert_fixture(&expected);
     assert_eq!(
-        sequence(&before),
+        cursor as u64,
         count(
             &original,
             "SELECT COUNT(*) FROM events WHERE session_id='drill-data'"
@@ -103,8 +153,8 @@ async fn recovery_drill_replays_fts5_attachments_gc_and_events_from_one_damaged_
     fs::write(&primary, damaged).unwrap();
     let wal = data.join("db/codeagent.sqlite-wal");
     let shm = data.join("db/codeagent.sqlite-shm");
-    fs::write(&wal, b"diagnostic WAL fixture").unwrap();
-    fs::write(&shm, b"diagnostic SHM fixture").unwrap();
+    let wal_bytes = preserve_sidecar(&wal, b"diagnostic WAL fixture");
+    let shm_bytes = preserve_sidecar(&shm, b"diagnostic SHM fixture");
     let recovered = start(data).await;
     let status = json_body(&request(recovered.address, "GET", "/api/v1/status", "").await);
     assert_eq!(status["status"], "maintenance");
@@ -125,39 +175,26 @@ async fn recovery_drill_replays_fts5_attachments_gc_and_events_from_one_damaged_
     );
     drop(restored);
 
-    let after = facts(recovered.address, 0).await;
-    assert_eq!(after, before, "回放应保留原事件标识、摘要、正文和顺序");
-    let snapshot = json_body(
-        &request(
-            recovered.address,
-            "GET",
-            "/api/v1/sessions/drill-data/snapshot",
-            "",
-        )
-        .await,
-    );
-    let snapshot_head = snapshot["last_sequence"].as_u64().unwrap();
-    assert!(snapshot["snapshot_id"].is_string());
+    let after = recovered.store.read_events(SESSION, 0, 10).unwrap();
+    assert_eq!(after, before);
+    let snapshot = recovered.store.latest_snapshot(SESSION).unwrap().unwrap();
+    let snapshot_head = snapshot.last_sequence;
+    assert!(!snapshot.snapshot_id.is_empty());
     assert_eq!(snapshot_head, cursor);
     for start in [snapshot_head, 1] {
-        let resumed = facts(recovered.address, start).await;
+        let resumed = recovered.store.read_events(SESSION, start, 10).unwrap();
         assert_eq!(resumed, after[start as usize..]);
     }
-    let read_only_response = request(
-        recovered.address,
-        "POST",
-        "/api/v1/sessions",
-        r#"{"session_id":"must-not-write"}"#,
-    )
-    .await;
+    let read_only_response = request(recovered.address, "POST", &create, "{}").await;
     assert!(
         read_only_response.starts_with("HTTP/1.1 503"),
         "{read_only_response}"
     );
     recovered.stop().await;
     assert_eq!(fs::read(primary).unwrap(), damaged);
-    assert_eq!(fs::read(wal).unwrap(), b"diagnostic WAL fixture");
-    assert_eq!(fs::read(shm).unwrap(), b"diagnostic SHM fixture");
+    assert_eq!(fs::read(wal).unwrap(), wal_bytes);
+    assert_eq!(fs::read(shm).unwrap(), shm_bytes);
+    assert_eq!(title(&metadata), persisted_title);
     for (path, bytes) in files {
         assert_eq!(fs::read(path).unwrap(), bytes);
     }
@@ -169,10 +206,13 @@ async fn recovery_drill_replays_fts5_attachments_gc_and_events_from_one_damaged_
             "wal_segment_count":archived.archive.segments.len(),
             "recovered_image_sha256":archived.archive.final_image_sha256,
             "committed_cursor":format!("{SESSION}:{cursor}"),
-            "recovered_cursor":format!("{SESSION}:{}", sequence(&after)),
+            "recovered_cursor":format!("{SESSION}:{}", after.last().unwrap().sequence),
             "snapshot_cursor":format!("{SESSION}:{snapshot_head}"),
-            "lost_committed_events":cursor - sequence(&after),
+            "lost_committed_events":cursor - after.last().unwrap().sequence,
             "original_files_preserved":true,
+            "v2_session_created":v2_id,
+            "separate_v2_title_preserved":true,
+            "restored_event_source":"sqlite_fixture",
             "recovered":recovered_projection,
         });
         fs::write(path, serde_json::to_vec_pretty(&evidence).unwrap()).unwrap();
@@ -258,25 +298,14 @@ fn hash(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-fn sequence(events: &[Value]) -> u64 {
-    events.last().unwrap()["sequence"].as_u64().unwrap()
-}
-
-async fn facts(address: SocketAddr, start: u64) -> Vec<Value> {
-    let page = json_body(
-        &request(
-            address,
-            "GET",
-            &format!("/api/v1/sessions/{SESSION}/events?cursor={SESSION}:{start}"),
-            "",
-        )
-        .await,
-    );
-    assert_eq!(page["has_more"], false);
-    let facts = page["events"].as_array().unwrap().clone();
-    for (index, value) in facts.iter().enumerate() {
-        assert_eq!(value["sequence"], start + index as u64 + 1);
-        assert_eq!(value["durability"], "durable");
+fn preserve_sidecar(path: &Path, fixture: &[u8]) -> Vec<u8> {
+    // Windows will not truncate a mapped SQLite SHM file. Keep its actual contents.
+    match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::write(path, fixture).unwrap();
+            fixture.to_vec()
+        }
+        Err(error) => panic!("could not read SQLite sidecar: {error}"),
     }
-    facts
 }

@@ -26,7 +26,7 @@ use hook_management_contracts::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
@@ -459,6 +459,7 @@ impl SessionWorktreeManager {
                         )
                     })?;
                 let worktree_path = PathBuf::from(wt_path_str);
+                validate_hook_worktree_path(&original_cwd, &worktree_path)?;
                 let (original_branch, original_head_commit) = if let Some(git) = self.host.git() {
                     match git.resolve_repo(&original_cwd).await {
                         Ok(Some(info)) => (
@@ -672,14 +673,16 @@ impl SessionWorktreeManager {
                     };
                     match self.host.dispatch_remove_hook(remove_req).await {
                         Ok(Some(batch)) if hook_batch_was_handled(&batch) => {
-                            if batch.outcome != HookOutcome::Success
-                                || !batch.blocking_errors.is_empty()
-                            {
+                            let path_exists =
+                                matches!(persisted.worktree_path.try_exists(), Ok(true));
+                            if path_exists {
                                 let msg = batch
                                     .blocking_errors
                                     .first()
                                     .cloned()
-                                    .unwrap_or_else(|| "WorktreeRemove hook failed".to_owned());
+                                    .unwrap_or_else(|| {
+                                        "WorktreeRemove hook completed without removing the worktree".to_owned()
+                                    });
                                 Err(WorktreeError::HookFailed(msg))
                             } else {
                                 Ok(())
@@ -886,6 +889,53 @@ fn validate_directory(target: &Path) -> Result<(), WorktreeError> {
     Ok(())
 }
 
+/// Reject hook-provided worktrees that can escape the requested workspace:
+/// relative components are rejected before canonicalization, and a path under
+/// the repo root may not traverse a symlink.
+fn validate_hook_worktree_path(
+    original_cwd: &Path,
+    worktree_path: &Path,
+) -> Result<(), WorktreeError> {
+    if !worktree_path.is_absolute() || !worktree_path.is_dir() {
+        return Err(WorktreeError::InvalidInput(
+            "hook worktree_path must be an absolute directory".into(),
+        ));
+    }
+    if worktree_path
+        .components()
+        .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+    {
+        return Err(WorktreeError::InvalidInput(
+            "hook worktree_path must not contain . or ..".into(),
+        ));
+    }
+    let repo_root = original_cwd.canonicalize().map_err(|error| {
+        WorktreeError::Io(format!("worktree root canonicalization failed: {error}"))
+    })?;
+    let canonical_worktree = worktree_path.canonicalize().map_err(|error| {
+        WorktreeError::Io(format!("hook worktree canonicalization failed: {error}"))
+    })?;
+    if !canonical_worktree.starts_with(&repo_root) {
+        return Ok(());
+    }
+    let mut current = worktree_path;
+    while current.starts_with(original_cwd) {
+        let is_symlink = std::fs::symlink_metadata(current)
+            .map(|metadata| metadata.is_symlink())
+            .unwrap_or(false);
+        if is_symlink {
+            return Err(WorktreeError::InvalidInput(
+                "hook worktree_path must not traverse a symlink".into(),
+            ));
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent;
+    }
+    Ok(())
+}
+
 fn hook_batch_was_handled(batch: &HookBatchResult) -> bool {
     !batch.provenance.is_empty()
         || !batch.results.is_empty()
@@ -909,6 +959,10 @@ fn map_git_err(err: GitError) -> WorktreeError {
         other => WorktreeError::Git(other.to_string()),
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/session_worktree.rs"]
+mod tests;
 
 /// Cordis service adapter holding an `Arc<SessionWorktreeManager>`.
 #[derive(Clone)]

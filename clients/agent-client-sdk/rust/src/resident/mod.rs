@@ -270,6 +270,7 @@ pub async fn resident_client_options(
 ) -> Result<ClientOptions, ResidentError> {
     tokio::time::timeout(opts.startup_timeout, async {
         let (base, http) = ready_transport(&opts).await?;
+        negotiate(&base, &http).await?;
         let creds = opts.credentials.unwrap_or_else(|| ClientCredentials {
             app_id: crate::sdk_app_id(),
             api_key: crate::sdk_api_key(),
@@ -282,6 +283,36 @@ pub async fn resident_client_options(
     })
     .await
     .map_err(|_| ResidentError::Timeout)?
+}
+
+async fn negotiate(base: &str, http: &ResidentTransport) -> Result<(), ResidentError> {
+    let request = Request::post(format!("{base}/api/v1/host/handshake"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Bytes::from_static(br#"{"protocol_range":"v1.0"}"#))
+        .expect("numeric loopback URL");
+    let response = http
+        .send(request)
+        .await
+        .map_err(|e| ResidentError::Io(io::Error::other(e)))?;
+    match response.status().as_u16() {
+        // Older hosts have already passed the authenticated health probe.
+        404 | 405 => return Ok(()),
+        401 | 403 => return Err(ResidentError::Unauthorized),
+        426 => return Err(ResidentError::Protocol),
+        200 => {}
+        _ => return Err(ResidentError::Discovery),
+    }
+    let bytes = http_body_util::Limited::new(response.into_body(), 16 * 1024)
+        .collect()
+        .await
+        .map_err(|_| ResidentError::Protocol)?
+        .to_bytes();
+    let reply: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| ResidentError::Protocol)?;
+    if reply["negotiated_protocol"] != "v1.0" {
+        return Err(ResidentError::Protocol);
+    }
+    Ok(())
 }
 
 async fn ready_transport(

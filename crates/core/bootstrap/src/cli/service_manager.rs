@@ -2,6 +2,7 @@
 
 use codeagent_plugin_updates_and_operations::service_manager::{
     self as plugin, Action, Deployment, Host, InstallOptions, NativePaths, ResidentHost,
+    resident::Handoff,
 };
 use std::{
     env,
@@ -59,13 +60,33 @@ impl Host for CliHost {
     }
 }
 
+impl Handoff for crate::cli::resident::Handoff {
+    fn committed_or_withdraw(&self, dir: &Path) -> io::Result<bool> {
+        self.committed_or_withdraw(dir)
+    }
+}
+
 impl ResidentHost for CliHost {
-    fn invalid(&self) -> io::Error {
-        invalid()
+    fn request_handoff(&self, dir: &Path, explicit: bool) -> io::Result<Option<Box<dyn Handoff>>> {
+        Ok(crate::cli::resident::request_handoff(dir, explicit)?
+            .map(|ticket| Box::new(ticket) as Box<dyn Handoff>))
     }
 
-    fn native_paths(&self) -> NativePaths {
-        Host::native_paths(self)
+    fn drain_timeout(&self, dir: &Path) -> io::Result<std::time::Duration> {
+        crate::service::host_activity::drain_timeout(dir)
+    }
+
+    fn confirmed_stop_target(
+        &self,
+        dir: &Path,
+        managed: bool,
+        expected: &str,
+    ) -> io::Result<PathBuf> {
+        crate::cli::resident::confirmed_stop_target(dir, managed, expected)
+    }
+
+    fn signal_stop(&self, target: &Path) -> io::Result<()> {
+        crate::cli::resident::signal_stop(target)
     }
 
     fn validate_private_directory(&self, dir: &Path) -> io::Result<()> {
@@ -89,9 +110,10 @@ impl ResidentHost for CliHost {
         dir: &Path,
         managed: bool,
         stop: bool,
+        budget: std::time::Duration,
         output: &mut dyn Write,
     ) -> io::Result<bool> {
-        crate::cli::resident::reply_to(dir, managed, stop, output)
+        crate::cli::resident::reply_to(dir, managed, stop, budget, output)
     }
 }
 
@@ -150,8 +172,6 @@ pub(super) fn run(action: Action, mut args: impl Iterator<Item = OsString>) -> i
     }
     match action {
         Action::Install => {
-            let bind =
-                bind.unwrap_or_else(|| super::DEFAULT_BIND.parse().expect("valid default address"));
             let validate = move |directory: &str, bind: SocketAddr| {
                 let (arguments, transport) = deployment.validate(directory, bind)?;
                 Ok(Deployment {
@@ -164,6 +184,7 @@ pub(super) fn run(action: Action, mut args: impl Iterator<Item = OsString>) -> i
                     data_dir: &directory,
                     release_root: release_root.as_deref(),
                     bind,
+                    default_bind: super::DEFAULT_BIND.parse().expect("valid default address"),
                     deployment: &validate,
                 },
                 &CliHost,

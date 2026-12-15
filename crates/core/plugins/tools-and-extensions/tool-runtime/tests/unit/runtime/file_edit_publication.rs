@@ -101,8 +101,10 @@ async fn host(fail: bool) -> (cordis_plugin_sdk::Context, Seen) {
                 let sink = sink.clone();
                 let scope = scope.clone();
                 async move {
-                    ctx.provide(Arc::new(RuntimePublicEvents { project }))
-                        .unwrap();
+                    ctx.provide(Arc::new(RuntimePublicEvents {
+                        project: std::sync::Arc::new(project),
+                    }))
+                    .unwrap();
                     ctx.provide(Arc::new(EventScopesService(Arc::new(SessionScopes(
                         workspace.clone(),
                     )))))

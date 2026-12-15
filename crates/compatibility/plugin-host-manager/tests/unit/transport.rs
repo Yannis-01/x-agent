@@ -18,7 +18,9 @@ async fn ut_unit_channel_discards_oversized_frame_and_filters_environment() {
     // SAFETY: 测试进程内只在这里设置该变量，用来确认它不会进入单元。
     unsafe { std::env::set_var("CODEAGENT_TRANSPORT_TEST_SECRET", "1") };
     let transport = UnitProcessTransport::new(&node(), &entry.to_string_lossy())
-        .with_env("CODEAGENT_TRANSPORT_TEST_EXTRA", "1");
+        .with_env("CODEAGENT_TRANSPORT_TEST_EXTRA", "1")
+        .with_env("CODEAGENT_SESSION_PROFILE_TEST", "fixture")
+        .with_env("CodeAgent_Session_Profile_Test_Mixed", "fixture");
     transport.connect().await.unwrap();
     let frame = transport.recv().await.unwrap().unwrap();
     assert!(frame.contains("\"ready\":true"), "{frame}");
@@ -29,6 +31,12 @@ async fn ut_unit_channel_discards_oversized_frame_and_filters_environment() {
     );
     assert!(
         !report.contains("CODEAGENT_TRANSPORT_TEST_SECRET"),
+        "{report}"
+    );
+    assert!(
+        !report
+            .to_ascii_uppercase()
+            .contains("CODEAGENT_SESSION_PROFILE_"),
         "{report}"
     );
     transport.shutdown().await.unwrap();

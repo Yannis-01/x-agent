@@ -13,7 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use context_management_contracts::services::EventReadService;
-use cordis_plugin_sdk::PluginRunContext;
+use cordis_plugin_sdk::{Context, PluginRunContext};
 use core_contracts::{
     DEFAULT_EVENT_PAGE_SIZE, EventCursor, EventPageRequest, EventRecord, RecoveryIssue, SessionId,
     VerifiedEventPage, VerifiedEventReader,
@@ -55,12 +55,15 @@ pub type QuarantineHandler =
 #[derive(Clone)]
 pub struct SessionEventsConfig {
     pub quarantine: QuarantineHandler,
+    /// 按调用时刻查找会话服务；会话存在但尚无持久事件时允许空历史订阅。
+    pub context: Option<Context>,
 }
 
 #[derive(Clone)]
 struct SessionEventsState {
     reader: Arc<EventReadService>,
     quarantine: QuarantineHandler,
+    context: Option<Context>,
 }
 
 /// 为当前代次登记会话事件分页路由。任何登记失败都会阻止插件激活。
@@ -73,6 +76,7 @@ pub(crate) fn register(
     let state = SessionEventsState {
         reader,
         quarantine: config.quarantine,
+        context: config.context,
     };
     registrar.register(
         ctx,
@@ -110,6 +114,7 @@ async fn get_events(
     }
     let reader = match EventReader::open(
         state.reader,
+        state.context.as_ref(),
         &session_id,
         query,
         None,
@@ -155,6 +160,7 @@ impl EventReader {
     /// 校验游标并定位到持久事实的读取起点。会话不存在时返回 `NotFound`。
     pub async fn open(
         source: Arc<EventReadService>,
+        context: Option<&Context>,
         session_id: &str,
         query: EventQuery,
         last_event_id: Option<&HeaderValue>,
@@ -166,8 +172,26 @@ impl EventReader {
         let head = spawn_blocking(move || check_source.event_head(&check_session_id))
             .await
             .map_err(|_| EventReadError::Storage)?
-            .map_err(|_| EventReadError::Storage)?
-            .ok_or(EventReadError::NotFound)?;
+            .map_err(|_| EventReadError::Storage)?;
+        // 会话可能由 V2 入口创建并只写转录；持久事件为空时按会话服务判断存在性。
+        let head = match head {
+            Some(head) => head,
+            None => {
+                let exists = context.and_then(|context| {
+                    context
+                        .get::<context_management_contracts::session::service::SessionService>()
+                        .ok()
+                });
+                let Some(sessions) = exists else {
+                    return Err(EventReadError::NotFound);
+                };
+                let session = SessionId::from(session_id.to_owned());
+                match sessions.call(move |service, _| service.api.get_workspace_id(&session)) {
+                    Ok(Ok(_)) => 0,
+                    _ => return Err(EventReadError::NotFound),
+                }
+            }
+        };
 
         let request = EventPageRequest::new(
             SessionId::from(session_id),

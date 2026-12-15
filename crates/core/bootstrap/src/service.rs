@@ -22,11 +22,25 @@ use std::{
 };
 
 mod access;
+pub mod agent_kernel;
+mod assemble;
 mod assembly_plan;
+pub use assemble::{
+    AssembleError, AssemblyRequest, LocalServiceProfile, RunningCore, ShutdownError,
+    ShutdownReason, assemble,
+};
+pub use assembly_plan::AssemblyPlanError;
 mod attachment_scheduler;
 mod audit_retention;
 mod backup_catalog;
 mod backup_recovery;
+
+pub(crate) fn migration_recovery_image(
+    data_dir: &std::path::Path,
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    let backups = data_dir.join("backups");
+    Ok(backup_recovery::pending_backup(&backups)?.map(|name| backups.join(name)))
+}
 mod backup_scheduler;
 mod builtin_persistence;
 mod builtin_reattachment;
@@ -51,6 +65,8 @@ mod desktop_delivery;
 mod diagnostics;
 mod edge_plugin;
 pub(crate) mod event_scopes;
+
+pub(crate) mod execution_recovery;
 mod file_maintenance;
 mod hook_host;
 mod host_assembly;
@@ -68,14 +84,18 @@ mod plugin_admin_recovery;
 mod plugin_emergency;
 mod plugin_state_init;
 pub(crate) mod releases;
+#[cfg(test)]
+#[path = "../tests/unit/service/session_fixture.rs"]
+mod session_fixture;
+mod workspace_requirements;
 pub use plugin_state_init::initialize_local_worker_state;
 pub(crate) mod plugin_admin_runtime;
 mod plugin_supervision;
 mod rate_limit;
 mod runtime_maintenance;
 mod runtime_plugins;
-pub(crate) use runtime_plugins::SkillCommandAssembly;
-pub(crate) use runtime_plugins::ToolAssembly;
+pub(crate) use agent_kernel::AgentKernelActivation;
+pub use agent_kernel::AgentKernelStartup;
 pub(crate) use runtime_plugins::ToolRuntimeHandle;
 mod scoped_operator_token;
 mod session_recovery;
@@ -92,9 +112,13 @@ pub use host_assembly::{AssemblyContext, HostAssembly, HostMount};
 pub use startup::FeatureFlagStartup;
 pub(crate) use startup::FeatureFlagStartupFactory;
 pub use startup::mount_sse_event_bus;
+pub(crate) mod host_activity;
+pub(crate) mod live_progress;
+mod media_content;
 mod startup_resources;
 mod status_file;
 pub(crate) mod stop_control;
+mod web_client;
 pub(crate) mod worker_health;
 mod worker_startup;
 pub use worker_startup::{InstalledWorkerRuntime, WorkerBinding};
@@ -172,11 +196,8 @@ pub struct LocalService {
     instance_lock: Arc<File>,
     platform_login: Option<platform_login::PlatformLoginMount>,
     runtime: BuiltinRuntime,
-    // The subprocess host owns the native worker pool. Its executor view only
-    // holds a Weak reference, so the owner must outlive the tool plugins.
-    #[allow(dead_code)]
-    subprocess_host: Option<Arc<codeagent_plugin_local_subprocess_executor::LocalSubprocessHost>>,
-    sdk_ready: Option<crate::cli::sdk_serve::ReadyOutput>,
+    runtime_mounts: runtime_plugins::RuntimeMounts,
+    readiness: StartupReadiness,
     transport: Transport,
     bucket: rate_limit::TokenBucket,
     status_file: StatusFile,
@@ -208,11 +229,48 @@ pub struct LocalService {
     deletion_fence: SessionDeletionFence,
 }
 
+pub use core_runtime_services::http_server::RegisteredRoute;
+
+type RouteInventorySender = tokio::sync::oneshot::Sender<io::Result<Vec<RegisteredRoute>>>;
+
+#[derive(Default)]
+struct StartupReadiness {
+    sdk: Option<crate::cli::sdk_serve::ReadyOutput>,
+    assembly: Option<tokio::sync::oneshot::Sender<()>>,
+    routes: Option<RouteInventorySender>,
+}
+
 type PersistenceService = SqliteStore;
 
 impl LocalService {
-    pub(crate) fn bind_resident_sdk_device(&mut self, device_id: String) {
-        self.state.resident_device_id = Some(Arc::from(device_id));
+    /// Sample active plugin HTTP registrations at listener readiness.
+    /// The receiver closes if startup exits before reaching that point.
+    /// Host router literals and inactive 503 declarations are outside this inventory.
+    pub fn observe_route_inventory(
+        &mut self,
+    ) -> tokio::sync::oneshot::Receiver<io::Result<Vec<RegisteredRoute>>> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        self.readiness.routes = Some(send);
+        receive
+    }
+
+    pub(crate) fn boot_id(&self) -> &str {
+        &self.state.host.boot_id
+    }
+
+    pub(crate) fn bind_handoff(&mut self, path: PathBuf) {
+        self.state.host.handoff = Some(path);
+    }
+
+    pub(crate) fn bind_resident_sdk_device(
+        &mut self,
+        device_id: String,
+        logout: impl Fn(&str) -> io::Result<()> + Send + Sync + 'static,
+    ) {
+        self.state.host.resident = Some(host_activity::ResidentDevice {
+            device_id: Arc::from(device_id),
+            logout: Arc::new(logout),
+        });
     }
 
     pub fn with_release_query(
@@ -295,9 +353,7 @@ impl LocalService {
         Some(
             crate::model_inference::catalog_runtime(
                 self.state.model_catalog()?,
-                self.state
-                    .model_selector()
-                    .map(|selector| selector as &dyn model_access_contracts::ModelSelectionBackend),
+                self.state.model_selector(),
                 routes,
                 context,
             )
@@ -362,7 +418,11 @@ impl LocalService {
     }
 
     pub(crate) fn enable_sdk_ready(&mut self, output: crate::cli::sdk_serve::ReadyOutput) {
-        self.sdk_ready = Some(output);
+        self.readiness.sdk = Some(output);
+    }
+
+    pub(crate) fn in_maintenance(&self) -> bool {
+        self.maintenance
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {

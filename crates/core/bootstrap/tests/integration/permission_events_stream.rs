@@ -33,6 +33,20 @@ const DEADLINE: Duration = Duration::from_secs(10);
 /// Once reply through the SDK endpoint produces permission.replied and the tool then completes.
 #[tokio::test]
 async fn sdv_permission_notifications_reach_the_event_stream() {
+    exercise_decision(false, false).await;
+}
+
+#[tokio::test]
+async fn opposite_clients_resolve_one_request_and_publish_only_the_winner() {
+    exercise_decision(true, false).await;
+}
+
+#[tokio::test]
+async fn an_earlier_ask_cannot_authorize_a_tool_after_the_session_switches_to_deny() {
+    exercise_decision(false, true).await;
+}
+
+async fn exercise_decision(race: bool, tighten: bool) {
     let directory = tempfile::tempdir().unwrap();
     let service = LocalService::open(directory.path(), "127.0.0.1:0".parse().unwrap(), AUTH)
         .await
@@ -113,18 +127,47 @@ async fn sdv_permission_notifications_reach_the_event_stream() {
     assert!(!invoking.is_finished(), "the tool ran before the reply");
 
     let id = properties["id"].as_str().unwrap().to_owned();
-    let (status, body) = reply(address, directory.path(), &id).await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body, true, "{body}");
+    if tighten {
+        let path = format!(
+            "/api/v2/session/{SESSION}?directory={}",
+            query_value(directory.path())
+        );
+        let (status, update) = sdk_call(
+            address,
+            "PATCH",
+            &path,
+            json!({"permission_mode": "dontAsk"}),
+        )
+        .await;
+        assert_eq!(status, 200, "{update}");
+        assert_eq!(update["permission_mode"], "dontAsk", "{update}");
+        assert!(!invoking.is_finished());
+    }
+    let winner = if race {
+        let (allow, reject) = tokio::join!(
+            reply(address, directory.path(), &id, "once"),
+            reply(address, directory.path(), &id, "reject"),
+        );
+        match (allow.0, reject.0) {
+            (200, 409) => "once",
+            (409, 200) => "reject",
+            _ => panic!("unexpected results {allow:?} {reject:?}"),
+        }
+    } else {
+        let (status, body) = reply(address, directory.path(), &id, "once").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body, true, "{body}");
+        "once"
+    };
 
     let replied = next_event(&mut stream, "permission.replied").await;
     assert_eq!(replied["properties"]["requestID"], id);
-    assert_eq!(replied["properties"]["reply"], "once");
-    assert_eq!(replied["properties"]["effective_reply"], "once");
+    assert_eq!(replied["properties"]["reply"], winner);
+    assert_eq!(replied["properties"]["effective_reply"], winner);
 
     let result = timeout(DEADLINE, invoking).await.unwrap().unwrap();
     assert!(
-        matches!(result.outcome(), Ok(ToolOutcome::Completed(_))),
+        matches!(result.outcome(), Ok(ToolOutcome::Completed(_))) == (winner == "once" && !tighten),
         "{:?}",
         result.outcome()
     );
@@ -265,8 +308,8 @@ async fn next_event(reader: &mut BufReader<TcpStream>, expected: &str) -> Value 
 }
 
 /// 通过 SDK 接口回复“允许一次”。
-async fn reply(address: SocketAddr, directory: &Path, id: &str) -> (u16, Value) {
-    let body = json!({"reply": "once", "message": "ok"}).to_string();
+async fn reply(address: SocketAddr, directory: &Path, id: &str, choice: &str) -> (u16, Value) {
+    let body = json!({"reply": choice, "message": "ok"}).to_string();
     let mut stream = TcpStream::connect(address).await.unwrap();
     let request = format!(
         "POST /api/v2/permission/{id}/reply?workspace={} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
@@ -405,5 +448,14 @@ async fn sdv_working_directories_updates_reach_the_event_stream() {
         1
     );
     stop.send(()).unwrap();
+    let mut tail = Vec::new();
+    timeout(DEADLINE, stream.read_to_end(&mut tail))
+        .await
+        .expect("the open SSE connection must close on shutdown")
+        .unwrap();
+    assert!(
+        tail.ends_with(b"0\r\n\r\n"),
+        "expected the final HTTP chunk"
+    );
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 }

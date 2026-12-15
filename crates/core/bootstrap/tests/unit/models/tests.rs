@@ -53,7 +53,7 @@ async fn custom_models_is_absent_without_service() {
     let runtime = BuiltinRuntime::new();
     let mut state = ServerState::default();
     state.bind_lifecycle_context(runtime.context());
-    assert!(state.custom_models().is_none());
+    assert!(state.model_catalog_reader().custom_models().is_none());
 }
 
 #[tokio::test]
@@ -97,7 +97,7 @@ async fn custom_models_is_resolved_through_the_lifecycle_context() {
         .unwrap();
     let mut state = ServerState::default();
     state.bind_lifecycle_context(runtime.context());
-    assert!(state.custom_models().is_some());
+    assert!(state.model_catalog_reader().custom_models().is_some());
 }
 
 #[tokio::test]
@@ -377,6 +377,7 @@ async fn task_jobs_resolves_the_registered_service() {
         .mount_service::<_, TaskJobsService>(
             TaskJobsPlugin,
             TaskJobsPluginConfig {
+                activity: Default::default(),
                 enabled: true,
                 max_running_per_session: 10,
                 output_limit: 1024,
@@ -485,4 +486,3 @@ async fn sse_event_bus_resolves_the_registered_service() {
     state.bind_lifecycle_context(runtime.context());
     assert!(state.sse_event_bus().is_some());
 }
-

@@ -51,7 +51,15 @@ impl Plugin for Probe {
             Method::POST,
             "/api/v2/declared/{id}/action",
             |Path(id): Path<String>| async move { Json(format!("mounted:{id}")) },
-        )
+        )?;
+        let duplicate = registrar.register(
+            &ctx,
+            Method::POST,
+            "/api/v2/declared/{id}/action",
+            || async { StatusCode::IM_A_TEAPOT },
+        );
+        assert!(duplicate.is_err());
+        Ok(())
     }
 }
 
@@ -130,10 +138,17 @@ async fn declared_routes_answer_503_until_the_plugin_registers() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
+    assert!(service.route_inventory().unwrap().is_empty());
     let (registrar, mount) = service.0.registrar().unwrap();
     let plugin = Arc::new(ctx.plugin(Probe, registrar).await.unwrap());
     mount.bind(&plugin);
     plugin.ready().await.unwrap();
+    let routes = service.route_inventory().unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].method, Method::POST);
+    assert_eq!(&*routes[0].path, "/api/v2/declared/{id}/action");
+    assert_eq!(&*routes[0].plugin_name, "test.declared-routes");
+    assert!(routes[0].auth.is_none());
 
     let response = app
         .clone()
@@ -163,5 +178,13 @@ async fn declared_routes_answer_503_until_the_plugin_registers() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(service.route_inventory().unwrap().is_empty());
+    let (registrar, mount) = service.0.registrar().unwrap();
+    let replacement = Arc::new(ctx.plugin(Probe, registrar).await.unwrap());
+    mount.bind(&replacement);
+    replacement.ready().await.unwrap();
+    assert_eq!(service.route_inventory().unwrap().len(), 1);
+    replacement.dispose().await.unwrap();
     http.dispose().await.unwrap();
+    assert!(service.route_inventory().is_err());
 }

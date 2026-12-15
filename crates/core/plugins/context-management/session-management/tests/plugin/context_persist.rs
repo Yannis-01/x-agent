@@ -65,6 +65,7 @@ impl Mounted {
                         SessionMediaConfig {
                             config_home: config_home.to_owned(),
                             enforce_interval: Some(Duration::from_millis(20_u64)),
+                            event_writer: Default::default(),
                         },
                     )
                     .expect("prepare session-media"),

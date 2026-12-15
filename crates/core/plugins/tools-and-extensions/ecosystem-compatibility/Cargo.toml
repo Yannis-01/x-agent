@@ -10,6 +10,7 @@ plugin_id = "ecosystem_compatibility"
 logical_plugins = ["ecosystem_compatibility"]
 
 [dependencies]
+core-runtime-services = { path = "../../../contracts/core-runtime-services" }
 codeagent-compatibility-plugin-host-manager = { path = "../../../../compatibility/plugin-host-manager" }
 codeagent-plugin-tool-runtime = { path = "../tool-runtime" }
 agent-runtime-contracts = { workspace = true }

@@ -13,6 +13,7 @@ pub(crate) use codeagent_plugin_sdk_integration::plugin::event_http::EventHttpPl
 pub(crate) fn config(state: ServerState) -> EventHttpConfig {
     let instance = state.clone();
     let quarantine_state = state.clone();
+    let context = state.lifecycle_context();
     let quarantine: QuarantineHandler =
         Arc::new(move |extensions: &Extensions, issue: &RecoveryIssue| {
             // 维护模式保持只读；未经过宿主中间件的独立路由沿用迁移前的可写语义。
@@ -38,6 +39,9 @@ pub(crate) fn config(state: ServerState) -> EventHttpConfig {
         global: std::sync::Arc::new(move |request| {
             Box::pin(super::stream_global_events.call(request, state.clone()))
         }),
-        session_events: SessionEventsConfig { quarantine },
+        session_events: SessionEventsConfig {
+            quarantine,
+            context,
+        },
     }
 }

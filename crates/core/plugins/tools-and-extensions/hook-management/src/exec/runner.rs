@@ -2,6 +2,7 @@ use crate::{
     codec,
     config::{Entry, ScopedStore, snapshot as registry},
     merge,
+    plugin::hook_context::HookContextQueue,
 };
 use configuration_and_feature_flags_contracts::{
     services::{
@@ -12,7 +13,8 @@ use configuration_and_feature_flags_contracts::{
 };
 use context_management_contracts::SessionId;
 use context_management_contracts::session::service::SessionMetaService;
-use cordis_plugin_sdk::{GenerationCancellation, ServiceRef};
+use cordis_plugin_sdk::{DispatchMode, EventRouting, GenerationCancellation, ServiceRef};
+use core_runtime_services::server_lifecycle::{ReloadRequested, ReloadScope, ReloadType};
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use hook_management_contracts::*;
 use std::{
@@ -38,6 +40,47 @@ struct SettingsWorkspace {
     published_sources: Vec<(ConfigSource, LayerHash)>,
 }
 type SettingsWorkspaces = HashMap<std::path::PathBuf, SettingsWorkspace>;
+
+/// Hook 请求停止时暂存的原因；等 Agent Runtime 的下一个 phase/lifecycle
+/// waterfall 消费，避免直接用用户 abort 语义打断当前 Run。
+#[derive(Clone)]
+pub(crate) struct PendingStop {
+    pub reason: String,
+}
+
+#[derive(Default)]
+pub(crate) struct PendingStops(Mutex<HashMap<String, PendingStop>>);
+
+impl PendingStops {
+    pub(crate) fn record(&self, session: &str, batch: &HookBatchResult) {
+        if !batch.stop_loop {
+            return;
+        }
+        let reason = batch
+            .results
+            .iter()
+            .find_map(|result| result.stop_reason.clone())
+            .or_else(|| {
+                batch
+                    .results
+                    .iter()
+                    .find_map(|result| result.reason.clone())
+            })
+            .unwrap_or_else(|| "Hook requested stop.".into());
+        self.0
+            .lock()
+            .unwrap()
+            .insert(session.to_owned(), PendingStop { reason });
+    }
+
+    pub(crate) fn take(&self, session: &str) -> Option<PendingStop> {
+        self.0.lock().unwrap().remove(session)
+    }
+
+    pub(crate) fn clear(&self, session: &str) {
+        self.0.lock().unwrap().remove(session);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsLoad {
@@ -105,6 +148,8 @@ pub struct HooksEngine {
     disabled: AtomicBool,
     sessions: Mutex<HashMap<String, watch::Sender<bool>>>,
     stop_continue: Mutex<HashMap<String, usize>>,
+    pub(crate) pending_stops: PendingStops,
+    pub(crate) hook_contexts: Arc<HookContextQueue>,
     artifacts: Mutex<HashMap<String, Arc<crate::lifecycle::context::ContextDirectory>>>,
     environments: Mutex<HashMap<String, Arc<tempfile::TempDir>>>,
     environment_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -142,6 +187,8 @@ impl HooksEngine {
             disabled: AtomicBool::new(false),
             sessions: Mutex::new(HashMap::new()),
             stop_continue: Mutex::new(HashMap::new()),
+            pending_stops: Default::default(),
+            hook_contexts: Arc::new(HookContextQueue::default()),
             artifacts: Mutex::new(HashMap::new()),
             environments: Mutex::new(HashMap::new()),
             environment_locks: Mutex::new(HashMap::new()),
@@ -213,6 +260,7 @@ impl HooksEngine {
         self.settings_workspaces.lock().await.clear();
         self.store.clear();
         self.stop_continue.lock().unwrap().clear();
+        self.hook_contexts.clear_all();
         for (_, sender) in self.sessions.lock().unwrap().drain() {
             let _ = sender.send(true);
         }
@@ -417,6 +465,40 @@ impl HooksEngine {
         self.store.session_cwd(session)
     }
 
+    /// Claude sends `stop_hook_active=true` when this continuation was caused by
+    /// an earlier Stop hook block. The runner already tracks consecutive blocks.
+    pub(crate) fn stop_hook_active(&self, session: &str) -> bool {
+        self.stop_continue.lock().unwrap().contains_key(session)
+    }
+
+    /// SessionStart can install skills/commands on disk. Reload through the
+    /// owning extension plugins so slash-command synchronization and hook
+    /// definitions stay in one place.
+    pub(crate) async fn reload_extensions(&self, cwd: &std::path::Path) -> Result<(), HookError> {
+        let context = self.ctx.with_event_routing(EventRouting::Broadcast);
+        for target in [ReloadType::Skills, ReloadType::Commands] {
+            let request = ReloadRequested {
+                reload_id: format!("hook-session-start-{target:?}"),
+                scope: ReloadScope::All,
+                target,
+                directory: Some(cwd.to_path_buf()),
+                workspace: None,
+            };
+            let outputs = context
+                .events()
+                .dispatch::<ReloadRequested>(DispatchMode::Parallel, request)
+                .map_err(|error| HookError::Unavailable(error.to_string()))?
+                .collect()
+                .await
+                .map_err(|error| HookError::Unavailable(error.to_string()))?;
+            let failed: u64 = outputs.iter().map(|result| result.failed).sum();
+            if failed > 0 {
+                return Err(HookError::Unavailable("extension reload failed".into()));
+            }
+        }
+        Ok(())
+    }
+
     /// The session environment a tool call contributes to its child processes:
     /// the `env_delta` values hooks returned, over the `KEY=VALUE` lines of the
     /// environment scripts of the session. Nothing here is evaluated.
@@ -449,6 +531,101 @@ impl HooksEngine {
         out.sort();
         out.dedup();
         out
+    }
+
+    fn emit_hook_execution(
+        &self,
+        session: &str,
+        payload: hook_management_contracts::services::HookExecutionPayload,
+    ) {
+        use cordis_plugin_sdk::Event as _;
+        let _ = self
+            .ctx
+            .emit::<hook_management_contracts::services::HookExecutionEvent>(
+                crate::plugin::hook_envelope::envelope(
+                    hook_management_contracts::services::HookExecutionEvent::NAME,
+                    session,
+                    payload.clone(),
+                ),
+            );
+        self.publish_hook_public(
+            session,
+            core_runtime_services::runtime_public_events::RuntimePublicEvent::HookExecution(
+                core_runtime_services::runtime_public_events::HookExecutionFact {
+                    session_id: payload.session_id.map(core_contracts::SessionId::from),
+                    hook_id: payload.hook_id,
+                    hook_name: payload.hook_name,
+                    hook_event: payload.hook_event,
+                    event_type: payload.event_type,
+                    output: payload.output,
+                    stdout: payload.stdout,
+                    stderr: payload.stderr,
+                    exit_code: payload.exit_code,
+                    outcome: payload.outcome,
+                },
+            ),
+        );
+    }
+
+    fn emit_hook_output(
+        &self,
+        session: &str,
+        payload: hook_management_contracts::services::HookOutputPayload,
+    ) {
+        use cordis_plugin_sdk::Event as _;
+        let _ = self
+            .ctx
+            .emit::<hook_management_contracts::services::HookOutputEvent>(
+                crate::plugin::hook_envelope::envelope(
+                    hook_management_contracts::services::HookOutputEvent::NAME,
+                    session,
+                    payload.clone(),
+                ),
+            );
+        self.publish_hook_public(
+            session,
+            core_runtime_services::runtime_public_events::RuntimePublicEvent::HookOutput(
+                core_runtime_services::runtime_public_events::HookOutputFact {
+                    session_id: payload.session_id.map(core_contracts::SessionId::from),
+                    source: payload.source,
+                    output: payload.output,
+                    succeeded: payload.succeeded,
+                    command: payload.command,
+                    blocked: payload.blocked,
+                },
+            ),
+        );
+    }
+
+    fn publish_hook_public(
+        &self,
+        session: &str,
+        event: core_runtime_services::runtime_public_events::RuntimePublicEvent,
+    ) {
+        let Ok(scopes) = self
+            .ctx
+            .get::<core_runtime_services::event_scopes::EventScopesService>()
+        else {
+            return;
+        };
+        let Ok(Some(scope)) = scopes.call(|service, _| service.0.session(session)) else {
+            return;
+        };
+        let Ok(projection) =
+            self.ctx
+                .get::<core_runtime_services::runtime_public_events::RuntimePublicEvents>()
+        else {
+            return;
+        };
+        let Ok(Ok(Some(input))) = projection.call(|service, _| (service.project)(&event)) else {
+            return;
+        };
+        let issued = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+            .unwrap_or(0);
+        let key = format!("hook:{issued}:{}", input.event_type);
+        let _ = scope.publish_sync(key, issued, input.event_type, input.payload);
     }
 
     pub(crate) fn session_environment(&self, session: &str) -> BTreeMap<String, String> {
@@ -813,34 +990,33 @@ impl HooksEngine {
                 grants,
                 request.decision_only,
             );
-            let _ = self
-                .ctx
-                .emit::<hook_management_contracts::services::HookExecutionEvent>(
-                    hook_management_contracts::services::HookExecutionPayload {
-                        session_id: Some(request.session_id.clone()).filter(|s| !s.is_empty()),
-                        hook_id: entry
-                            .definition
-                            .id
-                            .clone()
-                            .unwrap_or_else(|| request.hook_name.clone()),
-                        hook_name: request.hook_name.clone(),
-                        hook_event: request.hook_name.clone(),
-                        event_type: match &entry.definition.handler {
-                            hook_management_contracts::HookHandler::Command { .. } => "command",
-                            hook_management_contracts::HookHandler::Http { .. } => "http",
-                            hook_management_contracts::HookHandler::Callback { .. } => "callback",
-                            hook_management_contracts::HookHandler::Prompt { .. } => "prompt",
-                            hook_management_contracts::HookHandler::Agent { .. } => "agent",
-                            hook_management_contracts::HookHandler::McpTool { .. } => "mcp_tool",
-                        }
-                        .into(),
-                        output: serde_json::to_string(&result).ok(),
-                        stdout: Some(raw_stdout),
-                        stderr: Some(raw_stderr),
-                        exit_code: Some(raw_exit),
-                        outcome: Some(if result.succeeded { "ok" } else { "error" }.into()),
-                    },
-                );
+            self.emit_hook_execution(
+                &request.session_id,
+                hook_management_contracts::services::HookExecutionPayload {
+                    session_id: Some(request.session_id.clone()).filter(|s| !s.is_empty()),
+                    hook_id: entry
+                        .definition
+                        .id
+                        .clone()
+                        .unwrap_or_else(|| request.hook_name.clone()),
+                    hook_name: request.hook_name.clone(),
+                    hook_event: request.hook_name.clone(),
+                    event_type: match &entry.definition.handler {
+                        hook_management_contracts::HookHandler::Command { .. } => "command",
+                        hook_management_contracts::HookHandler::Http { .. } => "http",
+                        hook_management_contracts::HookHandler::Callback { .. } => "callback",
+                        hook_management_contracts::HookHandler::Prompt { .. } => "prompt",
+                        hook_management_contracts::HookHandler::Agent { .. } => "agent",
+                        hook_management_contracts::HookHandler::McpTool { .. } => "mcp_tool",
+                    }
+                    .into(),
+                    output: serde_json::to_string(&result).ok(),
+                    stdout: Some(raw_stdout),
+                    stderr: Some(raw_stderr),
+                    exit_code: Some(raw_exit),
+                    outcome: Some(if result.succeeded { "ok" } else { "error" }.into()),
+                },
+            );
             if !request.decision_only {
                 self.spill_context(
                     &request.session_id,
@@ -1100,6 +1276,7 @@ impl HooksEngine {
             if !matched {
                 continue;
             }
+            crate::config::matcher::guard_external_effects(&entry.event)?;
             if let Some(rule) = &entry.definition.condition {
                 if !matches!(
                     entry.event.as_str(),
@@ -1260,12 +1437,7 @@ impl HooksEngine {
         // order, so use FuturesUnordered and merge as each completed entry arrives.
         let mut jobs = jobs;
         while let Some(result) = jobs.next().await {
-            merge::collect(
-                &request.hook_name,
-                &request.input["tool_input"],
-                &mut batch,
-                result,
-            );
+            merge::collect(&request.hook_name, &mut batch, result);
         }
         merge::finish(&request.hook_name, &mut batch);
         self.available()?;
@@ -1294,36 +1466,40 @@ impl HooksEngine {
                 .unwrap()
                 .remove(&request.session_id);
         }
-        let _ = self
-            .ctx
-            .emit::<hook_management_contracts::services::HookOutputEvent>(
-                hook_management_contracts::services::HookOutputPayload {
-                    session_id: Some(request.session_id.clone()).filter(|s| !s.is_empty()),
-                    source: request.hook_name.clone(),
-                    output: serde_json::to_string(&batch).ok(),
-                    succeeded: !matches!(
-                        batch.outcome,
-                        hook_management_contracts::HookOutcome::Failed
-                    ),
-                    command: snapshot
-                        .entries
-                        .first()
-                        .and_then(|e| match &e.definition.handler {
-                            hook_management_contracts::HookHandler::Command { command, .. } => {
-                                Some(command.clone())
-                            }
-                            _ => None,
-                        })
-                        .filter(|c| !c.is_empty()),
-                    blocked: Some(
-                        batch.decision == Some(hook_management_contracts::HookDecision::Deny)
-                            || !batch.blocking_errors.is_empty(),
-                    ),
-                },
-            );
+        self.emit_hook_output(
+            &request.session_id,
+            hook_management_contracts::services::HookOutputPayload {
+                session_id: Some(request.session_id.clone()).filter(|s| !s.is_empty()),
+                source: request.hook_name.clone(),
+                output: serde_json::to_string(&batch).ok(),
+                succeeded: !matches!(
+                    batch.outcome,
+                    hook_management_contracts::HookOutcome::Failed
+                ),
+                command: snapshot
+                    .entries
+                    .first()
+                    .and_then(|e| match &e.definition.handler {
+                        hook_management_contracts::HookHandler::Command { command, .. } => {
+                            Some(command.clone())
+                        }
+                        _ => None,
+                    })
+                    .filter(|c| !c.is_empty()),
+                blocked: Some(
+                    batch.decision == Some(hook_management_contracts::HookDecision::Deny)
+                        || !batch.blocking_errors.is_empty(),
+                ),
+            },
+        );
         Ok(batch)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/exec/runner.rs"]
+mod tests;
+
 #[derive(Clone)]
 pub struct HooksHandle(pub Arc<HooksEngine>);
 impl CodeAgentHooks for HooksHandle {
@@ -1382,6 +1558,7 @@ impl CodeAgentHooks for HooksHandle {
             let _ = sender.send(true);
         }
         self.0.stop_continue.lock().unwrap().remove(session_id);
+        self.0.pending_stops.clear(session_id);
         self.0.store.end_session(session_id);
         self.0.notifications.end_session(session_id);
         self.0
@@ -1429,10 +1606,17 @@ impl CodeAgentHooks for HooksHandle {
                     *event,
                     "PreToolUse"
                         | "PermissionRequest"
+                        | "UserPromptSubmit"
+                        | "PreCompact"
                         | "ConfigChange"
-                        | "SessionStart"
                         | "Stop"
                         | "SubagentStop"
+                        | "TeammateIdle"
+                        | "TaskCreated"
+                        | "TaskCompleted"
+                        | "Elicitation"
+                        | "ElicitationResult"
+                        | "WorktreeRemove"
                         | "WorktreeCreate"
                 ),
             })

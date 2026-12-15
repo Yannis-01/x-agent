@@ -97,6 +97,59 @@ impl ParentDir {
         mark_deleted(&file).map_err(map_error)
     }
 
+    /// Keeping the target file open prevents replacement on Windows. Elect
+    /// one publisher by volume and file ID, then recheck the observed version.
+    pub(crate) fn lock_for_publish(
+        &self,
+        target: &FsTarget,
+    ) -> Result<std::os::windows::io::OwnedHandle, FsError> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::{
+            Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+            System::Threading::CreateEventW,
+        };
+        let failure = |e: io::Error| {
+            if e.kind() == io::ErrorKind::NotFound {
+                path_changed()
+            } else {
+                io_error("lock", target.display_path(), e)
+            }
+        };
+        let file = open_relative(
+            &self.dir,
+            &self.name,
+            FILE_READ_ATTRIBUTES,
+            SHARE_ALL,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+        )
+        .map_err(failure)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the handle is live and info is an exclusive output buffer.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(failure(io::Error::last_os_error()));
+        }
+        let name: Vec<_> = format!(
+            "Global\\CodeAgent-Publish-{:08x}-{:08x}{:08x}\0",
+            info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
+        )
+        .encode_utf16()
+        .collect();
+        // SAFETY: the UTF-16 name is NUL terminated and remains live through the call.
+        let handle = unsafe { CreateEventW(ptr::null(), 1, 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(failure(io::Error::last_os_error()));
+        }
+        // SAFETY: read this thread's last error before any subsequent Win32 call.
+        let busy = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        // SAFETY: CreateEventW returned a fresh owned handle even when the event existed.
+        let guard = unsafe { OwnedHandle::from_raw_handle(handle) };
+        if busy {
+            return Err(path_changed());
+        }
+        Ok(guard)
+    }
+
     pub(super) fn stat_child(&self) -> io::Result<Option<FsStat>> {
         match open_relative(
             &self.dir,

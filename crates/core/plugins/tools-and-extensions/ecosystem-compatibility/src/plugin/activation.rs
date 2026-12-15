@@ -130,11 +130,13 @@ pub(crate) fn install(
                 let activation = activation.clone();
                 Box::pin(async move {
                     // 工具目录在上下文组装阶段读取，单元必须在此之前就绪、工具已登记。
-                    if input.phase == Phase::ContextAssembly && input.result.is_none() {
-                        activation
+                    if input.phase == Phase::ContextAssembly
+                        && input.result.is_none()
+                        && activation
                             .bridge
                             .session_opened(input.session_id.as_str())
-                            .await;
+                            .await
+                    {
                         activation.ensure().await;
                     }
                     next.run(input).await

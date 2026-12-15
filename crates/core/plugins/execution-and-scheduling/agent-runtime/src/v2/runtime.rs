@@ -29,6 +29,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::*;
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::session::service::session::events::SessionClosedEvent;
 pub use controller::AgentRuntimeController;
+pub(crate) mod recovery;
 use cordis_plugin_sdk::PluginRunContext;
 use cordis_plugin_sdk::{Listener, ListenerOptions};
 use core_contracts::{CancellationToken, SessionId};
@@ -182,6 +183,25 @@ where
         session_id: &'a SessionId,
     ) -> BoxFuture<'a, Result<AbortReceipt, AgentError>> {
         Box::pin(self.controller.abort(session_id))
+    }
+    fn active_run(&self, session_id: &SessionId) -> Result<Option<RunId>, AgentError> {
+        self.controller
+            .get(session_id)
+            .ok_or(AgentError::NotFound)?
+            .active_run()
+    }
+    fn abort_run<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        expected: RunId,
+    ) -> BoxFuture<'a, Result<AbortReceipt, AgentError>> {
+        Box::pin(async move {
+            self.controller
+                .get(session_id)
+                .ok_or(AgentError::NotFound)?
+                .abort_run(expected)
+                .await
+        })
     }
     fn dispose<'a>(&'a self, session_id: &'a SessionId) -> BoxFuture<'a, Result<(), AgentError>> {
         Box::pin(self.controller.dispose(session_id))

@@ -58,7 +58,39 @@ impl LoopEngine {
                 )));
             }
         };
-        let request = self.tool_request_context(ctx, message_id);
+        let mut request = self.tool_request_context(ctx, message_id);
+        if let Some(bridge) = &ctx.internal.approval
+            && bridge.resume().is_some()
+        {
+            let Some(deadline) = bridge.resume_deadline() else {
+                bridge.invalidate();
+                return None;
+            };
+            request.deadline = request.deadline.min(deadline);
+        }
+        // Freeze the session's working directory before rewrite and approval. A
+        // shared process may serve several checkouts at the same time.
+        let directory = self
+            .plugin_ctx
+            .as_ref()
+            .and_then(|plugin| super::session_append_invoke::session_service(plugin).ok())
+            .and_then(|sessions| {
+                sessions
+                    .call(|service, _| service.api.get_cwd(&ctx.input.session_id))
+                    .ok()
+            })
+            .and_then(Result::ok);
+        let Some(path) = directory
+            .as_deref()
+            .filter(|path| path.is_absolute())
+            .and_then(|path| path.to_str())
+        else {
+            return Some(PreparedSlot::Settled(rejected(
+                "The session working directory is unavailable",
+                Some("missing_workspace"),
+            )));
+        };
+        request.workspace_id = Some(core_contracts::WorkspaceId::new(path.to_owned()));
         let call_context = match ToolCallContext::unresolved(request) {
             Ok(call_context) => call_context,
             Err(error) => {
@@ -73,9 +105,16 @@ impl LoopEngine {
             name: tool_name,
             arguments: input.clone(),
         };
+        let approval = ctx.internal.approval.clone();
         let prepared = match access
             .service
-            .call_async(move |service, _| async move { service.prepare(call, call_context).await })
+            .call_async(move |service, _| async move {
+                core_runtime_services::recovery::with_approval_bridge(
+                    approval,
+                    service.prepare(call, call_context),
+                )
+                .await
+            })
             .await
         {
             Ok(Ok(preparation)) => preparation,
@@ -142,7 +181,7 @@ impl LoopEngine {
         }
     }
 
-    /// Tool Runtime 缺席时不发起任何调用；访问策略由运行时按实例登记表解析。
+    /// Tool Runtime 与宿主签发的权限域必须同时存在，否则不发起任何调用。
     fn tool_runtime(&self) -> Option<ToolRuntimeAccess> {
         let plugin_ctx = self.plugin_ctx.as_ref()?;
         match plugin_ctx.get::<ToolRuntimeService>() {

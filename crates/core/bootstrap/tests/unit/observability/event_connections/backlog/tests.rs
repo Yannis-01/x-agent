@@ -35,7 +35,9 @@ fn delivery_uses_one_committed_head_per_session_and_tracks_transport_progress() 
     assert_eq!(observed.sse.max_pending_durable_events, 4);
     assert_eq!(observed.native_websocket.pending_durable_events, 5);
     assert_eq!(observed.browser_websocket.active_connections, 1);
-    assert_eq!(observed.browser_websocket.sampled_connections, 0);
+    // 没有持久事件头的会话待办为 0，仍参与采样。
+    assert_eq!(observed.browser_websocket.sampled_connections, 1);
+    assert_eq!(observed.browser_websocket.pending_durable_events, 0);
     assert!(
         !serde_json::to_string(&observed)
             .unwrap()

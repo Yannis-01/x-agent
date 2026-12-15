@@ -73,7 +73,9 @@ impl Plugin for ToolFsPlugin {
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         let runtime = context.service_snapshot::<ToolRuntimeService>()?;
-        let fs = context.service_snapshot::<FileSystemService>()?;
+        let fs = crate::file_workflow::FileAccess::from(
+            context.service_snapshot::<FileSystemService>()?,
+        );
         let owner = context.cancellation();
 
         let read_rewrite = install_rewriter(

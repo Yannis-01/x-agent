@@ -11,7 +11,10 @@ fn now() -> u64 {
 }
 
 fn store() -> SqliteStore {
-    let store = SqliteStore::open_in_memory().unwrap();
+    seed_store(SqliteStore::open_in_memory().unwrap())
+}
+
+fn seed_store(store: SqliteStore) -> SqliteStore {
     let timestamp = "2026-11-22T00:00:00Z";
     store
         .create_workspace("w", "owner", ".", "p", timestamp)
@@ -547,5 +550,47 @@ fn linked_approval_requires_its_committed_audit_record() {
     assert_eq!(
         store.load_turn("t").unwrap().unwrap().state,
         "WaitingApproval"
+    );
+}
+
+#[test]
+fn persisted_approval_is_rediscovered_after_reopen_and_resumes_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("approvals.sqlite");
+    let approval = "approval-turn-restart";
+    {
+        let store = seed_store(SqliteStore::open(&path).unwrap());
+        wait(&store, approval);
+        assert!(store.ready_runtime_approvals().unwrap().is_empty());
+        decide(&store, approval, "approved");
+    }
+    let reopened = SqliteStore::open(&path).unwrap();
+    let ready = reopened.ready_runtime_approvals().unwrap();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].turn_id, "t");
+    assert_eq!(ready[0].waiting_version, 3);
+    assert_eq!(
+        ready[0].state,
+        crate::storage::LinkedApprovalState::Approved
+    );
+    let checkpoint = waiting(&reopened);
+    let resume = transition("WaitingApproval", "Running", ready[0].waiting_version);
+    reopened
+        .consume_approved_checkpoint(resume, &checkpoint, &binding(approval), now())
+        .unwrap();
+    assert!(reopened.ready_runtime_approvals().unwrap().is_empty());
+    assert!(
+        reopened
+            .consume_approved_checkpoint(resume, &checkpoint, &binding(approval), now())
+            .is_err()
+    );
+    assert_eq!(
+        reopened
+            .read_events("s", 0, 20)
+            .unwrap()
+            .iter()
+            .filter(|event| event.event_type == "TurnApprovalResumed")
+            .count(),
+        1
     );
 }

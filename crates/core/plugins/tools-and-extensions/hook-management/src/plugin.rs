@@ -79,6 +79,7 @@ impl Plugin for CodeAgentHooksPlugin {
             .optional::<subprocess_contracts::SubprocessExecutorService>()
             .optional::<context_management_contracts::session::service::SessionService>()
             .optional::<context_management_contracts::session::service::SessionMetaService>()
+            .optional::<context_management_contracts::context::service::ContextAttachmentsService>()
             .optional::<core_runtime_services::http_server::HttpServerService>()
     }
     async fn apply(
@@ -228,6 +229,7 @@ impl CodeAgentHooksPlugin {
             engine.0.notifications.clone(),
         )))
         .map_err(io::Error::other)?;
+        hook_context::register(&ctx, engine.0.hook_contexts.clone())?;
         if let Ok(http_server) =
             ctx.service_snapshot::<core_runtime_services::http_server::HttpServerService>()
         {
@@ -239,10 +241,7 @@ impl CodeAgentHooksPlugin {
         }
         tool_runtime::register(&ctx, &engine, tool_scope).await?;
         let (watch_tx, watch_rx) = tokio::sync::mpsc::unbounded_channel();
-        let watch_registry = std::sync::Arc::new(watch::WatchRegistry::new(
-            ctx.clone(),
-            watch_tx,
-        ));
+        let watch_registry = std::sync::Arc::new(watch::WatchRegistry::new(ctx.clone(), watch_tx));
         watch::register(
             &ctx,
             &engine,
@@ -251,13 +250,23 @@ impl CodeAgentHooksPlugin {
             watch_registry.clone(),
             watch_rx,
         )?;
-        session::register(&ctx, &engine, watch_registry.clone())?;
+        let session_start_gate = std::sync::Arc::new(session::SessionStartGate::default());
+        session::register(
+            &ctx,
+            &engine,
+            watch_registry.clone(),
+            session_start_gate.clone(),
+        )?;
+        session::register_session_ready(&ctx, &engine, session_start_gate.clone())?;
         bridge::register(
             &ctx,
             &engine,
             ctx.get::<context_management_contracts::session::service::SessionService>()
                 .ok(),
             watch_registry.clone(),
+            session_start_gate,
+            ctx.get::<context_management_contracts::session::service::SessionMetaTitleService>()
+                .ok(),
         )?;
         ctx.provide(std::sync::Arc::new(
             task_list_contracts::TaskHooksService::new(std::sync::Arc::new(
@@ -282,7 +291,7 @@ impl CodeAgentHooksPlugin {
         register_event::<TaskCreatedHook>(&ctx, engine.clone(), false)?;
         register_event::<TaskCompletedHook>(&ctx, engine.clone(), false)?;
         register_event::<TeammateIdleHook>(&ctx, engine.clone(), false)?;
-        register_event::<SessionStartHook>(&ctx, engine.clone(), true)?;
+        register_event::<SessionStartHook>(&ctx, engine.clone(), false)?;
         register_event::<SessionEndHook>(&ctx, engine.clone(), false)?;
         register_effects::<PreCompactHook>(&ctx, engine.clone())?;
         register_effects::<PostCompactHook>(&ctx, engine.clone())?;
@@ -294,7 +303,7 @@ impl CodeAgentHooksPlugin {
         register_effects::<CwdChangedHook>(&ctx, engine.clone())?;
         register_effects::<FileChangedHook>(&ctx, engine.clone())?;
         register_event::<WorktreeCreateHook>(&ctx, engine.clone(), true)?;
-        register_event::<WorktreeRemoveHook>(&ctx, engine.clone(), false)?;
+        register_event::<WorktreeRemoveHook>(&ctx, engine.clone(), true)?;
         register_effects::<ElicitationHook>(&ctx, engine.clone())?;
         register_event::<ElicitationResultHook>(&ctx, engine.clone(), false)?;
         register_event::<ConfigChangeHook>(&ctx, engine.clone(), false)?;
@@ -317,6 +326,8 @@ mod agent;
 mod bridge;
 mod factory;
 mod gate;
+pub(crate) mod hook_context;
+pub(crate) mod hook_envelope;
 mod http;
 mod mcp;
 mod prompt;
@@ -344,27 +355,16 @@ where
                     request.input["process_id"] = request.session_id.clone().into();
                     request.input["cwd"] = request.cwd.to_string_lossy().to_string().into();
                 }
-                let original_input = request.input["tool_input"].clone();
                 let result = event_result(&engine, request.clone()).await;
                 if result.decision == Some(hook_management_contracts::HookDecision::Deny) {
                     return Ok(result);
                 }
                 // Pass the rewritten tool input forward through the native waterfall continuation.
                 if let Some(patch) = &result.updated_input {
-                    if !request.input["tool_input"].is_object() {
-                        request.input["tool_input"] = serde_json::json!({});
-                    }
-                    crate::merge::merge_input(
-                        &mut request.input["tool_input"],
-                        patch,
-                        &mut Vec::new(),
-                    );
+                    // updatedInput replaces the whole tool input object.
+                    request.input["tool_input"] = patch.clone();
                 }
-                Ok(merge_batches(
-                    &original_input,
-                    result,
-                    next.run(request).await?,
-                ))
+                Ok(merge_batches(result, next.run(request).await?))
             })
         }))
         .map_err(io::Error::other)?;
@@ -404,14 +404,9 @@ where
             {
                 tracing::warn!("hook.session_settings_preparation_failed");
             }
-            let original_input = request.input["tool_input"].clone();
             let mut result = event_result(&engine, request.clone()).await;
             retain_nonblocking_effects(&mut result);
-            Ok(merge_batches(
-                &original_input,
-                result,
-                next.run(request).await?,
-            ))
+            Ok(merge_batches(result, next.run(request).await?))
         })
     }))
     .map(|_| ())
@@ -444,7 +439,6 @@ async fn notify(
 }
 
 fn merge_batches(
-    original_input: &serde_json::Value,
     result: hook_management_contracts::HookBatchResult,
     mut downstream: hook_management_contracts::HookBatchResult,
 ) -> hook_management_contracts::HookBatchResult {
@@ -464,16 +458,9 @@ fn merge_batches(
     downstream.diagnostics.extend(result.diagnostics);
     downstream.decision = downstream.decision.max(result.decision);
     downstream.stop_loop |= result.stop_loop;
-    if let Some(mut upstream) = result.updated_input {
-        if let Some(patch) = downstream.updated_input.take() {
-            crate::merge::compose_input(
-                original_input,
-                &mut upstream,
-                &patch,
-                &mut downstream.diagnostics,
-            );
-        }
-        downstream.updated_input = Some(upstream);
+    if let Some(upstream) = result.updated_input {
+        // Each updatedInput replaces the whole object; a later downstream rewrite wins.
+        downstream.updated_input.get_or_insert(upstream);
     }
     if matches!(
         downstream.decision,

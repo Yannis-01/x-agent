@@ -57,7 +57,7 @@ async fn glob_retirement_cancels_a_real_process_without_cancelling_the_external_
     let report = f.tool.dispose().await.unwrap();
     assert!(report.cleanup_failures.is_empty());
     let outcome = waiting.await.unwrap();
-    assert_eq!(outcome.outcome(), &Err(ToolRuntimeError::Unavailable));
+    assert_execution_failure(&outcome, ToolRuntimeError::Unavailable);
     assert!(!caller.is_cancelled());
     assert_eq!(f.native.snapshot().occupied, 0);
     f.close().await;
@@ -85,7 +85,7 @@ async fn actual_search_timeout_returns_only_after_native_resources_are_released(
     let (waiting, caller) = f.begin();
     f.started().await;
     let outcome = waiting.await.unwrap();
-    assert_eq!(outcome.outcome(), &Err(ToolRuntimeError::Timeout));
+    assert_execution_failure(&outcome, ToolRuntimeError::Timeout);
     assert!(!caller.is_cancelled());
     assert_eq!(f.native.snapshot().occupied, 0);
     f.close().await;

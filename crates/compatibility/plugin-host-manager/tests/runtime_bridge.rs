@@ -1007,6 +1007,212 @@ fn ut_patch_table_rejects_wrong_root_and_value() {
     assert_eq!(error.detail, "patch root is not allowed");
 }
 
+#[tokio::test]
+async fn profile_filter_covers_hooks_events_tools_sdk_and_revoked_replay() {
+    use codeagent_compatibility_plugin_host_manager::{
+        RestartReason, ToolContext, ToolExecuteRequest,
+    };
+    let enabled = Arc::new(AtomicBool::new(true));
+    let active = enabled.clone();
+    let transport = MockTransport::new(handler(Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0))));
+    let bridge = SidecarBridge::new_scoped(
+        policy(),
+        transport.clone(),
+        Some(Arc::new(move |plugin, session| {
+            active.load(Ordering::Acquire) && plugin == "demo" && session == "s-1"
+        })),
+    );
+    bridge.set_service_router(Arc::new(StaticRouter)).await;
+    let mut wildcard = load_request();
+    wildcard.grants[0].session_ids = vec!["*".into()];
+    assert!(bridge.register_plugin(wildcard.clone()).await.is_err());
+    assert!(bridge.load_plugin(wildcard).await.is_err());
+    bridge.register_plugin(load_request()).await.unwrap();
+    assert!(!bridge.session_opened("s-2").await);
+    assert!(bridge.session_opened("s-1").await);
+    assert!(transport.sent().await.is_empty());
+    bridge.ensure_ready().await.unwrap();
+    assert!(bridge.tools().await.is_empty());
+    assert!(!bridge.listens("chat/message", HookPhase::Before));
+    assert!(bridge.listens_for_session("chat/message", HookPhase::Before, "s-1"));
+    assert!(!bridge.listens_for_session("chat/message", HookPhase::Before, "s-2"));
+    let mut allowed = hook_request();
+    allowed.batch.push("foreign".into());
+    assert_eq!(bridge.invoke(allowed).await.unwrap().plugins.len(), 1);
+    let mut blocked = hook_request();
+    blocked.ctx.session_id = "s-2".into();
+    assert!(bridge.invoke(blocked).await.unwrap().plugins.is_empty());
+    assert!(
+        bridge
+            .execute_tool(ToolExecuteRequest {
+                plugin_id: "demo".into(),
+                tool: "greet".into(),
+                args: object(json!({})),
+                context: ToolContext {
+                    session_id: "s-2".into(),
+                    call_id: "blocked".into(),
+                    directory: ".".into(),
+                    worktree: ".".into()
+                },
+                budget_ms: 100
+            })
+            .await
+            .is_err()
+    );
+    for session in ["s-1", "s-2", ""] {
+        bridge
+            .notify_event(EventNotify {
+                id: format!("event-{session}"),
+                plugin_ids: None,
+                r#type: "message.created".into(),
+                timestamp: "2026-12-13T00:00:00Z".into(),
+                replayed: false,
+                truncated: false,
+                payload: Some(object(json!({"sessionID":session}))),
+            })
+            .await
+            .unwrap();
+    }
+    // A valid callback context cannot nominate a different session in its payload.
+    transport
+        .queue(
+            json!({
+                "jsonrpc":"2.0","method":"service/call","params":{
+                    "pluginId":"demo","service":"sdk","method":"promptAsync",
+                    "args":{"sessionID":"s-2","prompt":"not authorized"},
+                    "ctx":{"sessionID":"s-1","agentID":"main","frame":"callback"},
+                    "serviceSeq":"sc-mismatch","callId":"c-mismatch"
+                }
+            })
+            .to_string(),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            for frame in transport.sent().await {
+                let frame: Value = serde_json::from_str(&frame).unwrap();
+                if frame["method"] == "service/result" {
+                    assert_eq!(frame["params"]["error"]["code"], "session.out_of_scope");
+                    return;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    enabled.store(false, Ordering::Release);
+    transport.close_incoming().await;
+    bridge.restart(RestartReason::ProcessExit).await.unwrap();
+    assert!(
+        bridge
+            .invoke(hook_request())
+            .await
+            .unwrap()
+            .plugins
+            .is_empty()
+    );
+    let frames: Vec<Value> = transport
+        .sent()
+        .await
+        .into_iter()
+        .map(|s| serde_json::from_str(&s).unwrap())
+        .collect();
+    let hooks: Vec<_> = frames
+        .iter()
+        .filter(|f| f["method"] == "hook/invoke")
+        .collect();
+    let events: Vec<_> = frames
+        .iter()
+        .filter(|f| f["method"] == "event/notify")
+        .collect();
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| frame["method"] == "plugin/load")
+            .count(),
+        1
+    );
+    assert!(bridge.snapshot().await.plugins.is_empty());
+    assert!(!bridge.listens_for_session("chat/message", HookPhase::Before, "s-1"));
+    assert_eq!(hooks.len(), 1);
+    assert_eq!(hooks[0]["params"]["batch"], json!(["demo"]));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["params"]["pluginIds"], json!(["demo"]));
+    assert_eq!(events[0]["params"]["payload"]["sessionID"], "s-1");
+    bridge.shutdown().await.unwrap();
+}
+
+/// 同一插件有两个会话。首轮按需拉起和空闲后重拉都按当前授权补投。
+#[tokio::test]
+async fn profile_rechecks_grants_after_idle_without_activating_foreign_sessions() {
+    use codeagent_compatibility_plugin_host_manager::SidecarState;
+    let enabled = Arc::new(AtomicBool::new(true));
+    let active = enabled.clone();
+    let transport = MockTransport::new(handler(Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0))));
+    let mut policy = policy();
+    policy.idle_exit = Some(Duration::from_millis(60));
+    let bridge = SidecarBridge::new_scoped(
+        policy,
+        transport.clone(),
+        Some(Arc::new(move |plugin, session| {
+            plugin == "demo"
+                && (session == "s-2" || (session == "s-1" && active.load(Ordering::Acquire)))
+        })),
+    );
+    let mut request = load_request();
+    request.grants[0].session_ids.push("s-2".into());
+    bridge.register_plugin(request).await.unwrap();
+    assert!(!bridge.session_opened("foreign").await);
+    let mut blocked = hook_request();
+    blocked.ctx.session_id = "foreign".into();
+    assert!(bridge.invoke(blocked).await.unwrap().plugins.is_empty());
+    bridge.notify_event(created_event()).await.unwrap();
+    assert!(transport.sent().await.is_empty());
+
+    assert!(bridge.session_opened("s-1").await);
+    assert_eq!(
+        bridge.invoke(hook_request()).await.unwrap().plugins.len(),
+        1
+    );
+    let initial = sent_with(&transport.sent().await, "event/notify");
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0]["params"]["replayed"], true);
+    assert_eq!(initial[0]["params"]["pluginIds"], json!(["demo"]));
+    bridge.session_closed("s-1").await;
+    wait_for_state(&bridge, SidecarState::Stopped).await;
+
+    bridge.notify_event(created_event()).await.unwrap();
+    let mut other = created_event();
+    other.payload = Some(object(json!({"sessionID":"s-2"})));
+    bridge.notify_event(other).await.unwrap();
+    enabled.store(false, Ordering::Release);
+    assert!(!bridge.session_opened("s-1").await);
+    assert!(
+        bridge
+            .invoke(hook_request())
+            .await
+            .unwrap()
+            .plugins
+            .is_empty()
+    );
+    assert_eq!(bridge.snapshot().await.state, SidecarState::Stopped);
+    assert!(bridge.session_opened("s-2").await);
+    let mut allowed = hook_request();
+    allowed.ctx.session_id = "s-2".into();
+    assert_eq!(bridge.invoke(allowed).await.unwrap().plugins.len(), 1);
+    let frames = transport.sent().await;
+    let loads = sent_with(&frames, "plugin/load");
+    assert_eq!(loads.len(), 2);
+    let grant: HookGrant = serde_json::from_value(loads[1]["params"]["grants"][0].clone()).unwrap();
+    assert_eq!(grant.session_ids, ["s-2"]);
+    let events = sent_with(&frames, "event/notify");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1]["params"]["replayed"], true);
+    assert_eq!(events[1]["params"]["payload"]["sessionID"], "s-2");
+    bridge.shutdown().await.unwrap();
+}
+
 /// 单元握手时缺契约要求的方法：不进入加载，单元退出且不重启。
 #[tokio::test]
 async fn ut_handshake_rejects_a_unit_without_required_methods() {

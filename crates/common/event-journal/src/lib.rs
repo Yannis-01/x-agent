@@ -261,6 +261,128 @@ fn next_event_uuid(timestamp: OffsetDateTime) -> Result<String, JournalError> {
     ))
 }
 
+/// 一次批量追加中的一条请求：归属、发布键和发布内容。
+#[derive(Clone, Debug)]
+pub struct BatchAppend {
+    pub workspace: Option<String>,
+    pub publication_key: String,
+    pub issued_at: i64,
+    pub input: EventAppendInput,
+}
+
+/// 校验一条公开发布并计算它的去重摘要。
+fn publication_digest(
+    workspace: &Option<String>,
+    publication_key: &str,
+    input: &EventAppendInput,
+) -> Result<String, JournalError> {
+    if publication_key.is_empty()
+        || publication_key.len() > 512
+        || input.event_type.is_empty()
+        || input.event_type.len() > 256
+        || input.event_type.contains(['\r', '\n', '\0'])
+        || !input.payload.is_object()
+        || input.session_id.is_some() && workspace.is_none()
+    {
+        return Err(JournalError::InvalidPublication);
+    }
+    if let Some(envelope) = &input.envelope
+        && (envelope.visibility != EnvelopeVisibility::Public
+            || envelope.r#type != input.event_type
+            || envelope.session_id != input.session_id
+            || envelope
+                .workspace
+                .as_ref()
+                .is_some_and(|value| Some(value) != workspace.as_ref())
+            || envelope.properties != input.payload
+            || envelope.version != "v1"
+            || envelope.uuid.len() != 36
+            || !matches!(envelope.uuid.as_bytes().get(14), Some(b'4' | b'7'))
+            || !matches!(
+                envelope.uuid.as_bytes().get(19),
+                Some(b'8' | b'9' | b'a' | b'b' | b'A' | b'B')
+            )
+            || !envelope.uuid.bytes().enumerate().all(|(index, byte)| {
+                if [8, 13, 18, 23].contains(&index) {
+                    byte == b'-'
+                } else {
+                    byte.is_ascii_hexdigit()
+                }
+            })
+            || OffsetDateTime::parse(&envelope.timestamp, &Rfc3339).is_err()
+            || envelope.timestamp.len() != 24
+            || !envelope.timestamp.ends_with('Z'))
+    {
+        return Err(JournalError::InvalidPublication);
+    }
+    let mut digest = format!(
+        "{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&(
+                workspace,
+                &input.event_type,
+                &input.session_id,
+                &input.parent_session_id,
+                &input.payload,
+            ))
+            .map_err(|_| JournalError::InvalidPublication)?
+        )
+    );
+    if let Some(envelope) = &input.envelope {
+        digest = format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&(&digest, envelope))
+                    .map_err(|_| JournalError::InvalidPublication)?
+            )
+        );
+    }
+    Ok(digest)
+}
+
+/// 由一条已校验的请求构造日志记录；信封缺席时生成规范外层。
+fn build_record(
+    workspace: Option<String>,
+    publication_key: String,
+    issued_at: i64,
+    digest: String,
+    input: EventAppendInput,
+    sequence: u64,
+    identity: &str,
+) -> Result<JournalRecord, JournalError> {
+    let timestamp = OffsetDateTime::now_utc();
+    let mut record = JournalRecord {
+        workspace: workspace.clone(),
+        envelope: input.envelope,
+        event: ServerEvent {
+            id: format!("{identity}:{sequence}"),
+            sequence,
+            event_type: input.event_type,
+            session_id: input.session_id,
+            parent_session_id: input.parent_session_id,
+            payload: input.payload,
+            created_at: timestamp
+                .format(&Rfc3339)
+                .map_err(|_| JournalError::InvalidPublication)?,
+        },
+        publication_key,
+        publication_digest: digest,
+        recorded_at: OffsetDateTime::now_utc().unix_timestamp(),
+        issued_at,
+    };
+    if let Some(envelope) = &mut record.envelope {
+        envelope.workspace = workspace;
+    } else {
+        record.envelope = Some(public_envelope(
+            &record.event,
+            workspace,
+            next_event_uuid(timestamp)?,
+            timestamp,
+        ));
+    }
+    Ok(record)
+}
+
 pub struct EventJournal {
     identity: String,
     watermark: AtomicU64,
@@ -339,132 +461,180 @@ impl EventJournal {
         issued_at: i64,
         input: EventAppendInput,
     ) -> Result<EventAppendReceipt, JournalError> {
-        if publication_key.is_empty()
-            || publication_key.len() > 512
-            || input.event_type.is_empty()
-            || input.event_type.len() > 256
-            || input.event_type.contains(['\r', '\n', '\0'])
-            || !input.payload.is_object()
-            || input.session_id.is_some() && workspace.is_none()
-        {
-            return Err(JournalError::InvalidPublication);
-        }
-        if let Some(envelope) = &input.envelope
-            && (envelope.visibility != EnvelopeVisibility::Public
-                || envelope.r#type != input.event_type
-                || envelope.session_id != input.session_id
-                || envelope
-                    .workspace
-                    .as_ref()
-                    .is_some_and(|value| Some(value) != workspace.as_ref())
-                || envelope.properties != input.payload
-                || !envelope.properties.is_object()
-                || envelope.version != "v1"
-                || envelope.uuid.len() != 36
-                || !matches!(envelope.uuid.as_bytes().get(14), Some(b'4' | b'7'))
-                || !matches!(
-                    envelope.uuid.as_bytes().get(19),
-                    Some(b'8' | b'9' | b'a' | b'b' | b'A' | b'B')
-                )
-                || !envelope.uuid.bytes().enumerate().all(|(index, byte)| {
-                    if [8, 13, 18, 23].contains(&index) {
-                        byte == b'-'
-                    } else {
-                        byte.is_ascii_hexdigit()
-                    }
-                })
-                || OffsetDateTime::parse(&envelope.timestamp, &Rfc3339).is_err()
-                || envelope.timestamp.len() != 24
-                || !envelope.timestamp.ends_with('Z'))
-        {
-            return Err(JournalError::InvalidPublication);
-        }
-        let mut digest = format!(
-            "{:x}",
-            Sha256::digest(
-                serde_json::to_vec(&(
-                    &workspace,
-                    &input.event_type,
-                    &input.session_id,
-                    &input.parent_session_id,
-                    &input.payload,
-                ))
-                .map_err(|_| JournalError::InvalidPublication)?
-            )
-        );
-        if let Some(envelope) = &input.envelope {
-            digest = format!(
-                "{:x}",
-                Sha256::digest(
-                    serde_json::to_vec(&(&digest, envelope))
-                        .map_err(|_| JournalError::InvalidPublication)?
-                )
-            );
+        let mut results = self.append_batch(vec![BatchAppend {
+            workspace,
+            publication_key,
+            issued_at,
+            input,
+        }]);
+        results.pop().expect("append_batch keeps request count")
+    }
+
+    /// 批量追加：一次锁定、连续分配序号、整批一次刷盘。
+    ///
+    /// 返回值与请求一一对应。无效请求只影响自己；持久化失败影响整批待写请求，
+    /// 已存在的发布键（重试命中）仍按去重结果返回。
+    pub fn append_batch(
+        &self,
+        requests: Vec<BatchAppend>,
+    ) -> Vec<Result<EventAppendReceipt, JournalError>> {
+        let mut results: Vec<Option<Result<EventAppendReceipt, JournalError>>> =
+            Vec::with_capacity(requests.len());
+        let mut digests = Vec::with_capacity(requests.len());
+        for request in &requests {
+            match publication_digest(&request.workspace, &request.publication_key, &request.input)
+            {
+                Ok(digest) => {
+                    digests.push(digest);
+                    results.push(None);
+                }
+                Err(error) => {
+                    digests.push(String::new());
+                    results.push(Some(Err(error)));
+                }
+            }
         }
         let mut storage = self
             .storage
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(record) = storage.publication(&publication_key)? {
-            if record.publication_digest != digest {
-                return Err(JournalError::PublicationConflict);
+        let mut records: Vec<JournalRecord> = Vec::new();
+        let mut slots: Vec<usize> = Vec::new();
+        // 本批次内先占位的发布键：同键同摘要是重试，同键不同摘要是冲突。
+        let mut batch_keys: HashMap<String, usize> = HashMap::new();
+        // 批内序号从这里连续递增，不再逐条读取 storage 的位置。
+        let mut sequence_cursor = storage.position().checked_add(1);
+        let mut duplicate_of: Vec<Option<usize>> = vec![None; requests.len()];
+        for (index, request) in requests.into_iter().enumerate() {
+            if results[index].is_some() {
+                continue;
             }
-            return Ok(EventAppendReceipt {
-                event: record.event,
-            });
-        }
-        storage.check_retry_window(issued_at)?;
-        let sequence = storage
-            .position()
-            .checked_add(1)
-            .ok_or(JournalError::InvalidPublication)?;
-        let timestamp = OffsetDateTime::now_utc();
-        let mut record = JournalRecord {
-            workspace: workspace.clone(),
-            envelope: input.envelope,
-            event: ServerEvent {
-                id: format!("{}:{sequence}", storage.identity()),
+            if let Some(&first) = batch_keys.get(&request.publication_key) {
+                if digests[first] != digests[index] {
+                    results[index] = Some(Err(JournalError::PublicationConflict));
+                } else {
+                    duplicate_of[index] = Some(first);
+                }
+                continue;
+            }
+            let existing = match storage.publication(&request.publication_key) {
+                Ok(existing) => existing,
+                Err(error) => {
+                    results[index] = Some(Err(error));
+                    continue;
+                }
+            };
+            if let Some(record) = existing {
+                if record.publication_digest != digests[index] {
+                    results[index] = Some(Err(JournalError::PublicationConflict));
+                } else {
+                    results[index] = Some(Ok(EventAppendReceipt {
+                        event: record.event,
+                    }));
+                }
+                continue;
+            }
+            if let Err(error) = storage.check_retry_window(request.issued_at) {
+                results[index] = Some(Err(error));
+                continue;
+            }
+            // 批内序号连续递增：storage 的位置在整批写入后才推进。
+            let Some(sequence) = sequence_cursor else {
+                results[index] = Some(Err(JournalError::InvalidPublication));
+                continue;
+            };
+            sequence_cursor = sequence.checked_add(1);
+            let record = match build_record(
+                request.workspace.clone(),
+                request.publication_key.clone(),
+                request.issued_at,
+                digests[index].clone(),
+                request.input,
                 sequence,
-                event_type: input.event_type,
-                session_id: input.session_id,
-                parent_session_id: input.parent_session_id,
-                payload: input.payload,
-                created_at: timestamp
-                    .format(&Rfc3339)
-                    .map_err(|_| JournalError::InvalidPublication)?,
-            },
-            publication_key,
-            publication_digest: digest,
-            recorded_at: OffsetDateTime::now_utc().unix_timestamp(),
-            issued_at,
-        };
-        if let Some(envelope) = &mut record.envelope {
-            envelope.workspace = workspace.clone();
-        } else {
-            record.envelope = Some(public_envelope(
-                &record.event,
-                workspace.clone(),
-                next_event_uuid(timestamp)?,
-                timestamp,
-            ));
+                storage.identity(),
+            ) {
+                Ok(record) => record,
+                Err(error) => {
+                    results[index] = Some(Err(error));
+                    continue;
+                }
+            };
+            batch_keys.insert(request.publication_key, index);
+            records.push(record);
+            slots.push(index);
         }
-        storage.append(&record)?;
+        if !records.is_empty() {
+            let mut batch_error: Option<String> = None;
+            match storage.append(&records).map(|_| storage.position()) {
+                Ok(sequence) => {
+                    for (position, &slot) in slots.iter().enumerate() {
+                        results[slot] = Some(Ok(EventAppendReceipt {
+                            event: records[position].event.clone(),
+                        }));
+                    }
+                    let workspaces: HashMap<Option<String>, ()> = records
+                        .iter()
+                        .map(|record| (record.workspace.clone(), ()))
+                        .collect();
+                    self.advance_progress(sequence, &workspaces);
+                }
+                Err(error) => {
+                    batch_error = Some(error.to_string());
+                    let message = batch_error.clone().unwrap();
+                    for &slot in &slots {
+                        results[slot] = Some(Err(JournalError::Io(std::io::Error::other(
+                            message.clone(),
+                        ))));
+                    }
+                }
+            }
+            // 批内同键重复与首个请求共命运。
+            for (index, duplicate) in duplicate_of.iter().enumerate() {
+                let Some(first) = duplicate else {
+                    continue;
+                };
+                if results[index].is_some() {
+                    continue;
+                }
+                match &results[*first] {
+                    Some(Ok(receipt)) => {
+                        results[index] = Some(Ok(EventAppendReceipt {
+                            event: receipt.event.clone(),
+                        }));
+                    }
+                    Some(Err(_)) => {
+                        results[index] = Some(Err(JournalError::Io(std::io::Error::other(
+                            batch_error.clone().unwrap_or_else(|| "batch append failed".into()),
+                        ))));
+                    }
+                    None => {}
+                }
+            }
+        }
+        results
+            .into_iter()
+            .map(|result| result.expect("every request gets a receipt"))
+            .collect()
+    }
+
+    /// 推进可读水位并唤醒受影响的订阅视图。
+    fn advance_progress(&self, sequence: u64, workspaces: &HashMap<Option<String>, ()>) {
         self.watermark.store(sequence, Ordering::Release);
         let progress = self
             .progress
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(sender) = progress.get(&None) {
-            sender.send_replace(sequence);
+        if workspaces.contains_key(&None) {
+            for sender in progress.values() {
+                sender.send_replace(sequence);
+            }
+        } else {
+            for key in std::iter::once(None).chain(workspaces.keys().cloned()) {
+                if let Some(sender) = progress.get(&key) {
+                    sender.send_replace(sequence);
+                }
+            }
         }
-        if workspace.is_some()
-            && let Some(sender) = progress.get(&workspace)
-        {
-            sender.send_replace(sequence);
-        }
-        Ok(EventAppendReceipt {
-            event: record.event,
-        })
     }
 
     pub fn read(
@@ -473,6 +643,17 @@ impl EventJournal {
         after: u64,
         limit: usize,
     ) -> Result<EventPage, JournalError> {
+        self.read_bounded(view, after, limit, u64::MAX)
+    }
+
+    /// Enforce the caller's page budget before reading payloads from disk.
+    pub fn read_bounded(
+        &self,
+        view: &EventView,
+        after: u64,
+        limit: usize,
+        max_bytes: u64,
+    ) -> Result<EventPage, JournalError> {
         if !view.global && view.workspace.is_none() {
             return Err(JournalError::InvalidPublication);
         }
@@ -480,7 +661,7 @@ impl EventJournal {
             .storage
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .read_plan(view, after, limit.clamp(1, 256))?;
+            .read_plan(view, after, limit.clamp(1, 256), max_bytes)?;
         storage::read_page(records, position, high_watermark)
     }
 }

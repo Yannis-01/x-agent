@@ -70,6 +70,7 @@ pub(crate) struct SessionInner {
     /// 随机源。
     pub(crate) random: Random,
     /// 进程级会话注册表。
+    pub(crate) archive_gate: crate::codeagent::session_gate::ArchiveGate,
     pub(crate) registry: RwLock<Registry>,
     /// 代理式检索的排序器，经 [`Session::with_ranker`] 注入；全部克隆共享，未注入时为空。
     pub(crate) ranker: Arc<OnceLock<Arc<dyn SearchRanker>>>,
@@ -111,6 +112,7 @@ impl Session {
                 config,
                 clock: Arc::new(|| (ids::now_epoch_ms(), ids::now_iso8601())),
                 random: Arc::new(ids::new_random),
+                archive_gate: Default::default(),
                 registry: RwLock::new(Registry::default()),
                 ranker: Arc::new(OnceLock::new()),
             }),

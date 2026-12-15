@@ -43,14 +43,10 @@ pub enum NotificationScope {
     /// 已由业务方建立的作用域绑定。
     Binding(EventScopeBinding),
     /// 会话级事实，按会话标识路由。
-    Session {
-        session_id: String,
-    },
+    Session { session_id: String },
     /// 工作区级事实：发给这个工作区下当前已绑定的每个会话，各带自己的会话标识。
     /// 没有任何会话时不发。
-    Workspace {
-        workspace: String,
-    },
+    Workspace { workspace: String },
 }
 
 /// 一条待发布的公开通知。
@@ -70,7 +66,7 @@ pub trait PublicEventPublisher: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Result<(), EventAppendError>> + Send + 'a>>;
 }
 
-type Projection<E> = Arc<dyn Fn(&<E as Event>::Args) -> Option<Notification> + Send + Sync>;
+type Projection<E> = Arc<dyn Fn(&<E as Event>::Args) -> Vec<Notification> + Send + Sync>;
 type Subscribe = Arc<
     dyn Fn(&PluginRunContext, &Arc<dyn PublicEventPublisher>) -> std::io::Result<()> + Send + Sync,
 >;
@@ -119,6 +115,18 @@ impl<E: Event<Output = ()>> EventMapping<E> {
         visibility: EventVisibility,
         project: impl Fn(&E::Args) -> Option<Notification> + Send + Sync + 'static,
     ) -> Self {
+        Self::many(name, outputs, visibility, move |args| {
+            project(args).into_iter().collect()
+        })
+    }
+
+    /// 在同一次回调内按顺序发布一批通知，先检查整批的事件名。
+    pub fn many(
+        name: &'static str,
+        outputs: &'static [&'static str],
+        visibility: EventVisibility,
+        project: impl Fn(&E::Args) -> Vec<Notification> + Send + Sync + 'static,
+    ) -> Self {
         Self {
             name,
             outputs,
@@ -143,21 +151,25 @@ impl<E: Event<Output = ()>> EventMapping<E> {
                 let publisher = publisher.clone();
                 let project = project.clone();
                 async move {
-                    let notification = match catch_unwind(AssertUnwindSafe(|| project(&args))) {
-                        Ok(Some(notification)) => notification,
-                        Ok(None) => return Ok(()),
+                    let notifications = match catch_unwind(AssertUnwindSafe(|| project(&args))) {
+                        Ok(batch) => batch,
                         Err(_) => return Err(CallbackError::new("public event projection failed")),
                     };
-                    if !outputs.contains(&notification.event_type) {
+                    if notifications
+                        .iter()
+                        .any(|n| !outputs.contains(&n.event_type))
+                    {
                         return Err(CallbackError::new(
                             "event mapping emitted an undeclared type",
                         ));
                     }
-                    let result = publisher.publish(notification, visibility).await;
-                    if result.is_err() {
-                        tracing::warn!(adapter = name, "public_event_adapter_failed");
+                    for notification in notifications {
+                        if let Err(error) = publisher.publish(notification, visibility).await {
+                            tracing::warn!(adapter = name, "public_event_adapter_failed");
+                            return Err(CallbackError::with_source(error));
+                        }
                     }
-                    result.map_err(CallbackError::with_source)
+                    Ok(())
                 }
             })
             .options(ListenerOptions::global()))
@@ -171,9 +183,7 @@ impl<E: Event<Output = ()>> From<EventMapping<E>> for ErasedMapping {
         Self {
             outputs: mapping.outputs,
             visibility: mapping.visibility,
-            subscribe: Arc::new(move |context, publisher| {
-                mapping.subscribe(context, publisher)
-            }),
+            subscribe: Arc::new(move |context, publisher| mapping.subscribe(context, publisher)),
         }
     }
 }

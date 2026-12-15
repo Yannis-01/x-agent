@@ -7,8 +7,7 @@ use context_management_contracts::SnapshotCapture;
 use std::{fs::File, future::pending, io, sync::Arc};
 use tokio::sync::watch;
 
-#[derive(Clone)]
-pub(crate) struct ShutdownSignal(pub(super) watch::Receiver<bool>);
+pub(crate) use core_runtime_services::http_server::ShutdownSignal;
 
 /// 外部宿主撤回服务 Future 时，也要通知已接收的连接与后台任务退出。
 pub(super) struct StopOnDrop(pub(super) watch::Sender<bool>);
@@ -20,8 +19,8 @@ impl Drop for StopOnDrop {
 }
 
 pub(crate) async fn wait_for_shutdown(signal: Option<ShutdownSignal>) {
-    if let Some(ShutdownSignal(mut receiver)) = signal {
-        let _ = receiver.wait_for(|stopped| *stopped).await;
+    if let Some(signal) = signal {
+        signal.cancelled().await;
     } else {
         pending::<()>().await;
     }
@@ -47,3 +46,37 @@ pub(super) async fn finalize_storage(
     .await
     .map_err(io::Error::other)?
 }
+
+use core_runtime_services::shutdown::{LifecyclePhase, ShutdownError};
+
+#[derive(Debug, thiserror::Error)]
+#[error("{outcome}: {source}")]
+struct PhaseError {
+    outcome: ShutdownError,
+    #[source]
+    source: io::Error,
+}
+
+pub(super) fn phase_error(phase: LifecyclePhase, source: io::Error) -> io::Error {
+    let kind = source.kind();
+    let outcome = if phase == LifecyclePhase::Drain && kind == io::ErrorKind::TimedOut {
+        ShutdownError::DrainTimedOut
+    } else {
+        ShutdownError::Failed(phase)
+    };
+    io::Error::new(kind, PhaseError { outcome, source })
+}
+
+pub(super) fn outcome(error: &io::Error) -> ShutdownError {
+    error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<PhaseError>())
+        .map_or(
+            ShutdownError::Failed(LifecyclePhase::StopAdmission),
+            |error| error.outcome,
+        )
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/service/shutdown/tests.rs"]
+mod tests;

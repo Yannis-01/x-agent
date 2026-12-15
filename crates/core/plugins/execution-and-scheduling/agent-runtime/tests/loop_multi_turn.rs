@@ -46,10 +46,7 @@ impl LoopExtension for ObserveTools {
     fn before<'a>(&'a self, phase: Phase, ctx: &'a mut LoopContext) -> HookFuture<'a, ()> {
         Box::pin(async move {
             if phase == Phase::ToolExecution {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .push(ctx.tool_calls());
+                self.0.lock().unwrap().push(ctx.tool_calls());
             }
             Ok(())
         })

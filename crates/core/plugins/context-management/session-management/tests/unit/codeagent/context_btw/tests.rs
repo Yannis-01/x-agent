@@ -65,6 +65,25 @@ fn thinking_message() -> AdapterMessage {
     }
 }
 
+fn tool_use_message(id: &str) -> ContentBlock {
+    ContentBlock::ToolUse {
+        id: id.to_owned(),
+        name: "Read".to_owned(),
+        input: json!({}),
+        caller: None,
+        cache_control: None,
+    }
+}
+
+fn tool_result_message(id: &str) -> ContentBlock {
+    ContentBlock::ToolResult {
+        tool_use_id: id.to_owned(),
+        content: Some(MessageContent::Text("ok".to_owned())),
+        is_error: Some(false),
+        cache_control: None,
+    }
+}
+
 fn tool_schema(name: &str) -> ToolSchema {
     ToolSchema {
         name: name.to_owned(),
@@ -293,6 +312,48 @@ fn stripping_keeps_blank_assistant_messages_in_the_middle() {
 
     assert_eq!(stripped.len(), 3, "只剥末尾连续的进行中消息");
     assert!(matches!(&stripped[1].content, MessageContent::Blocks(_)));
+}
+
+/// 末尾工具调用没有结果（在途或未回填）：连同其后已写入的部分结果一起截断。
+#[test]
+fn stripping_removes_an_unanswered_tool_call_and_partial_results() {
+    let messages = vec![
+        text_message(Role::User, "问题"),
+        AdapterMessage {
+            role: Role::Assistant,
+            content: MessageContent::Blocks(vec![
+                tool_use_message("call-a"),
+                tool_use_message("call-b"),
+            ]),
+        },
+        AdapterMessage {
+            role: Role::User,
+            content: MessageContent::Blocks(vec![tool_result_message("call-a")]),
+        },
+    ];
+
+    let stripped = strip_in_progress_assistant(&messages);
+
+    assert_eq!(stripped.len(), 1, "未完成的工具交换必须整体截断");
+    assert_eq!(stripped[0].role, Role::User);
+}
+
+/// 已配对的工具交换保持原样。
+#[test]
+fn stripping_keeps_a_fully_paired_tool_exchange() {
+    let messages = vec![
+        text_message(Role::User, "问题"),
+        AdapterMessage {
+            role: Role::Assistant,
+            content: MessageContent::Blocks(vec![tool_use_message("call-a")]),
+        },
+        AdapterMessage {
+            role: Role::User,
+            content: MessageContent::Blocks(vec![tool_result_message("call-a")]),
+        },
+    ];
+
+    assert_eq!(strip_in_progress_assistant(&messages).len(), 3);
 }
 
 // ─── 终态判别 ────────────────────────────────────────────────────────────────

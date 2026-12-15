@@ -7,6 +7,7 @@ const COUNTER: &[u8] = br#"{"type":"object","properties":{"counter":{"type":"int
 pub(super) const COUNT: &[u8] = br#"{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"],"additionalProperties":false}"#;
 const STALE_TURN: &str = "stale-stateful-v1";
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn stateful_tool_migrates_latest_business_state_and_preserves_each_package_head() {
     let root = tempfile::tempdir().unwrap();

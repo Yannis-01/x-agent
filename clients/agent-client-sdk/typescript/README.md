@@ -58,3 +58,22 @@ TypeScript 无法追踪通过其他引用替换工厂后的结果类型。如果
 Windows 下优先使用当前用户的 DPAPI 加密，失败后尝试文件加密。如果两者均失败，兼容逻辑会返回输入原文；调用方不能把这个返回值直接当作加密成功的凭据保存。Windows 上对非空 ID 调用 `clean()` 会直接完成。
 
 `close()` 先尝试 HTTP shutdown（最多 2 秒），收到成功响应时再给 Core 最多 5 秒自行退出。随后对仍在运行的子进程调用 `kill()` 并等待退出。在 Unix 上这会发送 `SIGTERM`；若自定义宿主一直忽略它，关闭也会一直等待。
+
+## 连接共享宿主
+
+从 `@codeagent3/sdk` 导入 `connect`。`await connect()` 默认连接共享宿主并返回 v2 客户端与 `close()`。`configDir` 是共享数据根目录，项目路径用 `directory` 指定。设置 `mode: "attach"`、`baseUrl` 和 `authToken` 时只连接指定端点。
+
+例如，读取健康状态后释放当前连接，其他客户端仍可继续使用宿主。
+
+```ts
+import { connect } from "@codeagent3/sdk";
+
+const session = await connect();
+try {
+  await session.client.global.health();
+} finally {
+  await session.close();
+}
+```
+
+使用 `mode: "standalone"` 会在 `runs/sdk-*` 启动私有进程。`close()` 只负责停止自己的进程，目录及内容保留。旧入口 `createCodeAgent` 和 `createCodeAgentServer` 保持子进程语义。共享宿主换代后须重新连接，不能自动重交未确认的输入。

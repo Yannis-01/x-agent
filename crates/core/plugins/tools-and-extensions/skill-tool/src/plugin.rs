@@ -72,8 +72,6 @@ impl cordis_plugin_sdk::Plugin for SkillToolPlugin {
             .optional::<CommandCatalogService>()
             // 注册表决定同名时加载技能还是命令，与上下文里的列表保持一致。
             .optional::<skill_command_contracts::SlashCommandRegistryService>()
-            // 运行级规则登记：技能声明的工具规则经它进入权限判断。
-            .optional::<permission_contracts::RunPermissionRulesService>()
     }
 
     async fn apply(
@@ -106,6 +104,7 @@ impl cordis_plugin_sdk::Plugin for SkillToolPlugin {
         let inline = skill_command_contracts::InlineShell::new(
             skill_command_contracts::lookup_shell_service(&context.context().clone()),
         );
+        // 运行级规则服务在工具执行时按代次读取，发布它无需重挂工具。
         let registrations = register_with_inline(
             &runtime,
             config,

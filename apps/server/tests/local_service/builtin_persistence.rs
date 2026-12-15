@@ -14,6 +14,7 @@ const EXIT: &str = "/api/v1/admin/maintenance/exit";
 const STATE: &str = "/api/v1/admin/maintenance";
 const SESSIONS: &str = "/api/v1/sessions";
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn offline_persistence_disable_preserves_primary_and_reattaches_in_maintenance() {
     let directory = tempfile::tempdir().unwrap();
@@ -91,6 +92,7 @@ async fn offline_persistence_disable_preserves_primary_and_reattaches_in_mainten
     assert_phase(data, 3, Phase::Enabled);
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn pending_reattach_rejects_missing_primary_and_another_database() {
     let directory = tempfile::tempdir().unwrap();

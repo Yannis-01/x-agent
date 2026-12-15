@@ -64,7 +64,8 @@ where
         .collect();
     payload.attachments.extend(inputs.into_iter().map(|input| {
         // 插队正文在界面上显示为一条文本片段。
-        let attachment = AttachmentMessage::text(attachment_subtype::STEER, input.prompt.text);
+        let mut attachment = AttachmentMessage::text(attachment_subtype::STEER, input.prompt.text);
+        attachment.head.id.0 = input.submission_id.to_string();
         // Runtime 自己产生的输入（任务通知）标记为 mute：消息照常落盘、仍在会话视图里，
         // 但会话服务不发布 `message/created`，客户端的消息流里不会出现这段文本。
         attachment.with_is_mute(input.is_mute)

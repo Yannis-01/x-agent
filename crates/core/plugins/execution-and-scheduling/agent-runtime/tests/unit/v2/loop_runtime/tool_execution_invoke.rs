@@ -561,3 +561,21 @@ async fn ut_an_extension_stop_does_not_abandon_the_running_calls() {
         ]
     );
 }
+
+#[test]
+fn timeouts_and_missing_acknowledgements_do_not_imply_a_completed_effect() {
+    for (kind, expected) in [
+        (ToolFailureKind::Timeout, ToolEvidence::Unknown),
+        (ToolFailureKind::Unavailable, ToolEvidence::Unknown),
+        (ToolFailureKind::Rejected, ToolEvidence::NotExecuted),
+        (ToolFailureKind::Execution, ToolEvidence::Completed),
+    ] {
+        assert_eq!(
+            tool_evidence(&ToolResult::Failed {
+                kind,
+                detail: String::new()
+            }),
+            expected
+        );
+    }
+}

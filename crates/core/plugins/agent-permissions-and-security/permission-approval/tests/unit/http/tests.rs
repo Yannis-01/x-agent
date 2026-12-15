@@ -173,7 +173,10 @@ fn pending_request_conforms_to_sdk_schema() {
         notes: Vec::new(),
         inheritance_tree: None,
     });
-    let requests = pending_requests(std::slice::from_ref(&pending)).unwrap();
+    let items = std::slice::from_ref(&pending);
+    assert!(pending_requests(items, Some("other")).unwrap().is_empty());
+    assert_eq!(pending_requests(items, Some("s")).unwrap().len(), 1);
+    let requests = pending_requests(items, None).unwrap();
     assert_eq!(requests[0].id, "p1");
     assert!(matches!(
         requests[0].status,

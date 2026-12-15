@@ -235,7 +235,8 @@ async fn a_real_request_carries_message_ids_and_reassigns_them_after_a_restart()
             "assistant:second\n<message-id>msg-2</message-id>",
             "user:third\n<message-id>msg-3</message-id>",
             "user:hello\n<message-id>msg-4</message-id>",
-            "user:again\n<message-id>msg-5</message-id>",
+            "assistant:ok\n<message-id>msg-5</message-id>",
+            "user:again\n<message-id>msg-6</message-id>",
         ],
         "after the restart the stored conversation keeps its order and is renumbered from msg-1"
     );
@@ -326,7 +327,8 @@ async fn message_ids_stay_correct_after_compaction_and_restart() {
         [
             "user:Compact summary\ncondensed history\n<message-id>msg-1</message-id>",
             "user:after\n<message-id>msg-2</message-id>",
-            "user:again\n<message-id>msg-3</message-id>",
+            "assistant:ok\n<message-id>msg-3</message-id>",
+            "user:again\n<message-id>msg-4</message-id>",
         ],
         "the restored model view starts at the summary and is renumbered from msg-1"
     );
@@ -382,7 +384,8 @@ async fn message_ids_follow_a_rewind_before_and_after_a_restart() {
         [
             "user:a\n<message-id>msg-1</message-id>",
             "user:after\n<message-id>msg-2</message-id>",
-            "user:again\n<message-id>msg-3</message-id>",
+            "assistant:ok\n<message-id>msg-3</message-id>",
+            "user:again\n<message-id>msg-4</message-id>",
         ],
         "the restored rewound conversation is renumbered in view order"
     );
@@ -442,9 +445,9 @@ async fn range_compression_rewrites_the_next_real_request() {
             "assistant:second block\n<message-id>msg-2</message-id>",
             "user:third\n<message-id>msg-3</message-id>",
             // 本轮调用的 assistant 消息只有工具调用块：不注入标签也不占编号；
-            // 未配对调用由 loop 在请求里补一条 unknown 结果。
+            // 未配对调用由 context 在请求里补一条“tool result lost”的错误结果。
             "assistant:[tool_use range-compress]",
-            "user:[tool_result call-range tool outcome unknown]",
+            "user:[tool_result call-range tool result lost]",
             "user:warm\n<message-id>msg-4</message-id>",
         ],
         "the warm-up request exposes the ids used by the tool"

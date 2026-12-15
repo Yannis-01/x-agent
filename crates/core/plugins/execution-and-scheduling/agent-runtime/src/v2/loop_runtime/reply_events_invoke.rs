@@ -112,21 +112,31 @@ impl<'a> ReplyEventEmitter<'a> {
     ///
     /// 分片与事件一一对应：`Start` → 回复开始、`BlockStart` → 内容块空状态、
     /// 增量 → 小块事件、`BlockCompleted` → 内容块完整状态。
-    pub(super) fn on_chunk(&mut self, chunk: &Chunk) {
+    pub(super) async fn on_chunk(&mut self, chunk: &Chunk) {
         match chunk {
             Chunk::Start(header) => self.begin_response(header),
-            Chunk::BlockStart { block_index, r#type } => {
+            Chunk::BlockStart {
+                block_index,
+                r#type,
+            } => {
                 self.block_started(*block_index, r#type);
             }
             Chunk::TextDelta { block_index, text } => {
-                self.emit_chunk(*block_index, ev::LlmChunkField::Text, text);
+                self.emit_chunk(*block_index, ev::LlmChunkField::Text, text)
+                    .await;
             }
             Chunk::ReasoningDelta { block_index, delta } => {
                 let ReasoningDelta::Thinking { text, .. } = delta;
-                self.emit_chunk(*block_index, ev::LlmChunkField::Thinking, text);
+                self.emit_chunk(*block_index, ev::LlmChunkField::Thinking, text)
+                    .await;
             }
             Chunk::ToolCallDelta { block_index, delta } => {
-                self.emit_chunk(*block_index, ev::LlmChunkField::ToolInput, &delta.partial_json);
+                self.emit_chunk(
+                    *block_index,
+                    ev::LlmChunkField::ToolInput,
+                    &delta.partial_json,
+                )
+                .await;
             }
             Chunk::BlockCompleted { block_index, block } => {
                 self.block_completed(*block_index, block);
@@ -238,7 +248,10 @@ impl<'a> ReplyEventEmitter<'a> {
     fn block_started_at_ms(&mut self, block_index: u32) -> u64 {
         // 适配器没有给出响应开始标记时，这条消息在第一个内容块分片到达时才被认定。
         self.announce_started("");
-        *self.started_blocks.entry(block_index).or_insert_with(now_ms)
+        *self
+            .started_blocks
+            .entry(block_index)
+            .or_insert_with(now_ms)
     }
 
     /// 内容块开始分片：登记开始时间，并按块类型发布空状态。
@@ -263,7 +276,7 @@ impl<'a> ReplyEventEmitter<'a> {
     /// 内容块完成时发布它的完整状态，并记下工具调用所在的内容块。
     ///
     /// 块在此之前的分片里没有出现过时，开始时间取当前时间，所以这样的块起止时间相同。
-    fn block_completed(&mut self, block_index: u32, block: &ContentBlock) {
+    pub(super) fn block_completed(&mut self, block_index: u32, block: &ContentBlock) {
         let started_at_ms = self.block_started_at_ms(block_index);
         let ended_at_ms = now_ms();
         if let ContentBlock::ToolUse { id, .. } = block {
@@ -315,7 +328,27 @@ impl<'a> ReplyEventEmitter<'a> {
     /// 发布一个小块；`field` 说明它属于内容块的哪一部分。
     ///
     /// 公开分片由总线在接收侧监听同一事件并落盘，发布方不等待持久化结果。
-    fn emit_chunk(&self, block_index: u32, field: ev::LlmChunkField, chunk: &str) {
+    async fn emit_chunk(&self, block_index: u32, field: ev::LlmChunkField, chunk: &str) {
+        // MessageDisplay：文本增量展示前派发可等待变换；Some 替换展示文本。
+        let display_delta = if field == ev::LlmChunkField::Text {
+            self.plugin_ctx
+                .waterfall::<ev::MessageDisplayWaterfall, _, _>(
+                    ev::MessageDisplayInput {
+                        session_id: self.session_id.clone(),
+                        run_id: self.run_id.clone(),
+                        turn_id: self.turn_id.clone(),
+                        message_id: self.message_id.clone(),
+                        part_id: part_id(block_index),
+                        delta: chunk.to_owned(),
+                        final_batch: false,
+                    },
+                    |_| async { Ok(None) },
+                )
+                .await
+                .unwrap_or(None)
+        } else {
+            None
+        };
         let payload = ev::LlmChunkReceived {
             session_id: self.session_id.clone(),
             run_id: self.run_id.clone(),
@@ -324,7 +357,7 @@ impl<'a> ReplyEventEmitter<'a> {
             part_id: part_id(block_index),
             field,
             chunk: chunk.to_owned(),
-            display_delta: None,
+            display_delta,
         };
         let event = envelope(
             ev::LlmChunkReceivedEvent::NAME,

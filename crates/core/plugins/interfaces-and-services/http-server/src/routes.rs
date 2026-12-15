@@ -8,6 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use cordis_plugin_sdk::{GenerationCancellation, PluginRunContext};
+use core_runtime_services::http_server::RegisteredRoute;
 use std::{
     collections::HashMap,
     convert::Infallible,
@@ -19,9 +20,10 @@ use tower::ServiceExt;
 #[derive(Default)]
 struct Table {
     host: Option<Router>,
+    registrations: HashMap<(Method, Arc<str>), (RegisteredRoute, Route)>,
     methods: HashMap<Method, matchit::Router<Route>>,
     operations: HashMap<(&'static str, &'static str), (Route, &'static RouteDeclaration)>,
-    declared: HashMap<Method, matchit::Router<&'static DeclaredRoute>>,
+    declared: DeclaredRoutes,
 }
 
 type Routes = Mutex<Table>;
@@ -45,12 +47,12 @@ impl Route {
     }
 }
 
-impl PluginHttpRoutes {
-    /// Replaces the routes that answer 503 while their plugin has no active
-    /// registration. Active registrations always take precedence over these
-    /// declarations, so mounting a plugin replaces its fallback without a
-    /// duplicate route ever reaching Axum.
-    pub fn declare_routes(&self, routes: &'static [DeclaredRoute]) -> io::Result<()> {
+/// Immutable method and path matcher shared by access checks and plugin fallback dispatch.
+#[derive(Default)]
+pub struct DeclaredRoutes(HashMap<Method, matchit::Router<&'static DeclaredRoute>>);
+
+impl DeclaredRoutes {
+    pub fn new(routes: impl IntoIterator<Item = &'static DeclaredRoute>) -> io::Result<Self> {
         let mut declared: HashMap<Method, matchit::Router<&'static DeclaredRoute>> = HashMap::new();
         for route in routes {
             declared
@@ -64,6 +66,38 @@ impl PluginHttpRoutes {
                     )
                 })?;
         }
+        Ok(Self(declared))
+    }
+
+    pub fn get(&self, method: &Method, path: &str) -> Option<&'static DeclaredRoute> {
+        Some(*self.0.get(method)?.at(path).ok()?.value)
+    }
+}
+
+impl PluginHttpRoutes {
+    pub(crate) fn inventory(&self) -> Vec<RegisteredRoute> {
+        let table = self.0.lock().unwrap();
+        let mut rows: Vec<_> = table
+            .registrations
+            .values()
+            .filter(|(_, route)| route.is_active())
+            .map(|(row, _)| row.clone())
+            .collect();
+        rows.sort_unstable_by(|a, b| {
+            (a.method.as_str(), &a.path).cmp(&(b.method.as_str(), &b.path))
+        });
+        rows
+    }
+
+    /// Replaces the routes that answer 503 while their plugin has no active
+    /// registration. Active registrations always take precedence over these
+    /// declarations, so mounting a plugin replaces its fallback without a
+    /// duplicate route ever reaching Axum.
+    pub fn declare_routes(
+        &self,
+        routes: impl IntoIterator<Item = &'static DeclaredRoute>,
+    ) -> io::Result<()> {
+        let declared = DeclaredRoutes::new(routes)?;
         self.0.lock().unwrap().declared = declared;
         Ok(())
     }
@@ -197,7 +231,7 @@ impl PluginHttpRoutes {
 
     fn declared_response(&self, method: &Method, path: &str) -> Option<Response> {
         let table = self.0.lock().unwrap();
-        let route = table.declared.get(method)?.at(path).ok()?.value;
+        let route = table.declared.get(method, path)?;
         Some(route.unavailable_response())
     }
 }
@@ -327,6 +361,19 @@ fn insert_route(
         ));
     }
     let path: Arc<str> = path.into();
+    let plugin_name = ctx
+        .context()
+        .fiber()
+        .ok_or_else(|| io::Error::other("HTTP route owner is unavailable"))?
+        .state()
+        .plugin_name;
+    let registration = RegisteredRoute {
+        method: method.clone(),
+        path: path.clone(),
+        plugin_name,
+        operation_id: declaration.map(|r| r.1.id),
+        auth: declaration.map(|r| r.1.auth),
+    };
     let upgrades = DetachedWrites::default();
     let cleanup = (Arc::downgrade(routes), method.clone(), path.clone());
     let mut table = routes.lock().unwrap();
@@ -342,7 +389,7 @@ fn insert_route(
     if let (Some(host), Some(r)) = (&table.host, declaration) {
         check_host_route(host, r)?;
     }
-    let matched = table.methods.entry(method).or_default();
+    let matched = table.methods.entry(method.clone()).or_default();
     let route = Route {
         operation: declaration.map(|r| r.1.id),
         path: path.clone(),
@@ -358,6 +405,7 @@ fn insert_route(
         let (routes, method, path) = cleanup;
         if let Some(routes) = routes.upgrade() {
             let mut table = routes.lock().unwrap();
+            table.registrations.remove(&(method.clone(), path.clone()));
             if let Some(key) = key {
                 table.operations.remove(&key);
             }
@@ -376,6 +424,9 @@ fn insert_route(
         drop(removed);
         return Err(io::Error::other(error));
     }
+    table
+        .registrations
+        .insert((method, path), (registration, route.clone()));
     if let Some(r) = declaration {
         table.operations.insert((r.0.prefix(), r.1.id), (route, r));
     }

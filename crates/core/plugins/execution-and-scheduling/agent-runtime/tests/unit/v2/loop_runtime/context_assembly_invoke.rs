@@ -91,3 +91,62 @@ fn ut_close_incomplete_tools_preserves_order_and_boundaries() {
         ]
     );
 }
+
+#[test]
+fn assistant_tail_and_out_of_order_results_preserve_each_real_outcome_once() {
+    let mut messages = vec![
+        message(Role::Assistant, MessageContent::Blocks(vec![tool_use("a")])),
+        message(Role::Assistant, MessageContent::Text("tail".into())),
+        message(
+            Role::Assistant,
+            MessageContent::Blocks(vec![
+                tool_use("b"),
+                ContentBlock::Thinking {
+                    thinking: "notes".into(),
+                    signature: None,
+                },
+            ]),
+        ),
+        message(
+            Role::User,
+            MessageContent::Blocks(vec![
+                tool_result("b"),
+                tool_result("orphan"),
+                tool_result("a"),
+                tool_result("a"),
+            ]),
+        ),
+    ];
+    close_incomplete_tools(&mut messages);
+    assert_eq!(
+        outline(&messages),
+        [
+            "Assistant:use:a",
+            "Assistant:text:tail",
+            "Assistant:use:b,other",
+            "User:result:b,result:a",
+        ]
+    );
+}
+
+#[test]
+fn reused_id_in_a_later_turn_does_not_complete_an_earlier_call() {
+    let mut messages = vec![
+        message(Role::Assistant, MessageContent::Blocks(vec![tool_use("a")])),
+        message(Role::User, MessageContent::Text("next".into())),
+        message(Role::User, MessageContent::Blocks(vec![tool_result("a")])),
+        message(Role::Assistant, MessageContent::Blocks(vec![tool_use("a")])),
+        message(Role::User, MessageContent::Blocks(vec![tool_result("a")])),
+    ];
+    close_incomplete_tools(&mut messages);
+    assert_eq!(
+        outline(&messages),
+        [
+            "Assistant:use:a",
+            "User:unknown:a",
+            "User:text:next",
+            "Assistant:use:a",
+            "User:result:a",
+        ]
+    );
+}

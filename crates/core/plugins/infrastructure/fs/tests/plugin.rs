@@ -191,3 +191,106 @@ async fn local_reads_offer_bounded_bytes_and_utf8() {
         .unwrap();
     activation.deactivate().await.unwrap();
 }
+
+/// Use independent runtimes and process-local lock tables. Both publishers observe
+/// the same version before either can write, then the loser rereads the winner.
+#[tokio::test]
+async fn independent_publishers_preserve_both_edits_after_a_reread() {
+    use std::process::Command;
+    const CHILD: &str = "CODEAGENT_TEST_FS_PUBLISHER";
+    if let Some(name) = std::env::var_os(CHILD) {
+        let name = name.to_str().unwrap();
+        assert!(matches!(name, "left" | "right"));
+        let root = std::env::current_dir().unwrap();
+        assert_eq!(
+            std::fs::read(root.join("scratch-proof")).unwrap(),
+            b"shared-fs-case"
+        );
+        let runtime = Runtime::new(tokio::runtime::Handle::current());
+        let ctx = runtime.context();
+        let (activation, files) = mount(&ctx, FileSystemConfig::new(&root)).await;
+        files
+            .call_async(|files, _| async move {
+                let cancel = CancellationToken::new();
+                let target = files
+                    .resolve(Path::new("note.txt"), None, &cancel)
+                    .await
+                    .unwrap();
+                let version = files.stat(&target, &cancel).await.unwrap().unwrap().version;
+                let private = files.resolve(Path::new(name), None, &cancel).await.unwrap();
+                files
+                    .write_text(&private, name, FsWriteIntent::CreateIfAbsent, &cancel)
+                    .await
+                    .unwrap();
+                let peer = if name == "left" { "right" } else { "left" };
+                let wait_for = |file: &'static str| {
+                    let path = root.join(file);
+                    async move {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(20);
+                        while !path.exists() {
+                            assert!(std::time::Instant::now() < deadline);
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                    }
+                };
+                wait_for(peer).await;
+                match files
+                    .write_text(
+                        &target,
+                        name,
+                        FsWriteIntent::ReplaceIfVersion { version },
+                        &cancel,
+                    )
+                    .await
+                {
+                    Ok(_) => std::fs::write(root.join("published"), name).unwrap(),
+                    Err(stale) => {
+                        assert_eq!(stale.code, FsErrorCode::StaleVersion);
+                        wait_for("published").await;
+                        let version = files.stat(&target, &cancel).await.unwrap().unwrap().version;
+                        let current = files.read_bytes(&target, 128, &cancel).await.unwrap();
+                        assert_eq!(current, peer.as_bytes());
+                        let merged = format!("{peer}+{name}");
+                        files
+                            .write_text(
+                                &target,
+                                &merged,
+                                FsWriteIntent::ReplaceIfVersion { version },
+                                &cancel,
+                            )
+                            .await
+                            .unwrap();
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        activation.deactivate().await.unwrap();
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    std::fs::write(root.join("scratch-proof"), b"shared-fs-case").unwrap();
+    std::fs::write(root.join("note.txt"), b"initial").unwrap();
+    let mut peers = ["left", "right"].map(|name| {
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "independent_publishers_preserve_both_edits_after_a_reread",
+                "--nocapture",
+            ])
+            .current_dir(root)
+            .env(CHILD, name)
+            .spawn()
+            .unwrap()
+    });
+    let results = peers.each_mut().map(|child| child.wait().unwrap());
+    assert!(results.iter().all(|r| r.success()));
+    assert!(matches!(
+        std::fs::read_to_string(root.join("note.txt"))
+            .unwrap()
+            .as_str(),
+        "left+right" | "right+left"
+    ));
+}

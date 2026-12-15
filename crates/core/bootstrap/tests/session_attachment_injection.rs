@@ -23,7 +23,7 @@ use agent_coordination_contracts::AgentCoordinationService;
 use agent_coordination_contracts::subagent::CallerContext;
 use agent_coordination_contracts::team::{AgentTeam, CreateMemberRequest, CreateTeamRequest};
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentOptions, Prompt, RunAgentRequest, SubmissionOutcome, ToolPolicy,
+    AgentOptions, AgentPresenter, Prompt, RunAgentRequest, SubmissionOutcome, ToolPolicy,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};

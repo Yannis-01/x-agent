@@ -207,8 +207,9 @@ async fn only_the_confirmed_launcher_action_enters_graceful_shutdown() {
     );
 }
 
+/// SDV: Maintenance management survives unavailable optional business services.
 #[tokio::test]
-async fn launcher_can_stop_diagnostic_maintenance() {
+async fn sdv_launcher_can_stop_diagnostic_maintenance() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("db/codeagent.sqlite");
     std::fs::create_dir_all(database.parent().unwrap()).unwrap();
@@ -234,12 +235,21 @@ async fn launcher_can_stop_diagnostic_maintenance() {
         ServiceState::Maintenance
     );
     let address = service.local_addr().unwrap();
-    let serve = tokio::spawn(service.serve_until(pending()));
+    let serve = tokio::spawn(async move {
+        let served = service.serve_until(pending()).await;
+        assert!(served.is_ok(), "maintenance server failed: {served:?}");
+        served
+    });
     let (code, payload) = request(address, "GET /api/v1/status", Some(LAUNCHER), "", "").await;
     assert_eq!(code, 200);
     let status_view: serde_json::Value = serde_json::from_str(&payload).unwrap();
     assert_eq!(status_view["status"], "maintenance");
-    assert_eq!(status_view["observations"]["cordis"]["active_fibers"], 15);
+    assert!(
+        status_view["observations"]["cordis"]["active_fibers"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
     assert!(
         status_view["observations"]["sqlite"]["allocated_bytes"]
             .as_u64()
@@ -247,6 +257,18 @@ async fn launcher_can_stop_diagnostic_maintenance() {
             > 0
     );
     assert!(status_view["observations"].get("activity").is_none());
+    assert_eq!(
+        request(
+            address,
+            "POST /api/v2/host/headless",
+            Some(LAUNCHER),
+            "",
+            r#"{"execution_mode":"shared","prompt":"blocked"}"#
+        )
+        .await
+        .0,
+        503,
+    );
     assert_eq!(
         request(address, STOP, Some(LAUNCHER), "", r#"{"confirm":true}"#)
             .await

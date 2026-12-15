@@ -17,9 +17,11 @@ use codeagent_plugin_tool_fs::{
 use codeagent_plugin_tool_fs_search::{
     GlobOptions, GrepEngineOptions, ToolFsSearchConfig, ToolFsSearchPlugin,
 };
+#[cfg(feature = "default-tool-lsp")]
 use codeagent_plugin_tool_lsp::{
     CallEdge, CallHierarchyItem, Hover, LanguageService, LspPosition, Symbol, SymbolLocation,
 };
+#[cfg(feature = "default-tool-lsp")]
 use codeagent_plugin_tool_lsp::{LspConfig, LspOptions, LspPlugin, NoGitignore};
 use codeagent_plugin_tool_mcp_resources::{McpResourcesConfig, McpResourcesPlugin};
 use codeagent_plugin_tool_notebook::{NotebookEditConfig, NotebookEditOptions, NotebookEditPlugin};
@@ -98,6 +100,7 @@ pub(super) async fn mount(
     data_dir: &Path,
     storage: Option<Arc<storage_contracts::services::StorageService>>,
     flag_settings_path: Option<&Path>,
+    recovery: Option<&crate::service::execution_recovery::Journal>,
 ) -> io::Result<(ToolAssembly, Arc<LocalSubprocessHost>)> {
     let mut mounted = Vec::new();
     let scope = tools.authority.root_scope();
@@ -128,6 +131,10 @@ pub(super) async fn mount(
         Arc::new(crate::mcp_stdio::LocalStdioLauncher::new(subprocess)),
     )
     .with_tool_scope(scope.clone());
+    let mcp_config = match recovery {
+        Some(journal) => journal.bind_receipts(mcp_config),
+        None => mcp_config,
+    };
     runtime
         .mount_service::<_, McpService>(McpPlugin, mcp_config)
         .await?;
@@ -262,6 +269,7 @@ pub(super) async fn mount(
     }
     // LSP 注册门控：语言服务宿主尚未落地时使用未连接的占位实现，工具登记后
     // 每次调用都返回"未连接"的引导文本，而不是让工具从模型面消失。
+    #[cfg(feature = "default-tool-lsp")]
     if std::env::var_os("ENABLE_LSP_TOOL").is_none_or(|value| value != "0") {
         mount_one(
             runtime,
@@ -390,7 +398,13 @@ pub(super) async fn mount_task_list(
     tools: &ToolRuntimeHandle,
     data_dir: &Path,
 ) -> io::Result<()> {
-    let id = PluginId::from("codeagent.tools.task-list");
+    let slot = "codeagent.tools.task-list";
+    if let Some(replacement) = super::super::host_assembly::take_serving_replacement(
+        &runtime.context(), slot,
+    )? {
+        return super::super::host_assembly::mount_selected_replacement(slot, replacement, runtime, data_dir).await;
+    }
+    let id = PluginId::from(slot);
     if runtime
         .settled_state(&id)
         .await
@@ -494,7 +508,9 @@ fn nonzero(value: usize) -> NonZeroUsize {
 
 /// 未连接的语言服务占位实现：语言服务宿主尚未接入 Core 时使用。工具仍登记，
 /// 模型调用它时得到明确的"未连接"引导文本，而不是错误或静默失败。
+#[cfg(feature = "default-tool-lsp")]
 struct NoLanguageService;
+#[cfg(feature = "default-tool-lsp")]
 impl LanguageService for NoLanguageService {
     fn is_connected(&self) -> bool {
         false

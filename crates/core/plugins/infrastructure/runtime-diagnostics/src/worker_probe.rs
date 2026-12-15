@@ -55,3 +55,16 @@ where
     drop(permit);
     (CheckSource::Probe, status)
 }
+
+/// Stop awaiting an active probe as soon as the selected Worker retires.
+/// An already running blocking permit acquisition retains its own lease until it returns.
+pub async fn until_retired(
+    retired: impl Future<Output = ()>,
+    probe: impl Future<Output = (CheckSource, CheckStatus)>,
+) -> (CheckSource, CheckStatus) {
+    use futures_util::future::{Either, select};
+    match select(std::pin::pin!(retired), std::pin::pin!(probe)).await {
+        Either::Left(_) => (CheckSource::Observation, CheckStatus::Unavailable),
+        Either::Right((result, _)) => result,
+    }
+}

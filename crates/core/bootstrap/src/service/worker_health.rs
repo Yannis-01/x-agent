@@ -198,13 +198,20 @@ impl WorkerProbeTarget {
         let Some(fence) = &self.probe_fence else {
             return (CheckSource::Observation, CheckStatus::Unavailable);
         };
-        fence
-            .run(
+        let mut readiness = observation.readiness.clone();
+        codeagent_plugin_runtime_diagnostics::worker_probe::until_retired(
+            async move {
+                let _ = readiness
+                    .wait_for(|state| *state != WorkerReadiness::Ready)
+                    .await;
+            },
+            fence.run(
                 budget,
                 || observation.is_ready(),
                 |remaining| remote.manual_health_probe(remaining),
-            )
-            .await
+            ),
+        )
+        .await
     }
 
     pub(super) fn resources(&self) -> Option<WorkerResources> {

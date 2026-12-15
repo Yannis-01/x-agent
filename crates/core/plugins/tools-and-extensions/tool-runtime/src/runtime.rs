@@ -67,3 +67,5 @@ pub const LOG_TARGET: &str = "codeagent_tool_runtime";
 // Effective registry mutations publish best-effort readonly view invalidations;
 // no listener runs on synchronous catalog stacks. A view reference persists
 // through query/refilter while a remount mints a different private identity.
+
+pub(crate) use engine::{approve_prepared, prepared_verdict};

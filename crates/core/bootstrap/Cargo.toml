@@ -5,6 +5,8 @@
 "edition" = "2024"
 
 [ "features" ]
+default = ["default-tool-lsp"]
+"default-tool-lsp" = ["dep:codeagent-plugin-tool-lsp"]
 "container-tests" = ["dep:testcontainers"]
 
 [ "dependencies" ]
@@ -105,6 +107,9 @@ path = "../plugins/interfaces-and-services/cli-mcp-commands"
 [ "dependencies"."codeagent-plugin-sdk-integration" ]
 "path" = "../plugins/interfaces-and-services/sdk-integration"
 
+
+[ "dependencies"."codeagent-plugin-agent-kernel" ]
+"path" = "../plugins/execution-and-scheduling/agent-kernel"
 
 [ "dependencies"."codeagent-plugin-agent-runtime" ]
 "path" = "../plugins/execution-and-scheduling/agent-runtime"
@@ -207,6 +212,7 @@ path = "../contracts/core-assembly"
 
 [ "dependencies"."codeagent-plugin-tool-lsp" ]
 "path" = "../plugins/tools-and-extensions/tool-lsp"
+"optional" = true
 
 [ "dependencies"."codeagent-plugin-local-subprocess-executor" ]
 "path" = "../plugins/infrastructure/local-subprocess-executor"
@@ -398,6 +404,9 @@ workspace = true
 "version" = "0.61"
 "features" = ["Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus"]
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
 [ "target"."cfg(unix)" ]
 
 [ "target"."cfg(unix)"."dependencies" ]
@@ -408,6 +417,9 @@ workspace = true
 
 [ "dev-dependencies" ]
 flate2 = "1"
+
+[ "dev-dependencies"."chrono" ]
+"version" = "0.4"
 
 [ "dev-dependencies"."ed25519-dalek" ]
 "version" = "2.2"
@@ -426,7 +438,7 @@ path = "../../../clients/agent-client-sdk/rust"
 [ "dev-dependencies"."http" ]
 "version" = "1"
 
-[ "dev-dependencies"."rusqlite" ]
+[ "dependencies"."rusqlite" ]
 "version" = "0.32"
 
 [ "dev-dependencies"."tokio" ]
@@ -548,8 +560,22 @@ path = "../plugins/execution-and-scheduling/agent-coordination"
 [ "dependencies"."agent-coordination-contracts" ]
 workspace = true
 
+[dependencies.hyper]
+version = "1"
+features = ["client", "http1"]
+
+[dependencies.hyper-util]
+version = "0.1"
+features = ["client-legacy", "http1", "tokio"]
+
+[dependencies.http-body-util]
+version = "0.1"
+
 [ "dependencies"."codeagent-plugin-execution-plans" ]
 path = "../plugins/execution-and-scheduling/execution-plans"
 
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
+
+[dependencies.base64]
+version = "0.22"

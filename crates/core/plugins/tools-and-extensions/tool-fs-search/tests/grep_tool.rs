@@ -264,3 +264,30 @@ async fn actual_unicode_special_names_and_long_previews_remain_unambiguous_and_e
     assert!(!value.is_error);
     f.close().await;
 }
+
+#[tokio::test]
+async fn workspace_controls_grep_query_and_relative_results() {
+    let f = Fixture::new().await;
+    f.backend.file("main/note.txt", "miss");
+    let path = f.backend.file("other/note.txt", "hit");
+    let mut request = f.context().request().clone();
+    request.workspace_id = Some(path.parent().unwrap().to_str().unwrap().to_owned().into());
+    let context = ToolCallContext::new(request, f.policy()).unwrap();
+    let call = runtime_support::call(
+        "Grep",
+        json!({"pattern":"hit","path":"note.txt","mode":"files_with_matches"}),
+    );
+    let ToolPreparation::Ready(prepared) = f.runtime.prepare(call, context).await.unwrap() else {
+        panic!("expected workspace search");
+    };
+    let resolved = prepared.data().effective_arguments()["path"]
+        .as_str()
+        .unwrap();
+    assert_eq!(std::path::Path::new(resolved), path);
+    let invoked = f.runtime.invoke(prepared).await.unwrap();
+    assert_eq!(
+        result(&invoked).structured.as_ref().unwrap()["paths"],
+        json!(["note.txt"])
+    );
+    f.close().await;
+}

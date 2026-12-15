@@ -45,6 +45,7 @@ impl HttpsModelProvider {
             task_budget: None,
             signal: context.cancellation_token.clone(),
         };
+        call.metadata.session_id = context.session_id.as_ref().map(|id| id.as_str().to_owned());
         for message in request.messages {
             match message {
                 KernelMessage::System(text) => {
@@ -214,10 +215,13 @@ impl HttpsModelProvider {
     /// 发送结构化 Chat 请求并交付正文、思考及工具参数增量。无工具声明时拒绝上游工具调用。
     pub(super) fn structured_stream(
         &self,
-        call: AdapterCall,
+        mut call: AdapterCall,
         context: CallContext,
         remaining_tokens: u64,
     ) -> model_access_contracts::inference::ChunkStream {
+        if let Some(session) = &context.session_id {
+            call.metadata.session_id = Some(session.as_str().to_owned());
+        }
         let source = AttemptSource::Structured {
             allow_tool_chunks: !call.tools.is_empty(),
             call,
@@ -465,9 +469,15 @@ async fn run_attempt(
     let agent_id = call
         .as_ref()
         .and_then(|call| call.metadata.agent_id.clone());
-    let session_id = call
+    // Kernel and raw retry attempts have no structured call on the hook bus.
+    let session_id = context
+        .session_id
         .as_ref()
-        .and_then(|call| call.metadata.session_id.clone());
+        .map(|id| id.as_str().to_owned())
+        .or_else(|| {
+            call.as_ref()
+                .and_then(|call| call.metadata.session_id.clone())
+        });
     let (chunks, terminal) = decode_attempt(
         codec.clone(),
         frames,

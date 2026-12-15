@@ -16,6 +16,7 @@ pub mod streaming;
 mod structured;
 pub use agent_model_inference_support::WireModelControls as ModelControls;
 pub use codec::{ChatThinking, OpenAiChatCodec, PATH};
+pub use structured::decode_structured_frames;
 
 #[derive(Serialize)]
 struct ChatRequest<'a> {
