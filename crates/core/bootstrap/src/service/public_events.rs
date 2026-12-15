@@ -27,6 +27,8 @@ pub(super) fn catalog_for(
         "session.next.tool.progress",
         "file.edited",
         "file.watcher.updated",
+        "session.hook_execution",
+        "session.hook_output",
     ] {
         catalog.register(event_type, EventVisibility::Workspace)?;
     }

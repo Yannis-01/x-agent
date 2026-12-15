@@ -21,6 +21,7 @@ use axum::{
 };
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::context::{ContextApi, ContextContext, ViewError};
+use context_management_contracts::session::service::SessionService;
 use core_contracts::SessionId;
 use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::ErrorResponse;
@@ -270,6 +271,41 @@ async fn submit_prompt(
     apply_permission_mode(generation, session_id, permission_mode).await?;
     // 系统提示词先落到会话上下文，再受理输入：本次输入的第一个 Turn 就已经按新提示词组装。
     apply_system_prompt(generation, session_id, system, append_system_prompt).await?;
+    // session.ready 准备屏障：转交 Runtime 前派发，hook-management 据此执行 Setup(init)。
+    // 启动命令事实（--init/--init-only）暂由命令层后续补充，这里先给默认 startup。
+    let cwd = generation
+        .root
+        .get::<SessionService>()
+        .ok()
+        .and_then(|sessions| {
+            sessions
+                .call(|service, _| service.api.get_cwd(&SessionId::from(session_id.to_owned())))
+                .ok()
+                .and_then(|result| result.ok())
+        })
+        .unwrap_or_default();
+    let ready = session_controller_contracts::SessionReadyInput {
+        session_id: Some(SessionId::from(session_id.to_owned())),
+        cwd,
+        source: session_controller_contracts::SessionStartSource::Startup,
+        model: options
+            .presenter
+            .model
+            .as_ref()
+            .map(|model| format!("{}/{}", model.provider, model.model)),
+        agent_type: Some(options.agent_type.clone()).filter(|kind| !kind.is_empty()),
+        startup: session_controller_contracts::StartupContext::default(),
+    };
+    let decision = generation
+        .root
+        .waterfall::<session_controller_contracts::SessionReadyWaterfall, _, _>(ready, |_| async {
+            Ok(session_controller_contracts::SessionReadyDecision::Continue)
+        })
+        .await
+        .map_err(|_| problem("unavailable", "session ready barrier failed", true))?;
+    if let session_controller_contracts::SessionReadyDecision::Block { reason } = decision {
+        return Err(Box::new(problem("permission", &reason, false)));
+    }
     let request = RunAgentRequest::new(SessionId::from(session_id.to_owned()), prompt, options);
     let receipt = generation
         .runtime

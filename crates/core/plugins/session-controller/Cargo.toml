@@ -25,6 +25,9 @@ workspace = true
 [dependencies.agent-runtime-contracts]
 workspace = true
 
+[dependencies.session-controller-contracts]
+workspace = true
+
 [dependencies.core-contracts]
 workspace = true
 

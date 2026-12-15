@@ -588,8 +588,12 @@ async fn environment_file_is_shared_ordered_by_phase_and_removed_at_session_end(
             .invoke(request(event, Duration::from_secs(10)))
             .await
             .unwrap();
-        let current = result.results[0].additional_context.clone().unwrap();
-        staging_paths.push(std::path::PathBuf::from(current));
+        if event == "Setup" {
+            assert!(result.results[0].additional_context.is_none());
+        } else {
+            let current = result.results[0].additional_context.clone().unwrap();
+            staging_paths.push(std::path::PathBuf::from(current));
+        }
         committed = result.results[0].environment_script.clone().unwrap();
     }
     let phases = committed.lines().collect::<Vec<_>>();
