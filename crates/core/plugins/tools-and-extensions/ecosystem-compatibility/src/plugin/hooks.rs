@@ -1,9 +1,7 @@
 //! Core 事件与标准 sidecar 事件之间的映射，以及 patch/decision 的消费。
 
-use agent_runtime_contracts::execution_and_scheduling::{AgentContext, LoopPayload, Phase};
-use agent_runtime_contracts::services::execution_and_scheduling::LoopPhaseHook;
+use agent_runtime_contracts::execution_and_scheduling::{AgentContext, LoopPayload};
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
-use agent_runtime_contracts::services::execution_and_scheduling::events::LoopPhaseWaterfall;
 use agent_runtime_contracts::services::execution_and_scheduling::loop_events::{
     LoopLifecycleHook, LoopLifecycleStage,
 };
@@ -272,11 +270,11 @@ pub(crate) fn install_chat_message(
 ) -> io::Result<()> {
     let bridge = bridge.clone();
     context
-        .on(Listener::<LoopPhaseWaterfall>::around(
-            move |_, mut input: LoopPhaseHook, next| {
+        .on(Listener::<LoopLifecycleWaterfall>::around(
+            move |_, mut input, next| {
                 let bridge = bridge.clone();
                 Box::pin(async move {
-                    if input.phase == Phase::ModelRequest && input.result.is_none() {
+                    if input.stage == LoopLifecycleStage::BeforeLoopStart {
                         input.payload =
                             chat_message(&bridge, input.session_id.as_str(), input.payload).await;
                     }

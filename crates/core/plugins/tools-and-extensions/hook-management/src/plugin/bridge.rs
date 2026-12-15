@@ -3,13 +3,13 @@
 use crate::hooks::HooksHandle;
 use agent_runtime_contracts::execution_and_scheduling::r#loop::LoopOutcome;
 use agent_runtime_contracts::execution_and_scheduling::{
-    Continuation, InputOrigin, LoopErrorReason, Phase, StopReason, StopSignal,
+    Continuation, InputOrigin, LoopErrorReason, StopReason, StopSignal,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::events::AgentCompletedEvent;
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopContinuationWaterfall;
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
-    LoopPhaseWaterfall, LoopPromptArgs, LoopPromptOutput, LoopPromptWaterfall, MessageDisplayInput,
+    LoopPromptArgs, LoopPromptOutput, LoopPromptWaterfall, MessageDisplayInput,
     MessageDisplayWaterfall,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::loop_events::{
@@ -492,14 +492,14 @@ pub(super) fn register(
     )
     .map_err(io::Error::other)?;
 
-    // continue:false（stop_loop）在 ToolExecution 后置 phase 消费：工具结果已落盘，
+    // continue:false（stop_loop）在轮次结束后消费：工具结果已落盘，
     // 通过 LoopPayload.stop_signal 让 Agent Runtime 登记停止原因并停止后续轮次。
     let stop_request = engine.clone();
     ctx.on(
-        Listener::<LoopPhaseWaterfall>::around(move |_, mut hook, next| {
+        Listener::<LoopLifecycleWaterfall>::around(move |_, mut hook, next| {
             let engine = stop_request.clone();
             Box::pin(async move {
-                if hook.phase == Phase::ToolExecution && hook.result.is_some() {
+                if hook.stage == LoopLifecycleStage::AfterTurnEnd {
                     if let Some(stop) = engine.0.pending_stops.take(&hook.session_id.to_string()) {
                         if hook.payload.stop_signal.is_none() {
                             hook.payload.stop_signal = Some(StopSignal {
