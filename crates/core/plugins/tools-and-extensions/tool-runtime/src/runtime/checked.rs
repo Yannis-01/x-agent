@@ -14,6 +14,7 @@ pub(crate) struct CheckedToolRuntime {
     authority: ToolAuthorityVerifier,
     backend: Arc<dyn ToolRuntimeBackend>,
     recorder: observability_service_contracts::OperationRecorder,
+    policies: Arc<super::agent_policy::AgentPolicyRegistry>,
 }
 
 impl ToolRuntimeBackend for CheckedToolRuntime {
@@ -290,11 +291,41 @@ impl CheckedToolRuntime {
         authority: ToolAuthorityVerifier,
         backend: Arc<dyn ToolRuntimeBackend>,
         recorder: observability_service_contracts::OperationRecorder,
+        policies: Arc<super::agent_policy::AgentPolicyRegistry>,
     ) -> Self {
         Self {
             authority,
             backend,
             recorder,
+            policies,
+        }
+    }
+    /// Resolve a deferred policy from the per-instance table before any check.
+    /// A call that defers but matches no registered instance is denied, not
+    /// failed: the Agent Runtime publishes the policy before the Loop starts.
+    fn resolve_context(
+        &self,
+        call: ToolCall,
+        context: ToolCallContext,
+    ) -> Result<ToolCallContext, ToolRuntimeError> {
+        if context.resolved().is_some() {
+            return Ok(context);
+        }
+        let request = context.request();
+        match self.policies.resolve(
+            request
+                .session_id
+                .as_ref()
+                .ok_or(ToolRuntimeError::InvalidInput {
+                    name: call.name.clone(),
+                    detail: "a session is required to resolve a deferred tool policy".to_owned(),
+                })?,
+            request.agent_instance_id.as_deref(),
+        ) {
+            Some(access) => Ok(context.with_access(access)),
+            None => Err(ToolRuntimeError::NotVisible {
+                name: call.name.clone(),
+            }),
         }
     }
     /// Only a rejection proven to occur before backend delegation is recorded
@@ -460,6 +491,10 @@ impl ToolGateway for CheckedToolRuntime {
         call: ToolCall,
         context: ToolCallContext,
     ) -> ToolPreparationFuture<'a> {
+        let context = match self.resolve_context(call.clone(), context) {
+            Ok(context) => context,
+            Err(error) => return Box::pin(async move { Err(error) }),
+        };
         if let Err(error) = self.precheck(
             observability_service_contracts::OperationKind::ToolCall,
             self.checked_access(&context).map(|_| ()),

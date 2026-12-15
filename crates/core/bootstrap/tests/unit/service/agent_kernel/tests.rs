@@ -71,7 +71,7 @@ async fn mount_tool_runtime(
     let recorder = OperationRecordsHost::new(limits).unwrap().recorder();
     let host = Arc::new(
         codeagent_plugin_tool_runtime::ToolRuntimeHost::new(
-            authority.verifier(),
+            Arc::clone(&authority),
             ToolRuntimeLimits::default(),
             tokio::runtime::Handle::current(),
             recorder,
@@ -307,6 +307,7 @@ async fn real_assembly_freezes_every_registered_tool_on_the_legacy_permission_pa
                 runtime: service.clone(),
                 authority: authority.clone(),
                 policy: Arc::new(NoDeferral),
+                policies: Arc::new(codeagent_plugin_tool_runtime::AgentPolicyRegistry::new()),
             },
         )
         .await
@@ -361,6 +362,7 @@ async fn call_context_is_bound_to_the_run_and_honours_the_agent_tool_policy() {
                 runtime: service.clone(),
                 authority: authority.clone(),
                 policy: Arc::new(NoDeferral),
+                policies: Arc::new(codeagent_plugin_tool_runtime::AgentPolicyRegistry::new()),
             },
         )
         .await
@@ -693,6 +695,7 @@ async fn real_assembly_executes_a_legacy_tool_through_the_original_runtime() {
                 runtime: service.clone(),
                 authority: authority.clone(),
                 policy: Arc::new(NoDeferral),
+                policies: Arc::new(codeagent_plugin_tool_runtime::AgentPolicyRegistry::new()),
             },
         )
         .await

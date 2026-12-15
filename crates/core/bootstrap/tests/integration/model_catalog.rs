@@ -773,6 +773,26 @@ async fn new_session_persists_structured_model_selection() {
     assert_eq!(status, 200, "{sessions}");
     assert_eq!(sessions, json!([]));
 
+    let (status, memory) = request(
+        address,
+        "POST",
+        &create,
+        Some(json!({"disablePersistence":true})),
+    )
+    .await;
+    assert_eq!(status, 200, "{memory}");
+    let ephemeral = memory["id"].as_str().unwrap();
+    assert_session_model(address, ephemeral, "first", "model-a").await;
+    set_selection(
+        address,
+        ephemeral,
+        json!({"providerID": "second", "id": "model-b"}),
+        "second",
+        "model-b",
+    )
+    .await;
+    assert_session_model(address, ephemeral, "second", "model-b").await;
+
     let selected = json!({"providerID": "second", "id": "model-b"});
     let (status, session) =
         request(address, "POST", &create, Some(json!({"model": selected}))).await;
@@ -785,9 +805,420 @@ async fn new_session_persists_structured_model_selection() {
 
     // 重启后尚未打开该会话，详情应读取转录，PATCH 也应能离线修改。
     let (address, stop, server) = start(data.path(), listener.local_addr().unwrap()).await;
+    assert_eq!(
+        request(
+            address,
+            "GET",
+            &format!("/api/v2/session/{ephemeral}"),
+            None
+        )
+        .await
+        .0,
+        404
+    );
     assert_session_model(address, id, "second", "model-b").await;
     set_selection(address, id, Value::Null, "first", "model-a").await;
     assert_session_model(address, id, "first", "model-a").await;
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}
+
+// Settings reads process-wide paths. Use the full libtest name, including the
+// integration suite's module path, and check that the child ran a test.
+fn isolated_settings_root() -> Option<std::path::PathBuf> {
+    const ROOT: &str = "CODEAGENT_TEST_MODEL_SETTINGS_ROOT";
+    if let Some(root) = std::env::var_os(ROOT) {
+        return Some(root.into());
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let thread = std::thread::current();
+    let case = thread.name().expect("named libtest thread");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", case, "--nocapture"])
+        .env(ROOT, temp.path())
+        .env(
+            "CODEAGENT3_ADDITIONAL_ASSETS_DIR",
+            temp.path().join("additional"),
+        )
+        .env("CODEAGENT3_CONFIG_DIR", temp.path())
+        .env_remove("CODEAGENT3_SETTINGS_DIR")
+        .current_dir(temp.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(
+        temp.path().join("settings.json").is_file(),
+        "child skipped {case}"
+    );
+    None
+}
+
+#[tokio::test]
+async fn settings_model_and_personal_preference_use_live_routes_without_rewriting_settings() {
+    let Some(data) = isolated_settings_root() else {
+        return;
+    };
+    let path = data.join("settings.json");
+    let project = data.join("workspace");
+    std::fs::create_dir_all(project.join(".cac")).unwrap();
+    let create = format!(
+        "/api/v2/session?directory={}",
+        form_urlencoded::byte_serialize(project.to_str().unwrap().as_bytes()).collect::<String>()
+    );
+    let mut settings = json!({"model":"family/Exact","enterprise":{"providers":{
+        "first":{"apiBaseUrl":"https://127.0.0.1:1/v1","apiKey":"fixture","mainModel":"first-model"},
+        "second":{"apiBaseUrl":"https://127.0.0.1:1/v1","apiKey":"fixture","mainModel":"family/Exact"}
+    }}});
+    for phase in 0..3 {
+        let raw = settings.to_string();
+        std::fs::write(&path, &raw).unwrap();
+        let service = LocalService::open(&data, "127.0.0.1:0".parse().unwrap(), AUTH)
+            .await
+            .unwrap();
+        let address = service.local_addr().unwrap();
+        let gateway = service.artifact_gateway();
+        let (stop, stopped) = oneshot::channel();
+        let server = tokio::spawn(service.serve_with_settings_models(gateway, async {
+            let _ = stopped.await;
+        }));
+        if phase == 0 {
+            assert_eq!(
+                request(
+                    address,
+                    "POST",
+                    "/api/v2/workspaces",
+                    Some(json!({"cwd":project}))
+                )
+                .await
+                .0,
+                200
+            );
+        }
+        let (status, session) = request(address, "POST", &create, Some(json!({}))).await;
+        assert_eq!(status, 200, "{session}");
+        let id = session["id"].as_str().unwrap();
+        let config = "/api/v2/global/config";
+        let saved = json!({"provider_id":"first","model_id":"first-model"});
+        if phase == 0 {
+            assert_session_model(address, id, "second", "family/Exact").await;
+            let (status, receipt) = request(
+                address,
+                "PATCH",
+                config,
+                Some(json!({"model":"first/first-model"})),
+            )
+            .await;
+            assert_eq!(status, 200, "{receipt}");
+            assert_eq!(
+                request(address, "GET", DEFAULT_MODEL, None).await.1["model"],
+                saved
+            );
+            assert_session_model(address, id, "second", "family/Exact").await;
+        } else if phase == 1 {
+            assert_session_model(address, id, "first", "first-model").await;
+            let (status, pref) = request(address, "GET", config, None).await;
+            assert_eq!(status, 200);
+            assert_eq!(pref["model"], "first-model");
+            assert_eq!(pref["provider"], "first");
+            settings["enterprise"]["providers"]
+                .as_object_mut()
+                .unwrap()
+                .remove("first");
+        } else {
+            // An unavailable preference is skipped only for new sessions.
+            assert_session_model(address, id, "second", "family/Exact").await;
+            let (status, _) = request(
+                address,
+                "PATCH",
+                &format!("/api/v2/session/{id}"),
+                Some(json!({"model": null})),
+            )
+            .await;
+            assert_eq!(status, 400);
+            assert_session_model(address, id, "second", "family/Exact").await;
+            assert_eq!(
+                request(address, "GET", DEFAULT_MODEL, None).await.1["model"],
+                saved
+            );
+            assert_eq!(
+                request(address, "PATCH", config, Some(json!({"model":""})))
+                    .await
+                    .0,
+                200
+            );
+            assert!(request(address, "GET", DEFAULT_MODEL, None).await.1["model"].is_null());
+        }
+        stop.send(()).unwrap();
+        timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+}
+
+#[tokio::test]
+async fn empty_catalog_leaves_the_session_unselected_and_rejects_restore() {
+    let Some(data) = isolated_settings_root() else {
+        return;
+    };
+    std::fs::write(data.join("settings.json"), "{}").unwrap();
+    let project = data.join("empty");
+    std::fs::create_dir(&project).unwrap();
+    let service = LocalService::open(&data, "127.0.0.1:0".parse().unwrap(), AUTH)
+        .await
+        .unwrap();
+    let address = service.local_addr().unwrap();
+    let gateway = service.artifact_gateway();
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(service.serve_with_settings_models(gateway, async {
+        let _ = stopped.await;
+    }));
+    let (status, registered) = request(
+        address,
+        "POST",
+        "/api/v2/workspaces",
+        Some(json!({"cwd":project})),
+    )
+    .await;
+    assert_eq!(status, 200, "{registered}");
+    let query: String =
+        form_urlencoded::byte_serialize(project.to_str().unwrap().as_bytes()).collect();
+    let (status, session) = request(
+        address,
+        "POST",
+        &format!("/api/v2/session?directory={query}"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{session}");
+    assert!(session["model"].is_null(), "{session}");
+    let id = session["id"].as_str().unwrap();
+    let (status, restored) = request(
+        address,
+        "PATCH",
+        &format!("/api/v2/session/{id}"),
+        Some(json!({"model": null})),
+    )
+    .await;
+    assert_eq!(status, 400, "{restored}");
+    let (status, saved) = request(address, "GET", &format!("/api/v2/session/{id}"), None).await;
+    assert_eq!(status, 200, "{saved}");
+    assert!(
+        saved["model"].is_null() && saved["metadata"]["current_model"].is_null(),
+        "{saved}"
+    );
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn registered_project_selects_its_model_without_a_catalog_warmup() {
+    let Some(root) = isolated_settings_root() else {
+        return;
+    };
+    let data = root.as_path();
+    let project = data.join("registered");
+    std::fs::create_dir_all(project.join(".cac")).unwrap();
+    let write = |path, id: &str| {
+        std::fs::write(
+            path,
+            json!({
+                "provider": id, "model": "chat",
+                "enterprise":{"providers":{(id): {
+                    "protocol":"openai","mainModel":"chat","apiKey":"fixture",
+                    "apiBaseUrl":"https://127.0.0.1:1/v1"
+                }}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    std::fs::create_dir(data.join("additional")).unwrap();
+    std::fs::write(
+        data.join("additional/settings.json"),
+        r#"{"model":"additional","enterprise":{"providers":{"ignored":{"mainModel":"ignored"}}}}"#,
+    )
+    .unwrap();
+    std::fs::write(data.join("settings.json"),json!({
+        "provider":"user-model","model":"chat",
+        "enterprise":{"providers":{"user-model":{
+            "protocol":"openai","mainModel":"chat","smallModel":"additional","deepModel":"local",
+            "apiKey":"fixture","apiBaseUrl":"https://127.0.0.1:1/v1"
+        }}}
+    }).to_string()).unwrap();
+    write(project.join(".cac/settings.local.json"), "project-model");
+    let service = LocalService::open(data, "127.0.0.1:0".parse().unwrap(), AUTH)
+        .await
+        .unwrap();
+    let address = service.local_addr().unwrap();
+    let gateway = service.artifact_gateway();
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(service.serve_with_settings_models(gateway, async {
+        let _ = stopped.await;
+    }));
+    let query: String =
+        form_urlencoded::byte_serialize(project.to_str().unwrap().as_bytes()).collect();
+    let (status, registered) = request(
+        address,
+        "POST",
+        "/api/v2/workspaces",
+        Some(json!({"cwd":project})),
+    )
+    .await;
+    assert_eq!(status, 200, "{registered}");
+    let (status, session) = request(
+        address,
+        "POST",
+        &format!("/api/v2/session?directory={query}"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{session}");
+    let id = session["id"].as_str().unwrap();
+    assert_eq!(session["model"]["providerID"], "project-model");
+    assert_session_model(address, id, "project-model", "chat").await;
+    for selector in [
+        format!("directory={query}"),
+        format!("workspace={}", registered["id"].as_str().unwrap()),
+    ] {
+        let (status, catalog) = request(
+            address,
+            "GET",
+            &format!("/api/v2/config/providers?{selector}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "{catalog}");
+        assert_eq!(catalog["default"]["project-model"], "chat");
+        assert_eq!(catalog["default"]["user-model"], "chat");
+    }
+    let (status, global) = request(address, "GET", "/api/v2/config/providers", None).await;
+    assert_eq!(status, 200);
+    assert!(global["default"].get("project-model").is_none());
+    assert_eq!(global["default"]["user-model"], "additional");
+    set_selection(address, id, Value::Null, "project-model", "chat").await;
+    // A new personal default affects initialization without rewriting existing sessions.
+    let (status, preference) = request(
+        address,
+        "PUT",
+        DEFAULT_MODEL,
+        Some(json!({"model":{"provider_id":"user-model","model_id":"local"}})),
+    )
+    .await;
+    assert_eq!(status, 200, "{preference}");
+    let (status, personal) = request(
+        address,
+        "POST",
+        &format!("/api/v2/session?directory={query}"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{personal}");
+    assert_session_model(
+        address,
+        personal["id"].as_str().unwrap(),
+        "user-model",
+        "local",
+    )
+    .await;
+    assert_session_model(address, id, "project-model", "chat").await;
+    let (status, explicit) = request(
+        address,
+        "POST",
+        &format!("/api/v2/session?directory={query}"),
+        Some(json!({"model":{"providerID":"user-model","id":"chat"}})),
+    )
+    .await;
+    assert_eq!(status, 200, "{explicit}");
+    assert_eq!(explicit["model"]["providerID"], "user-model");
+    assert_eq!(explicit["model"]["id"], "chat");
+    let (status, cleared) =
+        request(address, "PUT", DEFAULT_MODEL, Some(json!({"model": null}))).await;
+    assert_eq!(status, 200, "{cleared}");
+    let (status, _) = request(
+        address,
+        "GET",
+        &format!("/api/v2/config/providers?directory={query}&workspace=ws_9999"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 404);
+    std::fs::remove_file(project.join(".cac/settings.local.json")).unwrap();
+    // A bound workspace publishes edits through Settings review. Wait for
+    // that publication before asserting what a new session should see.
+    let catalog = format!("/api/v2/config/providers?directory={query}");
+    timeout(DEADLINE, async {
+        loop {
+            let (status, rows) = request(address, "GET", &catalog, None).await;
+            assert_eq!(status, 200);
+            if rows["default"].get("project-model").is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .expect("Settings did not publish project deletion");
+    let (status, fallback) = request(
+        address,
+        "POST",
+        &format!("/api/v2/session?directory={query}"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{fallback}");
+    assert_eq!(fallback["model"]["providerID"], "user-model");
+    assert_eq!(fallback["model"]["id"], "additional");
+    // Each case registers a fresh workspace so no earlier catalog read or
+    // persisted session can supply the expected selection.
+    for (name, expected) in [("shared", "chat"), ("partial", "local")] {
+        let root = data.join(name);
+        std::fs::create_dir_all(root.join(".cac")).unwrap();
+        std::fs::write(
+            root.join(".cac/settings.json"),
+            r#"{"model":"chat","enterprise":{"providers":{"ignored":{"mainModel":"ignored"}}}}"#,
+        )
+        .unwrap();
+        if name == "partial" {
+            std::fs::write(
+                root.join(".cac/settings.local.json"),
+                r#"{"model":"local"}"#,
+            )
+            .unwrap();
+        }
+        let (status, _) = request(
+            address,
+            "POST",
+            "/api/v2/workspaces",
+            Some(json!({"cwd":root})),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let query: String =
+            form_urlencoded::byte_serialize(root.to_str().unwrap().as_bytes()).collect();
+        let (status, session) = request(
+            address,
+            "POST",
+            &format!("/api/v2/session?directory={query}"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(session["model"]["providerID"], "user-model");
+        assert_eq!(session["model"]["id"], expected);
+        let (_, rows) = request(
+            address,
+            "GET",
+            &format!("/api/v2/config/providers?directory={query}"),
+            None,
+        )
+        .await;
+        assert!(
+            rows["providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["id"] != "ignored")
+        );
+    }
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 }

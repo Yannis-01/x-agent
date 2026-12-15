@@ -62,27 +62,32 @@ pub fn encode_frame(frame: &JsonRpcFrame, limit: usize) -> Result<String, FrameE
     Ok(line)
 }
 
-/// 解码一行 JSON 为信封。读端允许未知字段。
+/// 反序列化信封。处理入站行时使用 `ParsedFrame` 检查方向和配对信息。
 pub fn decode_frame(line: &str) -> Result<JsonRpcFrame, FrameError> {
     Ok(serde_json::from_str(line)?)
 }
 
-/// 超限帧丢弃前保留的前缀长度，用来找回复的 `id`。
-const OVERSIZED_PREFIX_BYTES: usize = 4096;
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadFrame {
+    Line(Vec<u8>),
+    Oversized {
+        kind: FrameKind,
+        id: Option<u64>,
+        limit_bytes: u64,
+        read_bytes: u64,
+    },
+}
 
 /// 按 NDJSON 从通道读出一行一帧。
 ///
-/// 单帧上限按含换行的字节数计。超过上限的帧丢弃到下一个换行；它若是回复（开头能认出顶层 `id`、
-/// 没有 `method`），改为交出同一 `id` 的 `INVALID_REQUEST`（`protocol.frame_too_large`）错误回复，在途请求
-/// 立即结束。行尾的 `\r`
-/// 与空白去掉；空行跳过。
+/// 单帧上限含换行。超限时有界地保留帧头，读到换行后返回类别、编号和字节数。空行跳过。
 pub struct FrameReader<R> {
     inner: R,
     buffer: Vec<u8>,
     /// `buffer` 前这么多字节已确认没有换行，下次只查新读入的部分。
     scanned: usize,
     /// 正在丢弃一条超限帧时，保留它的前缀。
-    discarding: Option<Vec<u8>>,
+    discarding: Option<(Vec<u8>, u64)>,
     limit: usize,
 }
 
@@ -104,7 +109,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     }
 
     /// 读下一帧。`None` 表示对端已关闭通道。
-    pub async fn next_frame(&mut self) -> Result<Option<String>, FrameError> {
+    pub async fn next_frame(&mut self) -> Result<Option<ReadFrame>, FrameError> {
         let mut chunk = vec![0_u8; 64 * 1024];
         loop {
             if let Some(offset) = self.buffer[self.scanned..]
@@ -114,19 +119,15 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 let newline = self.scanned + offset;
                 self.scanned = 0;
                 let mut line: Vec<u8> = self.buffer.drain(..=newline).collect();
-                let oversized = match self.discarding.take() {
-                    Some(prefix) => Some(prefix),
-                    None if line.len() > self.limit => {
-                        line.truncate(OVERSIZED_PREFIX_BYTES);
-                        Some(line.clone())
-                    }
-                    None => None,
-                };
-                if let Some(prefix) = oversized {
-                    if let Some(reply) = oversized_reply(&prefix) {
-                        return Ok(Some(reply));
-                    }
-                    continue;
+                let line_bytes = line.len() as u64;
+                if let Some((mut prefix, discarded)) = self.discarding.take() {
+                    extend_header(&mut prefix, &line);
+                    return Ok(Some(
+                        self.oversized(&prefix, discarded.saturating_add(line_bytes)),
+                    ));
+                }
+                if line.len() > self.limit {
+                    return Ok(Some(self.oversized(&line, line_bytes)));
                 }
                 while line.last().is_some_and(u8::is_ascii_whitespace) {
                     line.pop();
@@ -134,23 +135,19 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 if line.is_empty() {
                     continue;
                 }
-                return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+                return Ok(Some(ReadFrame::Line(line)));
             }
             self.scanned = self.buffer.len();
-            if self.buffer.len() > self.limit {
-                if self.discarding.is_none() {
-                    self.buffer.truncate(OVERSIZED_PREFIX_BYTES);
-                    self.discarding = Some(std::mem::take(&mut self.buffer));
-                }
-                self.buffer.clear();
-                self.scanned = 0;
-            } else if self.discarding.is_some() {
+            if self.buffer.len() > self.limit || self.discarding.is_some() {
+                let (prefix, discarded) = self.discarding.get_or_insert_with(Default::default);
+                extend_header(prefix, &self.buffer);
+                *discarded = discarded.saturating_add(self.buffer.len() as u64);
                 self.buffer.clear();
                 self.scanned = 0;
             }
             let read = self.inner.read(&mut chunk).await?;
             if read == 0 {
-                let partial = !self.buffer.is_empty() && self.discarding.is_none();
+                let partial = !self.buffer.is_empty() || self.discarding.take().is_some();
                 self.buffer.clear();
                 self.scanned = 0;
                 return if partial {
@@ -162,66 +159,18 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             self.buffer.extend_from_slice(&chunk[..read]);
         }
     }
-}
-
-/// 超限的回复换成同一 `id` 的错误回复；认不出是回复时返回空。
-fn oversized_reply(prefix: &[u8]) -> Option<String> {
-    let id = leading_reply_id(prefix)?;
-    let frame = JsonRpcFrame::error_reply(
-        Some(id),
-        INVALID_REQUEST,
-        "frame exceeds maximum size",
-        "protocol.frame_too_large",
-    );
-    serde_json::to_string(&frame).ok()
-}
-
-/// 从一帧开头找顶层的 `"id":<整数>`；开头已出现顶层 `method`（请求或通知）时返回空。
-pub fn leading_reply_id(prefix: &[u8]) -> Option<u64> {
-    let mut depth = 0_i32;
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut key_start = 0;
-    let mut id = None;
-    let mut i = 0;
-    while i < prefix.len() {
-        let byte = prefix[i];
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-                let key = &prefix[key_start..i];
-                let rest = &prefix[i + 1..];
-                let after = rest.iter().position(|b| !b.is_ascii_whitespace());
-                let is_key = depth == 1 && after.is_some_and(|offset| rest[offset] == b':');
-                if is_key && key == b"method" {
-                    return None;
-                }
-                if is_key && key == b"id" && id.is_none() {
-                    let value = &rest[after.unwrap() + 1..];
-                    let value = &value[value.iter().position(|b| !b.is_ascii_whitespace())?..];
-                    let digits = value.iter().take_while(|b| b.is_ascii_digit()).count();
-                    let end = value.get(digits).copied();
-                    if digits > 0 && matches!(end, Some(b',' | b'}' | b' ')) {
-                        id = std::str::from_utf8(&value[..digits]).ok()?.parse().ok();
-                    }
-                }
-            }
-        } else {
-            match byte {
-                b'"' => {
-                    in_string = true;
-                    key_start = i + 1;
-                }
-                b'{' | b'[' => depth += 1,
-                b'}' | b']' => depth -= 1,
-                _ => {}
-            }
+    fn oversized(&self, prefix: &[u8], read_bytes: u64) -> ReadFrame {
+        let (kind, id) = parse_frame_header(prefix);
+        ReadFrame::Oversized {
+            kind,
+            id,
+            limit_bytes: self.limit as u64,
+            read_bytes,
         }
-        i += 1;
     }
-    id.filter(|id| *id <= MAX_FRAME_ID)
+}
+
+fn extend_header(prefix: &mut Vec<u8>, bytes: &[u8]) {
+    let length = bytes.len().min(MAX_FRAME_HEADER_BYTES - prefix.len());
+    prefix.extend_from_slice(&bytes[..length]);
 }

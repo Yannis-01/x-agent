@@ -385,6 +385,7 @@ pub(super) async fn mount(
                     run: runtime.context(),
                 },
             ))),
+            policies: Arc::clone(&tools.policies),
         },
     )
     .await?;

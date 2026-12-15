@@ -78,7 +78,7 @@ fn tool_call(id: &str) -> Message {
 
 /// 真实工具运行时 + `compact-range` 插件；返回运行时、作用域与已登记会话的消息。
 struct Mounted {
-    authority: ToolAuthority,
+    authority: Arc<ToolAuthority>,
     service: Arc<ToolRuntimeService>,
     session: Arc<support::FakeSession>,
     _fiber: cordis_plugin_sdk::FiberHandle,
@@ -86,10 +86,10 @@ struct Mounted {
 }
 
 async fn mount() -> Mounted {
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let host = Arc::new(
         ToolRuntimeHost::new(
-            authority.verifier(),
+            Arc::clone(&authority),
             limits(),
             tokio::runtime::Handle::current(),
             recorder(),
@@ -216,10 +216,10 @@ async fn range_compress_is_registered_and_replaces_the_range() {
 /// GT for 关闭开关：未开启时不登记工具，调用按「工具不存在」被拒绝。
 #[tokio::test]
 async fn range_compress_is_absent_when_disabled() {
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let host = Arc::new(
         ToolRuntimeHost::new(
-            authority.verifier(),
+            Arc::clone(&authority),
             limits(),
             tokio::runtime::Handle::current(),
             recorder(),

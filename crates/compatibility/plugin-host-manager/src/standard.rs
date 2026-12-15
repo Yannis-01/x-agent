@@ -6,6 +6,8 @@
 use crate::protocol::{HookMode, HookPhase};
 use serde_json::Value;
 
+pub const PERMISSION_EVENT: &str = "tools/permission";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RootKind {
     Object,
@@ -57,7 +59,7 @@ pub const STANDARD_EVENTS: &[StandardEvent] = &[
         roots: &[("/output", RootKind::Object)],
     },
     StandardEvent {
-        event: "tools/permission",
+        event: PERMISSION_EVENT,
         phase: HookPhase::Decide,
         mode: HookMode::Decide,
         roots: &[],

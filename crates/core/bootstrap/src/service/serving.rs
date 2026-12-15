@@ -181,8 +181,10 @@ impl LocalService {
                     .call(|service, _| service.user_snapshot())
                     .map_err(io::Error::other)?,
             )?;
-            let (model, registrations) = SETTINGS_MODEL_CONNECTIONS
-                .prepare_user(user.as_ref())?
+            let management = Arc::new(ProviderManagement::new(settings, user.unwrap_or_default())?);
+            let (model, registrations) = management
+                .published_settings()
+                .prepare_deployment(SETTINGS_MODEL_CONNECTIONS)?
                 .unwrap_or_else(|| {
                     (
                         ModelRef {
@@ -192,7 +194,6 @@ impl LocalService {
                         Vec::new(),
                     )
                 });
-            let management = Arc::new(ProviderManagement::new(settings, user.unwrap_or_default())?);
             Ok((management, model, registrations))
         })();
         let (management, default_model, registrations) = match prepared {
@@ -330,7 +331,16 @@ impl LocalService {
             let metadata = context
                 .get::<SessionMetaService>()
                 .map_err(io::Error::other)?;
-            Ok::<_, io::Error>(TranscriptModelStore::new(sessions, metadata))
+            let mut models = TranscriptModelStore::new(sessions, metadata);
+            use codeagent_plugin_session_management::codeagent::transcript::PendingInits;
+            if let Ok(pending) = context.get::<PendingInits>() {
+                models = models.with_pending_transcripts(move |id| {
+                    pending.call(|store, _| store.is_pending(id)).map_err(|_| {
+                        codeagent_plugin_model_selection::TranscriptModelError::Unavailable
+                    })
+                });
+            }
+            Ok::<_, io::Error>(models)
         })();
         let transcript_models = match transcript_models {
             Ok(store) => store,
@@ -434,9 +444,10 @@ impl LocalService {
             })
         }));
         if let Ok(custom) = context.get::<CustomModels>() {
+            let project_catalog = catalog.clone();
             selection_config = selection_config.with_project_default(move |scope| {
                 custom
-                    .call(|models, _| models.project_default(scope))
+                    .call(|models, _| models.resolved_project_default(&project_catalog, scope))
                     .map_err(|_| ModelSelectionError::Unavailable)?
                     .map_err(|_| ModelSelectionError::Unavailable)
             });
@@ -449,6 +460,13 @@ impl LocalService {
             }
         };
         if let Some(management) = provider_settings {
+            let settings = management.clone();
+            let settings_catalog = catalog.clone();
+            selection_config = selection_config.with_settings_default(move |scope| {
+                settings
+                    .settings_default(&settings_catalog, scope)
+                    .map_err(|_| ModelSelectionError::Unavailable)
+            });
             selection_config = selection_config.with_named_defaults(
                 move |model| {
                     management
@@ -1640,6 +1658,7 @@ fn build_router(
     let sdk_routes = sdk_host_routes(sdk_ready, resident)?.with_state(state.clone());
     let maintenance_routes =
         maintenance.then(|| crate::notifications::maintenance_routes(state.clone()));
+    let model_projects = crate::model_scope::LauncherProjects::from_state(&state);
     let app = router_with_transport(state, transport, false)
         .merge(release_routes)
         .merge(sdk_routes)
@@ -1659,7 +1678,14 @@ fn build_router(
         None => app,
     };
     let (app, direct_routes) = app.into_parts();
-    let app = plugin_http.0.clone().with_host_routes(edge.protect(app))?;
+    let app = plugin_http
+        .0
+        .clone()
+        .with_host_routes(edge.protect(app))?
+        .layer(axum::middleware::from_fn_with_state(
+            model_projects,
+            crate::model_http::launcher_project,
+        ));
     let backlog = crate::observability::event_connections::EventBacklog::default();
     let app = with_extensions(app, move |ext| {
         ext.insert(diagnostics.clone());

@@ -90,9 +90,22 @@ impl CustomModels {
         scope: &ModelRouteScope,
     ) -> Result<Option<ModelRef>, ErrorCategory> {
         match self.project_snapshots.get() {
-            Some(projects) => projects.selected_model(scope),
+            Some(projects) => Ok(projects.selected_model(scope)?.map(|(model, _)| model)),
             None => Ok(None),
         }
+    }
+
+    pub fn resolved_project_default(
+        &self,
+        catalog: &LlmRuntime,
+        scope: &ModelRouteScope,
+    ) -> Result<Option<ModelRef>, ErrorCategory> {
+        let Some(projects) = self.project_snapshots.get() else {
+            return Ok(None);
+        };
+        Ok(projects.selected_model(scope)?.and_then(|(model, hint)| {
+            crate::settings::resolve_published_choice(catalog, Some(scope), model, hint.as_deref())
+        }))
     }
 
     fn output_provider<'a>(

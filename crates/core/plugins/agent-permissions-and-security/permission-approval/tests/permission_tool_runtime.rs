@@ -51,11 +51,11 @@ fn recorder() -> OperationRecorder {
 }
 
 /// 挂载真实的工具运行时，再挂载权限插件和审批插件；返回根上下文、工具运行时服务和调用方身份。
-async fn mount() -> (Runtime, Arc<ToolRuntimeService>, ToolAuthority) {
-    let authority = ToolAuthority::new();
+async fn mount() -> (Runtime, Arc<ToolRuntimeService>, Arc<ToolAuthority>) {
+    let authority = Arc::new(ToolAuthority::new());
     let host = Arc::new(
         ToolRuntimeHost::new(
-            authority.verifier(),
+            Arc::clone(&authority),
             limits(),
             tokio::runtime::Handle::current(),
             recorder(),
@@ -512,7 +512,7 @@ async fn sdv_untaken_ask_is_passed_on() {
         ToolPolicyInput, ToolRegistration, ToolSourceId,
     };
     fn ask_request(call_id: &str) -> ToolAskRequest {
-        let authority = ToolAuthority::new();
+        let authority = Arc::new(ToolAuthority::new());
         let caller = authority
             .caller(
                 AgentId::from("agent".to_owned()),

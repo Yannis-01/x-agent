@@ -243,7 +243,7 @@ async fn mount_tool_runtime(
         .recorder();
     let host = Arc::new(
         codeagent_plugin_tool_runtime::ToolRuntimeHost::new(
-            authority.verifier(),
+            Arc::clone(&authority),
             ToolRuntimeLimits::default(),
             tokio::runtime::Handle::current(),
             recorder,

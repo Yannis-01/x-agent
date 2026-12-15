@@ -77,7 +77,7 @@ pub fn result(invocation: &ToolInvocationResult) -> &ToolResult {
 pub struct Fixture {
     pub kind: ShellKind,
     pub context: Context,
-    pub authority: ToolAuthority,
+    pub authority: Arc<ToolAuthority>,
     pub host: Arc<ToolRuntimeHost>,
     pub runtime_owner: FiberHandle,
     pub service: Arc<ToolRuntimeService>,
@@ -162,7 +162,7 @@ impl Fixture {
     ) -> Self {
         let root = ShellTestDirectory::create();
         let policy_id = ToolPolicyId::new();
-        let authority = ToolAuthority::new();
+        let authority = Arc::new(ToolAuthority::new());
         let host_required = if declare_policy {
             vec![policy_id.clone()]
         } else {
@@ -170,7 +170,7 @@ impl Fixture {
         };
         let host = Arc::new(
             ToolRuntimeHost::new(
-                authority.verifier(),
+                Arc::clone(&authority),
                 limits(),
                 tokio::runtime::Handle::current(),
                 recorder(),

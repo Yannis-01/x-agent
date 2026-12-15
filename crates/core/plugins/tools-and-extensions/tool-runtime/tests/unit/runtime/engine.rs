@@ -48,9 +48,9 @@ async fn owned_future_panic_is_observed_after_drop_and_does_not_skip_permit_rele
         .ok()
         .flatten()
         .unwrap();
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let host = super::super::owner::ToolRuntimeHost::new(
-        authority.verifier(),
+        Arc::clone(&authority),
         limits(1),
         tokio::runtime::Handle::current(),
         recording.recorder(),

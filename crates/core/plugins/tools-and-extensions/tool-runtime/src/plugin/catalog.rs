@@ -1,10 +1,11 @@
 //! 把 Tool Runtime 的注册表投影为上下文域消费的工具目录。
 //!
 //! 上下文模块按 `ToolCatalogService` 槽读取工具清单；本插件是它的工具域实现，
-//! 用宿主签发的权限域铸造调用方，返回运行时当前可见的全部工具。实例级
-//! 的 allow/deny 不在这里应用，由持有策略的 agent-runtime 在拿到清单后过滤。
+//! 用宿主签发的权限域铸造调用方，返回运行时当前可见的全部工具。实例级的
+//! allow/deny 由 `agent` 参数定位：给出代理实例时，这里从 `agent.loop_start`
+//! 登记的策略表取出该实例的策略并过滤清单。
 
-use crate::ToolSessionDiscoveryService;
+use crate::{ToolSessionDiscoveryService, runtime::agent_policy::AgentPolicyRegistry};
 use agent_runtime_contracts::execution_and_scheduling::runtime::AgentIdentity;
 use context_management_contracts::{
     ToolCatalogApi, ToolCatalogError, ToolCatalogService, ToolSchema,
@@ -23,6 +24,8 @@ pub struct ToolCatalogProviderInput {
     pub authority: Arc<ToolAuthority>,
     /// Decides whether one request defers its deferrable tools.
     pub policy: Arc<dyn ToolDeferralPolicy>,
+    /// Per-instance policies registered from agent.loop_start.
+    pub policies: Arc<AgentPolicyRegistry>,
 }
 
 /// 以 Tool Runtime 为来源发布 `ToolCatalogService`。
@@ -57,6 +60,7 @@ impl Plugin for ToolCatalogProviderPlugin {
                 authority: Arc::clone(&input.authority),
                 run: context.clone(),
                 policy: Arc::clone(&input.policy),
+                policies: Arc::clone(&input.policies),
             }),
         }))?;
         Ok(())
@@ -68,10 +72,15 @@ struct RuntimeCatalog {
     authority: Arc<ToolAuthority>,
     run: PluginRunContext,
     policy: Arc<dyn ToolDeferralPolicy>,
+    policies: Arc<AgentPolicyRegistry>,
 }
 
 impl RuntimeCatalog {
     /// 宿主级调用方：身份只用于通过运行时的权限域校验，不代表某个 agent 实例。
+    fn policies(&self) -> &AgentPolicyRegistry {
+        &self.policies
+    }
+
     fn caller(
         &self,
         session_id: &SessionId,
@@ -101,13 +110,18 @@ impl ToolCatalogApi for RuntimeCatalog {
             ));
         }
         let caller = self.caller(session_id)?;
-        let access = ToolAccessPolicy::new(
-            caller,
-            self.authority.root_scope(),
-            None,
-            Default::default(),
-        )
-        .map_err(|error| ToolCatalogError::Unavailable(error.to_string()))?;
+        let access = match agent {
+            Some(identity) => self.policies().resolve_identity(identity).ok_or_else(|| {
+                ToolCatalogError::Unavailable("agent tool policy is not registered".into())
+            })?,
+            None => ToolAccessPolicy::new(
+                caller,
+                self.authority.root_scope(),
+                None,
+                Default::default(),
+            )
+            .map_err(|error| ToolCatalogError::Unavailable(error.to_string()))?,
+        };
         let discovery = self
             .run
             .get::<ToolSessionDiscoveryService>()

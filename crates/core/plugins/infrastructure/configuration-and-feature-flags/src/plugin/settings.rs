@@ -137,6 +137,24 @@ impl Service for ModelProviderSettings {
 }
 
 impl ModelProviderSettings {
+    /// Transient process inputs, separate from the writable user snapshot.
+    pub fn startup_model_layers(&self) -> Result<(Document, Document), SettingsError> {
+        let _permit = self.0.admit()?;
+        Ok((
+            self.0.engine.model_selectors(None)?,
+            self.0.engine.model_flags(),
+        ))
+    }
+
+    /// Only the model and provider selectors of an authorized shared project.
+    pub fn project_selectors(
+        &self,
+        project: &crate::settings::ProjectModelSettings,
+    ) -> Result<Document, SettingsError> {
+        let _permit = self.0.admit()?;
+        self.0.engine.model_selectors(Some(project))
+    }
+
     pub fn user_snapshot(&self) -> Result<Option<Document>, SettingsError> {
         let _permit = self.0.admit()?;
         self.0.engine.user_model_settings()
@@ -338,7 +356,9 @@ impl Plugin for SettingsPlugin {
                 &ctx,
                 &registrar,
                 user_settings,
-                ctx.context().clone(),
+                // The selector mounts later and consumes Settings. Resolve it on
+                // each preference request without remounting the settings service.
+                ctx.context().clone().root(),
             )?;
         }
         let mut notices = engine.subscribe();

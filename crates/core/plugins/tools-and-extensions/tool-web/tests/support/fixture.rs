@@ -46,10 +46,12 @@ fn n(v: usize) -> NonZeroUsize {
 }
 
 /// Mounts the tool runtime and returns its service.
-pub async fn mount_runtime(context: &Context) -> Result<ToolAuthority, Box<dyn std::error::Error>> {
-    let authority = ToolAuthority::new();
+pub async fn mount_runtime(
+    context: &Context,
+) -> Result<Arc<ToolAuthority>, Box<dyn std::error::Error>> {
+    let authority = Arc::new(ToolAuthority::new());
     let host = Arc::new(ToolRuntimeHost::new(
-        authority.verifier(),
+        Arc::clone(&authority),
         limits(),
         tokio::runtime::Handle::current(),
         recorder(),

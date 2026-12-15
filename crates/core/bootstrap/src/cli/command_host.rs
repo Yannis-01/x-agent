@@ -1300,10 +1300,10 @@ impl McpBackend for McpLoader {
             })
             .await
             .map_err(io::Error::other)??;
-            let authority = tool_execution_contracts::ToolAuthority::new();
+            let authority = Arc::new(tool_execution_contracts::ToolAuthority::new());
             let recorder = tool_recorder()?;
             let host = codeagent_plugin_tool_runtime::ToolRuntimeHost::new(
-                authority.verifier(),
+                Arc::clone(&authority),
                 codeagent_plugin_tool_runtime::ToolRuntimeLimits::default(),
                 tokio::runtime::Handle::current(),
                 recorder,

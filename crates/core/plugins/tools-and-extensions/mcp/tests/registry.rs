@@ -39,7 +39,7 @@ struct Harness {
     project_file: std::path::PathBuf,
     /// 测试用的主目录，全局状态文件在它的 `user/.cac.json`。
     home: support::settings::Home,
-    authority: ToolAuthority,
+    authority: Arc<ToolAuthority>,
     tools: Arc<ToolRuntimeService>,
     mcp: Arc<McpService>,
     /// mcp_tool 型 Hook 的执行入口。
@@ -112,7 +112,7 @@ async fn mount_at(
         std::fs::write(&home.global_store, document.to_string()).unwrap();
     }
     home.mount(&context).await;
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let limit = |value| NonZeroUsize::new(value).expect("nonzero limit");
     let limits = OperationRecordLimits {
         max_operations: limit(256),
@@ -123,7 +123,7 @@ async fn mount_at(
     };
     let recorder = OperationRecordsHost::new(limits).unwrap().recorder();
     let host = ToolRuntimeHost::new(
-        authority.verifier(),
+        Arc::clone(&authority),
         ToolRuntimeLimits::default(),
         Handle::current(),
         recorder,

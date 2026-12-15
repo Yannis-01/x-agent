@@ -34,7 +34,15 @@ pub(crate) async fn mount_extension_sidecar(
         registry.publish(Default::default())?;
     }
     let entries = discover_extensions(data_dir);
-    if entries.is_empty() {
+    let security_plugin_ids: std::collections::HashSet<_> =
+        std::env::var("CODEAGENT_SECURITY_PLUGIN_IDS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .collect();
+    if entries.is_empty() && security_plugin_ids.is_empty() {
         tracing::info!(
             target: LOG_TARGET,
             data_dir = %data_dir.display(),
@@ -56,6 +64,7 @@ pub(crate) async fn mount_extension_sidecar(
     let workspace = Arc::from(std::env::current_dir()?.to_string_lossy().as_ref());
     let (node, entry) = sidecar_runtime()?;
     let mut policy = SidecarPolicy::new(&node, &entry, &workspace);
+    policy.security_plugin_ids = security_plugin_ids;
     policy.allowed_entries = entries
         .iter()
         .map(|entry| Arc::from(entry.to_string_lossy().as_ref()))
@@ -163,12 +172,22 @@ fn sidecar_runtime() -> io::Result<(String, String)> {
 }
 
 fn idle_exit() -> Duration {
-    let seconds = std::env::var(IDLE_EXIT_ENV)
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|seconds| IDLE_EXIT_RANGE_SECS.contains(seconds))
-        .unwrap_or(DEFAULT_IDLE_EXIT_SECS);
-    Duration::from_secs(seconds)
+    if let Some(value) = std::env::var_os(IDLE_EXIT_ENV) {
+        if let Some(seconds) = value
+            .to_str()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|seconds| IDLE_EXIT_RANGE_SECS.contains(seconds))
+        {
+            return Duration::from_secs(seconds);
+        }
+        tracing::warn!(
+            target: LOG_TARGET,
+            value = ?value,
+            default_secs = DEFAULT_IDLE_EXIT_SECS,
+            "invalid idle exit configuration; using the default"
+        );
+    }
+    Duration::from_secs(DEFAULT_IDLE_EXIT_SECS)
 }
 
 fn env_value(name: &str, fallback: &str) -> io::Result<String> {
