@@ -95,8 +95,6 @@ struct Input {
     description: Option<String>,
     #[serde(default, rename = "run_in_background")]
     run_in_background: bool,
-    #[serde(rename = "dangerouslyDisableSandbox")]
-    disable_sandbox: Option<bool>,
 }
 fn invalid(kind: ShellKind, detail: impl Into<String>) -> ToolRuntimeError {
     ToolRuntimeError::InvalidInput {
@@ -111,7 +109,7 @@ fn parse(
     background_available: bool,
     value: &Value,
 ) -> Result<Input, ToolRuntimeError> {
-    for field in ["timeout", "description", "dangerouslyDisableSandbox"] {
+    for field in ["timeout", "description"] {
         if value.get(field).is_some_and(Value::is_null) {
             return Err(invalid(
                 kind,
@@ -120,8 +118,9 @@ fn parse(
         }
     }
     let input: Input = serde_json::from_value(value.clone()).map_err(|_| {
-        invalid(kind,
-            "expected command, optional numeric timeout, description and dangerouslyDisableSandbox only",
+        invalid(
+            kind,
+            "expected command, optional numeric timeout, description and run_in_background only",
         )
     })?;
     if input.command.is_empty()
@@ -139,15 +138,6 @@ fn parse(
         .is_some_and(|value| !value.is_number())
     {
         return Err(invalid(kind, "timeout must be a number when present"));
-    }
-    if input.disable_sandbox == Some(true) {
-        return Err(invalid(
-            kind,
-            format!(
-                "sandbox override is unavailable in this foreground {} assembly",
-                tool_name(kind)
-            ),
-        ));
     }
     if input.run_in_background && kind != ShellKind::Bash {
         return Err(invalid(
@@ -188,14 +178,23 @@ pub(crate) fn prepare(
                 })
         })
         .unwrap_or(default_timeout);
-    let mut prepared =
-        json!({"command":input.command,"timeout":timeout,"dangerouslyDisableSandbox":false});
+    let mut prepared = json!({"command":input.command,"timeout":timeout});
     prepared["run_in_background"] = json!(input.run_in_background);
     if let Some(description) = input.description {
         prepared["description"] = json!(description);
     }
     Ok(prepared)
 }
+/// The arguments every command tool accepts. Closed: a name the model invents
+/// is rejected here instead of reaching a policy or the executor.
+fn command_schema() -> Value {
+    json!({"type":"object","additionalProperties":false,"required":["command"],"properties":{
+        "command":{"type":"string","minLength":1,"maxLength":10000},
+        "timeout":{"type":"number"},"description":{"type":"string"},
+        "run_in_background":{"type":"boolean"}
+    }})
+}
+
 pub(crate) fn definition(
     declaration: (ShellKind, String),
     options: Arc<ShellForegroundOptions>,
@@ -210,11 +209,7 @@ pub(crate) fn definition(
     let definition = ToolDefinition::new(
         ToolName::new(tool_name(kind))?,
         description,
-        json!({"type":"object","additionalProperties":false,"required":["command"],"properties":{
-            "command":{"type":"string","minLength":1,"maxLength":10000},
-            "timeout":{"type":"number"},"description":{"type":"string"},"dangerouslyDisableSandbox":{"type":"boolean"},
-            "run_in_background":{"type":"boolean"}
-        }}),
+        command_schema(),
         capabilities,
         None,
         Arc::new(move |execution| {

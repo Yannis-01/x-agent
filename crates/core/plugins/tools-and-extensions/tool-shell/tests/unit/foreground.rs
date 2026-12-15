@@ -184,3 +184,25 @@ fn progress_tail_window_keeps_the_last_hundred_lines() {
     assert_eq!(lines[99], "line-250");
     assert_eq!(window.total_lines(), 250);
 }
+
+#[test]
+fn a_sandbox_bypass_argument_is_no_longer_part_of_the_command_tools() {
+    // The sandbox decides where a command runs. The model has no argument
+    // that moves a command out of it, so the old bypass name is simply unknown.
+    let bypass = parse(
+        ShellKind::Bash,
+        true,
+        &serde_json::json!({
+            "command": "echo hi",
+            "dangerouslyDisableSandbox": true,
+        }),
+    );
+    assert!(matches!(bypass, Err(ToolRuntimeError::InvalidInput { .. })));
+    let schema = command_schema();
+    assert!(
+        schema["properties"]
+            .get("dangerouslyDisableSandbox")
+            .is_none()
+    );
+    assert!(schema["additionalProperties"].eq(&serde_json::Value::Bool(false)));
+}
