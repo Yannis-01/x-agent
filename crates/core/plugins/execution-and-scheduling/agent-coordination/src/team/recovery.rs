@@ -180,6 +180,7 @@ impl OrphanSweeper {
                     continue;
                 };
                 tracing::info!(
+                    target: crate::LOG_TARGET,
                     team_name = %entry.team_name,
                     reason = ?reason,
                     "an orphan team candidate was retained"
@@ -241,6 +242,7 @@ impl OrphanSweeper {
                 Err(AgentError::NotFound | AgentError::Disposed) => false,
                 Err(error) => {
                     tracing::warn!(
+                        target: crate::LOG_TARGET,
                         team_name = %manifest.name,
                         member_name = %member.name,
                         code = error.code(),
@@ -315,6 +317,7 @@ impl OrphanSweeper {
 /// 记录一次"团队目录删不掉"的诊断：只带团队名与 `io::ErrorKind`，不带路径。
 fn warn_delete_failed(team_name: &str, error: &std::io::Error) {
     tracing::warn!(
+        target: crate::LOG_TARGET,
         team_name,
         kind = ?error.kind(),
         "an orphan team directory could not be removed"

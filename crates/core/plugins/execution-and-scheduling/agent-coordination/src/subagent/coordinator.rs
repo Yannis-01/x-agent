@@ -164,6 +164,7 @@ impl SubagentCoordinator {
         };
         if let Err(error) = settled {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 agent_id = %agent_id,
                 code = error.code(),
                 "the successful dispatch could not be settled in the dispatch ledger"
@@ -188,6 +189,7 @@ impl SubagentCoordinator {
         // 先分类、后终态（设计 D6）：盘上不会出现“Failed 但没有分类”的中间态。
         if let Err(settle) = results.classify_failure(agent_id, Some(error.code())).await {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 agent_id = %agent_id,
                 code = settle.code(),
                 "the failed dispatch could not be classified in the dispatch ledger"
@@ -195,6 +197,7 @@ impl SubagentCoordinator {
         }
         if let Err(settle) = results.notify_terminal(agent_id, status, None).await {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 agent_id = %agent_id,
                 code = settle.code(),
                 "the failed dispatch could not be settled in the dispatch ledger"
@@ -220,6 +223,7 @@ impl SubagentCoordinator {
             .is_err()
         {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 agent_id = %agent_id,
                 "the task of the terminated subagent could not be stopped"
             );
@@ -239,6 +243,7 @@ impl SubagentCoordinator {
             .await
         {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 agent_id = %agent_id,
                 code = error.code(),
                 "the termination claim could not be released after a failed termination"
@@ -462,6 +467,7 @@ impl Subagent for SubagentCoordinator {
                 .await
             {
                 tracing::warn!(
+                    target: crate::LOG_TARGET,
                     agent_id = %agent_id,
                     code = error.code(),
                     "the terminated subagent could not be settled in the dispatch ledger"
@@ -477,6 +483,7 @@ impl Subagent for SubagentCoordinator {
                 Ok(record) => record.status,
                 Err(error) => {
                     tracing::warn!(
+                        target: crate::LOG_TARGET,
                         agent_id = %agent_id,
                         code = error.code(),
                         "the terminated subagent could not be read back from the dispatch ledger"

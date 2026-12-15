@@ -309,6 +309,7 @@ async fn settle_silent(run: SilentRun, generation: CancellationToken, rounds: Ca
                 Ok(report) => Settled::from_report(report),
                 Err(error) => {
                     tracing::warn!(
+                        target: crate::LOG_TARGET,
                         agent_id = %run.agent_id,
                         code = error.code(),
                         "the silent fork could not be awaited; the record is settled as failed"
@@ -330,6 +331,7 @@ async fn settle_silent(run: SilentRun, generation: CancellationToken, rounds: Ca
             {
                 // 报告属于上一次运行：续命已经把记录重新打开，本次不写任何东西，副本归新运行使用。
                 Ok(crate::subagent::BackgroundSettlement::Stale) => tracing::warn!(
+                    target: crate::LOG_TARGET,
                     agent_id = %run.agent_id,
                     "a stale silent fork report arrived for a run that was resumed; the record keeps the current run"
                 ),
@@ -338,12 +340,14 @@ async fn settle_silent(run: SilentRun, generation: CancellationToken, rounds: Ca
                 // 记录缺失也说明这次运行不再由本表承载：副本没有继续存在的理由。
                 Err(AgentCoordinationError::AgentNotFound { .. }) => {
                     tracing::warn!(
+                        target: crate::LOG_TARGET,
                         agent_id = %run.agent_id,
                         "the silent fork record is missing from the ledger; the run is settled"
                     );
                     isolation::release(&run.workspace, run.lease.clone()).await;
                 }
                 Err(error) => tracing::warn!(
+                    target: crate::LOG_TARGET,
                     agent_id = %run.agent_id,
                     code = error.code(),
                     "the silent fork record could not be settled in memory"
@@ -411,26 +415,31 @@ async fn settle_wait_error(run: &TrackedRun, error: AgentError) {
     let path = settle(run, Settled::not_awaited()).await;
     match path {
         SettlePath::Reported | SettlePath::MissingRecord => tracing::warn!(
+            target: crate::LOG_TARGET,
             agent_id = %run.agent_id,
             code,
             "the background run could not be awaited; the task is settled as failed"
         ),
         SettlePath::Terminated => tracing::warn!(
+            target: crate::LOG_TARGET,
             agent_id = %run.agent_id,
             code,
             "the background run could not be awaited; the claimed termination stands and the task is left to the stop path"
         ),
         SettlePath::AlreadyTerminal => tracing::warn!(
+            target: crate::LOG_TARGET,
             agent_id = %run.agent_id,
             code,
             "the background run could not be awaited; the dispatch record was already settled"
         ),
         SettlePath::Stale => tracing::warn!(
+            target: crate::LOG_TARGET,
             agent_id = %run.agent_id,
             code,
             "the background run could not be awaited; the report belongs to a previous run that was resumed"
         ),
         SettlePath::Unreadable => tracing::warn!(
+            target: crate::LOG_TARGET,
             agent_id = %run.agent_id,
             code,
             "the background run could not be awaited and its dispatch record could not be read; the task is left unsettled"
@@ -507,6 +516,7 @@ async fn settle(run: &TrackedRun, settled: Settled) -> SettlePath {
         // 工作副本归新运行使用，不能在这里收尾。
         Ok(crate::subagent::BackgroundSettlement::Stale) => {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 agent_id = %run.agent_id,
                 "a stale background report arrived for a run that was resumed; the record keeps the current run"
             );
@@ -515,6 +525,7 @@ async fn settle(run: &TrackedRun, settled: Settled) -> SettlePath {
         // 记录确实不在台账里：记录侧已无对象可写，但任务不能因此悬着，仍按报告结算任务端口。
         Err(AgentCoordinationError::AgentNotFound { .. }) => {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 agent_id = %run.agent_id,
                 "the dispatch record of the settled background run is missing from the ledger"
             );
@@ -527,6 +538,7 @@ async fn settle(run: &TrackedRun, settled: Settled) -> SettlePath {
         // 工作副本同理不收尾：运行可能仍在推进。
         Err(error) => {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 agent_id = %run.agent_id,
                 code = error.code(),
                 "the dispatch record of the settled background run could not be read; the task is left unsettled"
@@ -556,6 +568,7 @@ fn finish_task(run: &TrackedRun, settled: &Settled) {
     };
     if run.task_runtime.finish(&run.handle, result).is_err() {
         tracing::warn!(
+            target: crate::LOG_TARGET,
             agent_id = %run.agent_id,
             "the settled background task could not be written to the task registry"
         );
@@ -619,6 +632,7 @@ impl Settled {
 /// 记一条“监控被代次退出取消”的诊断：只带代理标识，不带会话标识与提交标识。
 fn warn_generation_cancelled(agent_id: &AgentId) {
     tracing::warn!(
+        target: crate::LOG_TARGET,
         agent_id = %agent_id,
         "a background run monitor was cancelled by the generation exit before the run settled"
     );
@@ -627,6 +641,7 @@ fn warn_generation_cancelled(agent_id: &AgentId) {
 /// 记一条“监控被本表关闭取消”的诊断：与代次退出分开记，因为来路不同。
 fn warn_table_cancelled(agent_id: &AgentId) {
     tracing::warn!(
+        target: crate::LOG_TARGET,
         agent_id = %agent_id,
         "a background run monitor was cancelled by the table drain before the run settled"
     );
@@ -638,6 +653,7 @@ fn warn_table_cancelled(agent_id: &AgentId) {
 fn warn_unclean(joined: &Result<(), tokio::task::JoinError>) {
     if let Err(error) = joined {
         tracing::warn!(
+            target: crate::LOG_TARGET,
             cancelled = error.is_cancelled(),
             panicked = error.is_panic(),
             "a background run monitor did not finish cleanly"

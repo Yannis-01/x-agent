@@ -230,7 +230,8 @@ impl Plugin for AgentCoordinationPlugin {
         if crate::subagent::execution::task::progress::register(&context, Arc::clone(&progress))
             .is_err()
         {
-            tracing::warn!("the subagent progress listeners could not be registered");
+            tracing::warn!(
+                target: crate::LOG_TARGET,"the subagent progress listeners could not be registered");
         }
         // 隔离工作副本端口：有会话 worktree 服务就真的建副本，否则用不可用桩——请求隔离的派发
         // 因此在任何会话动作之前被拒绝，未请求隔离的派发不受影响。
@@ -486,6 +487,7 @@ impl Plugin for AgentCoordinationPlugin {
                     Ok(handle) => Some(handle),
                     Err(error) => {
                         tracing::warn!(
+                            target: crate::LOG_TARGET,
                             code = error.code(),
                             "the team context attachment section could not be registered"
                         );
@@ -496,6 +498,7 @@ impl Plugin for AgentCoordinationPlugin {
             None => {
                 // 设计 §7.5：服务缺席时整块跳过，只留一条 WARN。
                 tracing::warn!(
+                    target: crate::LOG_TARGET,
                     "the context attachments service is absent; the team attachments are skipped"
                 );
                 None
@@ -510,7 +513,8 @@ impl Plugin for AgentCoordinationPlugin {
                 team: mapper_team,
             };
             if crate::team::attachments::register_mappers(&context, services).is_err() {
-                tracing::warn!("the team attachment mappers could not be registered");
+                tracing::warn!(
+                    target: crate::LOG_TARGET,"the team attachment mappers could not be registered");
             }
         }
 
@@ -546,6 +550,7 @@ impl Plugin for AgentCoordinationPlugin {
             for registration in &cleanup_registrations {
                 if cleanup_runtime.unregister(registration).is_err() {
                     tracing::warn!(
+                        target: crate::LOG_TARGET,
                         "a coordination tool registration could not be withdrawn on dispose"
                     );
                 }
@@ -558,6 +563,7 @@ impl Plugin for AgentCoordinationPlugin {
                     .is_err()
                 {
                     tracing::warn!(
+                        target: crate::LOG_TARGET,
                         "a coordination tool registration could not be drained on dispose"
                     );
                 }
@@ -637,6 +643,7 @@ fn team_enabled(flags: Option<&FeatureFlagSdk>) -> bool {
         Some(flags) => flags.get_feature_value::<bool>(TEAM_FEATURE, true),
         None => {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 feature = TEAM_FEATURE,
                 "the feature flag service is absent; the team tools are registered as if the feature were on"
             );
@@ -670,6 +677,7 @@ async fn retire_tools(runtime: &ToolRuntimeService, registrations: &[ToolRegistr
     for registration in registrations {
         if runtime.unregister(registration).is_err() {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 "a coordination tool registration could not be withdrawn after a failed assembly"
             );
         }
@@ -677,6 +685,7 @@ async fn retire_tools(runtime: &ToolRuntimeService, registrations: &[ToolRegistr
     for registration in registrations {
         if runtime.drain_registration(registration).await.is_err() {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 "a coordination tool registration could not be drained after a failed assembly"
             );
         }

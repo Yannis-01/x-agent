@@ -554,6 +554,7 @@ impl TeamCoordinator {
                 },
             );
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 team_name = %team_name,
                 backend = probe::backend_name(selection.backend),
                 reason = reason.as_str(),
@@ -616,6 +617,7 @@ impl TeamCoordinator {
                     remove_member(&*self.ports.archive, &team_name, &member.name).await
                 {
                     tracing::warn!(
+                        target: crate::LOG_TARGET,
                         team_name = %team_name,
                         member_name = %member.name,
                         code = cleanup.code(),
@@ -1111,6 +1113,7 @@ impl TeamCoordinator {
             .set_leader_options(&manifest.name, leader_options(manifest, leader))
         {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 team_name = %manifest.name,
                 code = error.code(),
                 "the leader options of the team could not be registered; the idle report waits for the leader's next turn"
@@ -1133,6 +1136,7 @@ impl TeamCoordinator {
             .await
         {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 session_id = %session_id,
                 code = error.code(),
                 "the team context cache could not be refreshed"
@@ -1165,6 +1169,7 @@ impl TeamCoordinator {
             Err(AgentError::NotFound | AgentError::Disposed) => false,
             Err(error) => {
                 tracing::warn!(
+                    target: crate::LOG_TARGET,
                     member_name = %member.name,
                     code = error.code(),
                     "a member status could not be read while disbanding a team"

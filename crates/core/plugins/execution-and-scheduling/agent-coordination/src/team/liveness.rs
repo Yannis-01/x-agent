@@ -119,6 +119,7 @@ pub fn evaluate(input: &LivenessInput<'_>, thresholds: &HeartbeatThresholds) -> 
     if status_row(status).is_none() {
         // 每次评估至多一条：`derive_phase` 保持纯函数，调用方也不必自己判断"要不要报"。
         tracing::warn!(
+            target: crate::LOG_TARGET,
             status = ?status,
             "an agent status without a liveness phase row was read as querying"
         );
