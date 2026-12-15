@@ -3,11 +3,15 @@
 //!
 //! 服务类型由共享契约层定义，本 crate 只负责生命周期：
 //! `prepare` 生成运行输入 → `inject` 声明 `SessionService` / `TranscriptService` /
-//! `SessionMetaService` 依赖 → `apply` 订阅创建钩子并提供服务实例；调用方只依赖契约层即可按
-//! `SessionMetaCwdService::NAME` 解析。
+//! `SessionMetaService` / `PendingInits` 依赖 → `apply` 订阅创建钩子与 `message/created` 并提供
+//! 服务实例；调用方只依赖契约层即可按 `SessionMetaCwdService::NAME` 解析。
 //!
-//! 创建钩子：订阅 `session-meta/create`（由 `session/created` 触发，只有新建会话才会发布），把会话
-//! 当前的工作目录写入 session-meta；`cd` 成功后写入新目录。
+//! 工作目录记录的两个写入时机：
+//! - `session-meta/create`（由 `session/created` 触发，只有新建会话才会发布）：把会话当前的工作
+//!   目录写入 session-meta。会话还没有落盘时跳过——记账写入不制造会话文件；
+//! - `message/created`：会话落盘后的第一条消息补写上面被跳过的记录（按值比对，值没变什么都不写）。
+//!
+//! `cd` 成功后同样写入新目录；会话还没有落盘时这次记账也跳过，交给第一条消息补写。
 //!
 //! 事件出口：`cd` 完成后经 Cordis 事件总线适配层用 `ctx.emit::<SessionCwdChangeEvent>` 发布
 //! `session/cwd_change`；它只陈述"会话的工作目录已切换"，不针对任何消费方，由需要响应的插件自行
@@ -36,8 +40,10 @@ use context_management_contracts::session::SessionDeletedPayload;
 use context_management_contracts::session::service::session_meta::SessionMetaCreateEvent;
 use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
 use context_management_contracts::session::service::{
-    SessionDeletedEvent, SessionMetaCwdService, SessionMetaService, SessionService,
+    MessageCreatedEvent, SessionDeletedEvent, SessionMetaCwdService, SessionMetaService,
+    SessionService,
 };
+use context_management_contracts::session::session::MessageCreatedPayload;
 use context_management_contracts::session::session_meta::MetaCreatePayload;
 use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
 use context_management_contracts::transcript::service::TranscriptService;
@@ -47,6 +53,7 @@ use cordis_plugin_sdk::{
 };
 
 use crate::codeagent::session_meta_cwd::{CwdEventSink, SessionMetaCwd, SystemClock};
+use crate::codeagent::transcript::PendingInits;
 use crate::codeagent::workspace_trust::DirectoryTrust;
 
 /// 日志 target。
@@ -81,12 +88,14 @@ impl Plugin for SessionMetaCwdPlugin {
     }
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
-        // 会话工作目录经 session 读写、转录迁移经 transcript、元数据记录经 session-meta，都不可缺席。
-        // 信任判定由 workspace_management 提供；它缺席时按未受信任处理，插件不因此不激活。
+        // 会话工作目录经 session 读写、转录迁移经 transcript、元数据记录经 session-meta、会话是否
+        // 已落盘经 pending-init，都不可缺席。信任判定由 workspace_management 提供；它缺席时按未受
+        // 信任处理，插件不因此不激活。
         InjectSpec::none()
             .require::<SessionService>()
             .require::<TranscriptService>()
             .require::<SessionMetaService>()
+            .require::<PendingInits>()
             .optional::<WorkspaceService>()
     }
 
@@ -98,6 +107,7 @@ impl Plugin for SessionMetaCwdPlugin {
         let session = ctx.service_snapshot::<SessionService>()?;
         let transcript = ctx.service_snapshot::<TranscriptService>()?;
         let meta = ctx.service_snapshot::<SessionMetaService>()?;
+        let pending = ctx.service_snapshot::<PendingInits>()?;
         let trust = ctx
             .service_snapshot::<WorkspaceService>()
             .ok()
@@ -106,6 +116,7 @@ impl Plugin for SessionMetaCwdPlugin {
             session,
             transcript,
             meta,
+            (*pending).clone(),
             Arc::new(CordisCwdEventSink {
                 ctx: ctx.context().clone(),
             }),
@@ -120,6 +131,17 @@ impl Plugin for SessionMetaCwdPlugin {
                 let created = created.clone();
                 async move {
                     created.on_session_created(&payload.session_id).await;
+                    Ok(())
+                }
+            },
+        ))?;
+        // 会话落盘后的第一条消息补写创建时被跳过的 cwd 记录（按值比对，值没变什么都不写）。
+        let materialized = cwd.clone();
+        ctx.on(Listener::<MessageCreatedEvent>::new(
+            move |_ctx, payload: MessageCreatedPayload| {
+                let materialized = materialized.clone();
+                async move {
+                    materialized.on_session_message(&payload.session_id).await;
                     Ok(())
                 }
             },
