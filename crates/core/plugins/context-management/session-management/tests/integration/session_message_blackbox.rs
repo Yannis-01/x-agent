@@ -330,8 +330,18 @@ async fn confirmed_append_replays_after_restart_and_rejects_conflicting_binding(
     let (a, b) = tokio::join!(write(), write());
     let first_receipt = a.unwrap();
     assert_eq!(b.unwrap().receipt_id, first_receipt.receipt_id);
+    let assistant_receipt = sessions
+        .api
+        .append_confirmed_message(
+            &session_id,
+            support::assistant_message("durable-reply", "reply"),
+            "durable-reply-op".to_owned(),
+            "c".repeat(64),
+        )
+        .await
+        .unwrap();
     let first_view = describe_live(&first, &session_id).await;
-    assert_eq!(first_view.len(), 1);
+    assert_eq!(first_view.len(), 2);
     drop(sessions);
     first.shutdown().await;
 
@@ -350,6 +360,19 @@ async fn confirmed_append_replays_after_restart_and_rejects_conflicting_binding(
         .unwrap();
     assert_eq!(replay.receipt_id, first_receipt.receipt_id);
     assert_eq!(replay.uuid, first_receipt.uuid);
+    let assistant_replay = sessions
+        .api
+        .append_confirmed_message(
+            &session_id,
+            support::assistant_message("durable-reply", "reply"),
+            "durable-reply-op".to_owned(),
+            "c".repeat(64),
+        )
+        .await
+        .unwrap();
+    assert_eq!(assistant_replay.receipt_id, assistant_receipt.receipt_id);
+    assert_eq!(assistant_replay.uuid, assistant_receipt.uuid);
+    assert_eq!(assistant_replay.revision, assistant_receipt.revision);
     assert!(matches!(
         sessions
             .api

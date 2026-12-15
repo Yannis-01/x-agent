@@ -499,7 +499,7 @@ fn entry_is_mute(entry: &EntryValue) -> bool {
         .unwrap_or(false)
 }
 
-fn entry_metadata_field<'a>(entry: &'a Value, key: &str) -> Option<&'a Value> {
+pub(super) fn entry_metadata_field<'a>(entry: &'a Value, key: &str) -> Option<&'a Value> {
     entry
         .get(key)
         .or_else(|| entry.get("message")?.get("metadata")?.get(key))

@@ -56,7 +56,7 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use super::codec::{message_entry, op_entry};
+use super::codec::{entry_metadata_field, message_entry, op_entry};
 use super::ids::generate_message_id;
 use super::message_log::{MessageLog, Op, revision_id, revision_number};
 use super::registry::SessionEntry;
@@ -230,9 +230,7 @@ impl Session {
                 return Err(NotReady);
             };
             if record.operation_id.as_deref() != Some(operation_id.as_str())
-                || record
-                    .entry
-                    .get(CONFIRMED_MESSAGE_DIGEST)
+                || entry_metadata_field(&record.entry, CONFIRMED_MESSAGE_DIGEST)
                     .and_then(Value::as_str)
                     != Some(request_digest.as_str())
             {
