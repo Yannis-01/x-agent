@@ -546,9 +546,13 @@ impl Selection {
             return Err(ModelSelectionError::SessionNotFound);
         }
         let id = SessionId::from(session_id);
-        let run = || {
-            self.runtime
-                .block_on(self.select(&id, None, request.clone()))
+        let run = || match &request {
+            // current 可能在 Cordis 的 Turn 回调里。只等待读取和默认值解析，
+            // 同步等待 fill 会让写前事件等不到当前回调让出执行权。
+            SessionModelRequest::Read => self.runtime.block_on(self.read_for_sync_caller(&id)),
+            _ => self
+                .runtime
+                .block_on(self.select(&id, None, request.clone())),
         };
         match tokio::runtime::Handle::try_current() {
             Err(_) => run(),
@@ -561,6 +565,16 @@ impl Selection {
             // 单线程不能同步等待由同一运行时派发的写入事件。HTTP 切模直接调用异步 select。
             Ok(_) => Err(ModelSelectionError::Unavailable),
         }
+    }
+
+    async fn read_for_sync_caller(&self, id: &SessionId) -> Result<ModelRef, ModelSelectionError> {
+        let store = self.transcript().map_err(transcript_error)?;
+        if let Some(model) = store.get(id).await.map_err(transcript_error)? {
+            return Ok(model);
+        }
+        let routes = self.launcher_session_routes(id).await?;
+        let model = self.resolve_initial_model(routes, true).await?;
+        self.defer_initial_model(id, model)
     }
 
     fn read_on_single_thread(&self, id: &SessionId) -> Result<ModelRef, ModelSelectionError> {
@@ -590,6 +604,15 @@ impl Selection {
         let model = self
             .selector()
             .initial_model_with_fallback(scope, routes.as_ref())?;
+        self.defer_initial_model(id, model)
+    }
+
+    // fill 会在写锁内复查，避免迟到的默认值覆盖用户已提交的选择。
+    fn defer_initial_model(
+        &self,
+        id: &SessionId,
+        model: ModelRef,
+    ) -> Result<ModelRef, ModelSelectionError> {
         let permit = self.admit_write()?;
         let selection = self.clone();
         let id = id.clone();

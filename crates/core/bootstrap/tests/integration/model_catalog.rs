@@ -1840,3 +1840,78 @@ async fn host_handler_can_authorize_a_catalog_query_through_the_public_api() {
     assert!(authorized.scope().is_none());
     assert!(authorized.refresh());
 }
+
+/// BeforeTurnStart 在 Cordis 回调里同步读取子会话模型，不能等同一队列完成元数据写入。
+#[test]
+fn background_default_model_does_not_block_parent_inference() {
+    // 回归时 block_in_place 可能永远不返回，限制 runtime 关闭的等待时间。
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let result = runtime.block_on(async {
+        timeout(
+            DEADLINE * 3,
+            tokio::spawn(background_default_model_and_parent_inference()),
+        )
+        .await
+    });
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result.expect("background model selection stalled").unwrap();
+}
+
+async fn background_default_model_and_parent_inference() {
+    use agent_coordination_contracts::{
+        AgentCoordinationService,
+        subagent::{CallerContext, DispatchInput, DispatchResult, RunMode},
+    };
+    let home = tempfile::tempdir().unwrap();
+    let (endpoint, upstream, mut requests, _) = inference_upstream().await;
+    let (address, stop, server, context) = start_with_upstream_probe(home.path(), endpoint).await;
+    let parent = create_v2_session(address, home.path(), "first", "model-a").await;
+    let caller = CallerContext {
+        session_id: parent.clone().into(),
+        agent_id: "main".into(),
+        ..Default::default()
+    };
+    let dispatch = context
+        .context()
+        .root()
+        .get::<AgentCoordinationService>()
+        .unwrap()
+        .call_async(move |service, _| async move {
+            service
+                .subagent
+                .dispatch(
+                    DispatchInput {
+                        description: "model selection regression".into(),
+                        task_prompt: "child-probe".into(),
+                        run_mode: Some(RunMode::Background),
+                        ..Default::default()
+                    },
+                    caller,
+                )
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(dispatch, DispatchResult::Background(_)));
+    expect_request(&mut requests, "child-probe", "model-a", "key-a").await;
+
+    // 再走父会话的选模和推理，确认子会话没有阻塞其他会话的读写。
+    assert_session_model(address, &parent, "first", "model-a").await;
+    assert_inference(
+        &context,
+        &parent,
+        &mut requests,
+        "parent-next",
+        None,
+        ("model-a", "key-a"),
+    )
+    .await;
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+    upstream.abort();
+}
