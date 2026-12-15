@@ -296,8 +296,16 @@ fn session_completed(payload: &ev::AgentCompleted) -> EventSessionCompletedPrope
     }
 }
 
-/// 显式中止按用户取消报告，其余情况取最后一个 Loop 错误或实例级故障。
+/// 运行没有成功结束才发 `session.error`：显式中止按用户取消报告，其余情况取最后一个 Loop
+/// 错误或实例级故障。
+///
+/// 成功结束的运行不发。运行记录保留途中出过的错误，例如已被响应式压缩恢复的上下文
+/// 超限；这类错误在恢复成功时即被丢弃，再作为终态错误发出会让客户端把成功的运行
+/// 显示成失败。
 fn session_error(payload: &ev::AgentCompleted) -> Option<EventSessionErrorProperties> {
+    if payload.outcome == LoopOutcome::Completed {
+        return None;
+    }
     let (error, result, field_final) = if payload.abort_requested {
         (
             EventSessionErrorPropertiesError::MessageAbortedError(MessageAbortedError {
