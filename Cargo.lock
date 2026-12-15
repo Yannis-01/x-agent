@@ -1689,6 +1689,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-language-service"
+version = "0.1.0"
+dependencies = [
+ "configuration-and-feature-flags-contracts",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "core-runtime-services",
+ "language-service-contracts",
+ "plugin-management-contracts",
+ "serde",
+ "serde_json",
+ "subprocess-contracts",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tool-execution-contracts",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "codeagent-plugin-local-subprocess-executor"
 version = "0.1.0"
 dependencies = [
@@ -2475,6 +2497,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "language-service-contracts",
  "observability-service-contracts",
  "serde",
  "serde_json",
@@ -3038,6 +3061,7 @@ dependencies = [
  "codeagent-plugin-http-server",
  "codeagent-plugin-hypershell",
  "codeagent-plugin-identity-and-credentials",
+ "codeagent-plugin-language-service",
  "codeagent-plugin-local-subprocess-executor",
  "codeagent-plugin-mcp",
  "codeagent-plugin-memory-management",
@@ -3109,6 +3133,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "identity-and-credentials-contracts",
+ "language-service-contracts",
  "libc",
  "mcp-contracts",
  "model-access-contracts",
@@ -4970,6 +4995,16 @@ checksum = "07293a4e297ac234359b510362495713f75ea345d5307140414f20c69ffeb087"
 dependencies = [
  "bitflags",
  "libc",
+]
+
+[[package]]
+name = "language-service-contracts"
+version = "0.1.0"
+dependencies = [
+ "cordis-rs",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
