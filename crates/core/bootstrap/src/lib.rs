@@ -12,7 +12,7 @@ mod runtime;
 use crate::mock_runtime::application::AppError;
 use axum::{
     Extension, Json, Router,
-    extract::{Path, Request, State},
+    extract::{Request, State},
     http::{HeaderMap, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -148,18 +148,6 @@ fn router_with_transport(
     // 集中维护所有版本化路由，确保各消费端使用同一协议表面。
     let mut routes = agent_plugin_http::HostRoutes::new()
         .route("/health", agent_plugin_http::HostMethod::get(health))
-        .route(
-            "/api/v1/sessions/{session_id}/turns",
-            agent_plugin_http::HostMethod::post(turns::submit_turn),
-        )
-        .route(
-            "/api/v1/turns/{turn_id}/cancel",
-            agent_plugin_http::HostMethod::post(turns::cancel_turn),
-        )
-        .route(
-            "/api/v1/turns/{turn_id}/resume",
-            agent_plugin_http::HostMethod::post(turns::resume_turn),
-        )
         .merge(
             codeagent_plugin_sdk_integration::capabilities::host_routes().route_layer(
                 axum::middleware::from_fn_with_state(state.clone(), bind_capabilities),

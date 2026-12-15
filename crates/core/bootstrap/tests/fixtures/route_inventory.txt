@@ -15,10 +15,7 @@
 /api/v1/instance/dispose
 /api/v1/server/reload
 /api/v1/sessions/{session_id}/events/ws
-/api/v1/sessions/{session_id}/turns
 /api/v1/status
-/api/v1/turns/{turn_id}/cancel
-/api/v1/turns/{turn_id}/resume
 /api/v2/instance/dispose
 /api/v2/server/reload
 /health

@@ -11,7 +11,7 @@
 use crate::mock_runtime::application::{AppError, TurnSnapshot, TurnTransition};
 use crate::{
     ErrorResponse, RequestIdentity, ServerState, SubmitTurnRequest, TurnResponse,
-    app_error_response, validation_response, write_json::WriteJson,
+    app_error_response, validation_response,
 };
 use agent_runtime_contracts::{
     AdmissionModel, AdmissionVersion, TurnAdmissionError, TurnAdmissionReceipt,
@@ -19,7 +19,7 @@ use agent_runtime_contracts::{
 };
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -33,24 +33,6 @@ use model_access_contracts::{ModelSelectionBackend, ModelSelectionError};
 mod backend;
 pub(crate) use backend::{TurnAdmissionPlugin, TurnAdmissionService};
 
-pub(crate) async fn submit_turn(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-    WriteJson(input): WriteJson<SubmitTurnRequest>,
-) -> Response {
-    let Some(identity) = state.identify(&headers, crate::device_credentials::TokenScope::Write)
-    else {
-        return problem(
-            StatusCode::UNAUTHORIZED,
-            "permission_denied",
-            "Bearer token required",
-            false,
-            None,
-        );
-    };
-    execute_submit(&state, &identity, session_id, input)
-}
 
 pub(crate) fn execute_submit(
     state: &ServerState,
