@@ -63,6 +63,7 @@ use context_management_contracts::session::service::{
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use core_runtime_services::http_server::HttpServerService;
 use core_runtime_services::lifecycle::LaunchContextService;
+use core_runtime_services::public_events::PublicEventMappingService;
 use fs_contracts::FileSystemService;
 use model_selection_contracts::services::ModelSelector;
 use permission_contracts::{
@@ -92,7 +93,7 @@ use crate::team::{
     ArchiveLayer, CoordinatorTeamContext, HostEnvironment, IdentityLayer, LifecycleLayer, Mailbox,
     MailboxLayer, MapperServices, MemberLedger, OrphanSweeper, ProbingLocation,
     ShutdownCoordinator, StaticProbe, TeamArchive, TeamContextCache, TeamContextSource,
-    TeamCoordinator, TeamPaths, TeamPorts, current_os,
+    TeamCoordinator, TeamEventSink, TeamPaths, TeamPorts, current_os,
 };
 use crate::tools::{agent_tool, message_tool, team_tools, tool_source_id};
 
@@ -158,6 +159,8 @@ impl Plugin for AgentCoordinationPlugin {
             .optional::<SessionPermissionModeQueryService>()
             .optional::<PendingPermissionAsksService>()
             .optional::<FeatureFlagSdk>()
+            // 传输适配器在场时登记 5 条团队事件的公开投影；缺席时团队能力照常可用。
+            .optional::<PublicEventMappingService>()
             .optional::<ModelSelector>()
             .optional::<SessionWorktreeService>()
             .optional::<LaunchContextService>()
@@ -202,6 +205,13 @@ impl Plugin for AgentCoordinationPlugin {
 
         // 2. 一次代次的取消令牌：团队三层、成员台账、在途 activation 表与关闭协调器共用。
         let signal = core_contracts::CancellationToken::new();
+        // 2.1 团队事件的唯一发射出口：三条路径共用同一个事件序号计数器（见 `team::events`）。
+        let events = TeamEventSink::new(&context);
+        // 2.2 公开投影：传输适配器在场时先登记 5 条团队事件映射，再进入任何可能发事件的路径。
+        //     适配器缺席时跳过——协调能力本身不依赖事件，与运行时、会话控制器的口径一致。
+        if let Ok(registry) = context.service_snapshot::<PublicEventMappingService>() {
+            public_events::register(&context, &registry)?;
+        }
 
         // 准入监听：本层实例的身份由本插件守护，Runtime 只做默认合并。
         //
@@ -360,6 +370,7 @@ impl Plugin for AgentCoordinationPlugin {
             identity.clone(),
             ledger.clone(),
             task_runtime.clone(),
+            events.clone(),
         );
         let shutdown = Arc::new(ShutdownCoordinator::new(
             agent_runtime.clone(),
@@ -370,6 +381,7 @@ impl Plugin for AgentCoordinationPlugin {
             ledger.clone(),
             task_runtime,
             signal.clone(),
+            events.clone(),
         ));
         let sweeper = Arc::new(OrphanSweeper::new(
             archive.clone(),
@@ -395,6 +407,7 @@ impl Plugin for AgentCoordinationPlugin {
                 lifecycle: Arc::new(lifecycle.clone()),
                 shutdown,
                 sweeper,
+                events,
                 attachments: attachments.clone(),
                 team_context: team_context.clone(),
                 runtime: agent_runtime,
@@ -671,4 +684,5 @@ async fn retire_tools(runtime: &ToolRuntimeService, registrations: &[ToolRegistr
 }
 
 mod factory;
+mod public_events;
 pub use factory::{Activation, Factory};

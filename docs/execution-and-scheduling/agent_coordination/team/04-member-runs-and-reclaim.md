@@ -96,7 +96,7 @@ sequenceDiagram
     - 读信失败不得当成"没有新消息"；无团队上下文不入该等待。
     - 这一顺序是**团队侧选消息**的顺序；投递之后 Runtime 队列仍是 FIFO、无优先级。
 
-12. **可观测信号**：`agent/created|started|aborted|disposing|disposed`、`loop/started|aborted|finished`、`session.state_changed|idle|completed|error`、`message.part.delta|updated`、`agent-runtime/loop-stage`、`task.started|task.progress|task.notification|task.subagent_idle`。成员计数与主会话 idle 靠 Task 的活动数与"首个归零补发 `task.subagent_idle`"，团队不另设计数事件。团队事件（`team.member.status.changed` 等 13 类）当前**无发射方、无 `EventMapping`**，实现标为待落地。
+12. **可观测信号**：`agent/created|started|aborted|disposing|disposed`、`loop/started|aborted|finished`、`session.state_changed|idle|completed|error`、`message.part.delta|updated`、`agent-runtime/loop-stage`、`task.started|task.progress|task.notification|task.subagent_idle`。成员计数与主会话 idle 靠 Task 的活动数与"首个归零补发 `task.subagent_idle`"，团队不另设计数事件。团队事件（`team.member.status.changed` 等 13 类）已声明，其中 5 类已发射（成员状态/档位/终止、收件箱消息、团队删除）并登记进事件目录；其余 8 类缺事实来源，见 [SSE 事件与映射](13-events-and-sse.md)。
 
 13. **终态收敛不在本节发生**：Run 结束只把成员转 `idle`（F-TC-07），不算退出。退出（协商关闭 / 强制终止 / 失联 / 解散 / 会话销毁）见 §3.1 与 §4：`terminate_member` 校验 → `abort` → `dispose` → `stop(ctx, TaskId, CancelOrigin)` → 名册/上下文/工作项绑定/界面投影收敛（F-TC-18），存在待解绑任务时给部分收尾状态。
 

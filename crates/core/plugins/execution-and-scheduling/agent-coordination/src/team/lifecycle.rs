@@ -203,6 +203,7 @@ use core_contracts::{AgentId, SessionId};
 use serde_json::Value;
 
 use super::archive::TeamArchive;
+use super::events::TeamEventSink;
 use super::identity::IdentityResolver;
 use super::lock;
 use super::mailbox::{Mailbox, NewMailboxEntry};
@@ -421,6 +422,7 @@ impl LifecycleLayer {
     /// 是必需依赖，装配只注入 [`TaskJobsRuntime`](crate::ports::TaskJobsRuntime)，它恒报可用；本层
     /// 仍先看 [`TaskRuntimePort::is_available`] 再决定是否登记，那是端口契约的自述能力，生产实现
     /// 不会说"不可用"。
+    #[allow(clippy::too_many_arguments)] // 注入形状由契约裁决固定：八项上游端口。
     pub fn new(
         runtime: Arc<AgentRuntimeService>,
         session: Arc<SessionService>,
@@ -429,6 +431,7 @@ impl LifecycleLayer {
         identity: Arc<dyn IdentityResolver>,
         ledger: Arc<Mutex<MemberLedger>>,
         task_runtime: Arc<dyn TaskRuntimePort>,
+        events: TeamEventSink,
     ) -> Self {
         Self {
             inner: Arc::new(LifecycleInner {
@@ -439,6 +442,7 @@ impl LifecycleLayer {
                 identity,
                 ledger,
                 task_runtime,
+                events,
                 leader_options: Mutex::new(BTreeMap::new()),
             }),
         }
@@ -524,6 +528,8 @@ struct LifecycleInner {
     ledger: Arc<Mutex<MemberLedger>>,
     /// 任务登记簿端口：每轮登记一条任务、结算时写终态；不可用时本层不登记任何任务。
     task_runtime: Arc<dyn TaskRuntimePort>,
+    /// 团队事件的唯一发射出口：轮次受理发 `running`、结算发 `idle`，失败只记 WARN。
+    events: TeamEventSink,
     /// 按团队名索引的 leader 冻结选项；没有条目的团队结算不唤醒。
     leader_options: Mutex<BTreeMap<String, AgentOptions>>,
 }
@@ -615,7 +621,19 @@ impl LifecycleInner {
         let task_id = self
             .register_round_task(&team_name, &member, &leader_session)
             .await;
-        // 7. 登记台账：这一轮此后由台账拥有。
+        // 7. 事件：`run_agent` 已经受理，发 `running`。放在登记台账之前：此刻结算 future 还没
+        //    被创建，事件顺序因此必然是 `running` → `idle`（多线程运行时上也不会倒序）。代价是
+        //    不对称：若紧随其后的 `ledger.spawn` 失败（代次恰在此刻退出），事件流会留下一条没有
+        //    `idle` 的 `running`。这里接受这个不对称——受理是已经成立的事实，台账登记失败只记
+        //    WARN、没有可重试的接收方，也不该为了事件顺序把已受理的轮次说成没发生。
+        self.events.member_status_changed(
+            &team_name,
+            &member.name,
+            Some(member.member_agent_id.as_str()),
+            Some(leader_session.as_str()),
+            MemberStatus::Running,
+        );
+        // 8. 登记台账：这一轮此后由台账拥有。
         let round = MemberRound {
             team_name: team_name.clone(),
             member_name: member.name.clone(),
@@ -905,6 +923,16 @@ impl LifecycleInner {
             Utc::now(),
         )
         .await?;
+        // 名册已经写稳（写后重读确认）——`idle` 事件跟着名册事实走，不跟着汇报的投递走：汇报写
+        // 失败时这一轮也结束了、没有重试机会；事件若排在汇报之后，下游会永远停在 `running`。
+        // 汇报本身仍尽力写，失败按结算失败记 WARN（见模块文档的取舍）。
+        self.events.member_status_changed(
+            team_name,
+            member_name,
+            Some(member.member_agent_id.as_str()),
+            manifest.leader_session.as_ref().map(SessionId::as_str),
+            MemberStatus::Idle,
+        );
         // 唤醒 prompt 只放一句摘要：消息体走 leader 下一轮的邮箱附件，不重复注入。
         let prompt = wake_prompt(member_name, last_turn_summary.as_deref());
         self.mailbox

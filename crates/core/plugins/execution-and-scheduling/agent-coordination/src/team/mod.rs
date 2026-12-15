@@ -68,6 +68,7 @@ use self::types::is_single_segment;
 pub mod approval;
 pub mod archive;
 pub mod attachments;
+pub mod events;
 pub mod identity;
 pub mod launch;
 pub mod lease;
@@ -82,6 +83,7 @@ pub mod recovery;
 pub mod shutdown;
 pub mod types;
 
+use self::events::DISBANDED_REASON;
 pub use approval::{ApprovalBridge, ApprovalBridgeLayer, AskIdentity};
 pub use archive::{ArchiveLayer, TeamArchive, TeamScanEntry};
 pub use attachments::{
@@ -89,6 +91,7 @@ pub use attachments::{
     TeamContextSource, TeammateHeartbeatAttachment, TeammateMailboxAttachment, member_line,
     register, register_mappers, unregister,
 };
+pub use events::TeamEventSink;
 pub use identity::{IdentityLayer, IdentityResolver, cross_check};
 pub use launch::{
     LaunchFuture, LaunchSpec, LaunchedPane, PaneLauncher, SubprocessPaneLauncher, iterm2_script,
@@ -182,6 +185,11 @@ pub struct TeamPorts {
     pub shutdown: Arc<ShutdownCoordinator>,
     /// 孤儿团队回收器：启动期清理。
     pub sweeper: Arc<OrphanSweeper>,
+    /// 团队事件的唯一发射出口：协调器在名册变化与解散之后用它发 `team.*` 事件。
+    ///
+    /// 装配时构造一次并克隆给生命周期层与关闭协调器：三条路径发出的事件因此共用同一个事件序号
+    /// 计数器，同一支团队的连续事件不会撞号。
+    pub events: TeamEventSink,
     /// 上下文附件服务的句柄（可选）。
     ///
     /// 静态段与序列化服务的注册由装配完成（契约同一代次只允许注册一次），协调器保留这份句柄，
@@ -196,6 +204,21 @@ pub struct TeamPorts {
     pub runtime: Arc<AgentRuntimeService>,
     /// 团队目录布局：解散团队时整目录删除。
     pub paths: TeamPaths,
+}
+
+/// 一条实际生效的档位变更，名册写入之后逐条发 `team.member.mode.changed`。
+///
+/// 与公开结果里的 [`MemberModeChange`] 分开：那个类型只带成员名与目标档位（契约形状），事件还需要
+/// 成员代理标识与变更前的档位，两者用途不同，不必为了发事件去扩大公开结果的形状。
+struct AppliedModeChange {
+    /// 成员名：团队内唯一。
+    member_name: String,
+    /// 成员的代理标识（等于成员会话标识）。
+    member_agent_id: String,
+    /// 变更前的档位；成员此前没有档位时缺省。
+    previous_mode: Option<String>,
+    /// 变更后的档位。
+    current_mode: String,
 }
 
 /// 团队协调器：把团队各层聚合成 [`AgentTeam`] 端口。
@@ -408,14 +431,15 @@ impl TeamCoordinator {
         // 2. 逐个强制终止；成员已经不在册时 terminate 幂等返回 Terminated。
         //
         //    只有 terminate 真的把成员收场（`Terminated`，也就是名册里没有它）才算数：收敛失败时它
-        //    会返回成员当前的名册状态而**仍然是 `Ok`**，此时不能删目录。
+        //    会返回成员当前的名册状态而**仍然是 `Ok`**，此时不能删目录。退出原因取解散取值：同一份
+        //    `team.member.terminated` 在"用户点名终止"与"团队没了"两种情况下必须可区分。
         let current = self.ports.archive.load(team_name).await?;
         let mut active_members = Vec::new();
         for member in &current.members {
             let result = self
                 .ports
                 .shutdown
-                .terminate(team_name, &member.name)
+                .terminate_with_reason(team_name, &member.name, DISBANDED_REASON)
                 .await?;
             if result.status != MemberOperationStatus::Terminated {
                 active_members.push(member.name.clone());
@@ -446,6 +470,9 @@ impl TeamCoordinator {
         // 运行位置状态与模式同理：同名重建的团队要重新探测、重新允许一次降级通知。
         lock(&self.location_state).remove(team_name);
         lock(&self.modes).remove(team_name);
+        // 目录与会话指针都删除之后才发 `team.deleted`：DTO 的 `sessionID` 可选，但删除之后不再
+        // 依赖 leader 会话，这里保持缺省，事件按进程级全局流映射。
+        self.ports.events.team_deleted(Some(team_name));
         Ok(())
     }
 
@@ -651,6 +678,8 @@ impl TeamCoordinator {
                 field: "sender_name".to_owned(),
             });
         }
+        // 事件正文要留一份：`request.message` 会随邮箱条目一起被移走。
+        let message_text = request.message.clone();
         self.ports
             .mailbox
             .append(
@@ -667,6 +696,14 @@ impl TeamCoordinator {
                 },
             )
             .await?;
+        // 邮箱写入确认之后才发 `team.inbox.message`（全局作用域，载荷没有会话标识）。
+        self.ports.events.inbox_message(
+            &team_name,
+            &recipient,
+            &sender,
+            &message_text,
+            &Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        );
         Ok(SendMessageResult {
             success: true,
             recipient_name: recipient,
@@ -778,6 +815,9 @@ impl TeamCoordinator {
         validate_team_name(&team_name)?;
         let manifest = self.ports.archive.load(&team_name).await?;
         ensure_leader(&manifest, caller)?;
+        // 事件作用域是 leader 会话：本方法只接受 leader，因此这里总是有值；先留一份，循环里读到的
+        // 档案会被改档位本身推高 revision，但 leader 会话不随之改变。
+        let leader_session = manifest.leader_session.clone();
         for change in &request.changes {
             if !manifest
                 .members
@@ -799,6 +839,7 @@ impl TeamCoordinator {
             let revision = manifest.revision;
             let mut next = manifest;
             let mut changed: Vec<MemberModeChange> = Vec::new();
+            let mut applied: Vec<AppliedModeChange> = Vec::new();
             for change in &request.changes {
                 let Some(member) = next
                     .members
@@ -810,6 +851,14 @@ impl TeamCoordinator {
                 if member.permission_mode.as_deref() == Some(change.mode.as_str()) {
                     continue;
                 }
+                // 变更前的档位只进事件：契约的 `MemberModeChange` 没有这个字段，也不该为了发事件
+                // 去扩大公开结果形状。
+                applied.push(AppliedModeChange {
+                    member_name: member.name.clone(),
+                    member_agent_id: member.member_agent_id.as_str().to_owned(),
+                    previous_mode: member.permission_mode.clone(),
+                    current_mode: change.mode.clone(),
+                });
                 member.permission_mode = Some(change.mode.clone());
                 member.updated_at = Utc::now();
                 changed.push(MemberModeChange {
@@ -826,6 +875,22 @@ impl TeamCoordinator {
                 });
             }
             self.ports.archive.save(next, revision).await?;
+            // 事件紧跟成功的 save（写入已被接受）而不是等确认读：确认读失败时 save 已经生效，
+            // 事件若排在它之后，调用方重试会读到"已经是目标档位"并提前返回 `updated_count = 0`，
+            // 事件就永久丢失了。确认读只决定是否重试；重试时已落地的成员不会再进 `applied`。
+            // 已知代价：若 save 的内容被磁盘优先合并掉、确认又失败，重试会对同一成员再发一次
+            // ——这里接受"重复"而不是"丢失"（消费方可按成员与 revision 去重）。
+            for change in &applied {
+                self.ports.events.member_mode_changed(
+                    &team_name,
+                    &change.member_name,
+                    Some(change.member_agent_id.as_str()),
+                    leader_session.as_ref().map(SessionId::as_str),
+                    change.previous_mode.as_deref(),
+                    &change.current_mode,
+                    caller.agent_id.as_str(),
+                );
+            }
             let stored = self.ports.archive.load(&team_name).await?;
             let confirmed = request.changes.iter().all(|change| {
                 stored

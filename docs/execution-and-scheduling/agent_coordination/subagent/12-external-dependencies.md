@@ -235,9 +235,11 @@ pub trait TaskRuntimePort: Send + Sync {
 已注册 4 条映射；子代理不自定义 EventBus/TaskEventPublisher，只在登记、进度、结算与终止处调用
 端口。同步子代理不登记任务，因此不产生 `task.*`。
 
-团队侧 13 类 `team.*` 事件**本轮不发布**（已回退）：事件契约 crate、`TeamEventSink` 与
-公开事件登记都已删除，团队协作只走端口与 REST。`task.*`（4 类）不受影响，仍由 `task-jobs`
-插件声明、发射并在 bootstrap 注册映射。
+团队侧 13 类 `team.*` 事件**已声明、5 类已发射**：声明在
+`agent-coordination-contracts::team::events`，唯一发射出口是插件内的 `team::events::TeamEventSink`，
+公开投影在插件自己的 `src/plugin/public_events.rs`（登记时自动写事件目录）。其余 8 类缺事实来源，
+未发射、未登记，条件见 [团队 SSE 事件与映射](../team/13-events-and-sse.md)。`task.*`（4 类）不受影响，
+仍由 `task-jobs` 插件声明、发射并在 bootstrap 注册映射。
 
 **剩余 TODO**：
 
