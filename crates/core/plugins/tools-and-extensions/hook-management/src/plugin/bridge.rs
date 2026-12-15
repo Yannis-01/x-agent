@@ -2,12 +2,14 @@
 //! 这些挂点已由 owning crate 发布，hook-management 只做协议转换与消费。
 use crate::hooks::HooksHandle;
 use agent_runtime_contracts::execution_and_scheduling::r#loop::LoopOutcome;
-use agent_runtime_contracts::execution_and_scheduling::{Continuation, InputOrigin};
+use agent_runtime_contracts::execution_and_scheduling::{
+    Continuation, InputOrigin, LoopErrorReason, Phase, StopReason, StopSignal,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::events::AgentCompletedEvent;
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopContinuationWaterfall;
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
-    LoopPromptArgs, LoopPromptOutput, LoopPromptWaterfall, MessageDisplayInput,
+    LoopPhaseWaterfall, LoopPromptArgs, LoopPromptOutput, LoopPromptWaterfall, MessageDisplayInput,
     MessageDisplayWaterfall,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::loop_events::{
@@ -17,6 +19,9 @@ use configuration_and_feature_flags_contracts::services::settings_events::{
     ReviewSettingsChange, SettingsChange,
 };
 use context_management_contracts::DecisionAction;
+use context_management_contracts::session::service::SessionMetaTitleService;
+use context_management_contracts::session::session_meta_title::TitleSource;
+use context_management_contracts::session_management::compact::CompactTrigger;
 use context_management_contracts::session_management::compact::PreCompactDecision;
 use context_management_contracts::session_management::service::compact::{
     CompactPostCompactEvent, CompactPreCompactEvent,
@@ -24,8 +29,8 @@ use context_management_contracts::session_management::service::compact::{
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext};
 use hook_management_contracts::{ExecuteCodeAgentHookRequest, HookDecision, HookOutcome};
 use mcp_contracts::hooks::{
-    ElicitationArgs, ElicitationDecision, ElicitationResultArgs, ElicitationResultWaterfall,
-    ElicitationWaterfall,
+    ElicitationArgs, ElicitationDecision, ElicitationMode, ElicitationResultArgs,
+    ElicitationResultWaterfall, ElicitationWaterfall,
 };
 use mcp_contracts::status::ElicitationAction;
 use serde_json::json;
@@ -52,9 +57,57 @@ fn request(
     }
 }
 
+/// Bridges run outside the tool request context, so read the session snapshot's
+/// cwd instead of assuming the process was started in that workspace.
+fn session_request(
+    engine: &HooksHandle,
+    hook_name: &str,
+    session_id: String,
+    input: serde_json::Value,
+) -> ExecuteCodeAgentHookRequest {
+    let mut req = request(hook_name, session_id.clone(), input);
+    if let Some(cwd) = engine.0.session_cwd(&session_id) {
+        req.cwd = cwd;
+    }
+    req
+}
+
+/// Claude matcher vocabulary for compact hooks is lowercase `manual`/`auto`.
+/// Core's reactive compaction is an automatic, not user-requested, trigger.
+fn compact_trigger_name(trigger: CompactTrigger) -> &'static str {
+    match trigger {
+        CompactTrigger::Manual => "manual",
+        CompactTrigger::Auto | CompactTrigger::Reactive => "auto",
+    }
+}
+
+/// Loop reasons have no one-to-one Claude vocabulary; use the closest stable
+/// failure type instead of exposing Rust Debug names in the hook envelope.
+fn stop_failure_error(reason: LoopErrorReason) -> &'static str {
+    match reason {
+        LoopErrorReason::HandlerFailed | LoopErrorReason::InvalidRequest => "invalid_request",
+        LoopErrorReason::ContextLimitExceeded | LoopErrorReason::Transient => "server_error",
+        _ => "unknown",
+    }
+}
+
+fn elicitation_mode_name(mode: Option<&ElicitationMode>) -> serde_json::Value {
+    match mode {
+        Some(ElicitationMode::Form) => json!("form"),
+        Some(ElicitationMode::Url) => json!("url"),
+        None => serde_json::Value::Null,
+    }
+}
+
 fn elicitation_decision(
     batch: &hook_management_contracts::HookBatchResult,
 ) -> Option<ElicitationDecision> {
+    if batch.decision == Some(HookDecision::Deny) {
+        return Some(ElicitationDecision {
+            action: ElicitationAction::Decline,
+            content: None,
+        });
+    }
     for result in &batch.results {
         let Some(action) = &result.effects.elicitation_action else {
             continue;
@@ -65,6 +118,12 @@ fn elicitation_decision(
             "cancel" => ElicitationAction::Cancel,
             _ => continue,
         };
+        if action == ElicitationAction::Decline {
+            return Some(ElicitationDecision {
+                action,
+                content: None,
+            });
+        }
         let content = result
             .effects
             .elicitation_content
@@ -79,7 +138,8 @@ fn elicitation_decision(
 /// 不阻塞 elicitation 主链、不消费出参（3.x executeNotificationHooks 语义）。
 fn spawn_notification(engine: &HooksHandle, session_id: String, kind: &str, message: String) {
     let engine = engine.clone();
-    let req = request(
+    let req = session_request(
+        &engine,
         "Notification",
         session_id,
         json!({
@@ -96,41 +156,39 @@ fn spawn_notification(engine: &HooksHandle, session_id: String, kind: &str, mess
 pub(super) fn register(
     ctx: &PluginRunContext,
     engine: &HooksHandle,
-    sessions: Option<
+    _sessions: Option<
         cordis_plugin_sdk::ServiceRef<
             context_management_contracts::session::service::SessionService,
         >,
     >,
     registry: std::sync::Arc<super::watch::WatchRegistry>,
     gate: std::sync::Arc<super::session::SessionStartGate>,
+    titles: Option<cordis_plugin_sdk::ServiceRef<SessionMetaTitleService>>,
 ) -> io::Result<()> {
     // PreCompact：compact 的 pre/compact waterfall。hook 否决 → Abort；纯文本 stdout →
     // custom_instructions_override（追加在用户指令之后）。
     let pre_engine = engine.clone();
-    let pre_sessions = sessions.clone();
     ctx.on(
         Listener::<CompactPreCompactEvent>::around(move |_, payload, next| {
             let engine = pre_engine.clone();
-            let sessions = pre_sessions.clone();
             Box::pin(async move {
                 let session_id = payload.session_id.to_string();
-                let req = request(
+                let req = session_request(
+                    &engine,
                     "PreCompact",
                     session_id.clone(),
                     json!({
-                        "trigger": format!("{:?}", payload.trigger),
+                        "trigger": compact_trigger_name(payload.trigger),
                         "custom_instructions": payload.custom_instructions,
                         "message_count": payload.messages.len(),
                     }),
                 );
                 let batch = super::event_result(&engine, req).await;
-                super::tool_runtime::emit_context_reminder(
-                    sessions.as_ref(),
+                engine.0.hook_contexts.record(
                     &session_id,
                     "PreCompact",
                     &batch.additional_contexts,
-                )
-                .await;
+                );
                 if batch.decision == Some(HookDecision::Deny) || !batch.blocking_errors.is_empty() {
                     return Ok(PreCompactDecision {
                         action: DecisionAction::Abort,
@@ -168,16 +226,20 @@ pub(super) fn register(
         Listener::<CompactPostCompactEvent>::around(move |_, payload, next| {
             let engine = post_engine.clone();
             Box::pin(async move {
-                let req = request(
+                let req = session_request(
+                    &engine,
                     "PostCompact",
                     payload.session_id.to_string(),
                     json!({
-                        "trigger": format!("{:?}", payload.trigger),
+                        "trigger": compact_trigger_name(payload.trigger),
                         "message_count": payload.messages.len(),
                         "compact_summary": payload.candidate.raw_summary,
                     }),
                 );
-                let _batch = super::event_result(&engine, req).await;
+                let batch = super::event_result(&engine, req.clone()).await;
+                if engine.0.deliver_notification(&req, batch).await.is_err() {
+                    tracing::warn!("hook.notification_delivery_failed");
+                }
                 next.run(payload).await
             })
         })
@@ -188,17 +250,15 @@ pub(super) fn register(
     // CwdChanged：session-meta-cwd 在 cd 完成后发射 session/cwd_change（notify），
     // 桥接为 CwdChanged hook；出参 watchPaths 同步 fs watch、additionalContext 注入。
     let cwd_engine = engine.clone();
-    let cwd_sessions = sessions.clone();
     let cwd_registry = registry;
     ctx.on(Listener::<
         context_management_contracts::session::service::session_meta_cwd::SessionCwdChangeEvent,
     >::observer(move |_, payload| {
         let engine = cwd_engine.clone();
-        let sessions = cwd_sessions.clone();
         let registry = cwd_registry.clone();
         async move {
             let session = payload.session_id.to_string();
-            let req = request(
+            let mut req = request(
                 "CwdChanged",
                 session.clone(),
                 json!({
@@ -207,23 +267,30 @@ pub(super) fn register(
                     "reason": serde_json::Value::Null,
                 }),
             );
-            let batch = super::event_result(&engine, req).await;
-            super::tool_runtime::emit_context_reminder(
-                sessions.as_ref(),
-                &session,
-                "CwdChanged",
-                &batch.additional_contexts,
-            )
-            .await;
+            req.cwd = payload.directory.clone();
+            let batch = super::event_result(&engine, req.clone()).await;
+            if engine
+                .0
+                .deliver_notification(&req, batch.clone())
+                .await
+                .is_err()
+            {
+                tracing::warn!("hook.notification_delivery_failed");
+            }
+            engine
+                .0
+                .hook_contexts
+                .record(&session, "CwdChanged", &batch.additional_contexts);
             let paths: Vec<String> = batch
                 .results
                 .iter()
                 .filter_map(|r| r.effects.watch_paths.clone())
                 .flatten()
                 .collect();
-            if !paths.is_empty() {
-                registry.sync(&session, &paths).await;
-            }
+            let cwd = payload.directory.clone();
+            let mut wanted = engine.0.file_changed_static_paths(&session, &cwd);
+            wanted.extend(paths);
+            registry.sync(&session, &wanted).await;
             Ok(())
         }
     })
@@ -233,12 +300,13 @@ pub(super) fn register(
     // SubagentStart/Stop：loop.lifecycle 载荷带 agent_context（含 parent_agent_id），
     // 过滤子代理后在 BeforeLoopStart / BeforeLoopEnd 触发。
     let subagent = engine.clone();
-    let subagent_sessions = sessions.clone();
     ctx.on(
         Listener::<LoopLifecycleWaterfall>::around(move |_, hook, next| {
             let engine = subagent.clone();
-            let sessions = subagent_sessions.clone();
             Box::pin(async move {
+                if hook.stage == LoopLifecycleStage::BeforeLoopStart {
+                    engine.0.pending_stops.clear(&hook.session_id.to_string());
+                }
                 let agent = &hook.payload.agent_context;
                 if agent.parent_agent_id.is_some() {
                     let (name, extra) = match hook.stage {
@@ -260,15 +328,12 @@ pub(super) fn register(
                         }
                     }
                     let session = hook.session_id.to_string();
-                    let req = request(name, session.clone(), input);
+                    let req = session_request(&engine, name, session.clone(), input);
                     let batch = super::event_result(&engine, req).await;
-                    super::tool_runtime::emit_context_reminder(
-                        sessions.as_ref(),
-                        &session,
-                        name,
-                        &batch.additional_contexts,
-                    )
-                    .await;
+                    engine
+                        .0
+                        .hook_contexts
+                        .record(&session, name, &batch.additional_contexts);
                 }
                 next.run(hook).await
             })
@@ -283,7 +348,8 @@ pub(super) fn register(
         Listener::<ElicitationWaterfall>::around(move |_, args: ElicitationArgs, next| {
             let engine = elicitation.clone();
             Box::pin(async move {
-                let req = request(
+                let req = session_request(
+                    &engine,
                     "Elicitation",
                     args.session_id.to_string(),
                     json!({
@@ -292,6 +358,7 @@ pub(super) fn register(
                         "message": args.message,
                         "url": args.url,
                         "requested_schema": args.requested_schema,
+                        "mode": elicitation_mode_name(args.mode.as_ref()),
                     }),
                 );
                 let batch = super::event_result(&engine, req).await;
@@ -324,7 +391,8 @@ pub(super) fn register(
                         "MCP server \"{server}\" elicitation {elicitation_id} response: {action}"
                     ),
                 );
-                let req = request(
+                let req = session_request(
+                    &engine,
                     "ElicitationResult",
                     session.clone(),
                     json!({
@@ -332,6 +400,7 @@ pub(super) fn register(
                         "elicitation_id": args.elicitation_id,
                         "action": action,
                         "content": args.content,
+                        "mode": elicitation_mode_name(args.mode.as_ref()),
                     }),
                 );
                 let batch = super::event_result(&engine, req).await;
@@ -379,7 +448,8 @@ pub(super) fn register(
                 {
                     tracing::warn!("hook.settings_refresh_failed");
                 }
-                let batch = super::event_result(&engine, request).await;
+                let mut batch = super::event_result(&engine, request.clone()).await;
+                sanitize_policy_config_change(&mut batch, &request);
                 Ok(Some(match batch.outcome {
                     HookOutcome::Blocked => 2,
                     HookOutcome::Failed => 1,
@@ -401,18 +471,46 @@ pub(super) fn register(
                 if payload.outcome != LoopOutcome::Failed {
                     return Ok(());
                 }
-                let req = request(
+                let req = session_request(
+                    &engine,
                     "StopFailure",
                     payload.identity.session_id.to_string(),
-                    json!({
-                        "error": payload.errors.first().map(|e| format!("{e:?}")),
-                        "stop_reason": payload.stop_reason.as_ref().map(|r| format!("{r:?}")),
-                        "abort_requested": payload.abort_requested,
-                    }),
+                    if let Some(error) = payload.errors.first() {
+                        json!({
+                            "error": stop_failure_error(error.reason),
+                            "error_details": error.message,
+                        })
+                    } else {
+                        json!({ "error": "unknown" })
+                    },
                 );
                 let _batch = super::event_result(&engine, req).await;
                 Ok(())
             }
+        })
+        .options(ListenerOptions::global()),
+    )
+    .map_err(io::Error::other)?;
+
+    // continue:false（stop_loop）在 ToolExecution 后置 phase 消费：工具结果已落盘，
+    // 通过 LoopPayload.stop_signal 让 Agent Runtime 登记停止原因并停止后续轮次。
+    let stop_request = engine.clone();
+    ctx.on(
+        Listener::<LoopPhaseWaterfall>::around(move |_, mut hook, next| {
+            let engine = stop_request.clone();
+            Box::pin(async move {
+                if hook.phase == Phase::ToolExecution && hook.result.is_some() {
+                    if let Some(stop) = engine.0.pending_stops.take(&hook.session_id.to_string()) {
+                        if hook.payload.stop_signal.is_none() {
+                            hook.payload.stop_signal = Some(StopSignal {
+                                stop_reason: StopReason::Requested(stop.reason),
+                                source: "hook".into(),
+                            });
+                        }
+                    }
+                }
+                next.run(hook).await
+            })
         })
         .options(ListenerOptions::global()),
     )
@@ -428,11 +526,12 @@ pub(super) fn register(
                 if input.error.is_some() {
                     return next.run(input).await;
                 }
-                let req = request(
+                let req = session_request(
+                    &engine,
                     "Stop",
                     input.session_id.to_string(),
                     json!({
-                        "stop_hook_active": false,
+                        "stop_hook_active": engine.0.stop_hook_active(input.session_id.as_str()),
                         "turn_count": input.turn_count,
                         "tool_call_count": input.tool_call_count,
                     }),
@@ -452,13 +551,13 @@ pub(super) fn register(
     // 已知偏差：Runtime 目前把子代理/团队派发与静默通知的 origin 也置为 User，
     // 故它们暂会一并触发；区分来源属 agent-runtime 待修缺陷，不在本插件契约内处理。
     let ups_engine = engine.clone();
-    let ups_sessions = sessions.clone();
     let ups_gate = gate.clone();
+    let ups_titles = titles;
     ctx.on(
         Listener::<LoopPromptWaterfall>::around(move |_, input: LoopPromptArgs, next| {
             let engine = ups_engine.clone();
-            let sessions = ups_sessions.clone();
             let gate = ups_gate.clone();
+            let titles = ups_titles.clone();
             Box::pin(async move {
                 let session = input.session_id.to_string();
                 // 首轮屏障：等待本会话 SessionStart/Setup 完成，再走 UserPromptSubmit。
@@ -479,7 +578,8 @@ pub(super) fn register(
                     return next.run(input).await;
                 }
                 let prompt = input.prompt.text.clone();
-                let req = request(
+                let req = session_request(
+                    &engine,
                     "UserPromptSubmit",
                     session.clone(),
                     json!({ "prompt": prompt }),
@@ -496,13 +596,32 @@ pub(super) fn register(
                         reason: Some(reason),
                     });
                 }
-                super::tool_runtime::emit_context_reminder(
-                    sessions.as_ref(),
+                engine.0.hook_contexts.record(
                     &session,
                     "UserPromptSubmit",
                     &batch.additional_contexts,
-                )
-                .await;
+                );
+                if let Some(title) = batch
+                    .results
+                    .iter()
+                    .find_map(|result| result.effects.session_title.clone())
+                    && let Some(titles) = titles.as_ref()
+                {
+                    let title = title.clone();
+                    let session_id = context_management_contracts::SessionId::from(session.clone());
+                    let titles = titles.clone();
+                    let outcome = titles
+                        .call_async(move |titles, _| async move {
+                            titles
+                                .api
+                                .save_custom_title(&session_id, &title, TitleSource::User, None)
+                                .await
+                        })
+                        .await;
+                    if !matches!(outcome, Ok(Ok(()))) {
+                        tracing::warn!("hook.session_title_save_failed");
+                    }
+                }
                 next.run(input).await
             })
         })
@@ -516,12 +635,14 @@ pub(super) fn register(
         move |_, input: MessageDisplayInput, next| {
             let engine = md_engine.clone();
             Box::pin(async move {
-                let req = request(
+                let req = session_request(
+                    &engine,
                     "MessageDisplay",
                     input.session_id.to_string(),
                     json!({
                         "delta": input.delta,
                         "final": input.final_batch,
+                        "turn_id": input.turn_id.to_string(),
                         "message_id": input.message_id,
                         "part_id": input.part_id,
                     }),
@@ -541,6 +662,19 @@ pub(super) fn register(
     .options(ListenerOptions::global()))
         .map_err(io::Error::other)?;
     Ok(())
+}
+
+/// Claude semantics: policy settings are enterprise-managed. ConfigChange still
+/// runs for audit, but a policy-source veto can never block the reload.
+fn sanitize_policy_config_change(
+    batch: &mut hook_management_contracts::HookBatchResult,
+    request: &ExecuteCodeAgentHookRequest,
+) {
+    if request.input["source"] == json!("policy_settings") {
+        batch.outcome = HookOutcome::Success;
+        batch.decision = None;
+        batch.blocking_errors.clear();
+    }
 }
 
 /// Stop hook 出参 → 续推决定。方言转换：Stop 的 Deny 表示“阻止停止”=要求续推，

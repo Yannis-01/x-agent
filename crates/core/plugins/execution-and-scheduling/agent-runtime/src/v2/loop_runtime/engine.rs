@@ -367,7 +367,7 @@ impl LoopEngine {
     /// 读取 waterfall 监听器写入的停止信号，登记为扩展要求的停止，然后清空信号。
     pub(super) fn take_stop_signal(&self, ctx: &mut LoopContext) {
         if let Some(signal) = ctx.payload.stop_signal.take() {
-            ctx.stop(StopReason::Requested(signal.source));
+            ctx.stop(signal.stop_reason);
         }
     }
 

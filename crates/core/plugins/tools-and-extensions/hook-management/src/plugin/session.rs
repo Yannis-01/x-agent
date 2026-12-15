@@ -1,21 +1,23 @@
 use crate::hooks::HooksHandle;
 use configuration_and_feature_flags_contracts::services::settings_events::{
-    ChangeOrigin, ChangeTarget, ConfigChanged, SettingsChange,
+    ChangeTarget, ConfigChanged, SettingsChange,
 };
 use configuration_and_feature_flags_contracts::settings::ConfigSource;
 use context_management_contracts::session::service::{
-    SessionClosedEvent, SessionCreatedEvent, SessionService, SessionStateRestoredEvent,
+    SessionClosedEvent, SessionCreatedEvent, SessionMetaTitleService, SessionService,
+    SessionStateRestoredEvent,
+};
+use context_management_contracts::session::session_meta_title::TitleSource;
+use context_management_contracts::session::{
+    ConversationMessage, ConversationMessageExt, Message, MessageBlock,
 };
 use context_management_contracts::session_management::service::compact::SessionCompactedEvent;
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext};
-use hook_management_contracts::HookDecision;
 use hook_management_contracts::{
     CodeAgentHooks, ExecuteCodeAgentHookRequest, services::SessionReload,
 };
 use serde_json::json;
-use session_controller_contracts::{
-    SessionReadyDecision, SessionReadyInput, SessionReadyWaterfall,
-};
+use session_controller_contracts::{SessionReadyInput, SessionReadyWaterfall};
 use std::time::Duration;
 use std::{io, path::Path};
 
@@ -75,6 +77,7 @@ pub(super) fn register(
     registry: std::sync::Arc<super::watch::WatchRegistry>,
     gate: std::sync::Arc<SessionStartGate>,
 ) -> io::Result<()> {
+    let titles = ctx.get::<SessionMetaTitleService>().ok();
     // SessionClosedEvent 在注册表移除后发射且载荷仅 session_id（cwd/reason 待 owning 补），
     // 故在此缓存会话 cwd，供 SessionEnd 使用。
     let cwd_cache: std::sync::Arc<
@@ -85,6 +88,7 @@ pub(super) fn register(
     let sessions = ctx.get::<SessionService>().ok();
     let created = engine.clone();
     let created_sessions = sessions.clone();
+    let created_titles = titles.clone();
     let created_registry = registry.clone();
     let created_cwd_cache = cwd_cache.clone();
     let created_gate = gate.clone();
@@ -92,6 +96,7 @@ pub(super) fn register(
         Listener::<SessionCreatedEvent>::observer(move |_, payload| {
             let engine = created.clone();
             let sessions = created_sessions.clone();
+            let titles = created_titles.clone();
             let registry = created_registry.clone();
             let cwd_cache = created_cwd_cache.clone();
             let gate = created_gate.clone();
@@ -108,6 +113,7 @@ pub(super) fn register(
                     &payload.cwd,
                     "startup",
                     sessions.as_ref(),
+                    titles.as_ref(),
                     &registry,
                 )
                 .await;
@@ -121,6 +127,7 @@ pub(super) fn register(
 
     if let Ok(sessions) = ctx.get::<SessionService>() {
         let restored = engine.clone();
+        let restored_titles = titles.clone();
         let restored_registry = registry.clone();
         let restored_cwd_cache = cwd_cache.clone();
         let restored_gate = gate.clone();
@@ -128,6 +135,7 @@ pub(super) fn register(
             Listener::<SessionStateRestoredEvent>::observer(move |_, payload| {
                 let engine = restored.clone();
                 let sessions = sessions.clone();
+                let titles = restored_titles.clone();
                 let registry = restored_registry.clone();
                 let cwd_cache = restored_cwd_cache.clone();
                 let gate = restored_gate.clone();
@@ -148,6 +156,7 @@ pub(super) fn register(
                             &cwd,
                             "resume",
                             Some(&sessions),
+                            titles.as_ref(),
                             &registry,
                         )
                         .await;
@@ -164,6 +173,7 @@ pub(super) fn register(
     // SessionStart(source=compact)：压缩收尾后重新注入启动上下文；同样登记首轮屏障。
     let compacted = engine.clone();
     let compacted_sessions = sessions.clone();
+    let compacted_titles = titles.clone();
     let compacted_registry = registry.clone();
     let compacted_gate = gate.clone();
     let compacted_cwd_cache = cwd_cache.clone();
@@ -171,6 +181,7 @@ pub(super) fn register(
         Listener::<SessionCompactedEvent>::observer(move |_, payload| {
             let engine = compacted.clone();
             let sessions = compacted_sessions.clone();
+            let titles = compacted_titles.clone();
             let registry = compacted_registry.clone();
             let gate = compacted_gate.clone();
             let cwd_cache = compacted_cwd_cache.clone();
@@ -199,6 +210,7 @@ pub(super) fn register(
                     &cwd,
                     "compact",
                     sessions.as_ref(),
+                    titles.as_ref(),
                     &registry,
                 )
                 .await;
@@ -217,6 +229,7 @@ pub(super) fn register(
     ctx.on(Listener::<SessionClosedEvent>::sync(move |_, payload| {
         let _ = closed.end_session(payload.session_id.as_str());
         closed_gate.forget(payload.session_id.as_str());
+        closed.0.hook_contexts.clear(payload.session_id.as_str());
         Ok(())
     })
     .options(ListenerOptions::global()))
@@ -240,7 +253,7 @@ pub(super) fn register(
                 hook_name: "SessionEnd".into(),
                 cwd,
                 session_id: payload.session_id.as_str().to_owned(),
-                input: json!({ "reason": format!("{:?}", payload.reason) }),
+                input: json!({ "reason": payload.reason.as_str() }),
                 managed: false,
                 decision_only: false,
                 budget: Duration::from_millis(1500),
@@ -266,12 +279,6 @@ pub(super) fn register(
         let engine = changed.clone();
         async move {
             engine.0.refresh_settings(&change).await;
-            // External changes already ran ConfigChange during ReviewSettingsChange.
-            if change.origin == ChangeOrigin::InternalWrite
-                && let Some(request) = config_change_request(change)
-            {
-                super::event_result(&engine, request).await;
-            }
             Ok(())
         }
     })
@@ -306,7 +313,8 @@ pub(super) async fn run_setup_hook(
 }
 
 /// session.ready 准备屏障：session-controller 转交 Runtime 前派发；
-/// hook-management 在此执行 Setup(init)，否决则 Block 阻止本轮。
+/// hook-management 在此执行 Setup(init)。Setup 不能否决会话准备；
+/// 决策、阻断错误和上下文出参只用于审计/诊断。
 pub(super) fn register_session_ready(
     ctx: &PluginRunContext,
     engine: &HooksHandle,
@@ -332,16 +340,8 @@ pub(super) fn register_session_ready(
                     )
                     .await;
                     gate.mark_setup_done(&session);
-                    if batch.decision == Some(HookDecision::Deny)
-                        || !batch.blocking_errors.is_empty()
-                    {
-                        let reason = batch
-                            .blocking_errors
-                            .first()
-                            .cloned()
-                            .or_else(|| batch.results.iter().find_map(|r| r.reason.clone()))
-                            .unwrap_or_else(|| "Setup hook blocked session start.".into());
-                        return Ok(SessionReadyDecision::Block { reason });
+                    if batch.decision.is_some() || !batch.blocking_errors.is_empty() {
+                        tracing::warn!("hook.setup_decision_ignored");
                     }
                 }
                 next.run(input).await
@@ -408,31 +408,71 @@ async fn emit_session_start(
     cwd: &Path,
     source: &str,
     sessions: Option<&cordis_plugin_sdk::ServiceRef<SessionService>>,
+    titles: Option<&cordis_plugin_sdk::ServiceRef<SessionMetaTitleService>>,
     registry: &std::sync::Arc<super::watch::WatchRegistry>,
 ) {
-    let batch = super::event_result(
-        engine,
-        ExecuteCodeAgentHookRequest {
-            invocation_id: None,
-            recheck: None,
-            hook_name: "SessionStart".into(),
-            cwd: cwd.to_path_buf(),
-            session_id: session_id.to_owned(),
-            input: json!({"source": source}),
-            managed: false,
-            decision_only: false,
-            budget: Duration::from_secs(10),
-            non_interactive: true,
-        },
-    )
-    .await;
-    super::tool_runtime::emit_context_reminder(
-        sessions,
-        session_id,
-        "SessionStart",
-        &batch.additional_contexts,
-    )
-    .await;
+    let request = ExecuteCodeAgentHookRequest {
+        invocation_id: None,
+        recheck: None,
+        hook_name: "SessionStart".into(),
+        cwd: cwd.to_path_buf(),
+        session_id: session_id.to_owned(),
+        input: json!({"source": source}),
+        managed: false,
+        decision_only: false,
+        budget: Duration::from_secs(10),
+        non_interactive: true,
+    };
+    let batch = super::event_result(engine, request.clone()).await;
+    if engine
+        .0
+        .deliver_notification(&request, batch.clone())
+        .await
+        .is_err()
+    {
+        tracing::warn!("hook.notification_delivery_failed");
+    }
+    engine
+        .0
+        .hook_contexts
+        .record(session_id, "SessionStart", &batch.additional_contexts);
+    if source == "startup"
+        && let Some(initial) = batch
+            .results
+            .iter()
+            .find_map(|result| result.effects.initial_user_message.clone())
+    {
+        emit_initial_user_message(sessions, session_id, &initial).await;
+    }
+    if batch
+        .results
+        .iter()
+        .any(|result| result.effects.reload_skills == Some(true))
+        && engine.0.reload_extensions(cwd).await.is_err()
+    {
+        tracing::warn!("hook.reload_skills_failed");
+    }
+    if matches!(source, "startup" | "resume" | "fork")
+        && let Some(title) = batch
+            .results
+            .iter()
+            .find_map(|result| result.effects.session_title.clone())
+        && let Some(titles) = titles
+    {
+        let title = title.clone();
+        let session_id = context_management_contracts::SessionId::from(session_id.to_owned());
+        let outcome = titles
+            .call_async(move |titles, _| async move {
+                titles
+                    .api
+                    .save_custom_title(&session_id, &title, TitleSource::User, None)
+                    .await
+            })
+            .await;
+        if !matches!(outcome, Ok(Ok(()))) {
+            tracing::warn!("hook.session_title_save_failed");
+        }
+    }
     let paths: Vec<String> = batch
         .results
         .iter()
@@ -443,4 +483,35 @@ async fn emit_session_start(
     let mut wanted = engine.0.file_changed_static_paths(session_id, cwd);
     wanted.extend(paths);
     registry.sync(session_id, &wanted).await;
+}
+
+/// `initialUserMessage` is the first user turn, not an auxiliary system
+/// reminder. It only applies to new startup sessions in non-interactive/SDK
+/// flows; a later user prompt follows it naturally.
+async fn emit_initial_user_message(
+    sessions: Option<&cordis_plugin_sdk::ServiceRef<SessionService>>,
+    session_id: &str,
+    text: &str,
+) {
+    let Some(sessions) = sessions else {
+        return;
+    };
+    let mut body = ConversationMessage::new(vec![MessageBlock::Text {
+        text: text.to_owned(),
+    }]);
+    body.head.is_mute = false;
+    let message = Message::User(body);
+    let session_id = context_management_contracts::SessionId::from(session_id.to_owned());
+    if sessions
+        .call_async(move |sessions, _| async move {
+            sessions
+                .api
+                .append_message(&session_id, message, None)
+                .await
+        })
+        .await
+        .is_err()
+    {
+        tracing::warn!("hook.initial_user_message_append_failed");
+    }
 }

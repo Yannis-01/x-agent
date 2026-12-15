@@ -990,6 +990,10 @@ async fn worktree_hooks_override_git_create_and_remove() {
                         let removed = Arc::clone(&removed);
                         Box::pin(async move {
                             removed.lock().unwrap().push(req.hook_name);
+                            std::fs::remove_dir_all(std::path::PathBuf::from(
+                                req.input["worktree_path"].as_str().unwrap(),
+                            ))
+                            .unwrap();
                             Ok(HookBatchResult {
                                 outcome: HookOutcome::Success,
                                 results: vec![HookResult {

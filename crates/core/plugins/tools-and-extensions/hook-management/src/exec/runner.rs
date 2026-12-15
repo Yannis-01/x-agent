@@ -2,6 +2,7 @@ use crate::{
     codec,
     config::{Entry, ScopedStore, snapshot as registry},
     merge,
+    plugin::hook_context::HookContextQueue,
 };
 use configuration_and_feature_flags_contracts::{
     services::{
@@ -12,7 +13,8 @@ use configuration_and_feature_flags_contracts::{
 };
 use context_management_contracts::SessionId;
 use context_management_contracts::session::service::SessionMetaService;
-use cordis_plugin_sdk::{GenerationCancellation, ServiceRef};
+use cordis_plugin_sdk::{DispatchMode, EventRouting, GenerationCancellation, ServiceRef};
+use core_runtime_services::server_lifecycle::{ReloadRequested, ReloadScope, ReloadType};
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use hook_management_contracts::*;
 use std::{
@@ -38,6 +40,47 @@ struct SettingsWorkspace {
     published_sources: Vec<(ConfigSource, LayerHash)>,
 }
 type SettingsWorkspaces = HashMap<std::path::PathBuf, SettingsWorkspace>;
+
+/// Hook 请求停止时暂存的原因；等 Agent Runtime 的下一个 phase/lifecycle
+/// waterfall 消费，避免直接用用户 abort 语义打断当前 Run。
+#[derive(Clone)]
+pub(crate) struct PendingStop {
+    pub reason: String,
+}
+
+#[derive(Default)]
+pub(crate) struct PendingStops(Mutex<HashMap<String, PendingStop>>);
+
+impl PendingStops {
+    pub(crate) fn record(&self, session: &str, batch: &HookBatchResult) {
+        if !batch.stop_loop {
+            return;
+        }
+        let reason = batch
+            .results
+            .iter()
+            .find_map(|result| result.stop_reason.clone())
+            .or_else(|| {
+                batch
+                    .results
+                    .iter()
+                    .find_map(|result| result.reason.clone())
+            })
+            .unwrap_or_else(|| "Hook requested stop.".into());
+        self.0
+            .lock()
+            .unwrap()
+            .insert(session.to_owned(), PendingStop { reason });
+    }
+
+    pub(crate) fn take(&self, session: &str) -> Option<PendingStop> {
+        self.0.lock().unwrap().remove(session)
+    }
+
+    pub(crate) fn clear(&self, session: &str) {
+        self.0.lock().unwrap().remove(session);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsLoad {
@@ -105,6 +148,8 @@ pub struct HooksEngine {
     disabled: AtomicBool,
     sessions: Mutex<HashMap<String, watch::Sender<bool>>>,
     stop_continue: Mutex<HashMap<String, usize>>,
+    pub(crate) pending_stops: PendingStops,
+    pub(crate) hook_contexts: Arc<HookContextQueue>,
     artifacts: Mutex<HashMap<String, Arc<crate::lifecycle::context::ContextDirectory>>>,
     environments: Mutex<HashMap<String, Arc<tempfile::TempDir>>>,
     environment_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -142,6 +187,8 @@ impl HooksEngine {
             disabled: AtomicBool::new(false),
             sessions: Mutex::new(HashMap::new()),
             stop_continue: Mutex::new(HashMap::new()),
+            pending_stops: Default::default(),
+            hook_contexts: Arc::new(HookContextQueue::default()),
             artifacts: Mutex::new(HashMap::new()),
             environments: Mutex::new(HashMap::new()),
             environment_locks: Mutex::new(HashMap::new()),
@@ -213,6 +260,7 @@ impl HooksEngine {
         self.settings_workspaces.lock().await.clear();
         self.store.clear();
         self.stop_continue.lock().unwrap().clear();
+        self.hook_contexts.clear_all();
         for (_, sender) in self.sessions.lock().unwrap().drain() {
             let _ = sender.send(true);
         }
@@ -415,6 +463,40 @@ impl HooksEngine {
 
     pub(crate) fn session_cwd(&self, session: &str) -> Option<std::path::PathBuf> {
         self.store.session_cwd(session)
+    }
+
+    /// Claude sends `stop_hook_active=true` when this continuation was caused by
+    /// an earlier Stop hook block. The runner already tracks consecutive blocks.
+    pub(crate) fn stop_hook_active(&self, session: &str) -> bool {
+        self.stop_continue.lock().unwrap().contains_key(session)
+    }
+
+    /// SessionStart can install skills/commands on disk. Reload through the
+    /// owning extension plugins so slash-command synchronization and hook
+    /// definitions stay in one place.
+    pub(crate) async fn reload_extensions(&self, cwd: &std::path::Path) -> Result<(), HookError> {
+        let context = self.ctx.with_event_routing(EventRouting::Broadcast);
+        for target in [ReloadType::Skills, ReloadType::Commands] {
+            let request = ReloadRequested {
+                reload_id: format!("hook-session-start-{target:?}"),
+                scope: ReloadScope::All,
+                target,
+                directory: Some(cwd.to_path_buf()),
+                workspace: None,
+            };
+            let outputs = context
+                .events()
+                .dispatch::<ReloadRequested>(DispatchMode::Parallel, request)
+                .map_err(|error| HookError::Unavailable(error.to_string()))?
+                .collect()
+                .await
+                .map_err(|error| HookError::Unavailable(error.to_string()))?;
+            let failed: u64 = outputs.iter().map(|result| result.failed).sum();
+            if failed > 0 {
+                return Err(HookError::Unavailable("extension reload failed".into()));
+            }
+        }
+        Ok(())
     }
 
     /// The session environment a tool call contributes to its child processes:
@@ -1354,12 +1436,7 @@ impl HooksEngine {
         // order, so use FuturesUnordered and merge as each completed entry arrives.
         let mut jobs = jobs;
         while let Some(result) = jobs.next().await {
-            merge::collect(
-                &request.hook_name,
-                &request.input["tool_input"],
-                &mut batch,
-                result,
-            );
+            merge::collect(&request.hook_name, &mut batch, result);
         }
         merge::finish(&request.hook_name, &mut batch);
         self.available()?;
@@ -1417,6 +1494,11 @@ impl HooksEngine {
         Ok(batch)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/exec/runner.rs"]
+mod tests;
+
 #[derive(Clone)]
 pub struct HooksHandle(pub Arc<HooksEngine>);
 impl CodeAgentHooks for HooksHandle {
@@ -1475,6 +1557,7 @@ impl CodeAgentHooks for HooksHandle {
             let _ = sender.send(true);
         }
         self.0.stop_continue.lock().unwrap().remove(session_id);
+        self.0.pending_stops.clear(session_id);
         self.0.store.end_session(session_id);
         self.0.notifications.end_session(session_id);
         self.0
@@ -1522,10 +1605,17 @@ impl CodeAgentHooks for HooksHandle {
                     *event,
                     "PreToolUse"
                         | "PermissionRequest"
+                        | "UserPromptSubmit"
+                        | "PreCompact"
                         | "ConfigChange"
-                        | "SessionStart"
                         | "Stop"
                         | "SubagentStop"
+                        | "TeammateIdle"
+                        | "TaskCreated"
+                        | "TaskCompleted"
+                        | "Elicitation"
+                        | "ElicitationResult"
+                        | "WorktreeRemove"
                         | "WorktreeCreate"
                 ),
             })
