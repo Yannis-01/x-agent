@@ -15,15 +15,28 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use codeagent_plugin_session_management::codeagent::session::fork_origin::{
+    FORK_FLAG, FORK_SOURCE, FORK_TITLE, ForkOrigin, is_persistence_disabled,
+};
 use codeagent_plugin_session_management::codeagent::session::{Clock, Random, Session};
+use codeagent_plugin_session_management::codeagent::session_meta::projection::TITLE_PLUGIN_NAME;
+use codeagent_plugin_session_management::codeagent::session_meta::{
+    MetaEventPort, MetaStore, SessionMeta, SqliteMetaStore,
+};
+use codeagent_plugin_session_management::codeagent::session_meta_title::CUSTOM_TITLE;
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use codeagent_plugin_session_management::codeagent::transcript_jsonl::{
     JsonlStore, JsonlStoreConfig, SharedJsonlStore,
 };
+use context_management_contracts::BoxFuture;
+use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::session::{
     CreateSessionParams, ForkError, ForkMode, ForkOptions, ForkOutcome, MessageView, SessionApi,
 };
-use context_management_contracts::session::session_meta::{MetaValue, SessionMetaApi};
+use context_management_contracts::session::session_meta::{
+    MetaChangeDecision, MetaChangePayload, MetaCreatePayload, MetaResumePayload, MetaValue,
+    SessionMetaApi, SessionMetaUpdatedPayload, SetSessionMetaParams,
+};
 use context_management_contracts::session::{
     Message, MessageAnchor, MessageBlock, MessageId, MessageRange, SessionError,
 };
@@ -265,7 +278,7 @@ async fn clone_copies_the_whole_context_and_keeps_the_source_intact() {
     assert_eq!(outcome.copied_records, 2, "两条消息记录被复制");
     assert!(transcript_path(&outcome).exists(), "目标转录已落盘");
     assert!(
-        transcript_path(&outcome).ends_with(format!("{}.jsonl", outcome.session_id.as_str())),
+        transcript_path(&outcome).ends_with(format!("{}.v2.jsonl", outcome.session_id.as_str())),
         "clone 的目标文件是会话主转录"
     );
     assert_eq!(
@@ -283,15 +296,29 @@ async fn clone_copies_the_whole_context_and_keeps_the_source_intact() {
         .created_params(&outcome.session_id)
         .expect("session/created 已补发");
     assert_eq!(
-        created
-            .get("parentSessionId")
-            .and_then(serde_json::Value::as_str),
-        Some(source.as_str())
+        created.get(FORK_SOURCE),
+        Some(&serde_json::Value::String(source.as_str().to_owned()))
     );
     assert_eq!(
-        created.get("forkMode").and_then(serde_json::Value::as_str),
-        Some("clone")
+        created.get(FORK_FLAG),
+        Some(&serde_json::Value::Bool(true)),
+        "分叉的 created 带显式标记"
     );
+    assert_eq!(
+        ForkOrigin::from_create_params(&created),
+        Some(ForkOrigin::new(source.clone(), ForkMode::Clone, None)),
+        "订阅方按同一处键名解析出分叉来源"
+    );
+    assert!(
+        !created.contains_key(FORK_TITLE),
+        "没有自定义标题时不附带 title"
+    );
+    assert!(!is_persistence_disabled(&created), "落盘分叉不带不落盘标记");
+    // 普通创建不是分叉：源会话的 created 不带标记。
+    let plain = h
+        .created_params(&source)
+        .expect("源会话由 create_session 发布 created");
+    assert!(!plain.contains_key(FORK_FLAG));
     assert_eq!(
         h.created_count(&outcome.session_id),
         1,
@@ -319,12 +346,12 @@ async fn branch_reads_the_parent_baseline_then_its_own_records() {
         Some("branch".to_owned())
     );
 
-    // 头部：版本头之后紧跟一行指向源会话的基线指针。
+    // 头部：第一行就是指向源会话的基线指针，它同时声明文件格式版本。
     let text = std::fs::read_to_string(transcript_path(&outcome)).unwrap();
     let mut lines = text.lines();
-    assert!(lines.next().unwrap().contains("\"format\""));
     let pointer = lines.next().expect("branch pointer line");
     assert!(pointer.contains("\"type\":\"branch\""));
+    assert!(pointer.contains("\"format\":2"));
     assert!(pointer.contains("\"parentSessionId\":\"11111111-1111-4111-8111-111111111111\""));
     assert!(pointer.contains("\"parentRevision\":"));
 
@@ -416,7 +443,7 @@ async fn agent_fork_stores_the_transcript_under_the_session_subagents_directory(
     let expected = Path::new(&project_dir)
         .join(source.as_str())
         .join("subagents")
-        .join(format!("agent-{}.jsonl", outcome.session_id.as_str()));
+        .join(format!("agent-{}.v2.jsonl", outcome.session_id.as_str()));
     assert_eq!(
         transcript_path(&outcome),
         expected,
@@ -556,9 +583,9 @@ async fn compacted_source_forks_from_the_compact_boundary_and_keeps_the_summary(
         !compact_text.contains(&compacted_uuid),
         "压缩前的原始记录不复制"
     );
-    // 版本头之后的第一条记录就是压缩边界 op（init 由登记那一步追加在末尾）：
+    // 第一条记录就是压缩边界 op，它同时声明文件格式版本（init 由登记那一步追加在末尾）：
     // 边界与摘要内联在 `with` 里，读取侧按「文件以 compact op 开头」只追加还原。
-    let mut lines = compact_text.lines().skip(1);
+    let mut lines = compact_text.lines();
     let head = lines.next().unwrap_or_default();
     assert!(
         head.contains("\"subtype\":\"compact\"") && head.contains("compact-boundary-op1"),
@@ -594,6 +621,198 @@ async fn compacted_source_forks_from_the_compact_boundary_and_keeps_the_summary(
     assert!(
         full_history.contains(&compacted_uuid),
         "full=true 保留压缩前的原始记录"
+    );
+}
+
+/// 真实 session-meta 的事件端口：这里只关心事实与投影，hook 与通知不需要观察。
+struct SilentMetaEvents;
+
+impl MetaEventPort for SilentMetaEvents {
+    fn change_pre<'a>(&'a self, _payload: MetaChangePayload) -> BoxFuture<'a, MetaChangeDecision> {
+        Box::pin(async { MetaChangeDecision::Allow })
+    }
+
+    fn change_post<'a>(&'a self, _payload: MetaChangePayload) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn create<'a>(&'a self, _payload: MetaCreatePayload) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn resume<'a>(&'a self, _payload: MetaResumePayload) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn updated<'a>(&'a self, _payload: SessionMetaUpdatedPayload) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// 用真实的 `SessionMeta` 装配会话（转录是真实 JSONL 后端，投影是内存 SQLite）。分叉出来的会话
+/// 有没有保住来源会话的元数据，只有真实的 `MetadataChanged` 事实复制加继承才回答得了。
+/// 返回会话、session-meta 与会话插件事件出口的记录。
+fn real_meta_harness(root: &Path) -> (Session, Arc<SessionMeta>, Arc<Mutex<Vec<RecordedEvent>>>) {
+    let store = Arc::new(JsonlStore::with_test_write_settings(
+        JsonlStoreConfig::new(root),
+        Duration::ZERO,
+        100 * 1024 * 1024,
+    ));
+    let transcript = Transcript::new();
+    transcript
+        .register_store(Box::new(SharedJsonlStore::new(Arc::clone(&store))))
+        .expect("a fresh transcript accepts its first backend");
+    let pending = transcript.pending_inits();
+    let service = Arc::new(TranscriptService {
+        api: Box::new(transcript),
+    });
+    let projection: Arc<dyn MetaStore> = Arc::new(SqliteMetaStore::open_in_memory().unwrap());
+    let meta = Arc::new(SessionMeta::new(
+        Arc::clone(&service),
+        projection,
+        Arc::new(SilentMetaEvents),
+    ));
+    let sessions = Arc::new(SessionMetaService {
+        lifecycle: Box::new(meta.as_ref().clone()),
+        api: Box::new(meta.as_ref().clone()),
+    });
+    let events: Arc<Mutex<Vec<RecordedEvent>>> = Arc::default();
+    let session = Session::new(
+        service,
+        sessions,
+        Arc::new(RecordingEventSink {
+            events: Arc::clone(&events),
+            fail: Arc::new(AtomicBool::new(false)),
+        }),
+        test_config(root),
+        pending,
+    );
+    (session, meta, events)
+}
+
+/// 按 Cordis 装配里 session-meta 的订阅顺序，把会话插件刚发出的事件投递给 session-meta：
+/// 先 `state-restored`（重建投影），再 `created`（继承来源元数据、跑初值 hook）。
+async fn deliver_lifecycle_events(
+    meta: &SessionMeta,
+    events: &[RecordedEvent],
+    session_id: &SessionId,
+) {
+    for event in events {
+        match event {
+            RecordedEvent::StateRestored(payload) if &payload.session_id == session_id => {
+                meta.on_state_restored(session_id).await
+            }
+            RecordedEvent::Created(payload) if &payload.session_id == session_id => {
+                meta.on_session_created(session_id, payload.params.clone())
+                    .await
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_fork_keeps_the_source_metadata_written_before_the_compact_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::create_dir_all(root.join("work")).unwrap();
+    let (session, meta, events) = real_meta_harness(&root);
+    let source = session
+        .create_session(CreateSessionParams {
+            session_id: Some(SessionId::from("11111111-1111-4111-8111-111111111111")),
+            cwd: Some(root.join("work")),
+            ..CreateSessionParams::default()
+        })
+        .await
+        .unwrap()
+        .context
+        .session_id;
+    // 锁守卫不跨 await：先把出口里的事件取走再投递。
+    let created: Vec<RecordedEvent> = events.lock().unwrap().drain(..).collect();
+    deliver_lifecycle_events(&meta, &created, &source).await;
+    session
+        .append_message(&source, user_message("msg-1", "msg-1"), None)
+        .await
+        .unwrap();
+    session
+        .append_message(&source, user_message("msg-2", "msg-2"), None)
+        .await
+        .unwrap();
+    // 标题写在压缩之前：它的 `MetadataChanged` 事实落在后来的压缩边界之前。
+    meta.set(SetSessionMetaParams {
+        session_id: source.clone(),
+        plugin_name: TITLE_PLUGIN_NAME.to_owned(),
+        name: CUSTOM_TITLE.to_owned(),
+        value: MetaValue::String("压缩前的标题".to_owned()),
+        operation_id: None,
+        expected_revision: None,
+        expected_metadata_projection_revision: None,
+    })
+    .await
+    .unwrap();
+    let boundary = compact_boundary("compact-boundary-op1");
+    let mut summary = message(
+        "compact-summary-op1",
+        Message::User,
+        vec![MessageBlock::Text {
+            text: "摘要".to_owned(),
+        }],
+    );
+    summary.conversation_mut().unwrap().synthesized = true;
+    session
+        .replace_message(
+            &source,
+            MessageRange {
+                start: MessageId("msg-1".into()),
+                end: MessageId("msg-2".into()),
+            },
+            vec![boundary, summary],
+            None,
+        )
+        .await
+        .unwrap();
+    session
+        .append_message(&source, user_message("msg-3", "msg-3"), None)
+        .await
+        .unwrap();
+
+    let emitted_before = events.lock().unwrap().len();
+    let fork = session
+        .fork_session(&source, options(ForkMode::Clone))
+        .await
+        .unwrap();
+    // 前置：`full=false` 的拷贝只从压缩边界开始，标题的事实不在新会话的转录里——这正是要补的缺口。
+    let fork_text = std::fs::read_to_string(transcript_path(&fork)).unwrap();
+    assert!(
+        !fork_text.contains("压缩前的标题"),
+        "压缩前写入的元数据事实不进入 full=false 的拷贝"
+    );
+    let emitted: Vec<RecordedEvent> = events.lock().unwrap().drain(emitted_before..).collect();
+    deliver_lifecycle_events(&meta, &emitted, &fork.session_id).await;
+    let title = || MetaValue::String("压缩前的标题".to_owned());
+    assert_eq!(
+        meta.get(&fork.session_id, TITLE_PLUGIN_NAME, CUSTOM_TITLE)
+            .await
+            .unwrap(),
+        Some(title()),
+        "分叉出来的会话继承来源会话的标题"
+    );
+
+    // 继承值是新会话自己的事实：关闭重开后投影按代次重建，仍能从它的转录读回来。
+    session.close_session(&fork.session_id, None).await.unwrap();
+    let reopened_before = events.lock().unwrap().len();
+    session
+        .open_session(&fork.session_id, None, None)
+        .await
+        .unwrap();
+    let reopened: Vec<RecordedEvent> = events.lock().unwrap().drain(reopened_before..).collect();
+    deliver_lifecycle_events(&meta, &reopened, &fork.session_id).await;
+    assert_eq!(
+        meta.get(&fork.session_id, TITLE_PLUGIN_NAME, CUSTOM_TITLE)
+            .await
+            .unwrap(),
+        Some(title()),
+        "继承的元数据在重开后由新会话自己的转录重建"
     );
 }
 
@@ -758,6 +977,13 @@ async fn custom_title_is_registered_for_the_forked_session() {
         .await
         .unwrap();
     assert_eq!(title, Some(MetaValue::from("分叉出来的会话")));
+    // 自定义标题同时进入 `created` 的参数：标题插件与公共 `session.created` 投影按创建请求的
+    // `title` 处理，与普通创建同一条路径。
+    let created = h.created_params(&child).expect("session/created 已补发");
+    assert_eq!(
+        created.get(FORK_TITLE),
+        Some(&serde_json::Value::String("分叉出来的会话".to_owned()))
+    );
 }
 
 #[tokio::test]
@@ -783,13 +1009,24 @@ async fn an_in_memory_fork_writes_no_transcript_and_copies_the_source_view() {
     assert_eq!(outcome.parent_session_id, source);
     assert_eq!(outcome.copied_records, 2, "内存形态复制两条消息");
     assert!(outcome.path.is_none(), "不落盘分叉没有转录路径");
+    // 不落盘形态同样是对订阅方的一次新建：`created` 带显式分叉标记，并声明新会话不落盘
+    //（没有转录，也就没有元数据事实）。
+    let created = h
+        .created_params(&outcome.session_id)
+        .expect("session/created 已补发");
+    assert_eq!(created.get(FORK_FLAG), Some(&serde_json::Value::Bool(true)));
+    assert_eq!(
+        created.get(FORK_SOURCE),
+        Some(&serde_json::Value::String(source.as_str().to_owned()))
+    );
+    assert!(is_persistence_disabled(&created));
     // 目标会话既没有主转录，也没有自己的数据目录。
     let project_dir =
         test_config(&h.root).session_project_dir(&h.session.get_cwd(&source).unwrap());
     let project_dir = Path::new(&project_dir);
     assert!(
         !project_dir
-            .join(format!("{}.jsonl", outcome.session_id.as_str()))
+            .join(format!("{}.v2.jsonl", outcome.session_id.as_str()))
             .exists()
     );
     assert!(!project_dir.join(outcome.session_id.as_str()).exists());

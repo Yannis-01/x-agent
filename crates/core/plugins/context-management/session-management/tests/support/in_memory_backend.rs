@@ -623,9 +623,7 @@ fn select_records(transcript: &SessionTranscript, params: &ReadParams) -> Vec<En
         post_compact_only: params.opts.post_compact_only,
         keep_pre_compact: params.opts.keep_pre_compact,
     };
-    let replayed = replay(&records_of(transcript), &options)
-        .map(|replayed| replayed.records)
-        .unwrap_or_default();
+    let replayed = replay(&records_of(transcript), &options).records;
     let mut records: Vec<EntryRecord> = replayed
         .into_iter()
         .filter(|record| (from..=to).contains(&record.revision))
@@ -817,14 +815,10 @@ fn summarize(session_id: &SessionId, transcript: &SessionTranscript) -> Transcri
         .sum();
     // 当前视图（v2 重放结果）；`file_size` 仍按全文件计。
     let live: Vec<EntryValue> = replay(&records_of(transcript), &ReplayOptions::default())
-        .map(|replayed| {
-            replayed
-                .records
-                .into_iter()
-                .map(|record| record.entry)
-                .collect()
-        })
-        .unwrap_or_default();
+        .records
+        .into_iter()
+        .map(|record| record.entry)
+        .collect();
     let message_count = live
         .iter()
         .filter(|entry| {

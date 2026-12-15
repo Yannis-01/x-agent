@@ -336,6 +336,22 @@ pub fn build_persisted_output(filepath: &str, original_chars: usize, preview: &P
     block
 }
 
+/// 生成不带预览的 `<persisted-output>` 引用块：只有原始大小与路径。
+///
+/// 超限恢复后紧接着就要压缩，预览没有意义，只会占上下文。
+pub fn build_persisted_reference(filepath: &str, original_chars: usize) -> String {
+    format!(
+        "{PERSISTED_OUTPUT_PREFIX}\nOutput too large ({original_chars} characters). Full output saved to: {filepath}\n</persisted-output>"
+    )
+}
+
+/// 生成图片的 `<persisted-output>` 引用块：媒体类型、字节数与路径。
+pub fn build_persisted_image_reference(mime_type: &str, bytes: usize, filepath: &str) -> String {
+    format!(
+        "{PERSISTED_OUTPUT_PREFIX}\nImage ({mime_type}, {bytes} bytes). Full image saved to: {filepath}\n</persisted-output>"
+    )
+}
+
 /// `context-persist` 的业务实例。
 #[derive(Clone)]
 pub struct ContextPersist {

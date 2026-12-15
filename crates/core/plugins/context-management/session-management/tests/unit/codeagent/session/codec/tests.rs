@@ -1,27 +1,34 @@
 use super::*;
+use crate::codeagent::transcript::{entry_value, with_entry_envelope};
 use crate::support;
 use context_management_contracts::ToolCallId;
 use context_management_contracts::session::MessageExt;
+use context_management_contracts::session::PartKind;
 use context_management_contracts::session::{AttachmentMessageExt, ConversationMessageExt};
 use context_management_contracts::transcript::transcript::OperationKind;
 
-/// 把写入形态摊平成盘上条目：与写入路径一致地序列化，剥离顶层 null，并补上转录层写入的
-/// `uuid` 与 `sessionId`。
+/// 与写入路径一致地把消息条目摊平成盘上条形：消息协议编码 + 会话归属信封 + 后端补的 `uuid`。
+fn disk_entry_of(message: &Message) -> EntryValue {
+    let mut entry = entry_value(EntryInput::TranscriptMessage(Box::new(message_entry(
+        message,
+        Path::new("/w"),
+    ))));
+    let fields = entry.as_object_mut().expect("entry is an object");
+    fields
+        .entry("uuid".to_owned())
+        .or_insert_with(|| Value::String("generated".into()));
+    with_entry_envelope(&SessionId::from("s"), entry)
+}
+
+/// 非消息条目（init 等）的落盘形态：契约序列化后剥掉顶层 null，再补会话归属。
 fn disk_entry<T: serde::Serialize>(input: &T) -> EntryValue {
-    let mut entry = serde_json::to_value(input).expect("entry input serializes");
-    let Some(fields) = entry.as_object_mut() else {
-        panic!("entry is an object");
-    };
+    let entry = serde_json::to_value(input).expect("entry input serializes");
+    let mut fields = entry.as_object().cloned().expect("entry is an object");
     fields.retain(|_, value| !value.is_null());
     fields
         .entry("uuid".to_owned())
         .or_insert_with(|| Value::String("generated".into()));
-    fields.insert("sessionId".to_owned(), Value::String("s".into()));
-    entry
-}
-
-fn disk_entry_of(message: &Message) -> EntryValue {
-    disk_entry(&message_entry(message, Path::new("/w")))
+    with_entry_envelope(&SessionId::from("s"), Value::Object(fields))
 }
 
 /// 转录层写入 init 条目时补上的类别标签（见 `transcript::tagged_kind`）。
@@ -40,7 +47,10 @@ fn projected_message(entry: &EntryValue) -> Message {
 }
 
 fn message_json(message: &Message) -> Value {
-    serde_json::to_value(message_entry(message, Path::new("/w"))).expect("message entry serializes")
+    entry_value(EntryInput::TranscriptMessage(Box::new(message_entry(
+        message,
+        Path::new("/w"),
+    ))))
 }
 
 #[test]
@@ -72,6 +82,7 @@ fn assistant_metadata_round_trips_through_the_message_envelope() {
 
     let json = message_json(&message);
     assert_eq!(json["message"]["metadata"]["isCompactSummary"], true);
+    assert!(json.get("isCompactSummary").is_none(), "{json}");
 
     let back = projected_message(&disk_entry_of(&message));
     assert_eq!(
@@ -81,7 +92,7 @@ fn assistant_metadata_round_trips_through_the_message_envelope() {
 }
 
 #[test]
-fn tool_message_uses_user_envelope_and_restores_as_tool() {
+fn tool_message_is_stored_as_a_user_entry_with_a_tool_result() {
     let tool = Message::Tool(ConversationMessage::new(vec![MessageBlock::ToolResult {
         tool_use_id: ToolCallId::new("t"),
         content: serde_json::json!({"ok": true}),
@@ -89,8 +100,8 @@ fn tool_message_uses_user_envelope_and_restores_as_tool() {
     }]));
 
     let json = message_json(&tool);
-    assert_eq!(json["type"], "user");
-    assert_eq!(json["message"]["role"], "user");
+    assert_eq!(json["type"], "user", "{json}");
+    assert_eq!(json["message"]["role"], "user", "{json}");
     assert_eq!(
         json["message"]["content"],
         serde_json::json!([
@@ -142,7 +153,8 @@ fn attachment_is_stored_as_metadata_once() {
     assert_eq!(json["type"], "attachment");
     assert_eq!(json["message"]["type"], "steer");
     assert_eq!(json["message"]["content"], content);
-    assert!(json.get("content").is_none());
+    assert!(json.get("subtype").is_none(), "{json}");
+    assert!(json.get("content").is_none(), "{json}");
 
     let back = projected_message(&disk_entry_of(&attachment));
     let body = match back.provider() {
@@ -296,54 +308,16 @@ fn entry_without_optional_fields_projects_its_content() {
         "type": "user",
         "uuid": "u1",
         "timestamp": "t",
-        "message": {"content": [{"part_type": "text", "text": "hi"}]},
+        "message": {"id": "msg-1", "role": "user", "content": "hi"},
     });
     let message = projected_message(&entry);
     assert!(matches!(message, Message::User(_)));
-    assert_eq!(message.head().id, MessageId(String::new()));
+    assert_eq!(message.head().id, MessageId("msg-1".into()));
     assert_eq!(message.head().uuid, "u1");
     let [MessageBlock::Text { text }] = message.blocks() else {
         panic!("one text block expected: {:?}", message.blocks());
     };
     assert_eq!(text, "hi");
-}
-
-#[test]
-fn plain_string_content_is_read_as_one_text_block() {
-    let entry = serde_json::json!({
-        "type": "assistant",
-        "uuid": "u2",
-        "timestamp": "t",
-        "message": {"content": "done"},
-    });
-    let message = projected_message(&entry);
-    let [MessageBlock::Text { text }] = message.blocks() else {
-        panic!("one text block expected: {:?}", message.blocks());
-    };
-    assert_eq!(text, "done");
-}
-
-#[test]
-fn unreadable_parts_are_skipped_on_read() {
-    let entry = serde_json::json!({
-        "type": "user",
-        "uuid": "u3",
-        "timestamp": "t",
-        "message": {
-            "id": "msg-8",
-            "content": [
-                {"part_type": "text", "text": "keep"},
-                {"part_type": "legacy", "text": "drop"},
-                {"part_type": "tool_use", "name": "Bash"}
-            ],
-        },
-    });
-    let message = projected_message(&entry);
-    assert_eq!(message.head().id, MessageId("msg-8".into()));
-    let [MessageBlock::Text { text }] = message.blocks() else {
-        panic!("only the readable part is kept: {:?}", message.blocks());
-    };
-    assert_eq!(text, "keep");
 }
 
 #[test]
@@ -369,7 +343,7 @@ fn extension_metadata_returns_to_the_message_head() {
         "uuid": "u4",
         "timestamp": "t",
         "cwd": "/w",
-        "message": {"id": "msg-5", "content": []},
+        "message": {"id": "msg-5", "role": "user", "content": []},
         "agentInterrupted": "user",
     });
     let message = projected_message(&entry);
@@ -437,7 +411,7 @@ fn entry_pins_top_level_keys_and_every_part_encoding() {
 }
 
 #[test]
-fn user_text_entry_omits_absent_optional_fields() {
+fn user_message_body_carries_only_protocol_fields() {
     let message = support::user_message("msg-2", "hi");
 
     let entry = message_json(&message);
@@ -479,6 +453,67 @@ fn render_message_pins_the_export_text_format() {
     );
 }
 
+/// 助手消息记录产出它的提供方与模型：两个标识单独成字段，其余扩展属性收进 `metadata`，
+/// 都不再平铺在条目顶层；读回时一并回到消息头元数据。
+#[test]
+fn assistant_message_records_its_model_and_extra_metadata() {
+    let mut message = support::sample_message();
+    {
+        let Message::Assistant(body) = &mut message else {
+            panic!("sample message is an assistant message");
+        };
+        body.head
+            .meta
+            .insert("providerId".into(), Value::String("zhipu".into()));
+        body.head
+            .meta
+            .insert("modelId".into(), Value::String("glm-5".into()));
+        body.head
+            .meta
+            .insert("gitBranch".into(), Value::String("main".into()));
+    }
+
+    let json = message_json(&message);
+    assert_eq!(json["message"]["providerId"], "zhipu", "{json}");
+    assert_eq!(json["message"]["modelId"], "glm-5", "{json}");
+    assert_eq!(json["message"]["metadata"]["gitBranch"], "main", "{json}");
+    assert!(json.get("providerId").is_none(), "{json}");
+    assert!(json.get("modelId").is_none(), "{json}");
+    assert!(json.get("gitBranch").is_none(), "{json}");
+
+    let back = projected_message(&disk_entry_of(&message));
+    let meta = &back.head().meta;
+    assert_eq!(meta.get("providerId"), Some(&Value::String("zhipu".into())));
+    assert_eq!(meta.get("modelId"), Some(&Value::String("glm-5".into())));
+    assert_eq!(meta.get("gitBranch"), Some(&Value::String("main".into())));
+}
+
+/// `isUserPrompt` 由产生方写在消息头元数据里，随条目顶层落盘；编码不从内容推断。
+#[test]
+fn user_prompt_flag_comes_from_the_message_metadata() {
+    let mut prompt = support::user_message("msg-1", "你好");
+    prompt
+        .conversation_mut()
+        .unwrap()
+        .head
+        .meta
+        .insert("isUserPrompt".into(), Value::Bool(true));
+    let json = message_json(&prompt);
+    assert_eq!(json["isUserPrompt"], true, "{json}");
+
+    // 没有标记的消息（合成通知、命令、hook 注入）不写该字段，编码器不猜。
+    let plain = support::user_message("msg-2", "轮间通知");
+    let json = message_json(&plain);
+    assert!(json.get("isUserPrompt").is_none(), "{json}");
+
+    // 读回时收回消息头元数据，再次写出的形态不变。
+    let back = projected_message(&disk_entry_of(&prompt));
+    assert_eq!(
+        back.head().meta.get("isUserPrompt"),
+        Some(&Value::Bool(true))
+    );
+}
+
 #[test]
 fn placeholder_titles_degrade_in_the_fallback_chain() {
     assert!(is_placeholder_title("TUI session: foo"));
@@ -487,33 +522,6 @@ fn placeholder_titles_degrade_in_the_fallback_chain() {
 }
 
 /// 升级前写出的内容块以 `type` 判别：读侧按同样的字段解析，读不出的块（例如旧的附件块）跳过。
-#[test]
-fn content_blocks_written_before_this_change_are_read() {
-    let entry = serde_json::json!({
-        "type": "user",
-        "message": {
-            "id": "msg-1",
-            "content": [
-                {"type": "text", "text": "a"},
-                {"type": "tool_use", "id": "call-1", "name": "Read", "input": {"path": "x"}},
-                {"type": "attachment", "attachment": {"type": "steer"}}
-            ],
-        },
-    });
-    let message = projected_message(&entry);
-    assert_eq!(message.head().id, MessageId("msg-1".into()));
-    let [text, tool_use] = message.blocks() else {
-        panic!(
-            "the readable legacy blocks are kept: {:?}",
-            message.blocks()
-        );
-    };
-    assert!(matches!(text, MessageBlock::Text { text } if text == "a"));
-    assert!(
-        matches!(tool_use, MessageBlock::ToolUse { id, name, .. } if id.as_str() == "call-1" && name == "Read"),
-        "{tool_use:?}"
-    );
-}
 
 /// 升级前写出的 init 记录：`isMeta` 为真、会话上下文在 `message` 里，读作 init 记录；
 /// 新格式的 init 记录不算旧写法。

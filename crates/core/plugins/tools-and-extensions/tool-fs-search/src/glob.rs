@@ -18,6 +18,11 @@ use tool_execution_contracts::*;
 
 pub const GLOB_TOOL_NAME: &str = "Glob";
 pub const GLOB_RESULT_LIMIT: usize = 100;
+pub const GLOB_DESCRIPTION: &str = "Fast file-pattern matcher that works with any codebase size.\n\
+    - Supports glob expressions such as \"**/*.js\" or \"src/**/*.ts\"\n\
+    - Up to 100 matched paths are returned, oldest modified first, with an explicit truncation flag\n\
+    - Use this tool when files need to be located by name pattern\n\
+    - The optional path narrows the search; it defaults to the trusted working directory";
 /// Immutable trusted assembly. Deny globs remain anchored to `cwd` when model
 /// path/pattern selects a different base. Heavy-directory globs apply anywhere
 /// in the queried tree. Positive patterns cannot override these exclusions.
@@ -208,7 +213,7 @@ pub(crate) fn definition(
 ) -> Result<ToolDefinition, ToolRuntimeError> {
     Ok(ToolDefinition::new(
         ToolName::new(GLOB_TOOL_NAME)?,
-        "Find files by a glob pattern, returning up to 100 oldest modified paths and an explicit truncation flag. path defaults to the trusted working directory.",
+        GLOB_DESCRIPTION,
         json!({"type":"object","properties":{"pattern":{"type":"string","minLength":1},"path":{"type":"string","minLength":1}},"required":["pattern"],"additionalProperties":false}),
         vec![], Some(Arc::new(|_| Ok(ToolExecutionMode::Parallel))),
         Arc::new(move |execution| {

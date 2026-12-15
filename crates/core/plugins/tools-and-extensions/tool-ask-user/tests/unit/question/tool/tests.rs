@@ -244,10 +244,7 @@ fn definition_matches_the_design_wording() {
     let tool = tool();
     let definition = tool.definition().unwrap();
     assert_eq!(definition.name.as_str(), "AskUserQuestion");
-    assert_eq!(
-        definition.description,
-        "Ask the user a concise question when you need confirmation, a choice, or missing information before proceeding."
-    );
+    assert_eq!(definition.description, crate::ASK_USER_QUESTION_DESCRIPTION);
     assert_eq!(
         crate::ASK_USER_QUESTION_SEARCH_HINT,
         "prompt the user with a multiple-choice question"

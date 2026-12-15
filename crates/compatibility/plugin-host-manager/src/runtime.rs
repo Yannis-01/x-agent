@@ -891,7 +891,14 @@ impl SidecarBridge {
             scope,
         };
         self.shared
-            .send_notification(METHOD_SIGNAL_ABORT, &params)
+            .send_notification(
+                METHOD_SIGNAL_ABORT,
+                &AbortRequest {
+                    call_id: call_id.to_owned(),
+                    request_id,
+                    scope,
+                },
+            )
             .await
     }
 

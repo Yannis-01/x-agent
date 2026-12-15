@@ -16,7 +16,19 @@ use tool_execution_contracts::*;
 
 pub const LSP_TOOL_NAME: &str = "LSP";
 pub const LSP_SEARCH_HINT: &str = "code symbols definition references";
-pub const LSP_DESCRIPTION: &str = "Interact with Language Server Protocol (LSP) servers to get code intelligence features. Supported operations: goToDefinition, findReferences, hover, documentSymbol, workspaceSymbol, goToImplementation, prepareCallHierarchy, incomingCalls, outgoingCalls. Every operation takes filePath, line and character; line and character are 1-based, as editors show them. workspaceSymbol searches the whole workspace instead of one position. An unavailable language server yields guidance text rather than an error.";
+pub const LSP_DESCRIPTION: &str = "Communicate with Language Server Protocol (LSP) servers to acquire code intelligence.\n\n\
+    Supported operations:\n\
+    - goToDefinition: where a symbol is defined\n\
+    - findReferences: all references to a symbol\n\
+    - hover: documentation and type information for a symbol\n\
+    - documentSymbol: all symbols (functions, classes, variables) in a document\n\
+    - workspaceSymbol: symbols across the whole workspace\n\
+    - goToImplementation: implementations of an interface or abstract method\n\
+    - prepareCallHierarchy: a call hierarchy item at a position\n\
+    - incomingCalls: all callers of the function at a position\n\
+    - outgoingCalls: the functions and methods called by the function at a position\n\n\
+    Position-based operations take filePath, line and character. Line and character are 1-based, as editors show them; workspaceSymbol takes query instead of a position.\n\n\
+    Note: an LSP server must be configured for the file type. When no server is available, the result carries guidance text rather than a failure.";
 /// Files above this size are refused: analysing them would occupy the language
 /// server for a long time and produce very large results.
 pub const LSP_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;

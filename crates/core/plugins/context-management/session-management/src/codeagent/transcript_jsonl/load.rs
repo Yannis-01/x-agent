@@ -42,7 +42,8 @@ use tokio::sync::OnceCell;
 use tokio::task::spawn_blocking;
 
 use super::format::{
-    BranchHead, FORMAT_VERSION, RecordKind, branch_head, parse_record, record_kind, split_lines,
+    BranchHead, FORMAT_VERSION, RecordKind, branch_head, format_version, parse_record, record_kind,
+    split_lines,
 };
 
 const LOG_TARGET: &str = "codeagent_transcript_jsonl";
@@ -65,13 +66,13 @@ const FIRST_LINE: usize = 1;
 /// 一次加载的结果：按修订序排列的记录。
 #[derive(Debug)]
 pub struct LoadedTranscript {
-    /// 已解析记录；每条的 `revision` 优先取行内持久化值。版本头固定标为修订 0，不占号。
+    /// 已解析记录；每条的 `revision` 优先取行内持久化值。分支指针不占号。
     pub records: Vec<EntryRecord>,
     /// 分支基线指针：文件头部声明了父会话时给出（branch 形态 fork 的产物）。
     pub(crate) branch: Option<BranchHead>,
     /// 读取失败（区别于文件确实不存在/为空）；失败结果不得用于初始化写入修订与父链。
     pub(crate) read_failed: bool,
-    /// 版本头声明的格式版本；文件为空或没有版本头时为 `None`。
+    /// 文件第一条条目声明的格式版本；文件为空或第一条条目没有该字段时为 `None`。
     pub(crate) format: Option<u64>,
 }
 
@@ -80,15 +81,17 @@ impl LoadedTranscript {
     pub fn revision(&self) -> Revision {
         self.records
             .iter()
-            .filter(|record| {
-                !matches!(
-                    record_kind(&record.entry),
-                    Some(RecordKind::Format | RecordKind::Branch)
-                )
-            })
+            .filter(|record| record_kind(&record.entry) != Some(RecordKind::Branch))
             .map(|record| record.revision)
             .max()
-            .map_or(0, |revision| revision.saturating_add(1))
+            .map_or_else(
+                || {
+                    self.branch
+                        .as_ref()
+                        .map_or(0, |branch| branch.local_revision_base)
+                },
+                |revision| revision.saturating_add(1),
+            )
     }
 
     /// 分支基线边界：文件头部指向父会话时给出，`None` 表示自包含转录。
@@ -326,12 +329,13 @@ fn log_stat_failure(path: &Path, error: &io::Error) {
     }
 }
 
-/// Read an exact prefix without allowing the normal loader to skip damaged
-/// lines or renumber records. The trailing suffix is not part of this read.
-pub(super) fn load_confirmed_prefix(
+/// Read physical records up to an exclusive revision. A branch pointer
+/// contributes no records and makes the local revision range start at its cut.
+pub(super) fn load_exact_prefix(
     path: &Path,
-    confirmed: &ConfirmedRead,
-) -> Option<Vec<EntryRecord>> {
+    end: Revision,
+    confirmed: Option<&ConfirmedRead>,
+) -> Option<(Vec<EntryRecord>, Option<BranchHead>)> {
     let mut reader = BufReader::new(File::open(path).ok()?);
     let mut line = Vec::new();
     let mut read_record = || {
@@ -341,27 +345,28 @@ pub(super) fn load_confirmed_prefix(
         parse_record(bytes, Revision::MAX)
     };
 
-    let mut header = read_record()?;
-    if record_kind(&header.entry) != Some(RecordKind::Format)
-        || header
-            .entry
-            .get("version")
-            .and_then(serde_json::Value::as_u64)
-            != Some(FORMAT_VERSION)
-    {
+    let first = read_record()?;
+    if format_version(&first.entry) != Some(FORMAT_VERSION) {
         return None;
     }
-    header.revision = 0;
-    let mut prefix = vec![header];
-    for expected in 0..=confirmed.revision {
-        let mut record = read_record()?;
-        if matches!(
-            record_kind(&record.entry),
-            Some(RecordKind::Branch | RecordKind::Format)
-        ) {
+    let branch = if record_kind(&first.entry) == Some(RecordKind::Branch) {
+        Some(branch_head(&first.entry)?)
+    } else {
+        None
+    };
+    let start = branch.as_ref().map_or(0, |head| head.local_revision_base);
+    if confirmed.is_some() && start >= end {
+        return None;
+    }
+    let mut first = branch.is_none().then_some(first);
+    let mut prefix = Vec::new();
+    for expected in start..end {
+        let mut record = first.take().or_else(&mut read_record)?;
+        if record_kind(&record.entry) == Some(RecordKind::Branch) {
             return None;
         }
-        if expected == confirmed.revision
+        if let Some(confirmed) = confirmed
+            && expected == confirmed.revision
             && (record.revision != expected
                 || record.operation_id.as_deref() != Some(&confirmed.operation_id))
         {
@@ -375,7 +380,7 @@ pub(super) fn load_confirmed_prefix(
         }
         prefix.push(record);
     }
-    Some(prefix)
+    Some((prefix, branch))
 }
 
 /// 阻塞线程上的完整加载：按大小选择整读或分块流式路径；永不失败。
@@ -403,8 +408,10 @@ fn load_from_disk(path: &Path) -> Arc<LoadedTranscript> {
     } else {
         read_whole_checked(path)
     };
-    let mut records = records;
-    let format = mark_version_header(&mut records);
+    // 格式版本写在文件第一条条目上（普通会话是 init 条目，分支会话是基线指针）。
+    let format = records
+        .first()
+        .and_then(|record| format_version(&record.entry));
     let branch = records.iter().find_map(|record| branch_head(&record.entry));
     Arc::new(LoadedTranscript {
         records,
@@ -412,41 +419,6 @@ fn load_from_disk(path: &Path) -> Arc<LoadedTranscript> {
         read_failed,
         format,
     })
-}
-
-/// 把首行的版本头标成修订 0，并把它之后的修订号整体前移一位。
-///
-/// 版本头（`{"type":"format","version":2}`）只在盘上标记格式，不占修订号：读侧记录因此与
-/// 「内容条目从 0 计修订」的语义一致。返回头里的 `version`；首行不是版本头时返回 `None`
-/// （空文件或没有版本头的旧文件）。
-fn mark_version_header(records: &mut [EntryRecord]) -> Option<u64> {
-    let is_header = records.first().is_some_and(|record| {
-        record.entry.get("type").and_then(serde_json::Value::as_str)
-            == Some(super::format::TYPE_FORMAT)
-    });
-    if !is_header {
-        return None;
-    }
-    let version = records[0]
-        .entry
-        .get("version")
-        .and_then(serde_json::Value::as_u64);
-    records[0].revision = 0;
-    // 有行内修订号的条目（本后端自己写的）已经是「版本头不占号」的口径；只有按物理位置
-    // 兜底编号的条目（手写夹具）才需要整体前移一位。
-    // 分支基线指针同样不占修订号：它只声明基线来源，读侧在拼接基线时剔除。
-    let mut content_index: Revision = 0;
-    for record in records.iter_mut().skip(1) {
-        if record_kind(&record.entry) == Some(RecordKind::Branch) {
-            record.revision = 0;
-            continue;
-        }
-        if record.entry.get(super::format::INTERNAL_REVISION).is_none() {
-            record.revision = content_index;
-        }
-        content_index = content_index.saturating_add(1);
-    }
-    Some(version.unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -557,7 +529,14 @@ fn parse_complete_lines(
 /// 解析一行并以"当前记录数"为 revision 追加；空行 / 损坏行 / 类别未知的行跳过并记 debug
 /// （含行号与字节数，不含行内容）。
 fn parse_line(records: &mut Vec<EntryRecord>, path: &Path, line: &[u8], line_no: usize) {
-    match parse_record(line, records.len() as Revision) {
+    let fallback = records
+        .first()
+        .and_then(|record| branch_head(&record.entry))
+        .map_or(records.len() as Revision, |head| {
+            head.local_revision_base
+                .saturating_add((records.len() - 1) as Revision)
+        });
+    match parse_record(line, fallback) {
         Some(record) => records.push(record),
         None => tracing::debug!(
             target: LOG_TARGET,

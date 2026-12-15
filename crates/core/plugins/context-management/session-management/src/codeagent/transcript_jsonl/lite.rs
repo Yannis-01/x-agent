@@ -61,13 +61,10 @@ const FIRST_PROMPT: &str = "firstPrompt";
 /// `message.content` 字段。
 const CONTENT: &str = "content";
 /// 内容块的判别字段，以及文本块的取值与其 `text` 字段。
-const PART_TYPE: &str = "part_type";
 const TEXT_BLOCK: &str = "text";
 const TEXT: &str = "text";
 /// 用户消息的磁盘 `type`。
 const USER: &str = "user";
-/// 会话文件的扩展名。
-const JSONL: &str = "jsonl";
 /// 子代理转录文件的文件名前缀。
 const AGENT_PREFIX: &str = "agent-";
 
@@ -160,10 +157,9 @@ fn scan_project_dir(
 
 /// 会话文件的主干：扩展名恰为 `jsonl` 且主干是合法 UTF-8 时返回它（应当是会话 ID）。
 fn session_stem(path: &Path) -> Option<&str> {
-    if path.extension()?.to_str()? != JSONL {
-        return None;
-    }
-    path.file_stem()?.to_str()
+    let name = path.file_name()?.to_str()?;
+    // 文件名带落盘格式版本：`{session_id}.v2.jsonl`。
+    name.strip_suffix(super::layout::TRANSCRIPT_SUFFIX)
 }
 
 /// 扫描 `projects/*/{父会话}/subagents/agent-{子会话}.jsonl`，返回子代理会话的摘要。
@@ -384,7 +380,7 @@ fn message_count(entry: &EntryValue) -> u64 {
             .and_then(|op| op.get("with"))
             .and_then(Value::as_array)
             .map_or(0, |with| with.len() as u64),
-        Some(RecordKind::Format | RecordKind::Branch | RecordKind::Metadata) | None => 0,
+        Some(RecordKind::Branch | RecordKind::Metadata) | None => 0,
     }
 }
 
@@ -421,13 +417,7 @@ fn user_prompt_text(entry: &EntryValue) -> Option<&str> {
         Value::String(text) => Some(text.as_str()),
         Value::Array(blocks) => blocks
             .iter()
-            .find(|block| {
-                block
-                    .get(PART_TYPE)
-                    .or_else(|| block.get(TYPE))
-                    .and_then(Value::as_str)
-                    == Some(TEXT_BLOCK)
-            })
+            .find(|block| block.get(TYPE).and_then(Value::as_str) == Some(TEXT_BLOCK))
             .and_then(|block| block.get(TEXT))
             .and_then(Value::as_str),
         _ => None,

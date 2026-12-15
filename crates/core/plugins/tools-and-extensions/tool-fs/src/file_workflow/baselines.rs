@@ -80,6 +80,17 @@ impl FileAccess {
         Some((session.to_owned(), target.key().as_path().to_path_buf()))
     }
 
+    /// Whether this session still holds an observation of `target`. A call that
+    /// keeps no observations (no bound session) is exempt from the check.
+    pub(crate) fn retained(&self, control: &FileControl, target: &FsTarget) -> bool {
+        let Some(key) = Self::key(control, target) else {
+            return true;
+        };
+        let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        history.expire(Instant::now());
+        history.files.contains_key(&key)
+    }
+
     pub(crate) fn observe(
         &self,
         control: &FileControl,

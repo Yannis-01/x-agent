@@ -111,3 +111,12 @@ fn artifacts_are_boundaries_and_summaries() {
     assert!(!is_artifact(&user("u1")));
     assert!(!is_artifact(&assistant("a1")));
 }
+
+/// UT for 裁剪预算：窗口的两成，至少 5 万 token；窗口未知或为零时只取下限。
+#[test]
+fn trim_budget_is_a_fifth_of_the_window_but_at_least_fifty_thousand() {
+    assert_eq!(trim_budget(Some(1_000_000_u32)), 200_000_u64);
+    assert_eq!(trim_budget(Some(200_000_u32)), MIN_TRIM_TOKENS);
+    assert_eq!(trim_budget(Some(0_u32)), MIN_TRIM_TOKENS);
+    assert_eq!(trim_budget(None), MIN_TRIM_TOKENS);
+}

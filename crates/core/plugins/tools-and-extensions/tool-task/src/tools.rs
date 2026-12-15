@@ -22,11 +22,20 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// 模型单次可见的输出上限；超出取尾部。
 const OUTPUT_LIMIT_BYTES: usize = 32 * 1024;
 
-const TASK_OUTPUT_DESCRIPTION: &str = "Read the output of a background task. Blocks by default \
-until the task reaches a terminal state or the timeout elapses; pass block=false for a \
-non-blocking read. timeout is in milliseconds and is capped at 600000.";
-const TASK_STOP_DESCRIPTION: &str = "Stop a background task. Stopping an already terminal task \
-is a no-op.";
+const TASK_OUTPUT_DESCRIPTION: &str = "DEPRECATED: Prefer using the Read tool on the task's \
+output file path instead. Background tasks return their output file path in the tool \
+result, and the completion notification carries the same path. Read that file directly.\n\
+- Retrieves output from a running or completed background task\n\
+- Takes a task_id parameter identifying the task\n\
+- Returns the task output along with status information\n\
+- Use block=true (default) to wait for task completion\n\
+- Use block=false for a non-blocking check of the current status\n\
+- timeout is in milliseconds and is capped at 600000";
+const TASK_STOP_DESCRIPTION: &str = "Terminate a running background task by its ID.\n\
+    - Takes a task_id parameter identifying the task to stop\n\
+    - Returns a success or failure status\n\
+    - Invoke this tool whenever a long-running task needs to be terminated\n\
+    - Stopping a task that already reached a terminal state is a no-op";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

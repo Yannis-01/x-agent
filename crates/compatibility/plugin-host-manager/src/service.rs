@@ -30,6 +30,13 @@ pub fn validate_grant(
             detail: None,
         });
     }
+    if call.service_seq == 0 {
+        return Err(ServiceErrorBody {
+            code: "invalid_request".to_owned(),
+            message: "serviceSeq is empty".to_owned(),
+            detail: None,
+        });
+    }
     let capable_grants = grants.iter().filter(|grant| {
         grant.kind == crate::protocol::GrantKind::Sdk
             && grant

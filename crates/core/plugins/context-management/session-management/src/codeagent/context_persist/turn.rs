@@ -14,9 +14,12 @@
 //! （无窗口时回退 `200_000`）时，按结果大小降序补落盘，直到回到预算内；已落盘的结果保留原样。
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use context_management_contracts::ToolCallId;
+use context_management_contracts::context::context_persist::PersistToolResultError;
 use context_management_contracts::context::service::ContextTokenMeterService;
+use context_management_contracts::session::service::{SessionMediaService, SessionService};
 use context_management_contracts::session::{
     Message, MessageBlock, MessageExt, MessageId, MessageRange,
 };
@@ -30,10 +33,6 @@ use super::budget::{
 use super::media;
 use super::persist::{ContextPersist, PERSISTED_OUTPUT_PREFIX, build_persisted_output};
 use super::preview::{generate_preview, utf16_len};
-
-/// 超限恢复时值得落盘的结果至少要有这么长：预览与文件路径约占 2000 个 UTF-16 单位，比它短的
-/// 结果落盘后不会让上下文变小。
-pub const RECOVERY_MIN_RESULT_UNITS: usize = 4_000_usize;
 
 /// 声明「无大小上限」的工具名集合：结果原文在转录里可恢复，不需要落盘（设计稿的 Infinity 豁免）。
 const UNLIMITED_RESULT_TOOLS: &[&str] = &["Read"];
@@ -125,74 +124,6 @@ impl ContextPersist {
         summary
     }
 
-    /// 超限恢复用的落盘：把尚未落盘的工具结果从旧到新落盘，返回落盘的结果条数。
-    ///
-    /// # 参数
-    /// - `session_id`：目标会话。
-    /// - `before`：只处理这条消息之前的结果，用来把当前轮排除在外；`None` 表示直到视图末尾。
-    /// - `keep_recent`：最近的这么多条含工具结果的消息保持原样。
-    ///
-    /// 已落盘的结果和短于 [`RECOVERY_MIN_RESULT_UNITS`] 的结果跳过。单条消息落盘或写回失败只记
-    /// 诊断并保留原文，继续处理后面的消息。
-    pub async fn persist_for_recovery(
-        &self,
-        session_id: &SessionId,
-        before: Option<&MessageId>,
-        keep_recent: usize,
-    ) -> u32 {
-        let Some(session) = self.session_service() else {
-            return 0_u32;
-        };
-        let view = match session.api.get_session_messages(session_id, None) {
-            Ok(view) => view,
-            Err(error) => {
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    session_id = %session_id,
-                    error = ?error,
-                    "context_persist_recovery_view_unavailable"
-                );
-                return 0_u32;
-            }
-        };
-        self.ensure_state(session_id.as_str(), &view.messages);
-        let groups = group_candidates(&view.messages);
-        let limit = before.and_then(|id| {
-            view.messages
-                .iter()
-                .position(|message| &message.head().id == id)
-        });
-        let tool_messages = groups.len();
-        let mut persisted = 0_u32;
-        for (ordinal, (index, candidates)) in groups.into_iter().enumerate() {
-            let beyond_limit = limit.is_some_and(|limit| index >= limit);
-            let protected = ordinal + keep_recent >= tool_messages;
-            if beyond_limit || protected {
-                continue;
-            }
-            let fresh: Vec<ToolResultCandidate> =
-                candidates.into_iter().filter(worth_persisting).collect();
-            if fresh.is_empty() {
-                continue;
-            }
-            let Some(message) = view.messages.get(index) else {
-                continue;
-            };
-            match self.persist_message(session_id, message, &fresh).await {
-                Ok(count) => persisted += count,
-                Err(error) => {
-                    tracing::warn!(
-                        target: LOG_TARGET,
-                        session_id = %session_id,
-                        error = ?error,
-                        "context_persist_recovery_write_back_failed"
-                    );
-                }
-            }
-        }
-        persisted
-    }
-
     /// 每消息预算上限：有窗口按钳制公式，否则回退固定字符数。
     async fn message_budget_limit(
         &self,
@@ -215,30 +146,16 @@ impl ContextPersist {
         }
     }
 
-    /// 把一条消息里选中的工具结果落盘，并用一条持久化预览消息替换它。
+    /// 把一条消息里选中的工具结果落盘，并用替换后的消息覆盖它。
     ///
     /// 同一条消息里的多个结果一次性替换，避免逐条替换互相覆盖。
-    async fn persist_message(
+    pub(super) async fn persist_message(
         &self,
         session_id: &SessionId,
         message: &Message,
         candidates: &[ToolResultCandidate],
-    ) -> Result<u32, context_management_contracts::context::context_persist::PersistToolResultError>
-    {
-        let Some(media_service) = self.media_service() else {
-            tracing::warn!(
-                target: LOG_TARGET,
-                session_id = %session_id,
-                "context_persist_media_service_unavailable"
-            );
-            return Err(
-                context_management_contracts::context::context_persist::PersistToolResultError {
-                    failure_stage: "write_file",
-                    errno: None,
-                    retryable: true,
-                },
-            );
-        };
+    ) -> Result<u32, PersistToolResultError> {
+        let media_service = self.media_for_write(session_id)?;
         let Some(session) = self.session_service() else {
             return Ok(0_u32);
         };
@@ -269,13 +186,8 @@ impl ContextPersist {
             {
                 continue;
             }
-            let path =
-                media::store_tool_result(media_service, session_id, candidate.text.as_bytes())
-                    .await?;
-            let display = media::absolute_path(media_service, session_id, path.0.as_str())
-                .await
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| path.0.as_str().to_owned());
+            let display =
+                store_result(media_service, session_id, candidate.text.as_bytes()).await?;
             let preview = generate_preview(&candidate.text);
             let block_text = build_persisted_output(&display, utf16_len(&candidate.text), &preview);
             *content = serde_json::Value::String(block_text);
@@ -287,29 +199,71 @@ impl ContextPersist {
         if persisted == 0_u32 {
             return Ok(0_u32);
         }
-        let range = MessageRange {
-            start: message.head().id.clone(),
-            end: message.head().id.clone(),
-        };
-        session
-            .api
-            .replace_message(session_id, range, vec![replacement], None)
-            .await
-            .map_err(|error| {
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    session_id = %session_id,
-                    error = ?error,
-                    "context_persist_replace_message_failed"
-                );
-                context_management_contracts::context::context_persist::PersistToolResultError {
-                    failure_stage: "write_file",
-                    errno: None,
-                    retryable: true,
-                }
-            })?;
+        write_back(&session, session_id, replacement).await?;
         Ok(persisted)
     }
+
+    /// 落盘所需的媒体服务；缺席时记诊断并返回落盘失败回执。
+    pub(super) fn media_for_write(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<&Arc<SessionMediaService>, PersistToolResultError> {
+        self.media_service().ok_or_else(|| {
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id = %session_id,
+                "context_persist_media_service_unavailable"
+            );
+            PersistToolResultError {
+                failure_stage: "write_file",
+                errno: None,
+                retryable: true,
+            }
+        })
+    }
+}
+
+/// 写入一条工具结果并返回它的展示路径：能解析出绝对路径时用绝对路径，否则用媒体 URI。
+pub(super) async fn store_result(
+    media: &SessionMediaService,
+    session_id: &SessionId,
+    bytes: &[u8],
+) -> Result<String, PersistToolResultError> {
+    let path = media::store_tool_result(media, session_id, bytes).await?;
+    Ok(media::absolute_path(media, session_id, path.0.as_str())
+        .await
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.0.as_str().to_owned()))
+}
+
+/// 用替换后的消息覆盖原消息；写回失败时记诊断并返回落盘失败回执。
+pub(super) async fn write_back(
+    session: &SessionService,
+    session_id: &SessionId,
+    replacement: Message,
+) -> Result<(), PersistToolResultError> {
+    let range = MessageRange {
+        start: replacement.head().id.clone(),
+        end: replacement.head().id.clone(),
+    };
+    session
+        .api
+        .replace_message(session_id, range, vec![replacement], None)
+        .await
+        .map(|_| ())
+        .map_err(|error| {
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id = %session_id,
+                error = ?error,
+                "context_persist_replace_message_failed"
+            );
+            PersistToolResultError {
+                failure_stage: "write_file",
+                errno: None,
+                retryable: true,
+            }
+        })
 }
 
 /// 把候选按所在消息分组（键是消息在视图里的下标）。
@@ -342,7 +296,7 @@ fn group_candidates(messages: &[Message]) -> BTreeMap<usize, Vec<ToolResultCandi
 }
 
 /// 助手消息里的 `tool_use_id → 工具名`。
-fn tool_names(messages: &[Message]) -> BTreeMap<ToolCallId, String> {
+pub(super) fn tool_names(messages: &[Message]) -> BTreeMap<ToolCallId, String> {
     let mut names = BTreeMap::new();
     for message in messages {
         for block in message.blocks() {
@@ -390,15 +344,6 @@ fn select_candidates(
     selected
 }
 
-/// 超限恢复时是否值得落盘：尚未落盘，且明显长于落盘后留下的预览。
-fn worth_persisting(candidate: &ToolResultCandidate) -> bool {
-    !candidate
-        .text
-        .trim_start()
-        .starts_with(PERSISTED_OUTPUT_PREFIX)
-        && utf16_len(&candidate.text) > RECOVERY_MIN_RESULT_UNITS
-}
-
 /// 单条结果是否超阈值且不属于豁免工具。
 fn needs_persist(candidate: &ToolResultCandidate) -> bool {
     if candidate
@@ -432,7 +377,3 @@ fn tool_result_chars(message: &Message) -> usize {
 fn content_text_of(content: &serde_json::Value) -> String {
     content.as_str().unwrap_or_default().to_owned()
 }
-
-#[cfg(test)]
-#[path = "../../../tests/unit/codeagent/context_persist/turn.rs"]
-mod tests;

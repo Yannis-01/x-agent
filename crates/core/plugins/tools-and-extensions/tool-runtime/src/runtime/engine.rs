@@ -572,7 +572,7 @@ impl RuntimeEngine {
         ));
         match decision {
             PreToolDecision::Deny { reason, code } => {
-                return Ok(ToolOutcome::Denied { reason, code });
+                return Ok(denied(reason, code));
             }
             PreToolDecision::Ask { .. } if failed => return Err(ToolRuntimeError::Unavailable),
             PreToolDecision::Ask { .. } => {
@@ -608,7 +608,7 @@ impl RuntimeEngine {
                     call.boundary(self)?;
                     match resolution {
                         AskResolution::Allow => {}
-                        AskResolution::Rejected { reason } => return Ok(denied(reason)),
+                        AskResolution::Rejected { reason } => return Ok(denied(reason, None)),
                         AskResolution::Cancelled => return Err(ToolRuntimeError::Cancelled),
                         AskResolution::Unavailable => return Err(ToolRuntimeError::Unavailable),
                     }
@@ -643,7 +643,7 @@ impl RuntimeEngine {
             ));
             call.boundary(self)?;
             if let ToolGuardDecision::Deny { reason } = result {
-                return Ok(denied(reason));
+                return Ok(denied(reason, None));
             }
         }
         for guard in &guards.entries {
@@ -674,7 +674,7 @@ impl RuntimeEngine {
             ).await?;
             call.boundary(self)?;
             if let ToolGuardDecision::Deny { reason } = result {
-                return Ok(denied(reason));
+                return Ok(denied(reason, None));
             }
         }
         call.boundary(self)?;
@@ -1462,10 +1462,10 @@ impl tool_execution_contracts::ToolRuntimeBackend for RuntimeEngine {
     }
 }
 
-fn denied(reason: String) -> ToolOutcome {
+fn denied(reason: String, code: Option<String>) -> ToolOutcome {
     ToolOutcome::Denied {
         reason,
-        code: Some("policy_denied".into()),
+        code: code.or(Some("policy_denied".into())),
     }
 }
 impl ToolGateway for RuntimeEngine {

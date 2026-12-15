@@ -92,11 +92,11 @@ impl SidecarError {
             .get_or_insert_with(|| JsonRpcError {
                 code: stale_code(self.kind),
                 message: stale_message(self.kind).to_owned(),
-                data: wire::JsonRpcErrorData {
+                data: external_wire::boundary::JsonRpcErrorData {
                     code: stale_reason(self.kind).to_owned(),
                     limit_bytes: None,
                     read_bytes: None,
-                    extra: Default::default(),
+                    extra: serde_json::Map::new(),
                 },
             })
             .clone()

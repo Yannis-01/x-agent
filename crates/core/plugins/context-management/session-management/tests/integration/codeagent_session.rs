@@ -205,7 +205,10 @@ fn envelope_entry(session_id: &SessionId, id: &str, text: &str) -> Value {
     lift(
         session_id,
         &format!("{id}-uuid"),
-        serde_json::to_value(message_entry(&user_message(id, text), Path::new("/proj"))).unwrap(),
+        entry_value(EntryInput::TranscriptMessage(Box::new(message_entry(
+            &user_message(id, text),
+            Path::new("/proj"),
+        )))),
     )
 }
 
@@ -582,9 +585,9 @@ async fn open_session_projects_foreign_entries_without_envelope() {
     h.backend.seed(
         &sid,
         vec![
-            serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"content":[{"part_type":"text","text":"hi"}]}}),
+            serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"content":[{"type":"text","text":"hi"}]}}),
             serde_json::json!({"type":"custom-title","customTitle":"x"}),
-            serde_json::json!({"type":"assistant","uuid":"u2","timestamp":"t","cwd":"/old","message":{"content":[{"part_type":"text","text":"hello"}]}}),
+            serde_json::json!({"type":"assistant","uuid":"u2","timestamp":"t","cwd":"/old","message":{"content":[{"type":"text","text":"hello"}]}}),
         ],
     );
     let handle = h.session.open_session(&sid, None, None).await.unwrap();
@@ -613,7 +616,7 @@ async fn open_session_projects_foreign_entries_without_envelope() {
             view.messages[1].blocks(),
             [MessageBlock::Text { text }] if text == "hello"
         ),
-        "内容块按 part_type 读取：{:?}",
+        "内容块按 type 读取：{:?}",
         view.messages[1]
     );
 }
@@ -628,7 +631,7 @@ async fn attachment_message_is_written_as_an_attachment_entry_and_reopens() {
         .append_message(&sid, attachment, None)
         .await
         .unwrap();
-    // 提供方类型与数据写入附件条目的内层消息。
+    // 盘上形态：`type=attachment`，提供方类型与元数据收在内层 `message` 里。
     let entries = h.backend.entries(&sid);
     let stored = entries
         .iter()
@@ -636,6 +639,10 @@ async fn attachment_message_is_written_as_an_attachment_entry_and_reopens() {
         .expect("attachment entry is on disk");
     assert_eq!(stored["message"]["type"], "date_change");
     assert_eq!(stored["message"]["content"], content);
+    assert!(
+        stored.get("subtype").is_none(),
+        "attachment entries carry no top-level provider type: {stored}"
+    );
     h.session.close_session(&sid, None).await.unwrap();
     h.session.open_session(&sid, None, None).await.unwrap();
     let view = h.session.get_session_messages(&sid, None).unwrap();
@@ -658,8 +665,8 @@ async fn open_session_projects_an_attachment_entry_without_envelope() {
     h.backend.seed(
         &sid,
         vec![
-            serde_json::json!({"type":"user","uuid":"u1","timestamp":"2026-12-08T00:00:00.000Z","message":{"content":[{"part_type":"text","text":"hi"}]}}),
-            serde_json::json!({"type":"attachment","uuid":"a1","timestamp":"2026-12-08T00:00:01.000Z","subtype":"date_change","content":"2026-12-08"}),
+            serde_json::json!({"type":"user","uuid":"u1","timestamp":"2026-12-08T00:00:00.000Z","message":{"id":"msg-1","role":"user","content":"hi"}}),
+            serde_json::json!({"type":"attachment","uuid":"a1","timestamp":"2026-12-08T00:00:01.000Z","message":{"type":"date_change","content":"2026-12-08"}}),
         ],
     );
     h.session.open_session(&sid, None, None).await.unwrap();
@@ -686,8 +693,9 @@ async fn restore_fills_missing_ids_with_stable_uuids() {
     h.backend.seed(
         &sid,
         vec![
-            serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","message":{"content":[{"part_type":"text","text":"hi"}]}}),
-            serde_json::json!({"type":"attachment","uuid":"a1","timestamp":"t","subtype":"date_change","content":"2026-12-08"}),
+            // 不带消息标识：恢复时按「会话 ID + 记录序号」派生。
+            serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","message":{"role":"user","content":"hi"}}),
+            serde_json::json!({"type":"attachment","uuid":"a1","timestamp":"t","message":{"type":"date_change","content":"2026-12-08"}}),
         ],
     );
     h.session.open_session(&sid, None, None).await.unwrap();
@@ -1554,8 +1562,8 @@ async fn first_message_edits_without_an_init_entry_start_a_new_chain() {
     h.backend.seed(
         &sid,
         vec![
-            serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"content":[{"part_type":"text","text":"hi"}]}}),
-            serde_json::json!({"type":"user","uuid":"u2","timestamp":"t","cwd":"/old","message":{"content":[{"part_type":"text","text":"again"}]}}),
+            serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"content":[{"type":"text","text":"hi"}]}}),
+            serde_json::json!({"type":"user","uuid":"u2","timestamp":"t","cwd":"/old","message":{"content":[{"type":"text","text":"again"}]}}),
         ],
     );
     h.session.open_session(&sid, None, None).await.unwrap();
@@ -2289,8 +2297,8 @@ async fn reset_messages_without_an_init_entry_still_clears_the_view() {
     h.backend.seed(
         &sid,
         vec![
-            serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"content":[{"part_type":"text","text":"hi"}]}}),
-            serde_json::json!({"type":"user","uuid":"u2","timestamp":"t","cwd":"/old","message":{"content":[{"part_type":"text","text":"again"}]}}),
+            serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"content":[{"type":"text","text":"hi"}]}}),
+            serde_json::json!({"type":"user","uuid":"u2","timestamp":"t","cwd":"/old","message":{"content":[{"type":"text","text":"again"}]}}),
         ],
     );
     h.session.open_session(&sid, None, None).await.unwrap();
@@ -3014,7 +3022,7 @@ async fn get_session_describes_foreign_sessions_without_an_init_entry() {
     let sid = SessionId::from("foreign");
     h.backend.seed(
         &sid,
-        vec![serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"content":[{"part_type":"text","text":"hi"}]}})],
+        vec![serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"content":[{"type":"text","text":"hi"}]}})],
     );
     h.backend.touch(&sid, 5);
     let response = h.session.get_session(&sid).await.unwrap();
@@ -3508,7 +3516,9 @@ async fn restoring_a_legacy_transcript_reports_an_unknown_creation_time() {
     let sid = SessionId::from("legacy");
     h.backend.seed(
         &sid,
-        vec![json!({"type":"user","uuid":"u1","message":{"content":[{"part_type":"text","text":"hi"}]}})],
+        vec![
+            json!({"type":"user","uuid":"u1","message":{"content":[{"type":"text","text":"hi"}]}}),
+        ],
     );
     // 摘要的修改时间被推进过，但它不是创建时间；条目本身没有 timestamp 字段。
     h.backend.touch(&sid, 42);

@@ -1133,6 +1133,7 @@ fn permission_decision(outcomes: &[PluginOutcome]) -> PreToolDecision {
         .find(|outcome| outcome.outcome == OutcomeKind::Infrastructure)
     {
         return PreToolDecision::Deny {
+            code: None,
             reason: format!(
                 "extension permission hook failed: {}",
                 failed
@@ -1140,7 +1141,6 @@ fn permission_decision(outcomes: &[PluginOutcome]) -> PreToolDecision {
                     .clone()
                     .unwrap_or_else(|| failed.plugin_id.clone())
             ),
-            code: None,
         };
     }
     merge_outcomes(outcomes)
@@ -1182,17 +1182,16 @@ fn strict_decision(
     let next = match kind {
         DecisionKind::Allow => PreToolDecision::Allow,
         DecisionKind::Deny => PreToolDecision::Deny {
-            reason: reason.unwrap_or_else(|| "extension denied the call".to_owned()),
             code: None,
+            reason: reason.unwrap_or_else(|| "extension denied the call".to_owned()),
         },
         DecisionKind::Ask => PreToolDecision::Ask {
             reason: reason.unwrap_or_else(|| "extension requires approval".to_owned()),
         },
     };
     match (current, next) {
-        (denied @ PreToolDecision::Deny { .. }, _) | (_, denied @ PreToolDecision::Deny { .. }) => {
-            denied
-        }
+        (PreToolDecision::Deny { reason, code }, _)
+        | (_, PreToolDecision::Deny { reason, code }) => PreToolDecision::Deny { reason, code },
         (PreToolDecision::Ask { reason }, _) | (_, PreToolDecision::Ask { reason }) => {
             PreToolDecision::Ask { reason }
         }

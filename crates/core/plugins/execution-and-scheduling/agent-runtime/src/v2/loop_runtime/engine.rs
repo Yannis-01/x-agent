@@ -245,18 +245,19 @@ impl LoopEngine {
         }
     }
 
-    /// 询问扩展是否继续；扩展要求继续时安排下一轮，否则按本轮是否出错结束运行。
+    /// 结算后向续推扩展询问是否继续；扩展要求继续时安排下一轮，否则按本轮是否出错结束运行。
+    /// 以失败结束的运行由轮次调度统一登记失败。
     ///
-    /// 本轮出错且用量未知时不询问扩展：用量未知时无法保证继续不超出预算。
-    /// 用量已确认时由扩展决定是否重试；失败由轮次调度统一登记。
+    /// 用量未知（流被中止、上游报错没有 usage）不短路为失败：此时错误已经明确，是否重试
+    /// 属于业务扩展的策略（响应式压缩、复读检测各自限次），引擎只负责执行决定。没有明确
+    /// 错误时，用量未知已在预算检查里登记为停止原因。
     pub(super) async fn settle_turn_by_continuation(
         &self,
         ctx: &mut LoopContext,
         fails: bool,
     ) -> TurnDecision {
-        if fails && ctx.progress.usage.unknown_requests > 0 {
-            return TurnDecision::Stop(LoopOutcome::Failed);
-        }
+        // 用量未知不构成直接失败的理由：扩展拒绝继续时仍按失败结束，本轮的明确错误保留在
+        // 轮次与运行记录里。
         let decision = self.ask_for_continuation(ctx).await;
         if !decision.is_continue {
             return if fails {

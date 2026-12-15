@@ -31,11 +31,11 @@ use serde_json::{Value, json};
 const WRITE_LIMIT: usize = 100 * 1024 * 1024;
 const SESSION_ID: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 
-/// 会话文件：`{config_home}/projects/{sanitize(cwd)}/{session_id}.jsonl`。
+/// 会话文件：`{config_home}/projects/{sanitize(cwd)}/{session_id}.v2.jsonl`。
 fn session_file(home: &std::path::Path, cwd: &std::path::Path, session: &SessionId) -> PathBuf {
     home.join("projects")
         .join(sanitize_path(&stored_cwd(cwd)))
-        .join(format!("{session}.jsonl"))
+        .join(format!("{session}.v2.jsonl"))
 }
 
 /// 用同一份配置根重建整个会话栈：模拟进程重启（磁盘上的转录是唯一共享状态）。
@@ -119,7 +119,7 @@ async fn an_attachment_message_is_persisted_as_a_type_attachment_entry_and_survi
     let uuid = written.head().uuid.clone();
     drop(session);
 
-    // ② 磁盘形态：`type=attachment`，提供方类型与内容位于内层消息。
+    // ② 磁盘形态：`type=attachment`，提供方类型与内容收在内层 `message` 里。
     let file = session_file(home.path(), &workspace, &session_id);
     let entries = disk_entries(&file);
     let attachment_entry = entries
@@ -130,6 +130,11 @@ async fn an_attachment_message_is_persisted_as_a_type_attachment_entry_and_survi
     assert_eq!(
         attachment_entry["message"]["type"],
         attachment_subtype::DATE_CHANGE
+    );
+    assert_eq!(attachment_entry["message"]["content"], content);
+    assert!(
+        attachment_entry.get("subtype").is_none(),
+        "attachment entries carry no top-level provider type: {attachment_entry}"
     );
     assert_eq!(attachment_entry["message"]["content"], content);
 

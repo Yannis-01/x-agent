@@ -5,6 +5,8 @@
 //! 后端配置用 `tempfile::tempdir()` 作 `config_home`；生产写队列参数固定。
 
 use codeagent_plugin_session_management::ContextServiceSnapshot;
+use context_management_contracts::transcript::transcript::{UserEntryInput, UserMessage};
+use context_management_contracts::transcript::{UserEntryInputExt, UserMessageExt};
 use std::convert::Infallible;
 use std::future::ready;
 use std::path::Path;
@@ -19,12 +21,13 @@ use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::{
     TranscriptJsonl, TranscriptJsonlApplyError, TranscriptJsonlPrepareError,
 };
 use context_management_contracts::BoxFuture;
+use context_management_contracts::session::{MessageBlock, MessageId};
 use context_management_contracts::transcript::JSONL_BACKEND_KIND;
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, ChainEntryInput, DeleteReport, EntryInput, EntryRecord, EntryValue, OperationId,
-    ReadParams, Revision, StoreError, TranscriptApi, TranscriptError, TranscriptStoreBackend,
-    TranscriptSummary, TranscriptTarget,
+    ReadParams, Revision, StoreError, TranscriptApi, TranscriptError, TranscriptMessageInput,
+    TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
 };
 use cordis_plugin_sdk::{
     FiberHandle, FiberSnapshot, FiberState, GenerationId, InjectSpec, LifecycleError, Plugin,
@@ -41,7 +44,7 @@ fn config(home: &Path) -> JsonlStoreConfig {
 
 /// 一条用户消息；`uuid` 缺省，由后端生成并经回执返回。
 fn user_input(cwd: &str, text: &str) -> EntryInput {
-    EntryInput::TranscriptMessage(Box::new(crate::support::transcript_user_entry(
+    EntryInput::TranscriptMessage(Box::new(TranscriptMessageInput::User(UserEntryInput::new(
         ChainEntryInput {
             uuid: None,
             timestamp: "2026-12-02T00:00:00.000Z".into(),
@@ -50,12 +53,21 @@ fn user_input(cwd: &str, text: &str) -> EntryInput {
             user_type: "external".into(),
             version: "1".into(),
         },
-        text,
-    )))
+        Default::default(),
+        UserMessage::from_blocks(
+            MessageId::default(),
+            &[MessageBlock::Text {
+                text: text.to_owned(),
+            }],
+            false,
+        ),
+        false,
+    ))))
 }
 
 /// 单个用户文本块在转录里写成字符串。
 fn text_content(text: &str) -> EntryValue {
+    // 单文本块的消息把内容写成字符串。
     serde_json::json!(text)
 }
 
@@ -540,7 +552,7 @@ async fn a_config_update_switches_the_backend_to_the_new_config_home() {
         std::fs::read_dir(stored)
             .unwrap()
             .flatten()
-            .any(|entry| entry.path().join(format!("{session}.jsonl")).is_file()),
+            .any(|entry| entry.path().join(format!("{session}.v2.jsonl")).is_file()),
         "the new backend owns the transcript under the new config_home"
     );
     assert!(

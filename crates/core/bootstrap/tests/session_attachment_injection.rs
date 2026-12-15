@@ -465,7 +465,7 @@ async fn request(address: SocketAddr, method: &str, path: &str) -> (u16, Value) 
 
 /// 会话文件：数据目录下以会话标识命名的 JSONL 文件。
 fn session_file(root: &Path, session: &SessionId) -> PathBuf {
-    let name = format!("{session}.jsonl");
+    let name = format!("{session}.v2.jsonl");
     fn find(directory: &Path, name: &str, depth: usize) -> Option<PathBuf> {
         if depth > 6 {
             return None;
@@ -495,11 +495,12 @@ fn disk_entries(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// 磁盘上指定提供方类型的附件条目。
+/// 磁盘上指定提供方类型的附件条目：提供方类型与载荷都在条目内层的 `message` 里。
 fn attachments<'a>(entries: &'a [Value], subtype: &str) -> Vec<&'a Value> {
     entries
         .iter()
-        .filter(|entry| entry["type"] == "attachment" && entry["subtype"] == subtype)
+        .filter(|entry| entry["type"] == "attachment" && entry["message"]["type"] == subtype)
+        .map(|entry| &entry["message"])
         .collect()
 }
 
@@ -637,7 +638,7 @@ async fn skill_listing_and_date_notice_reach_the_model_and_the_session_surfaces(
     assert!(
         entries
             .iter()
-            .any(|entry| entry["message"]["content"][0]["text"] == PROMPT),
+            .any(|entry| entry["isUserPrompt"] == true && entry["message"]["content"] == PROMPT),
         "the prompt is on disk: {entries:?}"
     );
 

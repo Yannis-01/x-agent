@@ -13,7 +13,7 @@ use context_management_contracts::transcript::transcript::{EntryRecord, EntryVal
 use serde_json::Value;
 use std::collections::HashMap;
 
-use super::format::{FORMAT_VERSION, RecordKind, entry_timestamp_millis, record_kind};
+use super::format::{RecordKind, entry_timestamp_millis, record_kind};
 
 const LOG_TARGET: &str = "codeagent_transcript_jsonl";
 
@@ -28,7 +28,6 @@ const FIELD_UUID: &str = "uuid";
 const FIELD_TYPE: &str = "type";
 const FIELD_MESSAGE: &str = "message";
 /// 附件和扩展条目的载荷字段：`type=attachment|extension` 的条目不带 `message` 信封。
-const FIELD_CONTENT: &str = "content";
 const FIELD_OP: &str = "op";
 const FIELD_KIND: &str = "kind";
 const FIELD_FROM: &str = "from";
@@ -41,7 +40,6 @@ const SUBTYPE_COMPACT_BOUNDARY: &str = "compact_boundary";
 /// 旧格式边界条目的锚点字段（v1 的父链指针）。
 const FIELD_LEGACY_ANCHOR: &str = "parentUuid";
 const FIELD_WITH: &str = "with";
-const FIELD_VERSION: &str = "version";
 
 /// 会话 init 条目的 `message.subtype`；这类条目固定排在输出最前，且不受 op 影响。
 const PINNED_SUBTYPE: &str = "init";
@@ -66,16 +64,6 @@ pub struct Replayed {
     pub records: Vec<EntryRecord>,
     /// 非致命问题：悬空锚点、悬空区间、丢弃的内联条目等。
     pub diagnostics: Vec<Diagnostic>,
-}
-
-/// 重放失败：版本不受支持。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReplayError {
-    /// 缺少版本头，或版本不是 2。
-    UnsupportedFormat {
-        /// 读到的版本号；没有版本头时为 `None`。
-        found: Option<u64>,
-    },
 }
 
 /// 单条诊断。
@@ -114,9 +102,8 @@ struct OpSpec {
     with: Vec<EntryValue>,
 }
 
-/// 按文件顺序重放记录。
-pub fn replay(records: &[EntryRecord], options: &ReplayOptions) -> Result<Replayed, ReplayError> {
-    check_format(records)?;
+/// 按文件顺序重放记录。文件格式由调用方在加载时校验（见 `LoadedTranscript::format`）。
+pub fn replay(records: &[EntryRecord], options: &ReplayOptions) -> Replayed {
     let boundary = last_compact_index(records);
     let start = if options.post_compact_only {
         boundary.unwrap_or(0)
@@ -124,30 +111,10 @@ pub fn replay(records: &[EntryRecord], options: &ReplayOptions) -> Result<Replay
         0
     };
     if options.keep_dead_branches || options.keep_all_leaves {
-        return Ok(history_view(records, start));
+        return history_view(records, start);
     }
     let start_is_compact = options.post_compact_only && boundary == Some(start);
-    Ok(replay_from(
-        records,
-        start,
-        options.keep_pre_compact,
-        start_is_compact,
-    ))
-}
-
-/// 版本头必须是首条记录且 `version == 2`（空文件视为空转录）。
-fn check_format(records: &[EntryRecord]) -> Result<(), ReplayError> {
-    let Some(first) = records.first() else {
-        return Ok(());
-    };
-    if record_kind(&first.entry) != Some(RecordKind::Format) {
-        return Err(ReplayError::UnsupportedFormat { found: None });
-    }
-    let found = first.entry.get(FIELD_VERSION).and_then(Value::as_u64);
-    if found != Some(FORMAT_VERSION) {
-        return Err(ReplayError::UnsupportedFormat { found });
-    }
-    Ok(())
+    replay_from(records, start, options.keep_pre_compact, start_is_compact)
 }
 
 /// 历史视图：从 `start` 起的内容条目按文件序，随后是每个 op 的内联条目（按 op 顺序）。
@@ -166,7 +133,7 @@ fn history_view(records: &[EntryRecord], start: usize) -> Replayed {
             Some(RecordKind::Message) | Some(RecordKind::Metadata) => {
                 out.records.push(record.clone());
             }
-            Some(RecordKind::Format | RecordKind::Branch) => {}
+            Some(RecordKind::Branch) => {}
             Some(RecordKind::Op) => {
                 let Some(spec) = parse_op(&record.entry) else {
                     out.diagnostics
@@ -210,8 +177,8 @@ fn replay_from(
             continue;
         }
         match record_kind(&record.entry) {
-            // 版本头与分支基线指针只用于定位文件，不进入视图。
-            Some(RecordKind::Format | RecordKind::Branch) => {}
+            // 分支基线指针只用于定位文件，不进入视图。
+            Some(RecordKind::Branch) => {}
             Some(RecordKind::Metadata) => {
                 // 旧格式的 revert 边界在这里翻译成等价的回退：截断到锚点（保留锚点本身），
                 // 再把边界条目当作消息放进视图（它是视图里的那条边界消息）。
@@ -385,8 +352,8 @@ fn materialize(
     out
 }
 
-/// 单条内联条目 → 记录。要求：对象、消息类 `type`、非空 `uuid`、带载荷字段
-/// （会话消息带 `message` 信封，附件和扩展条目带顶层 `subtype` 与 `content`）。
+/// 单条内联条目 → 记录。要求：对象、消息类 `type`、非空 `uuid`、带 `message` 消息体；
+/// 附件和扩展条目的提供方子类型在 `message.type`。
 fn inline_record(entry: &EntryValue, revision: Revision) -> Result<EntryRecord, String> {
     let Some(fields) = entry.as_object() else {
         return Err("inline entry is not an object".to_owned());
@@ -394,27 +361,22 @@ fn inline_record(entry: &EntryValue, revision: Revision) -> Result<EntryRecord, 
     let kind = fields.get(FIELD_TYPE).and_then(Value::as_str);
     if !matches!(
         kind,
-        Some("user" | "assistant" | "system" | "tool" | "attachment" | "extension")
+        Some("user" | "assistant" | "system" | "attachment" | "extension")
     ) {
         return Err(format!("inline entry type {kind:?} is not a message type"));
     }
     let is_provider = matches!(kind, Some("attachment" | "extension"));
     // 内联条目来自序列化的写入形态，未经过顶层 null 剥离：判「带载荷」要看值本身。
-    if is_provider {
-        let (payload, subtype) = match fields.get(FIELD_MESSAGE).and_then(Value::as_object) {
-            Some(message) => (message, FIELD_TYPE),
-            None => (fields, FIELD_SUBTYPE),
-        };
-        if payload.get(FIELD_CONTENT).is_none_or(Value::is_null)
-            || payload
-                .get(subtype)
-                .and_then(Value::as_str)
-                .is_none_or(str::is_empty)
-        {
-            return Err("inline provider entry has no content or subtype".to_owned());
-        }
-    } else if fields.get(FIELD_MESSAGE).is_none_or(Value::is_null) {
-        return Err("inline entry has no message".to_owned());
+    let Some(message) = fields.get(FIELD_MESSAGE).filter(|value| !value.is_null()) else {
+        return Err(format!("inline entry has no {FIELD_MESSAGE}"));
+    };
+    if is_provider
+        && message
+            .get(FIELD_TYPE)
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+    {
+        return Err("inline entry has no subtype".to_owned());
     }
     if fields
         .get(FIELD_UUID)

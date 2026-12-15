@@ -544,13 +544,14 @@ fn before_decision(batch: &HookBatchResult) -> PreToolDecision {
     };
     match batch.decision {
         Some(HookDecision::Deny) => PreToolDecision::Deny {
-            reason: reason(HookDecision::Deny, "Hook denied the tool call."),
             code: None,
+            reason: reason(HookDecision::Deny, "Hook denied the tool call."),
         },
         Some(decision @ (HookDecision::Ask | HookDecision::Defer)) => PreToolDecision::Ask {
             reason: reason(decision, "Hook requires tool approval."),
         },
         _ if batch.stop_loop => PreToolDecision::Deny {
+            code: None,
             reason: batch
                 .results
                 .iter()
@@ -562,7 +563,6 @@ fn before_decision(batch: &HookBatchResult) -> PreToolDecision {
                         .find_map(|result| result.reason.clone())
                 })
                 .unwrap_or_else(|| "Execution stopped by PreToolUse hook.".into()),
-            code: None,
         },
         _ => PreToolDecision::Allow,
     }
