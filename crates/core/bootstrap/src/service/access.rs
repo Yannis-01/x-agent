@@ -422,6 +422,22 @@ fn matched_route(parts: &axum::http::request::Parts, route: &str) -> bool {
         .is_some_and(|pattern| pattern.as_str() == route)
 }
 
+fn path_matches_template(actual: &str, template: &str) -> bool {
+    let mut actual = actual.trim_matches('/').split('/');
+    let mut template = template.trim_matches('/').split('/');
+    loop {
+        match (actual.next(), template.next()) {
+            (None, None) => return true,
+            (Some(actual), Some(template))
+                if template.starts_with('{') && template.ends_with('}') || actual == template =>
+            {
+                continue
+            }
+            _ => return false,
+        }
+    }
+}
+
 pub(super) async fn check(access: LocalAccess, request: Request, next: Next) -> Response {
     // 使用实际监听地址验证 Host 和浏览器 Origin，避免其他站点借用回环服务。
     let (mut parts, body) = request.into_parts();
@@ -432,7 +448,11 @@ pub(super) async fn check(access: LocalAccess, request: Request, next: Next) -> 
     };
     let path = parts.uri.path();
     // 这个精确入口仅允许票据鉴权，由升级处理器核对会话及原设备。
-    if parts.method == Method::GET && matched_route(&parts, crate::browser_socket::SOCKET_PATH) {
+    if parts.method == Method::GET
+        && (matched_route(&parts, crate::browser_socket::SOCKET_PATH)
+            // 浏览器套接字由插件代次登记，请求没有 MatchedPath；按路径模板识别。
+            || path_matches_template(path, crate::browser_socket::SOCKET_PATH))
+    {
         parts.extensions.insert(access);
         return next.run(Request::from_parts(parts, body)).await;
     }
@@ -580,7 +600,9 @@ impl BearerRoute {
             Method::POST | Method::PUT | Method::PATCH | Method::DELETE
         );
         let is_ws_ticket = parts.method == Method::POST
-            && matched_route(parts, crate::browser_socket::TICKET_PATH);
+            && (matched_route(parts, crate::browser_socket::TICKET_PATH)
+                // 票据路由由插件代次登记，请求没有 MatchedPath；按路径模板识别。
+                || path_matches_template(path, crate::browser_socket::TICKET_PATH));
         let is_browser_issue = parts.method == Method::POST && path == browser_auth::ISSUE_PATH;
         let sdk_stop = parts.method == Method::POST && matched_route(parts, stop_control::SDK_PATH);
         let is_stop = (parts.method == Method::POST && path == stop_control::PATH) || sdk_stop;

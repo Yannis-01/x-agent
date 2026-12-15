@@ -3,6 +3,7 @@
 use axum::{Json, Router, routing::post};
 use futures_util::StreamExt;
 use core_bootstrap::{AssemblyRequest, RunningCore, ShutdownReason, assemble};
+use core_bootstrap::{LocalService, device_credentials::TokenScope};
 use serde_json::{Value, json};
 use std::{
     net::SocketAddr,
@@ -17,6 +18,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
     sync::Mutex,
+    sync::oneshot,
     time::timeout,
 };
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
@@ -232,6 +234,128 @@ async fn assert_delivery(addr: SocketAddr, headers: &str, active: [u64; 3]) {
     })
     .await;
     assert!(settled.is_ok(), "observation {observed} did not settle to {expected}");
+}
+
+struct NoTools;
+
+impl core_bootstrap::mock_runtime::agent_loop::KernelTextGateway for NoTools {
+    async fn invoke(
+        &self,
+        _: &core_bootstrap::mock_runtime::agent_loop::TextToolCall,
+        _: Option<&core_contracts::ApprovalId>,
+        _: core_contracts::CallContext,
+    ) -> Result<
+        core_bootstrap::mock_runtime::agent_loop::TextToolOutcome,
+        core_contracts::ErrorCategory,
+    > {
+        panic!("the catalog loopback model must not request tools")
+    }
+}
+
+#[tokio::test]
+async fn v2_events_reach_the_browser_websocket_through_a_ticket() {
+    const SESSION: &str = "00000000-0000-4000-8000-00000000dd04";
+    let _serial = SERIAL.lock().await;
+    let _harness = harness().await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let service = LocalService::open(&path, loopback(), TOKEN).await.unwrap();
+    let credentials = service.device_credentials().unwrap();
+    credentials
+        .register_device("delivery-reader", "local-user", "fixture")
+        .unwrap();
+    let device = credentials
+        .issue_token("delivery-reader", &[TokenScope::Read], Duration::from_secs(60))
+        .unwrap();
+    let proof = credentials.browser_csrf_proof(device.expose_secret());
+    drop(credentials);
+    let addr = service.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let running = tokio::spawn(service.serve_with_settings_models(NoTools, async move {
+        let _ = stopped.await;
+    }));
+    let auth = format!("Authorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\n");
+    let workspace = path.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let workspace_text = workspace.to_string_lossy().into_owned();
+    let registered = request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        &auth,
+        &json!({ "cwd": workspace_text }).to_string(),
+    )
+    .await;
+    assert!(registered.starts_with("HTTP/1.1 200"), "{registered}");
+    let workspace_id = body(&registered)["id"].as_str().unwrap().to_owned();
+    let create_path = format!(
+        "/api/v1/session?directory={}",
+        percent_encode(&workspace_text)
+    );
+    let created = request(
+        addr,
+        "POST",
+        &create_path,
+        &auth,
+        &json!({ "sessionId": SESSION, "workspaceId": workspace_id }).to_string(),
+    )
+    .await;
+    assert!(created.starts_with("HTTP/1.1 200"), "{created}");
+    let reader = format!(
+        "Authorization: Bearer {}\r\nContent-Type: application/json\r\n",
+        device.expose_secret()
+    );
+    let denied = request(addr, "GET", "/api/v1/status", "", "").await;
+    assert!(denied.starts_with("HTTP/1.1 401"), "{denied}");
+    let restricted = request(addr, "GET", "/api/v1/status", &reader, "").await;
+    assert!(restricted.starts_with("HTTP/1.1 200"), "{restricted}");
+    assert!(
+        body(&restricted)["observations"]
+            .get("event_delivery")
+            .is_none()
+    );
+    let ticket = request(
+        addr,
+        "POST",
+        &format!("/api/v1/sessions/{SESSION}/events/ws-ticket"),
+        &format!("{reader}Origin: http://{addr}\r\nX-CodeAgent-CSRF: {proof}\r\n"),
+        "{}",
+    )
+    .await;
+    assert!(ticket.starts_with("HTTP/1.1 200"), "{ticket}");
+    let ticket = body(&ticket)["ticket"].as_str().unwrap().to_owned();
+    let mut upgrade = format!("ws://{addr}/api/v1/sessions/{SESSION}/events/browser-ws")
+        .into_client_request()
+        .unwrap();
+    upgrade
+        .headers_mut()
+        .insert("origin", format!("http://{addr}").parse().unwrap());
+    upgrade.headers_mut().insert(
+        "sec-websocket-protocol",
+        format!("codeagent.v1, ticket.{ticket}").parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(upgrade).await.unwrap();
+    prompt(addr, &auth, SESSION).await;
+    let mut frames = Vec::new();
+    let delivered = timeout(DEADLINE, async {
+        while let Some(Ok(Message::Text(frame))) = socket.next().await {
+            frames.push(frame.as_str().to_owned());
+            let event: Value = serde_json::from_str(frame.as_str()).unwrap();
+            if event["session_id"] == SESSION && event["sequence"].as_u64().is_some_and(|n| n > 0) {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        delivered.is_ok(),
+        "V2 turn must reach the browser websocket; frames={frames:?}"
+    );
+    assert_delivery(addr, &auth, [0, 0, 1]).await;
+    drop(socket);
+    assert_delivery(addr, &auth, [0, 0, 0]).await;
+    stop.send(()).unwrap();
+    timeout(DEADLINE, running).await.unwrap().unwrap().unwrap();
 }
 
 #[tokio::test]
