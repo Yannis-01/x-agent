@@ -61,6 +61,58 @@ async fn sdv_prepare_freezes_without_outbound() {
 }
 
 #[tokio::test]
+async fn sdv_prepare_binds_structured_payload_to_model_request() {
+    use core_contracts::agent_kernel::ModelContent;
+    use serde_json::json;
+
+    let (state, adapter, observer) = adapter(Vec::new(), ObserverMode::Accept);
+    for (kind, first, second) in [
+        (
+            "image",
+            json!({"type":"image","source":{"url":"https://example.invalid/first.png"}}),
+            json!({"type":"image","source":{"url":"https://example.invalid/second.png"}}),
+        ),
+        (
+            "tool_result",
+            json!({"type":"tool_result","tool_use_id":"call-1","content":"first result"}),
+            json!({"type":"tool_result","tool_use_id":"call-1","content":"second result"}),
+        ),
+    ] {
+        let request = |payload| {
+            let mut request = mock::prepare_request("turn-1", "run-1");
+            request.context.messages[0].content = vec![ModelBlock::Content(ModelContent {
+                kind: kind.into(),
+                text: None,
+                payload,
+            })];
+            request
+        };
+        let left = adapter
+            .prepare_observed(request(first.clone()), observer.clone())
+            .await
+            .unwrap();
+        let same = adapter
+            .prepare_observed(request(first), observer.clone())
+            .await
+            .unwrap();
+        let right = adapter
+            .prepare_observed(request(second), observer.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            left.descriptor().request_digest,
+            same.descriptor().request_digest
+        );
+        assert_ne!(
+            left.descriptor().request_digest,
+            right.descriptor().request_digest
+        );
+    }
+    assert_eq!(state.sends.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn sdv_complete_maps_reply_and_observes_once() {
     let (state, adapter, observer) = adapter(
         vec![mock::success_chunks("final text")],

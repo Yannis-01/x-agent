@@ -664,7 +664,7 @@ fn content_block_from_value(
     }
 }
 
-/// 语义投影（摘要覆盖）：只含文本与思考正文，不含传输类型。
+/// 绑定有序内容块，包括结构化内容的实际载荷。
 fn project_blocks_json(blocks: &[ModelBlock]) -> Vec<serde_json::Value> {
     blocks
         .iter()
@@ -675,6 +675,7 @@ fn project_blocks_json(blocks: &[ModelBlock]) -> Vec<serde_json::Value> {
                 "kind": "content",
                 "content_kind": content.kind,
                 "text": content.text.clone().unwrap_or_default(),
+                "payload": content.payload,
             }),
         })
         .collect()
@@ -685,14 +686,14 @@ fn project_blocks_json(blocks: &[ModelBlock]) -> Vec<serde_json::Value> {
 /// 使用 ScopedModelRuntime::for_catalog 直接绑定目录路由；内核 Run 的
 /// 接纳授权由 RunStore 屏障证明，不经过目录服务的调用方授权检查。
 pub struct CatalogModelBinder {
-    catalog: Arc<model_access_contracts::services::LlmRuntime>,
+    catalog: Option<Arc<model_access_contracts::services::LlmRuntime>>,
     generation: cordis_plugin_sdk::GenerationCancellation,
 }
 
 impl CatalogModelBinder {
-    /// 以目录服务快照和代次取消创建绑定。
+    /// 以可选目录服务快照和代次取消创建绑定。没有目录时拒绝调用。
     pub fn new(
-        catalog: Arc<model_access_contracts::services::LlmRuntime>,
+        catalog: Option<Arc<model_access_contracts::services::LlmRuntime>>,
         generation: cordis_plugin_sdk::GenerationCancellation,
     ) -> Self {
         Self {
@@ -713,8 +714,11 @@ impl ModelRuntimeBinder for CatalogModelBinder {
                 code: "MODEL_UNAVAILABLE",
             });
         }
+        let catalog = self.catalog.as_deref().ok_or(CoreError::Unavailable {
+            code: "MODEL_UNAVAILABLE",
+        })?;
         Ok(Box::new(crate::ScopedModelRuntime::for_catalog(
-            &self.catalog,
+            catalog,
             None,
             None,
             context,
