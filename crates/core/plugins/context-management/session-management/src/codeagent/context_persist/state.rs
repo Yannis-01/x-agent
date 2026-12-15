@@ -9,10 +9,12 @@
 //! 本状态**不解析预览/占位文本**：重建只读转录里的显式
 //! `ContentReplacementRecord`（AR-TP-R01）。
 //!
-//! # TODO
+//! # 无需动作
 //!
-//! 启动/恢复时没有独立事件：状态由 [`ContentReplacementState::from_view`] 从消息视图惰性重建
-//! （带 `<persisted-output>` 前缀的结果即本组件写出的替换块），不需要额外触发。
+//! NOTE(context-persist-state)：启动/恢复时没有独立事件——状态由
+//! [`ContentReplacementState::from_view`] 从消息视图惰性重建（带 `<persisted-output>` 前缀的
+//! 结果即本组件写出的替换块），重建即恢复，因此无需动作。若将来出现不落转录的替换类型、或
+//! 替换记录不再能从消息视图完整还原，回看此处补事件接线。
 
 use std::collections::{HashMap, HashSet};
 
