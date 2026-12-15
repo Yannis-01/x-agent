@@ -149,6 +149,7 @@ fn every_variant_with_code() -> Vec<(AgentCoordinationError, &'static str)> {
         (
             AgentCoordinationError::UnsupportedRuntime {
                 location: "tmux".into(),
+                hint: None,
             },
             "unsupported_runtime",
         ),

@@ -164,6 +164,7 @@ impl HttpHarness {
                 description: None,
                 session_id: SessionId::from(session),
                 leader_agent_id: AgentId::from(format!("lead-{session}")),
+                teammate_mode: None,
             })
             .await
             .expect("the team is created");

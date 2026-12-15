@@ -26,6 +26,7 @@ fs-contracts = { workspace = true }
 model-selection-contracts = { workspace = true }
 permission-contracts = { workspace = true }
 storage-contracts = { workspace = true }
+subprocess-contracts = { workspace = true }
 subagent-management-contracts = { workspace = true }
 task-jobs-contracts = { workspace = true }
 tool-execution-contracts = { workspace = true }

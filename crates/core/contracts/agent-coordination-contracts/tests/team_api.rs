@@ -151,6 +151,7 @@ fn the_port_is_object_safe() {
         description: None,
         session_id: session.clone(),
         leader_agent_id: AgentId::from("lead"),
+        teammate_mode: None,
     };
 
     let created = block_on(port.create_team(request));
@@ -270,6 +271,7 @@ fn create_team_returns_the_team_info_through_the_port() {
         description: None,
         session_id: SessionId::from("session-1"),
         leader_agent_id: AgentId::from("lead"),
+        teammate_mode: None,
     }))
     .expect("the happy-path stub must create a team");
 

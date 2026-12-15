@@ -11,8 +11,8 @@ use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::ports::TaskId;
 use agent_coordination_contracts::subagent::CallerContext;
 use agent_coordination_contracts::team::{
-    AgentTeam, CompletionStatus, Identity, IdleReason, MemberModeChange, MemberStatus,
-    SetMemberModesRequest, StructuredMessage, TeamRole,
+    AgentTeam, CompletionStatus, CreateTeamRequest, Identity, IdleReason, MemberModeChange,
+    MemberStatus, RuntimeLocation, SetMemberModesRequest, StructuredMessage, TeamRole,
 };
 use agent_runtime_contracts::execution_and_scheduling::{AgentError, VisibilityStatus};
 use codeagent_plugin_agent_coordination::team::MemberLifecycle;
@@ -117,6 +117,41 @@ async fn a_team_name_that_is_not_one_path_segment_is_refused() {
     assert!(
         !harness.paths().manifest_path("refactor").exists(),
         "a refused name writes nothing"
+    );
+}
+
+#[tokio::test]
+async fn an_explicit_split_mode_is_refused_before_a_member_row_is_written() {
+    let harness = CoordinatorHarness::new();
+    // 建队时请求 tmux 分屏；这一版没有成员宿主，派生必须给出可操作的拒绝。
+    harness
+        .bound()
+        .create_team(CreateTeamRequest {
+            teammate_mode: Some(RuntimeLocation::Tmux),
+            ..harness.request(TEAM, None)
+        })
+        .await
+        .expect("the team itself is created");
+
+    let error = harness
+        .create_member("explorer", "explore the repository")
+        .await
+        .expect_err("a split-pane member cannot be hosted in this build");
+
+    match &error {
+        AgentCoordinationError::UnsupportedRuntime { location, hint } => {
+            assert_eq!(location, "tmux");
+            assert!(
+                hint.as_deref()
+                    .is_some_and(|hint| hint.contains("in-process")),
+                "{hint:?}"
+            );
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert!(
+        harness.manifest(TEAM).await.members.is_empty(),
+        "the refused spawn must not leave a roster row behind"
     );
 }
 

@@ -1,12 +1,16 @@
-//! `InProcessLocation` 的运行位置判定：四种请求、降级标记短路、显式分屏被拒、状态只读。
+//! 运行位置层的判定：四种请求、降级标记短路、显式分屏被拒并带可操作提示、状态只读。
 //!
-//! 运行位置层没有上游服务，也不做任何探测：它只把"用户请求的位置"翻译成"本期真实可用的后端"，
-//! 因此全部用例都是纯函数级别的断言。入口见 `src/team/location.rs` 里的 `#[cfg(test)] #[path]`。
+//! 探测细节（`auto` 的六个分支）在 `probe` 的用例里逐条覆盖；这里只验证适配器怎么把
+//! "探测快照 + 会话状态 + 宿主是否配置" 三样输入交给判定函数，以及解析结果怎么回传降级原因。
+//! 入口见 `src/team/location.rs` 里的 `#[cfg(test)] #[path]`。
+
+use std::sync::Arc;
 
 use agent_coordination_contracts::AgentCoordinationError;
-use agent_coordination_contracts::team::{RuntimeBackend, RuntimeLocation};
+use agent_coordination_contracts::team::RuntimeBackend;
 
 use super::*;
+use crate::team::probe::{DegradeReason, HostOs, StaticProbe};
 
 /// 四种请求，逐个用例都要问一遍。
 const REQUESTS: [RuntimeLocation; 4] = [
@@ -26,75 +30,81 @@ fn state() -> TeamSessionState {
 
 #[test]
 fn an_explicit_in_process_request_resolves_to_in_process() {
-    let backend = InProcessLocation
+    let selection = ProbingLocation::conservative()
         .resolve_location(RuntimeLocation::InProcess, &state())
-        .expect("the only finished backend is always available");
+        .expect("in-process is always available");
 
-    assert_eq!(backend, RuntimeBackend::InProcess);
+    assert_eq!(selection.backend, RuntimeBackend::InProcess);
+    assert_eq!(selection.degraded, None);
 }
 
 #[test]
-fn auto_resolves_to_in_process_without_flagging_a_degradation() {
+fn auto_without_a_member_host_degrades_with_a_reason() {
     let state = state();
-    let backend = InProcessLocation
+    let selection = ProbingLocation::conservative()
         .resolve_location(RuntimeLocation::Auto, &state)
         .expect("auto never fails");
 
-    assert_eq!(backend, RuntimeBackend::InProcess);
+    assert_eq!(selection.backend, RuntimeBackend::InProcess);
+    assert_eq!(selection.degraded, Some(DegradeReason::HostNotConfigured));
     // 降级是由调用方记录的：本层只读状态，不会自己置位。
     assert!(!state.location_degraded);
 }
 
 #[test]
-fn an_already_degraded_session_still_resolves_in_process() {
+fn an_already_degraded_session_stays_in_process_without_a_new_reason() {
     let state = TeamSessionState {
         location_degraded: true,
         ..state()
     };
 
-    // 已降级的会话不再探测、不再报错：直接按进程内执行。
-    let backend = InProcessLocation
+    let selection = ProbingLocation::conservative()
         .resolve_location(RuntimeLocation::Auto, &state)
         .expect("a degraded session is not an error");
 
-    assert_eq!(backend, RuntimeBackend::InProcess);
+    assert_eq!(selection.backend, RuntimeBackend::InProcess);
+    // 已降级的会话不再探测、也不再重复通知：没有新的降级原因。
+    assert_eq!(selection.degraded, None);
 }
 
 #[test]
-fn explicit_tmux_is_refused_with_the_lowercase_location_name() {
-    let error = InProcessLocation
+fn explicit_tmux_is_refused_with_an_actionable_hint() {
+    let error = ProbingLocation::conservative()
         .resolve_location(RuntimeLocation::Tmux, &state())
-        .expect_err("a split-pane backend is not available in this release");
+        .expect_err("no split-pane member host is configured");
 
-    // 文案里的位置名是契约的序列化取值（`snake_case`），用户照着它就能报告问题。
-    assert_eq!(
-        error,
-        AgentCoordinationError::UnsupportedRuntime {
-            location: "tmux".to_owned(),
+    match &error {
+        AgentCoordinationError::UnsupportedRuntime { location, hint } => {
+            assert_eq!(location, "tmux");
+            let hint = hint.as_deref().expect("the refusal must carry a hint");
+            assert!(!hint.is_empty());
+            assert!(hint.contains("in-process"));
         }
-    );
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(error.code(), "unsupported_runtime");
     assert!(error.to_string().contains("tmux"));
 }
 
 #[test]
 fn explicit_iterm2_is_refused_too() {
-    let error = InProcessLocation
+    let error = ProbingLocation::conservative()
         .resolve_location(RuntimeLocation::Iterm2, &state())
-        .expect_err("a split-pane backend is not available in this release");
+        .expect_err("no split-pane member host is configured");
 
-    assert_eq!(
-        error,
-        AgentCoordinationError::UnsupportedRuntime {
-            location: "iterm2".to_owned(),
+    assert_eq!(error.code(), "unsupported_runtime");
+    match &error {
+        AgentCoordinationError::UnsupportedRuntime { location, hint } => {
+            assert_eq!(location, "iterm2");
+            assert!(hint.is_some());
         }
-    );
-    assert!(error.to_string().contains("iterm2"));
+        other => panic!("unexpected error: {other:?}"),
+    }
 }
 
 #[test]
 fn an_explicit_split_request_is_never_downgraded_silently() {
-    // 显式请求分屏必须失败：静默改走进程内会让用户以为成员跑在独立终端里。
-    let adapter = InProcessLocation;
+    let adapter = ProbingLocation::conservative();
     for requested in [RuntimeLocation::Tmux, RuntimeLocation::Iterm2] {
         let error = adapter
             .resolve_location(requested, &state())
@@ -105,13 +115,31 @@ fn an_explicit_split_request_is_never_downgraded_silently() {
 
 #[test]
 fn resolving_a_location_never_mutates_the_session_state() {
-    let adapter = InProcessLocation;
+    let adapter = ProbingLocation::conservative();
 
     for requested in REQUESTS {
-        // 签名只拿共享引用，因此本层没有写状态的路径；用例把这一点固定下来：解析前后状态相等，
-        // 结果里也不会回传"这次降级了"（降级只由调用方记录）。
+        // 签名只拿共享引用，因此本层没有写状态的路径：用例把这一点固定下来，解析前后状态相等。
         let before = state();
         let _ = adapter.resolve_location(requested, &before);
         assert_eq!(before, state(), "{requested:?} must not change the state");
     }
+}
+
+#[test]
+fn a_configured_host_picks_tmux_when_the_snapshot_is_inside_tmux() {
+    let probe = StaticProbe(HostEnvironment {
+        interactive: true,
+        inside_tmux: true,
+        tmux_available: true,
+        inside_iterm2: false,
+        os: HostOs::Linux,
+    });
+    let adapter = ProbingLocation::new(Arc::new(probe), true);
+
+    let selection = adapter
+        .resolve_location(RuntimeLocation::Auto, &state())
+        .expect("auto never fails");
+
+    assert_eq!(selection.backend, RuntimeBackend::Tmux);
+    assert_eq!(selection.degraded, None);
 }

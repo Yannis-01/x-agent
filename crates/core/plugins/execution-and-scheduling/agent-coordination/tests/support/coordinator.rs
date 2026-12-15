@@ -31,8 +31,8 @@ use chrono::Utc;
 use core_contracts::{AgentId, CancellationToken, SessionId};
 
 use codeagent_plugin_agent_coordination::team::{
-    AgentTeamForCaller, IdentityResolver, InProcessLocation, LifecycleLayer, MemberLedger,
-    OrphanSweeper, ShutdownCoordinator, TeamArchive, TeamContextAttachment, TeamContextSource,
+    AgentTeamForCaller, IdentityResolver, LifecycleLayer, MemberLedger, OrphanSweeper,
+    ProbingLocation, ShutdownCoordinator, TeamArchive, TeamContextAttachment, TeamContextSource,
     TeamCoordinator, TeamPaths, TeamPorts,
 };
 
@@ -130,7 +130,7 @@ impl CoordinatorHarness {
             archive,
             mailbox,
             identity,
-            location: Arc::new(InProcessLocation),
+            location: Arc::new(ProbingLocation::conservative()),
             lifecycle: Arc::new(lifecycle.clone()),
             shutdown,
             sweeper,
@@ -204,6 +204,7 @@ impl CoordinatorHarness {
             description: description.map(str::to_owned),
             session_id: SessionId::from(LEADER_SESSION),
             leader_agent_id: AgentId::from(LEADER_AGENT),
+            teammate_mode: None,
         }
     }
 

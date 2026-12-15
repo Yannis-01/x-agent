@@ -683,6 +683,7 @@ async fn team_roster_and_heartbeat_reach_the_model_and_the_session_surfaces() {
             description: Some("attachment black box".into()),
             session_id: session_id.clone(),
             leader_agent_id: leader.agent_id.clone(),
+            teammate_mode: None,
         })
         .await
         .expect("the team is created");

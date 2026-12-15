@@ -508,6 +508,11 @@ fn every_team_tool_has_a_strict_schema() {
     assert_eq!(send.name.as_str(), "SendMessage");
     assert_eq!(create.input_schema["required"], json!(["name"]));
     assert_eq!(delete.input_schema["required"], json!(["team_name"]));
+    // 成员运行模式是可选入参：四个取值都要出现在 schema 里，模型才知道能请求分屏。
+    assert_eq!(
+        create.input_schema["properties"]["teammate_mode"]["enum"],
+        json!(["auto", "in-process", "tmux", "iterm2"])
+    );
     // 团队名可选：省略它时收件人按子代理的标识或注册名解析。
     assert_eq!(
         send.input_schema["required"],
@@ -533,6 +538,42 @@ fn every_team_tool_has_a_strict_schema() {
         delete.execution_mode(&json!({ "team_name": TEAM })),
         ToolExecutionMode::Parallel
     );
+}
+
+#[test]
+fn an_unknown_teammate_mode_is_rejected_before_the_team_is_written() {
+    // 命令行写法的 `in-process` 与契约写法的 `in_process` 都接受。
+    for accepted in ["in-process", "in_process", "auto", "tmux", "iterm2"] {
+        team_tools::parse_create(&json!({ "name": TEAM, "teammate_mode": accepted }))
+            .unwrap_or_else(|error| panic!("{accepted} must be accepted: {error:?}"));
+    }
+    let error = team_tools::parse_create(&json!({ "name": TEAM, "teammate_mode": "pane" }))
+        .expect_err("an unknown mode is refused");
+    assert!(
+        matches!(error, ToolRuntimeError::InvalidInput { .. }),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn creating_a_team_with_an_explicit_split_mode_denies_member_creation() {
+    let harness = Harness::new();
+    let teams = CoordinatorHarness::new();
+    let [create, _delete, _send] = team_definitions(&teams, &harness);
+
+    create
+        .execute(named_execution(
+            "TeamCreate",
+            json!({ "name": TEAM, "teammate_mode": "tmux" }),
+        ))
+        .await
+        .expect("the team itself is created");
+    // 成员宿主未接通：派生必须给出可操作拒绝，而不是把成员写成 tmux 却跑在进程内。
+    let error = teams
+        .create_member("explorer", "explore the repository")
+        .await
+        .expect_err("no split-pane member host in this build");
+    assert_eq!(error.code(), "unsupported_runtime");
 }
 
 #[tokio::test]
