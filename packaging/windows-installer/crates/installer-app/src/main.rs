@@ -44,7 +44,7 @@ struct Cli {
     #[arg(long, hide = true)]
     uninstall_worker: bool,
 
-    /// Also remove local data and cache directory during uninstall
+    /// Also remove user configuration directory during uninstall
     #[arg(long, hide = true)]
     remove_data: bool,
 
@@ -60,7 +60,7 @@ struct Cli {
     #[arg(long)]
     install_dir: Option<PathBuf>,
 
-    /// Override local data & cache directory
+    /// Override user configuration directory
     #[arg(long)]
     data_dir: Option<PathBuf>,
 

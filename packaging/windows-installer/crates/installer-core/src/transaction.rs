@@ -376,8 +376,8 @@ impl InstallerEngine {
         emit(
             sink,
             18,
-            "正在创建目标程序目录...",
-            "Creating the program folder...",
+            "正在创建目标安装目录...",
+            "Creating the install folder...",
             format!("初始化目录 {}", install_dir.display()),
             format!("Initialized folder {}", install_dir.display()),
             LogLevel::Info,
@@ -892,7 +892,7 @@ impl InstallerEngine {
             76,
             "正在删除程序文件...",
             "Removing application files...",
-            format!("清理程序目录 {}", install_dir.display()),
+            format!("清理安装目录 {}", install_dir.display()),
             format!("Deleting application files in {}", install_dir.display()),
             LogLevel::Info,
         );
