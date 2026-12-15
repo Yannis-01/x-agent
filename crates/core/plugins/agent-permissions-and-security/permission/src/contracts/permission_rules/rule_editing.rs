@@ -1,6 +1,6 @@
 //! 二期：权限规则的查询、新增和删除，入参出参与 SDK HTTP 接口 permission.rules.* 的规格一致。
 use super::PermissionRuleSource;
-use crate::contracts::permission::{DecisionVote, PermissionFuture};
+use crate::contracts::permission::{DecisionVote, PermissionError, PermissionFuture};
 use serde::{Deserialize, Serialize};
 
 /// 规则行为，序列化成接口规格里的小写名称。
@@ -138,6 +138,19 @@ pub struct AddPermissionRuleReceipt {
 /// 规则的查询、新增和删除。写入配置后规则立即参与判断，并发出 permission.rules_updated 事件。
 /// 来源为 `Session` 且提供会话 ID 时，规则只保存在内存里并对该会话立即生效，不写入配置。
 /// 会话规则只供插件之间调用：SDK HTTP 接口的入参没有会话 ID，外部用户用不到它。
+/// 某个配置来源下的三组规则原始字符串。
+#[derive(Clone, Debug, Default)]
+pub struct RulesOfSource {
+    /// 规则来源。
+    pub source: PermissionRuleSource,
+    /// 允许规则。
+    pub allow: Vec<String>,
+    /// 拒绝规则。
+    pub deny: Vec<String>,
+    /// 询问规则。
+    pub ask: Vec<String>,
+}
+
 pub trait EditPermissionRules: Send + Sync {
     /// 向可编辑来源追加一条规则；来源只读或规则格式错误时返回错误。
     /// 会话规则已经存在时不重复添加；存在但行为不同时改为这次指定的行为。
@@ -155,4 +168,13 @@ pub trait EditPermissionRules: Send + Sync {
         &self,
         query: ListPermissionRulesQuery,
     ) -> PermissionFuture<'_, Vec<PermissionRuleItem>>;
+    /// 整体替换某个配置来源的三组规则；来源不持久化或不可写时返回错误。
+    fn replace_permission_rules(
+        &self,
+        rules: RulesOfSource,
+        directory: Option<String>,
+    ) -> PermissionFuture<'_, bool> {
+        let _ = (rules, directory);
+        Box::pin(async { Err(PermissionError::InvalidRequest("source is not writable".into())) })
+    }
 }
