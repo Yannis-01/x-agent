@@ -26,7 +26,9 @@ use model_access_contracts::{
 use model_providers_contracts::model_defaults::{
     ModelCallDefaults, RequestOverrides, ResolvedCallDefaults,
 };
-use model_selection_contracts::{TranscriptModelSelection, services::ModelSelector};
+use model_selection_contracts::{
+    SessionModelRequest, TranscriptModelSelector, services::ModelSelector,
+};
 use std::{
     collections::BTreeMap,
     num::NonZeroU32,
@@ -119,7 +121,7 @@ struct CatalogScope<'a> {
     catalog: &'a LlmRuntime,
     selector: Option<CatalogSelector<'a>>,
     routes: Option<&'a ModelRouteScope>,
-    session_models: Option<&'a ServiceRef<TranscriptModelSelection>>,
+    session_models: Option<&'a ServiceRef<TranscriptModelSelector>>,
     call_defaults: Option<ServiceRef<ModelCallDefaults>>,
 }
 
@@ -161,7 +163,7 @@ impl<'a> ScopedModelRuntime<'a> {
         routes: Option<&'a ModelRouteScope>,
         context: CallContext,
         codecs: CodecRegistry,
-        session_models: Option<&'a ServiceRef<TranscriptModelSelection>>,
+        session_models: Option<&'a ServiceRef<TranscriptModelSelector>>,
     ) -> Self {
         Self {
             request_log: None,
@@ -265,43 +267,49 @@ impl CatalogScope<'_> {
         });
         let model = match (self.selector.as_ref(), &context.session_id) {
             (Some(selector), Some(session)) => {
-                match selector.call(|selector| selector.current(session.as_str(), admission)) {
-                    Ok(choice) => choice.model,
-                    Err(ModelSelectionError::SessionNotFound) if target.route.is_none() => {
-                        match SessionModelFallback::for_call(context) {
-                            Some(SessionModelFallback::Selected(model)) => model,
-                            Some(SessionModelFallback::Initial) => {
-                                let stored = match self.session_models {
-                                    Some(store) => {
-                                        let id = session.clone();
-                                        store
-                                            .call_async(
-                                                |store, _| async move { store.0.get(&id).await },
-                                            )
-                                            .await
-                                            .map_err(|_| MODEL_UNAVAILABLE)?
-                                            .map_err(|_| MODEL_UNAVAILABLE)?
-                                    }
-                                    None => None,
-                                };
-                                match stored {
-                                    Some(model) => model,
-                                    None => selector
-                                        .call(|selector| {
-                                            crate::initial_transcript_model(
-                                                self.catalog,
-                                                selector,
-                                                admission,
-                                                self.routes,
-                                            )
-                                        })
-                                        .map_err(|_| MODEL_UNAVAILABLE)?,
-                                }
-                            }
-                            None => return Err(MODEL_UNAVAILABLE),
-                        }
+                let agent = SessionModelFallback::for_call(context);
+                if let Some(store) = self.session_models {
+                    // 显式指定的本次 Agent 模型不改变会话选择。
+                    if target.route.is_none()
+                        && let Some(SessionModelFallback::Selected(model)) = agent
+                    {
+                        model
+                    } else {
+                        let id = session.clone();
+                        let routes = self.routes.cloned();
+                        store
+                            .call_async(move |service, _| async move {
+                                service
+                                    .0
+                                    .select(&id, routes, SessionModelRequest::Read)
+                                    .await
+                            })
+                            .await
+                            .map_err(|_| MODEL_UNAVAILABLE)?
+                            .map_err(|_| MODEL_UNAVAILABLE)?
                     }
-                    Err(_) => return Err(MODEL_UNAVAILABLE),
+                } else {
+                    // 独立注入的推理后端可以不发布会话服务。
+                    match selector.call(|selector| selector.current(session.as_str(), admission)) {
+                        Ok(choice) => choice.model,
+                        Err(ModelSelectionError::SessionNotFound) if target.route.is_none() => {
+                            match agent {
+                                Some(SessionModelFallback::Selected(model)) => model,
+                                Some(SessionModelFallback::Initial) => selector
+                                    .call(|selector| {
+                                        crate::initial_transcript_model(
+                                            self.catalog,
+                                            selector,
+                                            admission,
+                                            self.routes,
+                                        )
+                                    })
+                                    .map_err(|_| MODEL_UNAVAILABLE)?,
+                                None => return Err(MODEL_UNAVAILABLE),
+                            }
+                        }
+                        Err(_) => return Err(MODEL_UNAVAILABLE),
+                    }
                 }
             }
             (Some(selector), None) => selector
@@ -448,7 +456,10 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                     max_attempts: route.retry_max_attempts(),
                 },
                 route.publication_revision(),
-                move |call| {
+                move |mut call| {
+                    if let Some(id) = &context.session_id {
+                        call.metadata.session_id = Some(id.as_str().to_owned());
+                    }
                     let purpose = call.purpose;
                     let call_signal = call.signal.clone();
                     // Share the pre-codec request with the writer, including large images.

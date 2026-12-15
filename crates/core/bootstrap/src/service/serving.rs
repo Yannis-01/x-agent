@@ -50,7 +50,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use storage_contracts::services::StorageService;
 use tokio::sync::watch;
 
 use super::settings_model_credentials;
@@ -326,21 +325,13 @@ impl LocalService {
             return Err(io::Error::other("model selection requires session storage"));
         };
         let context = self.runtime.context();
-        let transcript_models = async {
-            let storage = context.get::<StorageService>().map_err(io::Error::other)?;
+        let transcript_models = (|| {
             let sessions = context.get::<SessionService>().map_err(io::Error::other)?;
             let metadata = context
                 .get::<SessionMetaService>()
                 .map_err(io::Error::other)?;
-            let path = self.data_dir.join("db").join("codeagent.sqlite");
-            let database = storage
-                .call_async(|service, _| async move { service.open_database(path).await })
-                .await
-                .map_err(io::Error::other)?
-                .map_err(io::Error::other)?;
-            Ok::<_, io::Error>(TranscriptModelStore::new(database, sessions, metadata))
-        }
-        .await;
+            Ok::<_, io::Error>(TranscriptModelStore::new(sessions, metadata))
+        })();
         let transcript_models = match transcript_models {
             Ok(store) => store,
             Err(error) => {
@@ -359,22 +350,6 @@ impl LocalService {
             .with_transcript_models(transcript_models)
             .with_catalog_fallback(Arc::new(move |routes| {
                 codeagent_plugin_cac_llm::first_available_text_model(&transcript_catalog, routes)
-            }));
-        let session_scope_inputs = Arc::new((store.clone(), context.clone()));
-        let session_scope = Arc::downgrade(&session_scope_inputs);
-        selection_config =
-            selection_config.with_session_scope(Arc::new(move |session_id, scope| {
-                let inputs = session_scope
-                    .upgrade()
-                    .ok_or(ModelSelectionError::Unavailable)?;
-                let service = crate::model_scope::project_settings_service(Some(inputs.1.clone()))?;
-                let load = crate::model_scope::project_settings_loader(service);
-                crate::model_scope::load_session_scope(
-                    Some(&inputs.0),
-                    Some(&load),
-                    session_id,
-                    scope,
-                )
             }));
         let transcript_inputs = Arc::new(crate::model_scope::ModelScopeInputs::from(&self.state));
         let transcript_scope = Arc::downgrade(&transcript_inputs);
@@ -474,41 +449,14 @@ impl LocalService {
             }
         };
         if let Some(management) = provider_settings {
-            let default_management = management.clone();
-            let default_store = store.clone();
-            selection_config = selection_config
-                .with_named_defaults(
-                    move |model| {
-                        default_management
-                            .model_display_name(None, model)
-                            .map_err(|_| ModelSelectionError::Unavailable)
-                    },
-                    move |scope, model, name| {
-                        default_store.write_default_with_name(scope, model, name)
-                    },
-                )
-                .with_named_switch_history(
-                    move |routes| {
-                        management
-                            .model_display_names(routes)
-                            .map_err(|_| ModelSelectionError::Unavailable)
-                    },
-                    move |session_id, scope, model, previous_default, source, names| {
-                        store.write_session_with_names(
-                            session_id,
-                            scope,
-                            model,
-                            previous_default,
-                            source,
-                            &|model| {
-                                names
-                                    .get(model.provider_id.as_deref()?)?
-                                    .get(&model.model_id)
-                                    .cloned()
-                            },
-                        )
-                    },
-                );
+            selection_config = selection_config.with_named_defaults(
+                move |model| {
+                    management
+                        .model_display_name(None, model)
+                        .map_err(|_| ModelSelectionError::Unavailable)
+                },
+                move |scope, model, name| store.write_default_with_name(scope, model, name),
+            );
         }
         if let Err(error) = self
             .runtime
