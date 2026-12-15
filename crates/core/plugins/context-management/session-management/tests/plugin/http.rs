@@ -18,6 +18,7 @@ use context_management_contracts::session::service::{
 use context_management_contracts::session::session::{
     CreateSessionParams, SessionDeletedPayload, SessionStateRestoredPayload,
 };
+use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::{
     FiberState, Listener, ListenerOptions, Plugin, PluginRunContext, PreparedPlugin, Runtime,
 };
@@ -317,7 +318,7 @@ async fn delete_removes_the_session() {
     );
 }
 
-/// 删除成功后发布 `session/next/deleted`，并在删除返回前等到订阅方执行完成：删除接口返回时，
+/// 删除成功后发布 `session-management/session/next/deleted`，并在删除返回前等到订阅方执行完成：删除接口返回时，
 /// 订阅方已经见过这个会话被删除。
 #[tokio::test]
 async fn delete_publishes_session_deleted_and_waits_for_its_subscribers() {
@@ -354,7 +355,7 @@ async fn delete_publishes_session_deleted_and_waits_for_its_subscribers() {
     );
 }
 
-/// 订阅 `session/next/deleted` 的探针插件：记下被删除的会话。
+/// 订阅 `session-management/session/next/deleted` 的探针插件：记下被删除的会话。
 struct DeleteRecorder {
     seen: Arc<Mutex<Vec<SessionId>>>,
 }
@@ -380,10 +381,10 @@ impl Plugin for DeleteRecorder {
     ) -> Result<(), Self::ApplyError> {
         let seen = Arc::clone(&self.seen);
         ctx.on(Listener::<SessionDeletedEvent>::new(
-            move |_ctx, payload: SessionDeletedPayload| {
+            move |_ctx, envelope: EventEnvelope<SessionDeletedPayload>| {
                 let seen = Arc::clone(&seen);
                 async move {
-                    seen.lock().unwrap().push(payload.session_id);
+                    seen.lock().unwrap().push(envelope.session_id());
                     Ok(())
                 }
             },
@@ -461,11 +462,11 @@ impl Plugin for RestoredRecorder {
     ) -> Result<(), Self::ApplyError> {
         let seen = Arc::clone(&self.seen);
         ctx.on(Listener::<SessionStateRestoredEvent>::observer(
-            move |_ctx, payload: SessionStateRestoredPayload| {
+            move |_ctx, envelope: EventEnvelope<SessionStateRestoredPayload>| {
                 let seen = Arc::clone(&seen);
                 async move {
                     tokio::task::yield_now().await;
-                    seen.lock().unwrap().push(payload.session_id);
+                    seen.lock().unwrap().push(envelope.session_id());
                     Ok(())
                 }
             },

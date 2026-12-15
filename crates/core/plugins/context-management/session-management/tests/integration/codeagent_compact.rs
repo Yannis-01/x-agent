@@ -840,7 +840,7 @@ async fn mount_compaction_event_recorder(
                 let deltas = Arc::clone(&deltas);
                 async move {
                     run.on(Listener::<CompactionDeltaEvent>::observer(move |_, args| {
-                        deltas.lock().unwrap().push(args);
+                        deltas.lock().unwrap().push(args.properties);
                         async { Ok(()) }
                     })
                     .options(ListenerOptions::global()))?;
@@ -859,7 +859,7 @@ async fn mount_compaction_event_recorder(
                 let ended = Arc::clone(&ended);
                 async move {
                     run.on(Listener::<CompactionEndedEvent>::observer(move |_, args| {
-                        ended.lock().unwrap().push(args);
+                        ended.lock().unwrap().push(args.properties);
                         async { Ok(()) }
                     })
                     .options(ListenerOptions::global()))?;

@@ -36,6 +36,7 @@ use uuid::Uuid;
 
 use crate::codeagent::compact_llm::prompt::full_compact_prompt;
 use crate::codeagent::context::adapter_messages;
+use crate::codeagent::event_envelope::envelope_for;
 
 mod publish;
 
@@ -342,29 +343,33 @@ impl Compact {
         if let Err(publish) = self
             .run
             .context()
-            .emit::<CompactionDeltaEvent>(CompactionDelta {
-                session_id: session_id.clone(),
-                operation_id: committed.operation_id.clone(),
-                text: summary_text.clone(),
-            })
+            .emit::<CompactionDeltaEvent>(envelope_for::<CompactionDeltaEvent, _>(
+                session_id,
+                CompactionDelta {
+                    operation_id: committed.operation_id.clone(),
+                    text: summary_text.clone(),
+                },
+            ))
         {
             tracing::warn!(target: LOG_TARGET, error = ?publish, "compaction_delta_publish_failed");
         }
         if let Err(publish) = self
             .run
             .context()
-            .emit::<CompactionEndedEvent>(CompactionEnded {
-                session_id: session_id.clone(),
-                operation_id: committed.operation_id.clone(),
-                message_id: None,
-                reason: CompactionEndReason::Auto,
-                trigger: CompactTrigger::Reactive,
-                recent: recent_interaction_trace(&summary_text),
-                error: None,
-                pre_tokens: None,
-                post_tokens: None,
-                summary_text: Some(summary_text),
-            })
+            .emit::<CompactionEndedEvent>(envelope_for::<CompactionEndedEvent, _>(
+                session_id,
+                CompactionEnded {
+                    operation_id: committed.operation_id.clone(),
+                    message_id: None,
+                    reason: CompactionEndReason::Auto,
+                    trigger: CompactTrigger::Reactive,
+                    recent: recent_interaction_trace(&summary_text),
+                    error: None,
+                    pre_tokens: None,
+                    post_tokens: None,
+                    summary_text: Some(summary_text),
+                },
+            ))
         {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -396,18 +401,20 @@ impl Compact {
         if let Err(publish) = self
             .run
             .context()
-            .emit::<CompactionEndedEvent>(CompactionEnded {
-                session_id: session_id.clone(),
-                operation_id: takeover_operation_id.to_owned(),
-                message_id: None,
-                reason,
-                trigger: CompactTrigger::Reactive,
-                recent: None,
-                error,
-                pre_tokens: None,
-                post_tokens: None,
-                summary_text: None,
-            })
+            .emit::<CompactionEndedEvent>(envelope_for::<CompactionEndedEvent, _>(
+                session_id,
+                CompactionEnded {
+                    operation_id: takeover_operation_id.to_owned(),
+                    message_id: None,
+                    reason,
+                    trigger: CompactTrigger::Reactive,
+                    recent: None,
+                    error,
+                    pre_tokens: None,
+                    post_tokens: None,
+                    summary_text: None,
+                },
+            ))
         {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -418,7 +425,7 @@ impl Compact {
         }
     }
 
-    /// 发布 `compact/completed`：成功、失败、中止各在收尾处发布一次。
+    /// 发布 `session-management/compact/completed`：成功、失败、中止各在收尾处发布一次。
     ///
     /// 发布失败只记录一条 warn 日志，不影响压缩请求的返回值。
     fn publish_completed(
@@ -437,17 +444,19 @@ impl Compact {
                 },
             ),
         };
-        if let Err(publish) =
-            self.run
-                .context()
-                .emit::<CompactCompletedEvent>(CompactCompletedArgs {
-                    session_id: session_id.clone(),
+        if let Err(publish) = self
+            .run
+            .context()
+            .emit::<CompactCompletedEvent>(envelope_for::<CompactCompletedEvent, _>(
+                session_id,
+                CompactCompletedArgs {
                     operation_id: operation_id.to_owned(),
                     reason,
                     trigger,
                     query_source: QuerySource("compact".to_owned()),
                     revision,
-                })
+                },
+            ))
         {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -464,11 +473,13 @@ impl Compact {
         if let Err(error) = self
             .run
             .context()
-            .emit::<CompactionStartedEvent>(CompactionStarted {
-                session_id: session_id.clone(),
-                operation_id: operation_id.to_owned(),
-                trigger,
-            })
+            .emit::<CompactionStartedEvent>(envelope_for::<CompactionStartedEvent, _>(
+                session_id,
+                CompactionStarted {
+                    operation_id: operation_id.to_owned(),
+                    trigger,
+                },
+            ))
         {
             tracing::warn!(target: LOG_TARGET, error = ?error, "compaction_started_publish_failed");
         }
@@ -502,11 +513,13 @@ impl Compact {
             && let Err(publish) = self
                 .run
                 .context()
-                .emit::<CompactionDeltaEvent>(CompactionDelta {
-                    session_id: session_id.clone(),
-                    operation_id: operation_id.to_owned(),
-                    text: text.clone(),
-                })
+                .emit::<CompactionDeltaEvent>(envelope_for::<CompactionDeltaEvent, _>(
+                    session_id,
+                    CompactionDelta {
+                        operation_id: operation_id.to_owned(),
+                        text: text.clone(),
+                    },
+                ))
         {
             tracing::warn!(target: LOG_TARGET, error = ?publish, "compaction_delta_publish_failed");
         }
@@ -514,18 +527,20 @@ impl Compact {
         if let Err(publish) = self
             .run
             .context()
-            .emit::<CompactionEndedEvent>(CompactionEnded {
-                session_id: session_id.clone(),
-                operation_id: operation_id.to_owned(),
-                message_id: None,
-                reason,
-                trigger,
-                recent,
-                error,
-                pre_tokens: None,
-                post_tokens: None,
-                summary_text,
-            })
+            .emit::<CompactionEndedEvent>(envelope_for::<CompactionEndedEvent, _>(
+                session_id,
+                CompactionEnded {
+                    operation_id: operation_id.to_owned(),
+                    message_id: None,
+                    reason,
+                    trigger,
+                    recent,
+                    error,
+                    pre_tokens: None,
+                    post_tokens: None,
+                    summary_text,
+                },
+            ))
         {
             tracing::warn!(target: LOG_TARGET, error = ?publish, "compaction_ended_publish_failed");
         }

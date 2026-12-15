@@ -10,6 +10,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::events::LoopSta
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
 };
+use codeagent_plugin_session_management::codeagent::event_envelope::envelope_for;
 use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_prepare::CompactPreparePlugin;
 use context_management_contracts::BoxFuture;
@@ -534,7 +535,7 @@ async fn mount_completed_counter(root: &Context) -> Arc<Mutex<Vec<CompactComplet
                 let captured = Arc::clone(&captured);
                 async move {
                     run.on(Listener::<CompactCompletedEvent>::observer(move |_, args| {
-                        captured.lock().unwrap().push(args);
+                        captured.lock().unwrap().push(args.properties);
                         async { Ok(()) }
                     })
                     .options(ListenerOptions::global()))?;
@@ -768,7 +769,7 @@ async fn user_disabled_auto_compact_skips_prepare() {
 /// SDV for 摘要失效：压缩完成后该会话的预备摘要不再交付。
 ///
 /// # Brief
-/// 预备摘要已就绪且尚未交付，直接发布该会话的 `compact/completed`；再以触发来源为自动调用
+/// 预备摘要已就绪且尚未交付，直接发布该会话的 `session-management/compact/completed`；再以触发来源为自动调用
 /// 压缩，断言压缩引擎只被主流程调用 1 次（回退到默认路径），提交的摘要不是预备摘要。
 #[tokio::test]
 async fn compaction_completed_invalidates_prepared_scope() {
@@ -782,16 +783,18 @@ async fn compaction_completed_invalidates_prepared_scope() {
 
     harness
         .root
-        .emit::<CompactCompletedEvent>(CompactCompletedArgs {
-            session_id: SessionId::from(SESSION),
-            operation_id: "other".to_owned(),
-            reason: CleanupReason::CompactCompleted,
-            trigger: CompactTrigger::Auto,
-            query_source: QuerySource("compact".to_owned()),
-            revision: MessageRevision {
-                revision_id: "2".to_owned(),
+        .emit::<CompactCompletedEvent>(envelope_for::<CompactCompletedEvent, _>(
+            &SessionId::from(SESSION),
+            CompactCompletedArgs {
+                operation_id: "other".to_owned(),
+                reason: CleanupReason::CompactCompleted,
+                trigger: CompactTrigger::Auto,
+                query_source: QuerySource("compact".to_owned()),
+                revision: MessageRevision {
+                    revision_id: "2".to_owned(),
+                },
             },
-        })
+        ))
         .unwrap();
     assert_eq!(harness.completed.lock().unwrap().len(), 1);
 
@@ -809,7 +812,7 @@ async fn compaction_completed_invalidates_prepared_scope() {
 /// SDV for 摘要失效：会话关闭后该会话的预备摘要不再交付。
 ///
 /// # Brief
-/// 预备摘要已就绪且尚未交付，直接发布 `session/next/closed`；再以触发来源为自动调用压缩，
+/// 预备摘要已就绪且尚未交付，直接发布 `session-management/session/next/closed`；再以触发来源为自动调用压缩，
 /// 断言压缩引擎只被主流程调用 1 次（回退到默认路径），提交的摘要不是预备摘要。
 #[tokio::test]
 async fn session_closed_clears_prepared_scope() {
@@ -822,11 +825,13 @@ async fn session_closed_clears_prepared_scope() {
 
     harness
         .root
-        .emit::<SessionClosedEvent>(SessionClosedPayload {
-            session_id: SessionId::from(SESSION),
-            cwd: None,
-            reason: SessionCloseReason::Other,
-        })
+        .emit::<SessionClosedEvent>(envelope_for::<SessionClosedEvent, _>(
+            &SessionId::from(SESSION),
+            SessionClosedPayload {
+                cwd: None,
+                reason: SessionCloseReason::Other,
+            },
+        ))
         .unwrap();
 
     let committed = request_auto(&harness.root)

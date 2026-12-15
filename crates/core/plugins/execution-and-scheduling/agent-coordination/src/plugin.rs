@@ -69,6 +69,7 @@ use context_management_contracts::session::service::{
     SessionWorktreeService,
 };
 use context_management_contracts::session::session::{SessionClosedPayload, SessionDeletedPayload};
+use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::{
     CallbackError, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service,
 };
@@ -702,10 +703,10 @@ fn register_session_cleanup(
     let closed = Arc::clone(&team);
     context
         .on::<SessionClosedEvent>(
-            Listener::observer(move |_, payload: SessionClosedPayload| {
+            Listener::observer(move |_, envelope: EventEnvelope<SessionClosedPayload>| {
                 let team = Arc::clone(&closed);
                 async move {
-                    reclaim_session_teams(&team, &payload.session_id).await;
+                    reclaim_session_teams(&team, &envelope.session_id()).await;
                     Ok::<(), CallbackError>(())
                 }
             })
@@ -716,10 +717,10 @@ fn register_session_cleanup(
         })?;
     context
         .on::<SessionDeletedEvent>(
-            Listener::observer(move |_, payload: SessionDeletedPayload| {
+            Listener::observer(move |_, envelope: EventEnvelope<SessionDeletedPayload>| {
                 let team = Arc::clone(&team);
                 async move {
-                    reclaim_session_teams(&team, &payload.session_id).await;
+                    reclaim_session_teams(&team, &envelope.session_id()).await;
                     Ok::<(), CallbackError>(())
                 }
             })

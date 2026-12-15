@@ -20,12 +20,14 @@ use configuration_and_feature_flags_contracts::services::settings_events::{
 };
 use context_management_contracts::DecisionAction;
 use context_management_contracts::session::service::SessionMetaTitleService;
+use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
 use context_management_contracts::session::session_meta_title::TitleSource;
 use context_management_contracts::session_management::compact::CompactTrigger;
 use context_management_contracts::session_management::compact::PreCompactDecision;
 use context_management_contracts::session_management::service::compact::{
     CompactPostCompactEvent, CompactPreCompactEvent,
 };
+use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext};
 use hook_management_contracts::{ExecuteCodeAgentHookRequest, HookDecision, HookOutcome};
 use mcp_contracts::hooks::{
@@ -253,11 +255,12 @@ pub(super) fn register(
     let cwd_registry = registry;
     ctx.on(Listener::<
         context_management_contracts::session::service::session_meta_cwd::SessionCwdChangeEvent,
-    >::observer(move |_, payload| {
+    >::observer(move |_, envelope: EventEnvelope<SessionCwdChangePayload>| {
         let engine = cwd_engine.clone();
         let registry = cwd_registry.clone();
         async move {
-            let session = payload.session_id.to_string();
+            let session = envelope.session_id().to_string();
+            let payload = envelope.properties;
             let mut req = request(
                 "CwdChanged",
                 session.clone(),

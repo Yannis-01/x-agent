@@ -8,6 +8,7 @@ use codeagent_plugin_agent_runtime::{
     QueueSnapshotEvent,
 };
 use codeagent_plugin_task_jobs::plugin::jobs::{TaskNotification, TaskNotificationProperties};
+use context_management_contracts::EventEnvelope;
 use context_management_contracts::context::context_attachments::attachment_subtype;
 use context_management_contracts::session::MessageExt;
 use context_management_contracts::session::service::session::events::SessionClosedEvent;
@@ -134,11 +135,18 @@ async fn session_closed_disposes_the_runtime_instance_for_that_session() {
         SubmissionOutcome::Executed(run) if run.outcome == LoopOutcome::Completed
     ));
     context
-        .emit::<SessionClosedEvent>(SessionClosedPayload {
-            session_id: SessionId::new("closed-session"),
-            cwd: None,
-            reason: SessionCloseReason::UserRequest,
-        })
+        .emit::<SessionClosedEvent>(
+            EventEnvelope::new(
+                "00000000-0000-7000-8000-000000000000",
+                "test",
+                "1970-01-01T00:00:00.000Z",
+                SessionClosedPayload {
+                    cwd: None,
+                    reason: SessionCloseReason::UserRequest,
+                },
+            )
+            .with_session_id("closed-session"),
+        )
         .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(matches!(
@@ -1597,7 +1605,7 @@ async fn task_notification_wakes_an_idle_session() {
         "unexpected notification text: {text}"
     );
     // 唤醒路径写出的通知消息同样是静音消息：消息照常落盘，但会话服务不广播它的
-    // `message/created`，客户端不会把它当用户说过的话。
+    // `session-management/message/created`，客户端不会把它当用户说过的话。
     let persisted = sessions
         .appended()
         .into_iter()

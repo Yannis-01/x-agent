@@ -17,6 +17,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
 };
 use cac_llm_contracts::{ModelChunkArgs, ModelChunkEvent, ModelChunkOutput, ModelChunkView};
 use codeagent_plugin_session_management::ContextServiceSnapshot;
+use codeagent_plugin_session_management::codeagent::event_envelope::envelope_for;
 use codeagent_plugin_session_management::plugin::codeagent::context_loopdetect::ContextLoopdetectPlugin;
 use context_management_contracts::SessionId;
 use context_management_contracts::ToolCallId;
@@ -255,11 +256,13 @@ async fn tool_blocks_drive_detection_and_close_releases_state() {
     assert_eq!(service.api.session_state(&session).tool_retry_count, 1_u32);
 
     // 会话关闭：检测状态与 Agent 归属一起释放。
-    root.emit::<SessionClosedEvent>(SessionClosedPayload {
-        session_id: session.clone(),
-        cwd: None,
-        reason: context_management_contracts::session::SessionCloseReason::Other,
-    })
+    root.emit::<SessionClosedEvent>(envelope_for::<SessionClosedEvent, _>(
+        &session.clone(),
+        SessionClosedPayload {
+            cwd: None,
+            reason: context_management_contracts::session::SessionCloseReason::Other,
+        },
+    ))
     .expect("session closed emit must succeed");
     wait_until(|| {
         service.api.session_state(&session)
@@ -874,7 +877,9 @@ async fn scenario_loop_detected_event_is_published() {
     run.on(Listener::<LoopDetectedEvent>::observer({
         let seen = Arc::clone(&seen);
         move |_, signal| {
-            seen.lock().unwrap().push(signal.level.as_str().to_owned());
+            seen.lock()
+                .unwrap()
+                .push(signal.properties.level.as_str().to_owned());
             async { Ok(()) }
         }
     })

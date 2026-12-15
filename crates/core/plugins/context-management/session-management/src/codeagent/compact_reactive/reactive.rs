@@ -38,6 +38,7 @@ use super::footprint::{self, Footprint, trim_budget};
 use super::state::{ReactiveSessions, begin_step};
 use crate::codeagent::compact::{CompactHookError, boundary_message, summary_message};
 use crate::codeagent::context_persist::ContextPersist;
+use crate::codeagent::event_envelope::envelope_for;
 
 const LOG_TARGET: &str = "codeagent_compact_reactive";
 /// 单次响应式压缩的截止时间，与自动压缩插件的取值一致。
@@ -508,11 +509,13 @@ impl CompactReactive {
         if let Err(error) = self
             .run
             .context()
-            .emit::<CompactionStartedEvent>(CompactionStarted {
-                session_id: session_id.clone(),
-                operation_id: operation_id.to_owned(),
-                trigger: CompactTrigger::Reactive,
-            })
+            .emit::<CompactionStartedEvent>(envelope_for::<CompactionStartedEvent, _>(
+                session_id,
+                CompactionStarted {
+                    operation_id: operation_id.to_owned(),
+                    trigger: CompactTrigger::Reactive,
+                },
+            ))
         {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -529,11 +532,13 @@ impl CompactReactive {
         if let Err(publish) = self
             .run
             .context()
-            .emit::<CompactionDeltaEvent>(CompactionDelta {
-                session_id: session_id.clone(),
-                operation_id: operation_id.to_owned(),
-                text: text.to_owned(),
-            })
+            .emit::<CompactionDeltaEvent>(envelope_for::<CompactionDeltaEvent, _>(
+                session_id,
+                CompactionDelta {
+                    operation_id: operation_id.to_owned(),
+                    text: text.to_owned(),
+                },
+            ))
         {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -562,18 +567,20 @@ impl CompactReactive {
         if let Err(publish) = self
             .run
             .context()
-            .emit::<CompactionEndedEvent>(CompactionEnded {
-                session_id: session_id.clone(),
-                operation_id: operation_id.to_owned(),
-                message_id: None,
-                reason,
-                trigger: CompactTrigger::Reactive,
-                recent: None,
-                error,
-                pre_tokens: None,
-                post_tokens: None,
-                summary_text,
-            })
+            .emit::<CompactionEndedEvent>(envelope_for::<CompactionEndedEvent, _>(
+                session_id,
+                CompactionEnded {
+                    operation_id: operation_id.to_owned(),
+                    message_id: None,
+                    reason,
+                    trigger: CompactTrigger::Reactive,
+                    recent: None,
+                    error,
+                    pre_tokens: None,
+                    post_tokens: None,
+                    summary_text,
+                },
+            ))
         {
             tracing::warn!(
                 target: LOG_TARGET,
