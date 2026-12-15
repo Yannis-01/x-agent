@@ -228,7 +228,7 @@ CORDIS_REPOSITORY = "ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git"
 CORDIS_PACKAGES = {"cordis-rs", "cordis-plugin-sdk", "cordis-loader"}
 CONTRACTS_REPOSITORY = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git"
 CONTRACTS_PACKAGES = {
-    "core-contracts", "core-domain-events", "core-wire", "core-proto",
+    "core-contracts", "core-domain-events", "core-wire", "core-proto", "boundary-wire",
     "context-management-contracts", "agent-runtime-contracts", "tool-execution-contracts",
     "model-access-contracts", "configuration-and-feature-flags-contracts",
     "identity-and-credentials-contracts", "authorization-and-approval-contracts",

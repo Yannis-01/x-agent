@@ -454,6 +454,22 @@ fn example(ctx: &Context) { ctx.get::<Tools>(); ctx.reflect().get::<Tools>(visib
         manifest = root / owner / "Cargo.toml"
         with manifest.open("a", encoding="utf-8") as output:
             output.write(f"\n[{section}]\n{dependency}\n")
+        # Scope ratchets inspect the composition root even in dependency fixtures.
+        # Supply a valid minimal root instead of bypassing that production check.
+        bootstrap = root / CHECKER.BOOTSTRAP
+        source = root / CHECKER.BOOTSTRAP_SOURCE
+        source.mkdir(parents=True, exist_ok=True)
+        for relative, content in {
+            "lib.rs": "",
+            "models.rs": "pub struct ServerState {}",
+            "service.rs": "pub struct LocalService {}",
+        }.items():
+            path = source / relative
+            if not path.exists():
+                path.write_text(content, encoding="utf-8")
+        if not (bootstrap / "Cargo.toml").exists():
+            (bootstrap / "Cargo.toml").write_text(
+                '[package]\nname="core-bootstrap"\nversion="0.1.0"\n', encoding="utf-8")
         return root
 
     def sibling(self, root, name="CodeAgent-Cordis"):
@@ -688,6 +704,32 @@ fn run() {
                     self.assertEqual(problems, [])
                 else:
                     self.assertTrue(any("git dependency options must come from" in p for p in problems), problems)
+
+    def test_external_wire_accepts_only_official_boundary_contracts(self):
+        root = self.fixture(
+            "boundary-wire = { workspace = true }",
+            owner="crates/compatibility/external-wire",
+        )
+        manifest = root / "Cargo.toml"
+        workspace = manifest.read_text(encoding="utf-8") + "\n[workspace.dependencies]\n"
+        for package, repository, allowed in (
+            ("boundary-wire", CHECKER.CONTRACTS_REPOSITORY, True),
+            ("boundary-wire", CHECKER.CORDIS_REPOSITORY, False),
+            ("boundary-wire", "https://gitcode.com/rit-cac/CodeAgentContracts.git", False),
+            ("boundary-wire", "ssh://git@gitcode.com/other/CodeAgentContracts.git", False),
+            ("unapproved-contract", CHECKER.CONTRACTS_REPOSITORY, False),
+        ):
+            with self.subTest(package=package, repository=repository):
+                manifest.write_text(
+                    workspace + f'boundary-wire = {{ package = "{package}", git = "{repository}" }}\n',
+                    encoding="utf-8",
+                )
+                problems = CHECKER.check_boundaries(root)
+                if allowed:
+                    self.assertEqual(problems, [])
+                else:
+                    self.assertTrue(any("git dependency boundary-wire must come from" in p
+                                        for p in problems), problems)
 
     def test_environment_implementation_test_fixtures_are_excluded(self):
         owner = "crates/core/plugins/context-management/consumer"
