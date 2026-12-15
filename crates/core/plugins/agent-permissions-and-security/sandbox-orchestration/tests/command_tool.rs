@@ -7,26 +7,29 @@ use codeagent_plugin_local_subprocess_executor::{
 };
 use codeagent_plugin_observability_service::{OperationRecordLimits, OperationRecordsHost};
 use codeagent_plugin_task_jobs::plugin::jobs::TaskJobsRegistry;
-use codeagent_plugin_tool_runtime::{ToolRuntimeHost, ToolRuntimeLimits, ToolRuntimeProviderPlugin};
+use codeagent_plugin_tool_runtime::{
+    ToolRuntimeHost, ToolRuntimeLimits, ToolRuntimeProviderPlugin,
+};
 use codeagent_plugin_tool_shell::{
     ShellExecutorConfig, ShellExecutorPlugin, ShellExecutorPluginConfig, ShellForegroundOptions,
     ShellToolConfig, ToolShellConfig, ToolShellPlugin,
 };
-use shell_contracts::ShellKind;
 use cordis_plugin_sdk::{FiberHandle, PreparedPlugin, Runtime};
 use core_contracts::CallContext;
+use shell_contracts::ShellKind;
 use std::{num::NonZeroUsize, path::PathBuf, sync::Arc, time::Duration};
 use support::*;
 use task_jobs_contracts::TaskJobs;
 use tool_execution_contracts::{
-    ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolGateway, ToolOutcome, ToolPreparation,
-    ToolRegistrationOptions, ToolRegistrationOwner, ToolRuntimeService, ToolSourceId,
+    ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolGateway, ToolOutcome,
+    ToolPreparation, ToolRegistrationOptions, ToolRegistrationOwner, ToolRuntimeService,
+    ToolSourceId,
 };
 
 /// 挂载后的各个组件；测试结束前一直持有。
 struct Mounted {
     service: Arc<ToolRuntimeService>,
-    authority: ToolAuthority,
+    authority: Arc<ToolAuthority>,
     jobs: Arc<TaskJobsRegistry>,
     _owners: Vec<FiberHandle>,
     _host: Arc<ToolRuntimeHost>,
@@ -35,9 +38,10 @@ struct Mounted {
 
 /// 本机的 Bash，与命令工具自己的测试使用同样的查找方式。
 fn bash() -> Option<OsStringLike> {
-    let directories: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .filter(|path| path.is_absolute())
-        .collect();
+    let directories: Vec<PathBuf> =
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .filter(|path| path.is_absolute())
+            .collect();
     #[cfg(windows)]
     {
         directories
@@ -65,10 +69,10 @@ fn nonzero(value: usize) -> NonZeroUsize {
 }
 
 async fn mount(runtime: Arc<FakeRuntime>, directory: PathBuf) -> Mounted {
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let host = Arc::new(
         ToolRuntimeHost::new(
-            authority.verifier(),
+            Arc::clone(&authority),
             ToolRuntimeLimits {
                 max_json_depth: nonzero(32),
                 cancellation_poll: Duration::from_millis(2),
@@ -104,7 +108,12 @@ async fn mount(runtime: Arc<FakeRuntime>, directory: PathBuf) -> Mounted {
     })
     .unwrap();
     let executor = native.executor();
-    owners.push(context.plugin(LocalSubprocessExecutorPlugin, executor).await.unwrap());
+    owners.push(
+        context
+            .plugin(LocalSubprocessExecutorPlugin, executor)
+            .await
+            .unwrap(),
+    );
     owners.push(
         context
             .plugin(
@@ -164,7 +173,9 @@ async fn mount(runtime: Arc<FakeRuntime>, directory: PathBuf) -> Mounted {
     );
     let service = {
         let found = context.get::<ToolRuntimeService>().ok();
-        found.map(|service| Arc::clone(service.trace(context.clone()).original())).unwrap()
+        found
+            .map(|service| Arc::clone(service.trace(context.clone()).original()))
+            .unwrap()
     };
     Mounted {
         service,
@@ -193,7 +204,13 @@ fn call_context(mounted: &Mounted) -> ToolCallContext {
         .authority
         .caller("caller".into(), "session".into(), vec![])
         .unwrap();
-    let access = ToolAccessPolicy::new(caller, mounted.authority.root_scope(), None, Default::default()).unwrap();
+    let access = ToolAccessPolicy::new(
+        caller,
+        mounted.authority.root_scope(),
+        None,
+        Default::default(),
+    )
+    .unwrap();
     let mut request = CallContext::new(
         "request".into(),
         "trace".into(),
@@ -205,7 +222,12 @@ fn call_context(mounted: &Mounted) -> ToolCallContext {
 }
 
 async fn invoke(mounted: &Mounted, call: ToolCall) -> tool_execution_contracts::ToolResult {
-    let result = match mounted.service.prepare(call, call_context(mounted)).await.unwrap() {
+    let result = match mounted
+        .service
+        .prepare(call, call_context(mounted))
+        .await
+        .unwrap()
+    {
         ToolPreparation::Ready(prepared) => mounted.service.invoke(prepared).await.unwrap(),
         ToolPreparation::Finished(result) => result,
     };
@@ -220,7 +242,10 @@ struct Directory(PathBuf);
 
 impl Directory {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join("codeagent-sandbox-test").join("command-tool").join(name);
+        let path = std::env::temp_dir()
+            .join("codeagent-sandbox-test")
+            .join("command-tool")
+            .join(name);
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
@@ -262,10 +287,18 @@ async fn a_background_command_runs_in_the_sandbox_and_its_output_reaches_the_tas
         .and_then(|value| value["task_id"].as_str())
         .expect("the tool reports the background task")
         .to_owned();
-    assert_eq!(fake.runs(), 1, "the background command was started in the sandbox");
+    assert_eq!(
+        fake.runs(),
+        1,
+        "the background command was started in the sandbox"
+    );
     let id = task_jobs_contracts::JobId::new(&task_id);
     tokio::time::timeout(Duration::from_secs(20), async {
-        while mounted.jobs.get(&id).is_some_and(|view| !view.status.is_terminal()) {
+        while mounted
+            .jobs
+            .get(&id)
+            .is_some_and(|view| !view.status.is_terminal())
+        {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -276,7 +309,10 @@ async fn a_background_command_runs_in_the_sandbox_and_its_output_reaches_the_tas
         .get(&id)
         .and_then(|view| view.output_file)
         .expect("the task has an output file");
-    assert_eq!(std::fs::read_to_string(&output_file).unwrap(), "sandbox:sleep 10");
+    assert_eq!(
+        std::fs::read_to_string(&output_file).unwrap(),
+        "sandbox:sleep 10"
+    );
 }
 
 #[tokio::test]

@@ -65,8 +65,8 @@ async fn mount_range(process: &mut Process) {
 }
 
 /// 挂上真实工具运行时，再挂区间压缩：工具注册到同一个根作用域。
-async fn mount_range_with_tool(process: &mut Process) -> ToolAuthority {
-    let authority = ToolAuthority::new();
+async fn mount_range_with_tool(process: &mut Process) -> Arc<ToolAuthority> {
+    let authority = Arc::new(ToolAuthority::new());
     let limits = {
         let n = |value| NonZeroUsize::new(value).unwrap();
         ToolRuntimeLimits {
@@ -90,7 +90,7 @@ async fn mount_range_with_tool(process: &mut Process) -> ToolAuthority {
     };
     let host = Arc::new(
         ToolRuntimeHost::new(
-            authority.verifier(),
+            Arc::clone(&authority),
             limits,
             tokio::runtime::Handle::current(),
             recorder,

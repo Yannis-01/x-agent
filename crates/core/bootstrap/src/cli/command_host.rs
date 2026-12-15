@@ -14,6 +14,14 @@ use std::{
 use cli_framework::{CliConfig, CliPlugin, Output};
 use cmdline_contracts::{AppExit, CmdlineArgs, CommandRegistry, ReadyController};
 use cmdline_host::{CmdlineHostConfig, CmdlineHostPlugin};
+use codeagent_plugin_cli_agent_commands::{
+    AgentBackend, AgentCommandGroupPlugin, AgentHostPlugin, AgentLease, AgentOpen, AgentService,
+    PLUGIN_ID as AGENT_PLUGIN_ID,
+};
+use codeagent_plugin_cli_command_commands::{
+    CommandBackend, CommandCommandGroupPlugin, CommandHostPlugin, CommandLease, CommandOpen,
+    CommandService, PLUGIN_ID as COMMAND_PLUGIN_ID,
+};
 use codeagent_plugin_cli_flag_commands::{
     FlagCommandGroupPlugin, FlagGroupConfig, HealthCheckBackend, HealthCheckHostPlugin,
     HealthCheckRun, PLUGIN_ID, PUBLIC_COMMAND_IDS,
@@ -22,44 +30,32 @@ use codeagent_plugin_cli_headless_commands::{
     HeadlessBackend, HeadlessCommandGroupPlugin, HeadlessHostPlugin, HeadlessRequest, HeadlessRun,
     HeadlessService, PLUGIN_ID as HEADLESS_PLUGIN_ID,
 };
-use codeagent_plugin_cli_skill_commands::{
-    PLUGIN_ID as SKILL_PLUGIN_ID, SkillBackend, SkillCommandGroupPlugin, SkillHostPlugin, SkillLease,
-    SkillOpen, SkillService,
-};
-use codeagent_plugin_cli_command_commands::{
-    PLUGIN_ID as COMMAND_PLUGIN_ID, CommandBackend, CommandCommandGroupPlugin, CommandHostPlugin, CommandLease,
-    CommandOpen, CommandService,
-};
-use codeagent_plugin_cli_agent_commands::{
-    AgentBackend, AgentCommandGroupPlugin, AgentHostPlugin, AgentLease, AgentOpen, AgentService,
-    PLUGIN_ID as AGENT_PLUGIN_ID,
-};
 use codeagent_plugin_cli_mcp_commands::{
     McpBackend, McpCommandGroupPlugin, McpHostPlugin, McpLease, McpOpen, McpService,
     PLUGIN_ID as MCP_PLUGIN_ID,
-};
-use codeagent_plugin_cli_session_commands::{
-    PLUGIN_ID as SESSION_PLUGIN_ID, SessionBackend, SessionCommandGroupPlugin, SessionEntry,
-    SessionHost as SessionMount, SessionHostPlugin, SessionLease, SessionOpen, SessionService,
-    SessionDelete, SessionList,
 };
 use codeagent_plugin_cli_model_commands::{
     ModelBackend, ModelCommandGroupPlugin, ModelHost as ModelMount, ModelHostPlugin, ModelLease,
     ModelList, ModelOpen, ModelProvider, ModelService, PLUGIN_ID as MODEL_PLUGIN_ID,
 };
-use codeagent_plugin_cli_update_commands::{
-    PLUGIN_ID as UPDATE_PLUGIN_ID, UpdateBackend, UpdateCommandGroupPlugin, UpdateHost as UpdateMount,
-    UpdateHostPlugin, UpdateLease, UpdateOpen, UpdateOutcome, UpdateReport, UpdateRun, UpdateService,
-};
 use codeagent_plugin_cli_plugin_commands::{
-    PLUGIN_ID as PLUGIN_COMMANDS_PLUGIN_ID, PackageCheck, PluginCheckBackend, PluginCheckHostPlugin,
-    PluginCheckRun, PluginCheckService, PluginCommandGroupPlugin as PluginCommands,
-    PluginManagementBackend, PluginManagementHost, PluginManagementHostPlugin, PluginManagementLease,
-    PluginManagementOpen,
+    PLUGIN_ID as PLUGIN_COMMANDS_PLUGIN_ID, PackageCheck, PluginCheckBackend,
+    PluginCheckHostPlugin, PluginCheckRun, PluginCheckService,
+    PluginCommandGroupPlugin as PluginCommands, PluginManagementBackend, PluginManagementHost,
+    PluginManagementHostPlugin, PluginManagementLease, PluginManagementOpen,
 };
 use codeagent_plugin_cli_serve_commands::{
     PLUGIN_ID as SERVE_PLUGIN_ID, ServeCommandGroupPlugin, ServerLaunch, ServerLaunchBackend,
     ServerLaunchPlugin, ServerLaunchService, ServerRun,
+};
+use codeagent_plugin_cli_session_commands::{
+    PLUGIN_ID as SESSION_PLUGIN_ID, SessionBackend, SessionCommandGroupPlugin, SessionDelete,
+    SessionEntry, SessionHost as SessionMount, SessionHostPlugin, SessionLease, SessionList,
+    SessionOpen, SessionService,
+};
+use codeagent_plugin_cli_skill_commands::{
+    PLUGIN_ID as SKILL_PLUGIN_ID, SkillBackend, SkillCommandGroupPlugin, SkillHostPlugin,
+    SkillLease, SkillOpen, SkillService,
 };
 use codeagent_plugin_cli_system_commands::{
     GenerateCommandGroupPlugin, PLUGIN_ID as SYSTEM_PLUGIN_ID,
@@ -67,13 +63,18 @@ use codeagent_plugin_cli_system_commands::{
 use codeagent_plugin_cli_tui_commands::{
     LocalCoreMode, LocalTuiHost, PLUGIN_ID as TUI_PLUGIN_ID, TerminalClient, TuiCommandGroupPlugin,
 };
-use codeagent_plugin_plugin_management::{PluginConfig, PluginManagementPlugin};
-use plugin_management_contracts::PluginManagementService;
+use codeagent_plugin_cli_update_commands::{
+    PLUGIN_ID as UPDATE_PLUGIN_ID, UpdateBackend, UpdateCommandGroupPlugin,
+    UpdateHost as UpdateMount, UpdateHostPlugin, UpdateLease, UpdateOpen, UpdateOutcome,
+    UpdateReport, UpdateRun, UpdateService,
+};
 use codeagent_plugin_extension_management::{
     HostCompatibility, PluginManagerPlugin, PluginManagerService,
 };
+use codeagent_plugin_plugin_management::{PluginConfig, PluginManagementPlugin};
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
+use plugin_management_contracts::PluginManagementService;
 
 use super::{
     BuildMetadata, CommandOptions, launch_settings::LaunchSettings, platform_login, sdk_serve,
@@ -261,7 +262,9 @@ async fn assemble(
         )
         .await?;
     let mcp = PluginId::from(MCP_PLUGIN_ID);
-    runtime.mount(mcp.clone(), McpCommandGroupPlugin, ()).await?;
+    runtime
+        .mount(mcp.clone(), McpCommandGroupPlugin, ())
+        .await?;
     if runtime.settled_state(&mcp).await? != Some(FiberState::Active) {
         return Err(io::Error::other("CLI mcp command group did not activate"));
     }
@@ -277,9 +280,13 @@ async fn assemble(
         )
         .await?;
     let agents = PluginId::from(AGENT_PLUGIN_ID);
-    runtime.mount(agents.clone(), AgentCommandGroupPlugin, ()).await?;
+    runtime
+        .mount(agents.clone(), AgentCommandGroupPlugin, ())
+        .await?;
     if runtime.settled_state(&agents).await? != Some(FiberState::Active) {
-        return Err(io::Error::other("CLI agents command group did not activate"));
+        return Err(io::Error::other(
+            "CLI agents command group did not activate",
+        ));
     }
     let skill_loader = runtime.plugin_host().await?;
     runtime
@@ -293,9 +300,13 @@ async fn assemble(
         )
         .await?;
     let skills = PluginId::from(SKILL_PLUGIN_ID);
-    runtime.mount(skills.clone(), SkillCommandGroupPlugin, ()).await?;
+    runtime
+        .mount(skills.clone(), SkillCommandGroupPlugin, ())
+        .await?;
     if runtime.settled_state(&skills).await? != Some(FiberState::Active) {
-        return Err(io::Error::other("CLI skills command group did not activate"));
+        return Err(io::Error::other(
+            "CLI skills command group did not activate",
+        ));
     }
     let command_loader = runtime.plugin_host().await?;
     runtime
@@ -313,7 +324,9 @@ async fn assemble(
         .mount(commands.clone(), CommandCommandGroupPlugin, ())
         .await?;
     if runtime.settled_state(&commands).await? != Some(FiberState::Active) {
-        return Err(io::Error::other("CLI command command group did not activate"));
+        return Err(io::Error::other(
+            "CLI command command group did not activate",
+        ));
     }
     let session_loader = runtime.plugin_host().await?;
     runtime
@@ -331,20 +344,28 @@ async fn assemble(
         .mount(sessions.clone(), SessionCommandGroupPlugin, ())
         .await?;
     if runtime.settled_state(&sessions).await? != Some(FiberState::Active) {
-        return Err(io::Error::other("CLI sessions command group did not activate"));
+        return Err(io::Error::other(
+            "CLI sessions command group did not activate",
+        ));
     }
     let model_loader = runtime.plugin_host().await?;
     runtime
         .mount(
             PluginId::from(ModelService::NAME),
             ModelHostPlugin,
-            Arc::new(ModelLoader { loader: model_loader }) as Arc<dyn ModelMount>,
+            Arc::new(ModelLoader {
+                loader: model_loader,
+            }) as Arc<dyn ModelMount>,
         )
         .await?;
     let models = PluginId::from(MODEL_PLUGIN_ID);
-    runtime.mount(models.clone(), ModelCommandGroupPlugin, ()).await?;
+    runtime
+        .mount(models.clone(), ModelCommandGroupPlugin, ())
+        .await?;
     if runtime.settled_state(&models).await? != Some(FiberState::Active) {
-        return Err(io::Error::other("CLI models command group did not activate"));
+        return Err(io::Error::other(
+            "CLI models command group did not activate",
+        ));
     }
     let update_loader = runtime.plugin_host().await?;
     runtime
@@ -363,7 +384,9 @@ async fn assemble(
         .mount(updates.clone(), UpdateCommandGroupPlugin, ())
         .await?;
     if runtime.settled_state(&updates).await? != Some(FiberState::Active) {
-        return Err(io::Error::other("CLI update command group did not activate"));
+        return Err(io::Error::other(
+            "CLI update command group did not activate",
+        ));
     }
     runtime
         .mount_service::<_, HeadlessService>(
@@ -381,9 +404,13 @@ async fn assemble(
         ));
     }
     let system = PluginId::from(SYSTEM_PLUGIN_ID);
-    runtime.mount(system.clone(), GenerateCommandGroupPlugin, ()).await?;
+    runtime
+        .mount(system.clone(), GenerateCommandGroupPlugin, ())
+        .await?;
     if runtime.settled_state(&system).await? != Some(FiberState::Active) {
-        return Err(io::Error::other("CLI system command group did not activate"));
+        return Err(io::Error::other(
+            "CLI system command group did not activate",
+        ));
     }
     runtime
         .mount_service::<_, codeagent_plugin_cli_flag_commands::HealthCheckService>(
@@ -540,11 +567,9 @@ impl PluginManagementBackend for PluginManagementLoader {
             .await
             .map_err(io::Error::other)??;
             let id = PluginId::from(PluginManagementService::NAME);
-            let prepared = cordis_plugin_sdk::PreparedPlugin::prepare(
-                PluginManagementPlugin,
-                config,
-            )
-            .map_err(io::Error::other)?;
+            let prepared =
+                cordis_plugin_sdk::PreparedPlugin::prepare(PluginManagementPlugin, config)
+                    .map_err(io::Error::other)?;
             let entry = loader.install(id.as_str(), prepared).await?;
             if entry.state().state != FiberState::Active {
                 let _ = entry.dispose().await;
@@ -648,7 +673,9 @@ impl CommandBackend for CommandLoader {
                 })?;
                 let config = match std::env::current_dir() {
                     Ok(cwd) => codeagent_plugin_command_management::CommandConfig::for_cwd(&cwd),
-                    Err(_) => codeagent_plugin_command_management::CommandConfig::without_project_root(),
+                    Err(_) => {
+                        codeagent_plugin_command_management::CommandConfig::without_project_root()
+                    }
                 };
                 Ok::<_, io::Error>((Arc::new(lock), config))
             })
@@ -660,7 +687,10 @@ impl CommandBackend for CommandLoader {
             )
             .map_err(io::Error::other)?;
             let entry = loader
-                .install(skill_command_contracts::CommandCatalogService::NAME, prepared)
+                .install(
+                    skill_command_contracts::CommandCatalogService::NAME,
+                    prepared,
+                )
                 .await?;
             if entry.state().state != FiberState::Active {
                 let _ = entry.dispose().await;
@@ -713,7 +743,9 @@ impl ModelMount for ModelLoader {
             let backend: Arc<dyn ModelBackend> = Arc::new(ConfiguredModels);
             let retire = Box::pin(async move {
                 loader
-                    .retire(configuration_and_feature_flags_contracts::services::SettingsProvider::NAME)
+                    .retire(
+                        configuration_and_feature_flags_contracts::services::SettingsProvider::NAME,
+                    )
                     .await
                     .map(|_| ())
             });
@@ -778,20 +810,24 @@ fn provider_policy() -> codeagent_plugin_model_custom::ProviderManagementPolicy 
         profile_available: |profile| {
             codeagent_plugin_cac_llm::HttpsCodecRegistry::builtins().contains(profile)
         },
-        protect_credential: codeagent_plugin_identity_and_credentials::protect_settings_model_credential,
+        protect_credential:
+            codeagent_plugin_identity_and_credentials::protect_settings_model_credential,
     }
 }
 
-fn configured_user_settings() -> io::Result<Option<configuration_and_feature_flags_contracts::settings::Document>> {
-    let paths = codeagent_plugin_configuration_and_feature_flags::settings::SettingsPaths::from_env()
-        .map_err(|_| io::Error::other("could not resolve the user settings directory"))?;
+fn configured_user_settings()
+-> io::Result<Option<configuration_and_feature_flags_contracts::settings::Document>> {
+    let paths =
+        codeagent_plugin_configuration_and_feature_flags::settings::SettingsPaths::from_env()
+            .map_err(|_| io::Error::other("could not resolve the user settings directory"))?;
     let file = paths.user_dir.join("settings.json");
     if !file.exists() {
         return Ok(None);
     }
     let bytes = std::fs::read(&file)?;
-    let document = codeagent_plugin_configuration_and_feature_flags::settings::document::parse_file(&bytes)
-        .map_err(|_| io::Error::other("could not parse the user settings file"))?;
+    let document =
+        codeagent_plugin_configuration_and_feature_flags::settings::document::parse_file(&bytes)
+            .map_err(|_| io::Error::other("could not parse the user settings file"))?;
     Ok(Some(document))
 }
 
@@ -808,7 +844,8 @@ impl UpdateMount for UpdateLoader {
         let root = self.root.clone();
         let build = self.build;
         Box::pin(async move {
-            let config = super::product_releases::query_config(false, build).map_err(io::Error::other)?;
+            let config =
+                super::product_releases::query_config(false, build).map_err(io::Error::other)?;
             let Some(config) = config else {
                 let backend: Arc<dyn UpdateBackend> = Arc::new(NoUpdateSource);
                 return Ok(UpdateLease::new(backend, Box::pin(async { Ok(()) })));
@@ -841,10 +878,7 @@ impl UpdateMount for UpdateLoader {
                     .await
                     .map(|_| ())
             });
-            Ok(UpdateLease::new(
-                Arc::new(FacadeUpdates { facade }),
-                retire,
-            ))
+            Ok(UpdateLease::new(Arc::new(FacadeUpdates { facade }), retire))
         })
     }
 }
@@ -872,9 +906,14 @@ impl UpdateBackend for FacadeUpdates {
         let facade = Arc::clone(&self.facade);
         Box::pin(async move {
             use futures_util::StreamExt;
-            use updates_and_operations_contracts::updates::{DownloadInput, InstallInput, TransferEvent, UpdateError};
             use updates_and_operations_contracts::service::UpdateFacade as _;
-            let info = facade.check_update().await.map_err(|error| format!("{error:?}"))?;
+            use updates_and_operations_contracts::updates::{
+                DownloadInput, InstallInput, TransferEvent, UpdateError,
+            };
+            let info = facade
+                .check_update()
+                .await
+                .map_err(|error| format!("{error:?}"))?;
             let Some(offer) = info.offer else {
                 return Ok(UpdateReport {
                     current_version: info.current_version,
@@ -982,7 +1021,6 @@ impl SessionBackend for MountedSession {
             }
         })
     }
-
 }
 
 impl SessionMount for SessionLoader {
@@ -993,7 +1031,7 @@ impl SessionMount for SessionLoader {
             let (lock, data_dir) = tokio::task::spawn_blocking(|| {
                 let data_dir = super::resident_data_dir::default_data_dir()?;
                 let lock = crate::service::lock_data_dir(&data_dir).map_err(|error| {
-                    if error.kind() == io::ErrorKind::WouldBlock  {
+                    if error.kind() == io::ErrorKind::WouldBlock {
                         io::Error::new(
                             io::ErrorKind::WouldBlock,
                             "session data directory is already in use",
@@ -1101,7 +1139,9 @@ impl AgentBackend for AgentLoader {
                 })?;
                 let config = match std::env::current_dir() {
                     Ok(cwd) => codeagent_plugin_subagent_management::SubagentConfig::for_cwd(&cwd),
-                    Err(_) => codeagent_plugin_subagent_management::SubagentConfig::without_project_root(),
+                    Err(_) => {
+                        codeagent_plugin_subagent_management::SubagentConfig::without_project_root()
+                    }
                 };
                 Ok::<_, io::Error>((Arc::new(lock), config))
             })
@@ -1113,7 +1153,10 @@ impl AgentBackend for AgentLoader {
             )
             .map_err(io::Error::other)?;
             let entry = loader
-                .install(subagent_management_contracts::SubagentCatalogService::NAME, prepared)
+                .install(
+                    subagent_management_contracts::SubagentCatalogService::NAME,
+                    prepared,
+                )
                 .await?;
             if entry.state().state != FiberState::Active {
                 let _ = entry.dispose().await;
@@ -1165,10 +1208,10 @@ impl McpBackend for McpLoader {
             })
             .await
             .map_err(io::Error::other)??;
-            let authority = tool_execution_contracts::ToolAuthority::new();
+            let authority = Arc::new(tool_execution_contracts::ToolAuthority::new());
             let recorder = tool_recorder()?;
             let host = codeagent_plugin_tool_runtime::ToolRuntimeHost::new(
-                authority.verifier(),
+                Arc::clone(&authority),
                 codeagent_plugin_tool_runtime::ToolRuntimeLimits::default(),
                 tokio::runtime::Handle::current(),
                 recorder,
@@ -1239,7 +1282,9 @@ impl McpBackend for McpLoader {
             };
             for handle in [&tools, &subprocess, &mcp] {
                 if handle.state().state != FiberState::Active {
-                    return Err(io::Error::other("mcp did not become active in the CLI process"));
+                    return Err(io::Error::other(
+                        "mcp did not become active in the CLI process",
+                    ));
                 }
             }
             let service = root
@@ -1272,7 +1317,8 @@ impl McpBackend for McpLoader {
 
 fn tool_recorder() -> io::Result<observability_service_contracts::OperationRecorder> {
     use codeagent_plugin_observability_service::{OperationRecordLimits, OperationRecordsHost};
-    let limit = |value: usize| std::num::NonZeroUsize::new(value).ok_or_else(|| io::Error::other("limit"));
+    let limit =
+        |value: usize| std::num::NonZeroUsize::new(value).ok_or_else(|| io::Error::other("limit"));
     let limits = OperationRecordLimits {
         max_operations: limit(256)?,
         max_active: limit(128)?,

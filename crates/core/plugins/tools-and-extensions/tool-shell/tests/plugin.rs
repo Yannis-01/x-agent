@@ -49,10 +49,10 @@ async fn shell_executor_plugin_publishes_service_and_rejects_calls_after_retire(
 
 #[tokio::test]
 async fn shell_suite_registers_each_selected_shell_and_withdraws_them_together() {
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let host = Arc::new(
         ToolRuntimeHost::new(
-            authority.verifier(),
+            Arc::clone(&authority),
             limits(),
             tokio::runtime::Handle::current(),
             recorder(),

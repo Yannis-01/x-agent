@@ -50,10 +50,10 @@ fn recorder() -> OperationRecorder {
 
 /// 挂载真实的工具运行时，再挂载权限插件；授权范围由这里交给权限插件。
 async fn mount() -> (Runtime, Arc<ToolRuntimeService>, ToolAuthority) {
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let host = Arc::new(
         ToolRuntimeHost::new(
-            authority.verifier(),
+            Arc::clone(&authority),
             limits(),
             tokio::runtime::Handle::current(),
             recorder(),

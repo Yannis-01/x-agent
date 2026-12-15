@@ -1,17 +1,22 @@
-use super::{LoopContext, LoopEngine, llm::{LlmOptions, LlmRequest, LlmRequestState}, llm_request_invoke::configured_model};
+use super::{
+    LoopContext, LoopEngine,
+    llm::{LlmOptions, LlmRequest, LlmRequestState},
+    llm_request_invoke::configured_model,
+};
 use crate::v2::envelope::envelope;
 use crate::v2::session_context::session_context;
 use agent_runtime_contracts::execution_and_scheduling::LoopErrorReason;
+use agent_runtime_contracts::execution_and_scheduling::runtime::AgentIdentity;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use context_management_contracts::{
     QuerySource, SessionId,
-    context::{ContextApi, RequestContext, ViewError, service::ContextService},
+    context::{
+        ContextApi, RequestContext, RequestContextOption, ViewError, service::ContextService,
+    },
 };
 use cordis_plugin_sdk::{Event as _, ServiceLookupError};
 use core_contracts::{ModelRef, RequestId};
-use model_access_contracts::inference::{
-    AdapterMessage, ContentBlock, MessageContent, Role,
-};
+use model_access_contracts::inference::{AdapterMessage, ContentBlock, MessageContent, Role};
 
 impl LoopEngine {
     /// 上下文组装的业务调用：前后各发布一条通知，结束通知带组装结果或失败原因。
@@ -96,20 +101,12 @@ impl LoopEngine {
             biased;
             () = signal.cancelled() => return Err((LoopErrorReason::Cancelled, "cancelled".into())),
             snapshot = self.lookup_request_context(
-                session_id, model, QuerySource(query_source.into()),
+                session_id,
+                agent.identity.clone(),
+                model,
+                QuerySource(query_source.into()),
             ) => snapshot?,
         };
-        // 工具清单由上下文模块经工具目录提供；这里只按实例策略过滤。
-        let policy = agent.presenter.tool_policy.as_ref();
-        tools.retain(|tool| {
-            policy.is_none_or(|policy| {
-                !policy.deny.iter().any(|denied| denied == &tool.name)
-                    && policy
-                        .allow
-                        .as_ref()
-                        .is_none_or(|allow| allow.iter().any(|allowed| allowed == &tool.name))
-            })
-        });
         // 会话是对话的唯一来源：用户输入、模型回复、工具结果和追加输入都写入会话，每轮重新
         // 装配即可读到。
         close_incomplete_tools(&mut messages);
@@ -140,6 +137,7 @@ impl LoopEngine {
     async fn lookup_request_context(
         &self,
         session_id: &SessionId,
+        agent: AgentIdentity,
         model: ModelRef,
         query_source: QuerySource,
     ) -> Result<RequestContext, (LoopErrorReason, String)> {
@@ -160,7 +158,7 @@ impl LoopEngine {
                 error => (LoopErrorReason::HandlerFailed, error.to_string()),
             })?
             .call_async(|service, _| async move {
-                request_context(service.api.as_ref(), session_id, model, query_source).await
+                request_context(service.api.as_ref(), session_id, agent, model, query_source).await
             })
             .await
             .map_err(|error| (LoopErrorReason::HandlerFailed, error.to_string()))?
@@ -171,12 +169,22 @@ impl LoopEngine {
 async fn request_context(
     api: &dyn ContextApi,
     session_id: &SessionId,
+    agent: AgentIdentity,
     model: ModelRef,
     query_source: QuerySource,
 ) -> Result<RequestContext, ViewError> {
     session_context(api, session_id)
         .await?
-        .get_request_context(session_id, None, model, query_source, None)
+        .get_request_context(
+            session_id,
+            None,
+            model,
+            query_source,
+            Some(RequestContextOption {
+                agent: Some(agent),
+                ..Default::default()
+            }),
+        )
         .await
 }
 

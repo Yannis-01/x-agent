@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use agent_runtime_contracts::TurnAdmissionScope;
 use agent_runtime_contracts::execution_and_scheduling::ids::RunId;
+use agent_runtime_contracts::execution_and_scheduling::runtime::AgentIdentity;
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopStageEvent;
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
@@ -399,6 +400,7 @@ impl ToolCatalogApi for FakeCatalog {
     fn list_tools(
         &self,
         session_id: &SessionId,
+        agent: Option<&AgentIdentity>,
         model: &ModelRef,
     ) -> Result<Vec<ToolSchema>, ToolCatalogError> {
         self.received

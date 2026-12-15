@@ -131,7 +131,7 @@ impl StatuslineUsage for MeterUsage {
         let tools = self
             .catalog
             .as_ref()
-            .and_then(|catalog| catalog.api.list_tools(session_id, model).ok())
+            .and_then(|catalog| catalog.api.list_tools(session_id, None, model).ok())
             .unwrap_or_default();
         // 阈值检查与上下文占用都必须走这个统一入口：API 用量锚点加锚点后追加消息的本地估算。
         self.meter

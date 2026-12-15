@@ -31,7 +31,7 @@ struct Fixture {
 }
 
 async fn mount_tools(runtime: &Runtime) {
-    let authority = tool_execution_contracts::ToolAuthority::new();
+    let authority = Arc::new(tool_execution_contracts::ToolAuthority::new());
     let limit = |value| NonZeroUsize::new(value).expect("nonzero limit");
     let limits = OperationRecordLimits {
         max_operations: limit(256),
@@ -42,7 +42,7 @@ async fn mount_tools(runtime: &Runtime) {
     };
     let recorder = OperationRecordsHost::new(limits).unwrap().recorder();
     let host = ToolRuntimeHost::new(
-        authority.verifier(),
+        Arc::clone(&authority),
         ToolRuntimeLimits::default(),
         Handle::current(),
         recorder,

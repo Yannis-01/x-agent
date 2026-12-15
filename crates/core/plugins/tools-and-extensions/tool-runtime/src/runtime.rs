@@ -39,6 +39,7 @@
 //! outcome ends that same operation outside the result lock. Recording refusal
 //! does not authorize or fail work. Export and query publication are independent.
 pub(crate) mod after;
+pub(crate) mod agent_policy;
 pub(crate) mod checked;
 mod context;
 mod diagnostics;
@@ -50,6 +51,7 @@ pub use registry::{DiscoveryError, DiscoveryReceipt, ToolPresentation};
 mod owner;
 mod schema;
 mod schema_projection;
+pub use agent_policy::AgentPolicyRegistry;
 pub use owner::{ToolRuntimeHost, ToolRuntimeLimits};
 pub(crate) mod ask;
 pub(crate) mod before;

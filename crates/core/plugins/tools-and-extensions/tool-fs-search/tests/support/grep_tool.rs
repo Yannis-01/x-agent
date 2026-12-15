@@ -14,7 +14,7 @@ use tool_execution_contracts::*;
 
 pub struct Fixture {
     pub backend: grep_support::Fixture,
-    pub authority: ToolAuthority,
+    pub authority: Arc<ToolAuthority>,
     pub host: Arc<ToolRuntimeHost>,
     pub runtime_fiber: FiberHandle,
     pub runtime: Arc<ToolRuntimeService>,
@@ -28,10 +28,10 @@ impl Fixture {
     }
     pub async fn configured(adjust: impl FnOnce(&mut GrepConfig)) -> Self {
         let backend = grep_support::Fixture::new().await;
-        let authority = ToolAuthority::new();
+        let authority = Arc::new(ToolAuthority::new());
         let host = Arc::new(
             ToolRuntimeHost::new(
-                authority.verifier(),
+                Arc::clone(&authority),
                 runtime_support::limits(),
                 tokio::runtime::Handle::current(),
                 runtime_support::test_recorder(),

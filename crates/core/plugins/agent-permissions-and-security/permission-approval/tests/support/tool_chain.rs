@@ -460,7 +460,7 @@ pub struct Chain {
     pub runtime: Runtime,
     pub root: Context,
     pub service: Arc<ToolRuntimeService>,
-    pub authority: ToolAuthority,
+    pub authority: Arc<ToolAuthority>,
     pub workspace: PathBuf,
     pub settings_root: PathBuf,
     // 宿主拥有本机子进程资源，必须活到所有测试调用结束。
@@ -495,10 +495,10 @@ impl Chain {
         let directory = workspace.path().to_path_buf();
         let settings_root = settings.path().to_path_buf();
 
-        let authority = ToolAuthority::new();
+        let authority = Arc::new(ToolAuthority::new());
         let host = Arc::new(
             ToolRuntimeHost::new(
-                authority.verifier(),
+                Arc::clone(&authority),
                 limits(),
                 tokio::runtime::Handle::current(),
                 recorder(),
