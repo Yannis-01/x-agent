@@ -37,6 +37,17 @@ pub(super) struct ScheduledEntry {
     pub(super) replacement: Option<PluginId>,
 }
 
+/// Remove the selected host factory so it runs at the corresponding default slot.
+pub(super) fn take_replacement(
+    schedule: &mut Vec<ScheduledEntry>,
+    slot: &str,
+) -> Option<Box<dyn HostMount>> {
+    let index = schedule.iter().position(|entry| {
+        entry.replacement.as_ref().is_some_and(|id| id.as_str() == slot)
+    })?;
+    schedule.remove(index).mount
+}
+
 fn core_services_entry() -> PlanEntry {
     PlanEntry::new(CORE_SERVICES_ID, Batch::Infrastructure).provides(CORE_SERVICE)
 }
@@ -59,10 +70,19 @@ pub(super) fn is_default_plugin(plugin_id: &PluginId) -> bool {
         .any(|entry| &entry.plugin_id == plugin_id)
 }
 
+/// A host plan rejected before any instance resource is acquired.
+#[derive(Debug, thiserror::Error)]
+pub enum AssemblyPlanError {
+    #[error(transparent)]
+    Invalid(#[from] PlanError),
+    #[error("cannot replace plugin `{0}`: no mounted plugin has that ID in the default plan")]
+    UnknownReplacement(PluginId),
+}
+
 /// 合并锚点与宿主条目，返回校验并排序后的执行顺序。
 pub(super) fn schedule(
     host_entries: Vec<HostMountEntry>,
-) -> Result<Vec<ScheduledEntry>, PlanError> {
+) -> Result<Vec<ScheduledEntry>, AssemblyPlanError> {
     let mut plan = AssemblyPlan::default();
     plan.push(core_services_entry());
 
@@ -80,12 +100,16 @@ pub(super) fn schedule(
     let mut replaced: HashMap<&PluginId, usize> = HashMap::new();
     for (index, entry) in replacements.iter().enumerate() {
         let default_id = entry.replacement.as_ref().expect("replacement entry");
+        if !is_default_plugin(default_id) {
+            return Err(AssemblyPlanError::UnknownReplacement(default_id.clone()));
+        }
         if let Some(first_index) = replaced.insert(default_id, index) {
             return Err(PlanError::DuplicatePluginId {
                 plugin_id: default_id.clone(),
                 first_index,
                 second_index: index,
-            });
+            }
+            .into());
         }
         if let Some((second_index, _)) = additions
             .iter()
@@ -96,7 +120,8 @@ pub(super) fn schedule(
                 plugin_id: default_id.clone(),
                 first_index: index,
                 second_index,
-            });
+            }
+            .into());
         }
     }
 
@@ -104,6 +129,20 @@ pub(super) fn schedule(
     // 稳定拓扑排序会让替换先执行，避免后置钩子读到被替换前的服务。
     let mut mounts = HashMap::with_capacity(replacements.len() + additions.len());
     for entry in replacements.into_iter().chain(additions) {
+        if entry.replacement.is_none() && is_default_plugin(&entry.entry.plugin_id) {
+            let defaults = super::default_plan::plan();
+            let first_index = defaults
+                .entries()
+                .iter()
+                .position(|default| default.plugin_id == entry.entry.plugin_id)
+                .expect("known default ID");
+            return Err(PlanError::DuplicatePluginId {
+                plugin_id: entry.entry.plugin_id,
+                first_index,
+                second_index: defaults.entries().len() + plan.entries().len(),
+            }
+            .into());
+        }
         // 自动生成的条目 ID 与显式 ID 冲突时，在合并进计划前报错。
         if let Some(first_index) = plan
             .entries()
@@ -114,7 +153,8 @@ pub(super) fn schedule(
                 plugin_id: entry.entry.plugin_id,
                 first_index,
                 second_index: plan.entries().len(),
-            });
+            }
+            .into());
         }
         let plugin_id = entry.entry.plugin_id.clone();
         let replacement = entry.replacement;

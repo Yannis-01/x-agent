@@ -8,11 +8,10 @@ use crate::{
 };
 use agent_local_credentials::MAX_MODEL_CREDENTIAL_BYTES;
 use axum::{
-    Extension, Json, Router,
+    Extension, Json,
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::json;
@@ -84,10 +83,10 @@ impl Command {
     }
 }
 
-pub(in crate::service) fn routes(state: ServerState) -> Router {
-    Router::new()
-        .route(PATH, get(read))
-        .route(ROTATE, post(rotate))
+pub(in crate::service) fn routes(state: ServerState) -> agent_plugin_http::HostRoutes {
+    agent_plugin_http::HostRoutes::new()
+        .route(PATH, agent_plugin_http::HostMethod::get(read))
+        .route(ROTATE, agent_plugin_http::HostMethod::post(rotate))
         .layer(DefaultBodyLimit::max(4 * 1024))
         .with_state(state)
 }

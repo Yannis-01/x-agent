@@ -6,11 +6,10 @@ use crate::{
     device_credentials::{TokenScope, token_digest},
 };
 use axum::{
-    Json, Router,
+    Json,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
 };
 use core_contracts::SessionId;
 use core_runtime_services::recovery::{WorkItemTurn, work_item_turn};
@@ -462,7 +461,7 @@ impl Journal {
     }
 }
 
-pub(in crate::service) fn routes(state: ServerState) -> Router {
+pub(in crate::service) fn routes(state: ServerState) -> agent_plugin_http::HostRoutes {
     let (Some(journal), Some(devices), Some(sessions)) = (
         &state.host.execution_recovery,
         // The journal can outlive the HTTP router in a retired tool generation.
@@ -475,7 +474,7 @@ pub(in crate::service) fn routes(state: ServerState) -> Router {
         }),
         state.session_service(),
     ) else {
-        return Router::new();
+        return agent_plugin_http::HostRoutes::new();
     };
     let sessions = Arc::downgrade(&sessions);
     let _ = journal
@@ -500,9 +499,9 @@ pub(in crate::service) fn routes(state: ServerState) -> Router {
                 })
         }));
     codeagent_plugin_session_controller::shared::work_item_routes(
-        post(create),
-        get(read),
-        post(transfer),
+        agent_plugin_http::HostMethod::post(create),
+        agent_plugin_http::HostMethod::get(read),
+        agent_plugin_http::HostMethod::post(transfer),
     )
     .with_state(state)
 }

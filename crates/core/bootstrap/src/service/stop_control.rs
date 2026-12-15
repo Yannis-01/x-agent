@@ -40,25 +40,35 @@ pub(super) struct StopRequest {
 
 /// Only control endpoints need the host monitor. Sharing it as router state
 /// keeps both the monitor and its service handles independent of route count.
-pub(super) fn routes(control: StopControl, sdk_ready: bool) -> axum::Router {
-    let mut routes = axum::Router::new()
-        .route(host_routes::STATUS, axum::routing::get(host_status))
+pub(super) fn routes(control: StopControl, sdk_ready: bool) -> agent_plugin_http::HostRoutes {
+    declarations(sdk_ready).with_state(Arc::new(control))
+}
+
+pub(super) fn declarations(sdk_ready: bool) -> agent_plugin_http::HostRoutes<Arc<StopControl>> {
+    let mut routes = agent_plugin_http::HostRoutes::new()
+        .route(
+            host_routes::STATUS,
+            agent_plugin_http::HostMethod::get(host_status),
+        )
         .route(
             host_routes::HANDSHAKE,
-            axum::routing::post(handshake).layer(axum::extract::DefaultBodyLimit::max(8192)),
+            agent_plugin_http::HostMethod::post(handshake)
+                .layer(axum::extract::DefaultBodyLimit::max(8192)),
         )
         .route(
             HOST_STOP,
-            axum::routing::post(host_stop).layer(axum::extract::DefaultBodyLimit::max(512)),
+            agent_plugin_http::HostMethod::post(host_stop)
+                .layer(axum::extract::DefaultBodyLimit::max(512)),
         )
         .route(
             PATH,
-            axum::routing::post(request).layer(axum::extract::DefaultBodyLimit::max(128)),
+            agent_plugin_http::HostMethod::post(request)
+                .layer(axum::extract::DefaultBodyLimit::max(128)),
         );
     if sdk_ready {
-        routes = routes.route(SDK_PATH, axum::routing::post(sdk_shutdown));
+        routes = routes.route(SDK_PATH, agent_plugin_http::HostMethod::post(sdk_shutdown));
     }
-    routes.with_state(Arc::new(control))
+    routes
 }
 
 async fn request(

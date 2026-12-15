@@ -36,6 +36,10 @@ async fn runtime_approval_queries_and_decisions_use_the_mounted_store() {
     let (_runtime, _fiber, state, store) = fixture().await;
     let pending = get(&state).await;
     assert_eq!(pending.status(), StatusCode::OK);
+    assert_eq!(
+        pending.headers()[axum::http::header::CACHE_CONTROL],
+        "no-store"
+    );
     let body = json_body(pending).await;
     assert_eq!(body["approval_id"], ID);
     assert_eq!(body["session_id"], SESSION);
@@ -61,6 +65,23 @@ async fn runtime_approval_queries_and_decisions_use_the_mounted_store() {
             "pending", "binding", "replay", "commit", "binding", "replay"
         ]
     );
+}
+
+#[tokio::test]
+async fn pending_approval_rejects_missing_credentials_before_reading_the_store() {
+    let (_runtime, _fiber, state, store) = fixture().await;
+    let response = router(state)
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/sessions/{SESSION}/approval"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(json_body(response).await["retryable"], false);
+    assert!(store.calls.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

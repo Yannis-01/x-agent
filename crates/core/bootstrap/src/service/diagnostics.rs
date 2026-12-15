@@ -6,11 +6,10 @@ use super::{
 };
 use crate::{ErrorResponse, InstalledPluginInventory, RequestIdentity, write_json::WriteJson};
 use axum::{
-    Extension, Json, Router,
+    Extension, Json,
     extract::{DefaultBodyLimit, Path},
     http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
 };
 use codeagent_plugin_configuration_and_feature_flags::PublishedProfile;
 use codeagent_plugin_session_management::storage::SqliteStore;
@@ -77,10 +76,13 @@ impl From<&RequestIdentity> for Principal {
     }
 }
 
-pub(super) fn routes() -> Router {
-    Router::new()
-        .route(EXPORT_PATH, post(export).layer(DefaultBodyLimit::max(2048)))
-        .route(DOWNLOAD_PATH, get(download))
+pub(super) fn routes() -> agent_plugin_http::HostRoutes {
+    agent_plugin_http::HostRoutes::new()
+        .route(
+            EXPORT_PATH,
+            agent_plugin_http::HostMethod::post(export).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(DOWNLOAD_PATH, agent_plugin_http::HostMethod::get(download))
 }
 
 #[derive(Clone)]

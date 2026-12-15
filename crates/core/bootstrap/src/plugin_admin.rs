@@ -30,11 +30,10 @@ use crate::{
     write_json::WriteJson,
 };
 use axum::{
-    Extension, Json, Router,
+    Extension, Json,
     extract::{DefaultBodyLimit, FromRequestParts, MatchedPath, Path, State},
     http::{Method, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
-    routing::{get, post},
 };
 use codeagent_plugin_extension_management::PluginPackagePin;
 use serde::{Deserialize, Serialize};
@@ -52,12 +51,21 @@ pub(crate) fn is_operator_route(method: &Method, path: &str) -> bool {
         || (method == Method::POST && matches!(path, UPGRADE | ROLLBACK | DISABLE))
 }
 
-pub(crate) fn routes() -> Router<crate::RouteState> {
-    Router::new()
-        .route(RUNTIME, get(status))
-        .route(UPGRADE, post(write).layer(DefaultBodyLimit::max(2048)))
-        .route(ROLLBACK, post(write).layer(DefaultBodyLimit::max(2048)))
-        .route(DISABLE, post(write).layer(DefaultBodyLimit::max(2048)))
+pub(crate) fn routes() -> agent_plugin_http::HostRoutes<crate::RouteState> {
+    agent_plugin_http::HostRoutes::new()
+        .route(RUNTIME, agent_plugin_http::HostMethod::get(status))
+        .route(
+            UPGRADE,
+            agent_plugin_http::HostMethod::post(write).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            ROLLBACK,
+            agent_plugin_http::HostMethod::post(write).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            DISABLE,
+            agent_plugin_http::HostMethod::post(write).layer(DefaultBodyLimit::max(2048)),
+        )
         .layer(Extension(Confirmations::default()))
 }
 

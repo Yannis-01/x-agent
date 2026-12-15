@@ -1116,11 +1116,30 @@ def struct_field_count(path, struct_name):
     return sum(1 for item in split_struct_fields(body) if field.match(item))
 
 
+def assembly_context_problems(path):
+    """Keep mutable business state out of the trusted host assembly API."""
+    code = rust_code(path.read_text(encoding="utf-8-sig"))
+    mutable_state_return = re.compile(
+        r"\bpub\s+fn\s+\w+\s*\([^)]*\)\s*->\s*"
+        r"&\s*(?:'\w+\s+)?mut\s+(?:[\w:]+::)?ServerState\b"
+    )
+    return [
+        f"{path}:{code.count(chr(10), 0, match.start()) + 1}: "
+        "host assembly must expose typed services instead of mutable ServerState"
+        for match in mutable_state_return.finditer(code)
+    ]
+
+
 def bootstrap_scope_problems(root):
     """Ratchet the composition root's route surface, state size and dependencies."""
     root = root.resolve()
+    if not (root / BOOTSTRAP_MANIFEST).is_file():
+        return []
     source_root = root / BOOTSTRAP_SOURCE
     problems = []
+    host_assembly = source_root / "service" / "host_assembly.rs"
+    if host_assembly.is_file():
+        problems.extend(assembly_context_problems(host_assembly))
     api_literals = sum(
         sum(1 for literal in rust_string_literals(source.read_text(encoding="utf-8-sig"))
             if literal.startswith("/api/"))

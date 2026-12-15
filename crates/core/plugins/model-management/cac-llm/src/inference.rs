@@ -26,7 +26,7 @@ use model_access_contracts::{
 use model_providers_contracts::model_defaults::{
     ModelCallDefaults, RequestOverrides, ResolvedCallDefaults,
 };
-use model_selection_contracts::TranscriptModelSelection;
+use model_selection_contracts::{TranscriptModelSelection, services::ModelSelector};
 use std::{
     collections::BTreeMap,
     num::NonZeroU32,
@@ -126,10 +126,29 @@ pub(crate) enum SessionDefault {
 struct CatalogScope<'a> {
     session_default: SessionDefault,
     catalog: &'a LlmRuntime,
-    selector: Option<&'a dyn ModelSelectionBackend>,
+    selector: Option<CatalogSelector<'a>>,
     routes: Option<&'a ModelRouteScope>,
     session_models: Option<&'a ServiceRef<TranscriptModelSelection>>,
     call_defaults: Option<ServiceRef<ModelCallDefaults>>,
+}
+
+enum CatalogSelector<'a> {
+    Borrowed(&'a dyn ModelSelectionBackend),
+    Service(ServiceRef<ModelSelector>),
+}
+
+impl CatalogSelector<'_> {
+    fn call<T>(
+        &self,
+        read: impl FnOnce(&dyn ModelSelectionBackend) -> Result<T, ModelSelectionError>,
+    ) -> Result<T, ModelSelectionError> {
+        match self {
+            Self::Borrowed(selector) => read(*selector),
+            Self::Service(selector) => selector
+                .call(|selector, _| read(selector))
+                .map_err(|_| ModelSelectionError::Unavailable)?,
+        }
+    }
 }
 
 impl<'a> ScopedModelRuntime<'a> {
@@ -167,7 +186,7 @@ impl<'a> ScopedModelRuntime<'a> {
             source: RouteSource::Catalog(CatalogScope {
                 session_default,
                 catalog,
-                selector,
+                selector: selector.map(CatalogSelector::Borrowed),
                 routes,
                 session_models,
                 call_defaults: None,
@@ -175,6 +194,14 @@ impl<'a> ScopedModelRuntime<'a> {
             context,
             codecs,
         }
+    }
+
+    /// Resolve model selection through the published plugin service.
+    pub fn with_model_selector(mut self, selector: Option<ServiceRef<ModelSelector>>) -> Self {
+        if let RouteSource::Catalog(scope) = &mut self.source {
+            scope.selector = selector.map(CatalogSelector::Service);
+        }
+        self
     }
 
     /// Attach the optional host service that owns per-session request recording.
@@ -255,9 +282,9 @@ impl CatalogScope<'_> {
         let admission = self.routes.map_or(TurnAdmissionScope::Launcher, |scope| {
             TurnAdmissionScope::Owner(&scope.owner_id)
         });
-        let model = match (self.selector, &context.session_id) {
+        let model = match (self.selector.as_ref(), &context.session_id) {
             (Some(selector), Some(session)) => {
-                match selector.current(session.as_str(), admission) {
+                match selector.call(|selector| selector.current(session.as_str(), admission)) {
                     Ok(choice) => choice.model,
                     Err(ModelSelectionError::SessionNotFound) if target.route.is_none() => {
                         match SessionModelFallback::for_call(context) {
@@ -278,13 +305,16 @@ impl CatalogScope<'_> {
                                 };
                                 match stored {
                                     Some(model) => model,
-                                    None => crate::initial_transcript_model(
-                                        self.catalog,
-                                        selector,
-                                        admission,
-                                        self.routes,
-                                    )
-                                    .map_err(|_| MODEL_UNAVAILABLE)?,
+                                    None => selector
+                                        .call(|selector| {
+                                            crate::initial_transcript_model(
+                                                self.catalog,
+                                                selector,
+                                                admission,
+                                                self.routes,
+                                            )
+                                        })
+                                        .map_err(|_| MODEL_UNAVAILABLE)?,
                                 }
                             }
                             None => return Err(MODEL_UNAVAILABLE),
@@ -293,7 +323,12 @@ impl CatalogScope<'_> {
                     Err(_) => return Err(MODEL_UNAVAILABLE),
                 }
             }
-            (Some(selector), None) => self.initial_model(selector, admission)?,
+            (Some(selector), None) => selector
+                .call(|selector| match self.routes {
+                    Some(scope) => selector.initial_model_for(admission, scope),
+                    None => selector.initial_model(admission),
+                })
+                .map_err(|_| MODEL_UNAVAILABLE)?,
             (None, Some(_))
                 if !matches!(self.session_default, SessionDefault::FixedCatalog)
                     || target.route.is_some()
@@ -322,18 +357,6 @@ impl CatalogScope<'_> {
                 .ok_or(MODEL_UNAVAILABLE);
         }
         Ok(model)
-    }
-
-    fn initial_model(
-        &self,
-        selector: &dyn ModelSelectionBackend,
-        admission: TurnAdmissionScope<'_>,
-    ) -> Result<ModelRef, CoreError> {
-        match self.routes {
-            Some(scope) => selector.initial_model_for(admission, scope),
-            None => selector.initial_model(admission),
-        }
-        .map_err(|_| MODEL_UNAVAILABLE)
     }
 }
 

@@ -14,14 +14,13 @@ use crate::{
     write_json::WriteJson,
 };
 use axum::{
-    Extension, Json, Router,
+    Extension, Json,
     extract::{
         Path, Query, State,
         rejection::{PathRejection, QueryRejection},
     },
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
 };
 use sdk_integration_contracts::InboxNotification;
 use serde::{Deserialize, Serialize};
@@ -32,12 +31,13 @@ pub(crate) use codeagent_plugin_sdk_integration::notifications::{
 pub(crate) use sdk_integration_contracts::services::NotificationService;
 
 /// 维护模式使用的通知路由。正常模式由 sdk-integration 插件登记同名路由。
-pub(crate) fn maintenance_routes(state: ServerState) -> Router {
-    Router::new()
-        .route(LIST_PATH, get(list))
+pub(crate) fn maintenance_routes(state: ServerState) -> agent_plugin_http::HostRoutes {
+    agent_plugin_http::HostRoutes::new()
+        .route(LIST_PATH, agent_plugin_http::HostMethod::get(list))
         .route(
             ACKNOWLEDGE_PATH,
-            post(acknowledge).layer(axum::extract::DefaultBodyLimit::max(4096)),
+            agent_plugin_http::HostMethod::post(acknowledge)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
         .with_state(state)
 }

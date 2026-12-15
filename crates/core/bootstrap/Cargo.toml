@@ -5,6 +5,8 @@
 "edition" = "2024"
 
 [ "features" ]
+default = ["default-tool-lsp"]
+"default-tool-lsp" = ["dep:codeagent-plugin-tool-lsp"]
 "container-tests" = ["dep:testcontainers"]
 
 [ "dependencies" ]
@@ -207,6 +209,7 @@ path = "../contracts/core-assembly"
 
 [ "dependencies"."codeagent-plugin-tool-lsp" ]
 "path" = "../plugins/tools-and-extensions/tool-lsp"
+"optional" = true
 
 [ "dependencies"."codeagent-plugin-local-subprocess-executor" ]
 "path" = "../plugins/infrastructure/local-subprocess-executor"

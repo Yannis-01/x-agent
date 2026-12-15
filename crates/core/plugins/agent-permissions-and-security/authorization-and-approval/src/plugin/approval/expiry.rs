@@ -146,12 +146,12 @@ impl<E: Send + 'static> ApprovalExpiry<E> {
 /// Decide whether to keep observing the checkpoint or suspend its waiting Turn.
 /// The host verifies the seal and atomically compares the same record when suspending.
 pub fn observe_checkpoint<E>(
-    record: Option<StoredApprovalCheckpoint>,
+    read: impl FnOnce() -> Result<Option<StoredApprovalCheckpoint>, E>,
     verified: Option<VerifiedDeadline>,
     verify: impl FnOnce(&StoredApprovalCheckpoint) -> Result<Option<Instant>, E>,
     suspend: impl FnOnce(&StoredApprovalCheckpoint) -> Result<(), E>,
 ) -> Result<Option<VerifiedDeadline>, E> {
-    let Some(record) = record else {
+    let Some(record) = read()? else {
         return Ok(None);
     };
     let fingerprint = checkpoint_fingerprint(&record);

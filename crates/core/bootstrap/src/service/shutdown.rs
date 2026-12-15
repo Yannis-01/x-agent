@@ -46,3 +46,37 @@ pub(super) async fn finalize_storage(
     .await
     .map_err(io::Error::other)?
 }
+
+use core_runtime_services::shutdown::{LifecyclePhase, ShutdownError};
+
+#[derive(Debug, thiserror::Error)]
+#[error("{outcome}: {source}")]
+struct PhaseError {
+    outcome: ShutdownError,
+    #[source]
+    source: io::Error,
+}
+
+pub(super) fn phase_error(phase: LifecyclePhase, source: io::Error) -> io::Error {
+    let kind = source.kind();
+    let outcome = if phase == LifecyclePhase::Drain && kind == io::ErrorKind::TimedOut {
+        ShutdownError::DrainTimedOut
+    } else {
+        ShutdownError::Failed(phase)
+    };
+    io::Error::new(kind, PhaseError { outcome, source })
+}
+
+pub(super) fn outcome(error: &io::Error) -> ShutdownError {
+    error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<PhaseError>())
+        .map_or(
+            ShutdownError::Failed(LifecyclePhase::StopAdmission),
+            |error| error.outcome,
+        )
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/service/shutdown/tests.rs"]
+mod tests;

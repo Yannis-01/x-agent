@@ -164,6 +164,32 @@ async fn implicit_product_tui_keeps_dispatch_and_login_without_explicit_commands
     assert!(runtime.service::<AppReady>().is_err());
 }
 
+#[tokio::test]
+async fn host_status_is_read_only_for_native_and_embedded_dispatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("absent");
+    let args = [
+        OsString::from("host"),
+        OsString::from("status"),
+        OsString::from("--data-dir"),
+        dir.clone().into_os_string(),
+    ];
+    // The native entry must handle management commands before creating its own runtime.
+    let code = crate::cli::run_main(
+        args.iter().cloned(),
+        Some("1.2.3"),
+        None,
+        CommandOptions {
+            with_tui: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(!dir.exists());
+    assert_eq!(crate::cli::dispatch(args, "1.2.3").await.unwrap(), 0);
+    assert!(!dir.exists());
+}
+
 /// UT for update task preflight.
 /// # Brief
 /// Missing update arguments exit before trying to start a nested runtime.

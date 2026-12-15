@@ -48,7 +48,7 @@ async fn route_count_does_not_multiply_service_ownership() {
         media_available: false,
         maintenance: false,
     };
-    let mut routes = app.merge(stop_control::routes(control, true));
+    let mut routes = app.merge(stop_control::routes(control, true).into_router());
     let marker = Arc::new(37u32);
     let extensions = Arc::downgrade(&marker);
     for index in 0..256 {

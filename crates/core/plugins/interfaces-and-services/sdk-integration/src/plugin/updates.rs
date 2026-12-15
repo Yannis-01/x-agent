@@ -1,7 +1,7 @@
 //! SDK 接入层对产品更新 Facade 的 HTTP 投影。
 
 use axum::{
-    Json, Router,
+    Json,
     body::{Body, Bytes},
     extract::{DefaultBodyLimit, FromRequest, Query, Request, State},
     http::{StatusCode, header},
@@ -9,7 +9,6 @@ use axum::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
-    routing::{get, post},
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service, ServiceLookupError};
 use core_runtime_services::edge::UpdateRoutesService;
@@ -65,22 +64,25 @@ struct RoutesState {
     shutdown: watch::Sender<bool>,
 }
 
-fn routes(state: RoutesState) -> Router {
-    Router::new()
-        .route(wire::CHECK_PATH, get(check))
+fn routes(state: RoutesState) -> agent_plugin_http::HostRoutes {
+    agent_plugin_http::HostRoutes::new()
+        .route(wire::CHECK_PATH, agent_plugin_http::HostMethod::get(check))
         .route(
             wire::DOWNLOAD_PATH,
-            post(download).layer(DefaultBodyLimit::max(8192)),
+            agent_plugin_http::HostMethod::post(download).layer(DefaultBodyLimit::max(8192)),
         )
         .route(
             wire::INSTALL_PATH,
-            post(install).layer(DefaultBodyLimit::max(8192)),
+            agent_plugin_http::HostMethod::post(install).layer(DefaultBodyLimit::max(8192)),
         )
         .route(
             wire::PREPARE_PATH,
-            post(prepare).layer(DefaultBodyLimit::max(8192)),
+            agent_plugin_http::HostMethod::post(prepare).layer(DefaultBodyLimit::max(8192)),
         )
-        .route(wire::CHECK_VERSION_ACCESS_PATH, get(access))
+        .route(
+            wire::CHECK_VERSION_ACCESS_PATH,
+            agent_plugin_http::HostMethod::get(access),
+        )
         .with_state(state)
 }
 

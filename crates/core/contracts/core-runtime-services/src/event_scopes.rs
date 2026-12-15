@@ -317,6 +317,14 @@ impl Service for EventScopesService {
 
 pub fn normalize_workspace(value: &str) -> Result<String, String> {
     let value = value.trim().replace('\\', "/");
+    // 规范化路径（`\\?\` 与 `\\?\UNC\`）与普通绝对路径指向同一目录，键必须一致。
+    let value = if value.len() >= 8 && value[..8].eq_ignore_ascii_case("//?/unc/") {
+        format!("\\\\{}", value[8..].replace('/', "\\"))
+    } else if let Some(rest) = value.strip_prefix("//?/") {
+        rest.to_owned()
+    } else {
+        value
+    };
     if value.is_empty() || value.contains('\0') || !Path::new(&value).is_absolute() {
         return Err("workspace must be an absolute directory".into());
     }
