@@ -681,7 +681,8 @@ async fn authorize_bearer(
         .extensions
         .get::<axum::extract::MatchedPath>()
         .map(axum::extract::MatchedPath::as_str)
-        .unwrap_or("");
+        // 插件登记的路由没有 MatchedPath；按实际路径分类，模板参数由分类器匹配。
+        .unwrap_or(parts.uri.path());
     let needs_providers_read =
         codeagent_plugin_model_custom::is_provider_read(&parts.method, model_management_path)
             || matches!(parts.method, Method::GET | Method::HEAD)

@@ -314,6 +314,17 @@ async fn v2_events_reach_the_browser_websocket_through_a_ticket() {
             .get("event_delivery")
             .is_none()
     );
+    // Provider 目录需要 ProvidersRead 作用域；只读设备令牌不能读取。
+    let catalog = request(addr, "GET", "/api/v2/config/providers", &reader, "").await;
+    assert!(
+        catalog.starts_with("HTTP/1.1 401") || catalog.starts_with("HTTP/1.1 403"),
+        "provider catalog must require the providers:read scope: {catalog}"
+    );
+    let providers = request(addr, "GET", "/api/v1/model-providers", &reader, "").await;
+    assert!(
+        providers.starts_with("HTTP/1.1 401") || providers.starts_with("HTTP/1.1 403"),
+        "model providers must require the providers:read scope: {providers}"
+    );
     let ticket = request(
         addr,
         "POST",
