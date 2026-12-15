@@ -1,11 +1,15 @@
 //! 复用现有业务事件桥接声明式 hook：MCP 问询、配置否决、停止失败通知。
 //! 这些挂点已由 owning crate 发布，hook-management 只做协议转换与消费。
 use crate::hooks::HooksHandle;
-use agent_runtime_contracts::execution_and_scheduling::Continuation;
 use agent_runtime_contracts::execution_and_scheduling::r#loop::LoopOutcome;
+use agent_runtime_contracts::execution_and_scheduling::{Continuation, InputOrigin};
 use agent_runtime_contracts::services::execution_and_scheduling::events::AgentCompletedEvent;
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopContinuationWaterfall;
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    LoopPromptArgs, LoopPromptOutput, LoopPromptWaterfall, MessageDisplayInput,
+    MessageDisplayWaterfall,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::loop_events::{
     LoopContinuationInput, LoopLifecycleStage,
 };
@@ -98,6 +102,7 @@ pub(super) fn register(
         >,
     >,
     registry: std::sync::Arc<super::watch::WatchRegistry>,
+    gate: std::sync::Arc<super::session::SessionStartGate>,
 ) -> io::Result<()> {
     // PreCompact：compact 的 pre/compact waterfall。hook 否决 → Abort；纯文本 stdout →
     // custom_instructions_override（追加在用户指令之后）。
@@ -315,7 +320,9 @@ pub(super) fn register(
                     &engine,
                     session.clone(),
                     "elicitation_response",
-                    format!("MCP server \"{server}\" elicitation {elicitation_id} response: {action}"),
+                    format!(
+                        "MCP server \"{server}\" elicitation {elicitation_id} response: {action}"
+                    ),
                 );
                 let req = request(
                     "ElicitationResult",
@@ -341,7 +348,9 @@ pub(super) fn register(
                     &engine,
                     session,
                     "elicitation_complete",
-                    format!("MCP server \"{server}\" confirmed elicitation {elicitation_id} complete"),
+                    format!(
+                        "MCP server \"{server}\" confirmed elicitation {elicitation_id} complete"
+                    ),
                 );
                 outcome
             })
@@ -412,8 +421,8 @@ pub(super) fn register(
     // Stop：续推 waterfall 在模型无工具调用（正常停止）与出错重试时都会派发，
     // 用 error 区分；只在正常停止（error 为空）执行 Stop hook，出错轮次交给重试决策。
     let stop = engine.clone();
-    ctx.on(
-        Listener::<LoopContinuationWaterfall>::around(move |_, input: LoopContinuationInput, next| {
+    ctx.on(Listener::<LoopContinuationWaterfall>::around(
+        move |_, input: LoopContinuationInput, next| {
             let engine = stop.clone();
             Box::pin(async move {
                 if input.error.is_some() {
@@ -434,10 +443,103 @@ pub(super) fn register(
                 }
                 next.run(input).await
             })
+        },
+    )
+    .options(ListenerOptions::global()))
+        .map_err(io::Error::other)?;
+
+    // UserPromptSubmit：Agent Runtime 在输入落库前派发 loop.prompt，按 origin=User 闸门。
+    // 已知偏差：Runtime 目前把子代理/团队派发与静默通知的 origin 也置为 User，
+    // 故它们暂会一并触发；区分来源属 agent-runtime 待修缺陷，不在本插件契约内处理。
+    let ups_engine = engine.clone();
+    let ups_sessions = sessions.clone();
+    let ups_gate = gate.clone();
+    ctx.on(
+        Listener::<LoopPromptWaterfall>::around(move |_, input: LoopPromptArgs, next| {
+            let engine = ups_engine.clone();
+            let sessions = ups_sessions.clone();
+            let gate = ups_gate.clone();
+            Box::pin(async move {
+                let session = input.session_id.to_string();
+                // 首轮屏障：等待本会话 SessionStart/Setup 完成，再走 UserPromptSubmit。
+                gate.wait(&session, Duration::from_secs(10)).await;
+                // 兜底：不经过 session-controller 的入口（-p/sidecar）在此跑 Setup(init)。
+                if !gate.setup_done(&session) {
+                    let cwd = std::env::current_dir().unwrap_or_default();
+                    let _batch = super::session::run_setup_hook(
+                        &engine,
+                        &session,
+                        &cwd,
+                        json!({ "workspace": cwd, "trigger": "init" }),
+                    )
+                    .await;
+                    gate.mark_setup_done(&session);
+                }
+                if !matches!(input.origin, InputOrigin::User) {
+                    return next.run(input).await;
+                }
+                let prompt = input.prompt.text.clone();
+                let req = request(
+                    "UserPromptSubmit",
+                    session.clone(),
+                    json!({ "prompt": prompt }),
+                );
+                let batch = super::event_result(&engine, req).await;
+                if batch.decision == Some(HookDecision::Deny) || !batch.blocking_errors.is_empty() {
+                    let reason = batch
+                        .blocking_errors
+                        .first()
+                        .cloned()
+                        .or_else(|| batch.results.iter().find_map(|r| r.reason.clone()))
+                        .unwrap_or_else(|| "UserPromptSubmit hook blocked the prompt.".into());
+                    return Ok(LoopPromptOutput::Abort {
+                        reason: Some(reason),
+                    });
+                }
+                super::tool_runtime::emit_context_reminder(
+                    sessions.as_ref(),
+                    &session,
+                    "UserPromptSubmit",
+                    &batch.additional_contexts,
+                )
+                .await;
+                next.run(input).await
+            })
         })
         .options(ListenerOptions::global()),
     )
     .map_err(io::Error::other)?;
+
+    // MessageDisplay：流式文本展示前可等待变换；hook displayContent → Some 替换展示文本。
+    let md_engine = engine.clone();
+    ctx.on(Listener::<MessageDisplayWaterfall>::around(
+        move |_, input: MessageDisplayInput, next| {
+            let engine = md_engine.clone();
+            Box::pin(async move {
+                let req = request(
+                    "MessageDisplay",
+                    input.session_id.to_string(),
+                    json!({
+                        "delta": input.delta,
+                        "final": input.final_batch,
+                        "message_id": input.message_id,
+                        "part_id": input.part_id,
+                    }),
+                );
+                let batch = super::event_result(&engine, req).await;
+                if let Some(display) = batch
+                    .results
+                    .iter()
+                    .find_map(|r| r.effects.display_content.clone())
+                {
+                    return Ok(Some(display));
+                }
+                next.run(input).await
+            })
+        },
+    )
+    .options(ListenerOptions::global()))
+        .map_err(io::Error::other)?;
     Ok(())
 }
 

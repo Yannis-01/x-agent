@@ -161,6 +161,59 @@ async fn real_settings_service_loads_five_sources_and_freezes_existing_sessions(
 }
 
 #[tokio::test]
+async fn settings_user_prompt_submit_block_and_additional_context() {
+    let cases = [
+        (
+            json!({"decision":"block","reason":"blocked by settings hook"}),
+            true,
+            None,
+        ),
+        (
+            json!({"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"extra context"}}),
+            false,
+            Some("extra context"),
+        ),
+    ];
+    for (stdout, expect_deny, expect_context) in cases {
+        let fixture = Fixture::new().await;
+        let host = Arc::new(Host {
+            raw: HookRawOutput {
+                stdout: stdout.to_string(),
+                ..Host::default().raw
+            },
+            ..Default::default()
+        });
+        let (fiber, service) = mount(&fixture.runtime, host.clone(), vec![]).await;
+        let mut flag = hooks("unused");
+        flag["hooks"]["UserPromptSubmit"] = definition(
+            "UserPromptSubmit",
+            json!({"id":"ups","type":"callback","callback":{"mode":"Full","callbackId":"ups"}}),
+        )["hooks"]["UserPromptSubmit"]
+            .take();
+        service
+            .0
+            .initialize_workspace_session("session".into(), fixture.binding(flag))
+            .await
+            .unwrap();
+        let mut req = fixture.req("session");
+        req.hook_name = "UserPromptSubmit".into();
+        req.input = json!({"prompt":"hello"});
+        let batch = service.0.execute(req).await.unwrap();
+        if expect_deny {
+            assert_eq!(batch.decision, Some(HookDecision::Deny));
+        } else {
+            assert_ne!(batch.decision, Some(HookDecision::Deny));
+        }
+        assert_eq!(
+            batch.additional_contexts.first().map(String::as_str),
+            expect_context
+        );
+        fiber.dispose().await.unwrap();
+        fixture.settings.dispose().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn http_listing_prepares_cwd_settings_without_a_session() {
     let fixture = Fixture::new().await;
     let (fiber, service) = mount(&fixture.runtime, Arc::new(Host::default()), vec![]).await;

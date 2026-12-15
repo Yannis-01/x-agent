@@ -64,9 +64,9 @@ async fn hook_execution_and_output_notifications_are_emitted() {
                     move |_, payload| {
                         let ec = ec.clone();
                         async move {
-                            assert_eq!(payload.hook_event, "PreToolUse");
-                            assert_eq!(payload.event_type, "callback");
-                            assert_eq!(payload.hook_id, "n1");
+                            assert_eq!(payload.properties.hook_event, "PreToolUse");
+                            assert_eq!(payload.properties.event_type, "callback");
+                            assert_eq!(payload.properties.hook_id, "n1");
                             ec.fetch_add(1, Ordering::SeqCst);
                             Ok(())
                         }
@@ -80,8 +80,8 @@ async fn hook_execution_and_output_notifications_are_emitted() {
                     move |_, payload| {
                         let oc = oc.clone();
                         async move {
-                            assert_eq!(payload.source, "PreToolUse");
-                            assert!(payload.succeeded);
+                            assert_eq!(payload.properties.source, "PreToolUse");
+                            assert!(payload.properties.succeeded);
                             oc.fetch_add(1, Ordering::SeqCst);
                             Ok(())
                         }
@@ -1717,5 +1717,253 @@ async fn overwritten_disposer_does_not_invalidate_the_replacement_guard() {
         .await
         .expect("superseded disposer must not invalidate a live guard");
     current.dispose().unwrap();
+    fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn user_prompt_submit_block_vetoes_the_submission() {
+    use agent_runtime_contracts::execution_and_scheduling::{InputOrigin, Prompt};
+    use agent_runtime_contracts::services::execution_and_scheduling::events::{
+        LoopPromptArgs, LoopPromptOutput, LoopPromptWaterfall,
+    };
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let host = Arc::new(Host {
+        raw: HookRawOutput {
+            stdout: json!({"decision":"block","reason":"prompt not allowed"}).to_string(),
+            ..Host::default().raw
+        },
+        ..Default::default()
+    });
+    let (fiber, _) = mount(
+        &runtime,
+        host,
+        vec![callback_registration("UserPromptSubmit", "block", false)],
+    )
+    .await;
+    let input = LoopPromptArgs {
+        session_id: "s-1".into(),
+        run_id: "r-1".into(),
+        submission_id: "sub-1".into(),
+        origin: InputOrigin::User,
+        prompt: Prompt::text("hi"),
+    };
+    let decision = runtime
+        .context()
+        .waterfall::<LoopPromptWaterfall, _, _>(input, |args| async {
+            Ok(LoopPromptOutput::Continue {
+                prompt: args.prompt,
+            })
+        })
+        .await
+        .unwrap();
+    match decision {
+        LoopPromptOutput::Abort { reason } => assert_eq!(reason, Some("prompt not allowed".into())),
+        other => panic!("expected Abort, got {other:?}"),
+    }
+    fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn user_prompt_submit_without_opinion_continues() {
+    use agent_runtime_contracts::execution_and_scheduling::{InputOrigin, Prompt};
+    use agent_runtime_contracts::services::execution_and_scheduling::events::{
+        LoopPromptArgs, LoopPromptOutput, LoopPromptWaterfall,
+    };
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let host = Arc::new(Host::default());
+    let (fiber, _) = mount(
+        &runtime,
+        host,
+        vec![callback_registration("UserPromptSubmit", "noop", false)],
+    )
+    .await;
+    let input = LoopPromptArgs {
+        session_id: "s-1".into(),
+        run_id: "r-1".into(),
+        submission_id: "sub-1".into(),
+        origin: InputOrigin::User,
+        prompt: Prompt::text("hi"),
+    };
+    let decision = runtime
+        .context()
+        .waterfall::<LoopPromptWaterfall, _, _>(input, |args| async {
+            Ok(LoopPromptOutput::Continue {
+                prompt: args.prompt,
+            })
+        })
+        .await
+        .unwrap();
+    match decision {
+        LoopPromptOutput::Continue { prompt } => assert_eq!(prompt.text, "hi"),
+        other => panic!("expected Continue, got {other:?}"),
+    }
+    fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn user_prompt_submit_system_origin_continues_without_hook() {
+    use agent_runtime_contracts::execution_and_scheduling::{InputOrigin, Prompt};
+    use agent_runtime_contracts::services::execution_and_scheduling::events::{
+        LoopPromptArgs, LoopPromptOutput, LoopPromptWaterfall,
+    };
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let host = Arc::new(Host {
+        raw: HookRawOutput {
+            stdout: json!({"decision":"block","reason":"must not run"}).to_string(),
+            ..Host::default().raw
+        },
+        ..Default::default()
+    });
+    let (fiber, _) = mount(
+        &runtime,
+        host,
+        vec![callback_registration("UserPromptSubmit", "block", false)],
+    )
+    .await;
+    let input = LoopPromptArgs {
+        session_id: "s-1".into(),
+        run_id: "r-1".into(),
+        submission_id: "sub-1".into(),
+        origin: InputOrigin::System {
+            plugin: "goal".into(),
+            kind: "continuation".into(),
+        },
+        prompt: Prompt::text("continuation input"),
+    };
+    let decision = runtime
+        .context()
+        .waterfall::<LoopPromptWaterfall, _, _>(input, |args| async {
+            Ok(LoopPromptOutput::Continue {
+                prompt: args.prompt,
+            })
+        })
+        .await
+        .unwrap();
+    match decision {
+        LoopPromptOutput::Continue { prompt } => {
+            assert_eq!(prompt.text, "continuation input")
+        }
+        other => panic!("expected Continue, got {other:?}"),
+    }
+    fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn session_ready_runs_setup_once_per_session() {
+    use session_controller_contracts::{
+        SessionReadyDecision, SessionReadyInput, SessionReadyWaterfall, SessionStartSource,
+        StartupContext,
+    };
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let host = Arc::new(Host::default());
+    let observer = host.clone();
+    let (fiber, _) = mount(
+        &runtime,
+        host,
+        vec![callback_registration("Setup", "noop", false)],
+    )
+    .await;
+    let input = SessionReadyInput {
+        session_id: Some("s-1".into()),
+        cwd: std::env::current_dir().unwrap(),
+        source: SessionStartSource::Startup,
+        model: None,
+        agent_type: None,
+        startup: StartupContext::default(),
+    };
+    for _ in 0..2 {
+        let decision = runtime
+            .context()
+            .waterfall::<SessionReadyWaterfall, _, _>(input.clone(), |_| async {
+                Ok(SessionReadyDecision::Continue)
+            })
+            .await
+            .unwrap();
+        assert_eq!(decision, SessionReadyDecision::Continue);
+    }
+    assert_eq!(
+        observer.calls.load(Ordering::SeqCst),
+        1,
+        "Setup must run once per session even if session.ready fires twice"
+    );
+    fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn session_ready_blocks_when_setup_denies() {
+    use session_controller_contracts::{
+        SessionReadyDecision, SessionReadyInput, SessionReadyWaterfall, SessionStartSource,
+        StartupContext,
+    };
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let host = Arc::new(Host {
+        raw: HookRawOutput {
+            stdout: json!({"decision":"block","reason":"setup denied"}).to_string(),
+            ..Host::default().raw
+        },
+        ..Default::default()
+    });
+    let (fiber, _) = mount(
+        &runtime,
+        host,
+        vec![callback_registration("Setup", "block", false)],
+    )
+    .await;
+    let input = SessionReadyInput {
+        session_id: Some("s-1".into()),
+        cwd: std::env::current_dir().unwrap(),
+        source: SessionStartSource::Startup,
+        model: None,
+        agent_type: None,
+        startup: StartupContext::default(),
+    };
+    let decision = runtime
+        .context()
+        .waterfall::<SessionReadyWaterfall, _, _>(input, |_| async {
+            Ok(SessionReadyDecision::Continue)
+        })
+        .await
+        .unwrap();
+    match decision {
+        SessionReadyDecision::Block { reason } => assert_eq!(reason, "setup denied"),
+        other => panic!("expected Block, got {other:?}"),
+    }
+    fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn message_display_hook_replaces_display_delta() {
+    use agent_runtime_contracts::services::execution_and_scheduling::events::{
+        MessageDisplayInput, MessageDisplayWaterfall,
+    };
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let host = Arc::new(Host {
+        raw: HookRawOutput {
+            stdout: json!({"hookSpecificOutput":{"hookEventName":"MessageDisplay","displayContent":"REPLACED"}}).to_string(),
+            ..Host::default().raw
+        },
+        ..Default::default()
+    });
+    let (fiber, _) = mount(
+        &runtime,
+        host,
+        vec![callback_registration("MessageDisplay", "replace", false)],
+    )
+    .await;
+    let input = MessageDisplayInput {
+        session_id: "s-1".into(),
+        run_id: agent_runtime_contracts::execution_and_scheduling::RunId::new("r-1"),
+        turn_id: core_contracts::TurnId::from("t-1"),
+        message_id: "m-1".into(),
+        part_id: "p-0".into(),
+        delta: "hello".into(),
+        final_batch: false,
+    };
+    let display = runtime
+        .context()
+        .waterfall::<MessageDisplayWaterfall, _, _>(input, |_| async { Ok(None) })
+        .await
+        .unwrap();
+    assert_eq!(display.as_deref(), Some("REPLACED"));
     fiber.dispose().await.unwrap();
 }

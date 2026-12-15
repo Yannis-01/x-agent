@@ -234,7 +234,8 @@ CONTRACTS_PACKAGES = {
     "identity-and-credentials-contracts", "authorization-and-approval-contracts",
     "background-jobs-contracts", "observability-service-contracts", "storage-contracts",
     "fs-contracts", "plugin-framework-contracts", "sdk-integration-contracts",
-    "task-jobs-contracts", "environment-management-contracts", "boundary-wire",
+    "task-jobs-contracts", "environment-management-contracts",
+    "session-controller-contracts",
 }
 FLAGHUB_PACKAGE = "codeagent-flaghub-sdk"
 FLAGHUB_REPOSITORY = re.compile(

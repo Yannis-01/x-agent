@@ -451,6 +451,101 @@ impl HooksEngine {
         out
     }
 
+    fn emit_hook_execution(
+        &self,
+        session: &str,
+        payload: hook_management_contracts::services::HookExecutionPayload,
+    ) {
+        use cordis_plugin_sdk::Event as _;
+        let _ = self
+            .ctx
+            .emit::<hook_management_contracts::services::HookExecutionEvent>(
+                crate::plugin::hook_envelope::envelope(
+                    hook_management_contracts::services::HookExecutionEvent::NAME,
+                    session,
+                    payload.clone(),
+                ),
+            );
+        self.publish_hook_public(
+            session,
+            core_runtime_services::runtime_public_events::RuntimePublicEvent::HookExecution(
+                core_runtime_services::runtime_public_events::HookExecutionFact {
+                    session_id: payload.session_id.map(core_contracts::SessionId::from),
+                    hook_id: payload.hook_id,
+                    hook_name: payload.hook_name,
+                    hook_event: payload.hook_event,
+                    event_type: payload.event_type,
+                    output: payload.output,
+                    stdout: payload.stdout,
+                    stderr: payload.stderr,
+                    exit_code: payload.exit_code,
+                    outcome: payload.outcome,
+                },
+            ),
+        );
+    }
+
+    fn emit_hook_output(
+        &self,
+        session: &str,
+        payload: hook_management_contracts::services::HookOutputPayload,
+    ) {
+        use cordis_plugin_sdk::Event as _;
+        let _ = self
+            .ctx
+            .emit::<hook_management_contracts::services::HookOutputEvent>(
+                crate::plugin::hook_envelope::envelope(
+                    hook_management_contracts::services::HookOutputEvent::NAME,
+                    session,
+                    payload.clone(),
+                ),
+            );
+        self.publish_hook_public(
+            session,
+            core_runtime_services::runtime_public_events::RuntimePublicEvent::HookOutput(
+                core_runtime_services::runtime_public_events::HookOutputFact {
+                    session_id: payload.session_id.map(core_contracts::SessionId::from),
+                    source: payload.source,
+                    output: payload.output,
+                    succeeded: payload.succeeded,
+                    command: payload.command,
+                    blocked: payload.blocked,
+                },
+            ),
+        );
+    }
+
+    fn publish_hook_public(
+        &self,
+        session: &str,
+        event: core_runtime_services::runtime_public_events::RuntimePublicEvent,
+    ) {
+        let Ok(scopes) = self
+            .ctx
+            .get::<core_runtime_services::event_scopes::EventScopesService>()
+        else {
+            return;
+        };
+        let Ok(Some(scope)) = scopes.call(|service, _| service.0.session(session)) else {
+            return;
+        };
+        let Ok(projection) =
+            self.ctx
+                .get::<core_runtime_services::runtime_public_events::RuntimePublicEvents>()
+        else {
+            return;
+        };
+        let Ok(Ok(Some(input))) = projection.call(|service, _| (service.project)(&event)) else {
+            return;
+        };
+        let issued = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+            .unwrap_or(0);
+        let key = format!("hook:{issued}:{}", input.event_type);
+        let _ = scope.publish_sync(key, issued, input.event_type, input.payload);
+    }
+
     pub(crate) fn session_environment(&self, session: &str) -> BTreeMap<String, String> {
         let mut entries = BTreeMap::new();
         if let Some(phases) = self.environment_scripts.lock().unwrap().get(session) {
@@ -813,34 +908,33 @@ impl HooksEngine {
                 grants,
                 request.decision_only,
             );
-            let _ = self
-                .ctx
-                .emit::<hook_management_contracts::services::HookExecutionEvent>(
-                    hook_management_contracts::services::HookExecutionPayload {
-                        session_id: Some(request.session_id.clone()).filter(|s| !s.is_empty()),
-                        hook_id: entry
-                            .definition
-                            .id
-                            .clone()
-                            .unwrap_or_else(|| request.hook_name.clone()),
-                        hook_name: request.hook_name.clone(),
-                        hook_event: request.hook_name.clone(),
-                        event_type: match &entry.definition.handler {
-                            hook_management_contracts::HookHandler::Command { .. } => "command",
-                            hook_management_contracts::HookHandler::Http { .. } => "http",
-                            hook_management_contracts::HookHandler::Callback { .. } => "callback",
-                            hook_management_contracts::HookHandler::Prompt { .. } => "prompt",
-                            hook_management_contracts::HookHandler::Agent { .. } => "agent",
-                            hook_management_contracts::HookHandler::McpTool { .. } => "mcp_tool",
-                        }
-                        .into(),
-                        output: serde_json::to_string(&result).ok(),
-                        stdout: Some(raw_stdout),
-                        stderr: Some(raw_stderr),
-                        exit_code: Some(raw_exit),
-                        outcome: Some(if result.succeeded { "ok" } else { "error" }.into()),
-                    },
-                );
+            self.emit_hook_execution(
+                &request.session_id,
+                hook_management_contracts::services::HookExecutionPayload {
+                    session_id: Some(request.session_id.clone()).filter(|s| !s.is_empty()),
+                    hook_id: entry
+                        .definition
+                        .id
+                        .clone()
+                        .unwrap_or_else(|| request.hook_name.clone()),
+                    hook_name: request.hook_name.clone(),
+                    hook_event: request.hook_name.clone(),
+                    event_type: match &entry.definition.handler {
+                        hook_management_contracts::HookHandler::Command { .. } => "command",
+                        hook_management_contracts::HookHandler::Http { .. } => "http",
+                        hook_management_contracts::HookHandler::Callback { .. } => "callback",
+                        hook_management_contracts::HookHandler::Prompt { .. } => "prompt",
+                        hook_management_contracts::HookHandler::Agent { .. } => "agent",
+                        hook_management_contracts::HookHandler::McpTool { .. } => "mcp_tool",
+                    }
+                    .into(),
+                    output: serde_json::to_string(&result).ok(),
+                    stdout: Some(raw_stdout),
+                    stderr: Some(raw_stderr),
+                    exit_code: Some(raw_exit),
+                    outcome: Some(if result.succeeded { "ok" } else { "error" }.into()),
+                },
+            );
             if !request.decision_only {
                 self.spill_context(
                     &request.session_id,
@@ -1294,33 +1388,32 @@ impl HooksEngine {
                 .unwrap()
                 .remove(&request.session_id);
         }
-        let _ = self
-            .ctx
-            .emit::<hook_management_contracts::services::HookOutputEvent>(
-                hook_management_contracts::services::HookOutputPayload {
-                    session_id: Some(request.session_id.clone()).filter(|s| !s.is_empty()),
-                    source: request.hook_name.clone(),
-                    output: serde_json::to_string(&batch).ok(),
-                    succeeded: !matches!(
-                        batch.outcome,
-                        hook_management_contracts::HookOutcome::Failed
-                    ),
-                    command: snapshot
-                        .entries
-                        .first()
-                        .and_then(|e| match &e.definition.handler {
-                            hook_management_contracts::HookHandler::Command { command, .. } => {
-                                Some(command.clone())
-                            }
-                            _ => None,
-                        })
-                        .filter(|c| !c.is_empty()),
-                    blocked: Some(
-                        batch.decision == Some(hook_management_contracts::HookDecision::Deny)
-                            || !batch.blocking_errors.is_empty(),
-                    ),
-                },
-            );
+        self.emit_hook_output(
+            &request.session_id,
+            hook_management_contracts::services::HookOutputPayload {
+                session_id: Some(request.session_id.clone()).filter(|s| !s.is_empty()),
+                source: request.hook_name.clone(),
+                output: serde_json::to_string(&batch).ok(),
+                succeeded: !matches!(
+                    batch.outcome,
+                    hook_management_contracts::HookOutcome::Failed
+                ),
+                command: snapshot
+                    .entries
+                    .first()
+                    .and_then(|e| match &e.definition.handler {
+                        hook_management_contracts::HookHandler::Command { command, .. } => {
+                            Some(command.clone())
+                        }
+                        _ => None,
+                    })
+                    .filter(|c| !c.is_empty()),
+                blocked: Some(
+                    batch.decision == Some(hook_management_contracts::HookDecision::Deny)
+                        || !batch.blocking_errors.is_empty(),
+                ),
+            },
+        );
         Ok(batch)
     }
 }

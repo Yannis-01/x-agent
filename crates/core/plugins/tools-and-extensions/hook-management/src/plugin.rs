@@ -239,10 +239,7 @@ impl CodeAgentHooksPlugin {
         }
         tool_runtime::register(&ctx, &engine, tool_scope).await?;
         let (watch_tx, watch_rx) = tokio::sync::mpsc::unbounded_channel();
-        let watch_registry = std::sync::Arc::new(watch::WatchRegistry::new(
-            ctx.clone(),
-            watch_tx,
-        ));
+        let watch_registry = std::sync::Arc::new(watch::WatchRegistry::new(ctx.clone(), watch_tx));
         watch::register(
             &ctx,
             &engine,
@@ -251,13 +248,21 @@ impl CodeAgentHooksPlugin {
             watch_registry.clone(),
             watch_rx,
         )?;
-        session::register(&ctx, &engine, watch_registry.clone())?;
+        let session_start_gate = std::sync::Arc::new(session::SessionStartGate::default());
+        session::register(
+            &ctx,
+            &engine,
+            watch_registry.clone(),
+            session_start_gate.clone(),
+        )?;
+        session::register_session_ready(&ctx, &engine, session_start_gate.clone())?;
         bridge::register(
             &ctx,
             &engine,
             ctx.get::<context_management_contracts::session::service::SessionService>()
                 .ok(),
             watch_registry.clone(),
+            session_start_gate,
         )?;
         ctx.provide(std::sync::Arc::new(
             task_list_contracts::TaskHooksService::new(std::sync::Arc::new(
@@ -317,6 +322,7 @@ mod agent;
 mod bridge;
 mod factory;
 mod gate;
+pub(crate) mod hook_envelope;
 mod http;
 mod mcp;
 mod prompt;

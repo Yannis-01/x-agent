@@ -209,7 +209,7 @@ async fn request_model(
             chunk_sequence += 1i32;
             log_model_chunk(chunk_sequence, &chunk);
         }
-        parts.on_chunk(&chunk);
+        parts.on_chunk(&chunk).await;
         // 公开增量落盘失败会触发取消；必须在消费下一片和提交最终回复前停止。
         if ctx.is_cancelled() {
             record_cancelled_llm_call(ctx, content_blocks(std::mem::take(&mut content)), usage);
