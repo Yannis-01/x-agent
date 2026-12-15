@@ -40,6 +40,7 @@ async fn resume_delivers_new_preview_without_replaying_the_waiting_attempt() {
         .into_iter(),
         durable_poll: Some(Instant::now() + Duration::from_secs(8)),
         live: Some(live),
+        public: None,
         attempts: AttemptBoundaries::default(),
         ended: false,
     };

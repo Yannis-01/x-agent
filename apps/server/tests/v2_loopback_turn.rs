@@ -1,6 +1,7 @@
 //! V2 对话经模型目录中的回环 provider 完成 Turn，并验证工作区事件投递；为迁移到 V2 入口的夹具提供事件源。
 
 use axum::{Json, Router, routing::post};
+use futures_util::StreamExt;
 use core_bootstrap::{AssemblyRequest, RunningCore, ShutdownReason, assemble};
 use serde_json::{Value, json};
 use std::{
@@ -18,6 +19,7 @@ use tokio::{
     sync::Mutex,
     time::timeout,
 };
+use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
 const TOKEN: &str = "v2-loopback-test-token";
 const PROVIDER: &str = "fixture";
@@ -230,6 +232,44 @@ async fn assert_delivery(addr: SocketAddr, headers: &str, active: [u64; 3]) {
     })
     .await;
     assert!(settled.is_ok(), "observation {observed} did not settle to {expected}");
+}
+
+#[tokio::test]
+async fn v2_events_reach_the_native_websocket_and_release_the_connection() {
+    const SESSION: &str = "00000000-0000-4000-8000-00000000dd03";
+    let _serial = SERIAL.lock().await;
+    let _harness = harness().await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let (core, addr, auth, _workspace) = start(&path, SESSION).await;
+    let mut request = format!("ws://{addr}/api/v1/sessions/{SESSION}/events/ws")
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {TOKEN}").parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    prompt(addr, &auth, SESSION).await;
+    let mut frames = Vec::new();
+    let delivered = timeout(DEADLINE, async {
+        while let Some(Ok(Message::Text(frame))) = socket.next().await {
+            frames.push(frame.as_str().to_owned());
+            let event: Value = serde_json::from_str(frame.as_str()).unwrap();
+            if event["session_id"] == SESSION && event["sequence"].as_u64().is_some_and(|n| n > 0) {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        delivered.is_ok(),
+        "V2 turn must reach the native websocket; frames={frames:?}"
+    );
+    assert_delivery(addr, &auth, [0, 1, 0]).await;
+    drop(socket);
+    assert_delivery(addr, &auth, [0, 0, 0]).await;
+    core.shutdown(ShutdownReason::Requested).await.unwrap();
 }
 
 async fn start_sse(addr: SocketAddr, path: &str, headers: &str) -> BufReader<TcpStream> {
