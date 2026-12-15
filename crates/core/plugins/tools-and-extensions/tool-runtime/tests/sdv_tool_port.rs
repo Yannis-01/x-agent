@@ -764,6 +764,7 @@ async fn replacing_a_before_policy_after_prepare_cannot_inherit_its_allow() {
                 evaluator: Arc::new(|_| {
                     Box::pin(async {
                         Ok(PreToolDecision::Deny {
+                            code: None,
                             reason: "revoked".into(),
                         })
                     })

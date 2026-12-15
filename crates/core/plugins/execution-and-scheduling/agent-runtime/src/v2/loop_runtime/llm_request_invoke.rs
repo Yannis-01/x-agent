@@ -256,11 +256,25 @@ async fn request_model(
                 calls = ToolCalls::default();
                 usage = None;
                 // 上一次尝试没有等到结果，它的块在这里收尾，不带用量。
-                write_block(sessions, &session_id, &mut pending, None).await?;
+                write_block(
+                    sessions,
+                    &session_id,
+                    &mut pending,
+                    None,
+                    parts.model_identity(),
+                )
+                .await?;
             }
             Chunk::BlockCompleted { block_index, block } => {
                 // 先落盘上一个块：只有本次回复的最后一个块才带 usage。
-                write_block(sessions, &session_id, &mut pending, None).await?;
+                write_block(
+                    sessions,
+                    &session_id,
+                    &mut pending,
+                    None,
+                    parts.model_identity(),
+                )
+                .await?;
                 content.push(ContentSlot {
                     index: block_index,
                     block: block.clone(),
@@ -293,19 +307,40 @@ async fn request_model(
                         })?,
                     };
                     last = Some(index);
-                    write_block(sessions, &session_id, &mut pending, None).await?;
+                    write_block(
+                        sessions,
+                        &session_id,
+                        &mut pending,
+                        None,
+                        parts.model_identity(),
+                    )
+                    .await?;
                     parts.block_completed(index, block);
                     merged.push(block.clone());
                     pending = Some((parts.message_id().to_owned(), block.clone()));
                 }
                 let locations = parts.take_tool_blocks();
-                write_block(sessions, &session_id, &mut pending, Some(reply.usage)).await?;
+                write_block(
+                    sessions,
+                    &session_id,
+                    &mut pending,
+                    Some(reply.usage),
+                    parts.model_identity(),
+                )
+                .await?;
                 complete_llm_call(ctx, reply, merged, &locations);
                 parts.complete();
                 return Ok(());
             }
             Chunk::Finish(Err(error)) => {
-                write_block(sessions, &session_id, &mut pending, None).await?;
+                write_block(
+                    sessions,
+                    &session_id,
+                    &mut pending,
+                    None,
+                    parts.model_identity(),
+                )
+                .await?;
                 let failure = error.into_kernel_failure();
                 let known_usage = failure.usage.or(usage);
                 let outcome = LlmOutcome::failed(
@@ -321,7 +356,14 @@ async fn request_model(
             _ => {}
         }
     }
-    write_block(sessions, &session_id, &mut pending, None).await?;
+    write_block(
+        sessions,
+        &session_id,
+        &mut pending,
+        None,
+        parts.model_identity(),
+    )
+    .await?;
     record_failed_llm_call(
         ctx,
         LlmOutcome::failed(
@@ -345,13 +387,21 @@ async fn write_block(
     session_id: &context_management_contracts::SessionId,
     pending: &mut Option<(String, ContentBlock)>,
     usage: Option<ModelUsage>,
+    (provider_id, model_id): (&str, &str),
 ) -> Result<(), (LoopErrorReason, String)> {
     let Some((message_id, block)) = pending.take() else {
         return Ok(());
     };
-    append_completed_block(sessions, session_id, &message_id, &block, usage)
-        .await
-        .map_err(|error| (LoopErrorReason::HandlerFailed, error))
+    append_completed_block(
+        sessions,
+        session_id,
+        &message_id,
+        &block,
+        usage,
+        (provider_id, model_id),
+    )
+    .await
+    .map_err(|error| (LoopErrorReason::HandlerFailed, error))
 }
 
 /// 记录一个流式分片的类型和规模：内容、推理文本和工具参数只记字符数，不写入日志。

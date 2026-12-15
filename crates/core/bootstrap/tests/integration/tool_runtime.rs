@@ -56,6 +56,7 @@ impl Plugin for DenyAll {
         context.on(Listener::<ToolBeforeEvent>::around(|_, _, _| {
             Box::pin(async move {
                 Ok(PreToolDecision::Deny {
+                    code: None,
                     reason: "denied by test policy".into(),
                 })
             })

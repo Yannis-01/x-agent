@@ -623,7 +623,9 @@ impl Plugin for PermissionEvaluatePlugin {
                             {
                                 resolution
                             }
-                            PreToolDecision::Deny { reason } => AskResolution::Rejected { reason },
+                            PreToolDecision::Deny { reason, .. } => {
+                                AskResolution::Rejected { reason }
+                            }
                             PreToolDecision::Ask { .. } => AskResolution::Rejected {
                                 reason: "审批等待期间权限已变更，请重新发起操作".into(),
                             },
