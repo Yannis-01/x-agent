@@ -3,18 +3,11 @@
 use std::{
     env, fs,
     path::Path,
-    process::{Command, Output},
+    process::Command,
 };
 
 #[path = "../support/resident.rs"]
 mod resident_support;
-
-fn invoke(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_codeagent"))
-        .args(args)
-        .output()
-        .unwrap()
-}
 
 fn stage_core(directory: &Path) -> std::path::PathBuf {
     let binary = directory.join(format!("codeagent{}", env::consts::EXE_SUFFIX));
@@ -60,6 +53,19 @@ fn bare_core_package_prints_help() {
 
 #[test]
 fn sdv_product_cli_process() {
+    // Management commands take the service lock. Never contend with the user's host.
+    let home = tempfile::tempdir().unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_codeagent"))
+            .args(args)
+            .env("CODEAGENT3_CONFIG_DIR", home.path().join("resident"))
+            .env("CODEAGENT3_SETTINGS_DIR", home.path().join("settings"))
+            .env_remove("CODEAGENT3_FLAG_SETTINGS_PATH")
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .output()
+            .unwrap()
+    };
     let version = option_env!("CODEAGENT3_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
     let output = invoke(&["--version"]);
     assert!(
@@ -653,28 +659,62 @@ fn offline_generate_never_dispatches_to_the_tui_or_touches_host_state() {
     let temp = tempfile::tempdir().unwrap();
     let host = temp.path().join("host");
     let output = temp.path().join("openapi.json");
-    let invoke = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_codeagent"))
+    let invoke = |args: &[&str], fake_tui: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_codeagent"));
+        command
             .args(args)
             .current_dir(temp.path())
             .env("CODEAGENT3_CONFIG_DIR", &host)
-            .env("CODEAGENT_TUI_EXECUTABLE", temp.path().join("must-not-run"))
-            .output()
-            .unwrap()
+            .env(
+                "CODEAGENT3_FLAG_SETTINGS_PATH",
+                temp.path().join("missing.json"),
+            )
+            .env_remove("CODEAGENT_TUI_EXECUTABLE");
+        if fake_tui {
+            command.env("CODEAGENT_TUI_EXECUTABLE", temp.path().join("must-not-run"));
+        }
+        command.output().unwrap()
     };
-    for version in ["v1", "v2"] {
-        let args = if version == "v2" {
-            vec!["generate"]
-        } else {
-            vec!["generate", version]
-        };
-        assert!(invoke(&args).status.success());
-        let bytes = fs::read(&output).unwrap();
-        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    for fake_tui in [false, true] {
+        let help = invoke(&["generate", "--help"], fake_tui);
+        assert!(help.status.success());
+        assert!(String::from_utf8_lossy(&help.stdout).contains("--output <VALUE>"));
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+        let default = invoke(&["generate"], fake_tui);
+        assert!(
+            default.status.success(),
+            "{}",
+            String::from_utf8_lossy(&default.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&default.stdout).unwrap();
         assert!(!doc["paths"].as_object().unwrap().is_empty());
-        assert!(!invoke(&args).status.success());
-        assert_eq!(fs::read(&output).unwrap(), bytes);
-        fs::remove_file(&output).unwrap();
+        assert!(!output.exists());
+        for version in ["v1", "v2"] {
+            let args = ["generate", version, "--output", "openapi.json"];
+            let written = invoke(&args, fake_tui);
+            assert!(
+                written.status.success(),
+                "{}",
+                String::from_utf8_lossy(&written.stderr)
+            );
+            assert!(String::from_utf8_lossy(&written.stdout).contains("openapi.json"));
+            let bytes = fs::read(&output).unwrap();
+            let exported: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(!exported["paths"].as_object().unwrap().is_empty());
+            assert_eq!(exported == doc, version == "v2");
+            assert!(!invoke(&args, fake_tui).status.success());
+            assert_eq!(fs::read(&output).unwrap(), bytes);
+            fs::remove_file(&output).unwrap();
+        }
+        assert!(
+            !invoke(
+                &["generate", "unknown", "--output", "openapi.json"],
+                fake_tui
+            )
+            .status
+            .success()
+        );
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
     }
     assert!(!host.exists());
     fs::create_dir_all(host.join("resident-v1.bin")).unwrap();
@@ -685,9 +725,10 @@ fn offline_generate_never_dispatches_to_the_tui_or_touches_host_state() {
         vec!["generate", "--help"],
         vec!["generate"],
     ] {
-        assert!(invoke(&args).status.success(), "{args:?}");
+        assert!(invoke(&args, true).status.success(), "{args:?}");
     }
-    assert!(!invoke(&["generate", "unknown"]).status.success());
+    assert!(!invoke(&["generate", "unknown"], true).status.success());
+    assert!(!output.exists());
     assert_eq!(fs::read_dir(&host).unwrap().count(), 2);
     assert_eq!(
         fs::read(host.join("lifecycle.json")).unwrap(),

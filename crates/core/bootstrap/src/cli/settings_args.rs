@@ -64,6 +64,7 @@ fn management_command(mut args: &[OsString]) -> bool {
                     first.to_str(),
                     Some(
                         "serve"
+                            | "generate"
                             | "plugin"
                             | "plugins"
                             | "auth"

@@ -329,7 +329,10 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
         declared("no-key").unavailable,
         codeagent_plugin_model_selection::DeclaredUnavailable::MissingCredential
     );
-    assert!(!user.declared.contains_key("legacy") && !user.declared.contains_key("no-model"));
+    assert!(
+        !user.declared.contains_key("legacy")
+            && !user.declared.contains_key("no-model")
+    );
 
     let project_scope = ModelRouteScope::new("local-user", Some("project".into()));
     let (snapshot, declared) = state

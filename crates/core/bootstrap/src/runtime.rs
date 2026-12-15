@@ -62,6 +62,16 @@ fn resolve(raw: Option<&str>, default: usize, min: usize, max: usize) -> usize {
         .unwrap_or(default)
 }
 
+/// Shared hosts and terminal launchers outlive the temporary allocations made
+/// while mounting plugins. Return unused pages once, outside the request path.
+pub(crate) fn release_startup_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: glibc accepts any padding size and only releases unused heap pages.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 pub(crate) fn run<T>(
     work: impl std::future::Future<Output = std::io::Result<T>>,
 ) -> std::io::Result<T> {

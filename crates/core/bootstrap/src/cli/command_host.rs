@@ -184,9 +184,10 @@ async fn assemble(
     private: super::private_runs::Delivery,
 ) -> io::Result<()> {
     let extension = take_extension();
-    runtime
+    let args = runtime
         .mount_service::<_, CmdlineArgs>(CmdlineHostPlugin, host)
         .await?;
+    let implicit_tui = options.with_tui && args.as_slice().is_empty();
     runtime
         .mount_service::<_, CommandRegistry>(
             CliPlugin,
@@ -213,6 +214,24 @@ async fn assemble(
             return Err(io::Error::other("CLI TUI command group did not activate"));
         }
     }
+    // Empty product argv selects only the TUI fallback. Keep normal dispatch,
+    // pre-execution interception and login on both paths.
+    if !implicit_tui {
+        Box::pin(register_explicit_commands(
+            runtime, launcher, version, options, private,
+        ))
+        .await?;
+    }
+    platform_login::register(runtime, extension, login).await
+}
+
+async fn register_explicit_commands(
+    runtime: &mut BuiltinRuntime,
+    launcher: Arc<Launcher>,
+    version: &str,
+    options: CommandOptions,
+    private: super::private_runs::Delivery,
+) -> io::Result<()> {
     runtime
         .mount_service::<_, ServerLaunchService>(
             ServerLaunchPlugin,
@@ -444,7 +463,7 @@ async fn assemble(
     if runtime.settled_state(&id).await? != Some(FiberState::Active) {
         return Err(io::Error::other("CLI flag command group did not activate"));
     }
-    platform_login::register(runtime, extension, login).await
+    Ok(())
 }
 
 /// Starts the same server as the legacy `serve` entry, in this process.
@@ -523,6 +542,7 @@ impl LocalTuiHost for Launcher {
                     &shared_directory,
                     &std::env::current_exe()?,
                 )?;
+                crate::runtime::release_startup_memory();
                 return terminal.run(std::future::pending()).await;
             }
             // 显式设置已由带锁的独立槽位隔离，复用该槽位保留它自己的历史。

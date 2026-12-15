@@ -3058,6 +3058,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "identity-and-credentials-contracts",
+ "libc",
  "mcp-contracts",
  "model-access-contracts",
  "model-providers-contracts",

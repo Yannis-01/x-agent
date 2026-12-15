@@ -3,7 +3,7 @@
 //! 决定解析、字段校验、幂等回执与所有者/会话归属核对由审批插件持有；组合根只把
 //! 本机身份解析为决定所有者，并提供宿主策略锁后端。
 
-use super::{StandaloneApprovalBackend, owner};
+use super::owner;
 use crate::{ServerState, validation_response};
 use axum::{
     http::HeaderMap,
@@ -39,9 +39,8 @@ pub(crate) fn execute(
         subject: owner.subject,
         device: owner.device,
     });
-    let backend = StandaloneApprovalBackend(state.clone());
     let result = commit_runtime_decision(
-        &backend,
+        state,
         &input.approval_id,
         input,
         decision,

@@ -152,9 +152,10 @@ fn router_with_transport(
             get(approval::renewal::list_candidates),
         )
         .route("/api/v1/status", get(get_status));
+    let state = RouteState(std::sync::Arc::new(state));
     if standalone_approval {
         routes = routes
-            .merge(approval::standalone_routes(state.clone()))
+            .merge(approval::standalone_routes(state.0.clone()))
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 standalone_identity,
@@ -169,7 +170,7 @@ fn router_with_transport(
     }
     routes
         .layer(Extension(transport))
-        .with_state(RouteState(std::sync::Arc::new(state)))
+        .with_state(state)
 }
 
 async fn standalone_identity(

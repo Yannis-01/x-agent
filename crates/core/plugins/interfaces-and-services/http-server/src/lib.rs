@@ -14,4 +14,4 @@ pub use core_runtime_services::edge::ManagedWebSocketUpgrade;
 pub use core_runtime_services::http_server::HttpServerService;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, Factory, HttpServerPlugin};
-pub use routes::PluginHttpRoutes;
+pub use routes::{DeclaredRoutes, PluginHttpRoutes};

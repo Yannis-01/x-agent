@@ -703,6 +703,30 @@ impl BearerRoute {
     }
 }
 
+// 插件由宿主的 fallback 派发。鉴权先于派发，尚无 Axum 路由模板，按同一份声明匹配。
+fn model_management_path(parts: &axum::http::request::Parts) -> &str {
+    use codeagent_plugin_http_server::DeclaredRoutes;
+    static ROUTES: std::sync::LazyLock<DeclaredRoutes> = std::sync::LazyLock::new(|| {
+        DeclaredRoutes::new(
+            codeagent_plugin_model_custom::HTTP_ROUTES
+                .iter()
+                .chain(codeagent_plugin_model_selection::HTTP_ROUTES),
+        )
+        .expect("model route declarations must be unique")
+    });
+    if let Some(path) = parts.extensions.get::<axum::extract::MatchedPath>() {
+        return path.as_str();
+    }
+    let method = if parts.method == Method::HEAD {
+        &Method::GET
+    } else {
+        &parts.method
+    };
+    ROUTES
+        .get(method, parts.uri.path())
+        .map_or("", |route| route.path)
+}
+
 async fn authorize_bearer(
     access: &LocalAccess,
     parts: &mut axum::http::request::Parts,
@@ -724,17 +748,16 @@ async fn authorize_bearer(
         has_origin,
         maintenance_write,
     } = route;
-    let model_management_path = parts
-        .extensions
-        .get::<axum::extract::MatchedPath>()
-        .map(axum::extract::MatchedPath::as_str)
-        .unwrap_or("");
+    let model_management_path = model_management_path(parts);
     let needs_providers_read =
         codeagent_plugin_model_custom::is_provider_read(&parts.method, model_management_path)
             || matches!(parts.method, Method::GET | Method::HEAD)
-                && (matched_route(parts, crate::model_http::CATALOG_PATH)
-                    || matched_route(parts, crate::model_http::MODELS_PATH)
-                    || matched_route(parts, crate::model_http::DEFAULT_MODEL_PATH));
+                && matches!(
+                    model_management_path,
+                    crate::model_http::CATALOG_PATH
+                        | crate::model_http::MODELS_PATH
+                        | crate::model_http::DEFAULT_MODEL_PATH
+                );
     let needs_providers_write =
         codeagent_plugin_model_custom::is_provider_write(&parts.method, model_management_path);
     let scope = if is_browser_issue {
@@ -799,7 +822,7 @@ async fn authorize_bearer(
     if needs_providers_read
         && authenticated_scope != scope
         && !(native_request
-            && matched_route(parts, crate::model_http::CATALOG_PATH)
+            && model_management_path == crate::model_http::CATALOG_PATH
             && access
                 .state
                 .is_native_resident_client(&identity, &parts.headers))

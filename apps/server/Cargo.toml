@@ -12,6 +12,7 @@
 
 [ "dependencies"."core-openapi" ]
 "path" = "../../crates/core/contracts/core-openapi"
+"optional" = true
 
 [[ "bin" ]]
 "name" = "export-openapi"
@@ -160,7 +161,7 @@
 [ "dev-dependencies"."subtle" ]
 "version" = "2"
 
-[ "dependencies"."tempfile" ]
+[ "dev-dependencies"."tempfile" ]
 "version" = "3"
 
 [ "dev-dependencies"."thiserror" ]
@@ -267,7 +268,7 @@ path = "../../crates/core/plugins/model-management/cac-llm"
 "features" = ["fs", "process"]
 
 [ "features" ]
-"openapi-export" = []
+"openapi-export" = ["dep:core-openapi"]
 "container-tests" = ["core-bootstrap/container-tests", "dep:testcontainers"]
 
 [ "dev-dependencies"."updates-and-operations-contracts" ]

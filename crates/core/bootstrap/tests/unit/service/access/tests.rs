@@ -186,6 +186,12 @@ async fn provider_catalog_scope_is_applied_before_dispatch_and_does_not_grant_ge
     let read = devices
         .issue_token("fixture", &[TokenScope::Read], ttl)
         .unwrap();
+    let write = devices
+        .issue_token("fixture", &[TokenScope::Write], ttl)
+        .unwrap();
+    let scoped_write = devices
+        .issue_token("fixture", &[TokenScope::ProvidersWrite], ttl)
+        .unwrap();
     let mut state = ServerState::with_storage(store);
     state.devices = Some(devices);
     let (_stop, shutdown) = watch::channel(false);
@@ -197,36 +203,90 @@ async fn provider_catalog_scope_is_applied_before_dispatch_and_does_not_grant_ge
         Arc::new(tempfile::tempfile().unwrap()),
         shutdown,
     );
-    let app = crate::router(state).layer(middleware::from_fn(move |request, next| {
-        check(access.clone(), request, next)
-    }));
-    for (path, secret, expected, code) in [
+    let plugins = codeagent_plugin_http_server::PluginHttpRoutes::default();
+    plugins
+        .declare_routes(
+            codeagent_plugin_model_custom::HTTP_ROUTES
+                .iter()
+                .chain(codeagent_plugin_model_selection::HTTP_ROUTES),
+        )
+        .unwrap();
+    let app = crate::router(state)
+        .fallback(move |request: Request| {
+            let plugins = plugins.clone();
+            async move { plugins.dispatch(request).await }
+        })
+        .layer(middleware::from_fn(move |request, next| {
+            check(access.clone(), request, next)
+        }));
+    for (method, path, secret, expected, code) in [
         (
+            Method::GET,
             crate::model_http::CATALOG_PATH,
             "wrong",
             StatusCode::UNAUTHORIZED,
             "permission_denied",
         ),
         (
+            Method::GET,
             crate::model_http::CATALOG_PATH,
             read.expose_secret(),
             StatusCode::FORBIDDEN,
             "auth.scope_insufficient",
         ),
         (
+            Method::GET,
             crate::model_http::CATALOG_PATH,
             scoped.expose_secret(),
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
         ),
         (
+            Method::GET,
             "/api/v1/status",
             scoped.expose_secret(),
             StatusCode::UNAUTHORIZED,
             "permission_denied",
         ),
+        (
+            Method::GET,
+            "/api/v2/config/providers/extra",
+            scoped.expose_secret(),
+            StatusCode::UNAUTHORIZED,
+            "permission_denied",
+        ),
+        (
+            Method::POST,
+            "/api/v2/provider/auth/get",
+            scoped.expose_secret(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+        ),
+        (
+            Method::PUT,
+            "/api/v1/model-providers/p/credential",
+            write.expose_secret(),
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+        ),
+        (
+            Method::PUT,
+            "/api/v1/model-providers/p/credential",
+            scoped_write.expose_secret(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+        ),
+        (
+            Method::PUT,
+            "/api/v1/model-providers/p/credential/extra",
+            scoped_write.expose_secret(),
+            StatusCode::UNAUTHORIZED,
+            "permission_denied",
+        ),
     ] {
-        let request = axum::http::Request::get(path)
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
             .header(header::HOST, "127.0.0.1:8765")
             .header(header::AUTHORIZATION, format!("Bearer {secret}"))
             .body(Body::empty())

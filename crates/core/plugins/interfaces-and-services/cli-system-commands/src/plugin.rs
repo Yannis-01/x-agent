@@ -1,5 +1,5 @@
 //! Cordis adapter that registers `generate` and exports the OpenAPI specification.
-use std::{convert::Infallible, io, sync::Arc};
+use std::{convert::Infallible, io, path::Path, sync::Arc};
 
 use cmdline_contracts::{
     ArgumentError, CommandError, CommandFuture, CommandGroupBackend, CommandGroupService,
@@ -15,6 +15,7 @@ pub use factory::{Activation, Factory};
 pub const COMMAND_ID: &str = "generate";
 
 const OUTPUT: &str = "output";
+const VERSION: &str = "version";
 
 /// Registers the command that writes the OpenAPI specification.
 pub struct GenerateCommandGroupPlugin;
@@ -50,10 +51,11 @@ impl Plugin for GenerateCommandGroupPlugin {
             COMMAND_ID,
             &["generate"],
             "Write the OpenAPI specification of this build",
-        );
+        )
+        .with_positional(VERSION, "API version (v1 or v2, default v2)", false);
         command.options = vec![OptionSpec {
             name: OUTPUT.to_owned(),
-            description: "File to write; the specification is printed when omitted".to_owned(),
+            description: "New file to create. Omit to print the specification".to_owned(),
             takes_value: true,
         }];
         ctx.get::<CommandRegistry>()
@@ -72,15 +74,18 @@ impl CommandGroupBackend for GenerateCommand {
         if intent.id != COMMAND_ID {
             return Err(ArgumentError("unknown system command".into()));
         }
+        requested_version(intent)?;
         match intent.options.get(OUTPUT) {
-            None | Some(OptionValue::Text(_)) => Ok(()),
-            Some(OptionValue::Present) => Err(ArgumentError("--output requires a value".into())),
+            None => Ok(()),
+            Some(OptionValue::Text(path)) if !path.is_empty() => Ok(()),
+            _ => Err(ArgumentError("--output requires a value".into())),
         }
     }
 
     fn execute<'a>(&'a self, _: &'a Context, intent: &'a CommandIntent) -> CommandFuture<'a> {
         Box::pin(async move {
-            let specification = core_openapi::export_openapi(core_openapi::Version::V2)
+            let version = requested_version(intent).map_err(|error| CommandError(error.0))?;
+            let specification = core_openapi::export_openapi(version)
                 .map_err(|error| CommandError(error.to_string()))?;
             let output = match intent.options.get(OUTPUT) {
                 Some(OptionValue::Text(path)) => Some(std::path::PathBuf::from(path)),
@@ -90,7 +95,7 @@ impl CommandGroupBackend for GenerateCommand {
                 let display = pretty(&specification)?;
                 return Ok(CommandResult::new(specification, display));
             };
-            std::fs::write(&path, pretty(&specification)?).map_err(|error| {
+            publish(&path, &specification).map_err(|error| {
                 CommandError(format!("cannot write {}: {error}", path.display()))
             })?;
             Ok(CommandResult::new(
@@ -99,6 +104,26 @@ impl CommandGroupBackend for GenerateCommand {
             ))
         })
     }
+}
+
+fn requested_version(intent: &CommandIntent) -> Result<core_openapi::Version, ArgumentError> {
+    match intent.positionals.get(VERSION).map(String::as_str) {
+        None | Some("v2") => Ok(core_openapi::Version::V2),
+        Some("v1") => Ok(core_openapi::Version::V1),
+        _ => Err(ArgumentError("generate expects v1 or v2".into())),
+    }
+}
+
+fn publish(path: &Path, specification: &Value) -> io::Result<()> {
+    let directory = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut target = tempfile::NamedTempFile::new_in(directory)?;
+    serde_json::to_writer_pretty(&mut target, specification)?;
+    target.as_file().sync_all()?;
+    target.persist_noclobber(path)?;
+    Ok(())
 }
 
 fn pretty(value: &Value) -> Result<String, CommandError> {

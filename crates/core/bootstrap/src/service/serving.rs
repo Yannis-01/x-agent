@@ -1233,11 +1233,12 @@ impl LocalService {
         } else {
             None
         };
+        let resident = self.state.host.resident.is_some();
         let mut app = build_router(
             RouterContext {
                 boot_id: self.state.host.boot_id.clone(),
                 monitor,
-                resident: self.state.host.resident.is_some(),
+                resident,
                 state: self.state,
                 transport: self.transport,
                 release_routes,
@@ -1289,6 +1290,9 @@ impl LocalService {
             app = app.layer(Extension(super::releases::Available));
         }
         app = app.layer(Extension(self.backup_status));
+        if resident {
+            crate::runtime::release_startup_memory();
+        }
         let (served, launcher_credential_tasks) = listen(
             ListenerStartup {
                 agent_recovery,

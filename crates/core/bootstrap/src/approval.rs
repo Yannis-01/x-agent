@@ -64,22 +64,17 @@ fn require_launcher(state: &ServerState, headers: &HeaderMap) -> Result<(), Appr
     Err(ApprovalError::Launcher(status, detail))
 }
 
-/// 独立 `router()` 的审批后端：把组合根状态适配给插件导出的协议转换。
-struct StandaloneApprovalBackend(ServerState);
-
-impl codeagent_plugin_authorization_and_approval::ApprovalHttpBackend
-    for StandaloneApprovalBackend
-{
+impl codeagent_plugin_authorization_and_approval::ApprovalHttpBackend for ServerState {
     fn store(&self) -> Option<&dyn RuntimeApprovalStore> {
-        self.0.runtime_approval()
+        self.runtime_approval()
     }
 
     fn permits_ephemeral(&self) -> bool {
-        self.0.permits_ephemeral_approval()
+        self.permits_ephemeral_approval()
     }
 
     fn with_gateway(&self, run: &mut dyn FnMut(&mut GatewayGuard<'_>)) -> bool {
-        let Some(mut guard) = self.0.lock_policy() else {
+        let Some(mut guard) = self.lock_policy() else {
             return false;
         };
         run(&mut guard);
@@ -88,9 +83,8 @@ impl codeagent_plugin_authorization_and_approval::ApprovalHttpBackend
 }
 
 /// 供独立 `router()` 合并的审批路由；处理器与插件激活时登记的完全相同。
-pub(crate) fn standalone_routes(state: ServerState) -> axum::Router<crate::RouteState> {
-    codeagent_plugin_authorization_and_approval::standalone_routes(std::sync::Arc::new(
-        StandaloneApprovalBackend(state),
-    ))
-    .with_state(())
+pub(crate) fn standalone_routes(
+    state: std::sync::Arc<ServerState>,
+) -> axum::Router<crate::RouteState> {
+    codeagent_plugin_authorization_and_approval::standalone_routes(state).with_state(())
 }
