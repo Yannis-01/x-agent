@@ -34,6 +34,8 @@ mod codeagent_session_fork_http;
 mod codeagent_session_history;
 #[path = "integration/codeagent_session_meta.rs"]
 mod codeagent_session_meta;
+#[path = "integration/codeagent_session_meta_fork.rs"]
+mod codeagent_session_meta_fork;
 #[path = "integration/codeagent_session_revert.rs"]
 mod codeagent_session_revert;
 #[path = "integration/codeagent_session_worktree.rs"]

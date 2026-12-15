@@ -25,6 +25,12 @@
 //! 元数据，创建再补初值，两者不会互相覆盖。
 //!
 //! 源会话全程只读。
+//!
+//! # `created` 的附带参数
+//! 分叉没有创建请求，`session/created` 的参数由 [`ForkOrigin`] 合成：显式标记 `isFork`、来源会话、
+//! 内容形态、父类型与子代理标识，给出 `custom_title` 时再附带 `title`（与创建请求同名，标题插件按
+//! 同一条路径写入）。session-meta 据此把来源会话的元数据补进新会话；键名与解析只在
+//! [`super::fork_origin`] 一处。
 
 use context_management_contracts::context::context_token_meter::PermissionMode;
 use context_management_contracts::session::MessageExt;
@@ -48,6 +54,7 @@ use std::sync::Arc;
 
 use super::Session;
 use super::codec::{InitInfo, Projected, init_entry, project};
+use super::fork_origin::{ForkOrigin, ForkRequestParams};
 use super::ids::{generate_session_id, new_random, now_iso8601};
 use super::lifecycle::{next_generation, replay_records};
 use super::registry::SessionEntry;
@@ -126,18 +133,23 @@ impl Session {
             (copied, Some(path))
         };
         // 登记之后发布 `session/created` 并等待订阅方：订阅方此时已能读到会话与历史，
-        // 它们的创建期写入（hook、日期附件等）要在返回前完成。
+        // 它们的创建期写入（hook、日期附件、分叉元数据继承等）要在返回前完成。参数由
+        // `ForkOrigin` 统一组装（显式分叉标记、来源、形态、父类型，以及分叉请求给出的自定义
+        // 标题与不落盘标记），订阅方按同一处键名解析。
         self.inner
             .events
             .created(SessionCreatedPayload {
                 session_id: target_session_id.clone(),
                 cwd: init.cwd.clone(),
-                params: fork_params(
-                    source_session_id,
+                params: ForkOrigin::new(
+                    source_session_id.clone(),
                     options.mode,
-                    options.agent_id.as_deref(),
-                    parent_type,
-                ),
+                    options.agent_id.clone(),
+                )
+                .into_create_params(ForkRequestParams {
+                    title: options.custom_title.as_deref(),
+                    disable_persistence: options.disable_persistence,
+                }),
             })
             .await;
         self.register_custom_title(&target_session_id, options.custom_title.as_deref())
@@ -437,39 +449,6 @@ fn resolve_anchor(records: &[EntryRecord], anchor: &MessageAnchor) -> Result<u64
             })
             .ok_or(ForkError::AnchorNotFound),
     }
-}
-
-/// `session/created` 的附带参数：订阅方据此知道这不是普通新建，而是从哪个会话分叉出来的。
-fn fork_params(
-    source_session_id: &SessionId,
-    mode: ForkMode,
-    agent_id: Option<&str>,
-    parent_type: ParentType,
-) -> std::collections::BTreeMap<String, Value> {
-    let mut params = std::collections::BTreeMap::new();
-    if let Some(agent_id) = agent_id {
-        params.insert("agentId".to_owned(), Value::from(agent_id));
-    }
-    params.insert(
-        "parentSessionId".to_owned(),
-        Value::from(source_session_id.as_str()),
-    );
-    params.insert(
-        "forkMode".to_owned(),
-        Value::from(match mode {
-            ForkMode::Clone => "clone",
-            ForkMode::Branch => "branch",
-        }),
-    );
-    params.insert(
-        "parentType".to_owned(),
-        Value::from(match parent_type {
-            ParentType::Root => "root",
-            ParentType::ForkRoot => "fork_root",
-            ParentType::Parent => "parent",
-        }),
-    );
-    params
 }
 
 /// 读取源会话的错误映射：路由失败或会话没有转录都按「会话不存在」报告。
