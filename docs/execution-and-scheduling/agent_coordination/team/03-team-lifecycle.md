@@ -139,7 +139,7 @@ sequenceDiagram
 9. **归属指针写在 `create_session` 之后**：`set_session_meta` 要求会话处于 Active（否则 `MetaError::NotActive`）；指针随转录恢复、跨进程可读，是"给定会话反查身份"的唯一依据——`AttachmentContext` 里拿不到 `agent_id`，附件处理器只能靠它反查。
 10. **团队上下文注入面有两个**：①`ContextAttachmentsService::register_static_section(name, provider)`——每次请求按当前 `AttachmentContext` 求值、不落转录、有 token 预算，放"名册 + 当前成员清单"；②`context/attachments` waterfall（`AttachmentsCollectEvent`，累加式）——做有副作用的排空，如读 `TeammateMailbox`、处理成功后推进收件人游标（游标只由收件人写，不写发送者分片）。内置的提供方类型 `teammate_mailbox` / `team_context` / `teammate_heartbeat_status` 已存在；附件要进入模型请求必须 `register_attachment_serialize_service(subtype, ..)`，没有登记的附件不发给模型。
 11. **队列没有优先级**：Runtime 的插队/followup 队列都是 FIFO，**投递哪一条由团队侧选择**（成员空闲时按"用户插话 → 整体终止 → 成员终止 → 退出请求 → 计划审批结论 → 未读来信（leader 优先、同级按顺序）→ 自主领任务 → 等待"挑下一条），不要把优先级写进 Runtime 队列。
-12. **事件通路**：团队事件由 `ctx.emit::<E>()` 发出，经 bootstrap 的 `EventMapping` 映射成 SSE。当前 13 类团队事件**没有发射方**，SSE 路由白名单只登记了 `team.member.status.changed`、`team.member.mode.changed`、`team.member.terminated`、`team.deleted` 四个（⛔ 其余 9 个待补）。事件以档案 `revision` 或消息 ID 去重；发布失败只记日志，界面靠查询接口恢复。
+12. **事件通路**：团队事件由 `ctx.emit::<E>()` 发出（插件内唯一出口 `team::events::TeamEventSink`），经插件自己的 `EventMapping` 公开投影映射成 SSE，不经过 bootstrap 组合根。13 类 `team.*` 已声明，其中 5 类（`team.member.status.changed`、`team.member.mode.changed`、`team.member.terminated`、`team.inbox.message`、`team.deleted`）已发射并登记进事件目录；其余 8 类缺事实来源，见 [SSE 事件与映射](13-events-and-sse.md)。事件以档案 `revision` 或消息 ID 去重；发布失败只记日志，界面靠查询接口恢复。
 13. **会话清理由宿主与 `TaskSupervisor` 承担**：父代理执行结束清理其命令与前台子代理；会话关闭撤销该会话的派发；回退按父会话与分支边界取消。团队侧只登记"名册条目 + 指针 + 任务"的收敛动作，不自建清理队列。
 
 ### 2. 核心时序图——成员高危操作委托 leader 审批

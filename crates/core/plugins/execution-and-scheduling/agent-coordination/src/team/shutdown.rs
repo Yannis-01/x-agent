@@ -74,6 +74,7 @@ use core_contracts::{CancellationToken, SessionId};
 use uuid::Uuid;
 
 use super::archive::TeamArchive;
+use super::events::{TERMINATED_REASON, TeamEventSink};
 use super::identity::IdentityResolver;
 use super::lifecycle::{remove_member, write_member_status};
 use super::lock;
@@ -125,6 +126,8 @@ pub struct ShutdownCoordinator {
     task_runtime: Arc<dyn TaskRuntimePort>,
     /// 代次取消信号：已退出代次上的新操作按 `Cancelled` 拒绝。
     signal: CancellationToken,
+    /// 团队事件的唯一发射出口：关闭请求与终止各发一条，失败只记 WARN。
+    events: TeamEventSink,
 }
 
 impl ShutdownCoordinator {
@@ -132,7 +135,7 @@ impl ShutdownCoordinator {
     ///
     /// `ledger` 必须与生命周期层派生成员时用的是**同一份**台账：终止要取消的正是那些轮次。
     /// 各端口按 `Arc<dyn ..>` 注入，测试因此可以逐层换成替身。
-    #[allow(clippy::too_many_arguments)] // 注入形状由契约裁决固定：八项上游端口。
+    #[allow(clippy::too_many_arguments)] // 注入形状由契约裁决固定：九项上游端口。
     pub fn new(
         runtime: Arc<AgentRuntimeService>,
         session: Arc<SessionService>,
@@ -142,6 +145,7 @@ impl ShutdownCoordinator {
         ledger: Arc<Mutex<MemberLedger>>,
         task_runtime: Arc<dyn TaskRuntimePort>,
         signal: CancellationToken,
+        events: TeamEventSink,
     ) -> Self {
         Self {
             runtime,
@@ -152,6 +156,7 @@ impl ShutdownCoordinator {
             ledger,
             task_runtime,
             signal,
+            events,
         }
     }
 
@@ -193,6 +198,11 @@ impl ShutdownCoordinator {
                 ));
             }
             // 1. 名册先落盘：它是"请求已经登记"的事实，也是重试时的幂等依据。
+            //
+            //    事件要用的两个取值先留一份：名册写入之后成员行可能已被并发写者改掉，而事件描述的
+            //    是"这次请求针对谁、发生在哪支团队的会话下"。
+            let member_agent_id = member.member_agent_id.clone();
+            let leader_session = manifest.leader_session.clone();
             write_member_status(
                 &*self.archive,
                 team_name,
@@ -201,6 +211,14 @@ impl ShutdownCoordinator {
                 Utc::now(),
             )
             .await?;
+            // 名册已经是 `shutdown_requested`（写后重读确认）之后才发事件：状态事实先成立。
+            self.events.member_status_changed(
+                team_name,
+                member_name,
+                Some(member_agent_id.as_str()),
+                leader_session.as_ref().map(SessionId::as_str),
+                MemberStatus::ShutdownRequested,
+            );
             // 2. 再投递：名册已是 ShutdownRequested，投递失败时成员只是没被通知，调用方应改走
             //    `terminate`，重复本方法不会再投递。
             let request_id = Uuid::new_v4().to_string();
@@ -324,6 +342,9 @@ impl ShutdownCoordinator {
     /// 终止的可观察形态就是"它不在册"。这一步先于代次检查：代次已经退出的收尾路径重复终止一个
     /// 已经离册的成员，仍然应当拿到幂等的 `Terminated` 而不是 `Cancelled`。
     ///
+    /// 退出原因固定为 [`TERMINATED_REASON`]：显式终止与团队解散的级联终止在事件流里必须可区分，
+    /// 解散路径走 [`ShutdownCoordinator::terminate_with_reason`]。
+    ///
     /// # 错误
     ///
     /// 团队档案读不出来按档案层错误返回；代次已退出返回
@@ -335,6 +356,19 @@ impl ShutdownCoordinator {
         &'a self,
         team_name: &'a str,
         member_name: &'a str,
+    ) -> BoxFuture<'a, Result<MemberOperationResult, AgentCoordinationError>> {
+        self.terminate_with_reason(team_name, member_name, TERMINATED_REASON)
+    }
+
+    /// [`ShutdownCoordinator::terminate`] 的实现：`reason` 决定 `team.member.terminated` 的退出原因。
+    ///
+    /// 解散团队时传 [`DISBANDED_REASON`]，显式强制终止传 [`TERMINATED_REASON`]；除事件载荷外两者
+    /// 的行为完全相同（同一套取消、中断、释放与收敛）。
+    pub fn terminate_with_reason<'a>(
+        &'a self,
+        team_name: &'a str,
+        member_name: &'a str,
+        reason: &'a str,
     ) -> BoxFuture<'a, Result<MemberOperationResult, AgentCoordinationError>> {
         Box::pin(async move {
             let manifest = self.archive.load(team_name).await?;
@@ -372,6 +406,13 @@ impl ShutdownCoordinator {
             // 4. 三处收敛（第三处会请求任务终止）。
             let report = self.converge(team_name, member_name).await;
             if report.roster {
+                // 名册收敛成功之后才发终止事件：幂等重试与"没收敛"的路径都不重复发。
+                self.events.member_terminated(
+                    team_name,
+                    member_name,
+                    manifest.leader_session.as_ref().map(SessionId::as_str),
+                    reason,
+                );
                 return Ok(operation_result(
                     team_name,
                     member_name,

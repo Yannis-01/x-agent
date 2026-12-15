@@ -18,9 +18,9 @@
 > 三种子代理形态（同步前台、后台、继承型）都跟踪——同步前台由执行层自己在等待返回后删除表项；
 > 团队成员轮次不跟踪（团队口径本轮不上报轮内进度）。
 >
-> **团队事件已回退**：13 类 `team.*` 的声明 crate、插件内的发射出口与 bootstrap 的公开投影都已移除，
-> 本轮**不发布团队 SSE 事件**；相关设计与后续接入条件见
-> [团队 SSE 事件与映射](team/13-events-and-sse.md)。
+> **团队事件已接入（5/13）**：13 类 `team.*` 在 `agent-coordination-contracts::team::events` 声明，其中
+> 5 类经插件内唯一出口 `TeamEventSink` 发射并由插件自己的公开投影登记进 SSE；其余 8 类缺事实来源，
+> 未发射、未登记。逐类状态与接入条件见 [团队 SSE 事件与映射](../team/13-events-and-sse.md)。
 > §3.2 的字段表是设计期草案，**权威定义是 `core-wire` 的 `events/task`**；已知差异：
 > `task.started` 必填 `description`、无 `agentId/isRecovery`；`task.progress` 的 `usage` 是 map、
 > 字段是 `last_tool_name`；`task.notification` 必填 `output_file/summary`、状态是
@@ -98,11 +98,12 @@
 
 #### 3.3 事件实现归属说明（已落地）
 
-> **状态（2026-12-09，团队事件回退）**：`task.*` 四类由任务注册表发射、`message.part.*` 由 agent_runtime
-> 发射，两者都已在 bootstrap 有公开投影，会出现在 SSE。协同插件**不**发布团队 SSE 事件：13 类
-> `team.*` 的声明 crate（`agent-coordination-events`）、插件内的 `TeamEventSink` 与 bootstrap 的公开
-> 投影（`agent_coordination_events.rs` 及其在 `service/public_events.rs`、`service/startup.rs` 的接入）
-> 都已随本轮回退删除。本节字段仍以 `core-wire` 为准（差异见 §3 顶部说明）。
+> **状态（2026-12-15）**：`task.*` 四类由任务注册表发射、`message.part.*` 由 agent_runtime
+> 发射，两者都已在 bootstrap 有公开投影，会出现在 SSE。协同插件的 13 类 `team.*` 在
+> `agent-coordination-contracts::team::events` 声明，其中 5 类由插件内唯一出口 `TeamEventSink`
+> 发射、由插件自己的 `src/plugin/public_events.rs` 登记进 SSE；另外 8 类缺事实来源，未发射、未登记
+> （逐类条件见 [团队 SSE 事件与映射](../team/13-events-and-sse.md)）。本节字段仍以 `core-wire` 为准
+> （差异见 §3 顶部说明）。
 
 | 事件 | 发射方 | 发布时机 | 当前是否会出现在 SSE |
 |------|--------|---------|------|

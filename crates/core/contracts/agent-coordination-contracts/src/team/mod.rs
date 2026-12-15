@@ -13,7 +13,9 @@
 //! 路径字段用 [`std::path::PathBuf`]。
 
 pub mod api;
+pub mod events;
 pub mod r#type;
 
 pub use api::AgentTeam;
+pub use events::*;
 pub use r#type::*;
