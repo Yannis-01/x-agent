@@ -653,6 +653,134 @@ async fn transcript_create_and_unversioned_metadata_ignore_conflicting_legacy_ro
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn fork_preserves_model_at_cut_and_isolates_subsequent_switches() {
+    use context_management_contracts::session::{
+        ConversationMessage, ConversationMessageExt, Message, MessageBlock, MessageExt, MessageId,
+    };
+
+    const PARENT: &str = "00000000-0000-4000-8000-000000000016";
+    let home = tempfile::tempdir().unwrap();
+    let (address, stop, server, context) = start_with_probe(home.path()).await;
+    let (status, created) = request(
+        address,
+        "POST",
+        "/api/v1/session",
+        Some(json!({"sessionId": PARENT})),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+    let first = json!({"provider_id": "first", "model_id": "model-a"});
+    let second = json!({"provider_id": "second", "model_id": "model-b"});
+    let sessions = context.get::<SessionService>().unwrap();
+    let append = async |message_id: &'static str| {
+        sessions
+            .call_async(move |service, _| async move {
+                let mut message =
+                    Message::User(ConversationMessage::new(vec![MessageBlock::Text {
+                        text: message_id.into(),
+                    }]));
+                message.head_mut().id = MessageId(message_id.into());
+                service
+                    .api
+                    .append_message(&PARENT.into(), message, None)
+                    .await
+            })
+            .await
+            .unwrap()
+            .unwrap();
+    };
+    // 两个分叉点都用显式切模。历史锚点必须恢复非默认模型 B，不能复用父会话最新的 A。
+    switch_model(address, PARENT, &second).await;
+    append("on-b").await;
+    switch_model(address, PARENT, &first).await;
+    append("on-a").await;
+
+    let fork_path = format!("/api/v2/session/{PARENT}/fork");
+    let (status, fork) = request(address, "POST", &fork_path, Some(json!({}))).await;
+    assert_eq!(status, 200, "{fork}");
+    assert_eq!(fork["parentID"], PARENT);
+    let child = fork["id"].as_str().unwrap();
+    assert_ne!(child, PARENT);
+    let (status, anchored) = request(
+        address,
+        "POST",
+        &fork_path,
+        Some(json!({"messageID": "on-b"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{anchored}");
+    assert_eq!(anchored["parentID"], PARENT);
+    let earlier = anchored["id"].as_str().unwrap();
+    assert_ne!(earlier, PARENT);
+    assert_ne!(earlier, child);
+
+    // 先直接检查分叉转录，避免 GET 的缺省回填掩盖漏复制的模型。
+    let metadata = context.get::<SessionMetaService>().unwrap();
+    for (id, expected) in [(child, &first), (earlier, &second)] {
+        let lookup = core_contracts::SessionId::from(id);
+        let saved = metadata
+            .call_async(move |service, _| async move {
+                service
+                    .api
+                    .get_session_meta(&lookup, "model_selection", "current_model")
+                    .await
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_or_else(|| panic!("fork {id} must inherit {expected} at its cut"));
+        assert_eq!(saved["provider_id"], expected["provider_id"]);
+        assert_eq!(saved["model_id"], expected["model_id"]);
+        assert_model_views(address, id, expected).await;
+    }
+
+    switch_model(address, child, &second).await;
+    assert_model_views(address, child, &second).await;
+    assert_model_views(address, PARENT, &first).await;
+    drop((sessions, metadata, context));
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+
+    let (address, stop, server, _probe) = start_with_probe(home.path()).await;
+    assert_model_views(address, PARENT, &first).await;
+    assert_model_views(address, child, &second).await;
+    assert_model_views(address, earlier, &second).await;
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}
+
+async fn switch_model(address: SocketAddr, id: &str, model: &Value) {
+    let (status, body) = request(
+        address,
+        "PUT",
+        &format!("/api/v1/sessions/{id}/model"),
+        Some(json!({"selection": {"kind": "fixed", "model": model}})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(&body["model_selection"], model);
+}
+
+async fn assert_model_views(address: SocketAddr, id: &str, model: &Value) {
+    let (status, body) = request(
+        address,
+        "GET",
+        &format!("/api/v1/sessions/{id}/model"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(&body["model_selection"], model);
+    assert_session_model(
+        address,
+        id,
+        model["provider_id"].as_str().unwrap(),
+        model["model_id"].as_str().unwrap(),
+    )
+    .await;
+}
+
 async fn assert_session_model(address: SocketAddr, id: &str, provider: &str, model: &str) {
     let (status, body) = request(address, "GET", &format!("/api/v2/session/{id}"), None).await;
     assert_eq!(status, 200, "{body}");
