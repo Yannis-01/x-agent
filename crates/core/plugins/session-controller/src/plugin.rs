@@ -8,7 +8,6 @@
 use crate::api::{self, ABORT_PATH, PROMPT_ASYNC_PATH, SESSION_STATUS_PATH};
 use agent_coordination_contracts::SubagentMetadataService;
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
-use context_management_contracts::context::service::ContextService;
 use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::service::SessionMetaTagService;
 use context_management_contracts::session::service::SessionMetaTitleService;
@@ -117,9 +116,6 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             // 子代理元数据：`session.children` 从它读子代理身份与终态。它由 agent-coordination
             // 插件发布，挂载晚于本插件，因此只在请求时解析；缺席时端点按不可用拒绝。
             .optional::<SubagentMetadataService>()
-            // 会话上下文：输入里的 `system` / `append_system_prompt` 写进它。由 context 插件发布，
-            // 挂载晚于本插件，因此只在请求时解析；缺席时带这两个参数的输入按不可用拒绝。
-            .optional::<ContextService>()
             // 传输适配器在场时登记 `session.status` 的公开投影；缺席时状态事件仍照常发布。
             .optional::<PublicEventMappingService>()
             // Inspector 只在宿主显式传入 `--inspector <port>` 时发布；缺席时本插件不启动调试服务。
