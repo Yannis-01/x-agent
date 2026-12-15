@@ -108,6 +108,9 @@ path = "../plugins/interfaces-and-services/cli-mcp-commands"
 "path" = "../plugins/interfaces-and-services/sdk-integration"
 
 
+[ "dependencies"."codeagent-plugin-agent-kernel" ]
+"path" = "../plugins/execution-and-scheduling/agent-kernel"
+
 [ "dependencies"."codeagent-plugin-agent-runtime" ]
 "path" = "../plugins/execution-and-scheduling/agent-runtime"
 
@@ -411,6 +414,9 @@ workspace = true
 
 [ "dev-dependencies" ]
 flate2 = "1"
+
+[ "dev-dependencies"."chrono" ]
+"version" = "0.4"
 
 [ "dev-dependencies"."ed25519-dalek" ]
 "version" = "2.2"

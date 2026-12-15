@@ -242,7 +242,7 @@ pub(crate) fn ensure_local_gitignored(
         });
     };
     check_protection(root, local, root_patterns(root, &data)?, &policy)?;
-    if let Some(r) = &raw {
+    let _edit_guard = if let Some(r) = &raw {
         if r.file
             .metadata()
             .map_err(|e| io_error(target.path(), e))?
@@ -254,9 +254,22 @@ pub(crate) fn ensure_local_gitignored(
                 std::io::ErrorKind::PermissionDenied.into(),
             ));
         }
-        dir.open_edit(target.name())
-            .map_err(|e| io_error(target.path(), e))?;
+        Some(
+            dir.open_edit(target.name())
+                .map_err(|e| io_error(target.path(), e))?,
+        )
+    } else {
+        None
+    };
+    // Opening the Windows ACL probe can advance ChangeTime. Refresh the
+    // pre-staging baseline while still rejecting an external content change.
+    let baseline = load(&dir, target.name()).map_err(|e| io_error(target.path(), e))?;
+    if baseline.as_ref().map(|r| &r.bytes) != raw.as_ref().map(|r| &r.bytes) {
+        return Err(SettingsError::SourceBusy(
+            ".gitignore changed before staging".into(),
+        ));
     }
+    let raw = baseline;
     let staged = publish::stage(&dir, raw.as_ref().map(|r| &r.file), &data)
         .map_err(|e| io_error(target.path(), e))?;
     checked_entry(&dir, &target, |current| {

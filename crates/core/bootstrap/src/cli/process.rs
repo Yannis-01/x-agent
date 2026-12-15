@@ -77,7 +77,7 @@ pub(super) fn run_main(
         return ExitCode::from(code);
     }
     if let Some(version) = command_version(&args, version, options.with_tui) {
-        let result = crate::runtime::run(Box::pin(command_host::run(args, version, options)));
+        let result = command_host::run_from_process(args, version, options);
         return command_exit_code(result);
     }
     let result = crate::runtime::run(run(args.into_iter(), feature_flags, options.build));

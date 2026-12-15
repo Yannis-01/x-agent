@@ -219,7 +219,6 @@ async fn bash_asks_once_and_runs_without_asking_after_a_command_rule() {
 #[tokio::test]
 async fn builtin_denied_command_is_denied_in_every_mode_without_approval() {
     let chain = Chain::mount_tool("bash").await;
-    let environment = support::permission_evaluate::mount_environment(&chain.root).await;
     for mode in [
         "default",
         "plan",
@@ -233,7 +232,6 @@ async fn builtin_denied_command_is_denied_in_every_mode_without_approval() {
         assert!(!reason.is_empty(), "rm -rf / in {mode} mode");
         assert_no_pending(&chain).await;
     }
-    environment.dispose().await.unwrap();
 }
 
 /// SDV for plan mode on real tools.
@@ -357,7 +355,6 @@ async fn dont_ask_mode_denies_asks_without_creating_a_request() {
 #[tokio::test]
 async fn bypass_permissions_mode_runs_asks_without_approval() {
     let chain = Chain::mount_tool("bash").await;
-    let environment = support::permission_evaluate::mount_environment(&chain.root).await;
     chain.set_mode("bypassPermissions").await;
     let result = completed(
         run_without_approval(
@@ -370,10 +367,8 @@ async fn bypass_permissions_mode_runs_asks_without_approval() {
     );
     assert!(result.content.contains("bypassed"), "{}", result.content);
     assert_no_pending(&chain).await;
-    environment.dispose().await.unwrap();
 
     let chain = Chain::mount_tool("write").await;
-    let environment = support::permission_evaluate::mount_environment(&chain.root).await;
     chain.set_mode("bypassPermissions").await;
     completed(
         run_without_approval(
@@ -389,7 +384,6 @@ async fn bypass_permissions_mode_runs_asks_without_approval() {
         "bypassed\n"
     );
     assert_no_pending(&chain).await;
-    environment.dispose().await.unwrap();
 }
 
 /// SDV for bypassPermissions mode on paths outside the working directories.
@@ -413,7 +407,6 @@ async fn bypass_permissions_mode_reads_paths_outside_the_working_directories() {
 
     std::fs::write(&file, "outside\n").unwrap();
     let chain = Chain::mount_tool("read").await;
-    let environment = support::permission_evaluate::mount_environment(&chain.root).await;
     chain.set_mode("bypassPermissions").await;
     let what = "Read outside the working directories in bypassPermissions mode";
     let result = completed(
@@ -422,7 +415,6 @@ async fn bypass_permissions_mode_reads_paths_outside_the_working_directories() {
     );
     assert!(result.content.contains("outside"), "{}", result.content);
     assert_no_pending(&chain).await;
-    environment.dispose().await.unwrap();
 }
 
 /// SDV for auto mode with an unsure classifier.
@@ -506,7 +498,6 @@ async fn user_rules_decide_before_the_mode_and_the_approval_plugin() {
     assert_no_pending(&chain).await;
 
     let chain = Chain::mount_tool("read").await;
-    let environment = support::permission_evaluate::mount_environment(&chain.root).await;
     std::fs::write(chain.workspace.join("secret.txt"), "secret\n").unwrap();
     chain
         .add_rule(Chain::tool_rule("Read", DecisionVote::Deny))
@@ -517,7 +508,6 @@ async fn user_rules_decide_before_the_mode_and_the_approval_plugin() {
         "Read with a deny rule",
     );
     assert_no_pending(&chain).await;
-    environment.dispose().await.unwrap();
 }
 
 /// SDV for a path outside the working directories.
@@ -593,7 +583,6 @@ async fn a_read_in_an_added_working_directory_runs_without_approval() {
 #[tokio::test]
 async fn an_external_write_rule_denies_outside_writes_even_in_bypass_mode() {
     let chain = Chain::mount_tool("write").await;
-    let environment = support::permission_evaluate::mount_environment(&chain.root).await;
     chain.set_mode("bypassPermissions").await;
     let outside = chain.settings_root.join("outside.txt");
 
@@ -627,7 +616,6 @@ async fn an_external_write_rule_denies_outside_writes_even_in_bypass_mode() {
     );
     assert!(!outside.exists(), "a denied write must not create the file");
     assert_no_pending(&chain).await;
-    environment.dispose().await.unwrap();
 }
 
 /// SDV for a missing tool on the same path.
@@ -656,7 +644,6 @@ async fn a_call_for_an_unknown_tool_never_reaches_the_permission_or_approval_plu
 #[ignore = "工具运行时把入参改写事件只送给最先登记的改写器：Read 的改写器会去解析 Write 的参数并报错。工具运行时修复后去掉忽略。"]
 async fn several_tools_with_input_rewriters_share_one_runtime() {
     let chain = Chain::mount().await;
-    let environment = support::permission_evaluate::mount_environment(&chain.root).await;
     std::fs::write(chain.workspace.join("notes.txt"), "together\n").unwrap();
     chain.set_mode("bypassPermissions").await;
 
@@ -678,5 +665,4 @@ async fn several_tools_with_input_rewriters_share_one_runtime() {
         std::fs::read_to_string(chain.workspace.join("together.txt")).unwrap(),
         "together\n"
     );
-    environment.dispose().await.unwrap();
 }

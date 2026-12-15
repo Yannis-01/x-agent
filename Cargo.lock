@@ -101,6 +101,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-core-embedded"
+version = "0.1.0"
+dependencies = [
+ "agent-core-kernel",
+ "agent-core-spec",
+ "run-store-sqlite",
+]
+
+[[package]]
+name = "agent-core-kernel"
+version = "0.1.0"
+dependencies = [
+ "agent-core-spec",
+ "chrono",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+]
+
+[[package]]
 name = "agent-core-spec"
 version = "0.1.0"
 source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ea63c6f517aaa0cd8fe29e0815733f066f4f95b2"
@@ -959,16 +981,26 @@ dependencies = [
 name = "codeagent-plugin-agent-kernel"
 version = "0.1.0"
 dependencies = [
+ "agent-core-embedded",
+ "agent-core-kernel",
+ "agent-core-spec",
+ "agent-event-journal",
  "agent-runtime-contracts",
  "chrono",
+ "codeagent-plugin-agent-runtime",
+ "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
  "futures-util",
+ "model-access-contracts",
+ "run-store-sqlite",
+ "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tokio",
+ "tool-execution-contracts",
 ]
 
 [[package]]
@@ -998,8 +1030,11 @@ name = "codeagent-plugin-authorization-and-approval"
 version = "0.1.0"
 dependencies = [
  "agent-plugin-http",
+ "agent-runtime-contracts",
  "authorization-and-approval-contracts",
  "axum",
+ "chrono",
+ "codeagent-plugin-agent-kernel",
  "codeagent-plugin-http-server",
  "codeagent-plugin-security-checks",
  "cordis-plugin-sdk",
@@ -1007,8 +1042,10 @@ dependencies = [
  "core-plugin-catalog",
  "core-runtime-services",
  "core-wire",
+ "futures-util",
  "getrandom 0.4.3",
  "hex",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2494,6 +2531,9 @@ name = "codeagent-plugin-tool-runtime"
 version = "0.1.0"
 dependencies = [
  "agent-runtime-contracts",
+ "chrono",
+ "codeagent-plugin-agent-kernel",
+ "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-observability-service",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
@@ -2502,8 +2542,10 @@ dependencies = [
  "core-runtime-services",
  "futures-util",
  "observability-service-contracts",
+ "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror",
  "tokio",
  "tool-execution-contracts",
@@ -2958,12 +3000,14 @@ dependencies = [
  "axum",
  "background-jobs-contracts",
  "cac-llm-contracts",
+ "chrono",
  "cli-framework",
  "cmdline-contracts",
  "cmdline-host",
  "codeagent-compatibility-plugin-host-manager",
  "codeagent-extension-assets",
  "codeagent-plugin-agent-coordination",
+ "codeagent-plugin-agent-kernel",
  "codeagent-plugin-agent-runtime",
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-background-jobs",
@@ -3720,7 +3764,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5444,7 +5488,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5962,7 +6006,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6248,6 +6292,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "run-store-sqlite"
+version = "0.1.0"
+dependencies = [
+ "agent-core-kernel",
+ "agent-core-spec",
+ "chrono",
+ "futures-util",
+ "rusqlite",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rusqlite"
 version = "0.32.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6292,7 +6349,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7102,7 +7159,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8346,7 +8403,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

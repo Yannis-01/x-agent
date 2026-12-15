@@ -76,6 +76,21 @@ pub(crate) fn run<T>(
     result
 }
 
+/// The shared terminal launcher only discovers a resident and waits for its child.
+/// Poll its I/O on the calling thread instead of retaining a server worker pool.
+pub(crate) fn run_launcher<T>(
+    work: impl std::future::Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
+    let threads = RuntimeThreads::from_env();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(threads.max_blocking_threads)
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(work);
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    result
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/runtime/tests.rs"]
 mod tests;

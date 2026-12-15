@@ -93,6 +93,8 @@ pub struct ServerState {
     pub(crate) admission_provider: Option<Arc<AdmissionProvider>>,
     model_catalog: Option<Arc<model_access_contracts::services::LlmRuntime>>,
     pub(crate) desktop_install_bin: Option<std::path::PathBuf>,
+    /// 执行宿主的调度与内核装配句柄；克隆时沿用各句柄的共享语义。
+    pub(crate) execution_host: crate::scheduler::ExecutionHostState,
 }
 
 pub(crate) struct ModelCatalogReader {
@@ -236,6 +238,7 @@ impl ServerState {
             admission_provider: None,
             model_catalog: None,
             desktop_install_bin: None,
+            execution_host: Default::default(),
         }
     }
 
@@ -386,9 +389,7 @@ impl ServerState {
         if let Some(context) = self.lifecycle_context()
             && let Ok(reference) = context.get::<crate::persistence::TurnLifecycleService>()
         {
-            return Some(
-                reference.trace(context).original().clone() as Arc<dyn TurnLifecycleStore>,
-            );
+            return Some(reference.trace(context).original().clone() as Arc<dyn TurnLifecycleStore>);
         }
         self.storage
             .clone()
@@ -408,9 +409,9 @@ impl ServerState {
         if self.registered_event_reader().is_some() {
             return None;
         }
-        self.storage.clone().map(|store| {
-            Arc::new(store) as Arc<dyn sdk_integration_contracts::NotificationInbox>
-        })
+        self.storage
+            .clone()
+            .map(|store| Arc::new(store) as Arc<dyn sdk_integration_contracts::NotificationInbox>)
     }
 
     pub(crate) fn bind_runtime_approval(
@@ -446,9 +447,7 @@ impl ServerState {
         if let Some(context) = self.lifecycle_context()
             && let Ok(reference) = context.get::<crate::side_effects::EffectLedgerService>()
         {
-            return Some(
-                reference.trace(context).original().clone() as Arc<dyn EffectLedger>,
-            );
+            return Some(reference.trace(context).original().clone() as Arc<dyn EffectLedger>);
         }
         // 仅独立调用入口使用直接提供的账本。生产服务与维护态按绑定代次访问。
         if self.managed_app.is_none() && !matches!(self.policy, PolicyBinding::Unavailable) {
@@ -502,9 +501,7 @@ impl ServerState {
 
     fn registered_event_reader(&self) -> Option<Arc<crate::events::EventReadService>> {
         let context = self.lifecycle_context()?;
-        let reference = context
-            .get::<crate::events::EventReadService>()
-            .ok()?;
+        let reference = context.get::<crate::events::EventReadService>().ok()?;
         Some(reference.trace(context).original().clone())
     }
 

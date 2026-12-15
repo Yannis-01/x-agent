@@ -3,6 +3,7 @@ extern crate self as codeagent_plugin_authorization_and_approval;
 pub mod approval;
 pub mod gateway;
 mod http;
+pub mod kernel_policy;
 pub mod plugin;
 
 mod descriptor;

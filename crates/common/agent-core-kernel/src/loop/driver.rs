@@ -7,29 +7,32 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use agent_runtime_contracts::agent_kernel::{
-    AssembleRequest, AssembledContext, BeforeSendRequest, BeforeSendObserver,
-    DurableEvent, ExecuteToolCall, ModelCapabilityQuery, ModelChunk, ModelDispatchKind,
-    ModelFinish, ModelReply, ObservationAccepted, PolicyDecision, PolicyDecisionRequest,
-    PrepareModelCall, PrepareToolCall, PreparedToolCall, PublicFactProjection, ReceiptQueryResult,
-    RequestAuditRecord, ResolveApproval, RunLease, RuntimeDelta, RuntimeSignal, ToolCatalogQuery,
-    ToolExecutionReport, ToolReceiptQuery, AuditSamplingDecision,
+use super::hooks::{
+    HookSnapshot, LoopLifecycleStage, LoopOutcome, LoopStage, Phase, PhaseRecord, PhaseResult,
+    StopReason,
 };
+use agent_core_spec::agent_kernel::{
+    ApprovalResolution, AttemptId, BarrierReceipt, BarrierRequest, CallId, CancellationData,
+    CommitFacts, CommitReceipt, CommitSeq, Digest, DurableFact, ExecutionGrant, ExecutionPermit,
+    FactEnvelope, FactId, KernelError, KernelErrorCode, LocalOutcomeEvidence, NewFact, OperationId,
+    PublicationGap, PublicationGapReason, Revision, RunId, RunTerminal, Timestamp, ToolOutcome,
+    UnknownOutcomeData,
+};
+use agent_core_spec::agent_kernel::{
+    AssembleRequest, AssembledContext, AuditSamplingDecision, BeforeSendObserver,
+    BeforeSendRequest, ExecuteToolCall, ModelCapabilityQuery, ModelChunk, ModelDispatchKind,
+    ModelFinish, ModelReply, ObservationAccepted, PrepareModelCall, PrepareToolCall,
+    PreparedToolCall, ReceiptQueryResult, RequestAuditRecord, RunLease, RuntimeDelta,
+    RuntimeSignal, ToolCatalogQuery, ToolExecutionReport, ToolReceiptQuery,
+};
+use agent_core_spec::{CancellationToken, TurnId};
 use chrono::{SecondsFormat, Utc};
-use core_contracts::agent_kernel::{
-    ApprovalResolution, AttemptId, BarrierReceipt, BarrierRequest, CallId, CancellationData, CommitFacts, CommitReceipt,
-    CommitSeq, DenialData, DenialReason, Digest, DurableFact, ExecutionGrant, ExecutionPermit,
-    FactId, KernelError, KernelErrorCode, LocalOutcomeEvidence, NewFact, OperationId,
-    PublicationGap, PublicationGapReason, Revision, RunId, RunTerminal, Timestamp, ToolFailureData,
-    ToolOutcome, UnknownOutcomeData,
-};
-use core_contracts::{CancellationToken, TurnId};
-use futures_util::future::{BoxFuture, join_all};
 use futures_util::StreamExt;
+use futures_util::future::{BoxFuture, join_all};
 
 use super::kernel::{AgentKernel, run_id_for};
 use super::view::{CallView, RunView, read_view};
-use crate::digest;
+use crate::digest::{self, CANDIDATE_SCHEMA_VERSION, FACT_PAYLOAD_DOMAIN};
 
 /// 提交请求摘要域（排除 fence 与 expected_revision）。
 const COMMIT_DOMAIN: &str = "agent_kernel.commit_request.v1";
@@ -37,8 +40,9 @@ const COMMIT_DOMAIN: &str = "agent_kernel.commit_request.v1";
 const GATE_DOMAIN: &str = "agent_kernel.gate_request.v1";
 /// 模型绑定摘要域。
 const MODEL_BINDING_DOMAIN: &str = "agent_kernel.model_binding.v1";
-/// 公开事件投影摘要域。
-const PUBLIC_EVENT_DOMAIN: &str = "agent_kernel.public_event.v1";
+/// 存储请求 DTO（CommitFacts/OpenExecutionGate）自带的 schema_version；
+/// 请求摘要信封使用同一值（候选 1，待契约冻结）。
+const REQUEST_SCHEMA_VERSION: u32 = 1;
 /// 写冲突重试上限（有界）。
 const MAX_WRITE_RETRIES: u32 = 64;
 
@@ -71,19 +75,9 @@ enum BatchOutcome {
     Reconciling,
 }
 
-/// 审批分流结果。
-enum ApprovalFlow {
-    /// 仍 Pending，保持 WaitingExternal。
-    Parked,
-    /// 批准并形成一次性 grant。
-    Grant(Box<ExecutionGrant>),
-    /// 终态结果（Denied/Cancelled）。
-    Outcome(ToolOutcome),
-}
-
 /// 内核内部 before_send 观测器：请求审计＋摘要受理。
 struct KernelObserver {
-    events: Arc<dyn agent_runtime_contracts::agent_kernel::EventSink>,
+    events: Arc<dyn agent_core_spec::agent_kernel::EventSink>,
     turn_id: TurnId,
     run_id: RunId,
 }
@@ -128,6 +122,12 @@ pub(crate) struct LoopDriver {
     cancel: CancellationToken,
     seq: u64,
     binding_digest: Digest,
+    phase_records: Vec<PhaseRecord>,
+    pending_stop: Option<StopReason>,
+    /// waterfall 监听器返回错误：按 v2 只记录对应阶段错误并以 Failed 结算，
+    /// 不当成外部取消（Interrupted），也不当成扩展要求的停止（Stopped）。
+    hook_failed: bool,
+    lifecycle_started: bool,
 }
 
 impl LoopDriver {
@@ -145,6 +145,10 @@ impl LoopDriver {
             cancel,
             seq: 0,
             binding_digest,
+            phase_records: Vec::new(),
+            pending_stop: None,
+            hook_failed: false,
+            lifecycle_started: false,
         })
     }
 
@@ -167,13 +171,169 @@ impl LoopDriver {
                 }
             }
         }
-        self.kernel.mark_inactive(&run_id);
+        self.kernel.mark_inactive(&run_id, self.lease.fencing_token);
+    }
+
+    fn hook_snapshot(&self, view: &RunView) -> HookSnapshot {
+        HookSnapshot {
+            turn_id: self.turn_id(),
+            run_id: self.run_id(),
+            facts: view.facts.clone(),
+            phases: self.phase_records.clone(),
+            stop_reason: self.pending_stop.clone(),
+            reply_count: view.reply_count,
+            tool_call_count: view.calls.len(),
+        }
+    }
+
+    fn adopt_decision(&mut self, decision: super::HookDecision) {
+        if let Some(input) = decision.input {
+            self.input = input;
+        }
+        if let Some(stop) = decision.stop {
+            self.pending_stop = Some(stop);
+            self.cancel.cancel();
+        }
+    }
+
+    async fn lifecycle_hook(
+        &mut self,
+        stage: LoopLifecycleStage,
+        view: &RunView,
+    ) -> Result<(), KernelError> {
+        match self
+            .kernel
+            .hooks
+            .lifecycle(stage, self.hook_snapshot(view))
+            .await
+        {
+            Ok(decision) => self.adopt_decision(decision),
+            Err(_)
+                if matches!(
+                    stage,
+                    LoopLifecycleStage::BeforeLoopStart
+                        | LoopLifecycleStage::BeforeTurnStart
+                        | LoopLifecycleStage::AfterTurnEnd
+                ) =>
+            {
+                self.hook_failed = true;
+                self.cancel.cancel();
+            }
+            Err(_) => {}
+        }
+        Ok(())
+    }
+
+    async fn phase_hook(
+        &mut self,
+        phase: Phase,
+        result: Option<PhaseResult>,
+        view: &RunView,
+    ) -> Result<(), KernelError> {
+        if result != Some(PhaseResult::NotExecuted) {
+            match self
+                .kernel
+                .hooks
+                .phase(phase, result, self.hook_snapshot(view))
+                .await
+            {
+                Ok(decision) => self.adopt_decision(decision),
+                Err(_) => {
+                    self.hook_failed = true;
+                    self.cancel.cancel();
+                }
+            }
+        }
+        self.emit_stage(
+            if let Some(result) = result {
+                LoopStage::After {
+                    phase,
+                    result,
+                    skipped: None,
+                    error: None,
+                    tool_call_count: (phase == Phase::ModelRequest)
+                        .then_some(view.reply_intents.len()),
+                }
+            } else {
+                LoopStage::Before(phase)
+            },
+            Some(self.turn_id()),
+        )
+        .await;
+        if let Some(result) = result {
+            self.phase_records.push(PhaseRecord {
+                phase,
+                result,
+                skipped: None,
+            });
+        }
+        Ok(())
+    }
+
+    async fn emit_stage(&self, stage: LoopStage, turn_id: Option<TurnId>) {
+        self.kernel
+            .hooks
+            .stage(stage, self.turn_id(), self.run_id(), turn_id.is_some())
+            .await;
+    }
+
+    async fn continuation(&mut self, view: &RunView) -> Result<Option<String>, KernelError> {
+        self.kernel
+            .hooks
+            .continuation(self.hook_snapshot(view))
+            .await
+    }
+
+    /// 取消令牌收束时的终态：区分外部中断、扩展要求停止与 waterfall 出错。
+    ///
+    /// 外部中断（无 pending_stop／hook_failed）→ Cancelled（Interrupted）；
+    /// 扩展要求停止（pending_stop）→ BudgetExceeded（Stopped，保留 Requested 等原因）；
+    /// waterfall 出错（hook_failed）→ Failed。与 v2 的停止状态分类一致。
+    fn stop_terminal(&self) -> RunTerminal {
+        if self.hook_failed {
+            RunTerminal::Failed
+        } else if self.pending_stop.is_some() {
+            RunTerminal::BudgetExceeded
+        } else {
+            RunTerminal::Cancelled
+        }
+    }
+
+    fn terminal_outcome(&self, terminal: RunTerminal) -> (LoopOutcome, Option<StopReason>) {
+        match terminal {
+            RunTerminal::Completed => (LoopOutcome::Completed, None),
+            RunTerminal::Cancelled => (LoopOutcome::Interrupted, None),
+            RunTerminal::BudgetExceeded => (
+                LoopOutcome::Stopped,
+                self.pending_stop.clone().or(Some(StopReason::MaxTurns)),
+            ),
+            RunTerminal::Failed => (LoopOutcome::Failed, self.pending_stop.clone()),
+        }
     }
 
     async fn drive(&mut self) -> Result<(), KernelError> {
         self.emit_snapshot().await;
+        // 启动钩子是每个逻辑 Run 执行一次的副作用。仅在首次启动时执行：恢复会重建
+        // 驱动，内存标志不足以防重，因此以耐久事实为准——Run 中已有 RunResumed 即表示
+        // 它已被恢复过，不再重新执行 BeforeLoopStart／LoopStart。
+        if !self.lifecycle_started {
+            let view =
+                read_view(self.kernel.store.as_ref(), &self.turn_id(), &self.run_id()).await?;
+            if !view.resumed_before {
+                // v2 run_turns：先 BeforeLoopStart waterfall，再发 LoopStart。
+                self.lifecycle_hook(LoopLifecycleStage::BeforeLoopStart, &view)
+                    .await?;
+                self.emit_stage(LoopStage::LoopStart, None).await;
+            }
+            self.lifecycle_started = true;
+        }
         loop {
-            let view = read_view(self.kernel.store.as_ref(), &self.turn_id(), &self.run_id()).await?;
+            let view =
+                read_view(self.kernel.store.as_ref(), &self.turn_id(), &self.run_id()).await?;
+            // 持久化取消请求优先于易失令牌：恢复/接管后据此收束停泊 Run（含待审批 call）。
+            if view.cancel_requested {
+                self.cancel.cancel();
+            }
             if let Some(terminal) = view.terminal {
                 self.emit_terminal(terminal).await;
                 return Ok(());
@@ -185,7 +345,7 @@ impl LoopDriver {
                     BatchOutcome::Reconciling => return self.after_unknown().await,
                     BatchOutcome::Closed => {
                         if self.cancel.is_cancelled() {
-                            return self.finalize(RunTerminal::Cancelled).await;
+                            return self.finalize(self.stop_terminal()).await;
                         }
                         if let Some(terminal) = self.steer_terminal() {
                             return self.finalize(terminal).await;
@@ -196,13 +356,25 @@ impl LoopDriver {
             }
             // 无未闭合 call：门前取消直接 Cancelled（此时无跨门 call）。
             if self.cancel.is_cancelled() {
-                return self.finalize(RunTerminal::Cancelled).await;
+                return self.finalize(self.stop_terminal()).await;
             }
             // 预算检查：达到硬上界不再发送模型。
             if let Some(terminal) = self.budget_terminal(&view)? {
                 return self.finalize(terminal).await;
             }
+            // v2 turn_start：先 BeforeTurnStart waterfall，再发 TurnStart。
+            self.lifecycle_hook(LoopLifecycleStage::BeforeTurnStart, &view)
+                .await?;
+            self.emit_stage(LoopStage::TurnStart, Some(self.turn_id()))
+                .await;
+            if self.cancel.is_cancelled() {
+                return self.finalize(self.stop_terminal()).await;
+            }
             // 装配＋完整性校验。
+            self.phase_hook(Phase::ContextAssembly, None, &view).await?;
+            if self.cancel.is_cancelled() {
+                return self.finalize(self.stop_terminal()).await;
+            }
             let assembled = match self.assemble().await {
                 Ok(assembled) => assembled,
                 Err(error) if error.code == KernelErrorCode::ContextContractViolation => {
@@ -210,6 +382,15 @@ impl LoopDriver {
                 }
                 Err(error) => return Err(error),
             };
+            self.phase_hook(Phase::ContextAssembly, Some(PhaseResult::Completed), &view)
+                .await?;
+            if self.cancel.is_cancelled() {
+                return self.finalize(self.stop_terminal()).await;
+            }
+            self.phase_hook(Phase::ModelRequest, None, &view).await?;
+            if self.cancel.is_cancelled() {
+                return self.finalize(self.stop_terminal()).await;
+            }
             // 发包前屏障。
             let barrier = match self.barrier(&view).await {
                 Ok(barrier) => barrier,
@@ -226,19 +407,71 @@ impl LoopDriver {
             };
             // 模型步骤。
             match self.model_step(&view, assembled, barrier).await? {
-                ModelOutcome::Cancelled => return self.finalize(RunTerminal::Cancelled).await,
+                ModelOutcome::Cancelled => return self.finalize(self.stop_terminal()).await,
                 ModelOutcome::Failed => return self.finalize(RunTerminal::Failed).await,
-                ModelOutcome::NoTools => return self.finalize(RunTerminal::Completed).await,
+                ModelOutcome::NoTools => {
+                    let completed =
+                        read_view(self.kernel.store.as_ref(), &self.turn_id(), &self.run_id())
+                            .await?;
+                    self.phase_hook(
+                        Phase::ModelRequest,
+                        Some(PhaseResult::Completed),
+                        &completed,
+                    )
+                    .await?;
+                    self.phase_hook(
+                        Phase::ToolExecution,
+                        Some(PhaseResult::NotExecuted),
+                        &completed,
+                    )
+                    .await?;
+                    // v2 turn_end：先发 TurnEnd，再 AfterTurnEnd waterfall。
+                    self.emit_stage(LoopStage::TurnEnd, Some(self.turn_id()))
+                        .await;
+                    self.lifecycle_hook(LoopLifecycleStage::AfterTurnEnd, &completed)
+                        .await?;
+                    if self.cancel.is_cancelled() {
+                        return self.finalize(self.stop_terminal()).await;
+                    }
+                    if let Some(input) = self.continuation(&completed).await? {
+                        self.input = input;
+                        continue;
+                    }
+                    return self.finalize(RunTerminal::Completed).await;
+                }
                 ModelOutcome::Tools => {
                     let view =
                         read_view(self.kernel.store.as_ref(), &self.turn_id(), &self.run_id())
                             .await?;
+                    self.phase_hook(Phase::ModelRequest, Some(PhaseResult::Completed), &view)
+                        .await?;
+                    self.phase_hook(Phase::ToolExecution, None, &view).await?;
+                    if self.cancel.is_cancelled() {
+                        return self.finalize(self.stop_terminal()).await;
+                    }
                     match self.settle_batch(&view).await? {
                         BatchOutcome::Parked | BatchOutcome::Pending => return Ok(()),
                         BatchOutcome::Reconciling => return self.after_unknown().await,
                         BatchOutcome::Closed => {
+                            let settled = read_view(
+                                self.kernel.store.as_ref(),
+                                &self.turn_id(),
+                                &self.run_id(),
+                            )
+                            .await?;
+                            self.phase_hook(
+                                Phase::ToolExecution,
+                                Some(PhaseResult::Completed),
+                                &settled,
+                            )
+                            .await?;
+                            // v2 turn_end：先发 TurnEnd，再 AfterTurnEnd waterfall。
+                            self.emit_stage(LoopStage::TurnEnd, Some(self.turn_id()))
+                                .await;
+                            self.lifecycle_hook(LoopLifecycleStage::AfterTurnEnd, &settled)
+                                .await?;
                             if self.cancel.is_cancelled() {
-                                return self.finalize(RunTerminal::Cancelled).await;
+                                return self.finalize(self.stop_terminal()).await;
                             }
                             if let Some(terminal) = self.steer_terminal() {
                                 return self.finalize(terminal).await;
@@ -254,7 +487,7 @@ impl LoopDriver {
     /// OutcomeUnknown 收尾：取消时 Cancelled 终态（不改写 Unknown），否则停在对账态。
     async fn after_unknown(&mut self) -> Result<(), KernelError> {
         if self.cancel.is_cancelled() {
-            return self.finalize(RunTerminal::Cancelled).await;
+            return self.finalize(self.stop_terminal()).await;
         }
         self.kernel.mark_parked(&self.run_id());
         self.emit_snapshot().await;
@@ -264,13 +497,9 @@ impl LoopDriver {
     /// 批次闭合后的插队/转向检查。
     fn steer_terminal(&self) -> Option<RunTerminal> {
         match self.kernel.peek_steer(&self.turn_id())?.intent {
-            agent_runtime_contracts::agent_kernel::SteerIntent::Interject => {
-                Some(RunTerminal::Completed)
-            }
-            agent_runtime_contracts::agent_kernel::SteerIntent::Redirect => {
-                Some(RunTerminal::Cancelled)
-            }
-            agent_runtime_contracts::agent_kernel::SteerIntent::AfterTurn => None,
+            agent_core_spec::agent_kernel::SteerIntent::Interject => Some(RunTerminal::Completed),
+            agent_core_spec::agent_kernel::SteerIntent::Redirect => Some(RunTerminal::Cancelled),
+            agent_core_spec::agent_kernel::SteerIntent::AfterTurn => None,
         }
     }
 
@@ -280,7 +509,7 @@ impl LoopDriver {
         let snapshot = self
             .kernel
             .store
-            .load(agent_runtime_contracts::agent_kernel::LoadRun {
+            .load(agent_core_spec::agent_kernel::LoadRun {
                 turn_id: self.turn_id(),
                 run_id: self.run_id(),
             })
@@ -314,20 +543,25 @@ impl LoopDriver {
         projection: &super::view::TurnProjection,
         revision: u64,
     ) -> Result<(), KernelError> {
-        let violation = |message: &str| {
-            KernelError::new(KernelErrorCode::ContextContractViolation, message)
-        };
+        let violation =
+            |message: &str| KernelError::new(KernelErrorCode::ContextContractViolation, message);
         if assembled.source_revision != Revision(revision) {
-            return Err(violation("assembled source_revision does not match the Turn revision"));
+            return Err(violation(
+                "assembled source_revision does not match the Turn revision",
+            ));
         }
         if assembled.tool_catalog_digest != self.lease.binding.tool_catalog_digest {
-            return Err(violation("assembled tool catalog digest drifted from the RunBinding"));
+            return Err(violation(
+                "assembled tool catalog digest drifted from the RunBinding",
+            ));
         }
         // 引用事实须属于同 Turn 已提交逻辑历史（跨 Run，M4）。
         let mut seen = std::collections::HashSet::new();
         for fact_id in &assembled.referenced_facts {
             if !projection.fact_ids.contains(fact_id) {
-                return Err(violation("assembled context references an uncommitted fact"));
+                return Err(violation(
+                    "assembled context references an uncommitted fact",
+                ));
             }
             if !seen.insert(fact_id.clone()) {
                 return Err(violation("assembled context references a duplicate fact"));
@@ -452,8 +686,10 @@ impl LoopDriver {
             .await?;
         let attempt_id = AttemptId::new(self.next_id("attempt")?);
         let model_request_id = format!("mreq-{}-{}", self.run_id().as_str(), view.reply_count);
+        // ModelBinding 无 schema_version 字段：信封用候选默认 1（待冻结）。
         let binding_digest = digest::domain_digest(
             MODEL_BINDING_DOMAIN,
+            digest::CANDIDATE_SCHEMA_VERSION,
             &serde_json::to_value(&self.lease.binding.model).map_err(|_| {
                 KernelError::new(KernelErrorCode::Internal, "model binding projection failed")
             })?,
@@ -521,7 +757,11 @@ impl LoopDriver {
             if reply.attempt_id != attempt_id || reply.model_request_id != model_request_id {
                 return Ok(ModelOutcome::Failed);
             }
-            let calls: Vec<CallId> = reply.tool_calls.iter().map(|intent| intent.call_id.clone()).collect();
+            let calls: Vec<CallId> = reply
+                .tool_calls
+                .iter()
+                .map(|intent| intent.call_id.clone())
+                .collect();
             // 完整回复＋全部意图同一原子批次提交（任何提交门之前）。
             self.commit(vec![DurableFact::ModelResponseCommitted {
                 model_request_id,
@@ -539,7 +779,10 @@ impl LoopDriver {
             }
         } else {
             let error = stream_error.unwrap_or_else(|| {
-                KernelError::new(KernelErrorCode::Internal, "model stream ended without a complete reply")
+                KernelError::new(
+                    KernelErrorCode::Internal,
+                    "model stream ended without a complete reply",
+                )
             });
             if self.cancel.is_cancelled() || error.code == KernelErrorCode::Cancelled {
                 return Ok(ModelOutcome::Cancelled);
@@ -554,8 +797,11 @@ impl LoopDriver {
 
     async fn settle_batch(&mut self, view: &RunView) -> Result<BatchOutcome, KernelError> {
         let mut executions: Vec<(PreparedToolCall, ExecutionPermit)> = Vec::new();
-        let mut immediate: Vec<(CallId, ToolOutcome, Option<core_contracts::agent_kernel::PermitId>)> =
-            Vec::new();
+        let mut immediate: Vec<(
+            CallId,
+            ToolOutcome,
+            Option<agent_core_spec::agent_kernel::PermitId>,
+        )> = Vec::new();
         let mut unknown = false;
         let mut pending = false;
         for call in &view.calls {
@@ -597,22 +843,12 @@ impl LoopDriver {
                 continue;
             }
             // 准备（恢复用持久 CallPrepared；活体用持久回复意图）。
-            let prepared = match self.prepared_for(call, &view.reply_intents).await? {
+            let preparation = match self.prepared_for(call, &view.reply_intents).await? {
                 Some(prepared) => prepared,
-                None => {
-                    immediate.push((
-                        call.call_id.clone(),
-                        ToolOutcome::Failed(ToolFailureData {
-                            error_kind: "prepare-failed".to_string(),
-                            message: "tool preparation failed".to_string(),
-                        }),
-                        None,
-                    ));
-                    continue;
-                }
+                None => return Ok(BatchOutcome::Parked),
             };
             // 裁决（审批分流）。
-            let grant = match self.decide_or_approve(call, &prepared).await? {
+            let grant = match self.decide_or_approve(call, &preparation).await? {
                 DecisionFlow::Grant(grant) => grant,
                 DecisionFlow::Outcome(outcome) => {
                     immediate.push((call.call_id.clone(), outcome, None));
@@ -620,6 +856,7 @@ impl LoopDriver {
                 }
                 DecisionFlow::Parked => return Ok(BatchOutcome::Parked),
             };
+            let prepared = preparation.prepared;
             // 门前取消：裁决期间到达的取消使调用以 Cancelled 收尾，不开门、不执行。
             if self.cancel.is_cancelled() {
                 immediate.push((
@@ -673,49 +910,164 @@ impl LoopDriver {
         Ok(BatchOutcome::Closed)
     }
 
-    /// 准备一个 call：优先持久 CallPrepared（恢复），否则用模型意图 prepare_and_gate。
     async fn prepared_for(
         &mut self,
         call: &CallView,
-        intents: &[core_contracts::agent_kernel::ToolCallIntent],
-    ) -> Result<Option<PreparedToolCall>, KernelError> {
-        if let Some(data) = &call.prepared {
-            return Ok(Some(self.rebuild_prepared(call, data).await?));
-        }
-        // 意图已随回复持久化：接管可从持久意图重新 prepare 并核验进门。
-        let intent = intents.iter().find(|intent| intent.call_id == call.call_id);
-        let Some(intent) = intent else {
-            return Err(KernelError::new(
-                KernelErrorCode::InvalidInput,
-                "call intent is absent from the persisted reply",
-            ));
+        intents: &[agent_core_spec::agent_kernel::ToolCallIntent],
+    ) -> Result<Option<agent_core_spec::agent_kernel::ToolPreparation>, KernelError> {
+        let intent = intents
+            .iter()
+            .find(|intent| intent.call_id == call.call_id)
+            .ok_or_else(|| {
+                KernelError::new(
+                    KernelErrorCode::InvalidInput,
+                    "persisted tool intent is absent",
+                )
+            })?;
+        let request = PrepareToolCall {
+            turn_id: self.turn_id(),
+            run_id: self.run_id(),
+            call_id: call.call_id.clone(),
+            tool_name: intent.tool_name.clone(),
+            arguments: intent.arguments.clone(),
+            tool_catalog_digest: self.lease.binding.tool_catalog_digest.clone(),
         };
-        let prepared = self
+        // A settled human answer is durable evidence even when reconstruction of
+        // the host execution token fails after a restart. Record that answer
+        // before rebuilding a token; no permit is issued until reconstruction.
+        if call.approval.is_some() {
+            let data = call.prepared.as_ref().ok_or_else(|| {
+                KernelError::new(
+                    KernelErrorCode::InvalidInput,
+                    "approval has no committed preparation",
+                )
+            })?;
+            let descriptor = match self.rebuild_prepared(call, data).await {
+                Ok(descriptor) => descriptor,
+                Err(error) => return self.defer_preparation(call, error.code).await,
+            };
+            let result = self
+                .authorize_prepared(call, request.clone(), descriptor.clone())
+                .await?;
+            if matches!(
+                result.decision,
+                agent_core_spec::agent_kernel::ToolGateDecision::Ready(_)
+            ) {
+                let prepared = match self.kernel.tools.prepare(request).await {
+                    Ok(prepared) => prepared,
+                    Err(error) => return self.defer_preparation(call, error.code).await,
+                };
+                if prepared != descriptor {
+                    return self
+                        .defer_preparation(call, KernelErrorCode::BindingChanged)
+                        .await;
+                }
+            }
+            return Ok(Some(result));
+        }
+        let prepared = match self.kernel.tools.prepare(request.clone()).await {
+            Ok(prepared) => prepared,
+            Err(error) if call.prepared.is_some() => {
+                return self.defer_preparation(call, error.code).await;
+            }
+            Err(error) => return Err(error),
+        };
+        if prepared.run_id != self.run_id()
+            || prepared.turn_id != self.turn_id()
+            || prepared.call_id != call.call_id
+            || prepared.tool_name != intent.tool_name
+        {
+            if call.prepared.is_some() {
+                return self
+                    .defer_preparation(call, KernelErrorCode::BindingChanged)
+                    .await;
+            }
+            return Err(KernelError::new(
+                KernelErrorCode::BindingChanged,
+                "tool preparation identity changed",
+            ));
+        }
+        if let Some(data) = &call.prepared {
+            let restored = match self.rebuild_prepared(call, data).await {
+                Ok(restored) => restored,
+                Err(error) => return self.defer_preparation(call, error.code).await,
+            };
+            if restored != prepared {
+                return self
+                    .defer_preparation(call, KernelErrorCode::BindingChanged)
+                    .await;
+            }
+        } else {
+            self.commit(vec![DurableFact::CallPrepared {
+                call_id: prepared.call_id.clone(),
+                tool_name: prepared.tool_name.clone(),
+                final_args: prepared.final_args.clone(),
+                args_digest: prepared.args_digest.clone(),
+                tool_binding_digest: prepared.tool_binding_digest.clone(),
+            }])
+            .await?;
+        }
+        self.authorize_prepared(call, request, prepared)
+            .await
+            .map(Some)
+    }
+
+    async fn defer_preparation(
+        &mut self,
+        call: &CallView,
+        reason: KernelErrorCode,
+    ) -> Result<Option<agent_core_spec::agent_kernel::ToolPreparation>, KernelError> {
+        self.commit(vec![DurableFact::PreparationDeferred {
+            call_id: call.call_id.clone(),
+            reason,
+        }])
+        .await?;
+        self.kernel.mark_parked(&self.run_id());
+        self.emit_snapshot().await;
+        Ok(None)
+    }
+
+    async fn authorize_prepared(
+        &mut self,
+        call: &CallView,
+        request: PrepareToolCall,
+        prepared: PreparedToolCall,
+    ) -> Result<agent_core_spec::agent_kernel::ToolPreparation, KernelError> {
+        let result = self
             .kernel
             .tools
-            .prepare_and_gate(PrepareToolCall {
-                turn_id: self.turn_id(),
-                run_id: self.run_id(),
-                call_id: call.call_id.clone(),
-                tool_name: intent.tool_name.clone(),
-                arguments: intent.arguments.clone(),
-                tool_catalog_digest: self.lease.binding.tool_catalog_digest.clone(),
+            .prepare_and_gate(agent_core_spec::agent_kernel::GateToolCall {
+                request,
+                binding: self.lease.binding.clone(),
+                restored: Some(prepared.clone()),
+                approval: call.approval.clone(),
+                approval_resolution: call.approval_resolution.clone(),
             })
-            .await;
-        match prepared {
-            Ok(prepared) => {
-                self.commit(vec![DurableFact::CallPrepared {
-                    call_id: prepared.call_id.clone(),
-                    tool_name: prepared.tool_name.clone(),
-                    final_args: prepared.final_args.clone(),
-                    args_digest: prepared.args_digest.clone(),
-                    tool_binding_digest: prepared.tool_binding_digest.clone(),
+            .await?;
+        if result.prepared != prepared {
+            return Err(KernelError::new(
+                KernelErrorCode::BindingChanged,
+                "authorization changed the committed preparation",
+            ));
+        }
+        if let Some(resolution) = &result.approval_resolution {
+            let approval = call.approval.as_ref().ok_or_else(|| {
+                KernelError::new(
+                    KernelErrorCode::InvalidInput,
+                    "resolution has no committed approval",
+                )
+            })?;
+            if !matches!(resolution, ApprovalResolution::Pending)
+                && call.approval_resolution.as_ref() != Some(resolution)
+            {
+                self.commit(vec![DurableFact::ApprovalResolved {
+                    approval_id: approval.approval_id.clone(),
+                    resolution: resolution.clone(),
                 }])
                 .await?;
-                Ok(Some(prepared))
             }
-            Err(_) => Ok(None),
         }
+        Ok(result)
     }
 
     /// 从持久 CallPrepared＋固定目录重建 PreparedToolCall。
@@ -742,7 +1094,10 @@ impl LoopDriver {
             .iter()
             .find(|tool| tool.tool_name == data.tool_name)
             .ok_or_else(|| {
-                KernelError::new(KernelErrorCode::BindingChanged, "tool is absent from the fixed catalog")
+                KernelError::new(
+                    KernelErrorCode::BindingChanged,
+                    "tool is absent from the fixed catalog",
+                )
             })?;
         Ok(PreparedToolCall {
             run_id: self.run_id(),
@@ -758,147 +1113,41 @@ impl LoopDriver {
         })
     }
 
-    /// 裁决或审批分流。
     async fn decide_or_approve(
         &mut self,
         call: &CallView,
-        prepared: &PreparedToolCall,
+        preparation: &agent_core_spec::agent_kernel::ToolPreparation,
     ) -> Result<DecisionFlow, KernelError> {
-        // 已有未解决审批：恢复 resolve。
-        if let Some(approval) = &call.approval
-            && call.approval_resolution.is_none()
-        {
-            return match self.wait_approval(approval).await? {
-                ApprovalFlow::Parked => Ok(DecisionFlow::Parked),
-                ApprovalFlow::Grant(grant) => Ok(DecisionFlow::Grant(grant)),
-                ApprovalFlow::Outcome(outcome) => Ok(DecisionFlow::Outcome(outcome)),
-            };
-        }
-        // 已解决审批但未开门：沿用终态。
-        if let Some(resolution) = &call.approval_resolution {
-            return Ok(match resolution {
-                ApprovalResolution::Approved(grant) => DecisionFlow::Grant(grant.clone()),
-                ApprovalResolution::Pending => match call.approval.as_ref() {
-                    Some(approval) => match self.wait_approval(approval).await? {
-                        ApprovalFlow::Parked => DecisionFlow::Parked,
-                        ApprovalFlow::Grant(grant) => DecisionFlow::Grant(grant),
-                        ApprovalFlow::Outcome(outcome) => DecisionFlow::Outcome(outcome),
-                    },
-                    None => DecisionFlow::Outcome(denied(DenialReason::Rejected, "approval missing")),
-                },
-                ApprovalResolution::Denied => DecisionFlow::Outcome(denied(DenialReason::Rejected, "approval denied")),
-                ApprovalResolution::Expired => DecisionFlow::Outcome(denied(DenialReason::ApprovalExpired, "approval expired")),
-                ApprovalResolution::Revoked => DecisionFlow::Outcome(denied(DenialReason::GrantRevoked, "approval revoked")),
-                ApprovalResolution::Cancelled => DecisionFlow::Outcome(ToolOutcome::Cancelled(CancellationData {
-                    reason: "approval-cancelled".to_string(),
-                })),
-            });
-        }
-        let decision = self
-            .kernel
-            .policy
-            .decide(PolicyDecisionRequest {
-                turn_id: self.turn_id(),
-                run_id: self.run_id(),
-                call_id: call.call_id.clone(),
-                subject: self.lease.binding.subject.clone(),
-                subject_digest: self.lease.binding.subject_digest.clone(),
-                final_args: prepared.final_args.clone(),
-                args_digest: prepared.args_digest.clone(),
-                tool_binding_digest: prepared.tool_binding_digest.clone(),
-                policy_generation: self.lease.binding.policy_generation,
-                permission_boundary_digest: self.lease.binding.permission_boundary_digest.clone(),
-            })
-            .await?;
-        match decision {
-            PolicyDecision::Allow(grant) => Ok(DecisionFlow::Grant(Box::new(grant))),
-            PolicyDecision::Deny(fact) => Ok(DecisionFlow::Outcome(ToolOutcome::Denied(DenialData {
-                reason: fact.reason,
-                message: fact.message,
-            }))),
-            PolicyDecision::NeedApproval(approval) => {
-                self.commit(vec![
-                    DurableFact::ApprovalPending {
-                        approval: approval.clone(),
-                    },
-                    DurableFact::WaitingExternal {
-                        approval_id: approval.approval_id.clone(),
-                    },
-                ])
-                .await?;
+        use agent_core_spec::agent_kernel::ToolGateDecision;
+        match &preparation.decision {
+            ToolGateDecision::Ready(grant) => Ok(DecisionFlow::Grant(Box::new(grant.clone()))),
+            ToolGateDecision::Denied(data) => {
+                Ok(DecisionFlow::Outcome(ToolOutcome::Denied(data.clone())))
+            }
+            ToolGateDecision::Aborted(data) => {
+                Ok(DecisionFlow::Outcome(ToolOutcome::Cancelled(data.clone())))
+            }
+            ToolGateDecision::WaitingExternal(approval) => {
+                if call.approval.as_ref().is_some_and(|old| old != approval) {
+                    return Err(KernelError::new(
+                        KernelErrorCode::BindingChanged,
+                        "pending approval identity changed",
+                    ));
+                }
+                if call.approval.is_none() {
+                    self.commit(vec![
+                        DurableFact::ApprovalPending {
+                            approval: approval.clone(),
+                        },
+                        DurableFact::WaitingExternal {
+                            approval_id: approval.approval_id.clone(),
+                        },
+                    ])
+                    .await?;
+                }
                 self.kernel.mark_parked(&self.run_id());
                 self.emit_snapshot().await;
-                match self.wait_approval(&approval).await? {
-                    ApprovalFlow::Parked => Ok(DecisionFlow::Parked),
-                    ApprovalFlow::Grant(grant) => Ok(DecisionFlow::Grant(grant)),
-                    ApprovalFlow::Outcome(outcome) => Ok(DecisionFlow::Outcome(outcome)),
-                }
-            }
-        }
-    }
-
-    /// resolve 审批并持久化终态；Pending 时保持 WaitingExternal。
-    async fn wait_approval(
-        &mut self,
-        approval: &core_contracts::agent_kernel::ApprovalRef,
-    ) -> Result<ApprovalFlow, KernelError> {
-        let resolution = self
-            .kernel
-            .policy
-            .resolve(ResolveApproval {
-                approval_id: approval.approval_id.clone(),
-                turn_id: self.turn_id(),
-                run_id: self.run_id(),
-                operation_id: OperationId::new(format!(
-                    "resolve-{}-{}",
-                    self.run_id().as_str(),
-                    approval.approval_id.as_str()
-                )),
-            })
-            .await?;
-        match resolution {
-            ApprovalResolution::Pending => Ok(ApprovalFlow::Parked),
-            ApprovalResolution::Approved(grant) => {
-                self.commit(vec![DurableFact::ApprovalResolved {
-                    approval_id: approval.approval_id.clone(),
-                    resolution: ApprovalResolution::Approved(grant.clone()),
-                }])
-                .await?;
-                Ok(ApprovalFlow::Grant(grant))
-            }
-            ApprovalResolution::Denied => {
-                self.commit(vec![DurableFact::ApprovalResolved {
-                    approval_id: approval.approval_id.clone(),
-                    resolution: ApprovalResolution::Denied,
-                }])
-                .await?;
-                Ok(ApprovalFlow::Outcome(denied(DenialReason::Rejected, "approval denied")))
-            }
-            ApprovalResolution::Expired => {
-                self.commit(vec![DurableFact::ApprovalResolved {
-                    approval_id: approval.approval_id.clone(),
-                    resolution: ApprovalResolution::Expired,
-                }])
-                .await?;
-                Ok(ApprovalFlow::Outcome(denied(DenialReason::ApprovalExpired, "approval expired")))
-            }
-            ApprovalResolution::Revoked => {
-                self.commit(vec![DurableFact::ApprovalResolved {
-                    approval_id: approval.approval_id.clone(),
-                    resolution: ApprovalResolution::Revoked,
-                }])
-                .await?;
-                Ok(ApprovalFlow::Outcome(denied(DenialReason::GrantRevoked, "approval revoked")))
-            }
-            ApprovalResolution::Cancelled => {
-                self.commit(vec![DurableFact::ApprovalResolved {
-                    approval_id: approval.approval_id.clone(),
-                    resolution: ApprovalResolution::Cancelled,
-                }])
-                .await?;
-                Ok(ApprovalFlow::Outcome(ToolOutcome::Cancelled(CancellationData {
-                    reason: "approval-cancelled".to_string(),
-                })))
+                Ok(DecisionFlow::Parked)
             }
         }
     }
@@ -912,6 +1161,7 @@ impl LoopDriver {
         let operation_id = OperationId::new(self.next_id("gate")?);
         let request_digest = digest::domain_digest(
             GATE_DOMAIN,
+            REQUEST_SCHEMA_VERSION,
             &serde_json::json!({
                 "turn_id": self.turn_id(),
                 "run_id": self.run_id(),
@@ -926,7 +1176,7 @@ impl LoopDriver {
         )?;
         for _ in 0..MAX_WRITE_RETRIES {
             let revision = self.load_revision().await?;
-            let request = core_contracts::agent_kernel::OpenExecutionGate {
+            let request = agent_core_spec::agent_kernel::OpenExecutionGate {
                 schema_version: 1,
                 turn_id: self.turn_id(),
                 run_id: self.run_id(),
@@ -962,7 +1212,9 @@ impl LoopDriver {
         let mut results = HashMap::new();
         let mut concurrent = Vec::new();
         for (prepared, permit) in executions {
-            if prepared.execution_mode == agent_runtime_contracts::agent_kernel::ToolExecutionMode::Concurrent {
+            if prepared.execution_mode
+                == agent_core_spec::agent_kernel::ToolExecutionMode::Concurrent
+            {
                 concurrent.push((prepared, permit));
             } else {
                 let report = self.execute_one(&prepared, &permit).await;
@@ -1022,7 +1274,9 @@ impl LoopDriver {
             })
             .await
         {
-            Ok(ReceiptQueryResult::Confirmed(receipt)) => ReceiptResolution::Outcome(receipt.outcome),
+            Ok(ReceiptQueryResult::Confirmed(receipt)) => {
+                ReceiptResolution::Outcome(receipt.outcome)
+            }
             Ok(ReceiptQueryResult::NotExecuted(_)) => {
                 ReceiptResolution::Outcome(ToolOutcome::Cancelled(CancellationData {
                     reason: "proven-not-executed".to_string(),
@@ -1047,7 +1301,7 @@ impl LoopDriver {
         &mut self,
         call_id: &CallId,
         outcome: ToolOutcome,
-        permit_id: Option<core_contracts::agent_kernel::PermitId>,
+        permit_id: Option<agent_core_spec::agent_kernel::PermitId>,
     ) -> Result<CommitReceipt, KernelError> {
         let result_digest = digest::tool_outcome_digest(&outcome)?;
         self.commit(vec![DurableFact::ToolOutcomeCommitted {
@@ -1063,7 +1317,10 @@ impl LoopDriver {
 
     fn next_id(&mut self, prefix: &str) -> Result<String, KernelError> {
         self.seq = self.seq.checked_add(1).ok_or_else(|| {
-            KernelError::new(KernelErrorCode::ResourceExhausted, "driver sequence overflow")
+            KernelError::new(
+                KernelErrorCode::ResourceExhausted,
+                "driver sequence overflow",
+            )
         })?;
         Ok(format!(
             "{prefix}-{}-{}-{}",
@@ -1078,7 +1335,10 @@ impl LoopDriver {
         let operation_id = OperationId::new(self.next_id("op")?);
         let mut facts = Vec::new();
         facts.try_reserve(payloads.len()).map_err(|_| {
-            KernelError::new(KernelErrorCode::ResourceExhausted, "unable to allocate the fact batch")
+            KernelError::new(
+                KernelErrorCode::ResourceExhausted,
+                "unable to allocate the fact batch",
+            )
         })?;
         for (index, payload) in payloads.iter().enumerate() {
             let fact_id = FactId::new(format!(
@@ -1098,6 +1358,7 @@ impl LoopDriver {
         }
         let request_digest = digest::domain_digest(
             COMMIT_DOMAIN,
+            REQUEST_SCHEMA_VERSION,
             &serde_json::json!({
                 "turn_id": self.turn_id(),
                 "run_id": self.run_id(),
@@ -1141,57 +1402,51 @@ impl LoopDriver {
     /// 事实提交后发布公开投影；失败登记 PublicationGap，不回滚源事实。
     async fn publish(&self, receipt: &CommitReceipt, payloads: &[DurableFact]) {
         for (index, payload) in payloads.iter().enumerate() {
-            let Some(fact_id) = receipt.fact_ids.get(index) else { continue };
-            let Some(offset) = u64::try_from(index).ok() else { continue };
-            let Some(seq) = receipt.first_commit_seq.0.checked_add(offset) else { continue };
-            let kind_label = serde_json::to_value(payload.kind())
-                .ok()
-                .and_then(|value| value.as_str().map(str::to_string))
-                .unwrap_or_else(|| "unknown".to_string());
+            let Some(fact_id) = receipt.fact_ids.get(index) else {
+                continue;
+            };
+            let Some(offset) = u64::try_from(index).ok() else {
+                continue;
+            };
+            let Some(seq) = receipt.first_commit_seq.0.checked_add(offset) else {
+                continue;
+            };
             let wire_payload = match serde_json::to_value(payload) {
                 Ok(value) => value,
                 Err(_) => continue,
             };
-            let projection = PublicFactProjection {
-                schema_version: 1,
-                projection_version: "v1".to_string(),
-                event_type: format!("agent_kernel.{kind_label}"),
-                object_key: fact_id.as_str().to_string(),
-                object_revision: Some(receipt.committed_revision.0),
-                source_turn_id: self.turn_id(),
-                source_run_id: self.run_id(),
-                source_fact_id: fact_id.clone(),
-                source_commit_seq: CommitSeq(seq),
-                wire_payload,
-            };
-            let payload_digest = match digest::domain_digest(
-                PUBLIC_EVENT_DOMAIN,
-                &serde_json::to_value(&projection).unwrap_or(serde_json::Value::Null),
+            // 经白名单投影器映射到已登记公开类型与固定 projection_version；
+            // 未登记/内部事实 Suppress，不写 journal（与生产 SseEventSink 闸门一致）。
+            let fact_digest = match digest::domain_digest(
+                FACT_PAYLOAD_DOMAIN,
+                CANDIDATE_SCHEMA_VERSION,
+                &wire_payload,
             ) {
                 Ok(digest) => digest,
                 Err(_) => continue,
             };
-            let event = DurableEvent {
-                fact_id: fact_id.clone(),
-                publish_key: format!("agent_kernel:{}:{}", self.turn_id().as_str(), fact_id.as_str()),
-                commit_seq: CommitSeq(seq),
-                run_id: self.run_id(),
-                turn_id: self.turn_id(),
+            let envelope = FactEnvelope {
                 schema_version: 1,
-                payload: projection,
-                payload_digest: payload_digest.clone(),
+                fact_id: fact_id.clone(),
+                turn_id: self.turn_id(),
+                run_id: self.run_id(),
+                call_id: None,
+                commit_seq: CommitSeq(seq),
+                operation_id: OperationId::new(fact_id.as_str()),
+                occurred_at: now_timestamp(),
+                payload_digest: fact_digest,
+                fact: payload.clone(),
             };
-            if let Err(error) = self.kernel.events.publish_durable(event.clone()).await {
+            if self.kernel.events.durable(envelope.clone()).await.is_err() {
                 self.kernel.record_gap(PublicationGap {
-                    publish_key: event.publish_key,
-                    source_fact_id: event.fact_id,
-                    turn_id: event.turn_id,
-                    commit_seq: event.commit_seq,
-                    payload_digest,
+                    publish_key: format!("agent_kernel:{}:{}", self.turn_id(), fact_id),
+                    source_fact_id: fact_id.clone(),
+                    turn_id: self.turn_id(),
+                    commit_seq: CommitSeq(seq),
+                    payload_digest: envelope.payload_digest,
                     reason: PublicationGapReason::PublicationRejected,
                     detected_at: now_timestamp(),
                 });
-                let _ = error;
             }
         }
     }
@@ -1200,13 +1455,15 @@ impl LoopDriver {
 
     async fn finalize(&mut self, terminal: RunTerminal) -> Result<(), KernelError> {
         let steer = self.kernel.take_steer(&self.turn_id());
-        let successor = steer.as_ref().map(|command| run_id_for(&command.operation_id));
+        let successor = steer
+            .as_ref()
+            .map(|command| run_id_for(&command.operation_id));
         let mut payloads = Vec::new();
         if let (Some(command), Some(successor_id)) = (&steer, &successor)
             && matches!(
                 command.intent,
-                agent_runtime_contracts::agent_kernel::SteerIntent::Interject
-                    | agent_runtime_contracts::agent_kernel::SteerIntent::Redirect
+                agent_core_spec::agent_kernel::SteerIntent::Interject
+                    | agent_core_spec::agent_kernel::SteerIntent::Redirect
             )
         {
             payloads.push(DurableFact::RunSuperseded {
@@ -1226,6 +1483,31 @@ impl LoopDriver {
             Err(error) if error.code == KernelErrorCode::StaleRun => return Ok(()),
             Err(error) => return Err(error),
         }
+        if let Ok(view) =
+            read_view(self.kernel.store.as_ref(), &self.turn_id(), &self.run_id()).await
+        {
+            let (outcome, stop_reason) = self.terminal_outcome(terminal);
+            self.emit_stage(
+                LoopStage::Finalized {
+                    finalize_complete: true,
+                    succeeded: matches!(terminal, RunTerminal::Completed),
+                    stop_reason: stop_reason.clone(),
+                },
+                Some(self.turn_id()),
+            )
+            .await;
+            self.lifecycle_hook(LoopLifecycleStage::BeforeLoopEnd, &view)
+                .await?;
+            self.emit_stage(
+                LoopStage::LoopEnd {
+                    outcome,
+                    stop_reason,
+                    turn_count: view.reply_count as usize,
+                },
+                None,
+            )
+            .await;
+        }
         if let Some(command) = steer {
             let _ = self
                 .kernel
@@ -1239,7 +1521,7 @@ impl LoopDriver {
         if let Ok(snapshot) = self
             .kernel
             .store
-            .load(agent_runtime_contracts::agent_kernel::LoadRun {
+            .load(agent_core_spec::agent_kernel::LoadRun {
                 turn_id: self.turn_id(),
                 run_id: self.run_id(),
             })
@@ -1253,7 +1535,7 @@ impl LoopDriver {
         if let Ok(snapshot) = self
             .kernel
             .store
-            .load(agent_runtime_contracts::agent_kernel::LoadRun {
+            .load(agent_core_spec::agent_kernel::LoadRun {
                 turn_id: self.turn_id(),
                 run_id: self.run_id(),
             })
@@ -1280,11 +1562,4 @@ enum DecisionFlow {
     Grant(Box<ExecutionGrant>),
     Outcome(ToolOutcome),
     Parked,
-}
-
-fn denied(reason: DenialReason, message: &str) -> ToolOutcome {
-    ToolOutcome::Denied(DenialData {
-        reason,
-        message: message.to_string(),
-    })
 }

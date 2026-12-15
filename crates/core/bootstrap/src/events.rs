@@ -10,6 +10,7 @@ pub(crate) use codeagent_plugin_sdk_integration::plugin::session_events::{
     EventReadError, EventReader, QuarantineHandler, QuarantineOutcome,
 };
 
+pub(crate) mod agent_kernel_sink;
 mod backend;
 mod controls;
 pub(crate) mod http_plugin;

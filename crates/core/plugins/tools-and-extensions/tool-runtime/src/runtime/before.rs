@@ -33,6 +33,7 @@ struct AssessmentState {
     restriction: Option<PreToolDecision>,
     active_layers: usize,
     evaluated: Vec<ToolPolicyId>,
+    owners: Vec<GenerationCancellation>,
 }
 impl Assessment {
     fn check_request(&self, request: &ToolBeforeRequest) -> Result<(), CallbackError> {
@@ -92,10 +93,15 @@ impl Assessment {
             result = attempt => result.unwrap_or(Err(ToolRuntimeError::Unavailable)),
         };
         let decision = result.map_err(|_| CallbackError::new("before evaluator failed"))?;
-        if let Ok(mut state) = self.state.lock()
-            && !state.evaluated.contains(id)
         {
-            state.evaluated.push(id.clone());
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| CallbackError::new("before assessment unavailable"))?;
+            if !state.evaluated.contains(id) {
+                state.evaluated.push(id.clone());
+            }
+            state.owners.push(owner.clone());
         }
         Ok(decision)
     }
@@ -248,7 +254,14 @@ pub(super) async fn evaluate(
     runtime: &Context,
     cancellation_poll: Duration,
     required: &[ToolPolicyId],
-) -> Result<(PreToolDecision, Vec<ToolPolicyId>), ToolRuntimeError> {
+) -> Result<
+    (
+        PreToolDecision,
+        Vec<ToolPolicyId>,
+        Vec<GenerationCancellation>,
+    ),
+    ToolRuntimeError,
+> {
     let assessment = Assessment::new(input.clone());
     let _cancel_assessment = CancelAssessment(assessment.clone());
     let request = ToolBeforeRequest::new(input.clone(), assessment.clone());
@@ -270,9 +283,15 @@ pub(super) async fn evaluate(
         recorded = assessment.seal() => recorded?,
     };
     let missing = assessment.missing_required(required);
+    let owners = assessment
+        .state
+        .lock()
+        .map_err(|_| ToolRuntimeError::Unavailable)?
+        .owners
+        .clone();
     match returned {
-        Some(Ok(returned)) => Ok((restrict(recorded, returned), missing)),
-        _ if matches!(recorded, PreToolDecision::Deny { .. }) => Ok((recorded, missing)),
+        Some(Ok(returned)) => Ok((restrict(recorded, returned), missing, owners)),
+        _ if matches!(recorded, PreToolDecision::Deny { .. }) => Ok((recorded, missing, owners)),
         _ => Err(ToolRuntimeError::Unavailable),
     }
 }

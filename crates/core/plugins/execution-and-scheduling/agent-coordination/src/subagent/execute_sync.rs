@@ -42,7 +42,7 @@
 //!
 //!    句柄一给出就把这次运行登记进进度上报表（[`SubagentProgress`]），等待终态返回后删除：
 //!    前台没有后台监控台账来收场，本层自己是唯一的删除点。
-//! 4. 用计划里的字段组装 [`AgentOptions`] 并提交一次输入（`source` 固定 `subagent`，
+//! 4. 用计划里的字段组装 [`agent_runtime_contracts::execution_and_scheduling::AgentOptions`] 并提交一次输入（`source` 固定 `subagent`，
 //!    `agent_kind` 按形态取同步/后台/继承型 fork，后台与 fork 的工具策略关闭后台能力，
 //!    见 [`agent_options`]）。
 //! 5. 以受理回执里的 `submission_id` 等待终态。

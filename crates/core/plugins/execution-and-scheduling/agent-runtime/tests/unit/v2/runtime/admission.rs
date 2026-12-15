@@ -10,6 +10,41 @@ fn base() -> AgentOptions {
     options
 }
 
+/// UT for preserving the complete presenter snapshot through reused-instance admission.
+/// # Brief
+/// Unspecified fields survive; explicitly empty collections clear only their own field.
+#[test]
+fn ut_presenter_fields_merge_without_dropping_undeclared_configuration() {
+    use agent_runtime_contracts::execution_and_scheduling::{
+        AgentPresenter, AgentPresenterEffort, AgentPresenterMcpServer,
+    };
+    let mut current = base();
+    current.presenter = AgentPresenter {
+        model: Some(ModelRef::new("provider", "model")),
+        tool_policy: Some(ToolPolicy::default()),
+        mcp_servers: Some(vec![AgentPresenterMcpServer::Named("tools".into())]),
+        skills: Some(vec!["review".into()]),
+        hooks: Some(Default::default()),
+        effort: Some(AgentPresenterEffort::Name("high".into())),
+        memory: Some("user".into()),
+        permission_mode: Some("ask".into()),
+        max_turns: Some(4),
+        initial_prompt: Some("instructions".into()),
+    };
+    assert_eq!(
+        merge_options(&current, &base()).unwrap().presenter,
+        current.presenter
+    );
+    let mut requested = base();
+    requested.presenter.skills = Some(Vec::new());
+    requested.presenter.max_turns = Some(2);
+    let merged = merge_options(&current, &requested).unwrap();
+    let mut expected = current.presenter;
+    expected.skills = Some(Vec::new());
+    expected.max_turns = Some(2);
+    assert_eq!(merged.presenter, expected);
+}
+
 #[test]
 fn a_model_is_taken_when_declared_and_kept_when_missing() {
     let current = base();
