@@ -49,8 +49,15 @@ use agent_runtime_contracts::execution_and_scheduling::{
     RuntimeId, RuntimeLifecycle, ShutdownMode, StopReason, SubmissionId, SubmissionOutcome,
     SubmissionReport, UsageSummary, VisibilityStatus,
 };
-use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeApi;
+use agent_runtime_contracts::services::execution_and_scheduling::{
+    AgentRuntimeApi,
+    events::{
+        AgentCompleted, AgentCompletedEvent, AgentCreatedEvent, AgentLifecycle, AgentStartedEvent,
+        AgentStatusChanged, AgentStatusChangedEvent, EventEnvelope, SOURCE,
+    },
+};
 use codeagent_plugin_agent_kernel::r#loop::run_id_for;
+use cordis_rs::Event as _;
 use core_contracts::agent_kernel::{DurableFact, KernelError, KernelErrorCode, OperationId, RunId};
 use core_contracts::{CancellationToken, SessionId, TurnId};
 use futures_util::StreamExt;
@@ -318,6 +325,137 @@ struct SubmissionEntry {
     report: Option<SubmissionReport>,
 }
 
+/// facade 对外发布的 Cordis 领域事件（与旧 Runtime 同名、同载荷）。
+///
+/// 消费方（session-controller、inspector、goal 续推）按这些事件名订阅；
+/// facade 只在状态迁移后发送，不在持锁期间发送。
+pub trait DomainEvents: Send + Sync {
+    fn status_changed(&self, identity: &AgentIdentity, status: VisibilityStatus);
+    fn lifecycle(&self, identity: &AgentIdentity, created: bool);
+    fn completed(&self, completed: AgentCompleted);
+}
+
+/// 以 Cordis 运行上下文发布领域事件的生产实现。
+pub struct CordisDomainEvents {
+    ctx: cordis_plugin_sdk::PluginRunContext,
+    seq: AtomicU64,
+}
+
+impl CordisDomainEvents {
+    pub fn new(ctx: cordis_plugin_sdk::PluginRunContext) -> Self {
+        Self {
+            ctx,
+            seq: AtomicU64::new(0),
+        }
+    }
+
+    fn envelope<T>(
+        &self,
+        session_id: &SessionId,
+        name: &'static str,
+        payload: T,
+    ) -> EventEnvelope<T> {
+        EventEnvelope::new(
+            format!("evt_{}", self.seq.fetch_add(1, Ordering::Relaxed)),
+            name,
+            timestamp(),
+            payload,
+        )
+        .with_source(SOURCE)
+        .with_session_id(session_id.to_string())
+    }
+}
+
+impl DomainEvents for CordisDomainEvents {
+    fn status_changed(&self, identity: &AgentIdentity, status: VisibilityStatus) {
+        let _ = self.ctx.emit::<AgentStatusChangedEvent>(self.envelope(
+            &identity.session_id,
+            AgentStatusChangedEvent::NAME,
+            AgentStatusChanged {
+                identity: identity.clone(),
+                status,
+            },
+        ));
+    }
+
+    fn lifecycle(&self, identity: &AgentIdentity, created: bool) {
+        let payload = AgentLifecycle {
+            identity: identity.clone(),
+            agent_state: if created {
+                AgentState {
+                    status: VisibilityStatus::Idle,
+                    loop_status: LoopStatus::Idle,
+                    agent_status: AgentStatus::Idle,
+                }
+            } else {
+                AgentState {
+                    status: VisibilityStatus::Busy,
+                    loop_status: LoopStatus::Running,
+                    agent_status: AgentStatus::Running,
+                }
+            },
+            run_id: None,
+            agent_kind: None,
+        };
+        let session = &identity.session_id;
+        let _ = if created {
+            self.ctx.emit::<AgentCreatedEvent>(self.envelope(
+                session,
+                AgentCreatedEvent::NAME,
+                payload,
+            ))
+        } else {
+            self.ctx.emit::<AgentStartedEvent>(self.envelope(
+                session,
+                AgentStartedEvent::NAME,
+                payload,
+            ))
+        };
+    }
+
+    fn completed(&self, completed: AgentCompleted) {
+        let session = completed.identity.session_id.clone();
+        let _ = self.ctx.emit::<AgentCompletedEvent>(self.envelope(
+            &session,
+            AgentCompletedEvent::NAME,
+            completed,
+        ));
+    }
+}
+
+fn timestamp() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs();
+    let millis = now.subsec_millis();
+    let rem = secs % 86_400;
+    let (h, m, sec) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let z = i64::try_from(secs / 86_400).unwrap_or(i64::MAX) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y0 = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mth = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mth <= 2 { y0 + 1 } else { y0 };
+    format!("{y:04}-{mth:02}-{d:02}T{h:02}:{m:02}:{sec:02}.{millis:03}Z")
+}
+
+/// 持锁期间登记、释放锁后发送的领域事件。
+enum FacadeEvent {
+    Created(AgentIdentity),
+    Started(AgentIdentity),
+    Completed {
+        identity: AgentIdentity,
+        run_id: RunId,
+        terminal: RunTerminal,
+        abort_requested: bool,
+    },
+}
+
 /// 一个会话的 facade 实例登记（对应 v2 实例目录条目）。
 struct SessionEntry {
     identity: AgentIdentity,
@@ -350,6 +488,8 @@ impl SessionEntry {
 }
 
 struct FacadeState {
+    /// 持锁期间只登记，释放锁后由调用方 flush。
+    pending_events: Vec<FacadeEvent>,
     lifecycle: RuntimeLifecycle,
     sessions: BTreeMap<String, SessionEntry>,
     /// 会话代次计数：dispose 后重建实例获得新代次（不重置）。
@@ -364,6 +504,7 @@ struct FacadeState {
 impl Default for FacadeState {
     fn default() -> Self {
         Self {
+            pending_events: Vec::new(),
             lifecycle: RuntimeLifecycle::Open,
             sessions: BTreeMap::new(),
             generations: BTreeMap::new(),
@@ -400,6 +541,8 @@ pub struct KernelAgentRuntimeFacade {
     runtime_id: RuntimeId,
     watcher: Option<Arc<WatcherGuard>>,
     drain_timeout: Duration,
+    /// 领域事件接缝；None 时静默（单元测试与只读观测）。
+    events: Arc<Mutex<Option<Arc<dyn DomainEvents>>>>,
     /// 进程级交互式语义：装配方从 LaunchContextService 解析后传入；同一进程内
     /// 全部实例共享（v2 口径），单次输入不能改写。
     interactive: bool,
@@ -413,6 +556,7 @@ impl Clone for KernelAgentRuntimeFacade {
             runtime_id: self.runtime_id.clone(),
             watcher: self.watcher.clone(),
             drain_timeout: self.drain_timeout,
+            events: Arc::clone(&self.events),
             interactive: self.interactive,
         }
     }
@@ -437,11 +581,13 @@ impl KernelAgentRuntimeFacade {
             NEXT_KERNEL_RUNTIME.fetch_add(1, Ordering::Relaxed)
         ));
         let state = Arc::new(Mutex::new(FacadeState::default()));
+        let events = Arc::new(Mutex::new(None));
         let watcher = tokio::runtime::Handle::try_current().ok().map(|handle| {
             let cancel = CancellationToken::new();
             let task = handle.spawn(watch_signals(
                 Arc::clone(&adapter),
                 Arc::clone(&state),
+                Arc::clone(&events),
                 cancel.clone(),
             ));
             Arc::new(WatcherGuard {
@@ -455,7 +601,73 @@ impl KernelAgentRuntimeFacade {
             runtime_id,
             watcher,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+            events,
             interactive,
+        }
+    }
+
+    /// 注入领域事件发布方；必须在任何输入受理前调用。
+    pub fn bind_context(&self, ctx: cordis_plugin_sdk::PluginRunContext) {
+        if let Ok(mut slot) = self.events.lock() {
+            *slot = Some(Arc::new(CordisDomainEvents::new(ctx)));
+        }
+    }
+
+    pub fn with_domain_events(self, events: Arc<dyn DomainEvents>) -> Self {
+        if let Ok(mut slot) = self.events.lock() {
+            *slot = Some(events);
+        }
+        self
+    }
+
+    fn event_sink(&self) -> Option<Arc<dyn DomainEvents>> {
+        self.events.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    /// 释放锁后发送登记的领域事件；通知失败不打断状态机。
+    fn flush_events(&self, events: Vec<FacadeEvent>) {
+        let Some(sink) = self.event_sink() else {
+            return;
+        };
+        for event in events {
+            match event {
+                FacadeEvent::Created(identity) => {
+                    sink.lifecycle(&identity, true);
+                    sink.status_changed(&identity, VisibilityStatus::Idle);
+                }
+                FacadeEvent::Started(identity) => {
+                    sink.lifecycle(&identity, false);
+                    sink.status_changed(&identity, VisibilityStatus::Busy);
+                }
+                FacadeEvent::Completed {
+                    identity,
+                    run_id,
+                    terminal,
+                    abort_requested,
+                } => {
+                    let (outcome, stop_reason) = outcome_for_terminal(terminal);
+                    sink.completed(AgentCompleted {
+                        identity: identity.clone(),
+                        run_id: V2RunId::new(run_id.as_str().to_owned()),
+                        outcome,
+                        stop_reason,
+                        abort_requested,
+                        errors: Vec::new(),
+                        instance_error: None,
+                        agent_state: AgentState {
+                            status: VisibilityStatus::Idle,
+                            loop_status: LoopStatus::Idle,
+                            agent_status: AgentStatus::Idle,
+                        },
+                        usage: UsageSummary::default(),
+                        input_origin: Default::default(),
+                    });
+                    sink.status_changed(
+                        &identity,
+                        visibility_for_state(RunState::Terminated(terminal)),
+                    );
+                }
+            }
         }
     }
 
@@ -580,6 +792,9 @@ impl KernelAgentRuntimeFacade {
             state
                 .run_index
                 .insert(run.as_str().to_owned(), session_id.as_str().to_owned());
+            state
+                .pending_events
+                .push(FacadeEvent::Started(entry.identity.clone()));
         }
         entry
             .prompt_index
@@ -754,6 +969,16 @@ impl KernelAgentRuntimeFacade {
             entry.visibility = visibility_for_state(RunState::Terminated(terminal));
             entry.loop_status = loop_status_for_state(RunState::Terminated(terminal));
             entry.agent_status = AgentStatus::Idle;
+            state.pending_events.push(FacadeEvent::Completed {
+                identity: entry.identity.clone(),
+                run_id: run_id.clone(),
+                terminal,
+                abort_requested: entry
+                    .submissions
+                    .values()
+                    .find(|submission| submission.kernel_run.as_ref() == Some(run_id))
+                    .is_some_and(|submission| submission.abort_requested),
+            });
         }
     }
 
@@ -904,6 +1129,13 @@ impl AgentRuntimeApi for KernelAgentRuntimeFacade {
                     let generation = *generation;
                     let instance_id =
                         AgentInstanceId::new(format!("{}-i{generation}", self.runtime_id.as_str()));
+                    state
+                        .pending_events
+                        .push(FacadeEvent::Created(AgentIdentity {
+                            runtime_id: self.runtime_id.clone(),
+                            session_id: session_id.clone(),
+                            agent_instance_id: instance_id.clone(),
+                        }));
                     state.sessions.insert(
                         session_id.as_str().to_owned(),
                         SessionEntry {
@@ -943,18 +1175,24 @@ impl AgentRuntimeApi for KernelAgentRuntimeFacade {
                 )
                 .await
                 .map_err(map_host_error)?;
-            let mut state = self.lock()?;
-            if state.lifecycle != RuntimeLifecycle::Open {
-                return Err(AgentError::RuntimeClosed);
-            }
-            self.admit_locked(
-                &mut state,
-                &session_id,
-                &prompt_key,
-                &fingerprint,
-                &receipt,
-                &options,
-            )
+            let receipt = {
+                let mut state = self.lock()?;
+                if state.lifecycle != RuntimeLifecycle::Open {
+                    return Err(AgentError::RuntimeClosed);
+                }
+                let receipt = self.admit_locked(
+                    &mut state,
+                    &session_id,
+                    &prompt_key,
+                    &fingerprint,
+                    &receipt,
+                    &options,
+                )?;
+                let pending = std::mem::take(&mut state.pending_events);
+                self.flush_events(pending);
+                receipt
+            };
+            Ok(receipt)
         })
     }
 
@@ -1025,6 +1263,9 @@ impl AgentRuntimeApi for KernelAgentRuntimeFacade {
                         submission.report = Some(report.clone());
                     }
                     Self::settle_visibility_locked(&mut state, session_id, &run_id, terminal);
+                    let pending = std::mem::take(&mut state.pending_events);
+                    drop(state);
+                    self.flush_events(pending);
                     return Ok(report);
                 }
                 // 停泊 Run 已受理取消：经 resume 让内核驱动按持久 CancelRequested
@@ -1341,6 +1582,7 @@ fn bind_successor(
 async fn watch_signals(
     adapter: Arc<KernelHostAdapter>,
     state: Arc<Mutex<FacadeState>>,
+    events: Arc<Mutex<Option<Arc<dyn DomainEvents>>>>,
     cancel: CancellationToken,
 ) {
     let runtime_service = adapter.runtime_service();
@@ -1366,13 +1608,40 @@ async fn watch_signals(
             break;
         };
         if let Some(session) = guard.run_index.get(run_id.as_str()).cloned() {
+            let mut changed = None;
             if let Some(entry) = guard.sessions.get_mut(&session) {
-                entry.visibility = visibility_for_state(snapshot.state);
+                let next = visibility_for_state(snapshot.state);
+                if entry.visibility != next {
+                    changed = Some((entry.identity.clone(), next));
+                }
+                entry.visibility = next;
                 entry.loop_status = loop_status_for_state(snapshot.state);
                 if matches!(snapshot.state, RunState::Terminated(_))
                     && entry.current_run.as_ref() == Some(&run_id)
                 {
                     entry.agent_status = AgentStatus::Idle;
+                }
+            }
+            let pending = std::mem::take(&mut guard.pending_events);
+            drop(guard);
+            let sink = events.lock().ok().and_then(|slot| slot.clone());
+            if let (Some(sink), Some((identity, status))) = (&sink, changed) {
+                sink.status_changed(&identity, status);
+            }
+            let sink = events.lock().ok().and_then(|slot| slot.clone());
+            if let Some(sink) = &sink {
+                for event in pending {
+                    let (identity, status) = match event {
+                        FacadeEvent::Created(identity) => (identity, VisibilityStatus::Idle),
+                        FacadeEvent::Started(identity) => (identity, VisibilityStatus::Busy),
+                        FacadeEvent::Completed {
+                            identity, terminal, ..
+                        } => (
+                            identity,
+                            visibility_for_state(RunState::Terminated(terminal)),
+                        ),
+                    };
+                    sink.status_changed(&identity, status);
                 }
             }
             continue;

@@ -4,9 +4,8 @@ use agent_runtime_contracts::execution_and_scheduling::{
     RunAgentRequest, SubmissionId, ToolEvidence,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::{
-    AgentRecoveryApi, AgentRuntimeService, RecoveryError as Error,
+    AgentRecoveryApi, RecoveryError as Error,
 };
-use codeagent_plugin_agent_runtime::{DeviceAdmission, device_admission, with_device_admission};
 use core_contracts::SessionId;
 use core_runtime_services::recovery::{TurnBoundary, current_turn_boundary};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -16,6 +15,24 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+
+/// Provenance of an already authenticated write. Never expose this via a body
+/// or use its digest as a bearer credential.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeviceAdmission {
+    pub owner: String,
+    pub digest: String,
+}
+tokio::task_local! {static ADMISSION: Option<DeviceAdmission>;}
+pub fn device_admission() -> Option<DeviceAdmission> {
+    ADMISSION.try_with(Clone::clone).ok().flatten()
+}
+pub async fn with_device_admission<F: std::future::Future>(
+    device: Option<DeviceAdmission>,
+    future: F,
+) -> F::Output {
+    ADMISSION.scope(device, future).await
+}
 
 #[path = "execution_recovery/external_effects.rs"]
 mod external_effects;
@@ -541,6 +558,28 @@ impl Journal {
         Ok(())
     }
 
+    /// 旧执行器的待处理条目不再派发：AgentKernel 有自己的 RunStore 与恢复扫描。
+    ///
+    /// 这里只把跨进程遗留的 queued/waiting 条目标为 `needs_review`，保留原载荷和
+    /// 证据供迁移器（`agent_kernel::migration`）按分类导入；已进入 `started` 或
+    /// `unknown` 的工具证据继续走 `reconcile_attachments`，不改写为 Cancelled。
+    pub(super) fn quarantine_pending(&self) -> io::Result<()> {
+        let keys = self
+            .candidates()
+            .map_err(|_| io::Error::other("read recovery journal"))?;
+        for key in keys {
+            match self.apply(Op::Checkpoint {
+                key,
+                phase: Phase::NeedsReview,
+                run_id: None,
+            }) {
+                Ok(_) | Err(Error::StaleAttempt | Error::UnsafeResume) => {}
+                Err(_) => return Err(io::Error::other("quarantine legacy recovery input")),
+            }
+        }
+        Ok(())
+    }
+
     // The transcript is the commit record. A crash after append but before
     // the journal acknowledgement must not create another attachment.
     pub(super) async fn reconcile_attachments(
@@ -647,65 +686,6 @@ impl Journal {
                     params![id,sub,attempt,self.boot]).map_err(unavailable)?;
                 Ok(())
             }).map_err(|_| io::Error::other("confirm applied session attachment"))?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) async fn resume(&self, service: &AgentRuntimeService) -> io::Result<()> {
-        for key in self
-            .candidates()
-            .map_err(|_| io::Error::other("read recovery journal"))?
-        {
-            let ticket = match self.apply(Op::Claim { key }) {
-                Ok(r) => r.key,
-                Err(Error::StaleAttempt | Error::UnsafeResume) => continue,
-                Err(_) => return Err(io::Error::other("claim recovery input")),
-            };
-            let device = self.transaction(|db| {
-                self.device_for(
-                    db,
-                    ticket.session_id.as_str(),
-                    &ticket.submission_id.to_string(),
-                )
-            });
-            let accepted = match (self.request(&ticket), device) {
-                (Ok(req), Ok(device)) => {
-                    use core_runtime_services::http_server::RequestPrincipal;
-                    let principal = match &device {
-                        Some(d) => Some(RequestPrincipal::Device {
-                            owner_id: d.owner.clone(),
-                        }),
-                        None if core_runtime_services::recovery::is_notification(
-                            &ticket.submission_id.to_string(),
-                        ) =>
-                        {
-                            None
-                        }
-                        None => Some(RequestPrincipal::Launcher),
-                    };
-                    with_device_admission(
-                        device,
-                        core_runtime_services::recovery::with_claim(
-                            ticket.clone(),
-                            core_runtime_services::llm::with_model_route_principal(
-                                principal,
-                                service.api.run_agent(req),
-                            ),
-                        ),
-                    )
-                    .await
-                    .is_ok()
-                }
-                _ => false,
-            };
-            if !accepted {
-                self.apply(Op::Checkpoint {
-                    key: ticket,
-                    phase: Phase::NeedsReview,
-                    run_id: None,
-                })
-                .map_err(|_| io::Error::other("suspend recovery input"))?;
             }
         }
         Ok(())

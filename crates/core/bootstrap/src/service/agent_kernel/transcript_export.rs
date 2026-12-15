@@ -181,6 +181,7 @@ fn project(fact: &FactEnvelope) -> Result<Option<(String, Message)>, KernelError
                     ModelBlock::Reasoning(thinking) => MessageBlock::Thinking {
                         thinking: thinking.clone(),
                     },
+                    ModelBlock::Content(content) => host_block(content),
                 })
                 .collect();
             blocks.extend(tool_calls.iter().map(|call| MessageBlock::ToolUse {
@@ -258,4 +259,58 @@ fn project(fact: &FactEnvelope) -> Result<Option<(String, Message)>, KernelError
             Message::Tool(message)
         },
     )))
+}
+
+fn host_block(content: &core_contracts::agent_kernel::ModelContent) -> MessageBlock {
+    let object = content.payload.as_object();
+    match (content.kind.as_str(), object) {
+        ("image", Some(object)) => MessageBlock::Image {
+            value: object
+                .get("source")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+        },
+        ("document", Some(object)) => MessageBlock::Document {
+            value: object
+                .get("payload")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+        },
+        ("tool_use", Some(object)) => MessageBlock::ToolUse {
+            id: ToolCallId::new(
+                object
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default(),
+            ),
+            name: object
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned(),
+            input: object
+                .get("input")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+        },
+        ("tool_result", Some(object)) => MessageBlock::ToolResult {
+            tool_use_id: ToolCallId::new(
+                object
+                    .get("tool_use_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default(),
+            ),
+            content: object
+                .get("content")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+            is_error: object
+                .get("is_error")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        },
+        _ => MessageBlock::Text {
+            text: content.text.clone().unwrap_or_default(),
+        },
+    }
 }

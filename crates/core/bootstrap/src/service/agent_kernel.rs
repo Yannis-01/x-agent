@@ -49,13 +49,6 @@ pub mod runtime_facade;
 mod transcript_export;
 mod transcript_history;
 
-/// 受信任启动器可为该实例选择由 AgentKernel 提供对话运行时。
-#[derive(Clone, Debug, Default)]
-pub struct AgentKernelStartup {
-    /// 由 AgentKernel 提供 AgentRuntimeService。默认使用旧执行器。
-    pub facade: bool,
-}
-
 /// 装配方可信输入：工具边界、权限能力边界、审批真值后端与可选 EventSink 接缝。
 /// 网关与 RunStore 由装配方从宿主状态／数据目录派生，不在此重复传入。
 #[derive(Clone)]
@@ -342,10 +335,20 @@ pub(crate) async fn mount_runtime_facade(
         .map(|launch| launch.is_interactive())
         .unwrap_or(true);
     let facade = runtime_facade::KernelAgentRuntimeFacade::with_interactive(adapter, interactive);
+    let facade = Arc::new(facade);
+    let binder: Option<codeagent_plugin_agent_kernel::ContextBinder> = {
+        let facade = Arc::clone(&facade);
+        Some(Arc::new(
+            move |ctx: &cordis_plugin_sdk::PluginRunContext| {
+                // 领域事件接缝绑定一次；重绑代次时沿用同一注册表。
+                facade.bind_context(ctx.clone());
+            },
+        ))
+    };
     runtime
         .mount_service::<_, agent_runtime_contracts::services::AgentRuntimeService>(
             codeagent_plugin_agent_kernel::AgentRuntimeProviderPlugin,
-            Arc::new(facade) as Arc<dyn AgentRuntimeApi>,
+            (facade as Arc<dyn AgentRuntimeApi>, binder),
         )
         .await
 }

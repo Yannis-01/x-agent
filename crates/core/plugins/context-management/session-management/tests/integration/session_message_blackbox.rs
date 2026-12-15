@@ -23,7 +23,6 @@ use std::time::Duration;
 
 use agent_plugin_http::Method;
 use axum::{body::Body, extract::Request};
-use codeagent_plugin_agent_runtime::AgentRuntimePlugin;
 use codeagent_plugin_session_management::ContextServiceSnapshot;
 use codeagent_plugin_session_management::codeagent::session::config::sanitize_path;
 use codeagent_plugin_session_management::plugin::codeagent::session_fork::SessionForkPlugin;
@@ -60,9 +59,6 @@ const SESSION_ID: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 
 /// 会话插件在 v1 与 v2 各注册 4 个端点。
 const SESSION_ROUTES: usize = 4 * 2;
-
-/// 测试收集器使用的提供方类型。
-const NOTE_SUBTYPE: &str = "note";
 
 const MESSAGES: (Method, &str) = (Method::GET, "/api/v1/session/{session_id}/message");
 
@@ -1449,133 +1445,6 @@ async fn an_attachment_keeps_its_message_id_across_a_restart() {
         ids_of(&second, &fork.session_id).await,
         ids[..2],
         "the fork carries the messages up to and including the anchored attachment"
-    );
-    second.shutdown().await;
-}
-
-/// 收集器的附件的序列化服务：正文作为一条用户侧文本发给模型。
-struct NoteSerializer;
-
-impl AttachmentSerializeService for NoteSerializer {
-    fn serialize_attachment(
-        &self,
-        attachment: &AttachmentMessage,
-    ) -> Result<AdapterMessage, SessionError> {
-        text_message(attachment)
-    }
-}
-
-/// 挂一个收集器：轮次开始和结束时各贡献一条文本附件，并像其他提供方一样为自己的附件登记
-/// 序列化服务。
-async fn mount_collector(process: &mut Process) {
-    let listener = Listener::<AttachmentCollectEvent>::mapper(|_, mut payload| async move {
-        let text = match payload.phase {
-            AttachmentCollectPhase::TurnStart { .. } => Some("attachment:turn_start"),
-            AttachmentCollectPhase::TurnEnd { .. } => Some("attachment:turn_end"),
-            _ => None,
-        };
-        if let Some(text) = text {
-            payload
-                .attachments
-                .push(AttachmentMessage::text(NOTE_SUBTYPE, text));
-        }
-        Ok::<_, CallbackError>(payload)
-    });
-    mount(
-        process,
-        FunctionPlugin::new(
-            "test.attachment-collector",
-            move |run: PluginRunContext, _: Arc<()>| {
-                run.on(listener.clone().options(ListenerOptions::global()))
-                    .unwrap();
-                async { Ok::<_, Infallible>(()) }
-            },
-        ),
-        (),
-    )
-    .await;
-    // 收集器是它产出的附件的提供方：像其他提供方一样，为自己的附件登记序列化服务。
-    register_serializer(process, NOTE_SUBTYPE, Box::new(NoteSerializer));
-}
-
-#[tokio::test]
-async fn a_turn_reaches_the_model_again_after_a_restart() {
-    let home = tempfile::tempdir().unwrap();
-    let workspace = home.path().join("workspace");
-    fs::create_dir_all(&workspace).unwrap();
-    let session_id = SessionId::from(SESSION_ID);
-
-    // 进程 1：真实运行时跑一轮，收集器在轮次开始和结束时各贡献一条附件；模型回复的
-    // 内容块带有完成分片，运行时据此把回复写入会话。
-    let mut first = boot(home.path(), None).await;
-    create_session(&first, &session_id, &workspace).await;
-    mount_collector(&mut first).await;
-    support::loop_model::mount_block_model(&first.root, &Arc::default()).await;
-    mount(&mut first, AgentRuntimePlugin, None).await;
-    run_turn(&first, &session_id, "hello").await;
-    first.shutdown().await;
-
-    // 磁盘：输入与回复按会话消息落盘，收集到的附件各以一条附件条目落盘，内容就是附件的
-    // 文本。
-    let entries = disk_entries(&session_file(home.path(), &workspace, &session_id));
-    let collected = attachments(&entries, NOTE_SUBTYPE)
-        .iter()
-        .map(|entry| entry["content"].as_str().expect("text metadata").to_owned())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        collected,
-        ["attachment:turn_start", "attachment:turn_end"],
-        "collected attachments are persisted once each: {entries:?}"
-    );
-    let kinds = entries
-        .iter()
-        .map(|entry| {
-            format!(
-                "{}/{}",
-                entry["type"].as_str().unwrap_or("?"),
-                entry["message"]["type"].as_str().unwrap_or("none")
-            )
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        kinds,
-        [
-            "system/none",
-            "attachment/date_change",
-            "user/none",
-            "attachment/note",
-            "assistant/message",
-            "attachment/note",
-        ],
-        "the run writes the prompt, the attachments and the reply in session order: {entries:?}"
-    );
-    assert_eq!(
-        entry(&entries, "reply-1")["message"]["content"],
-        json!([{ "type": "text", "text": "ok" }]),
-        "the reply is stored under the message id of the model response"
-    );
-
-    // 进程 2：重启后再跑一轮。第一次模型请求带着重启前落盘的整段对话，附件按用户侧文本
-    // 进入请求，新输入排在最后。落盘的附件要进入请求，它的提供方必须在重启后的进程里同样
-    // 登记序列化服务；这里只登记，不再收集。
-    let calls = support::loop_model::AdapterCallLog::default();
-    let mut second = boot(home.path(), None).await;
-    register_serializer(&second, NOTE_SUBTYPE, Box::new(NoteSerializer));
-    support::loop_model::mount_block_model(&second.root, &calls).await;
-    mount(&mut second, AgentRuntimePlugin, None).await;
-    run_turn(&second, &session_id, "again").await;
-    let ours = first_request_labels(&calls);
-    assert_eq!(
-        ours,
-        [
-            "user:hello",
-            "user:attachment:turn_start",
-            "assistant:ok",
-            "user:attachment:turn_end",
-            "user:again",
-        ],
-        "the request after the restart carries the stored conversation in session order, then \
-         the new prompt"
     );
     second.shutdown().await;
 }

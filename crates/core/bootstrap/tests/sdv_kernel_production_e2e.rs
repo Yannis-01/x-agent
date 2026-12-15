@@ -4,7 +4,7 @@
 //! facade(opt-in) → Cordis waterfall → 真实 ModelPortAdapter(脚本绑定) → 真实工具运行时
 //! → 原权限审批 → SSE/journal → 最终状态。复用 PR-6/PR-7 脚本模型夹具（真实四端口）。
 //!
-//! 装配复用生产路径 `LocalService::open_with_agent_kernel`＋`serve_with_model_catalog`，
+//! 装配复用生产路径 `LocalService::open_with_profile`＋`serve_with_model_catalog`，
 //! 仅在 serving 前经 `mount_plugin` 预发布脚本化 ModelPort 服务槽（内核 mount 检测到
 //! 已发布即不重复挂载目录提供方）。v2 不删除、不启用生产切流（facade 仅测试内 opt-in）。
 
@@ -20,7 +20,7 @@ use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
 use codeagent_plugin_configuration_and_feature_flags::Profile;
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use cordis_rs::Service as _;
-use core_bootstrap::{AgentKernelStartup, LocalService};
+use core_bootstrap::LocalService;
 use core_contracts::{ModelRef, PluginId};
 use fixtures::{ScriptedModelPortPlugin, text_round, tool_round};
 use serde_json::{Value, json};
@@ -50,12 +50,11 @@ struct Server {
 async fn open_with_retry(directory: &std::path::Path) -> LocalService {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        match LocalService::open_with_agent_kernel(
+        match LocalService::open_with_profile(
             directory,
             "127.0.0.1:0".parse().expect("addr"),
             AUTH,
             &Profile::default(),
-            AgentKernelStartup { facade: true },
         )
         .await
         {
@@ -866,12 +865,11 @@ async fn start_gated(
     directory: &std::path::Path,
     rounds: Vec<Vec<Chunk>>,
 ) -> (Server, Arc<tokio::sync::Notify>) {
-    let mut service = LocalService::open_with_agent_kernel(
+    let mut service = LocalService::open_with_profile(
         directory,
         "127.0.0.1:0".parse().expect("addr"),
         AUTH,
         &Profile::default(),
-        AgentKernelStartup { facade: true },
     )
     .await
     .expect("open service");
@@ -1172,10 +1170,26 @@ async fn sdv_e2e_restart_completed_facts_survive() {
                     MessageContent::Blocks(blocks) => blocks
                         .iter()
                         .filter_map(|block| {
-                            if let ContentBlock::Text { text, .. } = block {
-                                Some(text.clone())
-                            } else {
-                                None
+                            match block {
+                                ContentBlock::Text { text, .. } => Some(text.clone()),
+                                // Tool results are now native blocks; project their
+                                // text so the "result appears once" assertion holds.
+                                ContentBlock::ToolResult { content, .. } => content
+                                    .as_ref()
+                                    .and_then(|content| match content {
+                                        MessageContent::Text(text) => Some(text.clone()),
+                                        MessageContent::Blocks(blocks) => {
+                                            blocks.iter().find_map(|block| {
+                                                if let ContentBlock::Text { text, .. } = block {
+                                                    Some(text.clone())
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                        }
+                                    })
+                                    .map(|text| format!("call call-1: {text}")),
+                                _ => None,
                             }
                         })
                         .collect(),
@@ -1657,12 +1671,11 @@ impl PreparedCallBackend for HistoryAwareBackend {
 }
 
 async fn start_history_aware(directory: &std::path::Path, tools: Vec<ToolDefinition>) -> Server {
-    let mut service = LocalService::open_with_agent_kernel(
+    let mut service = LocalService::open_with_profile(
         directory,
         "127.0.0.1:0".parse().expect("addr"),
         AUTH,
         &Profile::default(),
-        AgentKernelStartup { facade: true },
     )
     .await
     .expect("open service");

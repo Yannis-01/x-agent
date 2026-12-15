@@ -1,4 +1,4 @@
-use codeagent_plugin_agent_runtime::maintenance::{Maintenance, MaintenanceDispatch};
+use crate::maintenance::{Maintenance, MaintenanceDispatch};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -33,7 +33,7 @@ async fn maintenance_drains_before_resuming_with_a_new_admission_fence() {
     assert!(!*maintenance.signal(&shutdown).borrow());
 }
 
-use codeagent_plugin_agent_runtime::dispatch_supervisor::{
+use crate::dispatch_supervisor::{
     DispatchApprovals, DispatchBackend, DispatchFailure, DispatchResult, DispatchTurn, supervise,
 };
 use core_contracts::{CancellationToken, SessionId, TurnId};

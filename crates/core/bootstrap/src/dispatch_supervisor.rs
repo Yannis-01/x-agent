@@ -253,7 +253,3 @@ async fn receive_renewal<T>(queue: &mut Option<mpsc::Receiver<T>>) -> Option<T> 
         None => std::future::pending().await,
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/dispatch_supervisor.rs"]
-mod tests;

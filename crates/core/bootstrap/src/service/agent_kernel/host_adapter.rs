@@ -1402,7 +1402,7 @@ impl KernelHostAdapter {
                     .iter()
                     .filter_map(|block| match block {
                         ModelBlock::Text(text) => Some(text.as_str()),
-                        ModelBlock::Reasoning(_) => None,
+                        _ => None,
                     })
                     .collect::<Vec<_>>()
                     .join("");

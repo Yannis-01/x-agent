@@ -93,6 +93,8 @@ fn project(message: Message, leading: bool) -> Result<Option<ContextMessage>, Ke
         Message::System(_) | Message::User(_) => "user",
         Message::Assistant(_) => "assistant",
         Message::Tool(_) => "tool",
+        // Attachments are injected by the context service at pre-context, the
+        // same as the legacy runtime; they are not part of the durable history.
         Message::Attachment(_)
         | Message::Extension(_)
         | Message::CompactBoundary(_)
@@ -103,19 +105,43 @@ fn project(message: Message, leading: bool) -> Result<Option<ContextMessage>, Ke
         let block = match block {
             MessageBlock::Text { text } => ModelBlock::Text(text.clone()),
             MessageBlock::Thinking { thinking } => ModelBlock::Reasoning(thinking.clone()),
-            MessageBlock::ToolUse { id, name, input } => {
-                ModelBlock::Text(format!("tool call {id} ({name}): {input}"))
-            }
+            MessageBlock::Image { value } => host_block(
+                "image",
+                serde_json::json!({
+                    "type": "image",
+                    "source": value,
+                }),
+            ),
+            MessageBlock::Document { value } => host_block(
+                "document",
+                serde_json::json!({
+                    "type": "extension",
+                    "block_type": "document",
+                    "payload": value,
+                }),
+            ),
+            MessageBlock::ToolUse { id, name, input } => host_block(
+                "tool_use",
+                serde_json::json!({
+                    "type": "tool_use",
+                    "id": id.as_str(),
+                    "name": name,
+                    "input": input,
+                }),
+            ),
             MessageBlock::ToolResult {
                 tool_use_id,
                 content,
-                ..
-            } => ModelBlock::Text(format!("call {tool_use_id}: {content}")),
-            MessageBlock::Image { .. } | MessageBlock::Document { .. } => {
-                // Refuse to construct a lossy context until these parts can
-                // be represented on the candidate model boundary.
-                return Err(history_unavailable());
-            }
+                is_error,
+            } => host_block(
+                "tool_result",
+                serde_json::json!({
+                    "type": "tool_result",
+                    "tool_use_id": tool_use_id.as_str(),
+                    "content": content,
+                    "is_error": is_error,
+                }),
+            ),
         };
         content.push(block);
     }
@@ -123,4 +149,11 @@ fn project(message: Message, leading: bool) -> Result<Option<ContextMessage>, Ke
         role: role.to_owned(),
         content,
     }))
+}
+
+/// 宿主内容块：`payload` 是 provider 内容块的 JSON 形态，由 ModelPort 还原。
+fn host_block(kind: &str, payload: serde_json::Value) -> ModelBlock {
+    ModelBlock::Content(core_contracts::agent_kernel::ModelContent::new(
+        kind, payload,
+    ))
 }

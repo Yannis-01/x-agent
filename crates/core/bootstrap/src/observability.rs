@@ -226,10 +226,12 @@ pub(crate) const LOCAL_BACKGROUND_JOBS_TARGET: &str = "codeagent_background_jobs
 /// Agent Runtime、工具运行时和后台任务由同一次 Loop 驱动，诊断合并写入同一个滚动文件，
 /// 可以按会话标识串起一次工具调用和它转出的后台任务。它们的 target 不在本机诊断白名单内，
 /// 因此只写入滚动文件，不写标准错误。
+pub(crate) const AGENT_RUNTIME_LOG_TARGET: &str = "codeagent_agent_runtime";
+
 fn is_agent_runtime_log(metadata: &tracing::Metadata<'_>) -> bool {
     matches!(
         metadata.target(),
-        codeagent_plugin_agent_runtime::LOG_TARGET
+        crate::observability::AGENT_RUNTIME_LOG_TARGET
             | codeagent_plugin_tool_runtime::LOG_TARGET
             | LOCAL_BACKGROUND_JOBS_TARGET
     )

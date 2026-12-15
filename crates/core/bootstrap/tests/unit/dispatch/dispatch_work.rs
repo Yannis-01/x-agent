@@ -1,4 +1,4 @@
-use codeagent_plugin_agent_runtime::dispatch_work::DispatchWork;
+use crate::dispatch_work::DispatchWork;
 use core_contracts::{SessionId, TurnId};
 
 #[test]

@@ -37,7 +37,7 @@ pub use event_sink::{AgentKernelEventSinkConfig, AgentKernelEventSinkPlugin};
 pub use factory::{Activation, AgentKernelPlugin};
 pub use kernel_adapters::CommittedFactProjection;
 pub use run_store::SqliteRunStorePlugin;
-pub use runtime_provider::AgentRuntimeProviderPlugin;
+pub use runtime_provider::{AgentRuntimeProviderPlugin, ContextBinder};
 
 /// 代次所有的任务派发：退役时由框架取消在途 LoopDriver。
 struct CordisSpawner {
