@@ -178,13 +178,6 @@ pub type TranscriptScopeResolver = Arc<
         + Sync,
 >;
 
-/// Resolves and loads the model scope of a session before selection.
-pub type SessionScopeResolver = Arc<
-    dyn Fn(&str, TurnAdmissionScope<'_>) -> Result<Option<ModelRouteScope>, ModelSelectionError>
-        + Send
-        + Sync,
->;
-
 pub type RefreshFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// Publishes the `providers.refreshed` event after a forced catalog refresh.
 pub type RefreshPublisher = Arc<dyn Fn() -> RefreshFuture + Send + Sync>;
@@ -194,13 +187,10 @@ pub type ProvidersReadCheck = Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>;
 
 /// Host-owned state and callbacks needed by the HTTP boundary.
 pub(crate) struct HttpState {
-    pub(crate) transcript_scope: Option<TranscriptScopeResolver>,
     pub(crate) selector: Arc<ModelSelector>,
     pub(crate) transcript: Option<Arc<TranscriptModelSelector>>,
-    pub(crate) store: Arc<dyn model_access_contracts::ModelSelectionStore>,
     pub(crate) catalog: Arc<dyn ModelSelectionCatalog>,
     pub(crate) context: Context,
-    pub(crate) session_scope: Option<SessionScopeResolver>,
     pub(crate) catalog_reader: Option<CatalogReader>,
     pub(crate) scope_resolver: Option<CatalogScopeResolver>,
     pub(crate) refresh: Option<RefreshPublisher>,
@@ -295,7 +285,7 @@ pub(crate) fn register(
               body: Bytes| {
             let state = selecting.clone();
             async move {
-                let Ok(request) = parse_body::<SelectSessionModelRequest>(&headers, &body) else {
+                let Some(request) = parse_body::<SelectSessionModelRequest>(&headers, &body) else {
                     return invalid_body();
                 };
                 let command = match request.selection {
@@ -337,7 +327,7 @@ pub(crate) fn register(
         move |principal: Option<Extension<RequestPrincipal>>, headers: HeaderMap, body: Bytes| {
             let state = setting.clone();
             async move {
-                let Ok(request) = parse_body::<SetDefaultModelRequest>(&headers, &body) else {
+                let Some(request) = parse_body::<SetDefaultModelRequest>(&headers, &body) else {
                     return invalid_body();
                 };
                 set_default_model(
@@ -642,70 +632,21 @@ async fn session_model(
         return unauthorized();
     };
     let (owner, launcher, _) = principal_parts(&principal);
-    let owner = owner.map(str::to_owned);
-    if launcher || native_resident {
-        let transcript_owner = owner.clone();
-        let routes = if let Some(resolve) = state.transcript_scope.clone() {
-            let id = SessionId::from(session_id.as_str());
-            match tokio::task::spawn_blocking(move || resolve(&id, transcript_owner.as_deref()))
-                .await
-            {
-                Ok(Ok(routes)) => routes,
-                Ok(Err(error)) => return model_response(Err(error.into())),
-                Err(_) => return model_response(Err(ModelError::Unavailable)),
-            }
-        } else {
-            transcript_owner.map(|owner| ModelRouteScope::new(owner, None))
-        };
-        match transcript_session_model(&state, &session_id, routes, request.clone()).await {
-            Err(ModelError::SessionNotFound) => {}
-            result => return model_response(result),
-        }
+    if !launcher && !native_resident {
+        return model_response(Err(ModelError::SessionNotFound));
     }
-    let result = tokio::task::spawn_blocking(move || {
-        let scope = owner
-            .as_deref()
-            .map_or(TurnAdmissionScope::Launcher, TurnAdmissionScope::Owner);
-        if let Some(resolve) = &state.session_scope {
-            resolve(&session_id, scope)?;
-        } else {
-            state.store.session_scope(&session_id, scope)?;
-        }
-        match request {
-            SessionModelRequest::Read => Ok(state.selector.current(&session_id, scope)?.model),
-            SessionModelRequest::Set(model) => {
-                state
-                    .selector
-                    .select_for_session(&session_id, scope, &model)?;
-                Ok(model)
-            }
-            SessionModelRequest::RestoreDefault => {
-                Ok(state.selector.restore_default(&session_id, scope)?)
-            }
-        }
-    })
-    .await;
-    match result {
-        Ok(result) => model_response(result),
-        Err(_) => unavailable(),
-    }
-}
-
-async fn transcript_session_model(
-    state: &HttpState,
-    session_id: &str,
-    routes: Option<ModelRouteScope>,
-    request: SessionModelRequest,
-) -> Result<ModelRef, ModelError> {
     let Some(transcript) = &state.transcript else {
-        return Err(ModelError::SessionNotFound);
+        return model_response(Err(ModelError::SessionNotFound));
     };
     let session_id = SessionId::from(session_id);
-    transcript
-        .0
-        .select(&session_id, routes, request)
-        .await
-        .map_err(ModelError::from)
+    let routes = owner.map(|owner| ModelRouteScope::new(owner, None));
+    model_response(
+        transcript
+            .0
+            .select(&session_id, routes, request)
+            .await
+            .map_err(ModelError::from),
+    )
 }
 
 fn model_response(result: Result<ModelRef, ModelError>) -> Response {
@@ -807,14 +748,11 @@ fn model_result(result: Result<Result<Response, ModelError>, tokio::task::JoinEr
     }
 }
 
-fn parse_body<T: DeserializeOwned>(headers: &HeaderMap, body: &Bytes) -> Result<T, Response> {
-    if body.len() > BODY_LIMIT {
-        return Err(StatusCode::PAYLOAD_TOO_LARGE.into_response());
+fn parse_body<T: DeserializeOwned>(headers: &HeaderMap, body: &Bytes) -> Option<T> {
+    if body.len() > BODY_LIMIT || !is_json(headers) {
+        return None;
     }
-    if !is_json(headers) {
-        return Err(body_error(StatusCode::UNSUPPORTED_MEDIA_TYPE));
-    }
-    serde_json::from_slice(body).map_err(|_| body_error(StatusCode::BAD_REQUEST))
+    serde_json::from_slice(body).ok()
 }
 
 fn is_json(headers: &HeaderMap) -> bool {

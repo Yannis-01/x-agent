@@ -1558,6 +1558,7 @@ dependencies = [
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
+ "core-domain-events",
  "core-plugin-catalog",
  "core-runtime-services",
  "environment-management-contracts",
@@ -1573,6 +1574,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "session-controller-contracts",
  "sha2 0.10.9",
  "subprocess-contracts",
  "task-list-contracts",
@@ -1812,7 +1814,6 @@ dependencies = [
  "agent-runtime-contracts",
  "axum",
  "codeagent-plugin-http-server",
- "codeagent-plugin-session-management",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
@@ -1823,10 +1824,9 @@ dependencies = [
  "model-selection-contracts",
  "serde",
  "serde_json",
- "storage-contracts",
- "tempfile",
  "tokio",
  "tower",
+ "tracing",
 ]
 
 [[package]]
@@ -2125,6 +2125,7 @@ dependencies = [
  "permission-contracts",
  "serde",
  "serde_json",
+ "session-controller-contracts",
  "subagent-management-contracts",
  "tempfile",
  "tokio",
@@ -4348,6 +4349,7 @@ version = "0.1.0"
 dependencies = [
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
+ "core-domain-events",
  "mcp-contracts",
  "serde",
  "serde_json",
@@ -6661,6 +6663,16 @@ dependencies = [
  "ryu",
  "serde",
  "unsafe-libyaml",
+]
+
+[[package]]
+name = "session-controller-contracts"
+version = "0.1.0"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git#ea63c6f517aaa0cd8fe29e0815733f066f4f95b2"
+dependencies = [
+ "cordis-rs",
+ "core-contracts",
+ "serde",
 ]
 
 [[package]]

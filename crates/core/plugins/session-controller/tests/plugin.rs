@@ -2834,6 +2834,66 @@ fn prompt_body_with_permission_mode(text: &str, mode: &str) -> String {
     body.to_string()
 }
 
+#[tokio::test]
+async fn blocked_session_ready_leaves_shared_settings_and_runtime_untouched() {
+    use cordis_plugin_sdk::{Listener, ResourceError, sdk::FunctionPlugin};
+    use session_controller_contracts::{SessionReadyDecision, SessionReadyWaterfall};
+
+    let host = start().await;
+    let permissions = Arc::new(FakePermissionSwitch::default());
+    let context = Arc::new(FakeSessionContext::default());
+    mount_fake_context(&host, context.clone()).await;
+    mount_fake_permission_switch(&host, permissions.clone()).await;
+    let gate = FunctionPlugin::new(
+        "test.session_controller.ready",
+        |ctx: PluginRunContext, _: Arc<()>| async move {
+            ctx.on(Listener::<SessionReadyWaterfall>::around(
+                |_, input, next| {
+                    Box::pin(async move {
+                        if input.model.as_deref() == Some("provider/blocked") {
+                            return Ok(SessionReadyDecision::Block {
+                                reason: "model blocked".into(),
+                            });
+                        }
+                        next.run(input).await
+                    })
+                },
+            ))?;
+            Ok::<_, ResourceError>(())
+        },
+    );
+    host.host
+        .context()
+        .plugin(gate, ())
+        .await
+        .unwrap()
+        .ready()
+        .await
+        .unwrap();
+    host.mount().await;
+    let mut body: serde_json::Value =
+        serde_json::from_str(&prompt_body_with_model("hello", "provider", "blocked")).unwrap();
+    body["system"] = "should not persist".into();
+    body["permission_mode"] = "plan".into();
+    body["queued"] = true.into();
+    let response = host
+        .send(axum::http::Method::POST, PROMPT_PATH, &body.to_string())
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(permissions.switches().is_empty());
+    assert!(context.writes().is_empty());
+    assert!(host.runtime.runs.lock().unwrap().is_empty());
+
+    body["model"]["modelID"] = "allowed".into();
+    let response = host
+        .send(axum::http::Method::POST, PROMPT_PATH, &body.to_string())
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(permissions.switches().len(), 1);
+    assert_eq!(context.writes().len(), 1);
+    assert_eq!(*host.runtime.steering.lock().unwrap(), [Some(false)]);
+}
+
 /// 输入里的 `permission_mode` 经共享契约交给权限插件，目标会话就是路径里的会话；
 /// 切换完成后输入才被 Runtime 受理。
 #[tokio::test]

@@ -154,6 +154,7 @@ identity-and-credentials-contracts = { git = "ssh://git@gitcode.com/rit-cac/Code
 authorization-and-approval-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 background-jobs-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 task-jobs-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
+session-controller-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 observability-service-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 storage-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 fs-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }

@@ -21,6 +21,7 @@ use axum::{
 };
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::context::{ContextApi, ContextContext, ViewError};
+use context_management_contracts::session::service::SessionService;
 use core_contracts::SessionId;
 use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::ErrorResponse;
@@ -230,6 +231,44 @@ fn accepted_prompt_response(
     }
 }
 
+async fn ensure_session_ready(generation: &Generation, request: &RunAgentRequest) -> ApiResult<()> {
+    let cwd = generation
+        .root
+        .get::<SessionService>()
+        .ok()
+        .and_then(|sessions| {
+            sessions
+                .call(|service, _| service.api.get_cwd(&request.session_id))
+                .ok()
+                .and_then(|result| result.ok())
+        })
+        .unwrap_or_default();
+    let ready = session_controller_contracts::SessionReadyInput {
+        session_id: Some(request.session_id.clone()),
+        cwd,
+        source: session_controller_contracts::SessionStartSource::Startup,
+        model: request
+            .agent_options
+            .presenter
+            .model
+            .as_ref()
+            .map(|model| format!("{}/{}", model.provider, model.model)),
+        agent_type: Some(request.agent_options.agent_type.clone()).filter(|kind| !kind.is_empty()),
+        startup: session_controller_contracts::StartupContext::default(),
+    };
+    let decision = generation
+        .root
+        .waterfall::<session_controller_contracts::SessionReadyWaterfall, _, _>(ready, |_| async {
+            Ok(session_controller_contracts::SessionReadyDecision::Continue)
+        })
+        .await
+        .map_err(|_| problem("unavailable", "session ready barrier failed", true))?;
+    if let session_controller_contracts::SessionReadyDecision::Block { reason } = decision {
+        return Err(Box::new(problem("permission_denied", &reason, false)));
+    }
+    Ok(())
+}
+
 /// 校验输入与实例配置，把 v2 parts 交给 Runtime 受理；会话由 Runtime 获取，不存在时创建。
 async fn submit_prompt(
     generation: &Generation,
@@ -266,26 +305,22 @@ async fn submit_prompt(
     options.presenter.tool_policy = tool_policy(tools, allowed_tools);
     // 有 `agent` 时实例配置由定义补全：系统提示、工具约束与模型都从这里带进 Runtime。
     apply_definition(generation, session_id, &mut options)?;
-    // 权限模式与系统提示词都在受理前写入：本次输入的第一个 Turn 就按新配置执行。
-    apply_permission_mode(generation, session_id, permission_mode).await?;
-    // 系统提示词先落到会话上下文，再受理输入：本次输入的第一个 Turn 就已经按新提示词组装。
     let mut request = RunAgentRequest::new(SessionId::from(session_id.to_owned()), prompt, options);
-    if system.is_some() || append_system_prompt.is_some() {
-        // This write precedes runtime admission. Check the same binding before changing context.
-        use cordis_plugin_sdk::ServiceLookupError;
-        use core_runtime_services::llm::profiles::SessionProfiles;
-        match generation.root.get::<SessionProfiles>() {
-            Ok(profiles) => profiles
-                .call(|profiles, _| profiles.bind_request(&mut request))
-                .map_err(|_| Box::new(runtime_unavailable()))?
-                .map_err(agent_error)?,
-            Err(ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. }) => {}
-            Err(_) => return Err(Box::new(runtime_unavailable())),
-        }
-        apply_system_prompt(generation, session_id, system, append_system_prompt).await?;
-    }
-    // The session actor owns ordering. Omitted input mode keeps its legacy default.
     request.steer = prompt_request.queued.map(|queued| !queued);
+    // 钩子使用会话绑定后的模型。拒绝启动时保留原有权限模式和系统提示词。
+    use cordis_plugin_sdk::ServiceLookupError;
+    use core_runtime_services::llm::profiles::SessionProfiles;
+    match generation.root.get::<SessionProfiles>() {
+        Ok(profiles) => profiles
+            .call(|profiles, _| profiles.bind_request(&mut request))
+            .map_err(|_| Box::new(runtime_unavailable()))?
+            .map_err(agent_error)?,
+        Err(ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. }) => {}
+        Err(_) => return Err(Box::new(runtime_unavailable())),
+    }
+    ensure_session_ready(generation, &request).await?;
+    apply_permission_mode(generation, session_id, permission_mode).await?;
+    apply_system_prompt(generation, session_id, system, append_system_prompt).await?;
     let receipt = generation
         .runtime
         .api

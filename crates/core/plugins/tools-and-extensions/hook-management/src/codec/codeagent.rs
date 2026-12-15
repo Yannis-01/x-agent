@@ -17,15 +17,64 @@ pub(crate) fn decode(
         result.worktree_path = None;
     }
     if event == "PreCompact" {
-        result.decision = None;
         result.stop_loop = false;
         result.wake_session = false;
+        result.system_message = None;
+        result.additional_context = None;
+        result.context_artifact = None;
+    }
+    if event == "Notification" {
+        result.decision = None;
+        result.stop_loop = false;
+        result.reason = None;
+        result.system_message = None;
+    }
+    if event == "PostCompact" {
+        result.decision = None;
+        result.reason = None;
+        result.stop_loop = false;
+        result.system_message = None;
+        result.additional_context = None;
+        result.context_artifact = None;
+    }
+    if matches!(event, "CwdChanged" | "FileChanged") {
+        result.stop_loop = false;
+    }
+    if event == "MessageDisplay" {
+        result.decision = None;
+        result.reason = None;
+        result.stop_loop = false;
+        result.system_message = None;
+        result.additional_context = None;
+        result.context_artifact = None;
     }
     if event == "WorktreeCreate"
         && result.decision != Some(HookDecision::Deny)
         && result.worktree_path.is_none()
     {
         return Err(HookError::Execution("missing worktree path".into()));
+    }
+    if event == "Setup" {
+        // Claude: Setup cannot veto execution and JSON decision/context outputs are
+        // discarded. Environment carriage is the only supported Setup side effect.
+        result.decision = None;
+        result.reason = None;
+        result.stop_loop = false;
+        result.stop_reason = None;
+        result.additional_context = None;
+        result.context_artifact = None;
+        result.system_message = None;
+    }
+    if event == "InstructionsLoaded" {
+        // Claude: this event is observability-only; JSON decision/context outputs
+        // are discarded. It must not become an implicit context injection path.
+        result.decision = None;
+        result.reason = None;
+        result.stop_loop = false;
+        result.stop_reason = None;
+        result.additional_context = None;
+        result.context_artifact = None;
+        result.system_message = None;
     }
     Ok(result)
 }
@@ -41,6 +90,13 @@ fn decode_inner(event: &str, raw: HookRawOutput, command: bool) -> Result<HookRe
     result.environment_script = raw.environment_script;
     if event == "SessionEnd" {
         return if raw.exit_code == 0 {
+            Ok(result)
+        } else if raw.exit_code == 2 && command {
+            result.reason = Some(if raw.stderr.is_empty() {
+                raw.stdout
+            } else {
+                raw.stderr
+            });
             Ok(result)
         } else {
             Err(HookError::Execution(format!("exit {}", raw.exit_code)))
@@ -63,8 +119,22 @@ fn decode_inner(event: &str, raw: HookRawOutput, command: bool) -> Result<HookRe
         return Ok(result);
     }
     if raw.exit_code == 2 && command {
-        result.decision = Some(HookDecision::Deny);
-        result.wake_session = true;
+        if exit_two_blocks(event) {
+            result.decision = Some(HookDecision::Deny);
+            result.wake_session = true;
+            result.reason = Some(if raw.stderr.is_empty() {
+                raw.stdout
+            } else {
+                raw.stderr
+            });
+            return Ok(result);
+        }
+        if exit_two_is_ignored(event) {
+            return Ok(result);
+        }
+        if !exit_two_shows_stderr(event) {
+            return Err(HookError::Execution("exit 2".into()));
+        }
         result.reason = Some(if raw.stderr.is_empty() {
             raw.stdout
         } else {
@@ -173,6 +243,22 @@ fn decode_inner(event: &str, raw: HookRawOutput, command: bool) -> Result<HookRe
             result.decision = None;
         }
     }
+    if event == "PermissionDenied"
+        && value
+            .get("hookSpecificOutput")
+            .and_then(|output| output.get("retry"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        // Hook-management has no dedicated retry channel yet. Convert the retry
+        // marker into the existing model-facing reminder so old scripts still
+        // influence the next model turn.
+        let retry_message = "The PermissionDenied hook indicated this command is now approved. You may retry it if you would like.";
+        result.additional_context = Some(match result.additional_context.take() {
+            Some(context) => format!("{context}\n{retry_message}"),
+            None => retry_message.into(),
+        });
+    }
     Ok(result)
 }
 
@@ -208,6 +294,9 @@ fn decode_event_effects(
         }
         result.effects.elicitation_response = Some(response.clone());
     }
+    if event == "UserPromptSubmit" {
+        result.effects.session_title = string_field(output, "sessionTitle")?;
+    }
     if matches!(event, "SessionStart" | "CwdChanged" | "FileChanged") {
         result.effects.session_title = string_field(output, "sessionTitle")?;
         result.effects.reload_skills = output
@@ -226,7 +315,10 @@ fn decode_event_effects(
             })
             .transpose()?;
     }
-    if event == "Setup" {
+    if matches!(
+        event,
+        "Setup" | "SessionStart" | "CwdChanged" | "FileChanged"
+    ) {
         result.env_delta = output
             .get("env_delta")
             .map(|value| {
@@ -337,6 +429,11 @@ fn decode_permissions(
             .get("message")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        if decision.get("interrupt").and_then(Value::as_bool) == Some(true)
+            && result.decision == Some(HookDecision::Deny)
+        {
+            result.stop_loop = true;
+        }
         if decision.get("updatedInput").is_some() {
             result
                 .diagnostics
@@ -421,4 +518,52 @@ fn safe_stderr(text: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Claude defines exit code 2 per event. A shared "exit 2 means deny" rule would
+/// turn post-action diagnostics into false vetoes and would let PermissionRequest
+/// scripts accidentally reject an approval boundary.
+fn exit_two_blocks(event: &str) -> bool {
+    matches!(
+        event,
+        "PreToolUse"
+            | "UserPromptSubmit"
+            | "Stop"
+            | "SubagentStop"
+            | "TeammateIdle"
+            | "TaskCreated"
+            | "TaskCompleted"
+            | "ConfigChange"
+            | "PreCompact"
+            | "Elicitation"
+            | "ElicitationResult"
+    )
+}
+
+fn exit_two_is_ignored(event: &str) -> bool {
+    matches!(
+        event,
+        "PermissionRequest"
+            | "Setup"
+            | "PermissionDenied"
+            | "Notification"
+            | "StopFailure"
+            | "InstructionsLoaded"
+            | "MessageDisplay"
+    )
+}
+
+fn exit_two_shows_stderr(event: &str) -> bool {
+    matches!(
+        event,
+        "PostToolUse"
+            | "PostToolUseFailure"
+            | "SubagentStart"
+            | "SessionStart"
+            | "SessionEnd"
+            | "CwdChanged"
+            | "FileChanged"
+            | "DirectoryAdded"
+            | "PostCompact"
+    )
 }

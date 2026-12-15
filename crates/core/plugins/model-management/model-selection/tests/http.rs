@@ -11,12 +11,16 @@ use codeagent_plugin_http_server::HttpServerPlugin;
 use codeagent_plugin_model_selection::{
     CatalogAuthorization, CatalogCaller, CatalogProviderRead, CatalogRead, CatalogReader,
     CatalogScopeResolver, DeclaredProviderRead, DeclaredUnavailable, ModelSelectionPlugin,
-    ProvidersReadCheck, RefreshPublisher, SelectionConfig, SessionScopeResolver,
+    ProvidersReadCheck, RefreshPublisher, SelectionConfig,
 };
-use codeagent_plugin_session_management::storage::SqliteStore;
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Runtime, ServiceVisibility, sdk::PropertyContextExt};
+mod support;
+use cordis_plugin_sdk::{
+    InjectSpec, Plugin, PluginRunContext, Runtime, ServiceVisibility, sdk::PropertyContextExt,
+};
 use core_contracts::{ModelRef, ModelRouteScope};
-use core_runtime_services::http_server::{HttpServerService, NativeResidentClient, RequestPrincipal};
+use core_runtime_services::http_server::{
+    HttpServerService, NativeResidentClient, RequestPrincipal,
+};
 use model_access_contracts::{
     ModelSelectionCatalog, ModelSelectionCommit, ModelSelectionError,
     services::{CatalogContribution, CatalogContributor, CatalogContributorService},
@@ -31,6 +35,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+use support::Preferences;
 use tower::ServiceExt;
 
 const OWNER: &str = "local-user";
@@ -99,10 +104,7 @@ fn catalog_read() -> CatalogRead {
             DeclaredProviderRead {
                 name: "Custom Ready".into(),
                 model_ids: vec!["custom-model".into()],
-                model_names: BTreeMap::from([(
-                    "custom-model".to_owned(),
-                    "Friendly".to_owned(),
-                )]),
+                model_names: BTreeMap::from([("custom-model".to_owned(), "Friendly".to_owned())]),
                 base_url: Some("https://provider.example/v1".into()),
                 credential_configured: true,
                 read_only: false,
@@ -172,7 +174,6 @@ struct Fixture {
     router: Router,
     refreshed: Arc<AtomicBool>,
     contributed: Arc<AtomicBool>,
-    store: SqliteStore,
 }
 
 async fn start(providers_read: bool) -> Fixture {
@@ -201,7 +202,6 @@ async fn start(providers_read: bool) -> Fixture {
         "contributor service is visible"
     );
 
-    let store = SqliteStore::open_in_memory().unwrap();
     let default = model_ref("first", "model-a");
     let alternative = model_ref("second", "model-b");
     let catalog = Arc::new(TestCatalog {
@@ -229,13 +229,11 @@ async fn start(providers_read: bool) -> Fixture {
         })
     };
     let providers: ProvidersReadCheck = Arc::new(move |_| providers_read);
-    let session_scope: SessionScopeResolver = Arc::new(|_session, _scope| Ok(None));
-    let config = SelectionConfig::new(Arc::new(store.clone()), catalog)
+    let config = SelectionConfig::new(Arc::new(Preferences::default()), catalog)
         .with_catalog_reader(reader)
         .with_catalog_scope_resolver(scope)
         .with_refresh_publisher(refresh)
-        .with_providers_read_check(providers)
-        .with_session_scope(session_scope);
+        .with_providers_read_check(providers);
     let selection = context.plugin(ModelSelectionPlugin, config).await;
     selection
         .expect("model selection plugin")
@@ -255,7 +253,6 @@ async fn start(providers_read: bool) -> Fixture {
         router,
         refreshed,
         contributed,
-        store,
     }
 }
 
@@ -306,15 +303,8 @@ fn device(owner: &str) -> RequestPrincipal {
 async fn catalog_routes_require_an_authenticated_identity() {
     let fixture = start(true).await;
     for path in ["/api/v1/models", "/api/v2/config/providers"] {
-        let (status, body, _) = request(
-            &fixture.router,
-            Method::GET,
-            path,
-            None,
-            false,
-            None,
-        )
-        .await;
+        let (status, body, _) =
+            request(&fixture.router, Method::GET, path, None, false, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
         assert_eq!(body["code"], "permission_denied");
     }
@@ -398,13 +388,9 @@ async fn v2_catalog_projects_declarations_and_merges_contributions() {
 }
 
 #[tokio::test]
-async fn session_selection_round_trips_and_rejects_other_owners() {
+async fn session_selection_requires_a_trusted_local_caller() {
     let fixture = start(true).await;
-    let initial = model_ref("first", "model-a");
-    fixture
-        .store
-        .create_local_session_with_model("session", Some(&initial))
-        .unwrap();
+
     let (status, created, _) = request(
         &fixture.router,
         Method::GET,
@@ -414,12 +400,7 @@ async fn session_selection_round_trips_and_rejects_other_owners() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{created}");
-    assert_eq!(
-        created["model_selection"],
-        json!({"provider_id": "first", "model_id": "model-a"})
-    );
-
+    assert_eq!(status, StatusCode::NOT_FOUND, "{created}");
     let (status, selected, _) = request(
         &fixture.router,
         Method::PUT,
@@ -434,12 +415,7 @@ async fn session_selection_round_trips_and_rejects_other_owners() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{selected}");
-    assert_eq!(
-        selected["model_selection"],
-        json!({"provider_id": "second", "model_id": "model-b"})
-    );
-
+    assert_eq!(status, StatusCode::NOT_FOUND, "{selected}");
     let (status, denied, _) = request(
         &fixture.router,
         Method::GET,

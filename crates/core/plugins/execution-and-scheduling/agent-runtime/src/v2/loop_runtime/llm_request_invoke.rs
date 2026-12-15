@@ -239,8 +239,8 @@ async fn request_model(
                 }
             }
         }
-        parts.on_chunk(&chunk);
-        // 收到取消后，停止消费后续分片并拒绝提交终态回复。
+        parts.on_chunk(&chunk).await;
+        // 等待展示钩子后重新检查取消状态，避免提交已取消的回复。
         if ctx.is_cancelled() {
             record_cancelled_llm_call(ctx, content_blocks(std::mem::take(&mut content)), usage);
             parts.fail("model stream cancelled before publication completed");

@@ -355,8 +355,8 @@ async fn mcp_is_error_never_decodes_embedded_deny() {
 }
 
 #[tokio::test]
-async fn session_end_nonzero_exit_is_a_nonblocking_failure() {
-    for exit_code in [1, 2] {
+async fn session_end_exit_code_matches_claude_semantics() {
+    for (exit_code, expected) in [(1, HookOutcome::Failed), (2, HookOutcome::Success)] {
         let runtime = Runtime::new(tokio::runtime::Handle::current());
         let host = Arc::new(Host {
             raw: HookRawOutput {
@@ -377,10 +377,14 @@ async fn session_end_nonzero_exit_is_a_nonblocking_failure() {
         )
         .await;
         let result = service.0.invoke(request("SessionEnd")).await.unwrap();
-        assert_eq!(result.outcome, HookOutcome::Failed);
+        assert_eq!(result.outcome, expected);
         assert_eq!(result.decision, None);
         assert!(result.blocking_errors.is_empty());
-        assert!(!result.results[0].succeeded);
+        if exit_code == 2 {
+            assert_eq!(result.results[0].reason.as_deref(), Some("fixture failure"));
+        } else {
+            assert!(!result.results[0].succeeded);
+        }
         fiber.dispose().await.unwrap();
     }
 }

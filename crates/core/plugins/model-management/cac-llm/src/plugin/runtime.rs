@@ -11,7 +11,7 @@ use model_access_contracts::{
     services::LlmRuntime,
 };
 use model_providers_contracts::model_defaults::ModelCallDefaults;
-use model_selection_contracts::TranscriptModelSelection;
+use model_selection_contracts::TranscriptModelSelector;
 use model_selection_contracts::services::ModelSelector;
 use std::{convert::Infallible, io, sync::Arc};
 
@@ -124,7 +124,7 @@ impl Plugin for LlmRuntimePlugin {
             .require::<LlmRuntime>()
             .optional::<SessionProfiles>()
             .optional::<ModelSelector>()
-            .optional::<TranscriptModelSelection>()
+            .optional::<TranscriptModelSelector>()
             .optional::<ModelCallDefaults>()
             .optional::<RequestLog>()
     }
@@ -133,7 +133,7 @@ impl Plugin for LlmRuntimePlugin {
         install_hooks(&context)?;
         let catalog = context.service_snapshot().map_err(io::Error::other)?;
         let selector = context.service_snapshot().ok();
-        let session_models = context.get::<TranscriptModelSelection>().ok();
+        let session_models = context.get::<TranscriptModelSelector>().ok();
         let call_defaults = context.get::<ModelCallDefaults>().ok();
         context
             .provide(Arc::new(LlmRuntimeService::new(CatalogBinder {
@@ -169,7 +169,7 @@ struct CatalogBinder {
     profiles: Option<Arc<SessionProfiles>>,
     request_log: Option<ServiceRef<RequestLog>>,
     selector: Option<Arc<ModelSelector>>,
-    session_models: Option<ServiceRef<TranscriptModelSelection>>,
+    session_models: Option<ServiceRef<TranscriptModelSelector>>,
     call_defaults: Option<ServiceRef<ModelCallDefaults>>,
     generation: GenerationCancellation,
 }
