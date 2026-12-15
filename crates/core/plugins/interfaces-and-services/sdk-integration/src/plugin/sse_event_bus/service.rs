@@ -1,5 +1,5 @@
 use super::{AcceptedProgress, EventVisibility, PublicEventCatalog};
-use agent_event_journal::EventJournal;
+use agent_event_journal::{BatchAppend, EventJournal};
 use core_contracts::sse_event::{
     EventAppendError, EventAppendInput, EventAppendReceipt, EventRegistration, ServerEvent,
     SseEventBusObservation,
@@ -61,7 +61,7 @@ pub trait SseEventBusBackend: Send + Sync + 'static {
         issued_at: i64,
         input: EventAppendInput,
     ) -> Result<EventAppendReceipt, EventAppendError> {
-        self.append_with_observer(workspace, key, issued_at, input, &|| {})
+        self.append_with_observer(workspace, key, issued_at, input, None)
     }
     fn append_with_observer(
         &self,
@@ -69,8 +69,23 @@ pub trait SseEventBusBackend: Send + Sync + 'static {
         key: String,
         issued_at: i64,
         input: EventAppendInput,
-        on_append: &dyn Fn(),
+        on_commit: Option<super::write_queue::CommitObserver>,
     ) -> Result<EventAppendReceipt, EventAppendError>;
+    /// 排进统一写入队列：容量已满时阻塞等待（背压）；`reply` 为空表示不等结果。
+    fn enqueue_publication(
+        &self,
+        request: BatchAppend,
+        reply: Option<super::write_queue::ReplySink>,
+    ) -> Result<(), EventAppendError>;
+    /// 异步版入队：满了转到阻塞线程池等待容量。
+    fn enqueue_publication_async(
+        &self,
+        request: BatchAppend,
+        reply: Option<super::write_queue::ReplySink>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), EventAppendError>> + Send>>;
+    /// 生成一个带总线代次身份的发布键和当前时间。
+    fn next_publication_key(&self) -> Result<(String, i64), EventAppendError>;
+    fn write_queue_stats(&self) -> super::write_queue::WriteQueueStats;
     fn is_retired(&self) -> bool;
     fn retirement(&self) -> tokio::sync::watch::Receiver<bool>;
     fn subscribe(&self) -> broadcast::Receiver<ServerEvent>;
@@ -78,7 +93,29 @@ pub trait SseEventBusBackend: Send + Sync + 'static {
     fn current_event_id(&self) -> String;
 }
 
-type ProgressHandler = Box<dyn Fn(AcceptedProgress<'_>) + Send + Sync>;
+type ProgressHandler = Arc<dyn Fn(AcceptedProgress<'_>) + Send + Sync>;
+
+// 写入在独立线程提交，只有已绑定进度处理器的事件才需要持有领域载荷。
+fn progress_observer(
+    event: AcceptedProgress<'_>,
+    record: ProgressHandler,
+) -> super::write_queue::CommitObserver {
+    match event {
+        AcceptedProgress::Chunk(chunk) => {
+            let chunk = (*chunk).clone();
+            Box::new(move || record(AcceptedProgress::Chunk(&chunk)))
+        }
+        AcceptedProgress::Block(block) => {
+            let block = (*block).clone();
+            Box::new(move || record(AcceptedProgress::Block(&block)))
+        }
+        AcceptedProgress::ToolCompleted(tool) => {
+            let tool = (*tool).clone();
+            Box::new(move || record(AcceptedProgress::ToolCompleted(&tool)))
+        }
+    }
+}
+
 type ArtifactHandler = Box<dyn Fn(&str, &str, &mut serde_json::Value, StreamLimits) + Send + Sync>;
 
 #[derive(Clone)]
@@ -86,41 +123,9 @@ pub struct SseEventBusService {
     output: Option<super::OutputConverter>,
     catalog: PublicEventCatalog,
     backend: Arc<dyn SseEventBusBackend>,
-    queue: Arc<tokio::sync::Semaphore>,
     artifacts: Arc<std::sync::OnceLock<ArtifactHandler>>,
     progress: Arc<std::sync::OnceLock<ProgressHandler>>,
     counters: Arc<Counters>,
-}
-
-/// 总线自身的异步写入通道。`append_async` 的调用方按调用顺序进入这里，
-/// 由一个阻塞线程依次写入，避免每次发布各自 `spawn_blocking` 时后发先至。
-static ASYNC_WRITE_SENDER: std::sync::OnceLock<
-    std::sync::mpsc::SyncSender<Box<dyn FnOnce() + Send>>,
-> = std::sync::OnceLock::new();
-
-/// 与 [`SseEventBusService::new`] 中的并发上限保持一致。
-const ASYNC_WRITE_QUEUE_CAPACITY: usize = 1024;
-
-fn enqueue_async_write(write: impl FnOnce() + Send + 'static) -> Result<(), EventAppendError> {
-    let sender = ASYNC_WRITE_SENDER.get_or_init(|| {
-        let (sender, receiver) =
-            std::sync::mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(ASYNC_WRITE_QUEUE_CAPACITY);
-        std::thread::Builder::new()
-            .name("sse-bus-async-writer".into())
-            .spawn(move || {
-                for write in receiver {
-                    write();
-                }
-            })
-            .expect("spawn sse bus async writer");
-        sender
-    });
-    sender
-        .try_send(Box::new(write))
-        .map_err(|error| match error {
-            std::sync::mpsc::TrySendError::Full(_) => EventAppendError::Busy,
-            std::sync::mpsc::TrySendError::Disconnected(_) => EventAppendError::Unavailable,
-        })
 }
 
 impl SseEventBusService {
@@ -129,7 +134,6 @@ impl SseEventBusService {
             output: None,
             catalog: PublicEventCatalog::default(),
             backend,
-            queue: Arc::new(tokio::sync::Semaphore::new(128)),
             artifacts: Arc::default(),
             progress: Arc::default(),
             counters: Arc::default(),
@@ -174,7 +178,8 @@ impl SseEventBusService {
     pub fn observation(&self) -> SseEventBusObservation {
         SseEventBusObservation {
             active_streams: self.counters.active.load(Ordering::Relaxed),
-            queued_operations: 128usize.saturating_sub(self.queue.available_permits()),
+            // 统一写入队列的真实排队深度；正在提交的批次不占队列。
+            queued_operations: self.backend.write_queue_stats().queued,
             streaming_channels: 0,
             notifications: self.counters.notifications.load(Ordering::Relaxed),
             mapping_dropped_rate_limited: 0,
@@ -197,7 +202,7 @@ impl SseEventBusService {
         &self,
         handler: impl Fn(AcceptedProgress<'_>) + Send + Sync + 'static,
     ) -> bool {
-        self.progress.set(Box::new(handler)).is_ok()
+        self.progress.set(Arc::new(handler)).is_ok()
     }
 
     fn prepare(&self, mut input: EventAppendInput) -> EventAppendInput {
@@ -245,6 +250,10 @@ impl SseEventBusService {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    /// 写入队列的观测快照：排队深度、在途容量、提交条数、批次数与背压等待。
+    pub fn write_queue_stats(&self) -> super::write_queue::WriteQueueStats {
+        self.backend.write_queue_stats()
+    }
     pub fn stream_registration(&self) -> Result<EventRegistration, EventAppendError> {
         if self.is_retired() {
             return Err(EventAppendError::Retired);
@@ -273,18 +282,30 @@ impl SseEventBusService {
         &self,
         input: EventAppendInput,
     ) -> Result<EventAppendReceipt, EventAppendError> {
-        let permit = self
-            .queue
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| EventAppendError::Busy)?;
-        let service = self.clone();
-        let (written, receipt) = tokio::sync::oneshot::channel();
-        enqueue_async_write(move || {
-            let _permit = permit;
-            let _ = written.send(service.append(input));
-        })?;
-        receipt.await.map_err(|_| EventAppendError::Unavailable)?
+        self.catalog.validate(None, &input)?;
+        let input = self.prepare(input);
+        let (publication_key, issued_at) = self.backend.next_publication_key()?;
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let reply: super::write_queue::ReplySink = Box::new(move |result| {
+            let _ = sender.send(result);
+        });
+        // 队列满了转阻塞池等待容量（背压），不占异步工作线程。
+        self.backend
+            .enqueue_publication_async(
+                BatchAppend {
+                    workspace: None,
+                    publication_key,
+                    issued_at,
+                    input,
+                },
+                Some(reply),
+            )
+            .await?;
+        let receipt = receiver
+            .await
+            .map_err(|_| EventAppendError::Unavailable)??;
+        self.counters.notifications.fetch_add(1, Ordering::Relaxed);
+        Ok(receipt)
     }
     pub fn accept_sync(
         &self,
@@ -303,17 +324,16 @@ impl SseEventBusService {
         input: EventAppendInput,
         progress: Option<AcceptedProgress<'_>>,
     ) -> Result<EventAppendReceipt, EventAppendError> {
-        let _permit = self
-            .queue
-            .try_acquire()
-            .map_err(|_| EventAppendError::Busy)?;
         self.catalog.validate(workspace.as_deref(), &input)?;
         let input = self.prepare(input);
         let receipt = match (progress, self.progress.get()) {
-            (Some(event), Some(record)) => {
-                self.backend
-                    .append_with_observer(workspace, key, issued_at, input, &|| record(event))?
-            }
+            (Some(event), Some(record)) => self.backend.append_with_observer(
+                workspace,
+                key,
+                issued_at,
+                input,
+                Some(progress_observer(event, record.clone())),
+            )?,
             _ => self
                 .backend
                 .append_publication(workspace, key, issued_at, input)?,

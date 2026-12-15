@@ -1282,6 +1282,7 @@ async fn mount_sse_event_bus_with_journal(
                 catalog,
                 options: EventBusOptions {
                     journal: Some(journal),
+                    ..Default::default()
                 },
                 scopes: Some(scopes),
                 output: Some(output),
