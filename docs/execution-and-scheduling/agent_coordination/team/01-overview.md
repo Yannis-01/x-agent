@@ -94,7 +94,7 @@
 |---|---|
 | 任务注册表 `TaskJobsService`（`codeagent.execution.task-jobs`）+ 任务运行时端口 | ✅ 已落地；本插件按 `TaskRuntimePort` + `TaskJobsRuntime` 适配，服务槽是必需依赖（2026-12-14 起） |
 | Team 子模块（含 in-process 成员、成员台账） | ✅ 已落地（catalog `delivery: "mvp"`，服务槽 `codeagent.agent.coordination`） |
-| tmux / iTerm2 分屏成员 | ⛔ 后置：需独立进程 + IPC 桥 + 跨进程租约；当前 `run_agent` 只能驱动本进程实例 |
+| tmux / iTerm2 分屏成员 | 🟡 设计见[分屏成员后端](20-split-pane-backend.md)：后端枚举、探测与 `auto` 决策、启动器命令构造、租约判定与降级状态跨派生保留已落地（S1）；成员宿主进程、巡检结算与端到端执行 ⛔ 未落地（S2/S3） |
 | `fork_session`（继承型子代理） | ✅ 已实现；团队不使用 |
 | `list_children` | ✅ 已实现；团队不据此扫子会话 |
 | `session-worktree`（成员工作副本） | 会话级已实现；团队派生未接入，成员与 leader 共用 cwd |
@@ -115,7 +115,7 @@
 
 成员空闲时的处理顺序固定为：**用户插话 → 整体终止 → 成员终止 → 退出请求 → 计划审批结论 → 未读来信（leader 优先，同优先级按顺序）→ 自主领任务 → 等待**。投递由团队侧选择下一条消息，**Runtime 队列是 FIFO、无优先级**；仅符合规格的普通汇报在 leader 没有运行中工作时触发唤醒（摘要约 120 字符），执行中的来信留到后续处理。审批/退出答复按请求 ID、发送者、目标和有效期匹配，首个有效答复生效；计划只能由 leader 审批。
 5. **身份落点**：成员身份一次性冻结进 `AgentOptions.extras`（`BTreeMap<String, Value>`，键带命名空间前缀）：`codeagent.team.name`、`codeagent.team.member`、`codeagent.team.color`、`codeagent.team.role`；`AgentOptions { agent_id = member_agent_id, parent_agent_id = leader_agent_id, agent_name = member_name, agent_type = "teammate", source = "team" }`。`extras` 参与实例复用比较，因此身份字段在成员存活期内不可变。跨进程/跨恢复的只读副本由 session-meta `(plugin_name="codeagent.team", name="membership")` 提供；运行时反查时注意 `AttachmentContext` 里**没有** `agent_id`，必须由 session-meta / 团队档案自行反查。`ToolExecuteAskAgent { id, name, color }`（id 约定 `workerName@teamName`）已在审批链落点。
-6. **auto / tmux / in-process 降级**：本期 `auto` 恒命中 in-process——分屏后端不存在，**不做环境探测、不置会话级降级标记**；显式指定 `tmux` / `iterm2` 直接返回可操作错误（安装与前置说明），绝不静默改走 in-process。`--agent-teams` / `CODEAGENT3_EXPERIMENTAL_AGENT_TEAMS` 任一开启即启用团队能力（默认关闭）。分屏形态 ⛔ 后置，原因是 `run_agent` 只能驱动本进程实例：跨进程成员既无法被 `run_agent` 创建，也无法被 `abort`/`dispose`/`status` 观察，必须先有独立进程 + IPC 桥 + 跨进程租约，才能谈分屏。
+6. **auto / tmux / in-process 降级**：决策链与显式请求的可操作拒绝已按[分屏成员后端](20-split-pane-backend.md) §5 落地（S1）：探测只读一份启动期快照，`auto` 按"已降级 → 宿主未配置 → 非交互 → tmux → iTerm2 → 外部 tmux → 降级"顺序解析，降级原因写到会话状态并在下一次派生短路。成员宿主（独立进程 + 控制通道 + 租约）尚未接通，装配以 `host_configured = false` 解析：`auto` 仍恒命 in-process 并记录降级原因，显式 `tmux` / `iterm2` 返回带 `hint` 的 `UnsupportedRuntime`，**绝不**静默改走 in-process。`--agent-teams` / `CODEAGENT3_EXPERIMENTAL_AGENT_TEAMS` 任一开启即启用团队能力（默认关闭）。
 7. **存活判定（运行时信号 + 内存阶段记录，不落心跳文件）**：规格保留"**每 15 秒更新心跳与迭代进度**"，失联阈值 生成/查询/工具/空闲/退出 = **60/300/600/60/30 秒**，超阈值后再给 **30 秒缓冲**，收到新响应或有进展即取消处置，明确崩溃立即收场，计时用**单调时钟**，重启后首次观测先记基线。实现口径：本期 in-process 由 `MemberSupervisor` / `TeamBackend` 以**内存阶段记录**维护，数据来源是 `AgentRuntimeService::status(member_session)`（`agent_state.status` / `loop_status` / `agent_status`）、`session.state_changed` / `session.idle` / `session.completed` / `session.error`、`agent-runtime/loop-stage`（`TurnStart` / `TurnEnd` / `After{tool_call_count}`）；leader 端 15 秒／30 秒巡检读同一份内存投影。**不写心跳文件、不加文件锁**；分屏后端后置后才引入"每成员一个租约文件、单写者、原子替换、含 seq/TTL/pid"。
 
 | phase | 推导条件 | 阈值 | 缓冲 |

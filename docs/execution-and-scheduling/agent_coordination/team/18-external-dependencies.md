@@ -392,7 +392,7 @@ flowchart LR
 
 | 字段 | 类型/取值 | 默认值 | 说明 |
 |---|---|---|---|
-| `teammateMode` | `auto` / `tmux` / `in-process` | `auto` | 本期只有 `in-process` 可跑；`tmux`/`iTerm2` 分屏成员 ⛔ 后置（需要独立进程 + IPC 桥 + 跨进程租约） |
+| `teammateMode` | `auto` / `tmux` / `in-process` / `iterm2` | `auto` | 取值解析、探测与决策、显式拒绝已落地（S1，见[分屏成员后端](20-split-pane-backend.md)）；成员宿主与端到端执行 ⛔ 未落地（S2/S3），装配当前按 `host_configured = false` 把 `auto` 解析成进程内 |
 | `teammateDefaultModel` | 三态：具体模型 / `inherit`(null) / 未配置 | 未配置 | 未配置回落硬编码默认模型；`inherit` 跟随 leader 模型 |
 | `cleanupPeriodDays` | 非负整数 | 30 | `0` 表示禁用会话持久化 |
 

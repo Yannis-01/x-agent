@@ -105,7 +105,7 @@
 | 项 | 状态 | 说明 |
 |---|---|---|
 | 总开关是否迁到特性开关接口 | ⛔ 待落地 | 本期按 `--agent-teams` / `CODEAGENT3_EXPERIMENTAL_AGENT_TEAMS` 执行；`FeatureFlagSdk::is_on` 的键与注册时机需配置插件确认 |
-| `teammateMode` 的 `auto` / 分屏枚举值 | ⛔ 后置 | 依赖跨进程成员形态与分屏探测，本期只接受 `in-process` |
+| `teammateMode` 的 `auto` / 分屏枚举值 | 🟡 S1 基础层已落地 | 枚举解析、探测快照与 `auto` 决策、显式请求的可操作拒绝、启动器与租约判定见[分屏成员后端](20-split-pane-backend.md)；建队请求字段、团队级模式缓存、成员宿主与端到端执行 ⛔ 未落地（S2/S3） |
 | 保留期三处来源的权威值 | ⛔ 待落地 | `CODEAGENT_CLEANUP_ORPHANED_TEAMS_DAYS`、`..._DISABLED` 与 `team.orphanRetentionDays` 需与 Task/配置负责人定唯一权威 |
 | `TASK_NOTIFICATION_MAX_PER_TURN` 默认值冲突 | ⛔ 待落地 | 5 条与 10 条取一，需接口/客户端负责人确认 |
 | settings 字段注册的 schema 版本与迁移 | ⛔ 待落地 | 注册单元与命名空间需与配置插件确认后再定 |

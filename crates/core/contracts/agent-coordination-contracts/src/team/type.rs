@@ -448,6 +448,12 @@ pub struct CreateTeamRequest {
     pub session_id: SessionId,
     /// leader 的代理标识。
     pub leader_agent_id: AgentId,
+    /// 本团队的成员运行模式（`auto` / `in_process` / `tmux` / `iterm2`）。
+    ///
+    /// `None` 表示按默认值 `auto`。模式在建队时定稿并缓存在会话级团队状态里，后续派生复用；
+    /// 非法取值应在进入本请求之前按 `InvalidMode` 拒绝（字段类型已经是契约取值，不存在"未知取值"）。
+    #[serde(default)]
+    pub teammate_mode: Option<RuntimeLocation>,
 }
 
 /// 派生成员的请求。
@@ -620,11 +626,18 @@ pub enum RuntimeLocation {
 
 /// 实际采用的成员运行后端。
 ///
-/// 与 [`RuntimeLocation`] 的区别：这里只描述已经落地的后端，本期只有
-/// [`RuntimeBackend::InProcess`]，因此不会出现“请求了分屏但后端是进程内”的歧义。
+/// 与 [`RuntimeLocation`] 的区别：这里只描述**解析之后真正采用**的后端，因此不会出现
+/// “请求了分屏但后端是进程内”的歧义。分屏后端（[`RuntimeBackend::Tmux`] /
+/// [`RuntimeBackend::Iterm2`]）只在宿主配置了成员宿主、且探测通过时出现；不具备能力时
+/// 显式请求一律失败（[`crate::AgentCoordinationError::UnsupportedRuntime`]），`auto`
+/// 才允许降级成进程内并记录降级原因。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeBackend {
     /// 进程内：成员由同进程的代理运行时驱动。
     InProcess,
+    /// tmux 分屏：成员宿主作为独立进程跑在 tmux 终端页里（跨进程）。
+    Tmux,
+    /// iTerm2 分屏：成员宿主作为独立进程跑在 iTerm2 的分屏里（跨进程，仅 macOS）。
+    Iterm2,
 }
