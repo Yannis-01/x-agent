@@ -31,14 +31,6 @@ pub const TIMEOUT_REASON: &str = "Timed out waiting for the user's answers.";
 /// 提问被取消时给模型的原因。
 pub const CANCELLED_REASON: &str = "The question was cancelled.";
 
-/// 事件时间戳：从 Unix 纪元起经过的微秒数，与权限事件使用同一口径。
-fn event_timestamp() -> super::events::EventTimestamp {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_micros() as u64)
-        .unwrap_or(0)
-}
-
 /// 发起一次提问所需的上下文。
 #[derive(Clone, Debug)]
 pub struct AskRequest {
@@ -275,10 +267,8 @@ impl AskUserQuestionTool {
         if !self.store.mark_recorded(&registered.question.id) {
             return Err(ToolRuntimeError::Cancelled);
         }
-        self.events.asked(super::events::asked(
-            &registered.question,
-            event_timestamp(),
-        ));
+        self.events
+            .asked(super::events::asked(&registered.question));
 
         // 等待用户在 question.reply / question.reject 上收口。
         match registered.decision.await {
@@ -373,10 +363,8 @@ impl AskUserQuestionTool {
         if !self.store.mark_recorded(&registered.question.id) {
             return Err(QuestionToolError::Store(QuestionStoreError::SessionClosed));
         }
-        self.events.asked(super::events::asked(
-            &registered.question,
-            event_timestamp(),
-        ));
+        self.events
+            .asked(super::events::asked(&registered.question));
         Ok(AskUserQuestionOutcome::Waiting {
             request_id: registered.question.id,
             decision: registered.decision,
@@ -460,11 +448,8 @@ impl AskUserQuestionTool {
                 },
             )
             .map_err(QuestionToolError::Store)?;
-        self.events.replied(super::events::replied(
-            pending,
-            &wire_answers,
-            event_timestamp(),
-        ));
+        self.events
+            .replied(super::events::replied(pending, &wire_answers));
         Ok(result)
     }
 
@@ -482,7 +467,7 @@ impl AskUserQuestionTool {
             )
             .map_err(QuestionToolError::Store)?;
         self.events
-            .rejected(super::events::rejected(&pending, reason, event_timestamp()));
+            .rejected(super::events::rejected(&pending, reason));
         Ok(())
     }
 
@@ -492,11 +477,8 @@ impl AskUserQuestionTool {
     /// 不让一次写入失败把整个会话的中止卡住。
     pub fn reject_session(&self, session_id: &str, reason: &str) {
         for pending in self.store.reject_session(session_id, reason) {
-            self.events.rejected(super::events::rejected(
-                &pending,
-                Some(reason),
-                event_timestamp(),
-            ));
+            self.events
+                .rejected(super::events::rejected(&pending, Some(reason)));
         }
     }
 

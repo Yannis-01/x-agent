@@ -17,9 +17,8 @@ mod tool;
 mod validate;
 
 pub use events::{
-    EventTimestamp, QuestionAsked, QuestionAskedProperties, QuestionInfo, QuestionOptionInfo,
-    QuestionRejected, QuestionRejectedProperties, QuestionReplied, QuestionRepliedProperties,
-    QuestionTool,
+    QuestionAsked, QuestionAskedProperties, QuestionRejected, QuestionRejectedProperties,
+    QuestionReplied, QuestionRepliedProperties, QuestionTool,
 };
 pub use model::{
     ASK_USER_QUESTION_DESCRIPTION, ASK_USER_QUESTION_SEARCH_HINT, ASK_USER_QUESTION_TOOL_NAME,
