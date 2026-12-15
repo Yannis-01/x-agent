@@ -27,5 +27,8 @@ tokio = { version = "1", features = ["rt", "sync"] }
 tracing = "0.1"
 
 [dev-dependencies]
+async-trait = "0.1"
+external-wire = { path = "../../../../compatibility/external-wire" }
 tokio = { version = "1", features = ["macros", "rt"] }
 codeagent-plugin-observability-service = { path = "../../observability/observability-service" }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }

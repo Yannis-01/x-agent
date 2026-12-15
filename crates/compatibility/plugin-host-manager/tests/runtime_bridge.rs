@@ -1,45 +1,54 @@
-//! Contract tests for the injectable sidecar runtime bridge.
+//! 使用可控传输验证 SidecarBridge 的边界契约。
 
 use async_trait::async_trait;
+use codeagent_compatibility_plugin_host_manager::standard::PERMISSION_EVENT;
 use codeagent_compatibility_plugin_host_manager::{
     AbortScope, EventNotify, HookContext, HookGrant, HookInvokeRequest, HookPatch, HookPhase,
-    PatchOp, PluginLoadRequest, ServiceCall, ServiceErrorBody, ServiceResult, SidecarBridge,
-    SidecarErrorKind, SidecarPolicy, SidecarServiceRouter, SidecarTransport,
+    PatchOp, PluginLoadRequest, RestartReason, ServiceCall, ServiceErrorBody, ServiceResult,
+    SidecarBridge, SidecarError, SidecarErrorKind, SidecarPolicy, SidecarReader,
+    SidecarServiceRouter, SidecarState, SidecarTransport, SidecarWriter, ToolContext,
+    ToolExecuteRequest, UnitProcessTransport,
 };
+use external_wire::boundary as wire;
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 type FrameHandler = Box<dyn Fn(&str) -> Vec<String> + Send + Sync>;
 
 struct MockTransport {
-    incoming: AsyncMutex<UnboundedReceiver<String>>,
-    incoming_tx: UnboundedSender<String>,
-    sent: AsyncMutex<Vec<String>>,
-    handler: FrameHandler,
+    incoming_tx: AsyncMutex<Option<UnboundedSender<String>>>,
+    sent: Arc<AsyncMutex<Vec<String>>>,
+    handler: Arc<FrameHandler>,
     fail_connect: AsyncMutex<bool>,
-    closed: AtomicBool,
+    starts: AtomicUsize,
+    reaped: AtomicUsize,
+    read_barrier: Mutex<Option<Arc<ReadBarrier>>>,
+    require_retired: Mutex<Option<Arc<ReadBarrier>>>,
+    write_barrier: Mutex<Option<Arc<WriteBarrier>>>,
 }
 
 impl MockTransport {
     fn new(handler: FrameHandler) -> Arc<Self> {
-        let (sender, receiver) = unbounded_channel();
         Arc::new(Self {
-            incoming: AsyncMutex::new(receiver),
-            incoming_tx: sender,
-            sent: AsyncMutex::new(Vec::new()),
-            handler,
+            incoming_tx: AsyncMutex::new(None),
+            sent: Arc::new(AsyncMutex::new(Vec::new())),
+            handler: Arc::new(handler),
             fail_connect: AsyncMutex::new(false),
-            closed: AtomicBool::new(false),
+            starts: AtomicUsize::new(0),
+            reaped: AtomicUsize::new(0),
+            read_barrier: Mutex::new(None),
+            require_retired: Mutex::new(None),
+            write_barrier: Mutex::new(None),
         })
     }
 
     async fn close_incoming(&self) {
-        self.closed.store(true, Ordering::Release);
-        let _ = self.incoming_tx.send("__closed__".to_owned());
+        self.queue("__closed__").await;
     }
 
     async fn sent(&self) -> Vec<String> {
@@ -47,7 +56,13 @@ impl MockTransport {
     }
 
     async fn queue(&self, line: impl Into<String>) {
-        self.incoming_tx.send(line.into()).expect("queue receiver");
+        self.incoming_tx
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .send(line.into())
+            .expect("queue receiver");
     }
 }
 
@@ -55,44 +70,114 @@ impl MockTransport {
 impl SidecarTransport for MockTransport {
     async fn connect(
         &self,
-    ) -> Result<(), codeagent_compatibility_plugin_host_manager::SidecarError> {
+    ) -> Result<(Box<dyn SidecarReader>, Box<dyn SidecarWriter>), SidecarError> {
         if *self.fail_connect.lock().await {
             return Err(codeagent_compatibility_plugin_host_manager::SidecarError::kind(
                 codeagent_compatibility_plugin_host_manager::SidecarErrorKind::TransportUnavailable,
             ));
         }
-        self.closed.store(false, Ordering::Release);
-        Ok(())
+        if self.starts.fetch_add(1, Ordering::SeqCst) > 0
+            && let Some(barrier) = self.require_retired.lock().unwrap().take()
+        {
+            assert!(
+                barrier.dropped.load(Ordering::Acquire),
+                "新单元连接前应已回收旧 reader"
+            );
+        }
+        let (sender, receiver) = unbounded_channel();
+        *self.incoming_tx.lock().await = Some(sender.clone());
+        let barrier = self.read_barrier.lock().unwrap().take();
+        Ok((
+            Box::new(MockReader { receiver, barrier }),
+            Box::new(MockWriter {
+                sender,
+                sent: self.sent.clone(),
+                handler: self.handler.clone(),
+                barrier: self.write_barrier.lock().unwrap().take(),
+            }),
+        ))
     }
 
-    async fn send(
-        &self,
-        frame: &str,
-    ) -> Result<(), codeagent_compatibility_plugin_host_manager::SidecarError> {
+    async fn shutdown(&self) -> Result<(), SidecarError> {
+        if self.incoming_tx.lock().await.take().is_some() {
+            self.reaped.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+struct MockWriter {
+    sender: UnboundedSender<String>,
+    sent: Arc<AsyncMutex<Vec<String>>>,
+    handler: Arc<FrameHandler>,
+    barrier: Option<Arc<WriteBarrier>>,
+}
+
+#[async_trait]
+impl SidecarWriter for MockWriter {
+    async fn send(&mut self, frame: &str) -> Result<(), SidecarError> {
+        if let Some(barrier) = &self.barrier
+            && frame.contains("\"callId\":\"blocked-writer\"")
+        {
+            barrier.entered.notify_one();
+            barrier.release.notified().await;
+        }
         self.sent.lock().await.push(frame.to_owned());
         for response in (self.handler)(frame) {
-            self.incoming_tx.send(response).expect("queue receiver");
+            self.sender
+                .send(response)
+                .map_err(|_| SidecarError::kind(SidecarErrorKind::WorkerGone))?;
         }
         Ok(())
     }
+}
 
-    async fn recv(
-        &self,
-    ) -> Result<Option<String>, codeagent_compatibility_plugin_host_manager::SidecarError> {
-        if self.closed.load(Ordering::Acquire) {
+#[derive(Default)]
+struct WriteBarrier {
+    entered: Notify,
+    release: Notify,
+}
+
+#[derive(Default)]
+struct ReadBarrier {
+    entered: Notify,
+    dropped: AtomicBool,
+}
+
+struct MockReader {
+    receiver: UnboundedReceiver<String>,
+    barrier: Option<Arc<ReadBarrier>>,
+}
+
+#[async_trait]
+impl SidecarReader for MockReader {
+    async fn recv(&mut self) -> Result<Option<wire::ReadFrame>, SidecarError> {
+        let line = self.receiver.recv().await;
+        if line.as_deref() == Some("__closed__") {
             return Ok(None);
         }
-        let line = self.incoming.lock().await.recv().await;
-        if self.closed.load(Ordering::Acquire) || line.as_deref() == Some("__closed__") {
-            return Ok(None);
+        if line.as_deref() == Some("__pause__") {
+            self.barrier.as_ref().unwrap().entered.notify_one();
+            std::future::pending::<()>().await;
         }
-        Ok(line)
+        if let Some(raw) = line
+            .as_deref()
+            .and_then(|line| line.strip_prefix("__raw__"))
+        {
+            return Ok(wire::FrameReader::with_limit(raw.as_bytes(), 1024)
+                .next_frame()
+                .await
+                .unwrap());
+        }
+        Ok(line.map(|line| wire::ReadFrame::Line(line.into_bytes())))
     }
+}
 
-    async fn shutdown(
-        &self,
-    ) -> Result<(), codeagent_compatibility_plugin_host_manager::SidecarError> {
-        Ok(())
+impl Drop for MockReader {
+    fn drop(&mut self) {
+        if let Some(barrier) = &self.barrier {
+            barrier.dropped.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -124,7 +209,7 @@ fn all_methods() -> Vec<&'static str> {
 }
 
 fn initialize_response(id: u64) -> String {
-    initialize_with(id, json!(all_methods()), "0.2")
+    initialize_with(id, json!(all_methods()), wire::PROTOCOL_VERSION)
 }
 
 fn initialize_with(id: u64, methods: Value, version: &str) -> String {
@@ -133,7 +218,7 @@ fn initialize_with(id: u64, methods: Value, version: &str) -> String {
         "id": id,
         "result": {
             "protocolVersion": version,
-            "adapters": [],
+            "adapters": [{"ecosystem": "codeagent", "status": "ok"}],
             "methods": methods,
             "isolation": {"envFiltered": true, "channel": "application-port"}
         }
@@ -228,12 +313,13 @@ fn handler(plugin_load_calls: Arc<Mutex<u32>>, hook_calls: Arc<Mutex<u32>>) -> F
             Some("unit/initialize") => vec![initialize_response(id)],
             Some("plugin/load") => {
                 *plugin_load_calls.lock().unwrap() += 1;
+                let plugin_id = &frame["params"]["pluginId"];
                 vec![
                     json!({
                         "jsonrpc": "2.0",
                         "method": "manifest/report",
                         "params": {
-                            "pluginId": "demo",
+                            "pluginId": plugin_id,
                             "hooks": [{
                                 "event": "chat/message", "phase": "before",
                                 "hook": "chat.message", "mode": "chain"
@@ -249,7 +335,7 @@ fn handler(plugin_load_calls: Arc<Mutex<u32>>, hook_calls: Arc<Mutex<u32>>) -> F
                     .to_string(),
                     json!({
                         "jsonrpc": "2.0", "id": id,
-                        "result": {"pluginId": "demo", "loadSeq": 1}
+                        "result": {"pluginId": plugin_id, "loadSeq": 1}
                     })
                     .to_string(),
                 ]
@@ -422,7 +508,7 @@ async fn ut_plugin_load_fails_when_manifest_never_arrives() {
 }
 
 #[tokio::test]
-async fn ut_hook_patch_and_tool_budget_are_forwarded() {
+async fn ut_hook_patch_is_forwarded_without_abort() {
     let transport = MockTransport::new(handler(Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0))));
     let bridge = SidecarBridge::start(policy(), transport.clone())
         .await
@@ -440,34 +526,159 @@ async fn ut_hook_patch_and_tool_budget_are_forwarded() {
     )
     .unwrap();
     assert_eq!(data["message"]["text"], "changed");
+    assert!(sent_with(&transport.sent().await, "signal/abort").is_empty());
+    bridge.shutdown().await.unwrap();
+}
 
-    let no_response = MockTransport::new(Box::new(|line: &str| {
+fn wait_for_abort_handler(
+    request_written: Arc<Notify>,
+    abort_written: Arc<Notify>,
+) -> FrameHandler {
+    let reply = handler(Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+    Box::new(move |line| {
         let frame: Value = serde_json::from_str(line).expect("test frame");
-        let Some(id) = frame["id"].as_u64() else {
-            return Vec::new();
-        };
-        if frame["method"] == "unit/initialize" {
-            return vec![initialize_response(id)];
+        match frame["method"].as_str() {
+            Some("signal/abort") => abort_written.notify_one(),
+            Some("hook/invoke") if frame["params"]["callId"] != "blocked-writer" => {
+                request_written.notify_one();
+            }
+            Some("tool/execute") => request_written.notify_one(),
+            _ => return reply(line),
         }
-        if frame["method"] == "plugin/load" {
-            return vec![
-                json!({
-                    "jsonrpc": "2.0",
-                    "method": "manifest/report",
-                    "params": {"pluginId": "demo", "hooks": [], "tools": [], "commands": [], "subscriptions": []}
-                })
-                .to_string(),
-                json!({"jsonrpc": "2.0", "id": id, "result": {"pluginId": "demo", "loadSeq": 1}}).to_string(),
-            ];
-        }
-        if frame["method"] == "unit/shutdown" {
-            return vec![json!({"jsonrpc": "2.0", "id": id, "result": {}}).to_string()];
-        }
-        Vec::new()
-    }));
-    let timed = SidecarBridge::start(policy(), no_response).await.unwrap();
-    let error = timed.invoke(hook_request()).await.unwrap_err();
+        vec![]
+    })
+}
+
+#[tokio::test]
+async fn ut_hook_timeout_sends_abort_for_the_pending_call() {
+    let transport = MockTransport::new(wait_for_abort_handler(
+        Arc::new(Notify::new()),
+        Arc::new(Notify::new()),
+    ));
+    let bridge = SidecarBridge::start(policy(), transport.clone())
+        .await
+        .unwrap();
+    let error = bridge.invoke(hook_request()).await.unwrap_err();
     assert_eq!(error.kind, SidecarErrorKind::RequestTimeout);
+    assert_eq!(bridge.snapshot().await.inflight, 0);
+    assert_eq!(
+        sent_with(&transport.sent().await, "signal/abort"),
+        vec![json!({"jsonrpc": "2.0", "method": "signal/abort",
+            "params": {"callId": "c-1", "scope": "hook", "requestId": 2}})],
+    );
+    bridge.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ut_dropping_tool_future_sends_abort_for_the_pending_call() {
+    let written = Arc::new(Notify::new());
+    let aborted = Arc::new(Notify::new());
+    let transport = MockTransport::new(wait_for_abort_handler(written.clone(), aborted.clone()));
+    let bridge = SidecarBridge::start(policy(), transport.clone())
+        .await
+        .unwrap();
+    bridge.load_plugin(load_request()).await.unwrap();
+    let mut request = Box::pin(bridge.execute_tool(ToolExecuteRequest {
+        plugin_id: "demo".to_owned(),
+        tool: "greet".to_owned(),
+        args: object(json!({})),
+        context: ToolContext {
+            session_id: "s-1".to_owned(),
+            call_id: "cancelled-tool".to_owned(),
+            directory: "test-repo".to_owned(),
+            worktree: "test-repo".to_owned(),
+        },
+        budget_ms: 10_000,
+    }));
+    tokio::select! {
+        _ = written.notified() => {},
+        result = &mut request => panic!("调用过早结束：{result:?}"),
+    }
+    drop(request);
+    tokio::time::timeout(Duration::from_secs(1), aborted.notified())
+        .await
+        .unwrap();
+    assert_eq!(bridge.snapshot().await.inflight, 0);
+    assert_eq!(
+        sent_with(&transport.sent().await, "signal/abort"),
+        vec![json!({"jsonrpc": "2.0", "method": "signal/abort",
+            "params": {"callId": "cancelled-tool", "scope": "tool", "requestId": 3}})],
+    );
+    bridge.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ut_dropping_hook_after_reply_pairing_does_not_send_abort() {
+    let written = Arc::new(Notify::new());
+    let transport = MockTransport::new(wait_for_abort_handler(
+        written.clone(),
+        Arc::new(Notify::new()),
+    ));
+    let bridge = SidecarBridge::start(policy(), transport.clone())
+        .await
+        .unwrap();
+    let mut hook = hook_request();
+    hook.budget_ms = 10_000;
+    let mut request = Box::pin(bridge.invoke(hook));
+    tokio::select! {
+        _ = written.notified() => {},
+        result = &mut request => panic!("调用过早结束：{result:?}"),
+    }
+    let sent = sent_with(&transport.sent().await, "hook/invoke");
+    transport
+        .queue(
+            json!({"jsonrpc": "2.0", "id": sent[0]["id"], "result": {"plugins": []}}).to_string(),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while bridge.snapshot().await.inflight != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(request);
+    tokio::task::yield_now().await;
+    assert!(sent_with(&transport.sent().await, "signal/abort").is_empty());
+    bridge.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ut_timeout_does_not_wait_for_a_busy_writer_to_send_abort() {
+    let written = Arc::new(Notify::new());
+    let transport = MockTransport::new(wait_for_abort_handler(
+        written.clone(),
+        Arc::new(Notify::new()),
+    ));
+    let barrier = Arc::new(WriteBarrier::default());
+    *transport.write_barrier.lock().unwrap() = Some(barrier.clone());
+    let bridge = SidecarBridge::start(policy(), transport.clone())
+        .await
+        .unwrap();
+    let mut first = Box::pin(bridge.invoke(hook_request()));
+    tokio::select! {
+        biased;
+        _ = written.notified() => {},
+        result = &mut first => panic!("调用过早结束：{result:?}"),
+    }
+    let mut hook = hook_request();
+    hook.call_id = "blocked-writer".to_owned();
+    hook.budget_ms = 10_000;
+    let mut blocked = Box::pin(bridge.invoke(hook));
+    tokio::select! {
+        _ = barrier.entered.notified() => {},
+        result = &mut blocked => panic!("写入过早结束：{result:?}"),
+    }
+    let error = tokio::time::timeout(Duration::from_secs(1), first)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind, SidecarErrorKind::RequestTimeout);
+    assert!(sent_with(&transport.sent().await, "signal/abort").is_empty());
+    barrier.release.notify_one();
+    blocked.await.unwrap();
+    assert_eq!(bridge.snapshot().await.state, SidecarState::Ready);
+    bridge.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -494,12 +705,10 @@ async fn ut_event_and_abort_use_contract_methods() {
     bridge.notify_event(unregistered).await.unwrap();
     bridge.abort(AbortScope::Hook, "c-1").await.unwrap();
     let sent = transport.sent().await;
-    let event_frame: Value = serde_json::from_str(&sent[sent.len() - 2]).unwrap();
-    let abort_frame: Value = serde_json::from_str(&sent[sent.len() - 1]).unwrap();
+    let event_frame: Value = serde_json::from_str(&sent[sent.len() - 1]).unwrap();
     assert_eq!(event_frame["method"], "event/notify");
     assert_eq!(event_frame["params"]["type"], "message.created");
-    assert_eq!(abort_frame["method"], "signal/abort");
-    assert_eq!(abort_frame["params"]["scope"], "hook");
+    assert!(sent_with(&sent, "signal/abort").is_empty());
 }
 
 #[tokio::test]
@@ -606,7 +815,7 @@ async fn ut_sdk_service_call_routes_and_returns_result() {
             "method": "promptAsync",
             "args": {"sessionID": "s-1", "prompt": "hello"},
             "ctx": {"sessionID": "s-1", "agentID": "main", "frame": "callback"},
-            "serviceSeq": "sc-1",
+            "serviceSeq": 1,
             "callId": "c-1"
         }
     })
@@ -664,7 +873,7 @@ async fn ut_sdk_abort_rejects_pending_service_call() {
                     "method": "promptAsync",
                     "args": {"sessionID": "s-1", "prompt": "hello"},
                     "ctx": {"sessionID": "s-1"},
-                    "serviceSeq": "sc-abort",
+                    "serviceSeq": 19,
                     "callId": "c-sdk-abort"
                 }
             })
@@ -672,7 +881,10 @@ async fn ut_sdk_abort_rejects_pending_service_call() {
         )
         .await;
     tokio::time::sleep(Duration::from_millis(20)).await;
-    bridge.abort(AbortScope::Sdk, "c-sdk-abort").await.unwrap();
+    bridge.abort_service(19).await.unwrap();
+    let aborts = sent_with(&transport.sent().await, wire::SIGNAL_ABORT);
+    assert_eq!(aborts.len(), 1);
+    assert_eq!(aborts[0]["params"]["requestId"], 19);
     let deadline = std::time::Instant::now() + Duration::from_secs(1);
     loop {
         let result = transport
@@ -855,7 +1067,9 @@ async fn ut_broadcast_field_truncation_notifies_each_loaded_plugin() {
 }
 
 /// 加载插件后，`plugin/unload` 的回复由 `unload_reply` 给出。
-fn unload_replying(unload_reply: fn(u64) -> Vec<String>) -> FrameHandler {
+fn unload_replying(
+    unload_reply: impl Fn(u64) -> Vec<String> + Send + Sync + 'static,
+) -> FrameHandler {
     let base = handler(Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
     Box::new(move |line: &str| {
         let frame: Value = serde_json::from_str(line).expect("test frame");
@@ -867,35 +1081,164 @@ fn unload_replying(unload_reply: fn(u64) -> Vec<String>) -> FrameHandler {
 }
 
 #[tokio::test]
-async fn ut_reply_without_result_or_error_fails_the_request() {
+async fn ut_unclassified_array_does_not_consume_request_seven() {
     let transport = MockTransport::new(unload_replying(|id| {
-        vec![json!({"jsonrpc": "2.0", "id": id}).to_string()]
+        if id != 7 {
+            return vec![json!({"jsonrpc": "2.0", "id": id, "result": {}}).to_string()];
+        }
+        vec![
+            r#"["2.0",7]"#.to_owned(),
+            json!({"jsonrpc": "2.0", "id": id, "result": {}}).to_string(),
+        ]
     }));
     let bridge = SidecarBridge::start(policy(), transport.clone())
         .await
         .unwrap();
-    bridge.load_plugin(load_request()).await.unwrap();
-    let error = bridge.unload_plugin("demo").await.unwrap_err();
+    for _ in 0..3 {
+        bridge.load_plugin(load_request()).await.unwrap();
+        bridge.unload_plugin("demo").await.unwrap();
+    }
+    let sent = transport.sent().await;
+    assert_eq!(sent_with(&sent, "plugin/unload").last().unwrap()["id"], 7);
+    assert!(sent.iter().any(|line| {
+        let frame: Value = serde_json::from_str(line).unwrap();
+        frame.get("id") == Some(&Value::Null) && frame["error"]["code"] == wire::INVALID_REQUEST
+    }));
+}
+
+#[tokio::test]
+async fn ut_unknown_oversize_is_dropped_without_reply_or_request_consumption() {
+    let fixtures: Vec<Value> = serde_json::from_str(include_str!(
+        "../../external-wire/tests/fixtures/oversized_frames.json"
+    ))
+    .unwrap();
+    let case = fixtures
+        .iter()
+        .find(|case| case.get("overflowSuffix").is_some())
+        .unwrap();
+    let frame = format!(
+        "{}{}{}{}",
+        case["line"].as_str().unwrap(),
+        case["overflowBody"].as_str().unwrap(),
+        "x".repeat(5000),
+        case["overflowSuffix"].as_str().unwrap()
+    );
+    let transport = MockTransport::new(unload_replying(move |id| {
+        let reply = json!({"jsonrpc": "2.0", "id": id, "result": {}}).to_string();
+        if id == 7 {
+            vec![format!("__raw__{frame}\n"), reply]
+        } else {
+            vec![reply]
+        }
+    }));
+    let bridge = SidecarBridge::start(policy(), transport.clone())
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        bridge.load_plugin(load_request()).await.unwrap();
+        bridge.unload_plugin("demo").await.unwrap();
+    }
+    let sent = transport.sent().await;
     assert_eq!(
-        error.json_rpc.map(|rpc| rpc.code),
-        Some(external_wire::boundary::INVALID_REQUEST)
+        sent_with(&sent, wire::PLUGIN_UNLOAD).last().unwrap()["id"],
+        7
+    );
+    assert!(
+        !sent
+            .iter()
+            .any(|line| line.contains("protocol.frame_too_large"))
     );
 }
 
 #[tokio::test]
-async fn ut_reply_with_wrong_version_or_extra_method_fails_the_request() {
-    for reply in [
-        |id: u64| vec![json!({"jsonrpc": "1.0", "id": id, "result": {}}).to_string()],
-        |id: u64| {
-            vec![json!({"jsonrpc": "2.0", "id": id, "result": {}, "error": {"code": 1, "message": "x"}}).to_string()]
-        },
+async fn ut_oversized_reply_with_exponent_id_ends_request_seven() {
+    let oversized = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":7e0,\"result\":\"{}\"}}\n",
+        "x".repeat(5000)
+    );
+    let read_bytes = oversized.len() as u64;
+    let transport = MockTransport::new(unload_replying(move |id| {
+        if id == 7 {
+            return vec![format!("__raw__{oversized}")];
+        }
+        vec![json!({"jsonrpc": "2.0", "id": id, "result": {}}).to_string()]
+    }));
+    let bridge = SidecarBridge::start(policy(), transport.clone())
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        bridge.load_plugin(load_request()).await.unwrap();
+        bridge.unload_plugin("demo").await.unwrap();
+    }
+    bridge.load_plugin(load_request()).await.unwrap();
+    let error = bridge
+        .unload_plugin("demo")
+        .await
+        .unwrap_err()
+        .json_rpc
+        .unwrap();
+    assert_eq!(error.code, wire::INVALID_REQUEST);
+    assert_eq!(error.data.code, wire::REASON_PROTOCOL_FRAME_TOO_LARGE);
+    assert_eq!(error.data.limit_bytes, Some(1024));
+    assert_eq!(error.data.read_bytes, Some(read_bytes));
+    assert_eq!(bridge.snapshot().await.inflight, 0);
+    assert_eq!(
+        transport
+            .sent()
+            .await
+            .iter()
+            .filter(|line| line.contains("protocol.frame_too_large"))
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn ut_reply_with_wrong_version_or_extra_fields_fails_the_request() {
+    for (reply, code, reason) in [
+        (
+            json!({"jsonrpc": "1.0", "result": {}}),
+            wire::INVALID_REQUEST,
+            wire::REASON_PROTOCOL_INVALID_REQUEST,
+        ),
+        (
+            json!({"jsonrpc": "2.0", "result": {}, "unexpected": true}),
+            wire::INVALID_PARAMS,
+            wire::REASON_PROTOCOL_INVALID_PARAMS,
+        ),
+        (
+            json!({"jsonrpc": "2.0", "error": {"code": 1, "message": "x", "data": {"reason": "old"}}}),
+            wire::INVALID_PARAMS,
+            wire::REASON_PROTOCOL_INVALID_PARAMS,
+        ),
+        (
+            json!({"jsonrpc": "2.0", "error": {"code": wire::STALE, "message": "x"}}),
+            wire::INVALID_PARAMS,
+            wire::REASON_PROTOCOL_INVALID_PARAMS,
+        ),
+        (
+            json!({"jsonrpc": "2.0", "result": {}, "error": {"code": wire::STALE, "message": "x", "data": {"code": wire::REASON_FRAME_STALE}}}),
+            wire::INVALID_REQUEST,
+            wire::REASON_PROTOCOL_INVALID_REQUEST,
+        ),
     ] {
-        let transport = MockTransport::new(unload_replying(reply));
+        let transport = MockTransport::new(unload_replying(move |id| {
+            let mut reply = reply.clone();
+            reply["id"] = json!(id);
+            vec![reply.to_string()]
+        }));
         let bridge = SidecarBridge::start(policy(), transport.clone())
             .await
             .unwrap();
         bridge.load_plugin(load_request()).await.unwrap();
-        assert!(bridge.unload_plugin("demo").await.is_err());
+        let error = bridge
+            .unload_plugin("demo")
+            .await
+            .unwrap_err()
+            .json_rpc
+            .unwrap();
+        assert_eq!(error.code, code);
+        assert_eq!(error.data.code, reason);
     }
 }
 
@@ -921,11 +1264,93 @@ fn service_call(call_id: &str) -> String {
             "method": "promptAsync",
             "args": {"sessionID": "s-1", "prompt": "hello"},
             "ctx": {"sessionID": "s-1"},
-            "serviceSeq": "sc-1",
+            "serviceSeq": 1,
             "callId": call_id
         }
     })
     .to_string()
+}
+
+fn sdk_abort(request_id: u64) -> String {
+    json!({"jsonrpc":"2.0", "method":"signal/abort", "params": {
+        "requestId": request_id, "callId":"不同的业务编号", "scope":"sdk"
+    }})
+    .to_string()
+}
+
+#[derive(Default)]
+struct CancellableRouter {
+    entered: Notify,
+    release: Notify,
+    stopped: Notify,
+    writes: AtomicUsize,
+}
+
+#[async_trait]
+impl SidecarServiceRouter for CancellableRouter {
+    async fn call(&self, _call: ServiceCall) -> Result<Value, ServiceErrorBody> {
+        struct NotifyOnDrop<'a>(&'a Notify);
+        impl Drop for NotifyOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+        let _notify = NotifyOnDrop(&self.stopped);
+        self.entered.notify_one();
+        self.release.notified().await;
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        Ok(Value::Null)
+    }
+}
+
+#[tokio::test]
+async fn ut_sdk_abort_in_adjacent_frames_prevents_route_start() {
+    let inner = handler(Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+    let transport = MockTransport::new(Box::new(move |line| {
+        let mut replies = inner(line);
+        if line.contains("\"method\":\"event/notify\"") {
+            replies.extend([service_call("调用"), sdk_abort(1)]);
+        }
+        replies
+    }));
+    let bridge = SidecarBridge::start(policy(), transport.clone())
+        .await
+        .unwrap();
+    let router = Arc::new(CancellableRouter::default());
+    bridge.set_service_router(router.clone()).await;
+    bridge.load_plugin(load_request()).await.unwrap();
+    bridge.notify_event(created_event()).await.unwrap();
+    let results = wait_service_results(&transport, 1).await;
+    assert_eq!(results[0]["error"]["code"], "frame.stale");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), router.entered.notified())
+            .await
+            .is_err()
+    );
+    assert_eq!(router.writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn ut_sdk_abort_drops_executing_route_before_write() {
+    let transport = MockTransport::new(handler(Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0))));
+    let bridge = SidecarBridge::start(policy(), transport.clone())
+        .await
+        .unwrap();
+    let router = Arc::new(CancellableRouter::default());
+    bridge.set_service_router(router.clone()).await;
+    bridge.load_plugin(load_request()).await.unwrap();
+    transport.queue(service_call("调用")).await;
+    tokio::time::timeout(Duration::from_secs(1), router.entered.notified())
+        .await
+        .unwrap();
+    transport.queue(sdk_abort(1)).await;
+    let results = wait_service_results(&transport, 1).await;
+    assert_eq!(results[0]["error"]["code"], "frame.stale");
+    tokio::time::timeout(Duration::from_secs(1), router.stopped.notified())
+        .await
+        .unwrap();
+    router.release.notify_one();
+    assert_eq!(router.writes.load(Ordering::SeqCst), 0);
 }
 
 fn service_results(sent: &[String]) -> Vec<Value> {
@@ -934,6 +1359,389 @@ fn service_results(sent: &[String]) -> Vec<Value> {
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .map(|frame| frame["params"].clone())
         .collect()
+}
+
+fn capability(reason: &str, plugin_id: Option<&str>, count: u64) -> String {
+    let mut params = json!({"reason": reason, "count": count});
+    if let Some(plugin_id) = plugin_id {
+        params["pluginId"] = json!(plugin_id);
+    }
+    json!({"jsonrpc":"2.0", "method":"report/capability", "params": params}).to_string()
+}
+
+fn worker_rebuilt(plugin_id: Option<&str>, loaded: &[&str], failed: &[&str]) -> String {
+    let mut params = json!({"loadedPluginIds": loaded, "failedPluginIds": failed});
+    if let Some(plugin_id) = plugin_id {
+        params["pluginId"] = json!(plugin_id);
+    }
+    json!({"jsonrpc":"2.0", "method":"worker/rebuilt", "params": params}).to_string()
+}
+
+#[tokio::test]
+async fn ut_ordinary_rebuild_replays_buffer_and_only_security_rebuild_trips_gate() {
+    let inner = handler(Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+    let replay_ack = acking(Box::new(|_| Vec::new()));
+    let transport = MockTransport::new(Box::new(move |line| {
+        if line.contains("\"replayed\":true") {
+            replay_ack(line)
+        } else {
+            inner(line)
+                .into_iter()
+                .map(|reply| {
+                    let mut frame: Value = serde_json::from_str(&reply).unwrap();
+                    if frame["method"] == wire::MANIFEST_REPORT
+                        && frame["params"]["pluginId"] == "other"
+                    {
+                        frame["params"]["hooks"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!({
+                                "event": PERMISSION_EVENT, "phase": "decide",
+                                "hook": "permission.ask", "mode": "decide"
+                            }));
+                    }
+                    frame.to_string()
+                })
+                .collect()
+        }
+    }));
+    let mut config = policy();
+    config.crash_limit = 1;
+    config.security_plugin_ids.insert("security".to_owned());
+    let bridge = SidecarBridge::start(config, transport.clone())
+        .await
+        .unwrap();
+    bridge.load_plugin(load_request()).await.unwrap();
+    let mut second = load_request();
+    second.plugin_id = "other".to_owned();
+    bridge.load_plugin(second).await.unwrap();
+    assert!(
+        bridge
+            .declared_hook_listeners("chat/message", HookPhase::Before)
+            .contains(&"other".to_owned())
+    );
+    for _ in 0..300 {
+        bridge.notify_event(created_event()).await.unwrap();
+    }
+    transport
+        .queue(worker_rebuilt(Some("demo"), &["demo"], &["other"]))
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while sent_with(&transport.sent().await, wire::EVENT_REPLAY_COMPLETE).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(bridge.snapshot().await.plugins, ["demo"]);
+    assert_eq!(
+        bridge.declared_hook_listeners(PERMISSION_EVENT, HookPhase::Decide),
+        ["other"]
+    );
+    assert_eq!(
+        bridge.declared_hook_listeners("chat/message", HookPhase::Before),
+        ["demo"]
+    );
+    assert!(
+        !bridge
+            .tools()
+            .await
+            .iter()
+            .any(|tool| tool.plugin_id == "other")
+    );
+    assert!(
+        bridge
+            .capability_reports()
+            .await
+            .iter()
+            .any(|report| report.plugin_id.as_deref() == Some("other")
+                && report.reason == "plugin.failed")
+    );
+    assert!(bridge.event_cursor("demo").await.unwrap().ends_with(".300"));
+    assert_eq!(bridge.snapshot().await.state, SidecarState::Ready);
+    assert_eq!(transport.starts.load(Ordering::SeqCst), 1);
+    transport
+        .queue(worker_rebuilt(Some("security"), &["demo"], &[]))
+        .await;
+    wait_for_state(&bridge, SidecarState::Degraded).await;
+    assert_eq!(
+        bridge.ensure_ready().await.unwrap_err().detail.as_deref(),
+        Some(wire::CAPABILITY_REASON_UNIT_CRASH_LOOP)
+    );
+}
+
+#[tokio::test]
+async fn ut_security_disable_and_terminal_host_report_keep_unit_degraded() {
+    for reason in [
+        wire::CAPABILITY_REASON_PLUGIN_DISABLED,
+        wire::CAPABILITY_REASON_UNIT_CRASH_LOOP,
+    ] {
+        let transport =
+            MockTransport::new(handler(Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0))));
+        let mut config = policy();
+        config.security_plugin_ids.insert("demo".to_owned());
+        let bridge = SidecarBridge::start(config, transport.clone())
+            .await
+            .unwrap();
+        bridge.load_plugin(load_request()).await.unwrap();
+        let init = sent_with(&transport.sent().await, wire::UNIT_INITIALIZE);
+        assert_eq!(init[0]["params"]["securityPluginIds"], json!(["demo"]));
+        transport
+            .queue(capability(
+                reason,
+                (reason == wire::CAPABILITY_REASON_PLUGIN_DISABLED).then_some("demo"),
+                1,
+            ))
+            .await;
+        wait_for_state(&bridge, SidecarState::Degraded).await;
+        assert!(
+            bridge
+                .hook_listeners("chat/message", HookPhase::Before)
+                .contains(&"demo".to_owned())
+        );
+        assert!(bridge.invoke(hook_request()).await.is_err());
+        assert_eq!(transport.starts.load(Ordering::SeqCst), 1);
+    }
+}
+
+async fn pending_hook_id(transport: &MockTransport) -> u64 {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(frame) = sent_with(&transport.sent().await, wire::HOOK_INVOKE).last() {
+                return frame["id"].as_u64().unwrap();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn wait_service_results(transport: &MockTransport, count: usize) -> Vec<Value> {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let results = service_results(&transport.sent().await);
+            if results.len() >= count {
+                return results;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn ut_callback_service_requires_an_inflight_hook_across_completion_and_restart() {
+    let ready = Arc::new(Notify::new());
+    let transport = MockTransport::new(wait_for_abort_handler(ready, Arc::new(Notify::new())));
+    let mut config = policy();
+    config.request_timeout = Duration::from_secs(1);
+    let bridge = SidecarBridge::start(config, transport.clone())
+        .await
+        .unwrap();
+    bridge.load_plugin(load_request()).await.unwrap();
+    bridge
+        .set_service_router(Arc::new(BlockingRouter(Arc::new(Notify::new()))))
+        .await;
+
+    let mut request = hook_request();
+    request.budget_ms = 1000;
+    let pending_bridge = bridge.clone();
+    let pending = tokio::spawn(async move { pending_bridge.invoke(request).await });
+    let id = pending_hook_id(&transport).await;
+    let mut service: Value = serde_json::from_str(&service_call("c-live")).unwrap();
+    service["params"]["ctx"]["invoke"] = json!(id.to_string());
+    transport.queue(service.to_string()).await;
+    assert_eq!(wait_service_results(&transport, 1).await[0]["ok"], true);
+
+    transport
+        .queue(json!({"jsonrpc":"2.0", "id": id, "result":{"plugins":[]}}).to_string())
+        .await;
+    assert!(pending.await.unwrap().is_ok());
+    transport.queue(service.to_string()).await;
+    assert_eq!(
+        wait_service_results(&transport, 2).await[1]["error"]["code"],
+        wire::REASON_FRAME_STALE
+    );
+
+    bridge.restart(RestartReason::Manual).await.unwrap();
+    transport.queue(service.to_string()).await;
+    assert_eq!(
+        wait_service_results(&transport, 3).await[2]["error"]["code"],
+        wire::REASON_FRAME_STALE
+    );
+    transport.queue(service_call("c-background")).await;
+    assert_eq!(wait_service_results(&transport, 4).await[3]["ok"], true);
+    transport
+        .queue(capability(
+            wire::CAPABILITY_REASON_FRAME_STALE,
+            Some("demo"),
+            4,
+        ))
+        .await;
+    transport.queue(service_call("c-barrier")).await;
+    wait_service_results(&transport, 5).await;
+    let reports = bridge.capability_reports().await;
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].plugin_id.as_deref(), Some("demo"));
+    assert_eq!(reports[0].count, Some(6));
+}
+
+#[tokio::test]
+async fn ut_cancelled_retries_send_distinct_request_ids_and_reject_late_services() {
+    let transport = MockTransport::new(wait_for_abort_handler(
+        Arc::new(Notify::new()),
+        Arc::new(Notify::new()),
+    ));
+    let bridge = SidecarBridge::start(policy(), transport.clone())
+        .await
+        .unwrap();
+    bridge.load_plugin(load_request()).await.unwrap();
+    bridge
+        .set_service_router(Arc::new(BlockingRouter(Arc::new(Notify::new()))))
+        .await;
+    for count in 1..=2 {
+        let mut request = hook_request();
+        request.budget_ms = 1000;
+        let pending_bridge = bridge.clone();
+        let pending = tokio::spawn(async move { pending_bridge.invoke(request).await });
+        let id = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let sent = sent_with(&transport.sent().await, wire::HOOK_INVOKE);
+                if sent.len() == count {
+                    return sent[count - 1]["id"].as_u64().unwrap();
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        bridge.abort(AbortScope::Hook, "c-1").await.unwrap();
+        assert_eq!(
+            pending.await.unwrap().unwrap_err().registered_reason(),
+            Some(wire::REASON_FRAME_STALE)
+        );
+        let mut service: Value = serde_json::from_str(&service_call("c-late")).unwrap();
+        service["params"]["ctx"]["invoke"] = json!(id.to_string());
+        transport.queue(service.to_string()).await;
+        assert_eq!(
+            wait_service_results(&transport, count).await[count - 1]["error"]["code"],
+            wire::REASON_FRAME_STALE
+        );
+        let aborts = sent_with(&transport.sent().await, wire::SIGNAL_ABORT);
+        assert_eq!(aborts.len(), count);
+        assert_eq!(aborts[count - 1]["params"]["requestId"], id);
+    }
+    let aborts = sent_with(&transport.sent().await, wire::SIGNAL_ABORT);
+    assert_ne!(
+        aborts[0]["params"]["requestId"],
+        aborts[1]["params"]["requestId"]
+    );
+}
+
+#[tokio::test]
+async fn ut_exit_and_worker_rebuild_share_a_gate_across_successful_cold_starts() {
+    let transport = MockTransport::new(handler(Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0))));
+    let mut config = policy();
+    config.crash_limit = 3;
+    config.security_plugin_ids.insert("demo".to_owned());
+    config.restart_backoff = Duration::from_millis(60);
+    let bridge = SidecarBridge::start(config, transport.clone())
+        .await
+        .unwrap();
+    transport.close_incoming().await;
+    wait_for_state(&bridge, SidecarState::Stopped).await;
+    let started = tokio::time::Instant::now();
+    bridge.ensure_ready().await.unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(35));
+    transport
+        .queue(worker_rebuilt(Some("demo"), &[], &[]))
+        .await;
+    transport.close_incoming().await;
+    wait_for_state(&bridge, SidecarState::Degraded).await;
+    assert_eq!(
+        bridge.ensure_ready().await.unwrap_err().detail.as_deref(),
+        Some(wire::CAPABILITY_REASON_UNIT_CRASH_LOOP)
+    );
+    assert!(bridge.restart(RestartReason::ProcessExit).await.is_err());
+    assert_eq!(transport.starts.load(Ordering::SeqCst), 2);
+    assert!(
+        bridge
+            .capability_reports()
+            .await
+            .iter()
+            .any(
+                |report| report.reason == wire::CAPABILITY_REASON_UNIT_CRASH_LOOP
+                    && report.count == Some(3)
+            )
+    );
+}
+
+#[tokio::test]
+async fn ut_crash_window_expires_and_worker_rebuild_can_open_the_gate() {
+    let transport = MockTransport::new(handler(Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0))));
+    let mut config = policy();
+    config.crash_limit = 2;
+    config.crash_window = Duration::from_millis(120);
+    let bridge = SidecarBridge::start(config, transport.clone())
+        .await
+        .unwrap();
+    transport.close_incoming().await;
+    wait_for_state(&bridge, SidecarState::Stopped).await;
+    tokio::time::sleep(Duration::from_millis(125)).await;
+    bridge.ensure_ready().await.unwrap();
+    transport.queue(worker_rebuilt(None, &[], &[])).await;
+    transport.queue(worker_rebuilt(None, &[], &[])).await;
+    wait_for_state(&bridge, SidecarState::Degraded).await;
+    assert_eq!(transport.starts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn ut_disabled_plugin_is_omitted_from_hook_event_and_reload() {
+    let transport = MockTransport::new(handler(Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0))));
+    let bridge = SidecarBridge::start(policy(), transport.clone())
+        .await
+        .unwrap();
+    bridge.load_plugin(load_request()).await.unwrap();
+    transport
+        .queue(capability(
+            wire::CAPABILITY_REASON_PLUGIN_DISABLED,
+            Some("demo"),
+            1,
+        ))
+        .await;
+    transport.queue(service_call("c-barrier")).await;
+    wait_service_results(&transport, 1).await;
+    assert!(bridge.snapshot().await.plugins.is_empty());
+    let mut request = hook_request();
+    let error = bridge.invoke(request.clone()).await.unwrap_err();
+    assert_eq!(
+        error.detail.as_deref(),
+        Some(wire::CAPABILITY_REASON_PLUGIN_DISABLED)
+    );
+    request.batch.push("healthy".to_owned());
+    bridge.invoke(request).await.unwrap();
+    let mut event = created_event();
+    event.plugin_ids = Some(vec!["demo".to_owned(), "healthy".to_owned()]);
+    bridge.notify_event(event).await.unwrap();
+    let mut event = created_event();
+    event.plugin_ids = Some(vec!["demo".to_owned()]);
+    bridge.notify_event(event).await.unwrap();
+    bridge.restart(RestartReason::Manual).await.unwrap();
+    let sent = transport.sent().await;
+    assert_eq!(
+        sent_with(&sent, wire::HOOK_INVOKE)[0]["params"]["batch"],
+        json!(["healthy"])
+    );
+    let events = sent_with(&sent, wire::EVENT_NOTIFY);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["params"]["pluginIds"], json!(["healthy"]));
+    assert_eq!(
+        bridge.snapshot().await.last_event_id.as_deref(),
+        Some(events[0]["params"]["id"].as_str().unwrap())
+    );
+    assert_eq!(sent_with(&sent, wire::PLUGIN_LOAD).len(), 1);
 }
 
 #[tokio::test]
@@ -973,20 +1781,31 @@ async fn ut_sdk_calls_of_a_replaced_unit_do_not_reach_the_new_one() {
     bridge.shutdown().await.unwrap();
 }
 
-/// 解不开的帧丢弃，后面的回复照常配对；超限帧在分帧器里处理，见 external-wire 的 boundary 测试。
+/// 非 JSON 帧产生无法配对的解析错误，后面的回复照常配对。
 #[tokio::test]
-async fn ut_undecodable_frame_is_discarded_and_next_frame_runs() {
-    let mut policy = policy();
-    policy.max_frame_bytes = 16 * 1024 * 1024;
-    let oversized = "x".repeat(16 * 1024 * 1024 + 1);
+async fn ut_non_json_frame_returns_parse_error_with_null_id() {
     let transport = MockTransport::new(handler(Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0))));
-    let bridge = SidecarBridge::start(policy, transport.clone())
+    let bridge = SidecarBridge::start(policy(), transport.clone())
         .await
         .unwrap();
     bridge.load_plugin(load_request()).await.unwrap();
-    transport.queue(format!("{}\n", oversized)).await;
+    transport.queue("{非法 JSON").await;
     let response = bridge.invoke(hook_request()).await.unwrap();
     assert_eq!(response.plugins.len(), 1);
+    let replies: Vec<Value> = transport
+        .sent()
+        .await
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|frame: &Value| frame.get("error").is_some())
+        .collect();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].get("id"), Some(&Value::Null));
+    assert_eq!(replies[0]["error"]["code"], wire::PARSE_ERROR);
+    assert_eq!(
+        replies[0]["error"]["data"]["code"],
+        wire::REASON_PROTOCOL_PARSE
+    );
     bridge.shutdown().await.unwrap();
 }
 
@@ -1081,7 +1900,7 @@ async fn profile_filter_covers_hooks_events_tools_sdk_and_revoked_replay() {
                     "pluginId":"demo","service":"sdk","method":"promptAsync",
                     "args":{"sessionID":"s-2","prompt":"not authorized"},
                     "ctx":{"sessionID":"s-1","agentID":"main","frame":"callback"},
-                    "serviceSeq":"sc-mismatch","callId":"c-mismatch"
+                    "serviceSeq":1,"callId":"c-mismatch"
                 }
             })
             .to_string(),
@@ -1225,7 +2044,7 @@ async fn ut_handshake_rejects_a_unit_without_required_methods() {
                         .into_iter()
                         .filter(|method| *method != "tool/execute")
                         .collect();
-                    vec![initialize_with(id, json!(methods), "0.2")]
+                    vec![initialize_with(id, json!(methods), wire::PROTOCOL_VERSION)]
                 }
                 _ => Vec::new(),
             }
@@ -1258,15 +2077,15 @@ async fn ut_handshake_rejects_a_unit_without_required_methods() {
     );
 }
 
-/// 选了别的版本的单元带着本版本不认识的字段：按版本不符处理，不当成解码失败。
+/// 选了旧版本的单元带着本版本不认识的字段时按版本不符处理。
 #[tokio::test]
 async fn ut_handshake_reads_the_version_before_decoding_strictly() {
-    let newer = Box::new(|line: &str| {
+    let older = Box::new(|line: &str| {
         let frame: Value = serde_json::from_str(line).unwrap();
         match (frame["method"].as_str(), frame["id"].as_u64()) {
             (Some("unit/initialize"), Some(id)) => {
                 let mut reply: Value =
-                    serde_json::from_str(&initialize_with(id, json!(all_methods()), "0.3"))
+                    serde_json::from_str(&initialize_with(id, json!(all_methods()), "0.2"))
                         .unwrap();
                 reply["result"]["futureField"] = json!(true);
                 vec![reply.to_string()]
@@ -1274,12 +2093,418 @@ async fn ut_handshake_reads_the_version_before_decoding_strictly() {
             _ => Vec::new(),
         }
     });
-    let error = SidecarBridge::start(policy(), MockTransport::new(newer))
+    let error = SidecarBridge::start(policy(), MockTransport::new(older))
         .await
         .err()
         .expect("handshake must fail");
     assert_eq!(error.kind, SidecarErrorKind::ProtocolMismatch);
-    assert!(error.detail.as_deref().unwrap().contains("0.3"));
+    assert!(error.detail.as_deref().unwrap().contains("0.2"));
+}
+
+#[tokio::test]
+async fn ut_handshake_error_replies_degrade_without_restarting() {
+    for (code, reason, kind) in [
+        (
+            wire::PROTOCOL_MISMATCH,
+            wire::REASON_UNIT_PROTOCOL_MISMATCH,
+            SidecarErrorKind::ProtocolMismatch,
+        ),
+        (
+            wire::METHOD_MISSING,
+            wire::REASON_UNIT_METHOD_MISSING,
+            SidecarErrorKind::MethodMissing,
+        ),
+    ] {
+        let transport = MockTransport::new(Box::new(move |line| {
+            let frame: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(frame["params"]["protocolVersions"], json!(["1.0"]));
+            vec![json!({"jsonrpc": "2.0", "id": frame["id"], "error": {
+                "code": code, "message": "握手拒绝", "data": {"code": reason, "details": ["示例"]}
+            }}).to_string()]
+        }));
+        let bridge = SidecarBridge::new(policy(), transport.clone());
+        bridge.register_plugin(load_request()).await.unwrap();
+        let error = bridge.ensure_ready().await.unwrap_err();
+        assert_eq!(error.kind, kind);
+        let rpc = error.json_rpc.unwrap();
+        assert_eq!(rpc.code, code);
+        let data = rpc.data;
+        assert_eq!(data.code, reason);
+        assert_eq!(data.extra["details"], json!(["示例"]));
+        assert_eq!(bridge.snapshot().await.state, SidecarState::Degraded);
+        assert!(bridge.ensure_ready().await.is_err());
+        assert!(sent_with(&transport.sent().await, "plugin/load").is_empty());
+        assert_eq!(transport.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(transport.reaped.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn ut_unsupported_codeagent_adapter_prevents_plugin_load() {
+    for status in ["unsupported", "future-status"] {
+        let transport = MockTransport::new(Box::new(move |line| {
+            let frame: Value = serde_json::from_str(line).unwrap();
+            let mut response: Value =
+                serde_json::from_str(&initialize_response(frame["id"].as_u64().unwrap())).unwrap();
+            response["result"]["adapters"] = json!([
+                {"ecosystem": "codeagent", "status": status},
+                {"ecosystem": "other", "status": "ok"}
+            ]);
+            vec![response.to_string()]
+        }));
+        let bridge = SidecarBridge::new(policy(), transport.clone());
+        bridge.register_plugin(load_request()).await.unwrap();
+        let error = bridge.ensure_ready().await.unwrap_err();
+        assert_eq!(error.kind, SidecarErrorKind::AdapterUnsupported, "{status}");
+        assert!(error.detail.unwrap().contains("codeagent"));
+        assert_eq!(bridge.snapshot().await.state, SidecarState::Degraded);
+        assert!(sent_with(&transport.sent().await, "plugin/load").is_empty());
+        assert_eq!(transport.reaped.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn ut_empty_hook_batch_has_no_loaded_plugins() {
+    let transport = MockTransport::new(Box::new(|_| Vec::new()));
+    let bridge = SidecarBridge::new(policy(), transport.clone());
+    let mut request = hook_request();
+    request.batch.clear();
+    let error = bridge.invoke(request).await.unwrap_err();
+    assert_eq!(error.kind, SidecarErrorKind::WorkerGone);
+    assert_eq!(error.detail.as_deref(), Some("no loaded plugins"));
+    assert_eq!(transport.starts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn ut_cold_start_continues_after_one_plugin_load_times_out() {
+    let base = handler(Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+    let transport = MockTransport::new(Box::new(move |line| {
+        let frame: Value = serde_json::from_str(line).unwrap();
+        if frame["method"] == wire::PLUGIN_LOAD && frame["params"]["pluginId"] == "slow" {
+            return Vec::new();
+        }
+        base(line)
+    }));
+    let mut policy = policy();
+    policy.idle_exit = None;
+    let bridge = SidecarBridge::new(policy, transport);
+    bridge
+        .register_plugin(PluginLoadRequest {
+            plugin_id: "slow".to_owned(),
+            ..load_request()
+        })
+        .await
+        .unwrap();
+    bridge.register_plugin(load_request()).await.unwrap();
+
+    let failures = bridge.ensure_ready().await.unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].0, "slow");
+    assert_eq!(failures[0].1.kind, SidecarErrorKind::RequestTimeout);
+    let snapshot = bridge.snapshot().await;
+    assert_eq!(snapshot.state, SidecarState::Ready);
+    assert_eq!(snapshot.plugins, ["demo"]);
+    assert!(bridge.capability_reports().await.iter().any(|report| {
+        report.reason == wire::REASON_PLUGIN_FAILED && report.plugin_id.as_deref() == Some("slow")
+    }));
+    bridge.shutdown().await.unwrap();
+}
+
+struct LoadWarning {
+    target: &'static str,
+    fields: BTreeMap<&'static str, String>,
+}
+
+struct CaptureLoadWarnings(Arc<Mutex<Vec<LoadWarning>>>);
+
+impl tracing::Subscriber for CaptureLoadWarnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.is_event() && *metadata.level() == tracing::Level::WARN
+    }
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = BTreeMap::new();
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                fields.insert(field.name(), format!("{value:?}"));
+            },
+        );
+        if fields
+            .get("message")
+            .is_some_and(|message| message.contains("CodeAgent extension load failed"))
+        {
+            self.0.lock().unwrap().push(LoadWarning {
+                target: event.metadata().target(),
+                fields,
+            });
+        }
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        unreachable!()
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn ut_cold_start_reports_plugin_load_rpc_error() {
+    const REMOTE_DETAIL: &str = "private load failure detail";
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    let _capture = tracing::subscriber::set_default(CaptureLoadWarnings(warnings.clone()));
+    let base = handler(Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+    let transport = MockTransport::new(Box::new(move |line| {
+        let frame: Value = serde_json::from_str(line).unwrap();
+        if frame["method"] == wire::PLUGIN_LOAD && frame["params"]["pluginId"] == "broken" {
+            return vec![
+                json!({"jsonrpc": "2.0", "id": frame["id"], "error": {
+                    "code": wire::PLUGIN_FAILED, "message": REMOTE_DETAIL,
+                    "data": {"code": wire::REASON_PLUGIN_FAILED}
+                }})
+                .to_string(),
+            ];
+        }
+        base(line)
+    }));
+    let mut config = policy();
+    config.security_plugin_ids.insert("broken".to_owned());
+    let bridge = SidecarBridge::new(config, transport);
+    bridge
+        .register_plugin(PluginLoadRequest {
+            plugin_id: "broken".to_owned(),
+            ..load_request()
+        })
+        .await
+        .unwrap();
+    bridge.register_plugin(load_request()).await.unwrap();
+
+    let failures = bridge.ensure_ready().await.unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].0, "broken");
+    assert_eq!(failures[0].1.kind, SidecarErrorKind::Internal);
+    assert_eq!(failures[0].1.detail.as_deref(), Some(REMOTE_DETAIL));
+    assert_eq!(bridge.snapshot().await.plugins, ["demo"]);
+    let reports = bridge.capability_reports().await;
+    for reason in [wire::REASON_PLUGIN_FAILED, "plugin.security_unavailable"] {
+        assert!(reports.iter().any(|report| {
+            report.reason == reason
+                && report.plugin_id.as_deref() == Some("broken")
+                && report.detail.is_none()
+                && report.count == Some(1)
+        }));
+    }
+    {
+        let warnings = warnings.lock().unwrap();
+        assert_eq!(warnings.len(), 1);
+        let warning = &warnings[0];
+        assert_eq!(warning.target, "codeagent_extension_sidecar");
+        assert_eq!(
+            warning.fields.keys().copied().collect::<Vec<_>>(),
+            [
+                "error.type",
+                "message",
+                "plugin.id",
+                "rpc.error_code",
+                "rpc.reason_code"
+            ]
+        );
+        assert_eq!(warning.fields["error.type"], "Internal");
+        assert_eq!(warning.fields["plugin.id"], "\"broken\"");
+        assert_eq!(
+            warning.fields["rpc.error_code"],
+            wire::PLUGIN_FAILED.to_string()
+        );
+        assert_eq!(warning.fields["rpc.reason_code"], "\"plugin.failed\"");
+        assert!(
+            warning
+                .fields
+                .values()
+                .all(|value| !value.contains(REMOTE_DETAIL))
+        );
+    }
+    bridge.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ut_restart_continues_after_one_plugin_load_times_out() {
+    let base = handler(Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+    let slow_loads = AtomicUsize::new(0);
+    let transport = MockTransport::new(Box::new(move |line| {
+        let frame: Value = serde_json::from_str(line).unwrap();
+        if frame["method"] == wire::PLUGIN_LOAD
+            && frame["params"]["pluginId"] == "slow"
+            && slow_loads.fetch_add(1, Ordering::SeqCst) > 0
+        {
+            return Vec::new();
+        }
+        base(line)
+    }));
+    let bridge = SidecarBridge::start(policy(), transport.clone())
+        .await
+        .unwrap();
+    bridge
+        .load_plugin(PluginLoadRequest {
+            plugin_id: "slow".to_owned(),
+            ..load_request()
+        })
+        .await
+        .unwrap();
+    bridge.load_plugin(load_request()).await.unwrap();
+
+    bridge.restart(RestartReason::Manual).await.unwrap();
+    assert_eq!(transport.starts.load(Ordering::SeqCst), 2);
+    let snapshot = bridge.snapshot().await;
+    assert_eq!(snapshot.state, SidecarState::Ready);
+    assert_eq!(snapshot.plugins, ["demo"]);
+    assert!(bridge.capability_reports().await.iter().any(|report| {
+        report.reason == wire::REASON_PLUGIN_FAILED && report.plugin_id.as_deref() == Some("slow")
+    }));
+    let response = bridge.invoke(hook_request()).await.unwrap();
+    assert_eq!(
+        response.plugins[0].outcome,
+        codeagent_compatibility_plugin_host_manager::OutcomeKind::Ok
+    );
+    bridge.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ut_cancelling_cold_start_waiter_leaves_lifecycle_owned_by_manager() {
+    for method in ["unit/initialize", "plugin/load"] {
+        for complete in [true, false] {
+            let entered = Arc::new(Notify::new());
+            let replies = Arc::new(Mutex::new(Vec::new()));
+            let base = handler(Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+            let transport = MockTransport::new(Box::new({
+                let entered = entered.clone();
+                let replies = replies.clone();
+                move |line| {
+                    let frame: Value = serde_json::from_str(line).unwrap();
+                    let response = base(line);
+                    if frame["method"] == method {
+                        *replies.lock().unwrap() = response;
+                        entered.notify_one();
+                        Vec::new()
+                    } else {
+                        response
+                    }
+                }
+            }));
+            let mut policy = policy();
+            policy.idle_exit = None;
+            policy.init_timeout = Duration::from_millis(200);
+            policy.request_timeout = Duration::from_millis(200);
+            let bridge = SidecarBridge::new(policy, transport.clone());
+            bridge.register_plugin(load_request()).await.unwrap();
+            let caller = tokio::spawn({
+                let bridge = bridge.clone();
+                async move { bridge.ensure_ready().await }
+            });
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .unwrap();
+            assert_eq!(bridge.snapshot().await.state, SidecarState::Starting);
+            caller.abort();
+            assert!(caller.await.unwrap_err().is_cancelled());
+            if complete {
+                let replies = std::mem::take(&mut *replies.lock().unwrap());
+                for reply in replies {
+                    transport.queue(reply).await;
+                }
+            }
+            if complete || method == "plugin/load" {
+                wait_for_state(&bridge, SidecarState::Ready).await;
+                let expected: &[&str] = if complete { &["demo"] } else { &[] };
+                assert_eq!(bridge.snapshot().await.plugins, expected);
+                bridge.clone().shutdown().await.unwrap();
+            } else {
+                wait_for_state(&bridge, SidecarState::Stopped).await;
+            }
+            assert_eq!(bridge.snapshot().await.inflight, 0);
+            assert_eq!(transport.starts.load(Ordering::SeqCst), 1);
+            assert_eq!(transport.reaped.load(Ordering::SeqCst), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn ut_replacement_joins_the_reader_paused_between_frames() {
+    let transport = MockTransport::new(handler(Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0))));
+    let barrier = Arc::new(ReadBarrier::default());
+    *transport.read_barrier.lock().unwrap() = Some(barrier.clone());
+    *transport.require_retired.lock().unwrap() = Some(barrier.clone());
+    let bridge = SidecarBridge::start(policy(), transport.clone())
+        .await
+        .unwrap();
+    bridge.set_service_router(Arc::new(StaticRouter)).await;
+    bridge.load_plugin(load_request()).await.unwrap();
+    transport.queue("__pause__").await;
+    tokio::time::timeout(Duration::from_secs(2), barrier.entered.notified())
+        .await
+        .unwrap();
+    bridge.restart(RestartReason::Manual).await.unwrap();
+    assert_eq!(transport.starts.load(Ordering::SeqCst), 2);
+    transport.queue(service_call("c-new")).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while service_results(&transport.sent().await).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(service_results(&transport.sent().await)[0]["ok"], true);
+    bridge.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ut_write_deadline_reaps_a_peer_that_has_stopped_reading() {
+    let node = std::env::var("CODEAGENT_SIDECAR_NODE").unwrap_or_else(|_| "node".to_owned());
+    let entry =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nonreading-unit.mjs");
+    let entry = entry.to_str().unwrap();
+    let pid_file = tempfile::tempdir().unwrap();
+    let pid_file_path = pid_file.path().join("pid");
+    let transport = UnitProcessTransport::new(&node, entry)
+        .with_env("TEST_UNIT_METHODS", &json!(all_methods()).to_string())
+        .with_env("TEST_UNIT_PID_FILE", pid_file_path.to_str().unwrap());
+    let mut policy = SidecarPolicy::new(&node, entry, "workspace");
+    policy.shutdown_timeout = Duration::from_millis(150);
+    policy.idle_exit = None;
+    let bridge = SidecarBridge::start(policy, Arc::new(transport))
+        .await
+        .unwrap();
+    let mut request = hook_request();
+    request.budget_ms = 500;
+    request
+        .data
+        .insert("large".to_owned(), json!("x".repeat(8 * 1024 * 1024)));
+    let error = tokio::time::timeout(Duration::from_secs(3), bridge.invoke(request))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind, SidecarErrorKind::RequestTimeout);
+    assert_eq!(error.detail.as_deref(), Some("channel write timed out"));
+    wait_for_state(&bridge, SidecarState::Stopped).await;
+    assert_eq!(bridge.snapshot().await.inflight, 0);
+    #[cfg(unix)]
+    {
+        let pid = std::fs::read_to_string(pid_file_path)
+            .unwrap()
+            .parse::<libc::pid_t>()
+            .unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+    bridge.ensure_ready().await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(3), bridge.shutdown())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind, SidecarErrorKind::RequestTimeout);
 }
 
 /// 调用方取消在途调用（丢弃 future）后，计数与登记都归还，单元照常空闲退出。
@@ -1392,6 +2617,98 @@ async fn ut_replay_is_windowed_by_acknowledgements() {
     }
 }
 
+#[tokio::test]
+async fn ut_offline_overflow_replays_per_plugin_gaps_before_events() {
+    let inner = handler(Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+    let transport = MockTransport::new(acking(inner));
+    let bridge = SidecarBridge::new(policy(), transport.clone());
+    for plugin_id in ["demo", "first-only", "retained-only"] {
+        let mut request = load_request();
+        request.plugin_id = plugin_id.to_owned();
+        bridge.register_plugin(request).await.unwrap();
+    }
+    for targets in [&["demo"][..], &["first-only"], &["demo"]] {
+        let mut event = created_event();
+        event.plugin_ids = Some(targets.iter().map(|target| (*target).to_owned()).collect());
+        bridge.notify_event(event).await.unwrap();
+    }
+    for _ in 0..4096 {
+        bridge.notify_event(created_event()).await.unwrap();
+    }
+    assert!(transport.sent().await.is_empty());
+    bridge.ensure_ready().await.unwrap();
+    let sent = transport.sent().await;
+    let replayed = sent_with(&sent, "event/notify");
+    assert_eq!(replayed.len(), 4096);
+    let first_replay = replayed[0]["params"]["id"].as_str().unwrap();
+    let (epoch, first_sequence) = first_replay.split_once('.').unwrap();
+    assert_eq!(first_sequence, "4");
+    let gaps = sent_with(&sent, "event/truncated");
+    assert_eq!(gaps.len(), 2);
+    for (plugin_id, sequence, through, count) in [("demo", 1, 3, 2), ("first-only", 2, 2, 1)] {
+        let gap = gaps
+            .iter()
+            .find(|frame| frame["params"]["pluginId"] == plugin_id)
+            .unwrap();
+        assert_eq!(gap["params"]["cursor"], format!("{epoch}.{sequence}"));
+        assert_eq!(gap["params"]["through"], format!("{epoch}.{through}"));
+        assert_eq!(gap["params"]["droppedCount"], count);
+        assert_eq!(gap["params"]["reason"], "queue.overflow");
+    }
+    let first_event = sent
+        .iter()
+        .position(|line| line.contains("\"event/notify\""))
+        .unwrap();
+    assert_eq!(sent_with(&sent[..first_event], "event/truncated").len(), 2);
+    bridge.restart(RestartReason::Manual).await.unwrap();
+    assert_eq!(
+        sent_with(&transport.sent().await, "event/truncated").len(),
+        2
+    );
+    bridge.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ut_scoped_overflow_does_not_replay_gaps_for_revoked_sessions() {
+    let secondary_allowed = Arc::new(AtomicBool::new(true));
+    let scope = secondary_allowed.clone();
+    let transport = MockTransport::new(acking(handler(
+        Arc::new(Mutex::new(0)),
+        Arc::new(Mutex::new(0)),
+    )));
+    let bridge = SidecarBridge::new_scoped(
+        policy(),
+        transport.clone(),
+        Some(Arc::new(move |plugin, session| {
+            plugin == "demo"
+                && (session == "s-1" || (session == "s-2" && scope.load(Ordering::Acquire)))
+        })),
+    );
+    let mut request = load_request();
+    request.grants[0].session_ids.push("s-2".to_owned());
+    bridge.register_plugin(request).await.unwrap();
+    for session in ["s-1", "s-2", "s-1"] {
+        let mut event = created_event();
+        event.payload = Some(object(json!({"sessionID": session})));
+        bridge.notify_event(event).await.unwrap();
+    }
+    for _ in 0..4096 {
+        bridge.notify_event(created_event()).await.unwrap();
+    }
+    secondary_allowed.store(false, Ordering::Release);
+    bridge.ensure_ready().await.unwrap();
+    let sent = transport.sent().await;
+    let first_event = sent
+        .iter()
+        .position(|line| line.contains("\"event/notify\""))
+        .unwrap();
+    let gaps = sent_with(&sent[..first_event], "event/truncated");
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0]["params"]["droppedCount"], 2);
+    assert_eq!(gaps[0]["params"]["reason"], "queue.overflow");
+    bridge.shutdown().await.unwrap();
+}
+
 /// 第一个调用阻塞，后面的调用一直不返回。
 struct FirstBlocksRouter {
     release: Arc<tokio::sync::Notify>,
@@ -1436,9 +2753,24 @@ async fn ut_sdk_call_index_is_kept_per_generation() {
     tokio::time::sleep(Duration::from_millis(20)).await;
     release.notify_waiters();
     tokio::time::sleep(Duration::from_millis(30)).await;
+    let before_abort = transport.sent().await;
+    bridge.abort(AbortScope::Sdk, "unknown").await.unwrap();
+    assert_eq!(transport.sent().await, before_abort);
+
     bridge.abort(AbortScope::Sdk, "c-1").await.unwrap();
-    let results = service_results(&transport.sent().await);
+    let sent = transport.sent().await;
+    let aborts = sent_with(&sent, wire::SIGNAL_ABORT);
+    assert_eq!(aborts.len(), 1);
+    assert_eq!(
+        aborts[0]["params"],
+        json!({"scope": "sdk", "callId": "c-1", "requestId": 1})
+    );
+    let results = service_results(&sent);
     assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0]["serviceSeq"], 1);
     assert_eq!(results[0]["ok"], false);
     assert_eq!(results[0]["error"]["code"], "frame.stale");
+
+    bridge.abort(AbortScope::Sdk, "c-1").await.unwrap();
+    assert_eq!(transport.sent().await, sent);
 }

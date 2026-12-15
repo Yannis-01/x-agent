@@ -33,7 +33,7 @@ impl ExtensionTools {
         for declaration in declarations {
             let owner = owners
                 .entry(declaration.plugin_id.clone())
-                .or_insert_with(ToolRegistrationOwner::new)
+                .or_default()
                 .clone();
             match register_tool(bridge, runtime, scope, declaration, owner, workspace) {
                 Ok(registration) => registrations.push(registration),

@@ -26,4 +26,6 @@ pub use runtime::{
 };
 pub use service::SidecarServiceRouter;
 pub use standard::{STANDARD_EVENTS, StandardEvent, standard_event, standard_mode};
-pub use transport::{CHANNEL_PIPE_ENV, SidecarTransport, UnitProcessTransport};
+pub use transport::{
+    CHANNEL_PIPE_ENV, SidecarReader, SidecarTransport, SidecarWriter, UnitProcessTransport,
+};
