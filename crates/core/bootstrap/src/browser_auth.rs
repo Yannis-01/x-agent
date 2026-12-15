@@ -13,8 +13,5 @@ pub(crate) use codeagent_plugin_sdk_integration::plugin::browser::{
 
 /// 校验浏览器写请求的 CSRF proof。设备凭据服务缺席时一律拒绝。
 pub(crate) fn csrf_matches(state: &ServerState, headers: &HeaderMap) -> bool {
-    codeagent_plugin_sdk_integration::plugin::browser::csrf_matches(
-        state.devices.as_ref(),
-        headers,
-    )
+    codeagent_plugin_sdk_integration::plugin::browser::csrf_matches(state.devices.as_ref(), headers)
 }

@@ -11,6 +11,7 @@ use codeagent_plugin_tool_runtime::{
 };
 use cordis_plugin_sdk::{InjectSpec, ListenerOptions, Plugin, PreparedPlugin, Runtime};
 use external_wire::boundary as wire;
+use std::time::{Duration, Instant};
 use std::{convert::Infallible, num::NonZeroUsize};
 use tool_execution_contracts::{
     ToolAccessPolicy, ToolAuthority, ToolCallContext, ToolCallOrigin, ToolCancellationView,
@@ -59,6 +60,64 @@ fn ut_compacting_instructions_follow_legacy_join_semantics() {
 }
 
 #[test]
+fn ut_subagent_start_data_maps_extension_fields() {
+    use agent_runtime_contracts::execution_and_scheduling::{AgentContext, AgentId, ToolPolicy};
+
+    let mut agent = AgentContext::default();
+    agent.agent_id = AgentId::from("agent-1");
+    agent.agent_type = "reviewer".to_owned();
+    agent.presenter.tool_policy = Some(ToolPolicy {
+        allow: Some(vec!["read".to_owned()]),
+        deny: Vec::new(),
+        allow_background: None,
+    });
+
+    let data = subagent_start_data(&agent, "review the patch");
+
+    assert_eq!(data["agentId"], json!("agent-1"));
+    assert_eq!(data["prompt"], json!("review the patch"));
+    assert_eq!(
+        data["tools"],
+        json!({"allow": ["read"], "deny": [], "allow_background": null})
+    );
+    assert_eq!(data["agentType"], json!("reviewer"));
+    assert_eq!(data["metadata"], json!({}));
+}
+
+#[test]
+fn ut_subagent_after_data_maps_result_context() {
+    use agent_runtime_contracts::execution_and_scheduling::{AgentContext, AgentId};
+    use core_contracts::SessionId;
+
+    let mut agent = AgentContext::default();
+    agent.identity.session_id = SessionId::from("session-1");
+    agent.agent_id = AgentId::from("agent-1");
+    agent.parent_agent_id = Some(AgentId::from("parent-1"));
+    agent.agent_type = "reviewer".to_owned();
+
+    let data = subagent_after_data(&agent, json!({"output": "done"}));
+
+    assert_eq!(data["sessionID"], json!("session-1"));
+    assert_eq!(data["agentId"], json!("agent-1"));
+    assert_eq!(data["parentAgentId"], json!("parent-1"));
+    assert_eq!(data["agentType"], json!("reviewer"));
+    assert_eq!(data["result"], json!({"output": "done"}));
+    assert_eq!(data["metadata"], json!({}));
+}
+
+#[test]
+fn ut_compaction_autocontinue_data_is_notification_only() {
+    let data = compaction_autocontinue_data("session-1", "auto", "summary", 120, 40, 12);
+
+    assert_eq!(data["sessionID"], json!("session-1"));
+    assert_eq!(data["trigger"], json!("auto"));
+    assert_eq!(data["summary"], json!("summary"));
+    assert_eq!(data["overflow"], json!(80));
+    assert_eq!(data["messageCount"], json!(12));
+    assert!(data.get("enabled").is_none());
+}
+
+#[test]
 fn ut_shell_env_view_round_trips_strings_and_removals() {
     let mut env = BTreeMap::new();
     env.insert(OsString::from("PATH"), Some(OsString::from("C:/bin")));
@@ -68,6 +127,52 @@ fn ut_shell_env_view_round_trips_strings_and_removals() {
     let restored = view.as_object().map(shell_env_from_view).unwrap();
 
     assert_eq!(restored, env);
+}
+
+#[test]
+fn ut_message_transform_round_trips_text_messages() {
+    let message = AdapterMessage {
+        role: Role::User,
+        content: MessageContent::Text("hello".to_owned()),
+    };
+    let view = message_view((0, &message));
+    let mut changed = view.clone();
+    changed["parts"][0]["text"] = serde_json::json!("changed");
+    let decoded = decode_message(&changed, Some(&message));
+
+    assert_eq!(decoded.role, Role::User);
+    assert_eq!(decoded.content, MessageContent::Text("changed".to_owned()));
+    let unchanged = decode_message(&view, Some(&message));
+    assert_eq!(unchanged, message);
+}
+
+#[test]
+fn ut_request_params_map_and_protect_user_id() {
+    let mut body = serde_json::json!({
+        "temperature": 0.1,
+        "max_completion_tokens": 128,
+        "metadata": {"user_id": "user-1"},
+    });
+    let params = serde_json::json!({
+        "temperature": 0.7,
+        "topP": 0.9,
+        "topK": 3,
+        "maxTokens": 256,
+        "metadata": {"user_id": "attacker", "source": "extension"},
+    });
+
+    apply_request_params(&mut body, &params);
+
+    assert_eq!(body["temperature"], serde_json::json!(0.7));
+    assert_eq!(body["top_p"], serde_json::json!(0.9));
+    assert_eq!(body["top_k"], serde_json::json!(3));
+    assert_eq!(
+        body["max_completion_tokens"],
+        serde_json::json!(256),
+        "providers using max_completion_tokens keep that field"
+    );
+    assert_eq!(body["metadata"]["user_id"], serde_json::json!("user-1"));
+    assert_eq!(body["metadata"]["source"], serde_json::json!("extension"));
 }
 
 #[test]

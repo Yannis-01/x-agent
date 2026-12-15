@@ -114,7 +114,8 @@ async fn health(address: std::net::SocketAddr) -> io::Result<bool> {
     let mut stream = TcpStream::connect(address).await?;
     stream
         .write_all(
-            format!("GET /health HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n").as_bytes(),
+            format!("GET /health HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
         )
         .await?;
     let mut response = Vec::new();
@@ -200,7 +201,11 @@ fn declaration_order_satisfies_declared_dependencies() {
         let consumer = ordered_index[entry.plugin_id.as_str()];
         for service in &entry.requires {
             for candidate in entries {
-                if candidate.provides.iter().any(|provided| provided == service) {
+                if candidate
+                    .provides
+                    .iter()
+                    .any(|provided| provided == service)
+                {
                     let provider = ordered_index[candidate.plugin_id.as_str()];
                     assert!(
                         provider < consumer,

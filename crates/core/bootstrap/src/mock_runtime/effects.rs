@@ -72,8 +72,8 @@ pub mod artifact {
 pub mod dispatch {
     //! 受批准副作用的派发与证据核对。
 
-    use crate::ServerState;
     use super::artifact::hash;
+    use crate::ServerState;
     use agent_runtime_contracts::{
         EffectLedgerError, EffectReplay, ExternalInvocationIntent, InvocationAdmission,
     };
