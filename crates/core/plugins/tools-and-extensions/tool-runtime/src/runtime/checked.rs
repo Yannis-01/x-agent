@@ -331,6 +331,16 @@ impl CheckedToolRuntime {
         }
         result
     }
+    fn checked_access<'a>(
+        &self,
+        context: &'a ToolCallContext,
+    ) -> Result<&'a ToolAccessPolicy, ToolRuntimeError> {
+        // This provider has no trusted resolver for deferred policies yet.
+        let access = context.resolved().ok_or(ToolRuntimeError::Unavailable)?;
+        self.authority.validate_policy(access)?;
+        Ok(access)
+    }
+
     fn checked_info(
         &self,
         name: &ToolName,
@@ -452,9 +462,7 @@ impl ToolGateway for CheckedToolRuntime {
     ) -> ToolPreparationFuture<'a> {
         if let Err(error) = self.precheck(
             observability_service_contracts::OperationKind::ToolCall,
-            self.authority
-                .validate_policy(context.access())
-                .map_err(ToolRuntimeError::from),
+            self.checked_access(&context).map(|_| ()),
         ) {
             return Box::pin(async move { Err(error) });
         }
@@ -476,9 +484,7 @@ impl ToolGateway for CheckedToolRuntime {
             observability_service_contracts::OperationKind::Query(
                 observability_service_contracts::QueryOperation::Mode,
             ),
-            self.authority
-                .validate_policy(prepared.data().context().access())
-                .map_err(ToolRuntimeError::from),
+            self.checked_access(prepared.data().context()).map(|_| ()),
         )?;
         self.backend.execution_mode(prepared)
     }
@@ -488,9 +494,7 @@ impl ToolGateway for CheckedToolRuntime {
     ) -> ToolRuntimeFuture<'a, Arc<ToolInvocationResult>> {
         if let Err(error) = self.precheck(
             observability_service_contracts::OperationKind::ToolCall,
-            self.authority
-                .validate_policy(prepared.data().context().access())
-                .map_err(ToolRuntimeError::from),
+            self.checked_access(prepared.data().context()).map(|_| ()),
         ) {
             return Box::pin(async move { Err(error) });
         }
@@ -507,9 +511,7 @@ impl ToolGateway for CheckedToolRuntime {
     ) -> ToolRuntimeFuture<'a, Arc<ToolInvocationResult>> {
         if let Err(error) = self.precheck(
             observability_service_contracts::OperationKind::ToolCall,
-            self.authority
-                .validate_policy(context.access())
-                .map_err(ToolRuntimeError::from),
+            self.checked_access(&context).map(|_| ()),
         ) {
             return Box::pin(async move { Err(error) });
         }

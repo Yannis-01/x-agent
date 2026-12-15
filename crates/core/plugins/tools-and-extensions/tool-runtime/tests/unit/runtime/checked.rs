@@ -375,3 +375,32 @@ async fn runtime_service_enforces_one_policy_on_all_four_access_paths() {
     ));
     assert_eq!(dispatches.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn unresolved_context_is_rejected_before_backend_admission() {
+    let authority = ToolAuthority::new();
+    let service = CheckedToolRuntime::new(
+        authority.verifier(),
+        Arc::new(RecordingRuntime {
+            view: ToolRegistryViewReference::from_runtime_generation(Arc::new(())),
+            infos: Vec::new(),
+            dispatches: Arc::new(AtomicUsize::new(0)),
+        }),
+        recorder(),
+    );
+    let mut request = context();
+    request.session_id = Some("session".into());
+    let context = ToolCallContext::unresolved(request).unwrap();
+    let call = ToolCall {
+        call_id: "unresolved".into(),
+        name: ToolName::new("unfamiliar.tool").unwrap(),
+        arguments: Value::Null,
+    };
+
+    let result = service.prepare(call.clone(), context.clone()).await;
+    assert!(matches!(result, Err(ToolRuntimeError::Unavailable)));
+    let result = service
+        .reject(call, context, ToolRuntimeError::Unavailable)
+        .await;
+    assert!(matches!(result, Err(ToolRuntimeError::Unavailable)));
+}
