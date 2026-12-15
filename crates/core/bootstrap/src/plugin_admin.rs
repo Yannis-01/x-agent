@@ -51,7 +51,7 @@ pub(crate) fn is_operator_route(method: &Method, path: &str) -> bool {
         || (method == Method::POST && matches!(path, UPGRADE | ROLLBACK | DISABLE))
 }
 
-pub(crate) fn routes() -> agent_plugin_http::HostRoutes<ServerState> {
+pub(crate) fn routes() -> agent_plugin_http::HostRoutes<crate::RouteState> {
     agent_plugin_http::HostRoutes::new()
         .route(RUNTIME, agent_plugin_http::HostMethod::get(status))
         .route(

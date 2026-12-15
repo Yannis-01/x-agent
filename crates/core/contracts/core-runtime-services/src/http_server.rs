@@ -2,6 +2,18 @@ use axum::Router;
 use futures_util::future::BoxFuture;
 use std::{io, sync::Arc};
 
+/// Host shutdown notification for in-flight HTTP handlers and plugin routes.
+#[derive(Clone)]
+pub struct ShutdownSignal(pub tokio::sync::watch::Receiver<bool>);
+
+impl ShutdownSignal {
+    /// Completes when the host stops, including when its sender is dropped.
+    pub async fn cancelled(&self) {
+        let mut receiver = self.0.clone();
+        let _ = receiver.wait_for(|stopped| *stopped).await;
+    }
+}
+
 /// 已由宿主访问中间件鉴别的请求调用者，随请求传给插件路由的处理函数。
 ///
 /// 令牌校验和浏览器 CSRF 检查都由宿主在中间件内完成；插件只读取鉴别结果，

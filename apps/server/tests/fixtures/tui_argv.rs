@@ -29,6 +29,15 @@ fn main() -> io::Result<()> {
         let workspace = env::var_os("CODEAGENT_SERVER_WORKSPACE").expect("client workspace");
         fs::write(report, workspace.as_encoded_bytes())?;
     }
+    if let Some(value) = env::var_os("CODEAGENT_TEST_TUI_WRITE_MARKER") {
+        let workspace = env::var_os("CODEAGENT_SERVER_WORKSPACE").expect("client workspace");
+        assert_eq!(
+            fs::canonicalize(workspace)?,
+            env::current_dir()?.canonicalize()?
+        );
+        assert_eq!(fs::read_to_string("tracked.txt")?, "baseline");
+        fs::write("tracked.txt", value.as_encoded_bytes())?;
+    }
     let path = env::var_os("CODEAGENT_TEST_TUI_ARGV").expect("test argv output path");
     let mut out = File::create(path)?;
     for arg in env::args_os().skip(1) {

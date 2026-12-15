@@ -21,7 +21,9 @@ pub use protocol::{
 };
 pub use protocol::{CapabilityReport, HookDecision, PluginUnloadRequest};
 pub use registry::{LoadedPlugin, PluginRegistry};
-pub use runtime::{DEFAULT_IDLE_EXIT_SECS, IDLE_EXIT_RANGE_SECS, SidecarBridge, SidecarPolicy};
+pub use runtime::{
+    DEFAULT_IDLE_EXIT_SECS, IDLE_EXIT_RANGE_SECS, SessionFilter, SidecarBridge, SidecarPolicy,
+};
 pub use service::SidecarServiceRouter;
 pub use standard::{STANDARD_EVENTS, StandardEvent, standard_event, standard_mode};
 pub use transport::{CHANNEL_PIPE_ENV, SidecarTransport, UnitProcessTransport};

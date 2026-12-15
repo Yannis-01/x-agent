@@ -1,6 +1,19 @@
 use super::Entry;
 use futures_util::FutureExt;
 use hook_management_contracts::*;
+
+/// A literal or compiled matcher is pure. Conditions, selected handlers and
+/// host-provided matchers may run commands, even when they eventually decline.
+pub(crate) fn guard_external_effects(event: &str) -> Result<(), HookError> {
+    if matches!(event, "PreToolUse" | "PermissionRequest")
+        && let Some(bridge) = core_runtime_services::recovery::approval_bridge()
+        && !bridge.external_hook()
+    {
+        return Err(HookError::Retired);
+    }
+    Ok(())
+}
+
 pub(crate) async fn matches(
     entry: &Entry,
     req: &ExecuteCodeAgentHookRequest,
@@ -44,6 +57,7 @@ pub(crate) async fn matches(
             .any(|candidate| names.contains(&candidate)));
     }
     if entry.origin.dialect == HookDialect::Claude {
+        guard_external_effects(&entry.event)?;
         let result = std::panic::AssertUnwindSafe(async { host.matches(pattern, value).await })
             .catch_unwind()
             .await;

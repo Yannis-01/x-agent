@@ -404,6 +404,9 @@ workspace = true
 "version" = "0.61"
 "features" = ["Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus"]
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
 [ "target"."cfg(unix)" ]
 
 [ "target"."cfg(unix)"."dependencies" ]
@@ -435,7 +438,7 @@ path = "../../../clients/agent-client-sdk/rust"
 [ "dev-dependencies"."http" ]
 "version" = "1"
 
-[ "dev-dependencies"."rusqlite" ]
+[ "dependencies"."rusqlite" ]
 "version" = "0.32"
 
 [ "dev-dependencies"."tokio" ]
@@ -557,8 +560,22 @@ path = "../plugins/execution-and-scheduling/agent-coordination"
 [ "dependencies"."agent-coordination-contracts" ]
 workspace = true
 
+[dependencies.hyper]
+version = "1"
+features = ["client", "http1"]
+
+[dependencies.hyper-util]
+version = "0.1"
+features = ["client-legacy", "http1", "tokio"]
+
+[dependencies.http-body-util]
+version = "0.1"
+
 [ "dependencies"."codeagent-plugin-execution-plans" ]
 path = "../plugins/execution-and-scheduling/execution-plans"
 
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
+
+[dependencies.base64]
+version = "0.22"

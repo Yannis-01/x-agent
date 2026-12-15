@@ -65,6 +65,61 @@ fn message(
 }
 
 #[test]
+fn user_input_projects_visible_text_in_order_with_transcript_part_ids() {
+    let sessions = SessionFactsCache::default();
+    sessions.insert("s", SessionEntry::default());
+    let mut user = message(
+        Message::User,
+        "u",
+        vec![
+            MessageBlock::Text {
+                text: "输入".into(),
+            },
+            MessageBlock::ToolResult {
+                tool_use_id: ToolCallId::new("c"),
+                content: "secret".into(),
+                is_error: false,
+            },
+            MessageBlock::Text {
+                text: "第二段".into(),
+            },
+        ],
+    );
+    let records = created_notifications(&sessions, "s", &user);
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0].event_type, "message.created");
+    for (event, expected_index, expected_text) in
+        [(&records[1], 0, "输入"), (&records[2], 2, "第二段")]
+    {
+        assert_eq!(event.event_type, "message.part.updated");
+        assert_eq!(
+            event.payload["part"],
+            crate::codeagent::session::view::text_part("s", "u", expected_index, expected_text)
+        );
+    }
+    assert!(
+        records
+            .iter()
+            .all(|n| !n.payload.to_string().contains("secret"))
+    );
+    user.head_mut().id = MessageId("hidden".into());
+    user.head_mut().is_mute = true;
+    assert!(created_notifications(&sessions, "s", &user).is_empty());
+    assert!(message_body_info(&user, "s", None).is_none());
+    let assistant = message(Message::Assistant, "a", vec![]);
+    let reply = created_notifications(&sessions, "s", &assistant);
+    assert_eq!(reply[0].payload["info"]["parentID"], "u");
+    user.head_mut().is_mute = false;
+    user.head_mut().is_persist = false;
+    assert_eq!(created_notifications(&sessions, "s", &user).len(), 1);
+    user.head_mut().is_persist = true;
+    user.head_mut()
+        .meta
+        .insert("isCompactSummary".into(), json!(true));
+    assert_eq!(created_notifications(&sessions, "s", &user).len(), 1);
+}
+
+#[test]
 fn message_info_puts_identity_fields_directly_in_info() {
     let user = message(
         Message::User,

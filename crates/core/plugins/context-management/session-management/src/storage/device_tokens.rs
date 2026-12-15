@@ -9,6 +9,18 @@ const MAX_UNIX_TIME: i64 = 253_402_300_799;
 pub use identity_and_credentials_contracts::identity::{NewDeviceToken, StoredDevicePrincipal};
 
 impl SqliteStore {
+    /// Check revocation of the original grant for already admitted work.
+    /// Rotation and expiry prevent new requests but do not revoke a running
+    /// task. A missing grant, revoked token or revoked device fails closed.
+    pub fn admitted_device_active(&self, owner: &str, digest: &str) -> StorageResult<bool> {
+        self.with_read_connection(|connection|{
+            Ok(connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM access_tokens t JOIN devices d ON d.device_id=t.device_id
+                 WHERE d.owner_id=? AND t.token_hash=? AND t.revoked_at IS NULL AND d.revoked_at IS NULL)",
+                params![owner,digest],|row|row.get(0))?)
+        })
+    }
+
     pub fn device_binding_revoked(
         &self,
         device_id: &str,

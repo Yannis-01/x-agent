@@ -158,6 +158,34 @@ async fn invalid_inputs_fail_before_tui_or_model_start_and_do_not_echo_payloads(
 }
 
 #[tokio::test]
+async fn shared_print_rejects_private_settings_before_worktree_or_core_startup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let output = invoke(
+        tmp.path(),
+        &[
+            "-p",
+            "hello",
+            "--execution-mode",
+            "shared",
+            "--setting-sources=",
+            "--worktree",
+            "sample",
+        ],
+    )
+    .await;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("per-invocation settings require a private Core"),
+        "{stderr}"
+    );
+    let root = tmp.path().join("config");
+    for path in ["runs", "cli-settings", "lifecycle.json", "service.lock"] {
+        assert!(!root.join(path).exists(), "unexpected Core state in {path}");
+    }
+}
+
+#[tokio::test]
 async fn serve_still_validates_settings_as_a_yaml_profile() {
     let tmp = tempfile::tempdir().unwrap();
     fs::write(tmp.path().join("profile.yaml"), "runtime: [").unwrap();

@@ -40,10 +40,10 @@ impl Plugin for LoopbackModelPlugin {
         context: PluginRunContext,
         provider: &Self::Input,
     ) -> Result<(), ResourceError> {
-        context.provide(Arc::new(LoopbackModelService {
-            provider: provider.clone(),
-            generation: context.cancellation(),
-        }))?;
+        context.provide(Arc::new(LoopbackModelService::for_generation(
+            provider.clone(),
+            context.cancellation(),
+        )))?;
         Ok(())
     }
 }
@@ -60,6 +60,15 @@ impl Service for LoopbackModelService {
 }
 
 impl LoopbackModelService {
+    pub fn for_generation(
+        provider: LoopbackModelProvider,
+        generation: GenerationCancellation,
+    ) -> Self {
+        Self {
+            provider,
+            generation,
+        }
+    }
     pub fn is_active(&self) -> bool {
         !self.generation.is_cancelled()
     }
@@ -104,6 +113,63 @@ impl ModelAdapter for LoopbackModelService {
 
     fn is_active(&self) -> bool {
         Self::is_active(self)
+    }
+
+    fn stream_structured(
+        &self,
+        call: model_access_contracts::inference::AdapterCall,
+        context: CallContext,
+        remaining_tokens: u64,
+    ) -> Result<model_access_contracts::inference::ChunkStream, ErrorCategory> {
+        require_active(&self.generation)?;
+        if call.tools.is_empty() {
+            return Err(ErrorCategory::Validation);
+        }
+        let service = self.clone();
+        Ok(Box::pin(async_stream::stream! {
+            use model_access_contracts::inference::{Chunk, EncodeContext, TransportPreference, ContentBlock};
+            let mut encode = EncodeContext {
+                model: service.provider.model.clone(),
+                capabilities: Default::default(), controls: Default::default(),
+                max_output_tokens: u32::try_from(remaining_tokens).ok(),
+            };
+            encode.controls.transport = Some(if service.provider.streaming {
+                TransportPreference::Stream
+            } else {
+                TransportPreference::NonStream
+            });
+            let encoded = match agent_codec_openai_chat::OpenAiChatCodec::encode_with_thinking(
+                &call, &encode, agent_codec_openai_chat::ChatThinking::Unspecified,
+            ) {
+                Ok(value) => value,
+                Err(err) => {yield Chunk::Finish(Err(err));return;}
+            };
+            let bearer = match super::transport::within_call(&context, service.provider.request_bearer(&context)).await {
+                Ok(value) if service.is_active() => value,
+                Ok(_) => {yield Chunk::Finish(Err(ErrorCategory::Unavailable.into())); return;}
+                Err(error) => {yield Chunk::Finish(Err(error.into())); return;}
+            };
+            let debug = agent_model_inference_support::RequestBodyDebug::capture(
+                super::transport::CHAT_PATH,
+                call.tools.iter().map(|tool| (tool.name.as_str(), tool.defer_loading.unwrap_or(false))),
+            );
+            let mut chunks = super::transport::structured(
+                service.provider.address, bearer.as_ref(), encoded.body.into(), service.provider.streaming,
+                encode.model, &context, debug,
+            );
+            while let Some(chunk) = chunks.next().await {
+                if !service.is_active() {
+                    yield Chunk::Finish(Err(ErrorCategory::Unavailable.into()));
+                    return;
+                }
+                if let Chunk::BlockCompleted {block: ContentBlock::ToolUse {name,..}, ..} = &chunk
+                    && !call.tools.iter().any(|tool| tool.name == *name) {
+                    yield Chunk::Finish(Err(ErrorCategory::Validation.into()));
+                    return;
+                }
+                yield chunk;
+            }
+        }))
     }
 
     fn stream<'a>(

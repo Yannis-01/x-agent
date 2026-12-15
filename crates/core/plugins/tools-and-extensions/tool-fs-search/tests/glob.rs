@@ -9,6 +9,15 @@ use serde_json::json;
 use support::*;
 use tool_execution_contracts::*;
 
+fn assert_glob_failure(invocation: &ToolInvocationResult, detail: &str) {
+    assert_execution_failure(
+        invocation,
+        ToolRuntimeError::Execution {
+            detail: detail.to_owned(),
+        },
+    );
+}
+
 #[tokio::test]
 async fn an_explicit_file_root_cannot_bypass_the_pattern_or_trusted_deny() {
     let f = Fixture::configured(|options| options.deny_globs.push("secret/**".into())).await;
@@ -25,27 +34,9 @@ async fn an_explicit_file_root_cannot_bypass_the_pattern_or_trusted_deny() {
         .await;
     f.close().await;
 
-    let mut violations = Vec::new();
-    for (boundary, outcome) in [
-        ("positive pattern", excluded_by_pattern),
-        ("trusted deny", excluded_by_deny),
-    ] {
-        match outcome.outcome() {
-            Ok(ToolOutcome::Completed(_)) => {
-                if !paths(&outcome).is_empty() {
-                    violations.push(format!("{boundary}: {:?}", outcome.outcome()));
-                }
-            }
-            // Rejecting a non-directory root also preserves these invariants;
-            // the tool must never claim a matching result for this request.
-            Err(ToolRuntimeError::InvalidInput { .. } | ToolRuntimeError::Execution { .. }) => {}
-            other => violations.push(format!("unexpected {boundary} outcome: {other:?}")),
-        }
+    for outcome in [excluded_by_pattern, excluded_by_deny] {
+        assert_glob_failure(&outcome, "Glob search root must be a directory");
     }
-    assert!(
-        violations.is_empty(),
-        "explicit file root bypass: {violations:?}"
-    );
 }
 
 #[tokio::test]
@@ -60,10 +51,7 @@ async fn file_roots_are_rejected_while_directory_and_absolute_pattern_queries_st
         .invoke(json!({"pattern":f.root.path().join("*.txt").to_str().unwrap()}))
         .await;
     f.close().await;
-    assert!(matches!(
-        file_root.outcome(),
-        Err(ToolRuntimeError::Execution { .. })
-    ));
+    assert_glob_failure(&file_root, "Glob search root must be a directory");
     assert_eq!(paths(&directory), ["visible.txt"]);
     assert_eq!(paths(&absolute), ["visible.txt"]);
 }
@@ -271,10 +259,7 @@ async fn insufficient_capture_and_incomplete_visibility_are_errors_not_empty_res
         f.file(&format!("file-{index}.txt"), index);
     }
     let outcome = f.invoke(json!({"pattern":"*.txt"})).await;
-    assert!(matches!(
-        outcome.outcome(),
-        Err(ToolRuntimeError::Execution { .. })
-    ));
+    assert_glob_failure(&outcome, "Glob output capture is too small");
     f.close().await;
     let f = Fixture::configured(|options| {
         options.max_output_bytes = std::num::NonZeroUsize::new(50).unwrap();
@@ -286,10 +271,7 @@ async fn insufficient_capture_and_incomplete_visibility_are_errors_not_empty_res
     }
     f.file("wanted.txt", 1);
     let outcome = f.invoke(json!({"pattern":"wanted.txt"})).await;
-    assert!(matches!(
-        outcome.outcome(),
-        Err(ToolRuntimeError::Execution { .. })
-    ));
+    assert_glob_failure(&outcome, "Glob visibility enumeration exceeds");
     assert_eq!(f.native.snapshot().released_total, 2);
     f.close().await;
 }
@@ -298,36 +280,31 @@ async fn insufficient_capture_and_incomplete_visibility_are_errors_not_empty_res
 async fn real_engine_failures_and_native_protocol_faults_are_structured_errors() {
     let f = Fixture::new().await;
     let invalid = f.invoke(json!({"pattern":"[unterminated"})).await;
-    assert!(matches!(
-        invalid.outcome(),
-        Err(ToolRuntimeError::Execution { .. })
-    ));
+    assert_glob_failure(&invalid, "Glob engine exited");
     f.close().await;
     let f = Fixture::configured(|options| {
         options.program = options.cwd.join("definitely-missing-rg").into_os_string()
     })
     .await;
     let missing = f.invoke(json!({"pattern":"*.txt"})).await;
-    assert_eq!(missing.outcome(), &Err(ToolRuntimeError::Unavailable));
+    assert_execution_failure(&missing, ToolRuntimeError::Unavailable);
     assert_eq!(f.native.snapshot().released_total, 0);
     f.close().await;
     let f = Fixture::fault("exit", |_| {}).await;
     for mode in ["exit", "bad-utf8", "incomplete"] {
         std::fs::write(f.root.path().join("engine-mode.control"), mode).unwrap();
         let outcome = f.invoke(json!({"pattern":"*.txt"})).await;
-        assert!(
-            matches!(outcome.outcome(), Err(ToolRuntimeError::Execution { .. })),
-            "{mode}: {:?}",
-            outcome.outcome()
-        );
+        let detail = match mode {
+            "exit" => "Glob engine exited",
+            "bad-utf8" => "Glob engine path is not UTF-8",
+            _ => "Glob engine returned an incomplete NUL record",
+        };
+        assert_glob_failure(&outcome, detail);
     }
     f.close().await;
     let f = Fixture::fault("visibility-error", |options| options.no_ignore = false).await;
     let outcome = f.invoke(json!({"pattern":"*.txt"})).await;
-    assert!(matches!(
-        outcome.outcome(),
-        Err(ToolRuntimeError::Execution { .. })
-    ));
+    assert_glob_failure(&outcome, "Glob engine exited");
     assert_eq!(f.native.snapshot().released_total, 2);
     f.close().await;
 }
@@ -473,5 +450,27 @@ async fn real_rg_preserves_unicode_and_special_names_as_data_without_shell_inter
         .await;
     assert!(paths(&injected).is_empty());
     assert!(!f.root.path().join("should-not-exist").exists());
+    f.close().await;
+}
+
+#[tokio::test]
+async fn parallel_workspaces_have_independent_glob_roots_and_deny_rules() {
+    let f = Fixture::configured(|o| o.deny_globs.push("secret/**".into())).await;
+    f.file("a/here.txt", 1);
+    f.file("a/secret/not_visible.txt", 2);
+    f.file("b/there.txt", 3);
+    f.file("shared.txt", 4);
+    let search = |root: &str| {
+        let mut request = f.runtime.call_context().request().clone();
+        request.workspace_id = Some(f.root.path().join(root).to_str().unwrap().to_owned().into());
+        let context = ToolCallContext::new(request, f.runtime.policy()).unwrap();
+        f.runtime.invoke(
+            runtime_support::call("Glob", json!({"pattern":"**/*.txt"})),
+            context,
+        )
+    };
+    let (a, b) = tokio::join!(search("a"), search("b"));
+    assert_eq!(paths(&a), ["here.txt"]);
+    assert_eq!(paths(&b), ["there.txt"]);
     f.close().await;
 }

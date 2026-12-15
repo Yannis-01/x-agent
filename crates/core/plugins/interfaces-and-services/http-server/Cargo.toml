@@ -21,7 +21,7 @@ core-wire.workspace = true
 futures-util = "0.3"
 matchit = "=0.8.4"
 socket2 = "0.6"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tower = { version = "0.5", features = ["util"] }
 

@@ -223,6 +223,11 @@ impl LocalService {
                 )
                 .await;
         }
+        self.publish_fixed_model(codeagent_plugin_cac_llm::fixed_provider_catalog(
+            provider.model_ref(),
+            Arc::new(provider.clone()),
+        )?)
+        .await?;
         let model_route = crate::model_inference::bound_loopback_provider(&provider);
         self.serve_with_model_inner(
             provider,

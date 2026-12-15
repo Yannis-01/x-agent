@@ -1,6 +1,6 @@
 use super::write_queue::{
-    BoundedQueue, CreditController, ReplySink, WriteEntry, WriterStats, approx_request_bytes,
-    park_blocking,
+    BoundedQueue, CommitObserver, CreditController, ReplySink, WriteEntry, WriterStats,
+    approx_request_bytes, park_blocking,
 };
 use super::{epoch::EpochManager, service::SseEventBusBackend};
 use agent_event_journal::{BatchAppend, EventJournal, JournalError};
@@ -79,11 +79,8 @@ impl EventBus {
             .map(Ok)
             .unwrap_or_else(|| EventJournal::temporary().map(Arc::new))
             .map_err(std::io::Error::other)?;
-        let broadcast = Arc::new(RwLock::new(Some(
-            broadcast::channel(BROADCAST_CAPACITY).0,
-        )));
-        let listeners: Arc<RwLock<Vec<Arc<dyn Fn(&ServerEvent) + Send + Sync>>>> =
-            Arc::default();
+        let broadcast = Arc::new(RwLock::new(Some(broadcast::channel(BROADCAST_CAPACITY).0)));
+        let listeners: Arc<RwLock<Vec<Arc<dyn Fn(&ServerEvent) + Send + Sync>>>> = Arc::default();
         let stats = Arc::new(WriterStats::default());
         let queue = BoundedQueue::new(options.write_queue_capacity, stats.clone());
         // 门禁与宿主共用同一实例：retire 关闸后写入线程整批拒绝新请求。
@@ -178,7 +175,12 @@ impl EventBus {
 
     /// 把一条追加排进唯一写入队列：容量已满时原地等待（背压）。
     /// `reply` 为空表示发布方不等结果。
-    fn enqueue(&self, request: BatchAppend, reply: Option<ReplySink>) -> Result<(), EventAppendError> {
+    fn enqueue(
+        &self,
+        request: BatchAppend,
+        reply: Option<ReplySink>,
+        on_commit: Option<CommitObserver>,
+    ) -> Result<(), EventAppendError> {
         if self.is_retired() {
             return Err(EventAppendError::Retired);
         }
@@ -186,6 +188,7 @@ impl EventBus {
             approx_bytes: approx_request_bytes(&request),
             request,
             reply,
+            on_commit,
             queued_at: Instant::now(),
         };
         // 等待容量是设计好的背压；调用方负责在 tokio 环境下先腾挪任务。
@@ -196,6 +199,7 @@ impl EventBus {
     fn enqueue_and_wait(
         &self,
         request: BatchAppend,
+        on_commit: Option<CommitObserver>,
     ) -> Result<EventAppendReceipt, EventAppendError> {
         let (sender, receiver) =
             std::sync::mpsc::sync_channel::<Result<EventAppendReceipt, EventAppendError>>(1);
@@ -203,10 +207,8 @@ impl EventBus {
             let _ = sender.send(result);
         });
         park_blocking(move || {
-            self.enqueue(request, Some(reply))?;
-            receiver
-                .recv()
-                .map_err(|_| EventAppendError::Unavailable)?
+            self.enqueue(request, Some(reply), on_commit)?;
+            receiver.recv().map_err(|_| EventAppendError::Unavailable)?
         })
     }
 
@@ -281,32 +283,41 @@ fn commit_batch(
     stats: &Arc<WriterStats>,
 ) -> usize {
     // 退役后整批拒绝；已领许可的在途批次照常完成（close_and_drain 会等它）。
-    if activity.admit().is_none() {
+    let Some(_permit) = activity.admit() else {
         for entry in entries {
             reply(entry.reply, Err(EventAppendError::Retired));
         }
         return 0;
-    }
-    let previous = journal.position();
+    };
+    let mut previous = journal.position();
     let mut requests = Vec::with_capacity(entries.len());
     let mut replies = Vec::with_capacity(entries.len());
     for entry in entries {
         requests.push(entry.request);
-        replies.push(entry.reply);
+        replies.push((entry.reply, entry.on_commit));
     }
     let results = journal.append_batch(requests);
     let mut committed = 0;
-    for (entry_reply, result) in replies.into_iter().zip(results) {
+    for ((entry_reply, on_commit), result) in replies.into_iter().zip(results) {
         let receipt = result.map_err(map_journal_error);
         if let Ok(receipt) = &receipt
             && receipt.event.sequence > previous
         {
+            // 同批的重试也会拿到原回执，逐项推进序号以免重复拼接和广播。
+            previous = receipt.event.sequence;
             committed += 1;
+            if let Some(observe) = on_commit
+                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(observe)).is_err()
+            {
+                tracing::warn!(target: "codeagent_sse_event_bus", "progress_observer_panicked");
+            }
             notify(broadcast, listeners, &receipt.event);
         }
         reply(entry_reply, receipt);
     }
-    stats.committed.fetch_add(committed as u64, Ordering::Release);
+    stats
+        .committed
+        .fetch_add(committed as u64, Ordering::Release);
     stats.batches.fetch_add(1, Ordering::Release);
     stats.last_batch.store(committed, Ordering::Release);
     committed
@@ -362,46 +373,53 @@ impl SseEventBusBackend for EventBus {
                 value.checked_add(1)
             })
             .map_err(|_| EventAppendError::SequenceExhausted)?;
-        self.enqueue_and_wait(BatchAppend {
-            workspace: None,
-            publication_key: format!("{}:{sequence}", self.publication_identity.current()),
-            issued_at: time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
-            input,
-        })
+        self.enqueue_and_wait(
+            BatchAppend {
+                workspace: None,
+                publication_key: format!("{}:{sequence}", self.publication_identity.current()),
+                issued_at: time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+                input,
+            },
+            None,
+        )
     }
-    fn append_publication(
+    fn append_with_observer(
         &self,
         workspace: Option<String>,
         key: String,
         issued_at: i64,
         input: EventAppendInput,
+        on_commit: Option<CommitObserver>,
     ) -> Result<EventAppendReceipt, EventAppendError> {
-        self.enqueue_and_wait(BatchAppend {
-            workspace,
-            publication_key: key,
-            issued_at,
-            input,
-        })
+        self.enqueue_and_wait(
+            BatchAppend {
+                workspace,
+                publication_key: key,
+                issued_at,
+                input,
+            },
+            on_commit,
+        )
     }
     fn enqueue_publication(
         &self,
         request: BatchAppend,
         reply: Option<ReplySink>,
     ) -> Result<(), EventAppendError> {
-        park_blocking(move || self.enqueue(request, reply))
+        park_blocking(move || self.enqueue(request, reply, None))
     }
     fn enqueue_publication_async(
         &self,
         request: BatchAppend,
         reply: Option<ReplySink>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<(), EventAppendError>> + Send>,
-    > {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), EventAppendError>> + Send>>
+    {
         let queue = self.queue.clone();
         let entry = WriteEntry {
             approx_bytes: approx_request_bytes(&request),
             request,
             reply,
+            on_commit: None,
             queued_at: Instant::now(),
         };
         Box::pin(async move { queue.push_async(entry).await })

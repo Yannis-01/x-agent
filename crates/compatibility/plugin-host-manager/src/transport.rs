@@ -87,7 +87,13 @@ impl UnitProcessTransport {
             }
         }
         for (name, value) in &self.env {
-            command.env(name, value);
+            // 会话私有的凭据即使被显式附加，也不交给插件进程。
+            if !name
+                .to_ascii_uppercase()
+                .starts_with("CODEAGENT_SESSION_PROFILE_")
+            {
+                command.env(name, value);
+            }
         }
         command
     }

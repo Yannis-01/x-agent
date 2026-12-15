@@ -158,6 +158,9 @@ impl SettingsBackend for FakeSettings {
 /// 装配选项。
 #[derive(Default)]
 struct Options {
+    recovery: Option<
+        Arc<agent_runtime_contracts::services::execution_and_scheduling::AgentRecoveryService>,
+    >,
     /// `Some` 时不挂真实的标题插件，改由替身发布标题服务。
     titles: Option<FakeTitleConfig>,
     /// 为真时不挂载归档插件。
@@ -198,6 +201,24 @@ impl Mounted {
                         routes: routes.clone(),
                     },
                     (),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        if let Some(recovery) = options.recovery {
+            use agent_runtime_contracts::services::execution_and_scheduling::AgentRecoveryService;
+            fibers.push(
+                root.plugin(
+                    FunctionPlugin::new(
+                        "test.archive-recovery",
+                        |ctx: PluginRunContext, input: Arc<Arc<AgentRecoveryService>>| async move {
+                            ctx.provide(input.as_ref().clone()).unwrap();
+                            Ok::<_, Infallible>(())
+                        },
+                    )
+                    .inject(InjectSpec::none()),
+                    recovery,
                 )
                 .await
                 .unwrap(),
@@ -310,6 +331,15 @@ async fn create(root: &Context) -> SessionId {
         .unwrap()
         .context
         .session_id
+}
+
+async fn close(root: &Context, id: &SessionId) {
+    root.service_snapshot::<SessionService>()
+        .unwrap()
+        .api
+        .close_session(id, None)
+        .await
+        .unwrap();
 }
 
 /// 建一个**有内容**的会话：没有消息的会话不落盘、也不进列表（见延迟落盘），
@@ -550,6 +580,8 @@ async fn cleanup_removes_only_sessions_updated_before_the_cutoff() {
     let mounted = Mounted::start(dir.path()).await;
     let older = create_with_message(&mounted.root).await;
     let newer = create_with_message(&mounted.root).await;
+    close(&mounted.root, &older).await;
+    close(&mounted.root, &newer).await;
     mounted.backend.touch(&older, 1_000_u64);
     mounted.backend.touch(&newer, 2_000_u64);
     let sessions = mounted.root.service_snapshot::<SessionService>().unwrap();
@@ -860,6 +892,7 @@ async fn mount_with_period(
     )
     .await;
     let expired = create_with_message(&mounted.root).await;
+    close(&mounted.root, &expired).await;
     mounted.backend.touch(&expired, UPDATED_AT_MS);
     (mounted, expired, settings)
 }
@@ -940,6 +973,7 @@ async fn cleanup_follows_config_changes_on_the_next_tick() {
 
     settings.set_period(Some(0));
     let kept = create_with_message(&mounted.root).await;
+    close(&mounted.root, &kept).await;
     mounted.backend.touch(&kept, UPDATED_AT_MS);
     mounted.wait_ticks(5).await;
     assert!(
@@ -966,6 +1000,7 @@ async fn the_periodic_cleanup_stops_with_the_plugin() {
 
     mounted.archive_fiber().dispose().await.unwrap();
     let kept = create_with_message(&mounted.root).await;
+    close(&mounted.root, &kept).await;
     mounted.backend.touch(&kept, UPDATED_AT_MS);
     mounted.wait_ticks(5).await;
 
@@ -973,4 +1008,136 @@ async fn the_periodic_cleanup_stops_with_the_plugin() {
         get(&mounted.root, &kept).await.is_ok(),
         "插件停止后不再有定时清理"
     );
+}
+
+#[tokio::test]
+async fn cleanup_skips_a_live_session_even_if_its_transcript_is_old() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounted = Mounted::start(dir.path()).await;
+    let active = create_with_message(&mounted.root).await;
+    mounted.backend.touch(&active, UPDATED_AT_MS);
+    let result = mounted
+        .archive()
+        .api
+        .cleanup_expired_sessions(Duration::ZERO)
+        .await;
+    assert_eq!((result.messages, result.errors), (0, 0));
+    assert!(get(&mounted.root, &active).await.is_ok());
+    close(&mounted.root, &active).await;
+    let result = mounted
+        .archive()
+        .api
+        .cleanup_expired_sessions(Duration::ZERO)
+        .await;
+    assert_eq!((result.messages, result.errors), (1, 0));
+}
+
+#[tokio::test]
+async fn cleanup_waits_for_last_background_writer_and_leaves_other_sessions_independent() {
+    use codeagent_plugin_session_management::plugin::codeagent::session::SessionDirectoryLookup;
+    let dir = tempfile::tempdir().unwrap();
+    let mounted = Mounted::start(dir.path()).await;
+    let active = create_with_message(&mounted.root).await;
+    let other = create_with_message(&mounted.root).await;
+    let directories = mounted
+        .root
+        .service_snapshot::<SessionDirectoryLookup>()
+        .unwrap();
+    let mut jobs = (0..32)
+        .map(|_| directories.protect_from_cleanup(&active).unwrap())
+        .collect::<Vec<_>>();
+    for id in [&active, &other] {
+        close(&mounted.root, id).await;
+        mounted.backend.touch(id, UPDATED_AT_MS);
+    }
+    let archive = mounted.archive();
+    let result = archive.api.cleanup_expired_sessions(Duration::ZERO).await;
+    assert_eq!((result.messages, result.errors), (1, 0));
+    assert!(get(&mounted.root, &active).await.is_ok());
+    assert!(matches!(
+        get(&mounted.root, &other).await,
+        Err(SessionError::NotFound)
+    ));
+    jobs.truncate(1);
+    let result = archive.api.cleanup_expired_sessions(Duration::ZERO).await;
+    assert_eq!((result.messages, result.errors), (0, 0));
+    drop(jobs);
+    let result = archive.api.cleanup_expired_sessions(Duration::ZERO).await;
+    assert_eq!((result.messages, result.errors), (1, 0));
+    assert!(matches!(
+        get(&mounted.root, &active).await,
+        Err(SessionError::NotFound)
+    ));
+}
+
+#[tokio::test]
+async fn cleanup_rechecks_recovery_after_scan_and_retains_on_unavailable_journal() {
+    use agent_runtime_contracts::execution_and_scheduling::{
+        RecoveryKey, RecoveryOperation, RecoveryReceipt, RunAgentRequest, SubmissionId,
+    };
+    use agent_runtime_contracts::services::execution_and_scheduling::{
+        AgentRecoveryApi, AgentRecoveryService, RecoveryError,
+    };
+    use std::collections::VecDeque;
+    struct Journal(Mutex<VecDeque<Result<bool, RecoveryError>>>);
+    impl AgentRecoveryApi for Journal {
+        fn admit(
+            &self,
+            _: &RunAgentRequest,
+            _: &SubmissionId,
+            _: Option<&str>,
+            _: bool,
+            _: Option<&RecoveryKey>,
+        ) -> Result<RecoveryKey, RecoveryError> {
+            unreachable!()
+        }
+        fn owned(
+            &self,
+            _: &SessionId,
+            _: &SubmissionId,
+        ) -> Result<Option<RecoveryKey>, RecoveryError> {
+            unreachable!()
+        }
+        fn apply(&self, _: RecoveryOperation) -> Result<RecoveryReceipt, RecoveryError> {
+            unreachable!()
+        }
+        fn protects(&self, _: &SessionId) -> Result<bool, RecoveryError> {
+            self.0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected recovery query")
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Journal(Mutex::new(VecDeque::from([
+        Ok(false),
+        Ok(true),
+        Err(RecoveryError::Unavailable),
+        Ok(true),
+        Ok(false),
+        Ok(false),
+    ])));
+    let recovery = Arc::new(AgentRecoveryService {
+        api: Box::new(journal),
+    });
+    let mounted = Mounted::start_with(
+        dir.path(),
+        Options {
+            recovery: Some(recovery),
+            ..Default::default()
+        },
+    )
+    .await;
+    let id = create_with_message(&mounted.root).await;
+    close(&mounted.root, &id).await;
+    mounted.backend.touch(&id, UPDATED_AT_MS);
+    let archive = mounted.archive();
+    for _ in 0..3 {
+        let result = archive.api.cleanup_expired_sessions(Duration::ZERO).await;
+        assert_eq!((result.messages, result.errors), (0, 0));
+        assert!(get(&mounted.root, &id).await.is_ok());
+    }
+    let result = archive.api.cleanup_expired_sessions(Duration::ZERO).await;
+    assert_eq!((result.messages, result.errors), (1, 0));
 }

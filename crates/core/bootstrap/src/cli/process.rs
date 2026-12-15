@@ -4,7 +4,7 @@ use std::{env, ffi::OsString, io, process::ExitCode};
 
 use super::{
     BuildMetadata, CommandOptions, FeatureFlagStartup, FeatureFlagStartupFactory, command_host,
-    command_version, extract_inspector, inspector_addr, prepare_update_task, run,
+    command_version, extract_inspector, host_command, inspector_addr, prepare_update_task, run,
 };
 
 /// Start Core, with top-level commands supplied by the configured CLI plugins.
@@ -72,6 +72,9 @@ pub(super) fn run_main(
         eprintln!(
             "--inspector 在 TUI 共享模式下不会启动；请使用 codeagent --standalone --inspector <port> 或 codeagent serve --inspector <port>"
         );
+    }
+    if let Some(args) = host_command::arguments(&args) {
+        return command_exit_code(host_command::run(args));
     }
     if let Some(code) = prepare_update_task(&args) {
         return ExitCode::from(code);

@@ -1,3 +1,4 @@
+from .connection import Connection, connect
 from .factory import create_client
 from .server import (
     CodeAgentApp,
@@ -7,6 +8,8 @@ from .server import (
 )
 
 __all__ = (
+    "Connection",
+    "connect",
     "create_client",
     "CodeAgentApp",
     "CodeAgentServer",

@@ -21,7 +21,7 @@ use std::{
 mod binding;
 pub(in crate::service) use binding::verify_binding;
 
-pub(super) fn prepare(original: &Path, copied: &Path, backups: &Path) -> io::Result<()> {
+pub(super) fn prepare(original: &Path, copied: &Path, backups: &Path) -> io::Result<String> {
     fs::create_dir_all(backups)?;
     if !plain_directory(backups)? {
         return Err(invalid_directory());
@@ -48,7 +48,8 @@ pub(super) fn prepare(original: &Path, copied: &Path, backups: &Path) -> io::Res
     }
     let files_manifest = serde_json::to_vec(&files).map_err(io::Error::other)?;
     let signature = hex::encode(Sha256::digest(&files_manifest));
-    let destination = backups.join(format!("{MIGRATION_PREFIX}{signature}"));
+    let name = format!("{MIGRATION_PREFIX}{signature}");
+    let destination = backups.join(&name);
     // 先从本次原始状态重新生成已提交镜像，再决定同名归档能否复用。
     let manifest = create_image(copied, &staging.path().join(DATABASE_FILE), || false)?;
     match fs::symlink_metadata(&destination) {
@@ -73,7 +74,7 @@ pub(super) fn prepare(original: &Path, copied: &Path, backups: &Path) -> io::Res
                     return Err(invalid_archive());
                 }
             }
-            return Ok(());
+            return Ok(name);
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
@@ -91,7 +92,7 @@ pub(super) fn prepare(original: &Path, copied: &Path, backups: &Path) -> io::Res
     fs::rename(staging.path(), destination)?;
     #[cfg(unix)]
     File::open(backups)?.sync_all()?;
-    Ok(())
+    Ok(name)
 }
 
 fn archive(input: &Path, output: &Path) -> io::Result<String> {

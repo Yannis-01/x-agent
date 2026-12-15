@@ -28,6 +28,12 @@ finally:
 
 制作平台 wheel 时，使用该平台 Release 目录（包含 `codeagent` 或 `codeagent.exe`）。例如使用已安装 `wheel` 的 Python 3.11+ 运行 `python scripts/build_runtime.py linux-x64 /path/to/linux-x86_64 --out-dir dist`，有企业证书时追加 `--cert /path/to/cert.pem`。安装验收可将此 wheel 与主包放在同一目录，在目标机器的空虚拟环境执行 `pip install --find-links dist codeagent3==0.1.0`。
 
+## 连接共享宿主
+
+新入口 `codeagent_sdk.connect(app_id=...)` 默认用本机启动器授予的凭据握手并返回 v2 客户端。显式提供 `api_key` 时同时要求应用准入成功。`config_dir` 指定共享数据根目录，项目路径传给 `directory`。通过 `connection.client` 调用业务接口，同步调用结束后使用 `connection.close()`，异步调用结束后使用 `await connection.aclose()`。
+
+传入 `mode="attach"`、`base_url`、`token` 和 `api_key` 时只连接指定端点。`mode="standalone"` 在 `runs/sdk-*` 中启动私有进程，关闭连接会停止该进程并保留数据。旧入口 `create_code_agent` 与 `create_code_agent_server` 仍显式启动子进程。共享宿主换代后须重新连接，不能自动重交未确认的输入。
+
 ## SSE 状态恢复
 
 生成的 v1/v2 SDK 不再包含状态快照入口和模型。普通断线使用有效游标续读；首次加载或历史失效时，应用先建立 workspace 订阅，再读取业务当前状态，读取期间变化合并重读。HTTP 409 及 `server.stream_reset` 交由应用处理，不能无条件重试旧游标，也不能调用会启动执行的 resume 来刷新状态。Python 流的网络游标不代表业务状态已应用；跨进程恢复时，应用自行保存已经处理的位置与状态。外部客户端恢复编排需要单独接入和验收。

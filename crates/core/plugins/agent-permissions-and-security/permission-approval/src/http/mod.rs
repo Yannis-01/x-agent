@@ -21,7 +21,7 @@ use axum::{
         rejection::{JsonRejection, PathRejection, QueryRejection},
     },
     handler::Handler,
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use codeagent_plugin_permission::contracts::permission::{
@@ -194,6 +194,7 @@ impl HttpState {
     async fn list(
         &self,
         principal: Option<RequestPrincipal>,
+        headers: HeaderMap,
         query: Result<Query<PermissionListQuery>, QueryRejection>,
     ) -> Response {
         let Some(principal) = principal else {
@@ -201,6 +202,13 @@ impl HttpState {
         };
         let Ok(Query(query)) = query else {
             return validation("invalid permission query");
+        };
+        let Ok(session) = headers
+            .get("x-codeagent-run-session")
+            .map(|h| h.to_str())
+            .transpose()
+        else {
+            return validation("invalid permission session");
         };
         match self
             .approval
@@ -219,7 +227,7 @@ impl HttpState {
                         }
                     }
                 }
-                match pending_requests(&pending.permissions) {
+                match pending_requests(&pending.permissions, session) {
                     Ok(requests) => Json(requests).into_response(),
                     Err(_) => unavailable(),
                 }
@@ -554,8 +562,13 @@ fn explain_response(outcome: PermissionExplainOutcome) -> Json<PermissionExplain
 // 插件的出参和 SDK 的类型字段相同，转换时经过 JSON，保证返回的内容符合 SDK 的定义。
 fn pending_requests(
     pending: &[PendingPermission],
+    session: Option<&str>,
 ) -> Result<Vec<PermissionRequest>, serde_json::Error> {
-    serde_json::from_value(serde_json::to_value(pending)?)
+    let visible: Vec<_> = pending
+        .iter()
+        .filter(|item| session.is_none_or(|s| item.session_id.as_deref() == Some(s)))
+        .collect();
+    serde_json::from_value(serde_json::to_value(visible)?)
 }
 
 fn rule_items(
@@ -674,11 +687,16 @@ pub(crate) fn register(
         Method::GET,
         "/api/v1/permission",
         move |principal: Option<Extension<RequestPrincipal>>,
+              headers: HeaderMap,
               query: Result<Query<PermissionListQuery>, QueryRejection>| {
             let permission = permission.clone();
             async move {
                 permission
-                    .list(principal.map(|Extension(principal)| principal), query)
+                    .list(
+                        principal.map(|Extension(principal)| principal),
+                        headers,
+                        query,
+                    )
                     .await
             }
         },
@@ -690,11 +708,16 @@ pub(crate) fn register(
         Method::GET,
         "/api/v2/permission",
         move |principal: Option<Extension<RequestPrincipal>>,
+              headers: HeaderMap,
               query: Result<Query<PermissionListQuery>, QueryRejection>| {
             let permission = permission.clone();
             async move {
                 permission
-                    .list(principal.map(|Extension(principal)| principal), query)
+                    .list(
+                        principal.map(|Extension(principal)| principal),
+                        headers,
+                        query,
+                    )
                     .await
             }
         },

@@ -89,8 +89,10 @@ pub enum FileEditOperation {
     Change,
 }
 
+pub type RuntimeProjection =
+    dyn Fn(&RuntimePublicEvent) -> Result<Option<EventAppendInput>, EventAppendError> + Send + Sync;
 pub struct RuntimePublicEvents {
-    pub project: fn(&RuntimePublicEvent) -> Result<Option<EventAppendInput>, EventAppendError>,
+    pub project: std::sync::Arc<RuntimeProjection>,
 }
 
 impl cordis_rs::Service for RuntimePublicEvents {

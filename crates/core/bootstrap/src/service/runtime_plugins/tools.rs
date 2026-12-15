@@ -100,6 +100,7 @@ pub(super) async fn mount(
     data_dir: &Path,
     storage: Option<Arc<storage_contracts::services::StorageService>>,
     flag_settings_path: Option<&Path>,
+    recovery: Option<&crate::service::execution_recovery::Journal>,
 ) -> io::Result<(ToolAssembly, Arc<LocalSubprocessHost>)> {
     let mut mounted = Vec::new();
     let scope = tools.authority.root_scope();
@@ -130,6 +131,10 @@ pub(super) async fn mount(
         Arc::new(crate::mcp_stdio::LocalStdioLauncher::new(subprocess)),
     )
     .with_tool_scope(scope.clone());
+    let mcp_config = match recovery {
+        Some(journal) => journal.bind_receipts(mcp_config),
+        None => mcp_config,
+    };
     runtime
         .mount_service::<_, McpService>(McpPlugin, mcp_config)
         .await?;

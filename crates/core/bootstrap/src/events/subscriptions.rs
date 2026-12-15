@@ -62,6 +62,10 @@ pub(crate) async fn stream_events_websocket(
         .is_none_or(|Extension(access)| !access.is_maintenance());
     match open_subscription(&state, &session_id, query, &headers, can_quarantine).await {
         Ok(subscription) => {
+            let lease = access.as_ref().and_then(|access| access.gate.enter());
+            if access.is_some() && lease.is_none() {
+                return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
             let controls = Arc::new(ControlSession {
                 state,
                 session_id,
@@ -70,7 +74,8 @@ pub(crate) async fn stream_events_websocket(
             });
             ws.max_frame_size(MAX_CLIENT_FRAME_SIZE)
                 .max_message_size(MAX_CLIENT_FRAME_SIZE)
-                .on_upgrade(move |socket| {
+                .on_upgrade(move |socket| async move {
+                    let _lease = lease;
                     send_websocket_events(
                         socket,
                         subscription,
@@ -78,6 +83,7 @@ pub(crate) async fn stream_events_websocket(
                         (stop.map(|extension| extension.0), edge, operations),
                         backlog.map(|extension| extension.0),
                     )
+                    .await
                 })
                 .into_response()
         }
@@ -104,6 +110,9 @@ pub(crate) async fn stream_events_browser_websocket(
         return invalid_ticket();
     };
     let BrowserConnection { lease, owner } = connection;
+    let Some(host_lease) = access.gate.enter() else {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     match open_owned_subscription(
         &state,
         &session_id,
@@ -118,7 +127,8 @@ pub(crate) async fn stream_events_browser_websocket(
             .protocols([PROTOCOL])
             .max_frame_size(MAX_CLIENT_FRAME_SIZE)
             .max_message_size(MAX_CLIENT_FRAME_SIZE)
-            .on_upgrade(move |socket| {
+            .on_upgrade(move |socket| async move {
+                let _lease = host_lease;
                 send_websocket_events(
                     socket,
                     subscription,
@@ -126,6 +136,7 @@ pub(crate) async fn stream_events_browser_websocket(
                     (stop.map(|Extension(stop)| stop), edge, operations),
                     backlog.map(|extension| extension.0),
                 )
+                .await
             })
             .into_response(),
         Err(error) if error.is_cursor_error() => {

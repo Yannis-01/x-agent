@@ -18,6 +18,7 @@ use task_jobs_contracts::TaskEventRouting;
 
 fn config(dir: &std::path::Path) -> TaskJobsPluginConfig {
     TaskJobsPluginConfig {
+        activity: Default::default(),
         enabled: true,
         max_running_per_session: 2,
         output_limit: 1024,

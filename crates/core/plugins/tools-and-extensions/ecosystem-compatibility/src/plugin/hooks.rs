@@ -72,6 +72,8 @@ enum ToolHookDispatch {
     NoListener,
     /// 派发失败（单元拉起失败、超时、通道断开），每个插件都按基础设施失败计。
     Failed(String),
+    /// A resumed execution cannot replay a hook with unknown external effects.
+    ReplayBlocked,
     Done(HookInvokeResponse),
 }
 
@@ -87,8 +89,13 @@ async fn dispatch_tool_hook(
     budget_ms: u64,
     call_id: &str,
 ) -> ToolHookDispatch {
-    if !bridge.listens(event, phase) {
+    if !bridge.listens_for_session(event, phase, session_id) {
         return ToolHookDispatch::NoListener;
+    }
+    if let Some(recovery) = core_runtime_services::recovery::approval_bridge()
+        && !recovery.external_hook()
+    {
+        return ToolHookDispatch::ReplayBlocked;
     }
     let request = hook_request(
         bridge.snapshot().await.plugins,
@@ -720,7 +727,7 @@ async fn rewrite_tool_args(
         input.arguments(),
         input.deadline(),
     )
-    .await
+    .await?
     else {
         return Ok(input.arguments().clone());
     };
@@ -752,7 +759,7 @@ async fn tool_decision(
         input.effective_arguments(),
         input.deadline(),
     )
-    .await
+    .await?
     else {
         return Ok(PreToolDecision::Allow);
     };
@@ -765,7 +772,7 @@ async fn tool_before_hook(
     caller: &ToolCallerReference,
     arguments: &Value,
     deadline: Instant,
-) -> Option<HookInvokeResponse> {
+) -> Result<Option<HookInvokeResponse>, ToolRuntimeError> {
     tracing::debug!(
         target: LOG_TARGET,
         tool = %call.name.as_str(),
@@ -789,8 +796,9 @@ async fn tool_before_hook(
     )
     .await
     {
-        ToolHookDispatch::Done(response) => Some(response),
-        ToolHookDispatch::NoListener | ToolHookDispatch::Failed(_) => None,
+        ToolHookDispatch::Done(response) => Ok(Some(response)),
+        ToolHookDispatch::NoListener | ToolHookDispatch::Failed(_) => Ok(None),
+        ToolHookDispatch::ReplayBlocked => Err(ToolRuntimeError::InvalidPreparation),
     }
 }
 
@@ -844,6 +852,7 @@ async fn tool_after(
     )
     .await
     {
+        ToolHookDispatch::ReplayBlocked => return Err(ToolRuntimeError::InvalidPreparation),
         ToolHookDispatch::Done(response) => response,
         ToolHookDispatch::NoListener | ToolHookDispatch::Failed(_) => return Ok(draft),
     };
@@ -885,7 +894,11 @@ pub(crate) async fn install_permission_ask(
                 priority: PRIORITY,
                 handler: Arc::new(move |input: Arc<ToolAskInput>| {
                     // 没有插件声明 permission.ask：交给下一个处理者（用户审批），不由扩展决定。
-                    if !ask_bridge.listens(PERMISSION_EVENT, HookPhase::Decide) {
+                    if !ask_bridge.listens_for_session(
+                        PERMISSION_EVENT,
+                        HookPhase::Decide,
+                        input.execution().caller().session_id().as_str(),
+                    ) {
                         return Ok(ToolAskRoute::Next);
                     }
                     let bridge = ask_bridge.clone();
@@ -923,6 +936,7 @@ async fn permission_ask(
     )
     .await
     {
+        ToolHookDispatch::ReplayBlocked => return Err(ToolRuntimeError::InvalidPreparation),
         ToolHookDispatch::Done(response) => response,
         // 路由之后监听者被卸载：已认领这次询问，不能再交给下一个处理者。
         ToolHookDispatch::NoListener => return Ok(AskResolution::Unavailable),

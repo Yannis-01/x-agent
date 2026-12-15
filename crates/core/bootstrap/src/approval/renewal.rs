@@ -1,6 +1,6 @@
 //! 审批续期的宿主适配：可信身份、密封检查点验签和调度器交接。
 
-use super::{ApprovalError, StandaloneApprovalBackend, require_operator};
+use super::{ApprovalError, require_operator};
 use crate::mock_runtime::agent_loop::CheckpointSealKey;
 use crate::{ServerState, write_json::WriteJson};
 use authorization_and_approval_contracts::{ApprovalRenewalReceipt, RuntimeApprovalStoreError};
@@ -46,9 +46,9 @@ impl ReapprovalQueue {
 #[path = "../../tests/unit/approval/renewal/tests.rs"]
 mod tests;
 
-impl codeagent_plugin_authorization_and_approval::RenewalHttpBackend for StandaloneApprovalBackend {
+impl codeagent_plugin_authorization_and_approval::RenewalHttpBackend for ServerState {
     fn require_operator(&self, headers: &HeaderMap) -> Result<(), ApprovalError> {
-        require_operator(&self.0, headers)
+        require_operator(self, headers)
     }
 
     fn candidate_verifier(
@@ -59,7 +59,7 @@ impl codeagent_plugin_authorization_and_approval::RenewalHttpBackend for Standal
         + 'static,
     > {
         use crate::mock_runtime::agent_loop::{TurnCheckpoint, WaitingCheckpointBinding};
-        let key = self.0.reapprovals.discovery_key()?;
+        let key = self.reapprovals.discovery_key()?;
         Some(move |id: &str, checkpoint: &authorization_and_approval_contracts::StoredApprovalCheckpoint| {
             TurnCheckpoint::validate_renewal_candidate(
                 &key,
@@ -80,7 +80,7 @@ impl codeagent_plugin_authorization_and_approval::RenewalHttpBackend for Standal
         &self,
         command: Renewal,
     ) -> Result<ApprovalRenewalReceipt, ApprovalError> {
-        self.0.reapprovals.submit(command).await
+        self.reapprovals.submit(command).await
     }
 }
 
@@ -90,9 +90,9 @@ impl From<WriteJson<RenewalInput>> for RenewalInput {
     }
 }
 
-pub(crate) fn routes(state: ServerState) -> agent_plugin_http::HostRoutes<ServerState> {
-    codeagent_plugin_authorization_and_approval::renewal_routes::<_, WriteJson<RenewalInput>>(
-        std::sync::Arc::new(StandaloneApprovalBackend(state)),
-    )
-    .with_state(())
+pub(crate) fn routes(
+    state: std::sync::Arc<ServerState>,
+) -> agent_plugin_http::HostRoutes<crate::RouteState> {
+    codeagent_plugin_authorization_and_approval::renewal_routes::<_, WriteJson<RenewalInput>>(state)
+        .with_state(())
 }

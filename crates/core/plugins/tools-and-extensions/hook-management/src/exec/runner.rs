@@ -1276,6 +1276,7 @@ impl HooksEngine {
             if !matched {
                 continue;
             }
+            crate::config::matcher::guard_external_effects(&entry.event)?;
             if let Some(rule) = &entry.definition.condition {
                 if !matches!(
                     entry.event.as_str(),

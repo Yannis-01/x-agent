@@ -8,6 +8,7 @@ pub mod prompt_async;
 pub mod session;
 pub mod session_children;
 pub mod session_update;
+pub mod shared;
 pub mod status;
 
 use agent_plugin_http::{ApiError, ApiErrorCode};

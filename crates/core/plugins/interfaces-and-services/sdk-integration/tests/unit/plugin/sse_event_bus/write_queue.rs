@@ -15,6 +15,7 @@ fn entry(key: &str) -> WriteEntry {
             ),
         },
         reply: None,
+        on_commit: None,
         approx_bytes: 64,
         queued_at: std::time::Instant::now(),
     }

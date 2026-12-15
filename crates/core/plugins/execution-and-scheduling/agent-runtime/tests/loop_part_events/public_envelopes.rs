@@ -13,13 +13,22 @@ use cordis_plugin_sdk::Listener;
 /// 监听器记录的一条公开事件外层。
 #[derive(Clone, Debug, PartialEq)]
 struct SeenEnvelope {
+    payload: SeenPayload,
     uuid: String,
     public: bool,
     session: Option<String>,
 }
 
-fn record<P>(sink: &Arc<Mutex<Vec<SeenEnvelope>>>, event: &EventEnvelope<P>) {
+#[derive(Clone, Debug, PartialEq)]
+enum SeenPayload {
+    Delta(String),
+    Block,
+    ToolCompleted(String),
+}
+
+fn record<P>(sink: &Arc<Mutex<Vec<SeenEnvelope>>>, event: &EventEnvelope<P>, payload: SeenPayload) {
     sink.lock().unwrap().push(SeenEnvelope {
+        payload,
         uuid: event.uuid.clone(),
         public: event.visibility == EventVisibility::Public,
         session: event.session_id.clone(),
@@ -37,7 +46,11 @@ async fn run_public(chunks: fn() -> Vec<Chunk>) -> Vec<SeenEnvelope> {
                 let chunk_sink = seen.clone();
                 ctx.on(Listener::<LlmChunkReceivedEvent>::observer_sync(
                     move |_, event| {
-                        record(&chunk_sink, &event);
+                        record(
+                            &chunk_sink,
+                            &event,
+                            SeenPayload::Delta(event.properties.chunk.clone()),
+                        );
                         Ok(())
                     },
                 ))
@@ -45,7 +58,7 @@ async fn run_public(chunks: fn() -> Vec<Chunk>) -> Vec<SeenEnvelope> {
                 let block_sink = seen.clone();
                 ctx.on(Listener::<LlmBlockReceivedEvent>::observer_sync(
                     move |_, event| {
-                        record(&block_sink, &event);
+                        record(&block_sink, &event, SeenPayload::Block);
                         Ok(())
                     },
                 ))
@@ -53,7 +66,11 @@ async fn run_public(chunks: fn() -> Vec<Chunk>) -> Vec<SeenEnvelope> {
                 let tool_sink = seen.clone();
                 ctx.on(Listener::<ToolCallCompletedEvent>::observer_sync(
                     move |_, event| {
-                        record(&tool_sink, &event);
+                        record(
+                            &tool_sink,
+                            &event,
+                            SeenPayload::ToolCompleted(event.properties.call_id.clone()),
+                        );
                         Ok(())
                     },
                 ))
@@ -87,7 +104,15 @@ async fn run_public(chunks: fn() -> Vec<Chunk>) -> Vec<SeenEnvelope> {
 #[tokio::test]
 async fn published_reply_events_carry_public_visibility_and_the_session() {
     let seen = run_public(text_stream).await;
-    assert!(seen.len() >= 4, "expected chunks and blocks, got {seen:?}");
+    let deltas: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match &event.payload {
+            SeenPayload::Delta(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deltas, ["hello ", "world"]);
+    assert!(seen.iter().any(|event| event.payload == SeenPayload::Block));
     assert!(
         seen.iter()
             .all(|event| event.public && event.session.as_deref() == Some("s")),
@@ -107,7 +132,11 @@ async fn published_reply_events_carry_public_visibility_and_the_session() {
 async fn tool_completion_is_published_as_a_public_domain_event() {
     let seen = run_public(reasoning_and_tool_stream).await;
     assert!(
-        seen.iter().any(|event| event.public && event.session.as_deref() == Some("s")),
+        seen.iter().any(|event| {
+            matches!(&event.payload, SeenPayload::ToolCompleted(id) if id == "a")
+                && event.public
+                && event.session.as_deref() == Some("s")
+        }),
         "tool completion must appear among public events: {seen:?}"
     );
 }

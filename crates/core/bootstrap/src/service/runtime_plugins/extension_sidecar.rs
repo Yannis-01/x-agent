@@ -9,7 +9,6 @@ use codeagent_plugin_ecosystem_compatibility::{
     COMPONENT_ID, ExtensionSidecarConfig, ExtensionSidecarPlugin, LOG_TARGET,
 };
 use core_contracts::PluginId;
-use serde_json::json;
 use std::{
     io,
     io::ErrorKind,
@@ -26,6 +25,14 @@ pub(crate) async fn mount_extension_sidecar(
     state: &crate::ServerState,
     data_dir: &Path,
 ) -> io::Result<()> {
+    let requirements = state
+        .host
+        .execution_recovery
+        .as_ref()
+        .map(|journal| &journal.requirements);
+    if let Some(registry) = requirements {
+        registry.publish(Default::default())?;
+    }
     let entries = discover_extensions(data_dir);
     if entries.is_empty() {
         tracing::info!(
@@ -35,6 +42,17 @@ pub(crate) async fn mount_extension_sidecar(
         );
         return Ok(());
     }
+    let scopes = requirements
+        .and_then(|registry| registry.session_extensions())
+        .cloned();
+    let entries_by_id = plugin_ids(&entries);
+    if let Some(scopes) = &scopes
+        && entries_by_id
+            .iter()
+            .all(|(id, _)| scopes.sessions_for(id).is_empty())
+    {
+        return Ok(());
+    }
     let workspace = Arc::from(std::env::current_dir()?.to_string_lossy().as_ref());
     let (node, entry) = sidecar_runtime()?;
     let mut policy = SidecarPolicy::new(&node, &entry, &workspace);
@@ -42,28 +60,48 @@ pub(crate) async fn mount_extension_sidecar(
         .iter()
         .map(|entry| Arc::from(entry.to_string_lossy().as_ref()))
         .collect();
+    let filter = scopes.clone().map(|grants| {
+        Arc::new(move |plugin: &str, session: &str| grants.allows(plugin, session))
+            as Arc<codeagent_compatibility_plugin_host_manager::SessionFilter>
+    });
     policy.idle_exit = Some(idle_exit());
     // 启动时不拉起单元：只登记要装载的插件，会话创建或第一轮对话时由插件按需拉起。
-    let bridge = SidecarBridge::new(policy, Arc::new(UnitProcessTransport::new(&node, &entry)));
+    let bridge = SidecarBridge::new_scoped(
+        policy,
+        Arc::new(UnitProcessTransport::new(&node, &entry)),
+        filter,
+    );
     bridge
         .set_service_router(Arc::new(CoreSidecarServiceRouter {
             context: runtime.context(),
         }))
         .await;
-    for (plugin_id, entry) in plugin_ids(&entries) {
-        if let Err(error) = bridge
-            .register_plugin(load_request(&entry, &workspace, plugin_id))
-            .await
-        {
+    let mut registered = std::collections::HashSet::new();
+    for (plugin_id, entry) in entries_by_id {
+        let mut request = load_request(&entry, &workspace, plugin_id.clone());
+        if let Some(scopes) = &scopes {
+            let sessions = scopes.sessions_for(&plugin_id);
+            if sessions.is_empty() {
+                continue;
+            }
+            for grant in &mut request.grants {
+                grant.session_ids = sessions.clone();
+                // A profile enables hooks and events, never ambient SDK writes.
+                grant.capabilities.clear();
+            }
+        }
+        if let Err(error) = bridge.register_plugin(request).await {
             tracing::warn!(
                 target: LOG_TARGET,
                 entry = %entry.display(),
                 error = ?error,
                 "CodeAgent extension registration failed"
             );
+        } else {
+            registered.insert(plugin_id);
         }
     }
-    tracing::info!(target: LOG_TARGET, extensions = entries.len(), "CodeAgent extensions registered for on-demand loading");
+    tracing::info!(target: LOG_TARGET, extensions = registered.len(), "CodeAgent extensions registered for on-demand loading");
     let Some(scope) = state
         .tool_runtime
         .as_ref()
@@ -91,6 +129,23 @@ pub(crate) async fn mount_extension_sidecar(
             }
             return Err(io::Error::other(format!("mount {COMPONENT_ID}: {error}")));
         }
+    }
+    if let Some(registry) = requirements {
+        // Explicit workspace dependencies gate admission and recovery before
+        // the first loop phase. Optional extensions still start on demand.
+        if registry.needs_preflight(&registered) {
+            match bridge.ensure_ready().await {
+                Ok(_) => {
+                    let loaded = bridge.snapshot().await.plugins;
+                    registered.retain(|id| loaded.contains(id));
+                }
+                Err(error) => {
+                    tracing::warn!(target: LOG_TARGET, error = ?error, "required extensions unavailable");
+                    registered.clear();
+                }
+            }
+        }
+        registry.publish(registered)?;
     }
     tracing::info!(target: LOG_TARGET, "CodeAgent extension sidecar mounted");
     Ok(())

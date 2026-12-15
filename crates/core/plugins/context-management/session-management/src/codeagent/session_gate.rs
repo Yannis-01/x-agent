@@ -206,6 +206,49 @@ impl Drop for Permit {
     }
 }
 
+/// 只协调同一个会话的打开和自动清理。自动清理不等待正在打开的会话。
+#[derive(Clone, Default)]
+pub(crate) struct ArchiveGate(Arc<Mutex<HashMap<SessionId, usize>>>);
+
+pub(crate) struct ArchiveGuard(ArchiveGate, SessionId);
+
+impl ArchiveGate {
+    pub(crate) fn opening(
+        &self,
+        id: &SessionId,
+    ) -> Result<ArchiveGuard, context_management_contracts::session::SessionError> {
+        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // 零表示清理独占，正数是正在恢复或登记的调用数。
+        if entries.get(id) == Some(&0) {
+            return Err(context_management_contracts::session::SessionError::NotFound);
+        }
+        *entries.entry(id.clone()).or_insert(0) += 1;
+        Ok(ArchiveGuard(self.clone(), id.clone()))
+    }
+
+    pub(crate) fn cleaning(&self, id: &SessionId) -> Option<ArchiveGuard> {
+        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.contains_key(id) {
+            return None;
+        }
+        entries.insert(id.clone(), 0);
+        Some(ArchiveGuard(self.clone(), id.clone()))
+    }
+}
+
+impl Drop for ArchiveGuard {
+    fn drop(&mut self) {
+        let mut entries = (self.0).0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = entries.get_mut(&self.1) {
+            if *count > 1 {
+                *count -= 1;
+            } else {
+                entries.remove(&self.1);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/codeagent/session_gate/tests.rs"]
 mod tests;

@@ -66,23 +66,27 @@ impl Plugin for ExtensionSidecarPlugin {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar chat hook setup failed");
             return Err(error);
         }
-        if let Err(error) =
-            hooks::install_tool_before(&context, &config.bridge, config.scope.clone()).await
-        {
-            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar tool-before setup failed");
-            return Err(error);
-        }
-        if let Err(error) =
-            hooks::install_tool_after(&context, &config.bridge, config.scope.clone()).await
-        {
-            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar tool-after setup failed");
-            return Err(error);
-        }
-        if let Err(error) =
-            hooks::install_permission_ask(&context, &config.bridge, config.scope.clone()).await
-        {
-            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar permission setup failed");
-            return Err(error);
+        // Tool policies and permission resolvers are process-wide. A session hook must
+        // never become an ambient approval handler for a different session.
+        if !config.bridge.is_session_scoped() {
+            if let Err(error) =
+                hooks::install_tool_before(&context, &config.bridge, config.scope.clone()).await
+            {
+                tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar tool-before setup failed");
+                return Err(error);
+            }
+            if let Err(error) =
+                hooks::install_tool_after(&context, &config.bridge, config.scope.clone()).await
+            {
+                tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar tool-after setup failed");
+                return Err(error);
+            }
+            if let Err(error) =
+                hooks::install_permission_ask(&context, &config.bridge, config.scope.clone()).await
+            {
+                tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar permission setup failed");
+                return Err(error);
+            }
         }
         if let Err(error) = hooks::install_event_notify(&context, &config.bridge) {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar event setup failed");

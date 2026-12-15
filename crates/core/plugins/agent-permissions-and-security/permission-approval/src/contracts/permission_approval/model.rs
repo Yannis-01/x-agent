@@ -376,7 +376,7 @@ pub struct ReplyPermission {
 }
 
 /// SDK HTTP 接口返回的状态码：参数或选择无效 400，请求不存在 404，请求已取消或过期 410，
-/// 其余冲突和内部问题按 500 处理。
+/// 终态或幂等键冲突返回 409，内部问题返回 500。
 impl ApprovalError {
     /// 这个错误对应的 HTTP 状态码。
     pub fn http_status(&self) -> u16 {
@@ -384,9 +384,8 @@ impl ApprovalError {
             Self::InvalidRequest(_) | Self::InvalidChoice | Self::UnsupportedChoice => 400,
             Self::NotFound => 404,
             Self::Gone(_) => 410,
-            Self::AlreadyFinalized(_)
-            | Self::IdempotencyConflict
-            | Self::CapacityExceeded
+            Self::AlreadyFinalized(_) | Self::IdempotencyConflict => 409,
+            Self::CapacityExceeded
             | Self::RandomnessUnavailable
             | Self::Unavailable
             | Self::StoreFailure(_) => 500,

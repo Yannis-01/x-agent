@@ -207,17 +207,27 @@ pub(super) fn decode(
     context: &DecodeContext,
     usage_mode: UsageMode,
 ) -> AdapterChunkStream {
-    if context.streaming {
-        return decode_stream(
-            frames,
-            context.header.clone(),
-            context.signal.clone(),
-            usage_mode,
-        );
+    decode_structured_frames(
+        wire_frames(frames),
+        context.header.clone(),
+        context.signal.clone(),
+        context.streaming,
+        usage_mode,
+    )
+}
+
+/// Decode frames from a transport that already enforces its own endpoint and deadlines.
+pub fn decode_structured_frames(
+    mut source: agent_model_inference_support::WireFrames<'static>,
+    header: BlockHeader,
+    signal: CancellationToken,
+    streaming: bool,
+    usage_mode: UsageMode,
+) -> AdapterChunkStream {
+    if streaming {
+        return decode_stream(source, header, signal, usage_mode);
     }
-    let header = context.header.clone();
     Box::pin(async_stream::stream! {
-        let mut source = wire_frames(frames);
         let result = match source.next().await {
             Some(Ok(frame)) => decode_reply(&frame.data),
             Some(Err(error)) => Err(error),
@@ -314,12 +324,12 @@ fn finish_reply(
 
 /// 随帧转发共享解码器产生的三类增量。终止时释放帧流，再交付完整块、用量和终态。
 fn decode_stream(
-    frames: FrameStream,
+    frames: agent_model_inference_support::WireFrames<'static>,
     mut header: BlockHeader,
     signal: CancellationToken,
     usage_mode: UsageMode,
 ) -> AdapterChunkStream {
-    let mut events = read_sse(wire_frames(frames), usage_mode, false, move || {
+    let mut events = read_sse(frames, usage_mode, false, move || {
         if signal.is_cancelled() {
             Err(ErrorCategory::Cancelled)
         } else {
