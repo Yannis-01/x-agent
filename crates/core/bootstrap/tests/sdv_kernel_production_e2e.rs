@@ -1,15 +1,18 @@
 //! PR-B AgentKernel 真实生产装配端到端验收（sdv_）。
 //!
 //! 公开入口→真实插件组合：HTTP prompt → 真实 SessionControllerPlugin → kernel 背书
-//! facade(opt-in) → Cordis waterfall → 真实 ModelPortAdapter(脚本绑定) → 真实工具运行时
+//! facade → Cordis waterfall → 真实 ModelPortAdapter(脚本绑定) → 真实工具运行时
 //! → 原权限审批 → SSE/journal → 最终状态。复用 PR-6/PR-7 脚本模型夹具（真实四端口）。
 //!
 //! 装配复用生产路径 `LocalService::open_with_profile`＋`serve_with_model_catalog`，
 //! 仅在 serving 前经 `mount_plugin` 预发布脚本化 ModelPort 服务槽（内核 mount 检测到
-//! 已发布即不重复挂载目录提供方）。v2 不删除、不启用生产切流（facade 仅测试内 opt-in）。
+//! 已发布即不重复挂载目录提供方）。
 
 #[path = "unit/service/agent_kernel/support.rs"]
 mod fixtures;
+
+#[path = "support/kernel_context_edits.rs"]
+mod kernel_context_edits;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -70,7 +73,7 @@ async fn open_with_retry(directory: &std::path::Path) -> LocalService {
     }
 }
 
-/// 启动真实生产装配（facade opt-in）＋脚本模型；可选在 serving 前注册工具。
+/// 启动真实生产装配和脚本模型，可在 serving 前注册工具。
 async fn start(
     directory: &std::path::Path,
     rounds: Vec<Vec<model_access_contracts::inference::Chunk>>,
@@ -85,7 +88,15 @@ async fn start_observed(
     tools: Vec<ToolDefinition>,
     observer: Option<fixtures::ModelObserver>,
 ) -> Server {
-    let mut service = open_with_retry(directory).await;
+    serve_observed(open_with_retry(directory).await, rounds, tools, observer).await
+}
+
+async fn serve_observed(
+    mut service: LocalService,
+    rounds: Vec<Vec<model_access_contracts::inference::Chunk>>,
+    tools: Vec<ToolDefinition>,
+    observer: Option<fixtures::ModelObserver>,
+) -> Server {
     if !tools.is_empty() {
         let runtime = service.tool_runtime().expect("tool runtime mounted");
         let scope = runtime.authority.root_scope();
