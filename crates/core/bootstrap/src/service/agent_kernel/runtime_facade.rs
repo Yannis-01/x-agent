@@ -40,7 +40,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_runtime_contracts::agent_kernel::{
-    CloseRunRequest, RecoveryScanRequest, RunState, RunSubscription, RunTerminal, RuntimeSignal,
+    CloseRunRequest, RunState, RunSubscription, RunTerminal, RuntimeSignal,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
     AbortDisposition, AbortReceipt, AgentError, AgentIdentity, AgentInstanceId, AgentOptions,
@@ -50,7 +50,8 @@ use agent_runtime_contracts::execution_and_scheduling::{
     SubmissionReport, UsageSummary, VisibilityStatus,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeApi;
-use core_contracts::agent_kernel::{DurableFact, KernelError, KernelErrorCode, RunId};
+use codeagent_plugin_agent_kernel::r#loop::run_id_for;
+use core_contracts::agent_kernel::{DurableFact, KernelError, KernelErrorCode, OperationId, RunId};
 use core_contracts::{CancellationToken, SessionId, TurnId};
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
@@ -84,9 +85,6 @@ fn initial_runtime_id() -> u64 {
 const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// 终态等待轮询间隔。
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
-/// 恢复扫描单页上限与页数上限（有界）。
-const SCAN_PAGE_LIMIT: u32 = 256;
-const SCAN_MAX_PAGES: u32 = 64;
 
 /// 内核错误 → v2 稳定错误码（候选映射，待契约冻结）。
 ///
@@ -313,8 +311,8 @@ struct SubmissionEntry {
     turn_id: TurnId,
     /// 已绑定的内核 Run；排队转向尚未形成后继 Run 时为空。
     kernel_run: Option<RunId>,
-    /// 受理时会话当前 Run（区分排队转向的后继）。
-    admission_current: Option<RunId>,
+    /// 内核受理的操作，唯一确定排队转向的后继 Run。
+    operation_id: OperationId,
     abort_requested: bool,
     /// 已结算终态缓存（幂等重 wait 返回同一报告）。
     report: Option<SubmissionReport>,
@@ -536,7 +534,6 @@ impl KernelAgentRuntimeFacade {
             instance_id.as_str(),
             entry.next_submission_seq
         ));
-        let admission_current = entry.current_run.clone();
         let (kernel_run, turn_id, disposition) = match &receipt.disposition {
             HostPromptDisposition::Started(handle) => (
                 Some(handle.run_id.clone()),
@@ -595,7 +592,7 @@ impl KernelAgentRuntimeFacade {
                 fingerprint: fingerprint.to_owned(),
                 turn_id,
                 kernel_run,
-                admission_current,
+                operation_id: receipt.operation_id.clone(),
                 abort_requested: false,
                 report: None,
             },
@@ -603,105 +600,52 @@ impl KernelAgentRuntimeFacade {
         Ok(public_receipt)
     }
 
-    /// 为排队提交定位后继 Run：IdentityMap 优先，恢复扫描兜底（有界分页）。
+    /// 按原操作 ID 查询后继 Run，信号丢失时仍可定位。
     async fn resolve_queued_run(
         &self,
         session_id: &SessionId,
         submission_id: &SubmissionId,
     ) -> Result<Option<RunId>, AgentError> {
-        let info = {
+        let (turn_id, run_id) = {
             let state = self.lock()?;
-            let Some(entry) = state.sessions.get(session_id.as_str()) else {
-                return Err(AgentError::NotFound);
-            };
-            let Some(submission) = entry.submissions.get(submission_id.as_str()) else {
-                return Err(AgentError::UnknownId);
-            };
+            let entry = state
+                .sessions
+                .get(session_id.as_str())
+                .ok_or(AgentError::NotFound)?;
+            let submission = entry
+                .submissions
+                .get(submission_id.as_str())
+                .ok_or(AgentError::UnknownId)?;
             if let Some(run) = &submission.kernel_run {
                 return Ok(Some(run.clone()));
             }
             (
                 submission.turn_id.clone(),
-                submission.admission_current.clone(),
-                submission.prompt_key.clone(),
+                run_id_for(&submission.operation_id),
             )
         };
-        let (turn_id, admission_current, prompt_key) = info;
-        if let Some(run) = self
+        match self
             .adapter
-            .identity()
-            .run_for_prompt(session_id, &prompt_key)
-            .map_err(map_host_error)?
+            .snapshot_for_turn(&turn_id, run_id.clone())
+            .await
         {
-            let mut state = self.lock()?;
-            bind_successor(
-                &self.adapter,
-                &mut state,
-                session_id,
-                submission_id.as_str(),
-                &run,
-            )?;
-            return Ok(Some(run));
-        }
-        // 恢复扫描：同 Turn、非受理时当前 Run、尚未绑定的候选（按接纳修订排序）。
-        let mut candidates: Vec<(u64, RunId)> = Vec::new();
-        let mut after = None;
-        for _ in 0..SCAN_MAX_PAGES {
-            let batch = self
-                .adapter
-                .factory_service()
-                .api
-                .recover(RecoveryScanRequest {
-                    after: after.clone(),
-                    limit: SCAN_PAGE_LIMIT,
-                })
-                .await
-                .map_err(map_kernel_error)?;
-            for handle in &batch.runs {
-                if handle.turn_id == turn_id && Some(&handle.run_id) != admission_current.as_ref() {
-                    candidates.push((handle.accepted_revision, handle.run_id.clone()));
-                }
+            Ok(snapshot) if snapshot.handle.turn_id == turn_id => {
+                let mut state = self.lock()?;
+                bind_successor(
+                    &self.adapter,
+                    &mut state,
+                    session_id,
+                    submission_id.as_str(),
+                    &run_id,
+                )?;
+                Ok(Some(run_id))
             }
-            match batch.next {
-                Some(next) => after = Some(next),
-                None => break,
+            Ok(_) => Err(AgentError::InstanceFaulted),
+            Err(HostAdapterError::Kernel(error)) if error.code == KernelErrorCode::RunNotFound => {
+                Ok(None)
             }
+            Err(error) => Err(map_host_error(error)),
         }
-        candidates.sort();
-        let bound: Vec<String> = {
-            let state = self.lock()?;
-            state
-                .sessions
-                .get(session_id.as_str())
-                .map(|entry| {
-                    entry
-                        .submissions
-                        .values()
-                        .filter_map(|submission| {
-                            submission
-                                .kernel_run
-                                .as_ref()
-                                .map(|run| run.as_str().to_owned())
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        for (_, run) in candidates {
-            if bound.iter().any(|existing| existing == run.as_str()) {
-                continue;
-            }
-            let mut state = self.lock()?;
-            bind_successor(
-                &self.adapter,
-                &mut state,
-                session_id,
-                submission_id.as_str(),
-                &run,
-            )?;
-            return Ok(Some(run));
-        }
-        Ok(None)
     }
 
     /// 从已提交事实构造终态报告（回复复用 PR-7 committed_reply 投影）。
@@ -1367,8 +1311,9 @@ fn bind_successor(
     if submission.kernel_run.is_some() {
         return Ok(());
     }
-    let operation_id = control_operation_id("steer", &submission.turn_id, &submission.prompt_key)
-        .map_err(map_host_error)?;
+    if run_id_for(&submission.operation_id) != *run_id {
+        return Err(AgentError::UnknownId);
+    }
     adapter
         .identity()
         .register_prompt(
@@ -1377,7 +1322,7 @@ fn bind_successor(
             &submission.fingerprint,
             &submission.turn_id,
             run_id,
-            &operation_id,
+            &submission.operation_id,
         )
         .map_err(map_host_error)?;
     submission.kernel_run = Some(run_id.clone());
@@ -1432,12 +1377,16 @@ async fn watch_signals(
             }
             continue;
         }
-        // 未绑定的排队转向：按 Turn 归属补登记后继 Run。
+        // 只认领签发自同一个操作的后继 Run。
         let queued = guard.sessions.iter().find_map(|(session, entry)| {
             entry
                 .submissions
                 .values()
-                .find(|submission| submission.kernel_run.is_none() && submission.turn_id == turn_id)
+                .find(|submission| {
+                    submission.kernel_run.is_none()
+                        && submission.turn_id == turn_id
+                        && run_id_for(&submission.operation_id) == run_id
+                })
                 .map(|submission| {
                     (
                         session.clone(),

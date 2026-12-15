@@ -977,11 +977,6 @@ impl KernelHostAdapter {
         Arc::clone(&self.runtime)
     }
 
-    /// 内核 LoopFactory 服务句柄（PR-9 facade 复用 recover 扫描定位排队转向的后继 Run）。
-    pub fn factory_service(&self) -> Arc<AgentKernelLoopFactoryService> {
-        Arc::clone(&self.factory)
-    }
-
     /// RunStore 只读接缝（PR-8 切流事实核对）；未装配时为空。
     pub fn store_service(&self) -> Option<Arc<AgentKernelRunStoreService>> {
         self.store.clone()
