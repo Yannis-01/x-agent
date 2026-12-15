@@ -27,6 +27,7 @@ pub use launcher_renewal::{LAUNCHER_RENEWAL_INTERVAL, refresh_launcher_credentia
 mod platform_login;
 mod plugin;
 mod revocation;
+pub mod revocation_http;
 
 pub use plugin::{DeviceCredentialsPlugin, PublishAuthenticatedUserProfilePlugin, login_cli};
 pub use plugin::{

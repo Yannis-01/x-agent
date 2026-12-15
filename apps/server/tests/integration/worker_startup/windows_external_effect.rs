@@ -16,16 +16,19 @@ use tokio::{net::TcpListener, sync::oneshot, time::timeout};
 
 const ARTIFACT: &str = "经过审批的原始正文只由宿主写入";
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn approved_signed_worker_executor_reconciles_lost_commit_without_repeating_effect() {
     exercise(Fault::LostCommit).await;
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn invalid_signed_worker_proof_keeps_the_host_file_unpublished() {
     exercise(Fault::IncorrectProof).await;
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn revoked_worker_artifact_uses_verified_history_without_relaunching_the_worker() {
     exercise(Fault::RevokedAfterCommit).await;

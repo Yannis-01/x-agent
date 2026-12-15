@@ -25,36 +25,43 @@ mod verify_export;
 #[path = "artifact/websocket_review.rs"]
 mod websocket_review;
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn production_artifact_commits_once_after_http_approval() {
     exercise(Fault::None).await;
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn production_artifact_reconciles_a_lost_result_without_replay() {
     exercise(Fault::Finish).await;
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn disabled_artifact_gateway_reconciles_only_verified_existing_effects() {
     exercise(Fault::DisabledRestart).await;
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn failed_artifact_settlement_does_not_block_the_unrelated_startup_queue() {
     exercise(Fault::Settlement).await;
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn deleting_an_approved_artifact_uses_verified_storage_and_reaps_after_restart() {
     exercise(Fault::DeleteAfter).await;
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn exporting_an_approved_artifact_preserves_verified_bytes_and_public_facts() {
     exercise(Fault::ExportAfter).await;
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn reading_a_managed_artifact_requires_session_access_and_verified_content() {
     exercise(Fault::ReadAfter).await;

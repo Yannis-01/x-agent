@@ -1,14 +1,13 @@
 //! HTTP forwarding for server lifecycle operations. Handlers only validate,
 //! dispatch Cordis events, collect participant results, and map status codes.
-use crate::ServerState;
+
 use axum::{
     Json,
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use cordis_rs::{Dispatch, DispatchError, DispatchMode, Event, EventRouting};
-use core_contracts::sse_event::EventAppendInput;
+use cordis_plugin_sdk::{Context, Dispatch, DispatchError, DispatchMode, Event, EventRouting};
 use core_runtime_services::server_lifecycle::{
     InstanceDisposeRequested, ReloadRequested, ReloadScope, ReloadType,
 };
@@ -20,9 +19,70 @@ use core_wire::responses::server::{ReloadResult, ReloadResultResultsValue};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
+
+/// 生命周期处理器对外发布的事件；传输层投影由宿主完成。
+pub struct LifecycleEvent {
+    pub event_type: &'static str,
+    pub payload: serde_json::Value,
+}
+
+pub(crate) struct LifecycleRoutes {
+    context: Option<Context>,
+    pub(crate) allows_write: Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>,
+    pub(crate) publish: Arc<dyn Fn(LifecycleEvent) + Send + Sync>,
+    reload_lock: tokio::sync::Mutex<()>,
+}
+
+impl LifecycleRoutes {
+    pub(crate) fn new(
+        context: Option<Context>,
+        allows_write: Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>,
+        publish: Arc<dyn Fn(LifecycleEvent) + Send + Sync>,
+    ) -> Self {
+        Self {
+            context,
+            allows_write,
+            publish,
+            reload_lock: tokio::sync::Mutex::const_new(()),
+        }
+    }
+}
+
+/// Routes and reload serialization for one HTTP instance.
+pub fn routes<S: Clone + Send + Sync + 'static>(
+    context: Option<Context>,
+    allows_write: impl Fn(&HeaderMap) -> bool + Send + Sync + 'static,
+    publish: impl Fn(LifecycleEvent) + Send + Sync + 'static,
+) -> agent_plugin_http::HostRoutes<S> {
+    agent_plugin_http::HostRoutes::new()
+        .route(
+            "/api/v1/server/reload",
+            agent_plugin_http::HostMethod::post(reload),
+        )
+        .route(
+            "/api/v2/server/reload",
+            agent_plugin_http::HostMethod::post(reload),
+        )
+        .route(
+            "/api/v1/instance/dispose",
+            agent_plugin_http::HostMethod::post(dispose),
+        )
+        .route(
+            "/api/v2/instance/dispose",
+            agent_plugin_http::HostMethod::post(dispose),
+        )
+        .with_state(Arc::new(LifecycleRoutes::new(
+            context,
+            Arc::new(allows_write),
+            Arc::new(publish),
+        )))
+}
 
 static RELOAD_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 const ALL_RELOAD_TYPES: [WireReloadType; 6] = [
@@ -37,7 +97,7 @@ const ALL_RELOAD_TYPES: [WireReloadType; 6] = [
 fn error(status: StatusCode, code: &str, message: &str) -> Response {
     (
         status,
-        Json(crate::models::ErrorResponse::new(code, message, false).with_status(status.as_u16())),
+        Json(core_wire::ErrorResponse::new(code, message, false).with_status(status.as_u16())),
     )
         .into_response()
 }
@@ -100,12 +160,12 @@ async fn collect<E: Event>(
 }
 
 pub(crate) async fn reload(
-    State(state): State<ServerState>,
+    State(state): State<Arc<LifecycleRoutes>>,
     headers: HeaderMap,
     Query(query): Query<ServerReloadQuery>,
     Json(body): Json<ReloadRequest>,
 ) -> Response {
-    if !state.allows_write(&headers) {
+    if !(state.allows_write)(&headers) {
         return error(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -123,7 +183,7 @@ pub(crate) async fn reload(
     requested.sort_by_key(|value| ALL_RELOAD_TYPES.iter().position(|item| item == value));
     requested.dedup();
     let scope = reload_scope(body.scope);
-    let Some(context) = state.lifecycle_context() else {
+    let Some(context) = state.context.clone() else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
@@ -207,9 +267,7 @@ pub(crate) async fn reload(
         StatusCode::INTERNAL_SERVER_ERROR
     };
     // 全部失败时资产没有变化，不发布；200 / 207 都可能有订阅者完成了刷新。
-    if status != StatusCode::INTERNAL_SERVER_ERROR
-        && let Some(bus) = state.sse_event_bus()
-    {
+    if status != StatusCode::INTERNAL_SERVER_ERROR {
         let mut payload = serde_json::Map::new();
         payload.insert(
             "scope".into(),
@@ -237,21 +295,20 @@ pub(crate) async fn reload(
         if let Some(workspace) = workspace.clone() {
             payload.insert("workspace".into(), serde_json::Value::String(workspace));
         }
-        let _ = bus.append(EventAppendInput::new(
-            "server.reloaded",
-            None,
-            serde_json::Value::Object(payload),
-        ));
+        (state.publish)(LifecycleEvent {
+            event_type: "server.reloaded",
+            payload: serde_json::Value::Object(payload),
+        });
     }
     (status, Json(ReloadResult { results })).into_response()
 }
 
 pub(crate) async fn dispose(
-    State(state): State<ServerState>,
+    State(state): State<Arc<LifecycleRoutes>>,
     headers: HeaderMap,
     Query(query): Query<core_wire::requests::instance::InstanceDisposeQuery>,
 ) -> Response {
-    if !state.allows_write(&headers) {
+    if !(state.allows_write)(&headers) {
         return error(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -264,7 +321,8 @@ pub(crate) async fn dispose(
     let mut closed_sessions = 0u64;
     let mut errors = Vec::new();
     if let Some(context) = state
-        .lifecycle_context()
+        .context
+        .clone()
         .map(|context| context.with_event_routing(EventRouting::Broadcast))
     {
         let request = InstanceDisposeRequested {
@@ -290,7 +348,7 @@ pub(crate) async fn dispose(
             ),
         }
     }
-    if let Some(bus) = state.sse_event_bus() {
+    {
         let mut payload = serde_json::Map::new();
         payload.insert(
             "directory".into(),
@@ -308,11 +366,10 @@ pub(crate) async fn dispose(
             "reason".into(),
             serde_json::Value::String("instance.dispose".into()),
         );
-        let _ = bus.append(EventAppendInput::new(
-            "server.instance.disposed",
-            None,
-            serde_json::Value::Object(payload),
-        ));
+        (state.publish)(LifecycleEvent {
+            event_type: "server.instance.disposed",
+            payload: serde_json::Value::Object(payload),
+        });
     }
     if !errors.is_empty() {
         tracing::warn!(

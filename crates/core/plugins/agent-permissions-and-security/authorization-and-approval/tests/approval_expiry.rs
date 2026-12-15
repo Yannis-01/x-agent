@@ -18,7 +18,7 @@ fn checkpoint(sealed_json: &str) -> StoredApprovalCheckpoint {
 fn only_an_unchanged_due_checkpoint_can_skip_verification() {
     let due = Instant::now();
     let cached = observe_checkpoint::<()>(
-        Some(checkpoint("original")),
+        || Ok(Some(checkpoint("original"))),
         None,
         |_| Ok(Some(due)),
         |_| panic!("first observation should cache the deadline"),
@@ -27,7 +27,7 @@ fn only_an_unchanged_due_checkpoint_can_skip_verification() {
     .unwrap();
     let later = due + Duration::from_secs(60);
     let refreshed = observe_checkpoint::<()>(
-        Some(checkpoint("replacement")),
+        || Ok(Some(checkpoint("replacement"))),
         Some(cached),
         |_| Ok(Some(later)),
         |_| panic!("replacement is still waiting"),
@@ -39,7 +39,7 @@ fn only_an_unchanged_due_checkpoint_can_skip_verification() {
 
     assert!(
         observe_checkpoint::<()>(
-            Some(checkpoint("original")),
+            || Ok(Some(checkpoint("original"))),
             Some(cached),
             |_| panic!("unchanged due checkpoint was already verified"),
             |record| {
@@ -56,7 +56,7 @@ fn only_an_unchanged_due_checkpoint_can_skip_verification() {
 fn only_a_successfully_verified_expired_checkpoint_is_suspended() {
     assert!(
         observe_checkpoint::<()>(
-            None,
+            || Ok(None),
             None,
             |_| panic!("checkpoint missing"),
             |_| panic!("checkpoint missing")
@@ -66,7 +66,7 @@ fn only_a_successfully_verified_expired_checkpoint_is_suspended() {
     );
     assert!(matches!(
         observe_checkpoint(
-            Some(checkpoint("invalid")),
+            || Ok(Some(checkpoint("invalid"))),
             None,
             |_| Err("invalid seal"),
             |_| panic!("verification failed")
@@ -75,7 +75,7 @@ fn only_a_successfully_verified_expired_checkpoint_is_suspended() {
     ));
     assert!(matches!(
         observe_checkpoint(
-            Some(checkpoint("expired")),
+            || Ok(Some(checkpoint("expired"))),
             None,
             |_| Ok(None),
             |record| {
@@ -85,4 +85,38 @@ fn only_a_successfully_verified_expired_checkpoint_is_suspended() {
         ),
         Err("checkpoint changed before suspension")
     ));
+}
+
+#[test]
+fn checkpoint_read_failure_never_verifies_or_suspends_and_can_retry() {
+    let due = Instant::now();
+    let cached = observe_checkpoint::<&str>(
+        || Ok(Some(checkpoint("original"))),
+        None,
+        |_| Ok(Some(due)),
+        |_| panic!("initial read only observes"),
+    )
+    .unwrap();
+    assert!(matches!(
+        observe_checkpoint(
+            || Err("read unavailable"),
+            cached,
+            |_| panic!("no record to verify"),
+            |_| panic!("cached deadline cannot suspend without a fresh read"),
+        ),
+        Err("read unavailable")
+    ));
+    let mut suspensions = 0;
+    let retried = observe_checkpoint::<&str>(
+        || Ok(Some(checkpoint("original"))),
+        cached,
+        |_| panic!("unchanged due checkpoint was already verified"),
+        |record| {
+            assert!(record == &checkpoint("original"));
+            suspensions += 1;
+            Ok(())
+        },
+    );
+    assert!(matches!(retried, Ok(None)));
+    assert_eq!(suspensions, 1);
 }

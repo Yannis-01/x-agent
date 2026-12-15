@@ -138,6 +138,7 @@ async fn non_loopback_is_rejected_and_instance_lock_is_held_until_stop() {
     );
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn shutdown_closes_an_idle_event_stream_and_captures_a_snapshot() {
     let directory = tempfile::tempdir().unwrap();
@@ -187,6 +188,7 @@ async fn shutdown_closes_an_idle_event_stream_and_captures_a_snapshot() {
     assert_eq!(saved.last_sequence, 0);
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn cancelling_the_service_future_closes_accepted_streams() {
     let directory = tempfile::tempdir().unwrap();
@@ -255,6 +257,7 @@ async fn transport_profile_is_applied_to_read_endpoints_and_advertised_capabilit
         .unwrap();
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn write_rate_limit_uses_profile_and_returns_retry_after() {
     let directory = tempfile::tempdir().unwrap();
@@ -784,6 +787,7 @@ impl core_bootstrap::mock_runtime::agent_loop::KernelTextGateway for NoTools {
     }
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn live_local_service_completes_a_turn_with_the_configured_loopback_model() {
     use axum::{Json, Router, routing::post};

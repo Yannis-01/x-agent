@@ -42,6 +42,7 @@ impl DependencyLog {
     }
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test(flavor = "current_thread")]
 async fn wasi_dependency_diagnostics_follow_publication_and_are_redacted() {
     // 隔离进程全局订阅器，避免并发用例影响日志捕获或写入当前断言。

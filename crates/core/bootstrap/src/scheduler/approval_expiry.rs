@@ -104,11 +104,12 @@ fn observe(
     verified: Option<VerifiedDeadline>,
 ) -> Result<Option<VerifiedDeadline>, TurnRunnerError> {
     let store = selected_store(state)?;
-    let record = store
-        .checkpoint(turn.turn_id.as_str(), turn.state_version)
-        .map_err(TurnRunnerError::CheckpointStorage)?;
     observe_checkpoint(
-        record,
+        || {
+            store
+                .checkpoint(turn.turn_id.as_str(), turn.state_version)
+                .map_err(TurnRunnerError::CheckpointStorage)
+        },
         verified,
         |record| {
             let binding = WaitingCheckpointBinding {

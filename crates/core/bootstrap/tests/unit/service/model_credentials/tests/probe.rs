@@ -70,6 +70,8 @@ async fn model_rotation_rejects_old_pending_ticket_and_replays_committed_receipt
         expected_version,
         actor: "launcher:local-user".into(),
     };
+    assert!(credentials.active_health_bearer().unwrap().is_none());
+    assert!(credentials.allows_static_bearer().unwrap());
     let original = command("committed", None);
     let replay = credentials
         .prepare(&original, Zeroizing::new(OLD.into()), probe.clone())
@@ -104,6 +106,16 @@ async fn model_rotation_rejects_old_pending_ticket_and_replays_committed_receipt
         Some(active.as_str())
     );
     assert_eq!(vault.0.lock().unwrap().len(), 1);
+    assert!(credentials.active_health_bearer().unwrap().is_some());
+    assert!(!credentials.allows_static_bearer().unwrap());
+
+    // A revoked or missing secret must not silently restore the static fallback.
+    vault.remove(&active).unwrap();
+    assert!(matches!(
+        credentials.active_health_bearer(),
+        Err(ErrorCategory::PermissionDenied)
+    ));
+    assert!(!credentials.allows_static_bearer().unwrap());
     replacement.dispose().await.unwrap();
 }
 

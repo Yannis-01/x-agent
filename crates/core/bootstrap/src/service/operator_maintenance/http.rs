@@ -7,11 +7,10 @@ use super::super::{
 use super::{Action, Command, Control, Failure, Phase, State};
 use crate::{ErrorResponse, write_json::WriteJson};
 use axum::{
-    Extension, Json, Router,
+    Extension, Json,
     extract::DefaultBodyLimit,
     http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
 };
 use codeagent_plugin_updates_and_operations::maintenance_command::{
     CommandIntent, CommandRejection, classify,
@@ -27,11 +26,17 @@ pub(in crate::service) fn is_route(method: &Method, path: &str) -> bool {
         || (*method == Method::POST && matches!(path, ENTER | EXIT))
 }
 
-pub(in crate::service) fn routes() -> Router {
-    Router::new()
-        .route(PATH, get(status))
-        .route(ENTER, post(transition).layer(Extension(Action::Enter)))
-        .route(EXIT, post(transition).layer(Extension(Action::Exit)))
+pub(in crate::service) fn routes() -> agent_plugin_http::HostRoutes {
+    agent_plugin_http::HostRoutes::new()
+        .route(PATH, agent_plugin_http::HostMethod::get(status))
+        .route(
+            ENTER,
+            agent_plugin_http::HostMethod::post(transition).layer(Extension(Action::Enter)),
+        )
+        .route(
+            EXIT,
+            agent_plugin_http::HostMethod::post(transition).layer(Extension(Action::Exit)),
+        )
         .layer(DefaultBodyLimit::max(2048))
 }
 

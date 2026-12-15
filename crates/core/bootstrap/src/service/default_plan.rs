@@ -224,6 +224,7 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
             .requires(ToolRuntimeService::NAME)
             .requires(FileSystemService::NAME),
     );
+    #[cfg(feature = "default-tool-lsp")]
     plan.push(
         PlanEntry::new("codeagent.tool.lsp", Batch::Domain).requires(ToolRuntimeService::NAME),
     );

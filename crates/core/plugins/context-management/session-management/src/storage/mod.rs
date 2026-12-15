@@ -63,6 +63,13 @@ pub enum StorageError {
     Recovery(String),
 }
 
+impl StorageError {
+    /// Identifies SQL and conflict errors reported by the dispatch storage adapter.
+    pub fn is_dispatch_storage_failure(&self) -> bool {
+        matches!(self, Self::Sqlite(_) | Self::Conflict(_))
+    }
+}
+
 impl From<rusqlite::Error> for StorageError {
     fn from(value: rusqlite::Error) -> Self {
         // SQLite 会把唯一约束和外键竞争报告为 constraint 错误。这里先转换成
