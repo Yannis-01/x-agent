@@ -121,7 +121,7 @@ impl Default for ProductBranding {
             ],
             default_user_install_subpath: "Programs\\CodeAgent".to_string(),
             default_all_users_install_subpath: "CodeAgent".to_string(),
-            default_data_subpath: "codeagent\\resident".to_string(),
+            default_data_subpath: ".cac".to_string(),
             core_executable_rel_path: "bin\\codeagent.exe".to_string(),
             tui_executable_rel_path: "bin\\tui\\codeagent-tui.exe".to_string(),
             core_size_mb: 42.8,

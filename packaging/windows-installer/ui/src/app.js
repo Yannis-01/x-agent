@@ -294,7 +294,7 @@
                 <span class="min-w-0 break-all text-right font-mono text-[12px] text-ink">${escapeHtml(info.install_dir)}</span>
               </div>
               <div class="py-3 flex items-start justify-between text-[13px] gap-6">
-                <span class="text-muted shrink-0">${t("数据与缓存目录")}</span>
+                <span class="text-muted shrink-0">${t("配置目录")}</span>
                 <span class="min-w-0 break-all text-right font-mono text-[12px] text-ink">${escapeHtml(info.data_dir)}</span>
               </div>
               <div class="py-3 flex items-start justify-between text-[13px] gap-6">
@@ -311,8 +311,8 @@
                 extraClass: "mt-[2px]",
               })}
               <div>
-                <div class="text-[13px] leading-[20px] font-medium text-ink">${t("同时删除本地数据与缓存目录")}</div>
-                <div class="text-[11.5px] text-subtle mt-0.5">${t("勾选后会清除本地配置、对话记录与语义索引缓存，且无法恢复。")}</div>
+                <div class="text-[13px] leading-[20px] font-medium text-ink">${t("同时删除用户配置目录")}</div>
+                <div class="text-[11.5px] text-subtle mt-0.5">${t("勾选后会清除用户配置、MCP 设置与技能资产，且无法恢复。")}</div>
               </div>
             </label>
           </div>
@@ -362,8 +362,8 @@
     }
 
     const subtitle = state.removeDataDir
-      ? t("程序文件、系统集成配置及本地数据目录均已清理完毕。")
-      : t("程序文件与系统集成配置已清理完毕，本地数据目录已保留。");
+      ? t("程序文件、系统集成配置及用户配置目录均已清理完毕。")
+      : t("程序文件与系统集成配置已清理完毕，用户配置目录已保留。");
     const dataBadge = state.removeDataDir
       ? `<span class="px-2 py-0.5 rounded-full bg-red-500/15 text-red-600 dark:text-red-400 text-[11px] font-medium shrink-0">${t("已删除")}</span>`
       : `<span class="px-2 py-0.5 rounded-full bg-successwash text-successtext text-[11px] font-medium shrink-0">${t("已保留")}</span>`;
@@ -390,7 +390,7 @@
             <span class="min-w-0 break-all text-right font-mono text-[12px] text-ink">${escapeHtml(info.install_dir)}</span>
           </div>
           <div class="py-3.5 flex items-center justify-between text-[13px] gap-4">
-            <span class="text-muted shrink-0">${t("本地数据目录")}</span>
+            <span class="text-muted shrink-0">${t("用户配置目录")}</span>
             <div class="flex items-center gap-2 min-w-0 justify-end">
               <span class="truncate font-mono text-[12px] text-ink">${escapeHtml(info.data_dir)}</span>
               ${dataBadge}
@@ -502,7 +502,7 @@
           <div>
             <div class="pb-4 border-b border-hairline">
               <h2 class="text-[22px] font-bold tracking-tight text-ink">${t("安装位置")}</h2>
-              <p class="text-[13px] text-muted mt-1">${t("确认或修改程序主目录与本地数据缓存路径。")}</p>
+              <p class="text-[13px] text-muted mt-1">${t("确认或修改程序主目录与用户配置路径。")}</p>
             </div>
 
             ${prevBanner}
@@ -521,8 +521,8 @@
 
               <div class="py-5">
                 <div class="flex items-center justify-between mb-2">
-                  <label class="text-[13.5px] font-semibold text-ink">${t("数据与缓存目录")}</label>
-                  <span class="text-[12px] text-subtle">${t("本地语义索引与离线缓存")}</span>
+                  <label class="text-[13.5px] font-semibold text-ink">${t("配置目录")}</label>
+                  <span class="text-[12px] text-subtle">${t("默认位于用户目录 .cac（settings.json、MCP 与技能）")}</span>
                 </div>
                 <div class="flex items-center gap-2.5">
                   <input id="dataDirInput" type="text" value="${escapeHtml(state.dataDir)}" data-change="data-dir-input" class="flex-1 h-[40px] px-3.5 rounded-lg bg-surface border border-hairline text-[12.5px] text-ink font-mono focus:outline-none focus:border-azure" />
@@ -1226,7 +1226,7 @@
             state.dataDir = chosen;
             state.customDataDir = true;
             renderApp(false);
-            showToast("已更新数据与缓存目录");
+            showToast("已更新配置目录");
           }
         } finally {
           state.pickingFolder = false;

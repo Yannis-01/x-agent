@@ -7,7 +7,46 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const MIN_REQUIRED_BYTES: u64 = 512 * 1024 * 1024;
 static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Resolves default install and data directories for the chosen scope.
+/// Resolves the default user configuration directory (e.g. `%USERPROFILE%\.cac`).
+pub fn default_config_dir(branding: &ProductBranding) -> PathBuf {
+    let home = std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"));
+    home.join(&branding.default_data_subpath)
+}
+
+fn normalize_compare_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+/// Returns `true` when `path` equals the default user config directory (`%USERPROFILE%\.cac`).
+pub fn is_default_config_dir(path: &Path, branding: &ProductBranding) -> bool {
+    normalize_compare_path(path) == normalize_compare_path(&default_config_dir(branding))
+}
+
+/// Returns `true` when `path` matches the legacy installer default (`%LOCALAPPDATA%\codeagent\resident`
+/// or `%ProgramData%\codeagent\resident`) used by earlier installer versions.
+pub fn is_legacy_resident_default_dir(path: &Path) -> bool {
+    let norm = normalize_compare_path(path);
+    let mut legacy_candidates = Vec::new();
+    if let Some(local_app) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        legacy_candidates.push(PathBuf::from(local_app).join(r"codeagent\resident"));
+    }
+    if let Some(prog_data) = std::env::var_os("ProgramData").filter(|v| !v.is_empty()) {
+        legacy_candidates.push(PathBuf::from(prog_data).join(r"codeagent\resident"));
+    }
+    legacy_candidates
+        .iter()
+        .any(|cand| normalize_compare_path(cand) == norm)
+}
+
+/// Resolves default install and user configuration directories for the chosen scope.
 pub fn default_paths(scope: InstallScope, branding: &ProductBranding) -> (PathBuf, PathBuf) {
     let install_dir = match scope {
         InstallScope::CurrentUser => {
@@ -24,20 +63,7 @@ pub fn default_paths(scope: InstallScope, branding: &ProductBranding) -> (PathBu
         }
     };
 
-    let data_dir = match scope {
-        InstallScope::CurrentUser => {
-            let local_app = std::env::var_os("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public\AppData\Local"));
-            local_app.join(&branding.default_data_subpath)
-        }
-        InstallScope::AllUsers => {
-            let program_data = std::env::var_os("ProgramData")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-            program_data.join(&branding.default_data_subpath)
-        }
-    };
+    let data_dir = default_config_dir(branding);
 
     (install_dir, data_dir)
 }

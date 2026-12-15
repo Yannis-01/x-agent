@@ -43,9 +43,9 @@
         },
         is_elevated: false,
         default_user_install_dir: "C:\\Users\\Developer\\AppData\\Local\\Programs\\CodeAgent",
-        default_user_data_dir: "C:\\Users\\Developer\\AppData\\Local\\CodeAgent\\Data",
+        default_user_data_dir: "C:\\Users\\Developer\\.cac",
         default_all_users_install_dir: "C:\\Program Files\\CodeAgent",
-        default_all_users_data_dir: "C:\\ProgramData\\CodeAgent\\Data",
+        default_all_users_data_dir: "C:\\Users\\Developer\\.cac",
         components: [
           {
             id: "core",

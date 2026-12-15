@@ -640,3 +640,25 @@ fn uninstall_with_progress_streams_events_and_respects_remove_data_flag() {
     assert!(!data2.exists());
     assert_eq!(uninst_sink2.snapshot().last().map(|e| e.percent), Some(100));
 }
+
+#[test]
+fn default_config_dir_points_to_user_home_dot_cac() {
+    use installer_core::paths::{default_paths, is_default_config_dir};
+    use installer_plugin_api::ProductBranding;
+
+    let branding = ProductBranding::default();
+    assert_eq!(branding.default_data_subpath, ".cac");
+
+    let (_, user_cfg) = default_paths(InstallScope::CurrentUser, &branding);
+    let (_, all_cfg) = default_paths(InstallScope::AllUsers, &branding);
+    assert_eq!(user_cfg, all_cfg);
+    assert_eq!(
+        user_cfg.file_name().and_then(|n| n.to_str()),
+        Some(".cac")
+    );
+    assert!(is_default_config_dir(&user_cfg, &branding));
+    assert!(!is_default_config_dir(
+        &user_cfg.with_file_name("custom-cac"),
+        &branding
+    ));
+}

@@ -290,7 +290,12 @@ fn build_silent_install_options(cli: &Cli, engine: &InstallerEngine) -> InstallO
     let data_dir = cli
         .data_dir
         .clone()
-        .or_else(|| existing.as_ref().map(|r| r.data_dir.clone()))
+        .or_else(|| {
+            existing
+                .as_ref()
+                .map(|r| r.data_dir.clone())
+                .filter(|p| !installer_core::paths::is_legacy_resident_default_dir(p))
+        })
         .unwrap_or(def_data);
 
     let selected_components = match &cli.components {
