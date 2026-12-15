@@ -7,9 +7,7 @@ use agent_runtime_contracts::execution_and_scheduling::{
     LoopOutcome, LoopStatus, RunId, UsageSummary, VisibilityStatus,
 };
 use core_contracts::{SessionId, TurnId};
-use core_wire::events::session::{
-    EventSessionErrorPropertiesResult, EventSessionStateChangedPropertiesState,
-};
+use core_wire::events::session::EventSessionStateChangedPropertiesState;
 use serde_json::json;
 
 fn identity() -> AgentIdentity {
@@ -100,15 +98,59 @@ fn errors_are_reported_as_session_error() {
         message: "boom".into(),
         retryable: false,
     });
-    let error = session_error(&payload).unwrap();
-    assert_eq!(error.session_id.as_deref(), Some("s"));
-    let text = serde_json::to_string(&error).unwrap();
-    assert!(text.contains("boom"), "{text}");
-    assert!(text.contains("t"), "{text}");
-    // 与迁移前运行时发布的载荷一致：终态错误，不重试。
-    assert_eq!(error.result, Some(EventSessionErrorPropertiesResult::Error));
-    assert_eq!(error.field_final, Some(true));
-    assert_eq!(error.retry, None);
+    assert_eq!(
+        serde_json::to_value(session_error(&payload)).unwrap(),
+        json!({
+            "sessionID": "s",
+            "error": {
+                "name": "UnknownError",
+                "error_code": "ModelRequest:HandlerFailed",
+                "data": {"message": "boom", "ref": "t"}
+            },
+            "result": "error",
+            "final": true
+        })
+    );
+}
+
+/// 用户中止优先于模型流的取消记录，对外发布约定的中止载荷。
+#[test]
+fn requested_abort_publishes_aborted_session_error() {
+    let mut payload = completed(LoopOutcome::Interrupted, true);
+    let expected = json!({
+        "sessionID": "s",
+        "error": {
+            "name": "MessageAbortedError",
+            "error_code": "MessageAbortedError_001",
+            "data": {"message": "Request was aborted."}
+        },
+        "result": "aborted"
+    });
+
+    payload.errors.push(LoopError {
+        turn_id: Some(TurnId::from("t")),
+        phase: ErrorPhase::ModelRequest,
+        reason: LoopErrorReason::Cancelled,
+        message: "model stream cancelled before publication completed".into(),
+        retryable: false,
+    });
+    assert_eq!(
+        serde_json::to_value(session_error(&payload)).unwrap(),
+        expected
+    );
+
+    // 运行也可能因内部原因中断，只有显式请求中止才标记为用户取消。
+    payload.abort_requested = false;
+    let error = serde_json::to_value(session_error(&payload)).unwrap();
+    assert_eq!(error["error"]["error_code"], "ModelRequest:Cancelled");
+    assert_eq!(error["result"], "error");
+
+    payload.errors.clear();
+    payload.abort_requested = true;
+    assert_eq!(
+        serde_json::to_value(session_error(&payload)).unwrap(),
+        expected
+    );
 }
 
 #[test]
