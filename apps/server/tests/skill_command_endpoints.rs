@@ -732,12 +732,25 @@ async fn every_skill_and_command_call_of_the_sdk_works() {
         .slash_command_execute(&dto(json!({"line":"/release"})))
         .await;
     assert_eq!(status_of(&no_session), 400, "{no_session:?}");
+    // Since sessions are persisted lazily (2026-12-14, master), the conversation
+    // runtime takes a submission for a session it has not seen as well. This
+    // endpoint does not look sessions up itself: the body is handed over, and
+    // the answer is the body and an id to follow the run with.
     let unknown_session = client
         .slash_command_execute(&dto(
             json!({"line":"/release","session_id":"skill-command-smoke-session"}),
         ))
-        .await;
-    assert_eq!(status_of(&unknown_session), 404, "{unknown_session:?}");
+        .await
+        .expect("the body is submitted for a session the admission does not know");
+    assert_eq!(unknown_session.field_type, "submit", "{unknown_session:?}");
+    assert!(
+        unknown_session
+            .turn_id
+            .as_ref()
+            .and_then(|id| id.as_deref())
+            .is_some_and(|id| !id.is_empty()),
+        "{unknown_session:?}"
+    );
 
     // The turn admission only knows the sessions it recorded itself. A session
     // a client created through the API belongs to the conversation runtime

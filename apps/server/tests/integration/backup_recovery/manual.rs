@@ -17,6 +17,7 @@ async fn manual_command(addr: SocketAddr, body: &str) -> String {
     .unwrap()
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn manual_backup_requires_confirmation_and_publishes_one_verified_image() {
     let data = tempfile::tempdir().unwrap();

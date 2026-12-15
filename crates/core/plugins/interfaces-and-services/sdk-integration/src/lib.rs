@@ -1,5 +1,6 @@
 //! One L2 crate with separately owned implementation components.
 extern crate self as codeagent_plugin_sdk_integration;
+pub mod capabilities;
 pub mod edge;
 pub mod events;
 pub mod notifications;

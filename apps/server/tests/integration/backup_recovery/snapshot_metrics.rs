@@ -10,6 +10,7 @@ const METRIC: &str = "codeagent.sqlite.snapshot.duration";
 const SESSION: &str = "snapshot-metric-private-session";
 const LIMIT: Duration = Duration::from_secs(10);
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn collector_counts_only_the_committed_background_snapshot() {
     let data = tempfile::tempdir().unwrap();

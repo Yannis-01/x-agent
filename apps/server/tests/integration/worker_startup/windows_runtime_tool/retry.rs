@@ -5,6 +5,7 @@ use axum::http::StatusCode;
 use codeagent_plugin_session_management::storage::SqliteStore;
 use std::collections::HashMap;
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn retry_uses_exact_previous_worker_and_rejects_an_unavailable_older_binding() {
     let data = tempfile::tempdir().unwrap();

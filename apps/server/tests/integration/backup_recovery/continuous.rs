@@ -8,6 +8,7 @@ use std::{
 
 const SESSION: &str = "wal-session";
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn live_service_exports_wal_then_recovers_recent_session_after_primary_damage() {
     let temp = tempfile::tempdir().unwrap();

@@ -17,7 +17,8 @@ use agent_coordination_contracts::subagent::{
     TerminateResult,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentError, AgentId as RuntimeAgentId, AgentKind, AgentOptions, LoopOutcome, Prompt,
+    AgentError, AgentId as RuntimeAgentId, AgentKind, AgentOptions, AgentPresenter, LoopOutcome,
+    Prompt,
 };
 use context_management_contracts::session::{ForkMode, ForkOutcome};
 use core_contracts::{AgentId, SessionId};

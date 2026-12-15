@@ -53,7 +53,7 @@ async fn custom_models_is_absent_without_service() {
     let runtime = BuiltinRuntime::new();
     let mut state = ServerState::default();
     state.bind_lifecycle_context(runtime.context());
-    assert!(state.custom_models().is_none());
+    assert!(state.model_catalog_reader().custom_models().is_none());
 }
 
 #[tokio::test]
@@ -97,7 +97,7 @@ async fn custom_models_is_resolved_through_the_lifecycle_context() {
         .unwrap();
     let mut state = ServerState::default();
     state.bind_lifecycle_context(runtime.context());
-    assert!(state.custom_models().is_some());
+    assert!(state.model_catalog_reader().custom_models().is_some());
 }
 
 #[tokio::test]

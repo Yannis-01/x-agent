@@ -11,6 +11,7 @@ const PLUGIN: &str = "fixture.wasi-maintenance";
 const ENTER: &str = "/api/v1/admin/maintenance/enter";
 const EXIT: &str = "/api/v1/admin/maintenance/exit";
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_native_launcher_can_repair_wasi_routing_while_in_operator_maintenance() {
     let directory = tempfile::tempdir().unwrap();

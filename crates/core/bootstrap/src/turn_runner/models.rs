@@ -77,6 +77,28 @@ pub enum TurnRunnerError {
     Kernel(KernelRunError),
 }
 
+/// 调度续期的结果分类。只做运行时错误到续期契约的归并，HTTP 语义由审批插件持有。
+impl From<TurnRunnerError> for authorization_and_approval_contracts::RuntimeApprovalStoreError {
+    fn from(error: TurnRunnerError) -> Self {
+        use authorization_and_approval_contracts::RuntimeApprovalStoreError as Outcome;
+        match error {
+            TurnRunnerError::KernelUnavailable => Outcome::Unavailable,
+            TurnRunnerError::NotActive | TurnRunnerError::AlreadyClaimed | TurnRunnerError::ContextMismatch | TurnRunnerError::Checkpoint(_) => {
+                Outcome::StateConflict
+            }
+            TurnRunnerError::CheckpointStorage(outcome) => outcome,
+            TurnRunnerError::Storage(source) | TurnRunnerError::Persistence(TurnPersistenceError::Storage(source)) => {
+                match source.into() {
+                    Outcome::Unavailable => Outcome::OutcomeUnknown,
+                    known => known,
+                }
+            }
+            TurnRunnerError::Persistence(TurnPersistenceError::Application(_)) => Outcome::StateConflict,
+            _ => Outcome::OutcomeUnknown,
+        }
+    }
+}
+
 impl fmt::Display for TurnRunnerError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let detail = match self {
@@ -104,3 +126,7 @@ impl fmt::Display for TurnRunnerError {
 }
 
 impl std::error::Error for TurnRunnerError {}
+
+#[cfg(test)]
+#[path = "../../tests/unit/turn_runner/models/tests.rs"]
+mod tests;

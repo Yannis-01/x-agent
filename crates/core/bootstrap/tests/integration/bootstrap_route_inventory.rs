@@ -1,25 +1,24 @@
-//! Behavior-preservation ratchet for the literal route inventory in
-//! `src/lib.rs`.
-//!
-//! The design goal is for bootstrap to stop owning `/api/` routes. Until the
-//! HTTP boundary has moved, this test pins the exact set of route paths that
-//! are written as string literals in `src/lib.rs`, so every addition, removal,
-//! or rename shows up as a reviewable baseline change.
-//!
-//! Scope: only `.route(...)` calls whose first argument is a string literal
-//! are extracted. Routes brought in by `.merge(...)` live in other modules and
-//! are out of scope. Paths referenced through constants or array elements
-//! (for example `model_http::CATALOG_PATH`) cannot be resolved with plain
-//! string handling and are not part of this inventory either.
+//! Ratchet for literal routes in the Bootstrap entry point and its extracted
+//! lifecycle and approval-renewal contributors. The listener inventory covers
+//! the full runtime composition, including paths declared as constants.
 
 use std::collections::BTreeSet;
 
-const ROUTER_SOURCE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
+const ROUTER_SOURCES: &[&str] = &[
+    include_str!("../../src/lib.rs"),
+    include_str!("../../../plugins/interfaces-and-services/http-server/src/server_lifecycle.rs"),
+    include_str!(
+        "../../../plugins/agent-permissions-and-security/authorization-and-approval/src/http/renewal.rs"
+    ),
+];
 const INVENTORY: &str = include_str!("../fixtures/route_inventory.txt");
 
 #[test]
 fn literal_route_inventory_matches_baseline() {
-    let actual = extract_literal_routes(ROUTER_SOURCE);
+    let actual = ROUTER_SOURCES
+        .iter()
+        .flat_map(|source| extract_literal_routes(source))
+        .collect::<BTreeSet<_>>();
     let expected = parse_inventory(INVENTORY);
 
     let missing: Vec<&str> = expected.difference(&actual).map(String::as_str).collect();
@@ -28,8 +27,8 @@ fn literal_route_inventory_matches_baseline() {
     assert!(
         missing.is_empty() && extra.is_empty(),
         "bootstrap literal route inventory does not match the baseline.\n\
-         missing (in baseline, not in src/lib.rs): {missing:?}\n\
-         extra (in src/lib.rs, not in baseline): {extra:?}\n\
+         missing (in baseline, not in route sources): {missing:?}\n\
+         extra (in route sources, not in baseline): {extra:?}\n\
          If the route table changed intentionally, update \
          crates/core/bootstrap/tests/fixtures/route_inventory.txt and keep \
          the HTTP boundary migration plan in sync."

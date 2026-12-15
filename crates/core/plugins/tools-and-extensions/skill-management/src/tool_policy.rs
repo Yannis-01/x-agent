@@ -12,7 +12,8 @@
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
     LoopLlmRequestPreArgs, LoopLlmRequestPreWaterfall, LoopStartedEvent,
 };
-use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext};
+use cordis_plugin_sdk::sdk::PropertyContextExt;
+use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ServiceVisibility};
 use permission_contracts::ApplyRunPermissionRules;
 use skill_command_contracts::ExtensionError;
 use skill_command_contracts::tool_policy;
@@ -35,9 +36,22 @@ pub(crate) fn mount(context: &PluginRunContext) -> Result<(), ExtensionError> {
                     if allow.is_empty() && deny.is_empty() {
                         return Ok(());
                     }
-                    let Ok(service) =
-                        context.get::<permission_contracts::RunPermissionRulesService>()
+                    // The permission plugin publishes its service in its own scope. A plain
+                    // `get` only sees the services this plugin declared, so look the service
+                    // up among the published ones, the way the hook and shell services are.
+                    let Some(service) = context
+                        .reflect()
+                        .get::<permission_contracts::RunPermissionRulesService>(
+                            ServiceVisibility::Published,
+                        )
+                        .ok()
+                        .flatten()
                     else {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            run_id = run_id.as_str(),
+                            "the permission plugin is not mounted; the tool rules of an invoked skill or command were not registered"
+                        );
                         return Ok(());
                     };
                     let rules = permission_contracts::RunPermissionRules {
@@ -46,11 +60,22 @@ pub(crate) fn mount(context: &PluginRunContext) -> Result<(), ExtensionError> {
                         allow,
                         deny,
                     };
-                    let _ = service
-                        .call_async(|service, _| async move {
-                            service.apply_run_permission_rules(rules).await
-                        })
-                        .await;
+                    match service.apply_run_permission_rules(rules).await {
+                        Ok(receipt) if receipt.skipped == 0 => {}
+                        Ok(receipt) => tracing::warn!(
+                            session_id = %session_id,
+                            run_id = run_id.as_str(),
+                            applied = receipt.applied,
+                            skipped = receipt.skipped,
+                            "some tool rules of an invoked skill or command are written incorrectly and were skipped"
+                        ),
+                        Err(error) => tracing::warn!(
+                            session_id = %session_id,
+                            run_id = run_id.as_str(),
+                            error = ?error,
+                            "the tool rules of an invoked skill or command could not be registered"
+                        ),
+                    }
                     Ok(())
                 }
             })

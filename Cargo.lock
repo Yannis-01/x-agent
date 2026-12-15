@@ -205,6 +205,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tower",
 ]
 
 [[package]]
@@ -1622,6 +1623,7 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "core-wire",
  "futures-util",
  "matchit",
  "mime",
@@ -1664,12 +1666,15 @@ name = "codeagent-plugin-identity-and-credentials"
 version = "0.1.0"
 dependencies = [
  "agent-local-credentials",
+ "agent-plugin-http",
+ "axum",
  "cmdline-contracts",
  "codeagent-plugin-session-management",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-wire",
  "getrandom 0.4.3",
  "hex",
  "identity-and-credentials-contracts",
@@ -2278,6 +2283,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tool-execution-contracts",
+ "tracing",
 ]
 
 [[package]]

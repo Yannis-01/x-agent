@@ -13,6 +13,37 @@ SPEC.loader.exec_module(CHECKER)
 
 
 class PluginBoundaries(unittest.TestCase):
+    def test_host_assembly_rejects_mutable_server_state(self):
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / "host_assembly.rs"
+            source.write_text(
+                "impl AssemblyContext<'_> {\n"
+                "    pub fn data_dir(&self) -> &Path { self.data_dir }\n"
+                "    pub fn state(&mut self) -> &mut crate::models::ServerState { self.state }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            problems = CHECKER.assembly_context_problems(source)
+            self.assertEqual(len(problems), 1)
+            self.assertIn("host_assembly.rs:3:", problems[0])
+            self.assertIn("mutable ServerState", problems[0])
+
+    def test_bootstrap_rejects_added_business_routes(self):
+        root = self.fixture('', owner="crates/core/bootstrap")
+        source = root / CHECKER.BOOTSTRAP_SOURCE / "lib.rs"
+        source.write_text(
+            'fn router() { router.route("/api/fixture", handler); }\n'
+            * (CHECKER.BOOTSTRAP_API_LITERAL_BASELINE + 1), encoding="utf-8",
+        )
+        problems = CHECKER.bootstrap_scope_problems(root)
+        self.assertTrue(any("/api/" in problem and "HTTP routes" in problem for problem in problems))
+        self.assertTrue(any("lib.rs" in problem and ".route(" in problem for problem in problems))
+
+    def test_bootstrap_rejects_production_client_dependency(self):
+        root = self.fixture('client = { path = "../../../clients/fixture" }', owner="crates/core/bootstrap")
+        problems = CHECKER.bootstrap_scope_problems(root)
+        self.assertTrue(any("client must not use clients/" in problem for problem in problems))
+
     def test_removed_cordis_service_calls_are_rejected_in_every_rust_target(self):
         root = self.fixture(
             'cordis-plugin-sdk = { git="ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }'
@@ -434,6 +465,9 @@ fn example(ctx: &Context) { ctx.get::<Tools>(); ctx.reflect().get::<Tools>(visib
             (crate / "src").mkdir(parents=True)
             (crate / "src/plugin.rs").write_text("", encoding="utf-8")
             (crate / "src/lib.rs").write_text("", encoding="utf-8")
+            if name == "crates/core/bootstrap":
+                for struct_name, (relative, _) in CHECKER.BOOTSTRAP_STATE_FIELD_BASELINES.items():
+                    (root / relative).write_text(f"pub struct {struct_name} {{}}\n", encoding="utf-8")
             (crate / "Cargo.toml").write_text('[package]\nname="' + ("codeagent-plugin-" + crate.name if name.startswith("crates/core/plugins/") else crate.name) + '"\nversion="0.1.0"\n', encoding="utf-8")
             if name.startswith("crates/core/plugins/"):
                 with (crate / "Cargo.toml").open("a", encoding="utf-8") as output:

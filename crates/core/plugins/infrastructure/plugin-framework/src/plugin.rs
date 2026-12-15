@@ -14,12 +14,15 @@ pub use loader::BuiltinLoader as BuiltinPluginHost;
 mod event_scopes;
 pub use event_scopes::{EventScopeDirectory, EventScopesPlugin};
 
+type LifecycleObserver = Box<dyn Fn(&'static str, &PluginId) + Send + Sync>;
+
 pub struct BuiltinRuntime {
     runtime: Runtime,
     loader: Option<BuiltinLoader>,
     executor: tokio::runtime::Handle,
     instance_lock: Option<Arc<std::fs::File>>,
     mounted: Vec<(PluginId, Arc<FiberHandle>)>,
+    lifecycle_observer: Option<LifecycleObserver>,
     primitives: Option<Arc<core_runtime_services::CorePrimitivesService>>,
 }
 
@@ -38,8 +41,17 @@ impl BuiltinRuntime {
             executor,
             instance_lock: None,
             mounted: Vec::new(),
+            lifecycle_observer: None,
             primitives: None,
         }
+    }
+
+    pub fn with_lifecycle_observer(
+        mut self,
+        observer: impl Fn(&'static str, &PluginId) + Send + Sync + 'static,
+    ) -> Self {
+        self.lifecycle_observer = Some(Box::new(observer));
+        self
     }
 
     /// Attach the host's native Loader before the first business plugin starts.
@@ -139,6 +151,12 @@ impl BuiltinRuntime {
             .install(id.as_str(), prepared)
             .await?;
         let handle = Arc::new(handle);
+        if let Some(observe) = &self.lifecycle_observer {
+            observe("mount", &id);
+            if handle.state().state == FiberState::Active {
+                observe("ready", &id);
+            }
+        }
         self.mounted.push((id, handle.clone()));
         Ok(handle)
     }
@@ -152,11 +170,13 @@ impl BuiltinRuntime {
             .as_ref()
             .and_then(|loader| loader.fiber(id.as_str()));
         let handle = current.as_ref().unwrap_or(handle.as_ref());
-        handle
-            .settle()
-            .await
-            .map(|snapshot| Some(snapshot.state))
-            .map_err(io::Error::other)
+        let state = handle.settle().await.map_err(io::Error::other)?.state;
+        if state == FiberState::Active {
+            if let Some(observe) = &self.lifecycle_observer {
+                observe("ready", id);
+            }
+        }
+        Ok(Some(state))
     }
 
     pub fn service<S: Service>(&self) -> Result<Arc<S>, ServiceLookupError> {
@@ -204,6 +224,9 @@ impl BuiltinRuntime {
         };
         self.loader.as_mut().unwrap().remove(id.as_str()).await?;
         self.mounted.remove(index);
+        if let Some(observe) = &self.lifecycle_observer {
+            observe("retire", id);
+        }
         Ok(true)
     }
 
@@ -222,6 +245,11 @@ impl BuiltinRuntime {
                 Ok(report) => report.cleanup_failures.first().map(ToString::to_string),
                 Err(error) => Some(error.to_string()),
             };
+            if let Some(observe) = &self.lifecycle_observer {
+                if error.is_none() {
+                    observe("retire", id);
+                }
+            }
             if let Some(error) = error {
                 first_error
                     .get_or_insert_with(|| io::Error::other(format!("{}: {error}", id.as_str())));
@@ -295,6 +323,71 @@ pub use core_contracts::runtime_diagnostics::CoreFiberHealth as BuiltinRuntimeHe
 mod tests;
 
 impl BuiltinRuntimeObserver {
+    /// Snapshot the live declarations and publications for tracked, active plan entries.
+    pub fn acceptance_inventory(&self, root: &Context) -> serde_json::Value {
+        let active: Vec<_> = self
+            .mounted
+            .iter()
+            .filter_map(|(id, saved)| {
+                let handle = self
+                    .live
+                    .as_ref()
+                    .and_then(|live| live.fiber(id.as_str()))
+                    .unwrap_or_else(|| saved.as_ref().clone());
+                let snapshot = handle.state();
+                (snapshot.state == FiberState::Active).then_some((id, handle, snapshot))
+            })
+            .collect();
+        let services = root.service_inventory(cordis_plugin_sdk::ServiceVisibility::Published);
+        let mut inventory = serde_json::Map::new();
+        for (id, handle, snapshot) in &active {
+            let context = handle.context();
+            let mut provides: Vec<_> = services
+                .iter()
+                .filter(|service| service.provider == Some(handle.id()) && service.available)
+                .map(|service| service.name)
+                .collect();
+            provides.sort_unstable();
+            provides.dedup();
+            let mut dependencies = Vec::new();
+            for dependency in handle.inject().unwrap_or_default() {
+                let mut providers: Vec<_> = services
+                    .iter()
+                    .filter(|service| {
+                        service.available
+                            && service.name == dependency.name
+                            && service.rust_type == dependency.rust_type
+                            && dependency.realm.map_or_else(
+                                || service.same_position(&context),
+                                |realm| service.realm == Some(realm),
+                            )
+                    })
+                    .filter_map(|service| {
+                        active
+                            .iter()
+                            .find(|(_, provider, _)| service.provider == Some(provider.id()))
+                            .map(|(id, _, _)| id.as_str())
+                    })
+                    .collect();
+                providers.sort_unstable();
+                providers.dedup();
+                dependencies.push(serde_json::json!({
+                    "service": dependency.name, "required": dependency.required,
+                    "providers": providers,
+                }));
+            }
+            dependencies.sort_unstable_by_key(serde_json::Value::to_string);
+            inventory.insert(
+                id.as_str().into(),
+                serde_json::json!({
+                    "implementation": snapshot.plugin_name.as_ref(),
+                    "provides": provides, "dependencies": dependencies,
+                }),
+            );
+        }
+        serde_json::Value::Object(inventory)
+    }
+
     pub fn snapshot(&self) -> BuiltinRuntimeHealth {
         let mut health = BuiltinRuntimeHealth::default();
         for (id, saved) in self.mounted.iter() {

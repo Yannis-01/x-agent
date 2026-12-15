@@ -236,7 +236,7 @@ async fn execution_plans_are_skipped_when_only_a_retired_tool_runtime_handle_rem
         "the tool runtime must be retired before the goal plugin is mounted"
     );
 
-    super::mount_execution_plans(&mut runtime, Some(&handle))
+    super::mount_execution_plans(&mut runtime, std::path::Path::new("."), Some(&handle))
         .await
         .expect("a retired tool runtime is the same as an absent one");
 

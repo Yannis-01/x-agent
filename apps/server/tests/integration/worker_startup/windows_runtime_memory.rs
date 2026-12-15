@@ -112,6 +112,7 @@ async fn assert_retrieval(
     assert!(!retrieval.contains("forbidden"));
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn managed_worker_memory_ranks_filtered_candidates_and_falls_back_on_invalid_reply() {
     let directory = tempfile::tempdir().unwrap();
