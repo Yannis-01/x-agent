@@ -53,6 +53,7 @@ pub mod budget;
 pub mod media;
 pub mod persist;
 pub mod preview;
+pub mod recovery;
 pub mod state;
 pub mod turn;
 

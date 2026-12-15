@@ -270,8 +270,56 @@ fn tool_message(id: &str, units: usize) -> Message {
     Message::Assistant(body)
 }
 
-/// 明显长于落盘预览的工具结果长度。
+/// 明显长于落盘引用的工具结果长度。
 const LONG_RESULT: usize = 6_000_usize;
+/// 预估约 10 万 token 的结果：超过一次裁剪的下限预算（5 万 token），一次只裁一条。
+const HUGE_RESULT: usize = 400_000_usize;
+
+/// 带图片的结果：块数组里先有一条文本，再是一张 base64 图片。
+fn image_message(id: &str) -> Message {
+    let tool_use_id = ToolCallId::new(id.to_owned());
+    let mut body = ConversationMessage::new(vec![
+        MessageBlock::ToolUse {
+            id: tool_use_id.clone(),
+            name: "Screenshot".to_owned(),
+            input: serde_json::json!({}),
+        },
+        MessageBlock::ToolResult {
+            tool_use_id,
+            content: serde_json::json!([
+                { "type": "text", "text": "screenshot taken" },
+                { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo=" } }
+            ]),
+            is_error: false,
+        },
+    ]);
+    body.head.id = MessageId(id.to_owned());
+    Message::Assistant(body)
+}
+
+/// `[u0, 图片结果, u1, t2, t3]`：当前轮以前有一条图片结果，当前轮里有两组文本结果。
+fn image_messages() -> Vec<Message> {
+    vec![
+        support::user_message("u0", "第一问"),
+        image_message("t0"),
+        support::user_message("u1", "第二问"),
+        tool_message("t2", LONG_RESULT),
+        tool_message("t3", LONG_RESULT),
+    ]
+}
+
+/// 与 [`tool_messages`] 布局相同，但每条结果都远超一次裁剪的预算。
+fn huge_tool_messages() -> Vec<Message> {
+    tool_messages()
+        .into_iter()
+        .map(|message| match message.blocks().get(1) {
+            Some(MessageBlock::ToolResult { tool_use_id, .. }) => {
+                tool_message(tool_use_id.as_str(), HUGE_RESULT)
+            }
+            _ => message,
+        })
+        .collect()
+}
 
 /// `[u0, t0, t1, u1, t2, t3, t4, t5]`：两组工具结果在当前轮以前，四组在当前轮里。
 fn tool_messages() -> Vec<Message> {
@@ -302,6 +350,21 @@ fn persisted_results(messages: &[Message]) -> usize {
         .iter()
         .filter(|text| text.starts_with(PERSISTED_OUTPUT_PREFIX))
         .count()
+}
+
+/// 各条含工具结果的消息里的文本结果是否已落盘，按消息顺序；图片结果不计入。
+fn persisted_flags(session: &support::FakeSession) -> Vec<bool> {
+    session
+        .messages_snapshot()
+        .iter()
+        .filter(|message| {
+            message
+                .blocks()
+                .iter()
+                .any(|block| matches!(block, MessageBlock::ToolResult { .. }))
+        })
+        .map(|message| persisted_results(std::slice::from_ref(message)) > 0)
+        .collect()
 }
 
 fn message_ids(messages: &[Message]) -> Vec<String> {
@@ -988,6 +1051,66 @@ async fn missing_media_service_leaves_tool_results_alone() {
         tool_results(&harness.session.messages_snapshot())[0],
         "x".repeat(LONG_RESULT)
     );
+}
+
+/// SDV for 按预算裁剪：每次裁剪只裁到预算为止，重试仍超限时下一次从剩下的最旧一条继续。
+///
+/// # Brief
+/// 六条结果每条预估约 10 万 token、压缩每次失败（预算 5 万 token）：每次裁剪只落盘一条结果。
+/// 第一次询问先裁历史里最旧的一条，压缩失败后又裁一条，以兜底原因重试；之后每次询问各裁
+/// 一条，共三次兜底重试；第四次没有可落盘的结果，与下游决定相同，最近两组始终保持原文。
+#[tokio::test]
+async fn trims_one_budget_chunk_per_ask_when_results_are_huge() {
+    let harness = mount(huge_tool_messages(), FakeResult::Failed, true, true).await;
+
+    let first = run_ask(&harness.root, downstream()).await;
+    let flags_after_first = persisted_flags(&harness.session);
+    let second = run_ask(&harness.root, downstream()).await;
+    let flags_after_second = persisted_flags(&harness.session);
+    let third = run_ask(&harness.root, downstream()).await;
+    let fourth = run_ask(&harness.root, downstream()).await;
+
+    assert_eq!(first, fallback());
+    assert_eq!(
+        flags_after_first,
+        vec![true, true, false, false, false, false]
+    );
+    assert_eq!(second, fallback());
+    assert_eq!(
+        flags_after_second,
+        vec![true, true, true, false, false, false]
+    );
+    assert_eq!(third, fallback());
+    assert_eq!(
+        persisted_flags(&harness.session),
+        vec![true, true, true, true, false, false]
+    );
+    assert_eq!(fourth, downstream());
+}
+
+/// SDV for 图片也裁：当前轮以前的图片结果在压缩之前落盘为会话媒体，块数组里换成引用。
+///
+/// # Brief
+/// 会话 `[u0, 图片结果, u1, t2, t3]`、压缩失败：图片块换成带路径的文本引用，同一结果里的
+/// 文本块保留；当前轮里的两组结果受保护，落盘 1 条后以兜底原因重试。
+#[tokio::test]
+async fn image_results_are_offloaded_too() {
+    let harness = mount(image_messages(), FakeResult::Failed, true, true).await;
+
+    let answer = run_ask(&harness.root, downstream()).await;
+
+    assert_eq!(answer, fallback());
+    let Message::Assistant(image) = &harness.session.messages_snapshot()[1] else {
+        panic!("the image result must stay in the session");
+    };
+    let MessageBlock::ToolResult { content, .. } = &image.content[1] else {
+        panic!("the message must still carry the tool result");
+    };
+    let blocks = content.as_array().expect("array content");
+    assert_eq!(blocks[0]["text"], "screenshot taken");
+    let reference = blocks[1]["text"].as_str().expect("image reference");
+    assert!(reference.starts_with("<persisted-output>"));
+    assert!(reference.contains("image/png") && reference.contains("saved to: "));
 }
 
 /// SDV for 压缩成功：开始、摘要增量、结束各发布一条且操作标识相同。

@@ -34,7 +34,7 @@ use uuid::Uuid;
 
 use super::config::reactive_only_mode;
 use super::detect::is_context_limit_error;
-use super::footprint::{self, Footprint};
+use super::footprint::{self, Footprint, trim_budget};
 use super::state::{ReactiveSessions, begin_step};
 use crate::codeagent::compact::{CompactHookError, boundary_message, summary_message};
 use crate::codeagent::context_persist::ContextPersist;
@@ -52,6 +52,13 @@ const FALLBACK_REASON: &str = "reactive_compact_fallback";
 const KEEP_RECENT_TOOL_RESULTS: usize = 2_usize;
 /// 失败时结束事件里的错误码：错误正文不进事件与日志。
 const FAILURE_CODE: &str = "compaction_failed";
+
+/// 本轮解析到的模型与它声明的上下文窗口。
+struct ResolvedModel {
+    model: ModelRef,
+    /// 模型声明的总上下文窗口；拿不到时为 `None`。
+    context_window: Option<u32>,
+}
 
 /// 一次响应式压缩调用的结局：决定是否需要兜底裁剪与能否重试。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -106,9 +113,15 @@ impl CompactReactive {
         let step = begin_step(&self.sessions, session_id, &run_id)?;
         let turn = self.current_turn(session_id).await;
         let before = self.footprint(session_id).await;
-        let history = self.offload(session_id, turn.as_ref()).await;
-        let outcome = match (&turn, step.compaction_allowed()) {
-            (Some(turn), true) => self.compact(session_id, turn).await,
+        let resolved = self.prepare(session_id).await;
+        let budget = trim_budget(
+            resolved
+                .as_ref()
+                .and_then(|resolved| resolved.context_window),
+        );
+        let history = self.offload(session_id, turn.as_ref(), budget).await;
+        let outcome = match (&turn, &resolved, step.compaction_allowed()) {
+            (Some(turn), Some(resolved), true) => self.compact(session_id, turn, resolved).await,
             _ => CompactOutcome::Skipped,
         };
         match outcome {
@@ -120,7 +133,7 @@ impl CompactReactive {
                 Some(retry(RETRY_REASON))
             }
             CompactOutcome::Failed | CompactOutcome::Skipped => {
-                let offloaded = history + self.offload(session_id, None).await;
+                let offloaded = history + self.offload(session_id, None, budget).await;
                 (offloaded > 0).then(|| retry(FALLBACK_REASON))
             }
         }
@@ -147,7 +160,7 @@ impl CompactReactive {
         // 不核对修订号，接受「生成摘要与会话提交之间有新消息写入」的不一致窗口。待契约仓为
         // `CompactionResult` 或 `PreCompactDecision` 补充提交票据字段后，在此处读取并记录生成
         // 摘要时的会话修订号，由主流程在提交时核对，修订号不一致则以修订冲突失败。
-        let Some(model) = self.prepare(&session_id).await else {
+        let Some(resolved) = self.prepare(&session_id).await else {
             return Ok(CompactManualRequestedDecision::Continue);
         };
         let operation_id = Uuid::new_v4().to_string();
@@ -155,7 +168,7 @@ impl CompactReactive {
         let summary = self
             .generate_summary(
                 &session_id,
-                &model,
+                &resolved.model,
                 args.custom_instructions.clone(),
                 operation_id.clone(),
             )
@@ -230,10 +243,13 @@ impl CompactReactive {
     ///
     /// 压缩范围从会话开头到 `turn` 这条用户消息之前：摘要只替换当前轮以前的内容，当前轮
     /// 里的用户输入、工具调用与结果全部保留。
-    async fn compact(&self, session_id: &SessionId, turn: &MessageId) -> CompactOutcome {
-        let Some(model) = self.prepare(session_id).await else {
-            return CompactOutcome::Failed;
-        };
+    async fn compact(
+        &self,
+        session_id: &SessionId,
+        turn: &MessageId,
+        resolved: &ResolvedModel,
+    ) -> CompactOutcome {
+        let ResolvedModel { model, .. } = resolved;
         let compact = match self.run.get::<CompactService>() {
             Ok(compact) => compact,
             Err(error) => {
@@ -254,7 +270,7 @@ impl CompactReactive {
             custom_instructions: None,
             message_id: Some(turn.clone()),
             direction: Some(CompactDirection::UpTo),
-            model,
+            model: model.clone(),
             deadline: Instant::now() + COMPACTION_DEADLINE,
             // TODO(compact-reactive): 续推询问的入参不带本轮的取消令牌，这里使用新建的独立令牌。
             // 接入运行时的取消信号后改为随轮次中止。
@@ -283,12 +299,17 @@ impl CompactReactive {
     ///
     /// `before` 限定只处理这条消息之前的结果（把当前轮排除在外），`None` 表示直到视图末尾；
     /// 最近的 [`KEEP_RECENT_TOOL_RESULTS`] 组工具结果始终保留原文。
-    async fn offload(&self, session_id: &SessionId, before: Option<&MessageId>) -> usize {
+    async fn offload(
+        &self,
+        session_id: &SessionId,
+        before: Option<&MessageId>,
+        budget: u64,
+    ) -> usize {
         let Some(persist) = &self.persist else {
             return 0;
         };
         let count = persist
-            .persist_for_recovery(session_id, before, KEEP_RECENT_TOOL_RESULTS)
+            .persist_for_recovery(session_id, before, KEEP_RECENT_TOOL_RESULTS, budget)
             .await;
         tracing::debug!(
             target: LOG_TARGET,
@@ -334,8 +355,8 @@ impl CompactReactive {
         }
     }
 
-    /// 读取会话消息并解析模型：消息少于 2 条或任一步失败时不触发压缩。
-    async fn prepare(&self, session_id: &SessionId) -> Option<ModelRef> {
+    /// 读取会话消息并解析模型与上下文窗口：消息少于 2 条或任一步失败时不触发压缩。
+    async fn prepare(&self, session_id: &SessionId) -> Option<ResolvedModel> {
         let session = self.run.get::<SessionService>().ok()?;
         let messages = session
             .call(|service, _| service.api.get_session_messages(session_id, None))
@@ -353,8 +374,10 @@ impl CompactReactive {
         self.query_resolved_model(session_id).await
     }
 
-    /// 通过模型运行时的会话作用域解析本轮模型；解析不到时返回 `None`。
-    async fn query_resolved_model(&self, session_id: &SessionId) -> Option<ModelRef> {
+    /// 通过模型运行时的会话作用域解析本轮模型与它声明的上下文窗口；解析不到时返回 `None`。
+    ///
+    /// 窗口查询失败时退回只解析模型：这时拿不到窗口大小，裁剪预算只取下限。
+    async fn query_resolved_model(&self, session_id: &SessionId) -> Option<ResolvedModel> {
         let service = self.run.get::<LlmRuntimeService>().ok()?;
         let context = model_call_context(session_id);
         service
@@ -364,13 +387,19 @@ impl CompactReactive {
                     .scope(&context, api.model_context_window(None))
                     .await;
                 match window {
-                    Ok(window) => Some(window.model),
+                    Ok(window) => Some(ResolvedModel {
+                        model: window.model,
+                        context_window: Some(window.context_window),
+                    }),
                     Err(_) => {
                         let prepared = SessionModelFallback::Initial
                             .scope(&context, api.prepare_call(None, None))
                             .await
                             .ok()?;
-                        Some(prepared.model_info.model.clone())
+                        Some(ResolvedModel {
+                            model: prepared.model_info.model.clone(),
+                            context_window: None,
+                        })
                     }
                 }
             })

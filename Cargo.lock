@@ -2172,6 +2172,7 @@ dependencies = [
  "agent-runtime-contracts",
  "authorization-and-approval-contracts",
  "axum",
+ "base64 0.22.1",
  "cac-llm-contracts",
  "chrono",
  "codeagent-plugin-agent-runtime",

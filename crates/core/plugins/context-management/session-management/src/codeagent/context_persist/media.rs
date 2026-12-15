@@ -88,6 +88,24 @@ pub async fn store_tool_result(
         .map_err(|error| classify_media_error(&error))
 }
 
+/// 写入工具结果里的一张图片，返回媒体 URI；与文本结果共用子类型，存放在图片目录下。
+pub async fn store_image(
+    media: &SessionMediaService,
+    session_id: &SessionId,
+    bytes: &[u8],
+) -> Result<MediaPath, PersistToolResultError> {
+    media
+        .api
+        .to_media(
+            session_id,
+            MediaType::Image,
+            Some(TOOL_RESULT_MEDIA_SUBTYPE),
+            bytes,
+        )
+        .await
+        .map_err(|error| classify_media_error(&error))
+}
+
 /// 媒体 URI 对应的绝对文件路径；媒体服务不可解析时返回错误，由调用方回退到 URI。
 pub async fn absolute_path(
     media: &SessionMediaService,
