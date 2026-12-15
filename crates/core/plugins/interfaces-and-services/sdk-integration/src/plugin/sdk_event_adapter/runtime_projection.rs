@@ -1,7 +1,6 @@
 //! agent-runtime 的领域事件到对外 wire 结构的转换。
 //!
-//! agent-runtime 只发布领域事件；对外事件的名称和载荷在这里生成。全部是不依赖总线状态的
-//! 纯函数，`startup.rs` 只负责注册映射。
+//! agent-runtime 只发布领域事件；对外事件的名称和载荷在这里生成。
 
 use agent_runtime_contracts::execution_and_scheduling::ToolResult;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
@@ -181,8 +180,7 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-// 公开协议转换留在宿主，运行时通过端口取得投影后在原执行 Scope 中同步保存。
-pub(super) fn project_public_event(
+pub fn project_public_event(
     event: &core_runtime_services::runtime_public_events::RuntimePublicEvent,
 ) -> Result<
     Option<core_contracts::sse_event::EventAppendInput>,
@@ -190,31 +188,6 @@ pub(super) fn project_public_event(
 > {
     use core_runtime_services::runtime_public_events::RuntimePublicEvent;
     let (event_type, session_id, payload) = match event {
-        RuntimePublicEvent::Block(event) => {
-            let Some(properties) = part_updated(event) else {
-                return Ok(None);
-            };
-            (
-                "message.part.updated",
-                event.session_id.to_string(),
-                serde_json::to_value(properties),
-            )
-        }
-        RuntimePublicEvent::Chunk(event) => (
-            "message.part.delta",
-            event.session_id.to_string(),
-            serde_json::to_value(part_delta(event)),
-        ),
-        RuntimePublicEvent::ToolCompleted(event) => {
-            let Some(properties) = tool_call_part_updated(event) else {
-                return Ok(None);
-            };
-            (
-                "message.part.updated",
-                event.session_id.to_string(),
-                serde_json::to_value(properties),
-            )
-        }
         RuntimePublicEvent::ToolProgress(event) => (
             "session.next.tool.progress",
             event.session_id.to_string(),
@@ -269,5 +242,5 @@ pub(super) fn project_public_event(
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/service/runtime_events/tests.rs"]
+#[path = "../../../tests/unit/plugin/sdk_event_adapter/runtime_projection.rs"]
 mod tests;
