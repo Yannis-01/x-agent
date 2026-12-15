@@ -1684,6 +1684,7 @@ dependencies = [
 name = "installer-plugin-api"
 version = "2.4.0"
 dependencies = [
+ "chrono",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

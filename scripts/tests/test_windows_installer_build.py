@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -100,6 +102,7 @@ class WindowsInstallerCrossBuildTests(unittest.TestCase):
             )
 
             self.assertEqual(manifest["version"], "2.4.0")
+            self.assertEqual([entry["id"] for entry in manifest["entries"]], ["core"])
             self.assertTrue((payload_dir / "payload-manifest.json").is_file())
             self.assertTrue((payload_dir / "installer-profile.json").is_file())
 
@@ -112,6 +115,75 @@ class WindowsInstallerCrossBuildTests(unittest.TestCase):
                 self.assertIn("release.json", names)
                 self.assertEqual(core_zf.read("bin/tui/codeagent-tui.exe"), b"MZbridge")
                 self.assertEqual(core_zf.read("bin/tui/codeagent-tui-bin.exe"), b"MZrealtui")
+
+    def test_stage_payload_with_wrsb_bin_verifies_checksum_and_stages_sandbox(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            desktop_zip = root / "codeagent-2.4.0-windows-x64.zip"
+            with zipfile.ZipFile(desktop_zip, "w") as zf:
+                zf.writestr("bin/codeagent.exe", b"MZcore")
+                zf.writestr("bin/tui/codeagent-tui.exe", b"MZrealtui")
+
+            bridge_exe = root / "codeagent-tui-bridge.exe"
+            bridge_exe.write_bytes(b"MZbridge")
+
+            wrsb_dir = root / "sandbox"
+            wrsb_dir.mkdir()
+            wrsb_exe = wrsb_dir / "wrsb.exe"
+            wrsb_bytes = b"MZwrsb-binary"
+            wrsb_exe.write_bytes(wrsb_bytes)
+            (wrsb_dir / "LICENSE").write_text("Apache-2.0\n", encoding="utf-8")
+            digest = hashlib.sha256(wrsb_bytes).hexdigest()
+            (wrsb_dir / "SHA256SUMS").write_text(f"{digest}  wrsb.exe\n", encoding="utf-8")
+
+            inst_root = ROOT / "packaging/windows-installer"
+            payload_dir = root / "payload"
+            manifest = MOD.stage_payload(
+                installer_root=inst_root,
+                payload_dir=payload_dir,
+                version="2.4.0",
+                profile="external",
+                profile_dir=inst_root / "profiles/external",
+                desktop_zip=desktop_zip,
+                core_bin=None,
+                tui_bin=None,
+                tui_bridge_bin=bridge_exe,
+                wrsb_bin=wrsb_exe,
+                require_sandbox=True,
+            )
+
+            self.assertEqual([entry["id"] for entry in manifest["entries"]], ["core", "sandbox"])
+            with zipfile.ZipFile(payload_dir / "components/sandbox.zip", "r") as sbx_zf:
+                names = set(sbx_zf.namelist())
+                self.assertIn("wrsb.exe", names)
+                self.assertIn("LICENSE", names)
+                self.assertEqual(sbx_zf.read("wrsb.exe"), wrsb_bytes)
+
+            prev_env = os.environ.pop("WRSB_BIN", None)
+            try:
+                with self.assertRaises(MOD.InstallerBuildError):
+                    MOD.stage_payload(
+                        installer_root=inst_root,
+                        payload_dir=root / "payload-missing-sbx",
+                        version="2.4.0",
+                        profile="external",
+                        profile_dir=inst_root / "profiles/external",
+                        desktop_zip=desktop_zip,
+                        core_bin=None,
+                        tui_bin=None,
+                        tui_bridge_bin=bridge_exe,
+                        wrsb_bin=None,
+                        require_sandbox=True,
+                    )
+            finally:
+                if prev_env is not None:
+                    os.environ["WRSB_BIN"] = prev_env
+
+    def test_build_offline_ui_passes_csp_and_offline_checks(self):
+        dist_dir = MOD.build_offline_ui(ROOT / "packaging/windows-installer")
+        self.assertTrue((dist_dir / "index.html").is_file())
+        self.assertTrue((dist_dir / "app.js").is_file())
+        self.assertTrue((dist_dir / "styles/app.css").is_file())
 
 
 if __name__ == "__main__":
