@@ -1,4 +1,4 @@
-//! V2 对话经模型目录中的回环 provider 完成 Turn；为迁移到 V2 入口的夹具提供事件源。
+//! V2 对话经模型目录中的回环 provider 完成 Turn，并验证工作区事件投递；为迁移到 V2 入口的夹具提供事件源。
 
 use axum::{Json, Router, routing::post};
 use core_bootstrap::{AssemblyRequest, RunningCore, ShutdownReason, assemble};
@@ -7,13 +7,13 @@ use std::{
     net::SocketAddr,
     path::Path,
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
     sync::Mutex,
     time::timeout,
@@ -31,12 +31,8 @@ struct Harness {
     _config: tempfile::TempDir,
 }
 
-/// 模型夹具、配置目录与环境变量在进程内只初始化一次；测试通过 [`SERIAL`] 串行执行。
-async fn harness() -> &'static Harness {
-    static HARNESS: OnceLock<Harness> = OnceLock::new();
-    if let Some(harness) = HARNESS.get() {
-        return harness;
-    }
+/// 每个测试使用独立的模型夹具与配置目录；环境变量只在 [`SERIAL`] 保护下写入。
+async fn harness() -> Harness {
     let model_socket = tokio::net::TcpListener::bind(loopback()).await.unwrap();
     let model_addr = model_socket.local_addr().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -86,13 +82,13 @@ async fn harness() -> &'static Harness {
         std::env::set_var("CODEAGENT3_CONFIG_DIR", config.path());
         std::env::set_var("CODEAGENT_ALLOW_INSECURE_MODEL_HTTP", "1");
     }
-    HARNESS.get_or_init(|| Harness {
+    Harness {
         calls,
         _config: config,
-    })
+    }
 }
 
-async fn start(path: &Path, session: &str) -> (RunningCore, SocketAddr, String) {
+async fn start(path: &Path, session: &str) -> (RunningCore, SocketAddr, String, String) {
     let core = assemble(
         AssemblyRequest::new(path, loopback(), TOKEN).with_settings_models(),
     )
@@ -126,7 +122,7 @@ async fn start(path: &Path, session: &str) -> (RunningCore, SocketAddr, String) 
     )
     .await;
     assert!(created.starts_with("HTTP/1.1 200"), "{created}");
-    (core, addr, auth)
+    (core, addr, auth, workspace_text)
 }
 
 async fn prompt(addr: SocketAddr, auth: &str, session: &str) -> String {
@@ -154,7 +150,7 @@ async fn v2_prompt_completes_through_a_catalog_loopback_model() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().canonicalize().unwrap();
     let session = "00000000-0000-4000-8000-00000000dd01";
-    let (core, addr, auth) = start(&path, session).await;
+    let (core, addr, auth, _workspace) = start(&path, session).await;
     let before = harness.calls.load(Ordering::SeqCst);
     prompt(addr, &auth, session).await;
     let observed = timeout(DEADLINE, async {
@@ -167,6 +163,88 @@ async fn v2_prompt_completes_through_a_catalog_loopback_model() {
     core.shutdown(ShutdownReason::Requested).await.unwrap();
     assert!(observed, "catalog loopback model must receive the V2 turn");
     assert_eq!(harness.calls.load(Ordering::SeqCst), before + 1);
+}
+
+#[tokio::test]
+async fn v2_events_reach_the_workspace_stream_and_release_the_connection() {
+    const SESSION: &str = "00000000-0000-4000-8000-00000000dd02";
+    let _serial = SERIAL.lock().await;
+    let _harness = harness().await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let (core, addr, auth, workspace) = start(&path, SESSION).await;
+    let stream = "/api/v1/global/event".to_owned();
+    let _ = workspace;
+    let mut sse = start_sse(addr, &stream, &auth).await;
+    prompt(addr, &auth, SESSION).await;
+    let mut seen = Vec::new();
+    let delivered = timeout(DEADLINE, async {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(sse.read_line(&mut line).await.unwrap(), 0);
+            if let Some(json) = line.strip_prefix("data: ") {
+                seen.push(json.to_owned());
+                if json.contains(SESSION) {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .is_ok();
+    assert!(
+        delivered,
+        "V2 turn must publish a session event to the workspace stream; seen={seen:?}"
+    );
+    assert_delivery(addr, &auth, [1, 0, 0]).await;
+    drop(sse);
+    assert_delivery(addr, &auth, [0, 0, 0]).await;
+    core.shutdown(ShutdownReason::Requested).await.unwrap();
+}
+
+async fn assert_delivery(addr: SocketAddr, headers: &str, active: [u64; 3]) {
+    let transports = ["sse", "native_websocket", "browser_websocket"];
+    let mut expected = json!({});
+    for (transport, count) in transports.into_iter().zip(active) {
+        expected[transport] = json!({
+            "active_connections": count,
+            "sampled_connections": if transport == "sse" { 0 } else { count },
+            "pending_durable_events": 0,
+            "max_pending_durable_events": 0
+        });
+    }
+    let mut observed = Value::Null;
+    let settled = timeout(DEADLINE, async {
+        loop {
+            let response = request(addr, "GET", "/api/v1/status", headers, "").await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            observed = body(&response)["observations"]["event_delivery"].clone();
+            if observed == expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(settled.is_ok(), "observation {observed} did not settle to {expected}");
+}
+
+async fn start_sse(addr: SocketAddr, path: &str, headers: &str) -> BufReader<TcpStream> {
+    let mut socket = BufReader::new(TcpStream::connect(addr).await.unwrap());
+    socket
+        .get_mut()
+        .write_all(format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{headers}\r\n").as_bytes())
+        .await
+        .unwrap();
+    timeout(DEADLINE, async {
+        let mut line = String::new();
+        socket.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+    })
+    .await
+    .unwrap();
+    socket
 }
 
 async fn request(addr: SocketAddr, method: &str, uri: &str, headers: &str, body: &str) -> String {
