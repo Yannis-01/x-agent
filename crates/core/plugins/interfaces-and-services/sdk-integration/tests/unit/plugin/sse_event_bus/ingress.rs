@@ -6,8 +6,8 @@ use agent_event_journal::{EventJournal, EventView};
 use agent_runtime_contracts::execution_and_scheduling::{RunId, ToolResult, ToolResultData};
 use agent_runtime_contracts::services::execution_and_scheduling::events::EventVisibility as EnvelopeVisibility;
 use cordis_plugin_sdk::{Event as _, Runtime};
-use core_contracts::{SessionId, TurnId};
 use core_contracts::sse_event::EventRegistration;
+use core_contracts::{SessionId, TurnId};
 use core_runtime_services::event_scopes::{
     EventOrigin, EventScopeBinding, EventScopeRegistry, EventScopesService, ScopeObserver,
 };
@@ -256,12 +256,16 @@ async fn public_blocks_and_tool_completions_are_journaled() {
         .read(&EventView::workspace("w".into()), 0, 8)
         .unwrap();
     assert_eq!(page.records.len(), 2);
-    assert!(page
-        .records
-        .iter()
-        .all(|record| record.event.event_type == "message.part.updated"));
+    assert!(
+        page.records
+            .iter()
+            .all(|record| record.event.event_type == "message.part.updated")
+    );
     assert_eq!(page.records[0].event.payload["part"]["text"], "你好");
-    assert_eq!(page.records[1].event.payload["part"]["state"]["status"], "completed");
+    assert_eq!(
+        page.records[1].event.payload["part"]["state"]["status"],
+        "completed"
+    );
 }
 
 #[tokio::test]
@@ -272,10 +276,7 @@ async fn unrenderable_tool_results_are_not_journaled() {
     tool_completed(
         &scopes,
         &service,
-        &tool_completed_envelope(
-            "00000000-0000-7000-8000-000000000008",
-            ToolResult::Skipped,
-        ),
+        &tool_completed_envelope("00000000-0000-7000-8000-000000000008", ToolResult::Skipped),
     );
     assert_eq!(journal.position(), 0);
 }
