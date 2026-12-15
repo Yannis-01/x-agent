@@ -427,7 +427,7 @@ pub(crate) fn real_assembly(
     };
     let tools = catalog
         .api
-        .list_tools(&probe_session, &model)
+        .list_tools(&probe_session, None, &model)
         .map_err(|error| {
             io::Error::other(format!("kernel tool catalog is unavailable: {error:?}"))
         })?;

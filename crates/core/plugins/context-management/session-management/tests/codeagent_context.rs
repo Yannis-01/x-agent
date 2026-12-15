@@ -400,6 +400,7 @@ impl ToolCatalogApi for FakeCatalog {
     fn list_tools(
         &self,
         session_id: &SessionId,
+        _agent: Option<&agent_runtime_contracts::execution_and_scheduling::runtime::AgentIdentity>,
         model: &ModelRef,
     ) -> Result<Vec<ToolSchema>, ToolCatalogError> {
         self.received

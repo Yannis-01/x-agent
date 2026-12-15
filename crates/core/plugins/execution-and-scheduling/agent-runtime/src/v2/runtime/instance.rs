@@ -484,6 +484,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             RunAgentRequest {
                 session_id: self.session_id.clone(),
                 prompt: prompt.clone(),
+                input_id: None,
                 agent_options: state.options.clone(),
                 steer: Some(kind == QueueKind::Steer),
                 limits: limits.clone(),

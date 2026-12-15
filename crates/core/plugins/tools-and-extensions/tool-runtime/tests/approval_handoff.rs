@@ -75,6 +75,7 @@ async fn dispatch_requires_a_fresh_allow_for_the_same_prepared_tool() {
                         1 => PreToolDecision::Allow,
                         2 => PreToolDecision::Deny {
                             reason: "access revoked".into(),
+                            code: None,
                         },
                         3 => PreToolDecision::Ask {
                             reason: "policy changed".into(),

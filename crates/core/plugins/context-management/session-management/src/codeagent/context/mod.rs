@@ -336,7 +336,7 @@ impl Inner {
                 return Vec::new();
             }
         };
-        match catalog.api.list_tools(session_id, model) {
+        match catalog.api.list_tools(session_id, None, model) {
             Ok(tools) => tools,
             Err(error) => {
                 tracing::warn!(

@@ -5,6 +5,7 @@
 //! 的 allow/deny 不在这里应用，由持有策略的 agent-runtime 在拿到清单后过滤。
 
 use crate::ToolSessionDiscoveryService;
+use agent_runtime_contracts::execution_and_scheduling::runtime::AgentIdentity;
 use context_management_contracts::{
     ToolCatalogApi, ToolCatalogError, ToolCatalogService, ToolSchema,
 };
@@ -89,8 +90,16 @@ impl ToolCatalogApi for RuntimeCatalog {
     fn list_tools(
         &self,
         session_id: &SessionId,
+        agent: Option<&AgentIdentity>,
         model: &ModelRef,
     ) -> Result<Vec<ToolSchema>, ToolCatalogError> {
+        // Current consumers apply instance policies using the options bound to their run.
+        // An explicitly scoped lookup must never return the unfiltered session list.
+        if agent.is_some() {
+            return Err(ToolCatalogError::Unavailable(
+                "agent-scoped tool catalog is unavailable".into(),
+            ));
+        }
         let caller = self.caller(session_id)?;
         let access = ToolAccessPolicy::new(
             caller,
