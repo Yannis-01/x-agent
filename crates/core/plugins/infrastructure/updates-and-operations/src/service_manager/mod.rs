@@ -6,6 +6,7 @@
 use crate::{
     release_install::{ReleaseInstall, ServiceStop},
     service_definition,
+    shared_host::HostOperation,
 };
 use sha2::{Digest, Sha256};
 #[cfg(any(unix, test))]
@@ -71,7 +72,8 @@ pub struct Deployment {
 pub struct InstallOptions<'a> {
     pub data_dir: &'a Path,
     pub release_root: Option<&'a Path>,
-    pub bind: SocketAddr,
+    pub bind: Option<SocketAddr>,
+    pub default_bind: SocketAddr,
     pub deployment: &'a dyn Fn(&str, SocketAddr) -> io::Result<Deployment>,
 }
 
@@ -81,6 +83,7 @@ pub fn install(options: InstallOptions<'_>, host: &dyn Host) -> io::Result<()> {
         data_dir,
         release_root,
         bind,
+        default_bind,
         deployment,
     } = options;
     let mut directory = data_dir.to_path_buf();
@@ -98,24 +101,38 @@ pub fn install(options: InstallOptions<'_>, host: &dyn Host) -> io::Result<()> {
     }
     builder.create(&directory)?;
     let directory = normalized_path(&directory)?;
-    let id = identity(&directory);
-    let manager = Manager::native(&id, &host.native_paths())?;
     // 同一目录的安装、启动与卸载请求串行处理。锁文件不参与运行时存储。
-    let _lifecycle_lock = lock(&directory)?;
+    let mut operation = lock(&directory)?;
     let data = Path::new(&directory);
     if Receipt::new(data).load()?.is_none() && instance_lock_held(data)? {
         return Err(io::Error::other(
             "stop the running instance before registering this data directory",
         ));
     }
+    // 省略 --bind 时沿用持久端点。仅新目录允许动态选端口。
+    let mut endpoint = match (operation.control().endpoint, bind) {
+        (Some(expected), Some(requested)) if expected != requested => {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "shared host endpoint conflicts with durable control",
+            ));
+        }
+        (Some(expected), _) => expected,
+        (None, requested) => requested.unwrap_or(default_bind),
+    };
+    if !endpoint.ip().is_loopback() {
+        return Err(host.invalid());
+    }
+    if endpoint.port() == 0 {
+        endpoint = std::net::TcpListener::bind(endpoint)?.local_addr()?;
+    }
     install_registration(
-        &manager,
         &directory,
-        &id,
         release_root,
-        bind,
+        endpoint,
         deployment,
         host,
+        &mut operation,
     )
 }
 
@@ -144,14 +161,15 @@ pub fn uninstall(data_dir: &Path, release_root: Option<&Path>, host: &dyn Host) 
 }
 
 fn install_registration(
-    manager: &Manager,
     directory: &str,
-    id: &str,
     release_root: Option<&Path>,
     bind: SocketAddr,
     deployment: &dyn Fn(&str, SocketAddr) -> io::Result<Deployment>,
     host: &dyn Host,
+    operation: &mut HostOperation,
 ) -> io::Result<()> {
+    let id = identity(directory);
+    let manager = Manager::native(&id, &host.native_paths())?;
     let release = release_root.map(ReleaseInstall::open_managed).transpose()?;
     let release_root = release_root.map(normalized_path).transpose()?;
     let binding = release
@@ -172,7 +190,7 @@ fn install_registration(
         directory,
         bind,
         &deployment.allowed_bind,
-        id,
+        &id,
         &deployment.arguments,
         release_root.as_deref(),
     )?;
@@ -185,7 +203,7 @@ fn install_registration(
     if let Some(binding) = &binding {
         binding.verify(data)?;
     }
-    host.provision_launch(id)?;
+    host.provision_launch(&id)?;
     let receipt_existed = receipt.load()?.is_some();
     let binding_existed = binding
         .as_ref()
@@ -215,6 +233,7 @@ fn install_registration(
             false
         };
         if adopted {
+            operation.bind_endpoint(bind)?;
             receipt.publish(&registration)?;
         } else {
             if !binding_existed
@@ -232,6 +251,8 @@ fn install_registration(
         }
         return Err(error);
     }
+    // 平台未接管的失败安装不得占用原本空闲的端点。
+    operation.bind_endpoint(bind)?;
     receipt.publish(&registration)
 }
 
@@ -245,7 +266,7 @@ fn lifecycle(
     let id = identity(&directory);
     let manager = Manager::native(&id, &host.native_paths())?;
     // 同一目录的安装、启动与卸载请求串行处理。锁文件不参与运行时存储。
-    let _lifecycle_lock = (action != Action::Status)
+    let mut operation = (action != Action::Status)
         .then(|| lock(&directory))
         .transpose()?;
     let directory = Path::new(&directory);
@@ -283,6 +304,9 @@ fn lifecycle(
         .transpose()?;
     if let Some(binding) = &binding {
         binding.verify(directory)?;
+    }
+    if let Some(operation) = &mut operation {
+        operation.set_running(action == Action::Start, None)?;
     }
     let stop = release
         .as_ref()
@@ -352,15 +376,8 @@ fn stop_windows(host: &dyn Host, id: &str, stop: Option<&ServiceStop<'_>>) -> io
     }
 }
 
-fn lock(directory: &str) -> io::Result<fs::File> {
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(Path::new(directory).join("service-lifecycle.lock"))?;
-    file.try_lock()?;
-    Ok(file)
+fn lock(directory: &str) -> io::Result<HostOperation> {
+    HostOperation::acquire(Path::new(directory), std::time::Duration::from_secs(30))
 }
 
 fn release_root_matches(expected: &Path, registered: Option<&Path>) -> io::Result<bool> {

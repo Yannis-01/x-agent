@@ -6,6 +6,7 @@
 //! 传入工作区时须提供与主体、工作区一致的模型可见范围；已接纳的 Core Turn
 //! 由调度器直接提供经核验的本轮运行时。
 
+pub mod profiles;
 use crate::http_server::RequestPrincipal;
 use agent_runtime_contracts::TurnAdmissionScope;
 use cordis_rs::{Context, Service, ServiceLookupError};

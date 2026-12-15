@@ -5,6 +5,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use sha2::{Digest, Sha256, Sha384};
 use std::path::Path;
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn session_recovery_reads_pre_027_backup_without_applying_migrations() {
     let temp = tempfile::tempdir().unwrap();

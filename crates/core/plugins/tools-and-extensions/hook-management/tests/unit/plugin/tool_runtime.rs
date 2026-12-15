@@ -1,7 +1,12 @@
 //! PermissionRequest 的处置判定：只有钩子明确的意见才生效，其余交回权限判断。
 use hook_management_contracts::{HookBatchResult, HookDecision, HookOutcome, HookResult};
+use serde_json::json;
+use tool_execution_contracts::{PreToolDecision, ToolResult};
 
-use super::super::super::plugin::tool_runtime::{PermissionVerdict, permission_verdict};
+use super::super::super::plugin::tool_runtime::{
+    PermissionVerdict, apply_tool_output_patch, auto_mode_permission_denied, before_decision,
+    permission_denial_allows_retry, permission_verdict,
+};
 
 fn batch(decision: Option<HookDecision>, reason: Option<&str>) -> HookBatchResult {
     let mut result = HookResult {
@@ -16,6 +21,57 @@ fn batch(decision: Option<HookDecision>, reason: Option<&str>) -> HookBatchResul
         results: vec![result],
         ..Default::default()
     }
+}
+
+#[test]
+fn only_auto_mode_classifier_denials_are_permission_denied() {
+    assert!(auto_mode_permission_denied(
+        "auto mode classifier denied the operation"
+    ));
+    assert!(auto_mode_permission_denied(
+        "auto mode classifier unavailable: write operation denied"
+    ));
+    assert!(!auto_mode_permission_denied(
+        "auto mode keeps the rule result"
+    ));
+}
+
+#[test]
+fn no_verdict_permission_denials_suppress_retry() {
+    assert!(permission_denial_allows_retry(
+        "auto mode classifier denied the operation"
+    ));
+    assert!(!permission_denial_allows_retry(
+        "auto mode classifier unavailable: write operation denied"
+    ));
+}
+
+#[test]
+fn updated_tool_output_replaces_the_whole_result() {
+    let mut result = ToolResult {
+        content: "old".into(),
+        structured: Some(json!({"old": true})),
+        truncated: true,
+        is_error: true,
+    };
+    apply_tool_output_patch(&mut result, &json!("redacted"));
+    assert_eq!(result.content, "redacted");
+    assert_eq!(result.structured, None);
+    assert!(!result.truncated);
+    assert!(!result.is_error);
+
+    apply_tool_output_patch(
+        &mut result,
+        &json!({"content": "new", "structured": {"stdout": "new"}, "truncated": true, "isError": true}),
+    );
+    assert_eq!(result.content, "new");
+    assert_eq!(result.structured, Some(json!({"stdout": "new"})));
+    assert!(result.truncated);
+    assert!(result.is_error);
+
+    apply_tool_output_patch(&mut result, &json!({"stdout": "arbitrary"}));
+    assert_eq!(result.content, "");
+    assert_eq!(result.structured, Some(json!({"stdout": "arbitrary"})));
 }
 
 #[test]
@@ -49,4 +105,19 @@ fn an_empty_batch_never_approves() {
         permission_verdict(&empty),
         PermissionVerdict::Continue
     ));
+}
+
+#[test]
+fn stop_loop_without_a_decision_denies_the_tool_with_the_stop_reason() {
+    let mut batch = batch(None, None);
+    batch.stop_loop = true;
+    batch.results[0].stop_loop = true;
+    batch.results[0].stop_reason = Some("stop requested by hook".into());
+
+    match before_decision(&batch) {
+        PreToolDecision::Deny { reason } => {
+            assert_eq!(reason, "stop requested by hook");
+        }
+        _ => panic!("continue:false must deny the current tool call"),
+    }
 }

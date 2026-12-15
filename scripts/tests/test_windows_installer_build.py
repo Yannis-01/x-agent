@@ -79,7 +79,7 @@ class WindowsInstallerCrossBuildTests(unittest.TestCase):
             with zipfile.ZipFile(desktop_zip, "w") as zf:
                 zf.writestr("bin/codeagent.exe", b"MZcore")
                 zf.writestr("bin/tui/codeagent-tui.exe", b"MZrealtui")
-                zf.writestr("resources/sidecar/agent-plugin-host.mjs", b"export {};\n")
+                zf.writestr("resources/sidecar/core/src/main.ts", b"export {};\n")
                 zf.writestr("release.json", json.dumps({"version": "2.4.0"}))
 
             bridge_exe = root / "codeagent-tui-bridge.exe"
@@ -108,7 +108,7 @@ class WindowsInstallerCrossBuildTests(unittest.TestCase):
                 self.assertIn("bin/codeagent.exe", names)
                 self.assertIn("bin/tui/codeagent-tui.exe", names)
                 self.assertIn("bin/tui/codeagent-tui-bin.exe", names)
-                self.assertIn("resources/sidecar/agent-plugin-host.mjs", names)
+                self.assertIn("resources/sidecar/core/src/main.ts", names)
                 self.assertIn("release.json", names)
                 self.assertEqual(core_zf.read("bin/tui/codeagent-tui.exe"), b"MZbridge")
                 self.assertEqual(core_zf.read("bin/tui/codeagent-tui-bin.exe"), b"MZrealtui")

@@ -68,3 +68,7 @@ impl Client {
         .await
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/runtime/call.rs"]
+mod tests;

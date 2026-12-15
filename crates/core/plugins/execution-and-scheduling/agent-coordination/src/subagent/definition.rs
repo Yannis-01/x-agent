@@ -30,10 +30,11 @@
 //! - 系统提示原样透传（允许为空字符串）；
 //! - 工具策略的深度裁剪见 [`tools_for`]（C-3 规则）；
 //! - 模型字符串见 [`resolve_model`]：角色别名交给选模服务解析，解析不了显式失败；
-//! - 权限模式映射成会话侧使用的 `snake_case` 名称——定义文件里写的是 camelCase
-//!   （`acceptEdits`），会话参数要的是 `accept_edits`，两者有意不同，不能直接复用
-//!   `AgentPermissionMode::as_str`；
+//! - 权限模式保留定义侧的 camelCase 名称，会话参数需要 snake_case 时由执行层转换；
 //! - `max_turns`、`background`、`isolation` 直接透传。
+//!
+//! 展示字段（`mcpServers`、`skills`、`hooks`、`effort`、`memory`、`permissionMode`、`maxTurns`、
+//! `initialPrompt`）与模型、工具策略一起收进 `presenter`，派发计划只携带这份快照。
 //!
 //! 目录查询是同步的（文件来源每次重新扫描），定义层不接管线程调度：一次解析只查一个目录，
 //! 成本有界，与其它目录消费方保持同一口径。角色别名同样按同步方式向选模服务查询一次。
@@ -42,13 +43,15 @@ use std::sync::Arc;
 
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::subagent::{BoxFuture, CallerContext, IsolationMode};
-use agent_runtime_contracts::execution_and_scheduling::ModelRef;
+use agent_runtime_contracts::execution_and_scheduling::{
+    AgentPresenter, AgentPresenterEffort, AgentPresenterMcpServer, ModelRef,
+};
 use agent_runtime_contracts::runtime::ToolPolicy;
 use core_contracts::ModelRole;
 use model_selection_contracts::services::ModelSelector;
 use subagent_management_contracts::{
-    AgentCatalogError, AgentConfig, AgentDefinition, AgentEffort, AgentIsolation, AgentMode,
-    AgentPermissionMode, SubagentCatalogService,
+    AgentCatalogError, AgentConfig, AgentDefinition, AgentEffort, AgentIsolation, AgentMcpServer,
+    AgentMode, SubagentCatalogService,
 };
 
 /// 内置通用代理的定义名；`agent_type` 未给出时用它。
@@ -78,19 +81,15 @@ pub struct ResolvedDefinition {
     pub definition_name: String,
     /// 定义给出的系统提示；执行层原样使用，不再拼装。
     pub system_prompt: String,
-    /// 工具策略；`None` 表示定义没有声明任何工具约束。
-    pub tool_policy: Option<ToolPolicy>,
-    /// 定义给出的模型；`None` 表示沿用宿主默认模型。
-    pub model: Option<ModelRef>,
-    /// 会话权限模式，取 `snake_case` 名称；`None` 表示回退会话默认模式，具体取哪个由
-    /// 会话/宿主决定。
-    pub permission_mode: Option<String>,
     /// 请求的隔离方式；当前只支持临时 git worktree。
     pub isolation: Option<IsolationMode>,
-    /// 本次运行的最大轮次；`None` 表示不额外限制。
-    pub max_turns: Option<u32>,
     /// 是否始终作为后台任务运行。
     pub background: bool,
+    /// 定义声明的配置快照：agent.md 的展示字段，加上解析后的模型、工具策略与权限模式。
+    ///
+    /// 派发层把它原样放进 [`crate::subagent::types::DispatchPlan`]；工具策略与轮次在派发层
+    /// 按深度和请求覆盖后写回快照，快照里的值就是这次 Run 实际生效的值。
+    pub presenter: AgentPresenter,
 }
 
 /// 定义解析端口：把请求里的 `agent_type` 解析成派发可用的定义。
@@ -105,7 +104,7 @@ pub trait SubagentDefinition: Send + Sync {
     /// 不可派发的定义（`Invalid`/`Unavailable`/`Conflict`/`Unsupported`）返回
     /// [`AgentCoordinationError::CatalogueUnavailable`]；`mode` 为
     /// [`AgentMode::Primary`] 的定义返回 [`AgentCoordinationError::AgentModeNotSubagent`]；
-    /// 模型别名解析不了返回 [`AgentCoordinationError::UnsupportedModelAlias`]。
+    /// 模型别名解析不了返回 [`AgentCoordinationError::ModelAliasUnresolved`]。
     ///
     /// `caller` 目前不参与解析（目录只按名称查定义）；参数保留是为了让派发链路把同一份调用方
     /// 身份一路带下去，将来需要按调用方限定可见定义时不必改这个契约。
@@ -197,12 +196,9 @@ pub fn general_purpose() -> ResolvedDefinition {
     ResolvedDefinition {
         definition_name: GENERAL_PURPOSE_NAME.to_owned(),
         system_prompt: GENERAL_PURPOSE_PROMPT.to_owned(),
-        tool_policy: None,
-        model: None,
-        permission_mode: None,
         isolation: None,
-        max_turns: None,
         background: false,
+        presenter: AgentPresenter::default(),
     }
 }
 
@@ -348,13 +344,51 @@ fn resolve_fields(
     Ok(ResolvedDefinition {
         definition_name: name,
         system_prompt,
-        tool_policy: tool_policy(&config),
-        model,
-        permission_mode: config.permission_mode.map(permission_mode),
         isolation: config.isolation.map(isolation_mode),
-        max_turns: config.max_turns,
         background: config.background,
+        presenter: definition_presenter(&config, model),
     })
+}
+
+/// 按定义组装派发链携带的配置快照。
+///
+/// 工具策略与模型先取定义声明值；派发层会把实际生效的策略（深度裁剪、请求覆盖）和轮次
+/// 写回快照，执行层不再重新拼装。
+fn definition_presenter(config: &AgentConfig, model: Option<ModelRef>) -> AgentPresenter {
+    AgentPresenter {
+        tool_policy: tool_policy(config),
+        model,
+        mcp_servers: (!config.mcp_servers.is_empty()).then(|| {
+            config
+                .mcp_servers
+                .iter()
+                .map(presenter_mcp_server)
+                .collect()
+        }),
+        skills: (!config.skills.is_empty()).then(|| config.skills.clone()),
+        hooks: (!config.hooks.is_empty()).then(|| config.hooks.clone()),
+        effort: config.effort.map(presenter_effort),
+        memory: config.memory.map(|memory| memory.as_str().to_owned()),
+        permission_mode: config.permission_mode.map(|mode| mode.as_str().to_owned()),
+        max_turns: config.max_turns,
+        initial_prompt: config.initial_prompt.clone(),
+    }
+}
+
+/// 推理强度的呈现取值：命名级别与数字级别保留定义里的形状。
+fn presenter_effort(effort: AgentEffort) -> AgentPresenterEffort {
+    match effort {
+        AgentEffort::Level(level) => AgentPresenterEffort::Level(level),
+        named => AgentPresenterEffort::Name(named.to_string()),
+    }
+}
+
+/// 把定义里的一项 MCP 服务器翻译成呈现快照里的同一语义。
+fn presenter_mcp_server(server: &AgentMcpServer) -> AgentPresenterMcpServer {
+    match server {
+        AgentMcpServer::Named(name) => AgentPresenterMcpServer::Named(name.clone()),
+        AgentMcpServer::Inline(config) => AgentPresenterMcpServer::Inline(config.clone()),
+    }
 }
 
 /// 只在定义声明了工具约束时生成策略：`tools` 是 `Some`（含显式空列表）或排除项非空。
@@ -367,19 +401,6 @@ fn tool_policy(config: &AgentConfig) -> Option<ToolPolicy> {
         deny: config.disallowed_tools.clone(),
         ..ToolPolicy::default()
     })
-}
-
-/// 会话权限模式的 `snake_case` 名称；定义文件里的 camelCase 拼写不能直接拿来用。
-fn permission_mode(mode: AgentPermissionMode) -> String {
-    match mode {
-        AgentPermissionMode::Default => "default",
-        AgentPermissionMode::Plan => "plan",
-        AgentPermissionMode::AcceptEdits => "accept_edits",
-        AgentPermissionMode::DontAsk => "dont_ask",
-        AgentPermissionMode::BypassPermissions => "bypass_permissions",
-        AgentPermissionMode::Auto => "auto",
-    }
-    .to_owned()
 }
 
 /// 定义侧隔离方式到派发侧隔离方式的映射；两边当前都只有 worktree 一种。

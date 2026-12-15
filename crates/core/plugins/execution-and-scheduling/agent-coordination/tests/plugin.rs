@@ -275,6 +275,7 @@ impl PluginHarness {
                 let prepared = PreparedPlugin::prepare(
                     TaskJobsPlugin,
                     TaskJobsPluginConfig {
+                        activity: Default::default(),
                         enabled: true,
                         max_running_per_session: 4,
                         output_limit: 1024 * 1024,

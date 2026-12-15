@@ -14,9 +14,8 @@ pub struct ShellTestDirectory {
 
 impl ShellTestDirectory {
     pub fn create() -> Self {
-        let parent = std::env::current_dir()
-            .expect("runtime test working directory")
-            .join("tmp");
+        // Cargo and the packaged test harness may execute from a read-only checkout.
+        let parent = std::env::temp_dir();
         assert!(
             parent.is_absolute(),
             "runtime fixture parent must be absolute"

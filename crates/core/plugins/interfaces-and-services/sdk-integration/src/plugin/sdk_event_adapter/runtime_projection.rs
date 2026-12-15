@@ -41,7 +41,7 @@ pub(crate) fn part_delta(payload: &ev::LlmChunkReceived) -> EventMessagePartDelt
         }
         .to_owned(),
         delta: payload.chunk.clone(),
-        display_delta: None,
+        display_delta: payload.display_delta.clone(),
         agent_id: None,
         background_query: None,
     }
@@ -230,6 +230,46 @@ pub fn project_public_event(
                     }
                 },
             }),
+        ),
+        RuntimePublicEvent::HookExecution(event) => (
+            "session.hook_execution",
+            event
+                .session_id
+                .as_ref()
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
+            serde_json::to_value(
+                core_wire::events::session::EventSessionHookExecutionProperties {
+                    session_id: event.session_id.as_ref().map(|s| s.to_string()),
+                    hook_id: event.hook_id.clone(),
+                    hook_name: event.hook_name.clone(),
+                    hook_event: event.hook_event.clone(),
+                    event_type: event.event_type.clone(),
+                    output: event.output.clone(),
+                    stdout: event.stdout.clone(),
+                    stderr: event.stderr.clone(),
+                    exit_code: event.exit_code.map(|c| c as f64),
+                    outcome: event.outcome.clone(),
+                },
+            ),
+        ),
+        RuntimePublicEvent::HookOutput(event) => (
+            "session.hook_output",
+            event
+                .session_id
+                .as_ref()
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
+            serde_json::to_value(
+                core_wire::events::session::EventSessionHookOutputProperties {
+                    session_id: event.session_id.as_ref().map(|s| s.to_string()),
+                    source: event.source.clone(),
+                    output: event.output.clone(),
+                    succeeded: event.succeeded,
+                    command: event.command.clone(),
+                    blocked: event.blocked,
+                },
+            ),
         ),
     };
     let payload =

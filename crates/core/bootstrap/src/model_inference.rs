@@ -5,7 +5,6 @@ use codeagent_plugin_cac_llm::{CodecRegistry, ScopedModelRuntime, provider_for_t
 use codeagent_plugin_model_providers::LoopbackModelService;
 use core_contracts::{CallContext, KernelModelRequest, ModelRouteScope};
 use model_access_contracts::{
-    ModelSelectionBackend,
     inference::LlmRuntimeApi,
     services::{LlmRuntime, ModelProviderService},
 };
@@ -13,17 +12,18 @@ use std::sync::Arc;
 
 pub(crate) fn catalog_runtime<'a>(
     catalog: &'a LlmRuntime,
-    selector: Option<&'a dyn ModelSelectionBackend>,
+    selector: Option<cordis_rs::ServiceRef<model_selection_contracts::services::ModelSelector>>,
     routes: Option<&'a ModelRouteScope>,
     context: CallContext,
 ) -> ScopedModelRuntime<'a> {
     ScopedModelRuntime::for_catalog(
         catalog,
-        selector,
+        None,
         routes,
         context,
         CodecRegistry::https_builtins(),
     )
+    .with_model_selector(selector)
 }
 
 pub(crate) struct BoundTurnRuntime<'a> {

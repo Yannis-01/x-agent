@@ -238,8 +238,8 @@ impl Plugin for PermissionApprovalPlugin {
         }
         let config = &config;
         // 传输适配器在场时登记审批事件的公开投影；适配器缺席不影响审批服务本身。
-        if let Ok(registry) =
-            ctx.service_snapshot::<core_runtime_services::public_events::PublicEventMappingService>()
+        if let Ok(registry) = ctx
+            .service_snapshot::<core_runtime_services::public_events::PublicEventMappingService>()
         {
             super::public_events::register(&ctx, &registry)?;
         }
@@ -376,6 +376,7 @@ impl Plugin for PermissionApprovalPlugin {
                 &registrar,
                 approval_service.clone(),
                 ctx.context().clone(),
+                config.kernel_bridge.clone(),
             )?;
         }
         // 同一后端再发布一个只读的待审批计数入口，供运行时判断等待是否全部结束。
@@ -416,10 +417,17 @@ impl Plugin for PermissionApprovalPlugin {
         let handler = Arc::new(crate::permission_approval::HandleToolExecuteAsk::new(
             permission_approval.clone(),
         ));
+        let interactive = config.interactive;
         ctx.on::<ToolAskEvent>(
             Listener::around(move |_, request: ToolAskRequest, next| {
                 let handler = handler.clone();
                 Box::pin(async move {
+                    // Only unresolved Ask reaches this listener. No private client can answer it.
+                    if !interactive {
+                        return Ok(tool_execution_contracts::AskResolution::Rejected {
+                            reason: "Interactive approval is unavailable in standalone -p".into(),
+                        });
+                    }
                     // 这个事件是公共的。审批插件接管这次询问时直接给出结论，不再往下传，避免重复向用户询问；
                     // 不接管时让事件继续传给后面的监听。
                     match crate::permission_approval::handle_tool_execute_ask::handle_tool_ask(

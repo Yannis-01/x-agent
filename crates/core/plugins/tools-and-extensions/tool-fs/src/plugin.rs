@@ -5,7 +5,6 @@
 
 mod edit;
 mod file_registration;
-pub(crate) mod read_registry;
 mod read_utf8;
 mod suite;
 mod write;
@@ -23,47 +22,39 @@ use tool_execution_contracts::{
     ToolInputRewriter, ToolPolicyInput, ToolRegistrationReference,
 };
 
-/// Frozen effective Read value for one bound definition. The composition root
-/// installs this through the shared Runtime's input rewriter.
+/// Bind requests before normalization. Registration options are shared across sessions.
+fn file_rewriter<O: Clone + Send + Sync + 'static>(
+    options: O,
+    directory: fn(&mut O) -> &mut std::path::PathBuf,
+    rewrite: fn(
+        serde_json::Value,
+        &O,
+    ) -> Result<serde_json::Value, tool_execution_contracts::ToolRuntimeError>,
+) -> ToolInputRewriter {
+    Arc::new(move |input: Arc<ToolInputRewriteInput>| {
+        let mut options = options.clone();
+        Box::pin(async move {
+            if !input.is_required() {
+                return Ok(input.arguments().clone());
+            }
+            if let Some(cwd) = crate::file_workflow::session_cwd(input.origin()) {
+                cwd.clone_into(directory(&mut options));
+            }
+            rewrite(input.arguments().clone(), &options)
+        })
+    })
+}
+
 pub fn read_utf8_rewriter(options: ReadUtf8Options) -> ToolInputRewriter {
-    Arc::new(move |input: Arc<ToolInputRewriteInput>| {
-        let options = options.clone();
-        Box::pin(async move {
-            if input.is_required() {
-                crate::read_utf8::rewrite(input.arguments().clone(), &options)
-            } else {
-                Ok(input.arguments().clone())
-            }
-        })
-    })
+    file_rewriter(options, |o| &mut o.main_cwd, crate::read_utf8::rewrite)
 }
 
-/// Frozen effective Write value for one bound definition.
 pub fn write_rewriter(options: WriteOptions) -> ToolInputRewriter {
-    Arc::new(move |input: Arc<ToolInputRewriteInput>| {
-        let options = options.clone();
-        Box::pin(async move {
-            if input.is_required() {
-                crate::write::rewrite(input.arguments().clone(), &options)
-            } else {
-                Ok(input.arguments().clone())
-            }
-        })
-    })
+    file_rewriter(options, |o| &mut o.main_cwd, crate::write::rewrite)
 }
 
-/// Frozen effective Edit value for one bound definition.
 pub fn edit_rewriter(options: WriteOptions) -> ToolInputRewriter {
-    Arc::new(move |input: Arc<ToolInputRewriteInput>| {
-        let options = options.clone();
-        Box::pin(async move {
-            if input.is_required() {
-                crate::edit::rewrite(input.arguments().clone(), &options)
-            } else {
-                Ok(input.arguments().clone())
-            }
-        })
-    })
+    file_rewriter(options, |o| &mut o.main_cwd, crate::edit::rewrite)
 }
 
 /// Before policy for the bound `Read` registration. The owner is the installing

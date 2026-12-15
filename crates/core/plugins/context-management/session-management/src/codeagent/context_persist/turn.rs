@@ -31,6 +31,10 @@ use super::media;
 use super::persist::{ContextPersist, PERSISTED_OUTPUT_PREFIX, build_persisted_output};
 use super::preview::{generate_preview, utf16_len};
 
+/// 超限恢复时值得落盘的结果至少要有这么长：预览与文件路径约占 2000 个 UTF-16 单位，比它短的
+/// 结果落盘后不会让上下文变小。
+pub const RECOVERY_MIN_RESULT_UNITS: usize = 4_000_usize;
+
 /// 声明「无大小上限」的工具名集合：结果原文在转录里可恢复，不需要落盘（设计稿的 Infinity 豁免）。
 const UNLIMITED_RESULT_TOOLS: &[&str] = &["Read"];
 
@@ -119,6 +123,74 @@ impl ContextPersist {
             }
         }
         summary
+    }
+
+    /// 超限恢复用的落盘：把尚未落盘的工具结果从旧到新落盘，返回落盘的结果条数。
+    ///
+    /// # 参数
+    /// - `session_id`：目标会话。
+    /// - `before`：只处理这条消息之前的结果，用来把当前轮排除在外；`None` 表示直到视图末尾。
+    /// - `keep_recent`：最近的这么多条含工具结果的消息保持原样。
+    ///
+    /// 已落盘的结果和短于 [`RECOVERY_MIN_RESULT_UNITS`] 的结果跳过。单条消息落盘或写回失败只记
+    /// 诊断并保留原文，继续处理后面的消息。
+    pub async fn persist_for_recovery(
+        &self,
+        session_id: &SessionId,
+        before: Option<&MessageId>,
+        keep_recent: usize,
+    ) -> u32 {
+        let Some(session) = self.session_service() else {
+            return 0_u32;
+        };
+        let view = match session.api.get_session_messages(session_id, None) {
+            Ok(view) => view,
+            Err(error) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = %session_id,
+                    error = ?error,
+                    "context_persist_recovery_view_unavailable"
+                );
+                return 0_u32;
+            }
+        };
+        self.ensure_state(session_id.as_str(), &view.messages);
+        let groups = group_candidates(&view.messages);
+        let limit = before.and_then(|id| {
+            view.messages
+                .iter()
+                .position(|message| &message.head().id == id)
+        });
+        let tool_messages = groups.len();
+        let mut persisted = 0_u32;
+        for (ordinal, (index, candidates)) in groups.into_iter().enumerate() {
+            let beyond_limit = limit.is_some_and(|limit| index >= limit);
+            let protected = ordinal + keep_recent >= tool_messages;
+            if beyond_limit || protected {
+                continue;
+            }
+            let fresh: Vec<ToolResultCandidate> =
+                candidates.into_iter().filter(worth_persisting).collect();
+            if fresh.is_empty() {
+                continue;
+            }
+            let Some(message) = view.messages.get(index) else {
+                continue;
+            };
+            match self.persist_message(session_id, message, &fresh).await {
+                Ok(count) => persisted += count,
+                Err(error) => {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        session_id = %session_id,
+                        error = ?error,
+                        "context_persist_recovery_write_back_failed"
+                    );
+                }
+            }
+        }
+        persisted
     }
 
     /// 每消息预算上限：有窗口按钳制公式，否则回退固定字符数。
@@ -318,6 +390,15 @@ fn select_candidates(
     selected
 }
 
+/// 超限恢复时是否值得落盘：尚未落盘，且明显长于落盘后留下的预览。
+fn worth_persisting(candidate: &ToolResultCandidate) -> bool {
+    !candidate
+        .text
+        .trim_start()
+        .starts_with(PERSISTED_OUTPUT_PREFIX)
+        && utf16_len(&candidate.text) > RECOVERY_MIN_RESULT_UNITS
+}
+
 /// 单条结果是否超阈值且不属于豁免工具。
 fn needs_persist(candidate: &ToolResultCandidate) -> bool {
     if candidate
@@ -351,3 +432,7 @@ fn tool_result_chars(message: &Message) -> usize {
 fn content_text_of(content: &serde_json::Value) -> String {
     content.as_str().unwrap_or_default().to_owned()
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/context_persist/turn.rs"]
+mod tests;

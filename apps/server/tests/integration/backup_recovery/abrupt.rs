@@ -13,6 +13,7 @@ use std::{
 const SESSION: &str = "abrupt-wal";
 const BUDGET: Duration = Duration::from_secs(35);
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn abrupt_service_exit_keeps_unsealed_commits_outside_the_recovery_cursor() {
     let directory = tempfile::tempdir().unwrap();

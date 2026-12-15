@@ -217,7 +217,11 @@ pub(crate) fn definition(
         json!({"type":"object","properties":{"pattern":{"type":"string","minLength":1},"path":{"type":"string","minLength":1}},"required":["pattern"],"additionalProperties":false}),
         vec![], Some(Arc::new(|_| Ok(ToolExecutionMode::Parallel))),
         Arc::new(move |execution| {
-            let (options, subprocess, generation) = (options.clone(), subprocess.clone(), generation.clone());
+            let (mut options, subprocess, generation) = (options.clone(), subprocess.clone(), generation.clone());
+            let origin = tool_execution_contracts::ToolCallOrigin::from_context(execution.prepared().context().request());
+            if let Some(path) = crate::plugin::workspace_path(&origin) {
+                Arc::make_mut(&mut options).cwd = path.to_owned();
+            }
             Box::pin(async move { execute(&options, &subprocess, &generation, &execution).await })
         }),
         Arc::new(describe_output),

@@ -8,23 +8,23 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_runtime_contracts::agent_kernel::{
-    AuditBodySampling, AuditPolicy, BeforeSendRequest, BeforeSendObserver, DeltaKind,
-    EncodedRequestView, EphemeralDelta, ExecuteToolCall, ExecutionGrantMirrorWriter,
-    GrantMirrorWrite, ModelCallDescriptor, ModelCapabilities, ModelCapabilityQuery, ModelChunk,
-    ModelFinish, ModelPort, ModelReply, ObservationAccepted, PolicyDecision, PolicyDecisionRequest,
-    PolicyService, PrepareModelCall, PrepareToolCall, PreparedModelCall, PreparedToolCall,
-    PublicDeltaProjection, ReceiptCapability, ReceiptQueryResult, ResolveApproval, ToolCatalogQuery,
-    ToolCatalogSnapshot, ToolDefinitionView, ToolExecutionMode, ToolExecutionReport, ToolPort,
-    ToolReceipt, ToolReceiptQuery, ContinuationCapability, RetrySafety,
-    IdempotencyCapability,
+    AuditBodySampling, AuditPolicy, BeforeSendObserver, BeforeSendRequest, ContinuationCapability,
+    DeltaKind, EncodedRequestView, EphemeralDelta, ExecuteToolCall, ExecutionGrantMirrorWriter,
+    GrantMirrorWrite, IdempotencyCapability, ModelCallDescriptor, ModelCapabilities,
+    ModelCapabilityQuery, ModelChunk, ModelFinish, ModelPort, ModelReply, ObservationAccepted,
+    PolicyDecision, PolicyDecisionRequest, PolicyService, PrepareModelCall, PrepareToolCall,
+    PreparedModelCall, PreparedToolCall, PublicDeltaProjection, ReceiptCapability,
+    ReceiptQueryResult, ResolveApproval, RetrySafety, ToolCatalogQuery, ToolCatalogSnapshot,
+    ToolDefinitionView, ToolExecutionMode, ToolExecutionReport, ToolPort, ToolReceipt,
+    ToolReceiptQuery,
 };
 use chrono::{SecondsFormat, Utc};
 use codeagent_plugin_agent_kernel::digest;
 use core_contracts::agent_kernel::{
-    ApprovalRef, ApprovalResolution, AttemptId, CallId, CancellationData, DenialData, DenialFact, DenialReason, Digest,
-    ExecutionGrant, GrantKind, KernelError, KernelErrorCode, ModelBlock, OperationId, PermitId,
-    RunId, SegmentId, Timestamp, ToolFailureData, ToolOutcome, ToolResultData, UnknownOutcomeData,
-    UsageSnapshot,
+    ApprovalRef, ApprovalResolution, AttemptId, CallId, CancellationData, DenialData, DenialFact,
+    DenialReason, Digest, ExecutionGrant, GrantKind, KernelError, KernelErrorCode, ModelBlock,
+    OperationId, PermitId, RunId, SegmentId, Timestamp, ToolFailureData, ToolOutcome,
+    ToolResultData, UnknownOutcomeData, UsageSnapshot,
 };
 use core_contracts::{ApprovalId, CancellationToken, TurnId};
 use futures_util::future::BoxFuture;
@@ -36,7 +36,8 @@ fn now() -> Timestamp {
 }
 
 fn md(domain: &str, value: &serde_json::Value) -> Digest {
-    digest::domain_digest(domain, value).unwrap()
+    // 测试设施：mock 投影均无 DTO schema_version，用候选默认 1（待冻结）。
+    digest::domain_digest(domain, digest::CANDIDATE_SCHEMA_VERSION, value).unwrap()
 }
 
 /// 确定性等待闸：watch 保留状态，避免 Notify 丢唤醒。
@@ -104,12 +105,19 @@ impl ModelStep {
             deltas: Vec::new(),
             content: vec![ModelBlock::Text(text.to_string())],
             tool_calls: Vec::new(),
-            usage: UsageSnapshot { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+            usage: UsageSnapshot {
+                input_tokens: 10,
+                output_tokens: 5,
+                total_tokens: 15,
+            },
             finish: ModelFinish::Stop,
             error: None,
         }
     }
-    pub fn with_tools(mut self, calls: Vec<agent_runtime_contracts::agent_kernel::ToolCallIntent>) -> Self {
+    pub fn with_tools(
+        mut self,
+        calls: Vec<agent_runtime_contracts::agent_kernel::ToolCallIntent>,
+    ) -> Self {
         self.tool_calls = calls;
         self.finish = ModelFinish::ToolCalls;
         self
@@ -177,7 +185,9 @@ impl MockPrepared {
             descriptor: self.descriptor.clone(),
             encoded_request: self.encoded.clone(),
             request_digest: self.descriptor.request_digest.clone(),
-            audit: AuditPolicy { body_sampling: AuditBodySampling::Disabled },
+            audit: AuditPolicy {
+                body_sampling: AuditBodySampling::Disabled,
+            },
         };
         self.observer.before_send(request).await?;
         Ok(())
@@ -196,7 +206,10 @@ impl MockPrepared {
 }
 
 impl ModelPort for MockModelPort {
-    fn capabilities<'a>(&'a self, _query: ModelCapabilityQuery) -> BoxFuture<'a, Result<ModelCapabilities, KernelError>> {
+    fn capabilities<'a>(
+        &'a self,
+        _query: ModelCapabilityQuery,
+    ) -> BoxFuture<'a, Result<ModelCapabilities, KernelError>> {
         let caps = self.inner.caps.clone();
         Box::pin(async move { Ok(caps) })
     }
@@ -207,8 +220,9 @@ impl ModelPort for MockModelPort {
     ) -> BoxFuture<'a, Result<Arc<dyn PreparedModelCall>, KernelError>> {
         let inner = self.inner.clone();
         Box::pin(async move {
-            let step = inner.steps.lock().unwrap().pop_front()
-                .ok_or_else(|| KernelError::new(KernelErrorCode::Internal, "no scripted model step"))?;
+            let step = inner.steps.lock().unwrap().pop_front().ok_or_else(|| {
+                KernelError::new(KernelErrorCode::Internal, "no scripted model step")
+            })?;
             let body = serde_json::json!({ "messages": request.context.messages, "model": request.binding });
             let request_digest = md("agent_kernel.model_request.v1", &body);
             let descriptor = ModelCallDescriptor {
@@ -218,9 +232,18 @@ impl ModelPort for MockModelPort {
                 binding_digest: request.binding_digest,
                 continuation: None,
             };
-            let encoded = EncodedRequestView { content_type: "application/json".to_string(), body };
+            let encoded = EncodedRequestView {
+                content_type: "application/json".to_string(),
+                body,
+            };
             Ok(Arc::new(MockPrepared {
-                inner, run_id: request.run_id, descriptor, step, observer, encoded, dispatched: AtomicBool::new(false),
+                inner,
+                run_id: request.run_id,
+                descriptor,
+                step,
+                observer,
+                encoded,
+                dispatched: AtomicBool::new(false),
             }) as Arc<dyn PreparedModelCall>)
         })
     }
@@ -230,14 +253,26 @@ impl PreparedModelCall for MockPrepared {
     fn descriptor(&self) -> ModelCallDescriptor {
         self.descriptor.clone()
     }
-    fn stream<'a>(&'a self, cancel: CancellationToken) -> BoxStream<'a, Result<ModelChunk, KernelError>> {
+    fn stream<'a>(
+        &'a self,
+        cancel: CancellationToken,
+    ) -> BoxStream<'a, Result<ModelChunk, KernelError>> {
         if self.dispatched.swap(true, Ordering::SeqCst) {
             return Box::pin(futures_util::stream::once(async {
-                Err(KernelError::new(KernelErrorCode::CallAlreadyDispatched, "already dispatched"))
+                Err(KernelError::new(
+                    KernelErrorCode::CallAlreadyDispatched,
+                    "already dispatched",
+                ))
             }));
         }
         self.record_send();
-        let state = StreamState { prepared: self, cancel, observed: false, idx: 0, done: false };
+        let state = StreamState {
+            prepared: self,
+            cancel,
+            observed: false,
+            idx: 0,
+            done: false,
+        };
         Box::pin(futures_util::stream::unfold(state, |mut s| async move {
             if s.done {
                 return None;
@@ -251,7 +286,13 @@ impl PreparedModelCall for MockPrepared {
             }
             if s.cancel.is_cancelled() {
                 s.done = true;
-                return Some((Err(KernelError::new(KernelErrorCode::Cancelled, "model cancelled")), s));
+                return Some((
+                    Err(KernelError::new(
+                        KernelErrorCode::Cancelled,
+                        "model cancelled",
+                    )),
+                    s,
+                ));
             }
             let step = &s.prepared.step;
             if let Some(text) = step.deltas.get(s.idx).cloned() {
@@ -262,7 +303,9 @@ impl PreparedModelCall for MockPrepared {
                     segment_id: SegmentId::new("seg-1"),
                     segment_seq: s.idx as u64,
                     kind: DeltaKind::Text,
-                    payload: PublicDeltaProjection { content: serde_json::json!(text) },
+                    payload: PublicDeltaProjection {
+                        content: serde_json::json!(text),
+                    },
                 };
                 return Some((Ok(ModelChunk::Delta(delta)), s));
             }
@@ -273,15 +316,24 @@ impl PreparedModelCall for MockPrepared {
             Some((Ok(ModelChunk::Finish(s.prepared.reply())), s))
         }))
     }
-    fn complete<'a>(&'a self, cancel: CancellationToken) -> BoxFuture<'a, Result<ModelReply, KernelError>> {
+    fn complete<'a>(
+        &'a self,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<ModelReply, KernelError>> {
         Box::pin(async move {
             if self.dispatched.swap(true, Ordering::SeqCst) {
-                return Err(KernelError::new(KernelErrorCode::CallAlreadyDispatched, "already dispatched"));
+                return Err(KernelError::new(
+                    KernelErrorCode::CallAlreadyDispatched,
+                    "already dispatched",
+                ));
             }
             self.record_send();
             self.observe().await?;
             if cancel.is_cancelled() {
-                return Err(KernelError::new(KernelErrorCode::Cancelled, "model cancelled"));
+                return Err(KernelError::new(
+                    KernelErrorCode::Cancelled,
+                    "model cancelled",
+                ));
             }
             if let Some(code) = self.step.error {
                 return Err(KernelError::new(code, "scripted model error"));
@@ -309,6 +361,7 @@ pub enum ToolScript {
 }
 
 pub struct MockToolPort {
+    pub preparation_available: AtomicBool,
     pub tools: Vec<ToolDefinitionView>,
     pub catalog_digest: Digest,
     scripts: Mutex<HashMap<CallId, ToolScript>>,
@@ -326,6 +379,7 @@ pub struct MockToolPort {
 impl MockToolPort {
     pub fn new(tools: Vec<ToolDefinitionView>, catalog_digest: Digest) -> Self {
         Self {
+            preparation_available: AtomicBool::new(true),
             tools,
             catalog_digest,
             scripts: Mutex::new(HashMap::new()),
@@ -341,10 +395,16 @@ impl MockToolPort {
         }
     }
     pub fn set_script(&self, call: &str, script: ToolScript) {
-        self.scripts.lock().unwrap().insert(CallId::new(call), script);
+        self.scripts
+            .lock()
+            .unwrap()
+            .insert(CallId::new(call), script);
     }
     pub fn set_receipt(&self, call: &str, result: ReceiptQueryResult) {
-        self.receipts.lock().unwrap().insert(CallId::new(call), result);
+        self.receipts
+            .lock()
+            .unwrap()
+            .insert(CallId::new(call), result);
     }
     pub fn set_gate(&self, call: &str, gate: Arc<Gate>) {
         self.gates.lock().unwrap().insert(CallId::new(call), gate);
@@ -359,7 +419,12 @@ impl MockToolPort {
         self.execute_entries.lock().unwrap().len()
     }
     fn script_for(&self, call: &CallId) -> ToolScript {
-        self.scripts.lock().unwrap().get(call).cloned().unwrap_or_else(|| self.default.clone())
+        self.scripts
+            .lock()
+            .unwrap()
+            .get(call)
+            .cloned()
+            .unwrap_or_else(|| self.default.clone())
     }
 }
 
@@ -369,13 +434,18 @@ pub fn tool_def(name: &str, mode: ToolExecutionMode) -> ToolDefinitionView {
         description: format!("mock tool {name}"),
         input_schema: serde_json::json!({"type": "object"}),
         execution_mode: mode,
-        idempotency: Some(IdempotencyCapability { key_required: false }),
+        idempotency: Some(IdempotencyCapability {
+            key_required: false,
+        }),
         receipt_query: Some(ReceiptCapability { queryable: true }),
     }
 }
 
 impl ToolPort for MockToolPort {
-    fn catalog<'a>(&'a self, query: ToolCatalogQuery) -> BoxFuture<'a, Result<ToolCatalogSnapshot, KernelError>> {
+    fn catalog<'a>(
+        &'a self,
+        query: ToolCatalogQuery,
+    ) -> BoxFuture<'a, Result<ToolCatalogSnapshot, KernelError>> {
         let snapshot = ToolCatalogSnapshot {
             run_id: query.run_id,
             catalog_digest: self.catalog_digest.clone(),
@@ -383,15 +453,32 @@ impl ToolPort for MockToolPort {
         };
         Box::pin(async move { Ok(snapshot) })
     }
-    fn prepare_and_gate<'a>(&'a self, request: PrepareToolCall) -> BoxFuture<'a, Result<PreparedToolCall, KernelError>> {
+    fn prepare_and_gate<'a>(
+        &'a self,
+        request: PrepareToolCall,
+    ) -> BoxFuture<'a, Result<PreparedToolCall, KernelError>> {
         Box::pin(async move {
-            let definition = self.tools.iter().find(|tool| tool.tool_name == request.tool_name)
-                .ok_or_else(|| KernelError::new(KernelErrorCode::BindingChanged, "tool absent from catalog"))?;
+            if !self.preparation_available.load(Ordering::SeqCst) {
+                return Err(KernelError::new(
+                    KernelErrorCode::NotReady,
+                    "host preparation is unavailable",
+                ));
+            }
+            let definition = self
+                .tools
+                .iter()
+                .find(|tool| tool.tool_name == request.tool_name)
+                .ok_or_else(|| {
+                    KernelError::new(KernelErrorCode::BindingChanged, "tool absent from catalog")
+                })?;
             let final_args = request.arguments.clone();
             let args_digest = md("agent_kernel.tool_args.v1", &final_args);
-            let tool_binding_digest = md("agent_kernel.tool_binding.v1", &serde_json::json!({
-                "tool_name": request.tool_name, "catalog_digest": request.tool_catalog_digest,
-            }));
+            let tool_binding_digest = md(
+                "agent_kernel.tool_binding.v1",
+                &serde_json::json!({
+                    "tool_name": request.tool_name, "catalog_digest": request.tool_catalog_digest,
+                }),
+            );
             Ok(PreparedToolCall {
                 run_id: request.run_id,
                 turn_id: request.turn_id,
@@ -406,7 +493,10 @@ impl ToolPort for MockToolPort {
             })
         })
     }
-    fn commit_and_execute<'a>(&'a self, request: ExecuteToolCall) -> BoxFuture<'a, Result<ToolExecutionReport, KernelError>> {
+    fn commit_and_execute<'a>(
+        &'a self,
+        request: ExecuteToolCall,
+    ) -> BoxFuture<'a, Result<ToolExecutionReport, KernelError>> {
         Box::pin(async move {
             let prepared = &request.prepared;
             let permit = &request.permit;
@@ -417,13 +507,27 @@ impl ToolPort for MockToolPort {
                 || permit.tool_binding_digest != prepared.tool_binding_digest
             {
                 self.unauthorized.fetch_add(1, Ordering::SeqCst);
-                return Err(KernelError::new(KernelErrorCode::PermitInvalid, "permit does not match the prepared call"));
+                return Err(KernelError::new(
+                    KernelErrorCode::PermitInvalid,
+                    "permit does not match the prepared call",
+                ));
             }
-            if !self.accepted.lock().unwrap().insert(permit.permit_id.clone()) {
+            if !self
+                .accepted
+                .lock()
+                .unwrap()
+                .insert(permit.permit_id.clone())
+            {
                 self.duplicate_attempts.fetch_add(1, Ordering::SeqCst);
-                return Err(KernelError::new(KernelErrorCode::PermitConsumed, "permit already accepted"));
+                return Err(KernelError::new(
+                    KernelErrorCode::PermitConsumed,
+                    "permit already accepted",
+                ));
             }
-            self.execute_entries.lock().unwrap().push((prepared.call_id.clone(), permit.permit_id.clone()));
+            self.execute_entries
+                .lock()
+                .unwrap()
+                .push((prepared.call_id.clone(), permit.permit_id.clone()));
             let gate = self.gates.lock().unwrap().get(&prepared.call_id).cloned();
             if let Some(gate) = gate {
                 gate.pass().await;
@@ -433,7 +537,10 @@ impl ToolPort for MockToolPort {
                 rendezvous.arrive_and_wait().await;
             }
             if request.cancellation.is_cancelled() {
-                return Err(KernelError::new(KernelErrorCode::Cancelled, "tool cancelled before effect"));
+                return Err(KernelError::new(
+                    KernelErrorCode::Cancelled,
+                    "tool cancelled before effect",
+                ));
             }
             let receipt_id = format!("receipt-{}", prepared.call_id.as_str());
             let outcome = match self.script_for(&prepared.call_id) {
@@ -443,16 +550,25 @@ impl ToolPort for MockToolPort {
                 }
                 ToolScript::Failure(message) => {
                     self.effects.fetch_add(1, Ordering::SeqCst);
-                    ToolOutcome::Failed(ToolFailureData { error_kind: "tool-error".to_string(), message })
+                    ToolOutcome::Failed(ToolFailureData {
+                        error_kind: "tool-error".to_string(),
+                        message,
+                    })
                 }
                 ToolScript::NoReceipt => {
                     self.effects.fetch_add(1, Ordering::SeqCst);
-                    return Err(KernelError::new(KernelErrorCode::ReceiptUnavailable, "effect committed without a receipt"));
+                    return Err(KernelError::new(
+                        KernelErrorCode::ReceiptUnavailable,
+                        "effect committed without a receipt",
+                    ));
                 }
             };
-            let receipt_digest = md("agent_kernel.tool_receipt.v1", &serde_json::json!({
-                "call_id": prepared.call_id, "permit_id": permit.permit_id, "receipt_id": receipt_id, "outcome": outcome,
-            }));
+            let receipt_digest = md(
+                "agent_kernel.tool_receipt.v1",
+                &serde_json::json!({
+                    "call_id": prepared.call_id, "permit_id": permit.permit_id, "receipt_id": receipt_id, "outcome": outcome,
+                }),
+            );
             Ok(ToolExecutionReport {
                 receipt: ToolReceipt {
                     call_id: prepared.call_id.clone(),
@@ -464,8 +580,16 @@ impl ToolPort for MockToolPort {
             })
         })
     }
-    fn query_receipt<'a>(&'a self, query: ToolReceiptQuery) -> BoxFuture<'a, Result<ReceiptQueryResult, KernelError>> {
-        let result = self.receipts.lock().unwrap().get(&query.call_id).cloned()
+    fn query_receipt<'a>(
+        &'a self,
+        query: ToolReceiptQuery,
+    ) -> BoxFuture<'a, Result<ReceiptQueryResult, KernelError>> {
+        let result = self
+            .receipts
+            .lock()
+            .unwrap()
+            .get(&query.call_id)
+            .cloned()
             .unwrap_or(ReceiptQueryResult::Unknown);
         Box::pin(async move { Ok(result) })
     }
@@ -512,16 +636,27 @@ impl MockPolicyService {
         }
     }
     pub fn set_script(&self, call: &str, script: PolicyScript) {
-        self.scripts.lock().unwrap().insert(CallId::new(call), script);
+        self.scripts
+            .lock()
+            .unwrap()
+            .insert(CallId::new(call), script);
     }
     pub fn set_gate(&self, call: &str, gate: Arc<Gate>) {
         self.gates.lock().unwrap().insert(CallId::new(call), gate);
     }
     pub fn deliver_approval(&self, approval: &str, answer: ApprovalAnswer) {
-        self.answers.lock().unwrap().insert(ApprovalId::new(approval), answer);
+        self.answers
+            .lock()
+            .unwrap()
+            .insert(ApprovalId::new(approval), answer);
     }
     fn script_for(&self, call: &CallId) -> PolicyScript {
-        *self.scripts.lock().unwrap().get(call).unwrap_or(&self.default)
+        *self
+            .scripts
+            .lock()
+            .unwrap()
+            .get(call)
+            .unwrap_or(&self.default)
     }
     fn grant_for(&self, request: &PolicyDecisionRequest, grant_id: GrantIdLocal) -> ExecutionGrant {
         ExecutionGrant {
@@ -540,16 +675,32 @@ impl MockPolicyService {
             expires_at: None,
         }
     }
-    async fn mirror(&self, request: &PolicyDecisionRequest, decision: PolicyDecision, op: &str) -> Result<(), KernelError> {
-        let request_digest = md("agent_kernel.grant_mirror_write.v1", &serde_json::json!({
-            "request": request, "decision": decision, "operation_id": op,
-        }));
-        self.writer.apply(GrantMirrorWrite {
-            decision_request: request.clone(),
-            decision,
-            operation_id: OperationId::new(op),
-            request_digest,
-        }).await.map_err(|_| KernelError::new(KernelErrorCode::PolicyUnavailable, "grant mirror unavailable"))?;
+    async fn mirror(
+        &self,
+        request: &PolicyDecisionRequest,
+        decision: PolicyDecision,
+        op: &str,
+    ) -> Result<(), KernelError> {
+        let request_digest = md(
+            "agent_kernel.grant_mirror_write.v1",
+            &serde_json::json!({
+                "request": request, "decision": decision, "operation_id": op,
+            }),
+        );
+        self.writer
+            .apply(GrantMirrorWrite {
+                decision_request: request.clone(),
+                decision,
+                operation_id: OperationId::new(op),
+                request_digest,
+            })
+            .await
+            .map_err(|_| {
+                KernelError::new(
+                    KernelErrorCode::PolicyUnavailable,
+                    "grant mirror unavailable",
+                )
+            })?;
         Ok(())
     }
 }
@@ -557,9 +708,15 @@ impl MockPolicyService {
 struct GrantIdLocal(core_contracts::agent_kernel::GrantId);
 
 impl PolicyService for MockPolicyService {
-    fn decide<'a>(&'a self, request: PolicyDecisionRequest) -> BoxFuture<'a, Result<PolicyDecision, KernelError>> {
+    fn decide<'a>(
+        &'a self,
+        request: PolicyDecisionRequest,
+    ) -> BoxFuture<'a, Result<PolicyDecision, KernelError>> {
         Box::pin(async move {
-            self.decide_calls.lock().unwrap().push(request.call_id.clone());
+            self.decide_calls
+                .lock()
+                .unwrap()
+                .push(request.call_id.clone());
             let gate = self.gates.lock().unwrap().get(&request.call_id).cloned();
             if let Some(gate) = gate {
                 gate.pass().await;
@@ -567,13 +724,31 @@ impl PolicyService for MockPolicyService {
             let call = request.call_id.as_str().to_string();
             match self.script_for(&request.call_id) {
                 PolicyScript::Allow => {
-                    let grant = self.grant_for(&request, GrantIdLocal(core_contracts::agent_kernel::GrantId::new(format!("grant-{call}"))));
-                    self.mirror(&request, PolicyDecision::Allow(grant.clone()), &format!("mirror-{call}")).await?;
+                    let grant = self.grant_for(
+                        &request,
+                        GrantIdLocal(core_contracts::agent_kernel::GrantId::new(format!(
+                            "grant-{call}"
+                        ))),
+                    );
+                    self.mirror(
+                        &request,
+                        PolicyDecision::Allow(grant.clone()),
+                        &format!("mirror-{call}"),
+                    )
+                    .await?;
                     Ok(PolicyDecision::Allow(grant))
                 }
                 PolicyScript::Deny => {
-                    let fact = DenialFact { reason: DenialReason::Rejected, message: "policy denied".to_string() };
-                    self.mirror(&request, PolicyDecision::Deny(fact.clone()), &format!("mirror-deny-{call}")).await?;
+                    let fact = DenialFact {
+                        reason: DenialReason::Rejected,
+                        message: "policy denied".to_string(),
+                    };
+                    self.mirror(
+                        &request,
+                        PolicyDecision::Deny(fact.clone()),
+                        &format!("mirror-deny-{call}"),
+                    )
+                    .await?;
                     Ok(PolicyDecision::Deny(fact))
                 }
                 PolicyScript::NeedApproval => {
@@ -586,24 +761,62 @@ impl PolicyService for MockPolicyService {
                         tool_binding_digest: request.tool_binding_digest.clone(),
                         requested_at: now(),
                     };
-                    self.pending.lock().unwrap().insert(approval.approval_id.clone(), request.clone());
-                    self.mirror(&request, PolicyDecision::NeedApproval(approval.clone()), &format!("mirror-pending-{call}")).await?;
+                    self.pending
+                        .lock()
+                        .unwrap()
+                        .insert(approval.approval_id.clone(), request.clone());
+                    self.mirror(
+                        &request,
+                        PolicyDecision::NeedApproval(approval.clone()),
+                        &format!("mirror-pending-{call}"),
+                    )
+                    .await?;
                     Ok(PolicyDecision::NeedApproval(approval))
                 }
             }
         })
     }
-    fn resolve<'a>(&'a self, request: ResolveApproval) -> BoxFuture<'a, Result<ApprovalResolution, KernelError>> {
+    fn resolve<'a>(
+        &'a self,
+        request: ResolveApproval,
+    ) -> BoxFuture<'a, Result<ApprovalResolution, KernelError>> {
         Box::pin(async move {
-            let answer = self.answers.lock().unwrap().get(&request.approval_id).copied();
-            let Some(answer) = answer else { return Ok(ApprovalResolution::Pending); };
+            let answer = self
+                .answers
+                .lock()
+                .unwrap()
+                .get(&request.approval_id)
+                .copied();
+            let Some(answer) = answer else {
+                return Ok(ApprovalResolution::Pending);
+            };
             match answer {
                 ApprovalAnswer::Approve => {
-                    let decision_request = self.pending.lock().unwrap().get(&request.approval_id).cloned()
-                        .ok_or_else(|| KernelError::new(KernelErrorCode::ApprovalUnavailable, "approval request unknown"))?;
+                    let decision_request = self
+                        .pending
+                        .lock()
+                        .unwrap()
+                        .get(&request.approval_id)
+                        .cloned()
+                        .ok_or_else(|| {
+                            KernelError::new(
+                                KernelErrorCode::ApprovalUnavailable,
+                                "approval request unknown",
+                            )
+                        })?;
                     let call = decision_request.call_id.as_str().to_string();
-                    let grant = self.grant_for(&decision_request, GrantIdLocal(core_contracts::agent_kernel::GrantId::new(format!("grant-{call}"))));
-                    self.mirror(&decision_request, PolicyDecision::Allow(grant.clone()), &format!("mirror-resolve-{}", request.approval_id.as_str())).await?;
+                    let grant = self.grant_for(
+                        &decision_request,
+                        GrantIdLocal(core_contracts::agent_kernel::GrantId::new(format!(
+                            "grant-{call}"
+                        ))),
+                    );
+                    self.mirror(
+                        &decision_request,
+                        PolicyDecision::Allow(grant.clone()),
+                        &format!("mirror-resolve-{}", request.approval_id.as_str()),
+                    )
+                    .await?;
                     Ok(ApprovalResolution::Approved(Box::new(grant)))
                 }
                 ApprovalAnswer::Deny => Ok(ApprovalResolution::Denied),
@@ -617,11 +830,18 @@ impl PolicyService for MockPolicyService {
 
 /// 构造一个最小工具目录摘要。
 pub fn catalog_digest(label: &str) -> Digest {
-    md("agent_kernel.tool_catalog.v1", &serde_json::json!({ "catalog": label }))
+    md(
+        "agent_kernel.tool_catalog.v1",
+        &serde_json::json!({ "catalog": label }),
+    )
 }
 
 /// 构造一个工具调用意图。
-pub fn intent(call: &str, tool: &str, args: serde_json::Value) -> agent_runtime_contracts::agent_kernel::ToolCallIntent {
+pub fn intent(
+    call: &str,
+    tool: &str,
+    args: serde_json::Value,
+) -> agent_runtime_contracts::agent_kernel::ToolCallIntent {
     agent_runtime_contracts::agent_kernel::ToolCallIntent {
         call_id: CallId::new(call),
         tool_name: tool.to_string(),

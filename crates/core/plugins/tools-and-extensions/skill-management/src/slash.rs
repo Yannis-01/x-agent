@@ -61,13 +61,23 @@ impl SlashCommandHandler for SkillInvocation {
                     skill_command_contracts::tool_policy::Scope::NextRun,
                     &definition.summary.fields.policy.disallowed_tools,
                 );
+                // 文件头的 `allowed-tools`，以及 `disallowed-tools` 里带有参数条件的写法：
+                // 登记为接下来那一次运行的权限规则，等运行开始时由技能插件交给权限
+                // 模块，见 `skill_command_contracts::tool_policy`。
+                let policy = &definition.summary.fields.policy;
+                let (allow, deny) = skill_command_contracts::tool_policy::permission_rules(
+                    &policy.allowed_tools,
+                    &policy.disallowed_tools,
+                );
+                skill_command_contracts::tool_policy::queue_permission_rules(
+                    session_id, allow, deny,
+                );
             }
-            // TODO(其他模块)：`definition.summary.fields.policy` 里的 `allowed-tools`、
-            // `model`、`effort`、`context`、`agent` 已经解析，但要让它们生效，
-            // 需要权限、对话运行时和子代理模块提供对应的能力。`disallowed-tools`
-            // 已经生效，见上面。清单见 `codeagent_extension_assets::policy` 的说明。
-            // 等它们提供后，在提交之前应用这些字段：临时放宽或收紧工具规则，覆盖本轮
-            // 的模型，或者在分叉的子代理中运行。
+            // TODO(其他模块)：`definition.summary.fields.policy` 里的 `model`、`effort`、
+            // `context`、`agent` 已经解析，但要让它们生效，需要对话运行时和子代理模块
+            // 提供对应的能力。`allowed-tools` 和 `disallowed-tools` 已经生效，见上面。
+            // 清单见 `codeagent_extension_assets::policy` 的说明。等它们提供后，在提交之前
+            // 应用这些字段：覆盖本轮的模型，或者在分叉的子代理中运行。
             let arguments = split_arguments(raw_args);
             let skill_directory = definition.directory.to_string_lossy().replace('\\', "/");
             let mut variables = vec![(SKILL_DIR_VARIABLE, skill_directory.as_str())];

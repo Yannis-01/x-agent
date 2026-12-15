@@ -165,3 +165,6 @@ impl HttpRegistrar {
         (self.0)(ctx, method, path, router, contract)
     }
 }
+
+mod host_routes;
+pub use host_routes::{HostMethod, HostRoutes};

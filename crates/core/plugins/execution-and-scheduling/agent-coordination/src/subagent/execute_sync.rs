@@ -42,7 +42,7 @@
 //!
 //!    句柄一给出就把这次运行登记进进度上报表（[`SubagentProgress`]），等待终态返回后删除：
 //!    前台没有后台监控台账来收场，本层自己是唯一的删除点。
-//! 4. 用计划里的字段组装 [`AgentOptions`] 并提交一次输入（`source` 固定 `subagent`，
+//! 4. 用计划里的字段组装 [`agent_runtime_contracts::execution_and_scheduling::AgentOptions`] 并提交一次输入（`source` 固定 `subagent`，
 //!    `agent_kind` 按形态取同步/后台/继承型 fork，后台与 fork 的工具策略关闭后台能力，
 //!    见 [`agent_options`]）。
 //! 5. 以受理回执里的 `submission_id` 等待终态。
@@ -255,7 +255,7 @@ impl SubagentExecution for SyncExecution {
             );
             // 轮次预算属于单次 Run：计划里的上限经 `limits` 交给 Runtime 的 Loop 执行，
             // `None` 保持不额外限制。
-            request.limits.max_turns = plan.max_turns;
+            request.limits.max_turns = plan.presenter.max_turns;
             let report = match self.runtime.api.run_agent(request).await {
                 Ok(receipt) => {
                     // 受理之后立刻把提交标识写回台账：此后列表/查询与续命都能对齐运行时里的
@@ -358,11 +358,17 @@ pub(crate) async fn create_child_session(
     plan: &DispatchPlan,
 ) -> Result<SessionId, AgentCoordinationError> {
     let session_id = SessionId::from(plan.agent_id.as_str());
+    // 呈现快照里的权限模式保持定义侧 camelCase；会话参数要的是 snake_case。
+    let session_mode = plan
+        .presenter
+        .permission_mode
+        .as_deref()
+        .map(session_permission_mode);
     let params = CreateSessionParams {
         session_id: Some(session_id.clone()),
         parent_session_id: Some(plan.parent_session_id.clone()),
         agent: Some(plan.definition_name.clone()),
-        permission_mode: permission_mode(plan.permission_mode.as_deref()),
+        permission_mode: permission_mode(session_mode.as_deref()),
         // `None` 表示不覆写：子会话跟随父会话/宿主默认的工作目录。
         cwd: plan.cwd.clone(),
         ..CreateSessionParams::default()
@@ -386,6 +392,18 @@ pub(crate) async fn create_child_session(
 /// `snake_case`（两者有意不同），所以不能复用会话契约里按 camelCase 解析的
 /// `parse_permission_mode`。不认识的名称不猜：返回 `None` 并记一次 WARN，回退会话默认模式，
 /// 具体取哪个由会话/宿主决定——猜一个模式等于悄悄放宽或收紧权限。
+/// 定义侧权限模式名（camelCase）→ 会话参数名（snake_case）。
+///
+/// 不认识的名称原样返回，由 [`permission_mode`] 统一告警并回退会话默认值。
+fn session_permission_mode(name: &str) -> String {
+    match name {
+        "acceptEdits" => "accept_edits".to_owned(),
+        "dontAsk" => "dont_ask".to_owned(),
+        "bypassPermissions" => "bypass_permissions".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
 pub(crate) fn permission_mode(name: Option<&str>) -> Option<PermissionMode> {
     let name = name?;
     let mode = match name {

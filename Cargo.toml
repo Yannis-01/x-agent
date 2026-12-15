@@ -5,6 +5,9 @@ resolver = "3"
 default-members = ["apps/server"]
 exclude = ["packaging/windows-installer"]
 members = [
+    "crates/common/agent-core-embedded",
+    "crates/common/run-store-sqlite",
+    "crates/common/agent-core-kernel",
     "apps/dev",
     "apps/server",
     "clients/agent-client-sdk/rust",
@@ -20,7 +23,7 @@ members = [
     "crates/common/runtime-activity",
     "crates/common/runtime-health",
     "crates/compatibility/external-wire",
-    "crates/compatibility/sidecar-manager",
+    "crates/compatibility/plugin-host-manager",
     "crates/core/contracts/cmdline-contracts",
     "crates/core/contracts/updates-and-operations-contracts",
     "crates/core/contracts/tool-deferred-discovery-contracts",
@@ -134,12 +137,14 @@ members = [
 # each resolves to, so --locked is reproducible on every machine with read
 # access to those repositories.
 [workspace.dependencies]
+agent-core-spec = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 hook-management-contracts = { path = "crates/core/contracts/hook-management-contracts" }
 # Agent core and common capability contracts live in their own repository and follow its default branch.
 core-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 core-domain-events = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 
 core-wire = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
+boundary-wire = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 core-proto = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 context-management-external-contracts = { package = "context-management-contracts", git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 context-management-contracts = { path = "crates/core/contracts/context-management-contracts" }
@@ -153,6 +158,7 @@ identity-and-credentials-contracts = { git = "ssh://git@gitcode.com/rit-cac/Code
 authorization-and-approval-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 background-jobs-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 task-jobs-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
+session-controller-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 observability-service-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 storage-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 fs-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }

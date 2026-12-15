@@ -203,14 +203,22 @@ impl LoopEngine {
         if ctx.blocked() {
             return;
         }
-        if !self.run_prompt_waterfall(ctx).await {
-            return;
+        // A handed-off Ask is already past the loop and turn pre-hooks.
+        let pending = self.has_saved_approval(ctx);
+        if !pending {
+            if !self.run_prompt_waterfall(ctx).await {
+                return;
+            }
+            self.lifecycle_waterfall(ctx, LoopLifecycleStage::BeforeLoopStart)
+                .await;
+            self.take_stop_signal(ctx);
         }
-        self.lifecycle_waterfall(ctx, LoopLifecycleStage::BeforeLoopStart)
-            .await;
-        self.take_stop_signal(ctx);
         self.emit_stage(ctx, LoopStage::LoopStart);
         self.append_user_input(ctx).await;
+        if pending != ctx.internal.resumed_call.is_some() {
+            self.invalidate_approval(ctx);
+            return;
+        }
         loop {
             if !handle.try_open_turn(ctx) {
                 break;
@@ -240,17 +248,15 @@ impl LoopEngine {
     /// 询问扩展是否继续；扩展要求继续时安排下一轮，否则按本轮是否出错结束运行。
     ///
     /// 本轮出错且用量未知时不询问扩展：用量未知时无法保证继续不超出预算。
-    /// 结算后向续推扩展询问是否继续；以失败结束的运行由轮次调度统一登记失败。
-    ///
-    /// 用量未知（流被中止、没有 usage）不再短路为失败：此时错误已经明确，重试与否属于
-    /// 业务扩展的策略（复读检测自己限次），引擎只负责执行决定并在拒绝时以失败收尾。
+    /// 用量已确认时由扩展决定是否重试；失败由轮次调度统一登记。
     pub(super) async fn settle_turn_by_continuation(
         &self,
         ctx: &mut LoopContext,
         fails: bool,
     ) -> TurnDecision {
-        // 用量未知不构成"直接失败"的理由：错误已经明确时，是否重试由续推扩展按业务策略判定。
-        // 扩展拒绝继续时仍按失败结束，本轮的明确错误保留在轮次与运行记录里。
+        if fails && ctx.progress.usage.unknown_requests > 0 {
+            return TurnDecision::Stop(LoopOutcome::Failed);
+        }
         let decision = self.ask_for_continuation(ctx).await;
         if !decision.is_continue {
             return if fails {
@@ -367,7 +373,7 @@ impl LoopEngine {
     /// 读取 waterfall 监听器写入的停止信号，登记为扩展要求的停止，然后清空信号。
     pub(super) fn take_stop_signal(&self, ctx: &mut LoopContext) {
         if let Some(signal) = ctx.payload.stop_signal.take() {
-            ctx.stop(StopReason::Requested(signal.source));
+            ctx.stop(signal.stop_reason);
         }
     }
 
@@ -375,6 +381,22 @@ impl LoopEngine {
     ///
     /// 结算结束后取走监听器为下一轮请求的轮间通知：它只在还有下一轮时写入。
     async fn run_turn(&self, ctx: &mut LoopContext) {
+        if let Some(call) = ctx.internal.resumed_call.take() {
+            ctx.turn_mut().tools.calls.push(call);
+            self.resume_tool_execution(ctx).await;
+        } else {
+            self.run_fresh_turn(ctx).await;
+        }
+        if ctx.internal.handed_off {
+            ctx.archive_turn();
+            return;
+        }
+        self.turn_end(ctx).await;
+        self.finalize(ctx).await;
+        ctx.pending_notice = ctx.payload.extras.remove(LOOP_NOTICE_EXTRAS_KEY);
+    }
+
+    async fn run_fresh_turn(&self, ctx: &mut LoopContext) {
         self.turn_start(ctx).await;
         self.run_context_assembly(ctx).await;
         self.run_llm_request(ctx).await;
@@ -389,10 +411,6 @@ impl LoopEngine {
         } else {
             self.run_tool_execution(ctx).await;
         }
-        self.turn_end(ctx).await;
-        self.finalize(ctx).await;
-        // 取走监听器为下一轮请求的轮间通知；它只在还有下一轮时写入。
-        ctx.pending_notice = ctx.payload.extras.remove(LOOP_NOTICE_EXTRAS_KEY);
     }
 
     async fn turn_start(&self, ctx: &mut LoopContext) {

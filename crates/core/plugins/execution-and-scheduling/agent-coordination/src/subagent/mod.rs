@@ -63,14 +63,17 @@ use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::ports::{CancelOrigin, TaskId, TaskRuntimePort};
 use agent_coordination_contracts::subagent::{
     BoxFuture, CallerContext, DispatchInput, DispatchResult, RecoveryCandidate,
-    RecoveryPipelineResult, ResumeResult, Subagent, SubagentForm, SubagentResult, SubagentStatus,
-    SubagentTask, TerminateResult,
+    RecoveryPipelineResult, ResumeResult, Subagent, SubagentForm, SubagentMessageResult,
+    SubagentResult, SubagentStatus, SubagentTask, TerminateResult,
 };
+use agent_runtime_contracts::execution_and_scheduling::{Prompt, RunAgentRequest};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use core_contracts::{AgentId, SessionId};
 use permission_contracts::QuerySessionPermissionMode;
 
 use self::definition::SubagentDefinition;
+use self::run_options::agent_options;
+use self::types::DispatchPlan;
 
 pub mod background_ledger;
 pub mod cancel;
@@ -109,6 +112,26 @@ pub use workspace::SessionWorktreeWorkspace;
 /// 终止时写进台账的固定摘要：说明是谁结束了这次运行。
 const TERMINATED_BY_CALLER: &str = "terminated by caller";
 
+/// 投递给尚未开始执行的子代理时的固定说明。
+///
+/// `Pending` 的记录还没提交过运行，输入没有可以排队的 Run；投递会与派发竞争同一份输入，
+/// 因此固定拒绝，让调用方等这一轮开始后再发。
+const NOT_STARTED_DETAIL: &str = "the subagent has not started yet";
+
+/// 向运行中的子代理投递输入的一次提交：作为插队输入排在当前 Run 的下一轮。
+///
+/// 插队语义显式给值，不依赖运行时缺省；子代理标识与会话标识同值是派发层的约定。
+fn run_request(agent_id: &AgentId, message: &str, plan: &DispatchPlan) -> RunAgentRequest {
+    let mut request = RunAgentRequest::new(
+        SessionId::from(agent_id.as_str()),
+        Prompt::text(message.to_owned()),
+        agent_options(plan),
+    );
+    // 运行中的子代理已经有一条在飞的 Run：这条输入必须排队到下一轮，而不是另开一条。
+    request.steer = Some(true);
+    request
+}
+
 /// 一次派发结果实际落在哪个子代理标识上。
 ///
 /// 同步与后台形态取计划里铸造的标识；继承型与静默 fork 在分叉之后把记录与结果一起迁到子会话
@@ -127,19 +150,14 @@ fn result_agent_id(result: &DispatchResult) -> &AgentId {
 /// 不认识的名称不猜：返回 `None`，让子会话保持既有默认模式回退。
 fn permission_mode_name(mode: String) -> Option<String> {
     match mode.as_str() {
-        "default" => Some("default".to_owned()),
-        "plan" => Some("plan".to_owned()),
-        "acceptEdits" => Some("accept_edits".to_owned()),
-        "dontAsk" => Some("dont_ask".to_owned()),
-        "bypassPermissions" => Some("bypass_permissions".to_owned()),
-        "auto" => Some("auto".to_owned()),
+        "default" | "plan" | "acceptEdits" | "dontAsk" | "bypassPermissions" | "auto" => Some(mode),
         _ => None,
     }
 }
 
 /// 协调器的上游依赖，全部按 trait 注入，便于测试替换。
 ///
-/// 每个字段只出现一次，且都是对象安全的端口（[`Subagent`] 的八个方法都返回 [`BoxFuture`]）：
+/// 每个字段只出现一次，且都是对象安全的端口（[`Subagent`] 的九个方法都返回 [`BoxFuture`]）：
 /// 协调器因此不依赖任何具体实现，装配方可以在测试里把任意一层换成替身。
 pub struct SubagentPorts {
     /// 定义层：把请求里的 `agent_type` 解析成派发可用的定义。
@@ -357,6 +375,7 @@ impl Subagent for SubagentCoordinator {
             //     旋钮，覆盖模型时保留定义里的取值——调用方换的是模型，没有要求换思考配置。
             if let Some(model) = input.model.as_deref() {
                 let effort = resolved
+                    .presenter
                     .model
                     .as_ref()
                     .and_then(|resolved| resolved.reasoning_effort.clone());
@@ -365,17 +384,17 @@ impl Subagent for SubagentCoordinator {
                 if let (Some(effort), Some(model)) = (effort, resolved_model.as_mut()) {
                     model.reasoning_effort.get_or_insert(effort);
                 }
-                resolved.model = resolved_model;
+                resolved.presenter.model = resolved_model;
             }
             // 权限继承只发生在定义未声明模式的分支：调用方显式值已在工具输入层被拒绝，
             // 定义声明的模式也不能被父会话悄悄放宽或收紧。
-            if input.permission_mode.is_none() && resolved.permission_mode.is_none() {
+            if input.permission_mode.is_none() && resolved.presenter.permission_mode.is_none() {
                 if let Some(query) = self.ports.parent_permission_mode.as_ref() {
                     let parent_mode = query
                         .get_session_permission_mode(caller.session_id.to_string())
                         .await
                         .ok();
-                    resolved.permission_mode = parent_mode.and_then(permission_mode_name);
+                    resolved.presenter.permission_mode = parent_mode.and_then(permission_mode_name);
                 }
             }
             // 2. 形态判定 + 门控：被拒绝的请求不产生计划、不占槽位，也不创建会话。
@@ -580,6 +599,70 @@ impl Subagent for SubagentCoordinator {
         self.ports
             .recovery
             .resume_stopped(parent_session, agent_id, message)
+    }
+
+    /// 见 [`Subagent::send_message`]：按记录现状路由，运行中排队、已收场开新一轮。
+    ///
+    /// 运行中的记录**不**走恢复层：那边的前置条件是“已经收场”，而且它会把台账重新打开。这里
+    /// 只需要把输入交给运行时——插队队列由运行时负责在下一轮注入，台账保持 `Running`。
+    ///
+    /// 已收场的记录复用续命链路：它负责把台账推回 `Running`、打开既有子会话并按冻结的
+    /// `AgentOptions` 提交新一轮，失败也会把记录结算回终态。
+    fn send_message<'a>(
+        &'a self,
+        parent_session: &'a SessionId,
+        agent_id: &'a AgentId,
+        message: &'a str,
+    ) -> BoxFuture<'a, Result<SubagentMessageResult, AgentCoordinationError>> {
+        Box::pin(async move {
+            let record = match self.ports.results.record(parent_session, agent_id).await {
+                Ok(record) => record,
+                // 内存与磁盘都没有这条记录：从未登记，或已被每会话 20 条上限淘汰。
+                Err(AgentCoordinationError::AgentNotFound { .. }) => {
+                    return Err(AgentCoordinationError::SessionRecordMissing {
+                        agent_id: agent_id.to_string(),
+                    });
+                }
+                Err(error) => return Err(error),
+            };
+            match record.status {
+                // 当前 Run 还没结束：插队到下一轮，不新建任务、也不改台账状态。
+                SubagentStatus::Running => {
+                    let receipt = self
+                        .ports
+                        .runtime
+                        .api
+                        .run_agent(run_request(agent_id, message, &record.plan))
+                        .await
+                        .map_err(crate::error::agent_error)?;
+                    Ok(SubagentMessageResult {
+                        agent_id: agent_id.clone(),
+                        status: SubagentStatus::Running,
+                        queued: true,
+                        submission_id: receipt.submission_id.as_str().to_owned(),
+                    })
+                }
+                // 还没开始执行：输入没有可以排队的 Run，固定拒绝。
+                SubagentStatus::Pending => Err(AgentCoordinationError::Internal {
+                    detail: NOT_STARTED_DETAIL.to_owned(),
+                }),
+                // 已收场：开新一轮，实例还在就复用、被回收时由运行时按同一份选项重建。
+                // 投递只看“受理”，不等待这一轮的终态——主代理的回合不该被成员运行阻塞。
+                _ => {
+                    let delivered = self
+                        .ports
+                        .recovery
+                        .deliver(parent_session, agent_id, message)
+                        .await?;
+                    Ok(SubagentMessageResult {
+                        agent_id: delivered.agent_id,
+                        status: delivered.status,
+                        queued: false,
+                        submission_id: delivered.submission_id,
+                    })
+                }
+            }
+        })
     }
 
     /// 见 [`Subagent::query_recovery_candidates`]：候选扫描是恢复层的职责。

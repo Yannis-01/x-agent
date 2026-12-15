@@ -1,4 +1,5 @@
 //! 套件装配下“先读后写”是硬约束：覆盖已有文件和修改文件之前，同一会话必须读过它。
+//! 观察记录按“会话 + 工作区”归属，所以这里的调用都绑定工作区，与产品请求一致。
 #[path = "support/fixture.rs"]
 mod fixture;
 use codeagent_plugin_tool_fs::*;
@@ -33,10 +34,11 @@ fn text(f: &Fixture) -> std::path::PathBuf {
 
 async fn read(f: &Fixture, path: &std::path::Path) -> bool {
     let invocation = f
-        .invoke(call(
-            READ_TOOL_NAME,
-            json!({"file_path": path.to_string_lossy()}),
-        ))
+        .invoke_in(
+            "session",
+            &f.main,
+            call(READ_TOOL_NAME, json!({"file_path": path.to_string_lossy()})),
+        )
         .await;
     let out = result(&invocation);
     !out.is_error
@@ -44,24 +46,36 @@ async fn read(f: &Fixture, path: &std::path::Path) -> bool {
 
 async fn overwrite(f: &Fixture, path: &std::path::Path) -> ToolResult {
     let invocation = f
-        .invoke(call(
+        .invoke_in(
+            "session",
+            &f.main,
+            call(
             WRITE_TOOL_NAME,
             json!({"file_path": path.to_string_lossy(), "content": "replaced", "overwrite": true}),
-        ))
+            ),
+        )
         .await;
     result(&invocation).clone()
 }
 
 async fn edit(f: &Fixture, path: &std::path::Path) -> ToolResult {
+    edit_with(f, path, "original", "edited").await
+}
+
+async fn edit_with(f: &Fixture, path: &std::path::Path, old: &str, new: &str) -> ToolResult {
     let invocation = f
-        .invoke(call(
-            EDIT_TOOL_NAME,
-            json!({
-                "file_path": path.to_string_lossy(),
-                "old_string": "original",
-                "new_string": "edited"
-            }),
-        ))
+        .invoke_in(
+            "session",
+            &f.main,
+            call(
+                EDIT_TOOL_NAME,
+                json!({
+                    "file_path": path.to_string_lossy(),
+                    "old_string": old,
+                    "new_string": new
+                }),
+            ),
+        )
         .await;
     result(&invocation).clone()
 }
@@ -104,15 +118,17 @@ async fn a_prior_read_unlocks_overwrite_and_edit() {
     let _owner = mount_suite(&f).await;
     f.fs.insert(text(&f), "original");
     assert!(read(&f, &text(&f)).await);
+
+    // 一次读取满足同一会话的多次连续修改：每次工具写入都会推进期望版本。
+    let out = edit_with(&f, &text(&f), "original", "first").await;
+    assert!(!out.is_error, "{}", out.content);
+    let out = edit_with(&f, &text(&f), "first", "second").await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(f.fs.text(&text(&f)), "second");
+
     let out = overwrite(&f, &text(&f)).await;
     assert!(!out.is_error, "{}", out.content);
     assert_eq!(f.fs.text(&text(&f)), "replaced");
-
-    // 一次读取满足后续多次修改：Write 改变了版本，Edit 仍然可以继续。
-    f.fs.insert(text(&f), "original");
-    let out = edit(&f, &text(&f)).await;
-    assert!(!out.is_error, "{}", out.content);
-    assert_eq!(f.fs.text(&text(&f)), "edited");
     f.close().await;
 }
 
@@ -121,10 +137,14 @@ async fn creating_a_new_file_needs_no_prior_read() {
     let f = Fixture::new().await;
     let _owner = mount_suite(&f).await;
     let invocation = f
-        .invoke(call(
-            WRITE_TOOL_NAME,
-            json!({"file_path": text(&f).to_string_lossy(), "content": "created"}),
-        ))
+        .invoke_in(
+            "session",
+            &f.main,
+            call(
+                WRITE_TOOL_NAME,
+                json!({"file_path": text(&f).to_string_lossy(), "content": "created"}),
+            ),
+        )
         .await;
     let out = result(&invocation);
     assert!(!out.is_error, "{}", out.content);
@@ -138,14 +158,37 @@ async fn a_partial_read_also_unlocks_editing() {
     let _owner = mount_suite(&f).await;
     f.fs.insert(text(&f), "original\nsecond\n");
     let invocation = f
-        .invoke(call(
-            READ_TOOL_NAME,
-            json!({"file_path": text(&f).to_string_lossy(), "limit": 1}),
-        ))
+        .invoke_in(
+            "session",
+            &f.main,
+            call(
+                READ_TOOL_NAME,
+                json!({"file_path": text(&f).to_string_lossy(), "limit": 1}),
+            ),
+        )
         .await;
     let out = result(&invocation);
     assert!(!out.is_error, "{}", out.content);
     let out = edit(&f, &text(&f)).await;
     assert!(!out.is_error, "{}", out.content);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_call_without_a_workspace_is_not_blocked() {
+    let f = Fixture::new().await;
+    let _owner = mount_suite(&f).await;
+    f.fs.insert(text(&f), "original");
+    // 观察记录按“会话 + 工作区”归属。不带工作区的调用留不下记录，也无从解锁，
+    // 因此对它不做“必须先读”的限制，与版本校验的适用范围保持一致。
+    let invocation = f
+        .invoke(call(
+            WRITE_TOOL_NAME,
+            json!({"file_path": text(&f).to_string_lossy(), "content": "replaced", "overwrite": true}),
+        ))
+        .await;
+    let out = result(&invocation);
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(f.fs.text(&text(&f)), "replaced");
     f.close().await;
 }

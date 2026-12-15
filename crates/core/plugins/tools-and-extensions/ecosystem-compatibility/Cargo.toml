@@ -10,7 +10,8 @@ plugin_id = "ecosystem_compatibility"
 logical_plugins = ["ecosystem_compatibility"]
 
 [dependencies]
-codeagent-compatibility-sidecar-manager = { path = "../../../../compatibility/sidecar-manager" }
+core-runtime-services = { path = "../../../contracts/core-runtime-services" }
+codeagent-compatibility-plugin-host-manager = { path = "../../../../compatibility/plugin-host-manager" }
 codeagent-plugin-tool-runtime = { path = "../tool-runtime" }
 agent-runtime-contracts = { workspace = true }
 context-management-contracts = { workspace = true }
@@ -22,6 +23,7 @@ core-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
 cordis-plugin-sdk = { workspace = true }
 serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync"] }
 tracing = "0.1"
 
 [dev-dependencies]

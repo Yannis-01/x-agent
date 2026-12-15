@@ -57,7 +57,7 @@ struct Harness {
 fn harness() -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let backend = InMemoryBackend::new();
-    let transcript = transcript_service(&backend);
+    let (transcript, pending) = transcript_service_with_pending(&backend);
     let (meta_service, meta) = meta_service();
     let sink = RecordingEventSink {
         events: Arc::default(),
@@ -68,6 +68,7 @@ fn harness() -> Harness {
         meta_service,
         Arc::new(sink.clone()),
         test_config(dir.path()),
+        pending,
     )
     .with_clock(counting_clock())
     .with_random(counting_random());
@@ -234,7 +235,7 @@ fn init_on_disk(
 }
 
 #[tokio::test]
-async fn create_session_registers_synchronously_and_writes_the_init_entry() {
+async fn create_session_registers_synchronously_without_writing_the_transcript() {
     let h = harness();
     let handle = create(&h, None).await;
     assert_eq!(
@@ -247,6 +248,17 @@ async fn create_session_registers_synchronously_and_writes_the_init_entry() {
     );
     assert!(handle.context.workspace.id.is_none());
     assert!(handle.generation > 0);
+    // 创建只登记待落盘的 init：不调用 `create_transcripts`，磁盘上没有条目。
+    assert!(h.backend.created().is_empty());
+    assert!(h.backend.entries(&handle.context.session_id).is_empty());
+    assert!(matches!(
+        h.sink.events.lock().unwrap().as_slice(),
+        [RecordedEvent::Created(p)] if p.session_id == handle.context.session_id
+    ));
+    assert_eq!(h.session.active_session_count(), 1);
+
+    // 第一条消息触发落盘：先写 init 再写消息。
+    append(&h, &handle.context.session_id, "a").await;
     assert_eq!(
         h.backend.created(),
         std::slice::from_ref(&handle.context.session_id)
@@ -261,14 +273,13 @@ async fn create_session_registers_synchronously_and_writes_the_init_entry() {
         "init entries carry no message envelope: {init}"
     );
     assert_eq!(
+        h.backend.entries(&handle.context.session_id)[1]["type"],
+        "user"
+    );
+    assert_eq!(
         h.session.get_cwd(&handle.context.session_id).unwrap(),
         handle.context.workspace.cwd.as_deref().unwrap()
     );
-    assert!(matches!(
-        h.sink.events.lock().unwrap().as_slice(),
-        [RecordedEvent::Created(p)] if p.session_id == handle.context.session_id
-    ));
-    assert_eq!(h.session.active_session_count(), 1);
 }
 
 #[tokio::test]
@@ -318,10 +329,6 @@ async fn create_session_uses_supplied_identity_cwd_and_parent() {
             .join(sanitize_path(&plain_canonical(&work)))
             .join("abc")
     );
-    assert_eq!(
-        h.backend.entries(&"abc".into())[0]["permissionMode"],
-        "plan"
-    );
     assert!(
         matches!(
             h.sink.events.lock().unwrap().as_slice(),
@@ -330,6 +337,12 @@ async fn create_session_uses_supplied_identity_cwd_and_parent() {
                     == Some("plan")
         ),
         "typed permission mode is also published to session/created listeners"
+    );
+    // init 随第一条消息落盘。
+    append(&h, &"abc".into(), "a").await;
+    assert_eq!(
+        h.backend.entries(&"abc".into())[0]["permissionMode"],
+        "plan"
     );
     assert_eq!(h.backend.entries(&"abc".into())[0]["parentSessionId"], "p");
     assert_eq!(h.backend.entries(&"abc".into())[0]["parentType"], "parent");
@@ -382,7 +395,9 @@ async fn session_data_dir_is_the_session_directory_under_the_current_project() {
 #[tokio::test]
 async fn create_session_disposes_the_previous_session_first() {
     let h = harness();
-    create(&h, Some("old")).await;
+    let previous = create(&h, Some("old")).await;
+    // 关闭链的 flush 只对已落盘的会话发生：先写一条消息把旧会话落盘。
+    append(&h, &previous.context.session_id, "a").await;
     h.session
         .create_session(CreateSessionParams {
             session_id: Some("new".into()),
@@ -457,19 +472,35 @@ async fn create_session_rejects_bad_input_without_registering() {
 }
 
 #[tokio::test]
-async fn create_session_does_not_register_when_transcript_init_fails() {
+async fn create_session_defers_transcript_failures_to_the_first_write() {
     let h = harness();
     h.backend.fail_create(true);
-    let result = h
+    let handle = h
         .session
         .create_session(CreateSessionParams {
             session_id: Some("broken".into()),
             ..Default::default()
         })
+        .await
+        .expect("creating a session no longer touches the transcript");
+    // 创建不碰转录：后端故障不影响登记，也不会提前调用 `create_transcripts`。
+    assert_eq!(h.session.active_session_count(), 1);
+    assert!(h.backend.created().is_empty());
+    let failed = h
+        .session
+        .append_message(&handle.context.session_id, user_message("a", "a"), None)
         .await;
-    assert!(matches!(result, Err(SessionError::Transcript(_))));
-    assert_eq!(h.session.active_session_count(), 0);
-    assert!(h.sink.events.lock().unwrap().is_empty());
+    assert!(matches!(
+        failed,
+        Err(AppendMessageError::Write(MessageWriteError::Transcript(_)))
+    ));
+    // 物化失败保留登记：后端恢复后同一次会话可以继续落盘，init 仍在最前。
+    h.backend.fail_create(false);
+    append(&h, &handle.context.session_id, "a").await;
+    assert_eq!(
+        h.backend.entries(&handle.context.session_id)[0]["subtype"],
+        "init"
+    );
 }
 
 #[tokio::test]
@@ -720,7 +751,8 @@ async fn create_session_writes_the_workspace_id_into_the_init_entry() {
         })
         .await
         .unwrap();
-    // init 是独立条目：工作区 ID 平铺在条目顶层。
+    // init 随第一条消息落盘，是独立条目：工作区 ID 平铺在条目顶层。
+    append(&h, &"ws".into(), "a").await;
     assert_eq!(h.backend.entries(&"ws".into())[0]["workspaceId"], "team-a");
     assert_eq!(
         h.session.get_workspace_id(&"ws".into()).unwrap(),
@@ -1794,6 +1826,10 @@ async fn close_in_flight(
     tokio::task::JoinHandle<Result<CloseReport, SessionError>>,
     Arc<tokio::sync::Notify>,
 ) {
+    // 关闭链的 flush 只对已落盘的会话发生：会话还没有转录时先写一条消息把它落盘。
+    if h.backend.entries(sid).is_empty() {
+        append(h, sid, "a").await;
+    }
     let release = Arc::new(tokio::sync::Notify::new());
     h.backend.hold_flush(release.clone());
     let closing = tokio::spawn({
@@ -1858,11 +1894,17 @@ async fn close_session_disposes_and_emits_closed() {
     assert!(report.disposed);
     assert_eq!(report.hooks_elapsed, None);
     assert!(report.mcp_disconnect_failures.is_empty() && report.skipped_resources.is_empty());
-    assert_eq!(h.backend.flushed(), std::slice::from_ref(&sid));
+    // 空会话没有可 flush 的内容：关闭不把它的转录建出来。
+    assert!(h.backend.flushed().is_empty());
     assert!(
         matches!(h.sink.events.lock().unwrap().as_slice(), [_, RecordedEvent::Closed(p)] if p.session_id == sid)
     );
     assert_eq!(h.session.active_session_count(), 0);
+    // 空会话关闭后不复存在：磁盘上没有转录，重新打开就是 NotFound。
+    assert!(matches!(
+        h.session.open_session(&sid, None, None).await,
+        Err(SessionError::NotFound)
+    ));
     assert!(matches!(
         h.session.get_cwd(&sid),
         Err(SessionError::NotFound)
@@ -1878,6 +1920,33 @@ async fn close_session_reports_unknown_sessions() {
     ));
     assert!(h.sink.events.lock().unwrap().is_empty());
     assert!(h.backend.flushed().is_empty());
+}
+
+/// 从未落盘的会话可以直接删除：没有转录可删，也不留下待落盘登记。
+#[tokio::test]
+async fn deleting_an_unmaterialized_session_succeeds_without_a_transcript() {
+    let h = harness();
+    let sid = create(&h, Some("s")).await.context.session_id;
+    h.session.delete_session(&sid).await.unwrap();
+    assert_eq!(h.session.active_session_count(), 0);
+    assert!(h.backend.entries(&sid).is_empty());
+    assert!(h.backend.created().is_empty());
+    assert!(matches!(
+        h.session.get_session(&sid).await,
+        Err(SessionError::NotFound)
+    ));
+    // 同一个 ID 可以重新创建，且仍然是「先登记、第一次写入才落盘」。
+    let handle = h
+        .session
+        .create_session(CreateSessionParams {
+            session_id: Some(sid.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(handle.context.session_id, sid);
+    append(&h, &sid, "a").await;
+    assert_eq!(h.backend.entries(&sid)[0]["subtype"], "init");
 }
 
 #[tokio::test]
@@ -1952,7 +2021,7 @@ async fn open_session_during_dispose_reports_not_found() {
     ));
     assert!(matches!(
         h.sink.events.lock().unwrap().as_slice(),
-        [RecordedEvent::Created(_)]
+        [RecordedEvent::Created(_), RecordedEvent::MessageCreated(_)]
     ));
     release.notify_one();
     assert!(closing.await.unwrap().unwrap().disposed);
@@ -2063,6 +2132,9 @@ async fn closing_twice_does_not_redeliver_child_closes() {
     let h = harness();
     let parent = create(&h, Some("parent")).await.context.session_id;
     let child = create_child(&h, "child", &parent).await;
+    // 关闭链的 flush 只对已落盘的会话发生：两个会话各写一条消息。
+    append(&h, &parent, "p").await;
+    append(&h, &child, "c").await;
 
     assert!(
         h.session
@@ -2786,6 +2858,53 @@ async fn list_sessions_reports_a_failed_transcript_scan() {
         h.session.list_sessions(ListSessionsParams::default()).await,
         Err(SessionError::Transcript(_))
     ));
+}
+
+/// 没有标题的会话（既没有自定义/AI 标题，也没有首条 prompt）不列出：只有 init 条目的空会话、
+/// 以及任何用户消息都没有的会话都属于这一类；有一条用户消息或者一个标题就照常列出。
+#[tokio::test]
+async fn list_sessions_hides_sessions_without_a_title() {
+    let h = harness();
+    // 外来会话：磁盘上只有 init 条目，没有任何消息。
+    let bare = seed_session(&h, "bare", "/p", 100, &[]);
+    // 只有自定义标题的空会话：标题本身就是有效信息，照常列出。
+    let titled = seed_session(&h, "titled", "/p", 200, &[]);
+    h.meta.insert(&titled, "custom_title", json!("Named"));
+    // 有一条用户消息：标题回退到首条 prompt。
+    seed_session(&h, "chatted", "/p", 300, &[("msg-1", "hello")]);
+    // 新建但一条消息都没发的会话不落盘，自然也不在列表里。
+    let pending = create(&h, Some("pending")).await.context.session_id;
+
+    assert_eq!(
+        listed(&h, ListSessionsParams::default()).await,
+        ["chatted", "titled"]
+    );
+    // 空会话不占分页名额：一页一条时先看到最新的、再看到下一条，夹在中间的它不被数进去。
+    let first = h
+        .session
+        .list_sessions(ListSessionsParams {
+            limit: Some(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed_ids(&first), ["chatted"]);
+    let second = h
+        .session
+        .list_sessions(ListSessionsParams {
+            limit: Some(1),
+            offset: Some(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed_ids(&second), ["titled"]);
+    // 按 ID 查询不受影响。
+    assert_eq!(
+        h.session.get_session(&bare).await.unwrap().title.as_deref(),
+        Some("(session)")
+    );
+    assert!(h.session.get_session(&pending).await.is_ok());
 }
 
 #[tokio::test]
@@ -3867,13 +3986,15 @@ async fn operations_over_only_non_persistent_messages_are_not_persisted() {
     // 内存视图已清空，但没有任何持久化内容需要落盘。
     let view = h.session.get_session_messages(&sid, None).unwrap();
     assert!(ids_of(&view).is_empty());
-    let disk = h.backend.entries(&sid);
-    assert_eq!(disk.len(), 1); // 只有 init
-    // 重开后视图自然是空的。
+    // 一条持久化条目都没有：会话仍停在「待落盘」，磁盘上没有转录文件。
+    assert!(h.backend.entries(&sid).is_empty());
+    assert!(h.backend.created().is_empty());
+    // 空会话关闭后不复存在（磁盘上没有可恢复的内容）。
     h.session.close_session(&sid, None).await.unwrap();
-    h.session.open_session(&sid, None, None).await.unwrap();
-    let view = h.session.get_session_messages(&sid, None).unwrap();
-    assert!(ids_of(&view).is_empty());
+    assert!(matches!(
+        h.session.open_session(&sid, None, None).await,
+        Err(SessionError::NotFound)
+    ));
 }
 
 #[tokio::test]
@@ -4171,12 +4292,13 @@ async fn open_session_without_the_parent_assertion_still_locates_the_child() {
 
 /// 用同一份内存转录后端重建一个 `Session`：`open_session` 会重放转录条目。
 fn reopen(h: &Harness) -> Session {
-    let transcript = transcript_service(&h.backend);
+    let (transcript, pending) = transcript_service_with_pending(&h.backend);
     Session::new(
         transcript,
         meta_service().0,
         Arc::new(h.sink.clone()),
         test_config(h._dir.path()),
+        pending,
     )
     .with_clock(counting_clock())
     .with_random(counting_random())

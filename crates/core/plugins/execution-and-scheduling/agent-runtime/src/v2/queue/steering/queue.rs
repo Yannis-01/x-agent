@@ -35,6 +35,10 @@ impl SteerQueue {
         self.queue.pop_front()
     }
 
+    pub(in crate::v2) fn take_prefix(&mut self, count: usize) -> Vec<AcceptedInput> {
+        self.queue.drain(..count).collect()
+    }
+
     /// 一次性取出全部插队输入，返回顺序为受理顺序。
     pub(in crate::v2) fn take_all(&mut self) -> Vec<AcceptedInput> {
         self.queue.drain(..).collect()

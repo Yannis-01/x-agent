@@ -180,7 +180,12 @@ fn reply_stream<const N: usize>(data: [&str; N]) -> AdapterChunkStream {
         logical_model_name: None,
     };
 
-    decode_stream(frames, header, CancellationToken::new(), UsageMode::Strict)
+    decode_stream(
+        wire_frames(frames),
+        header,
+        CancellationToken::new(),
+        UsageMode::Strict,
+    )
 }
 
 #[tokio::test]

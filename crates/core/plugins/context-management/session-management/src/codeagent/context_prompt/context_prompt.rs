@@ -156,12 +156,15 @@ impl ContextPrompt {
         ]
     }
 
-    /// 环境信息段 `env_info_simple`：工作目录与当天日期，两个值都取自组装选项与本地时钟。
+    /// 环境信息段 `env_info_simple`：只有工作目录。
+    ///
+    /// 日期不写进提示词：系统提示词是会话级稳定前缀，跨日后不会重算；当天日期只经
+    /// context-attachments 的 `date_change` 附件进入模型请求（首日一条、跨日一条变化通知），
+    /// 这样"今天是几号"只有一个来源，且与会话日志一致。
     fn env_info_simple(opts: &PromptOpts) -> String {
         format!(
-            "Working directory: {}\nToday's date: {}",
-            opts.cwd.as_deref().unwrap_or("unknown"),
-            chrono::Local::now().date_naive()
+            "Working directory: {}",
+            opts.cwd.as_deref().unwrap_or("unknown")
         )
     }
 
@@ -285,12 +288,14 @@ impl ContextPrompt {
         new_segments
     }
 
-    /// 极简模式的提示词：只有产品名、工作目录与日期，恒为单段。
-    pub fn simple_prompt(cwd: Option<&str>, today: chrono::NaiveDate) -> Vec<String> {
+    /// 极简模式的提示词：只有产品名与工作目录，恒为单段。
+    ///
+    /// 日期与完整模式一致，只经 `date_change` 附件进入模型；极简模式同时关闭附件收集，
+    /// 因此该模式不再向模型提供日期（既有取舍，见变更设计）。
+    pub fn simple_prompt(cwd: Option<&str>) -> Vec<String> {
         vec![format!(
-            "CodeAgent\n\nWorking directory: {}\nToday's date: {}",
-            cwd.unwrap_or("unknown"),
-            today
+            "CodeAgent\n\nWorking directory: {}",
+            cwd.unwrap_or("unknown")
         )]
     }
 
@@ -472,8 +477,7 @@ impl ContextPromptApi for ContextPrompt {
         Box::pin(async move {
             if env_flag("CODEAGENT3_SIMPLE") {
                 // 极简模式不求值任何段落，也不经过 hook。
-                let today = chrono::Local::now().date_naive();
-                return Ok(Self::simple_prompt(opts.cwd.as_deref(), today));
+                return Ok(Self::simple_prompt(opts.cwd.as_deref()));
             }
             let fingerprint = Self::fingerprint(&opts);
             let (cached_normal, cached_volatile, generation) =

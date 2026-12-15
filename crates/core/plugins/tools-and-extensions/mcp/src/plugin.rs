@@ -82,6 +82,7 @@ impl Plugin for McpPlugin {
             .map_err(io::Error::other)?;
         let store = Arc::new(LocalConfigStore::new(config.directory.as_ref(), settings));
         let (registry, run) = registry::launch(registry::RegistryOptions {
+            receipts: config.receipts.clone(),
             store,
             runtime,
             discovery,

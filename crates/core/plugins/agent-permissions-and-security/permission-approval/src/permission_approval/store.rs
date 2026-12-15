@@ -1,4 +1,5 @@
 //! Replaceable backend factory with fresh in-memory defaults.
+mod handoff;
 pub mod memory;
 use super::ApprovalLimits;
 use crate::contracts::permission_approval::*;

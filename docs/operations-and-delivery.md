@@ -10,6 +10,22 @@
 
 ## 本地服务生命周期
 
+### 本机共享内核
+
+`codeagent status` 只查询本地状态，`codeagent start` 显式恢复共享服务，`codeagent stop` 先保存用户停机意图再请求排空。原有 `codeagent host status/start/stop` 写法仍可使用。管理命令接受绝对路径 `--data-dir`，启停还接受 `--expected-revision`。旧版本的 `host-control.json` 只在没有 `lifecycle.json` 时读取。新文件损坏时拒绝启动，不回退到过期记录。
+
+本机客户端用已有凭据请求 `POST /api/v1/host/handshake` 和 `GET /api/v1/host/status`。握手返回协商版本和已授权能力，缺少必需能力返回 426。只有可信启动器可提交 `POST /api/v1/host/stop`，需携带状态查询得到的 `boot_id`、`lifecycle_revision` 和 `confirm=true`。409 时先刷新状态并重新确认。202 表示停止已受理，退出以长锁释放为准。旧 SDK 的子进程关闭接口只停止该子进程。
+
+默认 `-p` 在 `runs/headless-*` 中使用私有状态。目录内的 `private-run-v1.json` 记录会话、提交和完成标识。仅在执行安全结束、服务排空且 CLI 成功交付后写入 `reclaim_candidate=true`。该标记仅供后续审查，当前没有自动删除策略。缺少记录、运行失败、输出中断或状态不明时保留全部数据。
+
+支持握手的客户端确认返回 `sse.cursor.v1` 后，在 `GET /api/v2/event` 使用 URL 编码的工作区绝对路径作为 `workspace` 并发送 `X-CodeAgent-Event-Cursor: v1`。先订阅再查询当前状态。事件应用成功后保存 SSE `id`，重连时通过 `Last-Event-ID` 续传。视图或工作区不匹配会返回 409。未请求此能力的客户端保留原事件格式。
+
+### 共享 Headless 等待
+
+`-p` 默认在独立内核运行；`-p --execution-mode shared` 使用共享宿主。共享提交的接纳等待上限为 30 秒，接纳成功后的结果等待上限为 1800 秒；当前没有独立的等待时限配置。结果等待超时只结束客户端等待，任务继续归宿主，错误提示包含 session/submission 标识。通过已授权客户端查询该任务后再决定是否重新提交，不能把等待超时当作任务失败而自动重交。
+
+共享接入的认证就绪探测为 `GET /api/v2/host/headless`：执行端口就绪返回 204，未授权返回 401，不可用返回 503。任务结果查询仍使用带 session/submission 标识的路径；不存在返回 404，运行时暂不可用返回 503。停止时挂起的结果等待返回 503，不阻止宿主排空。
+
 ### 启动
 
 ```text

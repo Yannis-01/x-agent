@@ -13,7 +13,7 @@ pub(super) use codeagent_plugin_updates_and_operations::backup::catalog::{
     DATABASE_FILE, MANIFEST_FILE, MANUAL_PREFIX, MIGRATION_BASE_FILE, MIGRATION_FILES_MANIFEST,
     MIGRATION_JOURNAL_FILE, MIGRATION_PREFIX, MIGRATION_WAL_FILE, PREFIX, date_suffix,
     invalid_directory, is_backup_name, is_manual_name, is_migration_name, plain_directory,
-    remove_daily_backup, require_regular,
+    require_regular,
 };
 
 use codeagent_plugin_updates_and_operations::backup::catalog::{

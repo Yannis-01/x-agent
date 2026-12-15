@@ -62,6 +62,7 @@ fn service(journal: &Arc<EventJournal>) -> SseEventBusService {
         .unwrap();
     let bus = EventBus::new(EventBusOptions {
         journal: Some(journal.clone()),
+        ..Default::default()
     })
     .unwrap();
     SseEventBusService::new(bus).with_catalog(catalog)
@@ -137,15 +138,13 @@ async fn internal_chunks_and_unbound_sessions_are_dropped() {
         ),
     );
     // 会话不在宿主目录里：没有可信归属，拒绝接纳。
-    chunk(
-        &scopes,
-        &service,
-        &chunk_envelope(
-            "00000000-0000-7000-8000-000000000003",
-            EnvelopeVisibility::Public,
-            Some("other"),
-        ),
+    let mut unbound = chunk_envelope(
+        "00000000-0000-7000-8000-000000000003",
+        EnvelopeVisibility::Public,
+        Some("other"),
     );
+    unbound.properties.session_id = SessionId::from("other");
+    chunk(&scopes, &service, &unbound);
     // 外层没有会话标识：无法解析归属。
     chunk(
         &scopes,
@@ -157,6 +156,67 @@ async fn internal_chunks_and_unbound_sessions_are_dropped() {
         ),
     );
     assert_eq!(journal.position(), 0);
+}
+
+#[tokio::test]
+async fn progress_observer_only_sees_public_bound_consistent_new_records() {
+    let journal = Arc::new(EventJournal::temporary().unwrap());
+    let service = service(&journal);
+    let scopes = scopes();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let output = seen.clone();
+    assert!(service.bind_progress(move |progress| {
+        let kind = match progress {
+            AcceptedProgress::Chunk(_) => "chunk",
+            AcceptedProgress::Block(_) => "block",
+            AcceptedProgress::ToolCompleted(_) => "complete",
+        };
+        output.lock().unwrap().push(kind);
+    }));
+    assert!(!service.bind_progress(|_| {}));
+    let uuid = "00000000-0000-7000-8000-000000000010";
+    let mut wrong_session = chunk_envelope(uuid, EnvelopeVisibility::Public, Some("s"));
+    wrong_session.properties.session_id = SessionId::from("another");
+    chunk(&scopes, &service, &wrong_session);
+    chunk(
+        &scopes,
+        &service,
+        &chunk_envelope(uuid, EnvelopeVisibility::Internal, Some("s")),
+    );
+    chunk(
+        &scopes,
+        &service,
+        &chunk_envelope(uuid, EnvelopeVisibility::Public, None),
+    );
+    assert!(seen.lock().unwrap().is_empty());
+    assert_eq!(journal.position(), 0);
+
+    let event = chunk_envelope(uuid, EnvelopeVisibility::Public, Some("s"));
+    std::thread::scope(|threads| {
+        for _ in 0..8 {
+            threads.spawn(|| chunk(&scopes, &service, &event));
+        }
+    });
+    block(
+        &scopes,
+        &service,
+        &block_envelope("00000000-0000-7000-8000-000000000011"),
+    );
+    tool_completed(
+        &scopes,
+        &service,
+        &tool_completed_envelope(
+            "00000000-0000-7000-8000-000000000012",
+            ToolResult::Completed(ToolResultData {
+                content: "done".into(),
+                structured: None,
+                truncated: false,
+                is_error: false,
+            }),
+        ),
+    );
+    assert_eq!(journal.position(), 3);
+    assert_eq!(*seen.lock().unwrap(), ["chunk", "block", "complete"]);
 }
 
 #[tokio::test]

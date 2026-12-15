@@ -155,16 +155,15 @@ fn denied() -> ToolBodyOutput {
 }
 pub(crate) fn definition(
     options: Arc<WriteOptions>,
-    fs: Arc<FileSystemService>,
+    fs: crate::file_workflow::FileAccess,
     kia: Arc<dyn KiaFileInterceptor>,
     owner: GenerationCancellation,
-    reads: Option<Arc<crate::plugin::read_registry::ReadRegistry>>,
+    require_read: bool,
     capabilities: Vec<ToolCapability>,
     rewrite: ToolInputRewriteRegistration,
     policy: ToolPolicyId,
 ) -> Result<ToolDefinition, ToolRuntimeError> {
     let (guard_options, guard_kia, guard_owner) = (options.clone(), kia.clone(), owner.clone());
-    let checking = reads;
     Ok(ToolDefinition::new(
         ToolName::new(EDIT_TOOL_NAME)?,
         EDIT_DESCRIPTION,
@@ -177,8 +176,7 @@ pub(crate) fn definition(
         None,
         Arc::new(move |execution| {
             let (options, fs, kia, owner) = (options.clone(), fs.clone(), kia.clone(), owner.clone());
-            let reads = checking.clone();
-            Box::pin(async move { execute(&options, &fs, &kia, owner, reads, execution).await })
+            Box::pin(async move { execute(&options, &fs, &kia, owner, require_read, execution).await })
         }),
         Arc::new(describe),
     )?
@@ -205,14 +203,15 @@ pub(crate) fn definition(
 
 async fn execute(
     options: &WriteOptions,
-    fs: &FileSystemService,
+    access: &crate::file_workflow::FileAccess,
     kia: &Arc<dyn KiaFileInterceptor>,
     owner: GenerationCancellation,
-    reads: Option<Arc<crate::plugin::read_registry::ReadRegistry>>,
+    require_read: bool,
     execution: ToolExecution,
 ) -> Result<ToolBodyOutput, ToolRuntimeError> {
     let input = parse(execution.prepared().effective_arguments())?;
     let path = Path::new(&input.file_path);
+    let fs = &access.storage;
     let request = execution.prepared().context().request();
     let control = FileControl::new(
         ToolCallOrigin::from_context(request),
@@ -236,19 +235,17 @@ async fn execute(
         return Ok(denied());
     }
     let reported_path = target.display_path().to_string_lossy().into_owned();
-    let guard = match control.run(fs.stat(&target, control.signal())).await? {
-        Ok(Some(stat)) => FsMutationGuard::IfVersion(stat.version),
-        Ok(None) => return known("File does not exist; Edit requires an existing file"),
-        Err(error) => return fs_error(error),
-    };
     // 修改已有文件前，同一会话必须读过它。
-    if let Some(reads) = &reads
-        && !reads.has_read(request.session_id.as_ref().map(|id| id.as_str()), &physical)
-    {
+    if require_read && !access.retained(&control, &target) {
         return known(
             "File has not been read in this session; use the Read tool on it before editing it",
         );
     }
+    let guard = match control.run(access.expected(&target, &control)).await? {
+        Ok(Some(stat)) => FsMutationGuard::IfVersion(stat.version),
+        Ok(None) => return known("File does not exist; Edit requires an existing file"),
+        Err(error) => return fs_error(error),
+    };
     let edit = FsEditRequest {
         old_string: input.old_string,
         new_string: input.new_string,
@@ -264,6 +261,12 @@ async fn execute(
     // Edit only replaces content of an existing file, so the operation is
     // always a change. The file is already committed; a report the Runtime
     // cannot accept must not fail a call the model would then retry.
+    access.observe(
+        &control,
+        &target,
+        outcome.version.clone(),
+        Some(&outcome.after),
+    );
     let _ = execution.report_file_edit(ToolFileEdit::Changed {
         path: reported_path,
     });

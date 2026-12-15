@@ -17,7 +17,7 @@
 //! - **容量控制**：向 `SessionMediaService` 注册
 //!   `MediaSpaceControl { Plain, Some("tool-result"), max_bytes: Some(1 GiB) }`；清理动作由媒体
 //!   服务的空间策略承担，本组件只在清理前后测量总量（薄封装，
-//!   [`EnforceMaxTotalSizeResult`]）。
+//!   [`context_management_contracts::context::context_persist::EnforceMaxTotalSizeResult`]）。
 //! - **替换状态**：按会话维护 [`ContentReplacementState`]，`mustReapply` 从内存 Map 零 I/O 重放
 //!   字节一致的替换，保跨轮 prompt 缓存稳定。
 //! - **每消息预算**：预算上限、消息分组、三分区（mustReapply → frozen → fresh）为纯函数；

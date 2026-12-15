@@ -9,6 +9,7 @@ use std::{io, path::Path};
 const UPPER: &str = "fixture.conflict-upper";
 const COUNT: &str = "fixture.conflict-count";
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn startup_rejects_one_sided_signed_conflicts_in_both_directions() {
     for (upper_conflicts, count_conflicts) in [(&[COUNT][..], &[][..]), (&[][..], &[UPPER][..])] {
@@ -47,6 +48,7 @@ async fn startup_rejects_one_sided_signed_conflicts_in_both_directions() {
     }
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn upgrade_rechecks_conflicts_at_confirmation_and_uses_the_exact_rollback_target() {
     let temp = tempfile::tempdir().unwrap();

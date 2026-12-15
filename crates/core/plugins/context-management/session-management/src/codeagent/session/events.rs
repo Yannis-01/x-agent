@@ -23,13 +23,17 @@ pub trait SessionEventSink: Send + Sync {
         Ok(())
     }
     fn release_scope(&self, _session: &str, _generation: u64) {}
-    /// 新会话登记完成后发布 `session/created`。
+    /// 新会话登记完成后发布 `session/created`，并等待全部订阅方执行完成。
     ///
     /// **仅新建**：恢复（open/resume）不发布本事件，恢复侧的订阅方由
     /// [`Self::state_restored`] 驱动；否则元数据初值 hook 会在每次恢复时重跑。
     ///
     /// fork 分叉出的会话在注册表里也是新会话，因此同样发布一次（顺序是 `state-restored` 之后）。
-    fn created(&self, payload: SessionCreatedPayload);
+    ///
+    /// 实现方以 `parallel` 分发并等待：订阅方在创建返回前跑 SessionStart hook、写会话消息
+    /// （例如日期附件），不等待会让首轮"先读修订、再以该修订追加"与这些写入并发抢修订。
+    /// 订阅方失败只记 warn，不外溢到创建结果。
+    fn created<'a>(&'a self, payload: SessionCreatedPayload) -> BoxFuture<'a, ()>;
     /// 转录恢复后、SessionStart hook 之前发布 `session/state-restored`。
     fn state_restored(&self, payload: SessionStateRestoredPayload);
     /// 会话完成 dispose 后发布 `session/next/closed`。

@@ -61,11 +61,11 @@ impl Plugin for EditPlugin {
         let fs = context.service_snapshot::<FileSystemService>()?;
         let definition = edit::definition(
             Arc::new(config.options.clone()),
-            fs,
+            fs.into(),
             config.kia.clone(),
             context.cancellation(),
-            // 单独挂载时没有登记表，先读后写只在套件装配中生效。
-            None,
+            // Observations are per FileAccess; only the shared suite can require a prior Read.
+            false,
             config.required_capabilities.clone(),
             config.required_rewrite.clone(),
             config.required_before.clone(),

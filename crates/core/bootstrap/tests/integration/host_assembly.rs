@@ -6,7 +6,10 @@ use configuration_and_feature_flags_contracts::services::feature_flags::{
     FeatureFlagBackend, FeatureFlagSdk, FeatureRegistry, FeatureRegistryBackend, FeatureSource,
     OverrideBackend, OverrideLevel, OverrideStore, UnknownFeatureAttribute,
 };
-use cordis_rs::{FiberState, InjectSpec, Plugin, PluginRunContext, Service};
+use cordis_rs::{
+    FiberState, InjectSpec, InternalStatus, Listener, ListenerOptions, Plugin, PluginRunContext,
+    Service, StatusChange,
+};
 use core_assembly::{Batch, PlanEntry};
 use core_bootstrap::{AssemblyContext, HostAssembly, HostMount, LocalService};
 use core_contracts::PluginId;
@@ -18,7 +21,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -169,7 +172,9 @@ impl HostMount for ObserveToolRuntime {
         Box::pin(async move {
             self.order.lock().unwrap().push(self.label);
             assert_eq!(
-                context.state().tool_runtime().is_some(),
+                context
+                    .get::<tool_execution_contracts::ToolRuntimeService>()
+                    .is_ok(),
                 self.expected,
                 "unexpected tool runtime state at {}",
                 self.label
@@ -314,7 +319,7 @@ impl Plugin for ReplacementFeatureFlagsPlugin {
     }
 }
 
-struct MountReplacementFeatureFlags;
+struct MountReplacementFeatureFlags(Arc<std::sync::atomic::AtomicUsize>);
 
 impl HostMount for MountReplacementFeatureFlags {
     fn mount<'a>(
@@ -322,6 +327,7 @@ impl HostMount for MountReplacementFeatureFlags {
         context: &'a mut AssemblyContext<'_>,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
         Box::pin(async move {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let handle = context
                 .mount(
                     PluginId::from(FeatureFlagSdk::NAME),
@@ -531,7 +537,7 @@ async fn missing_required_service_fails_startup() {
 }
 
 #[tokio::test]
-async fn replacement_unmounts_default_and_mounts_host_implementation() {
+async fn replacement_mounts_host_skill_implementation_at_default_id() {
     let default_dir = tempfile::tempdir().unwrap();
     let default_service = LocalService::open(
         &default_dir.path().canonicalize().unwrap(),
@@ -592,7 +598,7 @@ async fn replacement_unmounts_default_and_mounts_host_implementation() {
     );
     assert!(
         !names.contains("codeagent.skill.tool"),
-        "default implementation must be unmounted, saw {names:?}"
+        "default implementation must be absent, saw {names:?}"
     );
     assert!(
         entries.iter().any(|entry| {
@@ -616,16 +622,22 @@ async fn replacement_unmounts_default_and_mounts_host_implementation() {
 #[tokio::test]
 async fn replacement_keeps_service_resolvable_for_default_consumers() {
     let data_dir = tempfile::tempdir().unwrap();
+    let mounts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let service = LocalService::open_with_assembly(
         &data_dir.path().canonicalize().unwrap(),
         "127.0.0.1:0".parse().unwrap(),
         "local-test-token",
         &Profile::default(),
         HostAssembly::default()
-            .with_replacement(FeatureFlagSdk::NAME, MountReplacementFeatureFlags),
+            .with_replacement(
+                FeatureFlagSdk::NAME,
+                MountReplacementFeatureFlags(mounts.clone()),
+            ),
     )
     .await
     .unwrap();
+
+    assert_eq!(mounts.load(std::sync::atomic::Ordering::Relaxed), 1);
 
     // 受信任调用方经运行内核解析到替代实现，而不是组合根缓存的旧代次。
     let flags = service
@@ -795,7 +807,7 @@ async fn replacement_of_serve_phase_default_is_deferred_until_serving() {
     );
     assert!(
         !names.contains(codeagent_plugin_session_controller::PLUGIN_ID),
-        "default implementation must be unmounted, saw {names:?}"
+        "default implementation must be absent, saw {names:?}"
     );
     assert!(
         entries.iter().any(|entry| {
@@ -816,22 +828,76 @@ async fn replacement_of_serve_phase_default_is_deferred_until_serving() {
     );
 }
 
+struct CountMount<M>(M, Arc<AtomicUsize>);
+
+impl<M: HostMount + 'static> HostMount for CountMount<M> {
+    fn mount<'a>(
+        self: Box<Self>,
+        context: &'a mut AssemblyContext<'_>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        Box::new(self.0).mount(context)
+    }
+}
+
+struct ObserveMounts(Arc<Mutex<Vec<String>>>);
+
+impl HostMount for ObserveMounts {
+    fn mount<'a>(
+        self: Box<Self>,
+        context: &'a mut AssemblyContext<'_>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let name = "test.host-assembly.observe-mounts";
+            let observer = cordis_rs::sdk::FunctionPlugin::new(
+                name,
+                |ctx: PluginRunContext, seen: Arc<Arc<Mutex<Vec<String>>>>| async move {
+                    ctx.on::<InternalStatus>(
+                        Listener::observer_sync(move |_, event: StatusChange| {
+                            if event.current.state == FiberState::Active {
+                                seen.lock()
+                                    .unwrap()
+                                    .push(event.current.plugin_name.to_string());
+                            }
+                            Ok(())
+                        })
+                        .options(ListenerOptions::global()),
+                    )
+                    .map_err(io::Error::other)?;
+                    Ok::<(), io::Error>(())
+                },
+            );
+            context
+                .mount(name.into(), observer, self.0)
+                .await?
+                .ready()
+                .await
+                .map_err(io::Error::other)?;
+            Ok(())
+        })
+    }
+}
+
 #[tokio::test]
 async fn replacements_cover_open_and_serve_phase_defaults() {
     let data_dir = tempfile::tempdir().unwrap();
+    let mounts = Arc::new(Mutex::new(Vec::new()));
+    let skill_calls = Arc::new(AtomicUsize::new(0));
+    let session_calls = Arc::new(AtomicUsize::new(0));
     let service = LocalService::open_with_assembly(
         &data_dir.path().canonicalize().unwrap(),
         "127.0.0.1:0".parse().unwrap(),
         "local-test-token",
         &Profile::default(),
         HostAssembly::default()
+            .with_pre_assembly(ObserveMounts(mounts.clone()))
             .with_replacement(
                 codeagent_plugin_skill_tool::PLUGIN_ID,
-                MountReplacementSkillTool,
+                CountMount(MountReplacementSkillTool, skill_calls.clone()),
             )
             .with_replacement(
                 codeagent_plugin_session_controller::PLUGIN_ID,
-                MountReplacementSessionController,
+                CountMount(MountReplacementSessionController, session_calls.clone()),
             ),
     )
     .await
@@ -847,6 +913,8 @@ async fn replacements_cover_open_and_serve_phase_defaults() {
             .await
     });
     wait_until_ready(address).await;
+    assert_eq!(skill_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(session_calls.load(Ordering::Relaxed), 1);
 
     let entries = loader.entries();
     let names: BTreeSet<String> = entries
@@ -869,6 +937,32 @@ async fn replacements_cover_open_and_serve_phase_defaults() {
         !names.contains(codeagent_plugin_session_controller::PLUGIN_ID),
         "serve-phase default must be unmounted, saw {names:?}"
     );
+
+    {
+        let mounts = mounts.lock().unwrap();
+        for (default, replacement) in [
+            ("codeagent.skill.tool", REPLACEMENT_SKILL_TOOL_NAME),
+            (
+                codeagent_plugin_session_controller::PLUGIN_ID,
+                REPLACEMENT_SESSION_CONTROLLER_NAME,
+            ),
+        ] {
+            assert_eq!(
+                mounts
+                    .iter()
+                    .filter(|name| name.as_str() == default)
+                    .count(),
+                0
+            );
+            assert_eq!(
+                mounts
+                    .iter()
+                    .filter(|name| name.as_str() == replacement)
+                    .count(),
+                1
+            );
+        }
+    }
 
     let _ = stop.send(());
     let result = timeout(DEADLINE, serving)
@@ -917,4 +1011,485 @@ async fn replacement_absent_in_both_phases_fails_before_serving() {
         ),
         "failed replacement host must not report ready"
     );
+}
+
+#[tokio::test]
+async fn assemble_runs_custom_host_and_releases_resources_on_repeated_shutdown() {
+    use core_bootstrap::{AssemblyRequest, ShutdownReason, assemble};
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let path = data_dir.path().canonicalize().unwrap();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let core = timeout(
+        DEADLINE,
+        assemble(
+            AssemblyRequest::new(&path, "127.0.0.1:0".parse().unwrap(), "local-test-token")
+                .with_profile(Profile::default())
+                .with_assembly(HostAssembly::default().with_post_assembly(ObserveToolRuntime {
+                    order: order.clone(),
+                    label: "custom-host",
+                    expected: true,
+                })),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(*order.lock().unwrap(), ["custom-host"]);
+    let address = core.local_addr().unwrap();
+    timeout(DEADLINE, async {
+        let (first, second, terminal) = tokio::join!(
+            core.shutdown(ShutdownReason::Requested),
+            core.shutdown(ShutdownReason::Maintenance),
+            core.wait(),
+        );
+        first.unwrap();
+        second.unwrap();
+        terminal.unwrap();
+    })
+    .await
+    .unwrap();
+    let restarted = timeout(
+        DEADLINE,
+        assemble(AssemblyRequest::new(&path, address, "local-test-token")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    timeout(DEADLINE, restarted.shutdown(ShutdownReason::Requested))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn assemble_reports_bad_replacement_without_invoking_host_hooks() {
+    use core_bootstrap::{AssembleError, AssemblyPlanError, AssemblyRequest, assemble};
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let result = assemble(
+        AssemblyRequest::new(
+            data_dir.path().canonicalize().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            "local-test-token",
+        )
+        .with_assembly(
+            HostAssembly::default()
+                .with_pre_assembly(ObserveToolRuntime {
+                    order: order.clone(),
+                    label: "should-not-run",
+                    expected: false,
+                })
+                .with_replacement("test.host-assembly.unknown", NoopMount),
+        ),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(AssembleError::Plan(AssemblyPlanError::UnknownReplacement(id)))
+            if id.as_str() == "test.host-assembly.unknown"
+    ));
+    assert!(order.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn invalid_host_plans_do_not_enter_any_mount_hook() {
+    use core_bootstrap::{AssembleError, AssemblyPlanError, AssemblyRequest, assemble};
+
+    let path = tempfile::tempdir().unwrap();
+    let path = path.path().canonicalize().unwrap();
+    let slot = codeagent_plugin_skill_tool::PLUGIN_ID;
+    let plans = [
+        (
+            HostAssembly::default().with_mount(
+                PlanEntry::new("test.missing", Batch::Domain).requires("test.unpublished"),
+                NoopMount,
+            ),
+            "test.unpublished",
+        ),
+        (
+            HostAssembly::default()
+                .with_mount(
+                    PlanEntry::new("test.cycle-left", Batch::Domain)
+                        .provides("test.left")
+                        .requires("test.right"),
+                    NoopMount,
+                )
+                .with_mount(
+                    PlanEntry::new("test.cycle-right", Batch::Domain)
+                        .provides("test.right")
+                        .requires("test.left"),
+                    NoopMount,
+                ),
+            "test.cycle-left",
+        ),
+        (
+            HostAssembly::default()
+                .with_mount(PlanEntry::new("test.duplicate", Batch::Domain), NoopMount)
+                .with_mount(PlanEntry::new("test.duplicate", Batch::Domain), NoopMount),
+            "test.duplicate",
+        ),
+        (
+            HostAssembly::default()
+                .with_replacement(slot, NoopMount)
+                .with_mount(PlanEntry::new(slot, Batch::Domain), NoopMount),
+            slot,
+        ),
+    ];
+    for (plan, diagnostic) in plans {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let result = assemble(
+            AssemblyRequest::new(path.clone(), "127.0.0.1:0".parse().unwrap(), "local-test-token")
+                .with_assembly(plan.with_pre_assembly(ObserveToolRuntime {
+                    order: order.clone(),
+                    label: "unexpected mount",
+                    expected: false,
+                })),
+        )
+        .await;
+        let Err(AssembleError::Plan(AssemblyPlanError::Invalid(error))) = result else {
+            panic!("expected a rejected plan for {diagnostic}");
+        };
+        assert!(error.to_string().contains(diagnostic), "{error}");
+        assert!(order.lock().unwrap().is_empty());
+    }
+}
+
+struct PausedHostMount {
+    entered: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+}
+
+impl HostMount for PausedHostMount {
+    fn mount<'a>(
+        self: Box<Self>,
+        _context: &'a mut AssemblyContext<'_>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let _ = self.entered.send(());
+            self.resume.await.map_err(io::Error::other)
+        })
+    }
+}
+
+#[tokio::test]
+async fn assemble_waits_for_the_last_custom_mount() {
+    use core_bootstrap::{AssemblyRequest, ShutdownReason, assemble};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let (entered, mount_started) = oneshot::channel();
+    let (resume, mount_released) = oneshot::channel();
+    let request = AssemblyRequest::new(path, "127.0.0.1:0".parse().unwrap(), "fixture")
+        .with_assembly(HostAssembly::default().with_post_assembly(PausedHostMount {
+            entered,
+            resume: mount_released,
+        }));
+    let mut startup = Box::pin(assemble(request));
+    timeout(DEADLINE, async {
+        tokio::select! {
+            result = &mut startup => panic!("assembly completed ahead of the last host hook: {}", result.is_ok()),
+            result = mount_started => result.unwrap(),
+        }
+    })
+    .await
+    .unwrap();
+    let pending = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(startup.as_mut().poll(cx).is_pending())
+    })
+    .await;
+    assert!(pending, "the last host hook still owns the readiness barrier");
+    resume.send(()).unwrap();
+    let core = timeout(DEADLINE, startup).await.unwrap().unwrap();
+    assert!(timeout(DEADLINE, health_ready(core.local_addr().unwrap()))
+        .await
+        .unwrap()
+        .unwrap());
+    timeout(DEADLINE, core.shutdown(ShutdownReason::Requested))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_assemble_while_a_host_hook_is_pending_releases_startup_resources() {
+    use core_bootstrap::{AssemblyRequest, ShutdownReason, assemble};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let (entered, mount_started) = oneshot::channel();
+    let (resume, mount_released) = oneshot::channel();
+    let request = AssemblyRequest::new(&path, address, "local-test-token")
+        .with_assembly(HostAssembly::default().with_post_assembly(PausedHostMount {
+            entered,
+            resume: mount_released,
+        }));
+    let task = tokio::spawn(assemble(request));
+    mount_started.await.unwrap();
+    task.abort();
+    match task.await {
+        Err(error) => assert!(error.is_cancelled()),
+        Ok(_) => panic!("aborted assembly must not complete"),
+    }
+    drop(resume);
+
+    // 取消后监听端口由插件代次异步释放；同一地址与数据目录随后可以重启。
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if std::net::TcpListener::bind(address).is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("cancelled assembly must release the listener");
+    let restarted = timeout(
+        DEADLINE,
+        assemble(AssemblyRequest::new(&path, address, "local-test-token")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    timeout(DEADLINE, restarted.shutdown(ShutdownReason::Requested))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn missing_replacement_flag_service_releases_startup_resources() {
+    use core_bootstrap::{AssembleError, AssemblyRequest, ShutdownReason, assemble};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+
+    let request = AssemblyRequest::new(&path, address, "local-test-token")
+        .with_assembly(HostAssembly::default().with_replacement(FeatureFlagSdk::NAME, NoopMount));
+    let error = timeout(DEADLINE, assemble(request)).await.unwrap();
+    assert!(matches!(error, Err(AssembleError::Open(_))));
+    assert!(std::net::TcpListener::bind(address).is_ok());
+
+    let restarted = timeout(
+        DEADLINE,
+        assemble(AssemblyRequest::new(&path, address, "local-test-token")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    timeout(DEADLINE, restarted.shutdown(ShutdownReason::Requested))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+struct MountReplacementSlot(&'static str);
+
+impl HostMount for MountReplacementSlot {
+    fn mount<'a>(
+        self: Box<Self>,
+        context: &'a mut AssemblyContext<'_>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let plugin = cordis_rs::sdk::FunctionPlugin::new(
+                "test.host-assembly.replacement-slot",
+                |_: PluginRunContext, _: Arc<()>| async { Ok::<(), io::Error>(()) },
+            );
+            context.mount(self.0.into(), plugin, ())
+                .await?.ready().await.map_err(io::Error::other)?;
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn sandbox_orchestration_replacement_skips_the_default_mount() {
+    let slot = "codeagent.sandbox.orchestration";
+    assert_serving_slot_replacement(slot, slot).await;
+}
+
+#[tokio::test]
+async fn task_list_replacement_is_selected_before_the_default_mount() {
+    assert_serving_slot_replacement("codeagent.tools.task-list", "codeagent.tools.task-list").await;
+}
+
+#[tokio::test]
+async fn event_http_replacement_is_selected_before_the_default_mount() {
+    assert_serving_slot_replacement("codeagent.event-http", "codeagent.event-http").await;
+}
+
+#[tokio::test]
+async fn prompt_history_replacement_skips_the_default_mount() {
+    assert_serving_slot_replacement("session-prompt-history", "codeagent.session-prompt-history").await;
+}
+
+#[tokio::test]
+async fn session_revert_replacement_skips_the_default_mount() {
+    use context_management_contracts::session::service::SessionRevertService;
+    let slot = SessionRevertService::NAME;
+    assert_serving_slot_replacement(slot, slot).await;
+}
+
+async fn assert_serving_slot_replacement(slot: &'static str, default_name: &str) {
+    use core_bootstrap::{AssemblyRequest, ShutdownReason, assemble};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let request = AssemblyRequest::new(path, "127.0.0.1:0".parse().unwrap(), "fixture")
+        .with_assembly(
+            HostAssembly::default()
+                .with_pre_assembly(ObserveMounts(observed.clone()))
+                .with_replacement(slot, CountMount(MountReplacementSlot(slot), calls.clone())),
+        );
+    let core = timeout(DEADLINE, assemble(request)).await.unwrap().unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    {
+        let observed = observed.lock().unwrap();
+        assert!(!observed.iter().any(|name| name == default_name));
+        assert_eq!(observed.iter().filter(|name| *name == "test.host-assembly.replacement-slot").count(), 1);
+    }
+    timeout(DEADLINE, core.shutdown(ShutdownReason::Requested))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn event_http_replacement_must_activate_before_readiness() {
+    use core_bootstrap::{AssembleError, AssemblyRequest, assemble};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+
+    let request = AssemblyRequest::new(path, address, "fixture").with_assembly(
+        HostAssembly::default().with_replacement("codeagent.event-http", NoopMount),
+    );
+    let result = timeout(DEADLINE, assemble(request)).await.unwrap();
+    let Err(AssembleError::Readiness(error)) = result else {
+        panic!("an unmounted event replacement must fail before readiness");
+    };
+    assert!(error.to_string().contains("codeagent.event-http"));
+    assert!(std::net::TcpListener::bind(address).is_ok());
+}
+
+#[tokio::test]
+async fn session_statusline_replacement_must_activate_before_readiness() {
+    use core_bootstrap::{AssembleError, AssemblyRequest, assemble};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+
+    let request = AssemblyRequest::new(path, address, "fixture").with_assembly(
+        HostAssembly::default().with_replacement("session-statusline", NoopMount),
+    );
+    let result = timeout(DEADLINE, assemble(request)).await.unwrap();
+    let Err(AssembleError::Readiness(error)) = result else {
+        panic!("an unmounted event replacement must fail before readiness");
+    };
+    assert!(error.to_string().contains("session-statusline"));
+    assert!(std::net::TcpListener::bind(address).is_ok());
+}
+
+#[tokio::test]
+async fn session_statusline_replacement_skips_the_default_mount() {
+    use core_bootstrap::{AssemblyRequest, ShutdownReason, assemble};
+
+    const SLOT: &str = "session-statusline";
+    const DEFAULT: &str = "codeagent.session-statusline";
+    const REPLACEMENT: &str = "test.host-assembly.replacement-slot";
+    for replace in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().canonicalize().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let mut host = HostAssembly::default().with_pre_assembly(ObserveMounts(observed.clone()));
+        if replace {
+            host = host.with_replacement(SLOT, CountMount(MountReplacementSlot(SLOT), calls.clone()));
+        }
+        let request = AssemblyRequest::new(path, "127.0.0.1:0".parse().unwrap(), "fixture")
+            .with_assembly(host);
+        let core = timeout(DEADLINE, assemble(request)).await.unwrap().unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), usize::from(replace));
+        {
+            let observed = observed.lock().unwrap();
+            assert_eq!(observed.iter().filter(|name| name.as_str() == DEFAULT).count(), usize::from(!replace));
+            assert_eq!(observed.iter().filter(|name| name.as_str() == REPLACEMENT).count(), usize::from(replace));
+        }
+        timeout(DEADLINE, core.shutdown(ShutdownReason::Requested))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn failed_shutdown_status_publication_preserves_phase_and_releases_resources() {
+    use core_bootstrap::{AssemblyRequest, ShutdownError, ShutdownReason, assemble};
+    use core_runtime_services::shutdown::LifecyclePhase;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let request = |address| AssemblyRequest::new(&path, address, "local-test-token");
+    let core = timeout(DEADLINE, assemble(request("127.0.0.1:0".parse().unwrap())))
+        .await
+        .unwrap()
+        .unwrap();
+    let address = core.local_addr().unwrap();
+    let status = path.join("service-status.json");
+    std::fs::remove_file(&status).unwrap();
+    std::fs::create_dir(&status).unwrap();
+
+    let failure = Err(ShutdownError::Failed(LifecyclePhase::ReleaseInstance));
+    assert_eq!(
+        timeout(DEADLINE, core.shutdown(ShutdownReason::Maintenance))
+            .await
+            .unwrap(),
+        failure
+    );
+    assert_eq!(timeout(DEADLINE, core.wait()).await.unwrap(), failure);
+    std::fs::remove_dir(&status).unwrap();
+    let reopened = timeout(DEADLINE, assemble(request(address)))
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(DEADLINE, reopened.shutdown(ShutdownReason::Requested))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn product_can_assemble_settings_model_routes() {
+    use core_bootstrap::{AssemblyRequest, ShutdownReason, assemble};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut request = AssemblyRequest::new(
+        directory.path().canonicalize().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        "fixture",
+    )
+    .with_settings_models();
+    let routes = request.observe_route_inventory();
+    let core = timeout(DEADLINE, assemble(request)).await.unwrap().unwrap();
+    let routes = timeout(DEADLINE, routes).await.unwrap().unwrap().unwrap();
+    assert!(routes.iter().any(|route| route.path.as_ref() == "/api/v1/model-providers/{provider_id}"));
+    timeout(DEADLINE, core.shutdown(ShutdownReason::Requested))
+        .await
+        .unwrap()
+        .unwrap();
 }

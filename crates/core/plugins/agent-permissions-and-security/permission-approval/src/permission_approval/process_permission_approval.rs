@@ -307,6 +307,7 @@ fn approval_error_type(error: &ApprovalError) -> &'static str {
     match error {
         ApprovalError::InvalidRequest(_) => "invalid_request",
         ApprovalError::InvalidChoice => "invalid_choice",
+        ApprovalError::UnsupportedChoice => "unsupported_choice",
         ApprovalError::NotFound => "not_found",
         ApprovalError::IdempotencyConflict => "idempotency_conflict",
         ApprovalError::AlreadyFinalized(_) => "already_finalized",

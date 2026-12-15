@@ -22,7 +22,7 @@ use model_access_contracts::{
     },
 };
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     time::{Duration, Instant},
 };
 
@@ -58,6 +58,24 @@ impl LoopEngine {
             }
         };
         let sessions = session_service(plugin_ctx)?;
+        // Park only after context assembly and before a billable invocation.
+        use crate::v2::runtime::recovery::{ModelPermit, model_permit};
+        self.stage_turn(ctx);
+        match model_permit(plugin_ctx, &ctx.input, ctx.internal.recovery_attempt).await {
+            Ok(ModelPermit::Dispatch) => {}
+            Ok(ModelPermit::Suspended) => {
+                ctx.internal.handed_off = true;
+                ctx.request_stop("host_handoff");
+                return Ok(());
+            }
+            Ok(ModelPermit::Cancelled) => return Ok(()),
+            Err(_) => {
+                return Err((
+                    LoopErrorReason::HandlerFailed,
+                    "model request lost its execution permit".to_owned(),
+                ));
+            }
+        }
         let request_id = ctx.turn().llm.request.request_id().cloned();
         let mut context = call_context(&ctx.input, request_id);
         let routes = core_runtime_services::llm::SessionModelRoutes::resolve(
@@ -128,7 +146,7 @@ fn reply_model(input: &LoopInput) -> ReplyModel {
 
 /// Convert a specified instance model into the catalog's model reference.
 pub(super) fn configured_model(input: &LoopInput) -> Option<ModelRef> {
-    let selected = input.agent_context.model.as_ref()?;
+    let selected = input.agent_context.presenter.model.as_ref()?;
     if selected.provider.trim().is_empty() || selected.model.trim().is_empty() {
         return None;
     }
@@ -196,6 +214,7 @@ async fn request_model(
     let mut chunks = prepared.stream(request);
     let session_id = ctx.input.session_id.clone();
     let mut content: Vec<ContentSlot> = Vec::new();
+    let mut calls = ToolCalls::default();
     let mut usage = None;
     // 最近一个已完成、还没写回会话的内容块，连同它所属回复的消息标识。回复的 usage 要等流
     // 结束才到，把最后一个块留到 `Finish` 时和它一起写：本次回复只有一条消息带用量。
@@ -209,8 +228,19 @@ async fn request_model(
             chunk_sequence += 1i32;
             log_model_chunk(chunk_sequence, &chunk);
         }
-        parts.on_chunk(&chunk);
-        // 公开增量落盘失败会触发取消；必须在消费下一片和提交最终回复前停止。
+        if let Chunk::BlockCompleted { block, .. } = &chunk {
+            match calls.record(block) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    ctx.record_model_usage(true, usage.map(loop_usage).as_ref());
+                    ctx.request_stop("ambiguous_tool_call");
+                    return Err(error);
+                }
+            }
+        }
+        parts.on_chunk(&chunk).await;
+        // 等待展示钩子后重新检查取消状态，避免提交已取消的回复。
         if ctx.is_cancelled() {
             record_cancelled_llm_call(ctx, content_blocks(std::mem::take(&mut content)), usage);
             parts.fail("model stream cancelled before publication completed");
@@ -223,6 +253,7 @@ async fn request_model(
             Chunk::Start(header) if attempt != Some(header.attempt_id) => {
                 attempt = Some(header.attempt_id);
                 content.clear();
+                calls = ToolCalls::default();
                 usage = None;
                 // 上一次尝试没有等到结果，它的块在这里收尾，不带用量。
                 write_block(sessions, &session_id, &mut pending, None).await?;
@@ -238,30 +269,38 @@ async fn request_model(
             }
             Chunk::Usage(value) => usage = Some(value),
             Chunk::Finish(Ok(reply)) => {
+                // A terminal array is dense, while a stream can reserve
+                // sparse indexes for optional text and reasoning. Only the
+                // call identity determines whether this tool was persisted.
+                let mut last = content.iter().map(|slot| slot.index).max();
+                let mut merged = content_blocks(content);
+                let tail = match calls.missing(&merged, &reply.content) {
+                    Ok(tail) => tail,
+                    Err(error) => {
+                        ctx.record_model_usage(true, Some(&loop_usage(reply.usage)));
+                        ctx.request_stop("ambiguous_tool_call");
+                        return Err(error);
+                    }
+                };
+                for block in tail {
+                    let index = match last {
+                        None => 0,
+                        Some(index) => index.checked_add(1).ok_or_else(|| {
+                            (
+                                LoopErrorReason::InvalidRequest,
+                                "no free model block index".into(),
+                            )
+                        })?,
+                    };
+                    last = Some(index);
+                    write_block(sessions, &session_id, &mut pending, None).await?;
+                    parts.block_completed(index, block);
+                    merged.push(block.clone());
+                    pending = Some((parts.message_id().to_owned(), block.clone()));
+                }
                 let locations = parts.take_tool_blocks();
                 write_block(sessions, &session_id, &mut pending, Some(reply.usage)).await?;
-                let message_id = parts.message_id().to_owned();
-                // 分片的块索引按类型分区（工具块从 2 开始），终态回复是 0 基位置，两套编号
-                // 不能按位置比较；按工具调用 ID 判断哪些工具块还没有落盘。
-                let written = written_tool_ids(&content);
-                for block in &reply.content {
-                    let ContentBlock::ToolUse { id, .. } = block else {
-                        continue;
-                    };
-                    if written.contains(id.as_str()) {
-                        continue;
-                    }
-                    append_completed_block(sessions, &session_id, &message_id, block, None)
-                        .await
-                        .map_err(|error| (LoopErrorReason::HandlerFailed, error))?;
-                }
-                let reply_content = reply.content.clone();
-                complete_llm_call(
-                    ctx,
-                    reply,
-                    merge_content(content, reply_content),
-                    &locations,
-                );
+                complete_llm_call(ctx, reply, merged, &locations);
                 parts.complete();
                 return Ok(());
             }
@@ -313,20 +352,6 @@ async fn write_block(
     append_completed_block(sessions, session_id, &message_id, &block, usage)
         .await
         .map_err(|error| (LoopErrorReason::HandlerFailed, error))
-}
-
-/// 本次回复里已经按分片写进会话的工具调用 ID。
-///
-/// 分片的块索引按类型分区（工具块从 2 开始），终态回复的内容是 0 基位置，两套编号不能按位置
-/// 对应；同一个工具调用只允许写一条助手消息，否则下一轮请求会带出重复的 `tool_use`。
-fn written_tool_ids(slots: &[ContentSlot]) -> HashSet<&str> {
-    slots
-        .iter()
-        .filter_map(|slot| match &slot.block {
-            ContentBlock::ToolUse { id, .. } => Some(id.as_str()),
-            _ => None,
-        })
-        .collect()
 }
 
 /// 记录一个流式分片的类型和规模：内容、推理文本和工具参数只记字符数，不写入日志。
@@ -418,25 +443,66 @@ fn log_model_chunk(sequence: i32, chunk: &Chunk) {
     }
 }
 
+#[derive(Default)]
+struct ToolCalls(BTreeMap<String, (String, serde_json::Value)>);
+
+impl ToolCalls {
+    // Streaming text remains authoritative. Count occurrences by kind rather
+    // than content so identical paragraphs still occupy distinct slots.
+    fn missing<'a>(
+        &mut self,
+        stream: &[ContentBlock],
+        reply: &'a [ContentBlock],
+    ) -> Result<Vec<&'a ContentBlock>, (LoopErrorReason, String)> {
+        let mut counts = std::collections::HashMap::new();
+        for block in stream {
+            *counts
+                .entry(std::mem::discriminant(block))
+                .or_insert(0usize) += 1;
+        }
+        let mut tail = Vec::new();
+        for block in reply {
+            if matches!(block, ContentBlock::ToolUse { .. }) {
+                if self.record(block)? {
+                    tail.push(block);
+                }
+            } else if let Some(n) = counts
+                .get_mut(&std::mem::discriminant(block))
+                .filter(|n| **n > 0)
+            {
+                *n -= 1;
+            } else {
+                tail.push(block);
+            }
+        }
+        Ok(tail)
+    }
+
+    fn record(&mut self, block: &ContentBlock) -> Result<bool, (LoopErrorReason, String)> {
+        let ContentBlock::ToolUse {
+            id, name, input, ..
+        } = block
+        else {
+            return Ok(true);
+        };
+        if let Some((expected, arguments)) = self.0.get(id) {
+            if name != expected || input != arguments {
+                return Err((
+                    LoopErrorReason::InvalidRequest,
+                    "conflicting model tool call ID".into(),
+                ));
+            }
+            return Ok(false);
+        }
+        self.0.insert(id.clone(), (name.clone(), input.clone()));
+        Ok(true)
+    }
+}
+
 /// 按位置顺序取出流式过程中收集的内容块。
 fn content_blocks(mut slots: Vec<ContentSlot>) -> Vec<ContentBlock> {
     slots.sort_by_key(|slot| slot.index);
     slots.into_iter().map(|slot| slot.block).collect()
-}
-
-/// 按位置合并流式内容块和终态回复内容，保留每个位置和重复正文。
-fn merge_content(
-    mut slots: Vec<ContentSlot>,
-    reply_content: Vec<ContentBlock>,
-) -> Vec<ContentBlock> {
-    slots.sort_by_key(|slot| slot.index);
-    let mut merged: Vec<ContentBlock> = slots.into_iter().map(|slot| slot.block).collect();
-    for (index, block) in reply_content.into_iter().enumerate() {
-        if index >= merged.len() {
-            merged.push(block);
-        }
-    }
-    merged
 }
 
 /// 记录模型调用成功结束：用量归集，构造工具批次并补上内容块位置，保存回复正文。
@@ -626,3 +692,7 @@ fn record_cancelled_llm_call(
     ctx.record_model_usage(true, outcome.usage.map(loop_usage).as_ref());
     ctx.turn_mut().llm.outcome = Some(outcome);
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/v2/loop_runtime/llm_request_invoke.rs"]
+mod tests;

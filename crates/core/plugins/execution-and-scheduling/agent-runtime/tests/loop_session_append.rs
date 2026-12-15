@@ -1004,8 +1004,6 @@ async fn a_refused_interruption_notice_is_one_finalize_error() {
         ..Default::default()
     });
     let (plugin_ctx, sessions) = loop_with_sessions(final_answer_model()).await;
-    // 用户输入已经写入；之后的追加全部被拒绝，被拒绝的只会是终止说明。
-    sessions.refuse_appends_after(1);
     let handle = Arc::new(
         LoopEngine::new()
             .with_plugin_ctx(plugin_ctx)
@@ -1018,6 +1016,18 @@ async fn a_refused_interruption_notice_is_one_finalize_error() {
     tokio::time::timeout(std::time::Duration::from_secs(5), gate.started.notified())
         .await
         .expect("finalize was not reached");
+    // 等终态答复写入后再拒绝追加，确保失败的是中止说明。
+    let written = sessions.appended();
+    assert_eq!(
+        written.iter().map(outline).collect::<Vec<_>>(),
+        ["User:text", "Assistant:text"]
+    );
+    assert!(matches!(
+        written[1].blocks(),
+        [MessageBlock::Text { text }] if text == "done"
+    ));
+    let attempts = sessions.expected_revisions().len();
+    sessions.refuse_appends();
     assert_eq!(handle.abort(), AbortResult::Accepted);
     let report = tokio::time::timeout(std::time::Duration::from_secs(5), task)
         .await
@@ -1044,11 +1054,8 @@ async fn a_refused_interruption_notice_is_one_finalize_error() {
         "{}",
         error.message
     );
-    assert_eq!(
-        sessions.appended().len(),
-        1,
-        "only the user input was written"
-    );
+    assert_eq!(sessions.expected_revisions().len(), attempts + 1);
+    assert_eq!(sessions.appended().len(), written.len());
     assert_eq!(notices(&sessions), 0);
 }
 

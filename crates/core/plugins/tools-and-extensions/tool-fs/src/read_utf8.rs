@@ -1,8 +1,10 @@
-//! R0 UTF-8 text Read. No read-state, unchanged stub, history or editing proof.
+//! UTF-8 text Read with session-local file version observations.
 use crate::file_workflow::{FileControl, ReadUtf8Options, expand, normalize, unc};
 use crate::kia_files::{KIA_FILE_DENY_MESSAGE, KiaFileInterceptor};
 use cordis_plugin_sdk::GenerationCancellation;
-use fs_contracts::{FileSystemService, FsError, FsErrorCode, FsTextStream};
+#[cfg(test)]
+use fs_contracts::FsTextStream;
+use fs_contracts::{FsError, FsErrorCode};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,11 +27,13 @@ numbers start at 1\n\
 - Only UTF-8 text is supported. Images, PDFs and Jupyter notebooks are not \
 supported by this tool\n\
 - A single response holds at most 256 KiB of text. A longer range is cut short \
-and the result reports that more lines remain; continue from the reported offset\n\
+and the result reports that more lines remain; continue from the reported offset. \
+The pages parameter is unavailable in this text-only assembly\n\
 - Do NOT re-read a file you just edited to verify the change\n\
 - Only files can be read, not directories. Use the Bash tool (`ls`) to inspect \
 directories\n\
-- Reading a file is required before Write may overwrite it or Edit may modify it";
+- Reading a file is required before Write may overwrite it or Edit may modify it. \
+If the file has changed since it was read, read it again before editing";
 pub const READ_BYTE_LIMIT: usize = 256 * 1024;
 pub const READ_DEFAULT_LINES: u32 = 2000;
 
@@ -121,15 +125,13 @@ pub(crate) async fn preflight(
 }
 pub(crate) fn definition(
     options: Arc<ReadUtf8Options>,
-    fs: Arc<FileSystemService>,
+    fs: crate::file_workflow::FileAccess,
     kia: Arc<dyn KiaFileInterceptor>,
     owner: GenerationCancellation,
-    reads: Option<Arc<crate::plugin::read_registry::ReadRegistry>>,
     capabilities: Vec<ToolCapability>,
     rewrite: ToolInputRewriteRegistration,
     policy: ToolPolicyId,
 ) -> Result<ToolDefinition, ToolRuntimeError> {
-    let recording = reads;
     Ok(ToolDefinition::new(
         ToolName::new(READ_TOOL_NAME)?,
         READ_DESCRIPTION,
@@ -138,8 +140,7 @@ pub(crate) fn definition(
         capabilities, Some(Arc::new(|_| Ok(ToolExecutionMode::Parallel))),
         Arc::new(move |execution| {
             let (options, fs, kia, owner) = (options.clone(), fs.clone(), kia.clone(), owner.clone());
-            let reads = recording.clone();
-            Box::pin(async move { execute(&options, &fs, &kia, owner, reads, execution).await })
+            Box::pin(async move { execute(&options, &fs, &kia, owner, execution).await })
         }), Arc::new(describe),
     )?.with_effect(ToolEffect::ReadOnly)
         .with_subject_path(Arc::new(|value| {
@@ -192,14 +193,14 @@ fn denied() -> ToolBodyOutput {
 }
 async fn execute(
     options: &ReadUtf8Options,
-    fs: &FileSystemService,
+    access: &crate::file_workflow::FileAccess,
     kia: &Arc<dyn KiaFileInterceptor>,
     owner: GenerationCancellation,
-    reads: Option<Arc<crate::plugin::read_registry::ReadRegistry>>,
     execution: ToolExecution,
 ) -> Result<ToolBodyOutput, ToolRuntimeError> {
     let (input, offset, limit) = parse(execution.prepared().effective_arguments())?;
     let path = PathBuf::from(&input.file_path);
+    let fs = &access.storage;
     let request = execution.prepared().context().request();
     let control = FileControl::new(
         ToolCallOrigin::from_context(request),
@@ -244,7 +245,22 @@ async fn execute(
             .await?
             .ok_or_else(|| FsError::new(FsErrorCode::NotFound, "file does not exist"))?;
         let stream = fs.stream_text(&target, control.signal()).await?;
+        // Keep a bounded fingerprint only for complete reads. Partial reads retain
+        // the file version without consuming the rest of an arbitrarily large stream.
+        let mut text = (offset == 1).then(String::new);
+        let stream = stream.inspect(|chunk| {
+            if let (Some(observed), Ok(chunk)) = (&mut text, chunk) {
+                if observed.len().saturating_add(chunk.len()) <= READ_BYTE_LIMIT {
+                    observed.push_str(chunk);
+                } else {
+                    text = None;
+                }
+            }
+        });
         let output = line_view(stream, offset, limit).await?;
+        if output.has_more || output.byte_truncated {
+            text = None;
+        }
         let after = fs.stat(&target, control.signal()).await?;
         if after.is_none_or(|stat| stat.version != before.version) {
             return Err(FsError::new(
@@ -252,16 +268,12 @@ async fn execute(
                 "file changed while being read",
             ));
         }
-        Ok(output)
+        Ok((output, before.version, text))
     };
-    let output = match control.run(page).await? {
+    let (output, version, text) = match control.run(page).await? {
         Ok(output) => output,
         Err(error) => return fs_error(error, offset),
     };
-    // 读取成功即满足“先读后写”，部分读取也算。
-    if let (Some(reads), Some(session)) = (&reads, request.session_id.as_ref()) {
-        reads.record(session.as_str(), &physical);
-    }
     // No tokenizer is installed in R0. Only the specified conservative coarse
     // fast path is claimed. Outside it, return a known business refusal, never
     // an invented precise token count or silently token-truncated output.
@@ -278,6 +290,7 @@ async fn execute(
             offset,
         );
     }
+    access.observe(&control, &target, Some(version), text.as_deref());
     raw(output)
 }
 fn fs_error(error: fs_contracts::FsError, offset: u32) -> Result<ToolBodyOutput, ToolRuntimeError> {
@@ -301,7 +314,11 @@ fn fs_error(error: fs_contracts::FsError, offset: u32) -> Result<ToolBodyOutput,
         ),
     }
 }
-async fn line_view(mut stream: FsTextStream, offset: u32, limit: u32) -> Result<Output, FsError> {
+async fn line_view(
+    mut stream: impl futures_util::Stream<Item = Result<String, FsError>> + Unpin,
+    offset: u32,
+    limit: u32,
+) -> Result<Output, FsError> {
     let mut output = Output {
         content: String::new(),
         offset,

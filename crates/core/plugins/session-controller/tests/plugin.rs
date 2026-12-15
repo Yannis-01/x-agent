@@ -79,6 +79,7 @@ const CD_PATH: &str = "/api/v2/session/session-1/cd";
 
 /// 记录收到的请求并返回固定结果的 Runtime 替身；克隆之间共享同一份记录。
 struct FakeRuntime {
+    steering: Arc<std::sync::Mutex<Vec<Option<bool>>>>,
     runs: Arc<std::sync::Mutex<Vec<(String, Prompt, AgentOptions)>>>,
     aborts: Arc<std::sync::Mutex<Vec<String>>>,
     snapshots: Arc<std::sync::Mutex<Vec<AgentSnapshot>>>,
@@ -91,6 +92,7 @@ impl Clone for FakeRuntime {
     fn clone(&self) -> Self {
         Self {
             runs: Arc::clone(&self.runs),
+            steering: Arc::clone(&self.steering),
             aborts: Arc::clone(&self.aborts),
             snapshots: Arc::clone(&self.snapshots),
             list_error: self.list_error,
@@ -104,6 +106,7 @@ impl FakeRuntime {
     fn new() -> Self {
         Self {
             runs: Arc::new(std::sync::Mutex::new(Vec::new())),
+            steering: Arc::default(),
             aborts: Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshots: Arc::new(std::sync::Mutex::new(Vec::new())),
             list_error: None,
@@ -119,6 +122,7 @@ impl AgentRuntimeApi for FakeRuntime {
         request: agent_runtime_contracts::execution_and_scheduling::RunAgentRequest,
     ) -> BoxFuture<'a, Result<RunAgentReceipt, AgentError>> {
         Box::pin(async move {
+            self.steering.lock().unwrap().push(request.steer);
             self.runs.lock().expect("runs lock").push((
                 request.session_id.to_string(),
                 request.prompt,
@@ -1188,6 +1192,27 @@ fn snapshot(session: &str, status: VisibilityStatus) -> AgentSnapshot {
 }
 
 #[tokio::test]
+async fn queue_and_steer_reach_the_session_owner_with_legacy_default_preserved() {
+    let host = start().await;
+    host.mount().await;
+    for mode in [Some(true), Some(false), None] {
+        let mut input: serde_json::Value =
+            serde_json::from_str(&prompt_body("same content")).unwrap();
+        if let Some(queued) = mode {
+            input["queued"] = serde_json::json!(queued);
+        }
+        let reply = host
+            .send(axum::http::Method::POST, PROMPT_PATH, &input.to_string())
+            .await;
+        assert_eq!(reply.status(), StatusCode::ACCEPTED);
+    }
+    assert_eq!(
+        *host.runtime.steering.lock().unwrap(),
+        [Some(false), Some(true), None]
+    );
+}
+
+#[tokio::test]
 async fn prompt_async_accepts_input() {
     let host = start().await;
     host.mount().await;
@@ -1219,9 +1244,9 @@ async fn prompt_async_accepts_input() {
     );
     assert_eq!(options.agent_name, "main");
     assert!(options.agent_type.is_empty());
-    assert!(options.tool_policy.is_none());
+    assert!(options.presenter.tool_policy.is_none());
     assert!(
-        options.model.is_none(),
+        options.presenter.model.is_none(),
         "a request without a model must leave it unset"
     );
 }
@@ -1242,7 +1267,7 @@ async fn prompt_async_forwards_the_requested_model_to_the_runtime() {
     let runs = host.runtime.runs.lock().expect("runs lock");
     let (_, _, options) = &runs[0];
     assert_eq!(
-        options.model,
+        options.presenter.model,
         Some(ModelRef::new("provider", "model")),
         "the requested model must reach the runtime unchanged"
     );
@@ -1270,7 +1295,7 @@ async fn prompt_async_accepts_a_second_model_for_the_same_session() {
     let runs = host.runtime.runs.lock().expect("runs lock");
     assert_eq!(runs.len(), 2);
     assert_eq!(
-        runs[1].2.model,
+        runs[1].2.presenter.model,
         Some(ModelRef::new("provider", "model-b")),
         "the runtime is the only place that decides how a changed model is applied"
     );
@@ -1693,7 +1718,7 @@ async fn tool_switches_are_mapped_into_the_tool_policy() {
     let (_, _, options) = &runs[0];
     // 只给开关表时，显式启用的工具构成白名单，未提及的工具不可用。
     assert_eq!(
-        options.tool_policy,
+        options.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(vec!["edit".to_owned()]),
             deny: vec!["bash".to_owned()],
@@ -1719,7 +1744,7 @@ async fn allowlist_is_authoritative_and_deny_overrides_it() {
     let runs = host.runtime.runs.lock().expect("runs lock");
     let (_, _, options) = &runs[0];
     assert_eq!(
-        options.tool_policy,
+        options.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(vec!["bash".to_owned(), "read".to_owned()]),
             deny: vec!["bash".to_owned()],
@@ -1744,7 +1769,7 @@ async fn empty_allowlist_disables_every_tool() {
     let runs = host.runtime.runs.lock().expect("runs lock");
     let (_, _, options) = &runs[0];
     assert_eq!(
-        options.tool_policy,
+        options.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(Vec::new()),
             deny: Vec::new(),
@@ -1779,14 +1804,14 @@ async fn agent_selects_the_definition() {
     assert_eq!(options.agent_name, "main");
     assert_eq!(options.system_prompt, "You are the reviewer agent.");
     assert_eq!(
-        options.tool_policy,
+        options.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(vec!["Grep".to_owned(), "Read".to_owned()]),
             deny: vec!["Bash".to_owned()],
             ..ToolPolicy::default()
         })
     );
-    assert_eq!(options.model, Some(ModelRef::new("acme", "opus")));
+    assert_eq!(options.presenter.model, Some(ModelRef::new("acme", "opus")));
 }
 
 /// 请求的白名单与定义的白名单取交集，黑名单取并集。
@@ -1814,7 +1839,7 @@ async fn request_tools_are_intersected_with_the_definition() {
     let runs = host.runtime.runs.lock().expect("runs lock");
     let (_, _, options) = &runs[0];
     assert_eq!(
-        options.tool_policy,
+        options.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(vec!["Read".to_owned()]),
             deny: vec!["Bash".to_owned(), "Grep".to_owned()],
@@ -1885,8 +1910,8 @@ async fn blank_agent_leaves_the_instance_type_empty() {
     let (_, _, options) = &runs[0];
     assert!(options.agent_type.is_empty());
     assert!(options.system_prompt.is_empty());
-    assert_eq!(options.tool_policy, None);
-    assert_eq!(options.model, None);
+    assert_eq!(options.presenter.tool_policy, None);
+    assert_eq!(options.presenter.model, None);
 }
 
 /// 状态接口直接读 `snapshot.agent_state.status`，本层不做任何判定。
@@ -2807,6 +2832,66 @@ fn prompt_body_with_permission_mode(text: &str, mode: &str) -> String {
     let mut body = serde_json::json!({ "parts": [{ "type": "text", "text": text }] });
     body["permission_mode"] = serde_json::Value::from(mode);
     body.to_string()
+}
+
+#[tokio::test]
+async fn blocked_session_ready_leaves_shared_settings_and_runtime_untouched() {
+    use cordis_plugin_sdk::{Listener, ResourceError, sdk::FunctionPlugin};
+    use session_controller_contracts::{SessionReadyDecision, SessionReadyWaterfall};
+
+    let host = start().await;
+    let permissions = Arc::new(FakePermissionSwitch::default());
+    let context = Arc::new(FakeSessionContext::default());
+    mount_fake_context(&host, context.clone()).await;
+    mount_fake_permission_switch(&host, permissions.clone()).await;
+    let gate = FunctionPlugin::new(
+        "test.session_controller.ready",
+        |ctx: PluginRunContext, _: Arc<()>| async move {
+            ctx.on(Listener::<SessionReadyWaterfall>::around(
+                |_, input, next| {
+                    Box::pin(async move {
+                        if input.model.as_deref() == Some("provider/blocked") {
+                            return Ok(SessionReadyDecision::Block {
+                                reason: "model blocked".into(),
+                            });
+                        }
+                        next.run(input).await
+                    })
+                },
+            ))?;
+            Ok::<_, ResourceError>(())
+        },
+    );
+    host.host
+        .context()
+        .plugin(gate, ())
+        .await
+        .unwrap()
+        .ready()
+        .await
+        .unwrap();
+    host.mount().await;
+    let mut body: serde_json::Value =
+        serde_json::from_str(&prompt_body_with_model("hello", "provider", "blocked")).unwrap();
+    body["system"] = "should not persist".into();
+    body["permission_mode"] = "plan".into();
+    body["queued"] = true.into();
+    let response = host
+        .send(axum::http::Method::POST, PROMPT_PATH, &body.to_string())
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(permissions.switches().is_empty());
+    assert!(context.writes().is_empty());
+    assert!(host.runtime.runs.lock().unwrap().is_empty());
+
+    body["model"]["modelID"] = "allowed".into();
+    let response = host
+        .send(axum::http::Method::POST, PROMPT_PATH, &body.to_string())
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(permissions.switches().len(), 1);
+    assert_eq!(context.writes().len(), 1);
+    assert_eq!(*host.runtime.steering.lock().unwrap(), [Some(false)]);
 }
 
 /// 输入里的 `permission_mode` 经共享契约交给权限插件，目标会话就是路径里的会话；

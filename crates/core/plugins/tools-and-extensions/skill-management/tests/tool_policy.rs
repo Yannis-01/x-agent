@@ -5,11 +5,16 @@
 //! 运行时一样发布“模型请求提交之前”的事件，查看监听方改写后的工具清单。
 
 use agent_runtime_contracts::execution_and_scheduling::RunId;
+use agent_runtime_contracts::execution_and_scheduling::*;
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    AgentLifecycle, EventEnvelope, LoopStartedEvent, SOURCE,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
     LoopLlmOptions, LoopLlmRequestPreArgs, LoopLlmRequestPreOutput, LoopLlmRequestPreWaterfall,
     LoopLlmRequestView,
 };
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
+use cordis_plugin_sdk::Event;
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{
     CallbackError, Context, InjectSpec, Plugin, PluginRunContext, PreparedPlugin, Runtime,
@@ -17,9 +22,16 @@ use cordis_plugin_sdk::{
 };
 use core_contracts::{CancellationToken, RequestId, SessionId, TurnId};
 use model_access_contracts::inference::ToolSchema;
+use permission_contracts::{
+    ApplyRunPermissionRules, RunPermissionRules, RunPermissionRulesService, RunRulesError,
+    RunRulesReceipt,
+};
+use skill_command_contracts::tool_policy;
 use skill_command_contracts::{
     SlashCommandContext, SlashCommandRegistryService, SlashCommandResult,
 };
+use std::future::Future;
+use std::pin::Pin;
 use std::{
     convert::Infallible,
     io,
@@ -83,6 +95,83 @@ impl Plugin for Requester {
     }
 }
 
+/// A stand-in for the permission plugin that records the rules it is handed.
+#[derive(Clone, Default)]
+struct Recorder(Arc<Mutex<Vec<RunPermissionRules>>>);
+
+impl ApplyRunPermissionRules for Recorder {
+    fn apply_run_permission_rules<'a>(
+        &'a self,
+        rules: RunPermissionRules,
+    ) -> Pin<Box<dyn Future<Output = Result<RunRulesReceipt, RunRulesError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.0.lock().unwrap().push(rules);
+            Ok(RunRulesReceipt {
+                applied: 1,
+                skipped: 0,
+            })
+        })
+    }
+}
+
+/// A plugin that publishes the stand-in as the permission module's service.
+struct Publisher;
+
+impl Plugin for Publisher {
+    type Config = Recorder;
+    type Input = Recorder;
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        "test.run-rules"
+    }
+
+    fn prepare(&self, recorder: Self::Config) -> Result<Self::Input, Infallible> {
+        Ok(recorder)
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        recorder: &Self::Input,
+    ) -> Result<(), io::Error> {
+        context
+            .provide(Arc::new(RunPermissionRulesService::new(Arc::new(
+                recorder.clone(),
+            ))))
+            .map_err(io::Error::other)
+            .map(|_| ())
+    }
+}
+
+async fn publish(runtime: &Runtime, recorder: Recorder) {
+    runtime
+        .context()
+        .spawn(PreparedPlugin::prepare(Publisher, recorder).unwrap())
+        .await
+        .unwrap();
+}
+
+/// The rules recorded so far, after giving the listeners a moment to run.
+async fn settled(recorder: &Recorder) -> Vec<RunPermissionRules> {
+    for _ in 0..40 {
+        if !recorder.0.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    recorded(recorder)
+}
+
+fn recorded(recorder: &Recorder) -> Vec<RunPermissionRules> {
+    recorder.0.lock().unwrap().clone()
+}
+
 struct Mounted {
     runtime: Runtime,
     slash: Arc<SlashCommandRegistryService>,
@@ -104,6 +193,11 @@ async fn mount() -> Mounted {
         "disallowed-tools:\n  - Bash\n  - PowerShell\n",
     );
     write_skill(skills.path(), "plain", "");
+    write_skill(
+        skills.path(),
+        "permitted",
+        "allowed-tools:\n  - Read\ndisallowed-tools:\n  - Bash\n  - \"Read(secret.txt)\"\n",
+    );
     let runtime = Runtime::new(Handle::current());
     let context = runtime.context();
     let requester = Arc::new(Mutex::new(None));
@@ -236,4 +330,80 @@ async fn a_skill_without_the_field_withholds_nothing() {
         TOOLS
     );
     drop(mounted.runtime);
+}
+
+/// The event the runtime publishes when a run starts.
+fn run_started(session: &str, run: &str) -> EventEnvelope<AgentLifecycle> {
+    let properties = AgentLifecycle {
+        identity: AgentIdentity {
+            runtime_id: RuntimeId::new("runtime-1"),
+            session_id: SessionId::new(session),
+            agent_instance_id: AgentInstanceId::new("instance-1"),
+        },
+        agent_state: AgentState {
+            status: VisibilityStatus::Busy,
+            loop_status: LoopStatus::Idle,
+            agent_status: AgentStatus::Creating,
+        },
+        run_id: Some(RunId::new(run)),
+        agent_kind: None,
+    };
+    EventEnvelope::new(
+        "event-1",
+        LoopStartedEvent::NAME,
+        "2026-12-14T00:00:00Z",
+        properties,
+    )
+    .with_source(SOURCE)
+    .with_session_id(session)
+}
+
+#[tokio::test]
+async fn a_skill_invoked_by_the_user_queues_its_tool_rules_for_the_next_run() {
+    let mounted = mount().await;
+    mounted
+        .slash
+        .dispatch_line("/permitted", &slash_context("rules-path"))
+        .await
+        .unwrap();
+    let (allow, deny) = tool_policy::take_permission_rules("rules-path", "run-1");
+    assert_eq!(allow, ["Read"]);
+    assert_eq!(deny, ["Read(secret.txt)"]);
+    // The bare disallowed name is still removed from the tool list.
+    assert!(tool_policy::disallowed_tools("rules-path", "run-1").contains("Bash"));
+}
+
+#[tokio::test]
+async fn the_run_started_event_hands_queued_rules_to_the_permission_module() {
+    let mounted = mount().await;
+    let recorder = Recorder::default();
+    publish(&mounted.runtime, recorder.clone()).await;
+    mounted
+        .slash
+        .dispatch_line("/permitted", &slash_context("rules-event"))
+        .await
+        .unwrap();
+    assert!(recorded(&recorder).is_empty());
+    mounted
+        .runtime
+        .context()
+        .emit::<LoopStartedEvent>(run_started("rules-event", "run-1"))
+        .unwrap();
+    assert_eq!(
+        settled(&recorder).await,
+        vec![RunPermissionRules {
+            session: "rules-event".to_owned(),
+            run: "run-1".to_owned(),
+            allow: vec!["Read".to_owned()],
+            deny: vec!["Read(secret.txt)".to_owned()],
+        }]
+    );
+    // The rules were handed over once: the next run of the session gets none.
+    mounted
+        .runtime
+        .context()
+        .emit::<LoopStartedEvent>(run_started("rules-event", "run-2"))
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(recorded(&recorder).len(), 1);
 }

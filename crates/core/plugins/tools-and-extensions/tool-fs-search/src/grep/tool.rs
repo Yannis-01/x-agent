@@ -156,7 +156,6 @@ pub(crate) fn definition(
 ) -> Result<ToolDefinition, ToolRuntimeError> {
     let options = engine.options.clone();
     let validating = options.clone();
-    let cwd = options.main_cwd;
     let definition = ToolDefinition::new(
         ToolName::new(GREP_TOOL_NAME)?,
         GREP_DESCRIPTION,
@@ -169,7 +168,11 @@ pub(crate) fn definition(
         },"required":["pattern","path","mode"],"additionalProperties":false}),
         vec![], Some(Arc::new(|_| Ok(ToolExecutionMode::Parallel))),
         Arc::new(move |execution| {
-            let (engine, generation) = (engine.clone(), generation.clone());
+            let (mut engine, generation) = (engine.clone(), generation.clone());
+            let origin = tool_execution_contracts::ToolCallOrigin::from_context(execution.prepared().context().request());
+            if let Some(path) = crate::plugin::workspace_path(&origin) {
+                engine.options.main_cwd = path.to_owned();
+            }
             Box::pin(async move {
                 let input = parse(execution.prepared().effective_arguments())?;
                 let page = GrepPage {
@@ -181,10 +184,10 @@ pub(crate) fn definition(
                     path: PathBuf::from(input.path),
                     mode: match input.mode { Mode::Content => GrepMode::Content(page), Mode::Count => GrepMode::Count(page), Mode::FilesWithMatches => GrepMode::FilesWithMatches(page) },
                 };
-                presentation::body_result(engine.execute(query, execution.prepared().context(), &generation).await)
+                presentation::body_result(engine.execute(query, execution.prepared().context(), &generation).await, &engine.options.main_cwd)
             })
         }),
-        Arc::new(move |raw| presentation::describe(raw, &cwd)),
+        Arc::new(presentation::describe),
     )?.with_effect(ToolEffect::ReadOnly)
         .with_subject_path(Arc::new(|value| {
             value

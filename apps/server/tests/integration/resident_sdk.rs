@@ -1,6 +1,6 @@
 //! Independent applications use the public SDK and the shipped host, with no service installation.
 use codeagent_sdk::{
-    ResidentOptions, connect_or_start_resident, connect_or_start_resident_with_options,
+    ConnectionMode, ResidentOptions, connect_or_start_resident_with_options, connect_with,
 };
 use std::{
     path::{Path, PathBuf},
@@ -49,8 +49,9 @@ async fn client_process() {
         );
         return;
     }
-    let client = connect_or_start_resident().await.unwrap();
-    let health = client.global_health().await.unwrap();
+    let shared = codeagent_sdk::connect().await.unwrap();
+    let health = shared.client.global_health().await.unwrap();
+    shared.close().await.unwrap();
     assert!(health.data.unwrap().healthy);
     let url = health.request.uri().authority().unwrap().to_string();
     std::fs::write(
@@ -132,11 +133,12 @@ async fn concurrent_apps_start_share_detach_and_restart() {
         codeagent_sdk::sdk_api_key(),
     );
     options_from_cli.auth_token = Some(exported["token"].as_str().unwrap().into());
-    let external = codeagent_sdk::create_code_agent_client(options_from_cli)
+    let external = connect_with(ConnectionMode::Attach(options_from_cli))
         .await
         .unwrap();
     assert!(
         external
+            .client
             .global_health()
             .await
             .unwrap()
@@ -144,8 +146,23 @@ async fn concurrent_apps_start_share_detach_and_restart() {
             .unwrap()
             .healthy
     );
+    external.close().await.unwrap();
     assert!(!dir.join("service-registration-v1.sha256").exists());
     // Both original client processes are gone; an independent application can still attach.
+    let shared = connect_with(ConnectionMode::Shared(options(&dir)))
+        .await
+        .unwrap();
+    assert!(
+        shared
+            .client
+            .global_health()
+            .await
+            .unwrap()
+            .data
+            .unwrap()
+            .healthy
+    );
+    shared.close().await.unwrap();
     let client = connect_or_start_resident_with_options(options(&dir))
         .await
         .unwrap();
@@ -176,6 +193,21 @@ async fn concurrent_apps_start_share_detach_and_restart() {
         .envs(user_dirs.iter().cloned());
     assert!(default_stop.status().unwrap().success());
     assert!(!read_grant(&dir).status.success());
+    assert!(
+        connect_or_start_resident_with_options(options(&dir))
+            .await
+            .is_err()
+    );
+    let started = Command::new(HOST)
+        .args(["host", "start", "--data-dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
     let new = connect_or_start_resident_with_options(options(&dir))
         .await
         .unwrap();
@@ -271,11 +303,20 @@ fn read_grant(data: &Path) -> std::process::Output {
 
 fn start_resident_at(data: &Path, address: &str) -> (std::process::Child, serde_json::Value) {
     use std::time::{Duration, Instant};
+    // This fixture explicitly starts an owner; automatic discovery cannot clear UserStop.
+    codeagent_plugin_updates_and_operations::shared_host::HostOperation::acquire(
+        data,
+        Duration::from_secs(5),
+    )
+    .unwrap()
+    .set_running(true, None)
+    .unwrap();
     let mut host = Command::new(HOST)
         .arg("resident-run")
         .arg("--data-dir")
         .arg(data.canonicalize().unwrap())
         .args(["--bind", address])
+        .current_dir(data)
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
@@ -411,4 +452,129 @@ async fn sdk_passes_custom_startup_budget_and_preserves_helper_timeout() {
         connect_or_start_resident_with_options(opts).await,
         Err(codeagent_sdk::ResidentError::Timeout)
     ));
+}
+
+/// SDV: The new SDK launcher keeps standalone storage separate from a stopped shared owner.
+#[tokio::test]
+async fn sdv_standalone_sdk_owns_only_its_private_child() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().canonicalize().unwrap();
+    assert!(
+        Command::new(HOST)
+            .args(["stop", "--data-dir"])
+            .arg(&data)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let prior = std::fs::read(data.join("lifecycle.json")).unwrap();
+    let mut options = codeagent_sdk::ServerOptions::new(&data, &data);
+    options.binary_path = Some(HOST.into());
+    options.timeout_ms = Some(30000);
+    let child = connect_with(ConnectionMode::Standalone(options))
+        .await
+        .unwrap();
+    assert!(
+        child
+            .client
+            .global_health()
+            .await
+            .unwrap()
+            .data
+            .unwrap()
+            .healthy
+    );
+    child.close().await.unwrap();
+    assert_eq!(prior, std::fs::read(data.join("lifecycle.json")).unwrap());
+    assert!(!data.join("resident-v1.bin").exists());
+    assert!(!data.join("db/codeagent.sqlite").exists());
+    let dir = std::fs::read_dir(data.join("runs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(!dir.join("lifecycle.json").exists());
+    let owner = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("service.lock"))
+        .unwrap();
+    owner.try_lock().unwrap();
+}
+
+/// SDV: Opt-in idle shutdown releases the owner without persisting UserStop.
+#[tokio::test]
+async fn sdv_idle_policy_is_live_and_never_disables_demand_start() {
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let _cleanup = Cleanup(data.clone());
+    let client = connect_or_start_resident_with_options(options(&data))
+        .await
+        .unwrap();
+    assert!(client.global_health().await.unwrap().data.unwrap().healthy);
+    drop(client);
+    let grant = read_grant(&data);
+    assert!(grant.status.success());
+    let grant: serde_json::Value = serde_json::from_slice(&grant.stdout).unwrap();
+    std::fs::write(
+        data.join("host.json"),
+        r#"{"host":{"idle_grace_seconds":0}}"#,
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(read_grant(&data).status.success());
+    std::fs::write(
+        data.join("host.json"),
+        r#"{"host":{"idle_exit_enabled":true,"idle_grace_seconds":0}}"#,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let status = codeagent_plugin_updates_and_operations::shared_host::status(&data).unwrap();
+        assert!(status.control.desired_running);
+        if !status.running {
+            break;
+        }
+        assert!(Instant::now() < deadline, "idle host did not exit");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    std::fs::write(data.join("host.json"), "{}").unwrap();
+    let next = connect_or_start_resident_with_options(options(&data))
+        .await
+        .unwrap();
+    assert!(next.global_health().await.unwrap().data.unwrap().healthy);
+    let current: serde_json::Value = serde_json::from_slice(&read_grant(&data).stdout).unwrap();
+    assert_ne!(grant["instance_id"], current["instance_id"]);
+}
+
+/// SDV: An explicit restart hands off the same data root without UserStop.
+#[tokio::test]
+async fn sdv_restart_reuses_durable_endpoint_and_changes_instance() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let _cleanup = Cleanup(data.clone());
+    let client = connect_or_start_resident_with_options(options(&data))
+        .await
+        .unwrap();
+    let old: serde_json::Value = serde_json::from_slice(&read_grant(&data).stdout).unwrap();
+    let reply = Command::new(HOST)
+        .args(["host", "restart", "--data-dir"])
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert!(
+        reply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reply.stderr)
+    );
+    let view: serde_json::Value = serde_json::from_slice(&reply.stdout).unwrap();
+    assert_eq!(view["desired_running"], true);
+    assert_eq!(view["installed_version"], view["running_version"]);
+    let current: serde_json::Value = serde_json::from_slice(&read_grant(&data).stdout).unwrap();
+    assert_eq!(old["address"], current["address"]);
+    assert_ne!(old["instance_id"], current["instance_id"]);
+    drop(client);
 }
