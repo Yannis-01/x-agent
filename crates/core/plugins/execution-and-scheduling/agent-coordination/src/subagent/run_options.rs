@@ -6,7 +6,7 @@
 
 use agent_coordination_contracts::subagent::SubagentForm;
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentId as RuntimeAgentId, AgentKind, AgentOptions, ToolPolicy,
+    AgentId as RuntimeAgentId, AgentKind, AgentOptions, AgentPresenter, ToolPolicy,
 };
 
 use super::types::DispatchPlan;
@@ -48,8 +48,11 @@ pub(crate) fn agent_options(plan: &DispatchPlan) -> AgentOptions {
         agent_kind: Some(agent_kind(plan.form)),
         system_prompt: plan.system_prompt.clone(),
         extras: Default::default(),
-        tool_policy: tool_policy_for(plan),
-        model: plan.model.clone(),
+        presenter: AgentPresenter {
+            tool_policy: tool_policy_for(plan),
+            model: plan.model.clone(),
+            ..Default::default()
+        },
         source: SOURCE.to_owned(),
     }
 }

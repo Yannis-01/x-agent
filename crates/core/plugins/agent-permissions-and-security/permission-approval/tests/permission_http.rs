@@ -96,7 +96,12 @@ impl ManageAdditionalDirectories for FakeDirectories {
         _session_id: &'a str,
         _directory: Option<&'a std::path::Path>,
     ) -> PermissionFuture<'a, Vec<AdditionalDirectory>> {
-        Box::pin(async move { Ok(Vec::new()) })
+        Box::pin(async move {
+            Ok(vec![AdditionalDirectory {
+                path: "/tmp/configured".into(),
+                source: AdditionalDirectorySource::UserSettings,
+            }])
+        })
     }
 
     fn add_additional_directory(
@@ -295,6 +300,7 @@ async fn plugin_routes_require_an_authenticated_identity() {
             Some(json!({"reply": "once"})),
         ),
         (Method::GET, "/api/v2/permission/missing/explain", None),
+        (Method::GET, "/api/v2/session/s1/working-directory", None),
         (
             Method::POST,
             "/api/v2/session/s1/working-directory",
@@ -386,6 +392,21 @@ async fn launcher_and_device_principals_keep_the_previous_behavior() {
         assert_eq!(status, StatusCode::OK, "{added}");
         assert_eq!(added["directories"][0]["source"], "session", "{added}");
 
+        let (status, listed) = request(
+            &fixture.router,
+            Method::GET,
+            "/api/v2/session/s1/working-directory",
+            Some(principal.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        assert_eq!(
+            listed,
+            json!({"directories": [{"path": "/tmp/configured", "source": "userSettings"}]}),
+            "{listed}"
+        );
+
         let (status, removed) = request(
             &fixture.router,
             Method::DELETE,
@@ -416,6 +437,7 @@ async fn absent_dependency_services_keep_the_unavailable_response() {
             Some(delete_rule_body()),
         ),
         (Method::GET, "/api/v2/permission/known/explain", None),
+        (Method::GET, "/api/v2/session/s1/working-directory", None),
         (
             Method::POST,
             "/api/v2/session/s1/working-directory",

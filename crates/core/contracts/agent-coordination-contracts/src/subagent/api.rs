@@ -1,6 +1,6 @@
 //! 子代理的领域端口。
 //!
-//! 端口只回答“协同层能对子代理做什么”：派发、终止、续命、恢复与查询；[`SubagentMetadataStore`]
+//! 端口只回答“协同层能对子代理做什么”：派发、终止、续命、投递、恢复与查询；[`SubagentMetadataStore`]
 //! 是唯一的持久化端口，只回答“子代理的元数据落在哪儿、怎么读写”。派发路由、门控、执行与结果
 //! 汇总都由实现方决定，不通过端口暴露。
 //!
@@ -16,8 +16,8 @@ use core_contracts::{AgentId, SessionId};
 
 use super::r#type::{
     CallerContext, DispatchInput, DispatchResult, RecoveryCandidate, RecoveryPipelineResult,
-    ResumeResult, SubagentMetadata, SubagentMetadataLocation, SubagentResult, SubagentTask,
-    TerminateResult,
+    ResumeResult, SubagentMessageResult, SubagentMetadata, SubagentMetadataLocation,
+    SubagentResult, SubagentTask, TerminateResult,
 };
 use crate::AgentCoordinationError;
 
@@ -99,9 +99,11 @@ pub trait Subagent: Send + Sync {
     /// `{session_data_dir(parent_session)}/subagents/agent-<agent_id>.ledger.json`：
     /// 父会话既决定记录的位置，也是这次续命的归属校验依据。
     ///
-    /// 前置条件：台账里的记录必须是 `Failed` 或 `Terminated`（已停止）。`Running` 的记录
-    /// 正在跑，`Pending` 的记录还没开始，两者都不能续命；续命是同一子代理身份上的**新一次
-    /// 运行**，不是“接着当前这次跑”。
+    /// 前置条件：台账里的记录必须已经收场（`Completed`、`Failed` 或 `Terminated`）。`Running`
+    /// 的记录正在跑，`Pending` 的记录还没开始，两者都不能续命；续命是同一子代理身份上的**新一次
+    /// 运行**，不是“接着当前这次跑”。`Completed` 也放行是因为“继续一个已经跑完的子代理”与
+    /// “重试一次失败的运行”是同一个动作；恢复候选的过滤（只挑可自动重试的失败类型）不在这
+    /// 一层。
     ///
     /// 失败约定：子代理不存在返回 [`AgentCoordinationError::AgentNotFound`]；进程重启后
     /// 派发台账缺失返回 [`AgentCoordinationError::SessionRecordMissing`]；记录不是已停止
@@ -123,6 +125,31 @@ pub trait Subagent: Send + Sync {
         agent_id: &'a AgentId,
         message: &'a str,
     ) -> BoxFuture<'a, Result<ResumeResult, AgentCoordinationError>>;
+
+    /// 给一个**既有**子代理投递一条输入：运行中排队到下一轮，已收场则开新一轮。
+    ///
+    /// 职责：按记录现状路由。`Running` 的记录把输入作为插队输入排到当前 Run 的下一轮
+    /// （不新建任务）；`Completed`/`Failed`/`Terminated` 的记录开新一轮——实例还在就复用，
+    /// 已被回收时由运行时按同一份 `AgentOptions` 重建。这条方法与 [`Subagent::resume_stopped`]
+    /// 的区别是**不对状态设限**：续命只服务“已停止”的记录，投递是主代理继续驱动一个子代理
+    /// 的正常路径。
+    ///
+    /// 前置条件：台账里必须有该子代理的记录，且归属是 `parent_session`；`Pending` 的记录还没
+    /// 开始执行，投递会被拒绝（固定 `Internal`）。
+    ///
+    /// 失败约定：记录不存在返回 [`AgentCoordinationError::AgentNotFound`]；记录归属别的父会话
+    /// 返回 [`AgentCoordinationError::SessionRecordMissing`]；`Pending` 记录返回固定说明的
+    /// [`AgentCoordinationError::Internal`]；运行时拒绝受理返回
+    /// [`AgentCoordinationError::Runtime`]。
+    ///
+    /// 状态影响：成功受理后记录回到 `Running`（`Pending` 之外的活状态），随后由这次运行的终态
+    /// 结算成 `Completed`/`Failed`/`Terminated`；排队**不**预留新的并发额度。
+    fn send_message<'a>(
+        &'a self,
+        parent_session: &'a SessionId,
+        agent_id: &'a AgentId,
+        message: &'a str,
+    ) -> BoxFuture<'a, Result<SubagentMessageResult, AgentCoordinationError>>;
 
     /// 查询一个父会话下可以恢复的子代理候选。
     ///

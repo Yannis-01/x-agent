@@ -5,7 +5,7 @@
 //! 端到端的工具行为在 `tests/plugin.rs`。
 
 use super::*;
-use agent_runtime_contracts::execution_and_scheduling::{AgentContext, Prompt, ToolPolicy};
+use agent_runtime_contracts::execution_and_scheduling::{AgentContext, AgentPresenter, Prompt, ToolPolicy};
 use core_contracts::CancellationToken;
 use std::sync::Arc;
 
@@ -20,7 +20,10 @@ fn input(tool_policy: Option<ToolPolicy>) -> LoopInput {
         prompt: Prompt::text("test"),
         is_mute: None,
         agent_context: Arc::new(AgentContext {
-            tool_policy,
+            presenter: AgentPresenter {
+                tool_policy,
+                ..Default::default()
+            },
             ..AgentContext::default()
         }),
         cancellation: CancellationToken::new(),

@@ -8,8 +8,8 @@
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::subagent::{
     BoxFuture, CallerContext, DispatchInput, DispatchResult, RecoveryCandidate,
-    RecoveryPipelineResult, ResumeResult, Subagent, SubagentResult, SubagentTask, SyncResult,
-    TerminateResult,
+    RecoveryPipelineResult, ResumeResult, Subagent, SubagentMessageResult, SubagentResult,
+    SubagentTask, SyncResult, TerminateResult,
 };
 use core_contracts::{AgentId, SessionId};
 use std::sync::Arc;
@@ -57,6 +57,15 @@ impl Subagent for Stub {
         _agent_id: &'a AgentId,
         _message: &'a str,
     ) -> BoxFuture<'a, Result<ResumeResult, AgentCoordinationError>> {
+        Box::pin(async move { Err(Stub::unimplemented()) })
+    }
+
+    fn send_message<'a>(
+        &'a self,
+        _parent_session: &'a SessionId,
+        _agent_id: &'a AgentId,
+        _message: &'a str,
+    ) -> BoxFuture<'a, Result<SubagentMessageResult, AgentCoordinationError>> {
         Box::pin(async move { Err(Stub::unimplemented()) })
     }
 

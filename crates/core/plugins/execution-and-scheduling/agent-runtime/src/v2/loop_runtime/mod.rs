@@ -12,7 +12,6 @@ mod llm_request_invoke;
 pub(crate) mod log;
 mod phases;
 mod prompt_waterfall;
-mod public_events;
 mod reply_events_invoke;
 mod session_append_invoke;
 mod stop_state;
@@ -53,6 +52,7 @@ pub type DefaultLoopFactory = LoopEngine;
 fn allow_background(input: &LoopInput) -> bool {
     input
         .agent_context
+        .presenter
         .tool_policy
         .as_ref()
         .and_then(|policy| policy.allow_background)

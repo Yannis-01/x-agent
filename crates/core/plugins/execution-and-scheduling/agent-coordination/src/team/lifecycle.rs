@@ -1138,8 +1138,11 @@ fn member_options(member: &Member, caller_agent: &AgentId, team_name: &str) -> A
         system_prompt: TEAM_SYSTEM_PROMPT.to_owned(),
         extras: member_extras(member, team_name),
         // 成员不额外收窄工具名单：本期由权限模式与 leader 的装配决定。
-        tool_policy: None,
-        model: member_model(member.model.as_ref()),
+        presenter: agent_runtime_contracts::execution_and_scheduling::AgentPresenter {
+            tool_policy: None,
+            model: member_model(member.model.as_ref()),
+            ..Default::default()
+        },
         source: TEAM_SOURCE.to_owned(),
     }
 }
@@ -1183,8 +1186,11 @@ pub(crate) fn leader_options(
             (EXTRA_COLOR.to_owned(), extra_color),
             (EXTRA_ROLE.to_owned(), Value::String(LEADER_ROLE.to_owned())),
         ]),
-        tool_policy: None,
-        model: None,
+        presenter: agent_runtime_contracts::execution_and_scheduling::AgentPresenter {
+            tool_policy: None,
+            model: None,
+            ..Default::default()
+        },
         source: TEAM_SOURCE.to_owned(),
     }
 }

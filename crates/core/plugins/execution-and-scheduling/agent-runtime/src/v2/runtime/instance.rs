@@ -231,11 +231,11 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             system_prompt: options.system_prompt.clone(),
             // 空扩展与未声明等价；空来源表示调用方未声明，二者都不占位。
             extras: (!options.extras.is_empty()).then(|| options.extras.clone()),
-            // 未指定模型时保持 `None`；Loop 请求阶段据此不提交模型目标，交由模型服务解析。
-            model: options.model.clone(),
             // 发起来源与受理时保持一致，供装配与适配阶段识别 compact 等实例。
             source: (!options.source.is_empty()).then(|| options.source.clone()),
-            tool_policy: options.tool_policy.clone(),
+            // 受理时冻结的展示字段；未指定模型时 `presenter.model` 保持 `None`，
+            // Loop 请求阶段据此不提交模型目标，交由模型服务解析。
+            presenter: options.presenter.clone(),
             interactive: self.interactive,
             // 索引在受理时登记过本代理：自根向下建树，并把本次 Run 的节点标成当前。
             // 未登记（理论上的旧实例/空标识）时保持未知，不合成根节点。

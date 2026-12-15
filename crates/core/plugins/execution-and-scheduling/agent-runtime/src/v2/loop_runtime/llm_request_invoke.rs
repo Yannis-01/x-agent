@@ -81,9 +81,6 @@ impl LoopEngine {
                     ctx.input.run_id.clone(),
                     ctx.turn().summary.turn_id.clone(),
                     model,
-                    // 领域事件继续使用上游身份，公开出口继承本轮 Scope 和失败取消令牌。
-                    ctx.internal.events.public_scope.clone(),
-                    ctx.control.cancellation.clone(),
                 );
                 fallback
                     .scope(
@@ -131,7 +128,7 @@ fn reply_model(input: &LoopInput) -> ReplyModel {
 
 /// Convert a specified instance model into the catalog's model reference.
 pub(super) fn configured_model(input: &LoopInput) -> Option<ModelRef> {
-    let selected = input.agent_context.model.as_ref()?;
+    let selected = input.agent_context.presenter.model.as_ref()?;
     if selected.provider.trim().is_empty() || selected.model.trim().is_empty() {
         return None;
     }

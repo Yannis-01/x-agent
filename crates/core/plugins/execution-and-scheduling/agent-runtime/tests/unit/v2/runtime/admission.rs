@@ -14,14 +14,14 @@ fn base() -> AgentOptions {
 fn a_model_is_taken_when_declared_and_kept_when_missing() {
     let current = base();
     let mut declared = base();
-    declared.model = Some(ModelRef::new("provider-b", "model-b"));
+    declared.presenter.model = Some(ModelRef::new("provider-b", "model-b"));
     assert_eq!(
-        merge_options(&current, &declared).unwrap().model,
+        merge_options(&current, &declared).unwrap().presenter.model,
         Some(ModelRef::new("provider-b", "model-b"))
     );
     let kept = merge_options(&current, &base()).unwrap();
     assert_eq!(
-        kept.model, None,
+        kept.presenter.model, None,
         "an undeclared model must keep the current one instead of clearing it"
     );
 }
@@ -66,24 +66,24 @@ fn an_empty_extras_map_keeps_the_current_one() {
 #[test]
 fn an_undeclared_tool_policy_keeps_the_narrowed_one() {
     let mut current = base();
-    current.tool_policy = Some(ToolPolicy {
+    current.presenter.tool_policy = Some(ToolPolicy {
         allow: Some(vec!["bash".into()]),
         deny: Vec::new(),
         ..ToolPolicy::default()
     });
     assert_eq!(
-        merge_options(&current, &base()).unwrap().tool_policy,
-        current.tool_policy
+        merge_options(&current, &base()).unwrap().presenter.tool_policy,
+        current.presenter.tool_policy
     );
     let mut declared = base();
-    declared.tool_policy = Some(ToolPolicy {
+    declared.presenter.tool_policy = Some(ToolPolicy {
         allow: None,
         deny: vec!["write".into()],
         ..ToolPolicy::default()
     });
     assert_eq!(
-        merge_options(&current, &declared).unwrap().tool_policy,
-        declared.tool_policy,
+        merge_options(&current, &declared).unwrap().presenter.tool_policy,
+        declared.presenter.tool_policy,
         "a declared policy is adopted as-is"
     );
 }

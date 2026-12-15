@@ -23,7 +23,7 @@ use agent_coordination_contracts::AgentCoordinationService;
 use agent_coordination_contracts::subagent::CallerContext;
 use agent_coordination_contracts::team::{AgentTeam, CreateMemberRequest, CreateTeamRequest};
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentOptions, Prompt, RunAgentRequest, SubmissionOutcome, ToolPolicy,
+    AgentOptions, AgentPresenter, Prompt, RunAgentRequest, SubmissionOutcome, ToolPolicy,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
@@ -324,11 +324,14 @@ impl Running {
         // 回环连接按内核协议应答，不带工具的请求才会到达它；本文件只验证附件的注入，
         // 所以给实例一个空白的工具名单。
         let options = AgentOptions {
-            tool_policy: Some(ToolPolicy {
-                allow: Some(Vec::new()),
-                deny: Vec::new(),
-                ..ToolPolicy::default()
-            }),
+            presenter: AgentPresenter {
+                tool_policy: Some(ToolPolicy {
+                    allow: Some(Vec::new()),
+                    deny: Vec::new(),
+                    ..ToolPolicy::default()
+                }),
+                ..Default::default()
+            },
             ..AgentOptions::new(LEADER_AGENT.into(), "assistant")
         };
         let since = self.calls.0.lock().unwrap().len();

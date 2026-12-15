@@ -4,8 +4,8 @@
 #[path = "support/loop_services.rs"]
 mod loop_services;
 
-#[path = "loop_part_events/scoped.rs"]
-mod scoped;
+#[path = "loop_part_events/public_envelopes.rs"]
+mod public_envelopes;
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
@@ -263,7 +263,7 @@ async fn response_start_announces_the_assistant_message_once() {
 async fn assistant_message_start_carries_the_configured_model_and_mode() {
     let mut configured = limited(turn_cap());
     let agent_context = Arc::make_mut(&mut configured.agent_context);
-    agent_context.model = Some(ModelRef {
+    agent_context.presenter.model = Some(ModelRef {
         provider: "first".into(),
         model: "model-a".into(),
         ..Default::default()

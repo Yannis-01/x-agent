@@ -248,6 +248,13 @@ fn apply_projection(
                 run.state = RunState::WaitingExternal;
             }
         }
+        // 恢复等待只记录“已提交的准备暂时无法在门前重建”，不改变调用阶段，也不隐含执行效果。
+        DurableFact::PreparationDeferred { call_id, .. } => {
+            check_id(call_id.as_str())?;
+            if !draft.calls.contains_key(&(run_id.clone(), call_id.clone())) {
+                return Err(invalid("deferral references an unknown call"));
+            }
+        }
         DurableFact::ToolOutcomeCommitted {
             call_id,
             permit_id,

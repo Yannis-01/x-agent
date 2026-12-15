@@ -159,8 +159,8 @@ path = "../contracts/core-assembly"
 [ "dependencies"."codeagent-plugin-tool-runtime" ]
 "path" = "../plugins/tools-and-extensions/tool-runtime"
 
-[ "dependencies"."codeagent-compatibility-sidecar-manager" ]
-"path" = "../../compatibility/sidecar-manager"
+[ "dependencies"."codeagent-compatibility-plugin-host-manager" ]
+"path" = "../../compatibility/plugin-host-manager"
 
 [ "dependencies"."codeagent-plugin-ecosystem-compatibility" ]
 "path" = "../plugins/tools-and-extensions/ecosystem-compatibility"

@@ -365,7 +365,7 @@ cargo test -p cmdline-host --all-targets --locked
 cargo test -p cli-framework --all-targets --locked
 cargo test -p codeagent-plugin-cli-flag-commands --all-targets --locked
 cargo test -p codeagent-plugin-cli-integration --all-targets --locked
-cargo test -p codeagent-core --test product_cli --locked
+cargo test -p codeagent-core --test integration product_cli:: --locked
 cargo run -p codeagent-core --bin codeagent-core -- --version
 cargo run -p codeagent-core --bin codeagent-core -- --help
 cargo run -p codeagent-core --bin codeagent-core -- --output-format json --version

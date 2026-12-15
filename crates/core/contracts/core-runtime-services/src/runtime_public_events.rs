@@ -1,11 +1,9 @@
-use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use core_contracts::sse_event::{EventAppendError, EventAppendInput};
 
 // 宿主负责把领域事件投影成公开载荷，运行时只保留业务事件及真实 Scope。
+// 模型分片、内容块和工具调用结束走类型化领域事件，由总线在接收侧接纳；
+// 剩余变体是还没有类型化事件的工具运行时通知。
 pub enum RuntimePublicEvent {
-    Block(ev::LlmBlockReceived),
-    Chunk(ev::LlmChunkReceived),
-    ToolCompleted(ev::ToolCallCompleted),
     ToolProgress(ToolCallProgress),
     /// A tool call changed one file; `FileWatcherUpdated` describes the same
     /// change as a file-system operation.

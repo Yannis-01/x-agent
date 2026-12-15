@@ -31,8 +31,8 @@ fn definition(name: &str) -> AgentDefinition {
 fn options(model: Option<(&str, &str)>, tools: Option<ToolPolicy>) -> AgentOptions {
     let mut options = AgentOptions::new(AgentId::new("agent-1"), "main");
     options.agent_type = "reviewer".to_owned();
-    options.model = model.map(|(provider, model)| ModelRef::new(provider, model));
-    options.tool_policy = tools;
+    options.presenter.model = model.map(|(provider, model)| ModelRef::new(provider, model));
+    options.presenter.tool_policy = tools;
     options
 }
 
@@ -168,7 +168,7 @@ fn two_unconstrained_sides_still_declare_an_empty_policy() {
         .expect("the definition applies");
 
     // 实例复用按“非空即覆盖”合并：显式空策略才能清掉上一个代理类型的约束。
-    assert_eq!(options.tool_policy, Some(ToolPolicy::default()));
+    assert_eq!(options.presenter.tool_policy, Some(ToolPolicy::default()));
 }
 
 #[test]
@@ -186,7 +186,7 @@ fn a_definition_without_tool_constraints_keeps_the_request_policy() {
         .expect("the definition applies");
 
     assert_eq!(
-        options.tool_policy,
+        options.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(vec!["Read".to_owned()]),
             deny: vec!["Bash".to_owned()],
@@ -212,7 +212,7 @@ fn whitelists_intersect_and_blacklists_union() {
     apply(&mut options, "session-1", &offense, None).expect("the definition applies");
 
     assert_eq!(
-        options.tool_policy,
+        options.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(vec!["Read".to_owned()]),
             deny: vec!["Bash".to_owned(), "Grep".to_owned()],
@@ -230,7 +230,7 @@ fn an_explicit_empty_whitelist_stays_empty() {
     apply(&mut options, "session-1", &reviewer, None).expect("the definition applies");
 
     assert_eq!(
-        options.tool_policy,
+        options.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(Vec::new()),
             deny: Vec::new(),
@@ -247,7 +247,7 @@ fn a_request_model_wins_over_the_definition() {
 
     apply(&mut options, "session-1", &reviewer, None).expect("the definition applies");
 
-    assert_eq!(options.model, Some(ModelRef::new("acme", "request")));
+    assert_eq!(options.presenter.model, Some(ModelRef::new("acme", "request")));
 }
 
 #[test]
@@ -258,7 +258,7 @@ fn a_definition_model_is_split_into_provider_and_model() {
 
     apply(&mut options, "session-1", &reviewer, None).expect("the definition applies");
 
-    assert_eq!(options.model, Some(ModelRef::new("acme", "opus")));
+    assert_eq!(options.presenter.model, Some(ModelRef::new("acme", "opus")));
 }
 
 #[test]
@@ -293,7 +293,7 @@ fn inherit_leaves_the_model_unset() {
 
     apply(&mut options, "session-1", &reviewer, None).expect("inherit is not an error");
 
-    assert_eq!(options.model, None);
+    assert_eq!(options.presenter.model, None);
 }
 
 #[test]
@@ -323,7 +323,7 @@ fn a_role_alias_resolves_through_the_selection_service() {
     apply(&mut options, "session-1", &reviewer, Some(&selector)).expect("the role resolves");
 
     assert_eq!(
-        options.model,
+        options.presenter.model,
         Some(ModelRef {
             provider: "acme".to_owned(),
             model: "mini".to_owned(),

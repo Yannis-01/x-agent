@@ -76,6 +76,89 @@ async fn default_http_stream_keeps_legacy_frames_and_process_events_out_of_works
 }
 
 #[tokio::test]
+async fn typed_model_chunks_reach_the_workspace_stream_without_business_publish_calls() {
+    use agent_runtime_contracts::execution_and_scheduling::RunId;
+    use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+    use cordis_plugin_sdk::Event as _;
+    use core_contracts::{SessionId, TurnId};
+
+    let mut state = ServerState::default();
+    let runtime = support::mount(&mut state).await;
+    let scopes = state.event_scopes().unwrap();
+    let origin = workspace("typed");
+    scopes.0.bind_session("typed-session", &origin, 1).unwrap();
+    let (_host, app) = support::router(state).await;
+    let mut instance = support::open(
+        &app,
+        &format!("/api/v2/event?{}", query(&origin)),
+        None,
+        None,
+    )
+    .await;
+    support::next_event(&mut instance, "server.connected").await;
+    // 业务侧只发布类型化领域事件；落盘由总线接收侧监听完成。
+    runtime
+        .context()
+        .emit::<ev::LlmChunkReceivedEvent>(
+            ev::EventEnvelope::new(
+                "00000000-0000-7000-8000-0000000000aa",
+                ev::LlmChunkReceivedEvent::NAME,
+                "2026-12-14T00:00:00.000Z",
+                ev::LlmChunkReceived {
+                    session_id: SessionId::from("typed-session"),
+                    run_id: RunId::new("r"),
+                    turn_id: TurnId::from("t"),
+                    message_id: "msg-1".into(),
+                    part_id: "prt_0".into(),
+                    field: ev::LlmChunkField::Text,
+                    chunk: "你".into(),
+                    display_delta: None,
+                },
+            )
+            .with_visibility(ev::LlmChunkReceivedEvent::VISIBILITY)
+            .with_session_id("typed-session")
+            .with_source(ev::SOURCE),
+        )
+        .unwrap();
+    let (_, delta) = support::next_event(&mut instance, "message.part.delta").await;
+    assert_eq!(delta["properties"]["delta"], "你");
+    assert_eq!(delta["properties"]["sessionID"], "typed-session");
+    assert_eq!(delta["properties"]["messageID"], "msg-1");
+    assert_eq!(delta["properties"]["field"], "text");
+    // 内容块：同一个会话的公开块事件也由接收侧落盘。
+    runtime
+        .context()
+        .emit::<ev::LlmBlockReceivedEvent>(
+            ev::EventEnvelope::new(
+                "00000000-0000-7000-8000-0000000000ab",
+                ev::LlmBlockReceivedEvent::NAME,
+                "2026-12-14T00:00:00.001Z",
+                ev::LlmBlockReceived {
+                    session_id: SessionId::from("typed-session"),
+                    run_id: RunId::new("r"),
+                    turn_id: TurnId::from("t"),
+                    block: ev::LlmBlock {
+                        message_id: "msg-1".into(),
+                        part_id: "prt_0".into(),
+                        started_at_ms: 1,
+                        ended_at_ms: Some(2),
+                        content: ev::LlmBlockContent::Text {
+                            text: "你好".into(),
+                        },
+                    },
+                },
+            )
+            .with_visibility(ev::LlmBlockReceivedEvent::VISIBILITY)
+            .with_session_id("typed-session")
+            .with_source(ev::SOURCE),
+        )
+        .unwrap();
+    let (_, part) = support::next_event(&mut instance, "message.part.updated").await;
+    assert_eq!(part["properties"]["part"]["text"], "你好");
+    assert_eq!(part["properties"]["sessionID"], "typed-session");
+}
+
+#[tokio::test]
 async fn request_headers_do_not_switch_the_server_output_format() {
     let mut state = ServerState::default();
     let _runtime = support::mount(&mut state).await;

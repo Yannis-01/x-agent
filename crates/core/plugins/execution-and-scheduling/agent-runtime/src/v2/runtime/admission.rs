@@ -41,13 +41,49 @@ pub(super) fn merge_options(
         } else {
             requested.extras.clone()
         },
+        presenter: merge_presenter(&requested.presenter, &current.presenter),
+        source: declared(&requested.source, &current.source),
+    })
+}
+
+/// 展示字段逐项按「请求非空即覆盖」合并，与原 `model`、`tool_policy` 规则一致。
+fn merge_presenter(requested: &AgentPresenter, current: &AgentPresenter) -> AgentPresenter {
+    AgentPresenter {
         tool_policy: requested
             .tool_policy
             .clone()
             .or_else(|| current.tool_policy.clone()),
-        model: requested.model.clone().or_else(|| current.model.clone()),
-        source: declared(&requested.source, &current.source),
-    })
+        model: requested
+            .model
+            .clone()
+            .or_else(|| current.model.clone()),
+        mcp_servers: requested
+            .mcp_servers
+            .clone()
+            .or_else(|| current.mcp_servers.clone()),
+        skills: requested
+            .skills
+            .clone()
+            .or_else(|| current.skills.clone()),
+        hooks: requested
+            .hooks
+            .clone()
+            .or_else(|| current.hooks.clone()),
+        effort: requested.effort.clone().or_else(|| current.effort.clone()),
+        memory: requested
+            .memory
+            .clone()
+            .or_else(|| current.memory.clone()),
+        permission_mode: requested
+            .permission_mode
+            .clone()
+            .or_else(|| current.permission_mode.clone()),
+        max_turns: requested.max_turns.or(current.max_turns),
+        initial_prompt: requested
+            .initial_prompt
+            .clone()
+            .or_else(|| current.initial_prompt.clone()),
+    }
 }
 
 /// 请求里声明的值非空就采用，否则沿用当前值。

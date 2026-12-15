@@ -11,6 +11,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
+use super::pending::PendingInits;
+
 const LOG_TARGET: &str = "codeagent_transcript";
 const REGISTRY_POISONED: &str = "transcript backend registry poisoned";
 
@@ -21,6 +23,11 @@ const REGISTRY_POISONED: &str = "transcript backend registry poisoned";
 /// 再次 `apply` 后端插件时不会误报冲突，而带着不同配置的重复注册仍以 `AlreadyRegistered` 拒绝。
 /// `create_transcripts` 为会话选型，仅在所选后端初始化成功后登记；其余接口按会话路由到已选后端。
 /// 会话尚未登记选型时，若只有一个候选后端则回退到它，否则返回 `BackendUnavailable`。
+///
+/// `create_session` 不建文件：init 条目先登记在 [`PendingInits`] 里，`append_entry` 在写入前把
+/// 它物化（建转录 + 先写 init），因此 init 恒为转录首条记录。待落盘会话上的 `flush` /
+/// `relocate_transcript` / `delete_transcript` / `read_events` 按「磁盘上没有转录」的语义答复，
+/// 不会因为查询或收尾就把文件建出来。
 #[derive(Clone, Default)]
 pub struct Transcript {
     /// 候选后端，按注册顺序存放。
@@ -29,6 +36,8 @@ pub struct Transcript {
     selections: Arc<Mutex<HashMap<SessionId, usize>>>,
     /// 同一会话的初始化串行锁；等待者复用首个成功结果。
     init_locks: Arc<Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
+    /// 待落盘的会话初始化登记表；与 `Session` 插件、记账元数据插件共享同一份状态。
+    pending: PendingInits,
 }
 
 impl Transcript {
@@ -36,11 +45,84 @@ impl Transcript {
         Self::default()
     }
 
+    /// 待落盘初始化登记表：装配层把它发布成 Cordis 服务，测试用它构造共享同一份状态的会话服务。
+    pub fn pending_inits(&self) -> PendingInits {
+        self.pending.clone()
+    }
+
     fn candidates(&self) -> Result<Vec<Arc<dyn TranscriptStoreBackend>>, TranscriptError> {
         self.candidates
             .read()
             .map(|candidates| candidates.clone())
             .map_err(|_| registry_poisoned(""))
+    }
+
+    /// 该会话的初始化串行锁（首次使用时创建）。
+    fn init_lock(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Arc<tokio::sync::Mutex<()>>, TranscriptError> {
+        let lock = self
+            .init_locks
+            .lock()
+            .map_err(|_| registry_poisoned(session_id.as_str()))?
+            .entry(session_id.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        Ok(lock)
+    }
+
+    /// 选型并让后端初始化转录。调用方必须持有该会话的 [`Self::init_lock`]。
+    async fn create_selected(
+        &self,
+        session_id: &SessionId,
+        working_directory: &Path,
+        parent_session_id: Option<SessionId>,
+    ) -> Result<(), TranscriptError> {
+        if let Some(index) = self
+            .selections
+            .lock()
+            .ok()
+            .and_then(|selections| selections.get(session_id).copied())
+            && self.candidates()?.get(index).is_some()
+        {
+            return Ok(());
+        }
+        let (backend, index) = self.select_candidate(session_id).await?;
+        backend
+            .create_transcripts(session_id, working_directory, parent_session_id)
+            .await?;
+        // 只有初始化成功才登记选型结果。
+        self.selections
+            .lock()
+            .map_err(|_| registry_poisoned(session_id.as_str()))?
+            .insert(session_id.clone(), index);
+        Ok(())
+    }
+
+    /// 把待落盘的 init 条目物化：建转录并先写 init，再交给本次写入。
+    ///
+    /// 失败时保留登记、原样返回错误，下一次写入重试；成功才丢弃登记。并发写入由会话初始化锁串行，
+    /// 后到的写入看到登记已消失就只写自己那一条，init 因此只落一次且总在最前。
+    async fn materialize(&self, session_id: &SessionId) -> Result<(), TranscriptError> {
+        if !self.pending.is_pending(session_id) {
+            return Ok(());
+        }
+        let init_lock = self.init_lock(session_id)?;
+        let _initializing = init_lock.lock().await;
+        let Some(pending) = self.pending.get(session_id) else {
+            return Ok(());
+        };
+        let working_directory = pending.working_directory().to_path_buf();
+        let parent_session_id = pending.parent_session_id().cloned();
+        self.create_selected(session_id, &working_directory, parent_session_id)
+            .await?;
+        self.backend_for(session_id)
+            .await?
+            .append_entry(session_id, entry_value(pending.entry()), None, None)
+            .await?;
+        self.pending.forget(session_id);
+        Ok(())
     }
 
     /// `create_transcripts` 的选型：会话已登记则复用，否则取首个候选后端。
@@ -209,35 +291,10 @@ impl TranscriptApi for Transcript {
     ) -> BoxFuture<'a, Result<(), TranscriptError>> {
         Box::pin(async move {
             // 同一会话的首次初始化串行化：等待者拿到锁后复用已完成的选型。
-            let init_lock = {
-                self.init_locks
-                    .lock()
-                    .map_err(|_| registry_poisoned(session_id.as_str()))?
-                    .entry(session_id.clone())
-                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                    .clone()
-            };
+            let init_lock = self.init_lock(session_id)?;
             let _initializing = init_lock.lock().await;
-            if let Some(index) = self
-                .selections
-                .lock()
-                .ok()
-                .and_then(|selections| selections.get(session_id).copied())
-            {
-                if self.candidates()?.get(index).is_some() {
-                    return Ok(());
-                }
-            }
-            let (backend, index) = self.select_candidate(session_id).await?;
-            backend
-                .create_transcripts(session_id, working_directory, parent_session_id)
-                .await?;
-            // 只有初始化成功才登记选型结果。
-            self.selections
-                .lock()
-                .map_err(|_| registry_poisoned(session_id.as_str()))?
-                .insert(session_id.clone(), index);
-            Ok(())
+            self.create_selected(session_id, working_directory, parent_session_id)
+                .await
         })
     }
 
@@ -249,6 +306,8 @@ impl TranscriptApi for Transcript {
         operation_id: Option<OperationId>,
     ) -> BoxFuture<'a, Result<AppendReceipt, TranscriptError>> {
         Box::pin(async move {
+            // 会话第一次真实写入时先把登记的 init 落盘，init 因此恒为首条记录。
+            self.materialize(session_id).await?;
             // 链字段补全与修订仲裁归后端；本层仅把调用方条目转成条目 JSON 后透传。
             let value = entry_value(entry);
             self.backend_for(session_id)
@@ -269,6 +328,11 @@ impl TranscriptApi for Transcript {
                 TranscriptTarget::SubSession { session_id, .. } => session_id,
                 TranscriptTarget::Agent { session_id, .. } => session_id,
             };
+            // 待落盘的主转录还没有文件：按空转录答复，不把「还没落盘」说成路由缺失。
+            if matches!(target, TranscriptTarget::Session(_)) && self.pending.is_pending(session_id)
+            {
+                return Ok(Vec::new());
+            }
             // 读不到历史与确实没有历史必须可区分：路由失败直接报错，不以空列表掩盖。
             self.backend_for(session_id)
                 .await?
@@ -281,7 +345,13 @@ impl TranscriptApi for Transcript {
         &'a self,
         session_id: &'a SessionId,
     ) -> BoxFuture<'a, Result<(), TranscriptError>> {
-        Box::pin(async move { self.backend_for(session_id).await?.flush(session_id).await })
+        Box::pin(async move {
+            // 待落盘的会话在磁盘上没有转录：没有需要排空的内容，也不因此把文件建出来。
+            if self.pending.is_pending(session_id) {
+                return Ok(());
+            }
+            self.backend_for(session_id).await?.flush(session_id).await
+        })
     }
 
     fn relocate_transcript<'a>(
@@ -290,6 +360,10 @@ impl TranscriptApi for Transcript {
         to_working_directory: &'a Path,
     ) -> BoxFuture<'a, Result<(), TranscriptError>> {
         Box::pin(async move {
+            // 待落盘的会话没有文件可搬：只换登记里的落点目录，第一次落盘直接落在新目录。
+            if self.pending.relocate(session_id, to_working_directory) {
+                return Ok(());
+            }
             // 迁移归后端：本层只按会话选型把请求路由到该会话唯一的后端。
             self.backend_for(session_id)
                 .await?
@@ -304,10 +378,20 @@ impl TranscriptApi for Transcript {
         await_deletion: bool,
     ) -> BoxFuture<'a, Result<DeleteReport, TranscriptError>> {
         Box::pin(async move {
-            self.backend_for(session_id)
-                .await?
-                .delete_transcript(session_id, await_deletion)
-                .await
+            let was_pending = self.pending.forget(session_id);
+            match self.backend_for(session_id).await {
+                Ok(backend) => backend.delete_transcript(session_id, await_deletion).await,
+                // 从未落盘的会话没有可删的转录，也还没有选型：按「没有删除任何文件」成功返回。
+                Err(TranscriptError::BackendUnavailable { .. }) if was_pending => {
+                    Ok(DeleteReport {
+                        session_id: session_id.as_str().to_owned(),
+                        unflushed_count: 0,
+                        file_removed: Some(false),
+                        awaited: await_deletion,
+                    })
+                }
+                Err(error) => Err(error),
+            }
         })
     }
 

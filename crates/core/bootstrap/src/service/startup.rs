@@ -1219,7 +1219,7 @@ async fn mount_sse_event_bus_with_journal(
                 mappings,
                 runtime: Some(
                     core_runtime_services::runtime_public_events::RuntimePublicEvents {
-                        project: super::runtime_events::project_public_event,
+                        project: codeagent_plugin_sdk_integration::plugin::sdk_event_adapter::project_public_event,
                     },
                 ),
             },

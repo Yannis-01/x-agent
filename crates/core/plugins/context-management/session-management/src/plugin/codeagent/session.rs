@@ -16,6 +16,7 @@ use std::sync::Arc;
 use crate::codeagent::session::Session;
 use crate::codeagent::session::config::SessionConfig;
 use crate::codeagent::session::events::SessionEventSink;
+use crate::codeagent::transcript::PendingInits;
 use crate::storage::{ModelWorkspaceMatch, SqliteStore};
 use agent_runtime_contracts::TurnAdmissionScope;
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
@@ -168,6 +169,7 @@ impl Plugin for SessionPlugin {
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
         InjectSpec::none()
             .require::<TranscriptService>()
+            .require::<PendingInits>()
             .require::<SessionMetaService>()
             .optional::<ConfigSchemaRegistry>()
             .optional::<SettingsProvider>()
@@ -183,6 +185,7 @@ impl Plugin for SessionPlugin {
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         let transcript = ctx.service_snapshot::<TranscriptService>()?;
+        let pending = ctx.service_snapshot::<PendingInits>()?;
         let meta = ctx.service_snapshot::<SessionMetaService>()?;
         // 设置服务可选：有它时登记本插件拥有的设置项（`showPreCompactMessages` 等），并按
         // 设置决定 compact 前消息的可见性；缺席时沿用默认值。
@@ -221,6 +224,7 @@ impl Plugin for SessionPlugin {
                     .and_then(|service| service.call(|service, _| service.0.clone()).ok()),
             }),
             config.clone(),
+            (*pending).clone(),
         );
 
         ctx.provide(Arc::new(SessionDirectoryLookup(session.clone())))?;

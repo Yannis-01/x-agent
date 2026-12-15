@@ -129,9 +129,9 @@ async fn a_sync_dispatch_runs_one_session_and_projects_the_report() {
         "the requested agent type is carried as-is"
     );
     assert_eq!(sent.agent_options.system_prompt, plan.system_prompt);
-    assert_eq!(sent.agent_options.tool_policy, plan.tool_policy);
+    assert_eq!(sent.agent_options.presenter.tool_policy, plan.tool_policy);
     // 模型在计划里已经是运行期形状，执行层只做克隆。
-    assert_eq!(sent.agent_options.model, plan.model);
+    assert_eq!(sent.agent_options.presenter.model, plan.model);
     assert_eq!(sent.agent_options.source, "subagent");
     assert_eq!(
         sent.agent_options.agent_kind,
@@ -551,7 +551,7 @@ async fn background_registers_a_task_and_returns_without_waiting() {
     assert_eq!(
         requests[0]
             .agent_options
-            .tool_policy
+            .presenter.tool_policy
             .as_ref()
             .and_then(|policy| policy.allow_background),
         Some(false)
@@ -827,7 +827,7 @@ async fn an_inherited_dispatch_runs_on_the_forked_session_in_the_background() {
     assert_eq!(sent.agent_options.agent_kind, Some(AgentKind::InheritFork));
     assert_eq!(
         sent.agent_options
-            .tool_policy
+            .presenter.tool_policy
             .as_ref()
             .and_then(|policy| policy.allow_background),
         Some(false)
@@ -927,7 +927,7 @@ async fn a_silent_fork_runs_on_the_forked_session_without_persistent_traces() {
     assert_eq!(
         requests[0]
             .agent_options
-            .tool_policy
+            .presenter.tool_policy
             .as_ref()
             .and_then(|policy| policy.allow_background),
         Some(false)

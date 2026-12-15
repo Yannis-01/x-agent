@@ -10,7 +10,10 @@
 //!
 //! TODO(session-history): 尚未提供 HTTP 端点（回退范围查询 / 回退编排入口）；待会话回退 HTTP 层接入时
 //! 在这里补上对应的查询与编排入口。
-//! TODO(session-history): 观测指标 `session_history.effect.count`（按 service_key 分标签）尚未接入。
+//! NOTE(context-session-history-metrics)：观测指标 `session_history.effect.count`（按 service_key 分
+//! 标签）目前以 `tracing` 结构化字段（`service_key`）承载——本 crate 没有指标基建依赖，仓库里
+//! 的 OpenTelemetry meter 只在 bootstrap 与 fs 插件内接线，没有面向插件的能力，因此无需动作。
+//! 指标基建就绪后（出现插件可用的 meter 端口）迁移成同名计数器；届时回看此处。
 
 mod session_history;
 

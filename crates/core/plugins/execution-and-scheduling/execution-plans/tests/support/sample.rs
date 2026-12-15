@@ -1,5 +1,6 @@
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentContext, AgentId, AgentOptions, InputOrigin, LoopOutcome, RunReport, UsageSummary,
+    AgentContext, AgentId, AgentOptions, AgentPresenter, InputOrigin, LoopOutcome, RunReport,
+    UsageSummary,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::events::RunContinuationInput;
 use codeagent_plugin_execution_plans::goal::state::{Goal, GoalStatus};
@@ -92,8 +93,11 @@ pub fn input(outcome: LoopOutcome, origin: InputOrigin, cancelled: bool) -> RunC
             agent_kind: None,
             system_prompt: String::new(),
             extras: None,
-            tool_policy: None,
-            model: None,
+            presenter: AgentPresenter {
+                tool_policy: None,
+                model: None,
+                ..Default::default()
+            },
             source: None,
             interactive: true,
             inheritance_tree: None,

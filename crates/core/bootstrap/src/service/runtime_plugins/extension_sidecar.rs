@@ -1,9 +1,9 @@
 //! Bridge CodeAgent extension scripts into the native runtime.
 
 use crate::service::runtime_plugins::extension_sidecar_sdk::CoreSidecarServiceRouter;
-use codeagent_compatibility_sidecar_manager::{
-    GrantKind, HookGrant, NodeProcessTransport, PluginLoadRequest, SDK_METHODS, SidecarBridge,
-    SidecarPolicy,
+use codeagent_compatibility_plugin_host_manager::{
+    DEFAULT_IDLE_EXIT_SECS, GrantKind, HookGrant, IDLE_EXIT_RANGE_SECS, PluginLoadRequest,
+    SDK_METHODS, SidecarBridge, SidecarPolicy, UnitProcessTransport,
 };
 use codeagent_plugin_ecosystem_compatibility::{
     COMPONENT_ID, ExtensionSidecarConfig, ExtensionSidecarPlugin, LOG_TARGET,
@@ -15,7 +15,11 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
+
+/// 单元空闲退出的秒数，取值 10～600，缺省 60。
+const IDLE_EXIT_ENV: &str = "CODEAGENT_EXTENSION_UNIT_IDLE_EXIT_S";
 
 pub(crate) async fn mount_extension_sidecar(
     runtime: &mut crate::service::builtin_runtime::BuiltinRuntime,
@@ -32,24 +36,15 @@ pub(crate) async fn mount_extension_sidecar(
         return Ok(());
     }
     let workspace = Arc::from(std::env::current_dir()?.to_string_lossy().as_ref());
-    let (node, entry, adapter_dir) = sidecar_runtime()?;
+    let (node, entry) = sidecar_runtime()?;
     let mut policy = SidecarPolicy::new(&node, &entry, &workspace);
     policy.allowed_entries = entries
         .iter()
         .map(|entry| Arc::from(entry.to_string_lossy().as_ref()))
         .collect();
-    let transport = Arc::new(NodeProcessTransport::new(
-        &node,
-        &entry,
-        &[format!("--adapter-dir={adapter_dir}")],
-    ));
-    let bridge = match SidecarBridge::start(policy, transport).await {
-        Ok(bridge) => bridge,
-        Err(error) => {
-            tracing::warn!(target: LOG_TARGET, error = ?error, "CodeAgent extension sidecar unavailable");
-            return Ok(());
-        }
-    };
+    policy.idle_exit = Some(idle_exit());
+    // 启动时不拉起单元：只登记要装载的插件，会话创建或第一轮对话时由插件按需拉起。
+    let bridge = SidecarBridge::new(policy, Arc::new(UnitProcessTransport::new(&node, &entry)));
     bridge
         .set_service_router(Arc::new(CoreSidecarServiceRouter {
             context: runtime.context(),
@@ -57,19 +52,18 @@ pub(crate) async fn mount_extension_sidecar(
         .await;
     for (plugin_id, entry) in plugin_ids(&entries) {
         if let Err(error) = bridge
-            .load_plugin(load_request(&entry, &workspace, plugin_id))
+            .register_plugin(load_request(&entry, &workspace, plugin_id))
             .await
         {
             tracing::warn!(
                 target: LOG_TARGET,
                 entry = %entry.display(),
                 error = ?error,
-                "CodeAgent extension load failed"
+                "CodeAgent extension registration failed"
             );
         }
     }
-    let plugins = bridge.snapshot().await.plugins;
-    tracing::info!(target: LOG_TARGET, plugins = ?plugins, "CodeAgent extension sidecar plugins loaded");
+    tracing::info!(target: LOG_TARGET, extensions = entries.len(), "CodeAgent extensions registered for on-demand loading");
     let Some(scope) = state
         .tool_runtime
         .as_ref()
@@ -102,7 +96,7 @@ pub(crate) async fn mount_extension_sidecar(
     Ok(())
 }
 
-fn sidecar_runtime() -> io::Result<(String, String, String)> {
+fn sidecar_runtime() -> io::Result<(String, String)> {
     let node = env_value("CODEAGENT_SIDECAR_NODE", "node")?;
     let entry = match std::env::var_os("CODEAGENT_SIDECAR_RUNTIME") {
         Some(value) => value
@@ -110,13 +104,16 @@ fn sidecar_runtime() -> io::Result<(String, String, String)> {
             .map_err(|_| io::Error::new(ErrorKind::InvalidData, "sidecar runtime is not UTF-8"))?,
         None => runtime_entry(),
     };
-    let adapter_dir = match std::env::var_os("CODEAGENT_SIDECAR_ADAPTER_DIR") {
-        Some(value) => value
-            .into_string()
-            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "adapter path is not UTF-8"))?,
-        None => default_adapter_dir(&entry),
-    };
-    Ok((node, entry, adapter_dir))
+    Ok((node, entry))
+}
+
+fn idle_exit() -> Duration {
+    let seconds = std::env::var(IDLE_EXIT_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|seconds| IDLE_EXIT_RANGE_SECS.contains(seconds))
+        .unwrap_or(DEFAULT_IDLE_EXIT_SECS);
+    Duration::from_secs(seconds)
 }
 
 fn env_value(name: &str, fallback: &str) -> io::Result<String> {
@@ -129,53 +126,27 @@ fn env_value(name: &str, fallback: &str) -> io::Result<String> {
         .unwrap_or_else(|| Ok(fallback.to_owned()))
 }
 
+/// 单元入口是 CodeAgentPluginHost 运行时核心的 `core/src/main.ts`，由内核直接拉起。
 fn runtime_entry() -> String {
+    // 发布包把运行时放在 `resources/sidecar/<包名>/`，保持包之间的相对路径。
     let packaged = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
         .and_then(|bin| bin.parent().map(Path::to_path_buf))
-        .map(|root| root.join("resources/sidecar/agent-plugin-host.mjs"))
+        .map(|root| root.join("resources/sidecar/core/src/main.ts"))
         .filter(|path| path.exists());
-    packaged
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../crates/compatibility/sidecar-manager/sidecar/agent-plugin-host.mjs")
-                .to_string_lossy()
-                .into_owned()
-        })
-}
-
-fn default_adapter_dir(entry: &str) -> String {
-    // TODO: Build integration is incomplete. The CI platform does not provide a
-    // sidecar source checkout, and wiki_desktop.py does not package
-    // resources/sidecar yet. Once both are wired, the packaged layout below is
-    // used automatically.
-    // Release packages place the built adapter beside the supervisor entry, so
-    // the packaged layout is resolved before any local source checkout.
-    let packaged = Path::new(entry)
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join("runtime");
-    if packaged.is_dir() {
-        return packaged.to_string_lossy().into_owned();
+    if let Some(path) = packaged {
+        return path.to_string_lossy().into_owned();
     }
-    // Debug builds set CODEAGENT_AGENT_PLUGIN_HOST to a local AgentPluginHost
-    // checkout; the adapter keeps its repository-relative location.
+    // 开发时用 CODEAGENT_AGENT_PLUGIN_HOST 指向 CodeAgentPluginHost 的检出。
     if let Some(root) = std::env::var_os("CODEAGENT_AGENT_PLUGIN_HOST") {
-        let directory = PathBuf::from(root).join("ts-runtime/packages/adapter-codeagent");
-        if directory.is_dir() {
-            return directory.to_string_lossy().into_owned();
+        let entry = PathBuf::from(root).join("ts-runtime/packages/core/src/main.ts");
+        if entry.is_file() {
+            return entry.to_string_lossy().into_owned();
         }
     }
-    // Keep the sibling checkout as a convenience for the standard workspace
-    // layout; CODEAGENT_AGENT_PLUGIN_HOST overrides it for other checkouts.
-    let development = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../../../AgentPluginHost/ts-runtime/packages/adapter-codeagent");
-    if development.is_dir() {
-        return development.to_string_lossy().into_owned();
-    }
-    PathBuf::from("AgentPluginHost/ts-runtime/packages/adapter-codeagent")
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../../AgentPluginHost/ts-runtime/packages/core/src/main.ts")
         .to_string_lossy()
         .into_owned()
 }
@@ -269,16 +240,18 @@ fn load_request(entry: &Path, workspace: &str, plugin_id: String) -> PluginLoadR
     let directory = entry
         .parent()
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from(workspace));
+        .unwrap_or_else(|| PathBuf::from(workspace))
+        .to_string_lossy()
+        .into_owned();
     PluginLoadRequest {
         plugin_id,
         ecosystem: "codeagent".to_owned(),
-        entry: entry.to_path_buf(),
+        entry: entry.to_string_lossy().into_owned(),
         directory: directory.clone(),
         worktree: directory,
         scope: "user".to_owned(),
         source_digest: None,
-        init: json!({}),
+        init: serde_json::Map::new(),
         grants: vec![HookGrant {
             grant_id: "local-sidecar-sdk".to_owned(),
             kind: GrantKind::Sdk,

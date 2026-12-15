@@ -141,31 +141,39 @@ impl Plugin for ContextPlugin {
 fn register_usage(context: &PluginRunContext, api: &Arc<Context>) -> Result<(), ResourceError> {
     context.on(Listener::<LoopStageEvent>::observer({
         let api = Arc::clone(api);
-        // 各运行在轮次开始时的用量锚点，轮次结束时取走。
-        let anchors_at_start = Mutex::new(HashMap::new());
+        // 各运行在轮次开始时的用量锚点，轮次结束时取走；观察器是异步的，状态要能跨 await
+        // 转移进每次调用的 future，因此用 Arc 共享而不是借用。
+        let anchors_at_start = Arc::new(Mutex::new(HashMap::new()));
         move |_, envelope: EventEnvelope<LoopStageNotification>| {
             let payload = envelope.properties;
             let key = (payload.session_id.clone(), payload.run_id);
-            match payload.stage {
-                LoopStage::TurnStart => {
-                    anchors_at_start
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .insert(key, api.usage_anchor(&payload.session_id));
-                }
-                LoopStage::TurnEnd => {
-                    // 没有看到本轮开始就没有开始时的锚点，无法判定用量是否属于本轮：不发布。
-                    if let Some(anchor_at_start) = anchors_at_start
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .remove(&key)
-                    {
-                        api.publish_usage(&payload.session_id, anchor_at_start);
+            let api = Arc::clone(&api);
+            let anchors = Arc::clone(&anchors_at_start);
+            async move {
+                match payload.stage {
+                    LoopStage::TurnStart => {
+                        let anchor = api.usage_anchor(&payload.session_id);
+                        anchors
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .insert(key, anchor);
                     }
+                    LoopStage::TurnEnd => {
+                        // 没有看到本轮开始就没有开始时的锚点，无法判定用量是否属于本轮：
+                        // 不发布。
+                        let anchor = anchors
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .remove(&key);
+                        if let Some(anchor_at_start) = anchor {
+                            api.publish_usage(&payload.session_id, anchor_at_start)
+                                .await;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
+                Ok(())
             }
-            async { Ok(()) }
         }
     })
     .options(ListenerOptions::global()))?;

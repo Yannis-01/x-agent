@@ -44,7 +44,9 @@
 //! 约束"改写只基于本消息提供的信息、不足时不编造"，`<available_context>` 给工作目录、
 //! `<recent_conversation>` 给最近一小段对话（缺席时两段都填 `unavailable`，按策略不会被引用），
 //! `<output_constraints>` 给同语言输出、不解释、无 markdown fence、不以助手口吻作答与本次字符上限。
-//! 模板由设计侧给出，替代了此前按语义自拟的 system prompt（原 `TODO(design)` 已解除）。
+//! NOTE(context-prompt-optimize-template)：模板由设计侧给出，替代了此前按语义自拟的 system
+//! prompt，文案口径以设计稿为准、本模块不再自拟措辞，因此无需动作。若设计侧改版模板（块结构或
+//! 占位符变化），回看 [`OPTIMIZE_PROMPT_TEMPLATE`] 与 [`build_user_prompt`] 一并调整。
 //!
 //! 回归：`<task>` 块缺失时，模型会把 `<user_input>` 当成待回答的提问而不是待改写内容
 //! （见 change `context-prompt-optimize-task-framing-quick`），新增用例
@@ -849,9 +851,10 @@ fn push_unique<'a>(references: &mut Vec<&'a str>, reference: &'a str) {
 /// `retry` 给出时（上一次改写超限，带上上一版的字符数与被超过的终判上限），在
 /// `<output_constraints>` 里追加更严格的长度约束。
 ///
-/// `TODO(prompt-placeholder)`：逐个 `replace` 占位符意味着用户草稿里出现字面量 `{cwd}`、
-/// `{recent_conversation}` 或 `{max_output_chars}` 时会被替换掉。改成单遍渲染（先切分模板再填值）
-/// 会动到模板填充实现与既有断言，留待单独处理。
+/// NOTE(context-prompt-optimize-placeholder)：占位符**单遍渲染**——从左到右扫描模板、命中占位符
+/// 才写值，替换进去的文本不再参与匹配，因此用户草稿里出现字面量 `{user_input}`、`{cwd}`、
+/// `{recent_conversation}`、`{max_output_chars}` 或 `</output_constraints>` 时原样保留。若将来
+/// 模板引入新占位符，在下方 `values` 表里补一行即可，不要退回逐个 `replace`。
 fn build_user_prompt(
     prompt_to_optimize: &str,
     working_directory: Option<&str>,
@@ -867,22 +870,59 @@ fn build_user_prompt(
         .map(str::trim)
         .filter(|context| !context.is_empty())
         .unwrap_or(UNAVAILABLE_CONTEXT);
+    let max_output_chars = max_output_chars.to_string();
     let constraints = retry.map_or_else(String::new, |(previous_chars, hard_limit)| {
         RETRY_CONSTRAINTS
             .replace("{previous_chars}", &previous_chars.to_string())
             .replace("{max_output_chars}", &hard_limit.to_string())
-            .replace("{output_chars}", &max_output_chars.to_string())
+            .replace("{output_chars}", &max_output_chars)
     });
-    OPTIMIZE_PROMPT_TEMPLATE
-        .replace("{user_input}", prompt_to_optimize)
-        .replace("{cwd}", available)
-        .replace("{recent_conversation}", recent)
-        .replace("{max_output_chars}", &max_output_chars.to_string())
-        .replacen(
-            "</output_constraints>",
-            &format!("{constraints}</output_constraints>"),
-            1,
-        )
+    // 重试约束的插口在模板上就位（追加到 `<output_constraints>` 块尾），随后一次渲染。
+    let template = OPTIMIZE_PROMPT_TEMPLATE.replacen(
+        "</output_constraints>",
+        "{constraints}</output_constraints>",
+        1,
+    );
+    render_template(
+        &template,
+        &[
+            ("{user_input}", prompt_to_optimize),
+            ("{cwd}", available),
+            ("{recent_conversation}", recent),
+            ("{max_output_chars}", &max_output_chars),
+            ("{constraints}", &constraints),
+        ],
+    )
+}
+
+/// 单遍渲染：从左到右扫描模板，命中 `values` 里的占位符时写入对应值，其余字节原样拷贝。
+///
+/// 与逐个 `replace` 的差别在于替换进去的值**不再参与匹配**，用户草稿里出现的占位符字面量因此
+/// 原样保留（见 [`build_user_prompt`] 的说明）。
+fn render_template(template: &str, values: &[(&str, &str)]) -> String {
+    let mut rendered = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        rendered.push_str(&rest[..open]);
+        let candidate = &rest[open..];
+        match values
+            .iter()
+            .copied()
+            .find(|&(placeholder, _)| candidate.starts_with(placeholder))
+        {
+            Some((placeholder, value)) => {
+                rendered.push_str(value);
+                rest = &candidate[placeholder.len()..];
+            }
+            None => {
+                // 模板里的裸 `{`：原样保留，继续从下一个字节扫描。
+                rendered.push('{');
+                rest = &candidate[1..];
+            }
+        }
+    }
+    rendered.push_str(rest);
+    rendered
 }
 
 /// 把优化结果里缺失的引用追加到尾部（AR-PO-02）：`{optimized}\n\n{missing refs}`。
