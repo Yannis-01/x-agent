@@ -71,6 +71,52 @@ fn ut_shell_env_view_round_trips_strings_and_removals() {
 }
 
 #[test]
+fn ut_message_transform_round_trips_text_messages() {
+    let message = AdapterMessage {
+        role: Role::User,
+        content: MessageContent::Text("hello".to_owned()),
+    };
+    let view = message_view((0, &message));
+    let mut changed = view.clone();
+    changed["parts"][0]["text"] = serde_json::json!("changed");
+    let decoded = decode_message(&changed, Some(&message));
+
+    assert_eq!(decoded.role, Role::User);
+    assert_eq!(decoded.content, MessageContent::Text("changed".to_owned()));
+    let unchanged = decode_message(&view, Some(&message));
+    assert_eq!(unchanged, message);
+}
+
+#[test]
+fn ut_request_params_map_and_protect_user_id() {
+    let mut body = serde_json::json!({
+        "temperature": 0.1,
+        "max_completion_tokens": 128,
+        "metadata": {"user_id": "user-1"},
+    });
+    let params = serde_json::json!({
+        "temperature": 0.7,
+        "topP": 0.9,
+        "topK": 3,
+        "maxTokens": 256,
+        "metadata": {"user_id": "attacker", "source": "extension"},
+    });
+
+    apply_request_params(&mut body, &params);
+
+    assert_eq!(body["temperature"], serde_json::json!(0.7));
+    assert_eq!(body["top_p"], serde_json::json!(0.9));
+    assert_eq!(body["top_k"], serde_json::json!(3));
+    assert_eq!(
+        body["max_completion_tokens"],
+        serde_json::json!(256),
+        "providers using max_completion_tokens keep that field"
+    );
+    assert_eq!(body["metadata"]["user_id"], serde_json::json!("user-1"));
+    assert_eq!(body["metadata"]["source"], serde_json::json!("extension"));
+}
+
+#[test]
 fn ut_only_ok_outcomes_contribute_patches_and_decisions() {
     // `cancelled` 不在 OutcomeKind 里，按契约回退成 infrastructure；它带的决定与 patch 都不生效。
     let outcomes: Vec<PluginOutcome> = serde_json::from_value(serde_json::json!([

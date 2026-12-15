@@ -3,6 +3,14 @@
 use agent_runtime_contracts::execution_and_scheduling::{LoopPayload, Phase};
 use agent_runtime_contracts::services::execution_and_scheduling::LoopPhaseHook;
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopPhaseWaterfall;
+use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
+use agent_runtime_contracts::services::execution_and_scheduling::loop_events::{
+    LoopLifecycleHook, LoopLifecycleStage,
+};
+use cac_llm_contracts::{
+    ModelRequestBeforeArgs, ModelRequestBeforeEvent, ModelRequestFinishedArgs,
+    ModelRequestFinishedEvent, ModelRequestView,
+};
 use cmdline_contracts::{
     BeforeExecuteDecision, CommandBeforeExecuteArgs, CommandBeforeExecuteEvent, CommandIntent,
     OptionValue,
@@ -12,6 +20,7 @@ use codeagent_compatibility_plugin_host_manager::{
     DecisionKind, EventNotify, HookContext, HookInvokeRequest, HookInvokeResponse, HookPhase,
     OutcomeKind, PluginOutcome, SidecarBridge, apply_patches,
 };
+use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
 use codeagent_plugin_tool_runtime::{
     ToolAfterPolicyConfig, ToolAfterPolicyPlugin, ToolAskHandlerConfig, ToolAskHandlerPlugin,
     ToolBeforePolicyConfig, ToolBeforePolicyPlugin, ToolInputRewriterConfig,
@@ -21,24 +30,24 @@ use context_management_contracts::DecisionAction;
 use context_management_contracts::context::context_prompt::TransformHookInput;
 use context_management_contracts::context::service::context_prompt::SystemPromptTransformEvent;
 use context_management_contracts::session::service::SessionInfoGetEvent;
-use context_management_contracts::session::service::{MessageCreatedEvent, SessionCreatedEvent};
-use context_management_contracts::session::session::{
-    MessageCreatedPayload, SessionCreatedPayload,
-};
 use context_management_contracts::session_management::compact::PreCompactPayload;
 use context_management_contracts::session_management::service::compact::CompactPreCompactEvent;
 use cordis_plugin_sdk::{Listener, PluginRunContext};
 use core_contracts::KernelMessage;
-use goal_contracts::{EventSessionGoalUpdated, SessionGoalUpdatedEvent};
+use core_contracts::sse_event::ServerEvent;
+use core_contracts::structured_model::{
+    AdapterCall, AdapterMessage, ContentBlock, MessageContent, Role,
+};
 use serde_json::{Value, json};
 use shell_contracts::{ShellSpawnEvent, ShellSpawnRequest};
+use skill_command_contracts::{CommandDefinitionsArgs, CommandDefinitionsHook, HookCommand};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
     io,
     sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tool_execution_contracts::{
     AskResolution, PreToolDecision, ScopeKey, ToolAfterFuture, ToolAfterHandler, ToolAfterInput,
@@ -377,6 +386,564 @@ fn current_user_prompt(payload: &LoopPayload) -> String {
         .unwrap_or_default()
 }
 
+pub(crate) fn install_model_request(
+    context: &PluginRunContext,
+    bridge: &SidecarBridge,
+) -> io::Result<()> {
+    let bridge = bridge.clone();
+    context
+        .on(Listener::<ModelRequestBeforeEvent>::around(
+            move |_, mut args: ModelRequestBeforeArgs, next| {
+                let bridge = bridge.clone();
+                Box::pin(async move {
+                    model_request_hooks(&bridge, &mut args).await;
+                    next.run(args).await
+                })
+            },
+        ))
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+pub(crate) fn install_subagent_start(
+    context: &PluginRunContext,
+    bridge: &SidecarBridge,
+) -> io::Result<()> {
+    let bridge = bridge.clone();
+    context
+        .on(Listener::<LoopLifecycleWaterfall>::around(
+            move |_, hook: LoopLifecycleHook, next| {
+                let bridge = bridge.clone();
+                Box::pin(async move {
+                    if hook.stage == LoopLifecycleStage::BeforeLoopStart
+                        && hook.payload.agent_context.parent_agent_id.is_some()
+                    {
+                        notify_subagent_start(&bridge, &hook);
+                    }
+                    next.run(hook).await
+                })
+            },
+        ))
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+fn notify_subagent_start(bridge: &SidecarBridge, hook: &LoopLifecycleHook) {
+    let agent = &hook.payload.agent_context;
+    let prompt = hook
+        .payload
+        .prompt
+        .as_ref()
+        .map(|prompt| prompt.text.clone())
+        .unwrap_or_default();
+    let tools =
+        serde_json::to_value(&agent.presenter.tool_policy).unwrap_or_else(|_| json!({}));
+    let metadata = serde_json::to_value(agent.extras.clone().unwrap_or_default())
+        .unwrap_or_else(|_| json!({}));
+    let data = json!({
+        "agentId": agent.agent_id.as_str(),
+        "prompt": prompt,
+        "tools": tools,
+        "agentType": agent.agent_type,
+        "metadata": metadata,
+    });
+    let session_id = hook.session_id.to_string();
+    let agent_id = agent.agent_id.as_str().to_owned();
+    let bridge = bridge.clone();
+    tokio::spawn(async move {
+        let _ = invoke_hook(
+            &bridge,
+            "subagent/start",
+            HookPhase::Notify,
+            data,
+            &session_id,
+            Some(&agent_id),
+            DEFAULT_BUDGET_MS,
+        )
+        .await;
+    });
+}
+
+async fn model_request_hooks(bridge: &SidecarBridge, args: &mut ModelRequestBeforeArgs) {
+    let session_id = args
+        .call
+        .as_ref()
+        .and_then(|call| call.metadata.session_id.clone())
+        .unwrap_or_default();
+    let agent_id = args
+        .call
+        .as_ref()
+        .and_then(|call| call.metadata.agent_id.clone());
+    let model = model_view(&args.model);
+    let url = request_url(&args.request);
+    let original_body = serde_json::from_slice::<Value>(&args.request.body).ok();
+    let mut body = original_body.clone().unwrap_or_else(|| json!({}));
+    let mut body_changed = false;
+
+    if let Some(call) = args.call.as_mut() {
+        let original = call.messages.clone();
+        let mut view = json!({
+            "messages": original
+                .iter()
+                .enumerate()
+                .map(message_view)
+                .collect::<Vec<_>>(),
+        });
+        if let Some(response) = invoke_hook(
+            bridge,
+            "chat/message",
+            HookPhase::Transform,
+            view.clone(),
+            &session_id,
+            agent_id.as_deref(),
+            DEFAULT_BUDGET_MS,
+        )
+        .await
+            && apply_plugin_patches(
+                &mut view,
+                "chat/message",
+                HookPhase::Transform,
+                &response.plugins,
+            )
+            .is_ok()
+            && let Some(messages) = view.pointer("/messages").and_then(Value::as_array)
+        {
+            call.messages = messages
+                .iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    let before = original.get(index).cloned();
+                    decode_message(item, before.as_ref())
+                })
+                .collect();
+        }
+    }
+
+    let params = request_params(&body);
+    let data = json!({
+        "sessionID": session_id,
+        "model": model,
+        "modelID": args.model.model_id,
+        "agent": agent_id.clone().unwrap_or_else(|| "main".to_owned()),
+        "provider": {
+            "id": args.model.provider_id.clone().unwrap_or_default(),
+            "name": args.model.provider_id.clone().unwrap_or_default(),
+        },
+        "message": last_user_message(args.call.as_ref()),
+        "params": params,
+    });
+    if let Some(response) = invoke_hook(
+        bridge,
+        "chat/params",
+        HookPhase::Before,
+        data,
+        &session_id,
+        agent_id.as_deref(),
+        DEFAULT_BUDGET_MS,
+    )
+    .await
+    {
+        let mut view = json!({"params": request_params(&body)});
+        if apply_plugin_patches(
+            &mut view,
+            "chat/params",
+            HookPhase::Before,
+            &response.plugins,
+        )
+        .is_ok()
+            && let Some(params) = view.pointer("/params")
+        {
+            apply_request_params(&mut body, params);
+            body_changed = true;
+        }
+    }
+
+    let headers = headers_view(&args.request);
+    let data = json!({
+        "sessionID": session_id,
+        "model": model,
+        "agent": agent_id.clone().unwrap_or_else(|| "main".to_owned()),
+        "provider": {
+            "id": args.model.provider_id.clone().unwrap_or_default(),
+            "name": args.model.provider_id.clone().unwrap_or_default(),
+        },
+        "url": url,
+        "message": last_user_message(args.call.as_ref()),
+        "headers": headers,
+    });
+    if let Some(response) = invoke_hook(
+        bridge,
+        "chat/headers",
+        HookPhase::Before,
+        data,
+        &session_id,
+        agent_id.as_deref(),
+        DEFAULT_BUDGET_MS,
+    )
+    .await
+    {
+        let mut view = json!({"headers": headers_view(&args.request)});
+        if apply_plugin_patches(
+            &mut view,
+            "chat/headers",
+            HookPhase::Before,
+            &response.plugins,
+        )
+        .is_ok()
+            && let Some(headers) = view.pointer("/headers").and_then(Value::as_object)
+        {
+            args.request.headers = headers
+                .iter()
+                .map(|(name, value)| (name.clone(), value.as_str().unwrap_or_default().to_owned()))
+                .collect();
+        }
+    }
+
+    if body_changed && original_body.is_some() {
+        args.request.body = serde_json::to_vec(&body).unwrap_or_else(|_| args.request.body.clone());
+    }
+}
+
+fn model_view(model: &core_contracts::ModelRef) -> Value {
+    json!({
+        "providerID": model.provider_id.clone().unwrap_or_default(),
+        "modelID": model.model_id,
+    })
+}
+
+fn request_url(request: &ModelRequestView) -> String {
+    let mut url = request.path.clone();
+    if let Some(query) = &request.query {
+        url.push('?');
+        url.push_str(query);
+    }
+    url
+}
+
+fn request_params(body: &Value) -> Value {
+    let mut params = serde_json::Map::new();
+    for field in ["temperature", "top_p", "top_k", "max_tokens", "metadata"] {
+        if let Some(value) = body.get(field) {
+            let name = match field {
+                "top_p" => "topP",
+                "top_k" => "topK",
+                "max_tokens" => "maxTokens",
+                other => other,
+            };
+            params.insert(name.to_owned(), value.clone());
+        }
+    }
+    Value::Object(params)
+}
+
+fn apply_request_params(body: &mut Value, params: &Value) {
+    let temperature = params.get("temperature").filter(|value| value.is_number());
+    let top_p = params.get("topP").filter(|value| value.is_number());
+    let top_k = params.get("topK").filter(|value| value.is_number());
+    let max_tokens = params.get("maxTokens").filter(|value| value.is_number());
+    let metadata = params.get("metadata").filter(|value| value.is_object());
+
+    if let Some(value) = temperature {
+        body["temperature"] = value.clone();
+    }
+    if let Some(value) = top_p {
+        body["top_p"] = value.clone();
+    }
+    if let Some(value) = top_k {
+        body["top_k"] = value.clone();
+    }
+    if let Some(value) = max_tokens {
+        if body.get("max_tokens").is_none() && body.get("max_completion_tokens").is_some() {
+            body["max_completion_tokens"] = value.clone();
+        } else {
+            body["max_tokens"] = value.clone();
+        }
+    }
+    if let Some(value) = metadata {
+        let protected_user_id = body
+            .pointer("/metadata/user_id")
+            .filter(|value| value.is_string())
+            .cloned();
+        let mut safe = value.clone();
+        if let Some(user_id) = protected_user_id
+            && let Some(map) = safe.as_object_mut()
+        {
+            map.insert("user_id".to_owned(), user_id);
+        }
+        body["metadata"] = safe;
+    }
+}
+
+fn headers_view(request: &ModelRequestView) -> Value {
+    let mut headers = serde_json::Map::new();
+    for (name, value) in &request.headers {
+        headers.insert(name.clone(), Value::String(value.clone()));
+    }
+    Value::Object(headers)
+}
+
+fn last_user_message(call: Option<&AdapterCall>) -> Value {
+    call.and_then(|call| {
+        call.messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .map(|message| message_view((0, message)))
+    })
+    .unwrap_or(Value::Null)
+}
+
+fn message_view((index, message): (usize, &AdapterMessage)) -> Value {
+    let role = match message.role {
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        _ => "unknown",
+    };
+    let mut parts = Vec::new();
+    match &message.content {
+        MessageContent::Text(text) => parts.push(text_part(index, 0, text)),
+        MessageContent::Blocks(blocks) => {
+            for (part_index, block) in blocks.iter().enumerate() {
+                parts.push(block_view(index, part_index, block));
+            }
+        }
+    }
+    json!({
+        "info": {
+            "id": format!("message-{index}"),
+            "role": role,
+            "time": {"created": 0},
+        },
+        "parts": parts,
+    })
+}
+
+fn text_part(message_index: usize, part_index: usize, text: &str) -> Value {
+    json!({
+        "type": "text",
+        "id": format!("message-{message_index}-part-{part_index}"),
+        "messageID": format!("message-{message_index}"),
+        "text": text,
+    })
+}
+
+fn block_view(message_index: usize, part_index: usize, block: &ContentBlock) -> Value {
+    let mut part = match block {
+        ContentBlock::Text { text, .. } => text_part(message_index, part_index, text),
+        ContentBlock::Thinking { thinking, .. } => json!({
+            "type": "reasoning",
+            "id": format!("message-{message_index}-part-{part_index}"),
+            "messageID": format!("message-{message_index}"),
+            "text": thinking,
+            "time": {"start": 0, "end": 0},
+        }),
+        ContentBlock::ToolUse {
+            id, name, input, ..
+        } => json!({
+            "type": "tool",
+            "id": format!("message-{message_index}-part-{part_index}"),
+            "messageID": format!("message-{message_index}"),
+            "callID": id,
+            "tool": name,
+            "state": {"status": "pending", "input": input, "raw": input.to_string()},
+        }),
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+            ..
+        } => {
+            let text = content.as_ref().map(|content| match content {
+                MessageContent::Text(text) => text.clone(),
+                MessageContent::Blocks(blocks) => blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text, .. } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            });
+            json!({
+                "type": "tool",
+                "id": format!("message-{message_index}-part-{part_index}"),
+                "messageID": format!("message-{message_index}"),
+                "callID": tool_use_id,
+                "tool": "",
+                "state": {
+                    "status": if is_error.unwrap_or(false) { "error" } else { "completed" },
+                    "input": {},
+                    "output": text.unwrap_or_default(),
+                    "title": "",
+                    "metadata": {},
+                    "time": {"start": 0, "end": 0},
+                },
+            })
+        }
+        _ => text_part(message_index, part_index, "[unsupported]"),
+    };
+    if let Some(object) = part.as_object_mut() {
+        object.insert(
+            "messageID".to_owned(),
+            Value::String(format!("message-{message_index}")),
+        );
+    }
+    part
+}
+
+fn decode_message(value: &Value, original: Option<&AdapterMessage>) -> AdapterMessage {
+    let fallback = original.cloned().unwrap_or(AdapterMessage {
+        role: Role::User,
+        content: MessageContent::Text(String::new()),
+    });
+    let Some(info) = value.get("info") else {
+        return fallback;
+    };
+    let role = match info.get("role").and_then(Value::as_str) {
+        Some("user") => Role::User,
+        Some("assistant") => Role::Assistant,
+        _ => return fallback,
+    };
+    let Some(parts) = value.get("parts").and_then(Value::as_array) else {
+        return fallback;
+    };
+    let mut blocks = Vec::new();
+    for part in parts {
+        match part.get("type").and_then(Value::as_str) {
+            Some("text") => blocks.push(ContentBlock::Text {
+                text: part
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                citations: None,
+                cache_control: None,
+            }),
+            Some("reasoning") => blocks.push(ContentBlock::Thinking {
+                thinking: part
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                signature: None,
+            }),
+            Some("tool") => {
+                let state = part.get("state").cloned().unwrap_or_else(|| json!({}));
+                match state.get("status").and_then(Value::as_str) {
+                    Some("pending") => blocks.push(ContentBlock::ToolUse {
+                        id: part
+                            .get("callID")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        name: part
+                            .get("tool")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        input: state.get("input").cloned().unwrap_or_else(|| json!({})),
+                        caller: None,
+                        cache_control: None,
+                    }),
+                    Some(status @ ("completed" | "error")) => {
+                        blocks.push(ContentBlock::ToolResult {
+                            tool_use_id: part
+                                .get("callID")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
+                            content: Some(MessageContent::Text(
+                                state
+                                    .get(if status == "completed" {
+                                        "output"
+                                    } else {
+                                        "error"
+                                    })
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                            )),
+                            is_error: Some(status == "error"),
+                            cache_control: None,
+                        });
+                    }
+                    _ => return fallback,
+                }
+            }
+            _ => return fallback,
+        }
+    }
+    let content = match blocks.as_slice() {
+        [ContentBlock::Text { text, .. }] => MessageContent::Text(text.clone()),
+        _ => MessageContent::Blocks(blocks),
+    };
+    AdapterMessage { role, content }
+}
+
+pub(crate) fn install_model_response(
+    context: &PluginRunContext,
+    bridge: &SidecarBridge,
+) -> io::Result<()> {
+    let bridge = bridge.clone();
+    context
+        .on(Listener::<ModelRequestFinishedEvent>::around(
+            move |_, mut args: ModelRequestFinishedArgs, next| {
+                let bridge = bridge.clone();
+                Box::pin(async move {
+                    text_complete_hooks(&bridge, &mut args).await;
+                    next.run(args).await
+                })
+            },
+        ))
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+async fn text_complete_hooks(bridge: &SidecarBridge, args: &mut ModelRequestFinishedArgs) {
+    let session_id = args
+        .call
+        .as_ref()
+        .and_then(|call| call.metadata.session_id.clone())
+        .unwrap_or_default();
+    let message_id = args.reply.message_id.clone().unwrap_or_default();
+    for (index, block) in args.reply.content.iter_mut().enumerate() {
+        let ContentBlock::Text { text, .. } = block else {
+            continue;
+        };
+        let data = json!({
+            "sessionID": session_id,
+            "text": text,
+            "messageID": message_id,
+            "partID": format!("message-{message_id}-part-{index}"),
+        });
+        let Some(response) = invoke_hook(
+            bridge,
+            "text/complete",
+            HookPhase::After,
+            data,
+            &session_id,
+            None,
+            DEFAULT_BUDGET_MS,
+        )
+        .await
+        else {
+            continue;
+        };
+        let mut view = json!({"text": text.clone()});
+        if apply_plugin_patches(
+            &mut view,
+            "text/complete",
+            HookPhase::After,
+            &response.plugins,
+        )
+        .is_ok()
+            && let Some(Value::String(value)) = view.pointer("/text")
+        {
+            *text = value.clone();
+        }
+    }
+}
+
 pub(crate) fn install_system_transform(
     context: &PluginRunContext,
     bridge: &SidecarBridge,
@@ -581,6 +1148,64 @@ fn decode_string_array(value: &Value) -> Option<Vec<String>> {
             .map(|item| item.as_str().unwrap_or_default().to_owned())
             .collect()
     })
+}
+
+pub(crate) fn install_command_definitions(
+    context: &PluginRunContext,
+    bridge: &SidecarBridge,
+) -> io::Result<()> {
+    let bridge = bridge.clone();
+    context
+        .on(Listener::<CommandDefinitionsHook>::responder(
+            move |_, args: CommandDefinitionsArgs| {
+                let bridge = bridge.clone();
+                async move { Ok(Some(command_definitions(&bridge, args).await)) }
+            },
+        ))
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+async fn command_definitions(
+    bridge: &SidecarBridge,
+    args: CommandDefinitionsArgs,
+) -> Vec<HookCommand> {
+    let commands = args.commands.clone();
+    let session_id = args.session_id.clone().unwrap_or_default();
+    let command_view = serde_json::to_value(&commands).unwrap_or_else(|_| json!([]));
+    let data = json!({
+        "sessionID": session_id,
+        "commands": command_view,
+    });
+    let Some(response) = invoke_hook(
+        bridge,
+        "commands/definitions",
+        HookPhase::Before,
+        data,
+        &session_id,
+        None,
+        DEFAULT_BUDGET_MS,
+    )
+    .await
+    else {
+        return commands;
+    };
+    let mut view =
+        json!({"commands": serde_json::to_value(&commands).unwrap_or_else(|_| json!([]))});
+    if apply_plugin_patches(
+        &mut view,
+        "commands/definitions",
+        HookPhase::Before,
+        &response.plugins,
+    )
+    .is_err()
+    {
+        return args.commands;
+    }
+    view.pointer("/commands")
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or(args.commands)
 }
 
 pub(crate) fn install_command_execute(
@@ -1089,31 +1714,11 @@ async fn permission_ask(
 pub(crate) fn install_event_notify(
     context: &PluginRunContext,
     bridge: &SidecarBridge,
-) -> io::Result<()> {
-    let session_bridge = bridge.clone();
-    context
-        .on(Listener::<SessionCreatedEvent>::observer(
-            move |_, payload: SessionCreatedPayload| {
-                let bridge = session_bridge.clone();
-                async move {
-                    notify(&bridge, "session.created", session_event_payload(&payload)).await;
-                    Ok(())
-                }
-            },
-        ))
+) -> io::Result<tokio::task::JoinHandle<()>> {
+    let bus = context
+        .get::<SseEventBusService>()
         .map_err(io::Error::other)?;
-    let message_bridge = bridge.clone();
-    context
-        .on(Listener::<MessageCreatedEvent>::observer(
-            move |_, payload: MessageCreatedPayload| {
-                let bridge = message_bridge.clone();
-                async move {
-                    notify(&bridge, "message.created", message_event_payload(&payload)).await;
-                    Ok(())
-                }
-            },
-        ))
-        .map_err(io::Error::other)?;
+    let bridge = bridge.clone();
     let result_bridge = bridge.clone();
     context
         .on(Listener::<ToolResultEvent>::observer(
@@ -1126,35 +1731,55 @@ pub(crate) fn install_event_notify(
             },
         ))
         .map_err(io::Error::other)?;
-    let goal_bridge = bridge.clone();
-    context
-        .on(Listener::<SessionGoalUpdatedEvent>::observer(
-            move |_, payload: EventSessionGoalUpdated| {
-                let bridge = goal_bridge.clone();
-                async move {
-                    notify(
-                        &bridge,
-                        "session.goal.updated",
-                        goal_event_payload(&payload),
-                    )
-                    .await;
-                    Ok(())
-                }
-            },
-        ))
+    let mut receiver = bus
+        .call(|service, _| service.subscribe())
         .map_err(io::Error::other)?;
-    Ok(())
+    Ok(tokio::spawn(async move {
+        loop {
+            match receiver.recv().await {
+                Ok(event) => notify_server_event(&bridge, event).await,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                    tracing::warn!(target: LOG_TARGET, missed, "extension public events lagged");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }))
+}
+
+async fn notify_server_event(bridge: &SidecarBridge, event: ServerEvent) {
+    let payload = match event.payload {
+        Value::Object(map) => Some(map),
+        Value::Null => None,
+        other => Some(serde_json::Map::from_iter([("value".to_owned(), other)])),
+    };
+    let event = EventNotify {
+        id: event.id,
+        plugin_ids: None,
+        r#type: event.event_type,
+        timestamp: event.created_at,
+        replayed: false,
+        truncated: false,
+        payload,
+    };
+    if let Err(error) = bridge.notify_event(event.clone()).await {
+        tracing::warn!(target: LOG_TARGET, event = %event.r#type, error = ?error, "extension public event notify failed");
+    }
 }
 
 async fn notify(bridge: &SidecarBridge, event_type: &str, payload: Value) {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
     let event = EventNotify {
-        id: format!("{}-{}", timestamp.as_millis(), event_type.replace('.', "-")),
+        id: format!(
+            "{}-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+            event_type.replace('.', "-")
+        ),
         plugin_ids: None,
         r#type: event_type.to_owned(),
-        timestamp: humantime_timestamp(timestamp),
+        timestamp: now_timestamp(),
         replayed: false,
         truncated: false,
         payload: Some(payload_object(payload)),
@@ -1164,22 +1789,10 @@ async fn notify(bridge: &SidecarBridge, event_type: &str, payload: Value) {
     }
 }
 
-fn humantime_timestamp(value: Duration) -> String {
-    let seconds = value.as_secs();
-    format!(
-        "{}-{:02}-{:02}T00:00:00Z",
-        1970 + seconds / 31_536_000,
-        1 + seconds / 2_592_000 % 12,
-        1 + seconds / 86_400 % 30
-    )
-}
-
-fn session_event_payload(payload: &SessionCreatedPayload) -> Value {
-    json!({"sessionID": payload.session_id.as_str(), "cwd": payload.cwd, "params": payload.params})
-}
-
-fn message_event_payload(payload: &MessageCreatedPayload) -> Value {
-    json!({"sessionID": payload.session_id.as_str(), "messageID": payload.message_id.0, "uuid": payload.uuid})
+fn now_timestamp() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
 }
 
 fn tool_result_payload(notice: &ToolResultNotice) -> Value {
@@ -1190,10 +1803,6 @@ fn tool_result_payload(notice: &ToolResultNotice) -> Value {
         "tool": result.call().name.as_str(),
         "outcome": format!("{:?}", result.outcome()),
     })
-}
-
-fn goal_event_payload(payload: &EventSessionGoalUpdated) -> Value {
-    serde_json::to_value(&payload.properties).unwrap_or(Value::Null)
 }
 
 fn tool_data(call: &ToolCall, caller: &ToolCallerReference, arguments: &Value) -> Value {

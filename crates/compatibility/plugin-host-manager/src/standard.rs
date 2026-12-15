@@ -141,6 +141,12 @@ pub const STANDARD_EVENTS: &[StandardEvent] = &[
         roots: &[("/info", RootKind::Object)],
     },
     StandardEvent {
+        event: "subagent/start",
+        phase: HookPhase::Notify,
+        mode: HookMode::Notify,
+        roots: &[],
+    },
+    StandardEvent {
         event: "session/compact",
         phase: HookPhase::After,
         mode: HookMode::Chain,

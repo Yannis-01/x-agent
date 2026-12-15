@@ -205,8 +205,16 @@ pub struct SidecarSnapshot {
     pub last_event_id: Option<String>,
 }
 
-/// 首版放行的 SDK 反向调用方法；内核按单元复核，不在表里的 `service/call` 拒绝。
-pub const SDK_METHODS: [&str; 4] = ["promptAsync", "session.fork", "create", "abort"];
+/// 当前放行的 SDK 反向调用方法；内核按单元复核，不在表里的 `service/call` 拒绝。
+pub const SDK_METHODS: [&str; 7] = [
+    "promptAsync",
+    "session.fork",
+    "create",
+    "abort",
+    "session.messages",
+    "command.list",
+    "mcp.status",
+];
 
 pub fn sdk_whitelist() -> BTreeSet<&'static str> {
     SDK_METHODS.into_iter().collect()
