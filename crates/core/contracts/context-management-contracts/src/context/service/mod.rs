@@ -12,6 +12,8 @@ pub mod context_btw;
 pub mod context_budget;
 #[path = "../../service/context-dtb/mod.rs"]
 pub mod context_dtb;
+#[path = "../../service/context-history-prune/mod.rs"]
+pub mod context_history_prune;
 #[path = "../../service/context-loopdetect/mod.rs"]
 pub mod context_loopdetect;
 #[path = "../../service/context-persist/mod.rs"]
@@ -32,6 +34,7 @@ pub use context_analyze::{ContextAnalyzeEvent, ContextAnalyzePayload};
 pub use context_btw::ContextBtwService;
 pub use context_budget::ContextBudgetService;
 pub use context_dtb::ContextDtbService;
+pub use context_history_prune::ContextHistoryPruneService;
 pub use context_loopdetect::ContextLoopdetectService;
 pub use context_persist::ContextPersistService;
 pub use context_prompt_llm::ContextPromptLlmService;

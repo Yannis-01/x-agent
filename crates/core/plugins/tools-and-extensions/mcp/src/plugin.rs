@@ -10,6 +10,8 @@ use configuration_and_feature_flags_contracts::services::{
     ConfigSchemaRegistry, SettingsProvider, SettingsWriter,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service, ServiceLookupError};
+use core_runtime_services::http_server::HttpServerService;
+use core_runtime_services::public_events::PublicEventMappingService;
 use mcp_contracts::{McpService, McpToolHookExecutorService};
 use std::{
     convert::Infallible,
@@ -43,6 +45,8 @@ impl Plugin for McpPlugin {
             .optional::<ConfigSchemaRegistry>()
             .optional::<SettingsProvider>()
             .optional::<SettingsWriter>()
+            .optional::<HttpServerService>()
+            .optional::<PublicEventMappingService>()
     }
 
     async fn apply(
@@ -65,6 +69,10 @@ impl Plugin for McpPlugin {
                 ),
             }
         }
+        // 传输适配器在场时登记问询事件的公开投影；适配器缺席不影响 MCP 服务本身。
+        if let Ok(registry) = context.service_snapshot::<PublicEventMappingService>() {
+            public_events::register(&context, &registry)?;
+        }
         // 工具运行时是硬依赖，`require` 保证这里一定能取得。
         let runtime = context
             .service_snapshot::<ToolRuntimeService>()
@@ -85,6 +93,7 @@ impl Plugin for McpPlugin {
             hooks: context.context().clone(),
         });
         let service = registry.service();
+        let http_service = service.clone();
         if let Err(error) = context.spawn_task(run) {
             // 框架不会显示插件返回的错误，这里先记录下来再返回。
             tracing::error!(?error, "the MCP registry task cannot be started");
@@ -94,6 +103,11 @@ impl Plugin for McpPlugin {
             tracing::error!(%error, "the MCP service cannot be published");
             io::Error::other("the MCP service cannot be published")
         })?;
+        // 路由随当前代次登记；HTTP 服务缺席时只发布服务，登记失败则阻止激活。
+        if let Ok(http) = context.service_snapshot::<HttpServerService>() {
+            let registrar = http.registrar_for(&context).map_err(io::Error::other)?;
+            crate::http::register(&context, &registrar, http_service).map_err(io::Error::other)?;
+        }
         // `server.reload`：重新读取配置，让作用域内的连接与之一致，见 `reload`
         // 模块。
         crate::reload::mount(&context, Arc::clone(&registry))?;
@@ -147,4 +161,5 @@ fn settings(
 }
 
 mod factory;
+mod public_events;
 pub use factory::{Activation, Factory};

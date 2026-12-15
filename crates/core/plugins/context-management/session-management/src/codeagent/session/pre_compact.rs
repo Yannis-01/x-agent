@@ -17,6 +17,7 @@ use std::path::Path;
 use crate::codeagent::compact_auto::config::{
     FIELD_AUTO_COMPACT_ENABLED, FIELD_AUTO_COMPACT_THRESHOLD,
 };
+use crate::codeagent::compact_range::config::FIELD_COMPRESS_RANGE_ENABLED;
 
 /// 设置项：是否展示 compact 前的消息。
 pub const FIELD_SHOW_PRE_COMPACT_MESSAGES: &str = "showPreCompactMessages";
@@ -48,6 +49,7 @@ pub fn register_fields(registry: &ConfigSchemaRegistry) -> Result<(), SettingsEr
             FieldSpec::boolean(FIELD_SHOW_PRE_COMPACT_MESSAGES).default_value(true),
             FieldSpec::boolean(FIELD_AUTO_COMPACT_ENABLED).default_value(true),
             FieldSpec::number(FIELD_AUTO_COMPACT_THRESHOLD).range(0.0_f64, 1.0_f64),
+            FieldSpec::boolean(FIELD_COMPRESS_RANGE_ENABLED).default_value(false),
         ],
     ))
 }

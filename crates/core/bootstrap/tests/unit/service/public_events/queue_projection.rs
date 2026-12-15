@@ -1,15 +1,15 @@
 //! 排队区事件的对外投影：快照与消费事实转成 `session.queued_command_*` 通知。
-use super::super::context_event_mappings;
-use crate::service::public_events::catalog;
+use crate::service::public_events::catalog_for;
 use agent_event_journal::{EventJournal, EventView};
 use agent_runtime_contracts::services::execution_and_scheduling::events::{EventEnvelope, SOURCE};
+use codeagent_plugin_agent_runtime::plugin::public_event_mappings;
 use codeagent_plugin_agent_runtime::{
     QueueConsumed, QueueConsumedEvent, QueueSnapshot, QueueSnapshotEvent, QueuedInput,
 };
 use codeagent_plugin_sdk_integration::sse_event_bus::{
     EventBusOptions, SseEventBusConfig, SseEventBusPlugin,
 };
-use cordis_rs::Event as _;
+use cordis_rs::Event;
 use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
 use std::sync::Arc;
 
@@ -44,6 +44,7 @@ fn envelope<P>(event_type: &str, session_id: &str, properties: P) -> EventEnvelo
 async fn queue_events_project_into_queued_command_notifications() {
     let runtime = cordis_rs::Runtime::new(tokio::runtime::Handle::current());
     let context = runtime.context();
+    let mappings = public_event_mappings();
     let owner = context
         .plugin(crate::service::event_scopes::EventScopesPlugin, ())
         .await
@@ -59,7 +60,7 @@ async fn queue_events_project_into_queued_command_notifications() {
         .plugin(
             SseEventBusPlugin,
             SseEventBusConfig {
-                catalog: catalog().unwrap(),
+                catalog: catalog_for(&mappings).unwrap(),
                 output: None,
                 scopes: Some(Arc::new(scopes.clone())),
                 options: EventBusOptions {
@@ -74,7 +75,7 @@ async fn queue_events_project_into_queued_command_notifications() {
         .plugin(
             super::super::PublicEventAdaptersPlugin,
             codeagent_plugin_sdk_integration::plugin::public_events::PublicEventAdapterConfig {
-                mappings: context_event_mappings(Arc::new(Default::default())),
+                mappings,
                 runtime: None,
             },
         )

@@ -253,7 +253,7 @@ impl LoopEngine {
         let run_id = ctx.run_id().to_string();
         let mut context = CallContext::new(
             RequestId::new(run_id.clone()),
-            TraceId::new(run_id),
+            TraceId::new(run_id.clone()),
             std::time::Instant::now() + TOOL_DEADLINE,
             SubjectId::from(crate::PLUGIN_ID),
         );
@@ -264,6 +264,7 @@ impl LoopEngine {
             .open_turn_context()
             .map(|turn| turn.summary.turn_id.clone());
         context.agent_instance_id = Some(ctx.input.agent_instance_id.to_string());
+        context.run_id = Some(run_id);
         context.tool_message_id = message_id.map(str::to_owned);
         context.cancellation_token = ctx.control.cancellation.clone();
         // 工具策略关闭后台能力时（后台与 fork 子代理），工具调用不得转后台。

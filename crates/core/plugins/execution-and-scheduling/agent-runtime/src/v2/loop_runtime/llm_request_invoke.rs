@@ -9,7 +9,7 @@ use agent_runtime_contracts::execution_and_scheduling::{
 };
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use context_management_contracts::session::service::SessionService;
-use cordis_plugin_sdk::{ServiceLookupError, ServiceRef};
+use cordis_plugin_sdk::{Event as _, ServiceLookupError, ServiceRef};
 use core_contracts::{
     CallContext, ErrorCategory, ModelFailureDetail, ModelRef, RequestId, SubjectId, TraceId,
 };
@@ -99,14 +99,11 @@ impl LoopEngine {
                     ctx.input.run_id.clone(),
                     ctx.turn().summary.turn_id.clone(),
                     model,
-                    // 领域事件继续使用上游身份，公开出口继承本轮 Scope 和失败取消令牌。
-                    ctx.internal.events.public_scope.clone(),
-                    ctx.control.cancellation.clone(),
                 );
                 fallback
                     .scope(
                         &context,
-                        request_model(ctx, api.as_ref(), &sessions, &mut parts),
+                        request_model(ctx, api.as_ref(), &sessions, &mut parts, self),
                     )
                     .await
             })
@@ -164,6 +161,7 @@ async fn request_model(
     model: &dyn LlmRuntimeApi,
     sessions: &ServiceRef<SessionService>,
     parts: &mut ReplyEventEmitter<'_>,
+    engine: &LoopEngine,
 ) -> Result<(), (LoopErrorReason, String)> {
     let Some(request) = take_prepared_llm_request(ctx) else {
         return Err((
@@ -171,6 +169,7 @@ async fn request_model(
             "missing model request context".into(),
         ));
     };
+    let request = apply_llm_request_pre_waterfall(ctx, engine, request).await?;
     let LlmRequest {
         request_id,
         model: selected,
@@ -182,6 +181,9 @@ async fn request_model(
     } = request;
     let mut metadata = model_access_contracts::inference::CallMetadata::default();
     metadata.query_source = Some(query_source);
+    // 模型请求的 hook 载荷带上实例与会话标识：订阅方据此把输出直接归到所属会话。
+    metadata.agent_id = Some(ctx.payload.agent_context.agent_id.as_str().to_owned());
+    metadata.session_id = Some(ctx.input.session_id.as_str().to_owned());
     let signal = ctx.control.cancellation.clone();
     let request = AdapterCall {
         messages,
@@ -238,7 +240,7 @@ async fn request_model(
             }
         }
         parts.on_chunk(&chunk);
-        // 公开增量落盘失败会触发取消；必须在消费下一片和提交最终回复前停止。
+        // 收到取消后，停止消费后续分片并拒绝提交终态回复。
         if ctx.is_cancelled() {
             record_cancelled_llm_call(ctx, content_blocks(std::mem::take(&mut content)), usage);
             parts.fail("model stream cancelled before publication completed");
@@ -575,7 +577,94 @@ fn finish_reason(
     (reason, failure.public_code().into())
 }
 
-/// 取走等待提交的请求。请求不在可提交状态时原样放回并返回空。
+/// 模型请求提交前发布 waterfall；没有订阅方时保持原请求。
+async fn apply_llm_request_pre_waterfall(
+    ctx: &LoopContext,
+    engine: &LoopEngine,
+    request: LlmRequest,
+) -> Result<LlmRequest, (LoopErrorReason, String)> {
+    let Some(plugin_ctx) = engine.plugin_ctx.as_ref() else {
+        return Ok(request);
+    };
+    let args = ev::LoopLlmRequestPreArgs {
+        session_id: ctx.input.session_id.clone(),
+        run_id: ctx.run_id().clone(),
+        turn_id: ctx.turn().summary.turn_id.clone(),
+        request: ev::LoopLlmRequestView {
+            request_id: request.request_id.clone(),
+            query_source: request.query_source.clone(),
+            model: request.model.clone(),
+            system_prompt: request.system_prompt.clone(),
+            messages: request.messages.clone(),
+            tools: request.tools.clone(),
+            options: ev::LoopLlmOptions {
+                max_output_tokens: request.options.max_output_tokens,
+            },
+        },
+    };
+    let started = Instant::now();
+    tracing::debug!(
+        target: super::LOG_TARGET,
+        waterfall = ev::LoopLlmRequestPreWaterfall::NAME,
+        run_id = %ctx.run_id(),
+        turn_id = %ctx.turn().summary.turn_id,
+        "loop_waterfall_started"
+    );
+    let output = plugin_ctx
+        .waterfall::<ev::LoopLlmRequestPreWaterfall, _, _>(args, |args| async move {
+            Ok(ev::LoopLlmRequestPreOutput {
+                abort: false,
+                error: None,
+                request: Some(args.request),
+            })
+        })
+        .await
+        .map_err(|error| {
+            tracing::debug!(
+                target: super::LOG_TARGET,
+                waterfall = ev::LoopLlmRequestPreWaterfall::NAME,
+                run_id = %ctx.run_id(),
+                turn_id = %ctx.turn().summary.turn_id,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "loop_waterfall_failed"
+            );
+            (LoopErrorReason::BeforeHook, error.to_string())
+        })?;
+    tracing::debug!(
+        target: super::LOG_TARGET,
+        waterfall = ev::LoopLlmRequestPreWaterfall::NAME,
+        run_id = %ctx.run_id(),
+        turn_id = %ctx.turn().summary.turn_id,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "loop_waterfall_completed"
+    );
+    if let Some(message) = output.error {
+        return Err((LoopErrorReason::BeforeHook, message));
+    }
+    if output.abort {
+        return Err((LoopErrorReason::Cancelled, "model request aborted".into()));
+    }
+    let mut request = request;
+    if let Some(modified) = output.request {
+        if modified.request_id != request.request_id
+            || modified.query_source != request.query_source
+            || modified.model != request.model
+        {
+            return Err((
+                LoopErrorReason::BeforeHook,
+                "model request identity, source and model cannot be changed".into(),
+            ));
+        }
+        request.system_prompt = modified.system_prompt;
+        request.messages = modified.messages;
+        request.tools = modified.tools;
+        request.options = super::llm::LlmOptions {
+            max_output_tokens: modified.options.max_output_tokens,
+        };
+    }
+    Ok(request)
+}
+
 fn take_prepared_llm_request(ctx: &mut LoopContext) -> Option<LlmRequest> {
     let request = std::mem::replace(&mut ctx.turn_mut().llm.request, LlmRequestState::Unprepared);
     match request {

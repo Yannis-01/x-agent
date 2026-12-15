@@ -113,6 +113,7 @@ impl Plugin for PermissionEvaluatePlugin {
             .optional::<model_selection_contracts::services::ModelSelector>()
             // 工具运行时是可选依赖：挂载后登记 plan 模式的两个工具。
             .optional::<tool_execution_contracts::ToolRuntimeService>()
+            .optional::<core_runtime_services::public_events::PublicEventMappingService>()
     }
     async fn apply(
         &self,
@@ -204,6 +205,12 @@ impl Plugin for PermissionEvaluatePlugin {
             )));
         }
         let config = &config;
+        // 传输适配器在场时登记权限事实的公开投影；适配器缺席不影响权限服务本身。
+        if let Ok(registry) = ctx
+            .service_snapshot::<core_runtime_services::public_events::PublicEventMappingService>()
+        {
+            super::public_events::register(&ctx, &registry)?;
+        }
         // 1. 会话权限状态：权限插件自己的内存记录。
         let modes = Arc::new(CordisGetPermissionMode(ctx.context().clone()));
         let modes_for_modes = modes.clone();
@@ -318,6 +325,15 @@ impl Plugin for PermissionEvaluatePlugin {
         ctx.provide(Arc::new(RuleManagementService::new(
             rules.clone() as Arc<dyn RuleManagement>
         )))
+        .map_err(std::io::Error::other)?;
+        // 运行级规则登记：技能或命令声明的工具规则按会话和运行隔离，运行结束后删除。
+        ctx.provide(Arc::new(
+            permission_contracts::RunPermissionRulesService::new(Arc::new(
+                crate::permission_rules::ApplyRunRules::new(
+                    rules.clone() as Arc<dyn RuleManagement>
+                ),
+            )),
+        ))
         .map_err(std::io::Error::other)?;
         // 3. 六种内置模式通过模式注册能力提供给 Cordis，编排按模式 ID 查找。
         let builtin_modes: Vec<Arc<dyn PermissionMode>> = vec![
@@ -505,6 +521,27 @@ impl Plugin for PermissionEvaluatePlugin {
                             target: crate::LOG_TARGET,
                             session_id = session_id.as_str(),
                             "permission_session_rules_cleanup_failed"
+                        );
+                    }
+                    Ok::<(), CallbackError>(())
+                }
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map_err(std::io::Error::other)?;
+        // 运行结束后删除这次运行的规则，之后同会话的运行不再受它影响。
+        let completed_rules = rules.clone();
+        ctx.on::<agent_runtime_contracts::services::execution_and_scheduling::events::AgentCompletedEvent>(
+            Listener::<agent_runtime_contracts::services::execution_and_scheduling::events::AgentCompletedEvent>::observer(move |_, envelope| {
+                let rules = completed_rules.clone();
+                let session = envelope.properties.identity.session_id.to_string();
+                let run = envelope.properties.run_id.to_string();
+                async move {
+                    if let Err(_) = rules.remove_run_rules(&session, &run).await {
+                        tracing::error!(
+                            target: crate::LOG_TARGET,
+                            session_id = session.as_str(),
+                            "permission_run_rules_cleanup_failed"
                         );
                     }
                     Ok::<(), CallbackError>(())

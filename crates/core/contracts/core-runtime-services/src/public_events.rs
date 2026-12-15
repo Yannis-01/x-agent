@@ -1,0 +1,216 @@
+//! 公开事件投影契约：领域插件声明映射，传输适配器负责订阅与发布。
+//!
+//! 映射只描述“某个 Cordis 事件如何投影成公开通知”，不持有 SSE 连接，也不访问
+//! 业务存储。事件名、载荷与路由范围由映射给出，传输适配器只按已绑定的作用域发送。
+
+use cordis_rs::{CallbackError, Event, Listener, ListenerOptions, PluginRunContext};
+use core_contracts::sse_event::EventAppendError;
+use std::{
+    future::Future,
+    marker::PhantomData,
+    panic::{AssertUnwindSafe, catch_unwind},
+    pin::Pin,
+    sync::Arc,
+};
+
+use crate::event_scopes::EventScopeBinding;
+
+/// 公开事件的可见范围。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventVisibility {
+    /// 只发给工作区（会话）客户端。
+    Workspace,
+    /// 只发给进程级客户端。
+    Process,
+    /// 工作区与进程级客户端都可以收到。
+    WorkspaceOrProcess,
+}
+
+impl EventVisibility {
+    pub fn allows(self, workspace: bool) -> bool {
+        match self {
+            Self::Workspace => workspace,
+            Self::Process => !workspace,
+            Self::WorkspaceOrProcess => true,
+        }
+    }
+}
+
+/// 公开通知的发送范围。
+pub enum NotificationScope {
+    /// 进程级事实。
+    Process,
+    /// 已由业务方建立的作用域绑定。
+    Binding(EventScopeBinding),
+    /// 会话级事实，按会话标识路由。
+    Session { session_id: String },
+    /// 工作区级事实：发给这个工作区下当前已绑定的每个会话，各带自己的会话标识。
+    /// 没有任何会话时不发。
+    Workspace { workspace: String },
+}
+
+/// 一条待发布的公开通知。
+pub struct Notification {
+    pub event_type: &'static str,
+    pub scope: NotificationScope,
+    pub parent_session_id: Option<String>,
+    pub payload: serde_json::Value,
+}
+
+/// 传输适配器提供的发布口：把通知写入已绑定的作用域。
+pub trait PublicEventPublisher: Send + Sync + 'static {
+    fn publish<'a>(
+        &'a self,
+        notification: Notification,
+        visibility: EventVisibility,
+    ) -> Pin<Box<dyn Future<Output = Result<(), EventAppendError>> + Send + 'a>>;
+}
+
+type Projection<E> = Arc<dyn Fn(&<E as Event>::Args) -> Vec<Notification> + Send + Sync>;
+type Subscribe = Arc<
+    dyn Fn(&PluginRunContext, &Arc<dyn PublicEventPublisher>) -> std::io::Result<()> + Send + Sync,
+>;
+
+/// 已擦除事件类型的映射，供适配器在运行时登记。
+pub struct ErasedMapping {
+    outputs: &'static [&'static str],
+    visibility: EventVisibility,
+    subscribe: Subscribe,
+}
+
+impl ErasedMapping {
+    /// 这条映射可能发出的公开事件名。
+    pub fn outputs(&self) -> &'static [&'static str] {
+        self.outputs
+    }
+
+    /// 这条映射发出的公开事件可见范围。
+    pub fn visibility(&self) -> EventVisibility {
+        self.visibility
+    }
+
+    /// 把映射订阅到调用方这一代次的上下文。
+    pub fn subscribe(
+        &self,
+        context: &PluginRunContext,
+        publisher: &Arc<dyn PublicEventPublisher>,
+    ) -> std::io::Result<()> {
+        (self.subscribe)(context, publisher)
+    }
+}
+
+/// 一条 Cordis 事件到公开通知的映射。
+pub struct EventMapping<E: Event<Output = ()>> {
+    name: &'static str,
+    outputs: &'static [&'static str],
+    visibility: EventVisibility,
+    project: Projection<E>,
+    event: PhantomData<fn() -> E>,
+}
+
+impl<E: Event<Output = ()>> EventMapping<E> {
+    pub fn new(
+        name: &'static str,
+        outputs: &'static [&'static str],
+        visibility: EventVisibility,
+        project: impl Fn(&E::Args) -> Option<Notification> + Send + Sync + 'static,
+    ) -> Self {
+        Self::many(name, outputs, visibility, move |args| {
+            project(args).into_iter().collect()
+        })
+    }
+
+    /// 在同一次回调内按顺序发布一批通知，先检查整批的事件名。
+    pub fn many(
+        name: &'static str,
+        outputs: &'static [&'static str],
+        visibility: EventVisibility,
+        project: impl Fn(&E::Args) -> Vec<Notification> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            name,
+            outputs,
+            visibility,
+            project: Arc::new(project),
+            event: PhantomData,
+        }
+    }
+
+    fn subscribe(
+        &self,
+        context: &PluginRunContext,
+        publisher: &Arc<dyn PublicEventPublisher>,
+    ) -> Result<(), std::io::Error> {
+        let publisher = publisher.clone();
+        let project = self.project.clone();
+        let name = self.name;
+        let outputs = self.outputs;
+        let visibility = self.visibility;
+        context
+            .on(Listener::<E>::observer(move |_, args| {
+                let publisher = publisher.clone();
+                let project = project.clone();
+                async move {
+                    let notifications = match catch_unwind(AssertUnwindSafe(|| project(&args))) {
+                        Ok(batch) => batch,
+                        Err(_) => return Err(CallbackError::new("public event projection failed")),
+                    };
+                    if notifications
+                        .iter()
+                        .any(|n| !outputs.contains(&n.event_type))
+                    {
+                        return Err(CallbackError::new(
+                            "event mapping emitted an undeclared type",
+                        ));
+                    }
+                    for notification in notifications {
+                        if let Err(error) = publisher.publish(notification, visibility).await {
+                            tracing::warn!(adapter = name, "public_event_adapter_failed");
+                            return Err(CallbackError::with_source(error));
+                        }
+                    }
+                    Ok(())
+                }
+            })
+            .options(ListenerOptions::global()))
+            .map_err(std::io::Error::other)?;
+        Ok(())
+    }
+}
+
+impl<E: Event<Output = ()>> From<EventMapping<E>> for ErasedMapping {
+    fn from(mapping: EventMapping<E>) -> Self {
+        Self {
+            outputs: mapping.outputs,
+            visibility: mapping.visibility,
+            subscribe: Arc::new(move |context, publisher| mapping.subscribe(context, publisher)),
+        }
+    }
+}
+
+/// 领域插件用来登记公开事件映射的服务槽。
+pub struct PublicEventMappingService(pub Arc<dyn PublicEventMappingRegistrar>);
+
+impl cordis_rs::Service for PublicEventMappingService {
+    const NAME: &'static str = "codeagent.public-event-mappings";
+}
+
+impl PublicEventMappingService {
+    /// 登记一组映射；映射随调用方上下文退役。
+    pub fn register(
+        &self,
+        context: &PluginRunContext,
+        mappings: Vec<ErasedMapping>,
+    ) -> std::io::Result<()> {
+        self.0.register(context, mappings)
+    }
+}
+
+/// 传输适配器实现的登记入口。
+pub trait PublicEventMappingRegistrar: Send + Sync + 'static {
+    fn register(
+        &self,
+        context: &PluginRunContext,
+        mappings: Vec<ErasedMapping>,
+    ) -> std::io::Result<()>;
+}

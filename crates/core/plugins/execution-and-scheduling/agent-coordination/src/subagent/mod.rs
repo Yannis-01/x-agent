@@ -15,7 +15,8 @@
 //! 静默 fork 不写）；[`background_ledger`] 的
 //! [`background_ledger::BackgroundLedger`] 是异步形态唯一的等待方——受理后等终态，并按运行报告
 //! 结算任务与派发记录；[`outcome`] 是“提交报告 → 台账状态/摘要/失败分类”的唯一投影点，后台
-//! 收场与续命收场都从这里取结论；[`result`] 的 [`result::ResultLayer`] 是台账的唯一写入口——
+//! 收场与续命收场都从这里取结论；[`progress`] 的 [`progress::SubagentProgress`] 是 `task.progress`
+//! 的唯一生产调用方——它观察子会话的轮次与工具调用事件，按轮把“最近一次工具”写进任务登记簿；[`result`] 的 [`result::ResultLayer`] 是台账的唯一写入口——
 //! 登记、终态去重、查询与批量等待；[`recovery`] 的 [`recovery::RecoveryLayer`] 在既有子代理身份上
 //! 续跑（不新建会话），并据此算出恢复候选。
 //!
@@ -67,24 +68,29 @@ use agent_coordination_contracts::subagent::{
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use core_contracts::{AgentId, SessionId};
+use permission_contracts::QuerySessionPermissionMode;
 
 use self::definition::SubagentDefinition;
 
 pub mod background_ledger;
+pub mod cancel;
 pub mod definition;
 pub mod dispatch;
 pub mod execute_background;
 pub mod execute_fork;
 pub mod execute_sync;
 pub mod gating;
+pub mod isolation;
 pub mod ledger_store;
 pub mod metadata_store;
 pub mod outcome;
+pub mod progress;
 pub mod recovery;
 pub mod registration;
 pub mod result;
 pub mod run_options;
 pub mod types;
+pub mod workspace;
 
 pub use background_ledger::BackgroundLedger;
 pub use dispatch::{DispatchLayer, PlannedDispatch, SubagentDispatch};
@@ -92,11 +98,13 @@ pub use execute_background::BackgroundExecution;
 pub use execute_fork::ForkExecution;
 pub use execute_sync::{SubagentExecution, SyncExecution};
 pub use metadata_store::MetadataStoreLayer;
+pub use progress::SubagentProgress;
 pub use recovery::{RecoveryLayer, SubagentRecovery};
 pub use result::{
     BackgroundSettlement, RESULT_MAX_CHARS, ResultLayer, SubagentResults, TerminationClaim,
     WAKEUP_SUMMARY_MAX_CHARS, truncate_tail,
 };
+pub use workspace::SessionWorktreeWorkspace;
 
 /// 终止时写进台账的固定摘要：说明是谁结束了这次运行。
 const TERMINATED_BY_CALLER: &str = "terminated by caller";
@@ -114,6 +122,21 @@ fn result_agent_id(result: &DispatchResult) -> &AgentId {
     }
 }
 
+/// 权限服务返回的公开模式名 → 派发计划内部的 `snake_case` 模式名。
+///
+/// 不认识的名称不猜：返回 `None`，让子会话保持既有默认模式回退。
+fn permission_mode_name(mode: String) -> Option<String> {
+    match mode.as_str() {
+        "default" => Some("default".to_owned()),
+        "plan" => Some("plan".to_owned()),
+        "acceptEdits" => Some("accept_edits".to_owned()),
+        "dontAsk" => Some("dont_ask".to_owned()),
+        "bypassPermissions" => Some("bypass_permissions".to_owned()),
+        "auto" => Some("auto".to_owned()),
+        _ => None,
+    }
+}
+
 /// 协调器的上游依赖，全部按 trait 注入，便于测试替换。
 ///
 /// 每个字段只出现一次，且都是对象安全的端口（[`Subagent`] 的八个方法都返回 [`BoxFuture`]）：
@@ -123,8 +146,8 @@ pub struct SubagentPorts {
     pub definition: Arc<dyn SubagentDefinition>,
     /// 派发层：形态判定、深度计算与门控（产出执行计划与已占用的槽位）。
     pub dispatch: Arc<dyn SubagentDispatch>,
-    /// 同步执行：阻塞到子代理终态；以前台形态登记任务（不进入任务列表、不发 `task.started`，
-    /// 收场时发带 `foreground` 标记的通知）。
+    /// 同步执行：阻塞到子代理终态；以前台形态登记任务（登记事件与任务列表与后台一致，
+    /// 收场通知带 `foreground` 标记，且可被通用任务取消接口停止）。
     pub sync: Arc<dyn SubagentExecution>,
     /// 后台执行：登记任务后立即返回，任务运行时不可用时降级同步。
     pub background: Arc<dyn SubagentExecution>,
@@ -143,6 +166,11 @@ pub struct SubagentPorts {
     /// 它不是 trait 端口而是服务句柄：契约里 `abort`/`dispose` 是 `AgentRuntimeApi` 上的
     /// `BoxFuture` 方法，而同一进程只应有一个运行时实例，因此按 `Arc` 共享而不是每次重新解析。
     pub runtime: Arc<AgentRuntimeService>,
+    /// 父会话权限模式查询：子代理定义未声明模式时继承调用方会话的当前模式。
+    ///
+    /// 缺席或查询失败时保持既有回退行为（由会话/宿主决定默认模式），不把权限状态不可读
+    /// 变成派发失败。
+    pub parent_permission_mode: Option<Arc<dyn QuerySessionPermissionMode>>,
 }
 
 /// 子代理协调器：各层实现、任务运行时端口与运行时服务的聚合入口。
@@ -339,6 +367,17 @@ impl Subagent for SubagentCoordinator {
                 }
                 resolved.model = resolved_model;
             }
+            // 权限继承只发生在定义未声明模式的分支：调用方显式值已在工具输入层被拒绝，
+            // 定义声明的模式也不能被父会话悄悄放宽或收紧。
+            if input.permission_mode.is_none() && resolved.permission_mode.is_none() {
+                if let Some(query) = self.ports.parent_permission_mode.as_ref() {
+                    let parent_mode = query
+                        .get_session_permission_mode(caller.session_id.to_string())
+                        .await
+                        .ok();
+                    resolved.permission_mode = parent_mode.and_then(permission_mode_name);
+                }
+            }
             // 2. 形态判定 + 门控：被拒绝的请求不产生计划、不占槽位，也不创建会话。
             let PlannedDispatch { plan, slot } = self
                 .ports
@@ -368,6 +407,10 @@ impl Subagent for SubagentCoordinator {
     /// 归属同时比对调用方的代理与会话：同一父会话里另一个代理也不能终止别人的子代理，跨会话
     /// 的同名代理更不行（子代理标识全局唯一，但记录里的父会话才是归属的完整事实）。
     ///
+    /// 台账按父会话定位（`{session_data_dir(caller.session_id)}/subagents/...`），因此“查不到”
+    /// 既可能是没有这条记录，也可能是它属于另一个父会话。后者按契约回答 `NotOwner`——归属判定
+    /// 只问“是不是登记在别的会话下”，不把别的会话的记录内容交出去。
+    ///
     /// 第 2 步的认领是终止与运行报告之间的**裁决点**：置 `terminating` 与“是否已经收场”在同一个
     /// 写锁内完成，先认领的一方决定终态。此后后台监控台账会把收场写成 `Terminated`，而不是运行
     /// 报告里的 `Completed`/`Failed`（见 [`TerminationClaim`] 与 `ResultLayer::settle_background`）。
@@ -393,16 +436,30 @@ impl Subagent for SubagentCoordinator {
     ) -> BoxFuture<'a, Result<TerminateResult, AgentCoordinationError>> {
         Box::pin(async move {
             // 1. 台账是唯一的归属事实源：没有记录是“代理不存在”，记录不归调用方是“没权限”。
-            //    台账按父会话定位（`{session_data_dir(caller.session_id)}/subagents/...`），因此
-            //    调用方会话同时也是查询范围。
-            let record = self
+            //    记录按父会话定位（`{session_data_dir(caller.session_id)}/subagents/...`），因此
+            //    调用方会话同时也是查询范围；查不到时再问一次“它是不是登记在别的会话下”，
+            //    把“没权限”与“不存在”分开。
+            let record = match self
                 .ports
                 .results
                 .record(&caller.session_id, agent_id)
-                .await?;
-            if record.plan.caller.agent_id != caller.agent_id
-                || record.plan.parent_session_id != caller.session_id
+                .await
             {
+                Ok(record) => record,
+                Err(AgentCoordinationError::AgentNotFound { .. })
+                    if self
+                        .ports
+                        .results
+                        .is_owned_by_another_session(&caller.session_id, agent_id)
+                        .await =>
+                {
+                    return Err(AgentCoordinationError::NotOwner {
+                        agent_id: agent_id.to_string(),
+                    });
+                }
+                Err(error) => return Err(error),
+            };
+            if record.plan.caller.agent_id != caller.agent_id {
                 return Err(AgentCoordinationError::NotOwner {
                     agent_id: agent_id.to_string(),
                 });

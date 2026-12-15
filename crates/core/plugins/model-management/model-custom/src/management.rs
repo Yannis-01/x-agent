@@ -15,13 +15,26 @@ use std::{
     io,
     sync::{Arc, Mutex},
 };
-use zeroize::Zeroizing;
 
 /// Exclusive access to the user Settings for one publication transaction.
 pub trait LockedProviderSettings {
     fn document(&self) -> Option<&Document>;
     fn commit(&mut self, draft: Document) -> Result<(), SettingsError>;
     fn read_committed(&self) -> Result<Option<Document>, SettingsError>;
+}
+
+impl LockedProviderSettings for Box<dyn LockedProviderSettings + Send> {
+    fn document(&self) -> Option<&Document> {
+        (**self).document()
+    }
+
+    fn commit(&mut self, draft: Document) -> Result<(), SettingsError> {
+        (**self).commit(draft)
+    }
+
+    fn read_committed(&self) -> Result<Option<Document>, SettingsError> {
+        (**self).read_committed()
+    }
 }
 
 pub struct ProviderManagementPolicy {
@@ -190,7 +203,7 @@ impl ProviderManagement {
     }
 
     /// Commits user Settings, publishes the resulting routes, and restores discovery.
-    pub async fn apply_and_publish<L: LockedProviderSettings>(
+    pub async fn apply_and_publish<L: LockedProviderSettings + Send + 'static>(
         self: Arc<Self>,
         custom: Arc<CustomModels>,
         catalog: Arc<LlmRuntime>,
@@ -208,8 +221,7 @@ impl ProviderManagement {
                 (&provider_id, mutation),
                 Some(&catalog),
                 |document| {
-                    let bytes = Zeroizing::new(serde_json::to_vec(document)?);
-                    Ok(match connections.prepare_user(Some(bytes.as_slice()))? {
+                    Ok(match connections.prepare_user(Some(document))? {
                         Some((model, registrations)) => (Some(model), registrations),
                         None => (None, Vec::new()),
                     })

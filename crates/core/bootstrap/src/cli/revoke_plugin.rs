@@ -1,8 +1,7 @@
 //! 原生本机离线撤销参数与可信信任根装配。
 
 use super::plugin_trust;
-use codeagent_plugin_extension_management::PluginPackagePin;
-use core_bootstrap::revoke_local_plugin;
+use codeagent_plugin_extension_management::{PluginPackagePin, revoke_local_plugin};
 use std::{
     ffi::OsString,
     io::{self, Write},

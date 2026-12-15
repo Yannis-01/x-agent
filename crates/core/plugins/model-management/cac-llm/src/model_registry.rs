@@ -13,7 +13,6 @@ use model_access_contracts::services::{
     ScopedAdapterLease,
 };
 use model_access_contracts::{ModelSelectionCatalog, ModelSelectionCommit, ModelSelectionError};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     num::NonZeroU32,
@@ -652,21 +651,6 @@ fn validated_registrations(
     Ok(providers)
 }
 
-fn scoped_digest(scope: &ModelRouteScope, provider_id: &str, original: [u8; 32]) -> [u8; 32] {
-    let mut digest = Sha256::new();
-    digest.update(b"codeagent-model-scope-v1");
-    for part in [
-        &scope.owner_id,
-        scope.workspace_id.as_deref().unwrap_or(""),
-        provider_id,
-    ] {
-        digest.update((part.len() as u64).to_be_bytes());
-        digest.update(part.as_bytes());
-    }
-    digest.update(original);
-    digest.finalize().into()
-}
-
 /// 单一接入代次的拥有者。配置变更可原子替换该代次。
 struct DeploymentLease {
     registry: Weak<ProviderRegistry>,
@@ -764,13 +748,11 @@ struct Registration {
 impl Registration {
     fn bind_scope(&mut self, scope: &ModelRouteScope) {
         for route in self.routes.values_mut() {
-            for identity in [&mut route.identity.approval, &mut route.identity.text]
-                .into_iter()
-                .flatten()
-            {
-                identity.config_digest =
-                    scoped_digest(scope, &self.provider.id, identity.config_digest);
-            }
+            agent_model_inference_support::scope_adapter_identity(
+                &mut route.identity,
+                scope,
+                &self.provider.id,
+            );
         }
     }
 
@@ -1095,9 +1077,7 @@ impl PinnedRoute {
                     }
                     context.emit_token(&text);
                 }
-                Some(ModelChunk::Start(header)) => {
-                    log.response_model(header.model_id.as_deref())
-                }
+                Some(ModelChunk::Start(header)) => log.response_model(header.model_id.as_deref()),
                 Some(ModelChunk::BlockCompleted { .. }) => {}
                 Some(ModelChunk::Finish(result)) => break result,
                 None => break Err(ModelFailure::from_detail(ModelFailureDetail::Truncated)),

@@ -61,6 +61,9 @@
 "version" = "1"
 "features" = ["macros", "rt", "sync", "time"]
 
+[ "dependencies"."tracing" ]
+"version" = "0.1"
+
 [ "dependencies"."zeroize" ]
 "version" = "1"
 

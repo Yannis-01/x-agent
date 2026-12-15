@@ -4,7 +4,7 @@
 
 ## 3.1.6.5 数据模型设计
 
-**实现状态：✅ Team 侧数据模型已落地**（`crates/core/contracts/agent-coordination-contracts/src/team/type.rs` + 插件 `team/` 的持久化实现）。目录约定已确定（`{config_home}/teams` 已在 `permission` 插件的系统白名单 `SystemWhitelistEntry::TeamsDir` 中放行）；成员任务输出由 Task 服务的 `OutputRef` 承载（🟡 Task 侧未落地，本插件以 `TaskRuntimePort` + `DisabledTaskRuntime` 降级）。
+**实现状态：✅ Team 侧数据模型已落地**（`crates/core/contracts/agent-coordination-contracts/src/team/type.rs` + 插件 `team/` 的持久化实现）。目录约定已确定（`{config_home}/teams` 已在 `permission` 插件的系统白名单 `SystemWhitelistEntry::TeamsDir` 中放行）；成员任务输出由任务注册表的 `OutputRef` 承载（Task 侧 ✅ 已落地，`TaskJobsService` 是必需依赖，本插件以 `TaskRuntimePort` + `TaskJobsRuntime` 适配）。
 
 ### 1. 存储模型说明
 
@@ -100,7 +100,7 @@
 - `taskId` 记录最近一次 `TaskService::register` 返回的编号，仅用于展示与收尾关联；进程重启后 Task 元数据由 Task 服务对账恢复，旧编号可能失效（失效判定与重关联**待落地**）。没有登记时为 `null`。
 - `hiddenTerminalPages`（合并设计称"隐藏页"）、`allowedPaths` 是 **TUI 语义，插件只存不解释**——团队不做权限判定，路径放行仍由 `permission` 插件按规则作用域处理。
 - `memberAgentId` 必须与成员会话的 `AgentOptions.agent_id` 一致；`AgentOptions.extras` 与 `source` 参与实例复用逐字段比较，因此改身份只能 `dispose` 重建，不能就地改档案后复用实例。
-- `worktree` 字段先保留，但工作树能力本身 ⛔ 桩（`session-worktree` 返回 "not implemented"），本期恒为 `null`。
+- `worktree` 字段先保留：会话级 `session-worktree` 已实现，但团队派生成员时仍不建立副本，本期恒为 `null`。
 - 写入一律整体替换（同目录临时文件 → 刷盘 → 版本校验 → 原子替换），不做局部 patch；解析失败或读失败视为**损坏/读失败**，与"文件不存在（无此团队）"分别报错，并**保留原件**等待人工或下次修复。
 
 ### 4. 文件存储格式——成员消息箱

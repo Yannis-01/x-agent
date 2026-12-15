@@ -355,7 +355,7 @@ pub(super) fn prepare(
         let stop = service_manager::launch::bearer()?;
         let path = stop_path(dir, &stop);
         let control = Record {
-            boot_id: Some(service.boot_id.clone()),
+            boot_id: Some(service.boot_id().to_owned()),
             release: Some(Release::installed()),
             browser_issuer: None,
             grant: None,
@@ -402,7 +402,7 @@ pub(super) fn prepare(
         }
     });
     let browser = LauncherCredentials::browser_bootstrap(&service)?;
-    let boot_id = service.boot_id.clone();
+    let boot_id = service.boot_id().to_owned();
     let issue = move |publish: &mut dyn FnMut(Record) -> io::Result<()>| {
         issuer.issue(|address, token, expiry| {
             let mut publish_record = |browser_issuer: Option<String>| {

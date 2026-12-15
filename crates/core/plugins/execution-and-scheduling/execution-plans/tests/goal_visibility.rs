@@ -91,6 +91,7 @@ fn the_tool_names_are_the_registered_ones() {
 fn payload(query_source: &str, tools: Vec<ToolSchema>) -> PreContextPayload {
     PreContextPayload {
         session_id: SessionId::from("s"),
+        revision: None,
         model: ModelRef {
             provider_id: None,
             model_id: "model-x".into(),

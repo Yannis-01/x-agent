@@ -9,6 +9,15 @@
 > `service/startup.rs::task_event_mappings` 已注册 4 条映射（按会话目录决定作用域；
 > `task.subagent_idle` 另带 `parentSessionID`）。`message.part.delta/updated` 由 agent_runtime 发布
 > （`agent-runtime-events`），bootstrap 已映射。协同插件**不**声明、不发射任何 `task.*`。
+>
+> **`task.progress` 的生产调用方（2026-12-14）**：协同层不驱动子代理的 Loop，因此“每轮调
+> `progress`”由观察运行时事件实现——`subagent/progress.rs::SubagentProgress` 在装配期挂两个全局
+> 监听器：`agent-runtime/loop.tool_call_completed` 记下本轮最近工具，`agent-runtime/loop.stage` 的
+> `TurnEnd` 在本轮调用过工具时调用一次 `TaskRuntimePort::progress`（`round` 每轮加一）。表项由执行层
+> 在 `run_agent` 之前写入、由后台监控台账在收场时删除，因此终态之后的迟到事件不会产生进度。
+> 三种子代理形态（同步前台、后台、继承型）都跟踪——同步前台由执行层自己在等待返回后删除表项；
+> 团队成员轮次不跟踪（团队口径本轮不上报轮内进度）。
+>
 > **团队事件已回退**：13 类 `team.*` 的声明 crate、插件内的发射出口与 bootstrap 的公开投影都已移除，
 > 本轮**不发布团队 SSE 事件**；相关设计与后续接入条件见
 > [团队 SSE 事件与映射](team/13-events-and-sse.md)。
@@ -22,7 +31,7 @@
 | 事件 | 功能说明 | 触发时机 | 不触发 | 实现归属 |
 |---|---|---|---|---|
 | task.started（任务开始） | 任务注册成功后发布，标记任务开始并关联父会话 | 任务注册成功；恢复后重新注册；后台和继承型发布（同步不登记任务，不发布） | 运行中重复注册；注册或前置校验失败 | **Task 插件**发布（`TaskRuntimePort::register` 受理后） |
-| task.progress（任务进度） | 任务运行中发布，汇报工具调用、用量和当前进度 | 完成一次工具调用轮次；产生新的用量或最近工具信息 | 无新工具轮次或进度变化；任务已进入终态 | **Task 插件**发布（执行层每轮调 `TaskRuntimePort::progress`） |
+| task.progress（任务进度） | 任务运行中发布，汇报工具调用、用量和当前进度 | 完成一次工具调用轮次；产生新的用量或最近工具信息 | 无新工具轮次或进度变化；任务已进入终态 | **Task 插件**发布（执行层每轮调 `TaskRuntimePort::progress`；协同层由 `subagent/progress.rs` 观察 `loop.stage` 的 `TurnEnd` 与 `loop.tool_call_completed` 驱动） |
 | task.notification（任务通知） | 任务进入终态后发布，携带摘要和输出位置 | 完成、失败、被终止、回退放弃、恢复后再次进入终态 | 仍在运行；同一任务已发布终态；任务未注册 | **Task 插件**发布（执行层终态调 `TaskRuntimePort::finish`） |
 | task.subagent_idle（子代理空闲） | 所有直接子代理都不再运行时发布 | 最后一个直接子代理完成、失败或终止；运行计数从大于零变为零 | 还有直接子代理在运行；只有未计入后台计数的同步前台子代理 | **Task 插件发布**（并发计数归零时，见 §3.1.6.12）；本模块不发射 |
 | message.part.delta（消息片段增量） | 子代理模型输出文本或思考增量时发布 | 流式返回文本增量或思考增量 | 非流式返回；无文本或思考增量；工具结果整段返回；任务未运行或已终态 | **agent_runtime** 发布（驱动循环中流式输出增量） |
@@ -128,21 +137,32 @@
 
 #### 4.1 任务取消与协调任务
 
-调度层的任务由运行时驱动，不是登记簿启动的进程。登记簿的取消闭包只能向生产方传递一个信号，
-而本插件的执行层并不消费这个信号；若把协调任务声明成 `CancelClosure`，通用取消接口会立刻把
-任务写成 `Terminated`，Run 却继续消耗 token，随后后台监控台账又按运行报告把派发记录结算成
-`Completed`——同一个任务在两个台账里各说各话。
+调度层的任务由运行时驱动，不是登记簿启动的进程。早期实现把协调任务声明成
+`Termination::Unsupported`：通用取消接口如实返回 `UnsupportedType`（HTTP 409），停止只能走
+协同插件自己的终止路径。这带来一个实际缺口——TUI 的后台面板走通用取消，因此对子代理永远
+停不下来。
 
-因此协调任务（后台/继承型子代理、团队成员轮次）登记时显式声明 `Termination::Unsupported`：
+**取消融合已落地**：登记时给出取消钩子（`TaskRegistration` 的 `cancel: Option<CancelHook>`）
+的任务，登记簿声明 `Termination::CancelClosure`。`stop` 的语义因此是：
 
-- **通用任务取消**：`POST /api/v2/task/{taskId}/cancel` 与 `TaskStop` 工具都会拿到
-  `UnsupportedType`（HTTP 路由映射为 409 conflict），如实报告“这个任务不能被停止”，不会产生
-  假的终态；任务记录保持原状态，Run 不受影响。
-- **受支持的停止方式**是协同插件自己的终止/删除路径：`Subagent::terminate`（`terminateSubagent`）、
-  团队成员终止（`DELETE /api/v2/team/{team_name}/members/{member_name}`）与团队关闭/解散。
-  它们先 `abort` 活动 Run、`dispose` 实例，再把任务登记簿收尾（见上一条“例外”）。
-- 本轮**不做取消融合**（把登记簿的取消信号接到 Run 的取消令牌上）。要做融合，需要执行层把
-  任务取消与运行时中断对齐，那是独立的后续任务；在它落地之前，宁可拒绝，也不谎称已取消。
+1. `request_stop` 置 `Stopping`，重复请求返回 `AlreadyStopping`（幂等）；
+2. **同步**调用生产方钩子——钩子自己 `spawn` 异步工作：`abort` 活动 Run、`dispose` 实例、
+   把派发台账结算成 `Terminated`（摘要 `terminated by caller`）；
+3. 登记簿随即把任务结算成 `Terminated` 并发出 `task.notification`：`status = stopped`、
+   `cancelled = true`（仅 `StopCause::User`）。HTTP 因此返回 200 + `status: cancelled`。
+
+由此得到两条都不说谎的路径：
+
+- **通用任务取消**（`POST /api/v2/task/{taskId}/cancel`、`TaskStop` 工具）：任务真的被中断、
+  两个台账都收场成 `Terminated`；
+- **协同插件自己的终止/删除路径**（`Subagent::terminate`、团队成员终止与团队关闭/解散）保持
+  原样：先认领终止，再调 `stop`。两条路会碰面，钩子进入时先读派发台账，记录已
+  `terminating` 或已终态就直接返回，避免二次中断与重复结算。
+
+钩子只做运行侧的事，**不写任务终态**：终态由登记簿在调用之后写，钩子再写会与它抢同一个终态。
+后台、继承型与同步（前台）三种子代理形态都给钩子——前台任务与后台任务在登记事件、任务列表与
+进度上报上一致，界面对它显示停止入口，停止后父回合等待的那次提交随之中断。**团队成员轮次**
+不给钩子（由名册推进），仍登记为不可停止，停止走团队自己的终止/关闭路径。
 
 ---
 

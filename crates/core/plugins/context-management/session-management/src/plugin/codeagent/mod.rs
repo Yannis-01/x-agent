@@ -5,7 +5,6 @@
 
 pub mod compact;
 pub mod compact_auto;
-pub mod compact_history_prune;
 pub mod compact_http;
 pub mod compact_llm;
 pub mod compact_prepare;
@@ -16,6 +15,8 @@ pub mod context_adapter;
 pub mod context_attachments;
 pub mod context_btw;
 pub mod context_dtb;
+pub mod context_history_prune;
+pub mod context_loopdetect;
 pub mod context_persist;
 pub mod context_prompt;
 pub mod context_prompt_llm;

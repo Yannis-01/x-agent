@@ -795,7 +795,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 submission_id,
                 kind: QueueKind::Followup,
                 sequence: state.next_submission_seq,
-                is_mute: false,
+                is_mute: true,
                 prompt,
                 origin: continuation_origin(&meta),
                 limits,

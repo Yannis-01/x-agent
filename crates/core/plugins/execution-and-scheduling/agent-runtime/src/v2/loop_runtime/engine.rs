@@ -11,7 +11,7 @@ use agent_runtime_contracts::execution_and_scheduling::{
 };
 use agent_runtime_contracts::services::execution_and_scheduling::LoopFactory;
 use cordis_plugin_sdk::{Event as _, PluginRunContext};
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 use tool_execution_contracts::ToolAuthority;
 
 /// `LoopPayload.extras` 里约定给轮间通知使用的键。
@@ -86,25 +86,8 @@ impl LoopFactory for LoopEngine {
     type Handle = DefaultLoopHandle;
 
     fn create(&self, input: LoopInput) -> Result<Self::Handle, LoopCreateError> {
-        // 执行只接管会话所有者已有的绑定，避免模型增量通过 SSE 反查目录或误发全局。
-        let scope = match self.plugin_ctx.as_ref().and_then(|context| {
-            context
-                .get::<core_runtime_services::event_scopes::EventScopesService>()
-                .ok()
-        }) {
-            Some(service) => Some(
-                service
-                    .call(|service, _| service.0.session(input.session_id.as_str()))
-                    .map_err(|_| LoopCreateError {
-                        reason: "event scopes unavailable".into(),
-                    })?
-                    .ok_or_else(|| LoopCreateError {
-                        reason: "session event scope is not bound".into(),
-                    })?,
-            ),
-            None => None,
-        };
-        Ok(DefaultLoopHandle::new(input, self.clone()).with_event_scope(scope))
+        // 公开事件的归属由总线在接收侧按会话目录解析；运行时不再持有事件作用域。
+        Ok(DefaultLoopHandle::new(input, self.clone()))
     }
 }
 
@@ -155,6 +138,14 @@ impl LoopEngine {
                 turn_usage: (stage == LoopLifecycleStage::AfterTurnEnd)
                     .then(|| ctx.turn().summary.usage.clone()),
             };
+            let started = Instant::now();
+            tracing::debug!(
+                target: super::LOG_TARGET,
+                waterfall = LoopLifecycleWaterfall::NAME,
+                run_id = %ctx.run_id(),
+                stage = ?stage,
+                "loop_waterfall_started"
+            );
             match plugin_ctx
                 .waterfall::<LoopLifecycleWaterfall, _, _>(
                     args,
@@ -162,8 +153,28 @@ impl LoopEngine {
                 )
                 .await
             {
-                Ok(payload) => ctx.adopt_payload(payload),
-                Err(error) => self.record_hook_error(ctx, stage, error.to_string()),
+                Ok(payload) => {
+                    tracing::debug!(
+                        target: super::LOG_TARGET,
+                        waterfall = LoopLifecycleWaterfall::NAME,
+                        run_id = %ctx.run_id(),
+                        stage = ?stage,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "loop_waterfall_completed"
+                    );
+                    ctx.adopt_payload(payload);
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        target: super::LOG_TARGET,
+                        waterfall = LoopLifecycleWaterfall::NAME,
+                        run_id = %ctx.run_id(),
+                        stage = ?stage,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "loop_waterfall_failed"
+                    );
+                    self.record_hook_error(ctx, stage, error.to_string());
+                }
             }
         }
         self.take_stop_signal(ctx);
@@ -195,6 +206,9 @@ impl LoopEngine {
         // A handed-off Ask is already past the loop and turn pre-hooks.
         let pending = self.has_saved_approval(ctx);
         if !pending {
+            if !self.run_prompt_waterfall(ctx).await {
+                return;
+            }
             self.lifecycle_waterfall(ctx, LoopLifecycleStage::BeforeLoopStart)
                 .await;
             self.take_stop_signal(ctx);
@@ -213,12 +227,10 @@ impl LoopEngine {
             // 设置通知的那一轮是最后一轮时，没有下一轮，通知不写入。
             self.append_notice(ctx).await;
             self.run_turn(ctx).await;
-            // 先按重试记录判定，再结束上一次重试；之后如果决定重试，会重新登记。
             let check = self.check_turn_end(ctx);
-            ctx.control.stop.lock().unwrap().turn_settled();
             let decision = match check {
                 TurnCheck::Decided(decision) => decision,
-                TurnCheck::Ask { fails } => self.decide_after_ask(ctx, fails).await,
+                TurnCheck::Ask { fails } => self.settle_turn_by_continuation(ctx, fails).await,
             };
             // 以失败结束的运行统一在这里登记，无论失败来自哪一条判定。
             if decision == TurnDecision::Stop(LoopOutcome::Failed) {
@@ -236,15 +248,17 @@ impl LoopEngine {
     /// 询问扩展是否继续；扩展要求继续时安排下一轮，否则按本轮是否出错结束运行。
     ///
     /// 本轮出错且用量未知时不询问扩展：用量未知时无法保证继续不超出预算。
-    /// 以失败结束的运行由轮次调度统一登记失败。
-    pub(super) async fn decide_after_ask(
+    /// 结算后向续推扩展询问是否继续；以失败结束的运行由轮次调度统一登记失败。
+    ///
+    /// 用量未知（流被中止、没有 usage）不再短路为失败：此时错误已经明确，重试与否属于
+    /// 业务扩展的策略（复读检测自己限次），引擎只负责执行决定并在拒绝时以失败收尾。
+    pub(super) async fn settle_turn_by_continuation(
         &self,
         ctx: &mut LoopContext,
         fails: bool,
     ) -> TurnDecision {
-        if fails && ctx.progress.usage.unknown_requests > 0 {
-            return TurnDecision::Stop(LoopOutcome::Failed);
-        }
+        // 用量未知不构成"直接失败"的理由：错误已经明确时，是否重试由续推扩展按业务策略判定。
+        // 扩展拒绝继续时仍按失败结束，本轮的明确错误保留在轮次与运行记录里。
         let decision = self.ask_for_continuation(ctx).await;
         if !decision.is_continue {
             return if fails {
@@ -279,9 +293,6 @@ impl LoopEngine {
             return Ok(TurnDecision::Stop(LoopOutcome::Stopped));
         }
         self.append_continuation_input(ctx, decision).await?;
-        if let Some(reason) = ctx.turn_error().map(|error| error.reason) {
-            ctx.control.stop.lock().unwrap().retrying(reason);
-        }
         Ok(TurnDecision::NextTurn)
     }
 
@@ -301,12 +312,51 @@ impl LoopEngine {
             tool_call_count: ctx.turn().tools.calls.len(),
             error: ctx.turn_error().cloned(),
         };
+        let started = Instant::now();
+        tracing::debug!(
+            target: super::LOG_TARGET,
+            waterfall = LoopContinuationWaterfall::NAME,
+            run_id = %ctx.run_id(),
+            "loop_waterfall_started"
+        );
         let result = plugin_ctx
             .waterfall::<LoopContinuationWaterfall, _, _>(input, |_| async {
                 Ok(Continuation::default())
             })
             .await;
-        match result {
+        let outcome = match result {
+            Ok(decision) => {
+                let has_input = decision
+                    .input
+                    .as_ref()
+                    .is_some_and(|input| !input.is_empty());
+                tracing::debug!(
+                    target: super::LOG_TARGET,
+                    waterfall = LoopContinuationWaterfall::NAME,
+                    run_id = %ctx.run_id(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    outcome = "completed",
+                    is_continue = decision.is_continue,
+                    source = %decision.source,
+                    reason = %decision.reason,
+                    has_input,
+                    "loop_waterfall_finished"
+                );
+                Ok(decision)
+            }
+            Err(error) => {
+                tracing::debug!(
+                    target: super::LOG_TARGET,
+                    waterfall = LoopContinuationWaterfall::NAME,
+                    run_id = %ctx.run_id(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    outcome = "failed",
+                    "loop_waterfall_finished"
+                );
+                Err(error)
+            }
+        };
+        match outcome {
             Ok(decision) => {
                 ctx.record_decision(decision.clone());
                 decision

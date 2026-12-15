@@ -89,6 +89,81 @@ async fn route_count_does_not_multiply_service_ownership() {
 }
 
 #[tokio::test]
+async fn live_session_visibility_is_absent_without_the_session_service() {
+    let runtime = crate::service::builtin_runtime::BuiltinRuntime::new();
+    let mut state = ServerState::default();
+    state.bind_lifecycle_context(runtime.context());
+    assert!(!session_visible(&state, "missing"));
+}
+
+#[tokio::test]
+async fn live_session_visibility_resolves_the_session_service() {
+    use crate::service::builtin_runtime::BuiltinRuntime;
+    use codeagent_plugin_session_management::codeagent::{
+        session::config::SessionConfig, session_meta::SessionMetaConfig, transcript::Transcript,
+        transcript_jsonl::JsonlStoreConfig,
+    };
+    use codeagent_plugin_session_management::plugin::codeagent::{
+        session::SessionPlugin, session_meta::SessionMetaPlugin, transcript_jsonl::TranscriptJsonl,
+    };
+    use context_management_contracts::session::CreateSessionParams;
+    use context_management_contracts::session::service::{SessionMetaService, SessionService};
+    use context_management_contracts::transcript::service::TranscriptService;
+
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let config_home = directory.path().join("config");
+    let mut runtime = BuiltinRuntime::new();
+    runtime
+        .mount_service::<_, TranscriptService>(Transcript::new(), ())
+        .await
+        .unwrap();
+    let backend = runtime
+        .context()
+        .plugin(TranscriptJsonl, JsonlStoreConfig::new(config_home.clone()))
+        .await
+        .unwrap();
+    backend.ready().await.unwrap();
+    runtime
+        .mount_service::<_, SessionMetaService>(
+            SessionMetaPlugin,
+            SessionMetaConfig {
+                config_home: Some(config_home.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    runtime
+        .mount_service::<_, SessionService>(
+            SessionPlugin,
+            SessionConfig {
+                config_home,
+                brand: "fixture".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let params = CreateSessionParams {
+        cwd: Some(workspace),
+        ..Default::default()
+    };
+    let handle = runtime
+        .context()
+        .get::<SessionService>()
+        .unwrap()
+        .call_async(move |service, _| async move { service.api.create_session(params).await })
+        .await
+        .unwrap()
+        .unwrap();
+    let session = handle.context.session_id.as_str().to_owned();
+    let mut state = ServerState::default();
+    state.bind_lifecycle_context(runtime.context());
+    assert!(session_visible(&state, &session));
+}
+
+#[tokio::test]
 async fn provider_catalog_scope_is_applied_before_dispatch_and_does_not_grant_generic_read() {
     use axum::{
         body::{Body, to_bytes},
@@ -169,7 +244,7 @@ async fn upgraded_connection_rechecks_access_and_uses_the_shared_write_bucket() 
     let (stop, signal) = watch::channel(false);
     let mut fixture = crate::service::session_fixture::create().await;
     let mut state = ServerState::with_auth_token("secret");
-    state.bind_session_service(fixture.session_service);
+    state.bind_lifecycle_context(fixture.runtime.context());
     let access = LocalAccess::new(
         "127.0.0.1:8765".parse().unwrap(),
         state,
@@ -224,7 +299,7 @@ async fn draining_waits_for_admitted_socket_and_emergency_writes() {
     let (_stop, signal) = watch::channel(false);
     let mut fixture = crate::service::session_fixture::create().await;
     let mut state = ServerState::with_auth_token("secret");
-    state.bind_session_service(fixture.session_service);
+    state.bind_lifecycle_context(fixture.runtime.context());
     let access = LocalAccess::new(
         "127.0.0.1:8765".parse().unwrap(),
         state,

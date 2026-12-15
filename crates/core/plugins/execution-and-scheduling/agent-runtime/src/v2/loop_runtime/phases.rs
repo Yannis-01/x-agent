@@ -4,7 +4,9 @@ use super::{LoopContext, LoopEngine, LoopPhaseHook, LoopPhaseWaterfall, LoopStag
 use agent_runtime_contracts::execution_and_scheduling::{
     LoopErrorReason, Phase, PhaseRecord, PhaseResult, SkipReason,
 };
+use cordis_plugin_sdk::Event as _;
 use futures_util::future::BoxFuture;
+use std::time::Instant;
 
 /// 一个阶段的业务调用结果：成功，或携带错误原因和说明的失败。
 type HandlerResult = Result<(), (LoopErrorReason, String)>;
@@ -237,10 +239,30 @@ impl LoopEngine {
             result,
             payload: ctx.phase_payload(),
         };
+        let started = Instant::now();
+        tracing::debug!(
+            target: super::LOG_TARGET,
+            waterfall = LoopPhaseWaterfall::NAME,
+            run_id = %ctx.run_id(),
+            turn_id = %ctx.turn().summary.turn_id,
+            phase = ?phase,
+            stage = if result.is_some() { "after" } else { "before" },
+            "loop_waterfall_started"
+        );
         let payload = plugin_ctx
             .waterfall::<LoopPhaseWaterfall, _, _>(args, |args| async move { Ok(args.payload) })
             .await
             .map_err(|error| error.to_string())?;
+        tracing::debug!(
+            target: super::LOG_TARGET,
+            waterfall = LoopPhaseWaterfall::NAME,
+            run_id = %ctx.run_id(),
+            turn_id = %ctx.turn().summary.turn_id,
+            phase = ?phase,
+            stage = if result.is_some() { "after" } else { "before" },
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "loop_waterfall_completed"
+        );
         ctx.adopt_payload(payload);
         Ok(())
     }

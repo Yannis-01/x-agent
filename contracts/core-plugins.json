@@ -416,6 +416,62 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "cli_system_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-system-commands",
+      "package": "codeagent-plugin-cli-system-commands",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "cli_mcp_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-mcp-commands",
+      "package": "codeagent-plugin-cli-mcp-commands",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "cli_agent_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-agent-commands",
+      "package": "codeagent-plugin-cli-agent-commands",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "cli_skill_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-skill-commands",
+      "package": "codeagent-plugin-cli-skill-commands",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "cli_command_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-command-commands",
+      "package": "codeagent-plugin-cli-command-commands",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "cli_session_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-session-commands",
+      "package": "codeagent-plugin-cli-session-commands",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "cli_model_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-model-commands",
+      "package": "codeagent-plugin-cli-model-commands",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "cli_update_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-update-commands",
+      "package": "codeagent-plugin-cli-update-commands",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "session_controller",
       "domain": "session-controller",
       "directory": "crates/core/plugins/session-controller",

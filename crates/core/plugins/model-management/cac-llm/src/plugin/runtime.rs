@@ -1,4 +1,5 @@
 use crate::{CodecRegistry, ScopedModelRuntime, inference::SessionDefault};
+use cac_llm_contracts::services::RequestLog;
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service, ServiceRef,
 };
@@ -81,7 +82,9 @@ impl Plugin for FixedCatalogRuntimePlugin {
     }
 
     fn inject(&self, (): &()) -> InjectSpec {
-        InjectSpec::none().optional::<SessionProfiles>()
+        InjectSpec::none()
+            .optional::<SessionProfiles>()
+            .optional::<RequestLog>()
     }
 
     async fn apply(&self, context: PluginRunContext, (): &()) -> io::Result<()> {
@@ -91,6 +94,7 @@ impl Plugin for FixedCatalogRuntimePlugin {
                 catalog: self.0.clone(),
                 session_default: SessionDefault::FixedCatalog,
                 profiles: context.service_snapshot().ok(),
+                request_log: context.get::<RequestLog>().ok(),
                 selector: None,
                 session_models: None,
                 call_defaults: None,
@@ -122,6 +126,7 @@ impl Plugin for LlmRuntimePlugin {
             .optional::<ModelSelector>()
             .optional::<TranscriptModelSelection>()
             .optional::<ModelCallDefaults>()
+            .optional::<RequestLog>()
     }
 
     async fn apply(&self, context: PluginRunContext, (): &()) -> io::Result<()> {
@@ -135,6 +140,7 @@ impl Plugin for LlmRuntimePlugin {
                 catalog: Some(catalog),
                 session_default: SessionDefault::RequireSelection,
                 profiles: context.service_snapshot().ok(),
+                request_log: context.get::<RequestLog>().ok(),
                 selector,
                 session_models,
                 call_defaults,
@@ -161,6 +167,7 @@ struct CatalogBinder {
     session_default: SessionDefault,
     catalog: Option<Arc<LlmRuntime>>,
     profiles: Option<Arc<SessionProfiles>>,
+    request_log: Option<ServiceRef<RequestLog>>,
     selector: Option<Arc<ModelSelector>>,
     session_models: Option<ServiceRef<TranscriptModelSelection>>,
     call_defaults: Option<ServiceRef<ModelCallDefaults>>,
@@ -194,13 +201,16 @@ impl LlmRuntimeBinder for CatalogBinder {
             && let Some(session) = context.session_id.as_ref()
             && let Some(catalog) = profiles.catalog_for(session.as_str())?
         {
-            return Ok(Box::new(ScopedModelRuntime::for_catalog(
-                catalog,
-                None,
-                routes,
-                context,
-                CodecRegistry::https_builtins(),
-            )));
+            return Ok(Box::new(
+                ScopedModelRuntime::for_catalog(
+                    catalog,
+                    None,
+                    routes,
+                    context,
+                    CodecRegistry::https_builtins(),
+                )
+                .with_request_log(self.request_log.clone()),
+            ));
         }
         Ok(Box::new(
             ScopedModelRuntime::for_catalog_with_session_models(
@@ -214,7 +224,8 @@ impl LlmRuntimeBinder for CatalogBinder {
                 self.session_models.as_ref(),
                 self.session_default,
             )
-            .with_call_defaults(self.call_defaults.clone()),
+            .with_call_defaults(self.call_defaults.clone())
+            .with_request_log(self.request_log.clone()),
         ))
     }
 }

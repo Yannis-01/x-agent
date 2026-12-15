@@ -1,10 +1,11 @@
 //! 同步执行：把一份 [`DispatchPlan`] 落实成一次“建子会话 → 提交输入 → 等终态”。
 //!
 //! 同步形态跟随父回合阻塞到子代理终态，结果由本层直接交给调用方；它**不**以异步形态交付，
-//! 但会在任务登记簿里以前台形态留一条记录（不进入任务列表、不发 `task.started`，收场时发一条
-//! 带 `foreground` 标记的通知），让任务台账与子会话共用同一个编号。返回值是运行时报告的业务
-//! 投影（[`SyncResult`]），而不是报告本身。各执行形态共用 [`SubagentExecution`] 这一个接口，
-//! 协调器按 [`DispatchPlan::form`] 选择实现，执行层不再判断形态。
+//! 但会在任务登记簿里以前台形态留一条记录——登记事件、任务列表与进度上报与后台任务一致，
+//! 区别是收场通知带 `foreground` 标记、结果由调用方同步取得，且任务编号与子会话共用同一个键。
+//! 返回值是运行时报告的业务投影（[`SyncResult`]），而不是报告本身。各执行形态共用
+//! [`SubagentExecution`] 这一个接口，协调器按 [`DispatchPlan::form`] 选择实现，执行层不再判断
+//! 形态。
 //!
 //! # 为什么持有 `Arc<AgentRuntimeService>` / `Arc<SessionService>`
 //!
@@ -25,13 +26,22 @@
 //! 1. 用计划里的标识建子会话：`session_id = agent_id`（子代理标识等于子会话标识）、
 //!    `parent_session_id = plan.parent_session_id`、`agent = definition_name`，权限模式按
 //!    `permission_mode` 映射；`cwd` 不覆写，跟随父会话/宿主默认。
+//!
+//! **1.1 隔离工作副本**：计划请求隔离时，先确认宿主提供这项能力（缺席就在建会话**之前**拒绝），
+//! 子会话建好之后为它建立副本；副本路径写进子会话元数据，运行收场（成功或失败）后收尾。
+//! 未请求隔离时不碰任何工作副本。
+//!
 //! 2. 把这次派发的元数据落到父会话的 `subagents/agent-<id>.meta.json`
 //!    （[`crate::subagent::metadata_store`]）：子会话已经存在，元数据此后与它一一对应；写入
 //!    失败只记 WARN，不改写派发结果。
-//! 3. 以**前台形态**登记任务（[`TaskRuntimePort::register`]）：记录入册但不进入任务列表、不发
-//!    `task.started`；结束时（无论成败）结算一次，`task.notification` 因此带 `foreground` 标记。
-//!    任务编号就是子代理标识，任务台账与子会话共用同一个键。任务运行时不可用或登记被拒只记
-//!    WARN：同步结果由本层直接交给调用方，登记是旁路事实。
+//! 3. 以**前台形态**登记任务（[`TaskRuntimePort::register`]）：与后台同形地进入登记事件、任务列表
+//!    与进度上报；收场时（无论成败）结算一次，`task.notification` 因此带 `foreground` 标记。
+//!    任务编号就是子代理标识，任务台账与子会话共用同一个键。登记带取消钩子，所以通用任务取消
+//!    接口也能停止它。任务运行时不可用或登记被拒只记 WARN：同步结果由本层直接交给调用方，
+//!    登记是旁路事实。
+//!
+//!    句柄一给出就把这次运行登记进进度上报表（[`SubagentProgress`]），等待终态返回后删除：
+//!    前台没有后台监控台账来收场，本层自己是唯一的删除点。
 //! 4. 用计划里的字段组装 [`AgentOptions`] 并提交一次输入（`source` 固定 `subagent`，
 //!    `agent_kind` 按形态取同步/后台/继承型 fork，后台与 fork 的工具策略关闭后台能力，
 //!    见 [`agent_options`]）。
@@ -42,12 +52,12 @@
 //! `duration_ms` 从本方法进入开始计时（含建会话），是本执行层能观察到的整段耗时；它不是
 //! 模型或工具的净执行时间。
 //!
-//! # 本层没有落点的计划字段
+//! # 计划字段的落点
 //!
-//! [`DispatchPlan::max_turns`] 与 [`DispatchPlan::isolation`] 在同步执行里**被忽略**：
-//! [`RunAgentRequest`] 与 [`AgentOptions`] 都没有对应字段，本层没有地方施加它们，也不会
-//! 伪装成已经生效。需要这两个能力的后台/继承型实现或后续任务各自补齐，调用方不要假设同步
-//! 路径已经限制轮次或建立隔离工作区。
+//! [`DispatchPlan::max_turns`] 写进 `RunAgentRequest.limits` 的 `max_turns`，由 Runtime 的
+//! Loop 在本次 Run 内执行。隔离工作副本（[`DispatchPlan::isolation`]）由本层建立与收尾：
+//! 子会话建好之后建立副本、运行收场后收尾，路径同时写进子会话元数据——同步结果没有工作区
+//! 字段，路径按元数据与子会话查询。
 //!
 //! # 失败约定
 //!
@@ -68,6 +78,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use agent_coordination_contracts::AgentCoordinationError;
+use agent_coordination_contracts::SubagentWorkspacePort;
 use agent_coordination_contracts::ports::{
     TaskHandle, TaskRuntimePort, TaskTerminalResult, TaskTerminalStatus,
 };
@@ -84,8 +95,11 @@ use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{CreateSessionParams, SessionError};
 use core_contracts::SessionId;
 
+use crate::subagent::cancel::cancel_hook;
+use crate::subagent::isolation;
 use crate::subagent::metadata_store::record_metadata;
 use crate::subagent::outcome::project_outcome;
+use crate::subagent::progress::SubagentProgress;
 use crate::subagent::registration::registration;
 use crate::subagent::result::SubagentResults;
 use crate::subagent::types::DispatchPlan;
@@ -123,32 +137,49 @@ pub struct SyncExecution {
     task_runtime: Arc<dyn TaskRuntimePort>,
     /// 结果层：把这次运行的 submission 标识写回台账。
     results: Arc<dyn SubagentResults>,
+    /// 进度上报表：前台任务与后台/继承型一样参与 `task.progress`，登记之后、提交之前写表，
+    /// 等待终态返回后删除（前台没有后台监控台账来收场）。
+    progress: Arc<SubagentProgress>,
     /// 元数据存储：子会话建好之后、提交运行之前把这次派发的元数据落盘。
     metadata: Arc<dyn SubagentMetadataStore>,
+    /// 隔离工作副本端口：请求隔离时为子会话建副本，收场后收尾；宿主缺席时按不可用拒绝。
+    workspace: Arc<dyn SubagentWorkspacePort>,
 }
 
 impl SyncExecution {
-    /// 用运行时、会话服务、任务运行时端口、结果层与元数据存储的 `Arc` 构造同步执行。
+    /// 用运行时、会话服务、任务运行时端口、结果层、进度上报表与元数据存储的 `Arc` 构造同步执行。
     ///
     /// 装配方在 `apply` 时把上游服务包进 `Arc`、把任务运行时端口（注册表缺席时为不可用桩）、
-    /// 与结果层**同一份**台账的结果层交给这里；测试按同样的形状包装替身。
+    /// 与结果层**同一份**台账的结果层、**本代次唯一的**进度上报表交给这里；测试按同样的形状
+    /// 包装替身。`workspace` 是隔离工作副本端口，宿主没有这项能力时注入 [`DisabledWorkspace`]。
+    ///
+    /// [`DisabledWorkspace`]: agent_coordination_contracts::DisabledWorkspace
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         runtime: Arc<AgentRuntimeService>,
         session: Arc<SessionService>,
         task_runtime: Arc<dyn TaskRuntimePort>,
         results: Arc<dyn SubagentResults>,
+        progress: Arc<SubagentProgress>,
         metadata: Arc<dyn SubagentMetadataStore>,
+        workspace: Arc<dyn SubagentWorkspacePort>,
     ) -> Self {
         Self {
             runtime,
             session,
             task_runtime,
             results,
+            progress,
             metadata,
+            workspace,
         }
     }
 
     /// 以前台形态登记这次派发；返回的句柄用于收场时结算。
+    ///
+    /// 前台任务与后台任务在登记事件、任务列表与进度上报上一致（登记簿的约定），因此它也**可被
+    /// 通用任务取消接口停止**：钩子中断 Run、释放实例并结算派发台账，登记簿把任务结算成
+    /// `Terminated`。父回合同步等待的那次提交随之中断，调用方拿到取消结果。
     ///
     /// 任务运行时不可用或登记被拒都只记 WARN 并返回 `None`：同步结果由本层直接交给调用方，
     /// 登记是旁路事实，不该把一次成功的派发换成失败（与后台形态“端口反悔即失败”不同——
@@ -157,7 +188,11 @@ impl SyncExecution {
         if !self.task_runtime.is_available() {
             return None;
         }
-        match self.task_runtime.register(registration(plan, true)) {
+        let cancel = cancel_hook(Arc::clone(&self.runtime), Arc::clone(&self.results), plan);
+        match self
+            .task_runtime
+            .register(registration(plan, true), Some(cancel))
+        {
             Ok(receipt) => Some(receipt.handle),
             Err(error) => {
                 let error = crate::error::task_error(error);
@@ -180,30 +215,48 @@ impl SubagentExecution for SyncExecution {
     ) -> BoxFuture<'a, Result<DispatchResult, AgentCoordinationError>> {
         Box::pin(async move {
             let started = Instant::now();
+            // 1.0 隔离能力检查先于建会话：请求了隔离而宿主没有这项能力时，不能在共享工作目录里
+            //     建出子会话再拒绝。
+            isolation::ensure_available(&plan, &self.workspace)?;
             // 子代理标识同时就是子会话标识；这里只换标识类型，不改值。
             let session_id = create_child_session(&self.session, &plan).await?;
+
+            // 1.1 子会话已经建好：请求隔离时为它建立工作副本，子会话的工作目录随之切进副本。
+            //     建立失败按派发失败报出，不回退共享工作目录。
+            let lease = isolation::provision(&plan, &self.workspace, &session_id).await?;
 
             // 子会话已经建好：把这次派发的台账第一次落盘。盘上的 id 因此一定是最终 id；
             // 写失败只记 WARN，不影响执行。
             self.results.persist_dispatch(plan.clone()).await;
 
             // 子会话已经建好：把这次派发的元数据落盘，此后它与子代理一一对应。写失败只记 WARN，
-            // 元数据是旁路事实，不改写派发结果。
-            record_metadata(self.metadata.as_ref(), &plan).await;
+            // 元数据是旁路事实，不改写派发结果；隔离路径随之写进 `worktreePath`。
+            record_metadata(
+                self.metadata.as_ref(),
+                &plan,
+                lease.as_ref().map(|lease| lease.path.as_path()),
+            )
+            .await;
 
-            // 前台形态登记：记录在册但不进入任务列表、不发 `task.started`；结束时结算一次。
+            // 前台形态登记：与后台同形地可见；带取消钩子，登记后即可被通用取消接口停止；
+            // 结束时结算一次。
             let handle = self.register_foreground(&plan);
+            // 句柄一给出就登记进度上报表：前台任务同样参与 `task.progress`（登记簿的约定），且
+            // 登记必须在 `run_agent` 之前——运行时可能在另一个任务里立刻开跑。前台没有后台监控
+            // 台账，删除点就在下面的等待返回之后。
+            if let Some(handle) = &handle {
+                self.progress.track(session_id.clone(), handle.clone());
+            }
 
-            let report = match self
-                .runtime
-                .api
-                .run_agent(RunAgentRequest::new(
-                    session_id.clone(),
-                    Prompt::text(plan.input.task_prompt.clone()),
-                    agent_options(&plan),
-                ))
-                .await
-            {
+            let mut request = RunAgentRequest::new(
+                session_id.clone(),
+                Prompt::text(plan.input.task_prompt.clone()),
+                agent_options(&plan),
+            );
+            // 轮次预算属于单次 Run：计划里的上限经 `limits` 交给 Runtime 的 Loop 执行，
+            // `None` 保持不额外限制。
+            request.limits.max_turns = plan.max_turns;
+            let report = match self.runtime.api.run_agent(request).await {
                 Ok(receipt) => {
                     // 受理之后立刻把提交标识写回台账：此后列表/查询与续命都能对齐运行时里的
                     // 这次提交。
@@ -217,8 +270,10 @@ impl SubagentExecution for SyncExecution {
                 Err(error) => Err(crate::error::agent_error(error)),
             };
 
-            match report {
+            let outcome = match report {
                 Ok(report) => {
+                    // 等待已经返回：这次运行不会再有轮次，先删表项再结算。
+                    self.progress.forget(&session_id);
                     // 投影先算：它同时是台账与任务登记簿的收场结论。
                     let status = project_outcome(&report.outcome).status;
                     let result = project(&plan, report, elapsed_ms(started));
@@ -226,10 +281,14 @@ impl SubagentExecution for SyncExecution {
                     result
                 }
                 Err(error) => {
+                    self.progress.forget(&session_id);
                     settle_foreground(self.task_runtime.as_ref(), handle.as_ref(), None);
                     Err(error)
                 }
-            }
+            };
+            // 运行收场（无论成败）之后收尾工作副本：没有未提交变更就删除，有变更就保留。
+            isolation::release(&self.workspace, lease).await;
+            outcome
         })
     }
 }

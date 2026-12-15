@@ -442,31 +442,31 @@ fn drain_settlements_are_counted_writes_and_commit_seals_every_entry() {
     use axum::http::Method;
     let gate = Gate::default();
     assert!(gate.prepare_handoff(true));
-    let reply = crate::permission_http::REPLY_PATHS[1];
     for (method, route) in [
-        (Method::POST, None),
-        (Method::PATCH, Some(reply)),
-        (
-            Method::POST,
-            Some("/api/v2/session/{sessionID}/prompt_async"),
-        ),
-        (Method::POST, Some("/api/v2/permission/unregistered/reply")),
+        (Method::POST, "/"),
+        (Method::PATCH, "/api/v2/permission/id/reply"),
+        (Method::POST, "/api/v2/session/id/prompt_async"),
+        (Method::POST, "/api/v2/permission/id/nested/reply"),
+        (Method::POST, "/api/v2/permission//reply"),
+        (Method::POST, "/api/v2/permission/id/explain"),
+        (Method::POST, "/api/v2/question/id/reject/more"),
     ] {
         assert!(
             gate.enter_request(AdmissionKind::mutation(&method, route), None)
                 .is_none()
         );
     }
-    for path in crate::permission_http::REPLY_PATHS
-        .into_iter()
-        .chain(crate::question_http::REPLY_PATHS)
-        .chain(crate::question_http::REJECT_PATHS)
-        .chain([
-            crate::task_http::CANCEL_PATH,
-            "/api/v2/session/{sessionID}/abort",
-        ])
-    {
-        let kind = AdmissionKind::mutation(&Method::POST, Some(path));
+    for path in [
+        "/api/v1/permission/id/reply",
+        "/api/v2/permission/id/reply",
+        "/api/v1/question/id/reply",
+        "/api/v2/question/id/reply",
+        "/api/v1/question/id/reject",
+        "/api/v2/question/id/reject",
+        "/api/v2/task/id/cancel",
+        "/api/v2/session/id/abort",
+    ] {
+        let kind = AdmissionKind::mutation(&Method::POST, path);
         let lease = gate.enter_request(kind, None).expect("existing operation");
         assert!(!gate.prepare_handoff(true));
         assert!(!gate.commit_handoff(|| true));

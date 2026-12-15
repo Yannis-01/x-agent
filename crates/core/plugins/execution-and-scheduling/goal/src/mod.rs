@@ -26,6 +26,7 @@
 //! 事件的载荷类型与事件名在 `goal-contracts` crate 里。
 
 pub mod accounting;
+pub mod attachments;
 pub mod clock;
 pub mod command;
 pub mod continuation;

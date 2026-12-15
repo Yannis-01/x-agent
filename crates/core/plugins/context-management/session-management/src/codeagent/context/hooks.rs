@@ -1,4 +1,5 @@
-//! pre/post 决策 hook：`waterfall` 分发与 `Final` 覆盖项应用。
+//! pre/post 决策 hook：`waterfall` 分发；pre 带回改写后的输入或直接返回上下文，post 应用
+//! `Final` 覆盖项。
 
 use super::*;
 use context_management_contracts::context::service::{ContextAnalyzeEvent, ContextAnalyzePayload};
@@ -9,13 +10,13 @@ impl Inner {
     /// 发布决策 hook 并取链条给出的决策；分发失败返回 `None`，即默认流程。
     ///
     /// `waterfall` 分发：`around` 订阅方不调用 `next` 即以自己的决策短路，先放行则可以再改写
-    /// 下游的决策；`mapper` 对载荷的改写只传给下游订阅方，要改变请求必须通过决策的覆盖项。
-    /// 无人决策时取 `passthrough`：不带覆盖项的 `Final`，应用后请求不变。
+    /// 下游的决策；`mapper` 对载荷的改写只传给下游订阅方。链尾用 `terminal` 把最终载荷交给
+    /// 决策类型，pre 因此能把改写后的输入带回来。
     /// 分发失败按 fail-open 告警并继续默认流程。
     pub(super) async fn decide<E: Event>(
         &self,
         payload: E::Args,
-        passthrough: impl Fn() -> E::Output + Send + Sync + 'static,
+        terminal: impl Fn(E::Args) -> E::Output + Send + Sync + 'static,
     ) -> Option<E::Output>
     where
         E::Args: Clone,
@@ -23,8 +24,8 @@ impl Inner {
         match self
             .run
             .context()
-            .waterfall::<E, _, _>(payload, move |_| {
-                let decision = passthrough();
+            .waterfall::<E, _, _>(payload, move |args| {
+                let decision = terminal(args);
                 async move { Ok::<_, CallbackError>(decision) }
             })
             .await
@@ -42,6 +43,15 @@ impl Inner {
         }
     }
 
+    /// 发布 `pre/context`：载荷是本次装配的输入，订阅方可改写或直接返回上下文。
+    pub(super) async fn pre_context(
+        &self,
+        payload: PreContextPayload,
+    ) -> Option<PreContextDecision> {
+        self.decide::<ContextPreContextEvent>(payload, PreContextDecision::Continue)
+            .await
+    }
+
     /// 应用 `Final` 决策的覆盖项：改写系统提示词、覆写工具清单，并把附件追加为消息。
     pub(super) fn apply_overrides(
         &self,
@@ -54,8 +64,11 @@ impl Inner {
         if let Some(definitions) = tools_override {
             request.tools = definitions.to_vec();
         }
-        let extra =
-            self.adapter_messages(&request.session_id, self.attachment_messages(attachments));
+        let extra = self.adapter_messages(
+            &request.session_id,
+            &request.query_source,
+            self.attachment_messages(attachments),
+        );
         request.messages.extend(extra);
     }
 

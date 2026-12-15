@@ -126,4 +126,6 @@ impl Plugin for PluginManagerPlugin {
 }
 
 mod factory;
+mod inventory;
 pub use factory::{Activation, Factory};
+pub use inventory::{PluginInventoryPlugin, PluginInventoryService, PluginInventorySource};

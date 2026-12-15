@@ -17,6 +17,12 @@
 "cordis-plugin-sdk" = { workspace = true }
 "core-plugin-catalog" = { path = "../../../../../crates/core/contracts/core-plugin-catalog" }
 "tool-execution-contracts" = { workspace = true }
+"agent-plugin-http" = { path = "../../../../common/plugin-http" }
+"core-runtime-services" = { path = "../../../contracts/core-runtime-services" }
+"core-wire" = { workspace = true }
+
+[dependencies.axum]
+version = "0.8"
 
 [ "dependencies"."serde" ]
 "version" = "1"
@@ -36,11 +42,15 @@
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["sync"]
+"features" = ["sync", "rt"]
 
 [ "dev-dependencies" ]
-"tokio" = { version = "1", features = ["macros", "rt"] }
+"tokio" = { version = "1", features = ["macros", "rt", "time"] }
 "serde_json" = { version = "1" }
 "codeagent-plugin-observability-service" = { path = "../../observability/observability-service" }
 "codeagent-plugin-tool-runtime" = { path = "../tool-runtime" }
 "observability-service-contracts" = { workspace = true }
+"codeagent-plugin-http-server" = { path = "../../interfaces-and-services/http-server" }
+"codeagent-plugin-sdk-integration" = { path = "../../interfaces-and-services/sdk-integration" }
+"codeagent-plugin-plugin-framework" = { path = "../../infrastructure/plugin-framework" }
+"tower" = { version = "0.5", features = ["util"] }

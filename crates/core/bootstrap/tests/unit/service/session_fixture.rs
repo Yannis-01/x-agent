@@ -13,7 +13,6 @@ pub(super) struct LiveSession {
     pub session: String,
     pub scopes: Arc<EventScopesService>,
     pub bus: Arc<SseEventBusService>,
-    pub session_service: Arc<SessionService>,
 }
 
 pub(super) async fn create() -> LiveSession {
@@ -61,7 +60,7 @@ pub(super) async fn create() -> LiveSession {
         )
         .await
         .unwrap();
-    let session_service = runtime
+    runtime
         .mount_service::<_, SessionService>(
             SessionPlugin,
             SessionConfig {
@@ -92,6 +91,5 @@ pub(super) async fn create() -> LiveSession {
         session,
         scopes,
         bus,
-        session_service,
     }
 }

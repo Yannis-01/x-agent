@@ -9,6 +9,10 @@ plugin_id = "cac_llm"
 logical_plugins = ["cac_llm"]
 
 [dependencies]
+chrono = "0.4"
+context-management-contracts = { workspace = true }
+flate2 = "1"
+same-file = "1"
 async-stream = "0.3"
 cac-llm-contracts = { workspace = true }
 cordis-plugin-sdk = { workspace = true }
@@ -18,10 +22,12 @@ environment-management-contracts = { workspace = true }
 futures-util = "0.3"
 model-selection-contracts = { workspace = true }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+codeagent-plugin-session-management = { path = "../../context-management/session-management" }
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "io-util", "net", "sync", "test-util"] }
 
 [ "dependencies"."core-plugin-catalog" ]
@@ -76,6 +82,9 @@ features = ["ring", "std", "tls12"]
 
 [dependencies.rustls-native-certs]
 version = "0.8"
+
+[target.'cfg(windows)'.dependencies.schannel]
+version = "0.1"
 
 [dependencies.webpki-roots]
 version = "1"

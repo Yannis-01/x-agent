@@ -6,13 +6,16 @@
 
 mod catalog;
 mod conditional;
+mod http;
 mod plugin;
 mod reload;
 mod settings;
 mod slash;
+mod tool_policy;
 mod usage_store;
 
 pub use catalog::{FileSystemSkillProvider, SkillCatalog, SkillConfig};
+pub use http::HTTP_ROUTES;
 pub use plugin::SkillPlugin;
 pub use settings::settings_from_effective;
 pub use slash::SkillSlashSync;

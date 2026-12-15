@@ -72,7 +72,7 @@ async fn open(
     let Some(bus) = state.sse_event_bus() else {
         return unavailable();
     };
-    if let Some(path) = state.host_config.as_ref() {
+    if let Some(path) = state.host.host_config.as_ref() {
         use codeagent_plugin_sdk_integration::sse_event_bus::StreamLimits;
         #[derive(serde::Deserialize, Default)]
         struct Config {

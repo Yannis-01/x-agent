@@ -24,7 +24,6 @@ environment_management_contracts::declare!(
 );
 
 pub(super) fn client_config() -> io::Result<ClientConfig> {
-    let native = rustls_native_certs::load_native_certs();
     let extra_ca = ENVIRONMENT
         .var_os(EXTRA_CA_FILE)
         .filter(|path| !path.is_empty());
@@ -36,6 +35,16 @@ pub(super) fn client_config() -> io::Result<ClientConfig> {
                 std::env::split_paths(&dirs).all(|dir| dir.as_os_str().is_empty())
             })
         });
+    // Explicit SSL_CERT_* paths replace platform trust. Never augment them
+    // with system or bundled roots, including when the paths are unreadable.
+    #[cfg(windows)]
+    let native = if allow_public_fallback {
+        windows_roots()
+    } else {
+        rustls_native_certs::load_native_certs()
+    };
+    #[cfg(not(windows))]
+    let native = rustls_native_certs::load_native_certs();
     let roots = root_store(
         native,
         extra_ca.as_deref().map(Path::new),
@@ -48,6 +57,43 @@ pub(super) fn client_config() -> io::Result<ClientConfig> {
             .with_root_certificates(roots)
             .with_no_client_auth(),
     )
+}
+
+#[cfg(windows)]
+fn windows_roots() -> CertificateResult {
+    use schannel::{cert_context::ValidUses, cert_store::CertStoreBuilder};
+
+    const SERVER_AUTH: &str = "1.3.6.1.5.5.7.3.1";
+    let mut native = CertificateResult::default();
+    // CurrentUser ROOT includes machine roots. Do not promote intermediates
+    // from the CA store to trust anchors or request write access.
+    let store = match CertStoreBuilder::new()
+        .read_only()
+        .open_current_user("ROOT")
+    {
+        Ok(store) => store,
+        Err(error) => {
+            tracing::warn!(
+                target: super::HTTPS_MODEL_REQUEST_TARGET,
+                kind = ?error.kind(),
+                "Could not read the Windows model gateway root store"
+            );
+            return native;
+        }
+    };
+    for cert in store.certs() {
+        let server_auth = match cert.valid_uses() {
+            Ok(ValidUses::All) => true,
+            Ok(ValidUses::Oids(oids)) => oids.iter().any(|oid| oid == SERVER_AUTH),
+            Err(_) => false,
+        };
+        if server_auth && cert.is_time_valid().unwrap_or(false) {
+            native
+                .certs
+                .push(CertificateDer::from(cert.to_der().to_vec()));
+        }
+    }
+    native
 }
 
 fn root_store(
@@ -76,6 +122,10 @@ fn root_store(
         }
     }
     if roots.is_empty() && allow_public_fallback {
+        tracing::warn!(
+            target: super::HTTPS_MODEL_REQUEST_TARGET,
+            "No usable platform roots found for the model gateway, using bundled public roots"
+        );
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     }
     if roots.is_empty() {

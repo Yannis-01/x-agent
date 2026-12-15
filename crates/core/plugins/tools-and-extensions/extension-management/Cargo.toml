@@ -15,6 +15,12 @@
 
 [ "dependencies" ]
 
+[ "dependencies"."agent-plugin-http" ]
+"path" = "../../../../common/plugin-http"
+
+[ "dependencies"."axum" ]
+"version" = "0.8"
+
 [ "dependencies"."agent-plugin-package" ]
 "path" = "../../../../common/plugin-package"
 
@@ -22,6 +28,12 @@
 "path" = "../../../../common/runtime-health"
 
 [ "dependencies"."core-contracts" ]
+"workspace" = true
+
+[ "dependencies"."core-runtime-services" ]
+"path" = "../../../contracts/core-runtime-services"
+
+[ "dependencies"."core-wire" ]
 "workspace" = true
 
 [ "dependencies"."ed25519-dalek" ]
@@ -48,6 +60,10 @@
 
 [ "dependencies"."tempfile" ]
 "version" = "3"
+
+[ "dependencies"."tokio" ]
+"version" = "1"
+"features" = ["rt"]
 
 [ "dependencies"."thiserror" ]
 "version" = "2"
@@ -80,9 +96,16 @@
 
 [ "dev-dependencies" ]
 
+[ "dev-dependencies"."codeagent-plugin-http-server" ]
+"path" = "../../interfaces-and-services/http-server"
+
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
-"features" = ["macros", "rt"]
+"features" = ["macros", "rt-multi-thread"]
+
+[ "dev-dependencies"."tower" ]
+"version" = "0.5"
+"features" = ["util"]
 
 [ "dependencies"."core-plugin-catalog" ]
 "path" = "../../../../../crates/core/contracts/core-plugin-catalog"

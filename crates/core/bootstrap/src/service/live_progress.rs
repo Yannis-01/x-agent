@@ -8,6 +8,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use codeagent_plugin_sdk_integration::sse_event_bus::{AcceptedProgress, SseEventBusService};
 use core_runtime_services::runtime_public_events::RuntimePublicEvent;
 use serde::Serialize;
 use std::{
@@ -16,7 +17,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) const ROUTE: &str = "/api/v2/session/{session_id}/progress";
 const RUNS: usize = 64;
 const TEXT_BYTES: usize = 128 * 1024;
 const MAX_PARTS: usize = 128;
@@ -111,9 +111,17 @@ impl LiveProgress {
         apply(draft)
     }
 
-    pub(super) fn record(&self, event: &RuntimePublicEvent) {
+    pub(super) fn bind(&self, bus: &SseEventBusService) -> std::io::Result<()> {
+        let views = self.clone();
+        if !bus.bind_progress(move |event| views.accepted(event)) {
+            return Err(std::io::Error::other("duplicate progress binding"));
+        }
+        Ok(())
+    }
+
+    fn accepted(&self, event: AcceptedProgress<'_>) {
         match event {
-            RuntimePublicEvent::Chunk(e)
+            AcceptedProgress::Chunk(e)
                 if matches!(e.field, ev::LlmChunkField::Text) && e.part_id.len() <= 512 =>
             {
                 self.change(
@@ -123,7 +131,7 @@ impl LiveProgress {
                     |v| v.text(&e.part_id, &e.chunk, false),
                 );
             }
-            RuntimePublicEvent::Block(e) if e.block.part_id.len() <= 512 => {
+            AcceptedProgress::Block(e) if e.block.part_id.len() <= 512 => {
                 let block = &e.block;
                 self.change(
                     e.session_id.as_str(),
@@ -152,25 +160,7 @@ impl LiveProgress {
                     },
                 );
             }
-            RuntimePublicEvent::ToolProgress(e) => {
-                if let Ok(mut views) = self.0.lock() {
-                    for ((sid, _), v) in views.iter_mut() {
-                        if sid != e.session_id.as_str() || v.message_id != e.message_id {
-                            continue;
-                        }
-                        if let Some(t) = v
-                            .tools
-                            .iter_mut()
-                            .find(|t| !t.finished && t.call_id == e.call_id)
-                        {
-                            t.bytes = t.bytes.max(e.byte_count);
-                            t.lines = t.lines.max(e.line_count);
-                            v.touched = Instant::now();
-                        }
-                    }
-                }
-            }
-            RuntimePublicEvent::ToolCompleted(e) => {
+            AcceptedProgress::ToolCompleted(e) => {
                 if let Ok(mut views) = self.0.lock()
                     && let Some(v) =
                         views.get_mut(&(e.session_id.to_string(), e.run_id.to_string()))
@@ -181,6 +171,27 @@ impl LiveProgress {
                 }
             }
             _ => {}
+        }
+    }
+
+    pub(super) fn record(&self, event: &RuntimePublicEvent) {
+        if let RuntimePublicEvent::ToolProgress(e) = event
+            && let Ok(mut views) = self.0.lock()
+        {
+            for ((sid, _), v) in views.iter_mut() {
+                if sid != e.session_id.as_str() || v.message_id != e.message_id {
+                    continue;
+                }
+                if let Some(t) = v
+                    .tools
+                    .iter_mut()
+                    .find(|t| !t.finished && t.call_id == e.call_id)
+                {
+                    t.bytes = t.bytes.max(e.byte_count);
+                    t.lines = t.lines.max(e.line_count);
+                    v.touched = Instant::now();
+                }
+            }
         }
     }
     fn get(&self, sid: &str, run: Option<&str>) -> Option<Draft> {
@@ -210,7 +221,7 @@ pub(super) async fn read(
             .active_run(&core_contracts::SessionId::new(sid.clone()))
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
             .map(|id| id.to_string());
-        let draft = state.live_progress.get(&sid, run.as_deref());
+        let draft = state.host.live_progress.get(&sid, run.as_deref());
         if !access.can_read(&headers, &sid) {
             return Err(StatusCode::NOT_FOUND);
         }

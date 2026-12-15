@@ -51,6 +51,28 @@ python3 -B packaging/windows-installer/scripts/build_installer.py \
 ```
 > Linux 构建机依赖：`cargo-xwin`、`llvm-rc`（随 LLVM 安装）、`nsis`（`apt-get install -y nsis`）。离线构建环境无 `node_modules` 时，脚本会自动回退使用已入库的 `ui/src/styles/app.css`。
 
+### 4. 打包 WinRestrictedSandbox
+
+安装器的“隔离执行”组件是 WinRestrictedSandbox 的 `wrsb.exe`。
+传入它的路径，脚本会校验同目录的 `SHA256SUMS`，再把它、`LICENSE` 和 `NOTICE` 打进
+`components/sandbox.zip`：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 `
+  -CoreBin ..\AgentCore\target\release\codeagent.exe `
+  -TuiBin ..\AgentTUI\target\release\codeagent-tui.exe `
+  -WrsbBin D:\sandbox\WinRestrictedSandbox\release\wrsb.exe
+```
+
+不传 `-WrsbBin` 时，脚本依次查找环境变量 `WRSB_BIN` 和同级目录
+`..\WinRestrictedSandbox\release\wrsb.exe`。都没有时，沙箱组件不进安装包，
+安装界面也不提供它；`-RequireRealProduct` 构建会直接报错。安装时选中该组件会把 `wrsb.exe` 放到
+`<安装目录>\bin\sandbox\`，这是运行时查找它的位置。
+
+“所有用户”安装会以管理员身份登记 WinRestrictedSandbox 服务，之后 Bash 工具的命令
+可以使用提权模式。“当前用户”安装无法登记机器级服务，安装日志会给出提示，此时只有
+PowerShell 命令能进沙箱。卸载时安装器会先清理沙箱账户并移除服务，再删除程序文件。
+
 ## 常用运行参数
 
 - 图形界面安装：直接双击 `CodeAgent-Setup-2.4.0-x64.exe`

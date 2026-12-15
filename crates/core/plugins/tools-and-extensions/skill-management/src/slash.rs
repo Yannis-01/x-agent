@@ -53,10 +53,19 @@ impl SlashCommandHandler for SkillInvocation {
                 })?;
             // 记下这次使用：用户显式调用了这个技能。一分钟内重复调用只记一次。
             codeagent_extension_assets::usage::record_usage(&self.name);
+            // 文件头的 `disallowed-tools`：正文作为接下来的一次运行提交，那一次运行里
+            // 发给模型的工具清单不包含这些工具。
+            if let Some(session_id) = context.session_id {
+                skill_command_contracts::tool_policy::restrict(
+                    session_id,
+                    skill_command_contracts::tool_policy::Scope::NextRun,
+                    &definition.summary.fields.policy.disallowed_tools,
+                );
+            }
             // TODO(其他模块)：`definition.summary.fields.policy` 里的 `allowed-tools`、
-            // `disallowed-tools`、`model`、`effort`、`context`、`agent`
-            // 已经解析，但要让它们生效，需要权限、对话运行时和子代理
-            // 模块提供对应的能力。清单见 `codeagent_extension_assets::policy` 的说明。
+            // `model`、`effort`、`context`、`agent` 已经解析，但要让它们生效，
+            // 需要权限、对话运行时和子代理模块提供对应的能力。`disallowed-tools`
+            // 已经生效，见上面。清单见 `codeagent_extension_assets::policy` 的说明。
             // 等它们提供后，在提交之前应用这些字段：临时放宽或收紧工具规则，覆盖本轮
             // 的模型，或者在分叉的子代理中运行。
             let arguments = split_arguments(raw_args);

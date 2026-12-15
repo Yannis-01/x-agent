@@ -1,0 +1,234 @@
+//! 会话与消息投影的字段组装：对外载荷与迁移前一致。
+
+use super::*;
+use context_management_contracts::session::session_meta::MetaChangedEntry;
+use context_management_contracts::transcript::transcript::MetadataEventSource;
+use context_management_contracts::{
+    ToolCallId,
+    session::{ConversationMessage, ConversationMessageExt, MessageBlock, MessageId},
+};
+use serde_json::{Value, json};
+
+fn facts() -> SessionFacts {
+    SessionFacts {
+        directory: "/proj".into(),
+        created_at: 1000.0,
+        updated_at: 2000.0,
+    }
+}
+
+fn changed(name: &str, value: Value) -> MetaChangedEntry {
+    MetaChangedEntry {
+        plugin_name: "test-plugin".into(),
+        name: name.into(),
+        value: Some(value),
+        source: MetadataEventSource::Set,
+        transcript_revision: 1,
+        metadata_projection_revision: 1,
+    }
+}
+
+#[test]
+fn a_changed_key_is_carried_in_metadata_and_known_keys_mirror_top_level_fields() {
+    let info = session_info(
+        "s1",
+        &facts(),
+        "t",
+        &[
+            changed("scratch", json!("x")),
+            changed("custom_title", json!("Fix login")),
+            changed("first_prompt", json!("帮我看下登录")),
+            changed("tag", json!("archived")),
+            changed("permission_mode", json!("plan")),
+        ],
+    );
+
+    assert_eq!(info["metadata"]["scratch"], json!("x"));
+    assert_eq!(info["customTitle"], json!("Fix login"));
+    assert_eq!(info["firstPrompt"], json!("帮我看下登录"));
+    assert_eq!(info["tag"], json!("archived"));
+    assert_eq!(info["permission_mode"], json!("plan"));
+    assert_eq!(info["directory"], "/proj");
+    assert_eq!(info["time"]["created"], 1000.0);
+    assert_eq!(info["time"]["updated"], 2000.0);
+}
+
+fn message(
+    wrap: fn(ConversationMessage) -> Message,
+    id: &str,
+    blocks: Vec<MessageBlock>,
+) -> Message {
+    let mut message = wrap(ConversationMessage::new(blocks));
+    message.head_mut().id = MessageId(id.to_owned());
+    message
+}
+
+#[test]
+fn user_input_projects_visible_text_in_order_with_transcript_part_ids() {
+    let sessions = SessionFactsCache::default();
+    sessions.insert("s", SessionEntry::default());
+    let mut user = message(
+        Message::User,
+        "u",
+        vec![
+            MessageBlock::Text {
+                text: "输入".into(),
+            },
+            MessageBlock::ToolResult {
+                tool_use_id: ToolCallId::new("c"),
+                content: "secret".into(),
+                is_error: false,
+            },
+            MessageBlock::Text {
+                text: "第二段".into(),
+            },
+        ],
+    );
+    let records = created_notifications(&sessions, "s", &user);
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0].event_type, "message.created");
+    for (event, expected_index, expected_text) in
+        [(&records[1], 0, "输入"), (&records[2], 2, "第二段")]
+    {
+        assert_eq!(event.event_type, "message.part.updated");
+        assert_eq!(
+            event.payload["part"],
+            crate::codeagent::session::view::text_part("s", "u", expected_index, expected_text)
+        );
+    }
+    assert!(
+        records
+            .iter()
+            .all(|n| !n.payload.to_string().contains("secret"))
+    );
+    user.head_mut().id = MessageId("hidden".into());
+    user.head_mut().is_mute = true;
+    assert!(created_notifications(&sessions, "s", &user).is_empty());
+    assert!(message_body_info(&user, "s", None).is_none());
+    let assistant = message(Message::Assistant, "a", vec![]);
+    let reply = created_notifications(&sessions, "s", &assistant);
+    assert_eq!(reply[0].payload["info"]["parentID"], "u");
+    user.head_mut().is_mute = false;
+    user.head_mut().is_persist = false;
+    assert_eq!(created_notifications(&sessions, "s", &user).len(), 1);
+    user.head_mut().is_persist = true;
+    user.head_mut()
+        .meta
+        .insert("isCompactSummary".into(), json!(true));
+    assert_eq!(created_notifications(&sessions, "s", &user).len(), 1);
+}
+
+#[test]
+fn message_info_puts_identity_fields_directly_in_info() {
+    let user = message(
+        Message::User,
+        "m-1",
+        vec![MessageBlock::Text { text: "hi".into() }],
+    );
+    let info = message_info(&user, "s", None).unwrap();
+    assert_eq!(info["id"], "m-1", "{info}");
+    assert_eq!(info["sessionID"], "s", "{info}");
+    assert_eq!(info["role"], "user", "{info}");
+    assert!(info["parentID"].is_null(), "{info}");
+    assert!(
+        info.get("message").is_none(),
+        "content travels in message.updated: {info}"
+    );
+
+    let assistant = message(
+        Message::Assistant,
+        "m-2",
+        vec![MessageBlock::Text {
+            text: "hello".into(),
+        }],
+    );
+    let info = message_info(&assistant, "s", Some("m-1")).unwrap();
+    assert_eq!(info["role"], "assistant", "{info}");
+    assert_eq!(info["parentID"], "m-1", "{info}");
+
+    let system = message(Message::System, "m-0", vec![]);
+    assert!(message_info(&system, "s", None).is_none());
+}
+
+#[test]
+fn tool_results_are_reported_as_the_message_the_next_reply_answers() {
+    let result = message(
+        Message::Tool,
+        "m-3",
+        vec![MessageBlock::ToolResult {
+            tool_use_id: ToolCallId::new("c-1"),
+            content: "hello".into(),
+            is_error: false,
+        }],
+    );
+    let info = message_info(&result, "s", None).unwrap();
+    assert_eq!(info["role"], "user", "{info}");
+}
+
+#[test]
+fn message_body_info_is_a_complete_message_that_names_its_parent() {
+    let assistant = message(
+        Message::Assistant,
+        "m-2",
+        vec![MessageBlock::Text {
+            text: "hello".into(),
+        }],
+    );
+    // SDK 契约只接受完整的消息结构：客户端靠 `sessionID` 和 `parentID` 把回复归到一轮，
+    // 嵌套的 `message` 字段会让整条事件无法解码。
+    let info = message_body_info(&assistant, "s", Some("m-1")).unwrap();
+    assert_eq!(info["id"], "m-2", "{info}");
+    assert_eq!(info["sessionID"], "s", "{info}");
+    assert_eq!(info["role"], "assistant", "{info}");
+    assert_eq!(info["parentID"], "m-1", "{info}");
+    assert!(info.get("message").is_none(), "{info}");
+
+    let system = message(Message::System, "m-0", vec![]);
+    assert!(message_body_info(&system, "s", None).is_none());
+}
+
+fn usage() -> ContextUsage {
+    ContextUsage {
+        session_id: context_management_contracts::SessionId::from("s1"),
+        input_usage: 12,
+        output_usage: 3,
+        cache_usage: 9,
+        estimate_total_usage: 14,
+        context_window: 200_000,
+    }
+}
+
+/// 轮尾用量通知必须同时给出「已用」和「窗口」：客户端只有两者都在时才能换算占用比例，
+/// 少一项就整条丢弃（侧栏保持上一轮的数字）。
+#[test]
+fn context_usage_carries_the_measured_tokens_and_the_current_window() {
+    let payload = context_usage_payload(&usage(), Some("/proj"));
+    assert_eq!(payload["sessionID"], json!("s1"), "{payload}");
+    assert_eq!(payload["info"]["id"], json!("s1"), "{payload}");
+    assert_eq!(payload["info"]["tokens"]["input"], json!(12.0), "{payload}");
+    assert_eq!(payload["info"]["tokens"]["output"], json!(3.0), "{payload}");
+    assert_eq!(
+        payload["info"]["tokens"]["cache"]["read"],
+        json!(9.0),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["info"]["tokens"]["contextTokens"],
+        json!(14.0),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["info"]["tokens"]["contextWindow"],
+        json!(200_000.0),
+        "{payload}"
+    );
+}
+
+/// 工作目录是客户端绑定样本的依据：会话没登记过目录时不写这个键，而不是写空串。
+#[test]
+fn context_usage_omits_the_directory_when_the_session_was_never_registered() {
+    let payload = context_usage_payload(&usage(), None);
+    assert!(payload["info"].get("directory").is_none(), "{payload}");
+    let payload = context_usage_payload(&usage(), Some("/proj"));
+    assert_eq!(payload["info"]["directory"], json!("/proj"), "{payload}");
+}

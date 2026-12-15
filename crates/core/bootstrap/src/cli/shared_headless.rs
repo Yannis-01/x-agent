@@ -1,5 +1,7 @@
 //! A shared print command is only a connection; the host owns the execution.
-use codeagent_plugin_cli_headless_commands::{HeadlessAccepted, HeadlessOutcome, HeadlessRequest};
+use codeagent_plugin_cli_headless_commands::{
+    HeadlessAccepted, HeadlessOutcome, HeadlessRequest, SharedHeadlessPlugin,
+};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, body::Bytes};
 use hyper_util::{
@@ -9,7 +11,7 @@ use hyper_util::{
 use std::{io, net::SocketAddr, time::Duration};
 use zeroize::Zeroizing;
 
-pub(super) const PATH: &str = "/api/v2/host/headless";
+pub(super) const PATH: &str = SharedHeadlessPlugin::PATH;
 const WAIT_TIMEOUT: Duration = Duration::from_secs(1800);
 
 pub(super) async fn run(mut request: HeadlessRequest) -> io::Result<HeadlessOutcome> {
@@ -82,13 +84,11 @@ pub(super) async fn run(mut request: HeadlessRequest) -> io::Result<HeadlessOutc
         ));
     }
     let result = async {
-        let request = Request::get(format!(
-            "http://{address}{PATH}/{}/{}",
-            accepted.session_id, accepted.submission_id
-        ))
-        .header("authorization", authorization)
-        .body(Full::new(Bytes::new()))
-        .map_err(io::Error::other)?;
+        let path = SharedHeadlessPlugin::result_path(&accepted.session_id, &accepted.submission_id);
+        let request = Request::get(format!("http://{address}{path}"))
+            .header("authorization", authorization)
+            .body(Full::new(Bytes::new()))
+            .map_err(io::Error::other)?;
         let bytes = exchange(&client, request, WAIT_TIMEOUT).await?;
         serde_json::from_slice(&bytes)
             .map_err(|_| io::Error::other("invalid shared headless outcome"))

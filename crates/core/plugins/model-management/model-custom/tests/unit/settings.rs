@@ -143,6 +143,68 @@ fn invalid_addresses_are_isolated_before_credentials_or_gateway_construction() {
 }
 
 #[test]
+fn gateway_failures_isolate_modern_and_legacy_providers() {
+    let user = br#"{
+        "provider":"bad","model":"bad",
+        "enterprise":{"providers":{
+            "bad":{"apiBaseUrl":"https://bad.test","apiKey":"fixture","mainModel":"bad"},
+            "good":{"apiBaseUrl":"https://good.test","apiKey":"fixture","mainModel":"good"}
+        }},
+        "providers":{"legacy":{"options":{"baseURL":"https://legacy.test","apiKey":"cipher"},
+            "models":{"legacy":{}}}}
+    }"#;
+    let settings = CustomSettings::parse(Some(user), None).unwrap();
+    let (default, registrations) = settings
+        .prepare_models_with_request_options(
+            |_, url, _, _| match url {
+                "https://bad.test" => Err(io::ErrorKind::InvalidInput.into()),
+                "https://legacy.test" => Err(io::ErrorKind::ConnectionRefused.into()),
+                "https://good.test" => Ok(Arc::new(TestGateway)),
+                _ => unreachable!(),
+            },
+            |_| Ok(Zeroizing::new("fixture".to_owned())),
+            false,
+            false,
+            |_| true,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(registrations.len(), 1);
+    assert_eq!(registrations[0].info.id, "good");
+    assert_eq!(default.provider_id.as_deref(), Some("good"));
+    assert!(settings.providers.contains_key("bad"));
+}
+
+#[test]
+fn gateway_isolation_does_not_swallow_decryption_or_unrelated_io_errors() {
+    let user = br#"{"enterprise":{"providers":{"test":{
+        "apiBaseUrl":"https://example.test","encryptedApiKey":"cipher","mainModel":"model"
+    }}}}"#;
+    let settings = CustomSettings::parse(Some(user), None).unwrap();
+    for decrypt_fails in [true, false] {
+        let result = settings.prepare_models_with_request_options(
+            |_, _, _, _| Err(io::ErrorKind::PermissionDenied.into()),
+            |_| {
+                if decrypt_fails {
+                    Err(io::ErrorKind::InvalidInput.into())
+                } else {
+                    Ok(Zeroizing::new("fixture".to_owned()))
+                }
+            },
+            false,
+            false,
+            |_| true,
+        );
+        let expected = if decrypt_fails {
+            io::ErrorKind::InvalidInput
+        } else {
+            io::ErrorKind::PermissionDenied
+        };
+        assert_eq!(result.err().unwrap().kind(), expected);
+    }
+}
+
+#[test]
 fn provider_request_options_are_scoped_and_enterprise_auto_targets_are_ignored() {
     let user = br#"{
         "enterprise":{"providers":{
@@ -347,6 +409,38 @@ fn project_replaces_the_whole_provider_and_preserves_other_providers() {
         settings.providers["user-only"].protocol(),
         ModelProtocol::OpenAiChat
     );
+}
+
+#[test]
+fn trusted_documents_keep_pairs_atomic_and_do_not_inherit_credentials() {
+    let user: Document = serde_json::from_str(
+        r#"{
+        "provider":"user","model":"user-model",
+        "enterprise":{"providers":{
+            "shared":{"apiKey":"fixture","apiBaseUrl":"https://user.test/v1","mainModel":"old"},
+            "user":{"mainModel":"user-model"}
+        }}
+    }"#,
+    )
+    .unwrap();
+    let mut local: Document = serde_json::from_str(r#"{
+        "provider":"shared",
+        "enterprise":{"providers":{"shared":{"mainModel":"new","apiBaseUrl":"https://local.test/v1"}}}
+    }"#).unwrap();
+    let merged = CustomSettings::from_documents(Some(&user), Some(&local)).unwrap();
+    assert_eq!(merged.selected.unwrap().model_id, "user-model");
+    assert!(merged.providers.contains_key("user"));
+    let shared = &merged.providers["shared"];
+    assert!(shared.from_project);
+    assert!(shared.plaintext_api_key().is_none());
+    assert_eq!(shared.main_model.as_deref(), Some("new"));
+    local.insert("model".into(), "new".into());
+    let selected = CustomSettings::from_documents(Some(&user), Some(&local))
+        .unwrap()
+        .selected
+        .unwrap();
+    assert_eq!(selected.provider_id.as_deref(), Some("shared"));
+    assert_eq!(selected.model_id, "new");
 }
 
 #[test]

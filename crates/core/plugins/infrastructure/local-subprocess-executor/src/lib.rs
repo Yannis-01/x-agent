@@ -44,6 +44,7 @@
 //! settlement and resource-release barriers.
 mod executor;
 mod plugin;
+mod streaming;
 pub use executor::{
     LocalSubprocessExecutor, LocalSubprocessHost, LocalSubprocessHostConfig,
     LocalSubprocessHostObserver, LocalSubprocessHostPhase, LocalSubprocessHostSnapshot,
@@ -51,6 +52,7 @@ pub use executor::{
     LocalSubprocessShutdownReport,
 };
 pub use plugin::LocalSubprocessExecutorPlugin;
+pub use streaming::LocalStreamingProcessLauncher;
 
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};

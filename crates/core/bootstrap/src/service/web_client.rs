@@ -26,7 +26,7 @@ pub(super) async fn start(
     if request.host.is_some() || request.display_url.is_some() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let (origin, _) = access.browser_issuance();
+    let origin = access.origin();
     let Some(addr) = origin
         .strip_prefix("http://")
         .and_then(|s| s.parse::<SocketAddr>().ok())

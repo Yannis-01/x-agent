@@ -35,7 +35,7 @@ pub trait ProviderRequest: Send + 'static {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Operation {
+pub(crate) enum Operation {
     Add,
     Edit,
     Delete,
@@ -50,7 +50,7 @@ enum Operation {
     Test,
 }
 
-const ROUTES: [(&str, Method, Operation); 12] = [
+pub(crate) const ROUTES: [(&str, Method, Operation); 12] = [
     ("/api/v2/provider/add", Method::POST, Operation::Add),
     ("/api/v2/provider/edit", Method::PATCH, Operation::Edit),
     ("/api/v2/provider/delete", Method::DELETE, Operation::Delete),
@@ -135,7 +135,7 @@ async fn handle<R: ProviderRequest>(
     }
 }
 
-async fn dispatch<R: ProviderRequest>(
+pub(crate) async fn dispatch<R: ProviderRequest>(
     request: R,
     op: Operation,
     body: Value,

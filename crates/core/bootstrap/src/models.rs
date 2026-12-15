@@ -17,10 +17,10 @@ use agent_runtime_contracts::{
 use authorization_and_approval_contracts::RuntimeApprovalStore;
 use axum::http::HeaderMap;
 use codeagent_plugin_authorization_and_approval::gateway::CapabilityGateway;
+use codeagent_plugin_permission_approval::contracts::services::permission_approval::PermissionApprovalService;
 use codeagent_plugin_session_management::storage::{SqliteStore, StorageError};
 use codeagent_plugin_session_management::turn_storage::SqliteTurnAdmissionService;
-use core_contracts::{ModelRouteScope, TurnLifecycleStore, VerifiedEventReader};
-use core_runtime_services::llm::LlmRuntimeService;
+use core_contracts::{ModelRouteScope, TurnLifecycleStore};
 use model_selection_contracts::services::ModelSelector;
 use sha2::{Digest, Sha256};
 use std::{
@@ -72,74 +72,29 @@ enum PolicyBinding {
     Managed(Arc<PolicyService>),
 }
 
-pub(crate) type ResidentLogout = dyn Fn(&str) -> std::io::Result<()> + Send + Sync;
-
 /// 处理器共享的应用状态和已装配端口。克隆共享现有句柄及代次。
 /// 托管路径优先使用 Cordis 服务，代次不可用时由对应端口拒绝新操作。
 #[derive(Clone)]
 pub struct ServerState {
     pub app: SharedState,
+    pub(crate) host: crate::service::host_activity::HostLifecycle,
     managed_app: Option<Arc<AppService>>,
-    /// V2 对话运行时。会话命令入口通过它把技能或命令的正文作为提示词提交到
-    /// 调用方指定的会话。
-    pub(crate) live_progress: crate::service::live_progress::LiveProgress,
-    pub(crate) execution_recovery: Option<crate::service::execution_recovery::Journal>,
-    agent_runtime: Option<Arc<agent_runtime_contracts::services::AgentRuntimeService>>,
-    turn_admission: Option<Arc<SqliteTurnAdmissionService>>,
-    turn_context: Option<Arc<crate::turn_runner::TurnContextService>>,
     pub auth_token: Option<String>,
     pub(crate) devices: Option<DeviceCredentials>,
-    pub(crate) resident_device_id: Option<Arc<str>>,
-    pub(crate) resident_logout: Option<Arc<ResidentLogout>>,
     /// 配置后，Session 和 Turn 接纳会同步写入 SQLite。
     pub storage: Option<SqliteStore>,
-    verified_events: Option<Arc<crate::events::EventReadService>>,
-    turn_lifecycle: Option<Arc<crate::persistence::TurnLifecycleService>>,
     runtime_approval: Option<Arc<crate::approval::store::RuntimeApprovalService>>,
-    // SDK 权限接口使用的两个服务：审批插件和权限插件的规则编辑服务。
-    permission_approval: Option<Arc<crate::permission_http::ApprovalService>>,
-    rule_editor: Option<Arc<crate::permission_http::RuleEditor>>,
-    directory_manager: Option<Arc<crate::permission_http::DirectoryManager>>,
-    permission_explainer: Option<Arc<crate::permission_http::Explainer>>,
-    // 权限服务所在的 Cordis 上下文：设置后权限接口每次请求都解析当前代次的服务。
-    permission_context: Option<cordis_rs::Context>,
-    notification_inbox: Option<Arc<crate::notifications::NotificationService>>,
-    effect_ledger: Option<Arc<crate::side_effects::EffectLedgerService>>,
-    pub(crate) file_system: Option<fs_contracts::services::FileSystemService>,
-    pub(crate) storage_service: Option<std::sync::Arc<storage_contracts::services::StorageService>>,
     pub(crate) tool_runtime: Option<Arc<crate::service::ToolRuntimeHandle>>,
     pub(crate) tool_assembly: Option<crate::service::ToolAssembly>,
     /// 挂载的 `Skill` 工具和上下文注入插件，退役时倒序卸载。
     pub(crate) skill_command_assembly: Option<crate::service::SkillCommandAssembly>,
     pub(crate) subprocess_host:
         Option<std::sync::Arc<codeagent_plugin_local_subprocess_executor::LocalSubprocessHost>>,
-    recovery_evidence: Option<Arc<crate::mock_runtime::recovery::RecoveryEvidenceService>>,
-    tool_telemetry: Option<Arc<crate::observability::tool_metrics::ToolTelemetryService>>,
     /// 应用层能力门禁，所有高风险能力调用都通过该共享状态审批。
     pub capability_gateway: Arc<Mutex<CapabilityGateway>>,
     policy: PolicyBinding,
-    pub(crate) managed_kernel: Option<Arc<KernelService>>,
-    pub(crate) managed_memory: Option<Arc<codeagent_plugin_memory_management::MemoryService>>,
-    pub(crate) managed_slash_commands:
-        Option<Arc<skill_command_contracts::SlashCommandRegistryService>>,
-    pub(crate) managed_skills: Option<Arc<skill_command_contracts::SkillCatalogService>>,
-    pub(crate) managed_commands: Option<Arc<skill_command_contracts::CommandCatalogService>>,
-    /// MCP 服务。未装配时 MCP 接口统一返回不可用。
-    managed_mcp: Option<Arc<mcp_contracts::McpService>>,
-    /// 子代理定义目录。只用于回答“有哪些子代理及其定义”；派发与执行不经过它。
-    pub(crate) managed_subagents:
-        Option<Arc<subagent_management_contracts::SubagentCatalogService>>,
-    /// 目录型 Agent 插件的管理服务：安装记录、市场、启停，以及插件携带的
-    /// 技能、命令和子代理的来源登记。
-    pub(crate) managed_plugins: Option<Arc<plugin_management_contracts::PluginManagementService>>,
-    /// 上下文附件服务。上下文注入把可用资产清单登记为它的静态附件段。
-    pub(crate) context_attachments:
-        Option<Arc<context_management_contracts::context::service::ContextAttachmentsService>>,
     pub(crate) reapprovals: crate::approval::renewal::ReapprovalQueue,
     pub(crate) transients: crate::events::TransientHub,
-    // 执行入口直接拿宿主作用域目录，避免通过 SSE 服务反查业务归属。
-    pub(crate) event_scopes: Option<Arc<core_runtime_services::event_scopes::EventScopesService>>,
-    sse_event_bus: Option<Arc<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>>,
     /// Server lifecycle events are dispatched through this Cordis context.
     lifecycle_context: Option<cordis_rs::Context>,
     /// Serializes reload requests for this service instance.
@@ -147,37 +102,12 @@ pub struct ServerState {
     pub(crate) model_credentials: Option<Arc<crate::service::model_credentials::ModelCredentials>>,
     pub(crate) admission_provider: Option<Arc<AdmissionProvider>>,
     model_catalog: Option<Arc<model_access_contracts::services::LlmRuntime>>,
-    llm_runtime_service: Option<Arc<LlmRuntimeService>>,
-    pub(crate) active_custom_models: Option<Arc<codeagent_plugin_model_custom::CustomModels>>,
     pub(crate) model_settings_loader: Option<Arc<ModelSettingsLoader>>,
     pub(crate) desktop_install_bin: Option<std::path::PathBuf>,
-    pub(crate) global_settings: Option<
-        cordis_rs::ServiceRef<codeagent_plugin_configuration_and_feature_flags::UserGlobalSettings>,
-    >,
     pub(crate) model_provider_management:
         Option<Arc<crate::model_provider_http::ProviderManagement>>,
     model_selector: Option<Arc<ModelSelector>>,
-    /// `AskUserQuestion` 的装配结果；缺省表示本次启动没有启用问答工具。
-    pub(crate) ask_user_question:
-        Option<Arc<codeagent_plugin_tool_ask_user::AskUserQuestionService>>,
-    pub(crate) transcript_model_selector:
-        Option<cordis_rs::ServiceRef<model_selection_contracts::TranscriptModelSelector>>,
-    pub(crate) session_media:
-        Option<Arc<context_management_contracts::session::service::SessionMediaService>>,
-    session_service: Option<Arc<context_management_contracts::session::service::SessionService>>,
-    pub(crate) workspaces:
-        Option<cordis_rs::ServiceRef<codeagent_plugin_workspace_management::WorkspaceService>>,
-    pub(crate) session_directories: Option<
-        cordis_rs::ServiceRef<
-            codeagent_plugin_session_management::plugin::codeagent::session::SessionDirectoryLookup,
-        >,
-    >,
     pub(crate) maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
-    /// 任务注册表；缺省表示本次启动没有装配后台任务插件。
-    pub(crate) handoff: Option<std::path::PathBuf>,
-    pub(crate) host_config: Option<std::path::PathBuf>,
-    pub(crate) job_activity: codeagent_plugin_task_jobs::plugin::jobs::JobActivity,
-    pub(crate) task_jobs: Option<Arc<codeagent_plugin_task_jobs::plugin::jobs::TaskJobsService>>,
 }
 
 impl ServerState {
@@ -186,72 +116,29 @@ impl ServerState {
         Self {
             app: Arc::new(Mutex::new(app)),
             managed_app: None,
-            live_progress: Default::default(),
-            execution_recovery: None,
-            agent_runtime: None,
-            turn_admission: None,
-            turn_context: None,
+            host: Default::default(),
             auth_token: None,
             devices: None,
-            resident_device_id: None,
-            resident_logout: None,
             storage: None,
-            verified_events: None,
-            turn_lifecycle: None,
             runtime_approval: None,
-            permission_approval: None,
-            permission_context: None,
-            rule_editor: None,
-            directory_manager: None,
-            permission_explainer: None,
-            notification_inbox: None,
-            effect_ledger: None,
-            file_system: None,
-            storage_service: None,
             tool_runtime: None,
             tool_assembly: None,
             skill_command_assembly: None,
             subprocess_host: None,
-            recovery_evidence: None,
-            tool_telemetry: None,
             capability_gateway: Arc::new(Mutex::new(CapabilityGateway::default())),
             policy: PolicyBinding::default(),
-            managed_kernel: None,
-            managed_memory: None,
-            managed_slash_commands: None,
-            managed_skills: None,
-            managed_commands: None,
-            managed_mcp: None,
-            managed_subagents: None,
-            managed_plugins: None,
-            context_attachments: None,
             reapprovals: Default::default(),
             transients: Default::default(),
-            event_scopes: None,
-            sse_event_bus: None,
             lifecycle_context: None,
             reload_lock: Arc::new(tokio::sync::Mutex::const_new(())),
             model_credentials: None,
             admission_provider: None,
             model_catalog: None,
-            llm_runtime_service: None,
-            active_custom_models: None,
             model_settings_loader: None,
             desktop_install_bin: None,
-            global_settings: None,
             model_provider_management: None,
             model_selector: None,
-            ask_user_question: None,
-            transcript_model_selector: None,
-            session_media: None,
-            session_service: None,
-            workspaces: None,
-            session_directories: None,
             maintenance_dispatch: None,
-            task_jobs: None,
-            handoff: None,
-            host_config: None,
-            job_activity: Default::default(),
         }
     }
 
@@ -282,89 +169,61 @@ impl ServerState {
         Ok(state)
     }
 
-    pub(crate) fn bind_slash_commands(
-        &mut self,
-        service: Arc<skill_command_contracts::SlashCommandRegistryService>,
-    ) {
-        self.managed_slash_commands = Some(service);
-    }
-
-    pub(crate) fn bind_skills(
-        &mut self,
-        service: Arc<skill_command_contracts::SkillCatalogService>,
-    ) {
-        self.managed_skills = Some(service);
-    }
-
-    pub(crate) fn bind_commands(
-        &mut self,
-        service: Arc<skill_command_contracts::CommandCatalogService>,
-    ) {
-        self.managed_commands = Some(service);
-    }
-
-    pub(crate) fn bind_mcp(&mut self, service: Arc<mcp_contracts::McpService>) {
-        self.managed_mcp = Some(service);
-    }
-
-    /// MCP 服务；没有装配时返回 `None`。
-    pub(crate) fn managed_mcp(&self) -> Option<&Arc<mcp_contracts::McpService>> {
-        self.managed_mcp.as_ref()
-    }
-
-    pub(crate) fn bind_subagents(
-        &mut self,
-        service: Arc<subagent_management_contracts::SubagentCatalogService>,
-    ) {
-        self.managed_subagents = Some(service);
-    }
-
-    pub(crate) fn bind_plugins(
-        &mut self,
-        service: Arc<plugin_management_contracts::PluginManagementService>,
-    ) {
-        self.managed_plugins = Some(service);
-    }
-
-    pub(crate) fn bind_context_attachments(
-        &mut self,
-        service: Arc<context_management_contracts::context::service::ContextAttachmentsService>,
-    ) {
-        self.context_attachments = Some(service);
-    }
-
-    pub(crate) fn bind_session_service(
-        &mut self,
-        service: Arc<context_management_contracts::session::service::SessionService>,
-    ) {
-        self.session_service = Some(service);
+    pub(crate) fn agent_runtime(
+        &self,
+    ) -> Option<Arc<agent_runtime_contracts::services::AgentRuntimeService>> {
+        let context = self.lifecycle_context()?;
+        let reference = context
+            .get::<agent_runtime_contracts::services::AgentRuntimeService>()
+            .ok()?;
+        Some(reference.trace(context).original().clone())
     }
 
     pub(crate) fn session_service(
         &self,
-    ) -> Option<&Arc<context_management_contracts::session::service::SessionService>> {
-        self.session_service.as_ref()
+    ) -> Option<Arc<context_management_contracts::session::service::SessionService>> {
+        let context = self.lifecycle_context()?;
+        let reference = context
+            .get::<context_management_contracts::session::service::SessionService>()
+            .ok()?;
+        Some(reference.trace(context).original().clone())
     }
 
-    pub(crate) fn bind_task_jobs(
-        &mut self,
-        service: Arc<codeagent_plugin_task_jobs::plugin::jobs::TaskJobsService>,
-    ) {
-        self.task_jobs = Some(service);
+    pub(crate) fn session_media(
+        &self,
+    ) -> Option<Arc<context_management_contracts::session::service::SessionMediaService>> {
+        let context = self.lifecycle_context()?;
+        let reference = context
+            .get::<context_management_contracts::session::service::SessionMediaService>()
+            .ok()?;
+        Some(reference.trace(context).original().clone())
     }
 
-    /// 任务注册表。只读恢复下插件已退役，统一返回不可用。
+    pub(crate) fn permission_approval(&self) -> Option<Arc<PermissionApprovalService>> {
+        let context = self.lifecycle_context()?;
+        let reference = context.get::<PermissionApprovalService>().ok()?;
+        Some(reference.trace(context).original().clone())
+    }
+
+    pub(crate) fn ask_user_question(
+        &self,
+    ) -> Option<Arc<codeagent_plugin_tool_ask_user::AskUserQuestionService>> {
+        let context = self.lifecycle_context()?;
+        let reference = context
+            .get::<codeagent_plugin_tool_ask_user::AskUserQuestionService>()
+            .ok()?;
+        Some(reference.trace(context).original().clone())
+    }
+
+    /// 当前代次的任务注册表；未装配后台任务插件时返回 `None`。
     pub(crate) fn task_jobs(
         &self,
-    ) -> Option<&Arc<codeagent_plugin_task_jobs::plugin::jobs::TaskJobsService>> {
-        if matches!(self.policy, PolicyBinding::Unavailable) {
-            return None;
-        }
-        self.task_jobs.as_ref()
-    }
-
-    pub(crate) fn bind_turn_admission(&mut self, service: Arc<SqliteTurnAdmissionService>) {
-        self.turn_admission = Some(service);
+    ) -> Option<Arc<codeagent_plugin_task_jobs::plugin::jobs::TaskJobsService>> {
+        let context = self.lifecycle_context()?;
+        let reference = context
+            .get::<codeagent_plugin_task_jobs::plugin::jobs::TaskJobsService>()
+            .ok()?;
+        Some(reference.trace(context).original().clone())
     }
 
     pub(crate) fn commit_turn_admission(
@@ -372,14 +231,17 @@ impl ServerState {
         plan: TurnAdmissionPlan<'_>,
         model_name: Option<&str>,
     ) -> Result<TurnAdmissionWrite, TurnAdmissionError> {
-        match &self.turn_admission {
-            Some(service) => service.commit_admission_with_model_name(plan, model_name),
-            None => self
-                .storage
-                .as_ref()
-                .ok_or(TurnAdmissionError::Unavailable(None))?
-                .commit_admission_with_model_name(plan, model_name),
+        if let Some(service) = self.registered_turn_admission() {
+            return service.commit_admission_with_model_name(plan, model_name);
         }
+        // 生产装配在接纳服务退役后拒绝回退到裸存储；独立入口仍可使用随状态提供的存储。
+        if self.managed_app.is_some() {
+            return Err(TurnAdmissionError::Unavailable(None));
+        }
+        self.storage
+            .as_ref()
+            .ok_or(TurnAdmissionError::Unavailable(None))?
+            .commit_admission_with_model_name(plan, model_name)
     }
 
     pub(crate) fn bind_model_catalog(
@@ -399,11 +261,12 @@ impl ServerState {
         self.model_catalog.clone()
     }
 
-    pub(crate) fn catalog_contributors(
-        &self,
-    ) -> Option<cordis_rs::ServiceRef<model_access_contracts::services::CatalogContributorService>>
-    {
-        self.lifecycle_context()?.get().ok()
+    fn custom_models(&self) -> Option<Arc<codeagent_plugin_model_custom::CustomModels>> {
+        let context = self.lifecycle_context()?;
+        let reference = context
+            .get::<codeagent_plugin_model_custom::CustomModels>()
+            .ok()?;
+        Some(reference.trace(context).original().clone())
     }
 
     pub(crate) async fn model_catalog_snapshot(
@@ -420,7 +283,7 @@ impl ServerState {
             .model_catalog_handle()
             .ok_or_else(|| io::Error::other("model catalog unavailable"))?;
         codeagent_plugin_model_custom::read_catalog(
-            self.active_custom_models.clone(),
+            self.custom_models(),
             self.model_provider_management
                 .as_ref()
                 .map(|management| management.published_settings()),
@@ -444,12 +307,60 @@ impl ServerState {
         .await
     }
 
-    pub(crate) fn bind_llm_runtime_service(&mut self, service: Arc<LlmRuntimeService>) {
-        self.llm_runtime_service = Some(service);
-    }
+    /// Converts a host catalog publication into the plugin's neutral read model.
+    pub(crate) fn catalog_read(
+        &self,
+        snapshot: codeagent_plugin_cac_llm::ModelCatalogSnapshot,
+        declared: std::collections::BTreeMap<
+            String,
+            codeagent_plugin_model_custom::provider_store::DeclaredCandidate,
+        >,
+    ) -> codeagent_plugin_model_selection::CatalogRead {
+        use codeagent_plugin_cac_llm::CatalogProviderSource;
+        use codeagent_plugin_model_custom::provider_store::CandidateUnavailable;
+        use codeagent_plugin_model_selection::{
+            CatalogProviderRead, DeclaredProviderRead, DeclaredUnavailable,
+        };
 
-    pub(crate) fn llm_runtime_service(&self) -> Option<&LlmRuntimeService> {
-        self.llm_runtime_service.as_deref()
+        codeagent_plugin_model_selection::CatalogRead {
+            providers: snapshot
+                .providers
+                .into_iter()
+                .map(|provider| CatalogProviderRead {
+                    custom: matches!(provider.source, CatalogProviderSource::Custom),
+                    id: provider.id,
+                    name: provider.name,
+                    model_ids: provider.model_ids,
+                    unavailable_reason: provider.unavailable_reason,
+                })
+                .collect(),
+            defaults: snapshot.defaults,
+            declared: declared
+                .into_iter()
+                .map(|(id, entry)| {
+                    let unavailable = match entry.unavailable_reason {
+                        CandidateUnavailable::Disabled => DeclaredUnavailable::Disabled,
+                        CandidateUnavailable::MissingCredential => {
+                            DeclaredUnavailable::MissingCredential
+                        }
+                        CandidateUnavailable::MissingModel => DeclaredUnavailable::MissingModel,
+                        _ => DeclaredUnavailable::Other,
+                    };
+                    (
+                        id,
+                        DeclaredProviderRead {
+                            name: entry.name,
+                            model_ids: entry.model_ids,
+                            model_names: entry.model_names,
+                            base_url: entry.base_url,
+                            credential_configured: entry.credential_configured,
+                            read_only: entry.read_only,
+                            unavailable,
+                        },
+                    )
+                })
+                .collect(),
+        }
     }
 
     pub(crate) fn bind_model_selector(&mut self, selector: Arc<ModelSelector>) {
@@ -460,35 +371,47 @@ impl ServerState {
         self.model_selector.as_deref()
     }
 
-    pub(crate) fn turn_admission(
+    fn registered_turn_admission(&self) -> Option<Arc<SqliteTurnAdmissionService>> {
+        let context = self.lifecycle_context()?;
+        let reference = context.get::<SqliteTurnAdmissionService>().ok()?;
+        Some(reference.trace(context).original().clone())
+    }
+
+    /// 当前代次的 Turn 接纳后端；独立入口在没有服务时回退到随状态提供的存储。
+    pub(crate) fn resolve_turn_admission(
         &self,
-    ) -> Option<&dyn agent_runtime_contracts::TurnAdmissionStore> {
-        match &self.turn_admission {
-            Some(service) => Some(service.as_ref()),
-            None => self
-                .storage
-                .as_ref()
-                .map(|store| store as &dyn agent_runtime_contracts::TurnAdmissionStore),
+    ) -> Option<Arc<dyn agent_runtime_contracts::TurnAdmissionStore>> {
+        if let Some(service) = self.registered_turn_admission() {
+            return Some(service);
         }
+        if self.managed_app.is_some() {
+            return None;
+        }
+        self.storage
+            .clone()
+            .map(|store| Arc::new(store) as Arc<dyn agent_runtime_contracts::TurnAdmissionStore>)
     }
 
-    pub(crate) fn bind_turn_context(
-        &mut self,
-        service: Arc<crate::turn_runner::TurnContextService>,
-    ) {
-        self.turn_context = Some(service);
+    fn registered_turn_context(&self) -> Option<Arc<dyn TurnContextStore>> {
+        let context = self.lifecycle_context()?;
+        let reference = context
+            .get::<crate::turn_runner::TurnContextService>()
+            .ok()?;
+        Some(reference.trace(context).original().clone())
     }
 
-    pub(crate) fn turn_context(&self) -> Option<&dyn TurnContextStore> {
-        match &self.turn_context {
-            Some(service) => Some(service.as_ref()),
-            // 仅独立执行用例能使用自带存储。托管状态缺少端口时拒绝新的模型输入。
-            None if self.managed_app.is_none() => self
-                .storage
-                .as_ref()
-                .map(|store| store as &dyn TurnContextStore),
-            None => None,
+    /// 当前代次的 Turn 上下文；独立入口在没有服务时回退到随状态提供的存储。
+    pub(crate) fn turn_context(&self) -> Option<Arc<dyn TurnContextStore>> {
+        if let Some(service) = self.registered_turn_context() {
+            return Some(service);
         }
+        // 仅独立执行用例能使用自带存储。托管状态缺少端口时拒绝新的模型输入。
+        if self.managed_app.is_some() {
+            return None;
+        }
+        self.storage
+            .clone()
+            .map(|store| Arc::new(store) as Arc<dyn TurnContextStore>)
     }
 
     pub(crate) fn bind_app(&mut self, service: Arc<AppService>) -> io::Result<()> {
@@ -501,104 +424,33 @@ impl ServerState {
         Ok(())
     }
 
-    /// 保存启动时装配好的 V2 对话运行时。
-    pub(crate) fn bind_agent_runtime(
-        &mut self,
-        service: Arc<agent_runtime_contracts::services::AgentRuntimeService>,
-    ) {
-        self.agent_runtime = Some(service);
-    }
-
-    /// V2 对话运行时；维护模式下没有装配，返回 `None`。
-    pub(crate) fn agent_runtime(
-        &self,
-    ) -> Option<Arc<agent_runtime_contracts::services::AgentRuntimeService>> {
-        self.agent_runtime.clone()
-    }
-
-    pub(crate) fn bind_turn_lifecycle(
-        &mut self,
-        service: Arc<crate::persistence::TurnLifecycleService>,
-    ) {
-        self.turn_lifecycle = Some(service);
-    }
-
-    pub(crate) fn turn_lifecycle(&self) -> Option<&dyn TurnLifecycleStore> {
-        match &self.turn_lifecycle {
-            Some(service) => Some(service.as_ref()),
-            None => self
-                .storage
-                .as_ref()
-                .map(|store| store as &dyn TurnLifecycleStore),
+    pub(crate) fn turn_lifecycle(&self) -> Option<Arc<dyn TurnLifecycleStore>> {
+        if let Some(context) = self.lifecycle_context()
+            && let Ok(reference) = context.get::<crate::persistence::TurnLifecycleService>()
+        {
+            return Some(reference.trace(context).original().clone() as Arc<dyn TurnLifecycleStore>);
         }
-    }
-
-    pub(crate) fn bind_notification_inbox(
-        &mut self,
-        service: Arc<crate::notifications::NotificationService>,
-    ) {
-        self.notification_inbox = Some(service);
+        self.storage
+            .clone()
+            .map(|store| Arc::new(store) as Arc<dyn TurnLifecycleStore>)
     }
 
     pub(crate) fn notification_inbox(
         &self,
     ) -> Option<Arc<dyn sdk_integration_contracts::NotificationInbox>> {
-        match &self.notification_inbox {
-            Some(service) => Some(service.clone()),
-            None if self.verified_events.is_none() => self.storage.clone().map(|store| {
-                Arc::new(store) as Arc<dyn sdk_integration_contracts::NotificationInbox>
-            }),
-            None => None,
+        let context = self.lifecycle_context();
+        if let Some(context) = context.as_ref()
+            && let Ok(reference) = context.get::<crate::notifications::NotificationService>()
+        {
+            return Some(reference.trace(context.clone()).original().clone());
         }
-    }
-
-    pub(crate) fn permission_approval(
-        &self,
-    ) -> Option<&Arc<crate::permission_http::ApprovalService>> {
-        self.permission_approval.as_ref()
-    }
-
-    pub(crate) fn rule_editor(&self) -> Option<&Arc<crate::permission_http::RuleEditor>> {
-        self.rule_editor.as_ref()
-    }
-
-    pub(crate) fn directory_manager(
-        &self,
-    ) -> Option<&Arc<crate::permission_http::DirectoryManager>> {
-        self.directory_manager.as_ref()
-    }
-
-    pub(crate) fn permission_explainer(&self) -> Option<&Arc<crate::permission_http::Explainer>> {
-        self.permission_explainer.as_ref()
-    }
-
-    /// 登记权限服务所在的 Cordis 上下文。权限插件会在依赖变化后重启并重新发布服务，挂载时
-    /// 取得的实例随即退役；权限接口改为每次请求解析当前实例，才看得到重启之后登记的审批请求。
-    pub(crate) fn bind_permission_context(&mut self, context: cordis_rs::Context) {
-        self.permission_context = Some(context);
-    }
-
-    pub(crate) fn permission_context(&self) -> Option<&cordis_rs::Context> {
-        self.permission_context.as_ref()
-    }
-
-    /// 登记审批插件发布的风险解释服务；插件没有发布时权限解释接口返回服务不可用。
-    pub(crate) fn bind_permission_explainer(
-        &mut self,
-        explainer: Option<Arc<crate::permission_http::Explainer>>,
-    ) {
-        self.permission_explainer = explainer;
-    }
-
-    pub(crate) fn bind_permission_services(
-        &mut self,
-        approval: Arc<crate::permission_http::ApprovalService>,
-        rules: Option<Arc<crate::permission_http::RuleEditor>>,
-        directories: Option<Arc<crate::permission_http::DirectoryManager>>,
-    ) {
-        self.permission_approval = Some(approval);
-        self.rule_editor = rules;
-        self.directory_manager = directories;
+        // 托管状态已经发布校验读取器时，不能退回裸存储。
+        if self.registered_event_reader().is_some() {
+            return None;
+        }
+        self.storage
+            .clone()
+            .map(|store| Arc::new(store) as Arc<dyn sdk_integration_contracts::NotificationInbox>)
     }
 
     pub(crate) fn bind_runtime_approval(
@@ -623,26 +475,6 @@ impl ServerState {
         }
     }
 
-    pub(crate) fn bind_ask_user_question(
-        &mut self,
-        service: Arc<codeagent_plugin_tool_ask_user::AskUserQuestionService>,
-    ) {
-        self.ask_user_question = Some(service);
-    }
-
-    /// 问答服务。未装配或已转入只读恢复时三个接口统一返回不可用，而不是假装“没有问题”。
-    ///
-    /// 只读恢复下插件已退役，但这里仍持有它的句柄；因此与审批不同，恢复状态必须在
-    /// 已绑定的情况下也生效，否则转入恢复后接口仍会继续接受答复与拒绝。
-    pub(crate) fn ask_user_question(
-        &self,
-    ) -> Option<&Arc<codeagent_plugin_tool_ask_user::AskUserQuestionService>> {
-        if matches!(self.policy, PolicyBinding::Unavailable) {
-            return None;
-        }
-        self.ask_user_question.as_ref()
-    }
-
     /// 只有独立、无数据库的入口可以使用进程内临时审批。
     pub(crate) fn permits_ephemeral_approval(&self) -> bool {
         self.managed_app.is_none()
@@ -650,48 +482,20 @@ impl ServerState {
             && matches!(self.policy, PolicyBinding::Standalone)
     }
 
-    pub(crate) fn bind_effect_ledger(
-        &mut self,
-        ledger: Arc<crate::side_effects::EffectLedgerService>,
-    ) {
-        self.effect_ledger = Some(ledger);
-    }
-
-    pub(crate) fn effect_ledger(&self) -> Option<&dyn EffectLedger> {
-        match &self.effect_ledger {
-            Some(service) => Some(service.as_ref()),
-            // 仅独立调用入口使用直接提供的账本。生产服务与维护态按绑定代次访问。
-            None if self.managed_app.is_none()
-                && !matches!(self.policy, PolicyBinding::Unavailable) =>
-            {
-                self.storage
-                    .as_ref()
-                    .map(|store| store as &dyn EffectLedger)
-            }
-            None => None,
+    pub(crate) fn effect_ledger(&self) -> Option<Arc<dyn EffectLedger>> {
+        if let Some(context) = self.lifecycle_context()
+            && let Ok(reference) = context.get::<crate::side_effects::EffectLedgerService>()
+        {
+            return Some(reference.trace(context).original().clone() as Arc<dyn EffectLedger>);
         }
-    }
-
-    pub(crate) fn bind_verified_event_reader(
-        &mut self,
-        service: Arc<crate::events::EventReadService>,
-    ) {
-        self.verified_events = Some(service);
-    }
-
-    pub(crate) fn bind_recovery_evidence(
-        &mut self,
-        service: Arc<crate::mock_runtime::recovery::RecoveryEvidenceService>,
-    ) {
-        self.recovery_evidence = Some(service);
-    }
-
-    /// 绑定 SSE 事件总线服务（经 Cordis 组件装配发布）。
-    pub fn bind_sse_event_bus(
-        &mut self,
-        service: Arc<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>,
-    ) {
-        self.sse_event_bus = Some(service);
+        // 仅独立调用入口使用直接提供的账本。生产服务与维护态按绑定代次访问。
+        if self.managed_app.is_none() && !matches!(self.policy, PolicyBinding::Unavailable) {
+            return self
+                .storage
+                .clone()
+                .map(|store| Arc::new(store) as Arc<dyn EffectLedger>);
+        }
+        None
     }
 
     pub(crate) fn bind_lifecycle_context(&mut self, context: cordis_rs::Context) {
@@ -702,34 +506,54 @@ impl ServerState {
         self.lifecycle_context.clone()
     }
 
-    /// SSE 事件总线服务句柄；未装配时返回 `None`。
+    /// 当前代次的事件作用域目录；未装配时返回 `None`。
+    pub(crate) fn event_scopes(
+        &self,
+    ) -> Option<Arc<core_runtime_services::event_scopes::EventScopesService>> {
+        let context = self.lifecycle_context()?;
+        let reference = context
+            .get::<core_runtime_services::event_scopes::EventScopesService>()
+            .ok()?;
+        Some(reference.trace(context).original().clone())
+    }
+
+    /// 当前代次的 SSE 事件总线；未装配时返回 `None`。
     pub(crate) fn sse_event_bus(
         &self,
     ) -> Option<Arc<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>> {
-        self.sse_event_bus.clone()
+        let context = self.lifecycle_context()?;
+        let reference = context
+            .get::<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>()
+            .ok()?;
+        Some(reference.trace(context).original().clone())
     }
 
     pub(crate) fn recovery_evidence(
         &self,
     ) -> Option<Arc<crate::mock_runtime::recovery::RecoveryEvidenceService>> {
-        self.recovery_evidence.clone()
+        let context = self.lifecycle_context()?;
+        let reference = context
+            .get::<crate::mock_runtime::recovery::RecoveryEvidenceService>()
+            .ok()?;
+        Some(reference.trace(context).original().clone())
     }
 
-    pub(crate) fn bind_tool_telemetry(
-        &mut self,
-        service: Arc<crate::observability::tool_metrics::ToolTelemetryService>,
-    ) {
-        self.tool_telemetry = Some(service);
+    fn registered_event_reader(&self) -> Option<Arc<crate::events::EventReadService>> {
+        let context = self.lifecycle_context()?;
+        let reference = context.get::<crate::events::EventReadService>().ok()?;
+        Some(reference.trace(context).original().clone())
     }
 
     pub(crate) fn verified_event_reader(
         &self,
         standalone: &SqliteStore,
-    ) -> Arc<dyn VerifiedEventReader> {
-        match &self.verified_events {
-            Some(service) => service.clone(),
-            None => Arc::new(standalone.clone()),
+    ) -> Arc<crate::events::EventReadService> {
+        if let Some(service) = self.registered_event_reader() {
+            return service;
         }
+        Arc::new(crate::events::EventReadService::new(Arc::new(
+            standalone.clone(),
+        )))
     }
 
     pub(crate) fn lock_app(
@@ -798,12 +622,19 @@ impl ServerState {
         }
     }
 
+    pub(crate) fn registered_kernel(&self) -> Option<Arc<KernelService>> {
+        let context = self.lifecycle_context()?;
+        let reference = context.get::<KernelService>().ok()?;
+        Some(reference.trace(context).original().clone())
+    }
+
     pub(crate) fn turn_runner<'a, P: KernelModelProvider, G: KernelTextGateway>(
         &self,
         provider: &'a P,
         gateway: &'a G,
     ) -> Result<TurnRunner<'a, P, G>, TurnRunnerError> {
-        match (&self.policy, &self.managed_kernel) {
+        let kernel = self.registered_kernel();
+        match (&self.policy, kernel) {
             (PolicyBinding::Unavailable, _) | (PolicyBinding::Managed(_), None) => {
                 Err(TurnRunnerError::KernelUnavailable)
             }
@@ -928,7 +759,7 @@ impl ServerState {
         matches!(
             identity,
             RequestIdentity::Device { device_id, .. }
-                if self.resident_device_id.as_deref() == Some(device_id.as_str())
+                if self.host.resident.as_ref().is_some_and(|r| r.device_id.as_ref() == device_id.as_str())
         ) && !headers.contains_key(axum::http::header::ORIGIN)
             && !headers
                 .keys()
@@ -943,11 +774,20 @@ impl Default for ServerState {
 }
 
 impl ServerState {
+    fn registered_tool_telemetry(
+        &self,
+    ) -> Option<Arc<observability_service_contracts::services::ToolTelemetryService>> {
+        let context = self.lifecycle_context()?;
+        let reference = context
+            .get::<observability_service_contracts::services::ToolTelemetryService>()
+            .ok()?;
+        Some(reference.trace(context).original().clone())
+    }
+
     pub(crate) fn tool_telemetry_handle(
         &self,
     ) -> Option<Arc<observability_service_contracts::services::ToolTelemetryService>> {
-        self.tool_telemetry
-            .clone()
+        self.registered_tool_telemetry()
             .or_else(crate::observability::tool_metrics::standalone_service)
     }
 }

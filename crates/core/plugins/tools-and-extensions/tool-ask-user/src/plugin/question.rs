@@ -12,6 +12,8 @@ use crate::question::{
 use cordis_plugin_sdk::{
     Context, DispatchMode, Event, EventRouting, InjectSpec, Plugin, PluginRunContext, Service,
 };
+use core_runtime_services::http_server::HttpServerService;
+use core_runtime_services::public_events::PublicEventMappingService;
 use std::sync::Arc;
 use tool_execution_contracts::{ScopeKey, ToolCatalog, ToolRegistrationOptions};
 
@@ -160,8 +162,12 @@ impl Plugin for AskUserQuestionToolPlugin {
     }
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
-        // 工具运行时是可选依赖：宿主挂载后把工具登记进去。
-        InjectSpec::none().optional::<tool_execution_contracts::ToolRuntimeService>()
+        // 工具运行时与 HTTP 服务都是可选依赖：前者挂载后把工具登记进去，后者
+        // 挂载后在本代次登记问答路由。
+        InjectSpec::none()
+            .optional::<tool_execution_contracts::ToolRuntimeService>()
+            .optional::<HttpServerService>()
+            .optional::<PublicEventMappingService>()
     }
 
     async fn apply(
@@ -182,6 +188,17 @@ impl Plugin for AskUserQuestionToolPlugin {
         context
             .provide(service.clone())
             .map_err(std::io::Error::other)?;
+        // 传输适配器在场时登记问答事件的公开投影；适配器缺席不影响问答服务本身。
+        if let Ok(registry) = context.service_snapshot::<PublicEventMappingService>() {
+            super::public_events::register(&context, &registry)?;
+        }
+        // HTTP 服务在场时登记问答域的三个接口；登记失败即阻止本代次激活。
+        if let Ok(http) = context.service_snapshot::<HttpServerService>() {
+            let registrar = http
+                .registrar_for(&context)
+                .map_err(std::io::Error::other)?;
+            crate::http::register(&context, &registrar, context.context().clone())?;
+        }
         // 退役时先关闭这一代次的提问入口，再把仍在等待的提问按取消收口：工具注册
         // 虽然已经注销，但已启动的执行体仍持有工具句柄并在等答复，如果只注销注册，
         // 这些问题会留在挂起表里，等待方也收不到终态。

@@ -49,10 +49,14 @@ impl InstallerEngine {
             .as_ref()
             .map(|p| p.plugins.include_legacy_builtin_extensions)
             .unwrap_or(true);
+        let include_sandbox = profile
+            .as_ref()
+            .map(|p| p.plugins.include_sandbox)
+            .unwrap_or(true);
         if include_legacy {
-            register_default_plugins_with_manifest(&mut plugin_manager, manifest.as_ref());
+            register_default_plugins_with_manifest(&mut plugin_manager, manifest.as_ref(), include_sandbox);
         } else {
-            register_core_plugin(&mut plugin_manager, manifest.as_ref());
+            register_core_plugin(&mut plugin_manager, manifest.as_ref(), include_sandbox);
         }
 
         if let Some(prof) = &profile {

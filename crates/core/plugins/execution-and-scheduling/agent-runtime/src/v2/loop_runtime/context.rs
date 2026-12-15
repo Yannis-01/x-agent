@@ -63,10 +63,8 @@ pub(super) struct LoopControl {
     pub(super) cancellation: core_contracts::CancellationToken,
 }
 
-/// Loop 内部管理数据：事件作用域、结算进度和生成报告所需的来源。
+/// Loop 内部管理数据：结算进度和生成报告所需的来源。
 pub(super) struct LoopInternal {
-    /// 本次 Run 的会话级、公开和当前轮事件作用域。
-    pub(super) events: EventContext,
     /// 取消后结算写入的进度。
     pub(super) settlement: SettlementState,
     /// 本次运行的输入写入会话后得到的消息标识（会话消息的 `uuid`）；输入没有写入时为空。
@@ -80,16 +78,6 @@ pub(super) struct LoopInternal {
     pub(super) handed_off: bool,
     /// 最近一个已结算轮次的助手文字回复；该轮没有文字回复时为空。
     pub(super) last_reply: Option<String>,
-}
-
-/// Loop 持有的事件作用域集合。
-pub(super) struct EventContext {
-    /// 本次 Run 的会话级事件作用域；没有宿主事件上下文时为空。每轮开始时由它派生本轮作用域。
-    pub(super) session_scope: Option<core_runtime_services::event_scopes::EventScopeBinding>,
-    /// 当前轮的事件作用域，由会话作用域派生；本轮的公开事件继承它发布。
-    pub(super) public_scope: Option<core_runtime_services::event_scopes::EventScopeBinding>,
-    /// 当前轮作用域的租约；开启下一轮时被替换，随之关闭上一轮的作用域。
-    pub(super) turn_scope: Option<super::public_events::ScopeLease>,
 }
 
 /// 中止后的结算写入进度。
@@ -122,11 +110,6 @@ impl LoopContext {
             turn: None,
             control: LoopControl { stop, cancellation },
             internal: LoopInternal {
-                events: EventContext {
-                    session_scope: None,
-                    public_scope: None,
-                    turn_scope: None,
-                },
                 settlement: SettlementState {
                     deadline: None,
                     interruption_notice_written: false,
@@ -153,6 +136,11 @@ impl LoopContext {
     /// 本次运行实际使用的输入：扩展覆盖后的输入，没有被覆盖时是原始输入。
     pub fn prompt(&self) -> &Prompt {
         self.prompt_override.as_ref().unwrap_or(&self.input.prompt)
+    }
+
+    /// 设置本次运行实际使用的用户输入；原始 LoopInput.prompt 保持不变。
+    pub(super) fn set_prompt(&mut self, prompt: Prompt) {
+        self.prompt_override = Some(prompt);
     }
 
     /// 标识本次运行，供监听器关联资源和审计信息。
@@ -402,15 +390,6 @@ impl LoopContext {
             },
             ..Default::default()
         });
-        if let Some(session) = &self.internal.events.session_scope {
-            let scope = session.turn(
-                self.turn().summary.turn_id.to_string(),
-                self.input.run_id.to_string(),
-            );
-            self.internal.events.public_scope =
-                Some(scope.agent(self.input.agent_instance_id.to_string()));
-            self.internal.events.turn_scope = Some(super::public_events::ScopeLease(scope));
-        }
     }
 
     /// 归档当前轮的小结。本轮工作区保留到续推裁决记录完毕，由 [Self::release_turn] 释放。
@@ -518,12 +497,14 @@ impl LoopContext {
     /// 检查 token 预算；用量未知或达到上限时登记对应的停止原因。
     ///
     /// 用量未知是模型请求没有报告用量造成的。本轮出错时它不作为停止原因登记，
-    /// 否则会把一次失败的运行报告成预算停止；是否允许重试由 decide_after_ask 判断。
+    /// 否则会把一次失败的运行报告成预算停止；是否允许重试由 settle_turn_by_continuation 判断。
     pub(super) fn check_model_budget(&mut self) {
         let unknown = self.progress.usage.unknown_requests > 0;
         let usage = self.progress.usage.known.clone();
         if unknown {
-            if self.turn_error().is_none() {
+            // 只有"没有明确错误"时用量未知才构成停止原因：中止造成的未知用量属于已知失败，
+            // 是否重试由续推扩展决定，不能在这里把运行提前掐断。
+            if self.turn_error().is_none() && self.progress.errors.is_empty() {
                 self.stop(StopReason::UnknownUsage);
             }
         } else if self

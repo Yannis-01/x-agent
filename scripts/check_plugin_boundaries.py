@@ -1,4 +1,4 @@
-"""Check Cargo workspace dependencies and ownership of Cordis adapters."""
+"""Check Cargo workspace dependencies, Cordis adapter ownership, and bootstrap scope."""
 import json
 from pathlib import Path
 import re
@@ -98,6 +98,32 @@ def rust_code(source, *, keep_environment=False):
     return re.sub(r"\br#([A-Za-z_]\w*)", r"\1", "".join(parts))
 
 
+def rust_string_literals(source):
+    """Yield string literal contents, skipping comments and character literals."""
+    position = 0
+    while match := NON_CODE.search(source, position):
+        token = match.group()
+        if token == "/*":
+            position = skip_comment(source, match.end())
+            continue
+        if match.group("raw"):
+            end = source.find('"' + match.group("hashes"), match.end())
+            if end < 0:
+                return
+            yield source[match.end():end]
+            position = end + 1 + len(match.group("hashes"))
+            continue
+        if token.startswith("//"):
+            position = match.end()
+            continue
+        if token.endswith('"'):
+            end = skip_string(source, match.end())
+            yield source[match.end():end - 1]
+            position = end
+            continue
+        position = match.end()
+
+
 def implements_plugin(source, namespaces, trait_paths=()):
     return scope_implements_plugin(rust_code(source), namespaces, trait_paths=trait_paths)
 
@@ -180,6 +206,22 @@ PLUGIN_ROOT = ("crates", "core", "plugins")
 PUBLIC_CONTRACTS = Path("crates/core/contracts")
 PRIVATE_SERVICES = Path("crates/core/contracts/core-runtime-services")
 BOOTSTRAP = Path("crates/core/bootstrap")
+BOOTSTRAP_SOURCE = BOOTSTRAP / "src"
+BOOTSTRAP_MANIFEST = BOOTSTRAP / "Cargo.toml"
+# Ratchet baselines: lower them when bootstrap code is removed. Raising a
+# baseline requires a design review of the composition-root boundary.
+BOOTSTRAP_API_LITERAL_BASELINE = 55
+BOOTSTRAP_ROUTE_CALL_BASELINE = 14
+BOOTSTRAP_STATE_FIELD_BASELINES = {
+    "ServerState": (BOOTSTRAP_SOURCE / "models.rs", 25),
+    "LocalService": (BOOTSTRAP_SOURCE / "service.rs", 37),
+}
+BOOTSTRAP_PATH_DEPENDENCY_PREFIXES = (
+    Path("crates/core/plugins"),
+    Path("crates/core/contracts"),
+    Path("crates/common"),
+    Path("crates/compatibility"),
+)
 # Use the same GitCode SSH URLs as the workspace so Cargo resolves one
 # source for each repository, including transitive Cordis dependencies.
 CORDIS_REPOSITORY = "ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git"
@@ -1012,6 +1054,145 @@ def model_runtime_problems(member, location, namespaces, sources):
     ]
 
 
+def without_attributes(code):
+    """Remove attribute spans so commas inside them do not split struct fields."""
+    parts, position = [], 0
+    while position < len(code):
+        if code[position] == "#" and re.match(r"#!?\s*\[", code[position:]):
+            end = code.find("[", position)
+            depth = 0
+            while end < len(code):
+                character = code[end]
+                if character == "[":
+                    depth += 1
+                elif character == "]":
+                    depth -= 1
+                    if depth == 0:
+                        end += 1
+                        break
+                end += 1
+            parts.append(" ")
+            position = end
+        else:
+            parts.append(code[position])
+            position += 1
+    return "".join(parts)
+
+
+def split_struct_fields(body):
+    """Split a struct body on top-level commas, ignoring generic and list nesting."""
+    depth, start, previous = 0, 0, ""
+    for index, character in enumerate(body + ","):
+        if character in "<([{":
+            depth += 1
+        elif character == ">":
+            if previous not in {"-", "="}:
+                depth -= 1
+        elif character in ")]}":
+            depth -= 1
+        elif character == "," and depth == 0:
+            yield body[start:index]
+            start = index + 1
+        previous = character
+
+
+def struct_field_count(path, struct_name):
+    """Count named fields in a struct, ignoring comments, attributes and blank lines."""
+    code = rust_code(path.read_text(encoding="utf-8-sig"))
+    match = re.search(rf"\bpub\s+struct\s+{re.escape(struct_name)}\b", code)
+    if not match:
+        return None
+    start = code.find("{", match.end())
+    if start < 0:
+        return None
+    depth, end = 1, start + 1
+    while end < len(code) and depth:
+        depth += (code[end] == "{") - (code[end] == "}")
+        end += 1
+    if depth:
+        return None
+    body = without_attributes(code[start + 1:end - 1])
+    field = re.compile(r"\s*(?:pub(?:\s*\([^)]*\))?\s+)?[A-Za-z_]\w*\s*:")
+    return sum(1 for item in split_struct_fields(body) if field.match(item))
+
+
+def bootstrap_scope_problems(root):
+    """Ratchet the composition root's route surface, state size and dependencies."""
+    root = root.resolve()
+    source_root = root / BOOTSTRAP_SOURCE
+    problems = []
+    api_literals = sum(
+        sum(1 for literal in rust_string_literals(source.read_text(encoding="utf-8-sig"))
+            if literal.startswith("/api/"))
+        for source in sorted(source_root.rglob("*.rs"))
+    )
+    if api_literals > BOOTSTRAP_API_LITERAL_BASELINE:
+        problems.append(
+            f"{BOOTSTRAP}: \"/api/\" string literals increased to {api_literals} "
+            f"(baseline {BOOTSTRAP_API_LITERAL_BASELINE}); HTTP routes belong in their plugins"
+        )
+    route_calls = len(re.findall(
+        r"\.route\s*\(",
+        rust_code((source_root / "lib.rs").read_text(encoding="utf-8-sig")),
+    ))
+    if route_calls > BOOTSTRAP_ROUTE_CALL_BASELINE:
+        problems.append(
+            f"{BOOTSTRAP_SOURCE / 'lib.rs'}: .route( calls increased to {route_calls} "
+            f"(baseline {BOOTSTRAP_ROUTE_CALL_BASELINE}); HTTP routes belong in their plugins"
+        )
+    for struct_name, (relative, baseline) in BOOTSTRAP_STATE_FIELD_BASELINES.items():
+        fields = struct_field_count(root / relative, struct_name)
+        if fields is None:
+            problems.append(f"{relative}: missing pub struct {struct_name}")
+        elif fields > baseline:
+            problems.append(
+                f"{relative}: {struct_name} grew to {fields} fields "
+                f"(baseline {baseline}); business state belongs in its plugin"
+            )
+
+    manifest = tomllib.loads((root / BOOTSTRAP_MANIFEST).read_text(encoding="utf-8-sig"))
+    workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8-sig"))
+    inherited = workspace.get("workspace", {}).get("dependencies", {})
+    for table, production in dependency_tables(manifest):
+        if not production:
+            continue
+        for name, dependency in table.items():
+            base = root / BOOTSTRAP
+            if isinstance(dependency, dict) and dependency.get("workspace"):
+                dependency, base = inherited[name], root
+            if not isinstance(dependency, dict):
+                continue
+            if "path" in dependency:
+                target = (base / dependency["path"]).resolve()
+                if not target.is_relative_to(root):
+                    problems.append(f"{BOOTSTRAP}: production path dependency {name} leaves the workspace")
+                    continue
+                relative = target.relative_to(root)
+                if relative.parts[:1] == ("clients",):
+                    problems.append(
+                        f"{BOOTSTRAP}: production path dependency {name} must not use clients/ "
+                        f"({relative.as_posix()})"
+                    )
+                elif not any(relative.is_relative_to(prefix) for prefix in BOOTSTRAP_PATH_DEPENDENCY_PREFIXES):
+                    allowed = ", ".join(
+                        prefix.as_posix() + "/" for prefix in BOOTSTRAP_PATH_DEPENDENCY_PREFIXES
+                    )
+                    problems.append(
+                        f"{BOOTSTRAP}: production path dependency {name} must stay within {allowed} "
+                        f"(found {relative.as_posix()})"
+                    )
+            elif "git" in dependency:
+                problems.extend(dependency_problems(root, BOOTSTRAP, name, dependency, base))
+
+    sources = sorted(source_root.rglob("*.rs"))
+    total_lines = sum(len(source.read_text(encoding="utf-8-sig").splitlines()) for source in sources)
+    print(
+        f"bootstrap source: {len(sources)} files, {total_lines} lines "
+        "(informational only; migration refactors move code, structural metrics are the contract)"
+    )
+    return problems
+
+
 def check_boundaries(root):
     root = root.resolve()
     workspace_manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8-sig"))
@@ -1142,6 +1323,7 @@ def check_boundaries(root):
                                 f"(including {example}); file tools and public contracts "
                                 "must use FileStore"
                             )
+    problems.extend(bootstrap_scope_problems(root))
     for path, reads in legacy.items():
         for read in reads:
             problems.append(f"{path}: remove stale read {read} from scripts/legacy_plugin_environment.json")

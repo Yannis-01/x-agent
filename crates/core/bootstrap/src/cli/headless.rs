@@ -5,6 +5,7 @@ use codeagent_plugin_cli_headless_commands::{
     HeadlessOutcome, HeadlessRequest,
     runtime::{settle_prompt, submit_prompt},
 };
+use codeagent_plugin_permission_approval::contracts::services::permission_approval::PermissionApprovalService;
 use context_management_contracts::session::service::SessionService;
 use core_runtime_services::LaunchMode;
 use std::{io, time::Duration};
@@ -63,9 +64,7 @@ async fn wait_for_runtime(
     let deadline = Duration::from_secs(60);
     let started = std::time::Instant::now();
     loop {
-        if context
-            .get::<crate::permission_http::ApprovalService>()
-            .is_ok()
+        if context.get::<PermissionApprovalService>().is_ok()
             && context
                 .get::<permission_contracts::SessionPermissionModeSwitchService>()
                 .is_ok()

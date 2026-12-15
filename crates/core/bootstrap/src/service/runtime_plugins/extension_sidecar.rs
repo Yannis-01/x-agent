@@ -23,6 +23,7 @@ pub(crate) async fn mount_extension_sidecar(
     data_dir: &Path,
 ) -> io::Result<()> {
     let requirements = state
+        .host
         .execution_recovery
         .as_ref()
         .map(|journal| &journal.requirements);

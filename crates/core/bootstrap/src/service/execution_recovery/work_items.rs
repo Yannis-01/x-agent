@@ -341,6 +341,7 @@ struct Transfer {
 
 fn journal(state: &ServerState) -> Result<&Journal, StatusCode> {
     state
+        .host
         .execution_recovery
         .as_ref()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)
@@ -463,7 +464,7 @@ impl Journal {
 
 pub(in crate::service) fn routes(state: ServerState) -> Router {
     let (Some(journal), Some(devices), Some(sessions)) = (
-        &state.execution_recovery,
+        &state.host.execution_recovery,
         // The journal can outlive the HTTP router in a retired tool generation.
         // Keeping DeviceCredentials alive there would also retain service.lock.
         state.lifecycle_context().and_then(|root| {
@@ -476,7 +477,7 @@ pub(in crate::service) fn routes(state: ServerState) -> Router {
     ) else {
         return Router::new();
     };
-    let sessions = Arc::downgrade(sessions);
+    let sessions = Arc::downgrade(&sessions);
     let _ = journal
         .work_items
         .guard
@@ -498,22 +499,22 @@ pub(in crate::service) fn routes(state: ServerState) -> Router {
                         .is_ok_and(|path| path.to_str() == Some(workspace))
                 })
         }));
-    Router::new()
-        .route("/api/v2/work-items", post(create))
-        .route("/api/v2/work-items/{id}", get(read))
-        .route("/api/v2/work-items/{id}/takeover", post(transfer))
-        .layer(axum::extract::DefaultBodyLimit::max(8192))
-        .with_state(state)
+    codeagent_plugin_session_controller::shared::work_item_routes(
+        post(create),
+        get(read),
+        post(transfer),
+    )
+    .with_state(state)
 }
 
 // Plugin endpoints are matched inside the HTTP fallback, after the host's
 // admission layer. Decode that single segment just as axum's Path extractor
 // does. Form delimiters are escaped first so they stay part of the opaque ID.
 fn plugin_session_id(path: &str) -> Option<String> {
-    let tail = path
-        .strip_prefix("/api/v2/session/")
-        .or_else(|| path.strip_prefix("/api/v1/session/"))?;
-    let raw = tail.split('/').next().filter(|s| !s.is_empty())?;
+    decode_segment(codeagent_plugin_session_controller::shared::session_segment(path)?)
+}
+
+fn decode_segment(raw: &str) -> Option<String> {
     if !raw.contains('%') {
         return Some(raw.to_owned());
     }
@@ -534,6 +535,7 @@ pub(in crate::service) async fn prepare(
     use axum::extract::FromRequestParts;
     let supplied = parts.headers.contains_key("x-codeagent-activation");
     let Some(journal) = state
+        .host
         .execution_recovery
         .as_ref()
         .filter(|j| j.work_items.enabled.load(Ordering::Acquire))
@@ -545,15 +547,16 @@ pub(in crate::service) async fn prepare(
         };
     };
     let path = parts.uri.path().to_owned();
-    let matched = parts
-        .extensions
-        .get::<axum::extract::MatchedPath>()
-        .map(|p| p.as_str())
-        .unwrap_or_default();
-    let permission = crate::permission_http::REPLY_PATHS.contains(&matched);
-    let question = crate::question_http::REPLY_PATHS.contains(&matched)
-        || crate::question_http::REJECT_PATHS.contains(&matched);
-    let task = matched == crate::task_http::CANCEL_PATH;
+    use crate::service::host_activity::Settlement;
+    let settlement = (parts.method == axum::http::Method::POST)
+        .then(|| Settlement::resolve(&path))
+        .flatten();
+    let permission = matches!(settlement, Some((Settlement::Permission, _)));
+    let target_id = || {
+        settlement
+            .and_then(|(_, raw)| decode_segment(raw))
+            .ok_or_else(|| StatusCode::BAD_REQUEST.into_response())
+    };
     let params = Path::<std::collections::HashMap<String, String>>::from_request_parts(parts, &())
         .await
         .ok()
@@ -561,42 +564,35 @@ pub(in crate::service) async fn prepare(
         .unwrap_or_default();
     let session = if permission {
         use codeagent_plugin_permission_approval::contracts::permission_approval::ManagePermissionApproval;
-        let id = params
-            .get("requestID")
-            .or_else(|| params.get("request_id"))
-            .ok_or_else(|| StatusCode::BAD_REQUEST.into_response())?;
+        let id = target_id()?;
         let approval = state
             .permission_approval()
             .ok_or_else(|| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
         approval
-            .get_permission_ask(id.clone())
+            .get_permission_ask(id)
             .await
             .map_err(|_| StatusCode::NOT_FOUND.into_response())?
             .scope
             .session
-    } else if question {
-        let id = params
-            .get("request_id")
-            .ok_or_else(|| StatusCode::BAD_REQUEST.into_response())?;
+    } else if matches!(settlement, Some((Settlement::Question, _))) {
+        let id = target_id()?;
         let service = state
             .ask_user_question()
             .ok_or_else(|| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
         let pending = service
             .tool()
             .store()
-            .pending(id)
+            .pending(&id)
             .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
         Some(pending.session_id)
-    } else if task {
-        let id = params
-            .get("task_id")
-            .ok_or_else(|| StatusCode::BAD_REQUEST.into_response())?;
+    } else if matches!(settlement, Some((Settlement::Task, _))) {
+        let id = target_id()?;
         let jobs = state
             .task_jobs()
             .ok_or_else(|| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
         let job = jobs
             .registry()
-            .get(&task_jobs_contracts::JobId::new(id.clone()))
+            .get(&task_jobs_contracts::JobId::new(id))
             .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
         Some(job.owner.as_str().to_owned())
     } else {
@@ -636,11 +632,7 @@ pub(in crate::service) async fn prepare(
     journal
         .resolve_binding(&item, &activation, &actor.0)
         .map_err(|e| error(e).into_response())?;
-    if permission
-        || question
-        || task
-        || (path.starts_with("/api/v2/session/") && path.ends_with("/abort"))
-    {
+    if settlement.is_some() {
         if permission
             && !serde_json::from_slice::<Value>(body).is_ok_and(|v| {
                 matches!(
@@ -671,7 +663,13 @@ pub(in crate::service) async fn prepare(
         parts.extensions.insert(lease);
         return Ok(None);
     }
-    if !path.starts_with("/api/v2/session/") || !path.ends_with("/prompt_async") {
+    if parts.method != axum::http::Method::POST
+        || crate::service::host_activity::route_parameter(
+            codeagent_plugin_session_controller::PROMPT_ASYNC_PATH,
+            &path,
+        )
+        .is_none()
+    {
         return Err(StatusCode::FORBIDDEN.into_response());
     }
     let input: Value =

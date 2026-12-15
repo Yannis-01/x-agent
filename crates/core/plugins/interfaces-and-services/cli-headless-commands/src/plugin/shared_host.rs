@@ -66,6 +66,16 @@ impl Rejected {
 /// Authenticated shared ingress for the headless execution adapter.
 pub struct SharedHeadlessPlugin;
 
+impl SharedHeadlessPlugin {
+    /// GET probes readiness and POST submits a prompt at the same endpoint.
+    pub const PATH: &str = "/api/v2/host/headless";
+
+    /// Result route for the validated IDs from an acceptance receipt.
+    pub fn result_path(session_id: &str, submission_id: &str) -> String {
+        format!("{}/{session_id}/{submission_id}", Self::PATH)
+    }
+}
+
 impl Plugin for SharedHeadlessPlugin {
     type Config = ();
     type Input = ();
@@ -93,7 +103,7 @@ impl Plugin for SharedHeadlessPlugin {
         registrar.register(
             &ctx,
             agent_plugin_http::Method::GET,
-            "/api/v2/host/headless",
+            Self::PATH,
             move |principal: Option<Extension<RequestPrincipal>>,
                   Extension(shutdown): Extension<ShutdownSignal>| {
                 let context = context.clone();
@@ -123,7 +133,7 @@ impl Plugin for SharedHeadlessPlugin {
         let context = ctx.context().clone();
         let cancellation = ctx.cancellation();
         let rejected = Arc::new(Mutex::new(Rejected::default()));
-        registrar.register(&ctx, agent_plugin_http::Method::POST, "/api/v2/host/headless",
+        registrar.register(&ctx, agent_plugin_http::Method::POST, Self::PATH,
             move |principal: Option<Extension<RequestPrincipal>>, Extension(shutdown): Extension<ShutdownSignal>, headers: axum::http::HeaderMap, body: Body| {
                 let rejected = rejected.clone();
                 let context = context.clone();
@@ -163,7 +173,7 @@ impl Plugin for SharedHeadlessPlugin {
         let context = ctx.context().clone();
         let cancellation = ctx.cancellation();
         registrar.register(&ctx, agent_plugin_http::Method::GET,
-            "/api/v2/host/headless/{session_id}/{submission_id}",
+            &Self::result_path("{session_id}", "{submission_id}"),
             move |principal: Option<Extension<RequestPrincipal>>, Extension(shutdown): Extension<ShutdownSignal>, axum::extract::Path((session_id, submission_id)): axum::extract::Path<(String, String)>| {
                 let context = context.clone();
                 let cancellation = cancellation.clone();

@@ -905,6 +905,7 @@ impl Compact {
                     None,
                     options.model.clone(),
                     QuerySource("compact".into()),
+                    None,
                 ),
                 options.deadline,
                 &options.cancellation,

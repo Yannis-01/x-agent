@@ -181,10 +181,13 @@ async fn an_invalid_form_is_rejected_before_any_question_is_asked() {
     ]});
     let prepared = mounted.start(duplicated, "turn-1").await.unwrap();
     let result = mounted.service.invoke(prepared).await.unwrap();
-    assert!(matches!(
-        result.outcome(),
-        Err(tool_execution_contracts::ToolRuntimeError::InvalidInput { .. })
-    ));
+    // 工具运行时把非取消的执行失败收敛成带 `is_error` 的完成结果，让 after 出口
+    // 仍能补充上下文；这里核对校验文案确实回到了模型侧。
+    let Ok(ToolOutcome::Completed(failure)) = result.outcome() else {
+        panic!("duplicated questions must complete with an error result");
+    };
+    assert!(failure.is_error);
+    assert!(failure.content.contains("问题文本须跨题唯一"));
     assert!(mounted.questions.tool().store().is_empty());
 }
 

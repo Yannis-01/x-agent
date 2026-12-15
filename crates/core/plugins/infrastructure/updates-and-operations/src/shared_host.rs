@@ -8,6 +8,26 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// 路由由共享宿主声明，请求处理器由持有启动凭据和停机信号的宿主挂载。
+pub mod routes {
+    use agent_plugin_http::Version;
+    use std::io;
+
+    pub const STATUS: &str = "/api/v1/host/status";
+    pub const HANDSHAKE: &str = "/api/v1/host/handshake";
+    pub const STOP: &str = "/api/v1/host/stop";
+
+    /// 从内置 SDK 契约取得 Web 入口，仅常驻宿主挂载此路由。
+    pub fn web_start() -> io::Result<String> {
+        let version = Version::V2;
+        let operation = version
+            .builtin_contracts()
+            .find(|route| route.id == "web.start" && route.method == "POST")
+            .ok_or_else(|| io::Error::other("missing web.start POST contract"))?;
+        Ok(format!("{}{}", version.prefix(), operation.path))
+    }
+}
+
 const CONTROL: &str = "lifecycle.json";
 const LEGACY: &str = "host-control.json";
 const LAUNCH_LOCK: &str = "service-lifecycle.lock";

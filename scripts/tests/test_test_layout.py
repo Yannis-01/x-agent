@@ -24,7 +24,7 @@ class TestLayoutTests(unittest.TestCase):
         self.write("kernel/sample/src/lib.rs", '#[cfg(test)]\n#[path = "../tests/unit/tests.rs"]\nmod tests;\n')
         self.write("kernel/sample/tests/unit/tests.rs", "mod lifecycle;\n")
         self.write("kernel/sample/tests/unit/lifecycle.rs", "#[tokio::test]\nasync fn works() {}\n")
-        self.write("kernel/sample/tests/public_api.rs", "mod cases;\n")
+        self.write("kernel/sample/tests/public_api.rs", '#[path = "public_api/cases.rs"]\nmod cases;\n')
         self.write("kernel/sample/tests/public_api/cases.rs", "#[test]\nfn works() {}\n")
         self.write("kernel/sample/tests/fixtures/program.rs")
         self.write("scripts/tests/test_delivery.py")
@@ -54,6 +54,24 @@ class TestLayoutTests(unittest.TestCase):
         self.assertTrue(any("src/lib.rs" in line for line in problems), problems)
         self.assertTrue(any("src/model_tests.rs" in line for line in problems), problems)
         self.assertTrue(any("tests/unregistered/cases.rs" in line for line in problems), problems)
+
+    def test_reports_nested_suite_files_no_module_declares(self):
+        self.write("kernel/sample/tests/integration.rs", '#[path = "integration/a.rs"]\nmod a;\nmod b;\n')
+        self.write("kernel/sample/tests/integration/a.rs", '#[path = "a/inner.rs"]\n#[cfg(unix)]\nmod inner;\n')
+        self.write("kernel/sample/tests/integration/a/inner.rs", "mod deeper;\n")
+        self.write("kernel/sample/tests/integration/a/deeper.rs")
+        self.write("kernel/sample/tests/integration/a/inner/deeper.rs")
+        # crate 根里的 `mod b;` 找的是 tests/b.rs，不会找到 tests/integration/b.rs。
+        self.write("kernel/sample/tests/integration/b.rs")
+        self.write("kernel/sample/tests/integration/forgotten.rs")
+        self.assertEqual(
+            [
+                "kernel/sample/tests/integration/a/inner/deeper.rs",
+                "kernel/sample/tests/integration/b.rs",
+                "kernel/sample/tests/integration/forgotten.rs",
+            ],
+            [issue.split(": ", 1)[0] for issue in check_layout(self.root)],
+        )
 
     def test_reports_rust_fixtures_and_shared_helpers_outside_tests(self):
         self.write("kernel/sample/src/test_worker.rs.txt")

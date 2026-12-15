@@ -44,6 +44,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
+use context_management_contracts::context::service::context_attachments::ContextAttachmentsService;
 use context_management_contracts::session::service::{SessionMetaService, SessionService};
 use cordis_plugin_sdk::{
     InjectSpec, Plugin, PluginRunContext, ResourceError, Service, ServiceLookupError,
@@ -56,13 +57,16 @@ use crate::goal::continuation::{
     GoalContinuationListener, GoalTurnAccounting, mount_continuation, mount_turn_accounting,
 };
 use crate::goal::evaluation::{GoalEvaluator, ModelGoalEvaluator};
+use crate::goal::attachments::register_goal_context_serializer;
 use crate::goal::events::goal_update_notifier;
 use crate::goal::http;
 use crate::goal::model_text::ModelServiceTextCompletion;
 use crate::goal::service::{GoalService, GoalServiceHandle};
 use crate::goal::visibility::mount_visibility;
+use core_runtime_services::public_events::PublicEventMappingService;
 
 mod factory;
+mod public_events;
 mod tools;
 pub use factory::{Activation, Factory};
 
@@ -89,6 +93,8 @@ pub enum ExecutionPlansPluginError {
     RouteRegistration,
     /// 一个目标工具没能注册到工具运行时上。
     ToolRegistration,
+    /// 公开事件映射没能登记到传输适配器上。
+    PublicEvents,
 }
 
 impl std::fmt::Display for ExecutionPlansPluginError {
@@ -99,6 +105,7 @@ impl std::fmt::Display for ExecutionPlansPluginError {
             Self::CommandRegistration => f.write_str("the /goal command could not be registered"),
             Self::RouteRegistration => f.write_str("the goal HTTP route could not be registered"),
             Self::ToolRegistration => f.write_str("a goal tool could not be registered"),
+            Self::PublicEvents => f.write_str("the public event mappings could not be registered"),
         }
     }
 }
@@ -148,8 +155,11 @@ impl Plugin for ExecutionPlansPlugin {
             .require::<SessionMetaService>()
             .optional::<model_access_contracts::LlmRuntimeService>()
             .optional::<model_selection_contracts::services::ModelSelector>()
+            .optional::<ContextAttachmentsService>()
             .optional::<SlashCommandRegistryService>()
             .optional::<core_runtime_services::http_server::HttpServerService>()
+            // 传输适配器在场时登记 `session.goal.updated` 的公开投影；缺席时目标事件仍照常发布。
+            .optional::<PublicEventMappingService>()
     }
 
     /// 装配：构造业务接口与续推监听器，登记三个监听器，发布业务接口，注册两个工具，然后登记
@@ -168,10 +178,25 @@ impl Plugin for ExecutionPlansPlugin {
         let session = required::<SessionService>(&context)?;
         let meta = required::<SessionMetaService>(&context)?;
 
-        // 2. 业务接口：运行时无条件注入（它是必需依赖），目标更新事件发布到这个代次上。
-        let service = GoalService::new(meta).with_runtime(runtime);
+        // 2. 业务接口：运行时与会话消息服务无条件注入（它们是必需依赖），目标更新事件发布到
+        // 这个代次上。附件服务可选：在位时登记 goal 上下文的序列化器；缺席时只记 WARN。
+        let attachments = optional::<ContextAttachmentsService>(&context);
+        if let Some(service) = &attachments {
+            register_goal_context_serializer(service);
+        } else {
+            tracing::warn!(
+                "the context attachments service is absent; the goal context serializer is skipped"
+            );
+        }
+        let service = GoalService::new(meta)
+            .with_runtime(runtime)
+            .with_session(Arc::clone(&session));
         service.set_notifier(goal_update_notifier(&context));
         let service = Arc::new(service);
+        if let Ok(registry) = context.service_snapshot::<PublicEventMappingService>() {
+            public_events::register(&context, &registry)
+                .map_err(|_| ExecutionPlansPluginError::PublicEvents)?;
+        }
 
         // 3. 续推监听器：配置给了评估器就用它（只在测试里），否则用基于模型调用的默认评估器。
         let evaluator: Arc<dyn GoalEvaluator> = match &config.evaluator {
@@ -190,7 +215,7 @@ impl Plugin for ExecutionPlansPlugin {
         };
         let listener = GoalContinuationListener::new(Arc::clone(&service))
             .with_evaluator(evaluator)
-            .with_session(session);
+            .with_session(Arc::clone(&session));
 
         // 4. 三个事件监听器。登记由插件代次持有，代次退出时自动撤销，装配不保留登记句柄。
         mount_turn_accounting(

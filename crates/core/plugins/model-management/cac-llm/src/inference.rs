@@ -2,6 +2,8 @@
 
 use agent_model_inference_support::{CONTEXT_ATTACHMENT_BLOCK, context_attachment_text};
 use agent_runtime_contracts::TurnAdmissionScope;
+use cac_llm_contracts::request_log::{AttemptEvent, RequestInfo, observe_attempt};
+use cac_llm_contracts::services::RequestLog;
 use cordis_plugin_sdk::ServiceRef;
 use core_contracts::{
     CallContext, CancellationToken, ErrorCategory, KernelMessage, KernelModelRequest, Modality,
@@ -99,6 +101,7 @@ fn kernel_tool(
 
 /// 按宿主提供的调用主体、模型可见范围和截止时间执行推理。
 pub struct ScopedModelRuntime<'a> {
+    request_log: Option<ServiceRef<RequestLog>>,
     source: RouteSource<'a>,
     context: CallContext,
     codecs: CodecRegistry,
@@ -160,6 +163,7 @@ impl<'a> ScopedModelRuntime<'a> {
         session_default: SessionDefault,
     ) -> Self {
         Self {
+            request_log: None,
             source: RouteSource::Catalog(CatalogScope {
                 session_default,
                 catalog,
@@ -171,6 +175,12 @@ impl<'a> ScopedModelRuntime<'a> {
             context,
             codecs,
         }
+    }
+
+    /// Attach the optional host service that owns per-session request recording.
+    pub fn with_request_log(mut self, request_log: Option<ServiceRef<RequestLog>>) -> Self {
+        self.request_log = request_log;
+        self
     }
 
     /// Provide the database-backed defaults port for catalog-based calls.
@@ -190,6 +200,7 @@ impl<'a> ScopedModelRuntime<'a> {
         observe: Option<StreamObserver>,
     ) -> Self {
         Self {
+            request_log: None,
             source: RouteSource::Turn {
                 provider,
                 budget: TurnBudget {
@@ -432,6 +443,7 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
             }
             let model = route.model_ref().clone();
             let context = self.context.clone();
+            let request_log = self.request_log.clone();
             Ok(crate::prepared_call::prepare_dispatch(
                 ModelInfo {
                     model: model.clone(),
@@ -444,6 +456,28 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                 move |call| {
                     let purpose = call.purpose;
                     let call_signal = call.signal.clone();
+                    // Share the pre-codec request with the writer, including large images.
+                    let call = Arc::new(call);
+                    let recording = request_log.as_ref().and_then(|log| {
+                        let session = context.session_id.as_ref()?;
+                        let agent = core_runtime_services::llm::model_call_subagent();
+                        let request = uuid::Uuid::new_v4().to_string();
+                        log.call(|log, _| {
+                            log.for_call(RequestInfo {
+                                session,
+                                request: &request,
+                                source: call.metadata.query_source.as_deref().unwrap_or_else(
+                                    || crate::call_log::query_source(&context, purpose),
+                                ),
+                                agent: agent.as_deref().or(call.metadata.agent_id.as_deref()),
+                                model: &model.model_id,
+                                call: &call,
+                                controls: &controls,
+                            })
+                        })
+                        .ok()
+                        .flatten()
+                    });
                     let source = stream_route(
                         route,
                         model.clone(),
@@ -453,6 +487,10 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                         call,
                         budget,
                     );
+                    let source = match recording {
+                        Some(wrap) => wrap(source),
+                        None => source,
+                    };
                     crate::call_log::observe_stream(source, model, context, purpose, call_signal)
                 },
             ))
@@ -538,7 +576,7 @@ fn stream_route(
     mut context: CallContext,
     signal: Option<CancellationToken>,
     controls: CallControls,
-    call: AdapterCall,
+    call: Arc<AdapterCall>,
     turn: Option<TurnBudget>,
 ) -> ChunkStream {
     Box::pin(async_stream::stream! {
@@ -616,7 +654,7 @@ fn stream_route(
             let input_signal = call.signal.clone();
             let generation = route.publication_revision();
             let source = match route.dispatch_structured(
-                call.clone(),
+                call.as_ref().clone(),
                 context.clone(),
                 output_limit.map_or(u64::MAX, u64::from),
             ) {
@@ -628,6 +666,7 @@ fn stream_route(
                 }
             };
             if let Some(mut source) = source {
+                observe_attempt(AttemptEvent::Start);
                 let deadline = tokio::time::sleep_until(tokio::time::Instant::from_std(context.deadline));
                 tokio::pin!(deadline);
                 loop {
@@ -671,7 +710,7 @@ fn stream_route(
             remaining_cost_micros: turn.map_or(0, |budget| budget.cost_micros),
         };
         let generation = route.publication_revision();
-        let source = dispatch_bound(route, request, context, signal, Some(call.signal), turn.is_none());
+        let source = dispatch_bound(route, request, context, signal, Some(call.signal.clone()), turn.is_none());
         let mut source = match turn.and_then(|budget| budget.observe) {
             Some(observe) => observe(source),
             None => source,
@@ -741,6 +780,7 @@ fn dispatch_bound(
                 return;
             }
         };
+        observe_attempt(AttemptEvent::Start);
         let deadline = tokio::time::sleep_until(tokio::time::Instant::from_std(context.deadline));
         tokio::pin!(deadline);
         loop {

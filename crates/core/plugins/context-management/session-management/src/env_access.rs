@@ -6,6 +6,7 @@ environment_management_contracts::declare!(
     Field::new("CODEAGENT3_AUTOCOMPACT_PCT_OVERRIDE"),
     Field::new("CODEAGENT3_AUTO_COMPACT_WINDOW"),
     Field::new("CODEAGENT3_BLOCKING_LIMIT_OVERRIDE"),
+    Field::new("CODEAGENT3_COMPRESS_RANGE"),
     Field::new("CODEAGENT3_DISABLE_ATTACHMENTS"),
     Field::new("CODEAGENT3_DISABLE_FILE_CHECKPOINTING"),
     Field::new("CODEAGENT3_DISABLE_PRECOMPACT_SKIP"),
@@ -25,5 +26,8 @@ environment_management_contracts::declare!(
     Field::new("CODEAGENT_FORCE_REACTIVE_ONLY"),
     Field::new("DISABLE_AUTO_COMPACT"),
     Field::new("DISABLE_COMPACT"),
+    Field::new("DISABLE_COMPRESS_RANGE"),
     Field::new("DISABLE_PREPARED_COMPACTION"),
+    Field::new("HISTORY_PRUNE_HARD_TRIGGER_PCT"),
+    Field::new("HISTORY_PRUNE_SOFT_TRIGGER_PCT"),
 );

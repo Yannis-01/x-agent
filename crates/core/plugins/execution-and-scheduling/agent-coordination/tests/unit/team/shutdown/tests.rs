@@ -9,12 +9,60 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::*;
-use crate::ports::DisabledTaskRuntime;
 use crate::team::members::{MemberLedger, MemberRound, SettleFuture};
+use agent_coordination_contracts::ports::{
+    CancelHook, CancelOrigin, TaskError, TaskHandle, TaskId, TaskProgress, TaskRegistration,
+    TaskRegistrationReceipt, TaskRuntimePort, TaskStatus, TaskTerminalResult,
+};
 
-/// 这些用例不碰任务登记簿：台账的取消分支用恒不可用的桩，不会请求 `stop`。
+/// 恒不可用的任务运行时端口：这些用例不碰任务登记簿，台账的取消分支也不会请求 `stop`。
+///
+/// 注册表服务变成必需依赖后，生产侧不再有这种形态；单测只需要一个"永远拒绝"的对象，因此
+/// 就地定义在测试文件里，不给 `src/` 留测试专用类型。
+struct NoTasks;
+
+impl TaskRuntimePort for NoTasks {
+    /// 恒为 `false`：本桩只表达"没有登记簿"。
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    /// 没有登记簿可写，登记一律拒绝。
+    fn register(
+        &self,
+        _registration: TaskRegistration,
+        _cancel: Option<CancelHook>,
+    ) -> Result<TaskRegistrationReceipt, TaskError> {
+        Err(TaskError::Unavailable)
+    }
+
+    /// 没有登记簿可写，进度一律拒绝。
+    fn progress(
+        &self,
+        _handle: &TaskHandle,
+        _progress: TaskProgress,
+    ) -> Result<TaskStatus, TaskError> {
+        Err(TaskError::Unavailable)
+    }
+
+    /// 没有登记簿可写，结算一律拒绝。
+    fn finish(
+        &self,
+        _handle: &TaskHandle,
+        _result: TaskTerminalResult,
+    ) -> Result<TaskStatus, TaskError> {
+        Err(TaskError::Unavailable)
+    }
+
+    /// 没有登记簿可写，终止一律拒绝。
+    fn stop(&self, _task_id: &TaskId, _origin: CancelOrigin) -> Result<TaskStatus, TaskError> {
+        Err(TaskError::Unavailable)
+    }
+}
+
+/// 这些用例不碰任务登记簿：台账的取消分支用恒不可用的端口，不会请求 `stop`。
 fn ledger(signal: CancellationToken) -> MemberLedger {
-    MemberLedger::new(signal, Arc::new(DisabledTaskRuntime::new()))
+    MemberLedger::new(signal, Arc::new(NoTasks))
 }
 
 /// 轮次等待的上限：只用来在实现不取消轮次时报错，而不是挂住。

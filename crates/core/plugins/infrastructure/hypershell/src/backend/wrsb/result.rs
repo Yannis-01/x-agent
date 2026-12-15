@@ -31,6 +31,9 @@ pub struct SplitOutput {
 
 /// The sandbox's exit codes that mean the command never started.
 pub const EXIT_REJECTED: i32 = 126;
+/// The mode the request named needs the administrator-installed service,
+/// which is not set up; nothing ran.
+pub const EXIT_MODE_UNAVAILABLE: i32 = 130;
 /// The command was not found; nothing ran.
 pub const EXIT_NOT_FOUND: i32 = 127;
 /// The command used up its time limit.

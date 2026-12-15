@@ -15,6 +15,7 @@ fn absolute(relative: &str) -> PathBuf {
 fn request(restrictions: Restrictions) -> SandboxRunRequest {
     SandboxRunRequest {
         argv: vec![absolute("echo").into_os_string(), "hi".into()],
+        tool: CommandTool::PowerShell,
         cwd: std::env::current_dir().unwrap(),
         env: Default::default(),
         stdin: None,

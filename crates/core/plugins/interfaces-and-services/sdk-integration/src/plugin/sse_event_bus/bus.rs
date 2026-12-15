@@ -120,6 +120,7 @@ impl EventBus {
         key: String,
         issued_at: i64,
         input: EventAppendInput,
+        on_append: &dyn Fn(),
     ) -> Result<EventAppendReceipt, EventAppendError> {
         let _activity = self.activity.admit().ok_or(EventAppendError::Retired)?;
         let ordering = self
@@ -143,6 +144,10 @@ impl EventBus {
             })?;
         if receipt.event.sequence <= previous {
             return Ok(receipt);
+        }
+        // 只对新写入的事件更新预览，避免并发重投重复拼接增量。预览失败不影响日志与广播。
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(on_append)).is_err() {
+            tracing::warn!(target: "codeagent_sse_event_bus", "progress_observer_panicked");
         }
         if let Some(sender) = self
             .broadcast
@@ -185,16 +190,18 @@ impl SseEventBusBackend for EventBus {
             format!("{}:{sequence}", self.publication_identity.current()),
             time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
             input,
+            &|| {},
         )
     }
-    fn append_publication(
+    fn append_with_observer(
         &self,
         workspace: Option<String>,
         key: String,
         issued_at: i64,
         input: EventAppendInput,
+        on_append: &dyn Fn(),
     ) -> Result<EventAppendReceipt, EventAppendError> {
-        self.append_publication_inner(workspace, key, issued_at, input)
+        self.append_publication_inner(workspace, key, issued_at, input, on_append)
     }
     fn is_retired(&self) -> bool {
         self.retired.load(Ordering::Acquire)

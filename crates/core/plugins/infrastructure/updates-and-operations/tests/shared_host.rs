@@ -1,5 +1,10 @@
-use codeagent_plugin_updates_and_operations::shared_host::{HostOperation, status};
+use codeagent_plugin_updates_and_operations::shared_host::{HostOperation, routes, status};
 use std::{fs, io, time::Duration};
+
+#[test]
+fn web_start_contract_matches_the_terminal_entry_point() {
+    assert_eq!(routes::web_start().unwrap(), "/api/v2/web/start");
+}
 
 /// SDV: Inspection must preserve an absent state root.
 #[test]

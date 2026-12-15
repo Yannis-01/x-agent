@@ -89,7 +89,7 @@ impl<G: KernelTextGateway> DispatchRuntime for CatalogDispatch<'_, G> {
         let observer = provider
             .text_provider_identity()
             .map(|identity| TextObservation::new(store.clone(), identity));
-        let runtime = BoundTurnRuntime(&provider);
+        let runtime = BoundTurnRuntime::new(&provider, state);
         self.dispatch(&provider, observer.as_ref(), Some(&runtime))
             .runner(state)?
             .execute(state, turn, context, approval, shutdown)

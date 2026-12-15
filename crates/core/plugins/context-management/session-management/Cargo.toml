@@ -25,6 +25,9 @@
 "default-features" = false
 "features" = ["clock", "std"]
 
+[ "dependencies"."cac-llm-contracts" ]
+"workspace" = true
+
 [ "dependencies"."core-contracts" ]
 "workspace" = true
 
@@ -220,3 +223,12 @@
 
 [ "dev-dependencies"."codeagent-plugin-storage" ]
 "path" = "../../infrastructure/storage"
+
+[ "dev-dependencies"."codeagent-plugin-tool-runtime" ]
+"path" = "../../tools-and-extensions/tool-runtime"
+
+[ "dev-dependencies"."codeagent-plugin-observability-service" ]
+"path" = "../../observability/observability-service"
+
+[ "dev-dependencies"."observability-service-contracts" ]
+"workspace" = true

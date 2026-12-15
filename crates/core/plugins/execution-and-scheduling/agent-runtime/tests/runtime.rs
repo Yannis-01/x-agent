@@ -10,6 +10,10 @@ use codeagent_plugin_agent_runtime::{
 use codeagent_plugin_task_jobs::plugin::jobs::{TaskNotification, TaskNotificationProperties};
 use context_management_contracts::context::context_attachments::attachment_subtype;
 use context_management_contracts::session::MessageExt;
+use context_management_contracts::session::service::session::events::SessionClosedEvent;
+use context_management_contracts::session::session::events::{
+    SessionCloseReason, SessionClosedPayload,
+};
 use cordis_plugin_sdk::{Listener, Runtime};
 use core_contracts::SessionId;
 use futures_util::{StreamExt, stream};
@@ -105,6 +109,42 @@ async fn queued_run_without_llm_service_finishes_without_submission() {
     assert_eq!(report.usage.model_requests, 0);
     assert!(report.reply.is_none());
     assert!(report.errors.is_empty());
+    runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+#[tokio::test]
+async fn session_closed_disposes_the_runtime_instance_for_that_session() {
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    support::loop_services::publish_session_backed_context(&host).await;
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeService>().unwrap();
+    let receipt = runtime
+        .api
+        .run_agent(request("closed-session", "hello"))
+        .await
+        .unwrap();
+    let report = runtime
+        .api
+        .wait_submission(&"closed-session".into(), &receipt.submission_id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        report.outcome,
+        SubmissionOutcome::Executed(run) if run.outcome == LoopOutcome::Completed
+    ));
+    context
+        .emit::<SessionClosedEvent>(SessionClosedPayload {
+            session_id: SessionId::new("closed-session"),
+            cwd: None,
+            reason: SessionCloseReason::UserRequest,
+        })
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(matches!(
+        runtime.api.status(&"closed-session".into()),
+        Err(AgentError::NotFound)
+    ));
     runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 

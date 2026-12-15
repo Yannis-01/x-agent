@@ -26,6 +26,23 @@ pub enum RequestPrincipal {
     Device { owner_id: String },
 }
 
+/// 宿主访问中间件确认的设备身份。
+///
+/// 仅当设备令牌具备写作用域时与 [`RequestPrincipal::Device`] 一起写入；审批接口据此
+/// 记录实际操作设备并校验归属。审批专用的操作员令牌不携带该标记，按可信操作者处理。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeviceIdentity {
+    pub owner_id: String,
+    pub device_id: String,
+}
+
+/// 宿主访问中间件已确认该请求来自本机常驻客户端的原生连接。
+///
+/// 该标记与 [`RequestPrincipal`] 一起由宿主写入；插件只读取鉴别结果，
+/// 不重复校验令牌或浏览器来源。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NativeResidentClient;
+
 /// HTTP endpoint published by the built-in plugin for its active generation.
 pub struct HttpServerService(pub Arc<dyn HttpServer>);
 
@@ -34,6 +51,15 @@ impl cordis_rs::Service for HttpServerService {
 }
 
 impl HttpServerService {
+    /// Declares routes that answer 503 while their plugin has no active
+    /// registration. The host calls this before assembling its router.
+    pub fn declare_routes(
+        &self,
+        routes: &'static [agent_plugin_http::DeclaredRoute],
+    ) -> io::Result<()> {
+        self.0.declare_routes(routes)
+    }
+
     /// Register routes against this service generation, visible once the consumer is active.
     pub fn registrar_for(
         &self,
@@ -66,6 +92,14 @@ pub trait HttpServer: Send + Sync + 'static {
         agent_plugin_http::HttpRegistrar,
         agent_plugin_http::HttpMount,
     )>;
+    /// Set the routes that answer 503 when their plugin is not mounted.
+    fn declare_routes(
+        &self,
+        routes: &'static [agent_plugin_http::DeclaredRoute],
+    ) -> io::Result<()> {
+        let _ = routes;
+        Ok(())
+    }
     /// Install dynamic route dispatch before the host applies its access middleware.
     fn with_plugin_routes(self: Arc<Self>, router: Router) -> Router;
     /// Finalize the host's authoritative routes and check staged plugin contracts.

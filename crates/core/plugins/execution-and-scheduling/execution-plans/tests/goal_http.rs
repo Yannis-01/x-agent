@@ -837,6 +837,16 @@ fn every_goal_error_maps_to_an_allowed_status_and_category() {
             StatusCode::CONFLICT,
             "session.conflict",
         ),
+        (
+            GoalError::Submit(SubmitError::ContextUnavailable),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "session.service_unavailable",
+        ),
+        (
+            GoalError::Submit(SubmitError::ContextWrite),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "session.server_error",
+        ),
     ];
     for (error, status, reason) in cases {
         let mapped = api_error(&error);

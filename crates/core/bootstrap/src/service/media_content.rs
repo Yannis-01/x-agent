@@ -15,8 +15,6 @@ use core_contracts::SessionId;
 use std::{fs::File, io, path::Path as FsPath};
 use tokio::io::AsyncReadExt;
 
-pub(super) const ROUTE: &str = "/api/v2/session/{session_id}/media/{media_type}/{media_id}/content";
-
 pub(super) async fn download(
     State(state): State<ServerState>,
     Extension(access): Extension<LocalAccess>,
@@ -30,8 +28,8 @@ pub(super) async fn download(
     if parsed.session_id != session || parsed.path.0 != uri {
         return Err(missing);
     }
-    let media = state.session_media.as_ref().ok_or(missing)?;
-    let sessions = state.session_service().cloned().ok_or(missing)?;
+    let media = state.session_media().ok_or(missing)?;
+    let sessions = state.session_service().ok_or(missing)?;
     let directory = {
         let sid = sid.clone();
         let headers = headers.clone();

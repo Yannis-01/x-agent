@@ -15,6 +15,28 @@ use std::{
 };
 use tokio::time::Instant;
 
+type RotateCredential = dyn Fn(&str) -> std::io::Result<()> + Send + Sync;
+
+/// The identity and its rotation callback are installed together before serving.
+#[derive(Clone)]
+pub(crate) struct ResidentDevice {
+    pub(crate) device_id: Arc<str>,
+    pub(super) logout: Arc<RotateCredential>,
+}
+
+/// One boot owns its progress cache and recovery journal across plugin reloads.
+/// Clones share activity counters and handles, never a cached plugin generation.
+#[derive(Clone, Default)]
+pub(crate) struct HostLifecycle {
+    pub(super) boot_id: String,
+    pub(super) live_progress: super::live_progress::LiveProgress,
+    pub(super) execution_recovery: Option<super::execution_recovery::Journal>,
+    pub(super) job_activity: codeagent_plugin_task_jobs::plugin::jobs::JobActivity,
+    pub(super) handoff: Option<PathBuf>,
+    pub(crate) host_config: Option<PathBuf>,
+    pub(crate) resident: Option<ResidentDevice>,
+}
+
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 struct Policy {
@@ -111,17 +133,60 @@ pub(super) enum AdmissionKind {
     Settlement,
 }
 
+/// Plugin routes run inside the HTTP fallback, after host admission. Both
+/// draining and work-item checks must identify the same registered operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Settlement {
+    Permission,
+    Question,
+    Task,
+    Abort,
+}
+
+pub(in crate::service) fn route_parameter<'a>(template: &str, path: &'a str) -> Option<&'a str> {
+    let (prefix, rest) = template.split_once('{')?;
+    let (_, suffix) = rest.split_once('}')?;
+    let id = path.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    (!id.is_empty() && !id.contains('/')).then_some(id)
+}
+
+impl Settlement {
+    pub(crate) fn resolve(path: &str) -> Option<(Self, &str)> {
+        if let Some(id) = route_parameter(codeagent_plugin_session_controller::ABORT_PATH, path) {
+            return Some((Self::Abort, id));
+        }
+        let groups = [
+            (
+                Self::Permission,
+                codeagent_plugin_permission_approval::HTTP_ROUTES,
+            ),
+            (Self::Question, codeagent_plugin_tool_ask_user::HTTP_ROUTES),
+            (Self::Task, codeagent_plugin_task_jobs::HTTP_ROUTES),
+        ];
+        for (kind, routes) in groups {
+            for route in routes {
+                if route.method != axum::http::Method::POST {
+                    continue;
+                }
+                let action = route.path.rsplit('/').next()?;
+                if matches!(
+                    (kind, action),
+                    (Self::Permission, "reply")
+                        | (Self::Question, "reply" | "reject")
+                        | (Self::Task, "cancel")
+                ) && let Some(id) = route_parameter(route.path, path)
+                {
+                    return Some((kind, id));
+                }
+            }
+        }
+        None
+    }
+}
+
 impl AdmissionKind {
-    pub(super) fn mutation(method: &axum::http::Method, route: Option<&str>) -> Self {
-        if method == axum::http::Method::POST
-            && route.is_some_and(|matched| {
-                crate::permission_http::REPLY_PATHS.contains(&matched)
-                    || crate::question_http::REPLY_PATHS.contains(&matched)
-                    || crate::question_http::REJECT_PATHS.contains(&matched)
-                    || matched == crate::task_http::CANCEL_PATH
-                    || matched == "/api/v2/session/{sessionID}/abort"
-            })
-        {
+    pub(super) fn mutation(method: &axum::http::Method, path: &str) -> Self {
+        if method == axum::http::Method::POST && Settlement::resolve(path).is_some() {
             Self::Settlement
         } else {
             Self::NewWrite
@@ -330,8 +395,8 @@ impl Monitor {
             pending_writes: self.background.in_flight() + self.access.pending_writes(),
             ..Default::default()
         };
-        if self.state.task_jobs.is_some() {
-            counts.live_jobs = self.state.job_activity.live_count()?;
+        if self.state.task_jobs().is_some() {
+            counts.live_jobs = self.state.host.job_activity.live_count()?;
         }
         if let Some(runtime) = self.state.agent_runtime() {
             for agent in runtime.api.list().ok()? {
@@ -371,10 +436,10 @@ impl Monitor {
     }
 
     async fn release_dialogs(&self, dialogs: Vec<(String, String)>) {
-        use crate::permission_http::ApprovalService;
         use codeagent_plugin_permission_approval::contracts::permission_approval::{
             CancelAsk, ManagePermissionApproval,
         };
+        use codeagent_plugin_permission_approval::contracts::services::permission_approval::PermissionApprovalService as ApprovalService;
         async fn release(service: &ApprovalService, dialogs: Vec<(String, String)>) {
             for (session, request_id) in dialogs {
                 let Ok(view) = service.get_permission_ask(request_id.clone()).await else {
@@ -391,22 +456,20 @@ impl Monitor {
                     .await;
             }
         }
-        if let Some(context) = self.state.permission_context() {
+        if let Some(context) = self.state.lifecycle_context() {
             if let Ok(lease) = context.get::<ApprovalService>() {
                 let _ = lease
                     .call_async(move |service, _| async move { release(&service, dialogs).await })
                     .await;
             }
-        } else if let Some(approval) = self.state.permission_approval() {
-            release(approval, dialogs).await;
         }
     }
 
     pub(super) async fn wait(self) {
         let gate = &self.access.gate;
         let mut idle = None;
-        let handoff = self.state.handoff.as_deref();
-        let journal = self.state.execution_recovery.as_ref();
+        let handoff = self.state.host.handoff.as_deref();
+        let journal = self.state.host.execution_recovery.as_ref();
         let mut deadline = None;
         let mut previous_ticket = None;
         loop {

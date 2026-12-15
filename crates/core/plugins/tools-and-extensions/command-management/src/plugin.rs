@@ -2,6 +2,7 @@
 
 use crate::{CommandCatalog, CommandConfig};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
+use core_runtime_services::http_server::HttpServerService;
 use skill_command_contracts::ExtensionError;
 use skill_command_contracts::lookup_hook_service;
 use std::{convert::Infallible, sync::Arc, time::Duration};
@@ -27,8 +28,10 @@ impl Plugin for CommandPlugin {
     }
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
-        // 可选：注册表挂载时贡献 `/<commandname>`。
-        InjectSpec::none().optional::<skill_command_contracts::SlashCommandRegistryService>()
+        // 可选：注册表挂载时贡献 `/<commandname>`；HTTP 服务挂载时登记命令接口。
+        InjectSpec::none()
+            .optional::<HttpServerService>()
+            .optional::<skill_command_contracts::SlashCommandRegistryService>()
     }
 
     async fn apply(
@@ -48,6 +51,15 @@ impl Plugin for CommandPlugin {
         context
             .provide(catalog.clone())
             .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+        // 命令的 HTTP 边界随本代次登记：目录与路由由同一个插件拥有，
+        // 登记失败即激活失败。
+        if let Ok(http) = context.service_snapshot::<HttpServerService>() {
+            let registrar = http
+                .registrar_for(&context)
+                .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+            crate::http::register(&context, &registrar, catalog.clone())
+                .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+        }
         // 先为“退役目录”的任务留一份服务句柄：下面的同步任务会取得 `catalog`
         // 的所有权，之后就不能再从这里复制了。
         let retiring = catalog.clone();

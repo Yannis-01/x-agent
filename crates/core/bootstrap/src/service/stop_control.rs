@@ -7,6 +7,8 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use codeagent_plugin_updates_and_operations::shared_host::routes as host_routes;
+pub(super) use host_routes::STOP as HOST_STOP;
 use serde::Deserialize;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -40,9 +42,9 @@ pub(super) struct StopRequest {
 /// keeps both the monitor and its service handles independent of route count.
 pub(super) fn routes(control: StopControl, sdk_ready: bool) -> axum::Router {
     let mut routes = axum::Router::new()
-        .route("/api/v1/host/status", axum::routing::get(host_status))
+        .route(host_routes::STATUS, axum::routing::get(host_status))
         .route(
-            "/api/v1/host/handshake",
+            host_routes::HANDSHAKE,
             axum::routing::post(handshake).layer(axum::extract::DefaultBodyLimit::max(8192)),
         )
         .route(
@@ -121,7 +123,6 @@ pub(super) fn launcher_required() -> Response {
         .into_response()
 }
 
-pub(super) const HOST_STOP: &str = "/api/v1/host/stop";
 const CAPABILITIES: &[&str] = &[
     "host.status.v1",
     "headless.shared.v2",

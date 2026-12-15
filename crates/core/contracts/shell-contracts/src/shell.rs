@@ -27,10 +27,9 @@ pub enum ShellExecution {
     /// No sandbox took the call; the local host started the process.
     #[default]
     Local,
-    /// A sandbox answered the spawn event with a process of its own.
+    /// A sandbox ran the command and answered the spawn event with its
+    /// final result.
     Confined,
-    /// A sandbox failed and allowed the local host to start the process.
-    Fallback,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -121,10 +120,6 @@ pub enum ShellError {
     Execution { detail: String },
     #[error("this shell provider cannot start a detached process")]
     Unsupported,
-    /// The sandbox that took this call failed and did not allow a local
-    /// fallback. `detail` is the sandbox's own failure description.
-    #[error("shell execution was rejected by the sandbox: {detail}")]
-    SandboxRejected { detail: String },
 }
 
 /// What a process needs in order to start, exactly as the Shell layer would
@@ -163,44 +158,37 @@ pub struct ShellSpawnRequest {
 pub enum ShellSpawnOutput {
     /// Retain the tail in memory, bounded by `max_bytes`.
     Capture { max_bytes: usize },
-    /// Append merged output to this file. With a local process the bytes go
-    /// straight into it; a sandbox that returns a handle must make the bytes
-    /// land in this same file, because the job registry and `TaskOutput`
-    /// read the file, not the handle.
+    /// Append merged output to this file. The bytes have to land in this
+    /// file whichever host runs the command, because the job registry and
+    /// `TaskOutput` read the file and nothing else.
     File { path: PathBuf },
 }
 
-/// One started sandbox process. It has the same wait and termination duties
-/// as a locally started one.
-pub trait SandboxProcess: Send + Sync + 'static {
-    /// Resolves when the process exits, with the same classification a local
-    /// run reports. Idempotent: every caller observes the same settled outcome.
-    fn wait(&self) -> ShellFuture<'_>;
-    /// Requests termination of the whole process tree and waits for the exit
-    /// receipt. Idempotent; a process that already finished is a no-op.
-    fn terminate(&self) -> ShellTerminateFuture<'_>;
-}
-
-/// The value a sandbox returns in place of a locally started process.
+/// The decision of the spawn waterfall: where the command runs, or how it
+/// already ended.
 ///
-/// A sandbox answers with a process only when it really started one. A call
-/// that did not start, for any reason including a sandbox-side timeout or
-/// cancellation, is a [`ShellSandboxReturn::Failure`].
-#[derive(Clone)]
+/// The terminal of the waterfall returns [`ShellSandboxReturn::Local`], so a
+/// call nobody takes and a call every listener passes on are the same answer,
+/// exactly like the default of the tool-permission event.
+#[derive(Clone, Debug)]
 pub enum ShellSandboxReturn {
-    /// The sandbox started the process itself.
-    Handle(Arc<dyn SandboxProcess>),
-    /// The sandbox failed to run the call. `fallback` is the sandbox's own
-    /// decision: when `true` the Shell layer starts the identical process
-    /// locally; when `false` the call fails and nothing else runs.
-    Failure { fallback: bool, detail: String },
+    /// The caller starts the process on the local host. The terminal of the
+    /// waterfall answers this, and so does a sandbox that decided the call
+    /// must not be confined.
+    Local,
+    /// The call is settled and this is its final result: either the command
+    /// ran in the sandbox, or the sandbox refused to run it and reports that
+    /// as the result. Nothing else runs.
+    Finished(ShellOutcome),
 }
 
 /// Offers every shell process start, foreground or background, to sandboxes.
 ///
-/// The terminal of the waterfall is the local start. A listener either lets the
-/// call reach it (`next.run(args)`) or returns one of the other values in
-/// [`ShellSandboxReturn`]. The Shell layer reads no sandbox configuration.
+/// A listener either settles the call with its final result or lets it
+/// proceed: passing it on (`next.run(args)`) reaches the terminal, which
+/// starts the process locally and answers [`ShellSandboxReturn::Local`].
+/// Whether a call runs locally, in a sandbox, or not at all is decided
+/// entirely by the listeners. The Shell layer reads no sandbox configuration.
 #[derive(Clone, Copy, Debug)]
 pub struct ShellSpawnEvent;
 

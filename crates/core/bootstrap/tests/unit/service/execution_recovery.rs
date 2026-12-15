@@ -768,7 +768,7 @@ async fn retired_dispatch_journal_cannot_keep_the_owner_lock_or_admit_effects() 
     let service = crate::LocalService::open(dir.path(), "127.0.0.1:0".parse().unwrap(), "launcher")
         .await
         .unwrap();
-    let journal = service.state.execution_recovery.clone().unwrap();
+    let journal = service.state.host.execution_recovery.clone().unwrap();
     assert!(crate::service::lock_data_dir(dir.path()).is_err());
     service.serve_until(async {}).await.unwrap();
     assert_eq!(journal.transaction(|_| Ok(())), Err(Error::StaleAttempt));

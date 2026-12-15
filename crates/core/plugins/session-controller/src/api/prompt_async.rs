@@ -1,4 +1,7 @@
 //! `POST /api/v2/session/{session_id}/prompt_async`：受理一条输入并返回受理回执。
+//!
+//! 请求里的 `permission_mode` 不经实例配置表达：有值时在受理前经共享契约交给权限插件，
+//! 切换这个会话的权限模式，本次输入的工具调用就按新模式裁决。
 
 use super::{
     ApiResult, Generation, MAX_PROMPT_BYTES, agent_error, error_response, problem, read_json,
@@ -22,9 +25,12 @@ use core_contracts::SessionId;
 use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::ErrorResponse;
 use core_wire::requests::prompt::{
-    PromptAsyncRequest, PromptAsyncRequestPartsItem, SessionPromptAsyncQuery,
+    PermissionModeInput, PromptAsyncRequest, PromptAsyncRequestPartsItem, SessionPromptAsyncQuery,
 };
 use core_wire::responses::prompt::{AcceptedPromptResponse, AcceptedPromptResponseStatus};
+use permission_contracts::{
+    SessionModeSwitch, SessionPermissionModeSwitchService, SwitchSessionPermissionMode,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use subagent_management_contracts::AgentCatalogError;
@@ -242,6 +248,7 @@ async fn submit_prompt(
         model,
         system,
         append_system_prompt,
+        permission_mode,
         ..
     } = prompt_request;
     let prompt = prompt_from_parts(parts).map_err(|error| {
@@ -259,6 +266,8 @@ async fn submit_prompt(
     options.tool_policy = tool_policy(tools, allowed_tools);
     // 有 `agent` 时实例配置由定义补全：系统提示、工具约束与模型都从这里带进 Runtime。
     apply_definition(generation, session_id, &mut options)?;
+    // 权限模式与系统提示词都在受理前写入：本次输入的第一个 Turn 就按新配置执行。
+    apply_permission_mode(generation, session_id, permission_mode).await?;
     // 系统提示词先落到会话上下文，再受理输入：本次输入的第一个 Turn 就已经按新提示词组装。
     let mut request = RunAgentRequest::new(SessionId::from(session_id.to_owned()), prompt, options);
     if system.is_some() || append_system_prompt.is_some() {
@@ -289,6 +298,64 @@ async fn submit_prompt(
         prompt_request.message_id.as_deref(),
         receipt,
     ))
+}
+
+/// 把输入里的权限模式交给权限插件切换；没传时不触碰权限服务。
+///
+/// 切换必须发生在 Runtime 受理之前：受理后第一个 Turn 可能立刻发起工具调用，再切换就晚了。
+/// 权限插件没有挂载属于宿主能力缺席，按 `unavailable` 拒绝；插件拒绝目标模式属于请求问题，
+/// 按 `validation` 拒绝。两种情况都不把输入交给 Runtime。
+async fn apply_permission_mode(
+    generation: &Generation,
+    session_id: &str,
+    mode: Option<PermissionModeInput>,
+) -> ApiResult<()> {
+    let Some(mode) = mode else {
+        return Ok(());
+    };
+    // 权限插件可能晚于本插件挂载：每次请求从根上下文解析，拿到的是当下存活的那一份。
+    let service = generation
+        .root
+        .get::<SessionPermissionModeSwitchService>()
+        .map_err(|_| {
+            Box::new(problem(
+                "unavailable",
+                "the permission service is unavailable",
+                true,
+            ))
+        })?;
+    let switch = SessionModeSwitch {
+        session: session_id.to_owned(),
+        mode: permission_mode_text(mode),
+    };
+    service
+        .call_async(move |service, _| async move {
+            service.switch_session_permission_mode(switch).await
+        })
+        .await
+        .map_err(|_| {
+            Box::new(problem(
+                "unavailable",
+                "the permission service is unavailable",
+                true,
+            ))
+        })?
+        .map_err(|_| {
+            Box::new(problem(
+                "validation",
+                "permission_mode was not applied",
+                false,
+            ))
+        })?;
+    Ok(())
+}
+
+/// 权限模式的权威文本：契约枚举的线上取值就是权限插件记录的模式 ID。
+fn permission_mode_text(mode: PermissionModeInput) -> String {
+    serde_json::to_value(mode)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .expect("a serialised permission mode is a string")
 }
 
 /// 把输入里的系统提示词参数写进会话上下文；两个参数都没传时完全不碰上下文。

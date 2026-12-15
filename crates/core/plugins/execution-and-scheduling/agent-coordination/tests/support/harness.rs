@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_coordination_contracts::AgentCoordinationError;
+use agent_coordination_contracts::SubagentWorkspacePort;
 use agent_coordination_contracts::ports::{TaskId, TaskRuntimePort};
 use agent_coordination_contracts::subagent::{
     BoxFuture, CallerContext, DispatchInput, DispatchResult, RunMode, SubagentMetadataStore,
@@ -30,6 +31,9 @@ use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeSer
 use context_management_contracts::session::service::SessionService;
 use core_contracts::{AgentId, CancellationToken, SessionId};
 use fs_contracts::FileSystemService;
+use permission_contracts::{
+    BoxFuture as PermissionFuture, QuerySessionPermissionMode, SessionModeQueryError,
+};
 use subagent_management_contracts::{AgentDefinition, SubagentCatalogService};
 
 use codeagent_plugin_agent_coordination::GateSettings;
@@ -48,11 +52,11 @@ use codeagent_plugin_agent_coordination::subagent::result::{
 use codeagent_plugin_agent_coordination::subagent::types::{DispatchPlan, DispatchRecord};
 use codeagent_plugin_agent_coordination::subagent::{
     BackgroundExecution, BackgroundLedger, ForkExecution, MetadataStoreLayer, SubagentCoordinator,
-    SubagentPorts,
+    SubagentPorts, SubagentProgress,
 };
 
 use super::fake_services::{
-    DiskFileStore, FakeAgentRuntime, FakeCatalog, FakeSession, FakeTaskRuntime,
+    DiskFileStore, FakeAgentRuntime, FakeCatalog, FakeSession, FakeTaskRuntime, FakeWorkspace,
     agent_runtime_service, catalogue_service, session_service,
 };
 
@@ -91,16 +95,36 @@ pub struct Harness {
     /// 后台监控台账：异步形态受理后由它等终态并结算；用例可经
     /// [`Harness::background_ledger`] 取同一份来做取消与 join 断言。
     background_ledger: Arc<BackgroundLedger>,
+    /// 进度上报表：后台与继承型受理时登记、监控台账收场时删除；本装配里的事件监听器不挂，
+    /// 用例直接调内部入口观察它的行为。
+    progress: Arc<SubagentProgress>,
     /// 运行时服务：同步、后台与两种 fork 共用同一份，符合“一个进程一个服务实例”。
     runtime_service: Arc<AgentRuntimeService>,
     /// 会话服务：同步与后台的建会话入口，也是两种 fork 的分叉入口。
     session_service: Arc<SessionService>,
     /// 元数据存储：同步、后台与继承型在建出子会话之后把元数据落到这里的临时目录。
     metadata: Arc<dyn SubagentMetadataStore>,
+    /// 隔离工作副本替身：请求隔离时记录建立与收尾。
+    workspace: FakeWorkspace,
     /// 元数据落盘的临时目录；`Drop` 时清理。
     metadata_directory: tempfile::TempDir,
     /// 最近一次派发算出的计划；供用例断言计划里携带的调用方关系。
     last_plan: Mutex<Option<DispatchPlan>>,
+    /// 父会话权限模式查询替身。
+    pub parent_permission_mode: Option<Arc<FixedParentMode>>,
+}
+
+/// 固定返回一个权限模式的查询替身。
+pub struct FixedParentMode(pub &'static str);
+
+impl QuerySessionPermissionMode for FixedParentMode {
+    fn get_session_permission_mode<'a>(
+        &'a self,
+        session_id: String,
+    ) -> PermissionFuture<'a, Result<String, SessionModeQueryError>> {
+        assert!(!session_id.is_empty());
+        Box::pin(async move { Ok(self.0.to_owned()) })
+    }
 }
 
 impl Default for Harness {
@@ -141,6 +165,39 @@ impl Harness {
         background_enabled: bool,
         tasks: FakeTaskRuntime,
     ) -> Self {
+        Self::with_catalog_background_and_workspace(
+            catalog,
+            background_enabled,
+            tasks,
+            FakeWorkspace::disabled(),
+        )
+    }
+
+    /// 装配一条带隔离副本替身的链路：`background_enabled` 是宿主能力快照，`workspace` 决定
+    /// 请求隔离时是否真的建立副本。
+    ///
+    /// 继承型与后台形态需要宿主声明后台可用；同步形态两者都不需要。
+    pub fn with_workspace(
+        background_enabled: bool,
+        tasks: FakeTaskRuntime,
+        workspace: FakeWorkspace,
+    ) -> Self {
+        Self::with_catalog_background_and_workspace(
+            FakeCatalog::new(),
+            background_enabled,
+            tasks,
+            workspace,
+        )
+    }
+
+    /// 用给定目录、后台可用性与隔离副本替身装配；真实宿主在 `apply` 时也只取一份目录克隆交给
+    /// 定义层。
+    fn with_catalog_background_and_workspace(
+        catalog: FakeCatalog,
+        background_enabled: bool,
+        tasks: FakeTaskRuntime,
+        workspace: FakeWorkspace,
+    ) -> Self {
         let gates = GateSettings::default();
         let runtime = FakeAgentRuntime::new();
         // 元数据落在一个独立的临时目录里：用例据此断言目录与文件真的被建出来，且互不污染。
@@ -168,9 +225,13 @@ impl Harness {
         // 后台监控台账与执行层共用同一个任务端口替身：结算记录因此落在 `tasks` 上。
         // 同步执行也共用同一份：前台登记与收场同样记录在 `tasks` 上。
         let task_runtime: Arc<dyn TaskRuntimePort> = Arc::new(tasks.clone());
+        let progress = Arc::new(SubagentProgress::new(Arc::clone(&task_runtime)));
+        let workspace_port: Arc<dyn SubagentWorkspacePort> = Arc::new(workspace.clone());
         let background_ledger = Arc::new(BackgroundLedger::new(
             CancellationToken::new(),
             Arc::clone(&task_runtime),
+            Arc::clone(&progress),
+            Arc::clone(&workspace_port),
         ));
         Self {
             runtime: runtime.clone(),
@@ -185,16 +246,21 @@ impl Harness {
                 session_service.clone(),
                 Arc::clone(&task_runtime),
                 Arc::clone(&results),
+                Arc::clone(&progress),
                 Arc::clone(&metadata),
+                Arc::clone(&workspace_port),
             ),
             results,
             refuse_notify,
             background_ledger,
+            progress,
             runtime_service,
             session_service,
             metadata,
+            workspace,
             metadata_directory,
             last_plan: Mutex::new(None),
+            parent_permission_mode: None,
         }
     }
 
@@ -226,6 +292,14 @@ impl Harness {
     /// 断言 join 真的发生。
     pub fn background_ledger(&self) -> Arc<BackgroundLedger> {
         Arc::clone(&self.background_ledger)
+    }
+
+    /// 进度上报表：与后台、继承型执行和监控台账共用同一份。
+    ///
+    /// 本装配不挂 Cordis 事件监听器（测试里没有运行时），用例直接驱动它的内部入口来观察
+    /// "登记 → 逐轮上报 → 收场删除"这条链路。
+    pub fn progress(&self) -> Arc<SubagentProgress> {
+        Arc::clone(&self.progress)
     }
 
     /// 元数据存储：与三种执行形态共用同一份。
@@ -265,7 +339,9 @@ impl Harness {
                 self.session_service.clone(),
                 Arc::new(self.tasks.clone()),
                 Arc::clone(&self.results),
+                Arc::clone(&self.progress),
                 Arc::clone(&self.metadata),
+                self.workspace_port(),
             )),
             background: Arc::new(BackgroundExecution::new(
                 self.runtime_service.clone(),
@@ -273,7 +349,9 @@ impl Harness {
                 Arc::new(self.tasks.clone()),
                 Arc::clone(&self.results),
                 Arc::clone(&self.background_ledger),
+                Arc::clone(&self.progress),
                 Arc::clone(&self.metadata),
+                self.workspace_port(),
             )),
             inherited: Arc::new(self.tracked_fork()),
             silent_fork: Arc::new(self.silent_fork()),
@@ -283,6 +361,10 @@ impl Harness {
             recovery: Arc::new(self.recovery()),
             task_runtime: Arc::new(self.tasks.clone()),
             runtime: self.runtime_service.clone(),
+            parent_permission_mode: self
+                .parent_permission_mode
+                .clone()
+                .map(|query| query as Arc<dyn QuerySessionPermissionMode>),
         })
     }
 
@@ -296,7 +378,9 @@ impl Harness {
             Arc::new(self.tasks.clone()),
             Arc::clone(&self.results),
             Arc::clone(&self.background_ledger),
+            Arc::clone(&self.progress),
             Arc::clone(&self.metadata),
+            self.workspace_port(),
         )
     }
 
@@ -307,7 +391,13 @@ impl Harness {
             self.session_service.clone(),
             Arc::clone(&self.results),
             Arc::clone(&self.background_ledger),
+            self.workspace_port(),
         )
+    }
+
+    /// 隔离工作副本端口：每次换一个 `Arc`，但共享同一份替身状态。
+    fn workspace_port(&self) -> Arc<dyn SubagentWorkspacePort> {
+        Arc::new(self.workspace.clone())
     }
 
     /// 解析定义 → 派发门控 → 同步执行，返回执行结果。
@@ -420,7 +510,9 @@ impl Harness {
             Arc::new(self.tasks.clone()),
             Arc::clone(&self.results),
             Arc::clone(&self.background_ledger),
+            Arc::clone(&self.progress),
             Arc::clone(&self.metadata),
+            self.workspace_port(),
         )
     }
 }
@@ -497,6 +589,16 @@ impl SubagentResults for RefusingNotify {
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, Result<DispatchRecord, AgentCoordinationError>> {
         self.inner.record(parent_session, agent_id)
+    }
+
+    /// 归属判定直接转发。
+    fn is_owned_by_another_session<'a>(
+        &'a self,
+        parent_session: &'a SessionId,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, bool> {
+        self.inner
+            .is_owned_by_another_session(parent_session, agent_id)
     }
 
     /// 失败分类直接转发。

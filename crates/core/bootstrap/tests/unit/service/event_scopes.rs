@@ -2,7 +2,7 @@ use super::*;
 use agent_event_journal::EventView;
 use codeagent_plugin_plugin_framework::EventScopeDirectory as Registry;
 use codeagent_plugin_sdk_integration::sse_event_bus::{
-    EventBusOptions, SseEventBusConfig, SseEventBusPlugin, SseEventBusService,
+    EventBusOptions, EventVisibility, SseEventBusConfig, SseEventBusPlugin, SseEventBusService,
 };
 use cordis_rs::{Event, InjectSpec, Listener, ListenerOptions, Runtime};
 use core_contracts::sse_event::EventAppendError;
@@ -29,6 +29,7 @@ async fn native_loader_is_attached_before_event_scopes_are_mounted() {
         &mut runtime,
         directory.path(),
         core_runtime_services::LaunchMode::Interactive,
+        None,
     )
     .await
     .unwrap();
@@ -117,11 +118,17 @@ async fn first_scoped_event_is_confirmed_without_any_sqlite_session() {
         .call(|service, _| service.clone())
         .unwrap();
     let journal = Arc::new(agent_event_journal::EventJournal::temporary().unwrap());
+    // 生产装配由会话控制插件登记 `session.status`；本用例不挂载插件，显式补上
+    // 同一条登记，其余事件类型仍来自宿主的准入目录。
+    let catalog = crate::service::public_events::catalog().unwrap();
+    catalog
+        .register("session.status", EventVisibility::Workspace)
+        .unwrap();
     let bridge = context
         .plugin(
             SseEventBusPlugin,
             SseEventBusConfig {
-                catalog: crate::service::public_events::catalog().unwrap(),
+                catalog,
                 output: None,
                 scopes: Some(Arc::new(scopes.clone())),
                 options: EventBusOptions {
@@ -365,7 +372,6 @@ async fn real_session_creation_binds_the_workspace_before_its_public_event() {
         session,
         scopes,
         bus,
-        session_service,
     } = crate::service::session_fixture::create().await;
     let key = normalize_workspace(&workspace.to_string_lossy()).unwrap();
     assert_eq!(
@@ -419,8 +425,7 @@ async fn real_session_creation_binds_the_workspace_before_its_public_event() {
             .is_empty()
     );
     let mut state = crate::ServerState::default();
-    state.bind_session_service(session_service);
-    state.bind_sse_event_bus(bus);
+    state.bind_lifecycle_context(runtime.context());
     let (_host, app) = crate::tests::sse_bus_support::router(state).await;
     let query = form_urlencoded::Serializer::new(String::new())
         .append_pair("workspace", &workspace.to_string_lossy())

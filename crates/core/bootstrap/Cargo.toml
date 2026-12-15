@@ -39,6 +39,27 @@ path = "../../common/event-journal"
 [ "dependencies"."codeagent-plugin-cli-headless-commands" ]
 "path" = "../plugins/interfaces-and-services/cli-headless-commands"
 
+[ "dependencies"."codeagent-plugin-cli-skill-commands" ]
+path = "../plugins/interfaces-and-services/cli-skill-commands"
+
+[ "dependencies"."codeagent-plugin-cli-session-commands" ]
+path = "../plugins/interfaces-and-services/cli-session-commands"
+
+[ "dependencies"."codeagent-plugin-cli-model-commands" ]
+path = "../plugins/interfaces-and-services/cli-model-commands"
+
+[ "dependencies"."codeagent-plugin-cli-update-commands" ]
+path = "../plugins/interfaces-and-services/cli-update-commands"
+
+[ "dependencies"."codeagent-plugin-cli-command-commands" ]
+path = "../plugins/interfaces-and-services/cli-command-commands"
+
+[ "dependencies"."codeagent-plugin-cli-agent-commands" ]
+path = "../plugins/interfaces-and-services/cli-agent-commands"
+
+[ "dependencies"."codeagent-plugin-cli-mcp-commands" ]
+path = "../plugins/interfaces-and-services/cli-mcp-commands"
+
 [ "dependencies"."codeagent-plugin-cli-plugin-commands" ]
 "path" = "../plugins/interfaces-and-services/cli-plugin-commands"
 
@@ -47,6 +68,9 @@ path = "../../common/event-journal"
 
 [ "dependencies"."codeagent-plugin-cli-tui-commands" ]
 "path" = "../plugins/interfaces-and-services/cli-tui-commands"
+
+[ "dependencies"."codeagent-plugin-cli-system-commands" ]
+"path" = "../plugins/interfaces-and-services/cli-system-commands"
 
 [ "dependencies"."core-wire" ]
 "workspace" = true
@@ -108,6 +132,9 @@ path = "../../common/event-journal"
 
 [ "dependencies"."core-contracts" ]
 "workspace" = true
+
+[dependencies.core-assembly]
+path = "../contracts/core-assembly"
 
 [ "dependencies"."codeagent-plugin-sandbox-isolation" ]
 "path" = "../plugins/infrastructure/sandbox-isolation"
@@ -310,6 +337,9 @@ version = "0.17"
 [ "dependencies"."codeagent-plugin-cac-llm" ]
 "path" = "../plugins/model-management/cac-llm"
 
+[dependencies.cac-llm-contracts]
+workspace = true
+
 [ "dependencies"."codeagent-plugin-model-access" ]
 "path" = "../plugins/model-management/model-access"
 
@@ -377,6 +407,7 @@ version = "0.17"
 "features" = ["fs", "process"]
 
 [ "dev-dependencies" ]
+flate2 = "1"
 
 [ "dev-dependencies"."ed25519-dalek" ]
 "version" = "2.2"

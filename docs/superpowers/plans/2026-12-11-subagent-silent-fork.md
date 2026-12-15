@@ -54,7 +54,7 @@ pub enum DispatchResult {
 
 ## TODO
 
-- `TODO(silent-inherit)`：静默 fork 仍建子会话并写转录；真正「不留痕」需要外部契约仓给 `ForkOptions` 加不落盘开关。
+- `TODO(silent-result-summary)`：静默 fork 的子会话不写转录，`SubagentResult.summary` 受 `RESULT_MAX_CHARS` 截断后没有正文可回读；要完整正文需为该形态单独放宽上限或另存内存正文。
 - `TODO(worktree-isolation)`：静默 fork 暂不处理 `isolation`，与继承型同口径。
 - `TODO(silent-result-summary)`：`SubagentResult.summary` 受 `RESULT_MAX_CHARS` 截断，完整正文需读子会话转录。
 

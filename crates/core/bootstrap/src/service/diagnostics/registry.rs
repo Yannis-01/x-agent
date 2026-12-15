@@ -1,11 +1,12 @@
 //! 串行确认和进程内 ZIP 下载登记。审计成功后才分发下载句柄。
 
-use super::{Command, Principal, archive, problem, snapshot::Snapshot};
+use super::{Command, Principal, problem, snapshot::Snapshot};
 use axum::{
     body::Bytes,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use codeagent_plugin_runtime_diagnostics::archive;
 use codeagent_plugin_session_management::storage::{SqliteStore, StorageError};
 use serde::Serialize;
 use sha2::{Digest, Sha256};

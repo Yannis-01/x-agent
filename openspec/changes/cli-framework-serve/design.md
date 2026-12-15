@@ -29,7 +29,7 @@
 ## Validation
 
 - `cargo test -p codeagent-plugin-cli-serve-commands`
-- `cargo test -p codeagent-core --test product_cli`
+- `cargo test -p codeagent-core --test integration product_cli::`
 - `cargo test -p core-bootstrap --lib command_host`
 - `python -B scripts/generate_core_plugin_catalog.py --check`
 - `python -B scripts/check_ssot_layout.py`

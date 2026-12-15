@@ -40,8 +40,10 @@ use core_contracts::{ModelRouteScope, SessionId};
 use core_runtime_services::event_scopes::{EventScopeRegistry, EventScopesService};
 use core_runtime_services::http_server::HttpServerService;
 use core_runtime_services::llm::SessionModelRoutes;
+use core_runtime_services::public_events::PublicEventMappingService;
 use model_access_contracts::inference::CoreError;
 
+mod public_events;
 #[path = "session_http.rs"]
 mod session_http;
 
@@ -185,6 +187,7 @@ impl Plugin for SessionPlugin {
             .optional::<SettingsProvider>()
             .optional::<HttpServerService>()
             .optional::<EventScopesService>()
+            .optional::<PublicEventMappingService>()
             .optional::<SqliteStore>()
     }
 
@@ -248,6 +251,11 @@ impl Plugin for SessionPlugin {
         let sessions = Arc::new(SessionService {
             api: Box::new(session),
         });
+        // 传输适配器在场时先登记本插件会话与上下文事件的公开投影，再开放会话入口；
+        // 适配器缺席不影响会话服务。
+        if let Ok(registry) = ctx.service_snapshot::<PublicEventMappingService>() {
+            public_events::register(&ctx, &registry)?;
+        }
         // HTTP 服务可选：没有它时插件只提供会话服务。
         if let Ok(http) = ctx.service_snapshot::<HttpServerService>() {
             let registrar = http.registrar_for(&ctx)?;
