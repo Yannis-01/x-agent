@@ -95,6 +95,8 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             // 定义里的角色别名由选模服务按会话解析；缺席时别名按不可用拒绝。
             .optional::<ModelSelector>()
             .optional::<core_runtime_services::llm::profiles::SessionProfiles>()
+            .optional::<core_runtime_services::event_scopes::EventScopesService>()
+            .optional::<core_runtime_services::recovery::WorkspaceReviewService>()
             .optional::<TranscriptModelWriter>()
             .optional::<TranscriptModelSelector>()
             // 更新会话里的权限模式由权限插件切换；没有挂载时该字段按服务不可用处理。

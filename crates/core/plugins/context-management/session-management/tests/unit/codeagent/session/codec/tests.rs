@@ -486,6 +486,13 @@ fn assistant_message_records_its_model_and_extra_metadata() {
     assert_eq!(meta.get("providerId"), Some(&Value::String("zhipu".into())));
     assert_eq!(meta.get("modelId"), Some(&Value::String("glm-5".into())));
     assert_eq!(meta.get("gitBranch"), Some(&Value::String("main".into())));
+    let mut disk = disk_entry_of(&message);
+    disk["message"]["metadata"]["version"] = json!("provider-version");
+    let restored = projected_message(&disk);
+    assert_eq!(
+        restored.head().meta.get("version"),
+        Some(&json!("provider-version"))
+    );
 }
 
 /// `isUserPrompt` 由产生方写在消息头元数据里，随条目顶层落盘；编码不从内容推断。
@@ -512,6 +519,31 @@ fn user_prompt_flag_comes_from_the_message_metadata() {
         back.head().meta.get("isUserPrompt"),
         Some(&Value::Bool(true))
     );
+}
+
+#[test]
+fn reopening_a_transcript_keeps_message_metadata_independent_of_chain_fields() {
+    for mut message in [
+        support::user_message("submission", "input"),
+        Message::System(ConversationMessage::new(vec![MessageBlock::Text {
+            text: "notice".into(),
+        }])),
+        Message::Attachment(AttachmentMessage::new("date_change", json!("date"))),
+        Message::Extension(AttachmentMessage::new("note", json!({"content":"example"}))),
+    ] {
+        message
+            .head_mut()
+            .meta
+            .insert("custom".into(), json!({"version":3, "cwd":"nested"}));
+        message.head_mut().is_mute = true;
+        let mut disk = disk_entry_of(&message);
+        disk["parentUuid"] = json!("prev");
+        disk["logicalParentUuid"] = json!("anchor");
+        disk["format"] = json!(2);
+        let back = projected_message(&disk);
+        assert_eq!(back.head().meta, message.head().meta);
+        assert!(back.head().is_mute);
+    }
 }
 
 #[test]

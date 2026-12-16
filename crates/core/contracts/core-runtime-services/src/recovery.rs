@@ -358,3 +358,17 @@ pub async fn with_approval_bridge<F: std::future::Future>(
 ) -> F::Output {
     APPROVAL.scope(bridge, future).await
 }
+
+/// 只读预检供会话入口在切换权限或触发启动钩子前使用。最终接纳仍由恢复日志事务裁决。
+pub trait WorkspaceReview: Send + Sync {
+    fn quarantined(
+        &self,
+        workspace: &str,
+    ) -> Result<bool, agent_runtime_contracts::services::execution_and_scheduling::RecoveryError>;
+}
+
+pub struct WorkspaceReviewService(pub std::sync::Arc<dyn WorkspaceReview>);
+
+impl cordis_rs::Service for WorkspaceReviewService {
+    const NAME: &'static str = "agent_runtime.workspace_review.v1";
+}
