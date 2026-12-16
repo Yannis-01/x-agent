@@ -65,10 +65,6 @@ impl Plugin for ExtensionSidecarPlugin {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension unit activation setup failed");
             return Err(error);
         }
-        if let Err(error) = hooks::install_chat_message(&context, &config.bridge) {
-            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar chat hook setup failed");
-            return Err(error);
-        }
         // Tool policies and permission resolvers are process-wide. A session hook must
         // never become an ambient approval handler for a different session.
         if !config.bridge.is_session_scoped() {

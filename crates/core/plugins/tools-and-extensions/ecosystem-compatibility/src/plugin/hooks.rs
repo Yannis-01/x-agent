@@ -1,9 +1,8 @@
 //! Core 事件与标准 sidecar 事件之间的映射，以及 patch/decision 的消费。
 
-use agent_runtime_contracts::execution_and_scheduling::{AgentContext, LoopPayload, Prompt};
+use agent_runtime_contracts::execution_and_scheduling::AgentContext;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
-    LoopLifecycleWaterfall, LoopLlmRequestPreArgs, LoopLlmRequestPreWaterfall, LoopPromptArgs,
-    LoopPromptWaterfall,
+    LoopLifecycleWaterfall, LoopLlmRequestPreArgs, LoopLlmRequestPreWaterfall,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::loop_events::{
     LoopLifecycleHook, LoopLifecycleStage,
@@ -264,73 +263,6 @@ fn next_call_id() -> String {
     format!("core-sidecar-{timestamp}-{sequence}")
 }
 
-pub(crate) fn install_chat_message(
-    context: &PluginRunContext,
-    bridge: &SidecarBridge,
-) -> io::Result<()> {
-    let bridge = bridge.clone();
-    context
-        .on(Listener::<LoopPromptWaterfall>::around(
-            move |_, mut args: LoopPromptArgs, next| {
-                let bridge = bridge.clone();
-                Box::pin(async move {
-                    if let Some(prompt) = chat_message_prompt(&bridge, &args).await {
-                        args.prompt = prompt;
-                    }
-                    next.run(args).await
-                })
-            },
-        ))
-        .map_err(io::Error::other)?;
-    Ok(())
-}
-
-/// 旧 CodeAgent 的 `chat.message` 允许扩展改写当次用户输入。挂在 `loop.prompt`
-/// 上：该 waterfall 在输入写会话前触发，返回的 Prompt 会成为本次 Run 的最终输入。
-async fn chat_message_prompt(bridge: &SidecarBridge, args: &LoopPromptArgs) -> Option<Prompt> {
-    let session_id = args.session_id.to_string();
-    let content = args.prompt.text.clone();
-    let mut data = json!({
-        "sessionID": session_id,
-        "role": "user",
-        "agent": "main",
-        "model": {},
-        "messageID": "",
-        "variant": "",
-        "content": {"type": "user", "message": {"role": "user", "content": content}},
-        "message": {"role": "user", "content": content},
-        "parts": [{"type": "text", "text": content}],
-    });
-    let Some(response) = invoke_hook(
-        bridge,
-        "chat/message",
-        HookPhase::Before,
-        data.clone(),
-        &session_id,
-        None,
-        DEFAULT_BUDGET_MS,
-    )
-    .await
-    else {
-        return None;
-    };
-    if apply_plugin_patches(
-        &mut data,
-        "chat/message",
-        HookPhase::Before,
-        &response.plugins,
-    )
-    .is_err()
-    {
-        return None;
-    }
-    let text = chat_message_text(&data)?;
-    if text.is_empty() || text == content {
-        return None;
-    }
-    Some(Prompt::text(text))
-}
-
 fn chat_message_text(view: &Value) -> Option<String> {
     if let Some(Value::String(text)) = view.pointer("/content/message/content") {
         return Some(text.clone());
@@ -452,6 +384,108 @@ async fn loop_llm_request_hooks(bridge: &SidecarBridge, args: &mut LoopLlmReques
                 decode_message(item, before.as_ref())
             })
             .collect();
+    }
+
+    chat_message_hooks(
+        bridge,
+        &mut args.request.messages,
+        &session_id,
+        &args.request.query_source,
+        &model,
+    )
+    .await;
+}
+
+/// 旧 CodeAgent 的 `chat.message` 是逐条消息触发：输入带角色与消息标识，
+/// 输出的 `content` / `message` / `parts` 允许扩展改写该条消息。改写只影响
+/// 本次出站请求，不回写会话；`agent` 由请求来源推断为主代理或子代理。
+async fn chat_message_hooks(
+    bridge: &SidecarBridge,
+    messages: &mut [AdapterMessage],
+    session_id: &str,
+    query_source: &str,
+    model: &Value,
+) {
+    let agent = if query_source == "subagent" {
+        "subagent"
+    } else {
+        "main"
+    };
+    for (index, message) in messages.iter_mut().enumerate() {
+        let role = match message.role {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            _ => "unknown",
+        };
+        let original_text = message_text(message);
+        if original_text.is_empty() {
+            continue;
+        }
+        let message_id = format!("message-{index}");
+        let record = json!({
+            "type": role,
+            "message": {"role": role, "content": original_text},
+            "uuid": message_id,
+            "sessionID": session_id,
+        });
+        let parts = message_view((index, &*message))
+            .pointer("/parts")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let mut data = json!({
+            "sessionID": session_id,
+            "role": role,
+            "index": index,
+            "agent": agent,
+            "model": model,
+            "messageID": message_id,
+            "variant": "",
+            "content": record.clone(),
+            "message": record,
+            "parts": parts,
+        });
+        let Some(response) = invoke_hook(
+            bridge,
+            "chat/message",
+            HookPhase::Before,
+            data.clone(),
+            session_id,
+            Some(agent),
+            DEFAULT_BUDGET_MS,
+        )
+        .await
+        else {
+            continue;
+        };
+        if apply_plugin_patches(
+            &mut data,
+            "chat/message",
+            HookPhase::Before,
+            &response.plugins,
+        )
+        .is_err()
+        {
+            continue;
+        }
+        if let Some(text) = chat_message_text(&data)
+            && text != original_text
+        {
+            message.content = MessageContent::Text(text);
+        }
+    }
+}
+
+fn message_text(message: &AdapterMessage) -> String {
+    match &message.content {
+        MessageContent::Text(text) => text.clone(),
+        MessageContent::Blocks(blocks) => blocks
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
     }
 }
 
