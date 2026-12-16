@@ -1,9 +1,9 @@
 //! The LSP tool: one closed schema over nine operations, dispatch through the
 //! injected language service, a file-size gate and gitignore filtering of
 //! location results.
-use crate::language::{
-    CallEdge, CallHierarchyItem, Hover, LanguageService, LspPosition, SharedLanguageService,
-    Symbol, SymbolLocation,
+use language_service_contracts::{
+    CallEdge, CallHierarchyItem, Hover, LanguageService, LspPosition, LspResult,
+    SharedLanguageService, Symbol, SymbolLocation,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -259,6 +259,7 @@ pub type SharedGitignore = Arc<dyn Gitignore>;
 pub fn definition(
     language: SharedLanguageService,
     ignore: SharedGitignore,
+    directory: PathBuf,
     owner: cordis_plugin_sdk::GenerationCancellation,
     capabilities: Vec<ToolCapability>,
     rewrite: ToolInputRewriteRegistration,
@@ -285,8 +286,15 @@ pub fn definition(
         capabilities,
         Some(Arc::new(|_| Ok(ToolExecutionMode::Parallel))),
         Arc::new(move |execution| {
-            let (language, ignore, owner) = (language.clone(), ignore.clone(), owner.clone());
-            Box::pin(async move { execute(&*language, &*ignore, owner, execution).await })
+            let (language, ignore, owner, directory) = (
+                language.clone(),
+                ignore.clone(),
+                owner.clone(),
+                directory.clone(),
+            );
+            Box::pin(
+                async move { execute(&*language, &*ignore, &directory, owner, execution).await },
+            )
         }),
         Arc::new(describe),
     )?
@@ -304,6 +312,7 @@ pub fn definition(
 async fn execute(
     language: &dyn LanguageService,
     ignore: &dyn Gitignore,
+    directory: &Path,
     owner: cordis_plugin_sdk::GenerationCancellation,
     execution: ToolExecution,
 ) -> Result<ToolBodyOutput, ToolRuntimeError> {
@@ -311,7 +320,13 @@ async fn execute(
     if owner.is_cancelled() {
         return Err(ToolRuntimeError::Unavailable);
     }
-    if !language.is_connected() {
+    let path = input.file_path.as_deref().map(Path::new);
+    let connected = match path {
+        Some(path) => language.is_connected(path).await,
+        // 工作区符号查询不针对某个文件，按会话的工作目录判断。
+        None => language.is_connected(directory).await,
+    };
+    if !connected {
         return raw(Output {
             operation: input.operation,
             result:
@@ -323,7 +338,6 @@ async fn execute(
             error: None,
         });
     }
-    let path = input.file_path.as_deref().map(Path::new);
     if let Some(path) = path
         && let Some(size) = file_size(path)
         && size > LSP_MAX_FILE_BYTES
@@ -341,13 +355,11 @@ async fn execute(
         });
     }
     if input.operation == LspOperation::WorkspaceSymbol {
-        return match symbols(
-            input.operation,
-            language.workspace_symbols(input.query.as_deref().unwrap_or("")),
-            ignore,
-        ) {
-            Some(output) => raw(output),
-            None => raw(Output {
+        let found = language
+            .workspace_symbols(directory, input.query.as_deref().unwrap_or(""))
+            .await;
+        return match settle(found) {
+            Settled::Missing => raw(Output {
                 operation: input.operation,
                 result: "No LSP server available for workspace symbols".into(),
                 symbols: Vec::new(),
@@ -355,6 +367,18 @@ async fn execute(
                 file_count: 0,
                 error: None,
             }),
+            Settled::Failed(error) => raw(failed(input.operation, error)),
+            Settled::Found(found) => match symbols(input.operation, Some(found), ignore) {
+                Some(output) => raw(output),
+                None => raw(Output {
+                    operation: input.operation,
+                    result: "No LSP server available for workspace symbols".into(),
+                    symbols: Vec::new(),
+                    result_count: 0,
+                    file_count: 0,
+                    error: None,
+                }),
+            },
         };
     }
     let path = path.ok_or_else(|| invalid("filePath is required for this operation"))?;
@@ -363,67 +387,94 @@ async fn execute(
         character: input.character.unwrap_or(1).saturating_sub(1),
     };
     let result = match input.operation {
-        LspOperation::GoToDefinition => {
-            locations(input.operation, language.definition(path, position), ignore)
+        LspOperation::GoToDefinition => match settle(language.definition(path, position).await) {
+            Settled::Missing => None,
+            Settled::Failed(error) => Some(failed(input.operation, error)),
+            Settled::Found(found) => locations(input.operation, Some(found), ignore),
+        },
+        LspOperation::FindReferences => match settle(language.references(path, position).await) {
+            Settled::Missing => None,
+            Settled::Failed(error) => Some(failed(input.operation, error)),
+            Settled::Found(found) => locations(input.operation, Some(found), ignore),
+        },
+        LspOperation::Hover => match settle(language.hover(path, position).await) {
+            Settled::Missing => None,
+            Settled::Failed(error) => Some(failed(input.operation, error)),
+            Settled::Found(Hover { contents }) => Some(Output {
+                operation: input.operation,
+                result: contents.clone(),
+                symbols: Vec::new(),
+                result_count: 1,
+                file_count: if contents.is_empty() { 0 } else { 1 },
+                error: None,
+            }),
+        },
+        LspOperation::DocumentSymbol => match settle(language.document_symbols(path).await) {
+            Settled::Missing => None,
+            Settled::Failed(error) => Some(failed(input.operation, error)),
+            Settled::Found(found) => symbols(input.operation, Some(found), ignore),
+        },
+        LspOperation::WorkspaceSymbol => match settle(
+            language
+                .workspace_symbols(directory, input.query.as_deref().unwrap_or(""))
+                .await,
+        ) {
+            Settled::Missing => None,
+            Settled::Failed(error) => Some(failed(input.operation, error)),
+            Settled::Found(found) => symbols(input.operation, Some(found), ignore),
+        },
+        LspOperation::GoToImplementation => {
+            match settle(language.implementation(path, position).await) {
+                Settled::Missing => None,
+                Settled::Failed(error) => Some(failed(input.operation, error)),
+                Settled::Found(found) => locations(input.operation, Some(found), ignore),
+            }
         }
-        LspOperation::FindReferences => {
-            locations(input.operation, language.references(path, position), ignore)
+        LspOperation::PrepareCallHierarchy => {
+            match settle(language.call_hierarchy_prepare(path, position).await) {
+                Settled::Missing => None,
+                Settled::Failed(error) => Some(failed(input.operation, error)),
+                Settled::Found(found) => call_items(input.operation, Some(found)),
+            }
         }
-        LspOperation::Hover => {
-            let output = match language.hover(path, position) {
-                None => None,
-                Some(Hover { contents }) => Some(Output {
+        LspOperation::IncomingCalls => {
+            match settle(language.call_hierarchy_prepare(path, position).await) {
+                Settled::Missing => None,
+                Settled::Failed(error) => Some(failed(input.operation, error)),
+                Settled::Found(items) if items.is_empty() => Some(Output {
                     operation: input.operation,
-                    result: contents.clone(),
+                    result: "No call hierarchy item found at this position".into(),
                     symbols: Vec::new(),
-                    result_count: 1,
-                    file_count: if contents.is_empty() { 0 } else { 1 },
+                    result_count: 0,
+                    file_count: 0,
                     error: None,
                 }),
-            };
-            output
+                Settled::Found(items) => match settle(language.incoming_calls(&items[0]).await) {
+                    Settled::Missing => None,
+                    Settled::Failed(error) => Some(failed(input.operation, error)),
+                    Settled::Found(found) => call_edges(input.operation, Some(found)),
+                },
+            }
         }
-        LspOperation::DocumentSymbol => {
-            symbols(input.operation, language.document_symbols(path), ignore)
+        LspOperation::OutgoingCalls => {
+            match settle(language.call_hierarchy_prepare(path, position).await) {
+                Settled::Missing => None,
+                Settled::Failed(error) => Some(failed(input.operation, error)),
+                Settled::Found(items) if items.is_empty() => Some(Output {
+                    operation: input.operation,
+                    result: "No call hierarchy item found at this position".into(),
+                    symbols: Vec::new(),
+                    result_count: 0,
+                    file_count: 0,
+                    error: None,
+                }),
+                Settled::Found(items) => match settle(language.outgoing_calls(&items[0]).await) {
+                    Settled::Missing => None,
+                    Settled::Failed(error) => Some(failed(input.operation, error)),
+                    Settled::Found(found) => call_edges(input.operation, Some(found)),
+                },
+            }
         }
-        LspOperation::WorkspaceSymbol => symbols(
-            input.operation,
-            language.workspace_symbols(input.query.as_deref().unwrap_or("")),
-            ignore,
-        ),
-        LspOperation::GoToImplementation => locations(
-            input.operation,
-            language.implementation(path, position),
-            ignore,
-        ),
-        LspOperation::PrepareCallHierarchy => call_items(
-            input.operation,
-            language.call_hierarchy_prepare(path, position),
-        ),
-        LspOperation::IncomingCalls => match language.call_hierarchy_prepare(path, position) {
-            None => None,
-            Some(items) if items.is_empty() => Some(Output {
-                operation: input.operation,
-                result: "No call hierarchy item found at this position".into(),
-                symbols: Vec::new(),
-                result_count: 0,
-                file_count: 0,
-                error: None,
-            }),
-            Some(items) => call_edges(input.operation, language.incoming_calls(&items[0])),
-        },
-        LspOperation::OutgoingCalls => match language.call_hierarchy_prepare(path, position) {
-            None => None,
-            Some(items) if items.is_empty() => Some(Output {
-                operation: input.operation,
-                result: "No call hierarchy item found at this position".into(),
-                symbols: Vec::new(),
-                result_count: 0,
-                file_count: 0,
-                error: None,
-            }),
-            Some(items) => call_edges(input.operation, language.outgoing_calls(&items[0])),
-        },
     };
     match result {
         Some(output) => raw(output),
@@ -440,6 +491,36 @@ async fn execute(
             file_count: 0,
             error: None,
         }),
+    }
+}
+
+/// 一次语言服务请求经过归类后的结果。
+enum Settled<T> {
+    /// 没有负责这类文件的服务器。
+    Missing,
+    /// 服务器处理了请求但返回了错误或超时。
+    Failed(String),
+    Found(T),
+}
+
+/// 把宿主的结果归类，让每个调用点用同样的方式区分“没有服务器”和“服务器出错”。
+fn settle<T>(found: LspResult<T>) -> Settled<T> {
+    match found {
+        None => Settled::Missing,
+        Some(Err(error)) => Settled::Failed(error),
+        Some(Ok(found)) => Settled::Found(found),
+    }
+}
+
+/// 服务器返回错误时的输出。错误原因写进 `error`，结果文本保持固定。
+fn failed(operation: LspOperation, error: String) -> Output {
+    Output {
+        operation,
+        result: "The language server reported an error".into(),
+        symbols: Vec::new(),
+        result_count: 0,
+        file_count: 0,
+        error: Some(error),
     }
 }
 

@@ -30,6 +30,7 @@ members = [
     "crates/core/contracts/extension-management-contracts",
     "crates/core/contracts/hook-management-contracts",
     "crates/core/contracts/mcp-contracts",
+    "crates/core/contracts/language-service-contracts",
     "crates/core/contracts/model-providers-contracts",
     "crates/core/contracts/cac-llm-contracts",
     "crates/core/contracts/debug-sessions-contracts",
@@ -120,6 +121,7 @@ members = [
     "crates/core/plugins/tools-and-extensions/tool-task-list",
     "crates/core/plugins/tools-and-extensions/tool-notebook",
     "crates/core/plugins/tools-and-extensions/tool-lsp",
+    "crates/core/plugins/tools-and-extensions/language-service",
     "crates/core/plugins/tools-and-extensions/skill-management",
     "crates/core/plugins/tools-and-extensions/command-management",
     "crates/core/plugins/tools-and-extensions/slash-command",
@@ -186,6 +188,7 @@ rmcp = { version = "3.12.1", default-features = false, features = [
     "transport-streamable-http-client-reqwest",
 ] }
 mcp-contracts = { path = "crates/core/contracts/mcp-contracts" }
+language-service-contracts = { path = "crates/core/contracts/language-service-contracts" }
 subprocess-contracts = { path = "crates/core/contracts/subprocess-contracts" }
 sandbox-execution-contracts = { path = "crates/core/contracts/sandbox-execution-contracts" }
 shell-contracts = { path = "crates/core/contracts/shell-contracts" }
