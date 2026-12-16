@@ -963,6 +963,7 @@ impl CoordHarness {
             Arc::new(identity.clone()),
             Arc::clone(&ledger),
             Arc::new(self.tasks.clone()),
+            codeagent_plugin_agent_coordination::team::TeamEventSink::disabled(),
         );
         (lifecycle, ledger, identity)
     }
