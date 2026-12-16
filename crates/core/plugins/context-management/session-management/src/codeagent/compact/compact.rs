@@ -133,11 +133,6 @@ impl Compact {
             return Err(CompactError::NotEnoughMessages);
         }
         let (start, end) = compaction_range(&view.messages, direction, message_id.as_ref())?;
-        let range = MessageRange {
-            start: view.messages[start].head().id.clone(),
-            end: view.messages[end].head().id.clone(),
-        };
-        let messages_summarized = (end - start + 1) as u32;
         let candidate = match taken_over {
             // 手动压缩被响应式路径接管：提交区间按默认规则选取，被压缩条数取实际值。
             // TODO(compact): 设计文档规定了提交票据（操作标识与目标修订号）随预备摘要租约
@@ -147,7 +142,7 @@ impl Compact {
             // 待契约仓为 `CompactionResult` 或 `PreCompactDecision` 补充提交票据字段后，在此处
             // 改为核对修订号，修订号不一致则以修订冲突失败。
             Some(mut result) => {
-                result.messages_summarized = messages_summarized;
+                result.messages_summarized = range_size(start, end);
                 *result
             }
             None => {
@@ -164,7 +159,7 @@ impl Compact {
                         deadline,
                         cancellation,
                     },
-                    messages_summarized,
+                    (start, end),
                 )
                 .await?
             }
@@ -200,14 +195,21 @@ impl Compact {
             return Err(CompactError::Aborted);
         }
         let result = post_decision.result_override.unwrap_or(candidate);
+        // 提交区间是请求区间，或收窄到结果指定的替换终点：预备摘要只覆盖到锚点，锚点之后的消息
+        // 原样保留。被压缩条数与是否保留尾段都按提交区间计算。
+        let end = replace_end(&view.messages, start, end, &result);
+        let range = MessageRange {
+            start: view.messages[start].head().id.clone(),
+            end: view.messages[end].head().id.clone(),
+        };
         // 边界事件的载荷信息：触发来源、压缩前 token 数、被压缩条数与是否保留尾段。
         let trigger_for_boundary = result.trigger;
         let pre_tokens = self
             .pre_compact_tokens(session_id)
             .await
             .unwrap_or(result.pre_compact_token_count);
-        let messages_summarized = result.messages_summarized;
         let preserved_segment = view.messages.len() > end + 1;
+        let messages_summarized = range_size(start, end);
         // 本次压缩实际使用的操作标识：以结果里的边界消息为准。预备摘要与手动接管的结果由
         // 插件以各自新生成的操作标识构造边界与摘要消息，与原请求的操作标识不同；回执、
         // 事件与 v2 摘要接口都靠它找到会话里实际写入的摘要消息。
@@ -645,8 +647,9 @@ impl Compact {
         session_id: &SessionId,
         view: &MessageView,
         scope: CompactionScope<'_>,
-        messages_summarized: u32,
+        range: (usize, usize),
     ) -> Result<CompactionResult, CompactError> {
+        let (start, end) = range;
         // 引擎跑之前把选择权交给插件：`pre/compact` 可以中止、改写摘要指令，或直接给出压缩结果。
         let pre_decision = self
             .run
@@ -673,9 +676,15 @@ impl Compact {
         if pre_decision.action == DecisionAction::Abort {
             return Err(CompactError::Aborted);
         }
-        if let Some(mut provided) = pre_decision.provided_result {
-            // `pre/compact` 直接给出结果（如预备摘要）：被压缩条数取实际值，其余由给出方构造。
-            provided.messages_summarized = messages_summarized;
+        // 直接给出的结果只在替换终点落在请求区间内时采用，否则与没有给出结果一样交给压缩引擎。
+        let provided = pre_decision
+            .provided_result
+            .filter(|result| replace_until_adoptable(&view.messages, start, end, result));
+        if let Some(mut provided) = provided {
+            // `pre/compact` 直接给出结果（如预备摘要）：被压缩条数取提交区间的实际值，其余由
+            // 给出方构造。
+            provided.messages_summarized =
+                range_size(start, replace_end(&view.messages, start, end, &provided));
             // 入参没有操作标识字段，给出方只能用自己的标识构造边界与摘要消息。这里以本次请求
             // 的操作标识重建这两条消息，摘要正文取 `raw_summary`：触发方用请求标识发布的过程事件、
             // 回执与写入会话的摘要消息因此使用同一个标识。
@@ -705,16 +714,48 @@ impl Compact {
             summary_messages: vec![summary_message(scope.operation_id, &raw_summary)],
             attachments: Vec::new(),
             hook_results: Vec::new(),
-            messages_to_keep: None,
+            replace_until: None,
             pre_compact_token_count: 0,
             post_compact_token_count: 0,
             true_post_compact_token_count: 0,
             trigger: scope.trigger,
-            messages_summarized,
+            messages_summarized: range_size(start, end),
             direction: scope.direction,
             raw_summary,
         })
     }
+}
+
+/// 区间内的消息条数。
+fn range_size(start: usize, end: usize) -> u32 {
+    (end - start + 1) as u32
+}
+
+/// 直接给出的结果能否按请求提交：没有指定替换终点，或指定的消息在请求区间内。
+fn replace_until_adoptable(
+    messages: &[Message],
+    start: usize,
+    end: usize,
+    result: &CompactionResult,
+) -> bool {
+    result.replace_until.as_ref().is_none_or(|until| {
+        messages[start..=end]
+            .iter()
+            .any(|message| &message.head().id == until)
+    })
+}
+
+/// 结果的提交区间终点：结果指定了落在请求区间内的替换终点时为它的下标，否则为请求区间的终点。
+fn replace_end(messages: &[Message], start: usize, end: usize, result: &CompactionResult) -> usize {
+    result
+        .replace_until
+        .as_ref()
+        .and_then(|until| {
+            messages[start..=end]
+                .iter()
+                .position(|message| &message.head().id == until)
+        })
+        .map_or(end, |index| start + index)
 }
 
 /// 从摘要正文里切出第 12 节（近期交互轨迹），供 wire 的 `recent` 字段使用。

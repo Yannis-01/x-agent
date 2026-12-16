@@ -25,7 +25,9 @@ pub struct CompactionResult {
     pub summary_messages: Vec<Message>,
     pub attachments: Vec<Message>,
     pub hook_results: Vec<Message>,
-    pub messages_to_keep: Option<Vec<Message>>,
+    /// 结果覆盖到的最后一条消息：提交时只替换请求区间内到它为止的消息，其后的消息原样保留。
+    /// 为空时替换整个请求区间。
+    pub replace_until: Option<MessageId>,
     pub pre_compact_token_count: u64,
     pub post_compact_token_count: u64,
     pub true_post_compact_token_count: u64,

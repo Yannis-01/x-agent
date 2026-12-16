@@ -449,7 +449,7 @@ impl CompactReactive {
             summary_messages: vec![summary_message(&operation_id, &raw_summary)],
             attachments: Vec::new(),
             hook_results: Vec::new(),
-            messages_to_keep: None,
+            replace_until: None,
             pre_compact_token_count: 0,
             post_compact_token_count: 0,
             true_post_compact_token_count: 0,
