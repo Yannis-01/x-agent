@@ -92,6 +92,7 @@ impl CodeAgentHooks for BlockingHooks {
                 decision: None,
                 updated_input: None,
                 updated_tool_output: None,
+                updated_mcp_tool_output: None,
                 stop_loop: false,
                 results: Vec::new(),
                 diagnostics: Vec::new(),

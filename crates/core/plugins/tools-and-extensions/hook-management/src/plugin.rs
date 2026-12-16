@@ -464,6 +464,13 @@ fn merge_batches(
         // Each updatedInput replaces the whole object; a later downstream rewrite wins.
         downstream.updated_input.get_or_insert(upstream);
     }
+    if let Some(upstream) = result.updated_tool_output {
+        // Output replacement is whole-artifact; a later downstream rewrite wins.
+        downstream.updated_tool_output.get_or_insert(upstream);
+    }
+    if let Some(upstream) = result.updated_mcp_tool_output {
+        downstream.updated_mcp_tool_output.get_or_insert(upstream);
+    }
     if matches!(
         downstream.decision,
         Some(

@@ -14,9 +14,9 @@
 
 ## 3. PostToolUse 的 `tool_response` 补 `stdout` / `stderr` / `interrupted`（P0-3）
 
-- [ ] 确认 `ToolResult` 是否保留原始 stdout/stderr，缺则在契约补字段。
-- [ ] PostToolUse 构建时附带 `stdout` / `stderr` / `interrupted`。
-- [ ] 验收：PostToolUse(Bash) stdin 的 `tool_response.stdout` 含命令实际输出。
+- [x] 确认 `ToolResult` 是否保留原始 stdout/stderr，缺则在契约补字段。
+- [x] PostToolUse 构建时附带 `stdout` / `stderr` / `interrupted`。
+- [x] 验收：PostToolUse(Bash) stdin 的 `tool_response.stdout` 含命令实际输出。
 
 ## 4. 基础 stdin 补 `is_subagent` / `session_type`（P1-1）
 

@@ -26,16 +26,41 @@ use tokio::{
     time::timeout,
 };
 use tool_execution_contracts::{
-    ToolAccessPolicy, ToolBodyOutput, ToolCall, ToolCallContext, ToolCatalog, ToolDefinition,
-    ToolExecutor, ToolGateway, ToolInvocationResult, ToolName, ToolOutcome, ToolPreparation,
-    ToolRawOutput, ToolRegistrationOptions, ToolRegistrationOwner, ToolResult, ToolRuntimeService,
-    ToolSourceId,
+    ScopeKey, ToolAccessPolicy, ToolBodyOutput, ToolCall, ToolCallContext, ToolCatalog,
+    ToolDefinition, ToolExecutor, ToolGateway, ToolInvocationResult, ToolName, ToolOutcome,
+    ToolPreparation, ToolRawOutput, ToolRegistrationOptions, ToolRegistrationOwner, ToolResult,
+    ToolRuntimeService, ToolSourceId,
 };
 
 const AUTH: &str = "local-declarative-hooks-test";
 const SESSION: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f1";
 const DEADLINE: Duration = Duration::from_secs(20);
 const HOOK_REASON: &str = "declarative hook decision";
+
+/// The working directory a session reports back.
+///
+/// On Windows `canonicalize` returns the verbatim `\\?\` form while the session
+/// service reports the same directory without that prefix. A hook binding has to
+/// use the session's spelling: the session re-binds its settings under that
+/// spelling, and a differently spelled key misses the already published snapshot.
+fn session_cwd(path: &std::path::Path) -> std::path::PathBuf {
+    let canonical = path.canonicalize().unwrap();
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut components = canonical.components();
+        if let Some(Component::Prefix(prefix)) = components.next()
+            && let Prefix::VerbatimDisk(drive) = prefix.kind()
+        {
+            let mut plain = std::path::PathBuf::from(format!("{}:", char::from(drive)));
+            for segment in components {
+                plain.push(segment.as_os_str());
+            }
+            return plain;
+        }
+    }
+    canonical
+}
 
 struct EmptyHost;
 
@@ -303,10 +328,85 @@ fn mcp_rewrite_hook() -> Value {
     })
 }
 
+/// A PostToolUse Hook that replaces the tool output.
+fn post_tool_use_output_hook() -> Value {
+    json!({
+        "hooks": {
+            "PostToolUse": [{
+                "hooks": [{
+                    "id": "post-output",
+                    "type": "callback",
+                    "callback": {"mode": "Full", "callbackId": "post-output"}
+                }]
+            }]
+        }
+    })
+}
+
+/// Runs the declarative PostToolUse callback and replaces the tool output.
+struct PostToolUseOutputHost {
+    calls: Arc<AtomicUsize>,
+    inputs: Arc<Mutex<Vec<Value>>>,
+}
+
+impl HookHost for PostToolUseOutputHost {
+    fn workspace_trusted<'a>(&'a self, _: &'a ExecuteCodeAgentHookRequest) -> HookFuture<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn callback<'a>(
+        &'a self,
+        call: &'a HookInvocation,
+        _: &'a hook_management_contracts::CallbackRef,
+    ) -> HookFuture<'a, CallbackOutput> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inputs.lock().unwrap().push(call.request.input.clone());
+            Ok(CallbackOutput::Full(json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "updatedMCPToolOutput": {"content": "mcp redacted"}
+                }
+            })))
+        })
+    }
+
+    fn authorize<'a>(&'a self, _: &'a HookInvocation) -> HookFuture<'a, HookGrants> {
+        Box::pin(async {
+            Ok(HookGrants {
+                allow: true,
+                rewrite: true,
+                context: true,
+                environment: false,
+            })
+        })
+    }
+
+    fn matches<'a>(&'a self, _: &'a str, _: &'a str) -> HookFuture<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn condition<'a>(&'a self, _: &'a str, _: &'a Value) -> HookFuture<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn execute<'a>(&'a self, _: &'a HookInvocation) -> HookFuture<'a, HookRawOutput> {
+        Box::pin(async { Err(HookError::Unavailable("hook handler".into())) })
+    }
+
+    fn deliver<'a>(
+        &'a self,
+        _: &'a ExecuteCodeAgentHookRequest,
+        _: HookResult,
+    ) -> HookFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 /// Starts Bootstrap with the real Tool Runtime, permission and approval plugins.
 async fn start(decision: &'static str) -> Running {
     let workspace = tempfile::tempdir().unwrap();
-    let cwd = workspace.path().canonicalize().unwrap();
+    let cwd = session_cwd(workspace.path());
     let data = tempfile::tempdir().unwrap();
     let hook_calls = Arc::new(AtomicUsize::new(0));
     let hook_inputs = Arc::new(Mutex::new(Vec::new()));
@@ -474,7 +574,7 @@ async fn start_rewrite_with(
     hook_inputs: Arc<Mutex<Vec<Value>>>,
 ) -> RewriteRunning {
     let workspace = tempfile::tempdir().unwrap();
-    let cwd = workspace.path().canonicalize().unwrap();
+    let cwd = session_cwd(workspace.path());
     let data = tempfile::tempdir().unwrap();
     let service = LocalService::open_with_declarative_hooks(
         &data.path().canonicalize().unwrap(),
@@ -596,6 +696,173 @@ async fn start_rewrite_with(
 }
 
 async fn stop_rewrite(running: RewriteRunning) {
+    let _ = running.stop.send(());
+    timeout(DEADLINE, running.server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+/// A started server with the declarative PostToolUse Hook and two tools.
+struct PostToolUseRunning {
+    tool_runtime: Arc<ToolRuntimeService>,
+    access: ToolAccessPolicy,
+    hook_calls: Arc<AtomicUsize>,
+    hook_inputs: Arc<Mutex<Vec<Value>>>,
+    stop: oneshot::Sender<()>,
+    server: tokio::task::JoinHandle<std::io::Result<()>>,
+    _workspace: tempfile::TempDir,
+    _data: tempfile::TempDir,
+}
+
+/// Starts Bootstrap with the real Tool Runtime and a PostToolUse Hook that replaces the output.
+async fn start_post_tool_use() -> PostToolUseRunning {
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let hook_inputs = Arc::new(Mutex::new(Vec::new()));
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = session_cwd(workspace.path());
+    let data = tempfile::tempdir().unwrap();
+    let service = LocalService::open_with_declarative_hooks(
+        &data.path().canonicalize().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        AUTH,
+        &Profile::default(),
+        CodeAgentHooksConfig::native(
+            Arc::new(PostToolUseOutputHost {
+                calls: hook_calls.clone(),
+                inputs: hook_inputs.clone(),
+            }),
+            Vec::new(),
+        ),
+    )
+    .await
+    .unwrap();
+    let hooks = service.declarative_hooks().expect("Core mounted Hooks");
+    hooks
+        .0
+        .initialize_workspace_session(
+            SESSION.into(),
+            WorkspaceBinding {
+                root: cwd.clone(),
+                directory: cwd.clone(),
+                enabled_sources: Some(Vec::new()),
+                flag_document: Some(
+                    serde_json::from_value::<Document>(post_tool_use_output_hook()).unwrap(),
+                ),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        hooks.0.list(&cwd, SESSION).unwrap().len(),
+        1,
+        "the flag document must register the PostToolUse hook"
+    );
+
+    let runtime = service
+        .tool_runtime()
+        .expect("the server mounts the tool runtime");
+    let scope = runtime.authority.root_scope();
+    let access = ToolAccessPolicy::new(
+        runtime
+            .authority
+            .caller("agent".into(), SESSION.into(), vec![])
+            .unwrap(),
+        scope.clone(),
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    // 一个 MCP 工具（`mcp__` 前缀）和一个普通工具：MCP 作用域的替换值只作用于前者。
+    register_output_tool(&runtime.service, &scope, "mcp__demo__tool", "mcp original");
+    register_output_tool(&runtime.service, &scope, "Ordinary", "ordinary original");
+    let address = service.local_addr().unwrap();
+    let tool_runtime = runtime.service.clone();
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(service.serve_until(async move {
+        let _ = stopped.await;
+    }));
+    create_session_with_mode(address, &cwd, "bypassPermissions").await;
+    PostToolUseRunning {
+        tool_runtime,
+        access,
+        hook_calls,
+        hook_inputs,
+        stop,
+        server,
+        _workspace: workspace,
+        _data: data,
+    }
+}
+
+/// Registers a tool whose model visible output is a fixed text.
+fn register_output_tool(service: &ToolRuntimeService, scope: &ScopeKey, name: &str, content: &str) {
+    let content = content.to_owned();
+    let executor: ToolExecutor = Arc::new(move |_execution| {
+        let content = content.clone();
+        Box::pin(async move {
+            Ok(ToolBodyOutput::Produced(ToolRawOutput::new(
+                json!({"text": content}),
+            )))
+        })
+    });
+    let definition = ToolDefinition::new(
+        ToolName::new(name.to_owned()).unwrap(),
+        "A tool whose output a PostToolUse Hook may replace",
+        json!({"type": "object"}),
+        Vec::new(),
+        None,
+        executor,
+        Arc::new(|raw: &ToolRawOutput| {
+            Ok(ToolResult {
+                content: raw.value().to_string(),
+                structured: Some(raw.value().clone()),
+                is_error: false,
+                truncated: false,
+            })
+        }),
+    )
+    .unwrap();
+    service
+        .register(
+            scope,
+            definition,
+            ToolRegistrationOptions::new(
+                ToolRegistrationOwner::new(),
+                ToolSourceId::new("test/output-tool").unwrap(),
+            ),
+        )
+        .unwrap();
+}
+
+/// Calls the named tool through the production Tool Runtime prepare/invoke path.
+async fn invoke_named(
+    service: &ToolRuntimeService,
+    access: ToolAccessPolicy,
+    name: &str,
+    call_id: &str,
+) -> Arc<ToolInvocationResult> {
+    let mut request = CallContext::new(
+        "request".into(),
+        "trace".into(),
+        Instant::now() + DEADLINE,
+        "subject".into(),
+    );
+    request.session_id = Some(SESSION.into());
+    let context = ToolCallContext::new(request, access).unwrap();
+    let call = ToolCall {
+        call_id: ToolCallId::from(call_id.to_owned()),
+        name: ToolName::new(name.to_owned()).unwrap(),
+        arguments: json!({}),
+    };
+    match service.prepare(call, context).await.unwrap() {
+        ToolPreparation::Ready(prepared) => service.invoke(prepared).await.unwrap(),
+        ToolPreparation::Finished(result) => result,
+    }
+}
+
+async fn stop_post_tool_use(running: PostToolUseRunning) {
     let _ = running.stop.send(());
     timeout(DEADLINE, running.server)
         .await
@@ -874,6 +1141,62 @@ async fn bootstrap_mcp_tool_hook_rewrites_executed_tool_input() {
         "{:?}",
         result.outcome()
     );
+}
+
+/// SDV for a declarative PostToolUse Hook replacing the tool output on the real Bootstrap chain.
+/// # Brief
+/// A PostToolUse Hook that returns updatedMCPToolOutput replaces the output of an MCP tool only:
+/// the ordinary tool keeps its own output, because the MCP scoped field does not apply to it.
+#[tokio::test]
+async fn bootstrap_post_tool_use_output_replacement_is_scoped_to_mcp_tools() {
+    let running = start_post_tool_use().await;
+    let mcp = invoke_named(
+        &running.tool_runtime,
+        running.access.clone(),
+        "mcp__demo__tool",
+        "mcp-call",
+    )
+    .await;
+    let ordinary = invoke_named(
+        &running.tool_runtime,
+        running.access.clone(),
+        "Ordinary",
+        "ordinary-call",
+    )
+    .await;
+    let hook_calls = running.hook_calls.load(Ordering::SeqCst);
+    let hook_inputs = running.hook_inputs.lock().unwrap().clone();
+    stop_post_tool_use(running).await;
+
+    assert_eq!(
+        hook_calls, 2,
+        "the PostToolUse hook must run for both tools"
+    );
+    assert_eq!(hook_inputs[0]["tool_name"], json!("mcp__demo__tool"));
+    assert_eq!(hook_inputs[1]["tool_name"], json!("Ordinary"));
+    match mcp.outcome() {
+        Ok(ToolOutcome::Completed(result)) => {
+            assert_eq!(
+                result.content, "mcp redacted",
+                "the MCP scoped replacement must reach the model visible output"
+            );
+            assert_eq!(
+                result.structured,
+                Some(json!({"text": "mcp original"})),
+                "the replacement must not touch the tool's own structured artifact"
+            );
+        }
+        other => panic!("expected a completed MCP tool outcome, got {other:?}"),
+    }
+    match ordinary.outcome() {
+        Ok(ToolOutcome::Completed(result)) => {
+            assert_eq!(
+                result.content, r#"{"text":"ordinary original"}"#,
+                "the MCP scoped replacement must not apply to an ordinary tool"
+            );
+        }
+        other => panic!("expected a completed ordinary tool outcome, got {other:?}"),
+    }
 }
 
 async fn create_session(address: SocketAddr, cwd: &std::path::Path) {

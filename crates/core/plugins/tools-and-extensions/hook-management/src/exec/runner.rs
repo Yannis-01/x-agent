@@ -778,7 +778,8 @@ impl HooksEngine {
             if !grants.rewrite {
                 let input = result.updated_input.take().is_some();
                 let output = result.updated_tool_output.take().is_some();
-                if input || output {
+                let mcp_output = result.updated_mcp_tool_output.take().is_some();
+                if input || output || mcp_output {
                     result.diagnostics.push("grant.missing:rewrite".into());
                 }
             }
@@ -805,6 +806,7 @@ impl HooksEngine {
             result.context_artifact = None;
             result.updated_input = None;
             result.updated_tool_output = None;
+            result.updated_mcp_tool_output = None;
             result.additional_context = None;
             result.environment_script = None;
             result.env_delta = None;
@@ -1417,6 +1419,7 @@ impl HooksEngine {
                         result.decision = None;
                         result.updated_input = None;
                         result.updated_tool_output = None;
+                        result.updated_mcp_tool_output = None;
                         result.stop_loop = false;
                         result.env_delta = None;
                         result.environment_script = None;
