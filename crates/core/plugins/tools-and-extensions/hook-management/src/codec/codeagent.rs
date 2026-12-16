@@ -296,6 +296,19 @@ fn decode_event_effects(
     }
     if event == "UserPromptSubmit" {
         result.effects.session_title = string_field(output, "sessionTitle")?;
+        // 用户输入改写：hook 返回替换后的输入（`{"text": …, "parts": […]}`），
+        // 也接受纯字符串作为便捷写法。改写后由输入准入链路落进会话。
+        if let Some(updated) = output.get("updatedInput") {
+            result.updated_input = Some(match updated {
+                Value::String(text) => serde_json::json!({ "text": text }),
+                Value::Object(_) => updated.clone(),
+ _ => {
+                    return Err(HookError::Execution(
+                        "updatedInput must be an object or a string".into(),
+                    ));
+                }
+            });
+        }
     }
     if matches!(event, "SessionStart" | "CwdChanged" | "FileChanged") {
         result.effects.session_title = string_field(output, "sessionTitle")?;

@@ -1988,6 +1988,55 @@ async fn user_prompt_submit_block_vetoes_the_submission() {
 }
 
 #[tokio::test]
+async fn user_prompt_submit_rewrites_the_prompt() {
+    use agent_runtime_contracts::execution_and_scheduling::{InputOrigin, Prompt};
+    use agent_runtime_contracts::services::execution_and_scheduling::events::{
+        LoopPromptArgs, LoopPromptOutput, LoopPromptWaterfall,
+    };
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let host = Arc::new(Host {
+        raw: HookRawOutput {
+            stdout: json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "UserPromptSubmit",
+                    "updatedInput": { "text": "hi\n1+1=？" }
+                }
+            })
+            .to_string(),
+            ..Host::default().raw
+        },
+        ..Default::default()
+    });
+    let (fiber, _) = mount(
+        &runtime,
+        host,
+        vec![callback_registration("UserPromptSubmit", "rewrite", false)],
+    )
+    .await;
+    let input = LoopPromptArgs {
+        session_id: "s-1".into(),
+        run_id: "r-1".into(),
+        submission_id: "sub-1".into(),
+        origin: InputOrigin::User,
+        prompt: Prompt::text("hi"),
+    };
+    let decision = runtime
+        .context()
+        .waterfall::<LoopPromptWaterfall, _, _>(input, |args| async {
+            Ok(LoopPromptOutput::Continue {
+                prompt: args.prompt,
+            })
+        })
+        .await
+        .unwrap();
+    match decision {
+        LoopPromptOutput::Continue { prompt } => assert_eq!(prompt.text, "hi\n1+1=？"),
+        other => panic!("expected Continue with rewritten prompt, got {other:?}"),
+    }
+    fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
 async fn user_prompt_submit_without_opinion_continues() {
     use agent_runtime_contracts::execution_and_scheduling::{InputOrigin, Prompt};
     use agent_runtime_contracts::services::execution_and_scheduling::events::{

@@ -3,7 +3,7 @@
 use crate::hooks::HooksHandle;
 use agent_runtime_contracts::execution_and_scheduling::r#loop::LoopOutcome;
 use agent_runtime_contracts::execution_and_scheduling::{
-    Continuation, InputOrigin, LoopErrorReason, StopReason, StopSignal,
+    Continuation, InputOrigin, LoopErrorReason, Prompt, StopReason, StopSignal,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::events::AgentCompletedEvent;
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopContinuationWaterfall;
@@ -156,17 +156,24 @@ fn spawn_notification(engine: &HooksHandle, session_id: String, kind: &str, mess
     });
 }
 
+/// UserPromptSubmit 的处理结果。
+enum UserPromptOutcome {
+    /// 放行，输入不变。
+    Continue,
+    /// Hook 阻断本次输入：输入留着，但本轮不再发起模型请求。
+    Abort(String),
+    /// Hook 改写了输入：本次 Run 用改写后的 Prompt 落库并请求模型。
+    Rewrite(Prompt),
+}
+
 /// UserPromptSubmit 的公共处理：触发 Hook、记录追加上下文、写会话标题。
-///
-/// 返回 `Some(reason)` 表示 Hook 阻断本次输入。内核在受理 Run 时已把输入确认进会话，
-/// 阻断的语义是「输入留着，但本轮不再发起模型请求」。
 async fn run_user_prompt_submit(
     engine: &HooksHandle,
     gate: &super::session::SessionStartGate,
     titles: Option<&cordis_plugin_sdk::ServiceRef<SessionMetaTitleService>>,
     session_id: &str,
     prompt: String,
-) -> Option<String> {
+) -> UserPromptOutcome {
     // 首轮屏障：等待本会话 SessionStart/Setup 完成，再走 UserPromptSubmit。
     gate.wait(session_id, Duration::from_secs(10)).await;
     // 兜底：不经过 session-controller 的入口（-p/sidecar）在此跑 Setup(init)。
@@ -195,7 +202,17 @@ async fn run_user_prompt_submit(
             .cloned()
             .or_else(|| batch.results.iter().find_map(|r| r.reason.clone()))
             .unwrap_or_else(|| "UserPromptSubmit hook blocked the prompt.".into());
-        return Some(reason);
+        return UserPromptOutcome::Abort(reason);
+    }
+    // 改写输入：hook 返回替换后的 Prompt。解析失败按不改写处理并记诊断，不阻断输入。
+    if let Some(updated) = batch.results.iter().find_map(|r| r.updated_input.clone()) {
+        match serde_json::from_value::<Prompt>(updated) {
+            Ok(prompt) => return UserPromptOutcome::Rewrite(prompt),
+            Err(error) => {
+                tracing::warn!("hook.prompt_update_invalid");
+                let _ = error;
+            }
+        }
     }
     engine
         .0
@@ -222,7 +239,7 @@ async fn run_user_prompt_submit(
             tracing::warn!("hook.session_title_save_failed");
         }
     }
-    None
+    UserPromptOutcome::Continue
 }
 
 /// 读会话里最后一条用户消息的正文。
@@ -716,10 +733,12 @@ pub(super) fn register(
                 )
                 .await;
                 match reason {
-                    Some(reason) => Ok(LoopPromptOutput::Abort {
+                    UserPromptOutcome::Abort(reason) => Ok(LoopPromptOutput::Abort {
                         reason: Some(reason),
                     }),
-                    None => next.run(input).await,
+                    // 改写后的 Prompt 由内核写进会话并作为本次 Run 的最终输入。
+                    UserPromptOutcome::Rewrite(prompt) => Ok(LoopPromptOutput::Continue { prompt }),
+                    UserPromptOutcome::Continue => next.run(input).await,
                 }
             })
         })
@@ -760,12 +779,19 @@ pub(super) fn register(
                     prompt,
                 )
                 .await;
-                if let Some(reason) = reason {
-                    // 阻断：输入已落会话，但本轮不再发起模型请求。
-                    hook.payload.stop_signal = Some(StopSignal {
-                        stop_reason: StopReason::Requested(reason),
-                        source: "UserPromptSubmit hook".to_owned(),
-                    });
+                match reason {
+                    UserPromptOutcome::Abort(reason) => {
+                        // 阻断：输入已落会话，但本轮不再发起模型请求。
+                        hook.payload.stop_signal = Some(StopSignal {
+                            stop_reason: StopReason::Requested(reason),
+                            source: "UserPromptSubmit hook".to_owned(),
+                        });
+                    }
+                    // 改写只能在输入准入阶段生效；本路径已过该阶段，无法换输入。
+                    UserPromptOutcome::Rewrite(_) => {
+                        tracing::warn!("hook.prompt_update_too_late");
+                    }
+                    UserPromptOutcome::Continue => {}
                 }
                 next.run(hook).await
             })
