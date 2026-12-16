@@ -199,11 +199,6 @@ fn start_generation(
     let session_id = payload.session_id;
     // 单飞：在起任务之前领取本会话的生成凭证；已有生成在途时不再触发。
     let Some(claim) = title.try_begin_generation(&session_id) else {
-        tracing::debug!(
-            target: LOG_TARGET,
-            session_id = session_id.as_str(),
-            "session_meta_title_generation_in_flight"
-        );
         return;
     };
     let messages = match session.api.get_session_messages(&session_id, None) {

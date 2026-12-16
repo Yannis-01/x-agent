@@ -2,14 +2,6 @@
 
 use super::*;
 
-/// 静态段截断前的 token 占比快照：只用于观测日志，参数打包避免观测入口过长。
-struct TokenShare<'a> {
-    context_window: u64,
-    sections: &'a StaticSections,
-    dynamic: &'a [AttachmentMessage],
-    static_tokens: u64,
-}
-
 /// 一组附件消息对应的会话消息，顺序不变；不做注入决策。
 fn messages_of(attachments: &[AttachmentMessage]) -> Vec<Message> {
     attachments
@@ -46,8 +38,8 @@ impl ContextAttachments {
     }
 
     /// 静态段限流：静态段总 token 超过 `static_limit(context_window)` 时按注册顺序从尾部
-    /// 逐段移除。token 服务缺席或计量失败时跳过限流（缺席已由 `context_window` 记过 warn，
-    /// 这里不再重复），本次收集的静态段全部保留。
+    /// 逐段移除。窗口未知、token 服务缺席或计量失败时跳过限流，本次收集的静态段全部保留。
+    /// 每次请求都会经过这里，跳过属于正常流程，不记日志；只有真的移除了静态段才留痕。
     pub(super) fn limit_static_sections(
         &self,
         meter: Option<&ContextTokenMeterService>,
@@ -55,7 +47,6 @@ impl ContextAttachments {
         model: &ModelRef,
         context_window: Option<u64>,
         sections: &mut StaticSections,
-        dynamic: &[AttachmentMessage],
     ) {
         if sections.is_empty() {
             return;
@@ -64,7 +55,6 @@ impl ContextAttachments {
             return;
         };
         let Some(context_window) = context_window else {
-            Self::log_truncation_skipped(session_id, sections);
             return;
         };
         let mut static_tokens = match self.static_tokens(meter, session_id, model, sections) {
@@ -75,17 +65,6 @@ impl ContextAttachments {
             }
         };
         let limit = static_limit(context_window);
-        self.log_token_share(
-            meter,
-            session_id,
-            model,
-            TokenShare {
-                context_window,
-                sections,
-                dynamic,
-                static_tokens,
-            },
-        );
         self.truncate_sections(
             meter,
             session_id,
@@ -93,16 +72,6 @@ impl ContextAttachments {
             sections,
             &mut static_tokens,
             limit,
-        );
-    }
-
-    fn log_truncation_skipped(session_id: &SessionId, sections: &StaticSections) {
-        // 窗口未知时只跳过截断：按 50 000 保底值截断会误删本来放得下的静态段。
-        tracing::debug!(
-            target: LOG_TARGET,
-            session_id = %session_id,
-            sections = sections.len(),
-            "static_attachment_truncation_skipped"
         );
     }
 
@@ -151,61 +120,5 @@ impl ContextAttachments {
             .collect();
         let _ = session_id;
         meter.api.estimate_messages(&messages, model)
-    }
-
-    /// 记录截断前各静态段与动态总量的 token 占比。这几项只用于观测，不参与限流，计量失败按缺省值记。
-    /// 静态段总量在上限之内时是 debug 级的常规记录；超过上限才升为 error 级报错。
-    /// 未超限且 debug 未启用时直接返回：占比要做 N+1 次计量，常规路径不再付这笔开销。
-    /// 启用判定与记录使用同一个 target，按 `codeagent_context_attachments=debug` 过滤时记录照常输出。
-    fn log_token_share(
-        &self,
-        meter: &ContextTokenMeterService,
-        session_id: &SessionId,
-        model: &ModelRef,
-        share: TokenShare<'_>,
-    ) {
-        let TokenShare {
-            context_window,
-            sections,
-            dynamic,
-            static_tokens,
-        } = share;
-        let limit = static_limit(context_window);
-        if static_tokens > limit || tracing::enabled!(target: LOG_TARGET, tracing::Level::DEBUG) {
-            let tokens_of = |attachments: &[AttachmentMessage]| {
-                meter
-                    .api
-                    .estimate_messages(&messages_of(attachments), model)
-            };
-            let section_tokens: Vec<_> = sections
-                .iter()
-                .filter_map(|(name, attachments)| {
-                    tokens_of(attachments)
-                        .ok()
-                        .map(|tokens| (name.as_str(), tokens))
-                })
-                .collect();
-            let dynamic_tokens = tokens_of(dynamic).unwrap_or(0);
-            // 同一条记录只按是否超限区分级别，字段保持一致。
-            macro_rules! token_share {
-                ($level:ident) => {
-                    tracing::$level!(
-                        target: LOG_TARGET,
-                        session_id = %session_id,
-                        context_window,
-                        limit,
-                        static_tokens,
-                        dynamic_tokens,
-                        sections = ?section_tokens,
-                        "attachment_token_share"
-                    )
-                };
-            }
-            if static_tokens > limit {
-                token_share!(error);
-            } else {
-                token_share!(debug);
-            }
-        }
     }
 }

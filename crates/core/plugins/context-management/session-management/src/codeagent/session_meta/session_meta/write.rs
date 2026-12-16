@@ -270,12 +270,7 @@ impl SessionMeta {
         }
         if !written.applied {
             // operation_id 重放，或并发中更晚的提交已经越过本次修订：事实已提交，但不再重复
-            // 通知。订阅方按 transcript 修订读事实。
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = session_id.as_str(),
-                "session_meta_notification_skipped_not_applied"
-            );
+            // 通知，属于正常流程，不记日志。订阅方按 transcript 修订读事实。
             return Ok(receipt_of(
                 session_id,
                 fact.receipt.revision,

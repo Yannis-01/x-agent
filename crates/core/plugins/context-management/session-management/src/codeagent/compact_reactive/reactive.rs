@@ -343,13 +343,6 @@ impl CompactReactive {
     /// 压缩提交后会话是否确实变小；读不到消息时视为没有变小。
     async fn shrank(&self, session_id: &SessionId, before: Option<Footprint>) -> bool {
         let after = self.footprint(session_id).await;
-        tracing::debug!(
-            target: LOG_TARGET,
-            session_id = %session_id,
-            ?before,
-            ?after,
-            "compact_reactive_footprint"
-        );
         match (before, after) {
             (Some(before), Some(after)) => after < before,
             _ => false,
@@ -364,12 +357,6 @@ impl CompactReactive {
             .ok()?
             .ok()?;
         if messages.messages.len() < 2 {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = %session_id,
-                messages = messages.messages.len(),
-                "compact_reactive_not_enough_messages"
-            );
             return None;
         }
         self.query_resolved_model(session_id).await

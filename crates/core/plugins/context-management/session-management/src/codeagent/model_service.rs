@@ -26,8 +26,6 @@ use agent_runtime_contracts::TurnAdmissionScope;
 
 /// 向模型服务查询窗口的等待上限：只是读取能力快照，超时按查询失败回退。
 const WINDOW_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
-/// 窗口解析留痕的日志目标：宿主可按它把窗口来源放进本机诊断输出。
-pub const WINDOW_LOG_TARGET: &str = "codeagent_context_window";
 /// 未声明输出上限时的封顶规则：窗口的四分之一，且不超过该绝对上界。
 const MAX_OUTPUT_RATIO: u64 = 4;
 const MAX_OUTPUT_CAP: u64 = 32_000;
@@ -36,7 +34,7 @@ const MAX_OUTPUT_CAP: u64 = 32_000;
 ///
 /// 模型服务是窗口的唯一权威来源：它的 `model_context_window` 读的是本轮实际绑定目标的能力
 /// 快照。只有模型服务缺席、绑定失败或模型没有声明窗口时才回退，回到计量服务的声明/族规则
-/// 兜底，并保留它在日志里的来源标记。
+/// 兜底。窗口查询每次请求都会发生，属于正常流程，不记日志。
 pub(crate) async fn window_limits(
     run: &PluginRunContext,
     session_id: &SessionId,
@@ -50,34 +48,13 @@ pub(crate) async fn window_limits(
     };
     let model = session_model.as_ref().unwrap_or(model);
     if let Some(limits) = bound_window(run, session_id, model).await {
-        tracing::debug!(
-            target: WINDOW_LOG_TARGET,
-            session_id = %session_id,
-            model = %model.model_id,
-            source = "model",
-            context_window = limits.context_window,
-            max_input = limits.max_input,
-            max_output = limits.max_output,
-            "context_window_resolved"
-        );
         return limits;
     }
-    let limits = meter_limits(run, session_id, model).unwrap_or(ContextWindowLimits {
+    meter_limits(run, session_id, model).unwrap_or(ContextWindowLimits {
         context_window: 0,
         max_input: 0,
         max_output: 0,
-    });
-    tracing::debug!(
-        target: WINDOW_LOG_TARGET,
-        session_id = %session_id,
-        model = %model.model_id,
-        source = "meter",
-        context_window = limits.context_window,
-        max_input = limits.max_input,
-        max_output = limits.max_output,
-        "context_window_resolved"
-    );
-    limits
+    })
 }
 
 /// 模型服务给出的窗口：绑定本轮运行时后读取 `model_context_window`。
@@ -91,16 +68,7 @@ async fn bound_window(
 ) -> Option<ContextWindowLimits> {
     let service = match run.get::<LlmRuntimeService>() {
         Ok(service) => service,
-        Err(error) => {
-            tracing::debug!(
-                target: WINDOW_LOG_TARGET,
-                session_id = %session_id,
-                reason = "lookup",
-                error = ?error,
-                "context_window_model_unavailable"
-            );
-            return None;
-        }
+        Err(_) => return None,
     };
     let mut context = model_call_context(session_id);
     let routes =
@@ -117,16 +85,7 @@ async fn bound_window(
         .call_async(|service, _| async move {
             let api = match service.bind(context, routes.as_ref()) {
                 Ok(api) => api,
-                Err(error) => {
-                    tracing::debug!(
-                        target: WINDOW_LOG_TARGET,
-                        session_id = %session_id,
-                        reason = "bind",
-                        error = ?error,
-                        "context_window_model_unavailable"
-                    );
-                    return None;
-                }
+                Err(_) => return None,
             };
             let window = match api.model_context_window(None).await {
                 Ok(window) => window,
@@ -134,16 +93,7 @@ async fn bound_window(
                     let target = target?;
                     match api.model_context_window(Some(target)).await {
                         Ok(window) => window,
-                        Err(error) => {
-                            tracing::debug!(
-                                target: WINDOW_LOG_TARGET,
-                                session_id = %session_id,
-                                reason = "query",
-                                error = ?error,
-                                "context_window_model_unavailable"
-                            );
-                            return None;
-                        }
+                        Err(_) => return None,
                     }
                 }
             };

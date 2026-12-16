@@ -39,8 +39,8 @@ use cordis_plugin_sdk::{
 use serde_json::Value;
 
 use crate::codeagent::context_dtb::{
-    CONFIG_OBJECT_KEY, ContextDtb, GuidanceInjector, LOG_TARGET, local_cache_path,
-    read_local_cache, register_guidance_serializer, resolve_config, settings_patch,
+    CONFIG_OBJECT_KEY, ContextDtb, GuidanceInjector, LOG_TARGET, read_local_cache,
+    register_guidance_serializer, resolve_config, settings_patch,
 };
 use crate::codeagent::event_envelope::unpack;
 use context_management_contracts::EventEnvelope;
@@ -108,13 +108,6 @@ impl Plugin for ContextDtbPlugin {
         mount_loop_lifecycle(&context, &dtb, &injector)?;
         mount_session_closed(&context, &dtb)?;
         context.provide(Arc::new(ContextDtbService))?;
-        tracing::debug!(
-            target: LOG_TARGET,
-            enabled = dtb.enabled(),
-            initial_budget = dtb.config().initial_budget,
-            additional_budget = dtb.config().additional_budget,
-            "dtb_plugin_started"
-        );
         Ok(())
     }
 }
@@ -238,6 +231,7 @@ async fn resolve_runtime_config(
         register_config_fields(&registry);
     }
     let mut layers = Vec::new();
+    // 设置服务缺席（精简装配）或没有任何用户配置时按默认值，属于装配的正常流程，不记日志。
     match context.service_snapshot::<SettingsProvider>() {
         Ok(provider) => match read_settings_patch(&provider).await {
             Ok(Some(patch)) if !patch.is_empty() => layers.push(patch),
@@ -248,19 +242,11 @@ async fn resolve_runtime_config(
                 "dtb_settings_read_failed"
             ),
         },
-        Err(_) => tracing::debug!(target: LOG_TARGET, "dtb_settings_service_absent"),
+        Err(_) => {}
     }
     let cache = read_local_cache();
     if !cache.is_empty() {
         layers.push(cache);
-    }
-    if layers.is_empty() {
-        tracing::debug!(
-            target: LOG_TARGET,
-            path_key = CONFIG_OBJECT_KEY,
-            local_cache = local_cache_path().is_some(),
-            "dtb_config_defaults_only"
-        );
     }
     resolve_config(defaults, &layers)
 }

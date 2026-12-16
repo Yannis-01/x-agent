@@ -88,13 +88,6 @@ impl CompactAuto {
         self.publish_warning(&payload.session_id, warning);
 
         if self.should_skip(&payload, &config) {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = %payload.session_id,
-                disabled = config.disabled,
-                query_source = %payload.query_source.0,
-                "compact_auto_skipped"
-            );
             return;
         }
 
@@ -115,11 +108,6 @@ impl CompactAuto {
     /// 压缩完成返回）之后，本轮才会继续装配上下文。
     pub async fn on_before_turn_start(&self, session_id: SessionId, turn_id: TurnId) {
         let Some(session) = self.run.get::<SessionService>().ok() else {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = %session_id,
-                "compact_auto_session_service_unavailable"
-            );
             return;
         };
         let Some(messages) = session
@@ -128,30 +116,14 @@ impl CompactAuto {
             .and_then(Result::ok)
             .map(|view| view.messages)
         else {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = %session_id,
-                "compact_auto_session_messages_unavailable"
-            );
             return;
         };
         // 首个轮次开始时可能还没有落库的用户消息，此时没有可压缩的对话区间；等下一轮再
         // 触发，避免把一次必然失败的压缩计入熔断。
         if messages.len() < 2 {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = %session_id,
-                messages = messages.len(),
-                "compact_auto_not_enough_messages"
-            );
             return;
         }
         let Some((model, model_window)) = self.query_resolved_model(&session_id).await else {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = %session_id,
-                "compact_auto_model_unavailable"
-            );
             return;
         };
         self.on_turn_start(AutoTurnStart {
