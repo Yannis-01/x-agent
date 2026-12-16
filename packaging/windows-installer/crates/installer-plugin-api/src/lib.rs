@@ -1,7 +1,7 @@
 //! Contracts for compile-time Rust plugins and runtime external plugin manifests.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -88,12 +88,23 @@ fn default_install_dir_env_var() -> String {
 
 impl Default for ProductBranding {
     fn default() -> Self {
+        let is_win = cfg!(windows);
+        let ver = env!("CARGO_PKG_VERSION");
+        let arch = std::env::consts::ARCH;
         Self {
             app_name: "CodeAgent".to_string(),
             product_id: "CodeAgent".to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            build_label_zh: format!("v{} · Windows 64 位原生构建", env!("CARGO_PKG_VERSION")),
-            build_label_en: format!("v{} · Windows 64-bit native build", env!("CARGO_PKG_VERSION")),
+            version: ver.to_string(),
+            build_label_zh: if is_win {
+                format!("v{ver} · Windows 64 位原生构建")
+            } else {
+                format!("v{ver} · Linux ({arch}) 原生构建")
+            },
+            build_label_en: if is_win {
+                format!("v{ver} · Windows 64-bit native build")
+            } else {
+                format!("v{ver} · Linux ({arch}) native build")
+            },
             tagline_zh: "面向开发者的本地智能编程助手，原生 Rust CLI & TUI，轻量高效、本地优先。".to_string(),
             tagline_en: "Local-first AI coding assistant for developers, built as a fast native Rust CLI & TUI.".to_string(),
             publisher: "CodeAgent".to_string(),
@@ -109,21 +120,37 @@ impl Default for ProductBranding {
                 LicenseSection {
                     title_zh: "2. 授权范围：".to_string(),
                     title_en: "2. Scope of the license. ".to_string(),
-                    body_zh: format!("您可在个人或企业开发环境中安装与使用 CodeAgent v{} 及其内置组件，不得对安装包进行恶意篡改或未授权二次打包分发。", env!("CARGO_PKG_VERSION")),
-                    body_en: format!("You may install and use CodeAgent v{} and its bundled components in personal or enterprise development environments. You may not maliciously tamper with the installer or repackage it for unauthorized redistribution.", env!("CARGO_PKG_VERSION")),
+                    body_zh: format!("您可在个人或企业开发环境中安装与使用 CodeAgent v{ver} 及其内置组件，不得对安装包进行恶意篡改或未授权二次打包分发。"),
+                    body_en: format!("You may install and use CodeAgent v{ver} and its bundled components in personal or enterprise development environments. You may not maliciously tamper with the installer or repackage it for unauthorized redistribution."),
                 },
                 LicenseSection {
                     title_zh: "3. 配置目录与卸载说明：".to_string(),
                     title_en: "3. Configuration and uninstallation. ".to_string(),
-                    body_zh: "用户配置、MCP 服务与技能资产默认保存在 %USERPROFILE%\\.cac 目录中；卸载程序默认保留该配置目录，您可在卸载确认页按需勾选清理。".to_string(),
-                    body_en: "User settings, MCP servers, and skill assets are stored in %USERPROFILE%\\.cac by default. Uninstalling preserves this configuration folder unless you choose to remove it.".to_string(),
+                    body_zh: if is_win {
+                        "用户配置、MCP 服务与技能资产默认保存在 %USERPROFILE%\\.cac 目录中；卸载程序默认保留该配置目录，您可在卸载确认页按需勾选清理。".to_string()
+                    } else {
+                        "用户配置、MCP 服务与技能资产默认保存在 ~/.cac 目录中；卸载程序默认保留该配置目录，您可在卸载确认时按需选择清理。".to_string()
+                    },
+                    body_en: if is_win {
+                        "User settings, MCP servers, and skill assets are stored in %USERPROFILE%\\.cac by default. Uninstalling preserves this configuration folder unless you choose to remove it.".to_string()
+                    } else {
+                        "User settings, MCP servers, and skill assets are stored in ~/.cac by default. Uninstalling preserves this configuration directory unless you choose to remove it.".to_string()
+                    },
                 },
             ],
             default_user_install_subpath: "CodeAgentCLI".to_string(),
             default_all_users_install_subpath: "CodeAgentCLI".to_string(),
             default_data_subpath: ".cac".to_string(),
-            core_executable_rel_path: "bin\\codeagent.exe".to_string(),
-            tui_executable_rel_path: "bin\\tui\\codeagent-tui.exe".to_string(),
+            core_executable_rel_path: if is_win {
+                "bin\\codeagent.exe".to_string()
+            } else {
+                "bin/codeagent".to_string()
+            },
+            tui_executable_rel_path: if is_win {
+                "bin\\tui\\codeagent-tui.exe".to_string()
+            } else {
+                "bin/tui/codeagent-tui".to_string()
+            },
             core_size_mb: 42.8,
             core_component_name_zh: "CodeAgent 核心程序".to_string(),
             core_component_name_en: "CodeAgent Core".to_string(),
@@ -176,6 +203,8 @@ pub struct ComponentSpec {
     /// Relative path inside the payload directory (e.g. `core.zip` or `components/browser.zip`).
     pub payload_path: Option<String>,
     pub source_plugin_id: String,
+    #[serde(default)]
+    pub env_vars: BTreeMap<String, String>,
 }
 
 /// Installation scope selected in Step 5.
@@ -261,6 +290,12 @@ pub struct InstalledReceipt {
     pub auto_start_name: Option<String>,
     pub uninstall_registry_key: Option<String>,
     pub installed_files: Vec<String>,
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub created_symlinks: Vec<PathBuf>,
+    #[serde(default)]
+    pub modified_shell_files: Vec<PathBuf>,
 }
 
 /// Summary of an existing installation detected on this machine, used to prefill upgrade/reinstall UI.
@@ -395,6 +430,8 @@ pub struct ExternalPluginManifest {
     #[serde(default = "default_plugin_priority")]
     pub priority: i32,
     #[serde(default)]
+    pub platforms: Vec<String>,
+    #[serde(default)]
     pub components: Vec<ExternalComponentDef>,
     #[serde(default)]
     pub env_checks: Vec<ExternalEnvCheckSpec>,
@@ -427,6 +464,10 @@ pub struct ExternalComponentDef {
     pub payload_zip: Option<String>,
     /// Subdirectory under `install_dir` where `payload_zip` should be extracted (default: `extensions/<id>`).
     pub target_subdir: Option<String>,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    #[serde(default)]
+    pub env_vars: BTreeMap<String, String>,
 }
 
 /// External executable environment check declared in `*.plugin.json`.
@@ -487,6 +528,8 @@ pub struct InstallerProfile {
     pub branding: BrandingOverride,
     pub env_checks: EnvCheckProfileConfig,
     pub plugins: PluginProfileConfig,
+    #[serde(default)]
+    pub env_vars: BTreeMap<String, String>,
 }
 
 /// Optional branding field overrides supplied by a profile.
@@ -547,6 +590,8 @@ pub struct DeclarativeEnvCheck {
     pub label_en: String,
     #[serde(default)]
     pub required: bool,
+    #[serde(default)]
+    pub platforms: Vec<String>,
     #[serde(flatten)]
     pub kind: DeclarativeCheckKind,
 }
@@ -634,4 +679,35 @@ impl Default for PluginProfileConfig {
 /// Returns current local wall-clock time formatted as `HH:MM:SS`.
 pub fn current_hhmmss() -> String {
     chrono::Local::now().format("%H:%M:%S").to_string()
+}
+
+/// Returns `true` when `platforms` is empty or matches `target_os` (`"windows"`, `"linux"`, `"macos"`, `"unix"`).
+pub fn matches_platform(platforms: &[String], target_os: &str) -> bool {
+    if platforms.is_empty() {
+        return true;
+    }
+    let normalized_os = target_os.trim().to_ascii_lowercase();
+    platforms.iter().any(|entry| {
+        let p = entry.trim().to_ascii_lowercase();
+        match p.as_str() {
+            "all" | "*" => true,
+            "win" | "win32" | "windows" => normalized_os == "windows",
+            "linux" => normalized_os == "linux",
+            "mac" | "macos" | "darwin" => normalized_os == "macos",
+            "unix" | "posix" => matches!(normalized_os.as_str(), "linux" | "macos" | "freebsd"),
+            other => other == normalized_os,
+        }
+    })
+}
+
+/// Returns `true` when `platforms` applies to the current compilation target OS.
+pub fn matches_current_platform(platforms: &[String]) -> bool {
+    matches_platform(platforms, std::env::consts::OS)
+}
+
+/// Expands `${INSTALL_DIR}`, `${BIN_DIR}`, and `${DATA_DIR}` placeholders inside declarative profile/plugin values.
+pub fn expand_template_vars(raw: &str, install_dir: &Path, data_dir: &Path) -> String {
+    raw.replace("${INSTALL_DIR}", &install_dir.to_string_lossy())
+        .replace("${BIN_DIR}", &install_dir.join("bin").to_string_lossy())
+        .replace("${DATA_DIR}", &data_dir.to_string_lossy())
 }
