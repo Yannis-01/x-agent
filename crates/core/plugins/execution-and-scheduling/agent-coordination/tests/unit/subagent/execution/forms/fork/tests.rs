@@ -270,7 +270,9 @@ async fn the_fork_clones_the_parent_and_the_child_session_becomes_the_agent() {
 
     // 结果里的代理身份就是分叉出来的子会话标识；工作区隔离不在本任务范围内。
     assert_eq!(inherited.agent_id, AgentId::from("forked-session"));
-    assert_eq!(inherited.task_id.as_str(), "task-1");
+    // 任务编号沿用子代理标识（= 子会话标识）：登记簿按生产方指定的编号登记，界面不需要
+    // “任务 → 子代理”对照表。
+    assert_eq!(inherited.task_id.as_str(), "forked-session");
     assert_eq!(inherited.workspace_path, None);
     assert_eq!(inherited.workspace_branch, None);
 

@@ -80,7 +80,7 @@ pub use execution::task::progress::SubagentProgress;
 pub use execution::{
     Activations, BackgroundExecution, ForkExecution, SubagentExecution, SyncExecution,
 };
-pub use recovery::{RecoveryLayer, SubagentRecovery};
+pub use recovery::{DeliverTracking, RecoveryLayer, SubagentRecovery};
 pub use result::{
     BackgroundSettlement, MetadataStoreLayer, RESULT_MAX_CHARS, ResultLayer, SubagentResults,
     TerminationClaim, WAKEUP_SUMMARY_MAX_CHARS, truncate_tail,
