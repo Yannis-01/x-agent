@@ -6,7 +6,6 @@
 //! `session-prompt-history`（见 [`prompt_history`]），它独立成代次、不依赖 Agent Runtime。
 
 use crate::api::{self, ABORT_PATH, PROMPT_ASYNC_PATH, SESSION_STATUS_PATH};
-use agent_coordination_contracts::SubagentMetadataService;
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::service::SessionMetaTagService;
@@ -22,6 +21,7 @@ use model_selection_contracts::services::ModelSelector;
 use model_selection_contracts::{TranscriptModelSelector, TranscriptModelWriter};
 use permission_contracts::{SessionPermissionModeQueryService, SessionPermissionModeSwitchService};
 use std::{convert::Infallible, io, sync::Arc};
+use subagent_contracts::SubagentMetadataService;
 use subagent_management_contracts::SubagentCatalogService;
 
 mod factory;

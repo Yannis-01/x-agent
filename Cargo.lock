@@ -87,22 +87,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "agent-coordination-contracts"
-version = "0.1.0"
-dependencies = [
- "agent-runtime-contracts",
- "chrono",
- "cordis-rs",
- "core-contracts",
- "core-domain-events",
- "core-wire",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "agent-core-embedded"
 version = "0.1.0"
 dependencies = [
@@ -264,6 +248,34 @@ name = "agent-runtime-health"
 version = "0.1.0"
 dependencies = [
  "core-contracts",
+]
+
+[[package]]
+name = "agent-task-jobs-adapter"
+version = "0.1.0"
+dependencies = [
+ "core-contracts",
+ "serde_json",
+ "subagent-contracts",
+ "task-jobs-contracts",
+ "tracing",
+]
+
+[[package]]
+name = "agent-team-contracts"
+version = "0.1.0"
+dependencies = [
+ "agent-runtime-contracts",
+ "chrono",
+ "cordis-rs",
+ "core-contracts",
+ "core-domain-events",
+ "core-wire",
+ "serde",
+ "serde_json",
+ "subagent-contracts",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -978,47 +990,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "codeagent-plugin-agent-coordination"
-version = "0.1.0"
-dependencies = [
- "agent-coordination-contracts",
- "agent-plugin-http",
- "agent-runtime-contracts",
- "axum",
- "chrono",
- "codeagent-plugin-plugin-framework",
- "codeagent-plugin-sdk-integration",
- "codeagent-plugin-task-jobs",
- "configuration-and-feature-flags-contracts",
- "context-management-contracts 0.1.0",
- "cordis-plugin-sdk",
- "core-contracts",
- "core-domain-events",
- "core-plugin-catalog",
- "core-runtime-services",
- "core-wire",
- "environment-management-contracts",
- "fs-contracts",
- "futures-util",
- "model-access-contracts",
- "model-selection-contracts",
- "permission-contracts",
- "serde",
- "serde_json",
- "storage-contracts",
- "subagent-management-contracts",
- "subprocess-contracts",
- "task-jobs-contracts",
- "tempfile",
- "tokio",
- "tool-execution-contracts",
- "tower",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
 name = "codeagent-plugin-agent-kernel"
 version = "0.1.0"
 dependencies = [
@@ -1065,6 +1036,49 @@ dependencies = [
  "tokio",
  "tool-execution-contracts",
  "tracing",
+]
+
+[[package]]
+name = "codeagent-plugin-agent-team"
+version = "0.1.0"
+dependencies = [
+ "agent-plugin-http",
+ "agent-runtime-contracts",
+ "agent-task-jobs-adapter",
+ "agent-team-contracts",
+ "axum",
+ "chrono",
+ "codeagent-plugin-plugin-framework",
+ "codeagent-plugin-sdk-integration",
+ "codeagent-plugin-subagent",
+ "codeagent-plugin-task-jobs",
+ "configuration-and-feature-flags-contracts",
+ "context-management-contracts 0.1.0",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-domain-events",
+ "core-plugin-catalog",
+ "core-runtime-services",
+ "core-wire",
+ "environment-management-contracts",
+ "fs-contracts",
+ "futures-util",
+ "model-access-contracts",
+ "model-selection-contracts",
+ "permission-contracts",
+ "serde",
+ "serde_json",
+ "storage-contracts",
+ "subagent-contracts",
+ "subagent-management-contracts",
+ "subprocess-contracts",
+ "task-jobs-contracts",
+ "tempfile",
+ "tokio",
+ "tool-execution-contracts",
+ "tower",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1634,7 +1648,6 @@ dependencies = [
 name = "codeagent-plugin-hook-management"
 version = "0.1.0"
 dependencies = [
- "agent-coordination-contracts",
  "agent-plugin-http",
  "agent-runtime-contracts",
  "codeagent-plugin-configuration-and-feature-flags",
@@ -1662,6 +1675,7 @@ dependencies = [
  "serde_json",
  "session-controller-contracts",
  "sha2 0.10.9",
+ "subagent-contracts",
  "subprocess-contracts",
  "task-list-contracts",
  "tempfile",
@@ -2221,7 +2235,6 @@ dependencies = [
 name = "codeagent-plugin-session-controller"
 version = "0.1.0"
 dependencies = [
- "agent-coordination-contracts",
  "agent-plugin-http",
  "agent-runtime-contracts",
  "axum",
@@ -2242,6 +2255,7 @@ dependencies = [
  "serde",
  "serde_json",
  "session-controller-contracts",
+ "subagent-contracts",
  "subagent-management-contracts",
  "tempfile",
  "tokio",
@@ -2417,6 +2431,46 @@ dependencies = [
  "tempfile",
  "tokio",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "codeagent-plugin-subagent"
+version = "0.1.0"
+dependencies = [
+ "agent-plugin-http",
+ "agent-runtime-contracts",
+ "agent-task-jobs-adapter",
+ "axum",
+ "chrono",
+ "codeagent-plugin-plugin-framework",
+ "codeagent-plugin-sdk-integration",
+ "codeagent-plugin-task-jobs",
+ "configuration-and-feature-flags-contracts",
+ "context-management-contracts 0.1.0",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "core-runtime-services",
+ "core-wire",
+ "environment-management-contracts",
+ "fs-contracts",
+ "futures-util",
+ "model-access-contracts",
+ "model-selection-contracts",
+ "permission-contracts",
+ "serde",
+ "serde_json",
+ "storage-contracts",
+ "subagent-contracts",
+ "subagent-management-contracts",
+ "task-jobs-contracts",
+ "tempfile",
+ "tokio",
+ "tool-execution-contracts",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -3082,12 +3136,12 @@ dependencies = [
 name = "core-bootstrap"
 version = "0.1.0"
 dependencies = [
- "agent-coordination-contracts",
  "agent-event-journal",
  "agent-local-credentials",
  "agent-plugin-http",
  "agent-runtime-activity",
  "agent-runtime-contracts",
+ "agent-team-contracts",
  "async-stream",
  "async-trait",
  "authorization-and-approval-contracts",
@@ -3102,9 +3156,9 @@ dependencies = [
  "codeagent-acp-sdk",
  "codeagent-compatibility-plugin-host-manager",
  "codeagent-extension-assets",
- "codeagent-plugin-agent-coordination",
  "codeagent-plugin-agent-kernel",
  "codeagent-plugin-agent-runtime",
+ "codeagent-plugin-agent-team",
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-background-jobs",
  "codeagent-plugin-cac-llm",
@@ -3161,6 +3215,7 @@ dependencies = [
  "codeagent-plugin-skill-tool",
  "codeagent-plugin-slash-command",
  "codeagent-plugin-storage",
+ "codeagent-plugin-subagent",
  "codeagent-plugin-subagent-management",
  "codeagent-plugin-task-jobs",
  "codeagent-plugin-tool-ask-user",
@@ -3237,6 +3292,7 @@ dependencies = [
  "shell-contracts",
  "skill-command-contracts",
  "storage-contracts",
+ "subagent-contracts",
  "subagent-management-contracts",
  "subprocess-contracts",
  "subtle",
@@ -3269,12 +3325,13 @@ dependencies = [
  "agent-event-journal",
  "agent-runtime-contracts",
  "authorization-and-approval-contracts",
- "codeagent-plugin-agent-coordination",
  "codeagent-plugin-agent-kernel",
+ "codeagent-plugin-agent-team",
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-cac-llm",
  "codeagent-plugin-permission-approval",
  "codeagent-plugin-sdk-integration",
+ "codeagent-plugin-subagent",
  "codeagent-plugin-tool-runtime",
  "context-management-contracts 0.1.0",
  "cordis-rs",
@@ -3393,8 +3450,8 @@ dependencies = [
 name = "core-bootstrap-plan"
 version = "0.1.0"
 dependencies = [
- "agent-coordination-contracts",
  "agent-runtime-contracts",
+ "agent-team-contracts",
  "authorization-and-approval-contracts",
  "background-jobs-contracts",
  "codeagent-plugin-environment-management",
@@ -3433,6 +3490,7 @@ dependencies = [
  "shell-contracts",
  "skill-command-contracts",
  "storage-contracts",
+ "subagent-contracts",
  "subagent-management-contracts",
  "subprocess-contracts",
  "task-jobs-contracts",
@@ -3467,12 +3525,13 @@ dependencies = [
 name = "core-bootstrap-runtime"
 version = "0.1.0"
 dependencies = [
- "agent-coordination-contracts",
  "agent-event-journal",
  "agent-local-credentials",
  "agent-plugin-http",
  "agent-runtime-activity",
  "agent-runtime-contracts",
+ "agent-task-jobs-adapter",
+ "agent-team-contracts",
  "async-stream",
  "async-trait",
  "authorization-and-approval-contracts",
@@ -3484,9 +3543,9 @@ dependencies = [
  "cmdline-contracts",
  "codeagent-compatibility-plugin-host-manager",
  "codeagent-extension-assets",
- "codeagent-plugin-agent-coordination",
  "codeagent-plugin-agent-kernel",
  "codeagent-plugin-agent-runtime",
+ "codeagent-plugin-agent-team",
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-background-jobs",
  "codeagent-plugin-cac-llm",
@@ -3531,6 +3590,7 @@ dependencies = [
  "codeagent-plugin-skill-tool",
  "codeagent-plugin-slash-command",
  "codeagent-plugin-storage",
+ "codeagent-plugin-subagent",
  "codeagent-plugin-subagent-management",
  "codeagent-plugin-task-jobs",
  "codeagent-plugin-tool-ask-user",
@@ -3610,6 +3670,7 @@ dependencies = [
  "shell-contracts",
  "skill-command-contracts",
  "storage-contracts",
+ "subagent-contracts",
  "subagent-management-contracts",
  "subprocess-contracts",
  "subtle",
@@ -7334,7 +7395,6 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 name = "skill-command-contracts"
 version = "0.1.0"
 dependencies = [
- "agent-coordination-contracts",
  "agent-runtime-contracts",
  "codeagent-extension-assets",
  "cordis-plugin-sdk",
@@ -7345,6 +7405,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "shell-contracts",
+ "subagent-contracts",
  "thiserror",
  "tokio",
  "tracing",
@@ -7535,6 +7596,20 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "subagent-contracts"
+version = "0.1.0"
+dependencies = [
+ "agent-runtime-contracts",
+ "chrono",
+ "cordis-rs",
+ "core-contracts",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

@@ -15,7 +15,8 @@ codeagent-plugin-plugin-framework = { path = "../plugins/infrastructure/plugin-f
 thiserror = "2"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
-agent-coordination-contracts = { workspace = true }
+subagent-contracts = { workspace = true }
+agent-team-contracts = { workspace = true }
 agent-runtime-contracts = { workspace = true }
 authorization-and-approval-contracts = { workspace = true }
 background-jobs-contracts = { workspace = true }

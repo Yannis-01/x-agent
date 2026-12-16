@@ -1,8 +1,8 @@
 //! 通过真实 HTTP 服务在进程内请求三条路由，检验路由注册、会话可见性与代次退役。
 
-use agent_coordination_contracts::AgentCoordinationError;
-use agent_coordination_contracts::SubagentMetadataService;
-use agent_coordination_contracts::subagent::{
+use subagent_contracts::SubagentError;
+use subagent_contracts::SubagentMetadataService;
+use subagent_contracts::subagent::{
     SubagentMetadata, SubagentMetadataLocation, SubagentMetadataStore, SubagentStatus,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
@@ -977,14 +977,14 @@ impl SubagentMetadataStore for FakeSubagentMetadata {
         &'a self,
         _location: &'a SubagentMetadataLocation,
         _metadata: SubagentMetadata,
-    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
+    ) -> BoxFuture<'a, Result<(), SubagentError>> {
         unreachable!("session.children only reads subagent metadata")
     }
 
     fn read_metadata<'a>(
         &'a self,
         location: &'a SubagentMetadataLocation,
-    ) -> BoxFuture<'a, Result<Option<SubagentMetadata>, AgentCoordinationError>> {
+    ) -> BoxFuture<'a, Result<Option<SubagentMetadata>, SubagentError>> {
         Box::pin(async move {
             let key = (
                 location.parent_session_id.to_string(),

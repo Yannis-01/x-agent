@@ -246,7 +246,9 @@ fn is_local_diagnostic(metadata: &tracing::Metadata<'_>) -> bool {
             | codeagent_plugin_sandbox_isolation::LOG_TARGET
             | codeagent_plugin_session_management::codeagent::context_attachments::LOG_TARGET
             | codeagent_plugin_execution_plans::LOG_TARGET
-            | codeagent_plugin_agent_coordination::LOG_TARGET
+            | codeagent_plugin_subagent::LOG_TARGET
+            | codeagent_plugin_agent_team::LOG_TARGET
+            | agent_task_jobs_adapter::LOG_TARGET
             | AGENT_RUNTIME_LOG_TARGET
             | codeagent_plugin_tool_runtime::LOG_TARGET
             | LOCAL_BACKGROUND_JOBS_TARGET
@@ -270,7 +272,9 @@ fn is_agent_runtime_log(metadata: &tracing::Metadata<'_>) -> bool {
         metadata.target(),
         crate::observability::AGENT_RUNTIME_LOG_TARGET
             | codeagent_plugin_tool_runtime::LOG_TARGET
-            | codeagent_plugin_agent_coordination::LOG_TARGET
+            | codeagent_plugin_subagent::LOG_TARGET
+            | codeagent_plugin_agent_team::LOG_TARGET
+            | agent_task_jobs_adapter::LOG_TARGET
             | LOCAL_BACKGROUND_JOBS_TARGET
     )
 }
@@ -281,7 +285,7 @@ fn is_agent_runtime_log(metadata: &tracing::Metadata<'_>) -> bool {
 /// `logs/subagent.log`，不进 Agent Runtime 的滚动文件，也不进标准错误：定位子代理问题
 /// 时只需要盯这一个文件，按 `agent_id` 就能串起一次派发的受理、终态与全部异常。
 fn is_subagent_log(metadata: &tracing::Metadata<'_>) -> bool {
-    metadata.target() == codeagent_plugin_agent_coordination::SUBAGENT_LOG_TARGET
+    metadata.target() == codeagent_plugin_subagent::LOG_TARGET
 }
 
 /// Agent Runtime 日志文件的写入器：工作目录下 `logs/agent-runtime.log`，按天切分。

@@ -1909,8 +1909,8 @@ fn background_default_model_does_not_block_parent_inference() {
 }
 
 async fn background_default_model_and_parent_inference() {
-    use agent_coordination_contracts::{
-        AgentCoordinationService,
+    use subagent_contracts::{
+        SubagentService,
         subagent::{CallerContext, DispatchInput, DispatchResult, RunMode},
     };
     let home = tempfile::tempdir().unwrap();
@@ -1925,7 +1925,7 @@ async fn background_default_model_and_parent_inference() {
     let dispatch = context
         .context()
         .root()
-        .get::<AgentCoordinationService>()
+        .get::<SubagentService>()
         .unwrap()
         .call_async(move |service, _| async move {
             service

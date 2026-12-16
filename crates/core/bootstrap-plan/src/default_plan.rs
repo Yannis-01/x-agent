@@ -33,10 +33,10 @@
 use cordis_rs::Service;
 use core_assembly::{AssemblyPlan, Batch, PlanEntry};
 
-use agent_coordination_contracts::{AgentCoordinationService, SubagentMetadataService};
 use agent_runtime_contracts::services::{
     AgentRuntimeService, PrimaryWatchService, TurnContextService, TurnLifecycleService,
 };
+use agent_team_contracts::AgentTeamService;
 use authorization_and_approval_contracts::services::RuntimeApprovalService;
 use background_jobs_contracts::services::FileMaintenanceService;
 use codeagent_plugin_environment_management::EnvironmentProvider;
@@ -103,12 +103,15 @@ use skill_command_contracts::{
     CommandCatalogService, SkillCatalogService, SlashCommandRegistryService,
 };
 use storage_contracts::services::StorageService;
+use subagent_contracts::{SubagentMetadataService, SubagentService};
 use subagent_management_contracts::SubagentCatalogService;
 use subprocess_contracts::SubprocessExecutorService;
 use task_jobs_contracts::services::TaskJobsService;
 use tool_execution_contracts::ToolRuntimeService;
 
 use core_runtime_services::http_server::HttpServerService;
+use core_runtime_services::lifecycle::LaunchContextService;
+use core_runtime_services::public_events::PublicEventMappingService;
 use core_runtime_services::{
     CliCommandsService, CorePrimitivesService, MaintenanceControl, PluginFrameworkService,
 };
@@ -485,26 +488,35 @@ fn default_serve_phase(plan: &mut AssemblyPlan) {
             .requires(CodeAgentHooksService::NAME)
             .requires(FeatureFlagSdk::NAME),
     );
-    // agent-coordination 发布 SubagentMetadataService；session-controller 把它声明为
-    // 可选依赖，所以协同插件先于会话控制器挂载。
+    // subagent 发布 SubagentMetadataService；session-controller 把它声明为可选依赖，
+    // 所以派发插件先于会话控制器挂载。两个协同插件之间没有相互依赖。可选服务
+    // （选模、会话 worktree）不写进 requires：计划只收敛必需依赖。
     plan.push(
-        service::<AgentCoordinationService>(Batch::Orchestration)
+        service::<SubagentService>(Batch::Orchestration)
             .provides(SubagentMetadataService::NAME)
             .requires(ToolRuntimeService::NAME)
             .requires(AgentRuntimeService::NAME)
             .requires(SessionService::NAME)
-            .requires(SessionMetaService::NAME)
             .requires(SubagentCatalogService::NAME)
+            .requires(FileSystemService::NAME)
+            .requires(HttpServerService::NAME)
+            .requires(TaskJobsService::NAME),
+    );
+    plan.push(
+        service::<AgentTeamService>(Batch::Orchestration)
+            .requires(ToolRuntimeService::NAME)
+            .requires(AgentRuntimeService::NAME)
+            .requires(SessionService::NAME)
+            .requires(SessionMetaService::NAME)
             .requires(FileSystemService::NAME)
             .requires(StorageService::NAME)
             .requires(HttpServerService::NAME)
+            .requires(TaskJobsService::NAME)
             .requires(ContextAttachmentsService::NAME)
             .requires(SessionPermissionModeSwitchService::NAME)
             .requires(SessionPermissionModeQueryService::NAME)
             .requires(PendingPermissionAsksService::NAME)
-            .requires(TaskJobsService::NAME)
-            .requires(FeatureFlagSdk::NAME)
-            .requires(SessionForkService::NAME),
+            .requires(FeatureFlagSdk::NAME),
     );
     plan.push(
         PlanEntry::new(

@@ -168,8 +168,10 @@ rusqlite = { version = "0.32" }
 "subagent-management-contracts" = { workspace = true }
 "codeagent-plugin-plugin-management" = { path = "../plugins/tools-and-extensions/plugin-management" }
 "plugin-management-contracts" = { workspace = true }
-"codeagent-plugin-agent-coordination" = { path = "../plugins/execution-and-scheduling/agent-coordination" }
-"agent-coordination-contracts" = { workspace = true }
+"codeagent-plugin-subagent" = { path = "../plugins/execution-and-scheduling/subagent" }
+"codeagent-plugin-agent-team" = { path = "../plugins/execution-and-scheduling/agent-team" }
+"subagent-contracts" = { workspace = true }
+"agent-team-contracts" = { workspace = true }
 hyper = { version = "1", features = ["client", "http1"] }
 "hyper-util" = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 "http-body-util" = { version = "0.1" }

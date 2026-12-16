@@ -19,13 +19,12 @@
 //! - 团队经协调器的接口建立（与 `TeamCreate`、`Agent` 两个工具走同一条路径），成员的第一轮工作
 //!   随之开始；只把档案写在磁盘上时，名册不会进入领队的请求。
 
-use agent_coordination_contracts::AgentCoordinationService;
-use agent_coordination_contracts::subagent::CallerContext;
-use agent_coordination_contracts::team::{AgentTeam, CreateMemberRequest, CreateTeamRequest};
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentOptions, AgentPresenter, Prompt, RunAgentRequest, SubmissionOutcome, ToolPolicy,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
+use agent_team_contracts::AgentTeamService;
+use agent_team_contracts::team::{AgentTeam, CreateMemberRequest, CreateTeamRequest};
 use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use context_management_contracts::session::CreateSessionParams;
@@ -42,6 +41,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
+use subagent_contracts::subagent::CallerContext;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -177,7 +177,7 @@ impl Plugin for ProbePlugin {
 
     fn inject(&self, _: &Self::Input) -> InjectSpec {
         InjectSpec::none()
-            .optional::<AgentCoordinationService>()
+            .optional::<AgentTeamService>()
             .optional::<SessionService>()
             .optional::<AgentRuntimeService>()
     }
@@ -202,7 +202,7 @@ impl Probe {
     }
 
     fn team(&self) -> Arc<dyn AgentTeam> {
-        Arc::clone(&self.service::<AgentCoordinationService>().team)
+        self.service::<AgentTeamService>().team.clone()
     }
 
     fn service<S: cordis_rs::Service + 'static>(&self) -> Arc<S> {
