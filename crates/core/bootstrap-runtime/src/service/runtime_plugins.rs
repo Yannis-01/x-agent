@@ -135,6 +135,7 @@ mod extension_sidecar;
 mod extension_sidecar_sdk;
 mod file_system;
 mod storage;
+mod task_event_envelope;
 mod tool_runtime;
 mod tools;
 pub(crate) use tool_runtime::ToolRuntimeHandle;
@@ -1724,8 +1725,11 @@ fn emit_task_event(context: &cordis_rs::Context, event: &JobEvent) {
             serde_json::from_value::<TaskStartedProperties>(event.properties.clone())
                 .map_err(TaskEventEmitError::from)
                 .and_then(|properties| {
+                    let session_id = properties.session_id.clone();
+                    let event =
+                        task_event_envelope::envelope::<TaskStarted>(&session_id, properties);
                     context
-                        .emit::<TaskStarted>(properties)
+                        .emit::<TaskStarted>(event)
                         .map_err(TaskEventEmitError::from)
                 })
         }
@@ -1733,8 +1737,11 @@ fn emit_task_event(context: &cordis_rs::Context, event: &JobEvent) {
             serde_json::from_value::<TaskProgressProperties>(event.properties.clone())
                 .map_err(TaskEventEmitError::from)
                 .and_then(|properties| {
+                    let session_id = properties.session_id.clone();
+                    let event =
+                        task_event_envelope::envelope::<TaskProgress>(&session_id, properties);
                     context
-                        .emit::<TaskProgress>(properties)
+                        .emit::<TaskProgress>(event)
                         .map_err(TaskEventEmitError::from)
                 })
         }
@@ -1742,8 +1749,11 @@ fn emit_task_event(context: &cordis_rs::Context, event: &JobEvent) {
             serde_json::from_value::<TaskNotificationProperties>(event.properties.clone())
                 .map_err(TaskEventEmitError::from)
                 .and_then(|properties| {
+                    let session_id = properties.session_id.clone();
+                    let event =
+                        task_event_envelope::envelope::<TaskNotification>(&session_id, properties);
                     context
-                        .emit::<TaskNotification>(properties)
+                        .emit::<TaskNotification>(event)
                         .map_err(TaskEventEmitError::from)
                 })
         }

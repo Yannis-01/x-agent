@@ -89,12 +89,12 @@ fn mappings() -> Vec<ErasedMapping> {
         "task_started",
         &["task.started"],
         EventVisibility::Workspace,
-        move |properties| {
+        move |event| {
             notification(
                 "task.started",
-                properties.session_id.clone(),
-                properties.routing.parent_session_id.clone(),
-                task_event_public_payload(properties)?,
+                event.properties.session_id.clone(),
+                event.properties.routing.parent_session_id.clone(),
+                task_event_public_payload(&event.properties)?,
             )
         },
     )
@@ -103,12 +103,12 @@ fn mappings() -> Vec<ErasedMapping> {
         "task_progress",
         &["task.progress"],
         EventVisibility::Workspace,
-        move |properties| {
+        move |event| {
             notification(
                 "task.progress",
-                properties.session_id.clone(),
-                properties.routing.parent_session_id.clone(),
-                task_event_public_payload(properties)?,
+                event.properties.session_id.clone(),
+                event.properties.routing.parent_session_id.clone(),
+                task_event_public_payload(&event.properties)?,
             )
         },
     )
@@ -117,13 +117,13 @@ fn mappings() -> Vec<ErasedMapping> {
         "task_notification",
         &["task.notification"],
         EventVisibility::Workspace,
-        move |properties| {
+        move |event| {
             notification(
                 "task.notification",
-                properties.session_id.clone(),
-                properties.routing.parent_session_id.clone(),
+                event.properties.session_id.clone(),
+                event.properties.routing.parent_session_id.clone(),
                 // 终态事件不声明 started-only 属性，带出去会让严格消费方解析失败。
-                task_notification_payload(properties)?,
+                task_notification_payload(&event.properties)?,
             )
         },
     )
