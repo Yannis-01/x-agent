@@ -143,7 +143,7 @@ def cargo_build_spec(
     toolchain: str | None = "stable",
     locked: bool = True,
     offline: bool = False,
-    packages: tuple[str, ...] = ("codeagent-installer-app", "codeagent-tui-bridge"),
+    packages: tuple[str, ...] = ("codeagent-installer-app",),
     env: dict[str, str] | None = None,
     target_dir: Path | None = None,
     which=shutil.which,
@@ -323,7 +323,6 @@ def stage_payload(
     desktop_zip: Path | None,
     core_bin: Path | None,
     tui_bin: Path | None,
-    tui_bridge_bin: Path | None,
     wrsb_bin: Path | None = None,
     require_sandbox: bool = False,
     include_sample_plugin: bool = False,
@@ -369,26 +368,17 @@ def stage_payload(
                     rel = Path(member)
                     if rel.is_absolute() or ".." in rel.parts:
                         raise InstallerBuildError(f"Unsafe entry in desktop ZIP: {member}")
-                    if member == "bin/tui/codeagent-tui.exe" and tui_bridge_bin and tui_bridge_bin.is_file():
-                        dest = core_stage / "bin/tui/codeagent-tui-bin.exe"
-                    else:
-                        dest = core_stage / rel
+                    dest = core_stage / rel
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     with zf.open(member, "r") as src, dest.open("wb") as dst:
                         shutil.copyfileobj(src, dst)
-            if tui_bridge_bin and tui_bridge_bin.is_file():
-                shutil.copy2(tui_bridge_bin, core_stage / "bin/tui/codeagent-tui.exe")
         else:
             if not core_bin or not core_bin.is_file():
                 raise InstallerBuildError(f"Core binary not found: {core_bin}")
             if not tui_bin or not tui_bin.is_file():
                 raise InstallerBuildError(f"TUI binary not found: {tui_bin}")
             shutil.copy2(core_bin, core_stage / "bin/codeagent.exe")
-            if tui_bridge_bin and tui_bridge_bin.is_file():
-                shutil.copy2(tui_bridge_bin, core_stage / "bin/tui/codeagent-tui.exe")
-                shutil.copy2(tui_bin, core_stage / "bin/tui/codeagent-tui-bin.exe")
-            else:
-                shutil.copy2(tui_bin, core_stage / "bin/tui/codeagent-tui.exe")
+            shutil.copy2(tui_bin, core_stage / "bin/tui/codeagent-tui.exe")
 
         default_yaml = core_stage / "config/default.yaml"
         if not default_yaml.is_file():
@@ -555,7 +545,6 @@ def build_windows_installer(
     allow_npm_install: bool = False,
     include_sample_plugin: bool = False,
     skip_cargo_build: bool = False,
-    use_tui_bridge: bool = True,
 ) -> tuple[Path, str]:
     """Build `CodeAgent-Setup-<version>[-<profile>]-x64.exe` and return `(exe_path, sha256)`."""
     if desktop_zip is None and desktop_zip_dir is not None:
@@ -590,11 +579,8 @@ def build_windows_installer(
 
     bin_dir = resolved_target_dir.resolve() / rel_out
     installer_ui_exe = bin_dir / "codeagent-installer-ui.exe"
-    tui_bridge_exe = bin_dir / "codeagent-tui-bridge.exe" if use_tui_bridge else None
     if not installer_ui_exe.is_file():
         raise InstallerBuildError(f"Built installer UI binary missing: {installer_ui_exe}")
-    if tui_bridge_exe is not None and not tui_bridge_exe.is_file():
-        raise InstallerBuildError(f"Built TUI bridge binary missing: {tui_bridge_exe}")
 
     # 3. Resolve output path.
     profile_tag = "" if profile == "external" else f"-{profile}"
@@ -616,7 +602,6 @@ def build_windows_installer(
             desktop_zip=desktop_zip,
             core_bin=core_bin,
             tui_bin=tui_bin,
-            tui_bridge_bin=tui_bridge_exe,
             wrsb_bin=wrsb_bin,
             require_sandbox=require_sandbox,
             include_sample_plugin=include_sample_plugin,
@@ -663,7 +648,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-npm-install", action="store_true", help="Run npm install if Tailwind is missing")
     parser.add_argument("--include-sample-plugin", action="store_true", help="Include sample external plugin")
     parser.add_argument("--skip-cargo-build", action="store_true", help="Reuse prebuilt installer UI binaries")
-    parser.add_argument("--no-tui-bridge", action="store_true", help="Package TUI directly without env bridge")
+    parser.add_argument("--no-tui-bridge", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
     try:
@@ -687,7 +672,6 @@ def main(argv: list[str] | None = None) -> int:
             allow_npm_install=args.allow_npm_install,
             include_sample_plugin=args.include_sample_plugin,
             skip_cargo_build=args.skip_cargo_build,
-            use_tui_bridge=not args.no_tui_bridge,
         )
     except (InstallerBuildError, OSError, subprocess.CalledProcessError, ValueError) as error:
         print(f"Windows installer packaging failed: {error}", file=sys.stderr)
