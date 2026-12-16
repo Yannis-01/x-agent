@@ -23,13 +23,16 @@ pub(super) fn public_envelope<P>(
 
 /// 生成一个按时间有序的事件标识，写成 UUID 的 36 位字符串格式。
 ///
-/// 布局与 UUIDv7 一致：前 48 位是 Unix 纪元起的毫秒数，随后是版本号 7、12 位进程号、
-/// 变体标记 10，其余 62 位是进程内递增的序号。标识不使用随机数。
+/// 布局与 UUIDv7 一致：前 48 位是 Unix 纪元起的毫秒数，随后是版本号 7、12 位进程
+/// 判别位、变体标记 10，其余 62 位是进程内递增的序号。标识不使用随机数。
+///
+/// 进程判别位取静态地址的散列：地址空间随机化让不同进程的取值不同，且不引用
+/// `std::process` 命名空间（插件边界门禁禁止）。
 fn now_event_id() -> String {
     let ms = unix_ms_now();
-    let pid = u64::from(std::process::id() & 0x0FFF);
+    let process_bits = process_discriminator();
     let sequence = EVENT_SEQUENCE.fetch_add(1, Ordering::Relaxed) & ((1u64 << 62) - 1);
-    let high = (u64::try_from(ms).unwrap_or(u64::MAX) << 16) | (0x7 << 12) | pid;
+    let high = (u64::try_from(ms).unwrap_or(u64::MAX) << 16) | (0x7 << 12) | process_bits;
     let low = (0b10u64 << 62) | sequence;
     format!(
         "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
@@ -39,6 +42,12 @@ fn now_event_id() -> String {
         low >> 48,
         low & 0xFFFF_FFFF_FFFF
     )
+}
+
+/// 12 位进程判别位：静态变量的运行时地址经斐波那契散列取高位。
+fn process_discriminator() -> u64 {
+    let address = &EVENT_SEQUENCE as *const _ as usize as u64;
+    (address.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) & 0x0FFF
 }
 
 /// 当前时间，RFC 3339 的 UTC 格式。
