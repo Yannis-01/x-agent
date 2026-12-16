@@ -52,6 +52,8 @@ mod context_llm_http_blackbox;
 mod context_llm_services;
 #[path = "integration/session_attachment_blackbox.rs"]
 mod session_attachment_blackbox;
+#[path = "integration/session_compact_auto_abort_blackbox.rs"]
+mod session_compact_auto_abort_blackbox;
 #[path = "integration/session_compact_range_blackbox.rs"]
 mod session_compact_range_blackbox;
 #[path = "integration/session_message_blackbox.rs"]

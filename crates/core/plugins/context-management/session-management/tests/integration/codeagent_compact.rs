@@ -977,3 +977,6 @@ fn compact_request() -> CompactRequest {
         cancellation: CancellationToken::new(),
     }
 }
+
+#[path = "codeagent_compact/cancellation.rs"]
+mod cancellation;
