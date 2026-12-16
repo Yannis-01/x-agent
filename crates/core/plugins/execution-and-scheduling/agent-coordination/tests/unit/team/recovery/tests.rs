@@ -725,3 +725,75 @@ async fn an_empty_scan_removes_nothing() {
     assert!(deleted.is_empty());
     assert!(sweeper.retained().is_empty());
 }
+
+#[tokio::test]
+async fn sweep_all_ignores_the_current_session_but_keeps_the_other_conditions() {
+    let directory = TempDir::new().expect("a temporary directory is available");
+    let root = directory.path().join("teams");
+    // 装配期扫描：本进程还没有会话，因此"属于某个会话"不再构成保留理由。另外两条仍然生效：
+    // 活跃成员与保留期。
+    let owned_dir = seed_team(&root, "owned-old");
+    let active_dir = seed_team(&root, "active-old");
+    let fresh_dir = seed_team(&root, "owned-fresh");
+
+    let entries = vec![
+        TeamScanEntry {
+            team_name: "owned-old".to_owned(),
+            manifest: Some(manifest(
+                "owned-old",
+                Utc::now() - Duration::days(30),
+                Some(CURRENT),
+                vec![member("owned-idle", MemberStatus::Idle)],
+            )),
+        },
+        TeamScanEntry {
+            team_name: "active-old".to_owned(),
+            manifest: Some(manifest(
+                "active-old",
+                Utc::now() - Duration::days(30),
+                Some(OTHER_LEADER),
+                vec![member("still-running", MemberStatus::Idle)],
+            )),
+        },
+        TeamScanEntry {
+            team_name: "owned-fresh".to_owned(),
+            manifest: Some(manifest(
+                "owned-fresh",
+                Utc::now(),
+                Some(CURRENT),
+                vec![member("fresh-idle", MemberStatus::Idle)],
+            )),
+        },
+    ];
+    let runtime = FakeRuntime::new().with_status("still-running", VisibilityStatus::Busy);
+    let sweeper = sweeper_with(&root, RETENTION_DAYS, runtime, entries);
+
+    let deleted = sweeper
+        .sweep_all()
+        .await
+        .expect("the sweep reads the entries");
+
+    assert_eq!(
+        deleted,
+        vec!["owned-old".to_owned()],
+        "an old idle team of any session is reclaimed; active and fresh teams are not"
+    );
+    assert!(!owned_dir.exists(), "the old team directory is removed");
+    assert!(active_dir.exists(), "a team with an active member stays");
+    assert!(
+        fresh_dir.exists(),
+        "a team within the retention window stays"
+    );
+    assert_eq!(
+        reason_of(&sweeper.retained(), "active-old"),
+        Some(RetainReason::ActiveMember)
+    );
+    assert_eq!(
+        reason_of(&sweeper.retained(), "owned-fresh"),
+        Some(RetainReason::WithinRetention)
+    );
+    assert!(
+        reason_of(&sweeper.retained(), "owned-old").is_none(),
+        "the deleted team is not reported as retained"
+    );
+}

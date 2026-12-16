@@ -30,16 +30,28 @@
 //! 结果、也不出现在 [`OrphanSweeper::retained`] 里——它不是团队，回收层既没有档案可判定，也不该
 //! 凭目录名删别人的目录。释放这类目录是运维动作，不是回收动作。
 //!
-//! # 调用时机与已知边界（留给 Task 26）
+//! # 两个入口与调用时机
 //!
-//! 本层只回答"按当前磁盘与运行时，这支团队是否满足四条"。两条编排侧的前提它无法自行验证：
+//! 本层只回答"按当前磁盘与运行时，这支团队是否满足四条"；"由谁在什么时候调用"由上层的两个入口
+//! 区分，本层不自己判断时机：
 //!
-//! - **只在没有别的活跃会话时回收**：别的会话的 idle 团队同样满足四条（不属于本会话、成员空闲、
-//!   超保留期）。启动期回收（"下次启动"）是安全时机；会话退出期的清理应当只处理**该会话登记**
-//!   的团队（那是解散/收尾，不走本层），否则会把另一个还开着的会话的团队删掉。
-//! - **`leader_session: None` 的团队会通过条件 2**（`None != Some(current_session)`）：旧档案或
-//!   建队未完成的团队因此可能在保留期后被回收。这是有意的——没有 leader 记录的团队无法再确认
-//!   归属，长期残留只会被误当成可用团队；更保守的编排应先用别的登记信息判定归属。
+//! - [`OrphanSweeper::sweep`]：带一个"当前会话"，该会话名下的团队即使满足其它条件也保留。它服务
+//!   宿主显式调用（`AgentTeam::cleanup_orphan_teams`）的启动期清理——调用方必须在确认没有别的
+//!   活跃会话时调用。
+//! - [`OrphanSweeper::sweep_all`]：不排除任何会话。插件装配（activation）时由
+//!   `TeamCoordinator::sweep_orphans_as` 调用一次；此时本进程还没有会话，保留期（默认 7 天）就是
+//!   安全边界。**装配之后的热重载不再保证这个前提**：宿主若在同一进程里重建本插件，需要保证
+//!   没有别的活跃会话，或先把保留期当作不可删除窗口。
+//!
+//! 会话退出期的清理**不走本层**：它只处理该会话登记的团队，是"收尾"而不是"孤儿判定"，由
+//! `TeamCoordinator::reclaim_session_teams_as` 完成（先 `abort`/`dispose` 成员，再整目录删除；
+//! 不看保留期、不要求成员空闲）。
+//!
+//! # 已知边界
+//!
+//! **`leader_session: None` 的团队会通过条件 2**（`None != Some(current_session)`）：旧档案或
+//! 建队未完成的团队因此可能在保留期后被回收。这是有意的——没有 leader 记录的团队无法再确认
+//! 归属，长期残留只会被误当成可用团队；更保守的编排应先用别的登记信息判定归属。
 
 //!
 //! # 单个失败不中断整场回收
@@ -165,6 +177,29 @@ impl OrphanSweeper {
         &'a self,
         current_session: &'a SessionId,
     ) -> BoxFuture<'a, Result<Vec<String>, AgentCoordinationError>> {
+        self.sweep_inner(Some(current_session))
+    }
+
+    /// 不排除任何会话地扫一遍团队根目录，删除四条条件同时成立的团队。
+    ///
+    /// 这是插件装配时"下次启动"那次回收的入口：此时本进程还没有会话，没有"当前会话"可以排除。
+    /// 判据与 [`OrphanSweeper::sweep`] 相同，只是第 2 条（不属于当前会话）不生效；保留期因此是
+    /// 唯一的时间边界（见模块文档的"两个入口与调用时机"）。
+    ///
+    /// # 错误
+    ///
+    /// 与 [`OrphanSweeper::sweep`] 相同。
+    pub fn sweep_all(&self) -> BoxFuture<'_, Result<Vec<String>, AgentCoordinationError>> {
+        self.sweep_inner(None)
+    }
+
+    /// 两个公开入口共用的扫描：`current_session` 为 `Some` 时排除该会话名下的团队。
+    ///
+    /// 每次扫描开始先清空保留记录；扫描失败时保留记录为空（不留上一次的结论）。
+    fn sweep_inner<'a>(
+        &'a self,
+        current_session: Option<&'a SessionId>,
+    ) -> BoxFuture<'a, Result<Vec<String>, AgentCoordinationError>> {
         Box::pin(async move {
             // 先清空上一次的记录：本次 scan 失败时也不能把旧结论当成这一次的。
             lock(&self.retained).clear();
@@ -199,17 +234,19 @@ impl OrphanSweeper {
     /// 判定一支团队是否保留；`None` 表示四条条件都成立、可以删除。
     ///
     /// 名字按返回值读：`Some(reason)` 是保留原因，`None` 是"没有保留原因 ⇒ 可删"。顺序即优先级
-    /// （见模块文档）：损坏 → 当前会话 → 活跃成员 → 保留期。
+    /// （见模块文档）：损坏 → 当前会话 → 活跃成员 → 保留期。`current_session` 为 `None` 时第 2 条
+    /// 不生效（装配期全量扫描）。
     fn retention_reason(
         &self,
         entry: &TeamScanEntry,
-        current_session: &SessionId,
+        current_session: Option<&SessionId>,
         now: DateTime<Utc>,
     ) -> Option<RetainReason> {
         let Some(manifest) = entry.manifest.as_ref() else {
             return Some(RetainReason::Unreadable);
         };
-        if manifest.leader_session.as_ref() == Some(current_session) {
+        if current_session.is_some_and(|current| manifest.leader_session.as_ref() == Some(current))
+        {
             return Some(RetainReason::CurrentSession);
         }
         if self.has_active_member(manifest) {
