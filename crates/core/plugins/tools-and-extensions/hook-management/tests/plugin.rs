@@ -2024,6 +2024,74 @@ async fn user_prompt_submit_without_opinion_continues() {
     fiber.dispose().await.unwrap();
 }
 
+/// 内核不再派发 `loop.prompt`，UserPromptSubmit 改由 `loop.lifecycle` 的 BeforeLoopStart 触发：
+/// Run 开始时执行一次，Hook 说阻断就把停止信号带回去。
+#[tokio::test]
+async fn user_prompt_submit_blocks_on_loop_start() {
+    use agent_runtime_contracts::execution_and_scheduling::{
+        AgentContext, LoopPayload, RunId, StopReason, UsageSummary,
+    };
+    use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
+    use agent_runtime_contracts::services::execution_and_scheduling::loop_events::{
+        LoopLifecycleHook, LoopLifecycleStage,
+    };
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let host = Arc::new(Host {
+        raw: HookRawOutput {
+            stdout: json!({"decision":"block","reason":"prompt not allowed"}).to_string(),
+            ..Host::default().raw
+        },
+        ..Default::default()
+    });
+    let (fiber, _) = mount(
+        &runtime,
+        host,
+        vec![callback_registration("UserPromptSubmit", "block", false)],
+    )
+    .await;
+    let agent_context: AgentContext = serde_json::from_value(serde_json::json!({
+        "identity": {
+            "runtime_id": "runtime",
+            "session_id": "s-1",
+            "agent_instance_id": "instance",
+        },
+        "generation": 1,
+        "agent_id": "agent",
+        "agent_name": "name",
+        "agent_type": "main",
+        "system_prompt": "",
+        "presenter": {},
+    }))
+    .unwrap();
+    let hook = LoopLifecycleHook {
+        session_id: "s-1".into(),
+        run_id: RunId::new("r-1"),
+        turn_id: None,
+        stage: LoopLifecycleStage::BeforeLoopStart,
+        payload: LoopPayload {
+            agent_context: std::sync::Arc::new(agent_context),
+            ..Default::default()
+        },
+        run_usage: UsageSummary::default(),
+        turn_usage: None,
+    };
+    let decision = runtime
+        .context()
+        .waterfall::<LoopLifecycleWaterfall, _, _>(hook, |hook| async move {
+            Ok(hook.payload)
+        })
+        .await
+        .unwrap();
+    let signal = decision
+        .stop_signal
+        .expect("a blocked prompt must carry a stop signal");
+    match signal.stop_reason {
+        StopReason::Requested(reason) => assert_eq!(reason, "prompt not allowed"),
+        other => panic!("unexpected stop reason {other:?}"),
+    }
+    fiber.dispose().await.unwrap();
+}
+
 #[tokio::test]
 async fn user_prompt_submit_can_set_session_title() {
     let callbacks = Arc::new(CallbackHookHost::new(Arc::new(Host::default())));
