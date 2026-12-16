@@ -115,7 +115,7 @@ async fn recovery_drill_replays_fts5_attachments_gc_and_events_from_one_damaged_
     let cursor = before.last().unwrap().sequence;
     live.stop().await;
 
-    let metadata = data.join("session_meta.db");
+    let metadata = data.join(".cac").join("session_meta.db");
     let title = |path: &Path| -> String {
         read_only(path)
             .query_row(

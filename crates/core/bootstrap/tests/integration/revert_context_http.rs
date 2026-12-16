@@ -961,7 +961,11 @@ async fn real_write_turns_and_revert_deletes_created_file() {
     assert_eq!(reverted["revert"]["diff"]["deletions"], 1.0, "{reverted}");
 
     // 备份文件：已回退记录的备份被删掉，另一轮的备份仍在。
-    let backup_dir = data.path().join("file_backups").join(SESSION_ID);
+    let backup_dir = data
+        .path()
+        .join(".cac")
+        .join("file_backups")
+        .join(SESSION_ID);
     let backups: Vec<String> = std::fs::read_dir(&backup_dir)
         .map(|entries| {
             entries
