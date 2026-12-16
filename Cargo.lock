@@ -1651,6 +1651,7 @@ dependencies = [
  "agent-plugin-http",
  "agent-runtime-contracts",
  "codeagent-plugin-configuration-and-feature-flags",
+ "codeagent-plugin-fs",
  "codeagent-plugin-local-subprocess-executor",
  "codeagent-plugin-tool-runtime",
  "configuration-and-feature-flags-contracts",
