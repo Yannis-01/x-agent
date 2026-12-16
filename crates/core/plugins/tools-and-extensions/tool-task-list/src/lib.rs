@@ -21,7 +21,9 @@ mod todo;
 mod tools;
 
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
-pub use events::{TodoEvents, TodoUpdated, TodoUpdatedItem, TodoUpdatedProperties};
+pub use events::{
+    EVENT_SOURCE, TaskListEvent, TodoEvents, TodoUpdated, TodoUpdatedItem, TodoUpdatedProperties,
+};
 pub use plugin::TASK_TRACK_FEATURE;
 pub use plugin::{Factory, TaskListConfig, TaskListPlugin, TaskListPluginError};
 pub use store::FileTaskList;

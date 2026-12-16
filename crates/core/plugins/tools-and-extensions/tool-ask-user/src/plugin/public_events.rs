@@ -40,11 +40,11 @@ fn mappings() -> Vec<ErasedMapping> {
         "question_asked",
         &["question.asked"],
         EventVisibility::Workspace,
-        move |properties| {
+        move |event| {
             notification::<QuestionAsked>(
                 "question.asked",
-                properties.session_id.clone(),
-                serde_json::to_value(properties).ok()?,
+                event.session_id.clone()?,
+                serde_json::to_value(&event.properties).ok()?,
             )
         },
     )
@@ -53,11 +53,11 @@ fn mappings() -> Vec<ErasedMapping> {
         "question_replied",
         &["question.replied"],
         EventVisibility::Workspace,
-        move |properties| {
+        move |event| {
             notification::<QuestionReplied>(
                 "question.replied",
-                properties.session_id.clone(),
-                serde_json::to_value(properties).ok()?,
+                event.session_id.clone()?,
+                serde_json::to_value(&event.properties).ok()?,
             )
         },
     )
@@ -66,11 +66,11 @@ fn mappings() -> Vec<ErasedMapping> {
         "question_rejected",
         &["question.rejected"],
         EventVisibility::Workspace,
-        move |properties| {
+        move |event| {
             notification::<QuestionRejected>(
                 "question.rejected",
-                properties.session_id.clone(),
-                serde_json::to_value(properties).ok()?,
+                event.session_id.clone()?,
+                serde_json::to_value(&event.properties).ok()?,
             )
         },
     )

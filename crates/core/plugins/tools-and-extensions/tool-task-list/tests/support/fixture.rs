@@ -342,7 +342,7 @@ impl Mounted {
                             .on(
                                 Listener::<codeagent_plugin_tool_task_list::TodoUpdated>::sync(
                                     move |_, payload| {
-                                        sink.lock().unwrap().push(payload.clone());
+                                        sink.lock().unwrap().push(payload.properties.clone());
                                         Ok(())
                                     },
                                 ),
