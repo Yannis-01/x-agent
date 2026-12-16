@@ -630,6 +630,95 @@ async fn v2_summary_is_found_after_prepared_summary_commit() {
     );
 }
 
+/// 手动压缩提交后发布 `session/compacted`，并在压缩返回前等到订阅方执行完成：v2 摘要接口返回时，
+/// 订阅方（例如重放 SessionStart hook 的订阅方）已经处理完这次压缩。
+#[tokio::test]
+async fn manual_summarize_waits_for_session_compacted_subscribers() {
+    use context_management_contracts::session_management::compact::{
+        CompactTrigger, SessionCompacted,
+    };
+    use context_management_contracts::session_management::service::compact::SessionCompactedEvent;
+    use cordis_plugin_sdk::{Listener, ListenerOptions, Plugin};
+    use std::convert::Infallible;
+    use std::sync::Mutex;
+
+    const MANUAL_MARKER: &str = "manual summary marker 3f0a";
+
+    /// 订阅 `session/compacted` 的探针插件：停留一会儿再记录，发布方若不等待就赶不上断言。
+    struct CompactedRecorder {
+        seen: Arc<Mutex<Vec<(SessionId, CompactTrigger)>>>,
+    }
+
+    impl Plugin for CompactedRecorder {
+        type Config = ();
+        type Input = ();
+        type PrepareError = Infallible;
+        type ApplyError = ResourceError;
+
+        fn name(&self) -> &str {
+            "test.session-compacted-recorder"
+        }
+
+        fn prepare(&self, (): Self::Config) -> Result<Self::Input, Self::PrepareError> {
+            Ok(())
+        }
+
+        async fn apply(
+            &self,
+            ctx: PluginRunContext,
+            _input: &Self::Input,
+        ) -> Result<(), Self::ApplyError> {
+            let seen = Arc::clone(&self.seen);
+            ctx.on(Listener::<SessionCompactedEvent>::observer(
+                move |_ctx, payload: SessionCompacted| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(30_u64)).await;
+                        seen.lock()
+                            .unwrap()
+                            .push((payload.session_id, payload.trigger));
+                        Ok(())
+                    }
+                },
+            )
+            .options(ListenerOptions::global()))?;
+            Ok(())
+        }
+    }
+
+    let (_runtime, root, _session, routes) = mount_summarize_harness().await;
+    support::window_model::mount_window_model(&root, 200_000).await;
+    root.get::<CompactService>()
+        .unwrap()
+        .call(|service: &CompactService, _| {
+            service.api.register_engine(Box::new(MarkedEngine {
+                marker: MANUAL_MARKER,
+                calls: Arc::new(AtomicUsize::new(0_usize)),
+            }))
+        })
+        .unwrap()
+        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    root.plugin(
+        CompactedRecorder {
+            seen: Arc::clone(&seen),
+        },
+        (),
+    )
+    .await
+    .unwrap();
+
+    let (status, summary_text) = summarize_v2(&routes, false).await;
+
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(summary_text, MANUAL_MARKER);
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        [(SessionId::from("session"), CompactTrigger::Manual)],
+        "summarize must not return before the session/compacted subscribers ran"
+    );
+}
+
 /// SDV for 仅响应式模式：手动压缩被接管并提交后，v2 摘要接口能读到接管生成的摘要。
 ///
 /// # Brief

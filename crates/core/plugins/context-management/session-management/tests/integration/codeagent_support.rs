@@ -813,6 +813,15 @@ fn meta_service_shares_one_store_with_its_fake() {
 
 #[test]
 fn recording_sink_records_events_in_order_and_drops_them_when_failing() {
+    // 两个返回 Future 的出口立即就绪；同步测试里直接轮询取值，不丢弃 Future。
+    fn settle(future: context_management_contracts::BoxFuture<'_, ()>) {
+        let mut future = future;
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match future.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(()) => {}
+            std::task::Poll::Pending => panic!("recording sink futures must settle immediately"),
+        }
+    }
     let sink = RecordingEventSink {
         events: Arc::default(),
         fail: Arc::default(),
@@ -820,17 +829,17 @@ fn recording_sink_records_events_in_order_and_drops_them_when_failing() {
     // 契约要求订阅方可作为 trait 对象共享：RecordingEventSink 必须 Send + Sync。
     let _: Arc<dyn SessionEventSink> = Arc::new(sink.clone());
 
-    sink.created(SessionCreatedPayload {
+    settle(sink.created(SessionCreatedPayload {
         session_id: SessionId::from("s"),
         cwd: PathBuf::from("/w"),
         params: Default::default(),
-    });
-    sink.state_restored(SessionStateRestoredPayload {
+    }));
+    settle(sink.state_restored(SessionStateRestoredPayload {
         session_id: SessionId::from("s"),
         source: SessionRestoreSource::Open,
         cwd: Default::default(),
         created_at: None,
-    });
+    }));
     sink.closed(SessionClosedPayload {
         session_id: SessionId::from("old"),
         cwd: None,

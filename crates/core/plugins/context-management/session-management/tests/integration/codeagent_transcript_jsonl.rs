@@ -3653,3 +3653,59 @@ async fn deleting_the_parent_removes_its_subagent_transcripts() {
     assert!(!child_file.exists(), "父会话删除带走子代理转录");
     assert!(!session_dir(home.path(), working_dir(), parent.as_str()).exists());
 }
+
+/// `get_transcript_path` 端到端（契约层 + JSONL 后端）：待落盘时给出将要落盘的路径且不建文件，
+/// 首次写入后文件正好落在同一个路径上。
+#[tokio::test]
+async fn transcript_path_points_at_the_file_before_and_after_it_lands() {
+    use codeagent_plugin_session_management::codeagent::transcript::Transcript;
+    use codeagent_plugin_session_management::codeagent::transcript_jsonl::SharedJsonlStore;
+    use context_management_contracts::transcript::SessionInitEntryInputExt;
+    use context_management_contracts::transcript::transcript::{
+        ChainEntryInput, SessionInitEntryInput, TranscriptApi,
+    };
+
+    let home = tempdir();
+    let store = Arc::new(store(home.path()));
+    let transcript = Transcript::new();
+    transcript
+        .register_store(Box::new(SharedJsonlStore::new(Arc::clone(&store))))
+        .unwrap();
+    let session = sid();
+    transcript.pending_inits().defer(
+        &session,
+        working_dir().to_path_buf(),
+        None,
+        EntryInput::SessionInit(SessionInitEntryInput::new(
+            ChainEntryInput {
+                uuid: None,
+                timestamp: "2026-12-01T12:00:00.000Z".to_owned(),
+                is_sidechain: false,
+                cwd: entry_cwd(home.path()),
+                user_type: "external".to_owned(),
+                version: "1".to_owned(),
+            },
+            Some("default".to_owned()),
+            None,
+            None,
+            None,
+        )),
+    );
+    let expected = session_file(home.path(), working_dir(), session.as_str());
+
+    let before = transcript.get_transcript_path(&session).await.unwrap();
+    assert_eq!(before, Some(expected.clone()));
+    assert!(!expected.exists(), "locating must not create the file");
+
+    transcript
+        .append_entry(&session, user_input(".", None, "hello"), None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        transcript.get_transcript_path(&session).await.unwrap(),
+        Some(expected.clone())
+    );
+    assert!(expected.is_file());
+    // 从未登记、盘上也没有的会话：没有文件，不是错误。
+    assert_eq!(transcript.get_transcript_path(&sid()).await.unwrap(), None);
+}

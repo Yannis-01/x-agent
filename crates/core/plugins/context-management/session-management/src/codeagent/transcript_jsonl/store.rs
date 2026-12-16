@@ -87,6 +87,7 @@ mod branch;
 mod config;
 mod delete;
 mod fork;
+mod path;
 mod relocate;
 mod repair;
 mod shared;
@@ -344,37 +345,53 @@ impl JsonlStore {
         adopt_found_session(self, session_id, file, repair).await
     }
 
-    /// 读路径的会话定位：已删 → `None`；登记项 → 正面结果缓存 → 全局扫描到既有文件则采纳
-    /// （`persistence_enabled` 时修复末尾半行，否则只登记）。采纳时的修复失败只告警：照常只读该
-    /// 文件、不登记，留给之后的 append / flush 重试；采纳期间被删除则按已删除处理（`None`）。
-    /// 文件不存在时返回登记项的路径，由加载器按空结果处理。
+    /// 只读定位会话的既有转录：登记项 → 正面结果缓存 → 全局扫描同 ID 的既有文件（主转录或
+    /// 子代理形态）。不采纳、不修复、不建文件：`Unregistered` 表示文件只在盘上、尚未登记，由调用方
+    /// 决定是否采纳。已删除的会话由调用方先行处理。
+    fn locate_existing_transcript(&self, session_id: &SessionId) -> Option<ExistingTranscript> {
+        if let Some(state) = self.registered(session_id) {
+            return Some(ExistingTranscript::Known(state.file.clone()));
+        }
+        if let Some(cached) = self.path_cache.lock().unwrap().get(session_id).cloned() {
+            return Some(ExistingTranscript::Known(cached));
+        }
+        self.layout
+            .find_session_file(session_id.as_str())
+            .or_else(|| self.layout.find_session_agent_file(session_id.as_str()))
+            .map(ExistingTranscript::Unregistered)
+    }
+
+    /// 读路径的会话定位：已删 → `None`；登记项或缓存里的落点直接返回；全局扫描到尚未登记的既有
+    /// 文件则采纳（`persistence_enabled` 时修复末尾半行，否则只登记）。采纳时的修复失败只告警：
+    /// 照常只读该文件、不登记，留给之后的 append / flush 重试；采纳期间被删除则按已删除处理
+    /// （`None`）。文件不存在时返回登记项的路径，由加载器按空结果处理。
     async fn locate_session_for_read(&self, session_id: &SessionId) -> Option<PathBuf> {
         if self.is_deleted(session_id) {
             return None;
         }
-        if let Some(state) = self.registered(session_id) {
-            return Some(state.file.clone());
-        }
-        if let Some(cached) = self.path_cache.lock().unwrap().get(session_id).cloned() {
-            return Some(cached);
-        }
-        let file = self
-            .layout
-            .find_session_file(session_id.as_str())
-            .or_else(|| self.layout.find_session_agent_file(session_id.as_str()))?;
-        match adopt_found_session(self, session_id, file.clone(), self.cfg.persistence_enabled)
-            .await
-        {
-            Ok(state) => Some(state.file.clone()),
-            Err(TranscriptError::DeleteFenced { .. }) => None,
-            Err(error) => {
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    path = %file.display(),
-                    ?error,
-                    "repairing adopted transcript failed; reading it without registering"
-                );
-                Some(file)
+        match self.locate_existing_transcript(session_id)? {
+            ExistingTranscript::Known(file) => Some(file),
+            ExistingTranscript::Unregistered(file) => {
+                match adopt_found_session(
+                    self,
+                    session_id,
+                    file.clone(),
+                    self.cfg.persistence_enabled,
+                )
+                .await
+                {
+                    Ok(state) => Some(state.file.clone()),
+                    Err(TranscriptError::DeleteFenced { .. }) => None,
+                    Err(error) => {
+                        tracing::warn!(
+                            target: LOG_TARGET,
+                            path = %file.display(),
+                            ?error,
+                            "repairing adopted transcript failed; reading it without registering"
+                        );
+                        Some(file)
+                    }
+                }
             }
         }
     }
@@ -804,6 +821,16 @@ impl TranscriptStoreBackend for JsonlStore {
     ) -> BoxFuture<'_, Result<Vec<SubSessionSummary>, TranscriptError>> {
         Box::pin(lite::scan_sub_summaries(&self.layout, limit))
     }
+
+    /// 只读定位会话主转录文件（语义见 trait 文档）：登记项 → 缓存 → 全局扫描 → 按工作目录推导。
+    fn transcript_path<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        working_directory: Option<&'a Path>,
+        parent_session_id: Option<&'a SessionId>,
+    ) -> BoxFuture<'a, Result<Option<PathBuf>, TranscriptError>> {
+        Box::pin(self.transcript_path_inner(session_id, working_directory, parent_session_id))
+    }
 }
 
 // ---- 私有辅助 ----
@@ -851,6 +878,13 @@ async fn adopt_found_session(
 /// 子代理会话的主转录在 `{project_dir}/{parent_session_id}/subagents/agent-{sid}.jsonl`，旧形态在
 /// `{session_id}/subagents/agent-*.jsonl`——两种形态的会话目录都是 `{project_dir}/{sid}`（它用来放
 /// 该会话自己派生的子代理），因此统一回退两级取项目目录。
+/// 只读定位到的既有转录：`Known` 是登记项或正面结果缓存里的落点，`Unregistered` 是只在盘上
+/// 找到、尚未采纳的文件。
+enum ExistingTranscript {
+    Known(PathBuf),
+    Unregistered(PathBuf),
+}
+
 fn session_dir_of(file: &Path, session_id: &SessionId) -> PathBuf {
     let parent = file.parent().unwrap_or_else(|| Path::new(""));
     if is_agent_file_name(file) && parent.file_name().is_some_and(|name| name == SUBAGENTS_DIR) {

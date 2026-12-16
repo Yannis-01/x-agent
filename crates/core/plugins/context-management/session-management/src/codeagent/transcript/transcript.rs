@@ -9,7 +9,7 @@ use context_management_contracts::transcript::transcript::{
 use core_contracts::SessionId;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use super::pending::PendingInits;
@@ -29,7 +29,8 @@ const REGISTRY_POISONED: &str = "transcript backend registry poisoned";
 /// `create_session` 不建文件：init 条目先登记在 [`PendingInits`] 里，`append_entry` 在写入前把
 /// 它物化（建转录 + 先写 init），因此 init 恒为转录首条记录。待落盘会话上的 `flush` /
 /// `relocate_transcript` / `delete_transcript` / `read_events` 按「磁盘上没有转录」的语义答复，
-/// 不会因为查询或收尾就把文件建出来。
+/// 不会因为查询或收尾就把文件建出来；`get_transcript_path` 例外地按登记的落点回答将要落盘的
+/// 路径，同样不建文件。
 #[derive(Clone, Default)]
 pub struct Transcript {
     /// 候选后端，按注册顺序存放。
@@ -479,6 +480,50 @@ impl TranscriptApi for Transcript {
             Ok(ids)
         })
     }
+
+    /// 会话主转录文件的绝对路径（语义见 trait 文档）。
+    ///
+    /// 待落盘的会话还没有文件：按登记的落点（工作目录、父会话）让后端推导将要落盘的路径，选型
+    /// 规则与首次写入物化待落盘 init 时一致。已落盘或未知的会话按会话选型路由到后端定位；
+    /// 路由不到（没有后端承接、持久化被禁用的会话从未落盘）就是没有文件，按 `None` 回答。
+    fn get_transcript_path<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Option<PathBuf>, TranscriptError>> {
+        Box::pin(async move {
+            if let Some(pending) = self.pending.get(session_id) {
+                let working_directory = pending.working_directory().to_path_buf();
+                let parent_session_id = pending.parent_session_id().cloned();
+                let (backend, _) = self.select_candidate(session_id).await?;
+                return backend
+                    .transcript_path(
+                        session_id,
+                        Some(&working_directory),
+                        parent_session_id.as_ref(),
+                    )
+                    .await
+                    .map(absolute);
+            }
+            match self.backend_for(session_id).await {
+                Ok(backend) => backend
+                    .transcript_path(session_id, None, None)
+                    .await
+                    .map(absolute),
+                Err(TranscriptError::BackendUnavailable { .. }) => Ok(None),
+                Err(error) => Err(error),
+            }
+        })
+    }
+}
+
+/// 契约承诺绝对路径：后端给出相对路径时按当前目录补全，补全不了时原样返回。
+fn absolute(path: Option<PathBuf>) -> Option<PathBuf> {
+    path.map(|path| {
+        if path.is_absolute() {
+            return path;
+        }
+        std::path::absolute(&path).unwrap_or(path)
+    })
 }
 
 fn unavailable(session_id: &SessionId) -> TranscriptError {

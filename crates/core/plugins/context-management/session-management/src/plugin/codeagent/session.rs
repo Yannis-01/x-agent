@@ -4,11 +4,11 @@
 //! `prepare` 生成运行输入 → `inject` 声明服务依赖 → `apply` 提供服务实例；
 //! 调用方只依赖 `core-services` 即可按 `SessionService::NAME` 解析，不需要依赖本插件。
 //!
-//! 事件接线：`session/created` / `session/state-restored` / `session/next/closed` /
-//! `message/created` / `message/removed` 由 `CordisEventSink` 经 `ctx.emit` 发布，`session-meta`
-//! 等订阅方按需回填；`session/created` 与 `session/next/deleted` 是通知型事件，改用
-//! `ctx.parallel` 分发并在返回前等待订阅方完成——创建要等订阅方跑完 SessionStart hook 与
-//! 创建期写入（例如日期附件），否则首轮"读修订再追加"会与它们并发抢修订。
+//! 事件接线：`session/next/closed` / `message/created` / `message/removed` 由 `CordisEventSink`
+//! 经 `ctx.emit` 发布，`session-meta` 等订阅方按需回填；`session/created` /
+//! `session/state-restored` / `session/next/deleted` 是通知型事件，改用 `ctx.parallel` 分发并在
+//! 返回前等待订阅方完成——创建与恢复要等订阅方跑完 SessionStart hook 与创建期写入（例如日期
+//! 附件），否则首轮"读修订再追加"会与它们并发抢修订。
 
 use std::convert::Infallible;
 use std::path::Path;
@@ -340,8 +340,23 @@ impl SessionEventSink for CordisEventSink {
         })
     }
 
-    fn state_restored(&self, payload: SessionStateRestoredPayload) {
-        self.emit::<SessionStateRestoredEvent>(payload);
+    fn state_restored<'a>(&'a self, payload: SessionStateRestoredPayload) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            // 恢复通知同样要等全部订阅方完成：它们在恢复返回前重放状态、跑 SessionStart hook。
+            // 订阅方失败只记 warn，不外溢到恢复结果。
+            if let Err(error) = self
+                .ctx
+                .parallel::<SessionStateRestoredEvent>(payload)
+                .await
+            {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    event = SessionStateRestoredEvent::NAME,
+                    error = %error,
+                    "session_event_emit_failed"
+                );
+            }
+        })
     }
 
     fn closed(&self, payload: SessionClosedPayload) {

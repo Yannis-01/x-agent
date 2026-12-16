@@ -3,6 +3,8 @@
 //! 会话登记、状态恢复、关闭、删除以及消息的新增与移除抽象为 [`SessionEventSink`]，让实现只依赖一个窄接口：生产环境由
 //! 插件适配层把事件转发到 Cordis 事件总线，测试以记录型假件替换。订阅方失败不得外溢到
 //! 发布方，这条约束由实现方保证。
+//!
+//! 返回 [`BoxFuture`] 的方法要求实现方以 `parallel` 分发并等待全部订阅方执行完成，原因见各方法文档。
 
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::session::{
@@ -34,8 +36,11 @@ pub trait SessionEventSink: Send + Sync {
     /// （例如日期附件），不等待会让首轮"先读修订、再以该修订追加"与这些写入并发抢修订。
     /// 订阅方失败只记 warn，不外溢到创建结果。
     fn created<'a>(&'a self, payload: SessionCreatedPayload) -> BoxFuture<'a, ()>;
-    /// 转录恢复后、SessionStart hook 之前发布 `session/state-restored`。
-    fn state_restored(&self, payload: SessionStateRestoredPayload);
+    /// 转录恢复后发布 `session/state-restored`，并等待全部订阅方执行完成。
+    ///
+    /// 与 [`Self::created`] 同理：订阅方在恢复返回前重放状态、跑 SessionStart hook（`resume`），
+    /// 实现方以 `parallel` 分发并等待；订阅方失败只记 warn，不外溢到恢复结果。
+    fn state_restored<'a>(&'a self, payload: SessionStateRestoredPayload) -> BoxFuture<'a, ()>;
     /// 会话完成 dispose 后发布 `session/next/closed`。
     fn closed(&self, payload: SessionClosedPayload);
     /// 一条消息追加成功并进入视图后发布 `message/created`。

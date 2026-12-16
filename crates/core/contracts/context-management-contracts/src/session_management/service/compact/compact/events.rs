@@ -78,7 +78,11 @@ impl Event for CompactionEndedEvent {
     type Output = ();
 }
 
-/// 提交完成后通过 `emit` 发布的 Cordis 事件 `session/compacted`，携带 SSE `session.compacted` 的载荷。
+/// 提交完成后通过 `parallel` 分发并等待全部订阅方执行完成的 Cordis 事件 `session/compacted`，
+/// 携带 SSE `session.compacted` 的载荷。
+///
+/// 订阅方在压缩收尾里重放 SessionStart hook（`compact`）并重新注入上下文；发布方等待它们完成后
+/// 再结束压缩，压缩后的首次"先读修订、再以该修订追加"才不会与这些写入并发抢修订。
 pub struct SessionCompactedEvent;
 
 impl Event for SessionCompactedEvent {
