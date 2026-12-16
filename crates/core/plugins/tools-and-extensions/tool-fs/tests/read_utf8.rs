@@ -153,6 +153,114 @@ async fn descriptor_resolves_to_catalog_entry() {
         "tools-and-extensions"
     );
 }
+
+#[tokio::test]
+async fn read_renders_a_notebook_as_its_cells() {
+    let f = Fixture::new().await;
+    let path = f.main.join("nb.ipynb");
+    let notebook = json!({
+        "cells": [
+            {"cell_type": "markdown", "id": "intro", "source": ["# Title\n"]},
+            {"cell_type": "code", "id": "run", "source": "print(1)", "outputs": [
+                {"output_type": "stream", "text": ["1\n"]}
+            ]}
+        ]
+    });
+    f.fs.insert(&path, &notebook.to_string());
+    let config = mount_read(&f, ReadUtf8Options::new(f.main.clone())).await;
+    let _owner = f.context.plugin(ReadUtf8Plugin, config).await.unwrap();
+    let invocation = f
+        .invoke(call(READ_TOOL_NAME, json!({"file_path": path})))
+        .await;
+    let out = result(&invocation);
+    assert!(!out.is_error, "{:?}", out.structured);
+    assert_eq!(
+        out.content,
+        "<cell id=\"intro\"><cell_type>markdown</cell_type># Title\n</cell id=\"intro\">\n\
+         <cell id=\"run\">print(1)</cell id=\"run\">\n\
+         1\n"
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn read_reports_a_file_that_is_not_a_notebook() {
+    let f = Fixture::new().await;
+    let config = mount_read(&f, ReadUtf8Options::new(f.main.clone())).await;
+    let _owner = f.context.plugin(ReadUtf8Plugin, config).await.unwrap();
+    for text in ["not json", "{}"] {
+        let path = f.main.join("broken.ipynb");
+        f.fs.insert(&path, text);
+        let invocation = f
+            .invoke(call(READ_TOOL_NAME, json!({"file_path": path})))
+            .await;
+        let out = result(&invocation);
+        assert!(out.is_error);
+        assert_eq!(out.content, "File is not a valid Jupyter notebook");
+    }
+    f.close().await;
+}
+
+#[tokio::test]
+async fn read_reports_an_empty_file_and_an_offset_past_the_end() {
+    let f = Fixture::new().await;
+    let config = mount_read(&f, ReadUtf8Options::new(f.main.clone())).await;
+    let _owner = f.context.plugin(ReadUtf8Plugin, config).await.unwrap();
+    let empty = f.main.join("empty.txt");
+    f.fs.insert(&empty, "");
+    let invocation = f
+        .invoke(call(READ_TOOL_NAME, json!({"file_path": empty})))
+        .await;
+    let out = result(&invocation);
+    assert!(!out.is_error, "{:?}", out.structured);
+    assert_eq!(
+        out.content,
+        "<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>"
+    );
+    let text = f.main.join("text.txt");
+    f.fs.insert(&text, "one\ntwo");
+    let past_end = f
+        .invoke(call(
+            READ_TOOL_NAME,
+            json!({"file_path": text, "offset": 5}),
+        ))
+        .await;
+    let out = result(&past_end);
+    assert!(!out.is_error, "{:?}", out.structured);
+    assert_eq!(
+        out.content,
+        "<system-reminder>Warning: the file exists but is shorter than the provided offset (5). The file has 2 lines.</system-reminder>"
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn an_oversized_notebook_is_refused_with_how_to_continue() {
+    let f = Fixture::new().await;
+    let path = f.main.join("large.ipynb");
+    let notebook = json!({
+        "cells": [{"cell_type": "markdown", "id": "c", "source": "x".repeat(READ_BYTE_LIMIT)}]
+    });
+    f.fs.insert(&path, &notebook.to_string());
+    let config = mount_read(&f, ReadUtf8Options::new(f.main.clone())).await;
+    let _owner = f.context.plugin(ReadUtf8Plugin, config).await.unwrap();
+    let invocation = f
+        .invoke(call(READ_TOOL_NAME, json!({"file_path": path})))
+        .await;
+    let out = result(&invocation);
+    assert!(out.is_error);
+    assert!(
+        out.content.starts_with("Notebook content ("),
+        "{}",
+        out.content
+    );
+    assert!(
+        out.content.contains("jq '.cells | length'"),
+        "{}",
+        out.content
+    );
+    f.close().await;
+}
 #[tokio::test]
 async fn a_same_name_shadow_cannot_borrow_the_read_policy() {
     let f = Fixture::new().await;
@@ -246,5 +354,26 @@ async fn an_oversized_file_is_refused_with_how_to_continue() {
         "File content (262145 bytes, 256.00KB) exceeds maximum allowed size (262144 bytes, 256.00KB). Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file."
     );
     assert_eq!(f.fs.reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn an_oversized_file_is_read_in_parts_when_a_limit_is_given() {
+    let f = Fixture::new().await;
+    let path = f.main.join("large.txt");
+    // 60_000 lines of 5 bytes: far above the cap, each line well inside it.
+    f.fs.insert(&path, &"line\n".repeat(60_000));
+    let config = mount_read(&f, ReadUtf8Options::new(f.main.clone())).await;
+    let _owner = f.context.plugin(ReadUtf8Plugin, config).await.unwrap();
+    let invocation = f
+        .invoke(call(
+            READ_TOOL_NAME,
+            json!({"file_path": path, "offset": 59_000, "limit": 2}),
+        ))
+        .await;
+    let out = result(&invocation);
+    assert!(!out.is_error, "{:?}", out.structured);
+    assert_eq!(out.content, "59000\tline\n59001\tline\n");
+    assert_eq!(f.fs.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
     f.close().await;
 }
