@@ -155,3 +155,9 @@ ID、方法和 URL。response 回调表示响应头已到达，之后的正文�
 SSE 不再提供状态快照接口。有效的已应用 cursor 用于普通断线回放；首次加载、日志身份更换或历史过期时，由客户端建立新的 workspace 订阅，再通过业务只读接口读取当前关注状态。读取期间变化标记对应资源并合并重读，成功后才确认游标，不能以具有执行副作用的 resume 替代读取。
 
 恢复编排使用 `sse_frames` 和 `SseProgress` 的显式确认，避免顺序消费接口在业务重读之前确认帧。不要把历史 delta 重复追加到新读到的状态。`server.connected` 和 `server.checkpoint` 只给日志位置，不保证业务状态完整。该方案采用最终对齐；准确接续增量需要业务版本，见 [SSE 设计](../../../docs/sse-event-bus.md)。
+
+## V2 主动选模
+
+用户确认切模时，用 `session_update` 单独提交 `model` 对象，包含 `providerID` 和 `id`，无需额外查询参数。Core 保存会话选择后，对有权限的持久会话同步个人偏好、用户配置和项目本地配置。`session.model_sync()` 返回可选的同步结果。`preference`、`user`、`project` 为 `false` 表示对应目标未同步，已保存的会话选择仍然生效。
+
+`SessionUpdateRequestV2.model` 传 `None` 保留原选择，传 `Some(Some(target))` 切换并同步偏好，传 `Some(None)` 仅让当前会话恢复默认。`session_create` 提供的模型只用于初始化会话。若用户在欢迎页主动选模，创建成功后再对返回的会话 ID 提交一次选模 PATCH，即使模型相同也会同步偏好。

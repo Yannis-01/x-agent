@@ -404,8 +404,13 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
     assert_eq!(status, 200, "{retained}");
     assert_eq!(retained["title"], "kept");
     assert_session_model(address, ID, "second", "model-b").await;
-    set_selection(address, ID, Value::Null, "first", "model-a").await;
-    assert_session_model(address, ID, "first", "model-a").await;
+    // The explicit switch also became the personal default. A reset resolves it.
+    assert_eq!(
+        request(address, "GET", DEFAULT_MODEL, None).await.1["model"],
+        target
+    );
+    set_selection(address, ID, Value::Null, "second", "model-b").await;
+    assert_session_model(address, ID, "second", "model-b").await;
 
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
@@ -792,6 +797,7 @@ async fn new_session_persists_structured_model_selection() {
     )
     .await;
     assert_session_model(address, ephemeral, "second", "model-b").await;
+    assert!(request(address, "GET", DEFAULT_MODEL, None).await.1["model"].is_null());
 
     let selected = json!({"providerID": "second", "id": "model-b"});
     let (status, session) =
@@ -1095,7 +1101,7 @@ async fn registered_project_selects_its_model_without_a_catalog_warmup() {
     assert!(global["default"].get("project-model").is_none());
     assert_eq!(global["default"]["user-model"], "additional");
     set_selection(address, id, Value::Null, "project-model", "chat").await;
-    // A new personal default affects initialization without rewriting existing sessions.
+    // A project selection takes priority over the new personal default.
     let (status, preference) = request(
         address,
         "PUT",
@@ -1115,8 +1121,8 @@ async fn registered_project_selects_its_model_without_a_catalog_warmup() {
     assert_session_model(
         address,
         personal["id"].as_str().unwrap(),
-        "user-model",
-        "local",
+        "project-model",
+        "chat",
     )
     .await;
     assert_session_model(address, id, "project-model", "chat").await;
@@ -1914,4 +1920,202 @@ async fn background_default_model_and_parent_inference() {
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
     upstream.abort();
+}
+
+#[tokio::test]
+async fn explicit_model_choice_remembers_both_layers_and_isolates_sessions() {
+    let Some(root) = isolated_settings_root() else {
+        return;
+    };
+    let user = root.join("settings.json");
+    let project = root.join("workspace");
+    std::fs::create_dir_all(&project).unwrap();
+    let local = project.join(".cac/settings.local.json");
+    let shared = project.join(".cac/settings.json");
+    std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+    let shared_contents = r#"{"unrelated":"project-shared"}"#;
+    std::fs::write(&shared, shared_contents).unwrap();
+    let provider = |model: &str| json!({"protocol":"openai","apiBaseUrl":"https://127.0.0.1:1/v1","apiKey":"fixture","mainModel":model});
+    let initial = json!({"provider":"first","model":"a","enterprise":{"providers":{"first":provider("a"),"second":provider("b")}}});
+    std::fs::write(&user, initial.to_string()).unwrap();
+    let open = || async {
+        let service = LocalService::open(root.as_path(), "127.0.0.1:0".parse().unwrap(), AUTH)
+            .await
+            .unwrap();
+        let address = service.local_addr().unwrap();
+        let gateway = service.artifact_gateway();
+        let (stop, stopped) = oneshot::channel();
+        let server = tokio::spawn(service.serve_with_settings_models(gateway, async {
+            let _ = stopped.await;
+        }));
+        (address, stop, server)
+    };
+    let (address, stop, server) = open().await;
+    let (status, ws) = request(
+        address,
+        "POST",
+        "/api/v2/workspaces",
+        Some(json!({"cwd":project})),
+    )
+    .await;
+    assert_eq!(status, 200, "{ws}");
+    let dir: String =
+        form_urlencoded::byte_serialize(project.to_str().unwrap().as_bytes()).collect();
+    let create = format!("/api/v2/session?directory={dir}");
+    let first = json!({"providerID":"first","id":"a"});
+    let second = json!({"providerID":"second","id":"b"});
+    let (status, session) = request(address, "POST", &create, Some(json!({"model":first}))).await;
+    assert_eq!(status, 200, "{session}");
+    let id = session["id"].as_str().unwrap();
+    let patch = format!("/api/v2/session/{id}");
+    let load =
+        |file: &Path| serde_json::from_slice::<Value>(&std::fs::read(file).unwrap()).unwrap();
+    assert!(session["metadata"].get("model_sync").is_none());
+    for body in [json!({"title":"kept"}), json!({"model":null})] {
+        let (status, reply) = request(address, "PATCH", &patch, Some(body)).await;
+        assert_eq!(status, 200, "{reply}");
+        assert!(reply["metadata"].get("model_sync").is_none());
+    }
+    for bad in [
+        json!({"model":second,"title":"ignored"}),
+        json!({"model":{"providerID":"second","id":"missing"}}),
+    ] {
+        assert_eq!(request(address, "PATCH", &patch, Some(bad)).await.0, 400);
+    }
+    assert_eq!(load(&user), initial);
+    assert!(!local.exists());
+    assert!(request(address, "GET", DEFAULT_MODEL, None).await.1["model"].is_null());
+    // A plain model PATCH must save the choice without another prompt.
+    let (status, reply) = request(address, "PATCH", &patch, Some(json!({"model":second}))).await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["model"], second);
+    assert_eq!(
+        reply["metadata"]["model_sync"],
+        json!({"preference":true,"user":true,"project":true}),
+        "{reply}"
+    );
+    assert_eq!(load(&user)["enterprise"], initial["enterprise"]);
+    for file in [&user, &local] {
+        let doc = load(file);
+        assert_eq!(doc["model"], "b");
+        assert_eq!(doc["provider"], "second");
+    }
+    assert_eq!(
+        request(address, "GET", DEFAULT_MODEL, None).await.1["model"]["model_id"],
+        "b"
+    );
+    let (_, new) = request(address, "POST", &create, Some(json!({}))).await;
+    assert_eq!(new["model"], second);
+    // Without the personal preference or a selected project, initialization
+    // must read the refreshed user selectors before a process restart.
+    let (status, _) = request(address, "PUT", DEFAULT_MODEL, Some(json!({"model":null}))).await;
+    assert_eq!(status, 200);
+    let (status, from_user) = request(address, "POST", "/api/v2/session", Some(json!({}))).await;
+    assert_eq!(status, 200, "{from_user}");
+    assert_eq!(from_user["model"], second);
+    let (status, _) = request(address, "PATCH", &patch, Some(json!({"model":second}))).await;
+    assert_eq!(status, 200);
+    // Welcome screen flow: create initializes the session only. An explicit
+    // PATCH of the same value must promote it even without another model change.
+    let (status, other) = request(address, "POST", &create, Some(json!({"model":first}))).await;
+    assert_eq!(status, 200, "{other}");
+    assert_eq!(other["model"], first);
+    assert!(other["metadata"].get("model_sync").is_none());
+    assert_eq!(load(&user)["model"], "b");
+    assert_eq!(load(&local)["model"], "b");
+    assert_eq!(
+        request(address, "GET", DEFAULT_MODEL, None).await.1["model"]["model_id"],
+        "b"
+    );
+    let other_id = other["id"].as_str().unwrap();
+    let other_path = format!("/api/v2/session/{other_id}");
+    let (status, promoted) =
+        request(address, "PATCH", &other_path, Some(json!({"model":first}))).await;
+    assert_eq!(status, 200, "{promoted}");
+    assert_eq!(
+        promoted["metadata"]["model_sync"],
+        json!({"preference":true,"user":true,"project":true})
+    );
+    for file in [&user, &local] {
+        let doc = load(file);
+        assert_eq!(doc["model"], "a");
+        assert_eq!(doc["provider"], "first");
+    }
+    // The caller cannot redirect a PATCH to another project via the query.
+    let other_root = root.join("second-project");
+    std::fs::create_dir_all(other_root.join(".cac")).unwrap();
+    let other_local = other_root.join(".cac/settings.local.json");
+    std::fs::write(&other_local, r#"{"customKey":"keep"}"#).unwrap();
+    let (status, ws) = request(
+        address,
+        "POST",
+        "/api/v2/workspaces",
+        Some(json!({"cwd":other_root})),
+    )
+    .await;
+    assert_eq!(status, 200, "{ws}");
+    let other_dir: String =
+        form_urlencoded::byte_serialize(other_root.to_str().unwrap().as_bytes()).collect();
+    let (status, another) = request(
+        address,
+        "POST",
+        &format!("/api/v2/session?directory={other_dir}"),
+        Some(json!({"model":first})),
+    )
+    .await;
+    assert_eq!(status, 200, "{another}");
+    let another_id = another["id"].as_str().unwrap();
+    let other_patch = format!("/api/v2/session/{another_id}?directory={dir}");
+    // An external edit awaiting review must not be overwritten or roll back the session.
+    let previous = std::fs::read(&user).unwrap();
+    std::fs::write(&user, "{invalid").unwrap();
+    let (status, partial) = request(
+        address,
+        "PATCH",
+        &other_patch,
+        Some(json!({"model":second})),
+    )
+    .await;
+    assert_eq!(status, 200, "{partial}");
+    assert_eq!(
+        partial["metadata"]["model_sync"],
+        json!({"preference":true,"user":false,"project":true}),
+        "{partial}"
+    );
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), "{invalid");
+    assert_eq!(load(&local)["model"], "a");
+    assert_eq!(load(&other_local)["model"], "b");
+    assert_eq!(load(&other_local)["customKey"], "keep");
+    assert_eq!(std::fs::read_to_string(&shared).unwrap(), shared_contents);
+    assert!(load(&other_local).get("enterprise").is_none());
+    assert_session_model(address, another_id, "second", "b").await;
+    std::fs::write(&user, previous).unwrap();
+    let (status, repaired) = request(
+        address,
+        "PATCH",
+        &other_patch,
+        Some(json!({"model":second})),
+    )
+    .await;
+    assert_eq!(status, 200, "{repaired}");
+    assert_eq!(
+        repaired["metadata"]["model_sync"]["user"], true,
+        "{repaired}"
+    );
+    assert_eq!(load(&user)["model"], "b");
+    let (_, new) = request(address, "POST", &create, Some(json!({}))).await;
+    assert_eq!(new["model"], first, "project overrides personal");
+    let (status, saved) = request(address, "GET", &format!("/api/v2/session/{id}"), None).await;
+    assert_eq!(status, 200);
+    assert!(saved["metadata"].get("model_sync").is_none());
+    assert_session_model(address, id, "second", "b").await;
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+    let (address, stop, server) = open().await;
+    assert_session_model(address, other_id, "first", "a").await;
+    assert_session_model(address, id, "second", "b").await;
+    let (_, new) = request(address, "POST", &create, Some(json!({}))).await;
+    assert_eq!(new["model"], first);
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 }
