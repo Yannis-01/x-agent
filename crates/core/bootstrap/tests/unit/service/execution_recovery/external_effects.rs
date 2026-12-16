@@ -112,11 +112,33 @@ fn retry_has_one_winner_across_threads_and_crashes() {
 }
 
 #[test]
+fn unrelated_pause_does_not_veto_a_verified_retry_but_an_unresolved_write_does() {
+    for unresolved in [true, false] {
+        let (root, _, effect) = setup();
+        let j = Journal::open(root.path()).unwrap();
+        let db = j.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO inputs(session,submission,attempt,boot,phase,run,workspace,delivered)
+            VALUES('other','task',1,'old','needs_review','r','ws',1)",
+            [],
+        )
+        .unwrap();
+        if unresolved {
+            db.execute(
+                "INSERT INTO evidence VALUES('other','task',1,'r','write','unknown')",
+                [],
+            )
+            .unwrap();
+        }
+        drop(db);
+        assert_eq!(j.reserve_retry(&effect, "ws"), !unresolved);
+    }
+}
+
+#[test]
 fn stale_identity_expired_or_revoked_work_never_retries() {
     for sql in [
         "INSERT INTO evidence VALUES('session','sub',1,'run','other','started')",
-        "INSERT INTO inputs(session,submission,attempt,boot,phase,run,workspace,delivered)
-            VALUES('other','task',1,'old','needs_review','r','ws',1)",
         "UPDATE inputs SET attempt=2",
         "UPDATE external_effects SET principal='different'",
         "UPDATE inputs SET phase='needs_review'",

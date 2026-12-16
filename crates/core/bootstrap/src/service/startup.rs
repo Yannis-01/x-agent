@@ -570,11 +570,13 @@ impl LocalService {
                 )
                 .await?;
                 use agent_runtime_contracts::services::execution_and_scheduling::AgentRecoveryService;
+                use core_runtime_services::recovery::WorkspaceReviewService;
                 let service = Arc::new(AgentRecoveryService { api: Box::new(journal.clone()) });
+                let review = Arc::new(WorkspaceReviewService(Arc::new(journal.clone())));
                 runtime
                     .mount_service::<_, AgentRecoveryService>(
                         codeagent_plugin_agent_runtime::RecoveryPlugin,
-                        service,
+                        (service, review),
                     )
                     .await?;
                 state.host.execution_recovery = Some(journal);
