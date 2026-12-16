@@ -775,8 +775,20 @@ async fn start_post_tool_use() -> PostToolUseRunning {
     )
     .unwrap();
     // 一个 MCP 工具（`mcp__` 前缀）和一个普通工具：MCP 作用域的替换值只作用于前者。
-    register_output_tool(&runtime.service, &scope, "mcp__demo__tool", "mcp original");
-    register_output_tool(&runtime.service, &scope, "Ordinary", "ordinary original");
+    register_output_tool(
+        &runtime.service,
+        &scope,
+        "mcp__demo__tool",
+        "mcp original",
+        "mcp/user/demo/output",
+    );
+    register_output_tool(
+        &runtime.service,
+        &scope,
+        "Ordinary",
+        "ordinary original",
+        "test/output-tool",
+    );
     let address = service.local_addr().unwrap();
     let tool_runtime = runtime.service.clone();
     let (stop, stopped) = oneshot::channel();
@@ -797,7 +809,13 @@ async fn start_post_tool_use() -> PostToolUseRunning {
 }
 
 /// Registers a tool whose model visible output is a fixed text.
-fn register_output_tool(service: &ToolRuntimeService, scope: &ScopeKey, name: &str, content: &str) {
+fn register_output_tool(
+    service: &ToolRuntimeService,
+    scope: &ScopeKey,
+    name: &str,
+    content: &str,
+    source: &str,
+) {
     let content = content.to_owned();
     let executor: ToolExecutor = Arc::new(move |_execution| {
         let content = content.clone();
@@ -830,7 +848,7 @@ fn register_output_tool(service: &ToolRuntimeService, scope: &ScopeKey, name: &s
             definition,
             ToolRegistrationOptions::new(
                 ToolRegistrationOwner::new(),
-                ToolSourceId::new("test/output-tool").unwrap(),
+                ToolSourceId::new(source).unwrap(),
             ),
         )
         .unwrap();
@@ -1174,6 +1192,15 @@ async fn bootstrap_post_tool_use_output_replacement_is_scoped_to_mcp_tools() {
     );
     assert_eq!(hook_inputs[0]["tool_name"], json!("mcp__demo__tool"));
     assert_eq!(hook_inputs[1]["tool_name"], json!("Ordinary"));
+    assert_eq!(
+        hook_inputs[0]["mcp_server"],
+        json!({"name": "demo", "source": "user"}),
+        "the MCP tool hook must receive trusted server provenance"
+    );
+    assert!(
+        hook_inputs[1].get("mcp_server").is_none(),
+        "an ordinary tool hook must not receive MCP provenance"
+    );
     match mcp.outcome() {
         Ok(ToolOutcome::Completed(result)) => {
             assert_eq!(

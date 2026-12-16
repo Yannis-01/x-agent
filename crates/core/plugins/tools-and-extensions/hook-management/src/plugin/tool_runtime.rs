@@ -17,8 +17,9 @@ use std::{
 use tool_execution_contracts::{
     AskResolution, PreToolDecision, ScopeKey, ToolAfterInput, ToolAskEvent, ToolBeforeEvent,
     ToolCall, ToolCallOrigin, ToolCallerReference, ToolEnvironmentContribution,
-    ToolEnvironmentEvent, ToolExecutionState, ToolInputRewriteInput, ToolInvocationResult,
-    ToolOutcome, ToolOutputDraft, ToolPolicyId, ToolResult, ToolResultEvent, ToolRuntimeError,
+    ToolEnvironmentEvent, ToolExecutionState, ToolInputRewriteInput, ToolInvocationRegistration,
+    ToolInvocationResult, ToolOutcome, ToolOutputDraft, ToolPolicyId, ToolResult, ToolResultEvent,
+    ToolRuntimeError,
 };
 
 const RESULT_HOOK_BUDGET: Duration = Duration::from_secs(30);
@@ -121,6 +122,7 @@ pub(super) async fn register(
                                     sessions.as_ref(),
                                     input.call(),
                                     input.caller(),
+                                    Some(input.registration()),
                                     input.arguments(),
                                     "PreToolUse",
                                     budget,
@@ -231,6 +233,7 @@ pub(super) async fn register(
                                     sessions.as_ref(),
                                     input.call(),
                                     input.caller(),
+                                    Some(input.registration()),
                                     input.effective_arguments(),
                                     "PreToolUse",
                                     budget,
@@ -312,6 +315,7 @@ fn register_permission_request(
                         sessions.as_ref(),
                         execution.call(),
                         execution.caller(),
+                        Some(execution.registration()),
                         execution.effective_arguments(),
                         "PermissionRequest",
                         budget,
@@ -414,6 +418,7 @@ async fn handle_result(
         sessions,
         result.call(),
         result.caller(),
+        result.registration(),
         arguments,
         event,
         RESULT_HOOK_BUDGET,
@@ -518,6 +523,7 @@ fn hook_request(
     sessions: Option<&ServiceRef<SessionService>>,
     call: &ToolCall,
     caller: &ToolCallerReference,
+    registration: Option<&ToolInvocationRegistration>,
     arguments: &Value,
     event: &str,
     budget: Duration,
@@ -530,23 +536,62 @@ fn hook_request(
             .ok()?,
         None => engine.0.session_cwd(session.as_str())?,
     };
+    let mut input = json!({
+        "tool_name": call.name.as_str(),
+        "tool_use_id": call.call_id.as_str(),
+        "tool_input": arguments,
+        "agent_id": caller.agent_id().as_str(),
+    });
+    if let Some(server) = mcp_server(registration) {
+        input["mcp_server"] = server;
+    }
     Some(ExecuteCodeAgentHookRequest {
         invocation_id: None,
         recheck: None,
         hook_name: event.into(),
         cwd,
         session_id: session.as_str().into(),
-        input: json!({
-            "tool_name": call.name.as_str(),
-            "tool_use_id": call.call_id.as_str(),
-            "tool_input": arguments,
-            "agent_id": caller.agent_id().as_str(),
-        }),
+        input,
         managed: false,
         decision_only: false,
         budget,
         non_interactive: false,
     })
+}
+
+/// Parse the MCP server provenance from a tool registration source.
+fn mcp_server(registration: Option<&ToolInvocationRegistration>) -> Option<Value> {
+    let source = registration?.source().as_str();
+    let rest = source.strip_prefix("mcp/")?;
+    let mut parts = rest.splitn(2, '/');
+    let scope = parts.next()?;
+    let rest = parts.next()?;
+    let (server, _tool) = rest.rsplit_once('/')?;
+    Some(json!({
+        "name": decode_source_segment(server),
+        "source": scope,
+    }))
+}
+
+/// Decode a percent-encoded registration-source segment.
+fn decode_source_segment(segment: &str) -> String {
+    let mut bytes = Vec::new();
+    let mut chars = segment.bytes();
+    while let Some(byte) = chars.next() {
+        if byte != b'%' {
+            bytes.push(byte);
+            continue;
+        }
+        let mut hex = String::new();
+        for _ in 0..2 {
+            if let Some(next) = chars.next() {
+                hex.push(next as char);
+            }
+        }
+        let decoded = u8::from_str_radix(&hex, 16).unwrap_or(byte);
+        bytes.push(decoded);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn before_decision(batch: &HookBatchResult) -> PreToolDecision {
@@ -642,6 +687,7 @@ async fn tool_after_handler(
         sessions,
         execution.call(),
         execution.caller(),
+        Some(execution.registration()),
         execution.effective_arguments(),
         if failure {
             "PostToolUseFailure"
@@ -661,11 +707,7 @@ async fn tool_after_handler(
         let hook_session = input.execution().caller().session_id().to_string();
         let batch = run_tool_hook(engine, &request).await;
         if !failure {
-            apply_output_replacement(
-                &mut draft.result,
-                &batch,
-                execution.call().name.as_str(),
-            );
+            apply_output_replacement(&mut draft.result, &batch, execution.call().name.as_str());
         }
         if let Err(_error) = engine.0.deliver_notification(&request, batch.clone()).await {
             tracing::warn!("hook.notification_delivery_failed");
