@@ -52,6 +52,25 @@ fn retryable_is_false_only_for_the_three_terminal_errnos() {
 }
 
 #[test]
+fn display_path_swaps_the_platform_separator_for_forward_slashes() {
+    let windows = Path::new("D:\\data\\media\\plain\\tool_result-1");
+    assert_eq!(
+        display_path_with(windows, '\\'),
+        "D:/data/media/plain/tool_result-1"
+    );
+    assert_eq!(display_path_with(Path::new("/tmp/data"), '/'), "/tmp/data");
+}
+
+#[cfg(windows)]
+#[test]
+fn display_path_writes_windows_paths_with_forward_slashes() {
+    assert_eq!(
+        display_path(Path::new("C:\\Users\\u\\.cac\\projects")),
+        "C:/Users/u/.cac/projects"
+    );
+}
+
+#[test]
 fn errno_is_guessed_from_error_kind_text() {
     assert_eq!(
         errno_from_io_message("no space left on device"),
