@@ -18,7 +18,7 @@ use core_contracts::{AgentId, SessionId};
 
 use crate::subagent::types::DispatchPlan;
 
-use super::project;
+use super::{failure_labels, project};
 use crate::subagent::execution::session::permission_mode;
 
 /// 一份最小的同步执行计划；投影只读 `agent_id`，其余字段保持可用即可。
@@ -351,4 +351,90 @@ fn a_skipped_submission_appends_the_first_upstream_error_code() {
             detail: "the run failed to start: agent.runtime.session_create_failed".to_owned(),
         }
     );
+}
+
+#[test]
+fn failure_labels_take_the_first_loop_error_of_a_failed_run() {
+    // 与 `project` 的 `detail` 同源：首条 Loop 错误的稳定枚举名，不带 `message` 原文。
+    let (phase, reason) = failure_labels(&report(
+        executed(
+            LoopOutcome::Failed,
+            None,
+            vec![
+                loop_error("the first failure"),
+                loop_error("the second failure"),
+            ],
+        ),
+        Vec::new(),
+    ));
+    assert_eq!(phase.as_deref(), Some("ModelRequest"));
+    assert_eq!(reason.as_deref(), Some("HandlerFailed"));
+}
+
+#[test]
+fn failure_labels_leave_gaps_when_the_failure_has_no_recorded_cause() {
+    // 中断同样投影失败：没有 Loop 错误时保持空，不编造原因。
+    let (phase, reason) = failure_labels(&report(
+        executed(LoopOutcome::Interrupted, None, Vec::new()),
+        Vec::new(),
+    ));
+    assert_eq!(phase, None);
+    assert_eq!(reason, None);
+}
+
+#[test]
+fn failure_labels_skip_non_failure_outcomes() {
+    // 成功与预算停止不是失败：即使错误列表非空（重试后成功）也不分类。
+    for outcome in [LoopOutcome::Completed, LoopOutcome::Stopped] {
+        let (phase, reason) = failure_labels(&report(
+            executed(outcome.clone(), Some("ok"), vec![loop_error("recovered")]),
+            Vec::new(),
+        ));
+        assert_eq!(phase, None, "{outcome:?} is not a failure");
+        assert_eq!(reason, None, "{outcome:?} is not a failure");
+    }
+
+    // 取消与关闭中的运行时按取消投影，不是失败。
+    for outcome in [
+        SubmissionOutcome::CancelledBeforeStart,
+        SubmissionOutcome::NotProcessed(NotProcessedReason::Closing),
+    ] {
+        let (phase, reason) = failure_labels(&report(outcome, Vec::new()));
+        assert_eq!(phase, None);
+        assert_eq!(reason, None);
+    }
+}
+
+#[test]
+fn failure_labels_prefer_stable_codes_for_unprocessed_inputs() {
+    // 输入没有开始执行：取报告顶层首条稳定错误码。
+    let (phase, reason) = failure_labels(&report(
+        SubmissionOutcome::NotProcessed(NotProcessedReason::StartFailed),
+        vec![AgentError::LoopCreateFailed],
+    ));
+    assert_eq!(phase, None);
+    assert_eq!(
+        reason.as_deref(),
+        Some("agent.runtime.loop_create_failed"),
+        "the upstream code is a stable identifier, safe for logs"
+    );
+
+    // 输入没有开始执行且没有错误记录：两个标签都为空。
+    let (phase, reason) = failure_labels(&report(
+        SubmissionOutcome::NotProcessed(NotProcessedReason::Faulted),
+        Vec::new(),
+    ));
+    assert_eq!(phase, None);
+    assert_eq!(reason, None);
+
+    // 前一运行失败：取那次运行的首条 Loop 错误。
+    let (phase, reason) = failure_labels(&report(
+        SubmissionOutcome::NotProcessed(NotProcessedReason::Failed {
+            run_id: Default::default(),
+            errors: vec![loop_error("the previous run failed")],
+        }),
+        Vec::new(),
+    ));
+    assert_eq!(phase.as_deref(), Some("ModelRequest"));
+    assert_eq!(reason.as_deref(), Some("HandlerFailed"));
 }
