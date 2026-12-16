@@ -107,6 +107,17 @@ impl LoopEngine {
                 QuerySource(query_source.into()),
             ) => snapshot?,
         };
+        // 工具清单由上下文模块经工具目录提供；这里只按实例策略过滤。
+        let policy = agent.presenter.tool_policy.as_ref();
+        tools.retain(|tool| {
+            policy.is_none_or(|policy| {
+                !policy.deny.iter().any(|denied| denied == &tool.name)
+                    && policy
+                        .allow
+                        .as_ref()
+                        .is_none_or(|allow| allow.iter().any(|allowed| allowed == &tool.name))
+            })
+        });
         // 会话是对话的唯一来源：用户输入、模型回复、工具结果和追加输入都写入会话，每轮重新
         // 装配即可读到。
         close_incomplete_tools(&mut messages);
