@@ -2186,6 +2186,7 @@ dependencies = [
  "agent-plugin-http",
  "agent-runtime-contracts",
  "axum",
+ "cac-llm-contracts",
  "chrono",
  "codeagent-plugin-http-server",
  "codeagent-plugin-plugin-framework",

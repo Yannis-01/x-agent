@@ -5,6 +5,12 @@ use crate::inspector::server::{BoxFuture, PageHandler, PageRequest, PageResponse
 use serde_json::json;
 use std::sync::Arc;
 
+/// Event sources the network page captures from.
+const SOURCES: [&str; 2] = [
+    "agent-runtime/llm-request-pre-waterfall",
+    "model-service/model-request",
+];
+
 pub(crate) struct NetworkPage {
     store: Arc<NetworkStore>,
 }
@@ -19,7 +25,7 @@ impl NetworkPage {
         let limit = request.query_usize("limit").unwrap_or(200);
         let (total, records) = self.store.summaries(query, limit);
         PageResponse::json(&json!({
-            "source": "agent-runtime/llm-request-pre-waterfall",
+            "sources": SOURCES,
             "capacity": self.store.capacity,
             "total": total,
             "records": records,
@@ -46,9 +52,9 @@ impl NetworkPage {
                 PageResponse::json(&json!({ "ok": true }))
             }
             ("GET", "meta") => PageResponse::json(&json!({
-                "source": "agent-runtime/llm-request-pre-waterfall",
+                "sources": SOURCES,
                 "capacity": self.store.capacity,
-                "note": "Inspector captures the model request pre-waterfall and LLM events, not TLS wire bytes.",
+                "note": "Inspector captures the Agent Runtime request projection, LLM reply events and model-service request attempts; headers come from event payloads, not TLS wire bytes.",
             })),
             _ => PageResponse::not_found(),
         }
