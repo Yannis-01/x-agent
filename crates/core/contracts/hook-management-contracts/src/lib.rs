@@ -804,6 +804,37 @@ pub const EVENTS: &[&str] = &[
     "PostShellExecute",
     "PostRewind",
 ];
+
+/// Legacy `/hooks` catalog order, matching the old SDK `HOOK_EVENTS` list.
+pub const LEGACY_EVENTS: &[&str] = &[
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "Notification",
+    "UserPromptSubmit",
+    "SessionStart",
+    "SessionEnd",
+    "Stop",
+    "StopFailure",
+    "SubagentStart",
+    "SubagentStop",
+    "PreCompact",
+    "PostCompact",
+    "PermissionRequest",
+    "PermissionDenied",
+    "Setup",
+    "TeammateIdle",
+    "TaskCreated",
+    "TaskCompleted",
+    "Elicitation",
+    "ElicitationResult",
+    "ConfigChange",
+    "WorktreeCreate",
+    "WorktreeRemove",
+    "InstructionsLoaded",
+    "CwdChanged",
+    "FileChanged",
+];
 /// 22 historical aliases normalized to canonical keys.
 pub const ALIASES: &[(&str, &str)] = &[
     ("BeforeToolUse", "PreToolUse"),

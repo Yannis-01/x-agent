@@ -1267,13 +1267,13 @@ async fn event_catalog_lists_only_the_legacy_declarative_events() {
     let catalog = service.0.event_catalog();
     assert_eq!(catalog.len(), 27);
     assert!(catalog.iter().all(|metadata| metadata.trigger_available));
-    assert_eq!(catalog.last().unwrap().event, "ConfigChange");
+    assert_eq!(catalog.last().unwrap().event, "FileChanged");
     assert_eq!(
         catalog
             .iter()
             .map(|metadata| metadata.event.as_str())
             .collect::<Vec<_>>(),
-        EVENTS[..27].to_vec()
+        LEGACY_EVENTS.to_vec()
     );
     assert!(
         !catalog
@@ -2182,9 +2182,7 @@ async fn user_prompt_submit_blocks_on_loop_start() {
     };
     let decision = runtime
         .context()
-        .waterfall::<LoopLifecycleWaterfall, _, _>(hook, |hook| async move {
-            Ok(hook.payload)
-        })
+        .waterfall::<LoopLifecycleWaterfall, _, _>(hook, |hook| async move { Ok(hook.payload) })
         .await
         .unwrap();
     let signal = decision

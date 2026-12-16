@@ -137,7 +137,8 @@ pub struct HooksEngine {
     host: Arc<dyn HookHost>,
     settings: Option<Arc<configuration_and_feature_flags_contracts::services::SettingsProvider>>,
     session_meta: Option<ServiceRef<SessionMetaService>>,
-    transcript: Option<ServiceRef<context_management_contracts::transcript::service::TranscriptService>>,
+    transcript:
+        Option<ServiceRef<context_management_contracts::transcript::service::TranscriptService>>,
     settings_workspaces: tokio::sync::Mutex<SettingsWorkspaces>,
     reports: Arc<dyn HookReportSink>,
     cancellation: GenerationCancellation,
@@ -1632,10 +1633,9 @@ impl CodeAgentHooks for HooksHandle {
                 .settings_disabled)
     }
     fn event_catalog(&self) -> Vec<HookEventMetadata> {
-        // `/hooks` advertises the same 27 declarative lifecycle events as the
-        // legacy settings surface. MessageDisplay and extension-only events stay
-        // executable for internal callers but are not shown in the catalog.
-        registry::EVENTS[..27]
+        // `/hooks` uses the legacy SDK catalog order. MessageDisplay and
+        // extension-only events stay executable but are not advertised.
+        hook_management_contracts::LEGACY_EVENTS
             .iter()
             .map(|event| HookEventMetadata {
                 event: (*event).into(),
@@ -1738,7 +1738,7 @@ impl CodeAgentHooks for HooksHandle {
 }
 
 fn legacy_event_listed(event: &str) -> bool {
-    registry::EVENTS[..27].contains(&event)
+    hook_management_contracts::LEGACY_EVENTS.contains(&event)
 }
 
 struct TraceReports;
