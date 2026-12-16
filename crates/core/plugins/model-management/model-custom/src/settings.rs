@@ -208,7 +208,7 @@ pub(super) struct SettingsModelPolicy {
     reasoning_effort_none: Option<bool>,
     max_retries: u32,
     credential_revision: [u8; 32],
-    profile: String,
+    pub(super) profile: String,
     temperature: Option<u64>,
     top_p: Option<u64>,
     pub(super) header_revision: Option<[u8; 32]>,
