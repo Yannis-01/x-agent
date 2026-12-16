@@ -294,3 +294,64 @@ async fn reply_settles_the_waiting_tool() {
     ));
     assert!(store.is_empty());
 }
+
+/// 客户端答复时带上自己看到的会话目录；提问登记的目录必须与它相同才能通过归属校验。
+///
+/// 这是 TUI 实际发出的请求形态。服务进程的工作目录可以和会话目录不同，因此
+/// 插件登记提问时必须用会话目录，否则这条请求会被当作别的目录下的提问而返回 404。
+#[tokio::test]
+async fn a_reply_scoped_to_the_session_directory_settles_its_question() {
+    let (_runtime, router, store) = start().await;
+    let registered = store
+        .register(PendingQuestion {
+            id: "q-session-dir".to_owned(),
+            session_id: "s1".to_owned(),
+            directory: "C:\\Users\\me\\project".to_owned(),
+            owner_id: "local-user".to_owned(),
+            questions: vec![Question {
+                question: "继续吗？".to_owned(),
+                header: "确认".to_owned(),
+                options: vec![QuestionOption {
+                    label: "继续".to_owned(),
+                    description: String::new(),
+                    preview: None,
+                }],
+                multi_select: None,
+                preview: None,
+            }],
+            tool: None,
+            agent: None,
+            turn_id: None,
+        })
+        .expect("register the pending question");
+    assert!(store.mark_recorded("q-session-dir"));
+
+    // 服务进程目录（装配目录）与提问无关：按它收敛时看不到这条提问。
+    let response = request(
+        &router,
+        axum::http::Method::POST,
+        "/api/v2/question/q-session-dir/reply?directory=%2Fwork",
+        Some(RequestPrincipal::Launcher),
+        Some(json!({"answers": [["继续"]]})),
+    )
+    .await;
+    assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+    assert_eq!(store.len(), 1);
+
+    // 会话目录与登记值一致：答复被接受，等待方收到答复。
+    let response = request(
+        &router,
+        axum::http::Method::POST,
+        "/api/v2/question/q-session-dir/reply?directory=C%3A%5CUsers%5Cme%5Cproject",
+        Some(RequestPrincipal::Launcher),
+        Some(json!({"answers": [["继续"]]})),
+    )
+    .await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert_eq!(body_json(response).await, json!(true));
+    assert!(matches!(
+        registered.decision.await,
+        Ok(QuestionDecision::Replied { .. })
+    ));
+    assert!(store.is_empty());
+}

@@ -162,12 +162,13 @@ impl Plugin for AskUserQuestionToolPlugin {
     }
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
-        // 工具运行时与 HTTP 服务都是可选依赖：前者挂载后把工具登记进去，后者
-        // 挂载后在本代次登记问答路由。
+        // 工具运行时、HTTP 服务与会话服务都是可选依赖：前者挂载后把工具登记进去，
+        // 第二个挂载后在本代次登记问答路由，会话服务在场时提问归属按会话目录解析。
         InjectSpec::none()
             .optional::<tool_execution_contracts::ToolRuntimeService>()
             .optional::<HttpServerService>()
             .optional::<PublicEventMappingService>()
+            .optional::<context_management_contracts::session::service::SessionService>()
     }
 
     async fn apply(
@@ -180,11 +181,34 @@ impl Plugin for AskUserQuestionToolPlugin {
         } else {
             Arc::new(NoopQuestionEvents)
         };
-        let service = Arc::new(AskUserQuestionService::new(AskUserQuestionTool::new(
-            config.store.clone(),
-            events,
-            config.origin.clone(),
-        )));
+        // 提问目录优先取会话的当前工作目录：客户端答复与列表对账用的都是它。
+        // 会话服务缺席时由工具回退到装配方给出的目录。
+        let session_directory = context
+            .context()
+            .get::<context_management_contracts::session::service::SessionService>()
+            .ok()
+            .map(|sessions| {
+                Arc::new(move |session_id: &str| {
+                    sessions
+                        .call(|service, _| {
+                            service
+                                .api
+                                .get_cwd(&context_management_contracts::SessionId::from(session_id))
+                                .ok()
+                                .map(|cwd| cwd.to_string_lossy().into_owned())
+                        })
+                        .ok()
+                        .flatten()
+                }) as crate::question::SessionDirectoryResolver
+            });
+        let service = Arc::new(AskUserQuestionService::new(
+            AskUserQuestionTool::with_session_directories(
+                config.store.clone(),
+                events,
+                config.origin.clone(),
+                session_directory,
+            ),
+        ));
         context
             .provide(service.clone())
             .map_err(std::io::Error::other)?;
