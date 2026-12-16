@@ -241,11 +241,15 @@ impl CompactPrepare {
     // 结果的）不会运行；主流程因此无法在下游要求中止时撤销已选中的预备摘要。依赖契约仓补充
     // 区分字段后改为「只登记命中、由主流程在链尾决定是否采用」。
     pub async fn on_pre_compact(&self, payload: &PreCompactPayload) -> Option<CompactionResult> {
+        let config = PrepareConfig::from_env();
+        // 总开关在每次交付判定时重读：关闭（包括强制关闭）后不再交付已经就绪的预备摘要。
+        if !config.enabled {
+            return None;
+        }
         // 触发来源不是自动，或带有自定义指令：不拦截，原样向下传递。
         if payload.trigger != CompactTrigger::Auto || payload.custom_instructions.is_some() {
             return None;
         }
-        let config = PrepareConfig::from_env();
         let deadline = Instant::now() + config.timeout;
         loop {
             // 收益性校验要先知道作用域是否就绪：未就绪时不必计量，直接等待在途生成。
