@@ -5,12 +5,12 @@ use tower::ServiceExt;
 
 #[path = "tests/approval_clock.rs"]
 mod approval_clock;
+#[path = "dispatch/mod.rs"]
+mod dispatch;
 #[path = "tests/subscriptions.rs"]
 mod subscriptions;
 #[path = "tests/write_json.rs"]
 mod write_json;
-#[path = "dispatch/mod.rs"]
-mod dispatch;
 
 #[path = "../../../../../apps/server/tests/support/wasi_component.rs"]
 pub(crate) mod wasi_component;

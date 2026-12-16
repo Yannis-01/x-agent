@@ -7,9 +7,7 @@ use codeagent_plugin_configuration_and_feature_flags::Profile;
 use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use codeagent_plugin_model_custom::CustomModelConfig;
 use codeagent_plugin_model_providers::LoopbackModelProvider;
-use core_bootstrap::{
-    LocalService, ReasonCode, WasiMemoryBinding, WasiTextBinding, WorkerBinding,
-};
+use core_bootstrap::{LocalService, ReasonCode, WasiMemoryBinding, WasiTextBinding, WorkerBinding};
 use std::{
     env,
     ffi::OsString,
@@ -26,11 +24,11 @@ mod checkpoint_key;
 #[path = "cli/command_host.rs"]
 mod command_host;
 mod process;
+#[cfg(test)]
+use process::run_main;
 pub use process::{
     main_with_commands, main_with_feature_flag_provider, main_with_tui, main_with_tui_build,
 };
-#[cfg(test)]
-use process::run_main;
 #[path = "cli/flag_file.rs"]
 mod flag_file;
 #[path = "cli/headless.rs"]
@@ -1008,10 +1006,7 @@ async fn run_service(
 /// Pass arguments without the executable name. The caller owns diagnostics and
 /// process exit handling for returned I/O errors. This entry does not select
 /// an implicit TUI for empty arguments.
-pub async fn dispatch(
-    args: impl IntoIterator<Item = OsString>,
-    version: &str,
-) -> io::Result<u8> {
+pub async fn dispatch(args: impl IntoIterator<Item = OsString>, version: &str) -> io::Result<u8> {
     let args = extract_inspector(args.into_iter().collect())?;
     if let Some(args) = host_command::arguments(&args) {
         let args = args.to_vec();

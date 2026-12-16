@@ -43,7 +43,10 @@ pub(super) fn take_replacement(
     slot: &str,
 ) -> Option<Box<dyn HostMount>> {
     let index = schedule.iter().position(|entry| {
-        entry.replacement.as_ref().is_some_and(|id| id.as_str() == slot)
+        entry
+            .replacement
+            .as_ref()
+            .is_some_and(|id| id.as_str() == slot)
     })?;
     schedule.remove(index).mount
 }

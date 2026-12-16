@@ -176,8 +176,13 @@ impl ModelWorkspaceHost for ModelWorkspaceAccess {
         workspace: Option<&str>,
         directory: Option<&str>,
     ) -> Result<Option<(ModelRouteScope, String)>, ModelWorkspaceError> {
-        crate::model_scope::resolve_model_workspace(self.0.storage.as_ref(), owner, workspace, directory)
-            .map_err(ModelWorkspaceError::from)
+        crate::model_scope::resolve_model_workspace(
+            self.0.storage.as_ref(),
+            owner,
+            workspace,
+            directory,
+        )
+        .map_err(ModelWorkspaceError::from)
     }
 }
 

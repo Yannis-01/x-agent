@@ -344,13 +344,26 @@ pub(crate) fn authorize_desktop_catalog_scope(
     directory: &str,
     desktop_directory: &str,
 ) -> Result<Option<ModelRouteScope>, ModelScopeError> {
-    let resolved = resolve_workspace(inputs.storage.as_ref(), owner, None, Some(directory), Some(desktop_directory))?;
+    let resolved = resolve_workspace(
+        inputs.storage.as_ref(),
+        owner,
+        None,
+        Some(directory),
+        Some(desktop_directory),
+    )?;
     if let Some((scope, root)) = resolved {
         return load_catalog_workspace(inputs.context.clone(), scope, &root);
     }
     // The desktop fallback applies only when the directory is unregistered for every owner.
     if owner.is_some()
-        && resolve_workspace(inputs.storage.as_ref(), None, None, Some(directory), Some(desktop_directory))?.is_some()
+        && resolve_workspace(
+            inputs.storage.as_ref(),
+            None,
+            None,
+            Some(directory),
+            Some(desktop_directory),
+        )?
+        .is_some()
     {
         return Err(ModelScopeError::WorkspaceNotFound);
     }
@@ -394,7 +407,10 @@ pub(crate) fn project_settings_service(
     context: Option<Context>,
 ) -> Result<Option<ServiceRef<CustomModels>>, ModelSelectionError> {
     match context.map(|context| context.get::<CustomModels>()) {
-        None | Some(Err(ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. })) => Ok(None),
+        None
+        | Some(Err(ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. })) => {
+            Ok(None)
+        }
         Some(Ok(service)) => Ok(Some(service)),
         Some(Err(_)) => Err(ModelSelectionError::Unavailable),
     }
@@ -419,12 +435,7 @@ pub(crate) fn load_session_model_scope(
     identity: TurnAdmissionScope<'_>,
 ) -> Result<Option<ModelRouteScope>, ModelSelectionError> {
     let load = project_settings_loader(project_settings_service(state.lifecycle_context())?);
-    load_session_scope(
-        state.storage.as_ref(),
-        Some(&load),
-        session_id,
-        identity,
-    )
+    load_session_scope(state.storage.as_ref(), Some(&load), session_id, identity)
 }
 
 pub(crate) fn load_session_scope(

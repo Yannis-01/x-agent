@@ -14,7 +14,9 @@ use super::{
     hot_profile, maintenance_credentials, maintenance_notice, manual_backup, manual_health,
     model_credentials, operator_maintenance, plugin_admin_runtime, plugin_emergency,
     plugin_supervision, report_status, runtime_maintenance,
-    scheduler_plugin::{DrainError, LaunchScheduler, SchedulerInput, SchedulerPlugin, SchedulerService},
+    scheduler_plugin::{
+        DrainError, LaunchScheduler, SchedulerInput, SchedulerPlugin, SchedulerService,
+    },
     scoped_operator_token, shutdown, snapshot_worker, stop_control, wait_for_shutdown,
     worker_startup,
 };
@@ -381,7 +383,8 @@ impl LocalService {
         selection_config = selection_config.with_catalog_reader(Arc::new(move |scope| {
             let reader = reader.upgrade();
             Box::pin(async move {
-                let reader = reader.ok_or_else(|| io::Error::other("model catalog host stopped"))?;
+                let reader =
+                    reader.ok_or_else(|| io::Error::other("model catalog host stopped"))?;
                 let (snapshot, declared) = reader.model_catalog_snapshot(scope).await?;
                 Ok(crate::ModelCatalogReader::catalog_read(snapshot, declared))
             })
@@ -396,28 +399,31 @@ impl LocalService {
                 let query = query.clone();
                 Box::pin(async move {
                     crate::model_http::resolve_catalog_scope(
-                            inputs.ok_or(CatalogScopeError::Unavailable)?.as_ref().clone(),
-                            CatalogCaller {
-                                owner: owner.as_deref(),
-                                launcher,
-                                native_resident,
-                            },
-                            &query,
-                            is_v2,
-                        )
-                        .await
-                        .map_err(|error| match error {
-                            crate::model_http::ModelHttpError::MissingCatalogScope => {
-                                CatalogScopeError::MissingCatalogScope
-                            }
-                            crate::model_http::ModelHttpError::InvalidSelector => {
-                                CatalogScopeError::InvalidSelector
-                            }
-                            crate::model_http::ModelHttpError::WorkspaceNotFound => {
-                                CatalogScopeError::WorkspaceNotFound
-                            }
-                            _ => CatalogScopeError::Unavailable,
-                        })
+                        inputs
+                            .ok_or(CatalogScopeError::Unavailable)?
+                            .as_ref()
+                            .clone(),
+                        CatalogCaller {
+                            owner: owner.as_deref(),
+                            launcher,
+                            native_resident,
+                        },
+                        &query,
+                        is_v2,
+                    )
+                    .await
+                    .map_err(|error| match error {
+                        crate::model_http::ModelHttpError::MissingCatalogScope => {
+                            CatalogScopeError::MissingCatalogScope
+                        }
+                        crate::model_http::ModelHttpError::InvalidSelector => {
+                            CatalogScopeError::InvalidSelector
+                        }
+                        crate::model_http::ModelHttpError::WorkspaceNotFound => {
+                            CatalogScopeError::WorkspaceNotFound
+                        }
+                        _ => CatalogScopeError::Unavailable,
+                    })
                 })
             },
         ));
@@ -436,18 +442,21 @@ impl LocalService {
                 }
             })
         }));
-        let provider_credentials = Arc::new((self.state.auth_token.clone(), self.state.devices.clone()));
+        let provider_credentials =
+            Arc::new((self.state.auth_token.clone(), self.state.devices.clone()));
         let providers_read_credentials = Arc::downgrade(&provider_credentials);
         selection_config = selection_config.with_providers_read_check(Arc::new(move |headers| {
-            providers_read_credentials.upgrade().is_some_and(|credentials| {
-                ServerState::identify_with_credentials(
-                    credentials.0.as_deref(),
-                    credentials.1.as_ref(),
-                    headers,
-                    crate::device_credentials::TokenScope::ProvidersRead,
-                )
-                .is_some()
-            })
+            providers_read_credentials
+                .upgrade()
+                .is_some_and(|credentials| {
+                    ServerState::identify_with_credentials(
+                        credentials.0.as_deref(),
+                        credentials.1.as_ref(),
+                        headers,
+                        crate::device_credentials::TokenScope::ProvidersRead,
+                    )
+                    .is_some()
+                })
         }));
         if let Ok(custom) = context.get::<CustomModels>() {
             let project_catalog = catalog.clone();
@@ -673,7 +682,12 @@ impl LocalService {
                         scheduler = scheduler.with_memory_ranker(ranker);
                     }
                     scheduler
-                        .run_with_maintenance(input.state, input.maintenance_dispatch, settings, signal)
+                        .run_with_maintenance(
+                            input.state,
+                            input.maintenance_dispatch,
+                            settings,
+                            signal,
+                        )
                         .await
                 })
             })),
@@ -1106,8 +1120,8 @@ impl LocalService {
         self.state.host.host_config = Some(self.data_dir.join("host.json"));
         let sdk_ready = self.readiness.sdk.is_some();
         let monitor =
-            (self.state.host.resident.is_some() && !self.maintenance && !sdk_ready)
-                .then(|| super::host_activity::Monitor {
+            (self.state.host.resident.is_some() && !self.maintenance && !sdk_ready).then(|| {
+                super::host_activity::Monitor {
                     state: self.state.clone(),
                     teams: self
                         .runtime
@@ -1117,7 +1131,8 @@ impl LocalService {
                     access: access.clone(),
                     lock: self.instance_lock.clone(),
                     config: self.data_dir.join("host.json"),
-                });
+                }
+            });
         let idle = monitor.clone();
         let server_stop = shutdown.clone();
         let mut serving_stop = Box::pin(async move {

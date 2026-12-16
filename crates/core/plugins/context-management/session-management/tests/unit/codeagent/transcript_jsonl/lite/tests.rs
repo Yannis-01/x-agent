@@ -509,7 +509,10 @@ async fn scan_skips_corrupt_and_non_uuid_files() {
     write_file(&p(&format!("{SESSION_B}.txt")), user_line(1, "txt", None));
     fs::create_dir_all(p(&format!("{SESSION_C}.v2.jsonl"))).unwrap();
     // 唯一合法的会话。
-    write_file(&p(&format!("{SESSION_D}.v2.jsonl")), user_line(1, "ok", None));
+    write_file(
+        &p(&format!("{SESSION_D}.v2.jsonl")),
+        user_line(1, "ok", None),
+    );
 
     assert_eq!(
         session_ids(&scan_summaries(&layout, None).await.unwrap()),
@@ -803,7 +806,11 @@ async fn scan_sub_summaries_lists_every_transcript_under_a_subagents_directory()
     );
     // 主会话文件与 `subagents/` 里的旁路元数据都不算子会话。
     write_file(
-        &file_in(config_home.path(), "D--work", &format!("{SESSION_A}.v2.jsonl")),
+        &file_in(
+            config_home.path(),
+            "D--work",
+            &format!("{SESSION_A}.v2.jsonl"),
+        ),
         [user_line(1, "parent", Some(&iso(30)))].concat(),
     );
     write_file(
@@ -868,7 +875,11 @@ async fn scan_sub_summaries_is_empty_without_subagents_directories() {
     let config_home = tempfile::tempdir().unwrap();
     let layout = Layout::new(config_home.path());
     write_file(
-        &file_in(config_home.path(), "D--work", &format!("{SESSION_A}.v2.jsonl")),
+        &file_in(
+            config_home.path(),
+            "D--work",
+            &format!("{SESSION_A}.v2.jsonl"),
+        ),
         [user_line(1, "parent", Some(&iso(10)))].concat(),
     );
     std::fs::create_dir_all(file_in(

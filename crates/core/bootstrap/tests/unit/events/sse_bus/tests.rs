@@ -370,7 +370,8 @@ async fn explicit_replay_keeps_the_fixed_server_format_and_validates_cursor_view
     let mut global = support::open(&app, "/api/v2/global/event", Some(&global_cursor), None).await;
     support::next_event(&mut instance, "server.connected").await;
     support::next_event(&mut global, "server.connected").await;
-    let (instance_position, first) = support::next_event(&mut instance, "message.part.updated").await;
+    let (instance_position, first) =
+        support::next_event(&mut instance, "message.part.updated").await;
     let (global_position, wrapped) = support::next_event(&mut global, "message.part.updated").await;
     assert_eq!(wrapped["directory"], key);
     assert!(wrapped.get("workspace").is_none());

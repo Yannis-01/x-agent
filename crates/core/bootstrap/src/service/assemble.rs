@@ -203,7 +203,10 @@ impl LocalService {
 /// ```
 pub async fn assemble(request: AssemblyRequest) -> Result<RunningCore, AssembleError> {
     let mode = if request.settings_models {
-        ServingMode::Cli { custom_models: None, loopback: None }
+        ServingMode::Cli {
+            custom_models: None,
+            loopback: None,
+        }
     } else {
         ServingMode::Product
     };

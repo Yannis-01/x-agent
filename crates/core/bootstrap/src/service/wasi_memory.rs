@@ -218,7 +218,11 @@ impl LocalService {
                 .serve(
                     stop,
                     Some(Box::new(move |input, signal| {
-                        Box::pin(async move { dispatch.run(input.state, input.maintenance_dispatch, signal).await })
+                        Box::pin(async move {
+                            dispatch
+                                .run(input.state, input.maintenance_dispatch, signal)
+                                .await
+                        })
                     })),
                 )
                 .await;

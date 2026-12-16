@@ -318,10 +318,13 @@ async fn occupied_listener_has_the_same_error_kind_across_hosts() {
     assert!(routes.await.is_err());
 
     drop(listener);
-    let retry = timeout(DEADLINE, assemble(AssemblyRequest::new(&path, address, token)))
-        .await
-        .unwrap()
-        .unwrap();
+    let retry = timeout(
+        DEADLINE,
+        assemble(AssemblyRequest::new(&path, address, token)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     timeout(DEADLINE, retry.shutdown(ShutdownReason::Requested))
         .await
         .unwrap()
@@ -353,23 +356,47 @@ async fn failed_status_publication_releases_both_hosts() {
     std::fs::remove_file(&status).unwrap();
     std::fs::create_dir(&status).unwrap();
     stop.send(()).unwrap();
-    let default_error = timeout(DEADLINE, driver).await.unwrap().unwrap().unwrap_err();
-    assert!(default_error.to_string().starts_with(&format!("{expected}: ")));
+    let default_error = timeout(DEADLINE, driver)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        default_error
+            .to_string()
+            .starts_with(&format!("{expected}: "))
+    );
     assert!(std::net::TcpListener::bind(address).is_ok());
     std::fs::remove_dir(&status).unwrap();
 
     let request = || AssemblyRequest::new(&path, address, token);
-    let product = timeout(DEADLINE, assemble(request())).await.unwrap().unwrap();
+    let product = timeout(DEADLINE, assemble(request()))
+        .await
+        .unwrap()
+        .unwrap();
     std::fs::remove_file(&status).unwrap();
     std::fs::create_dir(&status).unwrap();
     assert_eq!(
-        timeout(DEADLINE, product.shutdown(ShutdownReason::Requested)).await.unwrap(),
+        timeout(DEADLINE, product.shutdown(ShutdownReason::Requested))
+            .await
+            .unwrap(),
         Err(expected)
     );
-    assert_eq!(timeout(DEADLINE, product.wait()).await.unwrap(), Err(expected));
+    assert_eq!(
+        timeout(DEADLINE, product.wait()).await.unwrap(),
+        Err(expected)
+    );
     assert!(std::net::TcpListener::bind(address).is_ok());
     std::fs::remove_dir(&status).unwrap();
-    let retry = timeout(DEADLINE, assemble(request())).await.unwrap().unwrap();
-    timeout(DEADLINE, retry.shutdown(ShutdownReason::Requested)).await.unwrap().unwrap();
-    println!("failed_shutdown default=ReleaseInstance public_assembly=ReleaseInstance retry=stopped");
+    let retry = timeout(DEADLINE, assemble(request()))
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(DEADLINE, retry.shutdown(ShutdownReason::Requested))
+        .await
+        .unwrap()
+        .unwrap();
+    println!(
+        "failed_shutdown default=ReleaseInstance public_assembly=ReleaseInstance retry=stopped"
+    );
 }

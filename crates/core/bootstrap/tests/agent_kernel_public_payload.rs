@@ -5,7 +5,6 @@
 //!
 //! SSE 公开载荷由 PR-5 发布协调器回归覆盖（本 PR 未改动发布链路）。
 
-
 use core_wire::ErrorResponse;
 use core_wire::responses::prompt::{AcceptedPromptResponse, AcceptedPromptResponseStatus};
 use core_wire::responses::session::{

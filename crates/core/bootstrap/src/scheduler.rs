@@ -12,9 +12,9 @@ use crate::{
     observability::{self, component::ObservedProvider},
     turn_runner::{PendingApproval, TurnRunOutcome, TurnRunnerError},
 };
+use authorization_and_approval_contracts::RuntimeApprovalStoreError;
 use codeagent_plugin_configuration_and_feature_flags::Runtime;
 use codeagent_plugin_session_management::storage::{LinkedApprovalState, SqliteStore};
-use authorization_and_approval_contracts::RuntimeApprovalStoreError;
 use core_contracts::{CallContext, CancellationToken, SessionId, TurnId, TurnState};
 use std::{
     io,
@@ -129,7 +129,8 @@ impl<P: KernelModelProvider, G: KernelTextGateway> TurnScheduler<P, G> {
         settings: SchedulerSettings,
         shutdown: watch::Receiver<bool>,
     ) -> io::Result<()> {
-        self.run_with_maintenance(state, None, settings, shutdown).await
+        self.run_with_maintenance(state, None, settings, shutdown)
+            .await
     }
 
     pub(crate) async fn run_with_maintenance(

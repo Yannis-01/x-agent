@@ -1,9 +1,9 @@
 //! agent-runtime 进程内事件的测试构造：按运行时的发布方式给业务载荷套上统一外层。
 
+use agent_runtime_contracts::services::execution_and_scheduling::LoopStageNotification;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
     self as ev, AgentLoopStart, AgentLoopStartEvent, EventEnvelope, LoopStageEvent,
 };
-use agent_runtime_contracts::services::execution_and_scheduling::LoopStageNotification;
 use cordis_plugin_sdk::Event;
 
 /// 把一条轮次阶段通知包成 agent-runtime 发布 `loop.stage` 时使用的外层：来源标签取运行时的
