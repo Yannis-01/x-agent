@@ -9,8 +9,6 @@ mod approval_clock;
 mod subscriptions;
 #[path = "tests/write_json.rs"]
 mod write_json;
-#[path = "dispatch/mod.rs"]
-mod dispatch;
 
 #[path = "../../../../../apps/server/tests/support/wasi_component.rs"]
 pub(crate) mod wasi_component;

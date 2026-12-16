@@ -148,6 +148,13 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "agent_runtime",
+      "domain": "execution-and-scheduling",
+      "directory": "crates/core/plugins/execution-and-scheduling/agent-runtime",
+      "package": "codeagent-plugin-agent-runtime",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "agent_kernel",
       "domain": "execution-and-scheduling",
       "directory": "crates/core/plugins/execution-and-scheduling/agent-kernel",

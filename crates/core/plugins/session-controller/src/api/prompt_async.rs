@@ -309,7 +309,6 @@ async fn submit_prompt(
     apply_definition(generation, session_id, &mut options)?;
     write_system_prompt_request(&mut options, system, append_system_prompt);
     let mut request = RunAgentRequest::new(SessionId::from(session_id.to_owned()), prompt, options);
-    request.input_id = prompt_request.message_id.clone();
     request.steer = prompt_request.queued.map(|queued| !queued);
     // 钩子使用会话绑定后的模型。拒绝启动时保留原有权限模式和系统提示词。
     use cordis_plugin_sdk::ServiceLookupError;

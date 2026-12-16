@@ -46,7 +46,6 @@ type Receipt = oneshot::Sender<Result<(), String>>;
 struct Pending {
     line: Vec<u8>,
     receipt: Receipt,
-    sync: bool,
 }
 
 /// 所有克隆共享的引擎状态。
@@ -91,24 +90,6 @@ impl WriteEngine {
     /// `Err("delete fenced")`。`file` 已在栅栏目录下时不入队，立即返回已 reject 的回执。
     /// 必须在 tokio 运行时内调用（会 `tokio::spawn` 定时器）。
     pub fn enqueue(&self, file: PathBuf, line: Vec<u8>) -> oneshot::Receiver<Result<(), String>> {
-        self.enqueue_inner(file, line, false)
-    }
-
-    /// 与普通条目按同一 FIFO 写入，所在块同步到存储后才发送回执。
-    pub(super) fn enqueue_synced(
-        &self,
-        file: PathBuf,
-        line: Vec<u8>,
-    ) -> oneshot::Receiver<Result<(), String>> {
-        self.enqueue_inner(file, line, true)
-    }
-
-    fn enqueue_inner(
-        &self,
-        file: PathBuf,
-        line: Vec<u8>,
-        sync: bool,
-    ) -> oneshot::Receiver<Result<(), String>> {
         let (tx, rx) = oneshot::channel();
         // 栅栏检查与入队同在 queues 锁内，和 fence_dir 的"登记 + 清队"互斥，二者必有先后。
         let mut queues = self.inner.queues.lock().unwrap();
@@ -117,11 +98,10 @@ impl WriteEngine {
             let _ = tx.send(Err(DELETE_FENCED.to_owned()));
             return rx;
         }
-        queues.entry(file).or_default().push_back(Pending {
-            line,
-            receipt: tx,
-            sync,
-        });
+        queues
+            .entry(file)
+            .or_default()
+            .push_back(Pending { line, receipt: tx });
         drop(queues);
         self.arm_timer();
         rx
@@ -311,14 +291,9 @@ impl WriteEngine {
     /// 任一块失败：该块及其后所有块回执 `Err(原因)`，不再尝试剩余块，返回该原因。
     async fn write_batch(&self, file: &Path, batch: VecDeque<Pending>) -> Result<(), String> {
         let mut chunks = chunk_batch(batch, self.inner.max_chunk_bytes).into_iter();
-        while let Some(Chunk {
-            bytes,
-            receipts,
-            sync,
-        }) = chunks.next()
-        {
+        while let Some((bytes, receipts)) = chunks.next() {
             let path = file.to_path_buf();
-            let failure = match spawn_blocking(move || append_to_file(&path, &bytes, sync)).await {
+            let failure = match spawn_blocking(move || append_to_file(&path, &bytes)).await {
                 Ok(Ok(())) => None,
                 Ok(Err(err)) => Some(err.to_string()),
                 Err(join_err) => Some(format!("append task failed: {join_err}")),
@@ -338,7 +313,7 @@ impl WriteEngine {
             reject_all(
                 receipts
                     .into_iter()
-                    .chain(chunks.flat_map(|chunk| chunk.receipts)),
+                    .chain(chunks.flat_map(|(_, later)| later)),
                 &reason,
             );
             return Err(reason);
@@ -361,31 +336,19 @@ fn reject_all(receipts: impl IntoIterator<Item = Receipt>, reason: &str) {
 
 /// 把一批行按顺序拼成若干块：贪心装入，再装一行就会超过 `max_chunk_bytes` 时开新块；
 /// 单行自身超过上限时独自成块（绝不截断）。空批次返回空。
-#[derive(Default)]
-struct Chunk {
-    bytes: Vec<u8>,
-    receipts: Vec<Receipt>,
-    sync: bool,
-}
-
-fn chunk_batch(batch: VecDeque<Pending>, max_chunk_bytes: usize) -> Vec<Chunk> {
+fn chunk_batch(batch: VecDeque<Pending>, max_chunk_bytes: usize) -> Vec<(Vec<u8>, Vec<Receipt>)> {
     let mut chunks = Vec::new();
-    let mut chunk = Chunk::default();
-    for Pending {
-        line,
-        receipt,
-        sync,
-    } in batch
-    {
-        if !chunk.bytes.is_empty() && chunk.bytes.len() + line.len() > max_chunk_bytes {
-            chunks.push(std::mem::take(&mut chunk));
+    let (mut bytes, mut receipts) = (Vec::new(), Vec::new());
+    for pending in batch {
+        let Pending { line, receipt } = pending;
+        if !bytes.is_empty() && bytes.len() + line.len() > max_chunk_bytes {
+            chunks.push((std::mem::take(&mut bytes), std::mem::take(&mut receipts)));
         }
-        chunk.bytes.extend_from_slice(&line);
-        chunk.receipts.push(receipt);
-        chunk.sync |= sync;
+        bytes.extend_from_slice(&line);
+        receipts.push(receipt);
     }
-    if !chunk.receipts.is_empty() {
-        chunks.push(chunk);
+    if !receipts.is_empty() {
+        chunks.push((bytes, receipts));
     }
     chunks
 }
@@ -393,16 +356,16 @@ fn chunk_batch(batch: VecDeque<Pending>, max_chunk_bytes: usize) -> Vec<Chunk> {
 /// 以追加模式把 `bytes` 写入 `path`（不存在则创建，unix 下新文件 0o600）。
 /// 父目录不存在（`NotFound`）时创建父目录（unix 下 0o700）后重试一次；其他错误直接返回。
 /// 写入中途失败时文件被截回写入前的长度（见 [`write_chunk`]），不留半行。
-/// 只同步包含幂等追加的块。普通 flush 仍只排空队列。
-fn append_to_file(path: &Path, bytes: &[u8], sync: bool) -> std::io::Result<()> {
+/// 不做 fsync：flush 的语义只是排空队列。
+fn append_to_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     match open_append(path) {
-        Ok(file) => write_chunk(&mut &file, &file, path, bytes, sync),
+        Ok(file) => write_chunk(&mut &file, &file, path, bytes),
         Err(err) if err.kind() == ErrorKind::NotFound => {
             if let Some(parent) = path.parent() {
                 create_private_dir_all(parent)?;
             }
             let file = open_append(path)?;
-            write_chunk(&mut &file, &file, path, bytes, sync)
+            write_chunk(&mut &file, &file, path, bytes)
         }
         Err(err) => Err(err),
     }
@@ -420,13 +383,9 @@ fn write_chunk(
     file: &File,
     path: &Path,
     bytes: &[u8],
-    sync: bool,
 ) -> std::io::Result<()> {
     let original_len = file.metadata()?.len();
-    let written = writer
-        .write_all(bytes)
-        .and_then(|()| if sync { file.sync_data() } else { Ok(()) });
-    if let Err(error) = written {
+    if let Err(error) = writer.write_all(bytes) {
         if let Err(truncate_error) = truncate_to(file, path, original_len) {
             tracing::debug!(
                 target: LOG_TARGET,

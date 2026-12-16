@@ -27,12 +27,13 @@ impl Plugin for ModelPortPlugin {
     }
 
     fn inject(&self, (): &()) -> InjectSpec {
-        InjectSpec::none().optional::<LlmRuntime>()
+        InjectSpec::none().require::<LlmRuntime>()
     }
 
     async fn apply(&self, context: PluginRunContext, (): &()) -> io::Result<()> {
-        // Session and recovery APIs are available even if no provider is configured.
-        let catalog = context.service_snapshot::<LlmRuntime>().ok();
+        let catalog = context
+            .service_snapshot::<LlmRuntime>()
+            .map_err(io::Error::other)?;
         let binder = Arc::new(CatalogModelBinder::new(catalog, context.cancellation()));
         let adapter = ModelPortAdapter::new(binder, AdapterOptions::default());
         context
