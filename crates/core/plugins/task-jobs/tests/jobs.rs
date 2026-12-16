@@ -1,6 +1,7 @@
 //! 任务注册表的行为：登记、输出、停止、配额与会话清理。
 
 use codeagent_plugin_task_jobs::plugin::jobs::TaskJobsRegistry;
+use context_management_contracts::EventEnvelope;
 use core_contracts::SessionId;
 use std::sync::{
     Arc, Mutex,
@@ -510,11 +511,18 @@ async fn session_closed_event_stops_and_removes_that_sessions_jobs() {
     let other = jobs
         .start(spec("session-2", Termination::Unsupported), noop_launch())
         .unwrap();
-    ctx.emit::<SessionClosedEvent>(SessionClosedPayload {
-        session_id: SessionId::new("session-1"),
-        cwd: None,
-        reason: SessionCloseReason::UserRequest,
-    })
+    ctx.emit::<SessionClosedEvent>(
+        EventEnvelope::new(
+            "00000000-0000-7000-8000-000000000000",
+            "test",
+            "1970-01-01T00:00:00.000Z",
+            SessionClosedPayload {
+                cwd: None,
+                reason: SessionCloseReason::UserRequest,
+            },
+        )
+        .with_session_id("session-1"),
+    )
     .unwrap();
     assert!(jobs.get(&owned).is_none());
     assert!(jobs.get(&other).is_some());

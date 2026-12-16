@@ -1,6 +1,4 @@
-//! `context/usage` 的载荷。
-
-use crate::SessionId;
+//! `session-management/context/usage` 的业务属性；会话归属在外层。
 
 /// 一轮结束时的用量快照。
 ///
@@ -10,8 +8,6 @@ use crate::SessionId;
 /// 当前模型声明的窗口上限，与 `/context` 报告的口径一致；解析不到窗口时是 0。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextUsage {
-    /// 产生这次用量的会话。
-    pub session_id: SessionId,
     /// 最近一次模型请求的输入 token 数。
     pub input_usage: u64,
     /// 最近一次模型回复的输出 token 数。

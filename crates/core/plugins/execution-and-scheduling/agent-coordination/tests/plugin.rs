@@ -100,6 +100,17 @@ use support::fake_services::{
 };
 use support::fake_task_jobs::FakeTaskJobs;
 
+/// 测试用统一外层：会话标识写在 `session_id`，业务属性不再带会话。
+fn session_envelope<P>(session_id: &str, properties: P) -> EventEnvelope<P> {
+    EventEnvelope::new(
+        "00000000-0000-7000-8000-000000000000",
+        "test",
+        "1970-01-01T00:00:00.000Z",
+        properties,
+    )
+    .with_session_id(session_id)
+}
+
 /// 用例里的 leader 会话标识。
 const LEADER_SESSION: &str = "parent-session";
 /// 用例里的 leader 代理标识。
@@ -2246,11 +2257,13 @@ async fn closing_a_session_reclaims_its_teams_and_leaves_other_sessions_alone() 
 
     harness
         .context()
-        .emit::<SessionClosedEvent>(SessionClosedPayload {
-            session_id: SessionId::from(LEADER_SESSION),
-            cwd: None,
-            reason: SessionCloseReason::UserRequest,
-        })
+        .emit::<SessionClosedEvent>(session_envelope(
+            LEADER_SESSION,
+            SessionClosedPayload {
+                cwd: None,
+                reason: SessionCloseReason::UserRequest,
+            },
+        ))
         .expect("the closed event is dispatched");
 
     wait_until("the closed session's team directory is removed", || {
@@ -2299,11 +2312,13 @@ async fn an_already_disposed_member_is_not_a_session_cleanup_failure() {
     let stops_before = harness.task_jobs.stop_calls().len();
     harness
         .context()
-        .emit::<SessionClosedEvent>(SessionClosedPayload {
-            session_id: SessionId::from(LEADER_SESSION),
-            cwd: None,
-            reason: SessionCloseReason::UserRequest,
-        })
+        .emit::<SessionClosedEvent>(session_envelope(
+            LEADER_SESSION,
+            SessionClosedPayload {
+                cwd: None,
+                reason: SessionCloseReason::UserRequest,
+            },
+        ))
         .expect("the closed event is dispatched");
 
     wait_until("the team directory is removed", || {
@@ -2347,9 +2362,7 @@ async fn deleting_a_session_reclaims_its_teams() {
 
     harness
         .context()
-        .emit::<SessionDeletedEvent>(SessionDeletedPayload {
-            session_id: SessionId::from(OTHER_SESSION),
-        })
+        .emit::<SessionDeletedEvent>(session_envelope(OTHER_SESSION, SessionDeletedPayload {}))
         .expect("the deleted event is dispatched");
 
     wait_until("the deleted session's team directory is removed", || {

@@ -8,10 +8,12 @@ use configuration_and_feature_flags_contracts::{
     services::settings_events::{ChangeOrigin, ChangeTarget, ConfigChanged, SettingsChange},
     settings::{ConfigRead, ConfigSource, Document, WorkspaceBinding},
 };
+use context_management_contracts::EventEnvelope;
 use context_management_contracts::session::{
     service::{SessionClosedEvent, SessionCreatedEvent},
     session::{SessionCloseReason, SessionClosedPayload, SessionCreatedPayload},
 };
+
 use cordis_plugin_sdk::{FiberHandle, Runtime};
 use hook_management_contracts::services::SessionReload;
 use hook_management_contracts::*;
@@ -21,6 +23,17 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 use support::*;
+
+/// 测试用统一外层：会话标识写在 `session_id`，业务属性不再带会话。
+fn session_envelope<P>(session_id: &str, properties: P) -> EventEnvelope<P> {
+    EventEnvelope::new(
+        "00000000-0000-7000-8000-000000000000",
+        "test",
+        "1970-01-01T00:00:00.000Z",
+        properties,
+    )
+    .with_session_id(session_id)
+}
 
 struct Fixture {
     _temp: tempfile::TempDir,
@@ -181,11 +194,13 @@ async fn lifecycle_selects_settings_by_session_or_cwd_and_closes_only_the_sessio
     let ctx = fixture.runtime.context();
     ctx.notify_serial::<SessionCreatedEvent>(
         cordis_plugin_sdk::EventRouting::GlobalOnly,
-        SessionCreatedPayload {
-            session_id: "live".into(),
-            cwd: fixture.root.clone(),
-            params: Default::default(),
-        },
+        session_envelope(
+            "live",
+            SessionCreatedPayload {
+                cwd: fixture.root.clone(),
+                params: Default::default(),
+            },
+        ),
     )
     .await
     .unwrap();
@@ -221,11 +236,13 @@ async fn lifecycle_selects_settings_by_session_or_cwd_and_closes_only_the_sessio
     .unwrap();
     wait_for_settings_hook(&service, &fixture.root, "updated").await;
     assert_eq!(ids("live"), ids(""));
-    ctx.emit::<SessionClosedEvent>(SessionClosedPayload {
-        session_id: "live".into(),
-        cwd: None,
-        reason: SessionCloseReason::UserRequest,
-    })
+    ctx.emit::<SessionClosedEvent>(session_envelope(
+        "live",
+        SessionClosedPayload {
+            cwd: None,
+            reason: SessionCloseReason::UserRequest,
+        },
+    ))
     .unwrap();
     assert!(ids("live").is_empty());
     assert!(ids("").iter().any(|id| id == "updated"));
@@ -394,11 +411,13 @@ async fn a_session_that_changed_directory_reads_the_new_directory_settings() {
     let ctx = fixture.runtime.context();
     ctx.notify_serial::<SessionCreatedEvent>(
         cordis_plugin_sdk::EventRouting::GlobalOnly,
-        SessionCreatedPayload {
-            session_id: "live".into(),
-            cwd: fixture.root.clone(),
-            params: Default::default(),
-        },
+        session_envelope(
+            "live",
+            SessionCreatedPayload {
+                cwd: fixture.root.clone(),
+                params: Default::default(),
+            },
+        ),
     )
     .await
     .unwrap();

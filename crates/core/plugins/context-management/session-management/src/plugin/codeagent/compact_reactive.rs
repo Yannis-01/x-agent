@@ -24,6 +24,7 @@ use model_access_contracts::LlmRuntimeService;
 
 use crate::codeagent::compact_reactive::CompactReactive;
 use crate::codeagent::context_persist::ContextPersist;
+use crate::codeagent::event_envelope::unpack;
 
 /// 挂载响应式压缩触发插件的 Cordis 插件。
 pub struct CompactReactivePlugin;
@@ -107,8 +108,9 @@ impl Plugin for CompactReactivePlugin {
         .options(ListenerOptions::global()))?;
         context.on(Listener::<SessionClosedEvent>::observer({
             let reactive = reactive.clone();
-            move |_, payload| {
-                reactive.on_session_closed(&payload.session_id);
+            move |_, envelope| {
+                let (session_id, _) = unpack(envelope);
+                reactive.on_session_closed(&session_id);
                 async { Ok(()) }
             }
         })

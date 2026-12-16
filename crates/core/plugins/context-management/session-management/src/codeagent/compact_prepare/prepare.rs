@@ -15,7 +15,6 @@ use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{Message, MessageExt, MessageId};
-use context_management_contracts::session_management::compact::compact::CompactCompletedArgs;
 use context_management_contracts::session_management::compact::{
     CompactError, CompactRequest, CompactTrigger, CompactionResult, PreCompactPayload,
 };
@@ -403,13 +402,14 @@ impl CompactPrepare {
             .map_err(|_| "token_estimate_failed")
     }
 
-    /// `compact/completed` 订阅处理器：删除该会话的预备作用域并取消在途生成。
-    pub fn on_compaction_completed(&self, args: &CompactCompletedArgs) {
+    /// `session-management/compact/completed` 订阅处理器：删除该会话的预备作用域并取消在途生成。
+    /// 会话标识来自事件外层。
+    pub fn on_compaction_completed(&self, session_id: &SessionId) {
         // TODO(compact-prepare): 设计要求的「压缩完成后抑制同一轮的过期预备请求」
         // （`suppress_next_post_compact_prepare`）未实现。本仓的轮次开始阶段先于压缩发生，
         // 同一轮内压缩完成后不会再收到轮次开始事件，因此没有需要抑制的请求；若日后轮次开始
         // 事件可以在压缩之后到达，需要在这里补充抑制集合。
-        if let Some(scope) = self.store().remove(&args.session_id) {
+        if let Some(scope) = self.store().remove(session_id) {
             scope.cancellation.cancel();
         }
     }

@@ -4,6 +4,8 @@
 
 use super::registry::TaskJobsRegistry;
 use context_management_contracts::session::service::session::events::SessionClosedEvent;
+use context_management_contracts::session::session::events::SessionClosedPayload;
+use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::{InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service};
 use core_runtime_services::http_server::HttpServerService;
 use core_runtime_services::public_events::PublicEventMappingService;
@@ -85,13 +87,13 @@ impl Plugin for TaskJobsPlugin {
             .map_err(std::io::Error::other)?;
         let closed = registry.clone();
         context
-            .on(
-                Listener::<SessionClosedEvent>::observer_sync(move |_, payload| {
-                    closed.cleanup_session(&payload.session_id);
+            .on(Listener::<SessionClosedEvent>::observer_sync(
+                move |_, envelope: EventEnvelope<SessionClosedPayload>| {
+                    closed.cleanup_session(&envelope.session_id());
                     Ok(())
-                })
-                .options(ListenerOptions::global()),
+                },
             )
+            .options(ListenerOptions::global()))
             .map_err(std::io::Error::other)?;
         let service = std::sync::Arc::new(super::record::TaskJobsService::new(registry));
         context
