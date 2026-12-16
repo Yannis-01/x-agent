@@ -484,6 +484,9 @@ fn settle_from_invocation(
             reason: DenialReason::Rejected,
             message: reason.clone(),
         }),
+        Ok(RuntimeOutcome::Deferred { reason }) => ToolOutcome::Cancelled(CancellationData {
+            reason: format!("deferred: {reason}"),
+        }),
         Err(_) => match invocation.execution() {
             // Trustworthy evidence that the body never entered.
             ToolExecutionState::NotStarted => ToolOutcome::Cancelled(CancellationData {

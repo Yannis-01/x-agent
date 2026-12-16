@@ -887,11 +887,19 @@ pub struct DecisionRecheck {
     pub request: ExecuteCodeAgentHookRequest,
 }
 
-/// Query metadata is an allowlist: never return handler bodies, URLs, headers or callback IDs.
+/// Query metadata is the read-only projection consumed by `/hooks`. Handler
+/// display fields are required by the typed wire contract; callback IDs and
+/// HTTP headers stay private and callback handlers are filtered before list.
 pub fn hook_list_metadata(definition: &Value) -> Value {
     const FIELDS: &[&str] = &[
         "id",
         "type",
+        "command",
+        "url",
+        "server",
+        "tool",
+        "prompt",
+        "statusMessage",
         "enabled",
         "timeout",
         "timeout_ms",

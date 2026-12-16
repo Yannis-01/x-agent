@@ -70,6 +70,8 @@ pub enum ToolPermissionVerdict {
         /// Canonical tool name from the frozen preparation.
         tool_name: String,
     },
+    /// 本次调用暂不执行；不是权限拒绝，也不是用户审批请求。
+    Deferred,
     /// 尚未得出结论，或检查过程出错：此时不得执行。
     Unavailable,
 }
@@ -346,6 +348,10 @@ impl PolicyService for KernelPolicyAdapter {
                         // 需要用户确认：登记待审批并停下，不签发许可；答复后再由门签发。
                         self.raise_approval(&request, session_id, tool_name).await
                     }
+                    ToolPermissionVerdict::Deferred => Err(KernelError::new(
+                        KernelErrorCode::PolicyUnavailable,
+                        "tool runtime deferred the call",
+                    )),
                     ToolPermissionVerdict::Deny | ToolPermissionVerdict::Unavailable => {
                         let fact = DenialFact {
                             reason: DenialReason::Rejected,

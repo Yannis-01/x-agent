@@ -392,6 +392,8 @@ async fn handle_result(
         // PostToolUse / PostToolUseFailure 均在 tool.execute.after 出口同步执行
         // （见 tool_after_handler），observer 不再重复触发。
         Ok(ToolOutcome::Completed(_)) => return,
+        // 工具体没有启动，defer 不是成功或失败。
+        Ok(ToolOutcome::Deferred { .. }) => return,
         // Claude: cancellation is reported through the interrupted tool result,
         // not by PostToolUseFailure. A before-start cancellation is likewise
         // outside the failure lifecycle.
@@ -608,8 +610,11 @@ fn before_decision(batch: &HookBatchResult) -> PreToolDecision {
             reason: reason(HookDecision::Deny, "Hook denied the tool call."),
             code: None,
         },
-        Some(decision @ (HookDecision::Ask | HookDecision::Defer)) => PreToolDecision::Ask {
-            reason: reason(decision, "Hook requires tool approval."),
+        Some(HookDecision::Ask) => PreToolDecision::Ask {
+            reason: reason(HookDecision::Ask, "Hook requires tool approval."),
+        },
+        Some(HookDecision::Defer) => PreToolDecision::Deferred {
+            reason: reason(HookDecision::Defer, "Hook deferred the tool call."),
         },
         _ if batch.stop_loop => PreToolDecision::Deny {
             reason: batch
@@ -698,6 +703,9 @@ async fn tool_after_handler(
     );
     if let Some(request) = hook {
         let mut request = request;
+        if let Some(duration) = input.duration_ms() {
+            request.input["duration_ms"] = json!(duration);
+        }
         if failure {
             request.input["error"] = json!(draft.result.content);
             request.input["is_interrupt"] = json!(false);
@@ -927,6 +935,8 @@ fn restrict(downstream: PreToolDecision, hook: PreToolDecision) -> PreToolDecisi
         (denied @ PreToolDecision::Deny { .. }, _) | (_, denied @ PreToolDecision::Deny { .. }) => {
             denied
         }
+        (deferred @ PreToolDecision::Deferred { .. }, _)
+        | (_, deferred @ PreToolDecision::Deferred { .. }) => deferred,
         (PreToolDecision::Ask { reason: downstream }, PreToolDecision::Ask { reason: hook })
             if downstream != hook =>
         {

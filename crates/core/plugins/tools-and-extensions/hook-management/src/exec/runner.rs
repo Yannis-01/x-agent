@@ -1632,7 +1632,10 @@ impl CodeAgentHooks for HooksHandle {
                 .settings_disabled)
     }
     fn event_catalog(&self) -> Vec<HookEventMetadata> {
-        registry::EVENTS
+        // `/hooks` advertises the same 27 declarative lifecycle events as the
+        // legacy settings surface. MessageDisplay and extension-only events stay
+        // executable for internal callers but are not shown in the catalog.
+        registry::EVENTS[..27]
             .iter()
             .map(|event| HookEventMetadata {
                 event: (*event).into(),
@@ -1674,6 +1677,8 @@ impl CodeAgentHooks for HooksHandle {
                         .as_ref()
                         .is_none_or(|id| id == session_id)
             })
+            .filter(|entry| legacy_event_listed(&entry.event))
+            .filter(|entry| !matches!(entry.definition.handler, HookHandler::Callback { .. }))
             .map(|entry| HookInfo {
                 config: hook_list_metadata(
                     &serde_json::to_value(&entry.definition).expect("serializable hook definition"),
@@ -1730,6 +1735,10 @@ impl CodeAgentHooks for HooksHandle {
                 }),
         )
     }
+}
+
+fn legacy_event_listed(event: &str) -> bool {
+    registry::EVENTS[..27].contains(&event)
 }
 
 struct TraceReports;

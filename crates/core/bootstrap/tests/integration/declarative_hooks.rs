@@ -1192,6 +1192,14 @@ async fn bootstrap_post_tool_use_output_replacement_is_scoped_to_mcp_tools() {
     );
     assert_eq!(hook_inputs[0]["tool_name"], json!("mcp__demo__tool"));
     assert_eq!(hook_inputs[1]["tool_name"], json!("Ordinary"));
+    assert!(
+        hook_inputs[0]["duration_ms"].as_u64().is_some(),
+        "PostToolUse must report how long the tool body ran"
+    );
+    assert!(
+        hook_inputs[1]["duration_ms"].as_u64().is_some(),
+        "PostToolUse must report duration for ordinary tools too"
+    );
     assert_eq!(
         hook_inputs[0]["mcp_server"],
         json!({"name": "demo", "source": "user"}),

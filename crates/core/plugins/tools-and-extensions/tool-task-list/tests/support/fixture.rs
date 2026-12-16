@@ -405,6 +405,12 @@ impl Mounted {
         };
         match result.outcome() {
             Ok(ToolOutcome::Completed(result)) => Ok(result.clone()),
+            Ok(ToolOutcome::Deferred { reason }) => Ok(ToolResult {
+                content: reason.clone(),
+                structured: None,
+                truncated: false,
+                is_error: false,
+            }),
             Ok(ToolOutcome::Denied { reason, .. }) => Err(ToolRuntimeError::Execution {
                 detail: reason.clone(),
             }),

@@ -15,6 +15,11 @@ pub enum PermissionVerdict {
         /// 需要确认的原因。
         reasons: Vec<String>,
     },
+    /// 本次调用暂不执行；不是权限拒绝，也不是用户审批请求。
+    Deferred {
+        /// 推迟执行的原因。
+        reason: String,
+    },
     /// 检查过程本身出错或有所需策略缺席：此时不得执行。
     Unavailable,
 }

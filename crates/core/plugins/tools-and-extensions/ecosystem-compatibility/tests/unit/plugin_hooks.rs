@@ -564,6 +564,7 @@ fn tool_inputs() -> ToolInputs {
         stop,
         deadline,
         ToolExecutionFeedback::new(|_| Ok(())),
+        None,
     ));
     ToolInputs {
         decision,

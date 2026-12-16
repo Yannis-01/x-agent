@@ -237,9 +237,6 @@ impl Session {
                 if let Err(error) = running.boundary() {
                     return (false, Err(error));
                 }
-                // Around itself can be effectful. Handled was claimed before this
-                // point; only actual callback entry marks execution as started.
-                running.call.started.store(true, Ordering::Release);
                 let result = AssertUnwindSafe(async move { factory().await })
                     .catch_unwind()
                     .await
@@ -379,7 +376,7 @@ impl Session {
         }
         state.terminal = true;
         if own {
-            self.call.started.store(true, Ordering::Release);
+            self.call.mark_started();
         }
         Ok(own.then(|| Active {
             session: self.clone(),
@@ -472,6 +469,7 @@ impl Session {
             ToolDelegateRoute::NotHandled => Ok(None),
             ToolDelegateRoute::Handled(future) => {
                 session.claim(false).map_err(CallbackError::with_source)?;
+                session.call.mark_body_started();
                 let result = session.effect(Stage::Delegate, move || future).await;
                 result.map(Some).map_err(EffectError::callback)
             }
@@ -646,6 +644,7 @@ impl Session {
             Arc::downgrade(&self.engine.host),
             self.call.owner.clone(),
             async {
+                self.call.mark_body_started();
                 let future = std::panic::catch_unwind(AssertUnwindSafe(|| {
                     self.entry
                         .definition

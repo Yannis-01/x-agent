@@ -6,7 +6,7 @@ use tool_execution_contracts::{PreToolDecision, ToolResult};
 use super::super::super::plugin::tool_runtime::{
     PermissionVerdict, apply_output_replacement, apply_tool_output_patch,
     auto_mode_permission_denied, before_decision, permission_denial_allows_retry,
-    permission_verdict, tool_response,
+    permission_verdict, restrict, tool_response,
 };
 
 fn batch(decision: Option<HookDecision>, reason: Option<&str>) -> HookBatchResult {
@@ -303,4 +303,38 @@ fn stop_loop_without_a_decision_denies_the_tool_with_the_stop_reason() {
         }
         _ => panic!("continue:false must deny the current tool call"),
     }
+}
+
+#[test]
+fn a_defer_decision_maps_to_the_deferred_tool_decision() {
+    let verdict = before_decision(&batch(Some(HookDecision::Defer), Some("print mode only")));
+    match verdict {
+        PreToolDecision::Deferred { reason } => {
+            assert_eq!(reason, "print mode only");
+        }
+        _ => panic!("defer must remain a deferred decision, not an approval request"),
+    }
+}
+
+#[test]
+fn defer_outranks_ask_but_not_deny() {
+    let ask = PreToolDecision::Ask {
+        reason: "approval requested".into(),
+    };
+    let deferred = PreToolDecision::Deferred {
+        reason: "deferred".into(),
+    };
+    assert!(matches!(
+        restrict(ask, deferred.clone()),
+        PreToolDecision::Deferred { .. }
+    ));
+
+    let denied = PreToolDecision::Deny {
+        reason: "not allowed".into(),
+        code: None,
+    };
+    assert!(matches!(
+        restrict(deferred, denied),
+        PreToolDecision::Deny { .. }
+    ));
 }

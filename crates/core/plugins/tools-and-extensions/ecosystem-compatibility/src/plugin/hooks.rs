@@ -1985,6 +1985,7 @@ async fn permission_ask(
         PreToolDecision::Allow => Ok(AskResolution::Allow),
         PreToolDecision::Deny { reason, .. } => Ok(AskResolution::Rejected { reason }),
         PreToolDecision::Ask { .. } => Err(ToolRuntimeError::Unavailable),
+        PreToolDecision::Deferred { .. } => Err(ToolRuntimeError::Unavailable),
     }
 }
 
@@ -2225,6 +2226,8 @@ fn strict_decision(
     match (current, next) {
         (PreToolDecision::Deny { reason, code }, _)
         | (_, PreToolDecision::Deny { reason, code }) => PreToolDecision::Deny { reason, code },
+        (deferred @ PreToolDecision::Deferred { .. }, _)
+        | (_, deferred @ PreToolDecision::Deferred { .. }) => deferred,
         (PreToolDecision::Ask { reason }, _) | (_, PreToolDecision::Ask { reason }) => {
             PreToolDecision::Ask { reason }
         }

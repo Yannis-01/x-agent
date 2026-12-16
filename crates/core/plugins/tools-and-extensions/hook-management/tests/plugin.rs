@@ -20,6 +20,12 @@ fn callback_registration(event: &str, id: &str, once: bool) -> HookRegistration 
         json!({"id":id,"type":"callback","callback":{"mode":"Full","callbackId":id},"once":once}),
     ))
 }
+fn command_registration(event: &str, id: &str) -> HookRegistration {
+    registration(definition(
+        event,
+        json!({"id":id,"type":"command","command":"echo fixture"}),
+    ))
+}
 fn callback_output(value: Value, delay: u64) -> Arc<dyn RustHookCallback> {
     Arc::new(
         move |_: HookInvocation| -> HookFuture<'static, CallbackOutput> {
@@ -1148,7 +1154,7 @@ async fn disabled_settings_remain_visible_in_readonly_listing() {
     let (fiber, service) = mount(
         &runtime,
         host.clone(),
-        vec![callback_registration("PreToolUse", "visible", false)],
+        vec![command_registration("PreToolUse", "visible")],
     )
     .await;
     service.0.set_disabled(true).unwrap();
@@ -1234,7 +1240,7 @@ async fn all_aliases_and_unavailable_events_obey_the_catalog() {
         assert_eq!(canonical_event(alias), Some(canonical));
         service
             .0
-            .replace(vec![callback_registration(alias, "alias", false)])
+            .replace(vec![command_registration(alias, "alias")])
             .unwrap();
         let req = request(canonical);
         let rows = service.0.list(&req.cwd, &req.session_id).unwrap();
@@ -1247,18 +1253,68 @@ async fn all_aliases_and_unavailable_events_obey_the_catalog() {
             .unwrap();
         let req = request(event);
         let rows = service.0.list(&req.cwd, &req.session_id).unwrap();
-        assert!(!rows[0].trigger_available);
-        assert_eq!(
-            rows[0].unavailable_reason.as_deref(),
-            Some(if matches!(*event, "PostRewind" | "PostShellExecute") {
-                "hook.trigger_unavailable"
-            } else {
-                "hook.event_not_triggered"
-            })
-        );
+        assert!(rows.is_empty(), "legacy list hides unavailable events");
         assert!(service.0.invoke(req).await.unwrap().results.is_empty());
     }
     assert_eq!(host.calls.load(Ordering::SeqCst), 0);
+    fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn event_catalog_lists_only_the_legacy_declarative_events() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let (fiber, service) = mount(&runtime, Arc::new(Host::default()), vec![]).await;
+    let catalog = service.0.event_catalog();
+    assert_eq!(catalog.len(), 27);
+    assert!(catalog.iter().all(|metadata| metadata.trigger_available));
+    assert_eq!(catalog.last().unwrap().event, "ConfigChange");
+    assert_eq!(
+        catalog
+            .iter()
+            .map(|metadata| metadata.event.as_str())
+            .collect::<Vec<_>>(),
+        EVENTS[..27].to_vec()
+    );
+    assert!(
+        !catalog
+            .iter()
+            .any(|metadata| metadata.event == "PreShellExecute")
+    );
+    assert!(
+        !catalog
+            .iter()
+            .any(|metadata| metadata.event == "MessageDisplay")
+    );
+    service
+        .0
+        .replace(vec![command_registration("MessageDisplay", "hidden")])
+        .unwrap();
+    let req = request("MessageDisplay");
+    assert!(
+        service
+            .0
+            .list(&req.cwd, &req.session_id)
+            .unwrap()
+            .is_empty(),
+        "legacy /hooks hides MessageDisplay even though it remains executable"
+    );
+    service
+        .0
+        .replace(vec![callback_registration(
+            "PreToolUse",
+            "callback-hidden",
+            false,
+        )])
+        .unwrap();
+    let req = request("PreToolUse");
+    assert!(
+        service
+            .0
+            .list(&req.cwd, &req.session_id)
+            .unwrap()
+            .is_empty(),
+        "legacy /hooks hides in-process callback handlers on listed events"
+    );
     fiber.dispose().await.unwrap();
 }
 
@@ -1341,14 +1397,14 @@ async fn independent_registrations_keep_their_disposers_after_other_scope_mutati
         .0
         .register(
             HookScope::Global,
-            vec![callback_registration("PreToolUse", "first", false)],
+            vec![command_registration("PreToolUse", "first")],
         )
         .unwrap();
     let second = service
         .0
         .register(
             HookScope::Global,
-            vec![callback_registration("PreToolUse", "second", false)],
+            vec![command_registration("PreToolUse", "second")],
         )
         .unwrap();
     let req = request("PreToolUse");
@@ -1737,7 +1793,7 @@ async fn stop_continue_is_capped_after_eight_consecutive_blocks() {
 async fn runtime_registration_ignores_unknown_events_but_settings_replace_is_strict() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let (fiber, service) = mount(&runtime, Arc::new(Host::default()), vec![]).await;
-    let mut source = callback_registration("PreToolUse", "known", false);
+    let mut source = command_registration("PreToolUse", "known");
     source.settings["hooks"]["UnknownTypo"] = json!([{"hooks":[{"type":"bad"}]}]);
     assert!(service.0.replace(vec![source.clone()]).is_err());
     let disposer = service.0.register(HookScope::Global, vec![source]).unwrap();
@@ -1786,7 +1842,7 @@ async fn mr49_session_initialization_preserves_early_runtime_hooks() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let host = Arc::new(Host::default());
     let (fiber, service) = mount(&runtime, host.clone(), vec![]).await;
-    let mut reg = callback_registration("PreToolUse", "early", false);
+    let mut reg = command_registration("PreToolUse", "early");
     reg.origin.kind = HookSourceKind::Session;
     let disposer = service
         .0
@@ -1803,7 +1859,7 @@ async fn mr49_session_initialization_preserves_early_runtime_hooks() {
             HookScope::Session {
                 session_id: "session".into(),
             },
-            vec![callback_registration("PreToolUse", "settings", false)],
+            vec![command_registration("PreToolUse", "settings")],
         )
         .unwrap();
     service.0.invoke(request("PreToolUse")).await.unwrap();
