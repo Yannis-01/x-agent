@@ -8,6 +8,7 @@ description = "Service slots of the model_selection unit"
 [dependencies]
 cordis-rs = { workspace = true }
 core-contracts = { workspace = true }
+core-domain-events = { workspace = true }
 core-wire = { workspace = true }
 schemars = "1.2.3"
 serde = { version = "1", features = ["derive"] }

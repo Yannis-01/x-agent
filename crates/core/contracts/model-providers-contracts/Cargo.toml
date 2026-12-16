@@ -8,6 +8,7 @@ description = "Transport DTOs of the model provider management operations owned 
 [dependencies]
 cordis-rs = { workspace = true }
 core-contracts = { workspace = true }
+core-domain-events = { workspace = true }
 model-access-contracts = { workspace = true }
 tokio = { version = "1", features = ["rt"] }
 core-wire = { workspace = true }

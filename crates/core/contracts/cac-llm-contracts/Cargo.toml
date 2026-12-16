@@ -6,6 +6,9 @@ license = "MIT"
 description = "Waterfall hook contracts for the cac-llm model runtime"
 
 [dependencies]
+chrono = "0.4"
+core-domain-events = { workspace = true }
+core-runtime-services = { path = "../core-runtime-services" }
 cordis-rs = { workspace = true }
 core-contracts = { workspace = true }
 model-access-contracts = { workspace = true }

@@ -800,7 +800,7 @@ async fn next_asked(
             assert_eq!(asked.properties.permission, tool);
             assert!(asked.properties.patterns.is_empty());
             assert_eq!(
-                asked.properties.metadata.get("subagent"),
+                asked.properties.extras.as_ref().and_then(|e| e.get("subagent")),
                 Some(&json!({ "team": "blue", "origin": "sdk-fixture" }))
             );
             return asked.properties;
