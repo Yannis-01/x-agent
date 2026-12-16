@@ -608,7 +608,9 @@ impl RuntimeEngine {
                     call.boundary(self)?;
                     match resolution {
                         AskResolution::Allow => {}
-                        AskResolution::Rejected { reason } => return Ok(denied(reason, None)),
+                        AskResolution::Rejected { reason } => {
+                            return Ok(denied(reason, Some("user_denied".into())));
+                        }
                         AskResolution::Cancelled => return Err(ToolRuntimeError::Cancelled),
                         AskResolution::Unavailable => return Err(ToolRuntimeError::Unavailable),
                     }
