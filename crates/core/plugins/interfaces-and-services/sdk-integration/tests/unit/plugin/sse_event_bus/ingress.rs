@@ -1,4 +1,4 @@
-//! 接收入口的单元验证：可见性门禁、会话目录解析归属、投影落盘和拒绝路径。
+//! 接收入口的单元验证：可见性门禁、会话目录解析归属、信封原样落盘和拒绝路径。
 
 use super::*;
 use crate::sse_event_bus::{EventBus, EventBusOptions, EventVisibility, PublicEventCatalog};
@@ -54,12 +54,18 @@ fn scopes() -> Arc<EventScopesService> {
 
 fn service(journal: &Arc<EventJournal>) -> SseEventBusService {
     let catalog = PublicEventCatalog::default();
-    catalog
-        .register("message.part.delta", EventVisibility::Workspace)
-        .unwrap();
-    catalog
-        .register("message.part.updated", EventVisibility::Workspace)
-        .unwrap();
+    for event_type in [
+        ev::LlmChunkReceivedEvent::NAME,
+        ev::LlmBlockReceivedEvent::NAME,
+        ev::ToolCallCompletedEvent::NAME,
+        ev::ToolCallProgressEvent::NAME,
+        ev::ToolCallFileEditedEvent::NAME,
+        ev::ToolCallFileWatcherUpdatedEvent::NAME,
+        ev::LiveTokenEvent::NAME,
+        ev::LiveToolPhaseEvent::NAME,
+    ] {
+        catalog.register(event_type, EventVisibility::Workspace).unwrap();
+    }
     let bus = EventBus::new(EventBusOptions {
         journal: Some(journal.clone()),
         ..Default::default()
@@ -96,7 +102,7 @@ fn chunk_envelope(
 }
 
 #[tokio::test]
-async fn public_chunk_is_journaled_in_the_bound_workspace() {
+async fn public_chunk_is_journaled_as_the_envelope_itself() {
     let journal = Arc::new(EventJournal::temporary().unwrap());
     let service = service(&journal);
     let scopes = scopes();
@@ -114,12 +120,18 @@ async fn public_chunk_is_journaled_in_the_bound_workspace() {
         .unwrap();
     assert_eq!(page.records.len(), 1);
     let record = &page.records[0];
-    assert_eq!(record.event.event_type, "message.part.delta");
+    // 账本记的是信封：事件名是领域事件名，载荷是业务载荷，没有 wire 投影。
+    assert_eq!(record.event.event_type, ev::LlmChunkReceivedEvent::NAME);
     assert_eq!(record.event.session_id.as_deref(), Some("s"));
-    assert_eq!(record.event.payload["delta"], "你");
-    assert_eq!(record.event.payload["messageID"], "msg-1");
-    assert_eq!(record.event.payload["partID"], "prt_0");
-    assert_eq!(record.event.payload["field"], "text");
+    assert_eq!(record.event.payload["chunk"], "你");
+    assert_eq!(record.event.payload["message_id"], "msg-1");
+    assert_eq!(record.event.payload["part_id"], "prt_0");
+    let envelope = record.public_event().unwrap();
+    assert_eq!(envelope.r#type, ev::LlmChunkReceivedEvent::NAME);
+    assert_eq!(envelope.session_id.as_deref(), Some("s"));
+    assert_eq!(envelope.workspace.as_deref(), Some("w"));
+    assert_eq!(envelope.visibility, EnvelopeVisibility::Public);
+    assert_eq!(envelope.timestamp, "2026-12-14T00:00:00.000Z");
 }
 
 #[tokio::test]
@@ -170,6 +182,7 @@ async fn progress_observer_only_sees_public_bound_consistent_new_records() {
             AcceptedProgress::Chunk(_) => "chunk",
             AcceptedProgress::Block(_) => "block",
             AcceptedProgress::ToolCompleted(_) => "complete",
+            AcceptedProgress::ToolProgress(_) => "progress",
         };
         output.lock().unwrap().push(kind);
     }));
@@ -290,7 +303,7 @@ fn tool_completed_envelope(uuid: &str, result: ToolResult) -> EventEnvelope<ev::
 }
 
 #[tokio::test]
-async fn public_blocks_and_tool_completions_are_journaled() {
+async fn public_blocks_and_tool_completions_are_journaled_as_envelopes() {
     let journal = Arc::new(EventJournal::temporary().unwrap());
     let service = service(&journal);
     let scopes = scopes();
@@ -316,27 +329,36 @@ async fn public_blocks_and_tool_completions_are_journaled() {
         .read(&EventView::workspace("w".into()), 0, 8)
         .unwrap();
     assert_eq!(page.records.len(), 2);
-    assert!(
-        page.records
-            .iter()
-            .all(|record| record.event.event_type == "message.part.updated")
-    );
-    assert_eq!(page.records[0].event.payload["part"]["text"], "你好");
+    let types: Vec<&str> = page
+        .records
+        .iter()
+        .map(|record| record.event.event_type.as_str())
+        .collect();
     assert_eq!(
-        page.records[1].event.payload["part"]["state"]["status"],
-        "completed"
+        types,
+        [ev::LlmBlockReceivedEvent::NAME, ev::ToolCallCompletedEvent::NAME]
+    );
+    // 业务载荷原样入账（领域字段与枚举形态）；wire 形态在读侧转换时生成。
+    assert_eq!(
+        page.records[0].event.payload["block"]["content"]["Text"]["text"],
+        "你好"
+    );
+    assert_eq!(
+        page.records[1].event.payload["result"]["Completed"]["content"],
+        "done"
     );
 }
 
 #[tokio::test]
-async fn unrenderable_tool_results_are_not_journaled() {
+async fn skipped_tool_results_are_journaled_and_hidden_on_read() {
     let journal = Arc::new(EventJournal::temporary().unwrap());
     let service = service(&journal);
     let scopes = scopes();
+    // 被跳过的事实在账本里存在（业务事实），不发是对外翻译的决定。
     tool_completed(
         &scopes,
         &service,
         &tool_completed_envelope("00000000-0000-7000-8000-000000000008", ToolResult::Skipped),
     );
-    assert_eq!(journal.position(), 0);
+    assert_eq!(journal.position(), 1);
 }

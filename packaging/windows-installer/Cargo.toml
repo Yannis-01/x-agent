@@ -5,7 +5,6 @@ members = [
     "crates/installer-core",
     "crates/installer-app",
     "crates/codeagent-stub",
-    "crates/tui-bridge",
 ]
 
 [workspace.package]

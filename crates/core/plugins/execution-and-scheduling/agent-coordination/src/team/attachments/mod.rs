@@ -222,10 +222,12 @@ fn register_serializer(
     {
         Ok(()) => {}
         Err(SessionError::InvalidInput(_)) => tracing::debug!(
+            target: crate::LOG_TARGET,
             attachment_subtype = subtype,
             "the attachment serializer is already registered; the first registration is kept"
         ),
         Err(_) => tracing::warn!(
+            target: crate::LOG_TARGET,
             attachment_subtype = subtype,
             "the attachment serializer could not be registered"
         ),

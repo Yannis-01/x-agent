@@ -87,7 +87,14 @@ impl Plugin for PluginManagementPlugin {
             agents: context.service_snapshot::<SubagentCatalogService>().ok(),
             mcp: context.service_snapshot::<McpService>().ok(),
         };
-        let catalog = Arc::new(PluginCatalog::new(config.clone(), settings, catalogs));
+        let mut catalog = PluginCatalog::new(config.clone(), settings, catalogs);
+        if let Some(raw) = crate::env_access::ENVIRONMENT.var_os("CODEAGENT3_PLUGIN_DIRS") {
+            let raw = raw
+                .to_str()
+                .ok_or_else(|| unavailable("invalid plugin directory list encoding"))?;
+            catalog.inline_dirs = serde_json::from_str(raw).map_err(unavailable)?;
+        }
+        let catalog = Arc::new(catalog);
 
         // 先按当前的记录登记来源，再发布服务：使用者看到服务时，已启用插件
         // 携带的技能、命令、子代理和 MCP 服务器已经登记。

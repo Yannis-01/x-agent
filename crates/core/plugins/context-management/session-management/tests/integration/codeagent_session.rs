@@ -205,7 +205,10 @@ fn envelope_entry(session_id: &SessionId, id: &str, text: &str) -> Value {
     lift(
         session_id,
         &format!("{id}-uuid"),
-        serde_json::to_value(message_entry(&user_message(id, text), Path::new("/proj"))).unwrap(),
+        entry_value(EntryInput::TranscriptMessage(Box::new(message_entry(
+            &user_message(id, text),
+            Path::new("/proj"),
+        )))),
     )
 }
 
@@ -253,7 +256,7 @@ async fn create_session_registers_synchronously_without_writing_the_transcript()
     assert!(h.backend.entries(&handle.context.session_id).is_empty());
     assert!(matches!(
         h.sink.events.lock().unwrap().as_slice(),
-        [RecordedEvent::Created(p)] if p.session_id == handle.context.session_id
+        [RecordedEvent::Created(event_session, p)] if *event_session == handle.context.session_id
     ));
     assert_eq!(h.session.active_session_count(), 1);
 
@@ -332,7 +335,7 @@ async fn create_session_uses_supplied_identity_cwd_and_parent() {
     assert!(
         matches!(
             h.sink.events.lock().unwrap().as_slice(),
-            [RecordedEvent::Created(payload)]
+            [RecordedEvent::Created(_, payload)]
                 if payload.params.get("permission_mode").and_then(Value::as_str)
                     == Some("plan")
         ),
@@ -409,11 +412,11 @@ async fn create_session_disposes_the_previous_session_first() {
     let events = h.sink.events.lock().unwrap();
     let closed = events
         .iter()
-        .position(|e| matches!(e, RecordedEvent::Closed(p) if p.session_id.as_str() == "old"))
+        .position(|e| matches!(e, RecordedEvent::Closed(event_session, p) if event_session.as_str() == "old"))
         .unwrap();
     let created = events
         .iter()
-        .position(|e| matches!(e, RecordedEvent::Created(p) if p.session_id.as_str() == "new"))
+        .position(|e| matches!(e, RecordedEvent::Created(event_session, p) if event_session.as_str() == "new"))
         .unwrap();
     assert!(closed < created);
     // dispose 链先 flush 旧会话的转录，再发射 closed。
@@ -570,8 +573,8 @@ async fn open_session_restores_messages_cwd_and_emits_events() {
     assert_eq!(events.len(), 1);
     assert!(matches!(
         &events[0],
-        RecordedEvent::StateRestored(p)
-            if p.session_id == sid && p.source == SessionRestoreSource::Open
+        RecordedEvent::StateRestored(event_session, p)
+            if *event_session == sid && p.source == SessionRestoreSource::Open
     ));
 }
 
@@ -582,9 +585,9 @@ async fn open_session_projects_foreign_entries_without_envelope() {
     h.backend.seed(
         &sid,
         vec![
-            serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"content":[{"part_type":"text","text":"hi"}]}}),
+            serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"content":[{"type":"text","text":"hi"}]}}),
             serde_json::json!({"type":"custom-title","customTitle":"x"}),
-            serde_json::json!({"type":"assistant","uuid":"u2","timestamp":"t","cwd":"/old","message":{"content":[{"part_type":"text","text":"hello"}]}}),
+            serde_json::json!({"type":"assistant","uuid":"u2","timestamp":"t","cwd":"/old","message":{"content":[{"type":"text","text":"hello"}]}}),
         ],
     );
     let handle = h.session.open_session(&sid, None, None).await.unwrap();
@@ -613,7 +616,7 @@ async fn open_session_projects_foreign_entries_without_envelope() {
             view.messages[1].blocks(),
             [MessageBlock::Text { text }] if text == "hello"
         ),
-        "内容块按 part_type 读取：{:?}",
+        "内容块按 type 读取：{:?}",
         view.messages[1]
     );
 }
@@ -628,17 +631,17 @@ async fn attachment_message_is_written_as_an_attachment_entry_and_reopens() {
         .append_message(&sid, attachment, None)
         .await
         .unwrap();
-    // 盘上形态：`type=attachment`，提供方类型与元数据只在顶层，不带 `message` 信封。
+    // 盘上形态：`type=attachment`，提供方类型与元数据收在内层 `message` 里。
     let entries = h.backend.entries(&sid);
     let stored = entries
         .iter()
         .find(|entry| entry["type"] == "attachment")
         .expect("attachment entry is on disk");
-    assert_eq!(stored["subtype"], "date_change");
-    assert_eq!(stored["content"], content);
+    assert_eq!(stored["message"]["type"], "date_change");
+    assert_eq!(stored["message"]["content"], content);
     assert!(
-        stored.get("message").is_none_or(Value::is_null),
-        "attachment entries carry no message envelope: {stored}"
+        stored.get("subtype").is_none(),
+        "attachment entries carry no top-level provider type: {stored}"
     );
     h.session.close_session(&sid, None).await.unwrap();
     h.session.open_session(&sid, None, None).await.unwrap();
@@ -662,8 +665,8 @@ async fn open_session_projects_an_attachment_entry_without_envelope() {
     h.backend.seed(
         &sid,
         vec![
-            serde_json::json!({"type":"user","uuid":"u1","timestamp":"2026-12-08T00:00:00.000Z","message":{"content":[{"part_type":"text","text":"hi"}]}}),
-            serde_json::json!({"type":"attachment","uuid":"a1","timestamp":"2026-12-08T00:00:01.000Z","subtype":"date_change","content":"2026-12-08"}),
+            serde_json::json!({"type":"user","uuid":"u1","timestamp":"2026-12-08T00:00:00.000Z","message":{"id":"msg-1","role":"user","content":"hi"}}),
+            serde_json::json!({"type":"attachment","uuid":"a1","timestamp":"2026-12-08T00:00:01.000Z","message":{"type":"date_change","content":"2026-12-08"}}),
         ],
     );
     h.session.open_session(&sid, None, None).await.unwrap();
@@ -690,8 +693,9 @@ async fn restore_fills_missing_ids_with_stable_uuids() {
     h.backend.seed(
         &sid,
         vec![
-            serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","message":{"content":[{"part_type":"text","text":"hi"}]}}),
-            serde_json::json!({"type":"attachment","uuid":"a1","timestamp":"t","subtype":"date_change","content":"2026-12-08"}),
+            // 不带消息标识：恢复时按「会话 ID + 记录序号」派生。
+            serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","message":{"role":"user","content":"hi"}}),
+            serde_json::json!({"type":"attachment","uuid":"a1","timestamp":"t","message":{"type":"date_change","content":"2026-12-08"}}),
         ],
     );
     h.session.open_session(&sid, None, None).await.unwrap();
@@ -776,7 +780,7 @@ async fn create_session_ignores_an_unknown_session_to_dispose() {
     // 未登记的旧会话不产生 closed 事件。
     assert!(matches!(
         h.sink.events.lock().unwrap().as_slice(),
-        [RecordedEvent::Created(p)] if p.session_id.as_str() == "next"
+        [RecordedEvent::Created(event_session, p)] if event_session.as_str() == "next"
     ));
 }
 
@@ -802,7 +806,7 @@ async fn create_session_rejects_a_registered_id_before_disposing_the_previous_se
             .lock()
             .unwrap()
             .iter()
-            .all(|event| { !matches!(event, RecordedEvent::Closed(_)) })
+            .all(|event| { !matches!(event, RecordedEvent::Closed(..)) })
     );
     assert_eq!(h.session.active_session_count(), 2);
 }
@@ -837,11 +841,11 @@ async fn disposing_an_ephemeral_session_skips_the_transcript_flush() {
     let events = h.sink.events.lock().unwrap();
     let closed = events
         .iter()
-        .position(|e| matches!(e, RecordedEvent::Closed(p) if p.session_id.as_str() == "ephemeral"))
+        .position(|e| matches!(e, RecordedEvent::Closed(event_session, p) if event_session.as_str() == "ephemeral"))
         .unwrap();
     let created = events
         .iter()
-        .position(|e| matches!(e, RecordedEvent::Created(p) if p.session_id.as_str() == "next"))
+        .position(|e| matches!(e, RecordedEvent::Created(event_session, p) if event_session.as_str() == "next"))
         .unwrap();
     assert!(closed < created);
 }
@@ -895,7 +899,7 @@ async fn open_session_applies_the_cwd_override_and_keeps_the_recorded_project() 
     );
     assert!(matches!(
         h.sink.events.lock().unwrap().as_slice(),
-        [RecordedEvent::StateRestored(_)]
+        [RecordedEvent::StateRestored(..)]
     ));
 }
 
@@ -922,7 +926,7 @@ async fn concurrent_opens_of_the_same_session_share_one_registration() {
     assert_eq!(h.session.active_session_count(), 1);
     assert!(matches!(
         h.sink.events.lock().unwrap().as_slice(),
-        [RecordedEvent::StateRestored(p)] if p.session_id == sid
+        [RecordedEvent::StateRestored(event_session, p)] if *event_session == sid
     ));
     let view = h.session.get_session_messages(&sid, None).unwrap();
     assert_eq!(
@@ -1037,7 +1041,7 @@ async fn replace_writes_a_single_op_and_keeps_uuids_stable() {
     assert_eq!(disk[5]["to"], disk[3]["uuid"]);
     let with = disk[5]["with"].as_array().unwrap();
     assert_eq!(with.len(), 1);
-    assert_eq!(with[0]["message"]["content"][0]["text"], "x");
+    assert_eq!(with[0]["message"]["content"], "x");
 }
 
 #[tokio::test]
@@ -1558,8 +1562,8 @@ async fn first_message_edits_without_an_init_entry_start_a_new_chain() {
     h.backend.seed(
         &sid,
         vec![
-            serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"content":[{"part_type":"text","text":"hi"}]}}),
-            serde_json::json!({"type":"user","uuid":"u2","timestamp":"t","cwd":"/old","message":{"content":[{"part_type":"text","text":"again"}]}}),
+            serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"content":[{"type":"text","text":"hi"}]}}),
+            serde_json::json!({"type":"user","uuid":"u2","timestamp":"t","cwd":"/old","message":{"content":[{"type":"text","text":"again"}]}}),
         ],
     );
     h.session.open_session(&sid, None, None).await.unwrap();
@@ -1897,7 +1901,7 @@ async fn close_session_disposes_and_emits_closed() {
     // 空会话没有可 flush 的内容：关闭不把它的转录建出来。
     assert!(h.backend.flushed().is_empty());
     assert!(
-        matches!(h.sink.events.lock().unwrap().as_slice(), [_, RecordedEvent::Closed(p)] if p.session_id == sid)
+        matches!(h.sink.events.lock().unwrap().as_slice(), [_, RecordedEvent::Closed(event_session, p)] if *event_session == sid)
     );
     assert_eq!(h.session.active_session_count(), 0);
     // 空会话关闭后不复存在：磁盘上没有转录，重新打开就是 NotFound。
@@ -1985,7 +1989,7 @@ async fn close_session_waits_for_a_write_already_past_its_relookup() {
             .lock()
             .unwrap()
             .iter()
-            .all(|event| { !matches!(event, RecordedEvent::Closed(_)) })
+            .all(|event| { !matches!(event, RecordedEvent::Closed(..)) })
     );
 
     // 放行那条写入：它照常完成并推进视图，关闭随后才 flush、移除并发射 closed。
@@ -2002,10 +2006,10 @@ async fn close_session_waits_for_a_write_already_past_its_relookup() {
         h.sink.events.lock().unwrap().as_slice(),
         [
             _,
-            RecordedEvent::MessageCreated(_),
-            RecordedEvent::MessageCreated(_),
-            RecordedEvent::Closed(p)
-        ] if p.session_id == sid
+            RecordedEvent::MessageCreated(..),
+            RecordedEvent::MessageCreated(..),
+            RecordedEvent::Closed(event_session, p)
+        ] if *event_session == sid
     ));
 }
 
@@ -2021,7 +2025,10 @@ async fn open_session_during_dispose_reports_not_found() {
     ));
     assert!(matches!(
         h.sink.events.lock().unwrap().as_slice(),
-        [RecordedEvent::Created(_), RecordedEvent::MessageCreated(_)]
+        [
+            RecordedEvent::Created(..),
+            RecordedEvent::MessageCreated(..)
+        ]
     ));
     release.notify_one();
     assert!(closing.await.unwrap().unwrap().disposed);
@@ -2042,7 +2049,7 @@ async fn repeated_closes_dispose_once() {
     assert_eq!(
         events
             .iter()
-            .filter(|event| matches!(event, RecordedEvent::Closed(p) if p.session_id == sid))
+            .filter(|event| matches!(event, RecordedEvent::Closed(event_session, p) if *event_session == sid))
             .count(),
         1
     );
@@ -2063,7 +2070,7 @@ async fn create_child(h: &Harness, id: &str, parent: &SessionId) -> SessionId {
         .session_id
 }
 
-/// 录下来的 `session/next/closed` 事件顺序与原因。
+/// 录下来的 `session-management/session/next/closed` 事件顺序与原因。
 fn closed_events(h: &Harness) -> Vec<(SessionId, SessionCloseReason)> {
     h.sink
         .events
@@ -2071,7 +2078,9 @@ fn closed_events(h: &Harness) -> Vec<(SessionId, SessionCloseReason)> {
         .unwrap()
         .iter()
         .filter_map(|event| match event {
-            RecordedEvent::Closed(payload) => Some((payload.session_id.clone(), payload.reason)),
+            RecordedEvent::Closed(session_id, payload) => {
+                Some((session_id.clone(), payload.reason))
+            }
             _ => None,
         })
         .collect()
@@ -2293,8 +2302,8 @@ async fn reset_messages_without_an_init_entry_still_clears_the_view() {
     h.backend.seed(
         &sid,
         vec![
-            serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"content":[{"part_type":"text","text":"hi"}]}}),
-            serde_json::json!({"type":"user","uuid":"u2","timestamp":"t","cwd":"/old","message":{"content":[{"part_type":"text","text":"again"}]}}),
+            serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"content":[{"type":"text","text":"hi"}]}}),
+            serde_json::json!({"type":"user","uuid":"u2","timestamp":"t","cwd":"/old","message":{"content":[{"type":"text","text":"again"}]}}),
         ],
     );
     h.session.open_session(&sid, None, None).await.unwrap();
@@ -3018,7 +3027,7 @@ async fn get_session_describes_foreign_sessions_without_an_init_entry() {
     let sid = SessionId::from("foreign");
     h.backend.seed(
         &sid,
-        vec![serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"content":[{"part_type":"text","text":"hi"}]}})],
+        vec![serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"content":[{"type":"text","text":"hi"}]}})],
     );
     h.backend.touch(&sid, 5);
     let response = h.session.get_session(&sid).await.unwrap();
@@ -3512,7 +3521,9 @@ async fn restoring_a_legacy_transcript_reports_an_unknown_creation_time() {
     let sid = SessionId::from("legacy");
     h.backend.seed(
         &sid,
-        vec![json!({"type":"user","uuid":"u1","message":{"content":[{"part_type":"text","text":"hi"}]}})],
+        vec![
+            json!({"type":"user","uuid":"u1","message":{"content":[{"type":"text","text":"hi"}]}}),
+        ],
     );
     // 摘要的修改时间被推进过，但它不是创建时间；条目本身没有 timestamp 字段。
     h.backend.touch(&sid, 42);
@@ -3524,7 +3535,7 @@ async fn restoring_a_legacy_transcript_reports_an_unknown_creation_time() {
 
 // ---- 消息事件：message/created 与 message/removed ----
 
-/// 记录下来的 `message/created` 事件：消息 ID 与事件里的 uuid，按发布顺序。
+/// 记录下来的 `session-management/message/created` 事件：消息 ID 与事件里的 uuid，按发布顺序。
 fn created_events(h: &Harness) -> Vec<(String, String)> {
     h.sink
         .events
@@ -3532,13 +3543,13 @@ fn created_events(h: &Harness) -> Vec<(String, String)> {
         .unwrap()
         .iter()
         .filter_map(|event| match event {
-            RecordedEvent::MessageCreated(p) => Some((p.message_id.0.clone(), p.uuid.clone())),
+            RecordedEvent::MessageCreated(_, p) => Some((p.message_id.0.clone(), p.uuid.clone())),
             _ => None,
         })
         .collect()
 }
 
-/// 记录下来的 `message/removed` 事件：消息 ID 与被移除消息的 uuid，按发布顺序。
+/// 记录下来的 `session-management/message/removed` 事件：消息 ID 与被移除消息的 uuid，按发布顺序。
 fn removed_events(h: &Harness) -> Vec<(String, Option<String>)> {
     h.sink
         .events
@@ -3546,7 +3557,7 @@ fn removed_events(h: &Harness) -> Vec<(String, Option<String>)> {
         .unwrap()
         .iter()
         .filter_map(|event| match event {
-            RecordedEvent::MessageRemoved(p) => Some((
+            RecordedEvent::MessageRemoved(_, p) => Some((
                 p.message_id.0.clone(),
                 p.info.as_ref().map(|info| info.uuid.clone()),
             )),
@@ -3586,7 +3597,7 @@ async fn append_publishes_one_created_event_per_message() {
             .unwrap()
             .iter()
             .all(|event| match event {
-                RecordedEvent::MessageCreated(p) => p.session_id == sid,
+                RecordedEvent::MessageCreated(session_id, _p) => *session_id == sid,
                 _ => true,
             })
     );
@@ -3613,7 +3624,7 @@ async fn message_events_carry_the_message_itself() {
         .unwrap()
         .iter()
         .find_map(|event| match event {
-            RecordedEvent::MessageCreated(payload) => Some(payload.clone()),
+            RecordedEvent::MessageCreated(_, payload) => Some(payload.clone()),
             _ => None,
         })
         .expect("append publishes message/created");
@@ -3649,7 +3660,7 @@ async fn message_events_carry_the_message_itself() {
         .unwrap()
         .iter()
         .find_map(|event| match event {
-            RecordedEvent::MessageRemoved(payload) => Some(payload.info.clone()),
+            RecordedEvent::MessageRemoved(_, payload) => Some(payload.info.clone()),
             _ => None,
         })
         .expect("delete publishes message/removed")
@@ -3730,7 +3741,7 @@ async fn delete_publishes_one_removed_event_per_message() {
             .unwrap()
             .iter()
             .all(|event| match event {
-                RecordedEvent::MessageRemoved(p) => p.session_id == sid,
+                RecordedEvent::MessageRemoved(session_id, _p) => *session_id == sid,
                 _ => true,
             })
     );
@@ -4034,14 +4045,14 @@ async fn a_muted_message_does_not_emit_message_created() {
     let mut muted = user_message("b", "quiet");
     muted.head_mut().is_mute = true;
     h.session.append_message(&sid, muted, None).await.unwrap();
-    // 静音消息仍进入视图，只是没有 `message/created`。
+    // 静音消息仍进入视图，只是没有 `session-management/message/created`。
     let view = h.session.get_session_messages(&sid, None).unwrap();
     assert_eq!(ids_of(&view), ["a", "b"]);
     let events = h.sink.events.lock().unwrap();
     let announced: Vec<&str> = events
         .iter()
         .filter_map(|event| match event {
-            RecordedEvent::MessageCreated(payload) => Some(payload.message_id.0.as_str()),
+            RecordedEvent::MessageCreated(_, payload) => Some(payload.message_id.0.as_str()),
             _ => None,
         })
         .collect();
@@ -4065,7 +4076,7 @@ async fn removing_a_muted_message_does_not_emit_message_removed() {
     assert!(
         !events
             .iter()
-            .any(|event| matches!(event, RecordedEvent::MessageRemoved(_)))
+            .any(|event| matches!(event, RecordedEvent::MessageRemoved(..)))
     );
 }
 

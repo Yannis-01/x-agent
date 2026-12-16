@@ -37,7 +37,7 @@ use core_contracts::{AgentId, CancellationToken, SessionId};
 
 use codeagent_plugin_agent_coordination::team::{
     IdentityResolver, LifecycleLayer, MemberLedger, MemberLifecycle, NewMailboxEntry,
-    ShutdownCoordinator, SpawnMember,
+    ShutdownCoordinator, SpawnMember, TeamEventSink,
 };
 
 use super::fake_services::{
@@ -126,6 +126,7 @@ impl MemberHarness {
             Arc::new(team.identity()),
             ledger.clone(),
             task_runtime,
+            TeamEventSink::disabled(),
         );
         Self {
             team,
@@ -152,6 +153,7 @@ impl MemberHarness {
             self.ledger.clone(),
             Arc::new(self.tasks.clone()),
             self.signal.clone(),
+            TeamEventSink::disabled(),
         )
     }
 

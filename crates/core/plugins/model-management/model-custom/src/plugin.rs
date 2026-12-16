@@ -6,7 +6,10 @@ use crate::{
     provider_store::DeclaredCandidate,
     replace_provider_snapshots, retire_replaced_discoveries,
 };
-use configuration_and_feature_flags_contracts::settings::Document;
+use configuration_and_feature_flags_contracts::{
+    services::{ConfigSchemaRegistry, SettingsProvider, SettingsWriter},
+    settings::Document,
+};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use core_contracts::{
     CustomModelGateway, ErrorCategory, ModelAdapterIdentity, ModelRef, ModelRouteScope,
@@ -34,6 +37,7 @@ pub struct CustomModels {
     probe: tokio::sync::Mutex<()>,
     catalog_database: Option<Arc<CatalogDatabase>>,
     provider_settings: Option<Arc<ProviderManagement>>,
+    pub(crate) selection_settings: Option<crate::selection_settings::SelectionSettings>,
     project_snapshots: OnceLock<Arc<crate::ProjectModelSnapshots>>,
     project_settings_loader: OnceLock<Box<ProjectSettingsLoader>>,
 }
@@ -90,9 +94,22 @@ impl CustomModels {
         scope: &ModelRouteScope,
     ) -> Result<Option<ModelRef>, ErrorCategory> {
         match self.project_snapshots.get() {
-            Some(projects) => projects.selected_model(scope),
+            Some(projects) => Ok(projects.selected_model(scope)?.map(|(model, _)| model)),
             None => Ok(None),
         }
+    }
+
+    pub fn resolved_project_default(
+        &self,
+        catalog: &LlmRuntime,
+        scope: &ModelRouteScope,
+    ) -> Result<Option<ModelRef>, ErrorCategory> {
+        let Some(projects) = self.project_snapshots.get() else {
+            return Ok(None);
+        };
+        Ok(projects.selected_model(scope)?.and_then(|(model, hint)| {
+            crate::settings::resolve_published_choice(catalog, Some(scope), model, hint.as_deref())
+        }))
     }
 
     fn output_provider<'a>(
@@ -469,11 +486,23 @@ impl Plugin for CustomModelPlugin {
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
         InjectSpec::none()
             .require::<LlmRuntime>()
+            .optional::<ConfigSchemaRegistry>()
+            .optional::<SettingsProvider>()
+            .optional::<SettingsWriter>()
             .optional::<HttpServerService>()
     }
 
     async fn apply(&self, context: PluginRunContext, input: &Self::Input) -> io::Result<()> {
         let runtime = context.get::<LlmRuntime>().map_err(io::Error::other)?;
+        let selection_settings = if input
+            .http
+            .as_ref()
+            .is_some_and(|http| http.management.is_some())
+        {
+            crate::selection_settings::SelectionSettings::bind(&context)?
+        } else {
+            None
+        };
         let catalog_database = input.catalog_database.clone();
         if let Some(database) = &catalog_database {
             let to_close = database.clone();
@@ -559,6 +588,7 @@ impl Plugin for CustomModelPlugin {
             }),
             probe: tokio::sync::Mutex::new(()),
             catalog_database,
+            selection_settings,
             provider_settings: input.http.as_ref().and_then(|http| http.management.clone()),
             project_snapshots: OnceLock::new(),
             project_settings_loader: OnceLock::new(),

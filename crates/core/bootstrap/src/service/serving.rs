@@ -158,14 +158,23 @@ impl LocalService {
                 return Err(error);
             }
         };
-        Box::pin(self.serve_with_registered_models(catalog, gateway, stop)).await
+        Box::pin(self.serve_with_registered_models(catalog, gateway, stop, false)).await
     }
 
     /// Assemble the service user's Settings. Project providers are loaded only for authorized workspaces.
     pub async fn serve_with_settings_models<G: KernelTextGateway + 'static>(
+        self,
+        gateway: G,
+        stop: impl Future<Output = ()> + Send + 'static,
+    ) -> io::Result<()> {
+        Box::pin(self.serve_with_settings_models_inner(gateway, stop, false)).await
+    }
+
+    pub(crate) async fn serve_with_settings_models_inner<G: KernelTextGateway + 'static>(
         mut self,
         gateway: G,
         stop: impl Future<Output = ()> + Send + 'static,
+        acp_host: bool,
     ) -> io::Result<()> {
         if self.maintenance {
             return self.serve_until(stop).await;
@@ -181,8 +190,10 @@ impl LocalService {
                     .call(|service, _| service.user_snapshot())
                     .map_err(io::Error::other)?,
             )?;
-            let (model, registrations) = SETTINGS_MODEL_CONNECTIONS
-                .prepare_user(user.as_ref())?
+            let management = Arc::new(ProviderManagement::new(settings, user.unwrap_or_default())?);
+            let (model, registrations) = management
+                .published_settings()
+                .prepare_deployment(SETTINGS_MODEL_CONNECTIONS)?
                 .unwrap_or_else(|| {
                     (
                         ModelRef {
@@ -192,7 +203,6 @@ impl LocalService {
                         Vec::new(),
                     )
                 });
-            let management = Arc::new(ProviderManagement::new(settings, user.unwrap_or_default())?);
             Ok((management, model, registrations))
         })();
         let (management, default_model, registrations) = match prepared {
@@ -210,6 +220,7 @@ impl LocalService {
             default_model,
             CustomModelPluginConfig::from_registrations(registrations),
             Some(management),
+            acp_host,
             gateway,
             stop,
         ))
@@ -218,10 +229,20 @@ impl LocalService {
 
     /// 装配 Custom 插件的网关和存储，挂载模型服务并启动调度。
     pub async fn serve_with_custom_models<G: KernelTextGateway + 'static>(
+        self,
+        config: CustomModelConfig,
+        gateway: G,
+        stop: impl Future<Output = ()> + Send + 'static,
+    ) -> io::Result<()> {
+        Box::pin(self.serve_with_custom_models_inner(config, gateway, stop, false)).await
+    }
+
+    pub(crate) async fn serve_with_custom_models_inner<G: KernelTextGateway + 'static>(
         mut self,
         config: CustomModelConfig,
         gateway: G,
         stop: impl Future<Output = ()> + Send + 'static,
+        acp_host: bool,
     ) -> io::Result<()> {
         if self.maintenance {
             return self.serve(stop, None).await;
@@ -237,8 +258,15 @@ impl LocalService {
                 return Err(error);
             }
         };
-        Box::pin(self.serve_with_custom_registrations(default_model, custom, None, gateway, stop))
-            .await
+        Box::pin(self.serve_with_custom_registrations(
+            default_model,
+            custom,
+            None,
+            acp_host,
+            gateway,
+            stop,
+        ))
+        .await
     }
 
     async fn serve_with_custom_registrations<G: KernelTextGateway + 'static>(
@@ -246,6 +274,7 @@ impl LocalService {
         default_model: ModelRef,
         custom: CustomModelPluginConfig,
         management: Option<Arc<ProviderManagement>>,
+        acp_host: bool,
         gateway: G,
         stop: impl Future<Output = ()> + Send + 'static,
     ) -> io::Result<()> {
@@ -311,7 +340,7 @@ impl LocalService {
                 return Err(error);
             }
         }
-        Box::pin(self.serve_with_registered_models(catalog, gateway, stop)).await
+        Box::pin(self.serve_with_registered_models(catalog, gateway, stop, acp_host)).await
     }
 
     async fn serve_with_registered_models<G: KernelTextGateway + 'static>(
@@ -319,6 +348,7 @@ impl LocalService {
         catalog: Arc<LlmRuntime>,
         gateway: G,
         stop: impl Future<Output = ()> + Send + 'static,
+        acp_host: bool,
     ) -> io::Result<()> {
         let Some(store) = self.state.storage.clone() else {
             self.abort_startup(ReasonCode::RuntimeUnavailable).await;
@@ -330,7 +360,16 @@ impl LocalService {
             let metadata = context
                 .get::<SessionMetaService>()
                 .map_err(io::Error::other)?;
-            Ok::<_, io::Error>(TranscriptModelStore::new(sessions, metadata))
+            let mut models = TranscriptModelStore::new(sessions, metadata);
+            use codeagent_plugin_session_management::codeagent::transcript::PendingInits;
+            if let Ok(pending) = context.get::<PendingInits>() {
+                models = models.with_pending_transcripts(move |id| {
+                    pending.call(|store, _| store.is_pending(id)).map_err(|_| {
+                        codeagent_plugin_model_selection::TranscriptModelError::Unavailable
+                    })
+                });
+            }
+            Ok::<_, io::Error>(models)
         })();
         let transcript_models = match transcript_models {
             Ok(store) => store,
@@ -434,9 +473,20 @@ impl LocalService {
             })
         }));
         if let Ok(custom) = context.get::<CustomModels>() {
+            let sync_inputs = Arc::downgrade(&transcript_inputs);
+            let models = custom.clone();
+            selection_config = selection_config.with_settings_sync(move |scope, model| {
+                let inputs = sync_inputs.upgrade();
+                let models = models.clone();
+                async move {
+                    let project = crate::model_scope::selection_workspace(inputs, scope).await;
+                    codeagent_plugin_model_custom::sync_selection(models, project, model).await
+                }
+            });
+            let project_catalog = catalog.clone();
             selection_config = selection_config.with_project_default(move |scope| {
                 custom
-                    .call(|models, _| models.project_default(scope))
+                    .call(|models, _| models.resolved_project_default(&project_catalog, scope))
                     .map_err(|_| ModelSelectionError::Unavailable)?
                     .map_err(|_| ModelSelectionError::Unavailable)
             });
@@ -449,6 +499,13 @@ impl LocalService {
             }
         };
         if let Some(management) = provider_settings {
+            let settings = management.clone();
+            let settings_catalog = catalog.clone();
+            selection_config = selection_config.with_settings_default(move |scope| {
+                settings
+                    .settings_default(&settings_catalog, scope)
+                    .map_err(|_| ModelSelectionError::Unavailable)
+            });
             selection_config = selection_config.with_named_defaults(
                 move |model| {
                     management
@@ -474,7 +531,7 @@ impl LocalService {
             self.abort_startup(ReasonCode::RuntimeUnavailable).await;
             return Err(error);
         }
-        super::runtime_plugins::mount_compact_llm(&mut self.runtime).await?;
+        super::runtime_plugins::mount_compact_llm(&mut self.runtime, acp_host).await?;
         // 对话运行时依赖模型服务，必须在模型服务发布之后再挂载。
         let tool_runtime = self.tool_runtime();
         super::runtime_plugins::mount_agent_runtime(
@@ -1640,6 +1697,7 @@ fn build_router(
     let sdk_routes = sdk_host_routes(sdk_ready, resident)?.with_state(state.clone());
     let maintenance_routes =
         maintenance.then(|| crate::notifications::maintenance_routes(state.clone()));
+    let model_projects = crate::model_scope::LauncherProjects::from_state(&state);
     let app = router_with_transport(state, transport, false)
         .merge(release_routes)
         .merge(sdk_routes)
@@ -1659,7 +1717,14 @@ fn build_router(
         None => app,
     };
     let (app, direct_routes) = app.into_parts();
-    let app = plugin_http.0.clone().with_host_routes(edge.protect(app))?;
+    let app = plugin_http
+        .0
+        .clone()
+        .with_host_routes(edge.protect(app))?
+        .layer(axum::middleware::from_fn_with_state(
+            model_projects,
+            crate::model_http::launcher_project,
+        ));
     let backlog = crate::observability::event_connections::EventBacklog::default();
     let app = with_extensions(app, move |ext| {
         ext.insert(diagnostics.clone());

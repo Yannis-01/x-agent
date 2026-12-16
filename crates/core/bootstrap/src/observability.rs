@@ -43,7 +43,7 @@ struct HttpMetrics {
 pub struct Observability {
     providers: Option<Providers>,
     /// 异步文件日志层的 flush 守卫，必须活到进程退出。
-    _file_log_guards: Option<[tracing_appender::non_blocking::WorkerGuard; 2]>,
+    _file_log_guards: Option<[tracing_appender::non_blocking::WorkerGuard; 3]>,
 }
 
 impl Observability {
@@ -80,12 +80,14 @@ impl Observability {
             buffered_log_writer("./logs", "context-management.log");
         let (model_management_writer, model_log_guard) =
             buffered_log_writer("./logs", "model-management.log");
+        let (subagent_writer, subagent_log_guard) = buffered_log_writer("./logs", "subagent.log");
         let initialized = subscriber(
             providers.as_ref(),
             local,
             runtime_log_writer(),
             context_management_writer,
             model_management_writer,
+            subagent_writer,
         )
         .try_init()
         .is_ok();
@@ -117,7 +119,7 @@ impl Observability {
         tracing::info!(target: TARGET, export_enabled = providers.is_some(), "service_starting");
         Self {
             providers,
-            _file_log_guards: Some([context_log_guard, model_log_guard]),
+            _file_log_guards: Some([context_log_guard, model_log_guard, subagent_log_guard]),
         }
     }
 
@@ -129,18 +131,20 @@ impl Observability {
 /// 组合本机 JSON 日志、各域的文件日志与可选的 OTLP 层。
 ///
 /// writer 由调用方给出，使测试可以用内存验证日志分流。
-fn subscriber<L, R, C, M>(
+fn subscriber<L, R, C, M, S>(
     providers: Option<&Providers>,
     local_writer: L,
     runtime_log_writer: R,
     context_management_writer: C,
     model_management_writer: M,
-) -> impl tracing::Subscriber + use<L, R, C, M>
+    subagent_log_writer: S,
+) -> impl tracing::Subscriber + use<L, R, C, M, S>
 where
     L: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
     R: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
     C: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
     M: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+    S: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
 {
     let subscriber = tracing_subscriber::registry()
         .with(
@@ -161,6 +165,12 @@ where
                 .json()
                 .with_writer(context_management_writer)
                 .with_filter(filter_fn(is_context_management_log)),
+        )
+        .with(
+            tracing_subscriber::fmt::layer()
+                .json()
+                .with_writer(subagent_log_writer)
+                .with_filter(filter_fn(is_subagent_log)),
         )
         .with(
             tracing_subscriber::fmt::layer()
@@ -199,6 +209,10 @@ fn local_diagnostic_level() -> LevelFilter {
 }
 
 /// 判断事件是否属于本机诊断：宿主自有诊断，以及已在白名单内的插件诊断。
+///
+/// Agent Runtime 一族（Loop、工具运行时、后台任务、协调插件）同时登记为滚动文件的
+/// 写入对象；这里再收一份，使联调时能在标准错误上看到同一条日志。子代理模块不在其中：
+/// 它的事件只写 `logs/subagent.log`（见 [`is_subagent_log`]）。
 fn is_local_diagnostic(metadata: &tracing::Metadata<'_>) -> bool {
     matches!(
         metadata.target(),
@@ -213,8 +227,11 @@ fn is_local_diagnostic(metadata: &tracing::Metadata<'_>) -> bool {
             | codeagent_plugin_workspace_management::LOG_TARGET
             | codeagent_plugin_sandbox_isolation::LOG_TARGET
             | codeagent_plugin_session_management::codeagent::context_attachments::LOG_TARGET
-            | codeagent_plugin_session_management::codeagent::model_service::WINDOW_LOG_TARGET
             | codeagent_plugin_execution_plans::LOG_TARGET
+            | codeagent_plugin_agent_coordination::LOG_TARGET
+            | AGENT_RUNTIME_LOG_TARGET
+            | codeagent_plugin_tool_runtime::LOG_TARGET
+            | LOCAL_BACKGROUND_JOBS_TARGET
     )
 }
 
@@ -223,16 +240,29 @@ pub(crate) const LOCAL_BACKGROUND_JOBS_TARGET: &str = "codeagent_background_jobs
 
 /// 判断事件是否属于 Agent Runtime 的诊断日志。
 ///
-/// Agent Runtime、工具运行时和后台任务由同一次 Loop 驱动，诊断合并写入同一个滚动文件，
-/// 可以按会话标识串起一次工具调用和它转出的后台任务。它们的 target 不在本机诊断白名单内，
-/// 因此只写入滚动文件，不写标准错误。
+/// Agent Runtime、工具运行时、后台任务与协调插件（团队与装配诊断）由同一次 Loop 驱动，
+/// 诊断合并写入同一个滚动文件；它们同时也在本机诊断白名单里，因此同一条日志还会写标准
+/// 错误（SDK 终端模式下写 `core-stderr.log`，且按上面的级别规则只留 WARN 及以上）。子代理
+/// 模块的事件不走这里：它们按 [`is_subagent_log`] 单独写 `logs/subagent.log`。
+pub(crate) const AGENT_RUNTIME_LOG_TARGET: &str = "codeagent_agent_runtime";
+
 fn is_agent_runtime_log(metadata: &tracing::Metadata<'_>) -> bool {
     matches!(
         metadata.target(),
-        codeagent_plugin_agent_runtime::LOG_TARGET
+        crate::observability::AGENT_RUNTIME_LOG_TARGET
             | codeagent_plugin_tool_runtime::LOG_TARGET
+            | codeagent_plugin_agent_coordination::LOG_TARGET
             | LOCAL_BACKGROUND_JOBS_TARGET
     )
+}
+
+/// 判断事件是否属于子代理模块的诊断日志。
+///
+/// 子代理模块（派发受理与终态、执行、结果、恢复）的诊断只写工作目录下的
+/// `logs/subagent.log`，不进 Agent Runtime 的滚动文件，也不进标准错误：定位子代理问题
+/// 时只需要盯这一个文件，按 `agent_id` 就能串起一次派发的受理、终态与全部异常。
+fn is_subagent_log(metadata: &tracing::Metadata<'_>) -> bool {
+    metadata.target() == codeagent_plugin_agent_coordination::SUBAGENT_LOG_TARGET
 }
 
 /// Agent Runtime 日志文件的写入器：工作目录下 `logs/agent-runtime.log`，按天切分。

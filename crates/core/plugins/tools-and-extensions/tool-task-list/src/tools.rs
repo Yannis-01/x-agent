@@ -29,6 +29,131 @@ pub const TASK_GET_TOOL_NAME: &str = "TaskGet";
 pub const TASK_LIST_TOOL_NAME: &str = "TaskList";
 pub const TASK_UPDATE_TOOL_NAME: &str = "TaskUpdate";
 
+const TODO_WRITE_DESCRIPTION: &str = "Maintain the task list for the current coding session.\n\n\
+    ## When to Use\n\n\
+    - Complex multi-step tasks (3+ distinct steps)\n\
+    - Non-trivial tasks requiring careful planning\n\
+    - The user explicitly requests a task list\n\
+    - The user provides multiple tasks (numbered or comma-separated)\n\n\
+    ## When NOT to Use\n\n\
+    - A single straightforward task\n\
+    - A trivial task with no organizational benefit\n\
+    - Fewer than 3 trivial steps\n\
+    - Purely conversational or informational requests\n\n\
+    ## Status truthfulness\n\n\
+    - Keep task status updated in real time. Do not batch completions.\n\
+    - Exactly one task must be in_progress at any time: mark it in_progress before starting work, \
+    and completed only when it is fully accomplished.\n\
+    - Never mark a task completed if tests are failing, the implementation is partial, or unresolved errors remain. \
+    When blocked, keep it in_progress and add a task for the blocker.\n\
+    - Remove tasks that are no longer relevant.\n\n\
+    The list is replaced as a whole: send the complete list on every call, not a delta. \
+    Use Edit for actual file modifications; this tool only tracks the task list.";
+
+const TASK_CREATE_DESCRIPTION: &str = "Add a task to the task list to track progress on complex work.\n\n\
+    ## When to Use\n\n\
+    - Complex multi-step tasks (3+ distinct steps)\n\
+    - Non-trivial tasks requiring careful planning\n\
+    - The user explicitly requests a task list\n\
+    - The user provides multiple tasks (numbered or comma-separated)\n\
+    - After receiving new instructions: capture requirements as tasks right away\n\n\
+    ## When NOT to Use\n\n\
+    - A single straightforward task\n\
+    - A trivial task with no organizational benefit\n\
+    - Fewer than 3 trivial steps\n\
+    - Purely conversational or informational requests\n\n\
+    ## Task Fields\n\n\
+    - subject (required): a brief, actionable title in imperative form, e.g. \"Fix authentication bug in login flow\"\n\
+    - description: what needs to be done\n\
+    - activeForm (optional): present continuous form shown while the task is in_progress, e.g. \"Fixing authentication bug\". \
+    When omitted, the subject is shown instead.\n\
+    - metadata (optional): additional keys to merge into the task\n\n\
+    New tasks are created with status pending and no owner; use TaskUpdate to assign one and to add dependencies.\n\n\
+    ## Tips\n\n\
+    - Create tasks with clear, specific subjects that describe the outcome.\n\
+    - Before calling TaskCreate, call TaskList unless you already listed tasks in this turn.\n\
+    - If an unresolved task already has the same subject, description, and creator, do not create a duplicate; \
+    use the existing task or update it instead.";
+
+const TASK_GET_DESCRIPTION: &str = "Fetch a task from the task list by its ID.\n\n\
+    ## When to Use\n\n\
+    - When the full description and context are needed before work on a task is started\n\
+    - To understand a task's dependencies: what it blocks and what blocks it\n\n\
+    ## Output\n\n\
+    - id: the task identifier\n\
+    - subject: the task title\n\
+    - description: detailed requirements and context\n\
+    - status: pending, in_progress or completed\n\
+    - owner: the agent the task is assigned to, when set\n\
+    - blocks: tasks waiting on this one to complete\n\
+    - blockedBy: tasks that must complete before this one can start\n\n\
+    A missing task returns null instead of an error.\n\n\
+    ## Tips\n\n\
+    - Before starting work on a task, verify that its blockedBy list is empty.\n\
+    - Use TaskList to see every task in summary form.";
+
+const TASK_LIST_DESCRIPTION: &str = "Retrieve every task currently in the task list.\n\n\
+    ## When to Use\n\n\
+    - To see which tasks are available to work on: pending, without an owner, and not blocked\n\
+    - To check overall progress on the project\n\
+    - To find tasks that are blocked and need their dependencies resolved\n\
+    - After a task is completed, to check for newly unblocked work or pick up the next task\n\
+    - Prefer working on tasks in ID order (lowest ID first) when several are available, \
+    as earlier tasks often set up context for later ones\n\n\
+    ## Output\n\n\
+    A summary of each task:\n\
+    - id: the task identifier (use with TaskGet and TaskUpdate)\n\
+    - subject: a brief description of the task\n\
+    - status: pending, in_progress or completed\n\
+    - owner: the agent ID when assigned, empty when available\n\
+    - blockedBy: open task IDs that must be resolved first; a task with blockedBy entries cannot be claimed \
+    until its dependencies are resolved\n\n\
+    Use TaskGet with a specific task ID to view full details including the description.";
+
+const TASK_UPDATE_DESCRIPTION: &str = "Update a task in the task list.\n\n\
+    ## Mark tasks as resolved\n\n\
+    - When the work described in a task is finished\n\
+    - When a task is no longer needed or has been superseded\n\
+    - Mark a task completed only when it has been FULLY accomplished. \
+    - If errors or blockers are encountered, keep the task in_progress and create a new task describing what must be resolved.\n\
+    - Never mark a task completed when tests are failing, the implementation is partial, unresolved errors were encountered, \
+    or necessary files or dependencies could not be found.\n\
+    - After resolving a task, call TaskList to find the next one.\n\n\
+    ## Delete tasks\n\n\
+    - When a task is no longer relevant or was created in error\n\
+    - The task is permanently removed when status is set to deleted\n\n\
+    ## Update task details\n\n\
+    - When requirements change or become clearer\n\
+    - When dependencies between tasks are being established\n\n\
+    ## Fields That Can Be Updated\n\n\
+    - status: the task status (see Status Workflow)\n\
+    - subject: the task title (imperative form, e.g. \"Run tests\")\n\
+    - description: the task description\n\
+    - activeForm: present continuous form shown while the task is in_progress\n\
+    - owner: the agent to assign the task to\n\
+    - clearOwner: clear the current owner\n\
+    - metadata: keys to merge into the task; set a key to null to delete it\n\
+    - addBlocks: tasks that cannot start until this one completes\n\
+    - addBlockedBy: tasks that must complete before this one can start\n\n\
+    ## Status Workflow\n\n\
+    pending -> in_progress -> completed\n\n\
+    deleted permanently removes the task.\n\n\
+    ## Staleness\n\n\
+    Read a task's latest state with TaskGet before updating it.\n\n\
+    ## Examples\n\n\
+    Mark a task in progress when work starts:\n\
+    {\"taskId\": \"1\", \"status\": \"in_progress\"}\n\n\
+    Mark a task completed after the work is finished:\n\
+    {\"taskId\": \"1\", \"status\": \"completed\"}\n\n\
+    Delete a task:\n\
+    {\"taskId\": \"1\", \"status\": \"deleted\"}\n\n\
+    Claim a task by setting owner:\n\
+    {\"taskId\": \"1\", \"owner\": \"my-name\"}\n\n\
+    Clear the current owner:\n\
+    {\"taskId\": \"1\", \"clearOwner\": true}\n\n\
+    Set up task dependencies:\n\
+    {\"taskId\": \"2\", \"addBlockedBy\": [\"1\"]}";
+
 pub use task_list_contracts::{HookFuture, HookOutcome, TaskHooks};
 
 /// The no-hook pipeline used when the host does not publish a hook service.
@@ -96,8 +221,7 @@ impl TaskTools {
         });
         Ok(ToolDefinition::new(
             name,
-            "Update the session todo list. The list is replaced as a whole: \
-             send the complete list on every call, not a delta.",
+            TODO_WRITE_DESCRIPTION,
             todo_write_schema(),
             Vec::new(),
             Some(parallel_mode()),
@@ -128,8 +252,7 @@ impl TaskTools {
         });
         Ok(ToolDefinition::new(
             name,
-            "Create a new task in the task list. New tasks start as pending and \
-             have no owner; use TaskUpdate to assign one and to add dependencies.",
+            TASK_CREATE_DESCRIPTION,
             task_create_schema(),
             Vec::new(),
             // Creation is serialized: concurrent creations would otherwise race
@@ -149,8 +272,7 @@ impl TaskTools {
         });
         Ok(ToolDefinition::new(
             name,
-            "Retrieve one task by id, including its dependency edges. A missing \
-             task returns null instead of an error.",
+            TASK_GET_DESCRIPTION,
             task_id_schema(&["taskId", "id"]),
             Vec::new(),
             Some(parallel_mode()),
@@ -169,8 +291,7 @@ impl TaskTools {
         });
         Ok(ToolDefinition::new(
             name,
-            "List the tasks of the session in id order. Internal bookkeeping \
-             tasks are hidden and completed blockers are no longer reported.",
+            TASK_LIST_DESCRIPTION,
             json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -193,8 +314,7 @@ impl TaskTools {
         });
         Ok(ToolDefinition::new(
             name,
-            "Update a task: change its fields, assign or clear its owner, move \
-             its status, or add dependency edges. Only the supplied fields change.",
+            TASK_UPDATE_DESCRIPTION,
             task_update_schema(),
             Vec::new(),
             Some(parallel_mode()),

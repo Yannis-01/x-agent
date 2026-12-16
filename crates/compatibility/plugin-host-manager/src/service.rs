@@ -2,6 +2,7 @@
 
 use crate::protocol::{SDK_METHODS, ServiceCall, ServiceErrorBody, ServiceResult};
 use async_trait::async_trait;
+use external_wire::boundary as wire;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -18,22 +19,15 @@ pub fn validate_grant(
     methods.extend(SDK_METHODS);
     if call.service != "sdk" {
         return Err(ServiceErrorBody {
-            code: "service.not_offered".to_owned(),
+            code: wire::REASON_SERVICE_NOT_OFFERED.to_owned(),
             message: "only sdk service calls are offered".to_owned(),
             detail: None,
         });
     }
     if !methods.contains(call.method.as_str()) {
         return Err(ServiceErrorBody {
-            code: "sdk.method_not_whitelisted".to_owned(),
+            code: wire::REASON_SERVICE_NOT_OFFERED.to_owned(),
             message: format!("sdk.{} is not whitelisted", call.method),
-            detail: None,
-        });
-    }
-    if call.service_seq.trim().is_empty() {
-        return Err(ServiceErrorBody {
-            code: "invalid_request".to_owned(),
-            message: "serviceSeq is empty".to_owned(),
             detail: None,
         });
     }
@@ -47,7 +41,7 @@ pub fn validate_grant(
     let capable_grants: Vec<_> = capable_grants.collect();
     if capable_grants.is_empty() {
         return Err(ServiceErrorBody {
-            code: "grant.missing".to_owned(),
+            code: wire::REASON_GRANT_MISSING.to_owned(),
             message: format!(
                 "sdk.{} is not granted for plugin {}",
                 call.method, call.plugin_id
@@ -62,7 +56,7 @@ pub fn validate_grant(
             .any(|session_id| session_id == "*" || session_id == &call.ctx.session_id)
     }) {
         return Err(ServiceErrorBody {
-            code: "session.out_of_scope".to_owned(),
+            code: wire::REASON_SESSION_OUT_OF_SCOPE.to_owned(),
             message: format!(
                 "session {} is not authorized for plugin {}",
                 call.ctx.session_id, call.plugin_id
@@ -72,7 +66,7 @@ pub fn validate_grant(
     }
     if call.call_id.trim().is_empty() {
         return Err(ServiceErrorBody {
-            code: "invalid_request".to_owned(),
+            code: wire::REASON_PROTOCOL_INVALID_PARAMS.to_owned(),
             message: "callId is empty".to_owned(),
             detail: None,
         });

@@ -1,16 +1,24 @@
 //! Core 事件与标准 sidecar 事件之间的映射，以及 patch/decision 的消费。
 
-use agent_runtime_contracts::execution_and_scheduling::{LoopPayload, Phase};
-use agent_runtime_contracts::services::execution_and_scheduling::LoopPhaseHook;
-use agent_runtime_contracts::services::execution_and_scheduling::events::LoopPhaseWaterfall;
+use agent_runtime_contracts::execution_and_scheduling::{AgentContext, LoopPayload};
+use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
+use agent_runtime_contracts::services::execution_and_scheduling::loop_events::{
+    LoopLifecycleHook, LoopLifecycleStage,
+};
+use cac_llm_contracts::{
+    ModelRequestBeforeArgs, ModelRequestBeforeEvent, ModelRequestFinishedArgs,
+    ModelRequestFinishedEvent, ModelRequestView,
+};
 use cmdline_contracts::{
     BeforeExecuteDecision, CommandBeforeExecuteArgs, CommandBeforeExecuteEvent, CommandIntent,
     OptionValue,
 };
+use codeagent_compatibility_plugin_host_manager::standard::PERMISSION_EVENT;
 use codeagent_compatibility_plugin_host_manager::{
     DecisionKind, EventNotify, HookContext, HookInvokeRequest, HookInvokeResponse, HookPhase,
     OutcomeKind, PluginOutcome, SidecarBridge, apply_patches,
 };
+use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
 use codeagent_plugin_tool_runtime::{
     ToolAfterPolicyConfig, ToolAfterPolicyPlugin, ToolAskHandlerConfig, ToolAskHandlerPlugin,
     ToolBeforePolicyConfig, ToolBeforePolicyPlugin, ToolInputRewriterConfig,
@@ -20,30 +28,34 @@ use context_management_contracts::DecisionAction;
 use context_management_contracts::context::context_prompt::TransformHookInput;
 use context_management_contracts::context::service::context_prompt::SystemPromptTransformEvent;
 use context_management_contracts::session::service::SessionInfoGetEvent;
-use context_management_contracts::session::service::{MessageCreatedEvent, SessionCreatedEvent};
-use context_management_contracts::session::session::{
-    MessageCreatedPayload, SessionCreatedPayload,
+use context_management_contracts::session_management::compact::{
+    CompactTrigger, PostCompactPayload, PreCompactPayload,
 };
-use context_management_contracts::session_management::compact::PreCompactPayload;
-use context_management_contracts::session_management::service::compact::CompactPreCompactEvent;
+use context_management_contracts::session_management::service::compact::{
+    CompactPostCompactEvent, CompactPreCompactEvent,
+};
 use cordis_plugin_sdk::{Listener, PluginRunContext};
 use core_contracts::KernelMessage;
-use goal_contracts::{EventSessionGoalUpdated, SessionGoalUpdatedEvent};
+use core_contracts::sse_event::ServerEvent;
+use core_contracts::structured_model::{
+    AdapterCall, AdapterMessage, ContentBlock, MessageContent, Role,
+};
 use serde_json::{Value, json};
 use shell_contracts::{ShellSpawnEvent, ShellSpawnRequest};
+use skill_command_contracts::{CommandDefinitionsArgs, CommandDefinitionsHook, HookCommand};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
     io,
     sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tool_execution_contracts::{
     AskResolution, PreToolDecision, ScopeKey, ToolAfterFuture, ToolAfterHandler, ToolAfterInput,
-    ToolAskHandler, ToolAskInput, ToolAskRoute, ToolBeforeEvaluator, ToolBeforeFuture, ToolCall,
-    ToolCallerReference, ToolOutputDraft, ToolPolicyId, ToolResultEvent, ToolResultNotice,
-    ToolRuntimeError,
+    ToolAskEvent, ToolAskHandler, ToolAskInput, ToolAskRoute, ToolBeforeEvaluator,
+    ToolBeforeFuture, ToolCall, ToolCallerReference, ToolOutputDraft, ToolPolicyId,
+    ToolResultEvent, ToolResultNotice, ToolRuntimeError,
 };
 
 const PRIORITY: i64 = i64::MAX;
@@ -89,7 +101,37 @@ async fn dispatch_tool_hook(
     budget_ms: u64,
     call_id: &str,
 ) -> ToolHookDispatch {
-    if !bridge.listens_for_session(event, phase, session_id) {
+    let permission = event == PERMISSION_EVENT && phase == HookPhase::Decide;
+    let tool_call_before = event == "tools/call" && phase == HookPhase::Before;
+    if permission
+        && (bridge.has_plugins_without_manifest_for_session(session_id)
+            || bridge.has_security_plugins_without_manifest_for_session(session_id))
+        && let Err(detail) = ensure_permission_manifests(bridge, session_id).await
+    {
+        return ToolHookDispatch::Failed(detail);
+    }
+    if tool_call_before
+        && bridge.has_security_plugins_without_manifest_for_session(session_id)
+        && let Err(error) = bridge
+            .ensure_security_plugins_ready_for_session(session_id)
+            .await
+    {
+        return ToolHookDispatch::Failed(
+            error
+                .detail
+                .unwrap_or_else(|| "安全类插件不可用".to_owned()),
+        );
+    }
+    let listeners: Vec<_> = bridge
+        .declared_hook_listeners(event, phase)
+        .into_iter()
+        .filter(|id| bridge.allows_plugin_for_session(id, session_id))
+        .collect();
+    let required = |id: &str| permission || bridge.is_security_plugin(id);
+    if !listeners
+        .iter()
+        .any(|id| required(id) || !bridge.is_plugin_disabled(id))
+    {
         return ToolHookDispatch::NoListener;
     }
     if let Some(recovery) = core_runtime_services::recovery::approval_bridge()
@@ -97,15 +139,40 @@ async fn dispatch_tool_hook(
     {
         return ToolHookDispatch::ReplayBlocked;
     }
+    if permission && listeners.iter().any(|id| bridge.is_plugin_disabled(id)) {
+        return ToolHookDispatch::Failed(
+            "声明权限监听的扩展已被停用：卸载后重新加载该扩展可恢复".to_owned(),
+        );
+    }
+    let skip_dispatch_failure = tool_call_before && !listeners.iter().any(|id| required(id));
+    if let Err(error) = bridge.ensure_ready().await {
+        if skip_dispatch_failure {
+            return ToolHookDispatch::NoListener;
+        }
+        return ToolHookDispatch::Failed(
+            error.detail.unwrap_or_else(|| "扩展单元不可用".to_owned()),
+        );
+    }
+    let mut batch = bridge.snapshot().await.plugins;
+    batch.retain(|id| {
+        bridge.allows_plugin_for_session(id, session_id) && !bridge.is_plugin_disabled(id)
+    });
+    if listeners
+        .iter()
+        .any(|id| required(id) && !batch.contains(id))
+    {
+        let detail = if permission {
+            "声明权限监听的扩展未加载"
+        } else {
+            "声明 hook 的安全类扩展未加载"
+        };
+        return ToolHookDispatch::Failed(detail.to_owned());
+    }
+    if batch.is_empty() {
+        return ToolHookDispatch::NoListener;
+    }
     let request = hook_request(
-        bridge.snapshot().await.plugins,
-        event,
-        phase,
-        data,
-        session_id,
-        agent_id,
-        budget_ms,
-        call_id,
+        batch, event, phase, data, session_id, agent_id, budget_ms, call_id,
     );
     match bridge.invoke(request).await {
         Ok(response) => ToolHookDispatch::Done(response),
@@ -114,9 +181,12 @@ async fn dispatch_tool_hook(
                 target: LOG_TARGET,
                 event,
                 phase = ?phase,
-                error = ?error,
+                kind = ?error.kind,
                 "extension.unavailable: hook dispatch failed"
             );
+            if skip_dispatch_failure {
+                return ToolHookDispatch::NoListener;
+            }
             ToolHookDispatch::Failed(
                 error
                     .detail
@@ -200,11 +270,11 @@ pub(crate) fn install_chat_message(
 ) -> io::Result<()> {
     let bridge = bridge.clone();
     context
-        .on(Listener::<LoopPhaseWaterfall>::around(
-            move |_, mut input: LoopPhaseHook, next| {
+        .on(Listener::<LoopLifecycleWaterfall>::around(
+            move |_, mut input, next| {
                 let bridge = bridge.clone();
                 Box::pin(async move {
-                    if input.phase == Phase::ModelRequest && input.result.is_none() {
+                    if input.stage == LoopLifecycleStage::BeforeLoopStart {
                         input.payload =
                             chat_message(&bridge, input.session_id.as_str(), input.payload).await;
                     }
@@ -318,6 +388,612 @@ fn current_user_prompt(payload: &LoopPayload) -> String {
         .unwrap_or_default()
 }
 
+pub(crate) fn install_model_request(
+    context: &PluginRunContext,
+    bridge: &SidecarBridge,
+) -> io::Result<()> {
+    let bridge = bridge.clone();
+    context
+        .on(Listener::<ModelRequestBeforeEvent>::around(
+            move |_, mut args: ModelRequestBeforeArgs, next| {
+                let bridge = bridge.clone();
+                Box::pin(async move {
+                    model_request_hooks(&bridge, &mut args).await;
+                    next.run(args).await
+                })
+            },
+        ))
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+pub(crate) fn install_subagent_lifecycle(
+    context: &PluginRunContext,
+    bridge: &SidecarBridge,
+) -> io::Result<()> {
+    let bridge = bridge.clone();
+    context
+        .on(Listener::<LoopLifecycleWaterfall>::around(
+            move |_, hook: LoopLifecycleHook, next| {
+                let bridge = bridge.clone();
+                Box::pin(async move {
+                    if hook.payload.agent_context.parent_agent_id.is_some() {
+                        match hook.stage {
+                            LoopLifecycleStage::BeforeLoopStart => {
+                                notify_subagent_start(&bridge, &hook);
+                            }
+                            LoopLifecycleStage::BeforeLoopEnd => {
+                                notify_subagent_after(&bridge, &hook);
+                            }
+                            _ => {}
+                        }
+                    }
+                    next.run(hook).await
+                })
+            },
+        ))
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+fn notify_subagent_start(bridge: &SidecarBridge, hook: &LoopLifecycleHook) {
+    let agent = &hook.payload.agent_context;
+    let prompt = hook
+        .payload
+        .prompt
+        .as_ref()
+        .map(|prompt| prompt.text.clone())
+        .unwrap_or_default();
+    let data = subagent_start_data(agent, &prompt);
+    let session_id = hook.session_id.to_string();
+    let agent_id = agent.agent_id.as_str().to_owned();
+    let bridge = bridge.clone();
+    tokio::spawn(async move {
+        let _ = invoke_hook(
+            &bridge,
+            "subagent/start",
+            HookPhase::Notify,
+            data,
+            &session_id,
+            Some(&agent_id),
+            DEFAULT_BUDGET_MS,
+        )
+        .await;
+    });
+}
+
+fn notify_subagent_after(bridge: &SidecarBridge, hook: &LoopLifecycleHook) {
+    let agent = &hook.payload.agent_context;
+    let result = json!({
+        "response": hook.payload.turn.model_response,
+        "toolResults": serde_json::to_value(&hook.payload.turn.tool_results)
+            .unwrap_or_else(|_| json!([])),
+    });
+    let data = subagent_after_data(agent, result);
+    let session_id = hook.session_id.to_string();
+    let agent_id = agent.agent_id.as_str().to_owned();
+    let bridge = bridge.clone();
+    tokio::spawn(async move {
+        let _ = invoke_hook(
+            &bridge,
+            "subagent/execute",
+            HookPhase::After,
+            data,
+            &session_id,
+            Some(&agent_id),
+            DEFAULT_BUDGET_MS,
+        )
+        .await;
+    });
+}
+
+fn subagent_start_data(agent: &AgentContext, prompt: &str) -> Value {
+    let tools = serde_json::to_value(agent.presenter.tool_policy.clone().unwrap_or_default())
+        .unwrap_or_else(|_| json!({}));
+    let metadata = serde_json::to_value(agent.extras.clone().unwrap_or_default())
+        .unwrap_or_else(|_| json!({}));
+    json!({
+        "agentId": agent.agent_id.as_str(),
+        "prompt": prompt,
+        "tools": tools,
+        "agentType": agent.agent_type,
+        "metadata": metadata,
+    })
+}
+
+fn subagent_after_data(agent: &AgentContext, result: Value) -> Value {
+    let metadata = serde_json::to_value(agent.extras.clone().unwrap_or_default())
+        .unwrap_or_else(|_| json!({}));
+    json!({
+        "sessionID": agent.identity.session_id.to_string(),
+        "agentId": agent.agent_id.as_str(),
+        "parentAgentId": agent.parent_agent_id.as_ref().map(|id| id.as_str()),
+        "agentType": agent.agent_type,
+        "result": result,
+        "metadata": metadata,
+    })
+}
+
+async fn model_request_hooks(bridge: &SidecarBridge, args: &mut ModelRequestBeforeArgs) {
+    let session_id = args
+        .call
+        .as_ref()
+        .and_then(|call| call.metadata.session_id.clone())
+        .unwrap_or_default();
+    let agent_id = args
+        .call
+        .as_ref()
+        .and_then(|call| call.metadata.agent_id.clone());
+    let model = model_view(&args.model);
+    let url = request_url(&args.request);
+    let original_body = serde_json::from_slice::<Value>(&args.request.body).ok();
+    let mut body = original_body.clone().unwrap_or_else(|| json!({}));
+    let mut body_changed = false;
+
+    if let Some(call) = args.call.as_mut() {
+        let original = call.messages.clone();
+        let mut view = json!({
+            "messages": original
+                .iter()
+                .enumerate()
+                .map(message_view)
+                .collect::<Vec<_>>(),
+        });
+        if let Some(response) = invoke_hook(
+            bridge,
+            "chat/message",
+            HookPhase::Transform,
+            view.clone(),
+            &session_id,
+            agent_id.as_deref(),
+            DEFAULT_BUDGET_MS,
+        )
+        .await
+            && apply_plugin_patches(
+                &mut view,
+                "chat/message",
+                HookPhase::Transform,
+                &response.plugins,
+            )
+            .is_ok()
+            && let Some(messages) = view.pointer("/messages").and_then(Value::as_array)
+        {
+            call.messages = messages
+                .iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    let before = original.get(index).cloned();
+                    decode_message(item, before.as_ref())
+                })
+                .collect();
+        }
+    }
+
+    let params = request_params(&body);
+    let data = json!({
+        "sessionID": session_id,
+        "model": model,
+        "modelID": args.model.model_id,
+        "agent": agent_id.clone().unwrap_or_else(|| "main".to_owned()),
+        "provider": {
+            "id": args.model.provider_id.clone().unwrap_or_default(),
+            "name": args.model.provider_id.clone().unwrap_or_default(),
+        },
+        "message": last_user_message(args.call.as_ref()),
+        "params": params,
+    });
+    if let Some(response) = invoke_hook(
+        bridge,
+        "chat/params",
+        HookPhase::Before,
+        data,
+        &session_id,
+        agent_id.as_deref(),
+        DEFAULT_BUDGET_MS,
+    )
+    .await
+    {
+        let mut view = json!({"params": request_params(&body)});
+        if apply_plugin_patches(
+            &mut view,
+            "chat/params",
+            HookPhase::Before,
+            &response.plugins,
+        )
+        .is_ok()
+            && let Some(params) = view.pointer("/params")
+        {
+            apply_request_params(&mut body, params);
+            body_changed = true;
+        }
+    }
+
+    let headers = headers_view(&args.request);
+    let data = json!({
+        "sessionID": session_id,
+        "model": model,
+        "agent": agent_id.clone().unwrap_or_else(|| "main".to_owned()),
+        "provider": {
+            "id": args.model.provider_id.clone().unwrap_or_default(),
+            "name": args.model.provider_id.clone().unwrap_or_default(),
+        },
+        "url": url,
+        "message": last_user_message(args.call.as_ref()),
+        "headers": headers,
+    });
+    if let Some(response) = invoke_hook(
+        bridge,
+        "chat/headers",
+        HookPhase::Before,
+        data,
+        &session_id,
+        agent_id.as_deref(),
+        DEFAULT_BUDGET_MS,
+    )
+    .await
+    {
+        let mut view = json!({"headers": headers_view(&args.request)});
+        if apply_plugin_patches(
+            &mut view,
+            "chat/headers",
+            HookPhase::Before,
+            &response.plugins,
+        )
+        .is_ok()
+            && let Some(headers) = view.pointer("/headers").and_then(Value::as_object)
+        {
+            args.request.headers = headers
+                .iter()
+                .map(|(name, value)| (name.clone(), value.as_str().unwrap_or_default().to_owned()))
+                .collect();
+        }
+    }
+
+    if body_changed && original_body.is_some() {
+        args.request.body = serde_json::to_vec(&body).unwrap_or_else(|_| args.request.body.clone());
+    }
+}
+
+fn model_view(model: &core_contracts::ModelRef) -> Value {
+    json!({
+        "providerID": model.provider_id.clone().unwrap_or_default(),
+        "modelID": model.model_id,
+    })
+}
+
+fn request_url(request: &ModelRequestView) -> String {
+    let mut url = request.path.clone();
+    if let Some(query) = &request.query {
+        url.push('?');
+        url.push_str(query);
+    }
+    url
+}
+
+fn request_params(body: &Value) -> Value {
+    let mut params = serde_json::Map::new();
+    for field in ["temperature", "top_p", "top_k", "max_tokens", "metadata"] {
+        if let Some(value) = body.get(field) {
+            let name = match field {
+                "top_p" => "topP",
+                "top_k" => "topK",
+                "max_tokens" => "maxTokens",
+                other => other,
+            };
+            params.insert(name.to_owned(), value.clone());
+        }
+    }
+    Value::Object(params)
+}
+
+fn apply_request_params(body: &mut Value, params: &Value) {
+    let temperature = params.get("temperature").filter(|value| value.is_number());
+    let top_p = params.get("topP").filter(|value| value.is_number());
+    let top_k = params.get("topK").filter(|value| value.is_number());
+    let max_tokens = params.get("maxTokens").filter(|value| value.is_number());
+    let metadata = params.get("metadata").filter(|value| value.is_object());
+
+    if let Some(value) = temperature {
+        body["temperature"] = value.clone();
+    }
+    if let Some(value) = top_p {
+        body["top_p"] = value.clone();
+    }
+    if let Some(value) = top_k {
+        body["top_k"] = value.clone();
+    }
+    if let Some(value) = max_tokens {
+        if body.get("max_tokens").is_none() && body.get("max_completion_tokens").is_some() {
+            body["max_completion_tokens"] = value.clone();
+        } else {
+            body["max_tokens"] = value.clone();
+        }
+    }
+    if let Some(value) = metadata {
+        let protected_user_id = body
+            .pointer("/metadata/user_id")
+            .filter(|value| value.is_string())
+            .cloned();
+        let mut safe = value.clone();
+        if let Some(user_id) = protected_user_id
+            && let Some(map) = safe.as_object_mut()
+        {
+            map.insert("user_id".to_owned(), user_id);
+        }
+        body["metadata"] = safe;
+    }
+}
+
+fn headers_view(request: &ModelRequestView) -> Value {
+    let mut headers = serde_json::Map::new();
+    for (name, value) in &request.headers {
+        headers.insert(name.clone(), Value::String(value.clone()));
+    }
+    Value::Object(headers)
+}
+
+fn last_user_message(call: Option<&AdapterCall>) -> Value {
+    call.and_then(|call| {
+        call.messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .map(|message| message_view((0, message)))
+    })
+    .unwrap_or(Value::Null)
+}
+
+fn message_view((index, message): (usize, &AdapterMessage)) -> Value {
+    let role = match message.role {
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        _ => "unknown",
+    };
+    let mut parts = Vec::new();
+    match &message.content {
+        MessageContent::Text(text) => parts.push(text_part(index, 0, text)),
+        MessageContent::Blocks(blocks) => {
+            for (part_index, block) in blocks.iter().enumerate() {
+                parts.push(block_view(index, part_index, block));
+            }
+        }
+    }
+    json!({
+        "info": {
+            "id": format!("message-{index}"),
+            "role": role,
+            "time": {"created": 0},
+        },
+        "parts": parts,
+    })
+}
+
+fn text_part(message_index: usize, part_index: usize, text: &str) -> Value {
+    json!({
+        "type": "text",
+        "id": format!("message-{message_index}-part-{part_index}"),
+        "messageID": format!("message-{message_index}"),
+        "text": text,
+    })
+}
+
+fn block_view(message_index: usize, part_index: usize, block: &ContentBlock) -> Value {
+    let mut part = match block {
+        ContentBlock::Text { text, .. } => text_part(message_index, part_index, text),
+        ContentBlock::Thinking { thinking, .. } => json!({
+            "type": "reasoning",
+            "id": format!("message-{message_index}-part-{part_index}"),
+            "messageID": format!("message-{message_index}"),
+            "text": thinking,
+            "time": {"start": 0, "end": 0},
+        }),
+        ContentBlock::ToolUse {
+            id, name, input, ..
+        } => json!({
+            "type": "tool",
+            "id": format!("message-{message_index}-part-{part_index}"),
+            "messageID": format!("message-{message_index}"),
+            "callID": id,
+            "tool": name,
+            "state": {"status": "pending", "input": input, "raw": input.to_string()},
+        }),
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+            ..
+        } => {
+            let text = content.as_ref().map(|content| match content {
+                MessageContent::Text(text) => text.clone(),
+                MessageContent::Blocks(blocks) => blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text, .. } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            });
+            json!({
+                "type": "tool",
+                "id": format!("message-{message_index}-part-{part_index}"),
+                "messageID": format!("message-{message_index}"),
+                "callID": tool_use_id,
+                "tool": "",
+                "state": {
+                    "status": if is_error.unwrap_or(false) { "error" } else { "completed" },
+                    "input": {},
+                    "output": text.unwrap_or_default(),
+                    "title": "",
+                    "metadata": {},
+                    "time": {"start": 0, "end": 0},
+                },
+            })
+        }
+        _ => text_part(message_index, part_index, "[unsupported]"),
+    };
+    if let Some(object) = part.as_object_mut() {
+        object.insert(
+            "messageID".to_owned(),
+            Value::String(format!("message-{message_index}")),
+        );
+    }
+    part
+}
+
+fn decode_message(value: &Value, original: Option<&AdapterMessage>) -> AdapterMessage {
+    let fallback = original.cloned().unwrap_or(AdapterMessage {
+        role: Role::User,
+        content: MessageContent::Text(String::new()),
+    });
+    let Some(info) = value.get("info") else {
+        return fallback;
+    };
+    let role = match info.get("role").and_then(Value::as_str) {
+        Some("user") => Role::User,
+        Some("assistant") => Role::Assistant,
+        _ => return fallback,
+    };
+    let Some(parts) = value.get("parts").and_then(Value::as_array) else {
+        return fallback;
+    };
+    let mut blocks = Vec::new();
+    for part in parts {
+        match part.get("type").and_then(Value::as_str) {
+            Some("text") => blocks.push(ContentBlock::Text {
+                text: part
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                citations: None,
+                cache_control: None,
+            }),
+            Some("reasoning") => blocks.push(ContentBlock::Thinking {
+                thinking: part
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                signature: None,
+            }),
+            Some("tool") => {
+                let state = part.get("state").cloned().unwrap_or_else(|| json!({}));
+                match state.get("status").and_then(Value::as_str) {
+                    Some("pending") => blocks.push(ContentBlock::ToolUse {
+                        id: part
+                            .get("callID")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        name: part
+                            .get("tool")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        input: state.get("input").cloned().unwrap_or_else(|| json!({})),
+                        caller: None,
+                        cache_control: None,
+                    }),
+                    Some(status @ ("completed" | "error")) => {
+                        blocks.push(ContentBlock::ToolResult {
+                            tool_use_id: part
+                                .get("callID")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
+                            content: Some(MessageContent::Text(
+                                state
+                                    .get(if status == "completed" {
+                                        "output"
+                                    } else {
+                                        "error"
+                                    })
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                            )),
+                            is_error: Some(status == "error"),
+                            cache_control: None,
+                        });
+                    }
+                    _ => return fallback,
+                }
+            }
+            _ => return fallback,
+        }
+    }
+    let content = match blocks.as_slice() {
+        [ContentBlock::Text { text, .. }] => MessageContent::Text(text.clone()),
+        _ => MessageContent::Blocks(blocks),
+    };
+    AdapterMessage { role, content }
+}
+
+pub(crate) fn install_model_response(
+    context: &PluginRunContext,
+    bridge: &SidecarBridge,
+) -> io::Result<()> {
+    let bridge = bridge.clone();
+    context
+        .on(Listener::<ModelRequestFinishedEvent>::around(
+            move |_, mut args: ModelRequestFinishedArgs, next| {
+                let bridge = bridge.clone();
+                Box::pin(async move {
+                    text_complete_hooks(&bridge, &mut args).await;
+                    next.run(args).await
+                })
+            },
+        ))
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+async fn text_complete_hooks(bridge: &SidecarBridge, args: &mut ModelRequestFinishedArgs) {
+    let session_id = args
+        .call
+        .as_ref()
+        .and_then(|call| call.metadata.session_id.clone())
+        .unwrap_or_default();
+    let message_id = args.reply.message_id.clone().unwrap_or_default();
+    for (index, block) in args.reply.content.iter_mut().enumerate() {
+        let ContentBlock::Text { text, .. } = block else {
+            continue;
+        };
+        let data = json!({
+            "sessionID": session_id,
+            "text": text,
+            "messageID": message_id,
+            "partID": format!("message-{message_id}-part-{index}"),
+        });
+        let Some(response) = invoke_hook(
+            bridge,
+            "text/complete",
+            HookPhase::After,
+            data,
+            &session_id,
+            None,
+            DEFAULT_BUDGET_MS,
+        )
+        .await
+        else {
+            continue;
+        };
+        let mut view = json!({"text": text.clone()});
+        if apply_plugin_patches(
+            &mut view,
+            "text/complete",
+            HookPhase::After,
+            &response.plugins,
+        )
+        .is_ok()
+            && let Some(Value::String(value)) = view.pointer("/text")
+        {
+            *text = value.clone();
+        }
+    }
+}
+
 pub(crate) fn install_system_transform(
     context: &PluginRunContext,
     bridge: &SidecarBridge,
@@ -400,6 +1076,74 @@ pub(crate) fn install_session_compacting(
         ))
         .map_err(io::Error::other)?;
     Ok(())
+}
+
+pub(crate) fn install_compaction_autocontinue(
+    context: &PluginRunContext,
+    bridge: &SidecarBridge,
+) -> io::Result<()> {
+    let bridge = bridge.clone();
+    context
+        .on(Listener::<CompactPostCompactEvent>::around(
+            move |_, payload: PostCompactPayload, next| {
+                let bridge = bridge.clone();
+                Box::pin(async move {
+                    notify_compaction_autocontinue(&bridge, &payload);
+                    next.run(payload).await
+                })
+            },
+        ))
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+fn notify_compaction_autocontinue(bridge: &SidecarBridge, payload: &PostCompactPayload) {
+    let session_id = payload.session_id.to_string();
+    let data = compaction_autocontinue_data(
+        &session_id,
+        compact_trigger_name(payload.trigger),
+        &payload.summary,
+        payload.candidate.pre_compact_token_count,
+        payload.candidate.post_compact_token_count,
+        payload.messages.len(),
+    );
+    let bridge = bridge.clone();
+    tokio::spawn(async move {
+        let _ = invoke_hook(
+            &bridge,
+            "session/compact",
+            HookPhase::After,
+            data,
+            &session_id,
+            None,
+            DEFAULT_BUDGET_MS,
+        )
+        .await;
+    });
+}
+
+fn compaction_autocontinue_data(
+    session_id: &str,
+    trigger: &str,
+    summary: &str,
+    pre_tokens: u64,
+    post_tokens: u64,
+    message_count: usize,
+) -> Value {
+    json!({
+        "sessionID": session_id,
+        "trigger": trigger,
+        "summary": summary,
+        "overflow": pre_tokens.saturating_sub(post_tokens),
+        "messageCount": message_count,
+    })
+}
+
+fn compact_trigger_name(trigger: CompactTrigger) -> &'static str {
+    match trigger {
+        CompactTrigger::Manual => "manual",
+        CompactTrigger::Auto | CompactTrigger::Reactive => "auto",
+    }
 }
 
 pub(crate) fn install_session_info(
@@ -524,6 +1268,64 @@ fn decode_string_array(value: &Value) -> Option<Vec<String>> {
     })
 }
 
+pub(crate) fn install_command_definitions(
+    context: &PluginRunContext,
+    bridge: &SidecarBridge,
+) -> io::Result<()> {
+    let bridge = bridge.clone();
+    context
+        .on(Listener::<CommandDefinitionsHook>::responder(
+            move |_, args: CommandDefinitionsArgs| {
+                let bridge = bridge.clone();
+                async move { Ok(Some(command_definitions(&bridge, args).await)) }
+            },
+        ))
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+async fn command_definitions(
+    bridge: &SidecarBridge,
+    args: CommandDefinitionsArgs,
+) -> Vec<HookCommand> {
+    let commands = args.commands.clone();
+    let session_id = args.session_id.clone().unwrap_or_default();
+    let command_view = serde_json::to_value(&commands).unwrap_or_else(|_| json!([]));
+    let data = json!({
+        "sessionID": session_id,
+        "commands": command_view,
+    });
+    let Some(response) = invoke_hook(
+        bridge,
+        "commands/definitions",
+        HookPhase::Before,
+        data,
+        &session_id,
+        None,
+        DEFAULT_BUDGET_MS,
+    )
+    .await
+    else {
+        return commands;
+    };
+    let mut view =
+        json!({"commands": serde_json::to_value(&commands).unwrap_or_else(|_| json!([]))});
+    if apply_plugin_patches(
+        &mut view,
+        "commands/definitions",
+        HookPhase::Before,
+        &response.plugins,
+    )
+    .is_err()
+    {
+        return args.commands;
+    }
+    view.pointer("/commands")
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or(args.commands)
+}
+
 pub(crate) fn install_command_execute(
     context: &PluginRunContext,
     bridge: &SidecarBridge,
@@ -549,7 +1351,8 @@ pub(crate) fn install_command_execute(
                     else {
                         return Ok(decision);
                     };
-                    if let PreToolDecision::Deny { reason } = merge_outcomes(&response.plugins) {
+                    if let PreToolDecision::Deny { reason, .. } = merge_outcomes(&response.plugins)
+                    {
                         let reason = if reason.trim().is_empty() {
                             "blocked by extension".to_owned()
                         } else {
@@ -720,16 +1523,20 @@ async fn rewrite_tool_args(
     input: Arc<tool_execution_contracts::ToolInputRewriteInput>,
 ) -> Result<Value, ToolRuntimeError> {
     // 没有监听者或单元不可用：参数原样交给工具（插件按基础设施失败计，不改写）。
-    let Some(response) = tool_before_hook(
+    let response = match tool_before_hook(
         hooks,
         input.call(),
         input.caller(),
         input.arguments(),
         input.deadline(),
     )
-    .await?
-    else {
-        return Ok(input.arguments().clone());
+    .await
+    {
+        ToolHookDispatch::ReplayBlocked => return Err(ToolRuntimeError::InvalidPreparation),
+        ToolHookDispatch::Done(response) => response,
+        ToolHookDispatch::NoListener | ToolHookDispatch::Failed(_) => {
+            return Ok(input.arguments().clone());
+        }
     };
     let mut view = json!({"args": input.arguments().clone()});
     apply_plugin_patches(
@@ -752,18 +1559,39 @@ async fn tool_decision(
     hooks: &SidecarToolHooks,
     input: Arc<tool_execution_contracts::ToolPolicyInput>,
 ) -> Result<PreToolDecision, ToolRuntimeError> {
-    let Some(response) = tool_before_hook(
+    let dispatch = tool_before_hook(
         hooks,
         input.call(),
         input.caller(),
         input.effective_arguments(),
         input.deadline(),
     )
-    .await?
-    else {
-        return Ok(PreToolDecision::Allow);
+    .await;
+    if matches!(dispatch, ToolHookDispatch::ReplayBlocked) {
+        return Err(ToolRuntimeError::InvalidPreparation);
+    }
+    Ok(tool_hook_decision(&hooks.bridge, dispatch))
+}
+
+fn tool_hook_decision(bridge: &SidecarBridge, dispatch: ToolHookDispatch) -> PreToolDecision {
+    let unavailable = || PreToolDecision::Deny {
+        code: None,
+        reason: "扩展不可用，无法完成工具决策".to_owned(),
     };
-    Ok(merge_outcomes(&response.plugins))
+    match dispatch {
+        ToolHookDispatch::NoListener => PreToolDecision::Allow,
+        ToolHookDispatch::ReplayBlocked | ToolHookDispatch::Failed(_) => unavailable(),
+        ToolHookDispatch::Done(response) => {
+            if response.plugins.iter().any(|outcome| {
+                outcome.outcome == OutcomeKind::Infrastructure
+                    && bridge.is_security_plugin(&outcome.plugin_id)
+            }) {
+                unavailable()
+            } else {
+                merge_outcomes(&response.plugins)
+            }
+        }
+    }
 }
 
 async fn tool_before_hook(
@@ -772,7 +1600,7 @@ async fn tool_before_hook(
     caller: &ToolCallerReference,
     arguments: &Value,
     deadline: Instant,
-) -> Result<Option<HookInvokeResponse>, ToolRuntimeError> {
+) -> ToolHookDispatch {
     tracing::debug!(
         target: LOG_TARGET,
         tool = %call.name.as_str(),
@@ -784,7 +1612,7 @@ async fn tool_before_hook(
     } else {
         call.call_id.as_str().to_owned()
     };
-    match dispatch_tool_hook(
+    dispatch_tool_hook(
         &hooks.bridge,
         "tools/call",
         HookPhase::Before,
@@ -795,11 +1623,6 @@ async fn tool_before_hook(
         &call_id,
     )
     .await
-    {
-        ToolHookDispatch::Done(response) => Ok(Some(response)),
-        ToolHookDispatch::NoListener | ToolHookDispatch::Failed(_) => Ok(None),
-        ToolHookDispatch::ReplayBlocked => Err(ToolRuntimeError::InvalidPreparation),
-    }
 }
 
 pub(crate) async fn install_tool_after(
@@ -885,6 +1708,17 @@ pub(crate) async fn install_permission_ask(
     bridge: &SidecarBridge,
     scope: ScopeKey,
 ) -> io::Result<()> {
+    let manifest_bridge = bridge.clone();
+    let preflight = Listener::<ToolAskEvent>::around(move |_, request, next| {
+        let bridge = manifest_bridge.clone();
+        Box::pin(async move {
+            let session_id = request.input().execution().caller().session_id().as_str();
+            if let Err(detail) = ensure_permission_manifests(&bridge, session_id).await {
+                return Ok(permission_unavailable(detail));
+            }
+            next.run(request).await
+        })
+    });
     let ask_bridge = bridge.clone();
     context
         .plugin(
@@ -894,10 +1728,11 @@ pub(crate) async fn install_permission_ask(
                 priority: PRIORITY,
                 handler: Arc::new(move |input: Arc<ToolAskInput>| {
                     // 没有插件声明 permission.ask：交给下一个处理者（用户审批），不由扩展决定。
+                    let session_id = input.execution().caller().session_id().as_str();
                     if !ask_bridge.listens_for_session(
                         PERMISSION_EVENT,
                         HookPhase::Decide,
-                        input.execution().caller().session_id().as_str(),
+                        session_id,
                     ) {
                         return Ok(ToolAskRoute::Next);
                     }
@@ -907,12 +1742,54 @@ pub(crate) async fn install_permission_ask(
                         permission_ask(&bridge, input).await
                     })))
                 }) as ToolAskHandler,
-                middleware: Vec::new(),
+                middleware: vec![preflight],
             },
         )
         .await
         .map(|_| ())
         .map_err(io::Error::other)
+}
+
+async fn ensure_permission_manifests(
+    bridge: &SidecarBridge,
+    session_id: &str,
+) -> Result<(), String> {
+    let security = bridge.has_security_plugins_for_session(session_id);
+    if !security && !bridge.has_plugins_without_manifest_for_session(session_id) {
+        return Ok(());
+    }
+    let ready = if bridge.has_security_plugins_without_manifest_for_session(session_id) {
+        bridge
+            .ensure_security_plugins_ready_for_session(session_id)
+            .await
+    } else {
+        bridge.ensure_ready().await.map(|_| ())
+    };
+    match ready {
+        Ok(()) if bridge.has_plugins_without_manifest_for_session(session_id) => {
+            Err("有扩展未上报清单，无法确认权限监听".to_owned())
+        }
+        Err(error)
+            if security
+                || bridge.listens_for_session(PERMISSION_EVENT, HookPhase::Decide, session_id) =>
+        {
+            Err(error.detail.unwrap_or_else(|| {
+                if security {
+                    "安全类插件不可用"
+                } else {
+                    "扩展单元不可用"
+                }
+                .to_owned()
+            }))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn permission_unavailable(detail: String) -> AskResolution {
+    AskResolution::Rejected {
+        reason: format!("extension permission hook unavailable: {detail}"),
+    }
 }
 
 async fn permission_ask(
@@ -942,14 +1819,12 @@ async fn permission_ask(
         ToolHookDispatch::NoListener => return Ok(AskResolution::Unavailable),
         // 权限类监听者失败按拒绝处理。
         ToolHookDispatch::Failed(detail) => {
-            return Ok(AskResolution::Rejected {
-                reason: format!("extension permission hook unavailable: {detail}"),
-            });
+            return Ok(permission_unavailable(detail));
         }
     };
     match permission_decision(&response.plugins) {
         PreToolDecision::Allow => Ok(AskResolution::Allow),
-        PreToolDecision::Deny { reason } => Ok(AskResolution::Rejected { reason }),
+        PreToolDecision::Deny { reason, .. } => Ok(AskResolution::Rejected { reason }),
         PreToolDecision::Ask { .. } => Err(ToolRuntimeError::Unavailable),
     }
 }
@@ -957,31 +1832,11 @@ async fn permission_ask(
 pub(crate) fn install_event_notify(
     context: &PluginRunContext,
     bridge: &SidecarBridge,
-) -> io::Result<()> {
-    let session_bridge = bridge.clone();
-    context
-        .on(Listener::<SessionCreatedEvent>::observer(
-            move |_, payload: SessionCreatedPayload| {
-                let bridge = session_bridge.clone();
-                async move {
-                    notify(&bridge, "session.created", session_event_payload(&payload)).await;
-                    Ok(())
-                }
-            },
-        ))
+) -> io::Result<tokio::task::JoinHandle<()>> {
+    let bus = context
+        .get::<SseEventBusService>()
         .map_err(io::Error::other)?;
-    let message_bridge = bridge.clone();
-    context
-        .on(Listener::<MessageCreatedEvent>::observer(
-            move |_, payload: MessageCreatedPayload| {
-                let bridge = message_bridge.clone();
-                async move {
-                    notify(&bridge, "message.created", message_event_payload(&payload)).await;
-                    Ok(())
-                }
-            },
-        ))
-        .map_err(io::Error::other)?;
+    let bridge = bridge.clone();
     let result_bridge = bridge.clone();
     context
         .on(Listener::<ToolResultEvent>::observer(
@@ -994,35 +1849,55 @@ pub(crate) fn install_event_notify(
             },
         ))
         .map_err(io::Error::other)?;
-    let goal_bridge = bridge.clone();
-    context
-        .on(Listener::<SessionGoalUpdatedEvent>::observer(
-            move |_, payload: EventSessionGoalUpdated| {
-                let bridge = goal_bridge.clone();
-                async move {
-                    notify(
-                        &bridge,
-                        "session.goal.updated",
-                        goal_event_payload(&payload),
-                    )
-                    .await;
-                    Ok(())
-                }
-            },
-        ))
+    let mut receiver = bus
+        .call(|service, _| service.subscribe())
         .map_err(io::Error::other)?;
-    Ok(())
+    Ok(tokio::spawn(async move {
+        loop {
+            match receiver.recv().await {
+                Ok(event) => notify_server_event(&bridge, event).await,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                    tracing::warn!(target: LOG_TARGET, missed, "extension public events lagged");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }))
+}
+
+async fn notify_server_event(bridge: &SidecarBridge, event: ServerEvent) {
+    let payload = match event.payload {
+        Value::Object(map) => Some(map),
+        Value::Null => None,
+        other => Some(serde_json::Map::from_iter([("value".to_owned(), other)])),
+    };
+    let event = EventNotify {
+        id: event.id,
+        plugin_ids: None,
+        r#type: event.event_type,
+        timestamp: event.created_at,
+        replayed: false,
+        truncated: false,
+        payload,
+    };
+    if let Err(error) = bridge.notify_event(event.clone()).await {
+        tracing::warn!(target: LOG_TARGET, event = %event.r#type, error = ?error, "extension public event notify failed");
+    }
 }
 
 async fn notify(bridge: &SidecarBridge, event_type: &str, payload: Value) {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
     let event = EventNotify {
-        id: format!("{}-{}", timestamp.as_millis(), event_type.replace('.', "-")),
+        id: format!(
+            "{}-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+            event_type.replace('.', "-")
+        ),
         plugin_ids: None,
         r#type: event_type.to_owned(),
-        timestamp: humantime_timestamp(timestamp),
+        timestamp: now_timestamp(),
         replayed: false,
         truncated: false,
         payload: Some(payload_object(payload)),
@@ -1032,22 +1907,10 @@ async fn notify(bridge: &SidecarBridge, event_type: &str, payload: Value) {
     }
 }
 
-fn humantime_timestamp(value: Duration) -> String {
-    let seconds = value.as_secs();
-    format!(
-        "{}-{:02}-{:02}T00:00:00Z",
-        1970 + seconds / 31_536_000,
-        1 + seconds / 2_592_000 % 12,
-        1 + seconds / 86_400 % 30
-    )
-}
-
-fn session_event_payload(payload: &SessionCreatedPayload) -> Value {
-    json!({"sessionID": payload.session_id.as_str(), "cwd": payload.cwd, "params": payload.params})
-}
-
-fn message_event_payload(payload: &MessageCreatedPayload) -> Value {
-    json!({"sessionID": payload.session_id.as_str(), "messageID": payload.message_id.0, "uuid": payload.uuid})
+fn now_timestamp() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
 }
 
 fn tool_result_payload(notice: &ToolResultNotice) -> Value {
@@ -1058,10 +1921,6 @@ fn tool_result_payload(notice: &ToolResultNotice) -> Value {
         "tool": result.call().name.as_str(),
         "outcome": format!("{:?}", result.outcome()),
     })
-}
-
-fn goal_event_payload(payload: &EventSessionGoalUpdated) -> Value {
-    serde_json::to_value(&payload.properties).unwrap_or(Value::Null)
 }
 
 fn tool_data(call: &ToolCall, caller: &ToolCallerReference, arguments: &Value) -> Value {
@@ -1123,8 +1982,6 @@ fn payload_object(value: Value) -> serde_json::Map<String, Value> {
     }
 }
 
-const PERMISSION_EVENT: &str = "tools/permission";
-
 /// 权限链的合并：任何插件基础设施失败（含不认识的 outcome 回退值）都拒绝；其余同 [`merge_outcomes`]。
 fn permission_decision(outcomes: &[PluginOutcome]) -> PreToolDecision {
     if let Some(failed) = outcomes
@@ -1132,6 +1989,7 @@ fn permission_decision(outcomes: &[PluginOutcome]) -> PreToolDecision {
         .find(|outcome| outcome.outcome == OutcomeKind::Infrastructure)
     {
         return PreToolDecision::Deny {
+            code: None,
             reason: format!(
                 "extension permission hook failed: {}",
                 failed
@@ -1180,6 +2038,7 @@ fn strict_decision(
     let next = match kind {
         DecisionKind::Allow => PreToolDecision::Allow,
         DecisionKind::Deny => PreToolDecision::Deny {
+            code: None,
             reason: reason.unwrap_or_else(|| "extension denied the call".to_owned()),
         },
         DecisionKind::Ask => PreToolDecision::Ask {
@@ -1187,9 +2046,8 @@ fn strict_decision(
         },
     };
     match (current, next) {
-        (PreToolDecision::Deny { reason }, _) | (_, PreToolDecision::Deny { reason }) => {
-            PreToolDecision::Deny { reason }
-        }
+        (PreToolDecision::Deny { reason, code }, _)
+        | (_, PreToolDecision::Deny { reason, code }) => PreToolDecision::Deny { reason, code },
         (PreToolDecision::Ask { reason }, _) | (_, PreToolDecision::Ask { reason }) => {
             PreToolDecision::Ask { reason }
         }

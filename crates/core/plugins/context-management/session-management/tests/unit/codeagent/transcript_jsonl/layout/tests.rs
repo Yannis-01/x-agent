@@ -18,12 +18,12 @@ fn touch(path: &Path, modified: SystemTime) -> PathBuf {
     path.to_path_buf()
 }
 
-/// 直接按设计稿拼出 `{config_home}/projects/{project}/{session_id}.jsonl`，不经过被测代码。
+/// 直接按设计稿拼出 `{config_home}/projects/{project}/{session_id}.v2.jsonl`，不经过被测代码。
 fn session_file_in(config_home: &Path, project: &str, session_id: &str) -> PathBuf {
     config_home
         .join("projects")
         .join(project)
-        .join(format!("{session_id}.jsonl"))
+        .join(format!("{session_id}.v2.jsonl"))
 }
 
 /// 断言结果是 `BackendUnavailable` 且 `session_id` 原样回传。
@@ -116,7 +116,7 @@ fn session_file_and_agent_file_follow_design_layout() {
     assert_eq!(layout.project_dir(cwd), project_dir);
     assert_eq!(
         layout.session_file(cwd, SESSION_ID),
-        project_dir.join(format!("{SESSION_ID}.jsonl"))
+        project_dir.join(format!("{SESSION_ID}.v2.jsonl"))
     );
     assert_eq!(
         layout.session_dir(cwd, SESSION_ID),
@@ -127,7 +127,7 @@ fn session_file_and_agent_file_follow_design_layout() {
         project_dir
             .join(SESSION_ID)
             .join("subagents")
-            .join("agent-a1b2-.jsonl")
+            .join("agent-a1b2-.v2.jsonl")
     );
     // 子代理**会话**的主转录：父会话目录 + 子会话 ID 作文件名。
     assert_eq!(
@@ -135,7 +135,7 @@ fn session_file_and_agent_file_follow_design_layout() {
         project_dir
             .join(SESSION_ID)
             .join("subagents")
-            .join("agent-7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f.jsonl")
+            .join("agent-7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f.v2.jsonl")
     );
 }
 
@@ -199,7 +199,7 @@ fn find_agent_file_locates_nested_agent_transcript() {
             .join(project)
             .join(SESSION_ID)
             .join("subagents")
-            .join("agent-a1b2-.jsonl")
+            .join("agent-a1b2-.v2.jsonl")
     };
 
     assert_eq!(layout.find_agent_file(SESSION_ID, "a1b2-"), None);
@@ -259,7 +259,7 @@ fn list_session_ids_covers_main_files_and_agent_form_directories() {
             .join("p1")
             .join(agent_form)
             .join("subagents")
-            .join("agent-0a0b1c.jsonl"),
+            .join("agent-0a0b1c.v2.jsonl"),
         at(20),
     );
     assert!(agent_file.exists());
@@ -300,11 +300,11 @@ fn find_session_agent_file_matches_the_exact_session_id_under_a_parent_directory
     // 新形态：文件挂在父会话目录下，文件名是子会话 ID。
     let parent = "11111111-1111-4111-8111-111111111111";
     let exact = touch(
-        &subagents(parent).join(format!("agent-{child}.jsonl")),
+        &subagents(parent).join(format!("agent-{child}.v2.jsonl")),
         at(10),
     );
     // 兄弟文件（父会话自己派生的另一个子代理）不得被当成这个会话的转录。
-    let sibling = touch(&subagents(parent).join("agent-999999.jsonl"), at(20));
+    let sibling = touch(&subagents(parent).join("agent-999999.v2.jsonl"), at(20));
     assert!(sibling.exists());
     assert_eq!(layout.find_session_agent_file(child), Some(exact));
 }
@@ -313,7 +313,7 @@ fn find_session_agent_file_matches_the_exact_session_id_under_a_parent_directory
 fn find_session_agent_file_keeps_the_legacy_own_directory_form() {
     let config_home = tempfile::tempdir().unwrap();
     let layout = Layout::new(config_home.path());
-    // 旧形态：`{session_id}/subagents/agent-{agent_id}.jsonl`。
+    // 旧形态：`{session_id}/subagents/agent-{agent_id}.v2.jsonl`。
     let legacy = touch(
         &config_home
             .path()
@@ -321,7 +321,7 @@ fn find_session_agent_file_keeps_the_legacy_own_directory_form() {
             .join("D--work")
             .join(SESSION_ID)
             .join("subagents")
-            .join("agent-a1b2-.jsonl"),
+            .join("agent-a1b2-.v2.jsonl"),
         at(10),
     );
     assert_eq!(layout.find_session_agent_file(SESSION_ID), Some(legacy));

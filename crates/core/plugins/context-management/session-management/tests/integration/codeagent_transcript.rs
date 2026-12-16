@@ -1,4 +1,4 @@
-use context_management_contracts::transcript::{ConversationEntryInputExt, MessagePayloadExt};
+use context_management_contracts::transcript::{UserEntryInputExt, UserMessageExt};
 use std::future::ready;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -6,12 +6,12 @@ use std::task::{Context, Poll, Waker};
 
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session::MessageBlock;
+use context_management_contracts::session::{MessageBlock, MessageId};
 use context_management_contracts::transcript::transcript::{
-    AppendReceipt, ChainEntryInput, ConversationEntryInput, DeleteReport, EntryInput, EntryRecord,
-    EntryValue, MessagePayload, OperationId, ReadParams, RevertAnchor, RevertBoundaryInput,
-    Revision, SessionInitEntryInput, StoreError, TranscriptApi, TranscriptError,
-    TranscriptMessageInput, TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
+    AppendReceipt, ChainEntryInput, DeleteReport, EntryInput, EntryRecord, EntryValue, OperationId,
+    ReadParams, RevertAnchor, RevertBoundaryInput, Revision, SessionInitEntryInput, StoreError,
+    TranscriptApi, TranscriptError, TranscriptMessageInput, TranscriptStoreBackend,
+    TranscriptSummary, TranscriptTarget, UserEntryInput, UserMessage,
 };
 use core_contracts::SessionId;
 
@@ -215,8 +215,8 @@ fn entry_input_serializes_to_flat_camel_case_disk_shape() {
     let appended = Arc::clone(&backend.appended);
     transcript.register_store(Box::new(backend)).unwrap();
     let session = SessionId::from("session");
-    let input = EntryInput::TranscriptMessage(Box::new(TranscriptMessageInput::User(
-        ConversationEntryInput::new(
+    let input =
+        EntryInput::TranscriptMessage(Box::new(TranscriptMessageInput::User(UserEntryInput::new(
             ChainEntryInput {
                 uuid: None,
                 timestamp: "2026-12-01T12:00:00.000Z".into(),
@@ -226,19 +226,25 @@ fn entry_input_serializes_to_flat_camel_case_disk_shape() {
                 version: "1".into(),
             },
             Default::default(),
-            MessagePayload::new(vec![MessageBlock::Text { text: "hi".into() }]),
-        ),
-    )));
+            UserMessage::from_blocks(
+                MessageId::default(),
+                &[MessageBlock::Text { text: "hi".into() }],
+                false,
+            ),
+            false,
+        ))));
     resolve(transcript.append_entry(&session, input, None, None)).unwrap();
     let value = appended.lock().unwrap().pop().unwrap();
     assert_eq!(value["type"], "user");
     assert_eq!(value["cwd"], "/w");
     assert_eq!(value["isSidechain"], false);
     assert_eq!(value["userType"], "external");
-    assert_eq!(
-        value["message"]["content"],
-        serde_json::json!([{ "part_type": "text", "text": "hi" }])
-    );
+    // 会话归属与写入端版本由追加入口补齐。
+    assert_eq!(value["sessionId"], "session");
+    assert_eq!(value["version"], "1");
+    // 单文本块的消息把内容写成字符串，消息协议字段都在。
+    assert_eq!(value["message"]["role"], "user");
+    assert_eq!(value["message"]["content"], "hi");
     assert!(value.get("chain").is_none(), "chain must be flattened");
     // RevertBoundary：anchor 保留给后端换算 parent_uuid，chain 扁平
     resolve(transcript.append_entry(
@@ -278,7 +284,12 @@ struct TestBackend {
     /// 每次 `delete_transcript` 的会话。
     deleted_sessions: Arc<Mutex<Vec<SessionId>>>,
     appended: Arc<Mutex<Vec<EntryValue>>>,
+    /// 每次 `transcript_path` 的会话、工作目录与父会话。
+    located: Arc<Mutex<LocatedCalls>>,
 }
+
+/// `TestBackend::located` 的记录形态：会话、工作目录与父会话。
+type LocatedCalls = Vec<(SessionId, Option<PathBuf>, Option<SessionId>)>;
 
 impl TestBackend {
     fn new(kind: &'static str) -> Self {
@@ -295,6 +306,7 @@ impl TestBackend {
             relocated: Arc::default(),
             deleted_sessions: Arc::default(),
             appended: Arc::default(),
+            located: Arc::default(),
         }
     }
 }
@@ -405,6 +417,30 @@ impl TranscriptStoreBackend for TestBackend {
             created_at: 0,
             updated_at: 0,
         }])))
+    }
+
+    /// 给出工作目录就按它推导；没给出时只有本后端建过的会话才有文件，而且故意给相对路径，
+    /// 用来验证契约层会把路径补成绝对路径。
+    fn transcript_path<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        working_directory: Option<&'a Path>,
+        parent_session_id: Option<&'a SessionId>,
+    ) -> BoxFuture<'a, Result<Option<PathBuf>, TranscriptError>> {
+        self.located.lock().unwrap().push((
+            session_id.clone(),
+            working_directory.map(Path::to_path_buf),
+            parent_session_id.cloned(),
+        ));
+        let file = format!("{}.jsonl", session_id.as_str());
+        let path = working_directory.map(|cwd| cwd.join(&file)).or_else(|| {
+            self.created_sessions
+                .lock()
+                .unwrap()
+                .contains(session_id)
+                .then(|| PathBuf::from("created").join(&file))
+        });
+        Box::pin(ready(Ok(path)))
     }
 }
 
@@ -548,4 +584,72 @@ fn deleting_a_pending_session_succeeds_without_a_routable_backend() {
     let report = resolve(transcript.delete_transcript(&session, true)).unwrap();
     assert_eq!(report.file_removed, Some(false));
     assert!(!pending.is_pending(&session));
+}
+
+/// 待落盘的会话还没有文件：按登记的落点让后端推导将要落盘的路径，不建转录、不写 init。
+#[test]
+fn a_pending_session_gets_the_path_where_its_transcript_will_land() {
+    let transcript = Transcript::new();
+    let backend = TestBackend::new("jsonl");
+    let created = Arc::clone(&backend.created_sessions);
+    let located = Arc::clone(&backend.located);
+    transcript.register_store(Box::new(backend)).unwrap();
+    let session = SessionId::from("pending-path");
+    let pending = transcript.pending_inits();
+    pending.defer(
+        &session,
+        PathBuf::from("/project"),
+        None,
+        init_input("/project"),
+    );
+
+    let path = resolve(transcript.get_transcript_path(&session)).unwrap();
+
+    // 契约层把后端给出的路径补成绝对路径（Windows 上没有盘符的 `/project/...` 不是绝对路径）。
+    let expected = std::path::absolute(Path::new("/project/pending-path.jsonl")).unwrap();
+    assert!(expected.is_absolute());
+    assert_eq!(path, Some(expected));
+    assert_eq!(
+        located.lock().unwrap().as_slice(),
+        [(session.clone(), Some(PathBuf::from("/project")), None)].as_slice()
+    );
+    assert!(
+        created.lock().unwrap().is_empty(),
+        "locating must not materialize the deferred init"
+    );
+    assert!(pending.is_pending(&session));
+}
+
+/// 已落盘的会话按会话选型路由到后端定位；后端给出相对路径时补成绝对路径。
+#[test]
+fn a_materialized_session_gets_an_absolute_path_from_its_backend() {
+    let transcript = Transcript::new();
+    let backend = TestBackend::new("jsonl");
+    transcript.register_store(Box::new(backend)).unwrap();
+    let session = SessionId::from("materialized-path");
+    transcript.pending_inits().defer(
+        &session,
+        PathBuf::from("/project"),
+        None,
+        init_input("/project"),
+    );
+    resolve(transcript.append_entry(&session, boundary_input(), None, None)).unwrap();
+
+    let path = resolve(transcript.get_transcript_path(&session))
+        .unwrap()
+        .expect("a materialized session has a transcript file");
+
+    assert!(path.is_absolute());
+    assert!(path.ends_with(Path::new("created").join("materialized-path.jsonl")));
+}
+
+/// 没有后端可路由的会话没有转录文件：不是错误，按 `None` 回答。
+#[test]
+fn a_session_without_a_routable_backend_has_no_transcript_path() {
+    let transcript = Transcript::new();
+
+    assert_eq!(
+        resolve(transcript.get_transcript_path(&SessionId::from("unknown"))).unwrap(),
+        None
+    );
 }

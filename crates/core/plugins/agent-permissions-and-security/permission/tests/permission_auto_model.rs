@@ -126,7 +126,7 @@ fn code(result: &Result<PermissionDecision, PermissionError>) -> &'static str {
 
 fn reasons(result: &Result<PermissionDecision, PermissionError>) -> String {
     match result {
-        Ok(PermissionDecision::Allow { reasons }) | Ok(PermissionDecision::Deny { reasons }) => {
+        Ok(PermissionDecision::Allow { reasons }) | Ok(PermissionDecision::Deny { reasons, .. }) => {
             reasons.join(" | ")
         }
         Ok(PermissionDecision::Ask(details)) => details.reasons.join(" | "),

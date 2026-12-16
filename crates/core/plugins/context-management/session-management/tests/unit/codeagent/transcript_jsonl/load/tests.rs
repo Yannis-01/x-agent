@@ -136,7 +136,7 @@ fn loaded_transcript_empty_is_a_fresh_instance_with_revision_zero() {
 #[tokio::test]
 async fn load_parses_records_with_sequential_revisions() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("session.jsonl");
+    let file = dir.path().join("session.v2.jsonl");
     fs::write(&file, [user_line(0), user_line(1), user_line(2)].concat()).unwrap();
     let cache = LoadCache::default();
 
@@ -158,7 +158,7 @@ async fn load_parses_records_with_sequential_revisions() {
 #[tokio::test]
 async fn load_drops_trailing_partial_line_and_skips_bad_lines() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("session.jsonl");
+    let file = dir.path().join("session.v2.jsonl");
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&user_line(0));
     bytes.extend_from_slice(b"{broken json\n");
@@ -182,7 +182,7 @@ async fn load_missing_file_returns_empty_not_error() {
     let dir = tempfile::tempdir().unwrap();
     let cache = LoadCache::default();
 
-    let loaded = cache.load(&dir.path().join("missing.jsonl")).await;
+    let loaded = cache.load(&dir.path().join("missing.v2.jsonl")).await;
 
     assert!(loaded.records.is_empty());
     assert_eq!(loaded.revision(), 0);
@@ -192,7 +192,7 @@ async fn load_missing_file_returns_empty_not_error() {
     // 父路径是普通文件时 stat 同样失败（NotFound），也是空结果。
     let blocker = dir.path().join("blocker");
     fs::write(&blocker, b"file").unwrap();
-    let loaded = cache.load(&blocker.join("child.jsonl")).await;
+    let loaded = cache.load(&blocker.join("child.v2.jsonl")).await;
     assert!(loaded.records.is_empty());
     assert_eq!(cache.len(), 0);
 }
@@ -204,11 +204,11 @@ fn missing_file_is_a_debug_event_while_other_stat_failures_warn() {
     let capture = Arc::new(EventCapture::default());
     tracing::subscriber::with_default(Arc::clone(&capture), || {
         log_stat_failure(
-            Path::new("missing.jsonl"),
+            Path::new("missing.v2.jsonl"),
             &io::Error::new(ErrorKind::NotFound, "not found"),
         );
         log_stat_failure(
-            Path::new("locked.jsonl"),
+            Path::new("locked.v2.jsonl"),
             &io::Error::new(ErrorKind::PermissionDenied, "denied"),
         );
     });
@@ -235,7 +235,7 @@ async fn load_empty_file_returns_zero_records() {
     let dir = tempfile::tempdir().unwrap();
     let cache = LoadCache::default();
 
-    let empty = dir.path().join("empty.jsonl");
+    let empty = dir.path().join("empty.v2.jsonl");
     fs::write(&empty, b"").unwrap();
     let loaded = cache.load(&empty).await;
     assert!(loaded.records.is_empty());
@@ -244,7 +244,7 @@ async fn load_empty_file_returns_zero_records() {
     assert_eq!(cache.len(), 0);
 
     // 只有空行 / 坏行 / 半行的文件同样是 0 条，也不缓存。
-    let junk = dir.path().join("junk.jsonl");
+    let junk = dir.path().join("junk.v2.jsonl");
     fs::write(&junk, b"\n{broken\n   \n{\"type\":\"nope\"}\n{\"half").unwrap();
     let loaded = cache.load(&junk).await;
     assert!(loaded.records.is_empty());
@@ -268,7 +268,7 @@ async fn load_on_a_directory_returns_empty_and_is_not_cached() {
 #[tokio::test]
 async fn load_skips_blank_unknown_and_non_object_lines_and_strips_crlf() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("session.jsonl");
+    let file = dir.path().join("session.v2.jsonl");
     let mut crlf = user_line(1);
     crlf.pop();
     crlf.extend_from_slice(b"\r\n");
@@ -292,7 +292,7 @@ async fn load_skips_blank_unknown_and_non_object_lines_and_strips_crlf() {
 #[tokio::test]
 async fn cache_hit_returns_same_instance_within_ttl() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("session.jsonl");
+    let file = dir.path().join("session.v2.jsonl");
     fs::write(&file, user_line(0)).unwrap();
     let cache = LoadCache::default();
 
@@ -308,7 +308,7 @@ fn cache_hit_requires_same_mtime_and_size_within_ttl() {
     // 端到端测试里追加一行会同时改变 mtime，无法单独证明 size 参与判定；
     // 这里直接写入缓存条目，逐项验证命中条件。
     let cache = LoadCache::default();
-    let path = PathBuf::from("session.jsonl");
+    let path = PathBuf::from("session.v2.jsonl");
     let now = Instant::now();
     let t0 = SystemTime::UNIX_EPOCH + Duration::from_millis(1_700_000_000_000);
     let t1 = t0 + Duration::from_secs(1);
@@ -365,7 +365,7 @@ fn cache_hit_requires_same_mtime_and_size_within_ttl() {
     assert!(
         cache
             .lookup(
-                Path::new("other.jsonl"),
+                Path::new("other.v2.jsonl"),
                 Stat {
                     mtime: Some(t0),
                     size: 10
@@ -428,7 +428,7 @@ fn cache_hit_requires_same_mtime_and_size_within_ttl() {
 #[tokio::test]
 async fn cache_reloads_when_file_size_changes() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("session.jsonl");
+    let file = dir.path().join("session.v2.jsonl");
     fs::write(&file, user_line(0)).unwrap();
     let cache = LoadCache::default();
     let first = cache.load(&file).await;
@@ -449,7 +449,7 @@ async fn cache_reloads_when_file_size_changes() {
 #[tokio::test]
 async fn invalidate_forces_reload() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("session.jsonl");
+    let file = dir.path().join("session.v2.jsonl");
     fs::write(&file, [user_line(0), user_line(1)].concat()).unwrap();
     let cache = LoadCache::default();
     let first = cache.load(&file).await;
@@ -463,14 +463,14 @@ async fn invalidate_forces_reload() {
     assert_eq!(cache.len(), 1);
 
     // 对未缓存的路径 invalidate 是空操作。
-    cache.invalidate(&dir.path().join("other.jsonl"));
+    cache.invalidate(&dir.path().join("other.v2.jsonl"));
     assert_eq!(cache.len(), 1);
 }
 
 #[tokio::test]
 async fn concurrent_loads_share_one_result() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("session.jsonl");
+    let file = dir.path().join("session.v2.jsonl");
     fs::write(&file, [user_line(0), user_line(1)].concat()).unwrap();
     let cache = Arc::new(LoadCache::default());
 
@@ -502,7 +502,7 @@ async fn concurrent_loads_share_one_result() {
 async fn cancelling_an_inflight_load_clears_its_registration() {
     const LINES: usize = 50_000;
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("session.jsonl");
+    let file = dir.path().join("session.v2.jsonl");
     let mut bytes = Vec::new();
     for n in 0..LINES {
         bytes.extend_from_slice(&user_line(n));
@@ -547,7 +547,7 @@ async fn cache_capacity_overflow_clears_all() {
     let cache = LoadCache::default();
     // 51 个不同的非空文件：前 50 个正好填满容量，第 51 个触发全清。
     let files: Vec<PathBuf> = (0..=CACHE_CAPACITY)
-        .map(|n| dir.path().join(format!("s{n:02}.jsonl")))
+        .map(|n| dir.path().join(format!("s{n:02}.v2.jsonl")))
         .collect();
     let mut firsts = Vec::new();
     for (n, file) in files.iter().enumerate() {
@@ -569,7 +569,7 @@ async fn cache_capacity_overflow_clears_all() {
 #[tokio::test]
 async fn load_uncached_only_caches_when_the_file_is_unchanged() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("session.jsonl");
+    let file = dir.path().join("session.v2.jsonl");
     fs::write(&file, user_line(0)).unwrap();
     let cache = LoadCache::default();
     let before = stat(&file).await.unwrap();
@@ -591,7 +591,7 @@ async fn load_uncached_only_caches_when_the_file_is_unchanged() {
 
 #[test]
 fn parse_complete_lines_consumes_only_newline_terminated_lines() {
-    let path = Path::new("session.jsonl");
+    let path = Path::new("session.v2.jsonl");
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&user_line(0));
     bytes.extend_from_slice(b"{broken\n");
@@ -626,7 +626,7 @@ fn parse_complete_lines_consumes_only_newline_terminated_lines() {
 #[test]
 fn whole_read_and_streaming_read_agree_on_edge_cases() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("session.jsonl");
+    let file = dir.path().join("session.v2.jsonl");
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&user_line(0));
     bytes.extend_from_slice(b"\n"); // 空行
@@ -646,7 +646,7 @@ fn whole_read_and_streaming_read_agree_on_edge_cases() {
 #[test]
 fn read_errors_yield_no_records() {
     let dir = tempfile::tempdir().unwrap();
-    let missing = dir.path().join("missing.jsonl");
+    let missing = dir.path().join("missing.v2.jsonl");
     assert!(read_whole(&missing).is_empty());
     assert!(read_streaming(&missing).is_empty());
     // 目录可 stat 不可读：两条路径都返回空。
@@ -659,7 +659,7 @@ fn read_errors_yield_no_records() {
 #[tokio::test]
 async fn streaming_path_matches_full_read_path() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("big.jsonl");
+    let file = dir.path().join("big.v2.jsonl");
     let (bytes, good) = big_jsonl(6000);
     assert!(bytes.len() as u64 > STREAMING_THRESHOLD_BYTES);
     fs::write(&file, &bytes).unwrap();
@@ -730,7 +730,7 @@ fn load_distinguishes_read_failure_from_an_absent_file() {
     );
     assert!(failed.records.is_empty());
 
-    let missing = dir.path().join("missing.jsonl");
+    let missing = dir.path().join("missing.v2.jsonl");
     let absent = load_from_disk(&missing);
     assert!(!absent.read_failed, "an absent file is a valid empty start");
     assert!(absent.records.is_empty());
@@ -739,11 +739,10 @@ fn load_distinguishes_read_failure_from_an_absent_file() {
 #[test]
 fn branch_pointer_does_not_occupy_a_revision_and_is_exposed() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("s.jsonl");
+    let path = dir.path().join("s.v2.jsonl");
     let mut bytes = Vec::new();
-    bytes.extend_from_slice(b"{\"type\":\"format\",\"version\":2}\n");
     bytes.extend_from_slice(
-        b"{\"type\":\"branch\",\"parentSessionId\":\"parent\",\"parentRevision\":9}\n",
+        b"{\"type\":\"branch\",\"format\":2,\"parentSessionId\":\"parent\",\"parentRevision\":9}\n",
     );
     bytes.extend_from_slice(&user_line(0));
     fs::write(&path, &bytes).unwrap();
@@ -759,8 +758,8 @@ fn branch_pointer_does_not_occupy_a_revision_and_is_exposed() {
     );
     assert_eq!(
         revisions(&loaded.records),
-        [0, 0, 0],
-        "版本头与分支指针都不占号，首条内容条目从 0 开始"
+        [0, 0],
+        "分支指针不占号，首条内容条目从 0 开始"
     );
     assert_eq!(
         loaded.revision(),
@@ -772,12 +771,14 @@ fn branch_pointer_does_not_occupy_a_revision_and_is_exposed() {
 #[test]
 fn self_contained_transcript_has_no_branch_head() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("s.jsonl");
-    let mut bytes = b"{\"type\":\"format\",\"version\":2}\n".to_vec();
-    bytes.extend_from_slice(&user_line(0));
+    let path = dir.path().join("s.v2.jsonl");
+    let bytes =
+        b"{\"type\":\"user\",\"format\":2,\"uuid\":\"u-0\",\"message\":{\"content\":\"msg 0\"}}\n"
+            .to_vec();
     fs::write(&path, &bytes).unwrap();
 
     let loaded = load_from_disk(&path);
+    assert_eq!(loaded.format, Some(2));
     assert!(loaded.branch().is_none());
     assert_eq!(loaded.revision(), 1);
 }

@@ -15,7 +15,7 @@
 > **已交付**：契约 crate 落在本仓 `crates/core/contracts/agent-coordination-contracts`（`subagent/{type,api}.rs`），
 > 插件 crate 在 `crates/core/plugins/execution-and-scheduling/agent-coordination`。本轮（收口轮）把任务注册表（`task-jobs`）接成真实端口：
 > 后台子代理与继承型 fork **不再降级**，终态由在途 activation 表等待并结算；7 条 REST（5 团队 + 2 恢复）
-> 在插件内注册；模型支持**四类**取值（角色别名在协同层派发前解析）。团队侧 SSE 事件**本轮不发布**（已回退）。
+> 在插件内注册；模型支持**四类**取值（角色别名在协同层派发前解析）。团队侧 SSE 事件**声明 13 类、发射 5 类**（成员状态/档位/终止、收件箱消息、团队删除），其余 8 类待事实来源，见 [团队 SSE 事件与映射](../team/13-events-and-sse.md)。
 > 另外，三种执行形态在**建出子会话之后、`run_agent` 之前**把派发元数据落到父会话的
 > `subagents/agent-<id>.meta.json`（`SubagentMetadataStore`；父会话的数据目录由会话服务的
 > `get_session_data_dir` 回答，`cd` 迁移转录后跟着搬，见 §3.1.6.12）。子代理收场时由结果层读回同一份

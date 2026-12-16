@@ -264,6 +264,7 @@ LIFECYCLE_EXCLUDED_TARGET_KINDS = NON_PRODUCTION_TARGET_KINDS | {"example"}
 LIFECYCLE_EXCLUDED_SOURCE_DIRECTORIES = NON_PRODUCTION_SOURCE_DIRECTORIES | {"examples"}
 TOOL_RUNTIME = Path("crates/core/plugins/tools-and-extensions/tool-runtime")
 WORKSPACE_MANAGEMENT = Path("crates/core/plugins/infrastructure/workspace-management")
+SDK_INTEGRATION = Path("crates/core/plugins/interfaces-and-services/sdk-integration")
 MODEL_SELECTION_STORAGE = Path("crates/core/model-management/model-selection-storage")
 
 
@@ -381,11 +382,20 @@ def dependency_problems(root, location, name, dependency, base):
         # depend on it to call the Workspace service.
         workspace_management_dependency = (name == "codeagent-plugin-workspace-management"
                                            and destination == WORKSPACE_MANAGEMENT)
+        # ecosystem-compatibility consumes the platform-owned SSE event-bus service.
+        # The port currently lives in the sdk-integration plugin crate; until it moves
+        # to a shared contract crate, this edge is the one allowed consumer.
+        sdk_integration_dependency = (
+            location == Path("crates/core/plugins/tools-and-extensions/ecosystem-compatibility")
+            and name == "codeagent-plugin-sdk-integration"
+            and destination == SDK_INTEGRATION
+        )
         allowed_plugin_dependency = (
             allowed_plugin_dependency
             or tool_suite_dependency
             or task_notification_dependency
             or workspace_management_dependency
+            or sdk_integration_dependency
         )
         if not (target_layer == "plugin" and allowed_plugin_dependency):
             problems.append(f"{location}: production dependency {name} must use shared contracts instead of {destination}")

@@ -299,10 +299,10 @@ impl TurnResults {
 impl LoopExtension for TurnResults {
     fn finalize<'a>(&'a self, ctx: &'a mut LoopContext) -> HookFuture<'a, ()> {
         Box::pin(async move {
-            self.0
-                .lock()
-                .unwrap()
-                .push(ctx.tool_results().expect("the turn is settled when finalize runs"));
+            self.0.lock().unwrap().push(
+                ctx.tool_results()
+                    .expect("the turn is settled when finalize runs"),
+            );
             Ok(())
         })
     }
@@ -1785,10 +1785,9 @@ async fn prepare_passes_origin_to_call_context() {
         .iter()
         .find(|message| {
             matches!(message, Message::Assistant(_))
-                && message
-                    .blocks()
-                    .iter()
-                    .any(|block| matches!(block, MessageBlock::ToolUse { id, .. } if id.as_str() == "a"))
+                && message.blocks().iter().any(
+                    |block| matches!(block, MessageBlock::ToolUse { id, .. } if id.as_str() == "a"),
+                )
         })
         .expect("the assistant message carrying the call");
     assert_eq!(

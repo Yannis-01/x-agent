@@ -1,5 +1,9 @@
 //! Bounded interaction cache and record state transitions.
+//!
+//! The cache holds two kinds of entries under one capacity: the Agent Runtime
+//! request records and the model service outbound attempts.
 
+use super::attempt::{self, Attempt};
 use super::view::{SummaryView, detail_view, summary_view};
 use serde_json::Value;
 use std::{
@@ -166,22 +170,57 @@ pub(crate) struct NetworkStore {
     next_id: AtomicU64,
     pub(crate) capacity: usize,
     records: Mutex<VecDeque<Record>>,
+    attempts: Mutex<VecDeque<Attempt>>,
 }
 
 impl NetworkStore {
     /// Create a cache with the given entry capacity (at least one).
     pub(crate) fn with_capacity(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
         Self {
             next_id: AtomicU64::new(0),
-            capacity: capacity.max(1),
-            records: Mutex::new(VecDeque::with_capacity(capacity.max(1))),
+            capacity,
+            records: Mutex::new(VecDeque::with_capacity(capacity)),
+            attempts: Mutex::new(VecDeque::with_capacity(capacity)),
         }
+    }
+
+    /// Allocate the next entry id, shared by both kinds of entries.
+    pub(super) fn next_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     pub(crate) fn records(&self) -> MutexGuard<'_, VecDeque<Record>> {
         self.records
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(super) fn attempts(&self) -> MutexGuard<'_, VecDeque<Attempt>> {
+        self.attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Drop the oldest entries, of either kind, until the shared capacity holds.
+    pub(super) fn evict(&self) {
+        let mut records = self.records();
+        let mut attempts = self.attempts();
+        while records.len() + attempts.len() > self.capacity {
+            let oldest_is_record = match (records.back(), attempts.back()) {
+                (Some(record), Some(attempt)) => {
+                    record.started_at_ms <= attempt.started_at_ms.unwrap_or(0)
+                }
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            if oldest_is_record {
+                records.pop_back();
+            } else {
+                attempts.pop_back();
+            }
+        }
     }
 
     /// Create a record when the runtime publishes the request projection.
@@ -193,12 +232,11 @@ impl NetworkStore {
     }
 
     fn push_record(&self, seed: RequestSeed) {
-        let record = Record::new(self.next_id.fetch_add(1, Ordering::Relaxed) + 1, seed);
+        let record = Record::new(self.next_id(), seed);
         let mut records = self.records();
         records.push_front(record);
-        while records.len() > self.capacity {
-            records.pop_back();
-        }
+        drop(records);
+        self.evict();
     }
 
     /// Attach reply identity when the model starts answering.
@@ -353,22 +391,39 @@ impl NetworkStore {
     /// Drop every cached interaction.
     pub(crate) fn clear(&self) {
         self.records().clear();
+        self.attempts().clear();
     }
 
     pub(crate) fn summaries(&self, query: &str, limit: usize) -> (usize, Vec<SummaryView>) {
         let records = self.records();
-        let total = records.len();
-        let limit = limit.clamp(1, 500);
-        let views = records
+        let attempts = self.attempts();
+        let total = records.len() + attempts.len();
+        let mut views: Vec<SummaryView> = records
             .iter()
             .filter(|record| super::view::matches_query(record, query))
-            .take(limit)
             .map(summary_view)
+            .chain(
+                attempts
+                    .iter()
+                    .filter(|attempt| attempt::matches_query(attempt, query))
+                    .map(attempt::summary_view),
+            )
             .collect();
+        views.sort_by(|left, right| {
+            right
+                .started_at
+                .unwrap_or(0)
+                .cmp(&left.started_at.unwrap_or(0))
+                .then_with(|| right.id.cmp(&left.id))
+        });
+        views.truncate(limit.clamp(1, 500));
         (total, views)
     }
 
     pub(crate) fn detail(&self, id: u64) -> Option<Value> {
+        if let Some(attempt) = self.attempts().iter().find(|attempt| attempt.id == id) {
+            return Some(attempt::detail_view(attempt));
+        }
         let records = self.records();
         let record = records.iter().find(|record| record.id == id)?;
         Some(detail_view(record))

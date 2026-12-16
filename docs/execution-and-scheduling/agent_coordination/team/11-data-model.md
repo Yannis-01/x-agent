@@ -182,5 +182,5 @@
 { "success": true, "recipientName": "explorer-1" }
 ```
 
-> **无 REST 契约**的团队操作：`create_team`、`disband_team`（只经 `TeamCreate` / `TeamDelete` 工具）、`get_member_detail`（仅内部/TUI 查询；若要对外暴露需先补 `core-wire`）。`send_message` 同时有 REST 与 `SendMessage` 工具两个入口，二者写同一份消息箱。上述 5 个路由与 13 类事件当前 ⛔ 均无实现：无路由挂载、无发射方、无 `EventMapping`，SSE 白名单只登记了 4 个 `team.*` 事件。
+> **无 REST 契约**的团队操作：`create_team`、`disband_team`（只经 `TeamCreate` / `TeamDelete` 工具）、`get_member_detail`（仅内部/TUI 查询；若要对外暴露需先补 `core-wire`）。`send_message` 同时有 REST 与 `SendMessage` 工具两个入口，二者写同一份消息箱。7 条 REST 已在插件内注册（5 团队 + 2 恢复）。13 类 `team.*` 事件已声明，其中 5 类已发射并登记进事件目录；其余 8 类缺事实来源，见 [SSE 事件与映射](13-events-and-sse.md)。
 

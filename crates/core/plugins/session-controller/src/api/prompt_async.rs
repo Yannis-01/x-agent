@@ -19,8 +19,9 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use context_management_contracts::context::service::ContextService;
-use context_management_contracts::context::{ContextApi, ContextContext, ViewError};
+use context_management_contracts::context::system_prompt_request::{
+    SYSTEM_PROMPT_REQUEST_KEY, SystemPromptRequest,
+};
 use context_management_contracts::session::service::SessionService;
 use core_contracts::SessionId;
 use core_runtime_services::http_server::RequestPrincipal;
@@ -269,6 +270,47 @@ async fn ensure_session_ready(generation: &Generation, request: &RunAgentRequest
     Ok(())
 }
 
+/// 工作区只取宿主已经绑定的会话作用域，不能由请求中的 directory 或 workspace 指定。
+fn check_workspace(generation: &Generation, session: &str) -> ApiResult<()> {
+    use cordis_plugin_sdk::ServiceLookupError;
+    use core_runtime_services::{
+        event_scopes::EventScopesService, recovery::WorkspaceReviewService,
+    };
+
+    let review = match generation.root.get::<WorkspaceReviewService>() {
+        Ok(review) => review,
+        Err(ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. }) => {
+            return Ok(());
+        }
+        Err(_) => return Err(Box::new(runtime_unavailable())),
+    };
+    let binding = generation
+        .root
+        .get::<EventScopesService>()
+        .map_err(|_| Box::new(runtime_unavailable()))?
+        .call(|scopes, _| scopes.0.session(session))
+        .map_err(|_| Box::new(runtime_unavailable()))?;
+    let Some(workspace) = binding
+        .as_ref()
+        .and_then(|b| b.origin().workspace.as_deref())
+    else {
+        // 首次加载会话时可能还没有绑定。执行器完成会话准备后再核验。
+        return Ok(());
+    };
+    if review
+        .call(|review, _| review.0.quarantined(workspace))
+        .map_err(|_| Box::new(runtime_unavailable()))?
+        .map_err(|_| Box::new(runtime_unavailable()))?
+    {
+        return Err(Box::new(problem(
+            "workspace_quarantined",
+            "Unconfirmed tool effects. Inspect codeagent workspace quarantine status --workspace <path> and verify outstanding writes before clearing quarantine.",
+            false,
+        ).with_status(StatusCode::CONFLICT.as_u16())));
+    }
+    Ok(())
+}
+
 /// 校验输入与实例配置，把 v2 parts 交给 Runtime 受理；会话由 Runtime 获取，不存在时创建。
 async fn submit_prompt(
     generation: &Generation,
@@ -297,14 +339,16 @@ async fn submit_prompt(
         };
         Box::new(problem("validation", detail, false))
     })?;
-    // 同一会话复用实例时配置必须一致，因此这里只映射请求里能稳定表达的项；
-    // 系统提示词不经实例配置表达，而是写进会话上下文，见下面的 `apply_system_prompt`。
+    // 同一会话复用实例时配置必须一致，因此这里只映射请求里能稳定表达的项；系统提示词参数
+    // 作为扩展字段随输入进入 Runtime，由 context 插件在该 Run 的 `agent.loop_start` 上写进
+    // 会话上下文。
     let mut options = AgentOptions::new(AgentId::new(session_id.to_owned()), "main");
     options.agent_type = agent_type(agent);
     options.presenter.model = model.map(|model| ModelRef::new(model.provider_id, model.model_id));
     options.presenter.tool_policy = tool_policy(tools, allowed_tools);
     // 有 `agent` 时实例配置由定义补全：系统提示、工具约束与模型都从这里带进 Runtime。
     apply_definition(generation, session_id, &mut options)?;
+    write_system_prompt_request(&mut options, system, append_system_prompt);
     let mut request = RunAgentRequest::new(SessionId::from(session_id.to_owned()), prompt, options);
     request.steer = prompt_request.queued.map(|queued| !queued);
     // 钩子使用会话绑定后的模型。拒绝启动时保留原有权限模式和系统提示词。
@@ -318,15 +362,22 @@ async fn submit_prompt(
         Err(ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. }) => {}
         Err(_) => return Err(Box::new(runtime_unavailable())),
     }
+    check_workspace(generation, session_id)?;
     ensure_session_ready(generation, &request).await?;
     apply_permission_mode(generation, session_id, permission_mode).await?;
-    apply_system_prompt(generation, session_id, system, append_system_prompt).await?;
-    let receipt = generation
-        .runtime
-        .api
-        .run_agent(request)
-        .await
-        .map_err(agent_error)?;
+    let receipt = match generation.runtime.api.run_agent(request).await {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            // 预检后并发写入可能触发隔离。仅在运行时拒绝接纳时复核，不重试输入。
+            if matches!(
+                error,
+                agent_runtime_contracts::execution_and_scheduling::AgentError::SessionUnavailable
+            ) {
+                check_workspace(generation, session_id)?;
+            }
+            return Err(agent_error(error));
+        }
+    };
     Ok(accepted_prompt_response(
         session_id,
         request_query.workspace.as_deref(),
@@ -393,96 +444,27 @@ fn permission_mode_text(mode: PermissionModeInput) -> String {
         .expect("a serialised permission mode is a string")
 }
 
-/// 把输入里的系统提示词参数写进会话上下文；两个参数都没传时完全不碰上下文。
+/// 把系统提示词参数写进实例配置的扩展字段；两个参数都没传时不写。
 ///
-/// 两项逐项独立：只传其一时另一项保持原值。写入发生在 Runtime 受理之前，因此本次输入的第一个
-/// Turn 就按新提示词组装；替换链只覆盖系统提示，不改写已写入会话的历史。
-async fn apply_system_prompt(
-    generation: &Generation,
-    session_id: &str,
+/// context 插件在 `agent.loop_start` 上按约定键读回，调用 `set_system_prompt` /
+/// `append_system_prompt` 写进会话上下文，见 `SystemPromptRequest`。
+fn write_system_prompt_request(
+    options: &mut AgentOptions,
     system: Option<String>,
     append_system_prompt: Option<String>,
-) -> ApiResult<()> {
-    if system.is_none() && append_system_prompt.is_none() {
-        return Ok(());
+) {
+    let request = SystemPromptRequest {
+        system,
+        append: append_system_prompt,
+    };
+    if request.is_empty() {
+        return;
     }
-    // 上下文插件可能晚于本插件挂载：每次请求从根上下文解析，拿到的是当下存活的那一份。
-    let service = generation.root.get::<ContextService>().map_err(|_| {
-        Box::new(problem(
-            "unavailable",
-            "the session context service is unavailable",
-            true,
-        ))
-    })?;
-    let requested = SessionId::from(session_id.to_owned());
-    // 句柄借自服务内部，只能在调用作用域内使用：整个写入过程都在同一次服务调用里完成。
-    service
-        .call_async(move |service, _| async move {
-            let handle = session_context(service.api.as_ref(), &requested).await?;
-            if let Some(system) = system {
-                handle
-                    .set_system_prompt(&requested, Some(system))
-                    .await
-                    .map_err(context_error)?;
-            }
-            if let Some(append_system_prompt) = append_system_prompt {
-                handle
-                    .append_system_prompt(&requested, Some(append_system_prompt))
-                    .await
-                    .map_err(context_error)?;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|_| {
-            Box::new(problem(
-                "unavailable",
-                "the session context service is unavailable",
-                true,
-            ))
-        })?
-}
-
-/// 取得会话的上下文访问句柄：未创建时创建它，与 Runtime 首轮创建等价，并发创建时改用已有的。
-async fn session_context(
-    api: &dyn ContextApi,
-    session_id: &SessionId,
-) -> ApiResult<ContextContext> {
-    if let Some(context) = api
-        .get_session_context(session_id)
-        .await
-        .map_err(context_error)?
-    {
-        return Ok(context);
-    }
-    match api.create_session_context(session_id).await {
-        Err(ViewError::SessionAlreadyExists) => api
-            .get_session_context(session_id)
-            .await
-            .map_err(context_error)?
-            .ok_or_else(|| context_error(ViewError::SessionNotFound)),
-        result => result.map_err(context_error),
-    }
-}
-
-/// 会话上下文的错误映射：会话不存在 404，其余视为宿主能力不可用或内部失败。
-fn context_error(error: ViewError) -> Box<ErrorResponse> {
-    match error {
-        ViewError::SessionNotFound => Box::new(problem("not_found", "session not found", false)),
-        ViewError::SessionAlreadyExists => Box::new(problem(
-            "conflict",
-            "the session context already exists",
-            false,
-        )),
-        ViewError::InvalidRevision => {
-            Box::new(problem("validation", "invalid session revision", false))
-        }
-        // 上游正文可能带本机路径与文件片段，不向调用方转述。
-        ViewError::Internal(_) => Box::new(problem(
-            "unavailable",
-            "the session context is unavailable",
-            true,
-        )),
+    // 参数来自已通过大小上限的请求体，序列化不会失败；失败时按未声明处理。
+    if let Ok(value) = serde_json::to_value(&request) {
+        options
+            .extras
+            .insert(SYSTEM_PROMPT_REQUEST_KEY.to_owned(), value);
     }
 }
 

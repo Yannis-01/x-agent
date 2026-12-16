@@ -28,6 +28,13 @@ use core_runtime_services::recovery::{TurnBoundary, TurnPoint, with_turn_boundar
 use model_access_contracts::inference::{ContentBlock, ModelUsage};
 use serde_json::Value;
 
+/// 助手消息扩展元数据里的提供方标识：转录落盘时搬进消息体的 `providerId`。
+pub const MODEL_PROVIDER_ID_META_KEY: &str = "providerId";
+/// 助手消息扩展元数据里的模型标识：转录落盘时搬进消息体的 `modelId`。
+pub const MODEL_ID_META_KEY: &str = "modelId";
+/// 真实用户提示的元数据键：随转录条目顶层落盘，外部据此决定展示方式。
+pub const USER_PROMPT_META_KEY: &str = "isUserPrompt";
+
 impl LoopEngine {
     /// 在轮次循环开始前把本次运行的用户输入写入会话，并记下这条消息的标识。
     ///
@@ -302,12 +309,17 @@ pub(super) fn with_usage(mut message: Message, usage: ModelUsage) -> Message {
 /// 把模型回复里一个已完成的内容块写入会话，消息带上这次回复的标识 `message_id`；
 /// `usage` 只在本次回复的最后一个内容块上给出。
 /// 该内容块不需要写入时，什么也不做。
+#[allow(
+    clippy::too_many_arguments,
+    reason = "会话、回复标识、内容块、用量与模型标识一一对应，合成参数结构反而要跨模块传递"
+)]
 pub(super) async fn append_completed_block(
     sessions: &ServiceRef<SessionService>,
     session_id: &SessionId,
     message_id: &str,
     block: &ContentBlock,
     usage: Option<ModelUsage>,
+    (provider_id, model_id): (&str, &str),
 ) -> Result<(), String> {
     let Some(message) = block_message(block, message_id) else {
         return Ok(());
@@ -316,9 +328,30 @@ pub(super) async fn append_completed_block(
         Some(usage) => with_usage(message, usage),
         None => message,
     };
+    let message = with_model_identity(message, provider_id, model_id);
     append_message(sessions, session_id, message)
         .await
         .map(|_| ())
+}
+
+/// 给助手消息挂上产出它的提供方与模型标识：转录落盘时搬进消息体的 `providerId` / `modelId`。
+///
+/// 空标识不写：没有选定模型（或没有解析结果）时不伪造模型名。
+fn with_model_identity(mut message: Message, provider_id: &str, model_id: &str) -> Message {
+    if let Some(body) = message.conversation_mut() {
+        if !provider_id.is_empty() {
+            body.head.meta.insert(
+                MODEL_PROVIDER_ID_META_KEY.to_owned(),
+                Value::from(provider_id),
+            );
+        }
+        if !model_id.is_empty() {
+            body.head
+                .meta
+                .insert(MODEL_ID_META_KEY.to_owned(), Value::from(model_id));
+        }
+    }
+    message
 }
 
 /// 把本轮的工具结果按调用顺序逐条写入会话，一个结果一条消息。
@@ -408,7 +441,7 @@ pub(super) fn conversation_message(
 pub(super) fn user_message(text: &str, origin: &InputOrigin) -> Message {
     let message = plain_user_message(text);
     match origin {
-        InputOrigin::User => message,
+        InputOrigin::User => prompt_message(message),
         InputOrigin::System { plugin, kind } => system_origin_message(message, plugin, kind),
     }
 }
@@ -420,6 +453,18 @@ pub(super) fn user_message(text: &str, origin: &InputOrigin) -> Message {
 pub(super) fn input_message(text: &str, origin: &InputOrigin, submission_id: &str) -> Message {
     let mut message = user_message(text, origin);
     message.head_mut().id = MessageId(submission_id.to_owned());
+    message
+}
+
+/// 用户提交的输入：在消息头里标成真实用户提示，随转录落盘。
+///
+/// 是否展示、是否作为用户提示处理由外部读取方决定；运行时只记录来源事实，不从内容推断。
+fn prompt_message(mut message: Message) -> Message {
+    if let Some(body) = message.conversation_mut() {
+        body.head
+            .meta
+            .insert(USER_PROMPT_META_KEY.to_owned(), Value::Bool(true));
+    }
     message
 }
 

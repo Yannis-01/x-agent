@@ -215,6 +215,7 @@ impl MailboxLayer {
         }
         if malformed > 0 {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 sender,
                 malformed,
                 "a mailbox shard holds records that are not mailbox entries"
@@ -255,6 +256,7 @@ impl MailboxLayer {
         }
         if malformed > 0 {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 sender,
                 malformed,
                 "a mailbox shard holds records that are not mailbox entries; the sequence skips them"
@@ -285,6 +287,7 @@ impl MailboxLayer {
             }),
             Err(error) => {
                 tracing::warn!(
+                    target: crate::LOG_TARGET,
                     session_id = %session_id,
                     kind = meta_kind(&error),
                     "the mailbox cursor could not be read"
@@ -383,6 +386,7 @@ impl Mailbox for MailboxLayer {
                 // 调用方（下一次 `append` 会在 `shard_path` 的断言上炸）。
                 if !is_single_segment(sender) {
                     tracing::warn!(
+                        target: crate::LOG_TARGET,
                         team_name,
                         recipient,
                         "a mailbox shard whose sender name is not one path segment was skipped"
@@ -397,6 +401,7 @@ impl Mailbox for MailboxLayer {
                     None => {
                         unreadable += 1;
                         tracing::warn!(
+                            target: crate::LOG_TARGET,
                             team_name,
                             recipient,
                             sender,
@@ -462,6 +467,7 @@ impl Mailbox for MailboxLayer {
                 Err(error) => {
                     // 只记错误类别：上游原文可能带路径，既不进 `detail` 也不进日志（裁决 58）。
                     tracing::warn!(
+                        target: crate::LOG_TARGET,
                         session_id = %recipient_session,
                         kind = meta_kind(&error),
                         "the mailbox cursor could not be written"

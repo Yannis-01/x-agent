@@ -11,7 +11,9 @@
 //! - 读取优先命中内存投影（一次成功的 reconcile 之前不做转录读取）；投影落后时只从
 //!   checkpoint 之后补 replay；投影不存在、版本不兼容或不可信时从事件起点完整重建。
 //! - 恢复只做投影，不把旧行重新当成业务写入，也不追加重复事件；恢复结束以内部
-//!   `session-meta/resume` 通知领域插件。
+//!   `session-management/session-meta/resume` 通知领域插件。
+//! - 分叉出来的会话在 `session-management/session/created` 时继承来源会话的元数据：只补缺失的键，每个键走普通写入
+//!   管线（`session_meta::fork`）。
 //! - SQLite 写失败不会回滚已提交的事实事件：内存投影继续有效，并标记 stale 让下一次恢复
 //!   从事件日志重建。
 //!
@@ -20,6 +22,7 @@
 //! [`SessionMeta::remove_detached`]：事实与 projection-cache 的纪律不变，只是不经门闩，也不在
 //! 内存里保留该会话的投影。
 
+mod fork;
 mod read;
 mod write;
 
@@ -45,6 +48,7 @@ use core_contracts::SessionId;
 use super::events::MetaEventPort;
 use super::projection::{METADATA_ENTRY_TYPES, project_record};
 use super::store::{MetaRow, MetaStore};
+use crate::codeagent::session::fork_origin::ForkOrigin;
 use crate::codeagent::session_gate::{ActiveSessions, Permit};
 
 /// 日志 target。
@@ -165,15 +169,22 @@ impl SessionMeta {
     }
 
     /// 会话创建后调用：投影缓存可以为空（初值必须以 `MetadataChanged` 事实提交），随后交给
-    /// `session-meta/create` 的订阅方写初值。
+    /// `session-management/session-meta/create` 的订阅方写初值。
     ///
-    /// 只由**新建**会话的 `session/created` 触发；恢复走 `on_state_restored`，不会再跑初值
+    /// 只由**新建**会话的 `session-management/session/created` 触发；恢复走 `on_state_restored`，不会再跑初值
     /// hook（否则每次恢复都会覆盖已持久化的元数据）。
+    ///
+    /// `created` 带分叉标记时（见 [`ForkOrigin::from_create_params`]），先让新会话继承来源会话
+    /// 缺失的元数据，再发布 `session-management/session-meta/create`：初值 hook 读到的是带上继承值的会话，请求里
+    /// 显式给出的 `title` / `model` 仍然覆盖继承值。继承失败不阻塞创建。
     pub async fn on_session_created(
         &self,
         session_id: &SessionId,
         params: BTreeMap<String, serde_json::Value>,
     ) {
+        if let Some(origin) = ForkOrigin::from_create_params(&params) {
+            self.inherit_fork(session_id, &origin, &params).await;
+        }
         // 事件是异步投递的：会话可能在 hook 执行前就关闭，此时不再插入空投影（关闭会话不驻留）。
         if self.inner.gate.is_active(session_id)
             && let Ok(mut cache) = self.inner.cache.write()
@@ -182,10 +193,7 @@ impl SessionMeta {
         }
         self.inner
             .events
-            .create(MetaCreatePayload {
-                session_id: session_id.clone(),
-                params,
-            })
+            .create(session_id, MetaCreatePayload { params })
             .await;
     }
 
@@ -495,15 +503,17 @@ impl SessionMeta {
     ) {
         self.inner
             .events
-            .resume(MetaResumePayload {
-                session_id: session_id.clone(),
-                applied,
-                failed,
-                rebuilt,
-                transcript_revision: checkpoint.transcript_revision,
-                metadata_projection_revision: checkpoint.metadata_projection_revision,
-                projection_version: META_PROJECTION_VERSION,
-            })
+            .resume(
+                session_id,
+                MetaResumePayload {
+                    applied,
+                    failed,
+                    rebuilt,
+                    transcript_revision: checkpoint.transcript_revision,
+                    metadata_projection_revision: checkpoint.metadata_projection_revision,
+                    projection_version: META_PROJECTION_VERSION,
+                },
+            )
             .await;
     }
 

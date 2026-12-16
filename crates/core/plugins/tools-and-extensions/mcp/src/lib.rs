@@ -18,6 +18,7 @@ mod connection;
 mod decision;
 mod descriptor;
 mod elicitation;
+mod env_access;
 mod events;
 mod http;
 mod plugin;
@@ -48,6 +49,8 @@ pub struct McpConfig {
     /// 它只用于向接口报告配置文件的位置；读写由配置插件完成。
     global_store: Option<PathBuf>,
     receipts: Option<Arc<dyn receipts::ReceiptJournal>>,
+    /// Server names the host has locked for this process.
+    pub locked_servers: std::collections::BTreeSet<String>,
 }
 
 impl McpConfig {
@@ -60,6 +63,7 @@ impl McpConfig {
             tool_scope: ToolAuthority::new().root_scope(),
             global_store: None,
             receipts: None,
+            locked_servers: Default::default(),
         }
     }
 

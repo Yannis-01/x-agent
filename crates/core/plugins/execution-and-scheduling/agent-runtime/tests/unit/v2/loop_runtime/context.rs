@@ -1,25 +1,23 @@
+use super::super::llm::LlmOutcome;
 use super::*;
 use core_contracts::CancellationToken;
 use core_contracts::structured_model::ContentBlock;
-use super::super::llm::LlmOutcome;
 
 /// 创建一个使用给定取消令牌的上下文。
 fn context(cancellation: &CancellationToken) -> LoopContext {
-    LoopContext::for_test(
-        LoopInput {
-            is_mute: None,
-            runtime_id: "runtime".into(),
-            session_id: "session".into(),
-            agent_instance_id: "instance".into(),
-            submission_id: "submission".into(),
-            run_id: "run".into(),
-            prompt: Prompt::text("test"),
-            agent_context: Default::default(),
-            cancellation: cancellation.clone(),
-            origin: InputOrigin::User,
-            limits: LoopLimits::default(),
-        },
-    )
+    LoopContext::for_test(LoopInput {
+        is_mute: None,
+        runtime_id: "runtime".into(),
+        session_id: "session".into(),
+        agent_instance_id: "instance".into(),
+        submission_id: "submission".into(),
+        run_id: "run".into(),
+        prompt: Prompt::text("test"),
+        agent_context: Default::default(),
+        cancellation: cancellation.clone(),
+        origin: InputOrigin::User,
+        limits: LoopLimits::default(),
+    })
 }
 
 /// 没有被取消的运行，结算写入不受时限约束。
@@ -157,10 +155,7 @@ fn archiving_a_turn_without_text_clears_the_last_reply() {
     let mut ctx = context(&CancellationToken::new());
     ctx.internal.last_reply = Some("earlier".into());
     ctx.open_turn();
-    ctx.turn_mut().llm.outcome = Some(LlmOutcome::completed(
-        Vec::new(),
-        Default::default(),
-    ));
+    ctx.turn_mut().llm.outcome = Some(LlmOutcome::completed(Vec::new(), Default::default()));
 
     ctx.archive_turn();
 

@@ -6,10 +6,13 @@ use super::{
 use crate::v2::envelope::envelope;
 use crate::v2::session_context::session_context;
 use agent_runtime_contracts::execution_and_scheduling::LoopErrorReason;
+use agent_runtime_contracts::execution_and_scheduling::runtime::AgentIdentity;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use context_management_contracts::{
     QuerySource, SessionId,
-    context::{ContextApi, RequestContext, ViewError, service::ContextService},
+    context::{
+        ContextApi, RequestContext, RequestContextOption, ViewError, service::ContextService,
+    },
 };
 use cordis_plugin_sdk::{Event as _, ServiceLookupError};
 use core_contracts::{ModelRef, RequestId};
@@ -98,7 +101,10 @@ impl LoopEngine {
             biased;
             () = signal.cancelled() => return Err((LoopErrorReason::Cancelled, "cancelled".into())),
             snapshot = self.lookup_request_context(
-                session_id, model, QuerySource(query_source.into()),
+                session_id,
+                agent.identity.clone(),
+                model,
+                QuerySource(query_source.into()),
             ) => snapshot?,
         };
         // 工具清单由上下文模块经工具目录提供；这里只按实例策略过滤。
@@ -142,6 +148,7 @@ impl LoopEngine {
     async fn lookup_request_context(
         &self,
         session_id: &SessionId,
+        agent: AgentIdentity,
         model: ModelRef,
         query_source: QuerySource,
     ) -> Result<RequestContext, (LoopErrorReason, String)> {
@@ -162,7 +169,7 @@ impl LoopEngine {
                 error => (LoopErrorReason::HandlerFailed, error.to_string()),
             })?
             .call_async(|service, _| async move {
-                request_context(service.api.as_ref(), session_id, model, query_source).await
+                request_context(service.api.as_ref(), session_id, agent, model, query_source).await
             })
             .await
             .map_err(|error| (LoopErrorReason::HandlerFailed, error.to_string()))?
@@ -173,12 +180,22 @@ impl LoopEngine {
 async fn request_context(
     api: &dyn ContextApi,
     session_id: &SessionId,
+    agent: AgentIdentity,
     model: ModelRef,
     query_source: QuerySource,
 ) -> Result<RequestContext, ViewError> {
     session_context(api, session_id)
         .await?
-        .get_request_context(session_id, None, model, query_source, None)
+        .get_request_context(
+            session_id,
+            None,
+            model,
+            query_source,
+            Some(RequestContextOption {
+                agent: Some(agent),
+                ..Default::default()
+            }),
+        )
         .await
 }
 

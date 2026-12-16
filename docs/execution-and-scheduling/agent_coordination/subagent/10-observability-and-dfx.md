@@ -4,6 +4,12 @@
 
 ## 3.1.6.7 可观测设计
 
+> **实现状态（2026-12-15）**：日志统一使用 target `codeagent_agent_coordination`
+> （由插件以常量 `LOG_TARGET` 导出），与 `codeagent_agent_runtime` 同写
+> `logs/agent-runtime.log`，并镜像到本机诊断输出。当前只覆盖失败诊断（WARN/ERROR，
+> 另有隔离工作副本收尾的两条 INFO）；下表中「派发记录 / 终态记录 / 恢复记录」的 INFO
+> 运行日志、审计 JSONL、span、指标与打点上报**均未落地**。
+
 | 类别 | 内容 | 说明 |
 |---|---|---|
 | 日志 | 运行日志：子代理派发记录 agentId+sessionId+description+agentType+nestedDepth+form+关联taskId | 由可观测模块提供 API，本模块直接调用写入，级别 INFO |

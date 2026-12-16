@@ -26,7 +26,7 @@ fn utf8_preview_replaces_deltas_and_is_never_reused_for_another_run() {
 
 #[test]
 fn tool_preview_is_bound_to_its_message_and_never_exposes_raw_output() {
-    use core_runtime_services::runtime_public_events::ToolCallProgress;
+    use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
     let views = LiveProgress::default();
     views.change("s", "r", "m", |d| {
         d.tools.push(Tool {
@@ -38,7 +38,7 @@ fn tool_preview_is_bound_to_its_message_and_never_exposes_raw_output() {
         })
     });
     let send = |message: &str, size| {
-        views.record(&RuntimePublicEvent::ToolProgress(ToolCallProgress {
+        views.accepted(AcceptedProgress::ToolProgress(&ev::ToolCallProgress {
             session_id: "s".into(),
             message_id: message.into(),
             call_id: "tool".into(),

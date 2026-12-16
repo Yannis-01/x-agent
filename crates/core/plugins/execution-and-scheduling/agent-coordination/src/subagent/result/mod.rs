@@ -618,6 +618,7 @@ impl ResultLayer {
         }
         if let Some(error) = last {
             tracing::warn!(
+                target: crate::SUBAGENT_LOG_TARGET,
                 agent_id = %record.plan.agent_id,
                 code = error.code(),
                 "the dispatch ledger record could not be persisted"
@@ -651,6 +652,7 @@ impl ResultLayer {
             .await
         {
             tracing::warn!(
+                target: crate::SUBAGENT_LOG_TARGET,
                 code = error.code(),
                 "the dispatch ledger eviction pass failed"
             );
@@ -955,6 +957,7 @@ impl SubagentResults for ResultLayer {
                     }),
                     Some(Err(())) => {
                         tracing::warn!(
+                            target: crate::SUBAGENT_LOG_TARGET,
                             agent_id = %agent_id,
                             "a terminal notification arrived for an agent that had already reached a terminal state"
                         );
@@ -986,6 +989,7 @@ impl SubagentResults for ResultLayer {
                     }),
                     Some(Err(())) => {
                         tracing::warn!(
+                            target: crate::SUBAGENT_LOG_TARGET,
                             agent_id = %agent_id,
                             "a terminal notification arrived for an agent that had already reached a terminal state"
                         );
@@ -1004,6 +1008,7 @@ impl SubagentResults for ResultLayer {
                 let mut record = self.live(agent_id)?;
                 if record_is_terminal(&record) {
                     tracing::warn!(
+                        target: crate::SUBAGENT_LOG_TARGET,
                         agent_id = %agent_id,
                         "a terminal notification arrived for an agent that had already reached a terminal state"
                     );
@@ -1120,6 +1125,7 @@ impl SubagentResults for ResultLayer {
                     }
                     Err(error) => {
                         tracing::warn!(
+                            target: crate::SUBAGENT_LOG_TARGET,
                             code = error.code(),
                             "the persisted dispatch records could not be listed"
                         );
@@ -1298,6 +1304,7 @@ impl SubagentResults for ResultLayer {
                 Ok(Some(_)) => {
                     if let Err(error) = ledger.write(&record).await {
                         tracing::warn!(
+                            target: crate::SUBAGENT_LOG_TARGET,
                             agent_id = %record.plan.agent_id,
                             code = error.code(),
                             "the dispatch ledger record could not be rekeyed"
@@ -1306,6 +1313,7 @@ impl SubagentResults for ResultLayer {
                     }
                     if let Err(error) = ledger.delete(&parent_session, from).await {
                         tracing::warn!(
+                            target: crate::SUBAGENT_LOG_TARGET,
                             agent_id = %from,
                             code = error.code(),
                             "the old dispatch ledger record could not be removed after rekey"
@@ -1315,6 +1323,7 @@ impl SubagentResults for ResultLayer {
                 Ok(None) => {}
                 Err(error) => {
                     tracing::warn!(
+                        target: crate::SUBAGENT_LOG_TARGET,
                         agent_id = %from,
                         code = error.code(),
                         "the dispatch ledger record could not be read before rekey"

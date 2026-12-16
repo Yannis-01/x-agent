@@ -71,8 +71,11 @@ impl Plugin for AgentRuntimePlugin {
 /// 由宿主绑定数据目录和所有权锁，服务与执行器分别装卸。
 pub struct RecoveryPlugin;
 impl Plugin for RecoveryPlugin {
-    type Config = Arc<AgentRecoveryService>;
-    type Input = Arc<AgentRecoveryService>;
+    type Config = (
+        Arc<AgentRecoveryService>,
+        Arc<core_runtime_services::recovery::WorkspaceReviewService>,
+    );
+    type Input = Self::Config;
     type PrepareError = Infallible;
     type ApplyError = io::Error;
     fn name(&self) -> &str {
@@ -82,7 +85,10 @@ impl Plugin for RecoveryPlugin {
         Ok(config)
     }
     async fn apply(&self, ctx: PluginRunContext, service: &Self::Input) -> io::Result<()> {
-        ctx.provide(Arc::clone(service)).map_err(io::Error::other)?;
+        ctx.provide(Arc::clone(&service.1))
+            .map_err(io::Error::other)?;
+        ctx.provide(Arc::clone(&service.0))
+            .map_err(io::Error::other)?;
         Ok(())
     }
 }

@@ -42,7 +42,7 @@ struct Harness {
     _home: support::settings::Home,
     /// 运行时的上下文，用来取得配置插件发布的写入服务。
     context: cordis_plugin_sdk::Context,
-    authority: ToolAuthority,
+    authority: Arc<ToolAuthority>,
     tools: Arc<ToolRuntimeService>,
     mcp: Arc<McpService>,
     fiber: cordis_plugin_sdk::FiberHandle,
@@ -91,7 +91,7 @@ async fn mount(servers: Value) -> Harness {
     // 用户级的服务器由配置插件保存在全局状态文件里。
     let home = support::settings::Home::new();
     home.mount(&context).await;
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let limit = |value| NonZeroUsize::new(value).expect("nonzero limit");
     let limits = OperationRecordLimits {
         max_operations: limit(256),
@@ -102,7 +102,7 @@ async fn mount(servers: Value) -> Harness {
     };
     let recorder = OperationRecordsHost::new(limits).unwrap().recorder();
     let host = ToolRuntimeHost::new(
-        authority.verifier(),
+        Arc::clone(&authority),
         ToolRuntimeLimits::default(),
         Handle::current(),
         recorder,

@@ -3,30 +3,67 @@
 use crate::protocol::*;
 use crate::registry::PluginRegistry;
 use crate::service::{SidecarServiceRouter, validate_grant};
-use crate::transport::SidecarTransport;
+use crate::standard::PERMISSION_EVENT;
+use crate::transport::{SidecarReader, SidecarTransport, SidecarWriter};
 use external_wire::boundary::{
-    Direction, Frame, FrameError, FrameViolation, decode_frame, encode_frame,
+    self as wire, Direction, FrameError, FrameKind, ParsedFrame, ReadFrame, encode_frame,
 };
 use serde_json::Value;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::future::poll_fn;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
+use std::task::Poll;
 use std::time::Duration;
-use tokio::sync::{Mutex, Notify, RwLock, oneshot};
+use tokio::sync::{Mutex, Notify, RwLock, oneshot, watch};
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 
 const MAX_EVENT_BUFFER: usize = 4096;
 /// 补投时未回执的事件上限，与单元的事件队列容量一致（TS 运行时的 `MAX_QUEUED_EVENTS`）。
 const REPLAY_WINDOW: usize = 256;
 const MAX_SERVICE_INFLIGHT: usize = 64;
-const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(8);
+const LOG_TARGET: &str = "codeagent_extension_sidecar";
+type PendingMap = HashMap<u64, PendingReply>;
+type CallKey = (AbortScope, String);
+type CapabilityKey = (String, Option<String>);
 
-type PendingMap = HashMap<u64, oneshot::Sender<JsonRpcFrame>>;
+struct PendingReply {
+    sender: oneshot::Sender<JsonRpcFrame>,
+    generation: u64,
+    deadline: Instant,
+    active: Arc<AtomicBool>,
+    callback_plugins: Vec<String>,
+}
 /// SDK 反向调用按（单元代次, `serviceSeq`）登记：新单元从头编号，与旧单元在途的调用互不相认。
-type ServiceKey = (u64, String);
-type ServicePendingMap = HashMap<ServiceKey, ServiceCall>;
-/// SDK 调用的 `callId` 也按单元代次登记：旧单元的调用结束时只删自己那一代的索引。
-type ServiceCallIdMap = HashMap<(u64, String), ServiceKey>;
+type ServiceKey = (u64, u64);
+type ServiceStarts = Vec<(ServiceCall, oneshot::Receiver<()>)>;
+struct PendingService {
+    call: ServiceCall,
+    _cancel: oneshot::Sender<()>,
+}
+
+#[derive(Default)]
+struct ServicePending {
+    by_seq: HashMap<ServiceKey, PendingService>,
+    by_call_id: HashMap<(u64, String), Vec<u64>>,
+}
+
+impl ServicePending {
+    fn take(&mut self, generation: u64, service_seq: u64) -> Option<ServiceCall> {
+        let call = self.by_seq.remove(&(generation, service_seq))?.call;
+        if let Entry::Occupied(mut entry) =
+            self.by_call_id.entry((generation, call.call_id.clone()))
+        {
+            entry.get_mut().retain(|seq| *seq != service_seq);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+        Some(call)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SidecarPolicy {
@@ -41,6 +78,10 @@ pub struct SidecarPolicy {
     pub allowed_entries: Vec<Arc<str>>,
     pub restart_attempts: usize,
     pub restart_backoff: Duration,
+    pub restart_backoff_limit: Duration,
+    pub crash_window: Duration,
+    pub crash_limit: usize,
+    pub security_plugin_ids: HashSet<String>,
     /// 单元无调用且没有打开的会话时，过了这段时间退出；`None` 表示不退出。
     pub idle_exit: Option<Duration>,
 }
@@ -63,6 +104,10 @@ impl SidecarPolicy {
             allowed_entries: Vec::new(),
             restart_attempts: 3,
             restart_backoff: Duration::from_secs(1),
+            restart_backoff_limit: Duration::from_secs(60),
+            crash_window: Duration::from_secs(600),
+            crash_limit: 5,
+            security_plugin_ids: HashSet::new(),
             idle_exit: Some(Duration::from_secs(DEFAULT_IDLE_EXIT_SECS)),
         }
     }
@@ -81,37 +126,125 @@ struct RuntimeShared {
     /// 工具权限的路由选择是同步的，据此决定交给扩展还是交给下一个处理者。
     declared_hooks: std::sync::RwLock<HashMap<String, Vec<(String, HookPhase)>>>,
     pending: Mutex<PendingMap>,
-    call_pending: Mutex<HashMap<String, u64>>,
-    service_pending: Mutex<ServicePendingMap>,
-    service_call_ids: Mutex<ServiceCallIdMap>,
+    call_pending: Mutex<HashMap<CallKey, u64>>,
+    service_pending: Mutex<ServicePending>,
     service_router: RwLock<Option<Arc<dyn SidecarServiceRouter>>>,
-    load_requests: Mutex<Vec<PluginLoadRequest>>,
+    load_requests: std::sync::Mutex<Vec<PluginLoadRequest>>,
     /// 登记清单后唤醒等待授权的加载。单元在回复 `plugin/load` 之前发出清单，同一通道上清单先到；
     /// 加载仍按「清单已登记再写授权」处理，不依赖到达顺序。
     manifest_registered: Notify,
     /// 拉起、空闲退出、关停、重启与旧读循环的收尾互斥。
-    start_lock: Mutex<()>,
+    start_lock: Arc<Mutex<()>>,
     /// 已进入 [`SidecarBridge::request`]、还没结束的调用数；空闲退出前确认为零。
     active_requests: AtomicUsize,
     /// 每次拉起加一；旧进程的读循环结束时据此判断是否还代表当前单元。
     generation: AtomicU64,
-    /// 按代次写出的帧（SDK 结果）持读锁核对代次并写出；换代持写锁。换代总在替换传输之前，
-    /// 核对通过的写出因此只会落在发起调用的那个单元上。
-    generation_gate: RwLock<()>,
+    connection: RwLock<Option<Arc<Connection>>>,
+    reader_task: Mutex<Option<JoinHandle<()>>>,
     /// 连续拉起失败的次数，达到 `restart_attempts` 后进入 Degraded。
     start_failures: Mutex<usize>,
+    crashes: Mutex<VecDeque<Instant>>,
+    crash_loop: AtomicBool,
+    disabled_plugins: std::sync::RwLock<HashSet<String>>,
+    capabilities: Mutex<HashMap<CapabilityKey, CapabilityReport>>,
     last_activity: Mutex<Instant>,
     open_sessions: Mutex<HashSet<String>>,
     /// 事件标识 `e<纪元>.<序号>`：纪元取桥建立时刻，序号单调递增；回执游标与补投都按它比较先后。
     event_epoch: u128,
     event_sequence: AtomicU64,
     event_buffer: Mutex<VecDeque<EventNotify>>,
+    dropped_events: Mutex<EventGaps>,
     /// 各插件确认处理到的事件，跨单元代次保留；只在卸载插件时删除。
     event_cursors: Mutex<HashMap<String, Option<String>>>,
     /// 收到 `event/ack` 时唤醒补投窗口。
     event_acked: Notify,
     last_event_id: Mutex<Option<String>>,
     next_id: Mutex<u64>,
+}
+
+struct Connection {
+    generation: u64,
+    writer: Mutex<Box<dyn SidecarWriter>>,
+    closed: watch::Sender<bool>,
+}
+
+impl Connection {
+    fn close(&self) {
+        self.closed.send_replace(true);
+    }
+
+    async fn closed(&self) {
+        let _ = self.closed.subscribe().wait_for(|closed| *closed).await;
+    }
+
+    async fn send(&self, line: &str, deadline: Instant) -> Result<(), SidecarError> {
+        tokio::select! {
+            biased;
+            _ = self.closed() => Err(SidecarError::kind(SidecarErrorKind::WorkerGone)),
+            result = timeout_at(deadline, async {
+                let mut writer = self.writer.lock().await;
+                if *self.closed.borrow() {
+                    return Err(SidecarError::kind(SidecarErrorKind::WorkerGone));
+                }
+                let mut on_failure = IncompleteWrite(Some(self));
+                if Instant::now() >= deadline {
+                    return Err(write_timeout());
+                }
+                writer.send(line).await?;
+                on_failure.0 = None;
+                Ok(())
+            }) => match result {
+                Ok(result) => result,
+                Err(_) => {
+                    self.close();
+                    Err(write_timeout())
+                }
+            }
+        }
+    }
+
+    /// 取消通知只尝试立即写入。writer 忙时直接返回，已开始的写入若未完成则废弃通道。
+    async fn try_send(&self, line: &str) -> Result<(), SidecarError> {
+        let mut writer = self.writer.try_lock().map_err(|_| write_timeout())?;
+        if *self.closed.borrow() {
+            return Err(SidecarError::kind(SidecarErrorKind::WorkerGone));
+        }
+        let mut on_failure = IncompleteWrite(Some(self));
+        let mut write = writer.send(line);
+        match poll_fn(|cx| Poll::Ready(write.as_mut().poll(cx))).await {
+            Poll::Ready(Ok(())) => {
+                on_failure.0 = None;
+                Ok(())
+            }
+            Poll::Ready(Err(error)) => Err(error),
+            Poll::Pending => Err(write_timeout()),
+        }
+    }
+}
+
+fn write_timeout() -> SidecarError {
+    SidecarError::kind(SidecarErrorKind::RequestTimeout).with_detail("channel write timed out")
+}
+
+fn plugin_disabled_error() -> SidecarError {
+    SidecarError::kind(SidecarErrorKind::WorkerGone)
+        .with_detail(wire::CAPABILITY_REASON_PLUGIN_DISABLED)
+}
+
+struct IncompleteWrite<'a>(Option<&'a Connection>);
+
+impl Drop for IncompleteWrite<'_> {
+    fn drop(&mut self) {
+        if let Some(connection) = self.0 {
+            connection.close();
+        }
+    }
+}
+
+type EventGaps = HashMap<String, HashMap<Option<String>, EventTruncated>>;
+
+fn event_session(event: &EventNotify) -> Option<&str> {
+    event.payload.as_ref()?.get("sessionID")?.as_str()
 }
 
 impl RuntimeShared {
@@ -123,11 +256,7 @@ impl RuntimeShared {
 
     fn allows_event(&self, plugin: &str, event: &EventNotify) -> bool {
         self.sessions.is_none()
-            || event
-                .payload
-                .as_ref()
-                .and_then(|payload| payload.get("sessionID")?.as_str())
-                .is_some_and(|session| self.allows(plugin, session))
+            || event_session(event).is_some_and(|session| self.allows(plugin, session))
     }
 
     fn allows_call(&self, call: &ServiceCall) -> bool {
@@ -153,7 +282,130 @@ impl RuntimeShared {
     }
 
     async fn take_pending(&self, id: u64) -> Option<oneshot::Sender<JsonRpcFrame>> {
-        self.pending.lock().await.remove(&id)
+        self.pending
+            .lock()
+            .await
+            .remove(&id)
+            .map(|entry| entry.sender)
+    }
+
+    fn plugin_disabled(&self, plugin_id: &str) -> bool {
+        self.disabled_plugins
+            .read()
+            .map_or(true, |disabled| disabled.contains(plugin_id))
+    }
+
+    async fn report_security_unavailable(&self, plugin_id: String) {
+        self.report(CapabilityReport {
+            reason: "plugin.security_unavailable".to_owned(),
+            plugin_id: Some(plugin_id),
+            detail: None,
+            count: Some(1),
+        })
+        .await;
+    }
+
+    async fn report_wall_clock(&self, plugins: &[String]) {
+        for plugin_id in plugins {
+            self.report(CapabilityReport {
+                reason: wire::REASON_BUDGET_WALL_CLOCK.to_owned(),
+                plugin_id: Some(plugin_id.clone()),
+                detail: None,
+                count: Some(1),
+            })
+            .await;
+        }
+    }
+
+    async fn report(&self, mut report: CapabilityReport) {
+        let key = (report.reason.clone(), report.plugin_id.clone());
+        let mut reports = self.capabilities.lock().await;
+        if let Some(previous) = reports.get(&key) {
+            report.count = Some(
+                previous
+                    .count
+                    .unwrap_or(1)
+                    .saturating_add(report.count.unwrap_or(1))
+                    .min(wire::MAX_FRAME_ID),
+            );
+        }
+        reports.insert(key, report);
+    }
+
+    async fn record_crash(&self) -> bool {
+        let mut crashes = self.crashes.lock().await;
+        let now = Instant::now();
+        while crashes
+            .front()
+            .is_some_and(|time| now.duration_since(*time) >= self.policy.crash_window)
+        {
+            crashes.pop_front();
+        }
+        crashes.push_back(now);
+        if crashes.len() < self.policy.crash_limit.max(1) {
+            return false;
+        }
+        self.crash_loop.store(true, Ordering::Release);
+        *self.state.write().await = SidecarState::Degraded;
+        self.report(CapabilityReport {
+            reason: wire::CAPABILITY_REASON_UNIT_CRASH_LOOP.to_owned(),
+            plugin_id: None,
+            detail: None,
+            count: Some(crashes.len() as u64),
+        })
+        .await;
+        true
+    }
+
+    async fn wait_crash_backoff(&self) {
+        let now = Instant::now();
+        let crashes = self.crashes.lock().await;
+        let count = crashes
+            .iter()
+            .rev()
+            .take_while(|time| now.duration_since(**time) < self.policy.crash_window)
+            .count();
+        if count > 0
+            && let Some(last) = crashes.back().copied()
+        {
+            let factor = 1_u32 << (count - 1).min(31);
+            let delay = self
+                .policy
+                .restart_backoff
+                .saturating_mul(factor)
+                .min(self.policy.restart_backoff_limit);
+            drop(crashes);
+            tokio::time::sleep_until(last + delay).await;
+        }
+    }
+
+    fn degraded_error(&self) -> SidecarError {
+        let detail = if self.crash_loop.load(Ordering::Acquire) {
+            wire::CAPABILITY_REASON_UNIT_CRASH_LOOP
+        } else {
+            "sidecar is degraded"
+        };
+        SidecarError::kind(SidecarErrorKind::WorkerGone).with_detail(detail)
+    }
+
+    async fn callback_is_live(&self, call: &ServiceCall, generation: u64) -> bool {
+        if !self.current_connection().await.is_ok_and(|connection| {
+            connection.generation == generation && !*connection.closed.borrow()
+        }) {
+            return false;
+        }
+        let Some(invoke) = &call.ctx.invoke else {
+            return true;
+        };
+        let Ok(id) = invoke.parse::<u64>() else {
+            return false;
+        };
+        self.pending.lock().await.get(&id).is_some_and(|entry| {
+            entry.generation == generation
+                && entry.active.load(Ordering::Acquire)
+                && Instant::now() < entry.deadline
+                && entry.callback_plugins.contains(&call.plugin_id)
+        })
     }
 
     async fn fail_pending(&self, mut error: SidecarError) {
@@ -162,8 +414,9 @@ impl RuntimeShared {
         let ids: Vec<u64> = pending.keys().copied().collect();
         let json_error = error.json_rpc();
         for id in ids {
-            if let Some(sender) = pending.remove(&id)
-                && sender
+            if let Some(entry) = pending.remove(&id)
+                && entry
+                    .sender
                     .send(JsonRpcFrame {
                         jsonrpc: "2.0".to_owned(),
                         id: Some(Some(id)),
@@ -184,33 +437,31 @@ impl RuntimeShared {
         method: &str,
         params: &T,
     ) -> Result<(), SidecarError> {
-        self.send_raw(method, None, params).await
+        self.send_frame(&method_frame(method, None, params)?, None)
+            .await
     }
 
-    async fn send_raw<T: serde::Serialize>(
+    async fn current_connection(&self) -> Result<Arc<Connection>, SidecarError> {
+        self.connection
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| SidecarError::kind(SidecarErrorKind::WorkerGone))
+    }
+
+    async fn send_frame(
         &self,
-        method: &str,
-        id: Option<u64>,
-        params: &T,
+        frame: &JsonRpcFrame,
+        generation: Option<u64>,
     ) -> Result<(), SidecarError> {
-        let params_value = serde_json::to_value(params).map_err(|error| {
-            SidecarError::kind(SidecarErrorKind::Internal).with_detail(error.to_string())
-        })?;
-        let params = if params_value.is_null() {
-            None
-        } else {
-            Some(params_value)
-        };
-        let frame = JsonRpcFrame {
-            jsonrpc: "2.0".to_owned(),
-            id: id.map(Some),
-            method: Some(method.to_owned()),
-            params,
-            result: None,
-            error: None,
-        };
-        let line = encode(&frame, self.policy.max_frame_bytes)?;
-        self.transport.send(&line).await
+        let connection = self.current_connection().await?;
+        if generation.is_some_and(|generation| generation != connection.generation) {
+            return Err(SidecarError::kind(SidecarErrorKind::WorkerGone));
+        }
+        let line = encode(frame, self.policy.max_frame_bytes)?;
+        connection
+            .send(&line, Instant::now() + self.policy.request_timeout)
+            .await
     }
 
     async fn touch(&self) {
@@ -219,7 +470,37 @@ impl RuntimeShared {
 
     async fn is_ready(&self) -> bool {
         *self.state.read().await == SidecarState::Ready
+            && self
+                .current_connection()
+                .await
+                .is_ok_and(|connection| !*connection.closed.borrow())
     }
+}
+
+impl Drop for RuntimeShared {
+    fn drop(&mut self) {
+        if let Some(reader) = self.reader_task.get_mut().take() {
+            reader.abort();
+        }
+    }
+}
+
+fn method_frame<T: serde::Serialize>(
+    method: &str,
+    id: Option<u64>,
+    params: &T,
+) -> Result<JsonRpcFrame, SidecarError> {
+    let params = serde_json::to_value(params).map_err(|error| {
+        SidecarError::kind(SidecarErrorKind::Internal).with_detail(error.to_string())
+    })?;
+    Ok(JsonRpcFrame {
+        jsonrpc: "2.0".to_owned(),
+        id: id.map(Some),
+        method: Some(method.to_owned()),
+        params: (!params.is_null()).then_some(params),
+        result: None,
+        error: None,
+    })
 }
 
 fn encode(frame: &JsonRpcFrame, limit: usize) -> Result<String, SidecarError> {
@@ -261,16 +542,20 @@ impl SidecarBridge {
             declared_hooks: std::sync::RwLock::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             call_pending: Mutex::new(HashMap::new()),
-            service_pending: Mutex::new(HashMap::new()),
-            service_call_ids: Mutex::new(HashMap::new()),
+            service_pending: Mutex::new(ServicePending::default()),
             service_router: RwLock::new(None),
-            load_requests: Mutex::new(Vec::new()),
+            load_requests: std::sync::Mutex::new(Vec::new()),
             manifest_registered: Notify::new(),
-            start_lock: Mutex::new(()),
+            start_lock: Arc::new(Mutex::new(())),
             active_requests: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
-            generation_gate: RwLock::new(()),
+            connection: RwLock::new(None),
+            reader_task: Mutex::new(None),
             start_failures: Mutex::new(0),
+            crashes: Mutex::new(VecDeque::new()),
+            crash_loop: AtomicBool::new(false),
+            disabled_plugins: std::sync::RwLock::new(HashSet::new()),
+            capabilities: Mutex::new(HashMap::new()),
             last_activity: Mutex::new(Instant::now()),
             open_sessions: Mutex::new(HashSet::new()),
             event_epoch: std::time::SystemTime::now()
@@ -279,6 +564,7 @@ impl SidecarBridge {
                 .unwrap_or_default(),
             event_sequence: AtomicU64::new(0),
             event_buffer: Mutex::new(VecDeque::new()),
+            dropped_events: Mutex::new(HashMap::new()),
             event_cursors: Mutex::new(HashMap::new()),
             event_acked: Notify::new(),
             last_event_id: Mutex::new(None),
@@ -307,7 +593,11 @@ impl SidecarBridge {
     /// 登记一个要装载的插件，不拉起单元；单元每次拉起后都按登记顺序装载。
     pub async fn register_plugin(&self, request: PluginLoadRequest) -> Result<(), SidecarError> {
         self.check_entry(&request)?;
-        let mut requests = self.shared.load_requests.lock().await;
+        let mut requests = self
+            .shared
+            .load_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         requests.retain(|existing| existing.plugin_id != request.plugin_id);
         requests.push(request);
         Ok(())
@@ -315,28 +605,44 @@ impl SidecarBridge {
 
     /// 单元未就绪时拉起它、握手并装载登记的插件。返回装载失败的插件；拉起或握手失败时返回错误。
     pub async fn ensure_ready(&self) -> Result<Vec<(String, SidecarError)>, SidecarError> {
+        if self.shared.crash_loop.load(Ordering::Acquire) {
+            return Err(self.shared.degraded_error());
+        }
         if self.shared.is_ready().await {
             return Ok(Vec::new());
         }
-        let _guard = self.shared.start_lock.lock().await;
+        let guard = self.shared.start_lock.clone().lock_owned().await;
+        self.reap_closed_connection(None).await;
         match *self.shared.state.read().await {
             SidecarState::Ready => return Ok(Vec::new()),
             SidecarState::Degraded => {
-                return Err(SidecarError::kind(SidecarErrorKind::WorkerGone)
-                    .with_detail("sidecar is degraded"));
+                return Err(self.shared.degraded_error());
             }
             _ => {}
         }
+        let bridge = self.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            bridge.start_locked().await
+        })
+        .await
+        .map_err(|_| SidecarError::kind(SidecarErrorKind::WorkerGone))?
+    }
+
+    async fn start_locked(&self) -> Result<Vec<(String, SidecarError)>, SidecarError> {
+        self.shared.wait_crash_backoff().await;
         *self.shared.state.write().await = SidecarState::Starting;
         match self.cold_start().await {
             Ok(failures) => {
                 *self.shared.start_failures.lock().await = 0;
-                *self.shared.state.write().await = SidecarState::Ready;
                 self.shared.touch().await;
                 Ok(failures)
             }
             Err(error) => {
-                let _ = self.shared.transport.shutdown().await;
+                let _ = self.retire_connection().await;
+                if self.shared.crash_loop.load(Ordering::Acquire) {
+                    return Err(self.shared.degraded_error());
+                }
                 // 握手不成（版本或必需方法不符）：单元退出、不再拉起，也不计入重启次数。
                 if handshake_rejected(&error) {
                     *self.shared.state.write().await = SidecarState::Degraded;
@@ -357,12 +663,15 @@ impl SidecarBridge {
 
     /// 只为有权使用插件的会话拉起和保留单元。
     pub async fn session_opened(&self, session_id: &str) -> bool {
-        if self.is_session_scoped()
-            && !self
+        if self.is_session_scoped() {
+            let requests = self
                 .shared
-                .allows_registered(&self.shared.load_requests.lock().await, session_id)
-        {
-            return false;
+                .load_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !self.shared.allows_registered(&requests, session_id) {
+                return false;
+            }
         }
         self.shared
             .open_sessions
@@ -396,25 +705,71 @@ impl SidecarBridge {
     }
 
     async fn cold_start(&self) -> Result<Vec<(String, SidecarError)>, SidecarError> {
+        self.retire_connection().await?;
         *self.shared.registry.lock().await = PluginRegistry::default();
-        self.retire_reader().await;
-        self.shared.service_pending.lock().await.clear();
-        self.shared.service_call_ids.lock().await.clear();
-        self.shared.transport.connect().await?;
-        self.spawn_reader().await;
+        self.connect().await?;
         self.initialize().await?;
-        let requests = self.shared.load_requests.lock().await.clone();
+        let failures = self.load_registered_plugins().await?;
+        self.replay_events().await?;
+        Ok(failures)
+    }
+
+    async fn load_registered_plugins(&self) -> Result<Vec<(String, SidecarError)>, SidecarError> {
+        let requests = self
+            .shared
+            .load_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let mut failures = Vec::new();
         for mut request in requests {
-            if !self.filter_load_request(&mut request) {
+            if self.shared.plugin_disabled(&request.plugin_id)
+                || !self.filter_load_request(&mut request)
+            {
                 continue;
             }
             match self.load_now(&request).await {
                 Ok(_) => self.restore_event_cursor(&request.plugin_id).await,
-                Err(error) => failures.push((request.plugin_id.clone(), error)),
+                Err(error)
+                    if matches!(
+                        error.kind,
+                        SidecarErrorKind::WorkerGone | SidecarErrorKind::TransportUnavailable
+                    ) =>
+                {
+                    return Err(error);
+                }
+                Err(error) => {
+                    if *self.shared.current_connection().await?.closed.borrow() {
+                        return Err(error);
+                    }
+                    let _ = self.shared.registry.lock().await.unload(&request.plugin_id);
+                    self.shared
+                        .report(CapabilityReport {
+                            reason: wire::REASON_PLUGIN_FAILED.to_owned(),
+                            plugin_id: Some(request.plugin_id.clone()),
+                            detail: None,
+                            count: Some(1),
+                        })
+                        .await;
+                    if self.is_security_plugin(&request.plugin_id) {
+                        self.shared
+                            .report_security_unavailable(request.plugin_id.clone())
+                            .await;
+                    }
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        {
+                            "plugin.id" = request.plugin_id.as_str(),
+                            "error.type" = ?error.kind,
+                            "rpc.error_code" = error.json_rpc.as_deref().map(|rpc| rpc.code),
+                            "rpc.reason_code" = error.registered_reason(),
+                        },
+                        "CodeAgent extension load failed"
+                    );
+                    failures.push((request.plugin_id, error));
+                }
             }
         }
-        self.replay_events().await;
         Ok(failures)
     }
 
@@ -446,8 +801,7 @@ impl SidecarBridge {
                 None,
             )
             .await;
-        self.retire_reader().await;
-        let _ = self.shared.transport.shutdown().await;
+        let _ = self.retire_connection().await;
         *self.shared.state.write().await = SidecarState::Stopped;
         true
     }
@@ -459,32 +813,74 @@ impl SidecarBridge {
     }
 
     async fn idle_now(&self) -> bool {
+        let mut sessions = self.shared.open_sessions.lock().await;
         if self.is_session_scoped() {
-            let requests = self.shared.load_requests.lock().await;
-            self.shared
-                .open_sessions
+            let requests = self
+                .shared
+                .load_requests
                 .lock()
-                .await
-                .retain(|session| self.shared.allows_registered(&requests, session));
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sessions.retain(|session| self.shared.allows_registered(&requests, session));
         }
         self.shared.active_requests.load(Ordering::SeqCst) == 0
             && self.shared.pending.lock().await.is_empty()
-            && self.shared.service_pending.lock().await.is_empty()
-            && self.shared.open_sessions.lock().await.is_empty()
+            && self.shared.service_pending.lock().await.by_seq.is_empty()
+            && sessions.is_empty()
     }
 
-    /// 让当前读循环失效：内核主动结束单元之前调用，旧读循环结束时不再改动状态或关停传输。
-    async fn retire_reader(&self) {
-        let _gate = self.shared.generation_gate.write().await;
-        self.shared.generation.fetch_add(1, Ordering::AcqRel);
+    async fn retire_connection(&self) -> Result<(), SidecarError> {
+        if let Some(connection) = self.shared.connection.write().await.take() {
+            connection.close();
+        }
+        if let Some(reader) = self.shared.reader_task.lock().await.take() {
+            reader.abort();
+            let _ = reader.await;
+        }
+        self.shared
+            .fail_pending(SidecarError::kind(SidecarErrorKind::WorkerGone))
+            .await;
+        *self.shared.service_pending.lock().await = ServicePending::default();
+        self.shared.transport.shutdown().await
     }
 
-    async fn spawn_reader(&self) {
-        let generation = {
-            let _gate = self.shared.generation_gate.write().await;
-            self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1
-        };
-        tokio::spawn(reader_loop(Arc::clone(&self.shared), generation));
+    async fn reap_closed_connection(&self, generation: Option<u64>) {
+        if !self
+            .shared
+            .current_connection()
+            .await
+            .is_ok_and(|connection| {
+                *connection.closed.borrow()
+                    && generation.is_none_or(|generation| generation == connection.generation)
+            })
+        {
+            return;
+        }
+        let previous = *self.shared.state.read().await;
+        let degraded = previous == SidecarState::Degraded
+            || (previous == SidecarState::Ready && self.shared.record_crash().await);
+        if !degraded {
+            *self.shared.state.write().await = SidecarState::Stopping;
+        }
+        let _ = self.retire_connection().await;
+        if !degraded {
+            *self.shared.state.write().await = SidecarState::Stopped;
+        }
+    }
+
+    async fn connect(&self) -> Result<(), SidecarError> {
+        let (reader, writer) = self.shared.transport.connect().await?;
+        let connection = Arc::new(Connection {
+            generation: self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1,
+            writer: Mutex::new(writer),
+            closed: watch::channel(false).0,
+        });
+        *self.shared.connection.write().await = Some(Arc::clone(&connection));
+        *self.shared.reader_task.lock().await = Some(tokio::spawn(reader_loop(
+            Arc::downgrade(&self.shared),
+            connection,
+            reader,
+        )));
+        Ok(())
     }
 
     /// 插件在新单元里装载后，接上它跨代保留的事件游标。
@@ -540,10 +936,33 @@ impl SidecarBridge {
     pub async fn snapshot(&self) -> SidecarSnapshot {
         SidecarSnapshot {
             state: *self.shared.state.read().await,
-            plugins: self.shared.registry.lock().await.plugin_ids(),
+            plugins: self
+                .shared
+                .registry
+                .lock()
+                .await
+                .plugin_ids()
+                .into_iter()
+                .filter(|id| !self.shared.plugin_disabled(id))
+                .collect(),
             inflight: self.shared.pending.lock().await.len(),
             last_event_id: self.shared.last_event_id.lock().await.clone(),
         }
+    }
+
+    pub async fn capability_reports(&self) -> Vec<CapabilityReport> {
+        let mut reports: Vec<_> = self
+            .shared
+            .capabilities
+            .lock()
+            .await
+            .values()
+            .cloned()
+            .collect();
+        reports.sort_by(|left, right| {
+            (&left.reason, &left.plugin_id).cmp(&(&right.reason, &right.plugin_id))
+        });
+        reports
     }
 
     /// 插件确认处理到的最后一个事件。
@@ -565,6 +984,7 @@ impl SidecarBridge {
         registry
             .sorted()
             .into_iter()
+            .filter(|plugin| !self.shared.plugin_disabled(&plugin.plugin_id))
             .flat_map(|plugin| {
                 plugin.tools.iter().map(|tool| crate::protocol::PluginTool {
                     plugin_id: plugin.plugin_id.clone(),
@@ -582,7 +1002,11 @@ impl SidecarBridge {
         self.check_entry(&request)?;
         self.ensure_ready().await?;
         let response = self.load_now(&request).await?;
-        let mut requests = self.shared.load_requests.lock().await;
+        let mut requests = self
+            .shared
+            .load_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         requests.retain(|existing| existing.plugin_id != request.plugin_id);
         requests.push(request);
         Ok(response)
@@ -592,6 +1016,9 @@ impl SidecarBridge {
         &self,
         request: &PluginLoadRequest,
     ) -> Result<PluginLoadResponse, SidecarError> {
+        if self.shared.plugin_disabled(&request.plugin_id) {
+            return Err(plugin_disabled_error());
+        }
         self.check_entry(request)?;
         let response: PluginLoadResponse = self
             .request_now(
@@ -626,9 +1053,15 @@ impl SidecarBridge {
         self.shared
             .load_requests
             .lock()
-            .await
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|request| request.plugin_id != plugin_id);
         self.shared.event_cursors.lock().await.remove(plugin_id);
+        self.shared.dropped_events.lock().await.remove(plugin_id);
+        self.shared
+            .disabled_plugins
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(plugin_id);
         if let Ok(mut declared) = self.shared.declared_hooks.write() {
             declared.remove(plugin_id);
         }
@@ -656,27 +1089,151 @@ impl SidecarBridge {
         })
     }
 
+    pub fn is_security_plugin(&self, id: &str) -> bool {
+        self.shared.policy.security_plugin_ids.contains(id)
+    }
+
+    pub fn has_security_plugins_for_session(&self, session_id: &str) -> bool {
+        self.shared
+            .policy
+            .security_plugin_ids
+            .iter()
+            .any(|id| self.shared.allows(id, session_id))
+    }
+
+    pub fn is_plugin_disabled(&self, plugin_id: &str) -> bool {
+        self.shared.plugin_disabled(plugin_id)
+    }
+
+    pub fn allows_plugin_for_session(&self, plugin_id: &str, session_id: &str) -> bool {
+        self.shared.allows(plugin_id, session_id)
+    }
+
+    pub fn has_plugins_without_manifest(&self) -> bool {
+        self.plugins_without_manifest(None)
+    }
+
+    pub fn has_plugins_without_manifest_for_session(&self, session_id: &str) -> bool {
+        self.plugins_without_manifest(Some(session_id))
+    }
+
+    fn plugins_without_manifest(&self, session_id: Option<&str>) -> bool {
+        let Ok(declared) = self.shared.declared_hooks.read() else {
+            return true;
+        };
+        self.shared.load_requests.lock().map_or(true, |requests| {
+            requests.iter().any(|request| {
+                session_id.is_none_or(|session| self.shared.allows(&request.plugin_id, session))
+                    && !declared.contains_key(&request.plugin_id)
+                    && !self.shared.plugin_disabled(&request.plugin_id)
+            })
+        })
+    }
+
+    pub fn has_security_plugins_without_manifest_for_session(&self, session_id: &str) -> bool {
+        let Ok(declared) = self.shared.declared_hooks.read() else {
+            return true;
+        };
+        self.shared
+            .policy
+            .security_plugin_ids
+            .iter()
+            .any(|id| self.shared.allows(id, session_id) && !declared.contains_key(id))
+    }
+
+    pub async fn ensure_security_plugins_ready_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<(), SidecarError> {
+        if let Err(error) = self.ensure_ready().await {
+            for id in &self.shared.policy.security_plugin_ids {
+                if !self.shared.allows(id, session_id) {
+                    continue;
+                }
+                self.shared.report_security_unavailable(id.clone()).await;
+            }
+            return Err(error);
+        }
+        let unavailable: Vec<_> = {
+            let registry = self.shared.registry.lock().await;
+            self.shared
+                .policy
+                .security_plugin_ids
+                .iter()
+                .filter(|id| self.shared.allows(id, session_id) && !registry.contains(id))
+                .cloned()
+                .collect()
+        };
+        if unavailable.is_empty() {
+            return Ok(());
+        }
+        for id in unavailable {
+            self.shared.report_security_unavailable(id).await;
+        }
+        Err(SidecarError::kind(SidecarErrorKind::WorkerGone).with_detail("安全类插件不可用"))
+    }
+
+    /// 返回声明了指定 hook 的插件标识，无需拉起单元。
+    pub fn hook_listeners(&self, event: &str, phase: HookPhase) -> Vec<String> {
+        let mut listeners = self.declared_hook_listeners(event, phase);
+        listeners.retain(|plugin_id| !self.shared.plugin_disabled(plugin_id));
+        listeners
+    }
+
+    pub fn declared_hook_listeners(&self, event: &str, phase: HookPhase) -> Vec<String> {
+        let Ok(declared) = self.shared.declared_hooks.read() else {
+            return Vec::new();
+        };
+        declared
+            .iter()
+            .filter(|(_, hooks)| {
+                hooks
+                    .iter()
+                    .any(|(name, declared_phase)| name == event && *declared_phase == phase)
+            })
+            .map(|(plugin_id, _)| plugin_id.clone())
+            .collect()
+    }
+
     pub async fn invoke(
         &self,
         mut request: HookInvokeRequest,
     ) -> Result<HookInvokeResponse, SidecarError> {
-        if self.is_session_scoped()
-            && !request
-                .batch
-                .iter()
-                .any(|id| self.shared.allows(id, &request.ctx.session_id))
-        {
+        if request.batch.is_empty() {
+            return Err(
+                SidecarError::kind(SidecarErrorKind::WorkerGone).with_detail("no loaded plugins")
+            );
+        }
+        request
+            .batch
+            .retain(|id| self.shared.allows(id, &request.ctx.session_id));
+        if request.batch.is_empty() {
             return Ok(HookInvokeResponse {
                 plugins: Vec::new(),
             });
         }
+        request.batch.retain(|id| !self.shared.plugin_disabled(id));
+        if request.batch.is_empty() {
+            return Err(plugin_disabled_error());
+        }
         let _active = self.begin_request().await?;
         if self.is_session_scoped() {
-            // 拉起期间插件可能加载失败或被撤权，不能把空批次交给单元广播。
+            request
+                .batch
+                .retain(|id| self.shared.allows(id, &request.ctx.session_id));
+            if request.batch.is_empty() {
+                return Ok(HookInvokeResponse {
+                    plugins: Vec::new(),
+                });
+            }
+        }
+        request.batch.retain(|id| !self.shared.plugin_disabled(id));
+        if request.batch.is_empty() {
+            return Err(plugin_disabled_error());
+        }
+        if self.is_session_scoped() {
             let registry = self.shared.registry.lock().await;
-            request.batch.retain(|id| {
-                registry.contains(id) && self.shared.allows(id, &request.ctx.session_id)
-            });
+            request.batch.retain(|id| registry.contains(id));
             if request.batch.is_empty() {
                 return Ok(HookInvokeResponse {
                     plugins: Vec::new(),
@@ -711,7 +1268,9 @@ impl SidecarBridge {
         request: ToolExecuteRequest,
     ) -> Result<ToolExecuteResponse, SidecarError> {
         let check_session = || {
-            if self
+            if self.shared.plugin_disabled(&request.plugin_id) {
+                Err(plugin_disabled_error())
+            } else if self
                 .shared
                 .allows(&request.plugin_id, &request.context.session_id)
             {
@@ -754,7 +1313,7 @@ impl SidecarBridge {
                 self.shared
                     .load_requests
                     .lock()
-                    .await
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .iter()
                     .map(|r| r.plugin_id.clone())
                     .collect()
@@ -772,10 +1331,42 @@ impl SidecarBridge {
         event.id = format!("e{}.{sequence}", self.shared.event_epoch);
         event.replayed = false;
         event.truncated = truncate_oversized_fields(&mut event.payload);
+        if let Some(targets) = &mut event.plugin_ids {
+            targets.retain(|id| !self.shared.plugin_disabled(id));
+            if targets.is_empty() {
+                return Ok(());
+            }
+        }
+        *self.shared.last_event_id.lock().await = Some(event.id.clone());
+        let mut delivery = event.clone();
+        if online
+            && delivery.plugin_ids.is_none()
+            && self
+                .shared
+                .disabled_plugins
+                .read()
+                .map_or(true, |disabled| !disabled.is_empty())
+        {
+            delivery.plugin_ids = Some(
+                self.shared
+                    .registry
+                    .lock()
+                    .await
+                    .plugin_ids()
+                    .into_iter()
+                    .filter(|id| !self.shared.plugin_disabled(id))
+                    .collect(),
+            );
+        }
         if event.truncated && online {
             let all_plugins = self.shared.registry.lock().await.plugin_ids();
-            let targets = event.plugin_ids.clone().unwrap_or(all_plugins);
+            let targets = delivery.plugin_ids.clone().unwrap_or(all_plugins);
             for plugin_id in targets {
+                if self.shared.plugin_disabled(&plugin_id)
+                    || !self.shared.allows_event(&plugin_id, &event)
+                {
+                    continue;
+                }
                 let _ = self
                     .shared
                     .send_notification(
@@ -783,6 +1374,7 @@ impl SidecarBridge {
                         &EventTruncated {
                             plugin_id,
                             cursor: event.id.clone(),
+                            through: event.id.clone(),
                             dropped_count: 0,
                             reason: "field.too.large".to_owned(),
                         },
@@ -790,45 +1382,81 @@ impl SidecarBridge {
                     .await;
             }
         }
-        if online {
+        let mut sent = if online
+            && delivery
+                .plugin_ids
+                .as_ref()
+                .is_none_or(|targets| !targets.is_empty())
+        {
             self.shared
-                .send_notification(METHOD_EVENT_NOTIFY, &event)
-                .await?;
-        }
-        if buffer.len() == MAX_EVENT_BUFFER {
-            let dropped = buffer.pop_front();
-            *self.shared.last_event_id.lock().await = Some(event.id.clone());
-            if let Some(dropped) = dropped
-                && online
-            {
-                let all_plugins = self.shared.registry.lock().await.plugin_ids();
-                let targets = dropped.plugin_ids.clone().unwrap_or(all_plugins);
-                for plugin_id in targets {
-                    if !self.shared.allows_event(&plugin_id, &dropped) {
-                        continue;
-                    }
-                    let _ = self
-                        .shared
-                        .send_notification(
-                            METHOD_EVENT_TRUNCATED,
-                            &EventTruncated {
-                                plugin_id,
-                                cursor: dropped.id.clone(),
-                                dropped_count: 1,
-                                reason: "queue.overflow".to_owned(),
-                            },
-                        )
-                        .await;
+                .send_notification(METHOD_EVENT_NOTIFY, &delivery)
+                .await
+        } else {
+            Ok(())
+        };
+        if buffer.len() == MAX_EVENT_BUFFER
+            && let Some(dropped) = buffer.pop_front()
+        {
+            let loaded = self.shared.registry.lock().await.plugin_ids();
+            let mut registered: HashSet<_> = self
+                .shared
+                .load_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .map(|request| request.plugin_id.clone())
+                .collect();
+            registered.extend(loaded.iter().cloned());
+            let session = if self.is_session_scoped() {
+                event_session(&dropped).map(str::to_owned)
+            } else {
+                None
+            };
+            let cursors = self.shared.event_cursors.lock().await;
+            let mut gaps = self.shared.dropped_events.lock().await;
+            let targets: HashSet<_> = dropped.plugin_ids.as_ref().map_or_else(
+                || registered.clone(),
+                |targets| targets.iter().cloned().collect(),
+            );
+            for plugin_id in targets {
+                if self.shared.plugin_disabled(&plugin_id)
+                    || !registered.contains(&plugin_id)
+                    || !self.shared.allows_event(&plugin_id, &dropped)
+                    || cursors
+                        .get(&plugin_id)
+                        .is_some_and(|cursor| !replay_after_cursor(&dropped.id, cursor))
+                {
+                    continue;
                 }
+                let gap = gaps
+                    .entry(plugin_id.clone())
+                    .or_default()
+                    .entry(session.clone())
+                    .or_insert_with(|| EventTruncated {
+                        plugin_id,
+                        cursor: dropped.id.clone(),
+                        through: dropped.id.clone(),
+                        dropped_count: 0,
+                        reason: "queue.overflow".to_owned(),
+                    });
+                gap.through = dropped.id.clone();
+                gap.dropped_count = gap.dropped_count.saturating_add(1).min(wire::MAX_FRAME_ID);
+            }
+            drop(cursors);
+            if online && sent.is_ok() {
+                sent = self.flush_event_gaps(&loaded, &gaps).await;
             }
         }
         buffer.push_back(event);
-        Ok(())
+        sent
     }
 
     pub async fn notify_truncated(&self, notification: EventTruncated) -> Result<(), SidecarError> {
         // 单独的游标不携带可信的会话标识。
-        if self.is_session_scoped() || !self.shared.is_ready().await {
+        if self.is_session_scoped()
+            || !self.shared.is_ready().await
+            || self.shared.plugin_disabled(&notification.plugin_id)
+        {
             return Ok(());
         }
         self.shared
@@ -840,92 +1468,141 @@ impl SidecarBridge {
         if !self.shared.is_ready().await {
             return Ok(());
         }
-        let params = AbortRequest {
-            call_id: call_id.to_owned(),
-            scope,
-        };
         match scope {
             AbortScope::Hook | AbortScope::Tool => {
-                let id = self.shared.call_pending.lock().await.remove(call_id);
-                if let Some(id) = id
-                    && let Some(sender) = self.shared.take_pending(id).await
+                let connection = self.shared.current_connection().await?;
+                let mut pending = self.shared.pending.lock().await;
+                let mut calls = self.shared.call_pending.lock().await;
+                let key = (scope, call_id.to_owned());
+                let Some(id) = calls.get(&key).copied() else {
+                    return Ok(());
+                };
+                if !pending
+                    .get(&id)
+                    .is_some_and(|entry| entry.generation == connection.generation)
                 {
-                    let _ = sender.send(JsonRpcFrame::error_reply(
-                        Some(id),
-                        external_wire::boundary::STALE,
-                        "stale",
-                        "frame.stale",
-                    ));
+                    return Ok(());
                 }
+                calls.remove(&key);
+                let entry = pending.remove(&id).expect("已确认在途请求");
+                drop(calls);
+                drop(pending);
+                let _ = entry.sender.send(JsonRpcFrame::error_reply(
+                    Some(id),
+                    wire::STALE,
+                    "调用已取消",
+                    wire::REASON_FRAME_STALE,
+                ));
+                let params = AbortRequest {
+                    call_id: key.1,
+                    request_id: id,
+                    scope,
+                };
+                let line = encode(
+                    &method_frame(METHOD_SIGNAL_ABORT, None, &params)?,
+                    self.shared.policy.max_frame_bytes,
+                )?;
+                connection.try_send(&line).await?;
             }
             AbortScope::Sdk => {
-                let generation = self.shared.generation.load(Ordering::Acquire);
-                let index = (generation, call_id.to_owned());
-                if let Some(key) = self.shared.service_call_ids.lock().await.remove(&index)
-                    && let Some(call) = self.shared.service_pending.lock().await.remove(&key)
-                {
-                    send_service_result(
-                        &self.shared,
-                        ServiceResult {
-                            service_seq: call.service_seq,
-                            ok: false,
-                            value: None,
-                            error: Some(ServiceErrorBody {
-                                code: "frame.stale".to_owned(),
-                                message: "SDK call aborted".to_owned(),
-                                detail: None,
-                            }),
-                        },
-                    )
-                    .await;
+                let generation = self.shared.current_connection().await?.generation;
+                let mut pending = self.shared.service_pending.lock().await;
+                let Some(service_seq) = pending
+                    .by_call_id
+                    .get(&(generation, call_id.to_owned()))
+                    .and_then(|seqs| seqs.last().copied())
+                else {
+                    return Ok(());
+                };
+                let call = pending.take(generation, service_seq);
+                drop(pending);
+                if let Some(call) = call {
+                    self.send_service_abort(generation, call).await?;
                 }
             }
         }
+        Ok(())
+    }
+
+    pub async fn abort_service(&self, request_id: u64) -> Result<(), SidecarError> {
+        let generation = self.shared.current_connection().await?.generation;
+        if let Some(call) = take_service(&self.shared, generation, request_id).await {
+            self.send_service_abort(generation, call).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_service_abort(
+        &self,
+        generation: u64,
+        call: ServiceCall,
+    ) -> Result<(), SidecarError> {
+        let result = service_error(&call, wire::REASON_FRAME_STALE, "SDK 调用已取消");
+        send_service_result_for(&self.shared, generation, result).await;
+        let params = AbortRequest {
+            call_id: call.call_id,
+            scope: AbortScope::Sdk,
+            request_id: call.service_seq,
+        };
         self.shared
-            .send_notification(METHOD_SIGNAL_ABORT, &params)
+            .send_frame(
+                &method_frame(METHOD_SIGNAL_ABORT, None, &params)?,
+                Some(generation),
+            )
             .await
     }
 
     pub async fn shutdown(self) -> Result<(), SidecarError> {
-        let _guard = self.shared.start_lock.lock().await;
-        if !self.shared.is_ready().await {
-            self.shared.transport.shutdown().await?;
-            *self.shared.state.write().await = SidecarState::Stopped;
-            return Ok(());
-        }
-        let params = serde_json::json!({});
-        let _: Value = self
-            .request_now(
+        let guard = self.shared.start_lock.clone().lock_owned().await;
+        tokio::spawn(async move {
+            let _guard = guard;
+            self.shutdown_locked().await
+        })
+        .await
+        .map_err(|_| SidecarError::kind(SidecarErrorKind::WorkerGone))?
+    }
+
+    async fn shutdown_locked(&self) -> Result<(), SidecarError> {
+        let result = if self.shared.is_ready().await {
+            *self.shared.state.write().await = SidecarState::Stopping;
+            self.request_now::<_, Value>(
                 METHOD_SHUTDOWN,
-                &params,
+                &serde_json::json!({}),
                 self.shared.policy.shutdown_timeout,
                 None,
             )
-            .await?;
-        self.retire_reader().await;
-        self.shared.transport.shutdown().await?;
-        *self.shared.state.write().await = SidecarState::Stopped;
-        Ok(())
+            .await
+            .map(|_| ())
+        } else {
+            Ok(())
+        };
+        let retired = self.retire_connection().await;
+        if !self.shared.crash_loop.load(Ordering::Acquire) {
+            *self.shared.state.write().await = SidecarState::Stopped;
+        }
+        retired.and(result)
     }
 
     pub async fn restart(&self, _reason: RestartReason) -> Result<(), SidecarError> {
         let _guard = self.shared.start_lock.lock().await;
+        self.reap_closed_connection(None).await;
+        if self.shared.crash_loop.load(Ordering::Acquire) {
+            return Err(self.shared.degraded_error());
+        }
         *self.shared.state.write().await = SidecarState::Restarting;
-        self.retire_reader().await;
-        self.shared.transport.shutdown().await?;
-        self.shared
-            .fail_pending(SidecarError::kind(SidecarErrorKind::WorkerGone))
-            .await;
-        *self.shared.registry.lock().await = PluginRegistry::default();
-        self.shared.service_pending.lock().await.clear();
-        self.shared.service_call_ids.lock().await.clear();
-        let mut backoff = self.shared.policy.restart_backoff;
+        self.retire_connection().await?;
+        self.shared.wait_crash_backoff().await;
+        let mut backoff = self
+            .shared
+            .policy
+            .restart_backoff
+            .min(self.shared.policy.restart_backoff_limit);
         for attempt in 0..self.shared.policy.restart_attempts {
             tokio::time::sleep(backoff).await;
             match self.reconnect_and_reload().await {
-                Ok(()) => {
-                    *self.shared.state.write().await = SidecarState::Ready;
-                    return Ok(());
+                Ok(()) => return Ok(()),
+                Err(_) if self.shared.crash_loop.load(Ordering::Acquire) => {
+                    return Err(self.shared.degraded_error());
                 }
                 Err(error)
                     if handshake_rejected(&error)
@@ -935,7 +1612,9 @@ impl SidecarBridge {
                     return Err(error);
                 }
                 Err(_) => {
-                    backoff = backoff.saturating_mul(2).min(MAX_RESTART_BACKOFF);
+                    backoff = backoff
+                        .saturating_mul(2)
+                        .min(self.shared.policy.restart_backoff_limit);
                     continue;
                 }
             }
@@ -973,34 +1652,42 @@ impl SidecarBridge {
     }
 
     async fn reconnect_and_reload(&self) -> Result<(), SidecarError> {
-        self.shared.transport.connect().await?;
+        *self.shared.registry.lock().await = PluginRegistry::default();
+        self.connect().await?;
         let result = self.reconnect_inner().await;
         if result.is_err() {
-            let _ = self.shared.transport.shutdown().await;
+            let _ = self.retire_connection().await;
         }
         result
     }
 
     async fn reconnect_inner(&self) -> Result<(), SidecarError> {
-        self.spawn_reader().await;
         self.initialize().await?;
-        let requests = self.shared.load_requests.lock().await.clone();
-        for mut request in requests {
-            if !self.filter_load_request(&mut request) {
-                continue;
-            }
-            self.load_now(&request).await?;
-            self.restore_event_cursor(&request.plugin_id).await;
-        }
-        self.replay_events().await;
-        Ok(())
+        self.load_registered_plugins().await?;
+        self.replay_events().await
     }
 
     /// 补投缓冲里游标之后的事件，并在同一把缓冲锁里切到 Ready：补投期间新到的事件只进缓冲，
     /// 切换之后的事件在线投递，不会落在两者之间。未回执的补投事件到 [`REPLAY_WINDOW`] 条时等回执再发；
     /// 一个请求超时内等不到回执，剩下的事件不再补投，按插件发 `event/truncated`。
-    async fn replay_events(&self) {
+    async fn replay_events(&self) -> Result<(), SidecarError> {
+        self.replay_events_for(None).await
+    }
+
+    async fn replay_events_for(&self, rebuilt_generation: Option<u64>) -> Result<(), SidecarError> {
         let buffer = self.shared.event_buffer.lock().await;
+        if let Some(generation) = rebuilt_generation
+            && !self
+                .shared
+                .current_connection()
+                .await
+                .is_ok_and(|connection| connection.generation == generation)
+        {
+            return Err(SidecarError::kind(SidecarErrorKind::WorkerGone));
+        }
+        let loaded = self.shared.registry.lock().await.plugin_ids();
+        self.flush_event_gaps(&loaded, &*self.shared.dropped_events.lock().await)
+            .await?;
         let events: Vec<EventNotify> = buffer.iter().cloned().collect();
         let mut outstanding = VecDeque::new();
         for (index, event) in events.iter().enumerate() {
@@ -1012,7 +1699,9 @@ impl SidecarBridge {
                 self.truncate_replay(&events[index..]).await;
                 break;
             }
-            targets.retain(|id| self.shared.allows_event(id, event));
+            targets.retain(|id| {
+                !self.shared.plugin_disabled(id) && self.shared.allows_event(id, event)
+            });
             if targets.is_empty() {
                 continue;
             }
@@ -1020,13 +1709,74 @@ impl SidecarBridge {
             let mut replayed = event.clone();
             replayed.plugin_ids = Some(targets);
             replayed.replayed = true;
-            let _ = self
-                .shared
+            self.shared
                 .send_notification(METHOD_EVENT_NOTIFY, &replayed)
-                .await;
+                .await?;
         }
-        *self.shared.state.write().await = SidecarState::Ready;
+        if let Some(generation) = rebuilt_generation {
+            self.shared
+                .send_frame(
+                    &JsonRpcFrame {
+                        jsonrpc: "2.0".to_owned(),
+                        method: Some(wire::EVENT_REPLAY_COMPLETE.to_owned()),
+                        id: None,
+                        params: None,
+                        result: None,
+                        error: None,
+                    },
+                    Some(generation),
+                )
+                .await?;
+        }
+        let mut state = self.shared.state.write().await;
+        if self.shared.crash_loop.load(Ordering::Acquire) {
+            return Err(self.shared.degraded_error());
+        }
+        if *self.shared.current_connection().await?.closed.borrow() {
+            return Err(SidecarError::kind(SidecarErrorKind::WorkerGone));
+        }
+        *state = SidecarState::Ready;
         drop(buffer);
+        Ok(())
+    }
+
+    async fn flush_event_gaps(
+        &self,
+        loaded: &[String],
+        gaps: &EventGaps,
+    ) -> Result<(), SidecarError> {
+        for plugin_id in loaded {
+            if self.shared.plugin_disabled(plugin_id) {
+                continue;
+            }
+            let Some(by_session) = gaps.get(plugin_id) else {
+                continue;
+            };
+            let mut permitted = by_session.iter().filter_map(|(session, gap)| {
+                self.shared
+                    .allows(plugin_id, session.as_deref().unwrap_or_default())
+                    .then_some(gap)
+            });
+            if let Some(first) = permitted.next() {
+                let mut summary = first.clone();
+                for gap in permitted {
+                    if event_order(&gap.cursor) < event_order(&summary.cursor) {
+                        summary.cursor.clone_from(&gap.cursor);
+                    }
+                    if event_order(&gap.through) > event_order(&summary.through) {
+                        summary.through.clone_from(&gap.through);
+                    }
+                    summary.dropped_count = summary
+                        .dropped_count
+                        .saturating_add(gap.dropped_count)
+                        .min(wire::MAX_FRAME_ID);
+                }
+                self.shared
+                    .send_notification(METHOD_EVENT_TRUNCATED, &summary)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     /// 一条缓冲事件要补投给哪些插件：已装载、且游标在它之前。
@@ -1039,7 +1789,8 @@ impl SidecarBridge {
         candidates
             .into_iter()
             .filter(|plugin_id| {
-                self.shared.allows_event(plugin_id, event)
+                !self.shared.plugin_disabled(plugin_id)
+                    && self.shared.allows_event(plugin_id, event)
                     && registry
                         .get(plugin_id)
                         .is_some_and(|plugin| replay_after_cursor(&event.id, &plugin.event_cursor))
@@ -1058,9 +1809,10 @@ impl SidecarBridge {
                 let registry = self.shared.registry.lock().await;
                 outstanding.retain(|(event_id, targets)| {
                     targets.iter().any(|plugin_id| {
-                        registry.get(plugin_id).is_some_and(|plugin| {
-                            replay_after_cursor(event_id, &plugin.event_cursor)
-                        })
+                        !self.shared.plugin_disabled(plugin_id)
+                            && registry.get(plugin_id).is_some_and(|plugin| {
+                                replay_after_cursor(event_id, &plugin.event_cursor)
+                            })
                     })
                 });
             }
@@ -1075,12 +1827,15 @@ impl SidecarBridge {
 
     /// 补投停在 `remaining` 开头：每个插件收到一条 `event/truncated`，起点是它第一条没补投的事件。
     async fn truncate_replay(&self, remaining: &[EventNotify]) {
-        let mut dropped: Vec<(String, String, u64)> = Vec::new();
+        let mut dropped: Vec<(String, String, String, u64)> = Vec::new();
         for event in remaining {
             for plugin_id in self.replay_targets(event).await {
-                match dropped.iter_mut().find(|(id, _, _)| *id == plugin_id) {
-                    Some((_, _, count)) => *count += 1,
-                    None => dropped.push((plugin_id, event.id.clone(), 1)),
+                match dropped.iter_mut().find(|(id, _, _, _)| *id == plugin_id) {
+                    Some((_, _, through, count)) => {
+                        *through = event.id.clone();
+                        *count += 1;
+                    }
+                    None => dropped.push((plugin_id, event.id.clone(), event.id.clone(), 1)),
                 }
             }
         }
@@ -1088,7 +1843,7 @@ impl SidecarBridge {
             plugins = dropped.len(),
             "event.replay_stalled: unit stopped acknowledging replayed events"
         );
-        for (plugin_id, cursor, dropped_count) in dropped {
+        for (plugin_id, cursor, through, dropped_count) in dropped {
             let _ = self
                 .shared
                 .send_notification(
@@ -1096,6 +1851,7 @@ impl SidecarBridge {
                     &EventTruncated {
                         plugin_id,
                         cursor,
+                        through,
                         dropped_count,
                         reason: "replay.stalled".to_owned(),
                     },
@@ -1109,7 +1865,15 @@ impl SidecarBridge {
             protocol_versions: vec![PROTOCOL_VERSION.to_owned()],
             ecosystem: "codeagent".to_owned(),
             debug: false,
-            workspace: self.shared.policy.workspace.to_string().into(),
+            workspace: self.shared.policy.workspace.to_string(),
+            security_plugin_ids: Some(
+                self.shared
+                    .policy
+                    .security_plugin_ids
+                    .iter()
+                    .cloned()
+                    .collect(),
+            ),
             adapters: vec![AdapterDeclaration {
                 ecosystem: "codeagent".to_owned(),
                 api: "codeagent-extension".to_owned(),
@@ -1126,7 +1890,17 @@ impl SidecarBridge {
                 self.shared.policy.init_timeout,
                 None,
             )
-            .await?;
+            .await
+            .map_err(|mut error| {
+                if let Some(rpc) = &error.json_rpc {
+                    error.kind = match rpc.code {
+                        wire::PROTOCOL_MISMATCH => SidecarErrorKind::ProtocolMismatch,
+                        wire::METHOD_MISSING => SidecarErrorKind::MethodMissing,
+                        _ => error.kind,
+                    };
+                }
+                error
+            })?;
         let version = value
             .get("protocolVersion")
             .and_then(Value::as_str)
@@ -1134,18 +1908,36 @@ impl SidecarBridge {
         if version != PROTOCOL_VERSION {
             return Err(
                 SidecarError::kind(SidecarErrorKind::ProtocolMismatch).with_detail(format!(
-                    "unit.protocol_mismatch: sidecar speaks {version:?}"
+                    "{}: sidecar speaks {version:?}",
+                    wire::REASON_UNIT_PROTOCOL_MISMATCH
                 )),
             );
         }
         let result: InitializeResult = serde_json::from_value(value).map_err(|error| {
             SidecarError::kind(SidecarErrorKind::ProtocolMismatch)
-                .with_detail(format!("unit.protocol_mismatch: {error}"))
+                .with_detail(format!("{}: {error}", wire::REASON_UNIT_PROTOCOL_MISMATCH))
         })?;
         let missing = missing_methods(&result.methods);
         if !missing.is_empty() {
-            return Err(SidecarError::kind(SidecarErrorKind::MethodMissing)
-                .with_detail(format!("unit.method_missing: {}", missing.join(", "))));
+            return Err(
+                SidecarError::kind(SidecarErrorKind::MethodMissing).with_detail(format!(
+                    "{}: {}",
+                    wire::REASON_UNIT_METHOD_MISSING,
+                    missing.join(", ")
+                )),
+            );
+        }
+        let mut adapters = result
+            .adapters
+            .iter()
+            .filter(|adapter| adapter.ecosystem == params.ecosystem);
+        if adapters
+            .next()
+            .is_none_or(|adapter| adapter.status == AdapterStatusKind::Unsupported)
+            || adapters.any(|adapter| adapter.status == AdapterStatusKind::Unsupported)
+        {
+            return Err(SidecarError::kind(SidecarErrorKind::AdapterUnsupported)
+                .with_detail("codeagent 适配器不可用"));
         }
         Ok(())
     }
@@ -1153,7 +1945,7 @@ impl SidecarBridge {
     async fn next_request_id(&self) -> u64 {
         let mut next = self.shared.next_id.lock().await;
         let id = *next;
-        *next = next.checked_add(1).unwrap_or(1);
+        *next = next.saturating_add(1);
         id
     }
 
@@ -1186,49 +1978,127 @@ impl SidecarBridge {
         request_timeout: Duration,
         call_id: Option<(String, AbortScope)>,
     ) -> Result<TResult, SidecarError> {
+        let deadline = Instant::now() + request_timeout;
         if *self.shared.state.read().await == SidecarState::Degraded {
+            return Err(self.shared.degraded_error());
+        }
+        let connection = self.shared.current_connection().await?;
+        let id = self.next_request_id().await;
+        if id > wire::MAX_FRAME_ID {
             return Err(
-                SidecarError::kind(SidecarErrorKind::WorkerGone).with_detail("sidecar is degraded")
+                SidecarError::kind(SidecarErrorKind::Internal).with_detail("请求编号已耗尽")
             );
         }
-        if self.shared.pending.lock().await.len() >= self.shared.policy.max_inflight {
+        let mut frame = method_frame(method, Some(id), params)?;
+        let mut callback_plugins = Vec::new();
+        if let Some(params) = frame.params.as_mut() {
+            if method == METHOD_HOOK_INVOKE {
+                if let Some(batch) = params["batch"].as_array_mut() {
+                    batch.retain(|plugin| {
+                        plugin
+                            .as_str()
+                            .is_some_and(|id| !self.shared.plugin_disabled(id))
+                    });
+                    callback_plugins
+                        .extend(batch.iter().filter_map(Value::as_str).map(str::to_owned));
+                }
+                if callback_plugins.is_empty() {
+                    return Err(plugin_disabled_error());
+                }
+                params["ctx"]["invoke"] = Value::String(id.to_string());
+            } else if method == METHOD_TOOL_EXECUTE
+                && let Some(plugin) = params["pluginId"].as_str()
+            {
+                if self.shared.plugin_disabled(plugin) {
+                    return Err(plugin_disabled_error());
+                }
+                callback_plugins.push(plugin.to_owned());
+            }
+        }
+        if !callback_plugins.is_empty()
+            && (method == METHOD_TOOL_EXECUTE || !self.shared.policy.security_plugin_ids.is_empty())
+        {
+            let registry = self.shared.registry.lock().await;
+            if callback_plugins.iter().any(|id| {
+                self.shared.policy.security_plugin_ids.contains(id) && !registry.contains(id)
+            }) {
+                return Err(SidecarError::kind(SidecarErrorKind::WorkerGone)
+                    .with_detail("安全类插件不可用"));
+            }
+            if method == METHOD_TOOL_EXECUTE
+                && callback_plugins.iter().any(|id| !registry.contains(id))
+            {
+                return Err(SidecarError::kind(SidecarErrorKind::InvalidRequest)
+                    .with_detail("工具所属插件未加载"));
+            }
+        }
+        let line = encode(&frame, self.shared.policy.max_frame_bytes)?;
+        let (sender, receiver) = oneshot::channel();
+        // 登记随守卫撤销：正常结束时显式撤销，调用方中途丢弃 future 时由守卫撤销。
+        let mut registration = PendingRegistration::new(&self.shared, id);
+        let mut pending = self.shared.pending.lock().await;
+        if pending.len() >= self.shared.policy.max_inflight {
             return Err(SidecarError::kind(SidecarErrorKind::InvalidRequest)
                 .with_detail("too many inflight requests"));
         }
-        let id = self.next_request_id().await;
-        let (sender, receiver) = oneshot::channel();
-        self.shared.pending.lock().await.insert(id, sender);
-        // 登记随守卫撤销：正常结束时显式撤销，调用方中途丢弃 future 时由守卫撤销。
-        let mut registration = PendingRegistration::new(&self.shared, id);
+        pending.insert(
+            id,
+            PendingReply {
+                sender,
+                generation: connection.generation,
+                deadline,
+                active: Arc::clone(&registration.active),
+                callback_plugins: callback_plugins.clone(),
+            },
+        );
         if let Some((call_id, scope)) = call_id
             && matches!(scope, AbortScope::Hook | AbortScope::Tool)
         {
+            let key = (scope, call_id);
             self.shared
                 .call_pending
                 .lock()
                 .await
-                .insert(call_id.clone(), id);
-            registration.call_id = Some(call_id);
+                .insert(key.clone(), id);
+            registration.call_key = Some(key);
         }
-        if let Err(error) = self.shared.send_raw(method, Some(id), params).await {
+        drop(pending);
+        if let Err(error) = connection.send(&line, deadline).await {
             registration.release().await;
             return Err(error);
         }
-        let outcome = timeout(request_timeout, receiver).await;
+        if registration.call_key.is_some() {
+            registration.sent_on = Some(Arc::clone(&connection));
+        }
+        let outcome = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => Err(()),
+            outcome = receiver => Ok(outcome),
+            _ = connection.closed() => {
+                registration.release().await;
+                return Err(SidecarError::kind(SidecarErrorKind::WorkerGone));
+            }
+        };
         registration.release().await;
         let frame = match outcome {
             Ok(Ok(frame)) => frame,
             Ok(Err(_)) => return Err(SidecarError::kind(SidecarErrorKind::WorkerGone)),
             Err(_) => {
+                if method == METHOD_HOOK_INVOKE {
+                    self.shared.report_wall_clock(&callback_plugins).await;
+                }
                 return Err(SidecarError::kind(SidecarErrorKind::RequestTimeout)
                     .with_detail(format!("request {id} timed out")));
             }
         };
         if let Some(error) = frame.error {
+            if method == METHOD_HOOK_INVOKE && error.data.code == wire::REASON_BUDGET_WALL_CLOCK {
+                self.shared.report_wall_clock(&callback_plugins).await;
+            }
             return Err(SidecarError {
                 kind: SidecarErrorKind::Internal,
                 detail: Some(error.message.clone()),
-                json_rpc: Some(error),
+                json_rpc: Some(Box::new(error)),
             });
         }
         let value = frame.result.unwrap_or(Value::Null);
@@ -1242,7 +2112,9 @@ impl SidecarBridge {
 fn handshake_rejected(error: &SidecarError) -> bool {
     matches!(
         error.kind,
-        SidecarErrorKind::ProtocolMismatch | SidecarErrorKind::MethodMissing
+        SidecarErrorKind::ProtocolMismatch
+            | SidecarErrorKind::MethodMissing
+            | SidecarErrorKind::AdapterUnsupported
     )
 }
 
@@ -1276,8 +2148,10 @@ impl Drop for ActiveRequest {
 struct PendingRegistration {
     shared: Arc<RuntimeShared>,
     id: u64,
-    call_id: Option<String>,
+    call_key: Option<CallKey>,
+    sent_on: Option<Arc<Connection>>,
     armed: bool,
+    active: Arc<AtomicBool>,
 }
 
 impl PendingRegistration {
@@ -1285,77 +2159,168 @@ impl PendingRegistration {
         Self {
             shared: Arc::clone(shared),
             id,
-            call_id: None,
+            call_key: None,
+            sent_on: None,
             armed: true,
+            active: Arc::new(AtomicBool::new(true)),
         }
     }
 
     async fn release(mut self) {
+        self.active.store(false, Ordering::Release);
+        unregister(
+            &self.shared,
+            self.id,
+            self.call_key.as_ref(),
+            self.sent_on.as_deref(),
+        )
+        .await;
         self.armed = false;
-        unregister(&self.shared, self.id, self.call_id.take()).await;
     }
 }
 
 impl Drop for PendingRegistration {
     fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
         if !self.armed {
             return;
         }
         let shared = Arc::clone(&self.shared);
-        let (id, call_id) = (self.id, self.call_id.take());
+        let (id, call_key, sent_on) = (self.id, self.call_key.take(), self.sent_on.take());
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move { unregister(&shared, id, call_id).await });
+            handle.spawn(async move {
+                unregister(&shared, id, call_key.as_ref(), sent_on.as_deref()).await;
+            });
         }
     }
 }
 
-/// 撤销一个请求的登记；`callId` 已被同名的新请求占用时不动它。
-async fn unregister(shared: &RuntimeShared, id: u64, call_id: Option<String>) {
-    shared.pending.lock().await.remove(&id);
-    if let Some(call_id) = call_id {
-        let mut calls = shared.call_pending.lock().await;
-        if calls.get(&call_id) == Some(&id) {
-            calls.remove(&call_id);
+/// 撤销请求登记。完整发出且仍未配对的调用才在原通道上通知取消。
+async fn unregister(
+    shared: &RuntimeShared,
+    id: u64,
+    call_key: Option<&CallKey>,
+    sent_on: Option<&Connection>,
+) {
+    let mut pending = shared.pending.lock().await;
+    let Some(key) = call_key else {
+        pending.remove(&id);
+        return;
+    };
+    let mut calls = shared.call_pending.lock().await;
+    let awaiting_reply = pending.remove(&id).is_some();
+    drop(pending);
+    if calls.get(key) == Some(&id) {
+        calls.remove(key);
+    }
+    drop(calls);
+    if awaiting_reply
+        && let Some(connection) = sent_on
+        && !*connection.closed.borrow()
+    {
+        let params = AbortRequest {
+            call_id: key.1.clone(),
+            scope: key.0,
+            request_id: id,
+        };
+        let line = method_frame(METHOD_SIGNAL_ABORT, None, &params)
+            .and_then(|frame| encode(&frame, shared.policy.max_frame_bytes));
+        let result = match line {
+            Ok(line) => connection.try_send(&line).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            tracing::warn!(kind = ?error.kind, "单元取消通知发送失败");
         }
     }
 }
 
-async fn reader_loop(shared: Arc<RuntimeShared>, generation: u64) {
-    let error = loop {
-        match shared.transport.recv().await {
-            Ok(Some(line)) => match decode_frame(&line) {
-                Ok(frame) => {
-                    if let Err(error) = handle_frame(&shared, frame, generation).await {
-                        tracing_sidecar_error(&error);
-                    }
+async fn reader_loop(
+    shared: Weak<RuntimeShared>,
+    connection: Arc<Connection>,
+    mut reader: Box<dyn SidecarReader>,
+) {
+    let mut service_starts = ServiceStarts::new();
+    loop {
+        let recv = reader.recv();
+        tokio::pin!(recv);
+        let next = poll_fn(|cx| {
+            let frame = recv.as_mut().poll(cx);
+            if frame.is_pending()
+                && let Some(shared) = shared.upgrade()
+            {
+                for (call, cancel) in service_starts.drain(..) {
+                    tokio::spawn(run_service(
+                        Arc::clone(&shared),
+                        call,
+                        connection.generation,
+                        cancel,
+                    ));
                 }
-                Err(error) => tracing::warn!(%error, "frame.invalid: dropped undecodable frame"),
-            },
-            Ok(None) => break SidecarError::kind(SidecarErrorKind::WorkerGone),
+            }
+            frame
+        });
+        let result = tokio::select! {
+            biased;
+            _ = connection.closed() => break,
+            result = next => result,
+        };
+        match result {
+            Ok(Some(frame)) => {
+                let Some(shared) = shared.upgrade() else {
+                    return;
+                };
+                let result = match frame {
+                    ReadFrame::Line(line) => {
+                        decode_inbound(&shared, &line, connection.generation, &mut service_starts)
+                            .await
+                    }
+                    ReadFrame::Oversized {
+                        kind,
+                        id,
+                        limit_bytes,
+                        read_bytes,
+                    } => {
+                        let reply =
+                            JsonRpcFrame::frame_too_large_reply(id, limit_bytes, read_bytes);
+                        match kind {
+                            FrameKind::Reply => {
+                                if let Some(id) = id
+                                    && let Some(sender) = shared.take_pending(id).await
+                                {
+                                    let _ = sender.send(reply);
+                                }
+                                Ok(())
+                            }
+                            FrameKind::Request => {
+                                shared.send_frame(&reply, Some(connection.generation)).await
+                            }
+                            FrameKind::Notification | FrameKind::Unknown => Ok(()),
+                        }
+                    }
+                };
+                if let Err(error) = result {
+                    tracing_sidecar_error(&error);
+                }
+            }
+            Ok(None) => break,
             Err(error) => {
                 tracing_sidecar_error(&error);
-                break error;
+                break;
             }
         }
-    };
-    // 收尾与拉起互斥：拿到拉起锁后代次仍是自己，才代表当前单元；已经换了新进程时不再改动状态，
-    // 也不碰新进程的传输。
-    let _guard = shared.start_lock.lock().await;
-    if shared.generation.load(Ordering::Acquire) != generation {
-        return;
     }
-    shared.fail_pending(error).await;
-    shared.service_pending.lock().await.clear();
-    shared.service_call_ids.lock().await.clear();
-    let mut state = shared.state.write().await;
-    if matches!(
-        *state,
-        SidecarState::Ready | SidecarState::Starting | SidecarState::Stopping
-    ) {
-        *state = SidecarState::Stopped;
-    }
-    drop(state);
-    let _ = shared.transport.shutdown().await;
+    connection.close();
+    let generation = connection.generation;
+    tokio::spawn(async move {
+        let Some(shared) = shared.upgrade() else {
+            return;
+        };
+        let _guard = shared.start_lock.clone().lock_owned().await;
+        SidecarBridge { shared }
+            .reap_closed_connection(Some(generation))
+            .await;
+    });
 }
 
 fn spawn_idle_watcher(shared: &Arc<RuntimeShared>) {
@@ -1379,71 +2344,73 @@ fn spawn_idle_watcher(shared: &Arc<RuntimeShared>) {
 }
 
 fn tracing_sidecar_error(error: &SidecarError) {
-    if let Some(detail) = &error.detail {
-        eprintln!("plugin-host-manager transport error: {detail}");
-    }
+    tracing::debug!({ "error.type" = ?error.kind }, "单元通道处理失败");
 }
 
-async fn handle_frame(
+async fn decode_inbound(
     shared: &Arc<RuntimeShared>,
-    frame: JsonRpcFrame,
+    line: &[u8],
     generation: u64,
+    service_starts: &mut ServiceStarts,
 ) -> Result<(), SidecarError> {
-    // 分派或配对之前按字段组合与方法登记检查（boundary-wire 的 JsonRpcFrame::inbound）。
-    match frame.inbound(Direction::UnitToKernel) {
-        Ok(Frame::Reply { id }) => {
+    let parsed = match ParsedFrame::parse(line) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return shared
+                .send_frame(&error.error_reply(), Some(generation))
+                .await;
+        }
+    };
+    let frame = match parsed.validate(Direction::UnitToKernel) {
+        Ok(frame) => frame,
+        Err(error) => {
+            if error.kind == FrameKind::Reply
+                && let Some(id) = error.id
+                && let Some(sender) = shared.take_pending(id).await
+            {
+                let _ = sender.send(JsonRpcFrame::error_reply(
+                    Some(id),
+                    error.code,
+                    &error.message,
+                    error.reason,
+                ));
+            } else if let Some(mut reply) = error.request_error_reply() {
+                if let Some(rpc_error) = reply.error.as_mut() {
+                    rpc_error
+                        .message
+                        .truncate(rpc_error.message.floor_char_boundary(256));
+                }
+                return shared.send_frame(&reply, Some(generation)).await;
+            }
+            tracing::warn!(code = error.code, "单元帧未通过协议校验");
+            return Ok(());
+        }
+    };
+    if let Some(id) = frame.id {
+        if let Some(id) = id {
+            if frame.method.is_some() {
+                return shared
+                    .send_frame(
+                        &JsonRpcFrame::error_reply(
+                            Some(id),
+                            wire::METHOD_NOT_FOUND,
+                            "内核未实现该方法",
+                            wire::REASON_PROTOCOL_METHOD_NOT_FOUND,
+                        ),
+                        Some(generation),
+                    )
+                    .await;
+            }
             if let Some(sender) = shared.take_pending(id).await {
                 let _ = sender.send(frame);
             }
-            return Ok(());
+        } else {
+            tracing::warn!(
+                code = frame.error.map(|error| error.code),
+                "单元报告无法配对的协议错误"
+            );
         }
-        Ok(Frame::UnpairedError) => {
-            tracing::warn!(error = ?frame.error, "unit reported an error it could not pair");
-            return Ok(());
-        }
-        Ok(Frame::Request { id, method }) => {
-            // 单元不向内核发请求；登记里方向对的请求也没有内核侧实现。
-            return reject_request(
-                shared,
-                id,
-                external_wire::boundary::METHOD_NOT_FOUND,
-                &format!("method not found: {method}"),
-            )
-            .await;
-        }
-        Ok(Frame::Notification { .. }) => {}
-        Err(error) => {
-            tracing::warn!(?error, "frame.invalid: dropped frame from unit");
-            let (code, message) = match error {
-                FrameViolation::UnknownMethod => (
-                    external_wire::boundary::METHOD_NOT_FOUND,
-                    "method not found".to_owned(),
-                ),
-                FrameViolation::Misrouted => (
-                    external_wire::boundary::INVALID_REQUEST,
-                    "misrouted frame".to_owned(),
-                ),
-                FrameViolation::Invalid(reason) => {
-                    (external_wire::boundary::INVALID_REQUEST, reason.to_owned())
-                }
-            };
-            // 带 id、像回复的坏帧：结束对应的在途请求，不让它等到超时。
-            if let Some(id) = frame.id.flatten() {
-                if frame.method.is_none() {
-                    if let Some(sender) = shared.take_pending(id).await {
-                        let _ = sender.send(JsonRpcFrame::error_reply(
-                            Some(id),
-                            code,
-                            &message,
-                            "protocol.invalid_request",
-                        ));
-                    }
-                } else {
-                    return reject_request(shared, id, code, &message).await;
-                }
-            }
-            return Ok(());
-        }
+        return Ok(());
     }
     match frame.method.as_deref().unwrap_or_default() {
         METHOD_MANIFEST => {
@@ -1490,6 +2457,14 @@ async fn handle_frame(
                     .get(&ack.plugin_id)
                     .and_then(|plugin| plugin.event_cursor.clone())
             };
+            let mut gaps = shared.dropped_events.lock().await;
+            if let Some(by_session) = gaps.get_mut(&ack.plugin_id) {
+                by_session.retain(|_, gap| replay_after_cursor(&gap.through, &cursor));
+                if by_session.is_empty() {
+                    gaps.remove(&ack.plugin_id);
+                }
+            }
+            drop(gaps);
             shared
                 .event_cursors
                 .lock()
@@ -1505,10 +2480,74 @@ async fn handle_frame(
             let call: ServiceCall = serde_json::from_value(params).map_err(|error| {
                 SidecarError::kind(SidecarErrorKind::Internal).with_detail(error.to_string())
             })?;
-            tokio::spawn(handle_service_call(Arc::clone(shared), call, generation));
+            if let Some(start) = register_service(shared, call, generation).await {
+                service_starts.retain_mut(|(_, cancel)| {
+                    matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+                });
+                service_starts.push(start);
+            }
             Ok(())
         }
-        METHOD_CAPABILITY => Ok(()),
+        METHOD_CAPABILITY => {
+            let report: CapabilityReport =
+                serde_json::from_value(frame.params.unwrap_or(Value::Null))
+                    .map_err(|_| SidecarError::kind(SidecarErrorKind::InvalidRequest))?;
+            if report.reason == wire::CAPABILITY_REASON_PLUGIN_DISABLED
+                && let Some(plugin_id) = &report.plugin_id
+            {
+                if shared.policy.security_plugin_ids.contains(plugin_id) {
+                    shared.report_security_unavailable(plugin_id.clone()).await;
+                    degrade_connection(shared, generation).await;
+                    return Ok(());
+                }
+                shared
+                    .disabled_plugins
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(plugin_id.clone());
+                shared.event_acked.notify_waiters();
+            }
+            if report.reason == wire::CAPABILITY_REASON_UNIT_CRASH_LOOP {
+                stop_crash_loop(shared, generation).await;
+            }
+            if report.reason == wire::REASON_BUDGET_WALL_CLOCK {
+                return Ok(());
+            }
+            shared.report(report).await;
+            Ok(())
+        }
+        wire::WORKER_REBUILT => {
+            let rebuilt: wire::WorkerRebuilt =
+                serde_json::from_value(frame.params.unwrap_or(Value::Null))
+                    .map_err(|_| SidecarError::kind(SidecarErrorKind::InvalidRequest))?;
+            let count_restart = rebuilt
+                .plugin_id
+                .as_ref()
+                .is_none_or(|plugin_id| shared.policy.security_plugin_ids.contains(plugin_id));
+            reconcile_worker(shared, &rebuilt, generation).await;
+            shared
+                .report(CapabilityReport {
+                    reason: wire::CAPABILITY_REASON_WORKER_REBUILT.to_owned(),
+                    plugin_id: rebuilt.plugin_id,
+                    detail: None,
+                    count: Some(1),
+                })
+                .await;
+            if count_restart && shared.record_crash().await {
+                stop_crash_loop(shared, generation).await;
+            } else {
+                let bridge = SidecarBridge {
+                    shared: Arc::clone(shared),
+                };
+                tokio::spawn(async move {
+                    let _guard = bridge.shared.start_lock.lock().await;
+                    if let Err(error) = bridge.replay_events_for(Some(generation)).await {
+                        tracing_sidecar_error(&error);
+                    }
+                });
+            }
+            Ok(())
+        }
         METHOD_SIGNAL_ABORT => {
             let params = frame.params.ok_or_else(|| {
                 SidecarError::kind(SidecarErrorKind::InvalidRequest)
@@ -1517,28 +2556,16 @@ async fn handle_frame(
             let abort: AbortRequest = serde_json::from_value(params).map_err(|error| {
                 SidecarError::kind(SidecarErrorKind::InvalidRequest).with_detail(error.to_string())
             })?;
-            if abort.scope == AbortScope::Sdk
-                && let Some(key) = shared
-                    .service_call_ids
-                    .lock()
-                    .await
-                    .remove(&(generation, abort.call_id.clone()))
-                && let Some(call) = shared.service_pending.lock().await.remove(&key)
-            {
-                send_service_result(
-                    shared,
-                    ServiceResult {
-                        service_seq: call.service_seq,
-                        ok: false,
-                        value: None,
-                        error: Some(ServiceErrorBody {
-                            code: "frame.stale".to_owned(),
-                            message: "SDK call aborted".to_owned(),
-                            detail: None,
-                        }),
-                    },
-                )
-                .await;
+            if abort.scope == AbortScope::Sdk {
+                service_starts.retain(|(call, _)| call.service_seq != abort.request_id);
+                if let Some(call) = take_service(shared, generation, abort.request_id).await {
+                    send_service_result_for(
+                        shared,
+                        generation,
+                        service_error(&call, wire::REASON_FRAME_STALE, "SDK 调用已取消"),
+                    )
+                    .await;
+                }
             }
             Ok(())
         }
@@ -1546,146 +2573,232 @@ async fn handle_frame(
     }
 }
 
-async fn reject_request(
-    shared: &RuntimeShared,
-    id: u64,
-    code: i32,
-    message: &str,
-) -> Result<(), SidecarError> {
-    let reason = if code == external_wire::boundary::METHOD_NOT_FOUND {
-        "protocol.method_not_found"
-    } else {
-        "protocol.invalid_request"
-    };
-    let line = encode(
-        &JsonRpcFrame::error_reply(Some(id), code, message, reason),
-        shared.policy.max_frame_bytes,
-    )?;
-    shared.transport.send(&line).await
+async fn stop_crash_loop(shared: &RuntimeShared, generation: u64) {
+    shared.crash_loop.store(true, Ordering::Release);
+    degrade_connection(shared, generation).await;
 }
 
-async fn handle_service_call(shared: Arc<RuntimeShared>, call: ServiceCall, generation: u64) {
-    let key: ServiceKey = (generation, call.service_seq.clone());
-    let mut service_pending = shared.service_pending.lock().await;
-    if service_pending.len() >= MAX_SERVICE_INFLIGHT {
-        drop(service_pending);
-        let result = service_error(&call, "budget.inflight", "too many SDK calls are inflight");
-        send_service_result_for(&shared, generation, result).await;
-        return;
+async fn degrade_connection(shared: &RuntimeShared, generation: u64) {
+    *shared.state.write().await = SidecarState::Degraded;
+    if let Ok(connection) = shared.current_connection().await
+        && connection.generation == generation
+    {
+        connection.close();
     }
-    if service_pending.contains_key(&key) {
-        return;
+}
+
+async fn reconcile_worker(shared: &RuntimeShared, rebuilt: &wire::WorkerRebuilt, generation: u64) {
+    {
+        let mut pending = shared.service_pending.lock().await;
+        pending.by_seq.retain(|(epoch, _), _| *epoch != generation);
+        pending
+            .by_call_id
+            .retain(|(epoch, _), _| *epoch != generation);
     }
-    service_pending.insert(key.clone(), call.clone());
-    let index = (generation, call.call_id.clone());
+    let removed = {
+        let mut registry = shared.registry.lock().await;
+        let mut declared = shared
+            .declared_hooks
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut removed = Vec::new();
+        for plugin_id in registry.plugin_ids() {
+            if rebuilt.loaded_plugin_ids.contains(&plugin_id)
+                && !rebuilt.failed_plugin_ids.contains(&plugin_id)
+            {
+                continue;
+            }
+            let _ = registry.unload(&plugin_id);
+            if !shared.policy.security_plugin_ids.contains(&plugin_id)
+                && declared.get_mut(&plugin_id).is_some_and(|hooks| {
+                    hooks.retain(|(event, phase)| {
+                        event == PERMISSION_EVENT && *phase == HookPhase::Decide
+                    });
+                    hooks.is_empty()
+                })
+            {
+                declared.remove(&plugin_id);
+            }
+            removed.push(plugin_id);
+        }
+        removed
+    };
+    for plugin_id in removed {
+        if rebuilt.failed_plugin_ids.contains(&plugin_id) {
+            shared
+                .report(CapabilityReport {
+                    reason: wire::REASON_PLUGIN_FAILED.to_owned(),
+                    plugin_id: Some(plugin_id.clone()),
+                    detail: None,
+                    count: Some(1),
+                })
+                .await;
+        }
+        if shared.policy.security_plugin_ids.contains(&plugin_id) {
+            shared.report_security_unavailable(plugin_id).await;
+        }
+    }
+    shared.event_acked.notify_waiters();
+}
+
+async fn take_service(
+    shared: &RuntimeShared,
+    generation: u64,
+    request_id: u64,
+) -> Option<ServiceCall> {
     shared
-        .service_call_ids
+        .service_pending
         .lock()
         .await
-        .insert(index.clone(), key.clone());
-    drop(service_pending);
+        .take(generation, request_id)
+}
+
+async fn register_service(
+    shared: &RuntimeShared,
+    call: ServiceCall,
+    generation: u64,
+) -> Option<(ServiceCall, oneshot::Receiver<()>)> {
+    if shared.plugin_disabled(&call.plugin_id) || !shared.callback_is_live(&call, generation).await
+    {
+        reject_stale_service(shared, &call, generation).await;
+        return None;
+    }
+    let key = (generation, call.service_seq);
+    let mut pending = shared.service_pending.lock().await;
+    if pending.by_seq.contains_key(&key) {
+        return None;
+    }
+    if pending.by_seq.len() >= MAX_SERVICE_INFLIGHT {
+        drop(pending);
+        send_service_result_for(
+            shared,
+            generation,
+            service_error(&call, wire::REASON_BUDGET_INFLIGHT, "SDK 调用达到并发上限"),
+        )
+        .await;
+        return None;
+    }
+    let (cancel, receiver) = oneshot::channel();
+    pending
+        .by_call_id
+        .entry((generation, call.call_id.clone()))
+        .or_default()
+        .push(call.service_seq);
+    pending.by_seq.insert(
+        key,
+        PendingService {
+            call: call.clone(),
+            _cancel: cancel,
+        },
+    );
+    Some((call, receiver))
+}
+
+async fn run_service(
+    shared: Arc<RuntimeShared>,
+    call: ServiceCall,
+    generation: u64,
+    cancel: oneshot::Receiver<()>,
+) {
+    let outcome = tokio::select! {
+        biased;
+        _ = cancel => return,
+        outcome = timeout(shared.policy.request_timeout, route_service(&shared, &call, generation)) => outcome,
+    };
+    if take_service(&shared, generation, call.service_seq)
+        .await
+        .is_none()
+    {
+        return;
+    }
+    let result = match outcome {
+        Ok(Ok(value)) => ServiceResult {
+            service_seq: call.service_seq,
+            ok: true,
+            value: Some(value),
+            error: None,
+        },
+        Ok(Err(error)) => ServiceResult {
+            service_seq: call.service_seq,
+            ok: false,
+            value: None,
+            error: Some(error),
+        },
+        Err(_) => service_error(&call, wire::REASON_FRAME_STALE, "SDK 调用超时"),
+    };
+    send_service_result_for(&shared, generation, result).await;
+}
+
+async fn route_service(
+    shared: &RuntimeShared,
+    call: &ServiceCall,
+    generation: u64,
+) -> Result<Value, ServiceErrorBody> {
+    let error = |code: &str, message: &str| ServiceErrorBody {
+        code: code.to_owned(),
+        message: message.to_owned(),
+        detail: None,
+    };
+    let verify_scope = || {
+        if shared.allows_call(call) {
+            Ok(())
+        } else {
+            Err(error(
+                "session.out_of_scope",
+                "extension outside session scope",
+            ))
+        }
+    };
     let grants = shared
         .registry
         .lock()
         .await
         .get(&call.plugin_id)
-        .map(|plugin| plugin.grants.clone());
-    let Some(grants) = grants else {
-        shared.service_pending.lock().await.remove(&key);
-        shared.service_call_ids.lock().await.remove(&index);
-        send_service_result_for(
-            &shared,
-            generation,
-            service_error(&call, "extension.not_loaded", "plugin is not loaded"),
-        )
-        .await;
-        return;
-    };
-    let verify_scope = || {
-        if shared.allows_call(&call) {
-            Ok(())
-        } else {
-            Err(ServiceErrorBody {
-                code: "session.out_of_scope".into(),
-                message: "extension outside session scope".into(),
-                detail: None,
-            })
-        }
-    };
-    if let Err(error) = verify_scope().and_then(|()| validate_grant(&call, &grants)) {
-        shared.service_pending.lock().await.remove(&key);
-        shared.service_call_ids.lock().await.remove(&index);
-        send_service_result_for(
-            &shared,
-            generation,
-            ServiceResult {
-                service_seq: call.service_seq,
-                ok: false,
-                value: None,
-                error: Some(error),
-            },
-        )
-        .await;
-        return;
+        .map(|plugin| plugin.grants.clone())
+        .ok_or_else(|| error(wire::REASON_OBJECT_STALE, "插件未加载"))?;
+    verify_scope()?;
+    validate_grant(call, &grants)?;
+    let router = shared
+        .service_router
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| error(wire::REASON_SERVICE_NOT_OFFERED, "SDK 路由未挂载"))?;
+    if shared.plugin_disabled(&call.plugin_id) || !shared.callback_is_live(call, generation).await {
+        return Err(error(wire::REASON_FRAME_STALE, "回调已结束或作废"));
     }
-    let router = shared.service_router.read().await.clone();
-    let Some(router) = router else {
-        shared.service_pending.lock().await.remove(&key);
-        shared.service_call_ids.lock().await.remove(&index);
-        send_service_result_for(
-            &shared,
-            generation,
-            service_error(&call, "service.not_offered", "no SDK router is mounted"),
-        )
-        .await;
-        return;
-    };
-    if shared.generation.load(Ordering::Acquire) != generation {
-        shared.service_pending.lock().await.remove(&key);
-        shared.service_call_ids.lock().await.remove(&index);
-        return;
-    }
-    let call_result = timeout(shared.policy.request_timeout, router.call(call.clone())).await;
-    if shared.service_pending.lock().await.remove(&key).is_none() {
-        shared.service_call_ids.lock().await.remove(&index);
-        return;
-    }
-    shared.service_call_ids.lock().await.remove(&index);
-    let result = match call_result {
-        Ok(result) => verify_scope().and(result),
-        Err(_) => Err(ServiceErrorBody {
-            code: "frame.stale".to_owned(),
-            message: "SDK service call timed out".to_owned(),
+    verify_scope()?;
+    let result = router.call(call.clone()).await;
+    verify_scope().and(result)
+}
+
+async fn reject_stale_service(shared: &RuntimeShared, call: &ServiceCall, generation: u64) {
+    shared
+        .report(CapabilityReport {
+            reason: wire::CAPABILITY_REASON_FRAME_STALE.to_owned(),
+            plugin_id: Some(call.plugin_id.clone()),
+            count: Some(1),
             detail: None,
-        }),
-    };
-    let result = ServiceResult {
-        service_seq: call.service_seq,
-        ok: result.is_ok(),
-        value: result.as_ref().ok().cloned(),
-        error: result.err(),
-    };
-    send_service_result_for(&shared, generation, result).await;
-}
-
-/// 只把结果写给发起调用的那一代单元；单元已换代时丢弃。核对与写出都在代次读锁里，期间不会换代。
-async fn send_service_result_for(shared: &RuntimeShared, generation: u64, result: ServiceResult) {
-    let _gate = shared.generation_gate.read().await;
-    if shared.generation.load(Ordering::Acquire) != generation {
-        return;
-    }
-    send_service_result(shared, result).await;
-}
-
-async fn send_service_result(shared: &RuntimeShared, result: ServiceResult) {
-    let _ = shared
-        .send_notification(METHOD_SERVICE_RESULT, &result)
+        })
         .await;
+    send_service_result_for(
+        shared,
+        generation,
+        service_error(call, wire::REASON_FRAME_STALE, "回调已结束或作废"),
+    )
+    .await;
+}
+
+/// 只把结果写给发起调用的那一代单元。
+async fn send_service_result_for(shared: &RuntimeShared, generation: u64, result: ServiceResult) {
+    if let Ok(frame) = method_frame(METHOD_SERVICE_RESULT, None, &result) {
+        let _ = shared.send_frame(&frame, Some(generation)).await;
+    }
 }
 
 fn service_error(call: &ServiceCall, code: &str, message: &str) -> ServiceResult {
     ServiceResult {
-        service_seq: call.service_seq.clone(),
+        service_seq: call.service_seq,
         ok: false,
         value: None,
         error: Some(ServiceErrorBody {

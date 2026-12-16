@@ -1,6 +1,6 @@
-pub(super) use crate::mock_runtime::effects::dispatch::*;
 #[cfg(test)]
 use crate::ServerState;
+pub(super) use crate::mock_runtime::effects::dispatch::*;
 #[cfg(test)]
 use agent_runtime_contracts::ExternalInvocationKind;
 #[cfg(test)]

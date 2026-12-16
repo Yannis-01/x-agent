@@ -382,15 +382,17 @@ impl SessionRevert {
         }
 
         // 回退完成通知：`code` 只回文件也算一次回退（会话未动，`removedMessageIDs` 为空）。
-        // 被移除消息的 `message/removed` 由 `rewind_message` 的视图重建路径逐条发布，本插件不
+        // 被移除消息的 `session-management/message/removed` 由 `rewind_message` 的视图重建路径逐条发布，本插件不
         // 重复发布（否则同一消息会有两条移除事件）。
         self.events
-            .session_reverted(SessionRevertedPayload {
-                session_id: session_id.clone(),
-                message_id: message_id.clone(),
-                part_id: part_id.clone(),
-                snapshot: None,
-            })
+            .session_reverted(
+                &session_id,
+                SessionRevertedPayload {
+                    message_id: message_id.clone(),
+                    part_id: part_id.clone(),
+                    snapshot: None,
+                },
+            )
             .await;
 
         // 用回退后的重建视图重算会话响应，保证调用方拿到截断后的会话。

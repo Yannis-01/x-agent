@@ -59,7 +59,7 @@ pub fn recorder() -> observability_service_contracts::OperationRecorder {
 pub struct Mounted {
     pub runtime: Runtime,
     pub service: Arc<ToolRuntimeService>,
-    pub authority: ToolAuthority,
+    pub authority: Arc<ToolAuthority>,
     pub tasks: Arc<task_list_contracts::TaskListService>,
     /// The plugin's fiber; disposing it withdraws the whole assembly.
     pub plugin: cordis_plugin_sdk::FiberHandle,
@@ -254,10 +254,10 @@ pub async fn mount_with(
     task_track_enabled: Option<bool>,
     blocked_event: Option<&'static str>,
 ) -> Result<Mounted, Box<dyn std::error::Error>> {
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let host = Arc::new(
         ToolRuntimeHost::new(
-            authority.verifier(),
+            Arc::clone(&authority),
             limits(),
             tokio::runtime::Handle::current(),
             recorder(),

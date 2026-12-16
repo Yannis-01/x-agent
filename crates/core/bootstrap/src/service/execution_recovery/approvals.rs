@@ -151,6 +151,9 @@ impl Journal {
             }
             ("suspended", Phase::Running, TurnBoundary::ResolveApproval(_)) => Ok(Phase::Queued),
             ("approval", Phase::Running, TurnBoundary::ResolveApproval(call)) => {
+                if blocked(db, workspace)? {
+                    return Err(Error::UnsafeResume);
+                }
                 let changed = db
                     .execute(
                         "UPDATE evidence SET state='started' WHERE session=? AND submission=?

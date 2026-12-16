@@ -1,10 +1,11 @@
-//! `context-recap` 的 Cordis 装配测试：真实运行时里验证 `session/next/closed` 订阅、`autoRecapEnabled`
+//! `context-recap` 的 Cordis 装配测试：真实运行时里验证 `session-management/session/next/closed` 订阅、`autoRecapEnabled`
 //! 门控与 `autoRecapEnabled` 字段声明。
 //!
 //! 模型目录用假 `ModelAdapter`（`support::fake_model`），会话视图用内存版 `SessionService`
 //! （`support::FakeSession`），配置服务用内存假件：装配测试只关心「事件进来后是否生成」与
 //! 「配置是否被读到」，不验证配置域的存储实现。
 
+use codeagent_plugin_session_management::codeagent::event_envelope::envelope_for;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -250,14 +251,16 @@ impl Mounted {
         self.runtime.context()
     }
 
-    /// 发布 `session/next/closed`：与真实关闭流程同一事件、同一载荷。
+    /// 发布 `session-management/session/next/closed`：与真实关闭流程同一事件、同一载荷。
     fn close(&self) {
         self.context()
-            .emit::<SessionClosedEvent>(SessionClosedPayload {
-                session_id: self.session_id.clone(),
-                cwd: None,
-                reason: SessionCloseReason::Other,
-            })
+            .emit::<SessionClosedEvent>(envelope_for::<SessionClosedEvent, _>(
+                &self.session_id,
+                SessionClosedPayload {
+                    cwd: None,
+                    reason: SessionCloseReason::Other,
+                },
+            ))
             .unwrap();
     }
 
@@ -366,11 +369,13 @@ async fn closed_event_for_an_unreadable_session_is_skipped() {
     // 未登记的会话：回读消息视图失败，按 skipped 返回，事件发布方不受影响。
     mounted
         .context()
-        .emit::<SessionClosedEvent>(SessionClosedPayload {
-            session_id: unregistered,
-            cwd: None,
-            reason: SessionCloseReason::Other,
-        })
+        .emit::<SessionClosedEvent>(envelope_for::<SessionClosedEvent, _>(
+            &unregistered,
+            SessionClosedPayload {
+                cwd: None,
+                reason: SessionCloseReason::Other,
+            },
+        ))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -381,7 +386,7 @@ async fn closed_event_for_an_unreadable_session_is_skipped() {
     mounted.dispose().await;
 }
 
-/// 事件订阅只认 `session/next/closed`：其它会话事件不触发按会话生成。
+/// 事件订阅只认 `session-management/session/next/closed`：其它会话事件不触发按会话生成。
 #[tokio::test]
 async fn the_subscription_is_registered_on_the_closed_event() {
     let mounted = Mounted::start(None).await;

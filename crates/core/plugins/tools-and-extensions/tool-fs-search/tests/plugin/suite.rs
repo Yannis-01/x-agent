@@ -1,5 +1,7 @@
 //! The suite plugin registers Glob and Grep from one Cordis generation and
 //! owns the rewriter each definition requires.
+use std::sync::Arc;
+
 use crate::{grep_support, runtime_support};
 use codeagent_plugin_tool_fs_search::{
     GLOB_TOOL_NAME, GREP_TOOL_NAME, GlobOptions, ToolFsSearchConfig, ToolFsSearchPlugin,
@@ -10,10 +12,10 @@ use tool_execution_contracts::*;
 #[tokio::test]
 async fn suite_registers_glob_and_grep_and_withdraws_them_together() {
     let backend = grep_support::Fixture::new().await;
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let host = std::sync::Arc::new(
         codeagent_plugin_tool_runtime::ToolRuntimeHost::new(
-            authority.verifier(),
+            Arc::clone(&authority),
             runtime_support::limits(),
             tokio::runtime::Handle::current(),
             runtime_support::test_recorder(),

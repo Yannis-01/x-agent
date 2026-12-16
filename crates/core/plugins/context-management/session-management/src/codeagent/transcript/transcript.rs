@@ -7,11 +7,13 @@ use context_management_contracts::transcript::transcript::{
     TranscriptTarget,
 };
 use core_contracts::SessionId;
+use serde_json::{Map, Value};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use super::pending::PendingInits;
+use crate::codeagent::session::ids::APP_VERSION;
 
 const LOG_TARGET: &str = "codeagent_transcript";
 const REGISTRY_POISONED: &str = "transcript backend registry poisoned";
@@ -27,7 +29,8 @@ const REGISTRY_POISONED: &str = "transcript backend registry poisoned";
 /// `create_session` 不建文件：init 条目先登记在 [`PendingInits`] 里，`append_entry` 在写入前把
 /// 它物化（建转录 + 先写 init），因此 init 恒为转录首条记录。待落盘会话上的 `flush` /
 /// `relocate_transcript` / `delete_transcript` / `read_events` 按「磁盘上没有转录」的语义答复，
-/// 不会因为查询或收尾就把文件建出来。
+/// 不会因为查询或收尾就把文件建出来；`get_transcript_path` 例外地按登记的落点回答将要落盘的
+/// 路径，同样不建文件。
 #[derive(Clone, Default)]
 pub struct Transcript {
     /// 候选后端，按注册顺序存放。
@@ -119,7 +122,12 @@ impl Transcript {
             .await?;
         self.backend_for(session_id)
             .await?
-            .append_entry(session_id, entry_value(pending.entry()), None, None)
+            .append_entry(
+                session_id,
+                with_entry_envelope(session_id, entry_value(pending.entry())),
+                None,
+                None,
+            )
             .await?;
         self.pending.forget(session_id);
         Ok(())
@@ -234,14 +242,7 @@ impl TranscriptApi for Transcript {
             // 同类后端已在位：只有两边都给出且相等的配置指纹才算幂等重注册（先注册者保留）；
             // 指纹不同或任一方缺失都是冲突。
             return match (registered.config_fingerprint(), fingerprint) {
-                (Some(registered), Some(incoming)) if registered == incoming => {
-                    tracing::info!(
-                        target: LOG_TARGET,
-                        backend_kind = %kind,
-                        "transcript_backend_re_registered_with_an_identical_config"
-                    );
-                    Ok(())
-                }
+                (Some(registered), Some(incoming)) if registered == incoming => Ok(()),
                 _ => {
                     tracing::warn!(target: LOG_TARGET, backend_kind = %kind, "transcript_backend_already_registered");
                     Err(StoreError::AlreadyRegistered { backend_kind: kind })
@@ -249,7 +250,6 @@ impl TranscriptApi for Transcript {
             };
         }
         candidates.push(backend);
-        tracing::info!(target: LOG_TARGET, backend_kind = %kind, "transcript_backend_registered");
         Ok(())
     }
 
@@ -308,8 +308,8 @@ impl TranscriptApi for Transcript {
         Box::pin(async move {
             // 会话第一次真实写入时先把登记的 init 落盘，init 因此恒为首条记录。
             self.materialize(session_id).await?;
-            // 链字段补全与修订仲裁归后端；本层仅把调用方条目转成条目 JSON 后透传。
-            let value = entry_value(entry);
+            // 链字段补全与修订仲裁归后端；本层把调用方条目转成条目 JSON 并补会话归属后透传。
+            let value = with_entry_envelope(session_id, entry_value(entry));
             self.backend_for(session_id)
                 .await?
                 .append_entry(session_id, value, expected_revision, operation_id)
@@ -472,6 +472,50 @@ impl TranscriptApi for Transcript {
             Ok(ids)
         })
     }
+
+    /// 会话主转录文件的绝对路径（语义见 trait 文档）。
+    ///
+    /// 待落盘的会话还没有文件：按登记的落点（工作目录、父会话）让后端推导将要落盘的路径，选型
+    /// 规则与首次写入物化待落盘 init 时一致。已落盘或未知的会话按会话选型路由到后端定位；
+    /// 路由不到（没有后端承接、持久化被禁用的会话从未落盘）就是没有文件，按 `None` 回答。
+    fn get_transcript_path<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Option<PathBuf>, TranscriptError>> {
+        Box::pin(async move {
+            if let Some(pending) = self.pending.get(session_id) {
+                let working_directory = pending.working_directory().to_path_buf();
+                let parent_session_id = pending.parent_session_id().cloned();
+                let (backend, _) = self.select_candidate(session_id).await?;
+                return backend
+                    .transcript_path(
+                        session_id,
+                        Some(&working_directory),
+                        parent_session_id.as_ref(),
+                    )
+                    .await
+                    .map(absolute);
+            }
+            match self.backend_for(session_id).await {
+                Ok(backend) => backend
+                    .transcript_path(session_id, None, None)
+                    .await
+                    .map(absolute),
+                Err(TranscriptError::BackendUnavailable { .. }) => Ok(None),
+                Err(error) => Err(error),
+            }
+        })
+    }
+}
+
+/// 契约承诺绝对路径：后端给出相对路径时按当前目录补全，补全不了时原样返回。
+fn absolute(path: Option<PathBuf>) -> Option<PathBuf> {
+    path.map(|path| {
+        if path.is_absolute() {
+            return path;
+        }
+        std::path::absolute(&path).unwrap_or(path)
+    })
 }
 
 fn unavailable(session_id: &SessionId) -> TranscriptError {
@@ -525,14 +569,37 @@ pub fn entry_value(input: EntryInput) -> EntryValue {
             tagged_kind(EntryType::SessionTokensAccumulated, &message)
         }
         EntryInput::LegacyProgress(message) => tagged_kind(EntryType::LegacyProgress, &message),
-        // 消息条目的 `type` 由条目自身的枚举标签给出，与消息类型一致。
+        // 消息条目的落盘形态由契约类型的 serde 给出，这一层只做序列化。
         EntryInput::TranscriptMessage(message) => {
-            serde_json::to_value(&*message).unwrap_or(serde_json::Value::Null)
+            serde_json::to_value(&*message).unwrap_or(EntryValue::Null)
         }
         // system 二级判别成员：type=system + subtype。
         EntryInput::RevertBoundary(input) => tagged_kind(EntryType::RevertBoundary, &input),
         EntryInput::CompactBoundary(input) => tagged_kind(EntryType::CompactBoundary, &input),
         EntryInput::SessionInit(input) => tagged_kind(EntryType::SessionInit, &input),
+    }
+}
+
+/// 给条目补上顶层 `sessionId` 与写入端 `version`：每条条目都能自报会话归属与写入端版本。
+///
+/// 已有同名键时不覆盖（消息条目的 `version` 来自链信息，取值相同）；非对象条目原样返回。
+pub fn with_entry_envelope(session_id: &SessionId, mut value: EntryValue) -> EntryValue {
+    let Value::Object(fields) = &mut value else {
+        return value;
+    };
+    insert_text(fields, "sessionId", session_id.as_str());
+    insert_text(fields, "version", APP_VERSION);
+    value
+}
+
+/// 顶层键缺失时写入字符串值；空串按缺失处理。
+fn insert_text(fields: &mut Map<String, Value>, key: &str, value: &str) {
+    let missing = fields
+        .get(key)
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty);
+    if missing {
+        fields.insert(key.to_owned(), Value::String(value.to_owned()));
     }
 }
 

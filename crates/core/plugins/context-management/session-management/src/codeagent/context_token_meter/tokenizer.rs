@@ -17,7 +17,6 @@
 
 use std::io::Read;
 use std::sync::OnceLock;
-use std::time::Instant;
 
 use core_contracts::ModelRef;
 use rustc_hash::FxHashMap;
@@ -162,26 +161,15 @@ impl LocalTokenizer {
         cell: &OnceLock<Option<Built>>,
         build: fn() -> Result<Built, String>,
     ) -> &Option<Built> {
-        cell.get_or_init(|| {
-            let started = Instant::now();
-            match build() {
-                Ok(built) => {
-                    tracing::info!(
-                        target: LOG_TARGET,
-                        elapsed_ms = started.elapsed().as_millis() as u64,
-                        vocabulary = built.vocabulary,
-                        "local_tokenizer_ready"
-                    );
-                    Some(built)
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        target: LOG_TARGET,
-                        error = %error,
-                        "local_tokenizer_unavailable"
-                    );
-                    None
-                }
+        cell.get_or_init(|| match build() {
+            Ok(built) => Some(built),
+            Err(error) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    error = %error,
+                    "local_tokenizer_unavailable"
+                );
+                None
             }
         })
     }

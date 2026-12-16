@@ -596,7 +596,8 @@ async fn model_reply_blocks_are_written_with_the_message_id_of_their_events() {
         .filter(|message| matches!(message, Message::User(_)))
     {
         assert_eq!(
-            message.head().id.0, "sub",
+            message.head().id.0,
+            "sub",
             "用户输入的消息 ID 是受理编号，与回执和事件里的标识一致"
         );
     }

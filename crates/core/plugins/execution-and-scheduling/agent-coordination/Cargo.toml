@@ -17,6 +17,7 @@ agent-runtime-contracts = { workspace = true }
 configuration-and-feature-flags-contracts = { workspace = true }
 context-management-contracts = { workspace = true }
 core-contracts = { workspace = true }
+core-domain-events = { workspace = true }
 agent-plugin-http = { path = "../../../../common/plugin-http" }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
 core-runtime-services = { path = "../../../contracts/core-runtime-services" }
@@ -26,6 +27,7 @@ fs-contracts = { workspace = true }
 model-selection-contracts = { workspace = true }
 permission-contracts = { workspace = true }
 storage-contracts = { workspace = true }
+subprocess-contracts = { workspace = true }
 subagent-management-contracts = { workspace = true }
 task-jobs-contracts = { workspace = true }
 tool-execution-contracts = { workspace = true }
@@ -38,9 +40,12 @@ tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+codeagent-plugin-plugin-framework = { path = "../../infrastructure/plugin-framework" }
+codeagent-plugin-sdk-integration = { path = "../../interfaces-and-services/sdk-integration" }
 tower = { version = "0.5", features = ["util"] }
 codeagent-plugin-task-jobs = { path = "../../task-jobs" }
 futures-util = "0.3"
 model-access-contracts = { workspace = true }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }

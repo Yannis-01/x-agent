@@ -4,6 +4,7 @@
 //! `FakePromptPlugin` 提供，不依赖并行开发中的 context-prompt 插件。
 
 use codeagent_plugin_session_management::ContextServiceSnapshot;
+use codeagent_plugin_session_management::codeagent::event_envelope::unpack;
 use context_management_contracts::session::MessageExt;
 use context_management_contracts::session::{ConversationMessageExt, MessageHeadExt};
 mod support;
@@ -20,7 +21,11 @@ use std::time::{Duration, Instant};
 
 use agent_runtime_contracts::TurnAdmissionScope;
 use agent_runtime_contracts::execution_and_scheduling::ids::RunId;
+
+use agent_runtime_contracts::execution_and_scheduling::runtime::AgentIdentity;
+
 use agent_runtime_contracts::execution_and_scheduling::{Phase, PhaseResult};
+
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopStageEvent;
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
@@ -400,6 +405,7 @@ impl ToolCatalogApi for FakeCatalog {
     fn list_tools(
         &self,
         session_id: &SessionId,
+        agent: Option<&AgentIdentity>,
         model: &ModelRef,
     ) -> Result<Vec<ToolSchema>, ToolCatalogError> {
         self.received
@@ -809,7 +815,7 @@ fn api_usage() -> NormalizedTokenUsage {
     }
 }
 
-/// 带 API usage 的助手消息：`context/usage` 以它判定本轮是否有新的模型用量。
+/// 带 API usage 的助手消息：`session-management/context/usage` 以它判定本轮是否有新的模型用量。
 fn usage_message(id: &str, usage: NormalizedTokenUsage) -> Message {
     let mut message = msg(id, Message::Assistant);
     body(&mut message).usage = Some(usage);
@@ -832,14 +838,14 @@ fn emit_stage(root: &Context, notification: LoopStageNotification) {
         .unwrap();
 }
 
-/// 挂上计量假件与固定选模服务后启动 `ContextPlugin`，并订阅 `context/usage`。
+/// 挂上计量假件与固定选模服务后启动 `ContextPlugin`，并订阅 `session-management/context/usage`。
 /// 返回已收到的用量事件；订阅句柄须存活到断言结束。
 async fn mounted_for_usage(
     fake: Arc<support::FakeSession>,
     meter: Arc<FakeMeter>,
 ) -> (
     (Runtime, Context, Arc<ContextService>),
-    Arc<Mutex<Vec<ContextUsage>>>,
+    Arc<Mutex<Vec<(SessionId, ContextUsage)>>>,
     FiberHandle,
 ) {
     let mounted = mounted_with_setup(
@@ -864,7 +870,8 @@ async fn mounted_for_usage(
         Listener::<ContextUsageEvent>::sync({
             let seen = Arc::clone(&seen);
             move |_, usage| {
-                seen.lock().unwrap().push(usage);
+                let (session_id, usage) = unpack(usage);
+                seen.lock().unwrap().push((session_id, usage));
                 Ok(())
             }
         }),
@@ -873,7 +880,7 @@ async fn mounted_for_usage(
     (mounted, seen, hook)
 }
 
-/// 轮次结束发布 `context/usage`：输入/输出/缓存取自本轮新落库的 API usage，缓存用量是缓存
+/// 轮次结束发布 `session-management/context/usage`：输入/输出/缓存取自本轮新落库的 API usage，缓存用量是缓存
 /// 写入与命中之和；估算总量走 token meter 的上下文总量口径，按整份消息序列估算（假件按
 /// 每条 7 个 token 计，本轮新增的回复也在其中）。
 #[tokio::test]
@@ -897,13 +904,13 @@ async fn turn_end_publishes_context_usage() {
 
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].session_id, session);
-    assert_eq!(seen[0].input_usage, 12);
-    assert_eq!(seen[0].output_usage, 3);
-    assert_eq!(seen[0].cache_usage, 9);
-    assert_eq!(seen[0].estimate_total_usage, 14);
+    assert_eq!(seen[0].0, session);
+    assert_eq!(seen[0].1.input_usage, 12);
+    assert_eq!(seen[0].1.output_usage, 3);
+    assert_eq!(seen[0].1.cache_usage, 9);
+    assert_eq!(seen[0].1.estimate_total_usage, 14);
     // 窗口上限取自计量服务的有效窗口（模型服务不可用时回退计量服务）。
-    assert_eq!(seen[0].context_window, 200_000);
+    assert_eq!(seen[0].1.context_window, 200_000);
     drop(seen);
     drop(runtime);
 }

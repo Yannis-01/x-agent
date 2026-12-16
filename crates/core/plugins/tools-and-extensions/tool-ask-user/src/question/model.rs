@@ -11,7 +11,14 @@ use std::collections::BTreeMap;
 pub const ASK_USER_QUESTION_TOOL_NAME: &str = "AskUserQuestion";
 
 /// 面向模型的工具描述。
-pub const ASK_USER_QUESTION_DESCRIPTION: &str = "Ask the user a concise question when you need confirmation, a choice, or missing information before proceeding.";
+pub const ASK_USER_QUESTION_DESCRIPTION: &str = "Pose a question to the user mid-execution when different answers would materially change the result. \
+    Do not ask about things you can decide yourself; only ask when the answer resolves genuine ambiguity \
+    or weighs materially different directions.\n\n\
+    Input:\n\
+    - questions: one to ten questions, each with a short header, the question text, and its options\n\
+    - options: the candidate answers, each with a label and a description\n\
+    - multiSelect (optional): allow several answers for one question; defaults to false\n\n\
+    Use this tool before finalizing an approach when clarifying requirements or choosing between directions.";
 
 /// 工具检索提示（设计里的 `searchHint`）。
 ///

@@ -88,6 +88,24 @@ pub async fn store_tool_result(
         .map_err(|error| classify_media_error(&error))
 }
 
+/// 写入工具结果里的一张图片，返回媒体 URI；与文本结果共用子类型，存放在图片目录下。
+pub async fn store_image(
+    media: &SessionMediaService,
+    session_id: &SessionId,
+    bytes: &[u8],
+) -> Result<MediaPath, PersistToolResultError> {
+    media
+        .api
+        .to_media(
+            session_id,
+            MediaType::Image,
+            Some(TOOL_RESULT_MEDIA_SUBTYPE),
+            bytes,
+        )
+        .await
+        .map_err(|error| classify_media_error(&error))
+}
+
 /// 媒体 URI 对应的绝对文件路径；媒体服务不可解析时返回错误，由调用方回退到 URI。
 pub async fn absolute_path(
     media: &SessionMediaService,
@@ -99,6 +117,21 @@ pub async fn absolute_path(
         .get_media_absolute_path(session_id, uri)
         .await
         .map_err(|error| classify_media_error(&error))
+}
+
+/// 写进落盘引用、给模型和用户看的路径文本：本平台的路径分隔符统一换成 `/`。
+///
+/// Windows 的反斜杠进模型请求的 JSON 后会被转义成 `\\`，模型把路径照抄回工具参数时必须再转义
+/// 一次才正确，少转义一次就会把 `\t`、`\n` 这类片段变成控制字符（落盘路径固定含
+/// `\tool_result-…`），多转义一次则得到找不到的路径。正斜杠不需要转义，Windows 的文件接口与
+/// 工具的路径归一化都接受。
+pub fn display_path(path: &std::path::Path) -> String {
+    display_path_with(path, std::path::MAIN_SEPARATOR)
+}
+
+/// 把 `path` 里的 `separator` 换成 `/`；分隔符本来就是 `/` 的平台原样返回。
+fn display_path_with(path: &std::path::Path, separator: char) -> String {
+    path.to_string_lossy().replace(separator, "/")
 }
 
 /// 列出全部会话的工具结果落盘条目（跨会话，与空间策略的作用域一致）。

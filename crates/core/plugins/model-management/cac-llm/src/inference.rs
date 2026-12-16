@@ -125,6 +125,7 @@ pub(crate) enum SessionDefault {
     FixedCatalog,
 }
 
+#[derive(Clone)]
 struct CatalogScope<'a> {
     session_default: SessionDefault,
     catalog: &'a LlmRuntime,
@@ -134,6 +135,7 @@ struct CatalogScope<'a> {
     call_defaults: Option<ServiceRef<ModelCallDefaults>>,
 }
 
+#[derive(Clone)]
 enum CatalogSelector<'a> {
     Borrowed(&'a dyn ModelSelectionBackend),
     Service(ServiceRef<ModelSelector>),
@@ -245,6 +247,37 @@ impl<'a> ScopedModelRuntime<'a> {
 }
 
 impl CatalogScope<'_> {
+    // A local transcript can have a registered project even when the durable
+    // session lookup has no row. Never replace a scope supplied by the binder.
+    async fn launcher_project(
+        &self,
+        context: &CallContext,
+    ) -> Result<Option<ModelRouteScope>, CoreError> {
+        if self.routes.is_some()
+            || !matches!(
+                core_runtime_services::llm::model_route_principal(),
+                Some(core_runtime_services::http_server::RequestPrincipal::Launcher)
+            )
+        {
+            return Ok(None);
+        }
+        let (Some(store), Some(id)) = (self.session_models, context.session_id.clone()) else {
+            return Ok(None);
+        };
+        store
+            .call_async(move |store, _| async move { store.0.launcher_session_routes(&id).await })
+            .await
+            .map_err(|_| MODEL_UNAVAILABLE)?
+            .map_err(|_| MODEL_UNAVAILABLE)
+    }
+
+    fn with_project<'a>(&'a self, project: &'a Option<ModelRouteScope>) -> CatalogScope<'a> {
+        CatalogScope {
+            routes: self.routes.or(project.as_ref()),
+            ..self.clone()
+        }
+    }
+
     /// 在可见目录中解析指定模型，或按 `context` 解析默认模型。
     /// 仅提供模型 ID 时取按接入 ID 排序的首条可用路由。仅提供接入时须与默认模型的接入一致。
     async fn target(
@@ -405,9 +438,16 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
             {
                 return Err(CoreError::InvalidConfig);
             }
+            let mut context = self.context.clone();
             let (route, budget, defaults) = match &self.source {
                 RouteSource::Catalog(scope) => {
+                    let project = scope.launcher_project(&self.context).await?;
+                    let scope = scope.with_project(&project);
                     let model = scope.target(options.target, &self.context).await?;
+                    if let Some(project) = &project {
+                        context.subject_id = project.owner_id.clone().into();
+                        context.workspace_id = project.workspace_id.clone().map(Into::into);
+                    }
                     if let Some(defaults) = &scope.call_defaults {
                         let provider = scope
                             .routes
@@ -473,7 +513,6 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                 });
             }
             let model = route.model_ref().clone();
-            let context = self.context.clone();
             let request_log = self.request_log.clone();
             Ok(crate::prepared_call::prepare_dispatch(
                 ModelInfo {
@@ -539,6 +578,8 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
         Box::pin(async move {
             let (model, capabilities) = match &self.source {
                 RouteSource::Catalog(scope) => {
+                    let project = scope.launcher_project(&self.context).await?;
+                    let scope = scope.with_project(&project);
                     let model = scope.target(target, &self.context).await?;
                     let capabilities = scope
                         .catalog
@@ -663,7 +704,7 @@ fn stream_route(
             RequestOverrides { stop: controls.stop.clone(), ..RequestOverrides::default() }
         };
         let has_tools = !call.tools.is_empty();
-        let openai_chat = route.protocol_profile() == Some("openai-chat");
+        let structured_profile = matches!(route.protocol_profile(), Some("openai-chat" | "openai-responses"));
         for control in unsupported_controls(&controls, supports_controls) {
             yield Chunk::Extension {
                 block_index: None,
@@ -672,7 +713,7 @@ fn stream_route(
             };
         }
         // Bound Turns use the kernel request to preserve their admitted tool set and budget.
-        let use_structured = turn.is_none() && (has_tools || openai_chat);
+        let use_structured = turn.is_none() && (has_tools || structured_profile);
         if use_structured {
             let result = require_text(capabilities, !call.system.is_empty() || !call.messages.is_empty())
                 .map_err(CallFailure::from)

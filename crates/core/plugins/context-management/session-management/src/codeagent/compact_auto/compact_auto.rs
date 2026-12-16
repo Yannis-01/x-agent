@@ -36,6 +36,7 @@ use super::config::{
     token_warning_state,
 };
 use super::state::{AutoCompactTrackingState, InFlightCompaction};
+use crate::codeagent::event_envelope::envelope_for;
 
 const LOG_TARGET: &str = "codeagent_compact_auto";
 /// 单次自动压缩的截止时间。
@@ -87,13 +88,6 @@ impl CompactAuto {
         self.publish_warning(&payload.session_id, warning);
 
         if self.should_skip(&payload, &config) {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = %payload.session_id,
-                disabled = config.disabled,
-                query_source = %payload.query_source.0,
-                "compact_auto_skipped"
-            );
             return;
         }
 
@@ -114,11 +108,6 @@ impl CompactAuto {
     /// 压缩完成返回）之后，本轮才会继续装配上下文。
     pub async fn on_before_turn_start(&self, session_id: SessionId, turn_id: TurnId) {
         let Some(session) = self.run.get::<SessionService>().ok() else {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = %session_id,
-                "compact_auto_session_service_unavailable"
-            );
             return;
         };
         let Some(messages) = session
@@ -127,30 +116,14 @@ impl CompactAuto {
             .and_then(Result::ok)
             .map(|view| view.messages)
         else {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = %session_id,
-                "compact_auto_session_messages_unavailable"
-            );
             return;
         };
         // 首个轮次开始时可能还没有落库的用户消息，此时没有可压缩的对话区间；等下一轮再
         // 触发，避免把一次必然失败的压缩计入熔断。
         if messages.len() < 2 {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = %session_id,
-                messages = messages.len(),
-                "compact_auto_not_enough_messages"
-            );
             return;
         }
         let Some((model, model_window)) = self.query_resolved_model(&session_id).await else {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = %session_id,
-                "compact_auto_model_unavailable"
-            );
             return;
         };
         self.on_turn_start(AutoTurnStart {
@@ -524,10 +497,13 @@ impl CompactAuto {
         if let Err(error) =
             self.run
                 .context()
-                .emit::<TokenWarningStateChangedEvent>(TokenWarningStateChangedArgs {
-                    session_id: session_id.clone(),
-                    state,
-                })
+                .emit::<TokenWarningStateChangedEvent>(envelope_for::<
+                    TokenWarningStateChangedEvent,
+                    _,
+                >(
+                    session_id,
+                    TokenWarningStateChangedArgs { state },
+                ))
         {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -542,11 +518,13 @@ impl CompactAuto {
         if let Err(error) = self
             .run
             .context()
-            .emit::<CompactionStartedEvent>(CompactionStarted {
-                session_id: session_id.clone(),
-                operation_id: operation_id.to_owned(),
-                trigger: CompactTrigger::Auto,
-            })
+            .emit::<CompactionStartedEvent>(envelope_for::<CompactionStartedEvent, _>(
+                session_id,
+                CompactionStarted {
+                    operation_id: operation_id.to_owned(),
+                    trigger: CompactTrigger::Auto,
+                },
+            ))
         {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -632,11 +610,16 @@ impl CompactAuto {
         // 摘要不做真实流式增量：提交完成后把整段摘要作为一条 delta，与 ended 一起发送。
         if let Some(text) = &summary_text {
             let delta = CompactionDelta {
-                session_id: session_id.clone(),
                 operation_id: operation_id.to_owned(),
                 text: text.clone(),
             };
-            if let Err(error) = self.run.context().emit::<CompactionDeltaEvent>(delta) {
+            if let Err(error) = self
+                .run
+                .context()
+                .emit::<CompactionDeltaEvent>(envelope_for::<CompactionDeltaEvent, _>(
+                    session_id, delta,
+                ))
+            {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -647,7 +630,6 @@ impl CompactAuto {
             }
         }
         let ended = CompactionEnded {
-            session_id: session_id.clone(),
             operation_id: operation_id.to_owned(),
             message_id: None,
             reason,
@@ -658,7 +640,11 @@ impl CompactAuto {
             post_tokens: None,
             summary_text,
         };
-        if let Err(error) = self.run.context().emit::<CompactionEndedEvent>(ended) {
+        if let Err(error) =
+            self.run.context().emit::<CompactionEndedEvent>(
+                envelope_for::<CompactionEndedEvent, _>(session_id, ended),
+            )
+        {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,

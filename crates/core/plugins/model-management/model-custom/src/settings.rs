@@ -27,6 +27,7 @@ pub struct CustomSettings {
     pub providers: BTreeMap<String, CustomProviderSettings>,
     pub legacy_providers: BTreeMap<String, LegacyProviderSettings>,
     pub(super) selected: Option<ModelRef>,
+    pub(super) active_provider: Option<String>,
     capabilities: BTreeMap<String, ModelSettingsCapabilities>,
 }
 
@@ -72,6 +73,9 @@ impl LegacyProviderSettings {
 
 #[derive(Deserialize, Default)]
 struct EnterpriseSettings {
+    // Legacy hint only. A malformed hint must not invalidate a provider document.
+    #[serde(default, rename = "activeProvider")]
+    active_provider: serde_json::Value,
     #[serde(default)]
     providers: BTreeMap<String, CustomProviderSettings>,
     #[serde(default, rename = "modelCapabilities")]
@@ -204,7 +208,7 @@ pub(super) struct SettingsModelPolicy {
     reasoning_effort_none: Option<bool>,
     max_retries: u32,
     credential_revision: [u8; 32],
-    profile: String,
+    pub(super) profile: String,
     temperature: Option<u64>,
     top_p: Option<u64>,
     pub(super) header_revision: Option<[u8; 32]>,
@@ -438,18 +442,32 @@ impl CustomSettings {
         capabilities.extend(project.enterprise.capabilities);
         let mut legacy_providers = user.providers;
         legacy_providers.extend(project.providers);
-        let selected = project
+        let nonblank = |value: &String| !value.trim().is_empty();
+        let provider_id = project
             .provider
-            .zip(project.model)
-            .or_else(|| user.provider.zip(user.model))
-            .map(|(provider_id, model_id)| ModelRef {
-                provider_id: Some(provider_id),
+            .filter(nonblank)
+            .or(user.provider.filter(nonblank));
+        let selected = project
+            .model
+            .filter(nonblank)
+            .or(user.model.filter(nonblank))
+            .map(|model_id| ModelRef {
+                provider_id,
                 model_id,
             });
+        let active_provider = [
+            project.enterprise.active_provider,
+            user.enterprise.active_provider,
+        ]
+        .iter()
+        .filter_map(|v| v.as_str())
+        .find(|v| !v.trim().is_empty())
+        .map(str::to_owned);
         Ok(Self {
             providers,
             legacy_providers,
             selected,
+            active_provider,
             capabilities,
         })
     }
@@ -650,19 +668,90 @@ impl CustomSettings {
         let default = self
             .selected
             .as_ref()
-            .filter(|selected| {
-                registrations.iter().any(|registration| {
-                    selected.provider_id.as_deref() == Some(registration.info.id.as_str())
-                        && registration.adapters.contains_key(&selected.model_id)
-                })
+            .and_then(|selected| {
+                resolve_choice(
+                    selected,
+                    self.active_provider.as_deref(),
+                    registrations
+                        .iter()
+                        .filter(|registration| {
+                            registration.listed || selected.provider_id.is_some()
+                        })
+                        .filter(|registration| {
+                            registration.adapters.contains_key(&selected.model_id)
+                        })
+                        .map(|registration| registration.info.id.as_str()),
+                )
             })
-            .cloned()
             .unwrap_or_else(|| ModelRef {
                 provider_id: Some(first.info.id.clone()),
                 model_id: first.info.default_model.clone(),
             });
         Ok(Some((default, registrations)))
     }
+}
+
+// Do not infer a protocol or split the model ID at a slash. A legacy hint
+// breaks a tie only among providers that can actually serve this exact ID.
+fn resolve_choice<'a>(
+    selected: &ModelRef,
+    hint: Option<&str>,
+    mut candidates: impl Iterator<Item = &'a str>,
+) -> Option<ModelRef> {
+    let provider = if let Some(explicit) = selected.provider_id.as_deref() {
+        candidates.find(|id| *id == explicit)?
+    } else {
+        let first = candidates.next()?;
+        match candidates.next() {
+            None => first,
+            Some(second) => [first, second]
+                .into_iter()
+                .chain(candidates)
+                .find(|id| Some(*id) == hint)?,
+        }
+    };
+    Some(ModelRef {
+        provider_id: Some(provider.to_owned()),
+        model_id: selected.model_id.clone(),
+    })
+}
+
+pub(super) fn resolve_published_choice(
+    catalog: &model_access_contracts::services::LlmRuntime,
+    scope: Option<&core_contracts::ModelRouteScope>,
+    selected: ModelRef,
+    hint: Option<&str>,
+) -> Option<ModelRef> {
+    let available = |model: &ModelRef| {
+        scope
+            .map_or_else(
+                || catalog.resolve(model),
+                |scope| catalog.resolve_for(scope, model),
+            )
+            .is_some()
+    };
+    if selected.provider_id.is_some() {
+        return available(&selected).then_some(selected);
+    }
+    let providers = scope.map_or_else(|| catalog.providers(), |scope| catalog.providers_for(scope));
+    let result = resolve_choice(
+        &selected,
+        hint,
+        providers
+            .iter()
+            .filter(|provider| provider.models.contains(&selected.model_id))
+            .filter(|provider| {
+                available(&ModelRef {
+                    provider_id: Some(provider.id.clone()),
+                    model_id: selected.model_id.clone(),
+                })
+            })
+            .map(|provider| provider.id.as_str()),
+    );
+    if result.is_none() {
+        tracing::debug!("Configured model has no unambiguous available provider");
+    }
+    result
 }
 
 // Isolate provider-local failures only at the gateway boundary. Credential

@@ -13,7 +13,6 @@ const TIMESTAMP: &str = "2026-12-08T02:08:00.407Z";
 
 fn asked() -> QuestionAskedProperties {
     QuestionAskedProperties {
-        timestamp: 1,
         id: "request-1".into(),
         session_id: "session-1".into(),
         questions: Vec::new(),
@@ -80,7 +79,6 @@ fn envelopes_have_a_fixed_source_visibility_and_the_given_session() {
         TIMESTAMP.into(),
         "session-1",
         QuestionRepliedProperties {
-            timestamp: 1,
             session_id: "session-1".into(),
             request_id: "request-1".into(),
             answers: Vec::new(),
@@ -95,7 +93,6 @@ fn envelopes_have_a_fixed_source_visibility_and_the_given_session() {
         TIMESTAMP.into(),
         "session-1",
         QuestionRejectedProperties {
-            timestamp: 1,
             session_id: "session-1".into(),
             request_id: "request-1".into(),
             reason: None,

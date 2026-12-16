@@ -1,6 +1,5 @@
 //! session-meta-cwd 的属性与事件声明。
 
-use crate::SessionId;
 use crate::session::SessionResponse;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -13,7 +12,7 @@ pub struct CwdChange {
     /// 变更前的工作目录。
     pub previous_directory: PathBuf,
     /// 变更后的工作目录：已在 `cd` 的校验阶段解析成规范写法（不含 `.` / `..`），与 session-meta、
-    /// `session/cwd_change` 事件及响应里的取值一致。
+    /// `session-management/session/cwd_change` 事件及响应里的取值一致。
     pub directory: PathBuf,
     /// 目标目录是否受信任：取信任来源的真实判定，不取「是否被拦下」。调用方以 `trust=true` 声明
     /// 信任、强行切到未受信任的目录时为 `false`；信任来源缺席或查询失败同样为 `false`（见
@@ -34,13 +33,11 @@ pub enum CwdError {
     Migration(String),
 }
 
-/// `session/cwd_change` 事件的载荷：会话的当前工作目录已切换。
+/// `session-management/session/cwd_change` 事件的业务属性：会话的当前工作目录已切换；会话归属在外层。
 ///
 /// 只陈述目录从哪里切到了哪里，不针对任何消费方：需要响应的插件自行订阅该事件。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCwdChangePayload {
-    /// 目标会话 ID。
-    pub session_id: SessionId,
     /// 变更前的工作目录。
     pub previous_directory: PathBuf,
     /// 切换后的工作目录。

@@ -26,23 +26,52 @@ fn batch(decision: Option<HookDecision>, reason: Option<&str>) -> HookBatchResul
 #[test]
 fn only_auto_mode_classifier_denials_are_permission_denied() {
     assert!(auto_mode_permission_denied(
-        "auto mode classifier denied the operation"
+        "auto mode classifier denied the operation",
+        None
     ));
     assert!(auto_mode_permission_denied(
-        "auto mode classifier unavailable: write operation denied"
+        "auto mode classifier unavailable: write operation denied",
+        None
     ));
     assert!(!auto_mode_permission_denied(
-        "auto mode keeps the rule result"
+        "auto mode keeps the rule result",
+        None
     ));
 }
 
 #[test]
 fn no_verdict_permission_denials_suppress_retry() {
     assert!(permission_denial_allows_retry(
-        "auto mode classifier denied the operation"
+        "auto mode classifier denied the operation",
+        None
     ));
     assert!(!permission_denial_allows_retry(
-        "auto mode classifier unavailable: write operation denied"
+        "auto mode classifier unavailable: write operation denied",
+        None
+    ));
+}
+
+#[test]
+fn denial_code_decides_before_the_reason_text() {
+    assert!(auto_mode_permission_denied(
+        "unrelated text",
+        Some("auto_classifier_denied")
+    ));
+    assert!(auto_mode_permission_denied(
+        "unrelated text",
+        Some("auto_classifier_no_verdict")
+    ));
+    assert!(!auto_mode_permission_denied(
+        "auto mode classifier denied the operation",
+        Some("rule_denied")
+    ));
+    assert!(!permission_denial_allows_retry(
+        "auto mode classifier denied the operation",
+        Some("auto_classifier_no_verdict")
+    ));
+    assert!(permission_denial_allows_retry(
+        "auto mode classifier unavailable: write operation denied",
+        Some("auto_classifier_denied")
     ));
 }
 
@@ -115,7 +144,7 @@ fn stop_loop_without_a_decision_denies_the_tool_with_the_stop_reason() {
     batch.results[0].stop_reason = Some("stop requested by hook".into());
 
     match before_decision(&batch) {
-        PreToolDecision::Deny { reason } => {
+        PreToolDecision::Deny { reason, .. } => {
             assert_eq!(reason, "stop requested by hook");
         }
         _ => panic!("continue:false must deny the current tool call"),

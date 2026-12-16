@@ -400,8 +400,8 @@ async fn open_restores_a_workspace_id_without_a_recorded_cwd() {
     assert!(handle.context.session_project_dir.as_os_str().is_empty());
     assert!(h.sink.events.lock().unwrap().iter().any(|event| matches!(
         event,
-        crate::support::RecordedEvent::StateRestored(payload)
-            if payload.session_id == sid && payload.cwd.as_os_str().is_empty()
+        crate::support::RecordedEvent::StateRestored(session_id, payload)
+            if session_id == &sid && payload.cwd.as_os_str().is_empty()
     )));
     assert!(matches!(
         h.session.get_cwd(&sid),
@@ -429,7 +429,7 @@ fn seed_sub_session(h: &Harness, child: &SessionId, parent: &SessionId) {
                 "uuid": "child-1",
                 "timestamp": "2026-12-01T00:00:01.000Z",
                 "cwd": "/proj",
-                "message": {"role": "user", "content": [{"type": "text", "text": "child"}]},
+                "message": {"id": "child-msg", "role": "user", "content": [{"type": "text", "text": "child"}]},
             }),
         ],
     );

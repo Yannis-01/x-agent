@@ -1,13 +1,22 @@
+//! 文件变更公开发布的验证：同一次变更发两个视角的公开事件，各自独立标识。
+//!
+//! 归属解析和落盘由总线接收侧完成；缺少会话时如实跳过。
+
 use super::*;
-use cordis_plugin_sdk::{InjectSpec, Listener, ListenerOptions};
-use core_contracts::sse_event::{
-    EventAppendError, EventAppendInput, EventAppendReceipt, EventRegistration, ServerEvent,
-};
-use core_runtime_services::event_scopes::{
-    EventOrigin, EventScopeBinding, EventScopeRegistry, PublicEventRequest, PublicEventRequested,
-    ScopeObserver,
-};
+use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+use cordis_plugin_sdk::{InjectSpec, Listener, Runtime};
+use core_contracts::CallContext;
 use std::sync::{Arc, Mutex};
+use tool_execution_contracts::ToolFileEdit;
+
+/// 监听器记录的文件变更事实。
+#[derive(Clone, Debug, PartialEq)]
+struct SeenEdit {
+    uuid: String,
+    visibility: ev::EventVisibility,
+    session: Option<String>,
+    payload: ev::ToolCallFileEdit,
+}
 
 fn addressed_request() -> CallContext {
     let mut request = CallContext::new(
@@ -17,119 +26,60 @@ fn addressed_request() -> CallContext {
         "subject".into(),
     );
     request.session_id = Some("session".into());
-    request.turn_id = Some("turn-1".into());
-    request.agent_instance_id = Some("runtime-1-i1".into());
     request
 }
 
-/// Host projection: the wire name comes from the host, keyed by the variant.
-fn project(event: &RuntimePublicEvent) -> Result<Option<EventAppendInput>, EventAppendError> {
-    let (event_type, edit) = match event {
-        RuntimePublicEvent::FileEdited(edit) => ("file.edited", edit),
-        RuntimePublicEvent::FileWatcherUpdated(edit) => ("file.watcher.updated", edit),
-        _ => return Ok(None),
-    };
-    Ok(Some(EventAppendInput::new(
-        event_type,
-        Some(edit.session_id.to_string()),
-        serde_json::json!({ "callID": edit.call_id, "path": edit.path }),
-    )))
+fn runtime() -> Runtime {
+    Runtime::new(tokio::runtime::Handle::current())
 }
 
-fn accepted(request: &PublicEventRequest) -> EventAppendReceipt {
-    EventAppendReceipt {
-        event: ServerEvent {
-            id: "test:1".into(),
-            sequence: 1,
-            event_type: request.input.event_type.clone(),
-            session_id: request.input.session_id.clone(),
-            parent_session_id: None,
-            payload: request.input.payload.clone(),
-            created_at: String::new(),
-        },
-    }
-}
-
-struct SessionScopes(EventScopeBinding);
-
-impl EventScopeRegistry for SessionScopes {
-    fn process(&self) -> EventScopeBinding {
-        self.0.clone()
-    }
-    fn workspace(&self, _: &str) -> Result<EventScopeBinding, String> {
-        Ok(self.0.clone())
-    }
-    fn bind_session(&self, _: &str, _: &str, _: u64) -> Result<EventScopeBinding, String> {
-        Err("the business owner binds sessions".into())
-    }
-    fn session(&self, session: &str) -> Option<EventScopeBinding> {
-        (session == "session").then(|| self.0.session(session.into(), 1))
-    }
-    fn release_session(&self, _: &str, _: u64) {}
-    fn observe(&self, _: ScopeObserver) -> Result<EventRegistration, String> {
-        Err("the test installs its bridge explicitly".into())
-    }
-}
-
-type Seen = Arc<Mutex<Vec<(EventOrigin, String, serde_json::Value)>>>;
-
-/// One runtime with the publication services installed and a session scope bound.
-async fn host(fail: bool) -> (cordis_plugin_sdk::Context, Seen) {
-    let runtime = cordis_plugin_sdk::Runtime::new(tokio::runtime::Handle::current());
+/// 在注入的插件上下文上登记两个视角的监听，返回用于发布的根上下文和记录。
+async fn host_file_listeners(
+    runtime: &Runtime,
+) -> (
+    cordis_plugin_sdk::Context,
+    Arc<Mutex<Vec<SeenEdit>>>,
+    Arc<Mutex<Vec<SeenEdit>>>,
+) {
+    let edited: Arc<Mutex<Vec<SeenEdit>>> = Arc::default();
+    let watcher: Arc<Mutex<Vec<SeenEdit>>> = Arc::default();
     let context = runtime.context();
-    let namespace = context.new_event_namespace();
-    let workspace = EventScopeBinding::new(
-        context
-            .with_event_namespace(namespace)
-            .unwrap()
-            .with_child_event_scope(),
-        namespace,
-        EventOrigin {
-            workspace: Some("workspace".into()),
-            ..Default::default()
-        },
-    );
-    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
-    let sink = Arc::clone(&seen);
-    let scope = workspace.scope().clone();
+    let edited_sink = edited.clone();
+    let watcher_sink = watcher.clone();
     let owner = context
         .inject(
-            "test.file-edit-public-events",
+            "test.file-edit-publication",
             InjectSpec::none(),
             move |ctx| {
-                let workspace = workspace.clone();
-                let sink = sink.clone();
-                let scope = scope.clone();
+                let edited_sink = edited_sink.clone();
+                let watcher_sink = watcher_sink.clone();
                 async move {
-                    ctx.provide(Arc::new(RuntimePublicEvents {
-                        project: std::sync::Arc::new(project),
-                    }))
+                    ctx.on(Listener::<ev::ToolCallFileEditedEvent>::observer_sync(
+                        move |_, event| {
+                            edited_sink.lock().unwrap().push(SeenEdit {
+                                uuid: event.uuid.clone(),
+                                visibility: event.visibility,
+                                session: event.session_id.clone(),
+                                payload: event.properties.clone(),
+                            });
+                            Ok(())
+                        },
+                    ))
                     .unwrap();
-                    ctx.provide(Arc::new(EventScopesService(Arc::new(SessionScopes(
-                        workspace.clone(),
-                    )))))
-                    .unwrap();
-                    ctx.with_event_namespace(namespace)
-                        .unwrap()
-                        .with_event_scope(scope)
-                        .unwrap()
-                        .on(Listener::<PublicEventRequested>::observer_sync(
-                            move |_, request: PublicEventRequest| {
-                                sink.lock().unwrap().push((
-                                    request.origin.clone(),
-                                    request.input.event_type.clone(),
-                                    request.input.payload.clone(),
-                                ));
-                                request.acknowledge(if fail {
-                                    Err(EventAppendError::Unavailable)
-                                } else {
-                                    Ok(accepted(&request))
+                    ctx.on(
+                        Listener::<ev::ToolCallFileWatcherUpdatedEvent>::observer_sync(
+                            move |_, event| {
+                                watcher_sink.lock().unwrap().push(SeenEdit {
+                                    uuid: event.uuid.clone(),
+                                    visibility: event.visibility,
+                                    session: event.session_id.clone(),
+                                    payload: event.properties.clone(),
                                 });
                                 Ok(())
                             },
-                        )
-                        .options(ListenerOptions::scoped()))
-                        .unwrap();
+                        ),
+                    )
+                    .unwrap();
                     Ok::<(), std::io::Error>(())
                 }
             },
@@ -137,85 +87,65 @@ async fn host(fail: bool) -> (cordis_plugin_sdk::Context, Seen) {
         .await
         .unwrap();
     owner.ready().await.unwrap();
-    (context, seen)
-}
-
-fn created() -> ToolFileEdit {
-    ToolFileEdit::Created {
-        path: "C:/work/a.txt".into(),
-    }
+    (context, edited, watcher)
 }
 
 #[tokio::test]
-async fn one_change_publishes_both_events_under_the_tool_scope() {
-    let (context, seen) = host(false).await;
-
-    let published = publish_file_edit(
-        &context,
-        &addressed_request(),
-        "call-1",
-        "run-1",
-        "Write",
-        &created(),
+async fn one_edit_publishes_both_perspectives_with_distinct_ids() {
+    let runtime = runtime();
+    let (context, edited, watcher) = host_file_listeners(&runtime).await;
+    let request = addressed_request();
+    let created = ToolFileEdit::Created {
+        path: "/tmp/a.txt".into(),
+    };
+    assert_eq!(
+        publish_file_edit(&context, &request, "call-1", "write_file", &created),
+        2
     );
 
-    assert_eq!(published, 2, "file.edited and file.watcher.updated");
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen[0].1, "file.edited");
-    assert_eq!(seen[1].1, "file.watcher.updated");
-    // The second event must not land on the scope the first event closed.
-    let origin = &seen[1].0;
-    assert_eq!(origin.session.as_deref(), Some("session"));
-    assert_eq!(origin.turn.as_deref(), Some("turn-1"));
-    assert_eq!(origin.execution.as_deref(), Some("run-1"));
-    assert_eq!(origin.agent.as_deref(), Some("runtime-1-i1"));
-    assert_eq!(origin.tool.as_deref(), Some("call-1"));
+    let edited = edited.lock().unwrap().clone();
+    let watcher = watcher.lock().unwrap().clone();
+    assert_eq!(edited.len(), 1);
+    assert_eq!(watcher.len(), 1);
+    // 两个视角各带独立标识，其余字段一致。
+    assert_ne!(edited[0].uuid, watcher[0].uuid);
+    assert_eq!(edited[0].visibility, ev::EventVisibility::Public);
+    assert_eq!(edited[0].session.as_deref(), Some("session"));
+    assert_eq!(edited[0].payload, watcher[0].payload);
+    assert_eq!(edited[0].payload.session_id.as_str(), "session");
+    assert_eq!(edited[0].payload.call_id, "call-1");
+    assert_eq!(edited[0].payload.tool_name, "write_file");
+    assert_eq!(edited[0].payload.path, "/tmp/a.txt");
+    assert_eq!(edited[0].payload.operation, ev::FileEditOperation::Add);
 }
 
 #[tokio::test]
-async fn a_change_without_a_call_position_publishes_nothing() {
-    let (context, seen) = host(false).await;
-    for missing in ["turn", "agent"] {
-        let mut request = addressed_request();
-        match missing {
-            "turn" => request.turn_id = None,
-            _ => request.agent_instance_id = None,
-        }
-        assert_eq!(
-            publish_file_edit(&context, &request, "call-1", "run-1", "Write", &created()),
-            0,
-            "{missing} is required to publish"
-        );
-    }
-    assert!(seen.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn a_change_for_an_unbound_session_publishes_nothing() {
-    let (context, seen) = host(false).await;
-    let mut request = addressed_request();
-    request.session_id = Some("other-session".into());
-
+async fn a_changed_file_reports_the_change_operation() {
+    let runtime = runtime();
+    let (context, edited, _) = host_file_listeners(&runtime).await;
+    let request = addressed_request();
+    let changed = ToolFileEdit::Changed {
+        path: "/tmp/b.txt".into(),
+    };
     assert_eq!(
-        publish_file_edit(&context, &request, "call-1", "run-1", "Write", &created()),
+        publish_file_edit(&context, &request, "call-2", "edit_file", &changed),
+        2
+    );
+    let edited = edited.lock().unwrap().clone();
+    assert_eq!(edited[0].payload.operation, ev::FileEditOperation::Change);
+}
+
+#[tokio::test]
+async fn an_edit_without_session_is_skipped() {
+    let runtime = runtime();
+    let context = runtime.context();
+    let mut request = addressed_request();
+    request.session_id = None;
+    let created = ToolFileEdit::Created {
+        path: "/tmp/a.txt".into(),
+    };
+    assert_eq!(
+        publish_file_edit(&context, &request, "call-1", "write_file", &created),
         0
     );
-    assert!(seen.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn a_failed_write_is_reported_not_counted_as_published() {
-    let (context, seen) = host(true).await;
-
-    let published = publish_file_edit(
-        &context,
-        &addressed_request(),
-        "call-1",
-        "run-1",
-        "Write",
-        &created(),
-    );
-
-    assert_eq!(published, 0);
-    assert_eq!(seen.lock().unwrap().len(), 2, "both were attempted");
 }

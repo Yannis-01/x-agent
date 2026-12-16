@@ -1,14 +1,9 @@
 use core_contracts::sse_event::{EventAppendError, EventAppendInput};
 
 // 宿主负责把领域事件投影成公开载荷，运行时只保留业务事件及真实 Scope。
-// 模型分片、内容块和工具调用结束走类型化领域事件，由总线在接收侧接纳；
-// 剩余变体是还没有类型化事件的工具运行时通知。
+// 模型分片、内容块、工具调用结束、工具进度与文件变更都走类型化领域事件，
+// 由总线在接收侧接纳；剩余变体是还没有类型化事件的 hook 审计事实。
 pub enum RuntimePublicEvent {
-    ToolProgress(ToolCallProgress),
-    /// A tool call changed one file; `FileWatcherUpdated` describes the same
-    /// change as a file-system operation.
-    FileEdited(ToolCallFileEdit),
-    FileWatcherUpdated(ToolCallFileEdit),
     /// 单条 hook 执行的审计事实（对外 session.hook_execution）。
     HookExecution(HookExecutionFact),
     /// 一次触发归并后的输出事实（对外 session.hook_output）。
@@ -55,38 +50,6 @@ pub struct HookOutputFact {
     pub command: Option<String>,
     /// 是否产生阻断决策。
     pub blocked: Option<bool>,
-}
-
-/// One running tool call reported a progress snapshot.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ToolCallProgress {
-    pub session_id: core_contracts::SessionId,
-    pub message_id: String,
-    pub call_id: String,
-    pub output: String,
-    pub full_output: String,
-    pub elapsed_time: f64,
-    pub line_count: u64,
-    pub byte_count: u64,
-}
-
-/// One file change committed by one tool call.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ToolCallFileEdit {
-    pub session_id: core_contracts::SessionId,
-    pub call_id: String,
-    pub tool_name: String,
-    pub path: String,
-    pub operation: FileEditOperation,
-}
-
-/// The file-system operation behind one reported change.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FileEditOperation {
-    /// The file did not exist before the call.
-    Add,
-    /// The file existed and its content was replaced.
-    Change,
 }
 
 pub type RuntimeProjection =

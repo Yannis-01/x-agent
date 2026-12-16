@@ -1,9 +1,10 @@
-﻿//! `session-meta-title` 的 Cordis 装配测试：真实运行时挂载 `transcript` / `session-meta` /
+//! `session-meta-title` 的 Cordis 装配测试：真实运行时挂载 `transcript` / `session-meta` /
 //! `session-meta-title`，验证标题事实经 session-meta 提交、占位标题不落盘、用户命名优先，
 //! `pre/session-meta-change` 上的 AI 覆盖门控真的接进了 waterfall，以及 `loop.stage` 的
 //! `TurnStart` 在后台触发标题生成（同一会话单飞）。消息视图由内存版 `SessionService` 提供。
 
 use codeagent_plugin_session_management::ContextServiceSnapshot;
+use codeagent_plugin_session_management::codeagent::event_envelope::unpack;
 use std::convert::Infallible;
 use std::path::Path;
 use std::sync::Arc;
@@ -26,6 +27,7 @@ use codeagent_plugin_session_management::codeagent::session_meta::SessionMetaCon
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_title::SessionMetaTitlePlugin;
+use context_management_contracts::EventEnvelope;
 use context_management_contracts::context::context_token_meter::PermissionMode;
 use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent;
 use context_management_contracts::session::service::{SessionMetaService, SessionMetaTitleService};
@@ -42,6 +44,9 @@ use core_contracts::{ModelRole, TurnId};
 use model_access_contracts::services::LlmRuntime;
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
+
+/// 订阅到的会话更新通知：外层会话标识在前，业务属性在后。
+type RecordedUpdates = Arc<std::sync::Mutex<Vec<(SessionId, SessionMetaUpdatedPayload)>>>;
 
 /// 装配好的最小运行时：真实插件 + 内存转录 + 一个已登记转录与会话服务的会话。
 struct Mounted {
@@ -470,31 +475,26 @@ async fn an_ai_title_is_announced_as_session_updated() {
         &calls,
     )]));
     let mounted = Mounted::start_with(dir.path(), Some(catalog)).await;
-    let updates = Arc::new(std::sync::Mutex::new(
-        Vec::<SessionMetaUpdatedPayload>::new(),
-    ));
+    let updates = Arc::new(std::sync::Mutex::new(Vec::new()));
     mounted
         .runtime
         .context()
         .plugin(
             FunctionPlugin::new(
                 "test.session-updates",
-                |ctx: PluginRunContext,
-                 updates: Arc<Arc<std::sync::Mutex<Vec<SessionMetaUpdatedPayload>>>>|
-                 async move {
-                    ctx.on(
-                        Listener::<SessionMetaUpdatedEvent>::observer(
-                            move |_ctx, payload: SessionMetaUpdatedPayload| {
-                                let updates = Arc::clone(&updates);
-                                async move {
-                                    updates.lock().unwrap().push(payload);
-                                    Ok(())
-                                }
-                            },
-                        )
-                        .options(ListenerOptions::global()),
+                |ctx: PluginRunContext, updates: Arc<RecordedUpdates>| async move {
+                    ctx.on(Listener::<SessionMetaUpdatedEvent>::observer(
+                        move |_ctx, envelope: EventEnvelope<SessionMetaUpdatedPayload>| {
+                            let (session_id, payload) = unpack(envelope);
+                            let updates = Arc::clone(&updates);
+                            async move {
+                                updates.lock().unwrap().push((session_id, payload));
+                                Ok(())
+                            }
+                        },
                     )
-                    .map_err(std::io::Error::other)?;
+                    .options(ListenerOptions::global()))
+                        .map_err(std::io::Error::other)?;
                     Ok::<_, std::io::Error>(())
                 },
             )
@@ -527,7 +527,7 @@ async fn an_ai_title_is_announced_as_session_updated() {
 
 /// 等到本会话出现携带 `ai_title` 变更项的 `session/updated`；超时返回 `None`。
 async fn ai_title_update(
-    updates: &Arc<std::sync::Mutex<Vec<SessionMetaUpdatedPayload>>>,
+    updates: &RecordedUpdates,
     session: &SessionId,
 ) -> Option<SessionMetaUpdatedPayload> {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -537,13 +537,15 @@ async fn ai_title_update(
                 .unwrap()
                 .iter()
                 .find(|update| {
-                    update.session_id == *session
+                    update.0 == *session
                         && update
+                            .1
                             .changed_entries
                             .iter()
                             .any(|entry| entry.name == "ai_title")
                 })
-                .cloned();
+                .cloned()
+                .map(|(_, payload)| payload);
             if found.is_some() {
                 return found;
             }

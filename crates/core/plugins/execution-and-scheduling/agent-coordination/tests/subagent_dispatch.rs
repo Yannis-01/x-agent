@@ -499,7 +499,9 @@ async fn background_registers_a_task_and_returns_without_waiting() {
         panic!("an available task runtime returns the background variant");
     };
     assert_eq!(background.agent_id, plan.agent_id);
-    assert_eq!(background.task_id.as_str(), "task-1");
+    // 任务编号沿用子代理标识（= 子会话标识）：登记簿只换标识类型、不改值，界面因此不需要
+    // “任务 → 子代理”对照表。
+    assert_eq!(background.task_id.as_str(), plan.agent_id.as_str());
     assert_eq!(background.output_path, PathBuf::from("task-1.out"));
     assert_eq!(background.description, "review");
     assert_eq!(background.task_prompt, "say hi");
@@ -583,9 +585,10 @@ async fn a_background_run_that_fails_to_start_settles_the_task_as_failed() {
     );
 
     // 已登记的任务不能悬着：起步失败按 `Failed` 结算一次，摘要固定。
+    let plan = harness.last_plan().expect("a dispatch produces a plan");
     let finishes = harness.tasks.finishes();
     assert_eq!(finishes.len(), 1, "the registered task is settled once");
-    assert_eq!(finishes[0].0.task_id.as_str(), "task-1");
+    assert_eq!(finishes[0].0.task_id.as_str(), plan.agent_id.as_str());
     assert_eq!(finishes[0].1.status, TaskTerminalStatus::Failed);
     assert_eq!(finishes[0].1.summary.as_deref(), Some("start failed"));
     assert!(finishes[0].1.usage.is_none());
@@ -790,7 +793,8 @@ async fn an_inherited_dispatch_runs_on_the_forked_session_in_the_background() {
         panic!("an inherited dispatch returns the inherited variant");
     };
     assert_eq!(inherited.agent_id, AgentId::from("forked-session"));
-    assert_eq!(inherited.task_id.as_str(), "task-1");
+    // 任务编号沿用分叉出来的子代理标识：与后台形态同一口径。
+    assert_eq!(inherited.task_id.as_str(), "forked-session");
     assert_eq!(
         inherited.workspace_path, None,
         "worktree isolation is out of scope for this form"
@@ -1148,5 +1152,105 @@ async fn a_background_isolation_creation_failure_stops_before_the_run_starts() {
         harness.tasks.register_attempts(),
         0,
         "no task is registered for a run that never started"
+    );
+}
+
+/// 进程级日志缓冲：生命周期日志的断言在这里读取。
+///
+/// 不用线程局部的 `set_default`：`tracing` 的 callsite 兴趣缓存是进程级的，同一测试二进制里
+/// 其他用例并行安装又卸下订阅者时，本用例的 callsite 可能被判定成“无人感兴趣”，事件整条
+/// 丢失（实测并行下约 10% 概率缺行、串行 100% 稳定）。改为进程级订阅者常驻，事件不再依赖
+/// 时序；断言只认本模块独有的固定正文，别的用例不会产生同样的消息。
+static LOG_BUFFER: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<Vec<u8>>>> =
+    std::sync::OnceLock::new();
+
+/// 安装（或复用）进程级订阅者，返回缓冲与当前已写入的字节数。
+fn capture_logs() -> (std::sync::Arc<std::sync::Mutex<Vec<u8>>>, usize) {
+    let buffer = LOG_BUFFER
+        .get_or_init(|| {
+            let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let writer = std::sync::Arc::clone(&buffer);
+            let _ = tracing::subscriber::set_global_default(
+                tracing_subscriber::fmt()
+                    .with_writer(move || Sink(std::sync::Arc::clone(&writer)))
+                    .finish(),
+            );
+            tracing::callsite::rebuild_interest_cache();
+            buffer
+        })
+        .clone();
+    let offset = buffer.lock().unwrap().len();
+    (buffer, offset)
+}
+
+/// 把进程级缓冲里自 `offset` 起写入的内容读成文本。
+fn captured_since(buffer: &std::sync::Mutex<Vec<u8>>, offset: usize) -> String {
+    let bytes = buffer.lock().unwrap();
+    String::from_utf8_lossy(&bytes[offset..]).into_owned()
+}
+
+/// 写入进程级缓冲的 writer。
+struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Sink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 生命周期日志：协调器受理与收场各记一条 INFO，且都落在子代理模块的专属 target 上。
+///
+/// 日志经真实协调器（定义解析 → 门控 → 执行 → 结算）发出，替身上游不变；断言只看
+/// 发射了哪几条固定正文与 target，不断言格式细节。
+#[tokio::test]
+async fn dispatch_lifecycle_logs_acceptance_and_terminal_events() {
+    let harness = Harness::new();
+    let subagent = harness.coordinator();
+    let (buffer, offset) = capture_logs();
+
+    subagent
+        .dispatch(input_for(Some("reviewer"), "one"), caller())
+        .await
+        .expect("the fake runtime completes the run");
+
+    let text = captured_since(&buffer, offset);
+    assert!(
+        text.contains("the subagent dispatch was accepted"),
+        "the acceptance line is emitted: {text}"
+    );
+    assert!(
+        text.contains("the subagent dispatch finished"),
+        "the terminal line is emitted: {text}"
+    );
+    assert!(
+        text.contains("codeagent_subagent"),
+        "the subagent target is used: {text}"
+    );
+}
+
+/// 拒绝日志：目录里没有的定义在计划铸造之前被拒，一条 WARN 带调用方会话与请求类型。
+#[tokio::test]
+async fn a_rejected_dispatch_logs_the_rejection() {
+    let harness = Harness::new();
+    let subagent = harness.coordinator();
+    let (buffer, offset) = capture_logs();
+
+    let outcome = subagent
+        .dispatch(input_for(Some("missing"), "one"), caller())
+        .await;
+    assert!(outcome.is_err(), "an unknown agent type is rejected");
+
+    let text = captured_since(&buffer, offset);
+    assert!(
+        text.contains("the subagent dispatch was rejected"),
+        "the rejection line is emitted: {text}"
+    );
+    assert!(
+        text.contains("agent_type=\"missing\""),
+        "the requested agent type is in the attributes: {text}"
     );
 }

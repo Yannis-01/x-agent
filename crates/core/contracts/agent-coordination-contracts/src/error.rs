@@ -189,11 +189,16 @@ pub enum AgentCoordinationError {
         mode: String,
     },
 
-    /// 请求的运行位置不被本宿主支持（例如 `tmux`、`iterm2` 分屏）。
+    /// 请求的运行位置不被本宿主支持（例如本机没有 tmux、或 iTerm2 只在 macOS 可用）。
     #[error("runtime location {location} is not supported")]
     UnsupportedRuntime {
         /// 请求的运行位置名。
         location: String,
+        /// 可操作的补救说明：缺什么、要在哪里启动、或这一版为什么不支持。
+        ///
+        /// 只用于展示（工具错误载荷与界面），**不进入 `Display`**：稳定文案不随本机事实变化，
+        /// 错误码恒为 `unsupported_runtime`。字段可缺省，旧调用方按 `None` 处理。
+        hint: Option<String>,
     },
 
     /// 会话元数据读写失败；`detail` 是上游给出的原因。

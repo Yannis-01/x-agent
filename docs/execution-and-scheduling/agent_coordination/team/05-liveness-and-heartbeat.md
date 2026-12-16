@@ -149,6 +149,10 @@ sequenceDiagram
 > **现状**：该形态 ⛔ 不存在。`AgentRuntimeService::run_agent` 只能驱动**本进程**实例，分屏后端（tmux/iTerm2）
 > 既没有成员进程启动器，也没有控制通道。因此"非 in-process 怎么判死"今天的正确答案是：**没有执行路径，
 > 也就没有判死对象**。下面的方案是接通这条路径时必须一起交付的三件套，不能只补心跳文件。
+>
+> **落地状态（S1）**：租约字段与两层判死已经落成可测试的模型与纯函数（`team/lease.rs` 的
+> `MemberLease` / `evaluate_lease`），完整设计与分批见[分屏成员后端](20-split-pane-backend.md)；
+> 成员宿主、控制通道与 leader 侧结算仍 ⛔ 未落地（S2/S3）。
 
 **先补齐的前置能力（缺一不可）**：
 

@@ -789,6 +789,26 @@ const EXAMPLE: &str = "codeagent_plugin_environment_management::EnvironmentManag
         self.assertTrue(any("production dependency provider must use shared contracts"
                             for item in CHECKER.check_boundaries(root)))
 
+    def test_ecosystem_compatibility_may_depend_on_sdk_integration_service(self):
+        root = self.fixture('', owner="crates/core/plugins/tools-and-extensions/ecosystem-compatibility")
+        sdk = root / "crates/core/plugins/interfaces-and-services/sdk-integration"
+        (sdk / "src").mkdir(parents=True)
+        (sdk / "src/plugin.rs").write_text("", encoding="utf-8")
+        (sdk / "src/lib.rs").write_text("", encoding="utf-8")
+        (sdk / "Cargo.toml").write_text(
+            '[package]\nname="codeagent-plugin-sdk-integration"\nversion="0.1.0"\n\n'
+            '[package.metadata.codeagent]\ndomain="interfaces-and-services"\nplugin_id="sdk_integration"\n'
+            'logical_plugins=["sdk_integration"]\n', encoding="utf-8")
+        workspace = root / "Cargo.toml"
+        members = workspace.read_text(encoding="utf-8").rstrip()
+        assert members.endswith("]")
+        workspace.write_text(
+            members[:-1] + ',"crates/core/plugins/interfaces-and-services/sdk-integration"]\n',
+            encoding="utf-8")
+        with (root / "crates/core/plugins/tools-and-extensions/ecosystem-compatibility/Cargo.toml").open("a", encoding="utf-8") as output:
+            output.write('\ncodeagent-plugin-sdk-integration = { path="../../interfaces-and-services/sdk-integration" }\n')
+        self.assertEqual(CHECKER.check_boundaries(root), [])
+
     def test_search_backend_abstraction_is_forbidden_in_tool_contracts(self):
         root = self.fixture('', owner="crates/core/contracts/consumer")
         (root / "crates/core/contracts/consumer/src/lib.rs").write_text(
@@ -1231,6 +1251,18 @@ const EXAMPLE: &str = "codeagent_plugin_environment_management::EnvironmentManag
                     self.assertEqual(problems, [])
                 else:
                     self.assertTrue(any(expected in problem for problem in problems), problems)
+
+    def test_boundary_wire_uses_the_contracts_repository(self):
+        location = Path("crates/compatibility/external-wire")
+        for source in (CHECKER.CONTRACTS_REPOSITORY, CHECKER.CORDIS_REPOSITORY):
+            with self.subTest(source=source):
+                problems = CHECKER.dependency_problems(
+                    CHECKER.ROOT, location, "boundary-wire", {"git": source}, CHECKER.ROOT
+                )
+                if source == CHECKER.CONTRACTS_REPOSITORY:
+                    self.assertEqual(problems, [])
+                else:
+                    self.assertTrue(any("git dependency boundary-wire must come from" in problem for problem in problems))
 
     def test_wire_cannot_inherit_a_local_dependency_disguised_as_serde(self):
         root = self.fixture('serde = { workspace=true }', owner="crates/core/wire/core-wire")

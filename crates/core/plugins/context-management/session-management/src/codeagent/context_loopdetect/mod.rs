@@ -21,7 +21,7 @@
 //! NOTE(context-loopdetect-compact-terminate)：compact 压缩轮命中的 terminate 语义已落地——直接
 //! 终止本次请求且不重试，因此无需动作。若压缩轮改走其它恢复路径（例如允许重试），回看此处与
 //! `LoopRecoveryAction` 的级别映射。
-//! idle 超时与复读同时命中时按 idle 处理，终止恢复流程。命中同时发布 `loop/detected` 领域事件，
+//! idle 超时与复读同时命中时按 idle 处理，终止恢复流程。命中同时发布 `session-management/loop/detected` 领域事件，
 //! 由宿主投影成公开 SSE。
 //!
 //! # 无需动作（如实记录）
@@ -457,7 +457,6 @@ impl ContextLoopdetectApi for ContextLoopdetect {
             LoopLevel::Error => result.detail.clone(),
         };
         Some(LoopDetectedSignal {
-            session_id: session_id.clone(),
             message: feedback::detected_message(level).to_owned(),
             level,
             retry_count,
@@ -576,17 +575,6 @@ impl ContextLoopdetectApi for ContextLoopdetect {
                     skip_detection: state.skip_detection,
                 }
             },
-        );
-        tracing::debug!(
-            target: LOG_TARGET,
-            session_id = %session_id,
-            retried = outcome.retried,
-            self_healed = outcome.self_healed,
-            content_retry_count = outcome.content_retry_count,
-            tool_retry_count = outcome.tool_retry_count,
-            non_tool_loop_turns = outcome.non_tool_loop_turns,
-            skip_detection = outcome.skip_detection,
-            "loop_turn_recorded"
         );
         outcome
     }

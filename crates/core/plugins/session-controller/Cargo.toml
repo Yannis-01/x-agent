@@ -45,6 +45,9 @@ workspace = true
 [dependencies.model-access-contracts]
 workspace = true
 
+[dependencies.cac-llm-contracts]
+workspace = true
+
 [dependencies.subagent-management-contracts]
 workspace = true
 

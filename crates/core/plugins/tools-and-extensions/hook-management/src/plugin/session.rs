@@ -9,9 +9,12 @@ use context_management_contracts::session::service::{
 };
 use context_management_contracts::session::session_meta_title::TitleSource;
 use context_management_contracts::session::{
-    ConversationMessage, ConversationMessageExt, Message, MessageBlock,
+    ConversationMessage, ConversationMessageExt, Message, MessageBlock, SessionClosedPayload,
+    SessionCreatedPayload, SessionStateRestoredPayload,
 };
+use context_management_contracts::session_management::compact::SessionCompacted;
 use context_management_contracts::session_management::service::compact::SessionCompactedEvent;
+use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext};
 use hook_management_contracts::{
     CodeAgentHooks, ExecuteCodeAgentHookRequest, services::SessionReload,
@@ -92,8 +95,8 @@ pub(super) fn register(
     let created_registry = registry.clone();
     let created_cwd_cache = cwd_cache.clone();
     let created_gate = gate.clone();
-    ctx.on(
-        Listener::<SessionCreatedEvent>::observer(move |_, payload| {
+    ctx.on(Listener::<SessionCreatedEvent>::observer(
+        move |_, envelope: EventEnvelope<SessionCreatedPayload>| {
             let engine = created.clone();
             let sessions = created_sessions.clone();
             let titles = created_titles.clone();
@@ -101,15 +104,17 @@ pub(super) fn register(
             let cwd_cache = created_cwd_cache.clone();
             let gate = created_gate.clone();
             async move {
+                let session_id = envelope.session_id();
+                let payload = envelope.properties;
                 cwd_cache
                     .lock()
                     .unwrap()
-                    .insert(payload.session_id.as_str().to_owned(), payload.cwd.clone());
-                let done = gate.begin(payload.session_id.as_str());
-                prepare(&engine, payload.session_id.as_str(), &payload.cwd).await;
+                    .insert(session_id.as_str().to_owned(), payload.cwd.clone());
+                let done = gate.begin(session_id.as_str());
+                prepare(&engine, session_id.as_str(), &payload.cwd).await;
                 emit_session_start(
                     &engine,
-                    payload.session_id.as_str(),
+                    session_id.as_str(),
                     &payload.cwd,
                     "startup",
                     sessions.as_ref(),
@@ -120,10 +125,10 @@ pub(super) fn register(
                 let _ = done.send(true);
                 Ok(())
             }
-        })
-        .options(ListenerOptions::global()),
+        },
     )
-    .map_err(io::Error::other)?;
+    .options(ListenerOptions::global()))
+        .map_err(io::Error::other)?;
 
     if let Ok(sessions) = ctx.get::<SessionService>() {
         let restored = engine.clone();
@@ -131,8 +136,8 @@ pub(super) fn register(
         let restored_registry = registry.clone();
         let restored_cwd_cache = cwd_cache.clone();
         let restored_gate = gate.clone();
-        ctx.on(
-            Listener::<SessionStateRestoredEvent>::observer(move |_, payload| {
+        ctx.on(Listener::<SessionStateRestoredEvent>::observer(
+            move |_, envelope: EventEnvelope<SessionStateRestoredPayload>| {
                 let engine = restored.clone();
                 let sessions = sessions.clone();
                 let titles = restored_titles.clone();
@@ -140,19 +145,20 @@ pub(super) fn register(
                 let cwd_cache = restored_cwd_cache.clone();
                 let gate = restored_gate.clone();
                 async move {
+                    let session_id = envelope.session_id();
                     if let Ok(Ok(cwd)) =
-                        sessions.call(|service, _| service.api.get_cwd(&payload.session_id))
+                        sessions.call(|service, _| service.api.get_cwd(&session_id))
                     {
                         cwd_cache
                             .lock()
                             .unwrap()
-                            .insert(payload.session_id.as_str().to_owned(), cwd.clone());
-                        let done = gate.begin(payload.session_id.as_str());
-                        prepare(&engine, payload.session_id.as_str(), &cwd).await;
-                        gate.mark_setup_done(payload.session_id.as_str());
+                            .insert(session_id.as_str().to_owned(), cwd.clone());
+                        let done = gate.begin(session_id.as_str());
+                        prepare(&engine, session_id.as_str(), &cwd).await;
+                        gate.mark_setup_done(session_id.as_str());
                         emit_session_start(
                             &engine,
-                            payload.session_id.as_str(),
+                            session_id.as_str(),
                             &cwd,
                             "resume",
                             Some(&sessions),
@@ -164,10 +170,10 @@ pub(super) fn register(
                     }
                     Ok(())
                 }
-            })
-            .options(ListenerOptions::global()),
+            },
         )
-        .map_err(io::Error::other)?;
+        .options(ListenerOptions::global()))
+            .map_err(io::Error::other)?;
     }
 
     // SessionStart(source=compact)：压缩收尾后重新注入启动上下文；同样登记首轮屏障。
@@ -177,8 +183,8 @@ pub(super) fn register(
     let compacted_registry = registry.clone();
     let compacted_gate = gate.clone();
     let compacted_cwd_cache = cwd_cache.clone();
-    ctx.on(
-        Listener::<SessionCompactedEvent>::observer(move |_, payload| {
+    ctx.on(Listener::<SessionCompactedEvent>::observer(
+        move |_, envelope: EventEnvelope<SessionCompacted>| {
             let engine = compacted.clone();
             let sessions = compacted_sessions.clone();
             let titles = compacted_titles.clone();
@@ -186,7 +192,8 @@ pub(super) fn register(
             let gate = compacted_gate.clone();
             let cwd_cache = compacted_cwd_cache.clone();
             async move {
-                let session = payload.session_id.to_string();
+                let session_id = envelope.session_id();
+                let session = session_id.to_string();
                 let cwd = cwd_cache
                     .lock()
                     .unwrap()
@@ -195,7 +202,7 @@ pub(super) fn register(
                     .or_else(|| {
                         sessions.as_ref().and_then(|sessions| {
                             sessions
-                                .call(|service, _| service.api.get_cwd(&payload.session_id))
+                                .call(|service, _| service.api.get_cwd(&session_id))
                                 .ok()
                                 .and_then(|result| result.ok())
                         })
@@ -217,60 +224,56 @@ pub(super) fn register(
                 let _ = done.send(true);
                 Ok(())
             }
-        })
-        .options(ListenerOptions::global()),
+        },
     )
-    .map_err(io::Error::other)?;
+    .options(ListenerOptions::global()))
+        .map_err(io::Error::other)?;
 
     // STUB(SessionEnd needs cwd and a close reason before dispose. session.closed
     // contains only the session ID, so it drives settings cleanup.)
     let closed = engine.clone();
     let closed_gate = gate.clone();
-    ctx.on(Listener::<SessionClosedEvent>::sync(move |_, payload| {
-        let _ = closed.end_session(payload.session_id.as_str());
-        closed_gate.forget(payload.session_id.as_str());
-        closed.0.hook_contexts.clear(payload.session_id.as_str());
-        Ok(())
-    })
+    ctx.on(Listener::<SessionClosedEvent>::sync(
+        move |_, envelope: EventEnvelope<SessionClosedPayload>| {
+            let session_id = envelope.session_id();
+            let _ = closed.end_session(session_id.as_str());
+            closed_gate.forget(session_id.as_str());
+            closed.0.hook_contexts.clear(session_id.as_str());
+            Ok(())
+        },
+    )
     .options(ListenerOptions::global()))
         .map_err(io::Error::other)?;
 
     // SessionEnd：关闭前通知型 hook；cwd/reason 优先取事件载荷（master 已补），缓存兜底。
     let end_engine = engine.clone();
     let end_cwd_cache = cwd_cache.clone();
-    ctx.on(Listener::<SessionClosedEvent>::observer(move |_, payload| {
-        let engine = end_engine.clone();
-        let cwd_cache = end_cwd_cache.clone();
-        async move {
-            let cached = cwd_cache
-                .lock()
-                .unwrap()
-                .remove(payload.session_id.as_str());
-            let cwd = payload.cwd.clone().or(cached).unwrap_or_default();
-            let request = ExecuteCodeAgentHookRequest {
-                invocation_id: None,
-                recheck: None,
-                hook_name: "SessionEnd".into(),
-                cwd,
-                session_id: payload.session_id.as_str().to_owned(),
-                input: json!({ "reason": payload.reason.as_str() }),
-                managed: false,
-                decision_only: false,
-                budget: Duration::from_millis(1500),
-                non_interactive: true,
-            };
-            let _batch = super::event_result(&engine, request).await;
-            Ok(())
-        }
-    })
-    .options(ListenerOptions::global()))
-        .map_err(io::Error::other)?;
-
-    let reload = engine.clone();
-    ctx.on(Listener::<SessionReload>::sync(move |_, session_id| {
-        reload.0.reload_session_settings(&session_id);
-        Ok(())
-    })
+    ctx.on(Listener::<SessionClosedEvent>::observer(
+        move |_, envelope: EventEnvelope<SessionClosedPayload>| {
+            let engine = end_engine.clone();
+            let cwd_cache = end_cwd_cache.clone();
+            async move {
+                let session_id = envelope.session_id();
+                let payload = envelope.properties;
+                let cached = cwd_cache.lock().unwrap().remove(session_id.as_str());
+                let cwd = payload.cwd.clone().or(cached).unwrap_or_default();
+                let request = ExecuteCodeAgentHookRequest {
+                    invocation_id: None,
+                    recheck: None,
+                    hook_name: "SessionEnd".into(),
+                    cwd,
+                    session_id: session_id.to_string(),
+                    input: json!({ "reason": payload.reason.as_str() }),
+                    managed: false,
+                    decision_only: false,
+                    budget: Duration::from_millis(1500),
+                    non_interactive: true,
+                };
+                let _batch = super::event_result(&engine, request).await;
+                Ok(())
+            }
+        },
+    )
     .options(ListenerOptions::global()))
         .map_err(io::Error::other)?;
 
@@ -281,6 +284,19 @@ pub(super) fn register(
             engine.0.refresh_settings(&change).await;
             Ok(())
         }
+    })
+    .options(ListenerOptions::global()))
+        .map_err(io::Error::other)?;
+    // SessionReload：强制刷新单个会话的设置快照。
+    //
+    // 与 ConfigChanged 的自动同步不同，这里**不检查 frozen**：会话级 hook 配置在会话开始时
+    // 冻结（`store.rs` 的 `settings_frozen`），后续全局设置变更不再影响它；只有显式的
+    // reload 才能让被冻结的会话重新读取配置。当前没有生产派发方，能力已就绪、待接线
+    // （候选：`/reload` 斜杠命令、HTTP `server.reload` 的会话级变体）。
+    let reload = engine.clone();
+    ctx.on(Listener::<SessionReload>::sync(move |_, session_id| {
+        reload.0.reload_session_settings(&session_id);
+        Ok(())
     })
     .options(ListenerOptions::global()))
         .map_err(io::Error::other)?;
@@ -515,3 +531,4 @@ async fn emit_initial_user_message(
         tracing::warn!("hook.initial_user_message_append_failed");
     }
 }
+

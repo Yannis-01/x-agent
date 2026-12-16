@@ -9,7 +9,7 @@ use cordis_plugin_sdk::{Service, ServiceRef};
 use core_contracts::{ModelRef, SessionId};
 use model_selection_contracts::{TranscriptModelFuture, TranscriptModelReader};
 use serde_json::Value;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 use tokio::sync::Mutex;
 
 pub(crate) const CURRENT_MODEL: &str = "current_model";
@@ -17,12 +17,22 @@ const SELECTION_VERSION: u64 = 2;
 
 pub use model_selection_contracts::TranscriptModelError;
 
+type PendingCheck = dyn Fn(&SessionId) -> Result<bool, TranscriptModelError> + Send + Sync;
+struct InMemoryChoice {
+    memory_only: bool,
+    created_at_ms: i64,
+    model: ModelRef,
+    name: Option<String>,
+}
+
 /// 会话身份由会话服务核验，写入由 session-meta 提交到转录。
 #[derive(Clone)]
 pub struct TranscriptModelStore {
     sessions: ServiceRef<SessionService>,
     metadata: ServiceRef<SessionMetaService>,
     writes: Arc<Mutex<()>>,
+    pending: Option<Arc<PendingCheck>>,
+    initial: Arc<std::sync::Mutex<HashMap<SessionId, InMemoryChoice>>>,
 }
 
 impl Service for TranscriptModelStore {
@@ -44,7 +54,56 @@ impl TranscriptModelStore {
             sessions,
             metadata,
             writes: Arc::new(Mutex::new(())),
+            pending: None,
+            initial: Default::default(),
         }
+    }
+
+    /// The host owns transcript materialization. Keep the initial choice visible
+    /// in memory until the first durable message, without creating an empty file.
+    pub fn with_pending_transcripts(
+        mut self,
+        check: impl Fn(&SessionId) -> Result<bool, TranscriptModelError> + Send + Sync + 'static,
+    ) -> Self {
+        self.pending = Some(Arc::new(check));
+        self
+    }
+
+    fn pending(&self, id: &SessionId) -> Result<bool, TranscriptModelError> {
+        self.pending.as_ref().map_or(Ok(false), |check| check(id))
+    }
+
+    fn choices(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, InMemoryChoice>> {
+        self.initial
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn forget(&self, id: &SessionId) {
+        self.choices().remove(id);
+    }
+
+    pub(crate) async fn materialized(&self, id: &SessionId) -> Result<(), TranscriptModelError> {
+        if !self
+            .choices()
+            .get(id)
+            .is_some_and(|choice| !choice.memory_only)
+            || self.pending(id)?
+        {
+            return Ok(());
+        }
+        let session = self.session(id).await?;
+        let created_at_ms = session.created_at_ms().await?;
+        let _serial = self.writes.lock().await;
+        let Some((model, name)) = self
+            .choices()
+            .get(id)
+            .filter(|choice| !choice.memory_only && choice.created_at_ms == created_at_ms)
+            .map(|choice| (choice.model.clone(), choice.name.clone()))
+        else {
+            return Ok(());
+        };
+        session.persist(&model, name, true).await
     }
 
     /// 已打开的会话只需查登记信息。重启后未打开的会话由会话服务核验转录。
@@ -101,12 +160,52 @@ pub struct TranscriptModelSession<'a> {
     id: SessionId,
 }
 
+fn selection_value(model: &ModelRef, name: Option<&str>) -> Result<Value, TranscriptModelError> {
+    let mut value = serde_json::to_value(model).map_err(|_| TranscriptModelError::Unavailable)?;
+    value["version"] = Value::from(SELECTION_VERSION);
+    if let Some(name) = name {
+        value["model_name"] = Value::String(name.to_owned());
+    }
+    Ok(value)
+}
+
 impl TranscriptModelSession<'_> {
+    // Only in-memory choices need an incarnation check when an ID is reused.
+    async fn created_at_ms(&self) -> Result<i64, TranscriptModelError> {
+        let id = self.id.clone();
+        let session = self
+            .store
+            .sessions
+            .call_async(|service, _| async move { service.api.get_session(&id).await })
+            .await
+            .map_err(|_| TranscriptModelError::Unavailable)?
+            .map_err(session_error)?;
+        i64::try_from(session.info.time.created.unwrap_or(0))
+            .map_err(|_| TranscriptModelError::Unavailable)
+    }
+
+    pub(crate) fn memory_only(&self) -> Result<bool, TranscriptModelError> {
+        match self
+            .store
+            .sessions
+            .call(|service, _| service.api.is_persistence_disabled(&self.id))
+            .map_err(|_| TranscriptModelError::Unavailable)?
+        {
+            Ok(disabled) => Ok(disabled),
+            // Historical sessions need not be open to be read or changed.
+            Err(SessionError::NotFound) => Ok(false),
+            Err(_) => Err(TranscriptModelError::Unavailable),
+        }
+    }
+
     pub async fn get(&self) -> Result<Option<ModelRef>, TranscriptModelError> {
         self.value().await?.map(decode_model).transpose()
     }
 
     pub(crate) async fn value(&self) -> Result<Option<Value>, TranscriptModelError> {
+        if self.memory_only()? {
+            return self.in_memory_value().await;
+        }
         let lookup = self.id.clone();
         let value = self
             .store
@@ -120,7 +219,23 @@ impl TranscriptModelSession<'_> {
             .await
             .map_err(|_| TranscriptModelError::Unavailable)?
             .map_err(|_| TranscriptModelError::Unavailable)?;
-        Ok(value)
+        match value {
+            Some(_) => Ok(value),
+            None => self.in_memory_value().await,
+        }
+    }
+
+    async fn in_memory_value(&self) -> Result<Option<Value>, TranscriptModelError> {
+        if !self.store.choices().contains_key(&self.id) {
+            return Ok(None);
+        }
+        let created_at_ms = self.created_at_ms().await?;
+        self.store
+            .choices()
+            .get(&self.id)
+            .filter(|choice| choice.created_at_ms == created_at_ms)
+            .map(|choice| selection_value(&choice.model, choice.name.as_deref()))
+            .transpose()
     }
 
     pub async fn set(
@@ -129,6 +244,13 @@ impl TranscriptModelSession<'_> {
         name: Option<String>,
     ) -> Result<(), TranscriptModelError> {
         let _serial = self.store.writes.lock().await;
+        // A pending creation may only have an in-memory choice. An explicit
+        // selection must still materialize it before the first prompt.
+        if !self.store.choices().contains_key(&self.id)
+            && matches!(self.get().await,Ok(Some(ref saved)) if saved==model)
+        {
+            return Ok(());
+        }
         self.commit(model, name, false).await
     }
 
@@ -153,12 +275,33 @@ impl TranscriptModelSession<'_> {
         model_name: Option<String>,
         active_only: bool,
     ) -> Result<(), TranscriptModelError> {
-        let mut value =
-            serde_json::to_value(model).map_err(|_| TranscriptModelError::Unavailable)?;
-        value["version"] = Value::from(SELECTION_VERSION);
-        if let Some(name) = model_name {
-            value["model_name"] = Value::String(name);
+        let memory_only = self.memory_only()?;
+        if memory_only || (active_only && self.store.pending(&self.id)?) {
+            let created_at_ms = self.created_at_ms().await?;
+            self.store.choices().insert(
+                self.id.clone(),
+                InMemoryChoice {
+                    memory_only,
+                    model: model.clone(),
+                    name: model_name.clone(),
+                    created_at_ms,
+                },
+            );
+            // A first message may have raced with the insertion and its event already fired.
+            if memory_only || self.store.pending(&self.id)? {
+                return Ok(());
+            }
         }
+        self.persist(model, model_name, active_only).await
+    }
+
+    async fn persist(
+        &self,
+        model: &ModelRef,
+        model_name: Option<String>,
+        active_only: bool,
+    ) -> Result<(), TranscriptModelError> {
+        let value = selection_value(model, model_name.as_deref())?;
         let params = SetSessionMetaParams {
             session_id: self.id.clone(),
             plugin_name: crate::PLUGIN_ID.to_owned(),
@@ -186,6 +329,7 @@ impl TranscriptModelSession<'_> {
         if receipt.effective_snapshot.get(&key) != Some(&value) {
             return Err(TranscriptModelError::Unavailable);
         }
+        self.store.forget(&self.id);
         Ok(())
     }
 }

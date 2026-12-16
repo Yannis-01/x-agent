@@ -10,22 +10,26 @@ use std::sync::{Arc, Mutex};
 
 use agent_runtime_contracts::execution_and_scheduling::Phase;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
-    EventEnvelope, LoopStageEvent,
+    AgentLoopStart, AgentLoopStartEvent, EventEnvelope, LoopStageEvent,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
 };
-use context_management_contracts::ToolCatalogService;
 use context_management_contracts::context::message_adapter::{
     MessageAdapterRegistration, MessageAdapterService,
 };
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextPromptService, ContextService, ContextTokenMeterService,
 };
+use context_management_contracts::context::system_prompt_request::{
+    SystemPromptRequest, SYSTEM_PROMPT_REQUEST_KEY,
+};
+use context_management_contracts::context::ContextContextApi;
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionCreatedEvent, SessionInfoGetEvent, SessionService,
     SessionStateRestoredEvent,
 };
+use context_management_contracts::ToolCatalogService;
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
     ServiceLookupError,
@@ -35,6 +39,7 @@ use model_access_contracts::LlmRuntimeService;
 use model_selection_contracts::services::ModelSelector;
 
 use crate::codeagent::context::{Context, MessageAdapters, ToolPhaseTracker};
+use crate::codeagent::event_envelope::unpack;
 
 /// 日志 target。
 const LOG_TARGET: &str = "codeagent_context";
@@ -107,6 +112,7 @@ impl Plugin for ContextPlugin {
         register_recovery(&context, &api)?;
         register_usage(&context, &api)?;
         register_tool_phase(&context, &api)?;
+        register_system_prompt(&context, &api)?;
         register_session_usage(&context, &session)?;
         let service = Arc::new(ContextService {
             api: Box::new((*api).clone()),
@@ -139,7 +145,7 @@ impl Plugin for ContextPlugin {
     }
 }
 
-/// 订阅轮次阶段，在轮次结束补发 `context/usage`：此时本轮模型回复已落库，可以读到最新的
+/// 订阅轮次阶段，在轮次结束补发 `session-management/context/usage`：此时本轮模型回复已落库，可以读到最新的
 /// API usage。轮次开始时记下当时的用量锚点，轮尾只发布本轮新出现的锚点：本轮没有模型回复
 /// 或回复失败时不把上一轮的用量再发一次。
 fn register_usage(context: &PluginRunContext, api: &Arc<Context>) -> Result<(), ResourceError> {
@@ -188,6 +194,59 @@ fn register_usage(context: &PluginRunContext, api: &Arc<Context>) -> Result<(), 
 ///
 /// `Before(ToolExecution)` 登记本轮回复里的调用；`After(ToolExecution)` 与运行/轮次收尾
 /// 清除登记。上下文组装据此把在途调用从请求里移除，而不是补成“结果丢失”。
+fn register_system_prompt(
+    context: &PluginRunContext,
+    api: &Arc<Context>,
+) -> Result<(), ResourceError> {
+    context.on(Listener::<AgentLoopStartEvent>::observer({
+        let api = Arc::clone(api);
+        move |_, envelope: EventEnvelope<AgentLoopStart>| {
+            let api = Arc::clone(&api);
+            async move {
+                let start = envelope.properties;
+                let request = start
+                    .agent_context
+                    .extras
+                    .as_ref()
+                    .and_then(|extras| extras.get(SYSTEM_PROMPT_REQUEST_KEY))
+                    .and_then(|value| {
+                        serde_json::from_value::<SystemPromptRequest>(value.clone()).ok()
+                    })
+                    .filter(|request| !request.is_empty());
+                let Some(request) = request else {
+                    return Ok(());
+                };
+                if write_system_prompt(&api, &start.session_id, &request)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(target: LOG_TARGET, "system_prompt_write_failed_at_loop_start");
+                }
+                Ok(())
+            }
+        }
+    })
+    .options(ListenerOptions::global()))?;
+    Ok(())
+}
+
+/// 依次调用 `set_system_prompt` 与 `append_system_prompt`：替换先于追加，没传的一项不触碰。
+async fn write_system_prompt(
+    api: &Context,
+    session_id: &core_contracts::SessionId,
+    request: &SystemPromptRequest,
+) -> Result<(), context_management_contracts::context::ViewError> {
+    if let Some(system) = request.system.as_ref() {
+        api.set_system_prompt(session_id, Some(system.clone()))
+            .await?;
+    }
+    if let Some(append) = request.append.as_ref() {
+        api.append_system_prompt(session_id, Some(append.clone()))
+            .await?;
+    }
+    Ok(())
+}
+
 fn register_tool_phase(
     context: &PluginRunContext,
     api: &Arc<Context>,
@@ -281,24 +340,27 @@ fn fill_session_usage(sessions: &SessionService, body: &mut serde_json::Value) {
 fn register_recovery(context: &PluginRunContext, api: &Arc<Context>) -> Result<(), ResourceError> {
     context.on(Listener::<SessionCreatedEvent>::observer({
         let api = Arc::clone(api);
-        move |_, payload| {
-            api.register_session(&payload.session_id);
+        move |_, envelope| {
+            let (session_id, _) = unpack(envelope);
+            api.register_session(&session_id);
             async { Ok(()) }
         }
     })
     .options(ListenerOptions::global()))?;
     context.on(Listener::<SessionStateRestoredEvent>::observer({
         let api = Arc::clone(api);
-        move |_, payload| {
-            api.register_session(&payload.session_id);
+        move |_, envelope| {
+            let (session_id, _) = unpack(envelope);
+            api.register_session(&session_id);
             async { Ok(()) }
         }
     })
     .options(ListenerOptions::global()))?;
     context.on(Listener::<SessionClosedEvent>::observer({
         let api = Arc::clone(api);
-        move |_, payload| {
-            api.unregister_session(&payload.session_id);
+        move |_, envelope| {
+            let (session_id, _) = unpack(envelope);
+            api.unregister_session(&session_id);
             async { Ok(()) }
         }
     })

@@ -20,7 +20,9 @@ pub use sse_stream::{
 };
 
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
-    LlmBlockReceivedEvent, LlmChunkReceivedEvent, ToolCallCompletedEvent,
+    LiveToolPhaseEvent, LiveTokenEvent, LlmBlockReceivedEvent, LlmChunkReceivedEvent,
+    ToolCallCompletedEvent, ToolCallFileEditedEvent, ToolCallFileWatcherUpdatedEvent,
+    ToolCallProgressEvent,
 };
 use cordis_plugin_sdk::{InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service};
 pub use core_runtime_services::event_scopes::CATALOG_UPDATED;
@@ -132,6 +134,58 @@ impl Plugin for SseEventBusPlugin {
                         Ok(())
                     },
                 ))
+                .map_err(std::io::Error::other)?;
+            // 工具进度与文件变更：同样只发布类型化事件，接收侧定归属。
+            let progress_scopes = scopes.clone();
+            let progress_service = service.clone();
+            context
+                .on(Listener::<ToolCallProgressEvent>::observer_sync(
+                    move |_, event| {
+                        ingress::tool_progress(&progress_scopes, &progress_service, &event);
+                        Ok(())
+                    },
+                ))
+                .map_err(std::io::Error::other)?;
+            let file_edited_scopes = scopes.clone();
+            let file_edited_service = service.clone();
+            context
+                .on(Listener::<ToolCallFileEditedEvent>::observer_sync(
+                    move |_, event| {
+                        ingress::file_edited(&file_edited_scopes, &file_edited_service, &event);
+                        Ok(())
+                    },
+                ))
+                .map_err(std::io::Error::other)?;
+            let file_watcher_scopes = scopes.clone();
+            let file_watcher_service = service.clone();
+            context
+                .on(Listener::<ToolCallFileWatcherUpdatedEvent>::observer_sync(
+                    move |_, event| {
+                        ingress::file_watcher_updated(
+                            &file_watcher_scopes,
+                            &file_watcher_service,
+                            &event,
+                        );
+                        Ok(())
+                    },
+                ))
+                .map_err(std::io::Error::other)?;
+            // 模型实时流：宿主只发布类型化事件，接收边界投影落盘。
+            let live_scopes = scopes.clone();
+            let live_service = service.clone();
+            context
+                .on(Listener::<LiveTokenEvent>::observer_sync(move |_, event| {
+                    ingress::live_token(&live_scopes, &live_service, &event);
+                    Ok(())
+                }))
+                .map_err(std::io::Error::other)?;
+            let phase_scopes = scopes.clone();
+            let phase_service = service.clone();
+            context
+                .on(Listener::<LiveToolPhaseEvent>::observer_sync(move |_, event| {
+                    ingress::live_tool_phase(&phase_scopes, &phase_service, &event);
+                    Ok(())
+                }))
                 .map_err(std::io::Error::other)?;
             let bridge_context = context.clone();
             let bridge_service = service.clone();

@@ -490,11 +490,6 @@ impl FileBackup {
             .tool_use_recorded(session_id.as_str(), &edit.tool_use_id)
             .map_err(store_file_error)?
         {
-            tracing::debug!(
-                target: LOG_TARGET,
-                tool = edit.tool_name,
-                "file_backup_duplicate_tool_use_skipped"
-            );
             return Ok(());
         }
         // 工具已完成：当前内容＝编辑后内容。
@@ -554,12 +549,6 @@ impl FileBackup {
         {
             Some(record_id) => record_id,
             None => {
-                // 另一条来源在判重与写入之间抢先落库：同一工具调用只保留一行。
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    tool = edit.tool_name,
-                    "file_backup_duplicate_tool_use_skipped"
-                );
                 return Ok(());
             }
         };

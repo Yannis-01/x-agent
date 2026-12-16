@@ -226,6 +226,7 @@ pub(super) async fn mount(
     profile: Option<PublishedProfile>,
     data_dir: &Path,
     _deletion_fence: SessionDeletionFence,
+    acp_session_root: Option<&Path>,
     flag_settings_path: Option<&Path>,
     feature_flags: Option<super::startup::FeatureFlagStartupFactory>,
     flag_replacement: Option<Box<dyn super::host_assembly::HostMount>>,
@@ -313,7 +314,13 @@ pub(super) async fn mount(
     runtime
         .mount_service::<_, GitService>(GitPlugin, GitPluginConfig::default())
         .await?;
-    mount_context(runtime, state, data_dir).await?;
+    mount_context(
+        runtime,
+        state,
+        data_dir,
+        acp_session_root.unwrap_or(data_dir),
+    )
+    .await?;
     if runtime
         .mount_service::<_, cac_llm_contracts::services::RequestLog>(
             codeagent_plugin_cac_llm::LlmRequestPlugin,
@@ -613,10 +620,11 @@ pub(super) async fn mount_context(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
     data_dir: &Path,
+    session_root: &Path,
 ) -> io::Result<()> {
     // 配置根目录沿用现网布局 `<data-dir>/.cac`：会话转录落在其下的 `projects/`，与技能、命令和
-    // 设置的目录保持一致。
-    let config_home = data_dir.join(".cac");
+    // 设置的目录保持一致。session-meta 与 file-backup 的存储也放在这里。
+    let config_home = session_root.join(".cac");
     runtime
         .mount_service::<_, TranscriptService>(Transcript::new(), ())
         .await?;
@@ -637,7 +645,7 @@ pub(super) async fn mount_context(
             SessionMetaPlugin,
             SessionMetaConfig {
                 config_home: Some(config_home.clone()),
-                db_path: Some(data_dir.join("session_meta.db")),
+                db_path: None,
             },
         )
         .await?;
@@ -747,10 +755,10 @@ pub(super) async fn mount_context(
         .mount_service::<_, FileBackupService>(
             FileBackupPlugin,
             FileBackupConfig {
-                db_path: Some(data_dir.join("file_history.db")),
-                // 备份存的是编辑前文件内容：跟数据库一起放在数据目录，避免落系统临时目录被清理，
+                db_path: Some(config_home.join("file_history.db")),
+                // 备份存的是编辑前文件内容：跟数据库一起放在配置根下，避免落系统临时目录被清理，
                 // 也避免同一台机器上多个数据目录共用同名会话的备份目录。
-                backup_root: Some(data_dir.join("file_backups")),
+                backup_root: Some(config_home.join("file_backups")),
             },
         )
         .await?;
@@ -953,10 +961,76 @@ pub(super) async fn mount_context(
 }
 
 /// 摘要引擎依赖模型运行时，必须在 `LlmRuntimeService` 发布之后再挂载。
-pub(super) async fn mount_compact_llm(runtime: &mut BuiltinRuntime) -> io::Result<()> {
-    runtime
-        .mount_service::<_, CompactLlmService>(CompactLlmPlugin, ())
+pub(super) async fn mount_compact_llm(
+    runtime: &mut BuiltinRuntime,
+    acp_host: bool,
+) -> io::Result<()> {
+    if acp_host {
+        // Publishing the model runtime can reactivate compact through its context dependency.
+        let handle = runtime
+            .mount_handle(
+                PluginId::from(CompactLlmService::NAME),
+                CompactLlmPlugin,
+                (),
+            )
+            .await?;
+        return tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut state = handle.ready().await.map_err(io::Error::other)?;
+            while matches!(state.state, FiberState::Loading | FiberState::Pending) {
+                state = handle
+                    .wait_state(state.revision)
+                    .await
+                    .map_err(io::Error::other)?;
+            }
+            if state.state != FiberState::Active {
+                return Err(io::Error::other(format!(
+                    "ACP compact LLM startup ended in {:?}",
+                    state.state
+                )));
+            }
+            Ok(())
+        })
         .await?;
+    }
+    mount_after_model::<_, CompactLlmService>(runtime, CompactLlmPlugin, ()).await
+}
+
+// 发布模型服务时，摘要与上下文服务可能正在重挂载。等待同一实例的状态变化，
+// 避免把依赖短暂撤下当作启动失败，也不重复安装插件或提交用户输入。
+async fn mount_after_model<P: cordis_rs::Plugin, S: Service>(
+    runtime: &mut BuiltinRuntime,
+    plugin: P,
+    config: P::Config,
+) -> io::Result<()> {
+    let handle = runtime
+        .mount_handle(PluginId::from(S::NAME), plugin, config)
+        .await?;
+    let mut snapshot = handle.state();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while matches!(snapshot.state, FiberState::Pending | FiberState::Loading) {
+        snapshot = tokio::time::timeout_at(deadline, handle.wait_state(snapshot.revision))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "timed out waiting for {} (missing dependencies: {:?})",
+                        S::NAME,
+                        snapshot.missing_dependencies
+                    ),
+                )
+            })?
+            .map_err(io::Error::other)?;
+    }
+    if snapshot.state != FiberState::Active {
+        return Err(io::Error::other(format!(
+            "built-in service {} did not become active (state: {:?}, missing dependencies: {:?})",
+            S::NAME,
+            snapshot.state,
+            snapshot.missing_dependencies
+        )));
+    }
+    runtime.context().get::<S>().map_err(io::Error::other)?;
     Ok(())
 }
 
@@ -1063,13 +1137,20 @@ pub(super) async fn mount_v2(
     data_dir: &Path,
     tool_runtime: Option<&ToolRuntimeHandle>,
 ) -> io::Result<Arc<AgentRuntimeService>> {
-    super::host_assembly::mount_serving_service::<_, AgentRuntimeService>(runtime, data_dir, || {
-        (
+    let slot = AgentRuntimeService::NAME;
+    if let Some(mount) = super::host_assembly::take_serving_replacement(&runtime.context(), slot)? {
+        super::host_assembly::mount_selected_replacement(slot, mount, runtime, data_dir).await?;
+    } else {
+        mount_after_model::<_, AgentRuntimeService>(
+            runtime,
             codeagent_plugin_agent_runtime::AgentRuntimePlugin,
             tool_runtime.map(|handle| handle.authority.clone()),
         )
-    })
-    .await
+        .await?;
+    }
+    runtime
+        .service::<AgentRuntimeService>()
+        .map_err(io::Error::other)
 }
 
 /// 挂载对话运行时和会话路由。必须在运行时依赖的模型服务发布之后调用：

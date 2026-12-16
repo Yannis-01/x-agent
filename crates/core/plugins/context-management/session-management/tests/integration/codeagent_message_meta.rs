@@ -50,7 +50,7 @@ fn unknown_transcript_fields_are_collected_into_message_meta() {
         "futureFlag": "kept",
         "message": {
             "id": "compact-summary-op",
-            "content": [{ "part_type": "text", "text": "summary" }]
+            "content": [{ "type": "text", "text": "summary" }]
         }
     });
     let Projected::Message(message) = project(&entry) else {

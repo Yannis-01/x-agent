@@ -4,4 +4,5 @@ use environment_management_contracts::Field;
 environment_management_contracts::declare!(
     crate::PLUGIN_ID,
     Field::new("CODEAGENT3_PLUGIN_CACHE_DIR"),
+    Field::new("CODEAGENT3_PLUGIN_DIRS"),
 );

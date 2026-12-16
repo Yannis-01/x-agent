@@ -1,10 +1,10 @@
 //! The LSP tool as one Cordis plugin. Registration is gated twice: the host
 //! decides at assembly whether the tool is registered, and the language
 //! service decides per turn whether it is connected.
-use crate::language::SharedLanguageService;
 use crate::lsp::{Gitignore, LspOptions, SharedGitignore};
 use codeagent_plugin_tool_runtime::{ToolInputRewriterConfig, ToolInputRewriterPlugin};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError};
+use language_service_contracts::SharedLanguageService;
 use std::sync::Arc;
 use tool_execution_contracts::{
     ScopeKey, ToolCatalog, ToolRegistrationOptions, ToolRuntimeError, ToolRuntimeService,
@@ -78,6 +78,7 @@ impl Plugin for LspPlugin {
         let definition = crate::lsp::definition(
             config.language.clone(),
             config.ignore.clone(),
+            config.options.main_cwd.clone(),
             context.cancellation(),
             Vec::new(),
             rewrite,
@@ -130,8 +131,9 @@ impl Gitignore for NoGitignore {
     }
 }
 
-/// Notify the language service that one document changed. The file tools emit
-/// `file.edited`; the LSP side is the subscriber that forwards it.
-pub fn forward_file_edited(language: &SharedLanguageService, path: &std::path::Path) {
-    language.did_change(path);
+/// Notify the language service that one document changed. The language service
+/// host subscribes to tool results itself; this helper only exists for hosts
+/// that forward file changes from their own event source.
+pub async fn forward_file_edited(language: &SharedLanguageService, path: &std::path::Path) {
+    language.did_change(path).await;
 }

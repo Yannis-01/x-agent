@@ -48,6 +48,7 @@ pub(crate) fn cancel_hook(
     Arc::new(move |_origin| {
         let Ok(runtime_handle) = tokio::runtime::Handle::try_current() else {
             tracing::warn!(
+                target: crate::SUBAGENT_LOG_TARGET,
                 agent_id = %agent_id,
                 "the cancel hook ran outside a tokio runtime; the run keeps going"
             );
@@ -65,6 +66,7 @@ pub(crate) fn cancel_hook(
                 // 读不到记录：没有可中断的对象，也没有可结算的台账。
                 Err(error) => {
                     tracing::warn!(
+                        target: crate::SUBAGENT_LOG_TARGET,
                         agent_id = %agent_id,
                         code = error.code(),
                         "the cancelled subagent has no dispatch record; nothing to interrupt"
@@ -75,6 +77,7 @@ pub(crate) fn cancel_hook(
             let session_id = SessionId::from(agent_id.as_str());
             if let Err(error) = runtime.api.abort(&session_id).await {
                 tracing::warn!(
+                    target: crate::SUBAGENT_LOG_TARGET,
                     agent_id = %agent_id,
                     code = error.code(),
                     "the cancelled subagent's run could not be aborted"
@@ -82,6 +85,7 @@ pub(crate) fn cancel_hook(
             }
             if let Err(error) = runtime.api.dispose(&session_id).await {
                 tracing::warn!(
+                    target: crate::SUBAGENT_LOG_TARGET,
                     agent_id = %agent_id,
                     code = error.code(),
                     "the cancelled subagent's instance could not be disposed"
@@ -96,6 +100,7 @@ pub(crate) fn cancel_hook(
                 .await
             {
                 tracing::warn!(
+                    target: crate::SUBAGENT_LOG_TARGET,
                     agent_id = %agent_id,
                     code = error.code(),
                     "the cancelled subagent could not be settled in the dispatch ledger"

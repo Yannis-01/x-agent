@@ -29,16 +29,16 @@ use agent_runtime_contracts::execution_and_scheduling::{AgentPresenter, ModelRef
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use chrono::Utc;
 use codeagent_plugin_agent_coordination::GateSettings;
-use codeagent_plugin_agent_coordination::subagent::gating::DispatchGate;
 use codeagent_plugin_agent_coordination::subagent::result::ResultLayer;
 use codeagent_plugin_agent_coordination::subagent::types::DispatchPlan;
 use codeagent_plugin_agent_coordination::subagent::{
-    BackgroundExecution, BackgroundLedger, ForkExecution, SubagentResults, SyncExecution,
+    Activations, BackgroundExecution, DispatchGate, ForkExecution, SubagentExecution,
+    SubagentResults, SyncExecution,
 };
 use codeagent_plugin_agent_coordination::team::archive::TeamArchive;
 use codeagent_plugin_agent_coordination::team::identity::IdentityResolver;
 use codeagent_plugin_agent_coordination::team::mailbox::{Mailbox, NewMailboxEntry};
-use codeagent_plugin_agent_coordination::team::{LifecycleLayer, MemberLedger};
+use codeagent_plugin_agent_coordination::team::{LifecycleLayer, MemberLedger, TeamEventSink};
 use context_management_contracts::CancellationToken;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
@@ -834,8 +834,8 @@ pub struct CoordHarness {
     pub progress: Arc<codeagent_plugin_agent_coordination::subagent::SubagentProgress>,
     /// 子代理工作区端口（主干 !489 起为执行器与台账的必需依赖）；本替身不提供隔离。
     pub workspace: Arc<dyn agent_coordination_contracts::SubagentWorkspacePort>,
-    /// 后台监控台账。
-    pub background_ledger: Arc<BackgroundLedger>,
+    /// 后台在途运行表。
+    pub activations: Arc<Activations>,
     /// 代次取消令牌。
     pub signal: CancellationToken,
     /// 数据目录根（临时目录，Drop 时清理）。
@@ -870,12 +870,7 @@ impl CoordHarness {
         // 本替身不提供工作区隔离：这些用例验证经内核派发，不请求隔离。
         let workspace: Arc<dyn agent_coordination_contracts::SubagentWorkspacePort> =
             Arc::new(agent_coordination_contracts::DisabledWorkspace);
-        let background_ledger = Arc::new(BackgroundLedger::new(
-            signal.clone(),
-            Arc::new(tasks.clone()),
-            Arc::clone(&progress),
-            Arc::clone(&workspace),
-        ));
+        let activations = Arc::new(Activations::new(signal.clone()));
         Self {
             facade,
             runtime,
@@ -887,7 +882,7 @@ impl CoordHarness {
             metadata,
             progress,
             workspace,
-            background_ledger,
+            activations,
             signal,
             data_root,
         }
@@ -915,7 +910,7 @@ impl CoordHarness {
             Arc::new(self.tasks.clone()),
             Arc::clone(&self.results)
                 as Arc<dyn codeagent_plugin_agent_coordination::subagent::SubagentResults>,
-            Arc::clone(&self.background_ledger),
+            Arc::clone(&self.activations),
             Arc::clone(&self.progress),
             Arc::clone(&self.metadata),
             Arc::clone(&self.workspace),
@@ -930,7 +925,7 @@ impl CoordHarness {
             Arc::new(self.tasks.clone()),
             Arc::clone(&self.results)
                 as Arc<dyn codeagent_plugin_agent_coordination::subagent::SubagentResults>,
-            Arc::clone(&self.background_ledger),
+            Arc::clone(&self.activations),
             Arc::clone(&self.progress),
             Arc::clone(&self.metadata),
             Arc::clone(&self.workspace),
@@ -944,7 +939,7 @@ impl CoordHarness {
             Arc::clone(&self.session_service),
             Arc::clone(&self.results)
                 as Arc<dyn codeagent_plugin_agent_coordination::subagent::SubagentResults>,
-            Arc::clone(&self.background_ledger),
+            Arc::clone(&self.activations),
             Arc::clone(&self.workspace),
         )
     }
@@ -968,6 +963,7 @@ impl CoordHarness {
             Arc::new(identity.clone()),
             Arc::clone(&ledger),
             Arc::new(self.tasks.clone()),
+            TeamEventSink::disabled(),
         );
         (lifecycle, ledger, identity)
     }
@@ -983,7 +979,6 @@ impl CoordHarness {
     ) -> Result<agent_coordination_contracts::subagent::DispatchResult, AgentCoordinationError>
     {
         use agent_coordination_contracts::subagent::{DispatchResult, SubagentStatus};
-        use codeagent_plugin_agent_coordination::subagent::execute_sync::SubagentExecution;
         self.results.register(plan.clone()).await?;
         let execution: Box<dyn SubagentExecution + '_> = match plan.form {
             SubagentForm::Sync => Box::new(self.sync()),
@@ -1019,8 +1014,8 @@ impl CoordHarness {
 
     /// 取消并 join 后台监控台账（代次退出的收束路径）。
     pub async fn drain_background(&self) {
-        self.background_ledger.cancel_all();
-        self.background_ledger.drain().await;
+        self.activations.cancel_all();
+        self.activations.drain().await;
     }
 }
 

@@ -52,7 +52,7 @@ async fn mount_settings(
 }
 
 #[tokio::test]
-async fn project_defaults_follow_only_published_local_settings() {
+async fn project_selectors_fall_back_to_shared_settings_without_exposing_providers() {
     use codeagent_plugin_model_custom::ProjectModelSnapshots;
     use core_contracts::ModelAdapter;
 
@@ -61,7 +61,7 @@ async fn project_defaults_follow_only_published_local_settings() {
     fs::create_dir_all(root.join(".cac")).unwrap();
     fs::write(
         root.join(".cac/settings.json"),
-        r#"{"provider":"ignored","model":"shared"}"#,
+        r#"{"provider":"shared-provider","model":"shared","enterprise":{"providers":{"ignored":{"mainModel":"ignored"}}}}"#,
     )
     .unwrap();
     let local = root.join(".cac/settings.local.json");
@@ -106,7 +106,13 @@ async fn project_defaults_follow_only_published_local_settings() {
         )
     };
     load().unwrap();
-    assert_eq!(custom.project_default(&scope).unwrap(), None);
+    assert_eq!(
+        custom.project_default(&scope).unwrap(),
+        Some(ModelRef {
+            provider_id: Some("shared-provider".into()),
+            model_id: "shared".into()
+        })
+    );
     fs::write(
         &local,
         "\u{feff}// project\n{\"provider\":\"existing\",\"model\":\"chosen\",\"other\":true}",
@@ -155,7 +161,13 @@ async fn project_defaults_follow_only_published_local_settings() {
     assert_eq!(custom.project_default(&scope).unwrap(), Some(selected));
     fs::remove_file(local).unwrap();
     load().unwrap();
-    assert_eq!(custom.project_default(&scope).unwrap(), None);
+    assert_eq!(
+        custom.project_default(&scope).unwrap(),
+        Some(ModelRef {
+            provider_id: Some("shared-provider".into()),
+            model_id: "shared".into()
+        })
+    );
 }
 
 #[tokio::test]
@@ -296,7 +308,11 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
         &state.model_provider_settings().unwrap().unwrap(),
         &management.published_settings(),
     ));
-    let (snapshot, declared) = state.model_catalog_reader().model_catalog_snapshot(None).await.unwrap();
+    let (snapshot, declared) = state
+        .model_catalog_reader()
+        .model_catalog_snapshot(None)
+        .await
+        .unwrap();
     let user = crate::ModelCatalogReader::catalog_read(snapshot, declared);
     assert_eq!(
         user.defaults,
@@ -341,6 +357,14 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
     assert_eq!(
         declared("no-model").unavailable,
         codeagent_plugin_model_selection::DeclaredUnavailable::MissingModel
+    );
+    // The catalog retains unavailable declarations for diagnostics. A small
+    // model alone does not create a selectable route or deployment default.
+    assert!(declared("no-model").model_ids.is_empty());
+    assert!(
+        user.providers
+            .iter()
+            .all(|p| p.id != "no-model" || p.model_ids.is_empty())
     );
     assert!(!user.defaults.contains_key("no-model"));
 

@@ -57,7 +57,7 @@ impl WebSearchProvider for ToggleSearch {
 
 async fn mount_web_tools(
     context: &Context,
-) -> Result<(ToolAuthority, cordis_plugin_sdk::FiberHandle), Box<dyn Error>> {
+) -> Result<(Arc<ToolAuthority>, cordis_plugin_sdk::FiberHandle), Box<dyn Error>> {
     let authority = support::mount_runtime(context).await?;
     context
         .spawn(PreparedPlugin::prepare(

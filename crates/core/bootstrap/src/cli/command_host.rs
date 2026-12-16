@@ -1136,6 +1136,7 @@ impl SessionMount for SessionLoader {
             })
             .await
             .map_err(io::Error::other)??;
+            // 会话元数据库与常驻服务一样放在配置根 `<data-dir>/.cac` 下。
             let config_home = data_dir.join(".cac");
             let mut mounted: Vec<String> = Vec::new();
             macro_rules! mount {
@@ -1170,7 +1171,7 @@ impl SessionMount for SessionLoader {
                 codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin,
                 codeagent_plugin_session_management::codeagent::session_meta::SessionMetaConfig {
                     config_home: Some(config_home.clone()),
-                    db_path: Some(data_dir.join("session_meta.db")),
+                    db_path: None,
                 }
             );
             mount!(
@@ -1300,10 +1301,10 @@ impl McpBackend for McpLoader {
             })
             .await
             .map_err(io::Error::other)??;
-            let authority = tool_execution_contracts::ToolAuthority::new();
+            let authority = Arc::new(tool_execution_contracts::ToolAuthority::new());
             let recorder = tool_recorder()?;
             let host = codeagent_plugin_tool_runtime::ToolRuntimeHost::new(
-                authority.verifier(),
+                Arc::clone(&authority),
                 codeagent_plugin_tool_runtime::ToolRuntimeLimits::default(),
                 tokio::runtime::Handle::current(),
                 recorder,

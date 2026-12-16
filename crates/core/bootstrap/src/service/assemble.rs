@@ -130,6 +130,7 @@ enum ServingMode {
     Cli {
         custom_models: Option<CustomModelConfig>,
         loopback: Option<LoopbackModelProvider>,
+        acp_host: bool,
     },
 }
 
@@ -140,11 +141,13 @@ impl LocalService {
         custom_models: Option<CustomModelConfig>,
         loopback: Option<LoopbackModelProvider>,
         stop: impl Future<Output = ()> + Send + 'static,
+        acp_host: bool,
     ) -> io::Result<()> {
         self.drive_serving(
             ServingMode::Cli {
                 custom_models,
                 loopback,
+                acp_host,
             },
             stop,
         )
@@ -160,6 +163,7 @@ impl LocalService {
         let ServingMode::Cli {
             custom_models,
             loopback,
+            acp_host,
         } = mode
         else {
             return Box::pin(self.serve_until(stop)).await;
@@ -173,7 +177,8 @@ impl LocalService {
         );
         let gateway = WorkerTextGateway::new(self.artifact_gateway(), native_worker);
         if let Some(config) = custom_models {
-            return Box::pin(self.serve_with_custom_models(config, gateway, stop)).await;
+            return Box::pin(self.serve_with_custom_models_inner(config, gateway, stop, acp_host))
+                .await;
         }
         if self.has_online_worker_provider() {
             return Box::pin(self.serve_with_online_worker_provider(gateway, stop)).await;
@@ -185,7 +190,9 @@ impl LocalService {
             (None, Some(provider)) => {
                 Box::pin(self.serve_with_loopback_model(provider, gateway, fingerprint, stop)).await
             }
-            (None, None) => Box::pin(self.serve_with_settings_models(gateway, stop)).await,
+            (None, None) => {
+                Box::pin(self.serve_with_settings_models_inner(gateway, stop, acp_host)).await
+            }
             (Some(_), Some(_)) => Err(io::Error::other("multiple model Providers were assembled")),
         }
     }
@@ -203,7 +210,11 @@ impl LocalService {
 /// ```
 pub async fn assemble(request: AssemblyRequest) -> Result<RunningCore, AssembleError> {
     let mode = if request.settings_models {
-        ServingMode::Cli { custom_models: None, loopback: None }
+        ServingMode::Cli {
+            custom_models: None,
+            loopback: None,
+            acp_host: false,
+        }
     } else {
         ServingMode::Product
     };

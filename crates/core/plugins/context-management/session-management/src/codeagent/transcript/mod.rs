@@ -11,4 +11,4 @@ mod transcript;
 
 pub use message::MessageUtil;
 pub use pending::{PendingInit, PendingInits};
-pub use transcript::{Transcript, entry_value};
+pub use transcript::{Transcript, entry_value, with_entry_envelope};

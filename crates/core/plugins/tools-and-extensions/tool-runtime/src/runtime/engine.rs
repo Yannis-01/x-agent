@@ -570,8 +570,8 @@ impl RuntimeEngine {
             ToolCallOrigin::from_context(call.context.request()),
         ));
         match decision {
-            PreToolDecision::Deny { reason } => {
-                return Ok(denied(reason));
+            PreToolDecision::Deny { reason, code } => {
+                return Ok(denied(reason, code));
             }
             PreToolDecision::Ask { .. } if failed => return Err(ToolRuntimeError::Unavailable),
             PreToolDecision::Ask { .. } => {
@@ -607,7 +607,9 @@ impl RuntimeEngine {
                     call.boundary(self)?;
                     match resolution {
                         AskResolution::Allow => {}
-                        AskResolution::Rejected { reason } => return Ok(denied(reason)),
+                        AskResolution::Rejected { reason } => {
+                            return Ok(denied(reason, Some("user_denied".into())));
+                        }
                         AskResolution::Cancelled => return Err(ToolRuntimeError::Cancelled),
                         AskResolution::Unavailable => return Err(ToolRuntimeError::Unavailable),
                     }
@@ -642,7 +644,7 @@ impl RuntimeEngine {
             ));
             call.boundary(self)?;
             if let ToolGuardDecision::Deny { reason } = result {
-                return Ok(denied(reason));
+                return Ok(denied(reason, None));
             }
         }
         for guard in &guards.entries {
@@ -673,7 +675,7 @@ impl RuntimeEngine {
             ).await?;
             call.boundary(self)?;
             if let ToolGuardDecision::Deny { reason } = result {
-                return Ok(denied(reason));
+                return Ok(denied(reason, None));
             }
         }
         call.boundary(self)?;
@@ -1022,7 +1024,6 @@ impl Call {
                 &engine.context,
                 self.context.request(),
                 self.call.call_id.as_str(),
-                self.context.request().request_id.as_str(),
                 &fields,
             );
         }
@@ -1182,7 +1183,6 @@ impl Call {
                     &engine.context,
                     self.context.request(),
                     self.call.call_id.as_str(),
-                    self.context.request().request_id.as_str(),
                     self.call.name.as_str(),
                     edit,
                 );
@@ -1461,10 +1461,10 @@ impl tool_execution_contracts::ToolRuntimeBackend for RuntimeEngine {
     }
 }
 
-fn denied(reason: String) -> ToolOutcome {
+fn denied(reason: String, code: Option<String>) -> ToolOutcome {
     ToolOutcome::Denied {
         reason,
-        code: Some("policy_denied".into()),
+        code: code.or(Some("policy_denied".into())),
     }
 }
 impl ToolGateway for RuntimeEngine {
@@ -1603,7 +1603,7 @@ pub(crate) fn prepared_verdict(
     }
     match &check.decision {
         PreToolDecision::Allow => PermissionVerdict::Allow,
-        PreToolDecision::Deny { reason } => PermissionVerdict::Deny {
+        PreToolDecision::Deny { reason, .. } => PermissionVerdict::Deny {
             reason: reason.clone(),
         },
         PreToolDecision::Ask { .. } => PermissionVerdict::Ask {

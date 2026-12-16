@@ -66,10 +66,9 @@ pub enum CleanupReason {
     ErrorRecovery,
 }
 
-/// `compact/completed` 的载荷，压缩收尾后通过 `emit` 通知。
+/// `session-management/compact/completed` 的业务属性，压缩收尾后通过 `emit` 通知；会话归属在外层。
 #[derive(Clone)]
 pub struct CompactCompletedArgs {
-    pub session_id: SessionId,
     pub operation_id: OperationId,
     pub reason: CleanupReason,
     pub trigger: CompactTrigger,
@@ -112,27 +111,24 @@ pub enum CompactManualRequestedDecision {
     UseCompactionResult(Box<CompactionResult>),
 }
 
-/// 自动或响应式压缩开始时通过 `emit` 发布 `compaction/started`。
+/// `session-management/compaction/started` 的业务属性，自动或响应式压缩开始时通过 `emit` 发布；会话归属在外层。
 #[derive(Clone, Debug)]
 pub struct CompactionStarted {
-    pub session_id: SessionId,
     pub operation_id: OperationId,
     pub trigger: CompactTrigger,
 }
 
-/// `compaction/delta` 通过 `waterfall` 分发摘要增量，输入与输出均为此类型。
+/// `session-management/compaction/delta` 的业务属性，通过 `emit` 分发摘要增量；会话归属在外层。
 #[derive(Clone, Debug)]
 pub struct CompactionDelta {
-    pub session_id: SessionId,
     pub operation_id: OperationId,
     pub text: String,
 }
 
-/// `compaction/ended` 通过 `waterfall` 分发压缩终态，输入与输出均为此类型。
+/// `session-management/compaction/ended` 的业务属性，通过 `emit` 分发压缩终态；会话归属在外层。
 /// `operation_id` 与同一次压缩的 `CompactionStarted`、`CompactionDelta` 一致，供订阅方关联合并展示；未生成摘要消息的终态（如创建消息前取消）`message_id` 为 `None`。
 #[derive(Clone, Debug)]
 pub struct CompactionEnded {
-    pub session_id: SessionId,
     pub operation_id: OperationId,
     pub message_id: Option<MessageId>,
     pub reason: CompactionEndReason,
@@ -153,20 +149,20 @@ pub enum CompactionEndReason {
     Aborted,
 }
 
-/// `session.compacted` 的 SSE 载荷，提交完成后使用 `emit`。
+/// `session-management/session/compacted` 的业务属性，提交完成后使用 `emit`；会话归属在外层。
+/// 字段与 SSE `session.compacted` 的载荷一一对应，投影时补上 `sessionID`。
 #[derive(Clone, Debug)]
 pub struct SessionCompacted {
-    pub session_id: SessionId,
     pub operation_id: OperationId,
     pub revision: MessageRevision,
     /// 触发来源：wire 的 `session.compacted.trigger`。
     pub trigger: CompactTrigger,
 }
 
-/// `compact_boundary` 的 SSE 载荷，边界写入后使用 `emit`。
+/// `session-management/compact/boundary` 的业务属性，边界写入后使用 `emit`；会话归属在外层。
+/// 字段与 SSE `compact_boundary` 的载荷一一对应，投影时补上 `sessionID`。
 #[derive(Clone, Debug)]
 pub struct CompactBoundary {
-    pub session_id: SessionId,
     pub operation_id: OperationId,
     /// 触发来源（`auto` / `manual`）。
     pub trigger: CompactTrigger,
@@ -180,12 +176,12 @@ pub struct CompactBoundary {
 
 pub type OnPreCompact = fn(PreCompactPayload) -> PreCompactDecision;
 pub type OnPostCompact = fn(PostCompactPayload) -> PostCompactDecision;
-pub type OnCompactCompleted = fn(CompactCompletedArgs);
+pub type OnCompactCompleted = fn(core_domain_events::EventEnvelope<CompactCompletedArgs>);
 pub type OnCompactTriggered = fn(CompactTriggeredArgs) -> CompactTriggeredDecision;
 pub type OnCompactManualRequested =
     fn(CompactManualRequestedArgs) -> CompactManualRequestedDecision;
-pub type OnCompactionStarted = fn(CompactionStarted);
-pub type OnCompactionDelta = fn(CompactionDelta) -> CompactionDelta;
-pub type OnCompactionEnded = fn(CompactionEnded) -> CompactionEnded;
-pub type OnSessionCompacted = fn(SessionCompacted);
-pub type OnCompactBoundary = fn(CompactBoundary);
+pub type OnCompactionStarted = fn(core_domain_events::EventEnvelope<CompactionStarted>);
+pub type OnCompactionDelta = fn(core_domain_events::EventEnvelope<CompactionDelta>);
+pub type OnCompactionEnded = fn(core_domain_events::EventEnvelope<CompactionEnded>);
+pub type OnSessionCompacted = fn(core_domain_events::EventEnvelope<SessionCompacted>);
+pub type OnCompactBoundary = fn(core_domain_events::EventEnvelope<CompactBoundary>);

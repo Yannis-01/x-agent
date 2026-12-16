@@ -137,6 +137,7 @@ pub struct HooksEngine {
     host: Arc<dyn HookHost>,
     settings: Option<Arc<configuration_and_feature_flags_contracts::services::SettingsProvider>>,
     session_meta: Option<ServiceRef<SessionMetaService>>,
+    transcript: Option<ServiceRef<context_management_contracts::transcript::service::TranscriptService>>,
     settings_workspaces: tokio::sync::Mutex<SettingsWorkspaces>,
     reports: Arc<dyn HookReportSink>,
     cancellation: GenerationCancellation,
@@ -170,12 +171,16 @@ impl HooksEngine {
             Arc<configuration_and_feature_flags_contracts::services::SettingsProvider>,
         >,
         session_meta: Option<ServiceRef<SessionMetaService>>,
+        transcript: Option<
+            ServiceRef<context_management_contracts::transcript::service::TranscriptService>,
+        >,
         ctx: cordis_plugin_sdk::PluginRunContext,
     ) -> Self {
         Self {
             host,
             settings,
             session_meta,
+            transcript,
             ctx,
             settings_workspaces: Default::default(),
             cancellation,
@@ -471,6 +476,11 @@ impl HooksEngine {
         self.stop_continue.lock().unwrap().contains_key(session)
     }
 
+    /// 强制刷新单个会话的设置快照；不检查该会话是否已冻结。
+    pub(crate) fn reload_session_settings(&self, session: &str) {
+        self.store.reload_session_settings(session);
+    }
+
     /// SessionStart can install skills/commands on disk. Reload through the
     /// owning extension plugins so slash-command synchronization and hook
     /// definitions stay in one place.
@@ -674,9 +684,25 @@ impl HooksEngine {
         value?.as_str().map(str::to_owned)
     }
 
-    pub(crate) fn reload_session_settings(&self, session: &str) {
-        self.store.reload_session_settings(session);
+    /// 会话转录文件的绝对路径；会话没有文件形态转录时返回 `None`。
+    pub(crate) async fn transcript_path(&self, session_id: &str) -> Option<String> {
+        let service = self.transcript.as_ref()?;
+        let session_id = SessionId::from(session_id.to_owned());
+        let value = service
+            .call_async(move |lease, _| async move {
+                lease
+                    .call_async(move |service| {
+                        let session_id = session_id.clone();
+                        async move { service.api.get_transcript_path(&session_id).await }
+                    })
+                    .await
+            })
+            .await
+            .ok()?
+            .ok()?;
+        value.map(|path| path.to_string_lossy().into_owned())
     }
+
     fn spill_context(
         &self,
         session: &str,
@@ -1221,6 +1247,12 @@ impl HooksEngine {
         request.input["cwd"] = request.cwd.to_string_lossy().to_string().into();
         request.input["hook_event_name"] = request.hook_name.clone().into();
         if !request.session_id.is_empty()
+            && request.input.get("transcript_path").is_none()
+            && let Some(path) = self.transcript_path(&request.session_id).await
+        {
+            request.input["transcript_path"] = serde_json::Value::String(path);
+        }
+        if !request.session_id.is_empty()
             && request.input.get("permission_mode").is_none()
             && let Some(mode) = self.permission_mode(&request.session_id).await
         {
@@ -1704,3 +1736,4 @@ impl HookReportSink for TraceReports {
         Ok(())
     }
 }
+

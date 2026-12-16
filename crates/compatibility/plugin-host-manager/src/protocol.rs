@@ -56,7 +56,7 @@ pub enum SidecarState {
 pub struct SidecarError {
     pub kind: SidecarErrorKind,
     pub detail: Option<String>,
-    pub json_rpc: Option<JsonRpcError>,
+    pub json_rpc: Option<Box<JsonRpcError>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +68,7 @@ pub enum SidecarErrorKind {
     ProtocolMismatch,
     /// 单元握手时没有声明契约要求的方法。
     MethodMissing,
+    AdapterUnsupported,
     InvalidRequest,
     WorkerGone,
     Internal,
@@ -87,22 +88,77 @@ impl SidecarError {
         self
     }
 
+    /// 只返回与协议错误码匹配的已登记原因码，忽略对端提供的其他文本。
+    pub fn registered_reason(&self) -> Option<&'static str> {
+        let rpc = self.json_rpc.as_deref()?;
+        let code = rpc.data.code.as_str();
+        let allowed: &[&str] = match rpc.code {
+            wire::PLUGIN_FAILED => &[wire::REASON_WORKER_START_FAILED, wire::REASON_PLUGIN_FAILED],
+            wire::PROTOCOL_MISMATCH => &[wire::REASON_UNIT_PROTOCOL_MISMATCH],
+            wire::METHOD_MISSING => &[wire::REASON_UNIT_METHOD_MISSING],
+            wire::DENIED => &[
+                wire::REASON_UNIT_NOT_READY,
+                wire::REASON_BUDGET_INFLIGHT,
+                wire::REASON_SERVICE_NOT_OFFERED,
+                wire::REASON_GRANT_MISSING,
+                wire::REASON_SETTINGS_OUT_OF_SCOPE,
+                wire::REASON_SESSION_OUT_OF_SCOPE,
+                wire::REASON_BUDGET_NEXT_LIMIT,
+                wire::REASON_NEXT_CONCURRENT,
+                wire::REASON_BUDGET_NESTING_DEPTH,
+                wire::REASON_EVENT_NOT_EMITTABLE,
+                wire::REASON_PLUGIN_PROTECTED,
+                wire::REASON_ISOLATE_DENIED,
+            ],
+            wire::STALE => &[
+                wire::REASON_OBJECT_STALE,
+                wire::REASON_FRAME_STALE,
+                wire::REASON_CALL_ABORTED,
+                wire::REASON_WORKER_GONE,
+                wire::REASON_BUDGET_WALL_CLOCK,
+            ],
+            wire::CHAIN_ERROR => &[wire::REASON_CHAIN_THROWN],
+            wire::INVALID_REQUEST => &[
+                wire::REASON_PROTOCOL_INVALID_REQUEST,
+                wire::REASON_PROTOCOL_FRAME_TOO_LARGE,
+            ],
+            wire::METHOD_NOT_FOUND => &[wire::REASON_PROTOCOL_METHOD_NOT_FOUND],
+            wire::INVALID_PARAMS => &[
+                wire::REASON_PROTOCOL_INVALID_PARAMS,
+                wire::REASON_ADAPTER_UNSUPPORTED,
+                wire::REASON_UNIT_ALREADY_INITIALIZED,
+            ],
+            wire::INTERNAL_ERROR => &[wire::REASON_PROTOCOL_INTERNAL, wire::REASON_PROTOCOL_ENCODE],
+            wire::PARSE_ERROR => &[wire::REASON_PROTOCOL_PARSE],
+            _ => &[],
+        };
+        allowed.iter().copied().find(|reason| *reason == code)
+    }
+
     pub fn json_rpc(&mut self) -> JsonRpcError {
         self.json_rpc
-            .get_or_insert_with(|| JsonRpcError {
-                code: stale_code(self.kind),
-                message: stale_message(self.kind).to_owned(),
-                data: Some(serde_json::json!({
-                    "reason": stale_reason(self.kind)
-                })),
+            .get_or_insert_with(|| {
+                Box::new(JsonRpcError {
+                    code: stale_code(self.kind),
+                    message: stale_message(self.kind).to_owned(),
+                    data: wire::JsonRpcErrorData {
+                        code: stale_reason(self.kind).to_owned(),
+                        limit_bytes: None,
+                        read_bytes: None,
+                        extra: Default::default(),
+                    },
+                })
             })
+            .as_ref()
             .clone()
     }
 }
 
 fn stale_code(kind: SidecarErrorKind) -> i32 {
     match kind {
-        SidecarErrorKind::InvalidRequest => wire::INVALID_PARAMS,
+        SidecarErrorKind::InvalidRequest | SidecarErrorKind::AdapterUnsupported => {
+            wire::INVALID_PARAMS
+        }
         SidecarErrorKind::ProtocolMismatch => wire::PROTOCOL_MISMATCH,
         SidecarErrorKind::MethodMissing => wire::METHOD_MISSING,
         _ => wire::STALE,
@@ -114,6 +170,7 @@ fn stale_message(kind: SidecarErrorKind) -> &'static str {
         SidecarErrorKind::InvalidRequest => "invalid_request",
         SidecarErrorKind::ProtocolMismatch => "protocol_mismatch",
         SidecarErrorKind::MethodMissing => "method_missing",
+        SidecarErrorKind::AdapterUnsupported => "codeagent 适配器不可用",
         SidecarErrorKind::NodeUnavailable => "node unavailable",
         SidecarErrorKind::TransportUnavailable => "transport unavailable",
         SidecarErrorKind::HandshakeTimeout | SidecarErrorKind::RequestTimeout => "stale",
@@ -123,10 +180,14 @@ fn stale_message(kind: SidecarErrorKind) -> &'static str {
 
 fn stale_reason(kind: SidecarErrorKind) -> &'static str {
     match kind {
-        SidecarErrorKind::HandshakeTimeout | SidecarErrorKind::RequestTimeout => "frame.stale",
-        SidecarErrorKind::ProtocolMismatch => "unit.protocol_mismatch",
-        SidecarErrorKind::MethodMissing => "unit.method_missing",
-        _ => "worker.gone",
+        SidecarErrorKind::HandshakeTimeout | SidecarErrorKind::RequestTimeout => {
+            wire::REASON_FRAME_STALE
+        }
+        SidecarErrorKind::ProtocolMismatch => wire::REASON_UNIT_PROTOCOL_MISMATCH,
+        SidecarErrorKind::MethodMissing => wire::REASON_UNIT_METHOD_MISSING,
+        SidecarErrorKind::InvalidRequest => wire::REASON_PROTOCOL_INVALID_PARAMS,
+        SidecarErrorKind::AdapterUnsupported => wire::REASON_ADAPTER_UNSUPPORTED,
+        _ => wire::REASON_WORKER_GONE,
     }
 }
 
@@ -144,8 +205,16 @@ pub struct SidecarSnapshot {
     pub last_event_id: Option<String>,
 }
 
-/// 首版放行的 SDK 反向调用方法；内核按单元复核，不在表里的 `service/call` 拒绝。
-pub const SDK_METHODS: [&str; 4] = ["promptAsync", "session.fork", "create", "abort"];
+/// 当前放行的 SDK 反向调用方法；内核按单元复核，不在表里的 `service/call` 拒绝。
+pub const SDK_METHODS: [&str; 7] = [
+    "promptAsync",
+    "session.fork",
+    "create",
+    "abort",
+    "session.messages",
+    "command.list",
+    "mcp.status",
+];
 
 pub fn sdk_whitelist() -> BTreeSet<&'static str> {
     SDK_METHODS.into_iter().collect()

@@ -167,7 +167,10 @@ impl EvaluatePermission {
         // 规则已经拒绝时立即返回，不执行模式判断和路径安全检查。
         if eval.rule_outcome == DecisionVote::Deny {
             return Ok(DecisionSummary {
-                decision: PermissionDecision::Deny { reasons },
+                decision: PermissionDecision::Deny {
+                    reasons,
+                    code: Some(permission_contracts::denial_code::RULE.to_owned()),
+                },
                 source: DecisionSource::Rules,
                 rule_vote: DecisionVote::Deny,
                 mode_id,
@@ -198,11 +201,17 @@ impl EvaluatePermission {
         };
         let decision = match final_result.vote {
             DecisionVote::Allow => PermissionDecision::Allow { reasons },
-            DecisionVote::Deny => PermissionDecision::Deny { reasons },
+            DecisionVote::Deny => {
+                let code = denial_code(source, &reasons).to_owned();
+                PermissionDecision::Deny { reasons, code: Some(code) }
+            }
             // 非交互式启动没有可以实时答复的调用方，需要确认的操作直接拒绝，不发起询问。
             DecisionVote::Ask | DecisionVote::Abstain if !self.config.interactive => {
                 reasons.push("non-interactive launch denies asks".into());
-                PermissionDecision::Deny { reasons }
+                PermissionDecision::Deny {
+                    reasons,
+                    code: Some(permission_contracts::denial_code::NON_INTERACTIVE.to_owned()),
+                }
             }
             DecisionVote::Ask | DecisionVote::Abstain => PermissionDecision::Ask(AskDetails {
                 title: "Confirm tool execution".into(),
@@ -266,5 +275,27 @@ impl EvaluatePermission {
             directories.extend(sessions.get(&session.session_id));
         }
         WorkingDirectories::new(directories)
+    }
+}
+
+/// 按拒绝来源映射稳定分类码。auto 模式分类器的两种拒绝在来源上仍属于模式层，
+/// 通过模式给出的原因文本区分；文本与 `auto_mode.rs` 中的投票原因保持一致。
+fn denial_code(source: DecisionSource, reasons: &[String]) -> &'static str {
+    use permission_contracts::denial_code;
+    match source {
+        DecisionSource::SystemWhitelist | DecisionSource::Rules => denial_code::RULE,
+        DecisionSource::PathSafety => denial_code::PATH_SAFETY,
+        DecisionSource::Mode => {
+            let mode_text = reasons
+                .iter()
+                .find_map(|reason| reason.strip_prefix("mode: "));
+            match mode_text {
+                Some("auto mode classifier denied the operation") => denial_code::AUTO_CLASSIFIER,
+                Some("auto mode classifier unavailable: write operation denied") => {
+                    denial_code::AUTO_CLASSIFIER_UNAVAILABLE
+                }
+                _ => denial_code::MODE,
+            }
+        }
     }
 }

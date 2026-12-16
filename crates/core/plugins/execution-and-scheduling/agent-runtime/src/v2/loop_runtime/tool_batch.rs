@@ -3,8 +3,8 @@
 //! 这里不发起任何工具调用，也不读取取消令牌；何时准备、何时执行由
 //! `tool_execution_invoke.rs` 决定。
 
-use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use agent_runtime_contracts::execution_and_scheduling::ToolResult;
+use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use core_contracts::structured_model::ContentBlock;
 use std::collections::BTreeMap;
 
@@ -109,7 +109,6 @@ impl<T> ResultSlots<T> {
     }
 }
 
-
 /// 本轮的工具调用，按模型给出的顺序排列。
 ///
 /// 它只记录模型给出了哪些调用以及它们最终的结果。准备凭据和执行进度属于执行过程，
@@ -186,7 +185,9 @@ impl ToolCall {
     /// 从模型回复中下标为 `index` 的内容块构造调用；不是工具调用块时返回空。
     pub(super) fn from_block(block: &ContentBlock) -> Option<Self> {
         match block {
-            ContentBlock::ToolUse { id, name, input, .. } => Some(Self {
+            ContentBlock::ToolUse {
+                id, name, input, ..
+            } => Some(Self {
                 id: id.clone(),
                 name: name.clone(),
                 arguments: input.clone(),

@@ -14,6 +14,112 @@ const DEFAULT: &str = "test-default";
 const CACHED: &str = "cache-only-model";
 const MANUAL: &str = "test-manual";
 
+fn settings_discovery(profile: &str) -> Arc<RemoteModelsFetcher> {
+    use crate::CustomSettings;
+
+    let settings = json!({
+        "model": "historical",
+        "enterprise": {"providers": {(PROVIDER): {
+            "apiBaseUrl":"https://example.test/v1", "apiKey":"fixture", "protocol":profile,
+            "mainModel":DEFAULT, "smallModel":"small", "deepModel":"deep", "vlModel":"vision",
+            "configuredModels":[MANUAL, DEFAULT], "excludedModels":["excluded"],
+            "modelCapabilities":{"metadata-only":{"contextWindow":4096}},
+            "modelDefaults":{"defaults-only":{"temperature":0.5}}
+        }}}
+    })
+    .to_string();
+    CustomSettings::parse(Some(settings.as_bytes()), None)
+        .unwrap()
+        .prepare_models_with_request_options(
+            |protocol, url, key, _| {
+                Ok(Arc::new(HttpsModelGateway::with_profile(
+                    url,
+                    key,
+                    protocol.profile(),
+                    codeagent_plugin_cac_llm::HttpsCodecRegistry::builtins(),
+                )?))
+            },
+            |_| unreachable!(),
+            false,
+            true,
+            |_| true,
+        )
+        .unwrap()
+        .unwrap()
+        .1
+        .pop()
+        .unwrap()
+        .discovery
+        .unwrap()
+}
+
+#[test]
+fn filtered_discovery_preserves_only_explicit_models_and_their_roles() {
+    let fetcher = settings_discovery("openai-responses");
+    let ModelSource::Settings { manual, .. } = &fetcher.source else {
+        unreachable!()
+    };
+    let snapshot = CatalogSnapshot {
+        models: vec![CACHED.into(), "excluded".into(), MANUAL.into()],
+        discovery_profile: Some("openai-responses".into()),
+        fetched_at: Some(OffsetDateTime::now_utc()),
+        ..CatalogSnapshot::default()
+    };
+    let registration = fetcher.registration(&snapshot).unwrap();
+    assert_eq!(
+        registration.info.models,
+        [DEFAULT, "small", "deep", "vision", MANUAL, CACHED]
+    );
+    for (id, adapter) in &manual.adapters {
+        assert_eq!(
+            registration.adapters[id].model_roles(),
+            adapter.model_roles()
+        );
+    }
+    let row = fetcher.row(&snapshot, &registration).unwrap();
+    let restored = fetcher.restore(&row).unwrap();
+    assert!(fetcher.is_fresh(&restored));
+    assert_eq!(restored.models, [CACHED, MANUAL]);
+    assert_eq!(
+        fetcher.registration(&restored).unwrap().info.models,
+        registration.info.models
+    );
+}
+
+#[test]
+fn old_catalogs_refresh_early_and_filtered_catalogs_do_not_cross_profiles() {
+    let chat = settings_discovery("openai");
+    let responses = settings_discovery("openai-responses");
+    let mut snapshot = CatalogSnapshot {
+        models: vec![CACHED.into()],
+        fetched_at: Some(OffsetDateTime::now_utc()),
+        ..CatalogSnapshot::default()
+    };
+    let registration = chat.registration(&snapshot).unwrap();
+    let legacy = chat.row(&snapshot, &registration).unwrap();
+    let fallback = chat.restore(&legacy).unwrap();
+    assert!(!chat.is_fresh(&fallback));
+    assert!(
+        chat.registration(&fallback)
+            .unwrap()
+            .adapters
+            .contains_key(CACHED)
+    );
+    snapshot.discovery_profile = Some("openai-chat".into());
+    let filtered = chat.row(&snapshot, &registration).unwrap();
+    assert!(chat.is_fresh(&chat.restore(&filtered).unwrap()));
+    let switched = responses.restore(&filtered).unwrap();
+    assert!(!responses.is_fresh(&switched));
+    assert!(switched.models.is_empty());
+    assert!(
+        responses
+            .registration(&switched)
+            .unwrap()
+            .adapters
+            .contains_key(DEFAULT)
+    );
+}
+
 #[test]
 fn catalog_preserves_discovered_thinking_formats_and_settings_take_precedence() {
     use crate::CustomSettings;
@@ -58,6 +164,7 @@ fn catalog_preserves_discovered_thinking_formats_and_settings_take_precedence() 
                 (EXCLUDED.into(), ThinkingFormat::DeepSeek),
             ]),
             fetched_at: Some(OffsetDateTime::now_utc()),
+            discovery_profile: Some("openai-chat".into()),
         };
         let registered = fetcher.registration(&snapshot).unwrap();
         assert!(!registered.adapters.contains_key(EXCLUDED));
