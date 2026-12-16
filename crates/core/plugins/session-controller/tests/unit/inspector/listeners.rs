@@ -4,9 +4,14 @@ use super::mount;
 use crate::inspector::capture::NetworkStore;
 use agent_runtime_contracts::execution_and_scheduling::RunId;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+use cac_llm_contracts::{
+    ModelFailureView, ModelRequestFailedArgs, ModelRequestFailedEvent, ModelRequestFailedOutput,
+    ModelRequestStartedArgs, ModelRequestStartedEvent, ModelRequestView,
+};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Runtime};
 use core_contracts::structured_model::{AdapterMessage, MessageContent, Role, SystemBlock};
-use core_contracts::{ModelRef, RequestId, SessionId, TurnId};
+use core_contracts::{CancellationToken, ErrorCategory, ModelRef, RequestId, SessionId, TurnId};
+use model_access_contracts::inference::{AdapterCall, CallPurpose};
 use std::{convert::Infallible, io, sync::Arc};
 
 struct CapturePlugin;
@@ -47,6 +52,159 @@ fn envelope<T>(properties: T) -> ev::EventEnvelope<T> {
         meta: Default::default(),
         version: String::new(),
     }
+}
+
+fn model_ref() -> ModelRef {
+    ModelRef {
+        provider_id: Some("provider-1".to_owned()),
+        model_id: "model-1".to_owned(),
+    }
+}
+
+fn wire_request(body: &[u8]) -> ModelRequestView {
+    ModelRequestView {
+        method: "POST".to_owned(),
+        path: "/v1/chat/completions".to_owned(),
+        query: None,
+        headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+        body: body.to_vec(),
+        streaming: true,
+    }
+}
+
+fn upstream_failure() -> ModelFailureView {
+    ModelFailureView {
+        category: ErrorCategory::PermissionDenied,
+        usage: None,
+        retry_after: None,
+        limit_kind: None,
+        retry_advice: None,
+        switch_requested: false,
+        withheld: None,
+        error_code: Some("invalid_api_key".to_owned()),
+        upstream_error_code: None,
+        recovery_hint: None,
+        status_code: Some(401u16),
+        headers: Vec::new(),
+        raw_error: Some("denied".to_owned()),
+    }
+}
+
+/// UT for model service events reaching the store through the runtime.
+///
+/// # Brief
+/// Emit `model-request/started` and run the `model-request/failed` waterfall
+/// for the same request; the store holds one `failed` attempt with status 401.
+#[tokio::test]
+async fn ut_model_service_events_reach_the_store() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let store = Arc::new(NetworkStore::with_capacity(4usize));
+    ctx.plugin(CapturePlugin, Arc::clone(&store)).await.unwrap();
+    let model = model_ref();
+    let request = wire_request(br#"{"model":"m"}"#);
+    ctx.emit::<ModelRequestStartedEvent>(ModelRequestStartedArgs {
+        model: model.clone(),
+        attempt: 1u32,
+        request: request.clone(),
+        cancellation: CancellationToken::default(),
+    })
+    .unwrap();
+    ctx.waterfall::<ModelRequestFailedEvent, _, _>(
+        ModelRequestFailedArgs {
+            model: model.clone(),
+            purpose: CallPurpose::Primary,
+            attempt: 1u32,
+            request: request.clone(),
+            call: None,
+            failure: upstream_failure(),
+            cancellation: CancellationToken::default(),
+        },
+        |args| async move {
+            Ok(ModelRequestFailedOutput {
+                failure: Some(args.failure),
+                ..Default::default()
+            })
+        },
+    )
+    .await
+    .unwrap();
+
+    let (total, summaries) = store.summaries("", 10usize);
+    assert_eq!(total, 1usize);
+    assert_eq!(summaries[0].kind, "attempt");
+    assert_eq!(summaries[0].state, "failed");
+    assert_eq!(summaries[0].status_code, Some(401u16));
+    assert_eq!(summaries[0].url, "/v1/chat/completions");
+}
+
+/// UT for waterfall decisions passing through the inspector untouched.
+///
+/// # Brief
+/// Run the `model-request/failed` waterfall twice, once with a downstream
+/// `retry` and once with a downstream `retry_call`; both returned decisions
+/// are the downstream ones and both attempts are flagged as retried.
+#[tokio::test]
+async fn ut_waterfall_decisions_pass_through() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let store = Arc::new(NetworkStore::with_capacity(4usize));
+    ctx.plugin(CapturePlugin, Arc::clone(&store)).await.unwrap();
+    let model = model_ref();
+    let retry = wire_request(br#"{"model":"retry"}"#);
+    let retry_call = Arc::new(AdapterCall {
+        messages: Vec::new(),
+        system: Vec::new(),
+        tools: Vec::new(),
+        metadata: Default::default(),
+        purpose: CallPurpose::Primary,
+        budget: None,
+        task_budget: None,
+        signal: CancellationToken::default(),
+    });
+    for body in [retry.body.as_slice(), &b"second call"[..]] {
+        let request = wire_request(body);
+        let retry_call = Arc::clone(&retry_call);
+        ctx.emit::<ModelRequestStartedEvent>(ModelRequestStartedArgs {
+            model: model.clone(),
+            attempt: 1u32,
+            request: request.clone(),
+            cancellation: CancellationToken::default(),
+        })
+        .unwrap();
+        let uses_retry = body == retry.body.as_slice();
+        let output = ctx
+            .waterfall::<ModelRequestFailedEvent, _, _>(
+                ModelRequestFailedArgs {
+                    model: model.clone(),
+                    purpose: CallPurpose::Primary,
+                    attempt: 1u32,
+                    request,
+                    call: None,
+                    failure: upstream_failure(),
+                    cancellation: CancellationToken::default(),
+                },
+                move |args| {
+                    let retry_call = Arc::clone(&retry_call);
+                    async move {
+                        Ok(ModelRequestFailedOutput {
+                            retry: uses_retry.then(|| args.request.clone()),
+                            retry_call: (!uses_retry).then(|| (*retry_call).clone()),
+                            ..Default::default()
+                        })
+                    }
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(output.retry.is_some(), uses_retry);
+        assert_eq!(output.retry_call.is_some(), !uses_retry);
+    }
+
+    let (_, summaries) = store.summaries("", 10usize);
+    assert_eq!(summaries.len(), 2usize);
+    assert!(summaries.iter().all(|summary| summary.retried));
 }
 
 #[tokio::test]
