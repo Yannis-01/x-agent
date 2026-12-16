@@ -4,9 +4,8 @@ use agent_runtime_contracts::execution_and_scheduling::{
     RunAgentRequest, SubmissionId, ToolEvidence,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::{
-    AgentRecoveryApi, AgentRuntimeService, RecoveryError as Error,
+    AgentRecoveryApi, RecoveryError as Error,
 };
-use codeagent_plugin_agent_runtime::{DeviceAdmission, device_admission, with_device_admission};
 use core_contracts::SessionId;
 use core_runtime_services::recovery::{TurnBoundary, current_turn_boundary};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -16,6 +15,24 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+
+/// Provenance of an already authenticated write. Never expose this via a body
+/// or use its digest as a bearer credential.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeviceAdmission {
+    pub owner: String,
+    pub digest: String,
+}
+tokio::task_local! {static ADMISSION: Option<DeviceAdmission>;}
+pub fn device_admission() -> Option<DeviceAdmission> {
+    ADMISSION.try_with(Clone::clone).ok().flatten()
+}
+pub async fn with_device_admission<F: std::future::Future>(
+    device: Option<DeviceAdmission>,
+    future: F,
+) -> F::Output {
+    ADMISSION.scope(device, future).await
+}
 
 #[path = "execution_recovery/external_effects.rs"]
 mod external_effects;
@@ -380,6 +397,7 @@ impl Journal {
 
     // Only a pre-dispatch checkpoint can become queued again. A crash during
     // claim leaves the already-debited payload and original digest intact.
+    #[cfg(test)]
     fn candidates(&self) -> Result<Vec<Key>, Error> {
         self.transaction(|db| {
             db.execute("UPDATE inputs SET phase='queued' WHERE phase='suspended_queue' AND boot<>?",
@@ -425,6 +443,7 @@ impl Journal {
         })
     }
 
+    #[cfg(test)]
     fn request(&self, key: &Key) -> Result<RunAgentRequest, Error> {
         let bytes: Vec<u8> = self.transaction(|db| {
             db.query_row(
@@ -541,6 +560,55 @@ impl Journal {
         Ok(())
     }
 
+    /// Quarantine work left by the old runtime and retain its original recovery evidence.
+    ///
+    /// The archive is outside the dispatch and approval tables. Its checkpoints are historical
+    /// evidence only. A new kernel run must obtain its own authorization.
+    pub(super) fn quarantine_pending(&self) -> io::Result<()> {
+        self.transaction(|db| {
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS legacy_recovery_archive(
+                    session TEXT NOT NULL, submission TEXT NOT NULL, attempt INTEGER NOT NULL,
+                    boot TEXT NOT NULL, original_phase TEXT NOT NULL, run TEXT, workspace TEXT NOT NULL,
+                    payload BLOB, checkpoint_digest TEXT, checkpoint_remaining BLOB,
+                    approval_call TEXT, approval_proof BLOB,
+                    PRIMARY KEY(session,submission,attempt)
+                )",
+            )
+            .map_err(unavailable)?;
+            db.execute(
+                "INSERT INTO legacy_recovery_archive(
+                    session,submission,attempt,boot,original_phase,run,workspace,payload,
+                    checkpoint_digest,checkpoint_remaining,approval_call,approval_proof
+                )
+                SELECT i.session,i.submission,i.attempt,i.boot,i.phase,i.run,i.workspace,i.payload,
+                       p.digest,p.remaining,a.call,a.proof
+                FROM inputs AS i
+                LEFT JOIN turn_points AS p ON p.session=i.session AND p.submission=i.submission
+                    AND p.attempt=i.attempt
+                LEFT JOIN approval_points AS a ON a.session=p.session AND a.submission=p.submission
+                WHERE i.boot<>? AND i.phase IN (
+                    'queued','pending_manual','suspended_queue','waiting','parked','suspended',
+                    'approval','running','consumed'
+                )",
+                [&self.boot],
+            )
+            .map_err(unavailable)?;
+            // The phase trigger removes the active checkpoints. Keep the original run ID
+            // on the input so cross-gate tool receipts can still be reconciled.
+            db.execute(
+                "UPDATE inputs AS i SET phase='needs_review',payload=NULL
+                WHERE EXISTS(SELECT 1 FROM legacy_recovery_archive AS h
+                    WHERE h.session=i.session AND h.submission=i.submission AND h.attempt=i.attempt
+                    AND h.boot=i.boot AND h.original_phase=i.phase)",
+                [],
+            )
+            .map_err(unavailable)?;
+            Ok(())
+        })
+        .map_err(|_| io::Error::other("quarantine legacy recovery inputs"))
+    }
+
     // The transcript is the commit record. A crash after append but before
     // the journal acknowledgement must not create another attachment.
     pub(super) async fn reconcile_attachments(
@@ -558,12 +626,20 @@ impl Journal {
                 .transaction(|db| {
                     let mut q = db
                         .prepare(
-                            "SELECT session,submission,attempt,payload,seq,workspace FROM inputs AS pending
-                WHERE (phase='consumed' OR (phase='queued' AND EXISTS (
-                    SELECT 1 FROM inputs AS active WHERE active.session=pending.session AND active.workspace=pending.workspace
-                     AND active.boot=pending.boot AND active.phase='running' AND active.seq<pending.seq)))
-                AND boot<>? AND payload IS NOT NULL
-                AND created BETWEEN unixepoch()-? AND unixepoch() AND seq>? ORDER BY seq LIMIT 16",
+                            "SELECT h.session,h.submission,h.attempt,h.payload,pending.seq,h.workspace
+                FROM legacy_recovery_archive AS h
+                JOIN inputs AS pending ON pending.session=h.session AND pending.submission=h.submission
+                    AND pending.attempt=h.attempt AND pending.boot=h.boot
+                WHERE pending.phase='needs_review' AND h.boot<>? AND h.payload IS NOT NULL
+                    AND (h.original_phase='consumed' OR (h.original_phase='queued' AND EXISTS (
+                        SELECT 1 FROM legacy_recovery_archive AS active
+                        JOIN inputs AS i ON i.session=active.session AND i.submission=active.submission
+                            AND i.attempt=active.attempt
+                        WHERE active.session=h.session AND active.workspace=h.workspace
+                            AND active.boot=h.boot AND active.original_phase='running' AND i.seq<pending.seq
+                    )))
+                    AND pending.created BETWEEN unixepoch()-? AND unixepoch() AND pending.seq>?
+                ORDER BY pending.seq LIMIT 16",
                         )
                         .map_err(unavailable)?;
                     q.query_map(params![self.boot, self.window, cursor], |row| {
@@ -643,69 +719,10 @@ impl Journal {
                 }
                 self.transaction(|db| {
                 db.execute("UPDATE inputs SET phase='finished',payload=NULL,boot=''
-                    WHERE session=? AND submission=? AND attempt=? AND phase IN ('consumed','queued') AND boot<>?",
+                    WHERE session=? AND submission=? AND attempt=? AND phase='needs_review' AND boot<>?",
                     params![id,sub,attempt,self.boot]).map_err(unavailable)?;
                 Ok(())
             }).map_err(|_| io::Error::other("confirm applied session attachment"))?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) async fn resume(&self, service: &AgentRuntimeService) -> io::Result<()> {
-        for key in self
-            .candidates()
-            .map_err(|_| io::Error::other("read recovery journal"))?
-        {
-            let ticket = match self.apply(Op::Claim { key }) {
-                Ok(r) => r.key,
-                Err(Error::StaleAttempt | Error::UnsafeResume) => continue,
-                Err(_) => return Err(io::Error::other("claim recovery input")),
-            };
-            let device = self.transaction(|db| {
-                self.device_for(
-                    db,
-                    ticket.session_id.as_str(),
-                    &ticket.submission_id.to_string(),
-                )
-            });
-            let accepted = match (self.request(&ticket), device) {
-                (Ok(req), Ok(device)) => {
-                    use core_runtime_services::http_server::RequestPrincipal;
-                    let principal = match &device {
-                        Some(d) => Some(RequestPrincipal::Device {
-                            owner_id: d.owner.clone(),
-                        }),
-                        None if core_runtime_services::recovery::is_notification(
-                            &ticket.submission_id.to_string(),
-                        ) =>
-                        {
-                            None
-                        }
-                        None => Some(RequestPrincipal::Launcher),
-                    };
-                    with_device_admission(
-                        device,
-                        core_runtime_services::recovery::with_claim(
-                            ticket.clone(),
-                            core_runtime_services::llm::with_model_route_principal(
-                                principal,
-                                service.api.run_agent(req),
-                            ),
-                        ),
-                    )
-                    .await
-                    .is_ok()
-                }
-                _ => false,
-            };
-            if !accepted {
-                self.apply(Op::Checkpoint {
-                    key: ticket,
-                    phase: Phase::NeedsReview,
-                    run_id: None,
-                })
-                .map_err(|_| io::Error::other("suspend recovery input"))?;
             }
         }
         Ok(())
@@ -1379,6 +1396,21 @@ pub(crate) fn quarantine(
     if let Some(rev) = expected {
         if revision != Some(rev) {
             return Err(io::Error::other("quarantine revision changed"));
+        }
+        let unresolved = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM inputs AS i JOIN evidence AS e
+                    USING(session,submission,attempt,run)
+                    WHERE i.workspace=? AND i.phase='needs_review'
+                    AND e.state IN ('started','unknown'))",
+                [workspace],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(io::Error::other)?;
+        if unresolved {
+            return Err(io::Error::other(
+                "workspace still has unresolved tool outcomes",
+            ));
         }
         let count = tx
             .execute(

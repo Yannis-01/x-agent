@@ -1,10 +1,7 @@
-//! AgentKernel 并行装配（PR-6，adapters_and_migration.md 4.1/5、conformance AC-01/18）。
+//! AgentKernel 宿主装配。
 //!
 //! 按依赖顺序装配四必需端口提供方（RunStore→Policy→Tool→Model），再装配
 //! `agent_kernel`（require 四端口，fail-closed），最后确保内部 EventSink 接缝。
-//! v2 仍是唯一权威：本装配只让 AgentKernel 代次并行 active，不驱动公开执行，
-//! 不修改 mount_v2／session-controller／headless 的公开入口，也不切流。
-//!
 //! RunStore 提供方在装配期把同一具体 `Arc<SqliteRunStore>` 句柄作为受限
 //! ExecutionGrantMirrorWriter 授予 Policy 适配器（不发布为通用写入口）。
 //! 退役按挂载逆序撤销本装配引入的服务。
@@ -49,26 +46,8 @@ pub mod dual_read;
 pub mod host_adapter;
 pub mod migration;
 pub mod runtime_facade;
-
-/// 并行装配开关：默认关闭。开启后 AgentKernel 代次并行 active，但不切流、
-/// 不驱动公开执行；v2 仍是唯一权威。配置项不改写已固定 RunBinding，也不关闭
-/// 提交门／屏障／审计摘要（adapters_and_migration.md 9）。
-#[derive(Clone, Debug, Default)]
-pub struct AgentKernelStartup {
-    /// 是否在本代次并行装配 AgentKernel。默认 false。
-    pub enabled: bool,
-    /// PR-9 opt-in：kernel 背书 facade 替代 v2 提供同一 AgentRuntimeService 槽。
-    /// 默认 false（v2 仍发布，v2 不退役）；仅在 enabled 时生效。启用后本代次
-    /// 不挂载 v2 Runtime 插件，消费方经同槽无改码切到 kernel；公开协议不变。
-    pub facade: bool,
-}
-
-impl AgentKernelStartup {
-    /// facade 替代发布是否被请求（必须同时开启并行装配）。
-    pub fn facade_requested(&self) -> bool {
-        self.enabled && self.facade
-    }
-}
+mod transcript_export;
+mod transcript_history;
 
 /// 装配方可信输入：工具边界、权限能力边界、审批真值后端与可选 EventSink 接缝。
 /// 网关与 RunStore 由装配方从宿主状态／数据目录派生，不在此重复传入。
@@ -85,6 +64,7 @@ pub(crate) struct AgentKernelAssembly {
     pub ledger: Arc<dyn ApprovalLedger>,
     /// 内部 EventSink 发布接缝；服务槽缺席时以此装配。None 时不另行装配。
     pub event_bus: Option<Arc<dyn PublicationBus>>,
+    pub export_transcript: bool,
 }
 
 /// 本装配引入的插件代次，按挂载顺序记录，退役时倒序撤销。
@@ -155,8 +135,7 @@ fn verdict_lookup_from(
     })
 }
 
-/// 按依赖顺序并行装配 AgentKernel 代次。四端口未齐时内核 fail-closed 不激活，
-/// 不影响 v2 权威执行。返回本装配的代次句柄供逆序退役。
+/// 按依赖顺序装配 AgentKernel，返回供逆序退役的代次句柄。缺少任一必需端口时拒绝激活。
 pub(crate) async fn mount(
     runtime: &mut BuiltinRuntime,
     gateway: Arc<Mutex<CapabilityGateway>>,
@@ -206,7 +185,7 @@ pub(crate) async fn mount(
         .await?;
     mount_plugin(policy_id, &mut activation);
 
-    // 4) Model 提供方：目录路由适配（require LlmRuntime）。一致性驱动器可预先
+    // 4) Model 提供方：目录路由适配（无目录时拒绝模型调用）。一致性驱动器可预先
     //    发布脚本化 ModelPort 服务槽；此时不重复挂载目录提供方。
     if runtime.service::<AgentKernelModelPortService>().is_err() {
         let model_id = PluginId::from(AgentKernelModelPortService::NAME);
@@ -262,13 +241,21 @@ pub(crate) async fn mount(
 
     // 6) AgentKernel：require 四端口，未齐不激活（fail-closed）。注入共享登记簿。
     let kernel_id = PluginId::from(PLUGIN_ID);
-    runtime
-        .mount(
-            kernel_id.clone(),
-            AgentKernelPlugin::new().with_host_contexts(host_contexts),
-            (),
-        )
-        .await?;
+    let mut kernel = AgentKernelPlugin::new().with_host_contexts(host_contexts);
+    if assembly.export_transcript {
+        let sessions = runtime
+            .service::<context_management_contracts::session::service::SessionService>()
+            .map_err(io::Error::other)?;
+        kernel = kernel
+            .with_context_assembler(Arc::new(transcript_history::TranscriptHistory::new(
+                store.clone(),
+                sessions.clone(),
+            )))
+            .with_committed_projection(Arc::new(transcript_export::TranscriptExporter::new(
+                store, sessions,
+            )));
+    }
+    runtime.mount(kernel_id.clone(), kernel, ()).await?;
     mount_plugin(kernel_id, &mut activation);
     Ok(activation)
 }
@@ -293,41 +280,7 @@ pub(crate) async fn retire(
     Ok(())
 }
 
-/// 生产最小并行装配输入：空工具目录（不接纳任何工具，v2 仍驱动全部真实工具），
-/// 耐久审批真值，无额外 EventSink 接缝（沿用 PR-5 已装配的 SSE 服务槽）。
-/// 工具上下文工厂 fail-closed：空目录不会进入准备，工厂永不被调用。
-pub(crate) fn minimal_assembly(data_dir: &Path) -> io::Result<AgentKernelAssembly> {
-    use codeagent_plugin_tool_runtime::kernel_tool_port::{ToolContextFactory, ToolHookAudit};
-    use core_contracts::agent_kernel::{KernelError, KernelErrorCode};
-    let ledger =
-        SqliteApprovalLedger::open(data_dir.join("db").join("agent-kernel-approvals.sqlite"))
-            .map_err(io::Error::other)?;
-    let context: ToolContextFactory = Arc::new(|_request| {
-        Err(KernelError::new(
-            KernelErrorCode::NotReady,
-            "kernel tool boundary is not bound in the minimal parallel assembly",
-        ))
-    });
-    Ok(AgentKernelAssembly {
-        tool: KernelToolPortConfig {
-            ownership: Default::default(),
-            hook_audit: ToolHookAudit::new(),
-            catalog: Vec::new(),
-            receipt_path: data_dir.join("db").join("agent-kernel-receipts.sqlite"),
-            context,
-        },
-        capabilities: BTreeMap::new(),
-        legacy_permission_tools: std::collections::BTreeSet::new(),
-        ledger: Arc::new(ledger),
-        event_bus: None,
-    })
-}
-
-/// PR-9 opt-in：以同一 AgentRuntimeService 槽发布 kernel 背书 facade。
-///
-/// 仅在 `AgentKernelStartup::facade_requested()` 为真时由装配方调用；默认
-/// 路径仍由 mount_v2 发布 v2 Runtime（v2 不退役）。facade 提供方 require 内核
-/// LoopFactory/Runtime 服务，内核未 active 时 fail-closed 不发布。
+/// 将已激活的内核发布到现有 AgentRuntimeService 槽。
 pub(crate) async fn mount_runtime_facade(
     runtime: &mut BuiltinRuntime,
     facts: host_adapter::HostBindingFacts,
@@ -346,6 +299,9 @@ pub(crate) async fn mount_runtime_facade(
         .map_err(io::Error::other)?;
     let store = runtime.service::<AgentKernelRunStoreService>().ok();
     let bindings = host_adapter::BindingBuilder::new(facts).map_err(io::Error::other)?;
+    let sessions = runtime
+        .service::<context_management_contracts::session::service::SessionService>()
+        .map_err(io::Error::other)?;
     let host_contexts = runtime
         .service::<codeagent_plugin_agent_kernel::AgentKernelHostContextService>()
         .map_err(io::Error::other)?;
@@ -369,6 +325,7 @@ pub(crate) async fn mount_runtime_facade(
             call_contexts,
         )
         .with_host_contexts(host_contexts.contexts.clone())
+        .with_session_history(sessions)
         .with_workspace_resolver(workspace_resolver),
     );
     // 交互式语义来自进程启动方式（与 v2 Runtime 同源）：启动上下文服务缺席时
@@ -378,10 +335,20 @@ pub(crate) async fn mount_runtime_facade(
         .map(|launch| launch.is_interactive())
         .unwrap_or(true);
     let facade = runtime_facade::KernelAgentRuntimeFacade::with_interactive(adapter, interactive);
+    let facade = Arc::new(facade);
+    let binder: Option<codeagent_plugin_agent_kernel::ContextBinder> = {
+        let facade = Arc::clone(&facade);
+        Some(Arc::new(
+            move |ctx: &cordis_plugin_sdk::PluginRunContext| {
+                // 领域事件接缝绑定一次；重绑代次时沿用同一注册表。
+                facade.bind_context(ctx.clone());
+            },
+        ))
+    };
     runtime
         .mount_service::<_, agent_runtime_contracts::services::AgentRuntimeService>(
             codeagent_plugin_agent_kernel::AgentRuntimeProviderPlugin,
-            Arc::new(facade) as Arc<dyn AgentRuntimeApi>,
+            (facade as Arc<dyn AgentRuntimeApi>, binder),
         )
         .await
 }
@@ -547,6 +514,7 @@ pub(crate) fn real_assembly(
         capabilities: BTreeMap::new(),
         ledger: Arc::new(ledger),
         event_bus: None,
+        export_transcript: true,
     })
 }
 

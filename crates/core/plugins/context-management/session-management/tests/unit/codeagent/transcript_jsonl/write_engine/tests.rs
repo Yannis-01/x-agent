@@ -34,18 +34,17 @@ fn pending(line: &[u8]) -> Pending {
     Pending {
         line: line.to_vec(),
         receipt,
+        sync: false,
     }
 }
 
 /// `chunk_batch` 的返回类型：每块是（拼接后的字节，这块里各行回执的发送端）。
-type Chunks = Vec<(Vec<u8>, Vec<Receipt>)>;
-
-fn chunk_bytes(chunks: &Chunks) -> Vec<Vec<u8>> {
-    chunks.iter().map(|(bytes, _)| bytes.clone()).collect()
+fn chunk_bytes(chunks: &[Chunk]) -> Vec<Vec<u8>> {
+    chunks.iter().map(|chunk| chunk.bytes.clone()).collect()
 }
 
-fn chunk_sizes(chunks: &Chunks) -> Vec<usize> {
-    chunks.iter().map(|(_, entries)| entries.len()).collect()
+fn chunk_sizes(chunks: &[Chunk]) -> Vec<usize> {
+    chunks.iter().map(|chunk| chunk.receipts.len()).collect()
 }
 
 /// 轮询到 `path` 首次非空为止（10 ms 步长，上限 2 s），返回那一刻的行数；超时即 panic。
@@ -143,9 +142,9 @@ fn chunk_batch_edge_cases() {
 fn append_to_file_creates_missing_parents_and_appends_to_existing_file() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("a/b/c/x.jsonl");
-    append_to_file(&file, b"one\n").unwrap();
+    append_to_file(&file, b"one\n", true).unwrap();
     assert_eq!(fs::read(&file).unwrap(), b"one\n");
-    append_to_file(&file, b"two\n").unwrap();
+    append_to_file(&file, b"two\n", false).unwrap();
     assert_eq!(fs::read(&file).unwrap(), b"one\ntwo\n");
 }
 
@@ -154,7 +153,7 @@ fn append_to_file_fails_when_a_parent_is_a_regular_file() {
     let dir = tempfile::tempdir().unwrap();
     let blocker = dir.path().join("blocker");
     fs::write(&blocker, b"file").unwrap();
-    assert!(append_to_file(&blocker.join("child.jsonl"), b"x\n").is_err());
+    assert!(append_to_file(&blocker.join("child.jsonl"), b"x\n", false).is_err());
     // 失败没有副作用：blocker 仍是原内容的普通文件。
     assert_eq!(fs::read(&blocker).unwrap(), b"file");
 }
@@ -200,6 +199,7 @@ fn write_chunk_rolls_back_to_the_original_length_after_a_partial_write_failure()
         &file,
         &path,
         line,
+        false,
     )
     .unwrap_err();
     assert_eq!(error.to_string(), "injected write failure");
@@ -210,7 +210,7 @@ fn write_chunk_rolls_back_to_the_original_length_after_a_partial_write_failure()
     );
 
     // 回滚之后同一个追加句柄照常可用：新行落在截回后的末尾，不会接在半行后面。
-    write_chunk(&mut &file, &file, &path, line).unwrap();
+    write_chunk(&mut &file, &file, &path, line, false).unwrap();
     assert_eq!(
         fs::read(&path).unwrap(),
         b"{\"uuid\":\"a\"}\n{\"uuid\":\"b\"}\n"
@@ -233,7 +233,7 @@ fn write_chunk_returns_the_write_error_when_the_rollback_itself_fails() {
         "前提：回滚用的写句柄也开不出来"
     );
 
-    let error = write_chunk(&mut &file, &file, &path, b"two\n").unwrap_err();
+    let error = write_chunk(&mut &file, &file, &path, b"two\n", false).unwrap_err();
     assert_eq!(
         error.to_string(),
         direct.to_string(),

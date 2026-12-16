@@ -2,13 +2,18 @@
 #[path = "support/mod.rs"]
 mod support;
 
-use agent_runtime_contracts::agent_kernel::{LoopFactory, ResumeRunRequest, StartRunRequest};
+use agent_runtime_contracts::agent_kernel::{
+    HistoryQuery, LoopFactory, ResumeRunRequest, RunStore, StartRunRequest,
+};
 use codeagent_plugin_agent_kernel::{
-    AgentKernel, KernelPorts, MemoryRunStore, r#loop::LoopSpawner,
+    AgentKernel, KernelPorts, MemoryRunStore, SqliteRunStore, r#loop::LoopSpawner,
 };
 use core_contracts::{
     TurnId,
-    agent_kernel::{KernelError, KernelErrorCode, OperationId},
+    agent_kernel::{
+        ConfirmedInputRef, ConversationRevision, DurableFact, ExecutionGrantMirrorWriter,
+        KernelError, KernelErrorCode, OperationId,
+    },
 };
 use futures_util::future::BoxFuture;
 use std::sync::{
@@ -28,8 +33,10 @@ impl LoopSpawner for CountScheduled {
     }
 }
 
-fn kernel() -> (Arc<AgentKernel>, Arc<AtomicUsize>) {
-    let store = Arc::new(MemoryRunStore::new());
+fn kernel_with_store<S>(store: Arc<S>) -> (Arc<AgentKernel>, Arc<AtomicUsize>)
+where
+    S: RunStore + ExecutionGrantMirrorWriter + 'static,
+{
     let scheduled = Arc::new(AtomicUsize::new(0));
     let kernel = AgentKernel::new(KernelPorts {
         model: Arc::new(MockModelPort::new(Vec::new())),
@@ -46,8 +53,13 @@ fn kernel() -> (Arc<AgentKernel>, Arc<AtomicUsize>) {
     (kernel, scheduled)
 }
 
+fn kernel() -> (Arc<AgentKernel>, Arc<AtomicUsize>) {
+    kernel_with_store(Arc::new(MemoryRunStore::new()))
+}
+
 fn start() -> StartRunRequest {
     StartRunRequest {
+        confirmed_input: None,
         schema_version: 1,
         operation_id: OperationId::new("admit-once"),
         turn_id: TurnId::new("turn-once"),
@@ -77,6 +89,60 @@ async fn sdv_registered_admission_still_validates_request_digest() {
         KernelErrorCode::IdempotencyConflict
     );
     assert_eq!(scheduled.load(Ordering::SeqCst), 1);
+}
+
+/// SDV for the confirmed input revision across a real RunStore reopen.
+/// # Brief
+/// A durable input reference survives restart, and a reused key cannot change that reference.
+#[tokio::test]
+async fn sdv_confirmed_input_survives_reopen_and_conflicts_on_revision_change() {
+    let db = support::temp_db();
+    let path = db.path();
+    let mut request = start();
+    let confirmed = ConfirmedInputRef {
+        conversation_id: "conversation-1".into(),
+        input_id: "input-1".into(),
+        operation_id: request.operation_id.clone(),
+        revision: ConversationRevision(12),
+    };
+    request.confirmed_input = Some(confirmed.clone());
+    let first = {
+        let store = Arc::new(SqliteRunStore::open(&path).unwrap());
+        let (kernel, scheduled) = kernel_with_store(store);
+        let first = kernel.start(request.clone()).await.unwrap();
+        assert_eq!(kernel.start(request.clone()).await.unwrap(), first);
+        assert_eq!(scheduled.load(Ordering::SeqCst), 1);
+        first
+    };
+    let store = Arc::new(SqliteRunStore::open(path).unwrap());
+    let history = store
+        .history(HistoryQuery {
+            turn_id: first.turn_id.clone(),
+            run_id: Some(first.run_id.clone()),
+            after_commit_seq: None,
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert_eq!(history.facts.len(), 1);
+    assert!(matches!(
+        &history.facts[0].fact,
+        DurableFact::RunAdmitted { confirmed_input: Some(input), .. } if input == &confirmed
+    ));
+
+    let (kernel, scheduled) = kernel_with_store(store);
+    assert_eq!(kernel.start(request.clone()).await.unwrap(), first);
+    request.confirmed_input.as_mut().unwrap().revision = ConversationRevision(13);
+    assert_eq!(
+        kernel.start(request.clone()).await.unwrap_err().code,
+        KernelErrorCode::IdempotencyConflict
+    );
+    request.confirmed_input.as_mut().unwrap().operation_id = "another-operation".into();
+    assert_eq!(
+        kernel.start(request).await.unwrap_err().code,
+        KernelErrorCode::InvalidInput
+    );
+    assert_eq!(scheduled.load(Ordering::SeqCst), 0);
 }
 
 /// SDV for idempotent resume scheduling.

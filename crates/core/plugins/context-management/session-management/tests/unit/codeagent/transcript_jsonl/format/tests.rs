@@ -402,6 +402,7 @@ fn branch_pointer_line_is_a_first_class_record() {
         Some(BranchHead {
             parent_session_id: "11111111-1111-4111-8111-111111111111".to_owned(),
             parent_revision: 7,
+            local_revision_base: 0,
         })
     );
     assert_eq!(

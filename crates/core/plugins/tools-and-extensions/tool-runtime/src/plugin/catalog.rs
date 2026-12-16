@@ -102,6 +102,13 @@ impl ToolCatalogApi for RuntimeCatalog {
         agent: Option<&AgentIdentity>,
         model: &ModelRef,
     ) -> Result<Vec<ToolSchema>, ToolCatalogError> {
+        // Current consumers apply instance policies using the options bound to their run.
+        // An explicitly scoped lookup must never return the unfiltered session list.
+        if agent.is_some() {
+            return Err(ToolCatalogError::Unavailable(
+                "agent-scoped tool catalog is unavailable".into(),
+            ));
+        }
         let caller = self.caller(session_id)?;
         let access = match agent {
             Some(identity) => self.policies().resolve_identity(identity).ok_or_else(|| {

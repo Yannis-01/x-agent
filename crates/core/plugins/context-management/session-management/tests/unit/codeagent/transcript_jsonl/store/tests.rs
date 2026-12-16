@@ -96,6 +96,47 @@ fn file_lines(path: &Path) -> usize {
 
 // ---- 用例 ----
 
+#[tokio::test]
+async fn cancelled_waiter_cannot_enqueue_a_second_copy_on_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let session = session();
+    let store = JsonlStore::with_test_write_settings(
+        JsonlStoreConfig::new(root.path()),
+        Duration::from_secs(3600),
+        1024 * 1024,
+    );
+    store
+        .create_transcripts(&session, from_directory(), None)
+        .await
+        .unwrap();
+    let file = session_file(root.path(), from_directory(), &session);
+
+    {
+        let append = store.append_entry(&session, message_entry("one"), None, Some("op".into()));
+        tokio::select! {
+            done = append => panic!("write returned before flush: {done:?}"),
+            () = async {
+                while store.engine.pending_count(&file) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+    }
+
+    let retry = store.append_entry(&session, message_entry("one"), None, Some("op".into()));
+    let flush = async {
+        // Poll the retry once before handing the original write to the engine.
+        tokio::task::yield_now().await;
+        store.flush(&session).await.unwrap();
+    };
+    let (receipt, ()) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(retry, flush) })
+            .await
+            .unwrap();
+    assert_eq!(receipt.unwrap().revision, 0);
+    assert_eq!(file_lines(&file), 1);
+}
+
 /// 迁移把主文件与会话目录（子代理转录）一起搬到新项目目录，后续读写走新位置。
 #[tokio::test]
 async fn relocation_moves_the_transcript_and_following_writes_use_the_new_directory() {

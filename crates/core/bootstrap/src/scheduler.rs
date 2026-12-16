@@ -12,9 +12,9 @@ use crate::{
     observability::{self, component::ObservedProvider},
     turn_runner::{PendingApproval, TurnRunOutcome, TurnRunnerError},
 };
-use authorization_and_approval_contracts::RuntimeApprovalStoreError;
 use codeagent_plugin_configuration_and_feature_flags::Runtime;
 use codeagent_plugin_session_management::storage::{LinkedApprovalState, SqliteStore};
+use authorization_and_approval_contracts::RuntimeApprovalStoreError;
 use core_contracts::{CallContext, CancellationToken, SessionId, TurnId, TurnState};
 use std::{
     io,
@@ -27,7 +27,7 @@ use tracing::Instrument;
 mod approval_expiry;
 mod approval_ready;
 mod dispatch;
-use codeagent_plugin_agent_runtime::{
+use crate::{
     dispatch_supervisor::{self, DispatchApprovals, DispatchBackend, DispatchResult, DispatchTurn},
     maintenance,
 };
@@ -41,7 +41,6 @@ pub(crate) use maintenance::MaintenanceDispatch;
 /// 内核装配句柄；内核激活记录仍由 runtime_plugins 按原有顺序挂载、重冻和退役。
 #[derive(Clone, Default)]
 pub(crate) struct ExecutionHostState {
-    pub agent_kernel_startup: crate::service::AgentKernelStartup,
     pub agent_kernel: Option<crate::service::AgentKernelActivation>,
     /// 协同工具注册后重冻目录时，复用同一工具调用背景登记簿。
     pub agent_kernel_call_contexts:
@@ -130,8 +129,7 @@ impl<P: KernelModelProvider, G: KernelTextGateway> TurnScheduler<P, G> {
         settings: SchedulerSettings,
         shutdown: watch::Receiver<bool>,
     ) -> io::Result<()> {
-        self.run_with_maintenance(state, None, settings, shutdown)
-            .await
+        self.run_with_maintenance(state, None, settings, shutdown).await
     }
 
     pub(crate) async fn run_with_maintenance(

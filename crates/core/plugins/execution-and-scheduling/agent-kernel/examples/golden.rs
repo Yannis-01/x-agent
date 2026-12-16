@@ -349,6 +349,7 @@ async fn main() {
 
     let handle = kernel
         .start(StartRunRequest {
+            confirmed_input: None,
             schema_version: 1,
             operation_id: OperationId::new("op-demo"),
             turn_id: TurnId::new("turn-demo"),

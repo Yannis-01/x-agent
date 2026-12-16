@@ -10,8 +10,6 @@ mod codeagent_compact_llm;
 mod codeagent_compact_range;
 #[path = "integration/codeagent_compact_range_tool.rs"]
 mod codeagent_compact_range_tool;
-#[path = "integration/codeagent_context_attachments_loop.rs"]
-mod codeagent_context_attachments_loop;
 #[path = "integration/codeagent_context_prompt_optimize_http.rs"]
 mod codeagent_context_prompt_optimize_http;
 #[path = "integration/codeagent_context_prompt_suggestion_http.rs"]
@@ -44,6 +42,8 @@ mod codeagent_session_worktree;
 mod codeagent_support;
 #[path = "integration/codeagent_transcript.rs"]
 mod codeagent_transcript;
+#[path = "integration/codeagent_transcript_compat.rs"]
+mod codeagent_transcript_compat;
 #[path = "integration/codeagent_transcript_jsonl.rs"]
 mod codeagent_transcript_jsonl;
 #[path = "integration/context_llm_http_blackbox.rs"]
@@ -52,8 +52,6 @@ mod context_llm_http_blackbox;
 mod context_llm_services;
 #[path = "integration/session_attachment_blackbox.rs"]
 mod session_attachment_blackbox;
-#[path = "integration/session_compact_range_blackbox.rs"]
-mod session_compact_range_blackbox;
 #[path = "integration/session_message_blackbox.rs"]
 mod session_message_blackbox;
 #[path = "integration/storage_attachment_gc.rs"]

@@ -31,8 +31,6 @@ tokio = { version = "1", default-features = false, features = ["sync"] }
 agent-core-embedded = { path = "../../../../common/agent-core-embedded" }
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 # 差分测试（sdv_loop_diff）：同一 Cordis 监听器分别驱动 v2 正本与 AgentKernel。
-# 这些仅供测试目标使用，不进入生产依赖图（边界门禁跳过 dev-dependencies）。
-codeagent-plugin-agent-runtime = { path = "../agent-runtime" }
 context-management-contracts = { workspace = true }
 model-access-contracts = { workspace = true }
 tool-execution-contracts = { workspace = true }
