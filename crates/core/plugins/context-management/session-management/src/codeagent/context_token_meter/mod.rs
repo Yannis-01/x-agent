@@ -25,9 +25,6 @@ mod tokenizer;
 use context_management_contracts::session::Message;
 use core_contracts::ModelRef;
 
-/// 本插件的日志 target：子模块共用同一 target，按 `codeagent_context_token_meter=debug` 过滤。
-pub(super) const LOG_TARGET: &str = "codeagent_context_token_meter";
-
 pub use context_token_meter::ContextTokenMeter;
 pub use stats::{AttachmentTokensByName, BreakdownByType, ToolTokensByName};
 pub use tokenizer::LocalTokenizer;

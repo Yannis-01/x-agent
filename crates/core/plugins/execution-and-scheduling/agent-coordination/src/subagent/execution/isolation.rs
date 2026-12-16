@@ -71,17 +71,17 @@ pub(crate) async fn release(
     };
     match workspace.release(&lease).await {
         Ok(WorkspaceRelease::Removed) => tracing::info!(
-            target: crate::LOG_TARGET,
+            target: crate::SUBAGENT_LOG_TARGET,
             agent_id = %lease.session_id,
             "the isolation worktree was removed after the run settled"
         ),
         Ok(WorkspaceRelease::Kept) => tracing::info!(
-            target: crate::LOG_TARGET,
+            target: crate::SUBAGENT_LOG_TARGET,
             agent_id = %lease.session_id,
             "the isolation worktree was kept because it still has uncommitted or unmerged changes"
         ),
         Err(error) => tracing::warn!(
-            target: crate::LOG_TARGET,
+            target: crate::SUBAGENT_LOG_TARGET,
             agent_id = %lease.session_id,
             code = error.code(),
             "the isolation worktree could not be released after the run settled"

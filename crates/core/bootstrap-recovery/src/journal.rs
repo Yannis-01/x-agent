@@ -17,6 +17,11 @@ use std::{
     time::Duration,
 };
 
+#[path = "review.rs"]
+mod review;
+use review::blocked;
+pub use review::{dismiss, manual_resume, quarantine};
+
 #[path = "external_effects.rs"]
 mod external_effects;
 #[path = "approvals.rs"]
@@ -138,6 +143,7 @@ impl Journal {
              CREATE INDEX IF NOT EXISTS pending ON inputs(phase,workspace);
              CREATE TABLE IF NOT EXISTS execution_owner(slot INTEGER PRIMARY KEY CHECK(slot=1),boot TEXT NOT NULL);").map_err(io::Error::other)?;
         external_effects::External::init(&db).map_err(io::Error::other)?;
+        review::install(&db)?;
         let boot: String = db
             .query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))
             .map_err(io::Error::other)?;
@@ -214,12 +220,20 @@ impl Journal {
 
     // A permission dialog may outlive the original token. Check again at the
     // actual tool boundary, after approval and immediately before execution.
-    pub(crate) fn check_effect_grant(&self, db: &Connection, sid: &str, run: &str) -> Result<(), Error> {
-        let submitted=db.query_row(
-            "SELECT submission FROM inputs WHERE session=? AND run=? AND boot=? AND phase='running'",
-            params![sid,run,self.boot], |row|row.get::<_,String>(0)).optional().map_err(unavailable)?;
+    pub(crate) fn check_effect_grant(
+        &self,
+        db: &Connection,
+        sid: &str,
+        run: &str,
+    ) -> Result<(), Error> {
+        let submitted = db.query_row(
+            "SELECT submission,workspace FROM inputs WHERE session=? AND run=? AND boot=? AND phase='running'",
+            params![sid,run,self.boot], |row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?))).optional().map_err(unavailable)?;
         match submitted {
-            Some(submission) => {
+            Some((submission, workspace)) => {
+                if blocked(db, &workspace)? {
+                    return Err(Error::UnsafeResume);
+                }
                 // A restored Ask still owns its sealed proof until a fresh
                 // permission store entry replaces it in the same transaction.
                 if db
@@ -337,22 +351,21 @@ impl Journal {
             .db
             .lock()
             .map_err(|_| io::Error::other("execution journal unavailable"))?;
-        let (review, manual, tools): (u64, u64, u64) = db
+        let (review, manual, tools, paused, quarantined): (u64, u64, u64, u64, u64) = db
             .query_row(
-                "
-            SELECT (SELECT count(*) FROM inputs WHERE phase='needs_review'),
-                   (SELECT count(*) FROM inputs WHERE phase='pending_manual'),
-                   (SELECT count(*) FROM evidence e JOIN inputs i
-                    USING(session,submission,attempt,run)
-                    WHERE e.state IN ('started','unknown') AND i.phase='needs_review')",
+                "SELECT count(*), (SELECT count(*) FROM inputs WHERE phase='pending_manual'),
+                     coalesce(sum(unresolved),0), count(*) FILTER(WHERE unresolved=0),
+                     count(DISTINCT workspace) FILTER(WHERE unresolved>0)
+                 FROM recovery_review",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .map_err(io::Error::other)?;
         Ok(serde_json::json!({
             "unavailable_workspaces":self.requirements.unavailable(),
             "previous_shutdown_unconfirmed":self.previous_shutdown_unconfirmed,
-            "needs_review":review,"pending_manual":manual,"unresolved_tools":tools
+            "needs_review":review,"pending_manual":manual,"unresolved_tools":tools,
+            "paused":paused,"quarantined_workspaces":quarantined
         }))
     }
 
@@ -471,7 +484,7 @@ impl Journal {
 
     // A crash can leave a successful result in the session but no matching
     // journal acknowledgement. Only missing receipts can consult an enrolled
-    // provider. A result never releases the workspace quarantine.
+    // provider. A receipt settles only its own call, never the interrupted input.
     async fn reconcile_tools(
         &self,
         sessions: &context_management_contracts::session::service::SessionService,
@@ -960,17 +973,6 @@ fn save_turn(
     Ok(())
 }
 
-fn blocked(db: &Connection, workspace: &str) -> Result<bool, Error> {
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM inputs
-             WHERE workspace=?
-             AND phase='needs_review')",
-        [workspace],
-        |r| r.get(0),
-    )
-    .map_err(unavailable)
-}
-
 impl AgentRecoveryApi for Journal {
     fn admit(
         &self,
@@ -1368,123 +1370,6 @@ impl AgentRecoveryApi for Journal {
             Ok(RecoveryReceipt { key, phase })
         })
     }
-}
-
-/// 超过时限的未执行输入仍有完整私有载荷。一次确认只允许重新排队一条，不能重放已启动的任务。
-pub fn manual_resume(
-    dir: &Path,
-    workspace: &str,
-    revision: u64,
-) -> io::Result<serde_json::Value> {
-    if !dir.join("execution-recovery.db").is_file() || workspace.trim().is_empty() {
-        return Err(io::Error::other("recovery journal or workspace missing"));
-    }
-    let _guard = crate::paths::lock_data_dir(dir)?;
-    let mut db = Connection::open_with_flags(
-        dir.join("execution-recovery.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-    )
-    .map_err(io::Error::other)?;
-    let tx = db
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(io::Error::other)?;
-    if blocked(&tx, workspace).map_err(|_| io::Error::other("check workspace"))? {
-        return Err(io::Error::other("workspace still quarantined"));
-    }
-    let count=tx.execute("UPDATE inputs SET phase='queued',created=unixepoch(),seq=(SELECT max(seq)+1 FROM inputs)
-        WHERE seq=? AND workspace=? AND phase='pending_manual' AND payload IS NOT NULL AND run IS NULL",params![revision,workspace]).map_err(io::Error::other)?;
-    if count != 1 {
-        return Err(io::Error::other("manual resume revision changed"));
-    }
-    tx.commit().map_err(io::Error::other)?;
-    Ok(serde_json::json!({"queued":1}))
-}
-
-/// 离线核对时只列出标识和尝试号。解封只关闭已核对的提交，不重新派发工具。
-pub fn quarantine(
-    dir: &Path,
-    workspace: &str,
-    expected: Option<u64>,
-) -> io::Result<serde_json::Value> {
-    if workspace.trim().is_empty() || !dir.join("execution-recovery.db").is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "workspace or recovery journal missing",
-        ));
-    }
-    let _guard = if expected.is_some() {
-        Some(crate::paths::lock_data_dir(dir)?)
-    } else {
-        None
-    };
-    let flags = if expected.is_some() {
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-    } else {
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-    };
-    let mut db = Connection::open_with_flags(dir.join("execution-recovery.db"), flags)
-        .map_err(io::Error::other)?;
-    let tx = db
-        .transaction_with_behavior(if expected.is_some() {
-            TransactionBehavior::Immediate
-        } else {
-            TransactionBehavior::Deferred
-        })
-        .map_err(io::Error::other)?;
-    let rows = {
-        let mut q = tx
-            .prepare(
-                "SELECT seq,session,submission,attempt FROM inputs
-             WHERE workspace=?
-             AND phase='needs_review'
-             ORDER BY seq",
-            )
-            .map_err(io::Error::other)?;
-        q.query_map([workspace], |row| {
-            Ok((
-                row.get::<_, u64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, u64>(3)?,
-            ))
-        })
-        .map_err(io::Error::other)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(io::Error::other)?
-    };
-    let revision = rows.last().map(|row| row.0);
-    if let Some(rev) = expected {
-        if revision != Some(rev) {
-            return Err(io::Error::other("quarantine revision changed"));
-        }
-        let count = tx
-            .execute(
-                "UPDATE inputs
-             SET phase='cancelled',payload=NULL
-             WHERE workspace=?
-             AND phase='needs_review'",
-                [workspace],
-            )
-            .map_err(io::Error::other)?;
-        tx.commit().map_err(io::Error::other)?;
-        return Ok(serde_json::json!({"cleared":count,"revision":rev}));
-    }
-    let pending:Vec<_>=rows.into_iter().map(|(_,session,submission,attempt)|serde_json::json!({"session":session,"submission":submission,"attempt":attempt})).collect();
-    let mut q=tx.prepare("SELECT seq,session,submission,attempt FROM inputs WHERE workspace=? AND phase='pending_manual' ORDER BY seq").map_err(io::Error::other)?;
-    let manual = q
-        .query_map([workspace], |row| {
-            Ok(serde_json::json!({
-                "revision":row.get::<_,u64>(0)?,"session":row.get::<_,String>(1)?,
-                "submission":row.get::<_,String>(2)?,"attempt":row.get::<_,u64>(3)?
-            }))
-        })
-        .map_err(io::Error::other)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(io::Error::other)?;
-    let external = external_effects::inspect(&tx, workspace)?;
-    Ok(
-        serde_json::json!({"revision":revision,"pending":pending,"pending_manual":manual,"external_effects":external}),
-    )
 }
 
 #[cfg(test)]

@@ -21,7 +21,7 @@ pub(crate) async fn record_submission(
         .await
     {
         tracing::warn!(
-            target: crate::LOG_TARGET,
+            target: crate::SUBAGENT_LOG_TARGET,
             agent_id = %plan.agent_id,
             code = error.code(),
             "the accepted submission could not be recorded in the dispatch ledger"

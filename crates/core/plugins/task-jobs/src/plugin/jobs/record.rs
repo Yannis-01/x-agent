@@ -140,6 +140,14 @@ impl JobRecord {
         self.acknowledged.load(Ordering::Acquire)
     }
 
+    /// 结算时刻（Unix 毫秒）；尚未结算时为 0。
+    ///
+    /// 同一任务被反复唤醒时会重新登记，每次结算各有一条记录，因此这个值与结算次数一一对应：
+    /// 消费方用它区分「同一任务的第几次结算」，而不是把同一任务的多次结算当成同一条事件。
+    pub(super) fn finished_at_ms(&self) -> i64 {
+        self.finished_at.load(Ordering::Acquire)
+    }
+
     /// 保存最后一次进度用量。
     pub(super) fn record_usage(&self, usage: task_jobs_contracts::Usage) {
         *self.usage.lock().unwrap_or_else(|error| error.into_inner()) = Some(usage);

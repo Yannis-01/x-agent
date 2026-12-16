@@ -813,6 +813,15 @@ fn meta_service_shares_one_store_with_its_fake() {
 
 #[test]
 fn recording_sink_records_events_in_order_and_drops_them_when_failing() {
+    // 两个返回 Future 的出口立即就绪；同步测试里直接轮询取值，不丢弃 Future。
+    fn settle(future: context_management_contracts::BoxFuture<'_, ()>) {
+        let mut future = future;
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match future.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(()) => {}
+            std::task::Poll::Pending => panic!("recording sink futures must settle immediately"),
+        }
+    }
     let sink = RecordingEventSink {
         events: Arc::default(),
         fail: Arc::default(),
@@ -820,42 +829,55 @@ fn recording_sink_records_events_in_order_and_drops_them_when_failing() {
     // 契约要求订阅方可作为 trait 对象共享：RecordingEventSink 必须 Send + Sync。
     let _: Arc<dyn SessionEventSink> = Arc::new(sink.clone());
 
-    sink.created(SessionCreatedPayload {
-        session_id: SessionId::from("s"),
-        cwd: PathBuf::from("/w"),
-        params: Default::default(),
-    });
-    sink.state_restored(SessionStateRestoredPayload {
-        session_id: SessionId::from("s"),
-        source: SessionRestoreSource::Open,
-        cwd: Default::default(),
-        created_at: None,
-    });
-    sink.closed(SessionClosedPayload {
-        session_id: SessionId::from("old"),
-        cwd: None,
-        reason: SessionCloseReason::Other,
-    });
+    let s = SessionId::from("s");
+    settle(sink.created(
+        &s,
+        SessionCreatedPayload {
+            cwd: PathBuf::from("/w"),
+            params: Default::default(),
+        },
+    ));
+    settle(sink.state_restored(
+        &s,
+        SessionStateRestoredPayload {
+            source: SessionRestoreSource::Open,
+            cwd: Default::default(),
+            created_at: None,
+        },
+    ));
+    sink.closed(
+        &SessionId::from("old"),
+        SessionClosedPayload {
+            cwd: None,
+            reason: SessionCloseReason::Other,
+        },
+    );
     {
         let events = sink.events.lock().unwrap();
         assert!(matches!(
             events.as_slice(),
-            [RecordedEvent::Created(created), RecordedEvent::StateRestored(restored), RecordedEvent::Closed(closed)]
-            if created.session_id.as_str() == "s"
+            [
+                RecordedEvent::Created(created_session, created),
+                RecordedEvent::StateRestored(restored_session, restored),
+                RecordedEvent::Closed(closed_session, closed)
+            ]
+            if created_session.as_str() == "s"
                 && created.cwd == Path::new("/w")
-                && restored.session_id.as_str() == "s"
+                && restored_session.as_str() == "s"
                 && restored.source == SessionRestoreSource::Open
-                && closed.session_id.as_str() == "old"
+                && closed_session.as_str() == "old"
         ));
     }
 
     // 订阅方失败：只丢弃事件，不向发布方外溢。
     sink.fail.store(true, Ordering::SeqCst);
-    sink.closed(SessionClosedPayload {
-        session_id: SessionId::from("ignored"),
-        cwd: None,
-        reason: SessionCloseReason::Other,
-    });
+    sink.closed(
+        &SessionId::from("ignored"),
+        SessionClosedPayload {
+            cwd: None,
+            reason: SessionCloseReason::Other,
+        },
+    );
     assert_eq!(sink.events.lock().unwrap().len(), 3);
 }
 

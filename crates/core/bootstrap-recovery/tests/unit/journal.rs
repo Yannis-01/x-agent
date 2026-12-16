@@ -158,6 +158,187 @@ fn two_claimants_cannot_deliver_the_same_input_or_change_its_scope() {
 }
 
 #[test]
+fn ordinary_crashes_pause_only_the_input_even_in_legacy_journals() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = Journal::open(dir.path()).unwrap();
+    for (session, state) in [
+        ("model", None),
+        ("done", Some(ToolEvidence::Completed)),
+        ("denied", Some(ToolEvidence::NotExecuted)),
+    ] {
+        let key = queue(&old, session, "interrupted", "a");
+        checkpoint(&old, &key, Phase::Running).unwrap();
+        if let Some(state) = state {
+            tool(&old, &key, ToolEvidence::Started).unwrap();
+            tool(&old, &key, state).unwrap();
+        }
+    }
+    let consumed = queue(&old, "steer", "consumed", "a");
+    checkpoint(&old, &consumed, Phase::Consumed).unwrap();
+    old.admit(
+        &request("unrecoverable"),
+        &"missing".into(),
+        Some("a"),
+        false,
+        None,
+    )
+    .unwrap();
+    // Simulate an existing database already classified by the previous release.
+    old.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE inputs SET phase='needs_review',payload=NULL,boot='' WHERE session='model'",
+            [],
+        )
+        .unwrap();
+    let queued = queue(&old, "peer", "safe", "a");
+    let owner = Journal::open(dir.path()).unwrap();
+    assert_eq!(owner.candidates().unwrap(), vec![queued.clone()]);
+    let view = quarantine(dir.path(), "a", None).unwrap();
+    assert!(view["pending"].as_array().unwrap().is_empty());
+    assert!(view["revision"].is_null());
+    assert_eq!(view["paused"].as_array().unwrap().len(), 5);
+    assert!(!view.to_string().contains("private user input"));
+    let state = owner.recovery_status().unwrap();
+    assert_eq!(state["needs_review"], 5);
+    assert_eq!(state["paused"], 5);
+    assert_eq!(state["quarantined_workspaces"], 0);
+    let ticket = owner.apply(Op::Claim { key: queued }).unwrap().key;
+    assert_eq!(ticket.attempt, 2);
+    for sid in [
+        "model",
+        "done",
+        "denied",
+        "steer",
+        "unrecoverable",
+        "peer",
+        "new",
+    ] {
+        let key = queue(&owner, sid, "new-input", "a");
+        checkpoint(&owner, &key, Phase::Running).unwrap();
+        tool(&owner, &key, ToolEvidence::Started).unwrap();
+        tool(&owner, &key, ToolEvidence::Completed).unwrap();
+        checkpoint(&owner, &key, Phase::Finished).unwrap();
+    }
+    let rev = view["paused"][0]["revision"].as_u64().unwrap();
+    assert!(manual_resume(dir.path(), "a", rev).is_err());
+    assert!(quarantine(dir.path(), "a", Some(rev)).is_err());
+    assert!(dismiss(dir.path(), "b", rev).is_err());
+    let guard = super::super::lock_data_dir(dir.path()).unwrap();
+    assert!(dismiss(dir.path(), "a", rev).is_err());
+    drop(guard);
+    assert!(owner.protects(&"model".into()).unwrap());
+    assert_eq!(dismiss(dir.path(), "a", rev).unwrap()["dismissed"], 1);
+    assert!(!owner.protects(&"model".into()).unwrap());
+    assert!(dismiss(dir.path(), "a", rev).is_err());
+    assert_eq!(owner.recovery_status().unwrap()["paused"], 4);
+}
+
+#[test]
+fn unconfirmed_writes_block_admission_claim_and_effects_but_clear_preserves_paused_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = Journal::open(dir.path()).unwrap();
+    let paused = queue(&old, "paused", "task", "a");
+    checkpoint(&old, &paused, Phase::Running).unwrap();
+    let safe = queue(&old, "queued", "next", "a");
+    let expired = queue(&old, "expired", "old", "a");
+    old.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE inputs SET created=unixepoch()-1801 WHERE session='expired'",
+            [],
+        )
+        .unwrap();
+    let j = Journal::open(dir.path()).unwrap();
+    assert_eq!(j.candidates().unwrap(), vec![safe.clone()]);
+    let active = queue(&j, "running", "other", "a");
+    checkpoint(&j, &active, Phase::Running).unwrap();
+    let waiting = queue(&j, "waiting", "queued", "a");
+    let writes = ["first", "second"].map(|sid| {
+        let key = queue(&j, sid, "write", "a");
+        checkpoint(&j, &key, Phase::Running).unwrap();
+        tool(&j, &key, ToolEvidence::Started).unwrap();
+        key
+    });
+    for key in &writes {
+        tool(&j, key, ToolEvidence::Unknown).unwrap();
+    }
+    let view = quarantine(dir.path(), "a", None).unwrap();
+    assert_eq!(view["pending"].as_array().unwrap().len(), 2);
+    assert_eq!(view["paused"].as_array().unwrap().len(), 1);
+    let stale = view["revision"].as_u64().unwrap();
+    let expired_rev = view["pending_manual"][0]["revision"].as_u64().unwrap();
+    assert!(manual_resume(dir.path(), "a", expired_rev).is_err());
+    assert!(j.apply(Op::Claim { key: safe.clone() }).is_err());
+    assert!(checkpoint(&j, &waiting, Phase::Running).is_err());
+    assert!(tool(&j, &active, ToolEvidence::Started).is_err());
+    assert!(!j.admit_effect("running", "run", "c", "test", &serde_json::json!({})));
+    assert!(
+        j.admit(&request("new"), &"x".into(), Some("a"), true, None)
+            .is_err()
+    );
+    queue(&j, "elsewhere", "x", "b");
+    // The highest sequence stays the same when a late receipt settles the first write.
+    tool(&j, &writes[0], ToolEvidence::Completed).unwrap();
+    assert!(quarantine(dir.path(), "a", Some(stale)).is_err());
+    let next = quarantine(dir.path(), "a", None).unwrap();
+    assert_eq!(next["pending"].as_array().unwrap().len(), 1);
+    assert_eq!(next["pending"][0]["session"], "second");
+    assert_eq!(next["paused"].as_array().unwrap().len(), 2);
+    assert_eq!(j.recovery_status().unwrap()["quarantined_workspaces"], 1);
+    let rev = next["revision"].as_u64().unwrap();
+    assert!(dismiss(dir.path(), "a", rev).is_err());
+    assert_eq!(
+        quarantine(dir.path(), "a", Some(rev)).unwrap()["cleared"],
+        1
+    );
+    assert!(quarantine(dir.path(), "a", Some(rev)).is_err());
+    assert!(j.protects(&paused.session_id).unwrap());
+    assert!(j.protects(&writes[0].session_id).unwrap());
+    assert!(!j.protects(&writes[1].session_id).unwrap());
+    assert!(j.protects(&expired.session_id).unwrap());
+    assert_eq!(
+        manual_resume(dir.path(), "a", expired_rev).unwrap()["queued"],
+        1
+    );
+    assert_eq!(j.apply(Op::Claim { key: safe }).unwrap().key.attempt, 2);
+    assert!(checkpoint(&j, &waiting, Phase::Running).is_ok());
+    assert!(tool(&j, &writes[1], ToolEvidence::Completed).is_err());
+}
+
+#[test]
+fn each_unresolved_call_requires_its_own_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let j = Journal::open(dir.path()).unwrap();
+    let k = queue(&j, "s", "input", "a");
+    checkpoint(&j, &k, Phase::Running).unwrap();
+    let ack = |name: &str, evidence| {
+        j.apply(Op::Reconcile {
+            key: k.clone(),
+            run_id: "run".into(),
+            call_id: name.to_owned(),
+            evidence,
+        })
+    };
+    for call in ["a", "b"] {
+        ack(call, ToolEvidence::Started).unwrap();
+    }
+    ack("a", ToolEvidence::Unknown).unwrap();
+    ack("a", ToolEvidence::Completed).unwrap();
+    assert_eq!(j.recovery_status().unwrap()["unresolved_tools"], 1);
+    assert!(
+        j.admit(&request("next"), &"x".into(), Some("a"), true, None)
+            .is_err()
+    );
+    ack("b", ToolEvidence::NotExecuted).unwrap();
+    assert_eq!(j.recovery_status().unwrap()["paused"], 1);
+    queue(&j, "next", "x", "a");
+    assert!(checkpoint(&j, &k, Phase::Running).is_err());
+}
+
+#[test]
 fn interrupted_tool_quarantines_only_its_workspace_and_does_not_replay() {
     let dir = tempfile::tempdir().unwrap();
     let old = Journal::open(dir.path()).unwrap();
@@ -501,6 +682,8 @@ fn changed_transcript_and_inflight_model_never_get_a_second_permit() {
             assert!(queued.is_empty());
         }
         assert_eq!(recovered.recovery_status().unwrap()["needs_review"], 1);
+        assert_eq!(recovered.recovery_status().unwrap()["paused"], 1);
+        queue(&recovered, "unrelated", "fresh", "ws");
         assert_eq!(
             recovered
                 .db
@@ -888,6 +1071,25 @@ fn twice_transferred_approval_reopens_without_charging_or_granting_the_tool_twic
 }
 
 #[test]
+fn waiting_for_approval_is_not_a_write_but_grant_rechecks_other_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = Journal::open(dir.path()).unwrap();
+    let pending = approval_setup(&owner);
+    let other = queue(&owner, "peer", "write", "ws");
+    checkpoint(&owner, &other, Phase::Running).unwrap();
+    tool(&owner, &other, ToolEvidence::Started).unwrap();
+    tool(&owner, &other, ToolEvidence::Unknown).unwrap();
+    assert_eq!(approval_resolve(&owner, &pending), Err(Error::UnsafeResume));
+    assert!(!owner.admit_effect("s", "run", "call", "tool", &serde_json::json!({})));
+    let next = Journal::open(dir.path()).unwrap();
+    assert!(next.candidates().unwrap().is_empty());
+    let view = quarantine(dir.path(), "ws", None).unwrap();
+    assert_eq!(view["paused"][0]["session"], "s");
+    assert_eq!(view["pending"][0]["session"], "peer");
+    assert_eq!(next.recovery_status().unwrap()["unresolved_tools"], 1);
+}
+
+#[test]
 fn concurrent_approval_and_switch_have_one_winner() {
     for _ in 0..8 {
         let dir = tempfile::tempdir().unwrap();
@@ -927,6 +1129,8 @@ fn approval_rejects_changed_proof_or_history_and_uncommitted_crash() {
             let next = Journal::open(dir.path()).unwrap();
             assert!(next.candidates().unwrap().is_empty());
             assert_eq!(next.recovery_status().unwrap()["needs_review"], 1);
+            assert_eq!(next.recovery_status().unwrap()["paused"], 1);
+            queue(&next, "peer", "fresh", "ws");
             continue;
         }
         assert!(owner.commit_handoff(&["s".into()], &[2; 32], || true));

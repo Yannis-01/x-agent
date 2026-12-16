@@ -12,6 +12,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopLifecycleHook, LoopLifecycleStage,
 };
 use codeagent_plugin_session_management::ContextServiceSnapshot;
+use codeagent_plugin_session_management::codeagent::event_envelope::envelope_for;
 use codeagent_plugin_session_management::plugin::codeagent::context_dtb::ContextDtbPlugin;
 use context_management_contracts::context::context_dtb::DynamicTurnConfig;
 use context_management_contracts::context::service::ContextDtbService;
@@ -102,23 +103,27 @@ fn emit_session_created(context: &Context, session_id: &SessionId, agent_id: Opt
         params.insert("agentId".to_owned(), serde_json::json!(agent_id));
     }
     context
-        .emit::<SessionCreatedEvent>(SessionCreatedPayload {
-            session_id: session_id.clone(),
-            cwd: std::env::current_dir().unwrap_or_default(),
-            params,
-        })
+        .emit::<SessionCreatedEvent>(envelope_for::<SessionCreatedEvent, _>(
+            &session_id.clone(),
+            SessionCreatedPayload {
+                cwd: std::env::current_dir().unwrap_or_default(),
+                params,
+            },
+        ))
         .expect("session/created dispatch");
 }
 
 /// 派发一次会话状态恢复。
 fn emit_state_restored(context: &Context, session_id: &SessionId) {
     context
-        .emit::<SessionStateRestoredEvent>(SessionStateRestoredPayload {
-            session_id: session_id.clone(),
-            source: context_management_contracts::session::SessionRestoreSource::Resume,
-            cwd: std::env::current_dir().unwrap_or_default(),
-            created_at: None,
-        })
+        .emit::<SessionStateRestoredEvent>(envelope_for::<SessionStateRestoredEvent, _>(
+            &session_id.clone(),
+            SessionStateRestoredPayload {
+                source: context_management_contracts::session::SessionRestoreSource::Resume,
+                cwd: std::env::current_dir().unwrap_or_default(),
+                created_at: None,
+            },
+        ))
         .expect("session/state-restored dispatch");
 }
 

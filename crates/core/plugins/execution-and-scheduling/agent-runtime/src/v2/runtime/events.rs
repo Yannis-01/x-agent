@@ -2,6 +2,10 @@
 //! 运行结算投影成 `agent-runtime/` 前缀、带统一外层的事件，并通过 `ctx.emit` 发送。
 //!
 //! 调用方必须已释放实例状态锁；`emit` 会同步分发到其他插件。
+//!
+//! 事件只进事件总线，不落日志文件；运行以执行失败收场时，`emit` 在发布
+//! `agent.completed` 的同时补一条本模块日志（见 [`log_run_failure`]），把失败的会话、Run
+//! 与稳定错误分类留在 Agent Runtime 的滚动日志里，供不接事件总线的运维侧定位。
 
 use super::*;
 use crate::v2::envelope::envelope;
@@ -93,11 +97,14 @@ pub(crate) fn emit(ctx: &PluginRunContext, identity: &AgentIdentity, events: &[R
                     },
                 ))
             }
-            RuntimeEvent::AgentCompleted(payload) => ctx.emit::<ev::AgentCompletedEvent>(envelope(
-                ev::AgentCompletedEvent::NAME,
-                identity.session_id.to_string(),
-                payload.clone(),
-            )),
+            RuntimeEvent::AgentCompleted(payload) => {
+                log_run_failure(payload);
+                ctx.emit::<ev::AgentCompletedEvent>(envelope(
+                    ev::AgentCompletedEvent::NAME,
+                    identity.session_id.to_string(),
+                    payload.clone(),
+                ))
+            }
         };
     }
 }
@@ -129,6 +136,40 @@ fn emit_lifecycle(
         // Loop 结束没有独立事件：这次运行的结束由 agent.completed 报告，并带上结算后的状态。
         AgentEvent::LoopFinished => Ok(()),
     }
+}
+
+/// 运行以执行失败收场时记一条失败诊断，随 `agent.completed` 一起发布。
+///
+/// 字段只取标识与稳定枚举名：`error_phase`/`error_reason` 是 `ErrorPhase`/`LoopErrorReason`
+/// 的 Debug 名，`instance_error_code` 是 `AgentError::code` 的稳定错误码；`LoopError::message`
+/// 的上游原文按日志规范不进属性。失败却没有记录任何 Loop 错误时错误字段为空，这本身就是
+/// 「失败但无原因记录」的诊断信号，照常记录。
+fn log_run_failure(payload: &ev::AgentCompleted) {
+    if !is_run_failure(payload) {
+        return;
+    }
+    let last = payload.errors.last();
+    let error_phase = last.map(|error| format!("{:?}", error.phase));
+    let error_reason = last.map(|error| format!("{:?}", error.reason));
+    tracing::warn!(
+        target: crate::LOG_TARGET,
+        session_id = %payload.identity.session_id,
+        run_id = %payload.run_id,
+        turn_id = last
+            .and_then(|error| error.turn_id.as_ref())
+            .map(core_contracts::TurnId::as_str),
+        error_phase = error_phase.as_deref(),
+        error_reason = error_reason.as_deref(),
+        instance_error_code = payload.instance_error.as_ref().map(|error| error.code()),
+        "the agent run ended in failure"
+    );
+}
+
+/// 这次结算是否按执行失败记录：真正的失败才记，用户中止与中断（外部停止、宿主收尾）不算。
+///
+/// 与 `session.error` 事件的口径一致：中止按取消报告，不进入失败诊断。
+fn is_run_failure(payload: &ev::AgentCompleted) -> bool {
+    !payload.abort_requested && payload.outcome == LoopOutcome::Failed
 }
 
 /// 一次迁移 → 事件：Agent 级事件 + 对外状态变化。

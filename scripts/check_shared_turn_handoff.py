@@ -9,11 +9,10 @@ import contextlib
 import json
 import sqlite3
 import subprocess
-import tempfile
 import time
 from pathlib import Path
 
-from check_shared_execution import Model, SHELL_TOOL, Session, eventually, fixture, require
+from check_shared_execution import temporary_project, Model, SHELL_TOOL, Session, eventually, fixture, require
 
 
 def request_tool(session, model):
@@ -358,6 +357,21 @@ def crash_before_dispatch(session, child, model):
         db.execute("DROP TRIGGER fixture_hold_point")
 
 
+def change_checkpoint_metadata(session):
+    root = (session.host.root / "host").resolve()
+    files = list(root.rglob(f"{session.sid}.v2.jsonl"))
+    require(len(files) == 1 and not files[0].is_symlink() and files[0].resolve().is_relative_to(root),
+            "missing private transcript")
+    lines = files[0].read_text(encoding="utf-8").splitlines()
+    users = [i for i, line in enumerate(lines) if json.loads(line).get("type") == "user"]
+    require(len(users) == 1, "expected one fixture submission")
+    index = users[0]
+    row = json.loads(lines[index])
+    row["extensionCheckpoint"] = {"version": 2}
+    lines[index] = json.dumps(row, ensure_ascii=False)
+    files[0].write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def lose_tool_ack(session, child, model, mode):
     missing_result = mode == "unknown"
     database = session.host.root / "host" / "execution-recovery.db"
@@ -413,11 +427,33 @@ def check_tool_ack(session, model, mode):
     with contextlib.closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
         rows = db.execute("SELECT state FROM evidence WHERE session=?", (session.sid,)).fetchall()
         require(rows == [(expected[mode],)], "wrong receipt disposition " + repr(rows))
+    host = session.host
+    peer = Session(host, session.project, "peer after tool interruption")
+    if mode == "lost-ack":
+        require(recovery["paused"] == 1 and recovery["quarantined_workspaces"] == 0,
+                "a confirmed receipt should only leave a paused input")
+        model.finish.set()
+        peer.submit("input-confirmed")
+        eventually(lambda: "reply-input-confirmed" in peer.history(), "confirmed receipt blocked peer")
+    else:
+        require(recovery["paused"] == 0 and recovery["quarantined_workspaces"] == 1,
+                "unresolved write not isolated")
+        for target in (session, peer):
+            problem = host.request(target.prompt, target.body("input-blocked"), expect=(409,))
+            require(problem["code"] == "workspace_quarantined" and "quarantine status" in problem["detail"],
+                    "quarantine not actionable")
+        require(model.seen == ["input-tool"], "blocked input reached model")
+        other = session.project.parent / "unrelated"
+        other.mkdir()
+        control = Session(host, other, "different workspace")
+        model.finish.set()
+        control.submit("input-independent")
+        eventually(lambda: "reply-input-independent" in control.history(), "isolation affected other workspace")
     print(f"PASS SP-18 {mode}, receipt state {expected[mode]}, one tool start, no redispatch")
 
 
 def exercise(exe, root, model, upgraded, mode):
-    before_dispatch = mode == "before-dispatch"
+    before_dispatch = mode in ("before-dispatch", "changed-transcript")
     project = root / "project"
     project.mkdir()
     model.tool_delay = 5
@@ -442,6 +478,8 @@ def exercise(exe, root, model, upgraded, mode):
             elif before_dispatch:
                 prompt = "input-checkpoint"
                 crash_before_dispatch(session, child, model)
+                if mode == "changed-transcript":
+                    change_checkpoint_metadata(session)
             elif mode in ("lost-ack", "unknown", "conflict"):
                 lose_tool_ack(session, child, model, mode)
             else:
@@ -473,6 +511,17 @@ def exercise(exe, root, model, upgraded, mode):
             if mode in ("lost-ack", "unknown", "conflict"):
                 check_tool_ack(session, model, mode)
                 return
+            if mode == "changed-transcript":
+                eventually(lambda: host.request("/api/v1/host/status")["execution_recovery"]["paused"] == 1,
+                           "a changed transcript cannot be resumed")
+                require(session.history().count(prompt) == 1 and not model.seen, "stale input replayed")
+                peer = Session(host, project, "peer")
+                model.finish.set()
+                peer.submit("input-peer")
+                eventually(lambda: "reply-input-peer" in peer.history(), "paused input blocked its peer")
+                require(model.seen == ["input-peer"], "stale checkpoint reached model")
+                print("PASS changed business metadata, no replay, peer completed")
+                return
             marker, release = model.take()
             require(marker == prompt, "continuation lost its user message")
             release.set()
@@ -502,13 +551,13 @@ def main():
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--upgraded", type=Path)
     modes = parser.add_mutually_exclusive_group()
-    for case in ("before-dispatch", "lost-ack", "unknown", "conflict", "mixed", "mixed-commit",
+    for case in ("before-dispatch", "changed-transcript", "lost-ack", "unknown", "conflict", "mixed", "mixed-commit",
                  *REISSUE_CHOICES, "revocation"):
         modes.add_argument("--" + case, dest="mode", action="store_const", const=case)
     parser.add_argument("--scratch", type=Path, required=True)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(dir=args.scratch.resolve()) as scratch, Model() as model:
-        exercise(args.exe.resolve(), Path(scratch), model, (args.upgraded or args.exe).resolve(),
+    with temporary_project(args.scratch) as root, Model() as model:
+        exercise(args.exe.resolve(), root, model, (args.upgraded or args.exe).resolve(),
                  args.mode)
 
 

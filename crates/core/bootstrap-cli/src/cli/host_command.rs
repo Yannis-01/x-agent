@@ -126,13 +126,13 @@ fn quarantine(args: &[OsString], recovery: bool) -> io::Result<u8> {
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "codeagent workspace (quarantine <status|clear> | recovery <status|resume>) --workspace <workspace> [--data-dir <absolute-path>] [--expected-revision <number>]",
+            "codeagent workspace (quarantine <status|clear> | recovery <status|resume|dismiss>) --workspace <workspace> [--data-dir <absolute-path>] [--expected-revision <number>]",
         )
     };
     let clear = match args.first().and_then(|v| v.to_str()) {
         Some("status") => false,
         Some("clear") if !recovery => true,
-        Some("resume") if recovery => true,
+        Some("resume" | "dismiss") if recovery => true,
         _ => return Err(invalid()),
     };
     let mut flags = args[1..].iter();
@@ -166,6 +166,9 @@ fn quarantine(args: &[OsString], recovery: bool) -> io::Result<u8> {
             .map_err(|_| invalid())?;
     let workspace = canonical.as_str();
     let view = match (recovery, revision) {
+        (true, Some(rev)) if args[0] == "dismiss" => {
+            core_bootstrap_runtime::host::dismiss(&directory, workspace, rev)?
+        }
         (true, Some(rev)) => {
             core_bootstrap_runtime::host::manual_resume(&directory, workspace, rev)?
         }

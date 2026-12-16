@@ -10,22 +10,37 @@ use serde_json::{Value, json};
 pub(crate) struct SummaryView {
     pub(crate) id: u64,
     pub(crate) kind: &'static str,
-    pub(crate) method: &'static str,
+    pub(crate) method: String,
     pub(crate) url: String,
     pub(crate) provider: Option<String>,
     pub(crate) model: Option<String>,
     pub(crate) mode: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) session_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) run_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) turn_id: String,
     pub(crate) message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) attempt: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) purpose: Option<String>,
     pub(crate) state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) status_code: Option<u16>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub(crate) retried: bool,
     pub(crate) error: Option<String>,
-    pub(crate) started_at: u128,
+    pub(crate) started_at: Option<u128>,
     pub(crate) duration_ms: Option<u128>,
     pub(crate) revision: u64,
     pub(crate) request_bytes: usize,
     pub(crate) response_bytes: usize,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 pub(crate) fn summary_view(record: &Record) -> SummaryView {
@@ -34,7 +49,7 @@ pub(crate) fn summary_view(record: &Record) -> SummaryView {
     SummaryView {
         id: record.id,
         kind: "model",
-        method: "POST",
+        method: "POST".to_owned(),
         url: format!("model://{provider}/{model}"),
         provider: record.provider_id.clone(),
         model: record.model_id.clone(),
@@ -43,9 +58,13 @@ pub(crate) fn summary_view(record: &Record) -> SummaryView {
         run_id: record.run_id.clone(),
         turn_id: record.turn_id.clone(),
         message_id: record.message_id.clone(),
+        attempt: None,
+        purpose: None,
         state: record.state().to_owned(),
+        status_code: None,
+        retried: false,
         error: record.error.clone(),
-        started_at: record.started_at_ms,
+        started_at: Some(record.started_at_ms),
         duration_ms: record.duration_ms,
         revision: record.revision,
         request_bytes: record.request_body.len(),
@@ -238,11 +257,15 @@ fn event_values(record: &Record) -> Vec<Value> {
 }
 
 pub(crate) fn matches_query(record: &Record, query: &str) -> bool {
+    matches_tokens(&search_text(record), query)
+}
+
+/// Every whitespace-separated token of `query` appears in `haystack`.
+pub(super) fn matches_tokens(haystack: &str, query: &str) -> bool {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
         return true;
     }
-    let haystack = search_text(record);
     query
         .split_whitespace()
         .all(|token| haystack.contains(token))

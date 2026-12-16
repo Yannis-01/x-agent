@@ -53,9 +53,10 @@ pub trait SessionWorktreeHost: Send + Sync {
     fn metas(&self) -> Option<Arc<SessionMetaService>>;
     fn settings(&self) -> Option<Arc<SettingsProvider>>;
     fn is_directory_trusted<'a>(&'a self, directory: &'a Path) -> BoxFuture<'a, bool>;
-    fn emit_cwd_changed(&self, payload: SessionCwdChangePayload);
-    fn emit_worktree_entered(&self, payload: SessionWorktreeEnterPayload);
-    fn emit_worktree_exited(&self, payload: SessionWorktreeExitPayload);
+    /// 三个事件都以 `EventEnvelope` 包裹：会话归属单独传入，业务属性不带 `session_id`。
+    fn emit_cwd_changed(&self, session_id: &SessionId, payload: SessionCwdChangePayload);
+    fn emit_worktree_entered(&self, session_id: &SessionId, payload: SessionWorktreeEnterPayload);
+    fn emit_worktree_exited(&self, session_id: &SessionId, payload: SessionWorktreeExitPayload);
     fn dispatch_create_hook<'a>(
         &'a self,
         req: ExecuteCodeAgentHookRequest,
@@ -229,12 +230,14 @@ impl SessionWorktreeManager {
             return;
         }
         let trusted = self.host.is_directory_trusted(&directory).await;
-        self.host.emit_cwd_changed(SessionCwdChangePayload {
-            session_id: session_id.clone(),
-            previous_directory,
-            directory,
-            trusted,
-        });
+        self.host.emit_cwd_changed(
+            session_id,
+            SessionCwdChangePayload {
+                previous_directory,
+                directory,
+                trusted,
+            },
+        );
     }
 
     fn persistent_meta(&self, session_id: &SessionId) -> Option<Arc<SessionMetaService>> {
@@ -342,11 +345,13 @@ impl SessionWorktreeManager {
             self.set_active(persisted.clone());
             self.emit_cwd_switch_if_changed(session_id, previous, persisted.worktree_path.clone())
                 .await;
-            self.host
-                .emit_worktree_entered(SessionWorktreeEnterPayload {
+            self.host.emit_worktree_entered(
+                session_id,
+                SessionWorktreeEnterPayload {
                     worktree: persisted,
                     restored: true,
-                });
+                },
+            );
         } else {
             self.clear_active(session_id);
             self.delete_meta(session_id).await;
@@ -535,11 +540,13 @@ impl SessionWorktreeManager {
         self.set_active(persisted.clone());
         self.emit_cwd_switch_if_changed(session_id, previous, persisted.worktree_path.clone())
             .await;
-        self.host
-            .emit_worktree_entered(SessionWorktreeEnterPayload {
+        self.host.emit_worktree_entered(
+            session_id,
+            SessionWorktreeEnterPayload {
                 worktree: persisted.clone(),
                 restored: false,
-            });
+            },
+        );
 
         tracing::info!(target: LOG_TARGET, "session entered worktree");
         Ok(WorktreeSession {
@@ -575,13 +582,15 @@ impl SessionWorktreeManager {
                     persisted.original_cwd.clone(),
                 )
                 .await;
-                self.host.emit_worktree_exited(SessionWorktreeExitPayload {
-                    session_id: session_id.clone(),
-                    action: WorktreeExitAction::Keep,
-                    original_cwd: persisted.original_cwd.clone(),
-                    worktree_path: persisted.worktree_path.clone(),
-                    worktree_branch: Some(persisted.worktree_branch.clone()),
-                });
+                self.host.emit_worktree_exited(
+                    session_id,
+                    SessionWorktreeExitPayload {
+                        action: WorktreeExitAction::Keep,
+                        original_cwd: persisted.original_cwd.clone(),
+                        worktree_path: persisted.worktree_path.clone(),
+                        worktree_branch: Some(persisted.worktree_branch.clone()),
+                    },
+                );
                 Ok(WorktreeExitResponse {
                     action: WorktreeExitAction::Keep,
                     original_cwd: persisted.original_cwd,
@@ -740,13 +749,15 @@ impl SessionWorktreeManager {
                     persisted.original_cwd.clone(),
                 )
                 .await;
-                self.host.emit_worktree_exited(SessionWorktreeExitPayload {
-                    session_id: session_id.clone(),
-                    action: WorktreeExitAction::Remove,
-                    original_cwd: persisted.original_cwd.clone(),
-                    worktree_path: persisted.worktree_path.clone(),
-                    worktree_branch: Some(persisted.worktree_branch.clone()),
-                });
+                self.host.emit_worktree_exited(
+                    session_id,
+                    SessionWorktreeExitPayload {
+                        action: WorktreeExitAction::Remove,
+                        original_cwd: persisted.original_cwd.clone(),
+                        worktree_path: persisted.worktree_path.clone(),
+                        worktree_branch: Some(persisted.worktree_branch.clone()),
+                    },
+                );
                 tracing::info!(target: LOG_TARGET, "session exited and removed worktree");
                 Ok(WorktreeExitResponse {
                     action: WorktreeExitAction::Remove,

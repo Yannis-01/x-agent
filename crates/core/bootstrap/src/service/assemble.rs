@@ -57,7 +57,11 @@ impl RunningCore {
 /// ```
 pub async fn assemble(request: AssemblyRequest) -> Result<RunningCore, AssembleError> {
     let mode = if request.uses_settings_models() {
-        ServingMode::Cli { custom_models: None, loopback: None }
+        ServingMode::Cli {
+            custom_models: None,
+            loopback: None,
+            acp_host: false,
+        }
     } else {
         ServingMode::Product
     };

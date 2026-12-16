@@ -3,9 +3,13 @@ name = "core-bootstrap-cli"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+acp = []
+
 [dependencies]
 core-bootstrap-runtime = { path = "../bootstrap-runtime" }
 
+codeagent-plugin-acp-integration = { path = "../plugins/interfaces-and-services/acp-integration" }
 codeagent-plugin-cli-agent-commands = { path = "../plugins/interfaces-and-services/cli-agent-commands" }
 codeagent-plugin-cli-command-commands = { path = "../plugins/interfaces-and-services/cli-command-commands" }
 codeagent-plugin-cli-flag-commands = { path = "../plugins/interfaces-and-services/cli-flag-commands" }
@@ -84,6 +88,7 @@ zeroize = "1"
 
 [dev-dependencies]
 rusqlite = "0.32"
+codeagent-plugin-slash-command = { path = "../plugins/tools-and-extensions/slash-command" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

@@ -25,7 +25,7 @@ async fn admitted_turn_is_drained_before_read_only_recovery() {
     let mut runtime = BuiltinRuntime::new();
     let mut state = ServerState::default();
     state.bind_lifecycle_context(runtime.context());
-    mount_context(&mut runtime, &mut state, home.path())
+    mount_context(&mut runtime, &mut state, home.path(), home.path())
         .await
         .unwrap();
     runtime

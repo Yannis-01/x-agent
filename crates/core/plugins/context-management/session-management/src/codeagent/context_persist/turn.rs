@@ -20,6 +20,7 @@ use context_management_contracts::ToolCallId;
 use context_management_contracts::context::context_persist::PersistToolResultError;
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::session::service::{SessionMediaService, SessionService};
+use context_management_contracts::session::session_media::MediaPath;
 use context_management_contracts::session::{
     Message, MessageBlock, MessageExt, MessageId, MessageRange,
 };
@@ -223,17 +224,26 @@ impl ContextPersist {
     }
 }
 
-/// 写入一条工具结果并返回它的展示路径：能解析出绝对路径时用绝对路径，否则用媒体 URI。
+/// 写入一条工具结果并返回它写在引用里的路径。
 pub(super) async fn store_result(
     media: &SessionMediaService,
     session_id: &SessionId,
     bytes: &[u8],
 ) -> Result<String, PersistToolResultError> {
     let path = media::store_tool_result(media, session_id, bytes).await?;
-    Ok(media::absolute_path(media, session_id, path.0.as_str())
+    Ok(display_location(media, session_id, &path).await)
+}
+
+/// 媒体条目写在引用里的路径：能解析出绝对路径时用 [`media::display_path`]，否则用媒体 URI。
+pub(super) async fn display_location(
+    media: &SessionMediaService,
+    session_id: &SessionId,
+    path: &MediaPath,
+) -> String {
+    media::absolute_path(media, session_id, path.0.as_str())
         .await
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| path.0.as_str().to_owned()))
+        .map(|path| media::display_path(&path))
+        .unwrap_or_else(|_| path.0.as_str().to_owned())
 }
 
 /// 用替换后的消息覆盖原消息；写回失败时记诊断并返回落盘失败回执。

@@ -8,19 +8,19 @@ use core_contracts::{ModelRef, SessionId};
 
 use crate::context::TokenDetails;
 
-/// `analyze_context` 的明细收集 waterfall `post/context/analyze`。
+/// `analyze_context` 的明细收集 waterfall `session-management/post/context/analyze`。
 ///
 /// `Args` 与 `Output` 都是同一种载荷：订阅方拿到 `session_id` / `model` 作为取数上下文，
 /// 在 `details` 上补齐自己负责的条目，改完交给下一层。
 pub struct ContextAnalyzeEvent;
 
 impl Event for ContextAnalyzeEvent {
-    const NAME: &'static str = "post/context/analyze";
+    const NAME: &'static str = "session-management/post/context/analyze";
     type Args = ContextAnalyzePayload;
     type Output = ContextAnalyzePayload;
 }
 
-/// `post/context/analyze` 的载荷：分析目标与会话的四类 token 明细。
+/// `session-management/post/context/analyze` 的载荷：分析目标与会话的四类 token 明细。
 ///
 /// `details` 复用 [`TokenDetails`]：记忆文件逐文件、MCP 工具逐工具、自定义 agent 逐 agent、
 /// skill 逐条，与 `/context` 响应里的四类明细一一对应。

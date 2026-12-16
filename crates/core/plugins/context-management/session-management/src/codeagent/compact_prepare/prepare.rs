@@ -15,7 +15,6 @@ use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{Message, MessageExt, MessageId};
-use context_management_contracts::session_management::compact::compact::CompactCompletedArgs;
 use context_management_contracts::session_management::compact::{
     CompactError, CompactRequest, CompactTrigger, CompactionResult, PreCompactPayload,
 };
@@ -79,14 +78,9 @@ impl CompactPrepare {
         if payload.turn_id.as_ref().is_none_or(|turn| turn.is_empty()) {
             return;
         }
-        if let Err(reason) = self.on_turn_start(&payload.session_id).await {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = %payload.session_id,
-                reason,
-                "compact_prepare_turn_start_skipped"
-            );
-        }
+        // 每轮开始都会走到这里；未达到预备档位等原因由 `on_turn_start` 的返回值说明，属于
+        // 正常流程，不记日志。
+        let _ = self.on_turn_start(&payload.session_id).await;
     }
 
     /// 轮次开始处理器：开关、消息、计量与档位满足时启动后台生成。
@@ -242,11 +236,15 @@ impl CompactPrepare {
     // 结果的）不会运行；主流程因此无法在下游要求中止时撤销已选中的预备摘要。依赖契约仓补充
     // 区分字段后改为「只登记命中、由主流程在链尾决定是否采用」。
     pub async fn on_pre_compact(&self, payload: &PreCompactPayload) -> Option<CompactionResult> {
+        let config = PrepareConfig::from_env();
+        // 总开关在每次交付判定时重读：关闭（包括强制关闭）后不再交付已经就绪的预备摘要。
+        if !config.enabled {
+            return None;
+        }
         // 触发来源不是自动，或带有自定义指令：不拦截，原样向下传递。
         if payload.trigger != CompactTrigger::Auto || payload.custom_instructions.is_some() {
             return None;
         }
-        let config = PrepareConfig::from_env();
         let deadline = Instant::now() + config.timeout;
         loop {
             // 收益性校验要先知道作用域是否就绪：未就绪时不必计量，直接等待在途生成。
@@ -403,13 +401,14 @@ impl CompactPrepare {
             .map_err(|_| "token_estimate_failed")
     }
 
-    /// `compact/completed` 订阅处理器：删除该会话的预备作用域并取消在途生成。
-    pub fn on_compaction_completed(&self, args: &CompactCompletedArgs) {
+    /// `session-management/compact/completed` 订阅处理器：删除该会话的预备作用域并取消在途生成。
+    /// 会话标识来自事件外层。
+    pub fn on_compaction_completed(&self, session_id: &SessionId) {
         // TODO(compact-prepare): 设计要求的「压缩完成后抑制同一轮的过期预备请求」
         // （`suppress_next_post_compact_prepare`）未实现。本仓的轮次开始阶段先于压缩发生，
         // 同一轮内压缩完成后不会再收到轮次开始事件，因此没有需要抑制的请求；若日后轮次开始
         // 事件可以在压缩之后到达，需要在这里补充抑制集合。
-        if let Some(scope) = self.store().remove(&args.session_id) {
+        if let Some(scope) = self.store().remove(session_id) {
             scope.cancellation.cancel();
         }
     }

@@ -4,15 +4,16 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-default = ["default-tool-lsp"]
+default = ["default-tool-lsp", "acp"]
 default-tool-lsp = ["core-bootstrap-runtime/default-tool-lsp"]
+acp = ["core-bootstrap-cli/acp"]
 container-tests = ["core-bootstrap-runtime/container-tests"]
 
 [dependencies]
 core-bootstrap-runtime = { path = "../bootstrap-runtime" }
 core-bootstrap-cli = { path = "../bootstrap-cli" }
 core-runtime-services = { path = "../contracts/core-runtime-services" }
-tokio = { version = "1", features = ["fs", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-std", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 thiserror = "2"
 
@@ -179,6 +180,7 @@ flate2 = "1"
 chrono = { version = "0.4" }
 "ed25519-dalek" = { version = "2.2" }
 "codeagent-sdk" = { path = "../../../clients/agent-client-sdk/rust" }
+"codeagent-acp-sdk" = { path = "../../../apps/server/acp-sdk" }
 "opentelemetry-proto" = { version = "0.31", default-features = false, features = ["gen-tonic", "trace", "metrics", "logs"] }
 tower = { version = "0.5" }
 http = { version = "1" }

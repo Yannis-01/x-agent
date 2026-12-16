@@ -171,12 +171,13 @@ fn text_head(id: &str, timestamp: String) -> MessageHead {
 /// `RecordingEventSink` 录下的事件，按发布顺序保存。/// `RecordingEventSink` 录下的事件，按发布顺序保存。
 #[derive(Debug)]
 pub enum RecordedEvent {
-    Created(SessionCreatedPayload),
-    StateRestored(SessionStateRestoredPayload),
-    Closed(SessionClosedPayload),
-    Deleted(SessionDeletedPayload),
-    MessageCreated(MessageCreatedPayload),
-    MessageRemoved(MessageRemovedPayload),
+    /// 外层会话标识在前，业务属性在后；业务属性自身不带会话。
+    Created(SessionId, SessionCreatedPayload),
+    StateRestored(SessionId, SessionStateRestoredPayload),
+    Closed(SessionId, SessionClosedPayload),
+    Deleted(SessionId, SessionDeletedPayload),
+    MessageCreated(SessionId, MessageCreatedPayload),
+    MessageRemoved(SessionId, MessageRemovedPayload),
 }
 
 /// 记录型事件订阅方：`fail` 为真时记一条 warn 并丢弃事件，模拟订阅方失败不外溢到发布方。
@@ -187,30 +188,43 @@ pub struct RecordingEventSink {
 }
 
 impl SessionEventSink for RecordingEventSink {
-    fn created<'a>(&'a self, payload: SessionCreatedPayload) -> BoxFuture<'a, ()> {
-        self.record(RecordedEvent::Created(payload));
+    fn created<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        payload: SessionCreatedPayload,
+    ) -> BoxFuture<'a, ()> {
+        self.record(RecordedEvent::Created(session_id.clone(), payload));
         Box::pin(async {})
     }
 
-    fn state_restored(&self, payload: SessionStateRestoredPayload) {
-        self.record(RecordedEvent::StateRestored(payload));
-    }
-
-    fn closed(&self, payload: SessionClosedPayload) {
-        self.record(RecordedEvent::Closed(payload));
-    }
-
-    fn deleted<'a>(&'a self, payload: SessionDeletedPayload) -> BoxFuture<'a, ()> {
-        self.record(RecordedEvent::Deleted(payload));
+    fn state_restored<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        payload: SessionStateRestoredPayload,
+    ) -> BoxFuture<'a, ()> {
+        self.record(RecordedEvent::StateRestored(session_id.clone(), payload));
         Box::pin(async {})
     }
 
-    fn message_created(&self, payload: MessageCreatedPayload) {
-        self.record(RecordedEvent::MessageCreated(payload));
+    fn closed(&self, session_id: &SessionId, payload: SessionClosedPayload) {
+        self.record(RecordedEvent::Closed(session_id.clone(), payload));
     }
 
-    fn message_removed(&self, payload: MessageRemovedPayload) {
-        self.record(RecordedEvent::MessageRemoved(payload));
+    fn deleted<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        payload: SessionDeletedPayload,
+    ) -> BoxFuture<'a, ()> {
+        self.record(RecordedEvent::Deleted(session_id.clone(), payload));
+        Box::pin(async {})
+    }
+
+    fn message_created(&self, session_id: &SessionId, payload: MessageCreatedPayload) {
+        self.record(RecordedEvent::MessageCreated(session_id.clone(), payload));
+    }
+
+    fn message_removed(&self, session_id: &SessionId, payload: MessageRemovedPayload) {
+        self.record(RecordedEvent::MessageRemoved(session_id.clone(), payload));
     }
 }
 

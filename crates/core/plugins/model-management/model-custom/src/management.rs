@@ -79,10 +79,14 @@ fn selectors(target: &mut Document, source: &Document) {
 }
 
 impl StartupLayers {
+    fn apply_selectors(&self, document: &mut Document) {
+        selectors(document, &self.additional);
+        selectors(document, &self.flag);
+    }
+
     // Never pass the result to commit. The physical draft must contain only user settings.
     fn deployment(&self, mut user: Document) -> io::Result<Document> {
-        selectors(&mut user, &self.additional);
-        selectors(&mut user, &self.flag);
+        self.apply_selectors(&mut user);
         provider_store::remove_providers(&mut user, &self.ids);
         provider_store::overlay_providers(&mut user, &self.flag)
             .map_err(|_| io::Error::other("invalid startup provider settings"))?;
@@ -141,6 +145,17 @@ impl ProviderManagement {
                 publication_pending: false,
             }),
         })
+    }
+
+    /// Reapply startup precedence without changing the provider registry.
+    pub(crate) fn refresh_selection(&self, mut effective: Document) -> io::Result<()> {
+        self.layers.apply_selectors(&mut effective);
+        let mut published = self
+            .published
+            .lock()
+            .map_err(|_| io::Error::other("model settings unavailable"))?;
+        selectors(&mut published.document, &effective);
+        Ok(())
     }
 
     /// Resolve the configured ID against the live, authorized directory on each

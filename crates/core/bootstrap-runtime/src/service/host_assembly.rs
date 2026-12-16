@@ -22,6 +22,7 @@ const HOST_ENTRY_PREFIX: &str = "bootstrap.host.";
 /// 宿主条目与启动锚点合并为一份装配计划，按依赖排序后执行。
 /// [`Self::with_pre_assembly`] 与 [`Self::with_post_assembly`] 是常用位置的语法糖。
 pub struct HostAssembly {
+    session_root: Option<PathBuf>,
     settings: StartupSettings,
     flag_settings_path: Option<PathBuf>,
     package_trust: Option<TrustedKeyRing>,
@@ -42,6 +43,7 @@ pub struct HostAssembly {
 impl Default for HostAssembly {
     fn default() -> Self {
         Self {
+            session_root: None,
             settings: StartupSettings::default(),
             flag_settings_path: None,
             package_trust: None,
@@ -61,6 +63,11 @@ impl Default for HostAssembly {
 }
 
 impl HostAssembly {
+    pub fn with_acp_session_root(mut self, root: Option<PathBuf>) -> Self {
+        self.session_root = root;
+        self
+    }
+
     /// 可信启动器的插件包信任根，生命周期跟随本次 Cordis 挂载。
     pub fn with_package_trust(mut self, trust: TrustedKeyRing) -> Self {
         self.package_trust = Some(trust);
@@ -197,6 +204,7 @@ impl HostAssembly {
 
     pub(super) fn into_parts(self) -> HostAssemblyParts {
         HostAssemblyParts {
+            session_root: self.session_root,
             settings: self.settings,
             flag_settings_path: self.flag_settings_path,
             package_trust: self.package_trust,
@@ -257,6 +265,7 @@ impl cordis_rs::Service for PendingReplacements {
 
 /// 启动流程消费的装配内容；字段只在 bootstrap 内部可见。
 pub(super) struct HostAssemblyParts {
+    pub(super) session_root: Option<PathBuf>,
     pub(super) settings: StartupSettings,
     pub(super) flag_settings_path: Option<PathBuf>,
     pub(super) package_trust: Option<TrustedKeyRing>,

@@ -11,7 +11,7 @@ pub use crate::persistence::SNAPSHOT_SCHEMA_VERSION;
 pub use crate::runtime::{release_startup_memory, run, run_launcher};
 pub use crate::service::builtin_runtime::BuiltinRuntime;
 pub use core_bootstrap_recovery::{
-    committed_or_withdraw, handoff_owner, manual_resume, quarantine,
+    committed_or_withdraw, dismiss, handoff_owner, manual_resume, quarantine,
 };
 pub use crate::service::host_activity::drain_timeout;
 pub use crate::service::platform_login::{

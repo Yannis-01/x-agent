@@ -309,7 +309,7 @@ async fn settle_silent(run: SilentRun, generation: CancellationToken, rounds: Ca
                 Ok(report) => Settled::from_report(report),
                 Err(error) => {
                     tracing::warn!(
-                        target: crate::LOG_TARGET,
+                        target: crate::SUBAGENT_LOG_TARGET,
                         agent_id = %run.agent_id,
                         code = error.code(),
                         "the silent fork could not be awaited; the record is settled as failed"
@@ -331,7 +331,7 @@ async fn settle_silent(run: SilentRun, generation: CancellationToken, rounds: Ca
             {
                 // 报告属于上一次运行：续命已经把记录重新打开，本次不写任何东西，副本归新运行使用。
                 Ok(crate::subagent::BackgroundSettlement::Stale) => tracing::warn!(
-                    target: crate::LOG_TARGET,
+                    target: crate::SUBAGENT_LOG_TARGET,
                     agent_id = %run.agent_id,
                     "a stale silent fork report arrived for a run that was resumed; the record keeps the current run"
                 ),
@@ -340,14 +340,14 @@ async fn settle_silent(run: SilentRun, generation: CancellationToken, rounds: Ca
                 // 记录缺失也说明这次运行不再由本表承载：副本没有继续存在的理由。
                 Err(AgentCoordinationError::AgentNotFound { .. }) => {
                     tracing::warn!(
-                        target: crate::LOG_TARGET,
+                        target: crate::SUBAGENT_LOG_TARGET,
                         agent_id = %run.agent_id,
                         "the silent fork record is missing from the ledger; the run is settled"
                     );
                     isolation::release(&run.workspace, run.lease.clone()).await;
                 }
                 Err(error) => tracing::warn!(
-                    target: crate::LOG_TARGET,
+                    target: crate::SUBAGENT_LOG_TARGET,
                     agent_id = %run.agent_id,
                     code = error.code(),
                     "the silent fork record could not be settled in memory"
@@ -415,31 +415,31 @@ async fn settle_wait_error(run: &TrackedRun, error: AgentError) {
     let path = settle(run, Settled::not_awaited()).await;
     match path {
         SettlePath::Reported | SettlePath::MissingRecord => tracing::warn!(
-            target: crate::LOG_TARGET,
+            target: crate::SUBAGENT_LOG_TARGET,
             agent_id = %run.agent_id,
             code,
             "the background run could not be awaited; the task is settled as failed"
         ),
         SettlePath::Terminated => tracing::warn!(
-            target: crate::LOG_TARGET,
+            target: crate::SUBAGENT_LOG_TARGET,
             agent_id = %run.agent_id,
             code,
             "the background run could not be awaited; the claimed termination stands and the task is left to the stop path"
         ),
         SettlePath::AlreadyTerminal => tracing::warn!(
-            target: crate::LOG_TARGET,
+            target: crate::SUBAGENT_LOG_TARGET,
             agent_id = %run.agent_id,
             code,
             "the background run could not be awaited; the dispatch record was already settled"
         ),
         SettlePath::Stale => tracing::warn!(
-            target: crate::LOG_TARGET,
+            target: crate::SUBAGENT_LOG_TARGET,
             agent_id = %run.agent_id,
             code,
             "the background run could not be awaited; the report belongs to a previous run that was resumed"
         ),
         SettlePath::Unreadable => tracing::warn!(
-            target: crate::LOG_TARGET,
+            target: crate::SUBAGENT_LOG_TARGET,
             agent_id = %run.agent_id,
             code,
             "the background run could not be awaited and its dispatch record could not be read; the task is left unsettled"
@@ -448,7 +448,10 @@ async fn settle_wait_error(run: &TrackedRun, error: AgentError) {
 }
 
 /// [`settle`] 实际走了哪条分支：等待错误的诊断文案要说明“任务到底有没有被结算”。
-enum SettlePath {
+///
+/// 续命路径（[`crate::subagent::recovery`]）复用同一个结算入口时也会拿到这个结论，但它只用来
+/// 决定诊断；终态事实以台账读回为准。
+pub(crate) enum SettlePath {
     /// 记录按运行报告写入，任务端口已 `finish`。
     Reported,
     /// 记录按终止认领写入 `Terminated`，任务端口没有结算。
@@ -468,6 +471,10 @@ enum SettlePath {
 /// 结算的公共部分：先在一个写锁内决定记录终态（报告归属 → 终止认领 → 运行报告），再按结论结算
 /// 任务端口。
 ///
+/// 这是唤醒轮次与首轮派发共用的**唯一结算入口**：在途监控任务（[`settle_run`]）与续命路径
+/// （[`crate::subagent::recovery`] 等待终态后的内联结算）都调用本函数，两个入口因此不会在台账上
+/// 落地出两个不同的终态。
+///
 /// 记录侧必须**先**写：报告归属与终止认领的裁决都要原子，因此判断与写入是同一次
 /// `update_record`。任务端口只在裁决为“按报告结算”或“记录确实不存在”时 `finish`；被终止方认领
 /// 的运行不再 `finish`，它的任务登记簿终态来自终止链路的 `stop`；报告属于上一次运行的（`Stale`）
@@ -482,7 +489,7 @@ enum SettlePath {
 /// 隔离工作副本在**运行确实收场**的分支上收尾（`Reported`/`Terminated`/`AlreadyTerminal`/
 /// `MissingRecord`）：收尾失败只记 WARN，不改写结算结论。`Stale`（报告属于上一次运行）与
 /// `Unreadable`（记录读不出来，运行可能仍在推进）都不收尾。
-async fn settle(run: &TrackedRun, settled: Settled) -> SettlePath {
+pub(crate) async fn settle(run: &TrackedRun, settled: Settled) -> SettlePath {
     match run
         .results
         .settle_background_classified(
@@ -516,7 +523,7 @@ async fn settle(run: &TrackedRun, settled: Settled) -> SettlePath {
         // 工作副本归新运行使用，不能在这里收尾。
         Ok(crate::subagent::BackgroundSettlement::Stale) => {
             tracing::warn!(
-                target: crate::LOG_TARGET,
+                target: crate::SUBAGENT_LOG_TARGET,
                 agent_id = %run.agent_id,
                 "a stale background report arrived for a run that was resumed; the record keeps the current run"
             );
@@ -525,7 +532,7 @@ async fn settle(run: &TrackedRun, settled: Settled) -> SettlePath {
         // 记录确实不在台账里：记录侧已无对象可写，但任务不能因此悬着，仍按报告结算任务端口。
         Err(AgentCoordinationError::AgentNotFound { .. }) => {
             tracing::warn!(
-                target: crate::LOG_TARGET,
+                target: crate::SUBAGENT_LOG_TARGET,
                 agent_id = %run.agent_id,
                 "the dispatch record of the settled background run is missing from the ledger"
             );
@@ -538,7 +545,7 @@ async fn settle(run: &TrackedRun, settled: Settled) -> SettlePath {
         // 工作副本同理不收尾：运行可能仍在推进。
         Err(error) => {
             tracing::warn!(
-                target: crate::LOG_TARGET,
+                target: crate::SUBAGENT_LOG_TARGET,
                 agent_id = %run.agent_id,
                 code = error.code(),
                 "the dispatch record of the settled background run could not be read; the task is left unsettled"
@@ -568,7 +575,7 @@ fn finish_task(run: &TrackedRun, settled: &Settled) {
     };
     if run.task_runtime.finish(&run.handle, result).is_err() {
         tracing::warn!(
-            target: crate::LOG_TARGET,
+            target: crate::SUBAGENT_LOG_TARGET,
             agent_id = %run.agent_id,
             "the settled background task could not be written to the task registry"
         );
@@ -578,16 +585,17 @@ fn finish_task(run: &TrackedRun, settled: &Settled) {
 /// 一次结算的结论：派发记录的状态、摘要、失败分类与本次运行的用量。
 ///
 /// 状态、摘要与分类来自 [`project_outcome`]（唯一的投影点）；用量只在这里补上，因为它属于任务
-/// 登记簿而不是派发台账。
-struct Settled {
+/// 登记簿而不是派发台账。续命路径（[`crate::subagent::recovery`]）结算唤醒轮次时复用同一份
+/// 结论，构造入口是 [`Settled::from_report`] 与 [`Settled::not_awaited`]。
+pub(crate) struct Settled {
     /// 写进派发台账的状态（`Completed` / `Failed` / `Terminated`）。
-    status: SubagentStatus,
+    pub(crate) status: SubagentStatus,
     /// 结果摘要；失败、无输出与取消时为 `None`。
-    summary: Option<String>,
+    pub(crate) summary: Option<String>,
     /// 稳定失败分类；成功为 `None`。取值见 [`crate::subagent::result::outcome`] 的口径表。
-    error_type: Option<&'static str>,
+    pub(crate) error_type: Option<&'static str>,
     /// 本次运行的用量；没有已执行报告时为 `None`。
-    usage: Option<UsageSummary>,
+    pub(crate) usage: Option<UsageSummary>,
 }
 
 impl Settled {
@@ -595,7 +603,7 @@ impl Settled {
     ///
     /// 用量只在**成功**收场时登记：任务登记簿记的是“这次交付消耗了多少”，而失败、中断与取消的
     /// 运行没有交付结果；它们的消耗属于运行时的用量事实，不在这里重复。
-    fn from_report(report: SubmissionReport) -> Self {
+    pub(crate) fn from_report(report: SubmissionReport) -> Self {
         let projection = project_outcome(&report.outcome);
         let usage = match &report.outcome {
             SubmissionOutcome::Executed(executed)
@@ -619,7 +627,7 @@ impl Settled {
     ///
     /// 不写失败分类：分类描述“运行为什么收场”，而这里连收场报告都没有，编一个分类只会让这条
     /// 记录看起来像一次已知原因的失败。
-    fn not_awaited() -> Self {
+    pub(crate) fn not_awaited() -> Self {
         Self {
             status: SubagentStatus::Failed,
             summary: Some(WAIT_FAILED_SUMMARY.to_owned()),
@@ -632,7 +640,7 @@ impl Settled {
 /// 记一条“监控被代次退出取消”的诊断：只带代理标识，不带会话标识与提交标识。
 fn warn_generation_cancelled(agent_id: &AgentId) {
     tracing::warn!(
-        target: crate::LOG_TARGET,
+        target: crate::SUBAGENT_LOG_TARGET,
         agent_id = %agent_id,
         "a background run monitor was cancelled by the generation exit before the run settled"
     );
@@ -641,7 +649,7 @@ fn warn_generation_cancelled(agent_id: &AgentId) {
 /// 记一条“监控被本表关闭取消”的诊断：与代次退出分开记，因为来路不同。
 fn warn_table_cancelled(agent_id: &AgentId) {
     tracing::warn!(
-        target: crate::LOG_TARGET,
+        target: crate::SUBAGENT_LOG_TARGET,
         agent_id = %agent_id,
         "a background run monitor was cancelled by the table drain before the run settled"
     );
@@ -653,7 +661,7 @@ fn warn_table_cancelled(agent_id: &AgentId) {
 fn warn_unclean(joined: &Result<(), tokio::task::JoinError>) {
     if let Err(error) = joined {
         tracing::warn!(
-            target: crate::LOG_TARGET,
+            target: crate::SUBAGENT_LOG_TARGET,
             cancelled = error.is_cancelled(),
             panicked = error.is_panic(),
             "a background run monitor did not finish cleanly"

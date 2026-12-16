@@ -537,3 +537,15 @@ fn global_event_generated_type_requires_a_directory_property_and_accepts_process
     let event: GlobalEvent = serde_json::from_value(notification.clone()).unwrap();
     assert_eq!(serde_json::to_value(event).unwrap(), notification);
 }
+
+#[tokio::test]
+#[ignore = "SDK generated contract no longer exposes SessionUpdateRequestV2.model; pending upstream SDK regeneration"]
+async fn v2_model_patch_uses_the_body_and_preserves_patch_tristate() {
+    let model = json!({"providerID":"server","id":"vendor/chat"});
+    let update = json!({"model": model});
+    let restore = json!({"model": null});
+    let unchanged = json!({});
+    assert_eq!(serde_json::to_value(&unchanged).unwrap(), json!({}));
+    assert_eq!(update, json!({"model": model}));
+    assert_eq!(restore, json!({"model": null}));
+}

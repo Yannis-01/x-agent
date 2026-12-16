@@ -74,20 +74,36 @@ impl MetaEventPort for FakeEventPort {
         Box::pin(async move { decision })
     }
 
-    fn change_post<'a>(&'a self, _payload: MetaChangePayload) -> BoxFuture<'a, ()> {
+    fn change_post<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _payload: MetaChangePayload,
+    ) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
 
-    fn create<'a>(&'a self, payload: MetaCreatePayload) -> BoxFuture<'a, ()> {
-        self.creates.lock().unwrap().push(payload.session_id);
+    fn create<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        _payload: MetaCreatePayload,
+    ) -> BoxFuture<'a, ()> {
+        self.creates.lock().unwrap().push(session_id.clone());
         Box::pin(async {})
     }
 
-    fn resume<'a>(&'a self, _payload: MetaResumePayload) -> BoxFuture<'a, ()> {
+    fn resume<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _payload: MetaResumePayload,
+    ) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
 
-    fn updated<'a>(&'a self, payload: SessionMetaUpdatedPayload) -> BoxFuture<'a, ()> {
+    fn updated<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        payload: SessionMetaUpdatedPayload,
+    ) -> BoxFuture<'a, ()> {
         let mut names = self.updated.lock().unwrap();
         for changed in payload.changed_entries {
             names.push(changed.name);

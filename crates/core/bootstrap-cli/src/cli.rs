@@ -21,6 +21,11 @@ use std::{
     sync::atomic::{AtomicU16, Ordering},
 };
 
+#[cfg(feature = "acp")]
+#[path = "cli/acp.rs"]
+mod acp;
+#[cfg(feature = "acp")]
+pub use acp::{AcpConnect, AcpStartup, local_acp_kernel};
 #[path = "cli/builtin_persistence.rs"]
 mod builtin_persistence;
 #[path = "cli/checkpoint_key.rs"]
@@ -28,6 +33,8 @@ mod checkpoint_key;
 #[path = "cli/command_host.rs"]
 mod command_host;
 mod process;
+#[cfg(feature = "acp")]
+pub use process::main_with_tui_acp;
 pub use process::{
     main_with_commands, main_with_feature_flag_provider, main_with_tui, main_with_tui_build,
 };
@@ -196,6 +203,8 @@ impl Default for BuildMetadata {
 
 #[derive(Clone, Default)]
 struct CommandOptions {
+    #[cfg(feature = "acp")]
+    acp_connect: Option<acp::AcpConnect>,
     with_tui: bool,
     build: BuildMetadata,
     settings: std::sync::Arc<launch_settings::LaunchSettings>,
@@ -204,6 +213,12 @@ struct CommandOptions {
 struct Options {
     data_dir: PathBuf,
     settings: launch_settings::LaunchSettings,
+    /// `--acp`：把装配好的服务接到 IDE 的 stdio NDJSON（ACP 协议端）。
+    acp: bool,
+    #[cfg(feature = "acp")]
+    acp_connect: Option<acp::AcpConnect>,
+    #[cfg(feature = "acp")]
+    acp_credentials: (Option<String>, Option<String>),
     bind: SocketAddr,
     /// Selected inspector HTTP port; `None` leaves the inspector disabled.
     inspector: Option<SocketAddr>,
@@ -225,6 +240,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
     let mut data_dir = None;
     let mut bind = DEFAULT_BIND.parse().expect("valid default address");
     let mut inspector = inspector_addr();
+    let mut bind_explicit = false;
     let mut profile = None;
     let mut model_address: Option<SocketAddr> = None;
     let mut model_name = None;
@@ -236,10 +252,17 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
     let mut windows_client_credentials = false;
     let mut managed_service = false;
     let mut disable_update = false;
+    let mut acp = false;
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("-h" | "--help") => return Ok(None),
             Some("--data-dir") => data_dir = args.next().map(PathBuf::from),
+            Some("--acp") => {
+                if !cfg!(feature = "acp") {
+                    return Err(io::Error::other("ACP is disabled in this build"));
+                }
+                acp = true;
+            }
             Some("--disable-update") => disable_update = true,
             Some("--profile") => {
                 let path = args
@@ -252,6 +275,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
                     .next()
                     .and_then(|addr| addr.to_str()?.parse().ok())
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?;
+                bind_explicit = true;
             }
             Some("--inspector") => {
                 let port = args
@@ -352,9 +376,21 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
             "Worker and WASI routes must use distinct plugin identities and operations",
         ));
     }
-    let data_dir = data_dir
-        .filter(|path| !path.as_os_str().is_empty())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?;
+    let data_dir = data_dir.filter(|path| !path.as_os_str().is_empty());
+    // `--acp` 由 IDE 拉起，沿用 serve 模式的数据目录缺省（环境变量或平台目录）。
+    let data_dir = match data_dir {
+        Some(path) => path,
+        None if acp => resident_data_dir::default_data_dir()?,
+        None => {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE));
+        }
+    };
+    // IDE 可能并行拉起多个 ACP 进程，缺省监听改用随机回环端口；显式 --bind 优先。
+    if acp && !bind_explicit {
+        bind = "127.0.0.1:0"
+            .parse()
+            .expect("valid loopback address with an ephemeral port");
+    }
     let model_provider = match (model_address, model_name) {
         (Some(address), Some(model)) => Some((address, model)),
         (None, None) => None,
@@ -414,8 +450,13 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
         ));
     }
     Ok(Some(Options {
+        #[cfg(feature = "acp")]
+        acp_connect: None,
+        #[cfg(feature = "acp")]
+        acp_credentials: Default::default(),
         data_dir,
         settings: Default::default(),
+        acp,
         bind,
         inspector,
         profile,
@@ -495,8 +536,11 @@ fn text_route_operations(
 async fn run(
     args: impl Iterator<Item = OsString>,
     feature_flags: Option<FeatureFlagStartupFactory>,
-    build: BuildMetadata,
+    command: CommandOptions,
 ) -> io::Result<()> {
+    #[cfg(feature = "acp")]
+    let connect = command.acp_connect;
+    let build = command.build;
     let mut args = args.peekable();
     let command = codeagent_plugin_cli_integration::classify(args.peek().map(OsString::as_os_str));
     if command == core_contracts::runtime_diagnostics::CoreCliCommand::BuiltinPersistence {
@@ -558,6 +602,11 @@ async fn run(
         print_usage(sdk_mode);
         return Ok(());
     };
+    #[cfg(feature = "acp")]
+    let options = Options {
+        acp_connect: connect,
+        ..options
+    };
     run_service(
         options,
         sdk_mode.then_some(sdk_serve::Ready::Stdout),
@@ -572,6 +621,10 @@ async fn run(
 fn print_usage(sdk_mode: bool) {
     if !sdk_mode {
         println!("{USAGE}");
+        #[cfg(feature = "acp")]
+        println!(
+            "codeagent (--acp | acp) [--permission-mode <mode>] [--allow-dangerously-skip-permissions] [--add-dir <dir>]... [--plugin-dir <dir>]... [--disabled-mcp-servers <list>] [--appId <id>] [--apiKey <key>]"
+        );
     }
     println!("{}", sdk_serve::USAGE);
     if sdk_mode {
@@ -596,8 +649,13 @@ async fn run_service(
     build: BuildMetadata,
 ) -> io::Result<()> {
     let Options {
+        #[cfg(feature = "acp")]
+        acp_connect,
+        #[cfg(feature = "acp")]
+        acp_credentials,
         data_dir,
         settings,
+        acp,
         bind,
         inspector,
         profile,
@@ -644,6 +702,22 @@ async fn run_service(
     if resident_mode && (!bind.ip().is_loopback() || managed_service || sdk_mode) {
         return Err(io::Error::other("invalid resident listener mode"));
     }
+    // ACP 由 IDE 直接拉起，只支持独立交互式启动形态。
+    if acp && (resident_mode || managed_service || sdk_mode) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--acp cannot combine with resident, managed or serve modes",
+        ));
+    }
+    let session_root = data_dir.clone();
+    #[cfg(feature = "acp")]
+    let instance = acp
+        .then(|| acp::instance::Instance::reserve(&data_dir))
+        .transpose()?;
+    #[cfg(feature = "acp")]
+    let data_dir = instance
+        .as_ref()
+        .map_or(data_dir, |instance| instance.directory.clone());
     let release_query = product_releases::query_config(disable_update, build)?;
     // 托管服务启动后，由客户端查询准入裁决并提示回退。
     if !managed_service
@@ -689,7 +763,7 @@ async fn run_service(
     let bearer = if let Some(token) = token {
         // 调用方指定的令牌直接作为 HTTP Bearer 令牌，不进入日志。
         Ok(token)
-    } else if managed.is_some() || sdk_mode || resident_mode || headless.is_some() {
+    } else if managed.is_some() || sdk_mode || resident_mode || headless.is_some() || acp {
         service_manager::launch::bearer()
     } else {
         env::var("CODEAGENT_BEARER_TOKEN")
@@ -730,9 +804,8 @@ async fn run_service(
     validate_memory_profile(&profile, wasm_memory.as_ref(), worker.as_ref()).inspect_err(|_| {
         let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidConfiguration);
     })?;
-    if profile.runtime.artifact_tool_enabled
-        && (checkpoint_key.is_none() || model_provider.is_none())
-    {
+    let model_configured = model_provider.is_some() || (acp && model_config.is_some());
+    if profile.runtime.artifact_tool_enabled && (checkpoint_key.is_none() || !model_configured) {
         let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidConfiguration);
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -743,7 +816,7 @@ async fn run_service(
         profile.runtime.artifact_tool_enabled,
         &wasm_tools,
         worker.as_ref(),
-        model_provider.is_some(),
+        model_configured,
     )
     .inspect_err(|_| {
         let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidConfiguration);
@@ -887,6 +960,7 @@ async fn run_service(
         Ok(())
     };
     let mut assembly = HostAssembly::default()
+        .with_acp_session_root(acp.then(|| session_root.clone()))
         .with_package_trust(trust)
         .with_cli_settings(settings.startup, settings.path)
         .with_launch(headless::launch_mode(headless.is_some()))
@@ -920,6 +994,34 @@ async fn run_service(
         } else {
             (service, None, None)
         };
+    // `--acp`：把当前装配经 SDK 回环接到 IDE 的 stdio。会话结束即停机。
+    #[cfg(feature = "acp")]
+    let (acp_connection, acp_stopped) = if acp {
+        let context = service.cordis_context();
+        let token = bearer.as_str().to_owned();
+        let address = service.local_addr();
+        let version = option_env!("CODEAGENT3_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+        let (done, stopped) = tokio::sync::oneshot::channel::<()>();
+        let connection = async move {
+            acp::serve(
+                context,
+                address?,
+                token,
+                version,
+                session_root,
+                acp_credentials,
+                acp_connect.ok_or_else(|| io::Error::other("ACP SDK binding missing"))?,
+            )
+            .await
+        };
+        let (draining, drain_started) = tokio::sync::oneshot::channel();
+        (
+            Some((Box::pin(connection), done, drain_started)),
+            Some((stopped, draining)),
+        )
+    } else {
+        (None, None)
+    };
     let (abort_start, failed_start) = tokio::sync::oneshot::channel();
     let stop = async move {
         let stop = async move {
@@ -928,6 +1030,15 @@ async fn run_service(
         match resident_stop {
             Some(signal) => tokio::select! {()=signal.wait()=>{},()=stop=>{}},
             None => stop.await,
+        }
+    };
+    #[cfg(feature = "acp")]
+    let stop = async move {
+        if let Some((stopped, draining)) = acp_stopped {
+            tokio::select! { () = stop => {}, _ = stopped => {} }
+            let _ = draining.send(());
+        } else {
+            stop.await;
         }
     };
     if let Some(config) = release_query {
@@ -963,6 +1074,12 @@ async fn run_service(
             }
         };
         service.enable_sdk_ready(output);
+    } else if acp {
+        // stdout 只承载 ACP 协议帧，监听地址转 stderr。
+        eprintln!(
+            "CodeAgent ACP listening on http://{}",
+            service.local_addr()?
+        );
     } else {
         println!("CodeAgent listening on http://{}", service.local_addr()?);
     }
@@ -978,7 +1095,7 @@ async fn run_service(
         drop(notify_terminal);
     };
     observability.ready();
-    let mut serve = Box::pin(service.drive_cli(custom_models, provider, stop));
+    let mut serve = Box::pin(service.drive_cli(custom_models, provider, stop, acp));
     if let Some(publication) = publication {
         tokio::select! {
             biased;
@@ -989,6 +1106,17 @@ async fn run_service(
                 return Err(error);
             }
         }
+    }
+    #[cfg(feature = "acp")]
+    if let Some((connection, acp_done, drain_started)) = acp_connection {
+        let result = tokio::select! {
+            result = &mut serve => return result,
+            result = connection => result,
+            _ = drain_started => Ok(()),
+        };
+        let _ = acp_done.send(());
+        // The private host exits even if a Core service never finishes draining.
+        return result.and(acp::finish_shutdown(serve).await);
     }
     let result = serve.await;
     drop(abort_start);
@@ -1017,7 +1145,7 @@ pub async fn dispatch(
     if let Some(version) = command_version(&args, Some(version), false) {
         return command_host::run(args, version, CommandOptions::default()).await;
     }
-    run(args.into_iter(), None, BuildMetadata::default())
+    run(args.into_iter(), None, CommandOptions::default())
         .await
         .map(|()| 0)
 }
@@ -1050,6 +1178,7 @@ fn is_service_startup(first: &std::ffi::OsStr, with_tui: bool) -> bool {
 
     // The product entry uses --model as an interactive option.
     (!with_tui && first == "--model")
+        || first == "--acp"
         || codeagent_plugin_cli_integration::classify(Some(first)) != CoreCliCommand::Serve
         || matches!(
             first.to_str(),

@@ -107,12 +107,6 @@ impl ContextBtw {
     ) -> Result<BtwReply, BtwFailure> {
         // 参数无效时连快照都不必组装：空问题不可能有回复，也就不该消耗一次模型调用。
         let Some(question) = prepare_question(question) else {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = session_id.as_str(),
-                reason = "empty_question",
-                "btw_skipped"
-            );
             return Err(BtwError::NoResponse.into());
         };
         let request = self.request_context(session_id).await?;
@@ -255,22 +249,10 @@ impl ContextBtw {
         request: &RequestContext,
     ) -> Result<BtwReply, BtwError> {
         let Some(question) = prepare_question(question) else {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = session_id.as_str(),
-                reason = "empty_question",
-                "btw_skipped"
-            );
             return Err(BtwError::NoResponse);
         };
         if self.run.get::<LlmRuntimeService>().is_err() {
             // 运行时未就绪：设计稿按「模型未就绪」返回，不重试也不猜别的模型。
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = session_id.as_str(),
-                reason = "model_runtime_absent",
-                "btw_skipped"
-            );
             return Err(BtwError::NoResponse);
         }
         let signal = CancellationToken::new();
@@ -284,20 +266,10 @@ impl ContextBtw {
         };
         let usage = to_normalized_token_usage(reply.usage);
         match extract_reply(&reply.content) {
-            ReplyExtract::Text(text) => {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    session_id = session_id.as_str(),
-                    response_chars = text.chars().count(),
-                    input_tokens = usage.input_tokens,
-                    output_tokens = usage.output_tokens,
-                    "btw_answered"
-                );
-                Ok(BtwReply {
-                    response: text,
-                    usage,
-                })
-            }
+            ReplyExtract::Text(text) => Ok(BtwReply {
+                response: text,
+                usage,
+            }),
             // 违规调工具不算失败：把设计稿的提示文案当作回答交付，用户可据此改述。
             ReplyExtract::ToolAttempt(name) => {
                 tracing::info!(

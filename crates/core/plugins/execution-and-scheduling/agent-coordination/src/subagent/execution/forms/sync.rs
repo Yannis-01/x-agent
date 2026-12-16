@@ -73,6 +73,10 @@
 //!
 //! `detail` 是上游原文，按 `crate::error` 的模块规则只留在进程内错误对象里，不得进入工具
 //! 载荷、SSE 正文或日志属性。
+//!
+//! 失败投影发生时，本层补一条 WARN 诊断日志（[`log_dispatch_failure`]）：字段只有标识、
+//! 稳定错误码与 [`failure_labels`] 提取的枚举名。调用方拿到的固定文案不含原因，这条日志是
+//! 运维在 Agent Runtime 滚动日志里定位「子代理为什么失败」的唯一入口。
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -86,7 +90,7 @@ use agent_coordination_contracts::subagent::{
     BoxFuture, DispatchResult, SubagentForm, SubagentMetadataStore, SubagentStatus, SyncResult,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentError, LoopOutcome, NotProcessedReason, Prompt, RunAgentRequest, RunReport,
+    AgentError, LoopOutcome, NotProcessedReason, Prompt, RunAgentRequest, RunReport, SubmissionId,
     SubmissionOutcome, SubmissionReport,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
@@ -180,7 +184,7 @@ impl SyncExecution {
             Err(error) => {
                 let error = crate::error::task_error(error);
                 tracing::warn!(
-                    target: crate::LOG_TARGET,
+                    target: crate::SUBAGENT_LOG_TARGET,
                     agent_id = %plan.agent_id,
                     code = error.code(),
                     "the foreground task could not be registered in the task registry"
@@ -240,32 +244,64 @@ impl SubagentExecution for SyncExecution {
             // 轮次预算属于单次 Run：计划里的上限经 `limits` 交给 Runtime 的 Loop 执行，
             // `None` 保持不额外限制。
             request.limits.max_turns = plan.presenter.max_turns;
-            let report = match self.runtime.api.run_agent(request).await {
+            // 提交标识留给失败日志关联台账；提交/等待失败时同步留下上游的稳定错误码。
+            let mut submission_id: Option<SubmissionId> = None;
+            let (report, upstream_code) = match self.runtime.api.run_agent(request).await {
                 Ok(receipt) => {
                     // 受理之后立刻把提交标识写回台账：此后列表/查询与续命都能对齐运行时里的
                     // 这次提交。
                     record_submission(self.results.as_ref(), &plan, &receipt.submission_id).await;
-                    self.runtime
+                    submission_id = Some(receipt.submission_id.clone());
+                    let waited = self
+                        .runtime
                         .api
                         .wait_submission(&session_id, &receipt.submission_id)
-                        .await
-                        .map_err(crate::error::agent_error)
+                        .await;
+                    let upstream = waited.as_ref().err().map(|error| error.code());
+                    (waited.map_err(crate::error::agent_error), upstream)
                 }
-                Err(error) => Err(crate::error::agent_error(error)),
+                Err(error) => {
+                    let upstream = error.code();
+                    (Err(crate::error::agent_error(error)), Some(upstream))
+                }
             };
 
             let outcome = match report {
                 Ok(report) => {
                     // 等待已经返回：这次运行不会再有轮次，先删表项再结算。
                     self.progress.forget(&session_id);
-                    // 投影先算：它同时是台账与任务登记簿的收场结论。
+                    // 投影先算：它同时是台账与任务登记簿的收场结论。失败摘要在投影消费报告
+                    // 之前提取——投影取走所有权后，进程里就只剩含上游原文的 `detail`。
                     let status = project_outcome(&report.outcome).status;
+                    let (failure_phase, failure_reason) = failure_labels(&report);
                     let result = project(&plan, report, elapsed_ms(started));
+                    if let Err(error) = &result {
+                        if !matches!(error, AgentCoordinationError::Cancelled) {
+                            log_dispatch_failure(
+                                &plan,
+                                submission_id.as_ref(),
+                                error,
+                                failure_phase.as_deref(),
+                                failure_reason.as_deref(),
+                                elapsed_ms(started),
+                            );
+                        }
+                    }
                     settle_foreground(self.task_runtime.as_ref(), handle.as_ref(), Some(status));
                     result
                 }
                 Err(error) => {
                     self.progress.forget(&session_id);
+                    if !matches!(error, AgentCoordinationError::Cancelled) {
+                        log_dispatch_failure(
+                            &plan,
+                            submission_id.as_ref(),
+                            &error,
+                            None,
+                            upstream_code,
+                            elapsed_ms(started),
+                        );
+                    }
                     settle_foreground(self.task_runtime.as_ref(), handle.as_ref(), None);
                     Err(error)
                 }
@@ -302,7 +338,7 @@ fn settle_foreground(
     };
     if task_runtime.finish(handle, result).is_err() {
         tracing::warn!(
-            target: crate::LOG_TARGET,"the settled foreground task could not be written to the task registry");
+            target: crate::SUBAGENT_LOG_TARGET,"the settled foreground task could not be written to the task registry");
     }
 }
 
@@ -402,6 +438,71 @@ fn with_error_code(message: &str, errors: &[AgentError]) -> String {
         Some(error) => format!("{message}: {}", error.code()),
         None => message.to_owned(),
     }
+}
+
+/// 投影会返回失败时，从提交报告提取稳定的失败分类，供失败日志使用。
+///
+/// - 执行以失败或中断收场：取首条 Loop 错误的 `ErrorPhase`/`LoopErrorReason` 枚举名——与
+///   [`project`] 的 `detail` 取首条的理由一致：它是阻止这次运行的直接原因；
+/// - 输入未处理：`Failed` 取前一运行的首条 Loop 错误；`StartFailed`/`Faulted` 取报告顶层
+///   首条 `AgentError` 的稳定错误码。
+///
+/// `LoopError::message` 与错误码以外的上游原文按模块规则不进日志；没有结构化原因（例如
+/// 失败但未记录任何 Loop 错误）时对应项为 `None`。取消与关闭中的运行时不是失败，不在这里
+/// 分类。
+fn failure_labels(report: &SubmissionReport) -> (Option<String>, Option<String>) {
+    let loop_error = match &report.outcome {
+        // 执行以失败或中断收场：Loop 错误按发生顺序取首条。
+        SubmissionOutcome::Executed(run)
+            if matches!(run.outcome, LoopOutcome::Failed | LoopOutcome::Interrupted) =>
+        {
+            run.errors.first()
+        }
+        // 前一运行失败导致输入未处理：取那次运行的首条 Loop 错误。
+        SubmissionOutcome::NotProcessed(NotProcessedReason::Failed { errors, .. }) => {
+            errors.first()
+        }
+        // 输入没有开始执行：报告顶层错误给出稳定的上游错误码。
+        SubmissionOutcome::NotProcessed(
+            NotProcessedReason::StartFailed | NotProcessedReason::Faulted,
+        ) => {
+            return (
+                None,
+                report.errors.first().map(|error| error.code().to_owned()),
+            );
+        }
+        _ => return (None, None),
+    };
+    (
+        loop_error.map(|error| format!("{:?}", error.phase)),
+        loop_error.map(|error| format!("{:?}", error.reason)),
+    )
+}
+
+/// 子代理派发失败的诊断日志：固定句子加标识、稳定错误码与枚举名。
+///
+/// `failure_phase`/`failure_reason` 来自 [`failure_labels`] 或上游 `AgentError::code`（同样是
+/// 稳定标识）；`AgentCoordinationError::detail` 的上游原文按模块规则不进属性。取消不是失败，
+/// 调用方过滤后再进来。
+fn log_dispatch_failure(
+    plan: &DispatchPlan,
+    submission_id: Option<&SubmissionId>,
+    error: &AgentCoordinationError,
+    failure_phase: Option<&str>,
+    failure_reason: Option<&str>,
+    duration_ms: u64,
+) {
+    tracing::warn!(
+        target: crate::LOG_TARGET,
+        agent_id = %plan.agent_id,
+        parent_session_id = %plan.parent_session_id,
+        submission_id = submission_id.map(SubmissionId::as_str),
+        code = error.code(),
+        failure_phase,
+        failure_reason,
+        duration_ms,
+        "the subagent dispatch failed"
+    );
 }
 
 /// 空白回复按“无输出”处理：调用方无法区分的空串不如直接给 `None`。

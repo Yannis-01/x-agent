@@ -195,6 +195,9 @@ impl Journal {
             let (session, sub): (String, String) = db.query_row(
                 "SELECT session,submission FROM external_effects WHERE op_key=?",
                 [&effect.op.key],|row|Ok((row.get(0)?,row.get(1)?))).map_err(unavailable)?;
+            if super::blocked(db, workspace)? {
+                return Ok(false);
+            }
             let principal = self.retry_principal(db, &session, &sub)?;
             db.execute("UPDATE external_effects AS x SET state='retrying'
                 WHERE op_key=? AND digest=? AND binding=? AND retry=1 AND principal=? AND state='pending'
@@ -203,8 +206,6 @@ impl Journal {
                   AND i.run=x.run AND i.workspace=? AND i.boot<>? AND i.phase='running'
                   AND e.call=x.call AND e.state='started' AND i.created BETWEEN unixepoch()-? AND unixepoch()
                   AND NOT EXISTS(SELECT 1 FROM local_work_items w WHERE w.session=i.session)
-                  AND NOT EXISTS(SELECT 1 FROM inputs other
-                    WHERE other.workspace=i.workspace AND other.phase='needs_review')
                   AND NOT EXISTS(SELECT 1 FROM inputs y JOIN evidence z USING(session,submission,attempt,run)
                     WHERE y.workspace=i.workspace AND y.phase NOT IN ('finished','cancelled')
                     AND z.state IN ('started','unknown') AND (y.seq<>i.seq OR z.call<>e.call)))",

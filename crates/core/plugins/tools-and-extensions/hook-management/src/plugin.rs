@@ -204,6 +204,8 @@ impl CodeAgentHooksPlugin {
             settings,
             ctx.get::<context_management_contracts::session::service::SessionMetaService>()
                 .ok(),
+            ctx.get::<context_management_contracts::transcript::service::TranscriptService>()
+                .ok(),
             ctx.clone(),
         )));
         engine

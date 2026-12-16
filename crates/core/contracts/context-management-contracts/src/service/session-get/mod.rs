@@ -6,13 +6,13 @@
 use cordis_rs::Event;
 use serde_json::Value;
 
-/// `session.get` 查询结果的返回前 waterfall `post/session/get`。
+/// `session.get` 查询结果的返回前 waterfall `session-management/post/session/get`。
 ///
 /// `Args` 与 `Output` 都是响应 JSON 本身：订阅方拿到完整响应体，可读可改，改完交给下一层。
 pub struct SessionInfoGetEvent;
 
 impl Event for SessionInfoGetEvent {
-    const NAME: &'static str = "post/session/get";
+    const NAME: &'static str = "session-management/post/session/get";
     type Args = Value;
     type Output = Value;
 }

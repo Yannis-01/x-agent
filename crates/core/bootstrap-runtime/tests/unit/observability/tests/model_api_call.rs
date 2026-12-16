@@ -63,6 +63,8 @@ async fn model_calls_write_json_lines_only_to_the_model_management_file() {
             move || context.clone()
         },
         model_writer,
+        std::io::sink,
+        std::io::sink,
     );
 
     async {

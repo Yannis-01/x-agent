@@ -190,7 +190,6 @@ fn message_body_info_is_a_complete_message_that_names_its_parent() {
 
 fn usage() -> ContextUsage {
     ContextUsage {
-        session_id: context_management_contracts::SessionId::from("s1"),
         input_usage: 12,
         output_usage: 3,
         cache_usage: 9,
@@ -203,7 +202,11 @@ fn usage() -> ContextUsage {
 /// 少一项就整条丢弃（侧栏保持上一轮的数字）。
 #[test]
 fn context_usage_carries_the_measured_tokens_and_the_current_window() {
-    let payload = context_usage_payload(&usage(), Some("/proj"));
+    let payload = context_usage_payload(
+        &context_management_contracts::SessionId::from("s1"),
+        &usage(),
+        Some("/proj"),
+    );
     assert_eq!(payload["sessionID"], json!("s1"), "{payload}");
     assert_eq!(payload["info"]["id"], json!("s1"), "{payload}");
     assert_eq!(payload["info"]["tokens"]["input"], json!(12.0), "{payload}");
@@ -228,9 +231,17 @@ fn context_usage_carries_the_measured_tokens_and_the_current_window() {
 /// 工作目录是客户端绑定样本的依据：会话没登记过目录时不写这个键，而不是写空串。
 #[test]
 fn context_usage_omits_the_directory_when_the_session_was_never_registered() {
-    let payload = context_usage_payload(&usage(), None);
+    let payload = context_usage_payload(
+        &context_management_contracts::SessionId::from("s1"),
+        &usage(),
+        None,
+    );
     assert!(payload["info"].get("directory").is_none(), "{payload}");
-    let payload = context_usage_payload(&usage(), Some("/proj"));
+    let payload = context_usage_payload(
+        &context_management_contracts::SessionId::from("s1"),
+        &usage(),
+        Some("/proj"),
+    );
     assert_eq!(payload["info"]["directory"], json!("/proj"), "{payload}");
 }
 

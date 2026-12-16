@@ -37,6 +37,13 @@ fn error_type(error: &JobsError) -> &'static str {
     }
 }
 
+/// 结算时刻字段名。
+///
+/// 它是 `TaskNotificationProperties` 上的正式字段；但公开的 SDK 类型
+/// `EventTaskNotificationProperties` 还没有这个字段且开着 `deny_unknown_fields`，
+/// 因此公开投影时按这个名字剥掉，等契约补齐后再删除这处剥离。
+pub const SETTLED_AT_FIELD: &str = "settled_at_ms";
+
 /// 进程内注册表。所有状态由一把互斥锁保护，登记与门控计数在同一临界区内完成。
 pub struct TaskJobsRegistry {
     state: Arc<Shared>,
@@ -516,6 +523,9 @@ impl Shared {
             foreground: Some(was_foreground),
             cancelled: (status == JobStatus::Terminated && cause == Some(StopCause::User))
                 .then_some(true),
+            // 同一任务被反复唤醒时每次结算各是一条记录：带上结算时刻，宿主据此为每一次结算
+            // 派生各自的投递键，而不是把它们压成同一次事件。
+            settled_at_ms: Some(record.finished_at_ms()),
             attributes: TaskJobsRegistry::properties(record, tool_attributes),
             routing: Self::routing(record),
         };
@@ -578,10 +588,24 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
         if Self::live_count(&jobs, &spec.owner) >= self.state.config.max_running_per_session {
             return Err(JobsError::QuotaExceeded);
         }
-        // 生产方指定编号时沿用该编号；与在册记录冲突则拒绝，不静默改写。
+        // 生产方指定编号时沿用该编号；同一编号同时只允许一条在册记录：
+        // - 在册记录仍在运行（含前台与停止中）：那一轮还没收场，拒绝登记，不静默改写；
+        // - 在册记录已终态：视为同一标识上的**新一轮**，移除旧记录后按原编号重新登记。这一
+        //   事实只有登记簿能认定，因此 `is_resume` 在这里置真，生产方无需（也不能）声明；
+        //   输出文件按登记簿既有语义重建，内容因此属于新一轮。
+        let mut spec = spec;
         let id = match spec.task_id.clone() {
-            Some(id) if jobs.by_id.contains_key(&id) => return Err(JobsError::InvalidSpec),
-            Some(id) => id,
+            Some(id) => match jobs.by_id.get(&id) {
+                Some(record) if !record.status().is_terminal() => {
+                    return Err(JobsError::InvalidSpec);
+                }
+                Some(_) => {
+                    jobs.remove(&id);
+                    spec.is_resume = true;
+                    id
+                }
+                None => id,
+            },
             None => Self::allocate_id(&jobs, &spec.label),
         };
         let lease = self

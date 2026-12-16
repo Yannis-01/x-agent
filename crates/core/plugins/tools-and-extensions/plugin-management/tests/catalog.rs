@@ -92,7 +92,10 @@ async fn fixture(catalogs: ComponentCatalogs) -> Fixture {
     let project = directory.path().join("project");
     fs::create_dir_all(&project).unwrap();
     let team = marketplaces(directory.path());
-    let config = PluginConfig::new(directory.path().join("root"), &project);
+    let config = PluginConfig {
+        root: directory.path().join("root"),
+        working_dir: project.to_path_buf(),
+    };
     let service = PluginManagementService::new(SharedPluginCatalog(Arc::new(PluginCatalog::new(
         config, None, catalogs,
     ))));

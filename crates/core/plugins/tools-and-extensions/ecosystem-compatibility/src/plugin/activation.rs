@@ -6,6 +6,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::loop_events::Lo
 use codeagent_compatibility_plugin_host_manager::{PluginTool, SidecarBridge, SidecarError};
 use context_management_contracts::session::service::{SessionClosedEvent, SessionCreatedEvent};
 use context_management_contracts::session::session::{SessionClosedPayload, SessionCreatedPayload};
+use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::{Listener, PluginRunContext};
 use std::{io, sync::Arc};
 use tokio::sync::Mutex;
@@ -105,12 +106,12 @@ pub(crate) fn install(
     let created = activation.clone();
     context
         .on(Listener::<SessionCreatedEvent>::observer(
-            move |_, payload: SessionCreatedPayload| {
+            move |_, envelope: EventEnvelope<SessionCreatedPayload>| {
                 let activation = created.clone();
                 async move {
                     activation
                         .bridge
-                        .session_opened(payload.session_id.as_str())
+                        .session_opened(envelope.session_id().as_str())
                         .await;
                     Ok(())
                 }
@@ -120,12 +121,12 @@ pub(crate) fn install(
     let closed = activation.clone();
     context
         .on(Listener::<SessionClosedEvent>::observer(
-            move |_, payload: SessionClosedPayload| {
+            move |_, envelope: EventEnvelope<SessionClosedPayload>| {
                 let activation = closed.clone();
                 async move {
                     activation
                         .bridge
-                        .session_closed(payload.session_id.as_str())
+                        .session_closed(envelope.session_id().as_str())
                         .await;
                     Ok(())
                 }

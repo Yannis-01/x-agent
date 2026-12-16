@@ -29,6 +29,28 @@ pub fn main_with_tui_build(version: &str, build: BuildMetadata) -> ExitCode {
         build,
         ..Default::default()
     };
+    product_main(version, options)
+}
+
+/// Dispatch the desktop product with an SDK binding for ACP service invocations.
+#[cfg(feature = "acp")]
+pub fn main_with_tui_acp(
+    version: &str,
+    build: BuildMetadata,
+    connect: super::AcpConnect,
+) -> ExitCode {
+    product_main(
+        version,
+        CommandOptions {
+            with_tui: true,
+            build,
+            acp_connect: Some(connect),
+            ..Default::default()
+        },
+    )
+}
+
+fn product_main(version: &str, options: CommandOptions) -> ExitCode {
     let mut args = env::args_os().skip(1).peekable();
     if args.peek().is_none() && codeagent_plugin_cli_tui_commands::implicit_tui_is_missing() {
         return run_main(
@@ -83,8 +105,7 @@ pub(super) fn run_main(
         let result = command_host::run_from_process(args, version, options);
         return command_exit_code(result);
     }
-    let result =
-        core_bootstrap_runtime::host::run(run(args.into_iter(), feature_flags, options.build));
+    let result = core_bootstrap_runtime::host::run(run(args.into_iter(), feature_flags, options));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
