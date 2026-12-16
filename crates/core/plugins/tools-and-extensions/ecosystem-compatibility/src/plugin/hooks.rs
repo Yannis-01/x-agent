@@ -1497,7 +1497,10 @@ pub(crate) fn install_command_execute(
                     let Some(response) = invoke_hook(
                         &bridge,
                         "commands/execute",
-                        HookPhase::Decide,
+                        // 标准事件表与适配器 Profile 都把命令执行前登记为 `before`
+                        // 相位（链式改写）。此前这里发的是 `decide`，相位对不上，
+                        // 适配器找不到对应钩子，`command.execute.before` 永不触发。
+                        HookPhase::Before,
                         data,
                         "",
                         None,
@@ -2022,7 +2025,25 @@ pub(crate) fn install_event_notify(
 }
 
 async fn notify_server_event(bridge: &SidecarBridge, event: ServerEvent) {
-    let payload = match event.payload {
+    // 账本保存的是领域事件名（例如 agent-runtime/loop.live_token）与业务载荷，
+    // 而扩展只认契约登记的对外事件名（例如 message.part.delta）。SDK 的 SSE 输出
+    // 已经在读侧做了这层翻译；扩展事件通路必须走同一套翻译，否则领域名会被
+    // 契约校验判为未登记而丢弃。
+    let envelope = core_contracts::sse_event::PublicEventEnvelope::new(
+        event.id.clone(),
+        event.event_type.clone(),
+        event.created_at.clone(),
+        event.payload.clone(),
+    )
+    .with_visibility(core_contracts::sse_event::EnvelopeVisibility::Public);
+    let (event_type, payload) =
+        match codeagent_plugin_sdk_integration::plugin::sdk_event_adapter::adapt_public_event(
+            &envelope,
+        ) {
+            Some((wire_type, wire_payload)) => (wire_type.to_owned(), wire_payload),
+            None => (event.event_type.clone(), event.payload.clone()),
+        };
+    let payload = match payload {
         Value::Object(map) => Some(map),
         Value::Null => None,
         other => Some(serde_json::Map::from_iter([("value".to_owned(), other)])),
@@ -2030,7 +2051,7 @@ async fn notify_server_event(bridge: &SidecarBridge, event: ServerEvent) {
     let event = EventNotify {
         id: event.id,
         plugin_ids: None,
-        r#type: event.event_type,
+        r#type: event_type,
         timestamp: event.created_at,
         replayed: false,
         truncated: false,
