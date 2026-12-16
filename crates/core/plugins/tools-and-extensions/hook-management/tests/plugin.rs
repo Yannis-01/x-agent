@@ -2073,8 +2073,8 @@ async fn user_prompt_submit_without_opinion_continues() {
     fiber.dispose().await.unwrap();
 }
 
-/// 内核不再派发 `loop.prompt`，UserPromptSubmit 改由 `loop.lifecycle` 的 BeforeLoopStart 触发：
-/// Run 开始时执行一次，Hook 说阻断就把停止信号带回去。
+/// UserPromptSubmit 的 `loop.lifecycle` 兜底路径：`loop.prompt` 是输入落库前的主路径，
+/// 这里覆盖未经过它时 Run 开始后的阻断语义。
 #[tokio::test]
 async fn user_prompt_submit_blocks_on_loop_start() {
     use agent_runtime_contracts::execution_and_scheduling::{
