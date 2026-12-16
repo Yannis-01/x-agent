@@ -1,0 +1,29 @@
+[package]
+name = "core-bootstrap-transport"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+agent-plugin-http = { path = "../../common/plugin-http" }
+axum = { version = "0.8", features = ["ws"] }
+codeagent-plugin-sdk-integration = { path = "../plugins/interfaces-and-services/sdk-integration" }
+sdk-integration-contracts = { workspace = true }
+codeagent-plugin-session-management = { path = "../plugins/context-management/session-management" }
+codeagent-plugin-configuration-and-feature-flags = { path = "../plugins/infrastructure/configuration-and-feature-flags" }
+core-runtime-services = { path = "../contracts/core-runtime-services" }
+core-contracts = { workspace = true }
+core-wire = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread"] }
+tower = "0.5"
+futures-util = "0.3"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+tempfile = "3"

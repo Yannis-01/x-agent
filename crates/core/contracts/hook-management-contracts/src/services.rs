@@ -30,14 +30,12 @@ impl Event for PreToolUseHook {
     type Args = ExecuteCodeAgentHookRequest;
     type Output = HookBatchResult;
 }
-
 pub struct PostToolUseHook;
 impl Event for PostToolUseHook {
     const NAME: &'static str = "PostToolUse";
     type Args = ExecuteCodeAgentHookRequest;
     type Output = HookBatchResult;
 }
-
 pub struct PostToolUseFailureHook;
 impl Event for PostToolUseFailureHook {
     const NAME: &'static str = "PostToolUseFailure";
@@ -279,4 +277,3 @@ impl Event for MessageDisplayHook {
     type Args = ExecuteCodeAgentHookRequest;
     type Output = HookBatchResult;
 }
-

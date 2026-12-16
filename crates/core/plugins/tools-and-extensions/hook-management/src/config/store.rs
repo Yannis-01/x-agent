@@ -383,4 +383,3 @@ fn prepare(
     }
     Ok(snapshot)
 }
-
