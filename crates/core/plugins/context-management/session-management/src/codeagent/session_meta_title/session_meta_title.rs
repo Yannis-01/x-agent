@@ -422,11 +422,6 @@ impl SessionMetaTitle {
         let _generation = generation;
         self.remember_first_prompt(session_id, messages).await;
         let Some(conversation) = ConversationText::from_messages(messages) else {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = session_id.as_str(),
-                "session_meta_title_no_conversation_text"
-            );
             return;
         };
         let started = Instant::now();
@@ -518,11 +513,6 @@ impl SessionMetaTitle {
     /// session-meta 读写失败：会话已关闭或删除按预期处理，其余记告警。
     fn log_generation_error(&self, session_id: &SessionId, error: &MetaError) {
         if matches!(error, MetaError::NotActive { .. }) {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = session_id.as_str(),
-                "session_meta_title_session_not_active"
-            );
             return;
         }
         tracing::warn!(
@@ -966,13 +956,9 @@ impl Generation {
         let session_id = session_id.as_str();
         let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         match self {
-            Self::Skipped => {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    session_id,
-                    "session_meta_title_generation_skipped"
-                )
-            }
+            // 被门控跳过、或目录/模型不可用而没有发起调用：每一轮都可能这样，属于正常流程；
+            // 后者的具体原因已由 `ask_model` 记录，这里不重复。
+            Self::Skipped | Self::Generated { model: None, .. } => {}
             Self::PassedThrough { title } => {
                 tracing::info!(
                     target: LOG_TARGET,
@@ -981,15 +967,6 @@ impl Generation {
                     elapsed_ms,
                     output_chars = title.as_deref().map_or(0, |title| title.chars().count()),
                     result = outcome(title.is_some(), false),
-                    "session_meta_title_generation"
-                )
-            }
-            Self::Generated { model: None, .. } => {
-                // 目录或模型不可用：没有发起调用，具体原因已在 ask_model 里记录，这里不刷屏。
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    session_id,
-                    result = "null",
                     "session_meta_title_generation"
                 )
             }

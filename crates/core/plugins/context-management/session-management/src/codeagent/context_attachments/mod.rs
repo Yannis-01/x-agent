@@ -442,21 +442,9 @@ impl ContextAttachments {
         input: &CollectInput<'_>,
     ) -> Result<Vec<AttachmentMessage>, SessionWriteError> {
         if attachments_disabled() {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = %input.session_id,
-                phase = ?input.phase,
-                "attachment_collection_disabled"
-            );
             return Ok(Vec::new());
         }
         if input.cancellation.is_cancelled() {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = %input.session_id,
-                phase = ?input.phase,
-                "attachment_collection_cancelled"
-            );
             return Ok(Vec::new());
         }
         let messages = self.session_messages(input.session_id);
@@ -516,16 +504,7 @@ impl ContextAttachments {
         )
         .await;
         match collected {
-            Ok(Ok(attachments)) => {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    session_id = %session_id,
-                    phase = ?phase,
-                    collected = attachments.len(),
-                    "attachment_collected"
-                );
-                Ok(attachments)
-            }
+            Ok(Ok(attachments)) => Ok(attachments),
             Ok(Err(error)) => {
                 tracing::error!(
                     target: LOG_TARGET,
@@ -732,7 +711,6 @@ impl ContextAttachmentsApi for ContextAttachments {
             &context.model,
             context_window,
             &mut sections,
-            &[],
         );
         Ok(sections
             .into_iter()

@@ -81,12 +81,8 @@ impl Plugin for CompactRangePlugin {
             CompactRangeMode::Enabled => true,
             CompactRangeMode::Default => enabled_from_settings(&context).await,
         };
+        // 插件随会话作用域反复装配，禁用状态每次装配都成立：不逐次记日志。
         if !enabled {
-            tracing::info!(
-                target: LOG_TARGET,
-                plugin_name = CompactRangeService::NAME,
-                "range_compression_disabled"
-            );
             return Ok(());
         }
         subscribe_lifecycle(&context, &range)?;

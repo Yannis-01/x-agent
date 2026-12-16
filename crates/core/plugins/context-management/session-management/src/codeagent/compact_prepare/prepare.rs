@@ -78,14 +78,9 @@ impl CompactPrepare {
         if payload.turn_id.as_ref().is_none_or(|turn| turn.is_empty()) {
             return;
         }
-        if let Err(reason) = self.on_turn_start(&payload.session_id).await {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = %payload.session_id,
-                reason,
-                "compact_prepare_turn_start_skipped"
-            );
-        }
+        // 每轮开始都会走到这里；未达到预备档位等原因由 `on_turn_start` 的返回值说明，属于
+        // 正常流程，不记日志。
+        let _ = self.on_turn_start(&payload.session_id).await;
     }
 
     /// 轮次开始处理器：开关、消息、计量与档位满足时启动后台生成。
