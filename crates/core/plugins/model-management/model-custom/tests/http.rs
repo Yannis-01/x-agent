@@ -108,6 +108,7 @@ async fn start() -> Fixture {
         workspace: Arc::new(NoWorkspace),
         lock_settings,
         project_settings,
+        probe_runtime: Arc::new(|| None),
     });
     let custom = context
         .plugin(CustomModelPlugin, config)

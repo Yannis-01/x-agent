@@ -271,11 +271,17 @@ impl LocalService {
         let workspace = Arc::new(crate::model_provider_http::ModelWorkspaceAccess(
             (&self.state).into(),
         ));
+        // Inference depends on the custom model defaults and is mounted later.
+        let context = self.runtime.context();
+        let probe_runtime = Arc::new(move || context.get::<LlmRuntimeService>().ok());
         let custom = custom.with_http(match &management {
-            Some(management) => management.http_config(workspace, SETTINGS_MODEL_CONNECTIONS),
+            Some(management) => {
+                management.http_config(workspace, SETTINGS_MODEL_CONNECTIONS, probe_runtime)
+            }
             None => codeagent_plugin_model_custom::HttpConfig::probe_only(
                 workspace,
                 SETTINGS_MODEL_CONNECTIONS,
+                probe_runtime,
             ),
         });
         let models = match self
