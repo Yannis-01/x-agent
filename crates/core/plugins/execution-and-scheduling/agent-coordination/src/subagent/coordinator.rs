@@ -10,7 +10,7 @@
 //! 结算终态；投递按记录状态在“排队到下一轮”与“复用续命链路”之间选择，`Pending` 的记录固定拒绝。
 //! 逐步约定写在方法文档上，讲的是同一条台账事实。
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::ports::{CancelOrigin, TaskId, TaskRuntimePort};
@@ -57,6 +57,33 @@ fn result_agent_id(result: &DispatchResult) -> &AgentId {
         DispatchResult::Background(background) => &background.agent_id,
         DispatchResult::Inherited(inherited) => &inherited.agent_id,
         DispatchResult::SilentFork(silent) => &silent.agent_id,
+    }
+}
+
+/// 派发在计划铸造之前被拒绝时的告警：此时还没有 `agent_id`，用调用方会话与请求的定义名定位。
+///
+/// 拒绝原因只记稳定 `code()`，不带上游自由文本；日志落在子代理模块的专属 target 上。
+fn warn_dispatch_rejected(
+    caller: &CallerContext,
+    input: &DispatchInput,
+    error: &AgentCoordinationError,
+) {
+    tracing::warn!(
+        target: crate::SUBAGENT_LOG_TARGET,
+        caller_session = %caller.session_id,
+        agent_type = input.agent_type.as_deref().unwrap_or_default(),
+        code = error.code(),
+        "the subagent dispatch was rejected"
+    );
+}
+
+/// 一次派发结果的终态描述：同步形态返回即终态，异步形态只代表受理完成。
+fn dispatch_outcome(result: &DispatchResult) -> &'static str {
+    match result {
+        DispatchResult::Sync(_) => "completed",
+        DispatchResult::Background(_)
+        | DispatchResult::Inherited(_)
+        | DispatchResult::SilentFork(_) => "accepted",
     }
 }
 
@@ -164,7 +191,7 @@ impl SubagentCoordinator {
         };
         if let Err(error) = settled {
             tracing::warn!(
-                target: crate::LOG_TARGET,
+                target: crate::SUBAGENT_LOG_TARGET,
                 agent_id = %agent_id,
                 code = error.code(),
                 "the successful dispatch could not be settled in the dispatch ledger"
@@ -189,7 +216,7 @@ impl SubagentCoordinator {
         // 先分类、后终态（设计 D6）：盘上不会出现“Failed 但没有分类”的中间态。
         if let Err(settle) = results.classify_failure(agent_id, Some(error.code())).await {
             tracing::warn!(
-                target: crate::LOG_TARGET,
+                target: crate::SUBAGENT_LOG_TARGET,
                 agent_id = %agent_id,
                 code = settle.code(),
                 "the failed dispatch could not be classified in the dispatch ledger"
@@ -197,7 +224,7 @@ impl SubagentCoordinator {
         }
         if let Err(settle) = results.notify_terminal(agent_id, status, None).await {
             tracing::warn!(
-                target: crate::LOG_TARGET,
+                target: crate::SUBAGENT_LOG_TARGET,
                 agent_id = %agent_id,
                 code = settle.code(),
                 "the failed dispatch could not be settled in the dispatch ledger"
@@ -223,7 +250,7 @@ impl SubagentCoordinator {
             .is_err()
         {
             tracing::warn!(
-                target: crate::LOG_TARGET,
+                target: crate::SUBAGENT_LOG_TARGET,
                 agent_id = %agent_id,
                 "the task of the terminated subagent could not be stopped"
             );
@@ -243,7 +270,7 @@ impl SubagentCoordinator {
             .await
         {
             tracing::warn!(
-                target: crate::LOG_TARGET,
+                target: crate::SUBAGENT_LOG_TARGET,
                 agent_id = %agent_id,
                 code = error.code(),
                 "the termination claim could not be released after a failed termination"
@@ -279,18 +306,29 @@ impl Subagent for SubagentCoordinator {
     ///
     /// 步骤顺序是契约：定义解析 → 形态判定与门控 → 台账登记 → 按形态执行 → 归还槽位 →
     /// 台账结算。任何一步失败都在那一步返回，失败不留计划、不占槽位、不创建会话。
+    /// 受理与终态各记一条生命周期日志，早期拒绝与执行失败记告警，全部写入
+    /// `logs/subagent.log`（target 见 [`crate::SUBAGENT_LOG_TARGET`]）。
     fn dispatch<'a>(
         &'a self,
         input: DispatchInput,
         caller: CallerContext,
     ) -> BoxFuture<'a, Result<DispatchResult, AgentCoordinationError>> {
         Box::pin(async move {
+            let started = Instant::now();
             // 1. 定义解析：请求里的 `agent_type` 决定系统提示、工具策略、模型与权限模式。
-            let mut resolved = self
+            //    拒绝发生在计划铸造之前：还没有 `agent_id` 可记，告警按调用方上下文定位。
+            let mut resolved = match self
                 .ports
                 .definition
                 .resolve_definition(input.agent_type.as_deref(), &caller)
-                .await?;
+                .await
+            {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    warn_dispatch_rejected(&caller, &input, &error);
+                    return Err(error);
+                }
+            };
             // 1.1 调用方显式指定的模型优先：定义只在未指定时生效。推理强度是独立的运行期
             //     旋钮，覆盖模型时保留定义里的取值——调用方换的是模型，没有要求换思考配置。
             if let Some(model) = input.model.as_deref() {
@@ -300,7 +338,13 @@ impl Subagent for SubagentCoordinator {
                     .as_ref()
                     .and_then(|resolved| resolved.reasoning_effort.clone());
                 let mut resolved_model =
-                    self.ports.definition.resolve_model(model, &caller).await?;
+                    match self.ports.definition.resolve_model(model, &caller).await {
+                        Ok(resolved_model) => resolved_model,
+                        Err(error) => {
+                            warn_dispatch_rejected(&caller, &input, &error);
+                            return Err(error);
+                        }
+                    };
                 if let (Some(effort), Some(model)) = (effort, resolved_model.as_mut()) {
                     model.reasoning_effort.get_or_insert(effort);
                 }
@@ -318,14 +362,45 @@ impl Subagent for SubagentCoordinator {
                 }
             }
             // 2. 形态判定 + 门控：被拒绝的请求不产生计划、不占槽位，也不创建会话。
-            let PlannedDispatch { plan, slot } = self
+            let PlannedDispatch { plan, slot } = match self
                 .ports
                 .dispatch
                 .route_and_gate(resolved, &input, &caller)
-                .await?;
+                .await
+            {
+                Ok(planned) => planned,
+                Err(error) => {
+                    warn_dispatch_rejected(&caller, &input, &error);
+                    return Err(error);
+                }
+            };
             let planned_agent_id = plan.agent_id.clone();
             // 3. 台账登记（`Pending`）：先登记再执行，起步失败也能在台账里找到这次尝试。
-            self.ports.results.register(plan.clone()).await?;
+            //    登记失败时计划已存在，告警带上 `agent_id`，槽位由 `Drop` 兜底归还。
+            if let Err(error) = self.ports.results.register(plan.clone()).await {
+                tracing::warn!(
+                    target: crate::SUBAGENT_LOG_TARGET,
+                    agent_id = %plan.agent_id,
+                    parent_session = %plan.caller.session_id,
+                    definition = %plan.definition_name,
+                    code = error.code(),
+                    "the subagent dispatch could not be registered in the ledger"
+                );
+                return Err(error);
+            }
+            // 受理即记一条生命周期日志：`agent_id`、定义名与形态在这里对齐，此后按
+            // `agent_id` 就能在 `logs/subagent.log` 里串起这次派发的全部诊断。
+            let definition_name = plan.definition_name.clone();
+            let form = plan.form;
+            tracing::info!(
+                target: crate::SUBAGENT_LOG_TARGET,
+                agent_id = %plan.agent_id,
+                parent_session = %plan.caller.session_id,
+                definition = %definition_name,
+                form = ?form,
+                depth = plan.depth,
+                "the subagent dispatch was accepted"
+            );
             // 4. 按形态选执行实现；形态之外的差异都在实现里。
             let result = self.execution(plan.form).execute(plan).await;
             // 5. 槽位在 `execute` 返回后立即归还，理由见模块文档的裁决 48 一节。
@@ -336,7 +411,29 @@ impl Subagent for SubagentCoordinator {
                 Ok(result) => self.record_success(result_agent_id(result), result).await,
                 Err(error) => self.record_failure(&planned_agent_id, error).await,
             }
-            // 7. 原样返回执行结果（包括错误）。
+            // 7. 原样返回执行结果（包括错误）；返回前补终态日志。同步形态至此是完整生命
+            //    周期；后台与两种 fork 的返回只是受理，终态由任务侧结算时另行落日志。
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            match &result {
+                Ok(result) => tracing::info!(
+                    target: crate::SUBAGENT_LOG_TARGET,
+                    agent_id = %result_agent_id(result),
+                    definition = %definition_name,
+                    form = ?form,
+                    outcome = dispatch_outcome(result),
+                    duration_ms,
+                    "the subagent dispatch finished"
+                ),
+                Err(error) => tracing::warn!(
+                    target: crate::SUBAGENT_LOG_TARGET,
+                    agent_id = %planned_agent_id,
+                    definition = %definition_name,
+                    form = ?form,
+                    code = error.code(),
+                    duration_ms,
+                    "the subagent dispatch failed"
+                ),
+            }
             result
         })
     }
@@ -430,6 +527,13 @@ impl Subagent for SubagentCoordinator {
             //    `Running`，也没有第二个结算方）。
             let session_id = SessionId::from(agent_id.as_str());
             if let Err(error) = self.ports.runtime.api.abort(&session_id).await {
+                let error = crate::error::agent_error(error);
+                tracing::warn!(
+                    target: crate::SUBAGENT_LOG_TARGET,
+                    agent_id = %agent_id,
+                    code = error.code(),
+                    "the active run could not be aborted while terminating the subagent"
+                );
                 self.release_claim(&caller.session_id, agent_id).await;
                 self.stop_task_settled_by_claim(
                     &caller.session_id,
@@ -437,9 +541,16 @@ impl Subagent for SubagentCoordinator {
                     record.task_id.as_ref(),
                 )
                 .await;
-                return Err(crate::error::agent_error(error));
+                return Err(error);
             }
             if let Err(error) = self.ports.runtime.api.dispose(&session_id).await {
+                let error = crate::error::agent_error(error);
+                tracing::warn!(
+                    target: crate::SUBAGENT_LOG_TARGET,
+                    agent_id = %agent_id,
+                    code = error.code(),
+                    "the agent instance could not be disposed while terminating the subagent"
+                );
                 self.release_claim(&caller.session_id, agent_id).await;
                 self.stop_task_settled_by_claim(
                     &caller.session_id,
@@ -447,7 +558,7 @@ impl Subagent for SubagentCoordinator {
                     record.task_id.as_ref(),
                 )
                 .await;
-                return Err(crate::error::agent_error(error));
+                return Err(error);
             }
             // 4. 后台任务按父级来源终止；没有任务编号（同步形态）时这一步什么也不做。
             //
@@ -467,7 +578,7 @@ impl Subagent for SubagentCoordinator {
                 .await
             {
                 tracing::warn!(
-                    target: crate::LOG_TARGET,
+                    target: crate::SUBAGENT_LOG_TARGET,
                     agent_id = %agent_id,
                     code = error.code(),
                     "the terminated subagent could not be settled in the dispatch ledger"
@@ -483,7 +594,7 @@ impl Subagent for SubagentCoordinator {
                 Ok(record) => record.status,
                 Err(error) => {
                     tracing::warn!(
-                        target: crate::LOG_TARGET,
+                        target: crate::SUBAGENT_LOG_TARGET,
                         agent_id = %agent_id,
                         code = error.code(),
                         "the terminated subagent could not be read back from the dispatch ledger"

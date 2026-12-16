@@ -214,7 +214,7 @@ impl LedgerStoreLayer {
                 Ok(None) => {}
                 Err(error) => {
                     tracing::warn!(
-                        target: crate::LOG_TARGET,
+                        target: crate::SUBAGENT_LOG_TARGET,
                         agent_id = agent,
                         code = error.code(),
                         "a dispatch ledger file was skipped because it could not be read"
@@ -273,7 +273,7 @@ impl LedgerStoreLayer {
                 Ok(None) => {}
                 Err(error) => {
                     tracing::warn!(
-                        target: crate::LOG_TARGET,
+                        target: crate::SUBAGENT_LOG_TARGET,
                         code = error.code(),
                         "a dispatch ledger file was skipped during eviction"
                     );
@@ -293,7 +293,7 @@ impl LedgerStoreLayer {
                 Ok(()) => removed.push(agent_id),
                 Err(error) => {
                     tracing::warn!(
-                        target: crate::LOG_TARGET,
+                        target: crate::SUBAGENT_LOG_TARGET,
                         agent_id = %agent_id,
                         code = error.code(),
                         "a dispatch ledger record could not be evicted"

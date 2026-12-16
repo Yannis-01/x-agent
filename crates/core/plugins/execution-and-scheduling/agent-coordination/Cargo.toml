@@ -48,3 +48,4 @@ futures-util = "0.3"
 model-access-contracts = { workspace = true }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }

@@ -1014,6 +1014,7 @@ dependencies = [
  "tool-execution-contracts",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

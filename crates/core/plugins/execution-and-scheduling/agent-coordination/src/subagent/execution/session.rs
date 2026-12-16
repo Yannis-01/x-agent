@@ -86,7 +86,7 @@ pub(crate) fn permission_mode(name: Option<&str>) -> Option<PermissionMode> {
         "auto" => PermissionMode::Auto,
         other => {
             tracing::warn!(
-                target: crate::LOG_TARGET,
+                target: crate::SUBAGENT_LOG_TARGET,
                 permission_mode = other,
                 "the session permission mode is unknown; falling back to the session default mode"
             );

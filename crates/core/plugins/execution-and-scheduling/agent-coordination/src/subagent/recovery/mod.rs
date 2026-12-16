@@ -259,7 +259,7 @@ impl RecoveryLayer {
         // 先分类、后终态（设计 D6）：盘上不会出现“Failed 但没有分类”的中间态。
         if let Err(error) = results.classify(agent_id, Some(error_type)).await {
             tracing::warn!(
-                target: crate::LOG_TARGET,
+                target: crate::SUBAGENT_LOG_TARGET,
                 agent_id = %agent_id,
                 code = error.code(),
                 "the failed resume could not be classified in the dispatch ledger"
@@ -270,7 +270,7 @@ impl RecoveryLayer {
             .await
         {
             tracing::warn!(
-                target: crate::LOG_TARGET,
+                target: crate::SUBAGENT_LOG_TARGET,
                 agent_id = %agent_id,
                 code = error.code(),
                 "the failed resume could not be settled in the dispatch ledger"
@@ -369,7 +369,7 @@ impl RecoveryLayer {
             .await
         {
             tracing::warn!(
-                target: crate::LOG_TARGET,
+                target: crate::SUBAGENT_LOG_TARGET,
                 agent_id = %agent_id,
                 code = error.code(),
                 "the resumed submission could not be recorded in the dispatch ledger"
@@ -413,7 +413,7 @@ impl SubagentRecovery for RecoveryLayer {
             let projection = project_outcome(&report.outcome);
             if let Err(error) = results.classify(agent_id, projection.error_type).await {
                 tracing::warn!(
-                    target: crate::LOG_TARGET,
+                    target: crate::SUBAGENT_LOG_TARGET,
                     agent_id = %agent_id,
                     code = error.code(),
                     "the resumed run could not be classified in the dispatch ledger"
