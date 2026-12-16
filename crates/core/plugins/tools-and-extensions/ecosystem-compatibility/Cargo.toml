@@ -18,7 +18,6 @@ agent-runtime-contracts = { workspace = true }
 cac-llm-contracts = { workspace = true }
 context-management-contracts = { workspace = true }
 tool-execution-contracts = { workspace = true }
-cmdline-contracts = { path = "../../../contracts/cmdline-contracts" }
 goal-contracts = { workspace = true }
 shell-contracts = { workspace = true }
 skill-command-contracts = { path = "../../../contracts/skill-command-contracts" }

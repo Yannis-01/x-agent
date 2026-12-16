@@ -1488,7 +1488,6 @@ dependencies = [
  "agent-runtime-contracts",
  "async-trait",
  "cac-llm-contracts",
- "cmdline-contracts",
  "codeagent-compatibility-plugin-host-manager",
  "codeagent-plugin-observability-service",
  "codeagent-plugin-sdk-integration",
