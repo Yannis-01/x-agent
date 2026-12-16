@@ -954,50 +954,45 @@ pub(super) async fn mount_context(
 
 /// 摘要引擎依赖模型运行时，必须在 `LlmRuntimeService` 发布之后再挂载。
 pub(super) async fn mount_compact_llm(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+    mount_after_model::<_, CompactLlmService>(runtime, CompactLlmPlugin, ()).await
+}
+
+// 发布模型服务时，摘要与上下文服务可能正在重挂载。等待同一实例的状态变化，
+// 避免把依赖短暂撤下当作启动失败，也不重复安装插件或提交用户输入。
+async fn mount_after_model<P: cordis_rs::Plugin, S: Service>(
+    runtime: &mut BuiltinRuntime,
+    plugin: P,
+    config: P::Config,
+) -> io::Result<()> {
     let handle = runtime
-        .mount_handle(
-            PluginId::from(CompactLlmService::NAME),
-            CompactLlmPlugin,
-            (),
-        )
+        .mount_handle(PluginId::from(S::NAME), plugin, config)
         .await?;
-    // 模型服务发布时 CompactService 可能正在重挂载。等待同一实例的状态变化，
-    // 避免在依赖短暂撤下时中断启动，也不重复安装插件。
     let mut snapshot = handle.state();
-    if snapshot.state == FiberState::Pending {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while matches!(snapshot.state, FiberState::Pending | FiberState::Loading) {
-                snapshot = handle
-                    .wait_state(snapshot.revision)
-                    .await
-                    .map_err(io::Error::other)?;
-            }
-            Ok::<_, io::Error>(())
-        })
-        .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "timed out waiting for {} (missing dependencies: {:?})",
-                    CompactLlmService::NAME,
-                    snapshot.missing_dependencies
-                ),
-            )
-        })??;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while matches!(snapshot.state, FiberState::Pending | FiberState::Loading) {
+        snapshot = tokio::time::timeout_at(deadline, handle.wait_state(snapshot.revision))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "timed out waiting for {} (missing dependencies: {:?})",
+                        S::NAME,
+                        snapshot.missing_dependencies
+                    ),
+                )
+            })?
+            .map_err(io::Error::other)?;
     }
     if snapshot.state != FiberState::Active {
         return Err(io::Error::other(format!(
             "built-in service {} did not become active (state: {:?}, missing dependencies: {:?})",
-            CompactLlmService::NAME,
+            S::NAME,
             snapshot.state,
             snapshot.missing_dependencies
         )));
     }
-    runtime
-        .context()
-        .get::<CompactLlmService>()
-        .map_err(io::Error::other)?;
+    runtime.context().get::<S>().map_err(io::Error::other)?;
     Ok(())
 }
 
@@ -1104,13 +1099,20 @@ pub(super) async fn mount_v2(
     data_dir: &Path,
     tool_runtime: Option<&ToolRuntimeHandle>,
 ) -> io::Result<Arc<AgentRuntimeService>> {
-    super::host_assembly::mount_serving_service::<_, AgentRuntimeService>(runtime, data_dir, || {
-        (
+    let slot = AgentRuntimeService::NAME;
+    if let Some(mount) = super::host_assembly::take_serving_replacement(&runtime.context(), slot)? {
+        super::host_assembly::mount_selected_replacement(slot, mount, runtime, data_dir).await?;
+    } else {
+        mount_after_model::<_, AgentRuntimeService>(
+            runtime,
             codeagent_plugin_agent_runtime::AgentRuntimePlugin,
             tool_runtime.map(|handle| handle.authority.clone()),
         )
-    })
-    .await
+        .await?;
+    }
+    runtime
+        .service::<AgentRuntimeService>()
+        .map_err(io::Error::other)
 }
 
 /// 挂载对话运行时和会话路由。必须在运行时依赖的模型服务发布之后调用：
