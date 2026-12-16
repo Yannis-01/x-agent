@@ -913,6 +913,8 @@ async fn session_closed_clears_prepared_scope() {
             SessionClosedPayload {
                 cwd: None,
                 reason: SessionCloseReason::Other,
+                parent_session_id: None,
+                parent_type: None,
             },
         ))
         .unwrap();

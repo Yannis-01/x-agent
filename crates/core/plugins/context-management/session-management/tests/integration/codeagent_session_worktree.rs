@@ -660,6 +660,8 @@ async fn rejected_switch_cannot_report_success_or_remove_an_active_checkout() {
             SessionClosedPayload {
                 cwd: None,
                 reason: SessionCloseReason::Other,
+                parent_session_id: None,
+                parent_type: None,
             },
         ),
     )
@@ -676,6 +678,8 @@ async fn rejected_switch_cannot_report_success_or_remove_an_active_checkout() {
                 source: SessionRestoreSource::Open,
                 cwd: repo.path().to_owned(),
                 created_at: None,
+                parent_session_id: None,
+                parent_type: None,
             },
         ),
     )
@@ -726,6 +730,8 @@ async fn copied_parent_metadata_never_grants_child_worktree_ownership() {
                     source: SessionRestoreSource::Open,
                     cwd: repo.path().to_owned(),
                     created_at: None,
+                    parent_session_id: None,
+                    parent_type: None,
                 },
             ),
         )
@@ -1260,6 +1266,8 @@ async fn optional_settings_reapply_preserves_only_open_worktree_guards() {
             SessionClosedPayload {
                 cwd: None,
                 reason: SessionCloseReason::Other,
+                parent_session_id: None,
+                parent_type: None,
             },
         ),
     )
@@ -1281,6 +1289,8 @@ async fn optional_settings_reapply_preserves_only_open_worktree_guards() {
                 source: SessionRestoreSource::Open,
                 cwd: repo.path().to_owned(),
                 created_at: None,
+                parent_session_id: None,
+                parent_type: None,
             },
         ),
     )
@@ -1474,6 +1484,8 @@ async fn restore_rehydrates_and_close_cleans_in_memory_guard_denies_escape() {
         SessionClosedPayload {
             cwd: None,
             reason: SessionCloseReason::Other,
+            parent_session_id: None,
+            parent_type: None,
         },
     ))
     .unwrap();
@@ -1497,6 +1509,8 @@ async fn restore_rehydrates_and_close_cleans_in_memory_guard_denies_escape() {
             source: SessionRestoreSource::Open,
             cwd: repo_root.clone(),
             created_at: None,
+            parent_session_id: None,
+            parent_type: None,
         },
     ))
     .unwrap();

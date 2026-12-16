@@ -321,7 +321,10 @@ impl Inner {
     }
 
     /// 工具清单：经 tools 域的目录服务查询；服务缺席记一次 debug 并返回空清单。
-    fn tools(
+    ///
+    /// 目录读取是异步的（工具定义变换在派发后返回清单），因此本函数也异步：调用方都已在
+    /// 异步装配路径上。
+    async fn tools(
         &self,
         session_id: &SessionId,
         agent: Option<&AgentIdentity>,
@@ -342,7 +345,7 @@ impl Inner {
                 return Vec::new();
             }
         };
-        match catalog.api.list_tools(session_id, agent, model) {
+        match catalog.api.list_tools(session_id, agent, model).await {
             Ok(tools) => tools,
             Err(error) => {
                 tracing::warn!(

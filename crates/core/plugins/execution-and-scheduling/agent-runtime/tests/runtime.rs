@@ -144,6 +144,8 @@ async fn session_closed_disposes_the_runtime_instance_for_that_session() {
                 SessionClosedPayload {
                     cwd: None,
                     reason: SessionCloseReason::UserRequest,
+                    parent_session_id: None,
+                    parent_type: None,
                 },
             )
             .with_session_id("closed-session"),

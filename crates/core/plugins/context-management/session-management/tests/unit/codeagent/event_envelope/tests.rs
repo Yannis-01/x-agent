@@ -12,6 +12,8 @@ fn closed() -> SessionClosedPayload {
     SessionClosedPayload {
         cwd: None,
         reason: SessionCloseReason::Other,
+        parent_session_id: None,
+        parent_type: None,
     }
 }
 
@@ -23,6 +25,8 @@ fn envelope_for_carries_the_session_and_the_fixed_source() {
         SessionClosedPayload {
             cwd: None,
             reason: SessionCloseReason::UserRequest,
+            parent_session_id: None,
+            parent_type: None,
         },
     );
 

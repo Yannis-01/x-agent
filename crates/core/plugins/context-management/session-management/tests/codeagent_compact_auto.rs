@@ -864,6 +864,8 @@ async fn closing_the_session_clears_its_breaker() {
             SessionClosedPayload {
                 cwd: None,
                 reason: SessionCloseReason::Other,
+                parent_session_id: None,
+                parent_type: None,
             },
         ))
         .unwrap();
@@ -892,6 +894,8 @@ async fn closing_the_session_during_compaction_does_not_resurrect_tracking_state
             SessionClosedPayload {
                 cwd: None,
                 reason: SessionCloseReason::Other,
+                parent_session_id: None,
+                parent_type: None,
             },
         ))
         .unwrap();

@@ -485,9 +485,10 @@ pub fn real_assembly(
         provider_id: None,
         model_id: "catalog".to_owned(),
     };
-    let tools = catalog
-        .api
-        .list_tools(&probe_session, None, &model)
+    // 工具清单读取随契约改为异步（工具定义变换在派发后返回清单）；装配入口是同步函数，
+    // 目录实现当前同步取数，这里阻塞等待其立即就绪的 Future。
+    // TODO(contracts): 内核装配改成异步后去掉这个阻塞桥。
+    let tools = futures_executor::block_on(catalog.api.list_tools(&probe_session, None, &model))
         .map_err(|error| {
             io::Error::other(format!("kernel tool catalog is unavailable: {error:?}"))
         })?;

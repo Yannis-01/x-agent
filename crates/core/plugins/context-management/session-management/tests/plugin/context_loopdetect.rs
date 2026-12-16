@@ -261,6 +261,8 @@ async fn tool_blocks_drive_detection_and_close_releases_state() {
         SessionClosedPayload {
             cwd: None,
             reason: context_management_contracts::session::SessionCloseReason::Other,
+            parent_session_id: None,
+            parent_type: None,
         },
     ))
     .expect("session closed emit must succeed");

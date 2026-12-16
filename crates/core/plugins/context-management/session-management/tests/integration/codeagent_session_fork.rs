@@ -38,7 +38,7 @@ use context_management_contracts::session::session_meta::{
     SessionMetaApi, SessionMetaUpdatedPayload, SetSessionMetaParams,
 };
 use context_management_contracts::session::{
-    Message, MessageAnchor, MessageBlock, MessageId, MessageRange, SessionError,
+    Message, MessageAnchor, MessageBlock, MessageId, MessageRange, ParentType, SessionError,
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::transcript::{
@@ -309,6 +309,23 @@ async fn clone_copies_the_whole_context_and_keeps_the_source_intact() {
         Some(ForkOrigin::new(source.clone(), ForkMode::Clone, None)),
         "订阅方按同一处键名解析出分叉来源"
     );
+    // 分叉同样由来源会话派生：`created` 的类型化事实里带父会话与形态，不必只靠参数袋。
+    let origin = h
+        .sink_events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|event| match event {
+            RecordedEvent::Created(session, payload) if session == &outcome.session_id => {
+                Some((payload.parent_session_id.clone(), payload.parent_type))
+            }
+            _ => None,
+        });
+    assert_eq!(
+        origin,
+        Some((Some(source.clone()), ParentType::ForkRoot)),
+        "分叉的 created 带父会话与 fork 形态"
+    );
     assert!(
         !created.contains_key(FORK_TITLE),
         "没有自定义标题时不附带 title"
@@ -456,6 +473,22 @@ async fn agent_fork_stores_the_transcript_under_the_session_subagents_directory(
             .and_then(|value| value.as_str().map(str::to_owned)),
         Some(agent_id.to_owned()),
         "子代理形态的来源信息随事件带出"
+    );
+    let origin = h
+        .sink_events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|event| match event {
+            RecordedEvent::Created(session, payload) if session == &outcome.session_id => {
+                Some((payload.parent_session_id.clone(), payload.parent_type))
+            }
+            _ => None,
+        });
+    assert_eq!(
+        origin,
+        Some((Some(source.clone()), ParentType::Parent)),
+        "子代理形态的 created 把父会话与形态带成类型化字段"
     );
 
     let listed = h.transcript_api().list_transcripts(None).await.unwrap();

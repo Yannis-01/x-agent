@@ -32,6 +32,8 @@ fn created(session: &str, cwd: &std::path::Path) -> EventEnvelope<SessionCreated
         SessionCreatedPayload {
             cwd: cwd.to_path_buf(),
             params: BTreeMap::new(),
+            parent_session_id: None,
+            parent_type: Default::default(),
         },
     )
 }
@@ -43,6 +45,8 @@ fn restored(session: &str, cwd: &std::path::Path) -> EventEnvelope<SessionStateR
             source: SessionRestoreSource::Open,
             cwd: cwd.to_path_buf(),
             created_at: None,
+            parent_session_id: None,
+            parent_type: None,
         },
     )
 }
@@ -344,7 +348,13 @@ async fn session_events_maintain_associations() {
 
     // 永久删除只移除关联，Workspace 登记保留。
     context
-        .parallel::<SessionDeletedEvent>(session_envelope("session-3", SessionDeletedPayload {}))
+        .parallel::<SessionDeletedEvent>(session_envelope(
+            "session-3",
+            SessionDeletedPayload {
+                parent_session_id: None,
+                parent_type: None,
+            },
+        ))
         .await
         .expect("event dispatched");
     assert!(ids("ws_2").await.is_empty());

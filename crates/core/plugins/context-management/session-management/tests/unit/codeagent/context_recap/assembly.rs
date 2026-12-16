@@ -259,6 +259,8 @@ impl Mounted {
                 SessionClosedPayload {
                     cwd: None,
                     reason: SessionCloseReason::Other,
+                    parent_session_id: None,
+                    parent_type: None,
                 },
             ))
             .unwrap();
@@ -374,6 +376,8 @@ async fn closed_event_for_an_unreadable_session_is_skipped() {
             SessionClosedPayload {
                 cwd: None,
                 reason: SessionCloseReason::Other,
+                parent_session_id: None,
+                parent_type: None,
             },
         ))
         .unwrap();

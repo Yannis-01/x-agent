@@ -77,6 +77,7 @@ impl Session {
         self.validate_create(parts.session_id.as_ref(), parts.dispose_session_id.as_ref())?;
         let (entry, init) = self.plan_create(parts).await?;
         let context = entry.context.clone();
+        let parent_type = entry.parent_type.unwrap_or_default();
         let generation = entry.generation;
         let session_id = context.session_id.clone();
         let _opening = self.inner.archive_gate.opening(&session_id)?;
@@ -84,8 +85,15 @@ impl Session {
         if self.register(entry)?.is_some() {
             return Err(already_registered());
         }
-        self.register_created(session_id, context, generation, init, create_params)
-            .await
+        self.register_created(
+            session_id,
+            context,
+            parent_type,
+            generation,
+            init,
+            create_params,
+        )
+        .await
     }
 
     /// ② 切换场景 + 解析 id/权限/目录，构造待登记条目与 init 输入。
@@ -241,6 +249,7 @@ impl Session {
         &self,
         session_id: SessionId,
         context: SessionContext,
+        parent_type: ParentType,
         generation: u64,
         init: Option<EntryInput>,
         params: std::collections::BTreeMap<String, Value>,
@@ -279,7 +288,15 @@ impl Session {
             .to_path_buf();
         self.inner
             .events
-            .created(&session_id, SessionCreatedPayload { cwd, params })
+            .created(
+                &session_id,
+                SessionCreatedPayload {
+                    cwd,
+                    params,
+                    parent_session_id: handle.context.parent_session_id.clone(),
+                    parent_type,
+                },
+            )
             .await;
         Ok(handle)
     }
@@ -330,6 +347,8 @@ impl Session {
         let restored = restore(session_id, &records);
         let entry = self.restored_entry(session_id, restored, &records, cwd, parent_session_id)?;
         let context = entry.context.clone();
+        // 形态取转录 init 记录的 `parentType`；旧转录没有记录时保持未知，不按父会话反推。
+        let parent_type = entry.parent_type;
         let generation = entry.generation;
         // 登记注册表。并发的 create/open 抢先登记了同一会话时幂等返回它的句柄，不重发事件。
         if let Some(existing) = self.register(entry)? {
@@ -374,6 +393,8 @@ impl Session {
                         .unwrap_or(Path::new(""))
                         .to_path_buf(),
                     created_at,
+                    parent_session_id: context.parent_session_id.clone(),
+                    parent_type,
                 },
             )
             .await;
@@ -720,9 +741,19 @@ impl Session {
     /// 目录（`get_session_data_dir` 指向的目录），会话没有主转录文件时同样清目录。
     ///
     /// 删除成功后发布 `session-management/session/next/deleted`。它是通知型事件：只在删除已生效后发出，删除返回前
-    /// 等待全部订阅方执行完成，某个订阅方失败不影响删除结果。
+    /// 等待全部订阅方执行完成，某个订阅方失败不影响删除结果。载荷带上删除前的父子关系：记录随会话
+    /// 一起消失，订阅方只能从这里拿到它。
     pub(crate) async fn delete(&self, session_id: &SessionId) -> Result<(), SessionError> {
-        self.get_session(session_id).await?;
+        let response = self.get_session(session_id).await?;
+        // 注册表里的条目比查询投影更完整（投影只把「转录落在父会话目录」证明出的形态记成
+        // `Parent`）；条目在随后的 `close` 里被移除，先把事实取走。
+        let registered = self.read_registry().ok().and_then(|registry| {
+            registry
+                .get(session_id)
+                .map(|entry| (entry.context.parent_session_id.clone(), entry.parent_type))
+        });
+        let (parent_session_id, parent_type) = registered
+            .unwrap_or_else(|| (response.info.parent_id.clone(), response.info.parent_type));
         let generation = self
             .read_registry()?
             .get(session_id)
@@ -746,7 +777,13 @@ impl Session {
             .map_err(SessionError::Transcript)?;
         self.inner
             .events
-            .deleted(session_id, SessionDeletedPayload {})
+            .deleted(
+                session_id,
+                SessionDeletedPayload {
+                    parent_session_id,
+                    parent_type,
+                },
+            )
             .await;
         // 删除事件先交给现有作用域，之后只退役这一次会话，不能影响同 ID 的新代次。
         if let Some(generation) = generation {

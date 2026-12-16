@@ -406,6 +406,8 @@ async fn session_closed_clears_the_state_for_a_later_over_limit() {
             SessionClosedPayload {
                 cwd: None,
                 reason: SessionCloseReason::Other,
+                parent_session_id: None,
+                parent_type: None,
             },
         ))
         .unwrap();
