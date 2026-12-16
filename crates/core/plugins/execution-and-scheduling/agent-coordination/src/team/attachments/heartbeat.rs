@@ -167,6 +167,7 @@ pub(crate) fn register(
                         collect(identity.as_ref(), team.as_ref(), &mut payload).await
                     {
                         tracing::warn!(
+                            target: crate::LOG_TARGET,
                             session_id = %payload.session_id,
                             code = error.code(),
                             "the teammate heartbeat attachment could not be collected"

@@ -452,6 +452,7 @@ impl ShutdownCoordinator {
                 Ok(manifest) => Some(manifest),
                 Err(error) => {
                     tracing::warn!(
+                        target: crate::LOG_TARGET,
                         team_name,
                         member_name,
                         code = error.code(),
@@ -577,6 +578,7 @@ fn warn_step(
     error: &AgentCoordinationError,
 ) {
     tracing::warn!(
+        target: crate::LOG_TARGET,
         team_name,
         member_name,
         step,
@@ -589,6 +591,7 @@ fn warn_step(
 fn warn_task(team_name: &str, member_name: &str, error: &TaskError) {
     let mapped = crate::error::task_error(error.clone());
     tracing::warn!(
+        target: crate::LOG_TARGET,
         team_name,
         member_name,
         step = "task",

@@ -268,6 +268,7 @@ impl ForkExecution {
             }
             Err(error) => {
                 tracing::warn!(
+                    target: crate::LOG_TARGET,
                     code = error.code(),
                     "the parent session status could not be read before the fork"
                 );
@@ -311,6 +312,7 @@ impl ForkExecution {
             .map_err(|error| crate::error::fork_error(&plan.parent_session_id, error))?;
         if outcome.parent_session_id != plan.parent_session_id {
             tracing::error!(
+                target: crate::LOG_TARGET,
                 expected = %plan.parent_session_id,
                 actual = %outcome.parent_session_id,
                 "the session fork returned a mismatched parent session"
@@ -392,6 +394,7 @@ impl ForkExecution {
             // 分叉能力在场、登记却反悔：不回退同步（分叉已经发生），按真实失败报出（裁决 39）。
             Err(TaskError::Unavailable) => {
                 tracing::warn!(
+                    target: crate::LOG_TARGET,
                     "the task runtime refused a registration it had reported as available after the session was forked; the forked child session is left behind"
                 );
                 isolation::release(&self.workspace, lease).await;
@@ -446,6 +449,7 @@ impl ForkExecution {
         }) {
             progress.forget(&child_session_id);
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 agent_id = %plan.agent_id,
                 code = error.code(),
                 "the accepted inherited run could not be tracked by the activations table"
@@ -494,6 +498,7 @@ impl ForkExecution {
             lease,
         }) {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 agent_id = %plan.agent_id,
                 code = error.code(),
                 "the accepted silent fork could not be tracked by the activations table"

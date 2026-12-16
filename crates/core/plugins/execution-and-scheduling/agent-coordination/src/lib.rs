@@ -26,6 +26,9 @@
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
 
+/// 子代理与团队诊断事件的统一日志 target；宿主按它把日志归入 Agent Runtime 的滚动文件。
+pub const LOG_TARGET: &str = "codeagent_agent_coordination";
+
 pub mod admission;
 pub mod config;
 pub mod context;

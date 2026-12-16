@@ -257,6 +257,7 @@ impl SubagentExecution for BackgroundExecution {
                 // 可用性检查已经放行，登记才反悔：按真实失败报出，不回退同步（裁决 37）。
                 Err(TaskError::Unavailable) => {
                     tracing::warn!(
+                        target: crate::LOG_TARGET,
                         "the task runtime refused a registration it had reported as available"
                     );
                     // 运行不会开始：工作副本由本层收尾，不留无人认领的目录。
@@ -279,6 +280,7 @@ impl SubagentExecution for BackgroundExecution {
             self.progress.track(session_id.clone(), handle.clone());
             let Some(output) = receipt.output else {
                 tracing::warn!(
+                    target: crate::LOG_TARGET,
                     "the task runtime registered a background task without an output file"
                 );
                 self.progress.forget(&session_id);
@@ -330,6 +332,7 @@ impl SubagentExecution for BackgroundExecution {
             }) {
                 self.progress.forget(&session_id);
                 tracing::warn!(
+                    target: crate::LOG_TARGET,
                     agent_id = %plan.agent_id,
                     code = error.code(),
                     "the accepted background run could not be tracked by the activations table"
@@ -387,6 +390,7 @@ pub(crate) fn settle(task_runtime: &dyn TaskRuntimePort, handle: &TaskHandle) {
         usage: None,
     };
     if task_runtime.finish(handle, result).is_err() {
-        tracing::warn!("the failed background task could not be settled");
+        tracing::warn!(
+            target: crate::LOG_TARGET,"the failed background task could not be settled");
     }
 }

@@ -221,6 +221,7 @@ impl TeamEventSink {
         };
         if let Err(error) = context.emit::<E>(payload) {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 event = E::NAME,
                 error = %error,
                 "a team event could not be emitted"

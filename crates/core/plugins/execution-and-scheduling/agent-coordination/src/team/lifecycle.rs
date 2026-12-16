@@ -659,6 +659,7 @@ impl LifecycleInner {
                 CancelOrigin::Shutdown,
             );
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 team_name = %team_name,
                 member_name = %member.name,
                 code = error.code(),
@@ -724,6 +725,7 @@ impl LifecycleInner {
             Ok(receipt) => receipt.handle.task_id,
             Err(error) => {
                 tracing::warn!(
+                    target: crate::LOG_TARGET,
                     team_name,
                     member_name = %member.name,
                     code = crate::error::task_error(error).code(),
@@ -736,6 +738,7 @@ impl LifecycleInner {
             write_member_task(&*self.archive, team_name, &member.name, &task_id).await
         {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 team_name,
                 member_name = %member.name,
                 code = error.code(),
@@ -753,6 +756,7 @@ impl LifecycleInner {
     async fn discard_pointer(&self, team_name: &str, member: &Member, session_id: &SessionId) {
         if let Err(error) = self.identity.unbind(session_id).await {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 team_name,
                 member_name = %member.name,
                 code = error.code(),
@@ -894,6 +898,7 @@ impl LifecycleInner {
             result,
         ) {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 team_name = %round.team_name,
                 member_name = %round.member_name,
                 code = crate::error::task_error(error).code(),
@@ -971,6 +976,7 @@ impl LifecycleInner {
     async fn wake_settled_leader(&self, manifest: &TeamManifest, member_name: &str, prompt: &str) {
         let Some(options) = lock(&self.leader_options).get(&manifest.name).cloned() else {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 team_name = %manifest.name,
                 member_name,
                 "the coordinator has not supplied the leader options of this team; the idle report waits for the leader's next turn"
@@ -980,6 +986,7 @@ impl LifecycleInner {
         // 结算路径没有异步接收方：唤醒失败只记日志（直接调 `wake_leader` 的调用方仍拿到错误）。
         if let Err(error) = self.wake_leader(&manifest.name, options, prompt).await {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 team_name = %manifest.name,
                 member_name,
                 code = error.code(),
@@ -1005,6 +1012,7 @@ impl LifecycleInner {
         let manifest = self.archive.load(team_name).await?;
         let Some(leader_session) = manifest.leader_session else {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 team_name,
                 "the team archive does not record the leader session; the idle report waits for the leader's next turn"
             );
@@ -1040,6 +1048,7 @@ impl LifecycleInner {
             // 排队输入已满：本轮不唤醒，汇报仍在邮箱里等 leader 下次空闲（设计约定的降级）。
             Err(AgentError::QueueFull) => {
                 tracing::warn!(
+                    target: crate::LOG_TARGET,
                     session_id = %leader_session,
                     "the leader input queue is full; the wake-up is skipped and the report stays in the mailbox"
                 );
@@ -1050,6 +1059,7 @@ impl LifecycleInner {
             // WARN 后按"本轮不唤醒"处理（装配契约见设计 §14.1）。
             Err(AgentError::AgentOptionsConflict) => {
                 tracing::warn!(
+                    target: crate::LOG_TARGET,
                     session_id = %leader_session,
                     team_name,
                     "the leader instance was assembled with different agent options; the wake-up is skipped and the report stays in the mailbox"
@@ -1479,6 +1489,7 @@ fn outcome_reason(outcome: LoopOutcome) -> &'static str {
 /// 记一条结算失败：结算没有接收方，日志是唯一出口；属性只放稳定错误码与两个名字。
 fn log_settle_failure(round: &MemberRound, error: &AgentCoordinationError) {
     tracing::warn!(
+        target: crate::LOG_TARGET,
         team_name = %round.team_name,
         member_name = %round.member_name,
         code = error.code(),
