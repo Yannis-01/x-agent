@@ -1736,4 +1736,3 @@ impl HookReportSink for TraceReports {
         Ok(())
     }
 }
-

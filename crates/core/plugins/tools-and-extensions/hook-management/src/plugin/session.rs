@@ -531,4 +531,3 @@ async fn emit_initial_user_message(
         tracing::warn!("hook.initial_user_message_append_failed");
     }
 }
-
