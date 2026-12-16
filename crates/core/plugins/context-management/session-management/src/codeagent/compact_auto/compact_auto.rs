@@ -3,11 +3,15 @@
 //! 触发方只经 compact 的 `request_compaction(trigger=Auto)` 入口启动压缩；压缩怎么压、
 //! 提交与事件编排都在 compact 主流程内完成。本插件只维护阈值、告警与 per-session 熔断。
 //! agent loop 等待生命周期返回：达到阈值时压缩完成后，本轮才会继续装配上下文。
+//!
+//! 正因为 loop 在等待，Run 被受理中止时必须由本插件结束在途的压缩：订阅 agent-runtime 的
+//! `agent.aborting` / `loop.aborting`，取消该 Run 在途压缩的请求令牌，压缩主流程随即以中止结束。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use agent_runtime_contracts::execution_and_scheduling::RunId;
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::QuerySource;
 use context_management_contracts::context::service::ContextTokenMeterService;
@@ -42,13 +46,14 @@ const LOG_TARGET: &str = "codeagent_compact_auto";
 /// 单次自动压缩的截止时间。
 const COMPACTION_DEADLINE: Duration = Duration::from_secs(10 * 60);
 
-/// 自动压缩关注的轮次起点：只保留触发所需的会话、模型、取消与消息快照。
+/// 自动压缩关注的轮次起点：只保留触发所需的会话、Run、模型与消息快照。
 struct AutoTurnStart {
     session_id: SessionId,
+    /// 本轮所属的 Run：在途压缩按它归属，Run 被中止时取消。
+    run_id: RunId,
     turn_id: TurnId,
     model: ModelRef,
     model_window: Option<u64>,
-    cancellation: CancellationToken,
     messages: Vec<Message>,
     query_source: QuerySource,
 }
@@ -91,14 +96,8 @@ impl CompactAuto {
             return;
         }
 
-        if self.begin_attempt(
-            &payload.session_id,
-            payload.turn_id.as_str(),
-            tokens,
-            thresholds,
-            &config,
-        ) {
-            self.start_compaction(payload, tokens).await;
+        if let Some(cancellation) = self.begin_attempt(&payload, tokens, thresholds, &config) {
+            self.start_compaction(payload, tokens, cancellation).await;
         }
     }
 
@@ -106,7 +105,12 @@ impl CompactAuto {
     ///
     /// 调用方是 agent loop 等待的 `BeforeTurnStart` waterfall：本方法返回（达到阈值时是
     /// 压缩完成返回）之后，本轮才会继续装配上下文。
-    pub async fn on_before_turn_start(&self, session_id: SessionId, turn_id: TurnId) {
+    pub async fn on_before_turn_start(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        run_id: RunId,
+    ) {
         let Some(session) = self.run.get::<SessionService>().ok() else {
             return;
         };
@@ -128,37 +132,55 @@ impl CompactAuto {
         };
         self.on_turn_start(AutoTurnStart {
             session_id,
+            run_id,
             turn_id,
             model,
             model_window,
-            // TODO(compact-auto): 生命周期载荷暂不带本轮取消令牌；
-            // 先使用独立令牌，接入 Run 取消后再改为随 Turn 中止。
-            cancellation: CancellationToken::new(),
             messages,
             query_source: QuerySource("agentloop".to_owned()),
         })
         .await;
     }
 
+    /// `agent.aborting` / `loop.aborting` 订阅处理器：Run 被受理中止，取消它在途的自动压缩。
+    ///
+    /// 中止早于压缩登记到达时这里只记下该 Run，之后同一 Run 内开始的压缩拿到已取消的令牌。
+    pub fn on_run_aborting(&self, session_id: &SessionId, run_id: Option<RunId>) {
+        let cancelled = self
+            .sessions()
+            .entry(session_id.clone())
+            .or_default()
+            .abort_run(run_id);
+        if cancelled {
+            tracing::info!(
+                target: LOG_TARGET,
+                session_id = %session_id,
+                "compact_auto_aborted_by_run"
+            );
+        }
+    }
+
     fn should_skip(&self, payload: &AutoTurnStart, config: &AutoCompactConfig) -> bool {
         config.disabled || recursion_guard(&payload.query_source)
     }
 
+    /// 本轮允许触发时开始一次压缩，返回这次压缩的请求令牌；不允许或已有在途压缩时返回 `None`。
     fn begin_attempt(
         &self,
-        session_id: &SessionId,
-        turn_id: &str,
+        payload: &AutoTurnStart,
         tokens: u64,
         thresholds: Thresholds,
         config: &AutoCompactConfig,
-    ) -> bool {
+    ) -> Option<CancellationToken> {
         let mut sessions = self.sessions();
-        let state = sessions.entry(session_id.clone()).or_default();
-        state.on_turn_start(turn_id);
+        let state = sessions.entry(payload.session_id.clone()).or_default();
+        state.on_turn_start(payload.turn_id.as_str());
         let allowed = !state.breaker_open()
             && !state.compacted
             && should_auto_compact(tokens, config.auto_enabled, thresholds);
-        allowed && state.begin_compaction()
+        allowed
+            .then(|| state.begin_compaction(payload.run_id.clone()))
+            .flatten()
     }
 
     /// 本轮判定使用的配置：进程级配置叠加此刻的用户全局配置。
@@ -183,7 +205,14 @@ impl CompactAuto {
         read_user_settings(settings, &std::env::current_dir().ok()?).await
     }
 
-    async fn start_compaction(&self, payload: AutoTurnStart, tokens: u64) {
+    /// 发起一次自动压缩并登记结果；`cancellation` 是 [`Self::begin_attempt`] 为这次压缩登记的
+    /// 请求令牌，Run 被受理中止时由 [`Self::on_run_aborting`] 取消。
+    async fn start_compaction(
+        &self,
+        payload: AutoTurnStart,
+        tokens: u64,
+        cancellation: CancellationToken,
+    ) {
         // 在途标记由守卫复位：流程正常结束走 `record_outcome`，future 被丢弃（运行取消）时
         // 由守卫的 Drop 兜底，避免同一会话之后的自动压缩被静默跳过。
         let _in_flight =
@@ -220,7 +249,7 @@ impl CompactAuto {
             direction: None,
             model: payload.model.clone(),
             deadline: Instant::now() + COMPACTION_DEADLINE,
-            cancellation: payload.cancellation.clone(),
+            cancellation,
         };
         let session_id = payload.session_id.clone();
         let outcome = match compact
