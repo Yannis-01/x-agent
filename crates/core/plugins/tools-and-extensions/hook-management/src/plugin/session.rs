@@ -277,14 +277,6 @@ pub(super) fn register(
     .options(ListenerOptions::global()))
         .map_err(io::Error::other)?;
 
-    let reload = engine.clone();
-    ctx.on(Listener::<SessionReload>::sync(move |_, session_id| {
-        reload.0.reload_session_settings(&session_id);
-        Ok(())
-    })
-    .options(ListenerOptions::global()))
-        .map_err(io::Error::other)?;
-
     let changed = engine.clone();
     ctx.on(Listener::<ConfigChanged>::observer(move |_, change| {
         let engine = changed.clone();
@@ -292,6 +284,19 @@ pub(super) fn register(
             engine.0.refresh_settings(&change).await;
             Ok(())
         }
+    })
+    .options(ListenerOptions::global()))
+        .map_err(io::Error::other)?;
+    // SessionReload：强制刷新单个会话的设置快照。
+    //
+    // 与 ConfigChanged 的自动同步不同，这里**不检查 frozen**：会话级 hook 配置在会话开始时
+    // 冻结（`store.rs` 的 `settings_frozen`），后续全局设置变更不再影响它；只有显式的
+    // reload 才能让被冻结的会话重新读取配置。当前没有生产派发方，能力已就绪、待接线
+    // （候选：`/reload` 斜杠命令、HTTP `server.reload` 的会话级变体）。
+    let reload = engine.clone();
+    ctx.on(Listener::<SessionReload>::sync(move |_, session_id| {
+        reload.0.reload_session_settings(&session_id);
+        Ok(())
     })
     .options(ListenerOptions::global()))
         .map_err(io::Error::other)?;
@@ -526,3 +531,4 @@ async fn emit_initial_user_message(
         tracing::warn!("hook.initial_user_message_append_failed");
     }
 }
+

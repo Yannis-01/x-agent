@@ -1,4 +1,5 @@
 mod support;
+use hook_management_contracts::services::SessionReload;
 use codeagent_plugin_configuration_and_feature_flags::{
     SettingsPlugin,
     settings::{SettingsEngine, SettingsPaths},
@@ -15,7 +16,6 @@ use context_management_contracts::session::{
 };
 
 use cordis_plugin_sdk::{FiberHandle, Runtime};
-use hook_management_contracts::services::SessionReload;
 use hook_management_contracts::*;
 use serde_json::{Value, json};
 use std::{
@@ -160,6 +160,8 @@ async fn real_settings_service_loads_five_sources_and_freezes_existing_sessions(
     let new = service.0.list(&fixture.root, "new").unwrap();
     assert_eq!(new.len(), 5);
     assert!(new.iter().any(|entry| entry.id == "new-user"));
+    // "old" 是被冻结的会话：自动同步（config/store.rs:75-81）会跳过它，
+    // 只有显式的 SessionReload 才能强制刷新它的快照。
     fixture
         .runtime
         .context()
