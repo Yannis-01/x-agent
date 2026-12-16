@@ -707,7 +707,7 @@ impl ModelRuntimeBinder for CatalogModelBinder {
     fn bind<'a>(
         &'a self,
         context: CallContext,
-        _target: ModelTargetOptions,
+        target: ModelTargetOptions,
     ) -> Result<Box<dyn LlmRuntimeApi + 'a>, CoreError> {
         if self.generation.is_cancelled() {
             return Err(CoreError::Unavailable {
@@ -717,12 +717,26 @@ impl ModelRuntimeBinder for CatalogModelBinder {
         let catalog = self.catalog.as_deref().ok_or(CoreError::Unavailable {
             code: "MODEL_UNAVAILABLE",
         })?;
-        Ok(Box::new(crate::ScopedModelRuntime::for_catalog(
-            catalog,
-            None,
-            None,
-            context,
-            crate::CodecRegistry::https_builtins(),
-        )))
+        let target = if target.model_id.as_deref() == Some("default") {
+            let model = catalog.effective_default().ok_or(CoreError::Unavailable {
+                code: "MODEL_UNAVAILABLE",
+            })?;
+            ModelTargetOptions {
+                route: model.provider_id,
+                model_id: Some(model.model_id),
+            }
+        } else {
+            target
+        };
+        Ok(Box::new(
+            crate::ScopedModelRuntime::for_catalog(
+                catalog,
+                None,
+                None,
+                context,
+                crate::CodecRegistry::https_builtins(),
+            )
+            .with_fixed_target(target),
+        ))
     }
 }
