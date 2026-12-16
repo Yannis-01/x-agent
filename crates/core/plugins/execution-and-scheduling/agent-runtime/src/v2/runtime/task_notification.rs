@@ -46,8 +46,8 @@ where
     F::Handle: 'static,
 {
     ctx.on(
-        Listener::<TaskNotification>::observer_sync(move |_, properties| {
-            deliver(&directory, &properties);
+        Listener::<TaskNotification>::observer_sync(move |_, event| {
+            deliver(&directory, &event.properties);
             Ok(())
         })
         .options(ListenerOptions::global()),

@@ -19,6 +19,7 @@ use cordis_plugin_sdk::{Listener, Runtime};
 use core_contracts::SessionId;
 use futures_util::{StreamExt, stream};
 use model_access_contracts::inference::{ContentBlock, ModelTargetOptions, PrepareCallOptions};
+use task_jobs_contracts::TaskEvent;
 
 mod support;
 use support::loop_services::{
@@ -1352,6 +1353,22 @@ async fn steer_input_is_injected_into_the_next_turn() {
 }
 
 /// 一条终态任务通知；`sessionID` 由调用方指定。
+/// 把一条终态通知包进统一外层；标识逐次递增，互不相同。
+fn task_event(
+    properties: TaskNotificationProperties,
+) -> task_jobs_contracts::EventEnvelope<TaskNotificationProperties> {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let event_id = format!("0192f0a1-7c3b-7cc8-9d2e-{sequence:012x}");
+    let session_id = properties.session_id.clone();
+    TaskNotification::envelope(
+        event_id,
+        "2026-12-16T00:00:00.000Z".into(),
+        &session_id,
+        properties,
+    )
+}
+
 fn task_notification(session: &str) -> TaskNotificationProperties {
     TaskNotificationProperties {
         session_id: session.into(),
@@ -1420,10 +1437,10 @@ async fn task_notification_is_steered_into_the_next_turn() {
         .expect("the first model request must start");
     // 后台任务在第一轮模型请求进行中进入终态：没有调用方 waiting，通知只能靠插队进入下一轮。
     context
-        .emit::<TaskNotification>(task_notification("task-notification-session"))
+        .emit::<TaskNotification>(task_event(task_notification("task-notification-session")))
         .expect("the notification must dispatch");
     context
-        .emit::<TaskNotification>(task_notification("task-notification-session"))
+        .emit::<TaskNotification>(task_event(task_notification("task-notification-session")))
         .expect("redelivery must be idempotent");
     release.notify_one();
 
@@ -1528,13 +1545,13 @@ async fn each_settlement_of_a_task_reaches_the_next_turn() {
         1_700_000_000_001,
     );
     context
-        .emit::<TaskNotification>(first_turn.clone())
+        .emit::<TaskNotification>(task_event(first_turn.clone()))
         .expect("the notification must dispatch");
     context
-        .emit::<TaskNotification>(first_turn)
+        .emit::<TaskNotification>(task_event(first_turn))
         .expect("redelivery must be idempotent");
     context
-        .emit::<TaskNotification>(second_turn)
+        .emit::<TaskNotification>(task_event(second_turn))
         .expect("a later settlement of the same task must dispatch");
     release.notify_one();
 
@@ -1582,7 +1599,7 @@ async fn task_notification_without_an_instance_is_dropped() {
     let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
     let runtime = context.lease::<AgentRuntimeService>().unwrap();
     context
-        .emit::<TaskNotification>(task_notification("ghost-session"))
+        .emit::<TaskNotification>(task_event(task_notification("ghost-session")))
         .expect("the notification must dispatch");
     assert!(runtime.api.status(&"ghost-session".into()).is_err());
     assert!(runtime.api.list().unwrap().is_empty());
@@ -1626,7 +1643,7 @@ async fn foreground_task_notifications_are_not_steered() {
     let mut properties = task_notification("foreground-task-session");
     properties.foreground = Some(true);
     context
-        .emit::<TaskNotification>(properties)
+        .emit::<TaskNotification>(task_event(properties))
         .expect("the notification must dispatch");
     release.notify_one();
 
@@ -1687,7 +1704,7 @@ async fn task_notification_wakes_an_idle_session() {
     assert_eq!(requests.lock().unwrap().len(), 1);
     // 实例此刻空闲：没有活动 Run 可插队，通知以新的 Run 执行。
     context
-        .emit::<TaskNotification>(task_notification("idle-task-session"))
+        .emit::<TaskNotification>(task_event(task_notification("idle-task-session")))
         .expect("the notification must dispatch");
     for _ in 0..200 {
         if requests.lock().unwrap().len() >= 2 {
