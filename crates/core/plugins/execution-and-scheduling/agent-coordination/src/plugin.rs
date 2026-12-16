@@ -97,9 +97,9 @@ use crate::subagent::definition::DefinitionLayer;
 use crate::subagent::dispatch::gate::DispatchGate;
 use crate::subagent::result::ledger::LedgerStoreLayer;
 use crate::subagent::{
-    Activations, BackgroundExecution, DispatchLayer, ForkExecution, MetadataStoreLayer,
-    RecoveryLayer, ResultLayer, SubagentCoordinator, SubagentPorts, SubagentProgress,
-    SubagentResults, SyncExecution,
+    Activations, BackgroundExecution, DeliverTracking, DispatchLayer, ForkExecution,
+    MetadataStoreLayer, RecoveryLayer, ResultLayer, SubagentCoordinator, SubagentPorts,
+    SubagentProgress, SubagentResults, SyncExecution,
 };
 use crate::team::{
     ArchiveLayer, CoordinatorTeamContext, HostEnvironment, IdentityLayer, LifecycleLayer, Mailbox,
@@ -333,6 +333,15 @@ impl Plugin for AgentCoordinationPlugin {
                 agent_runtime.clone(),
                 session.clone(),
                 metadata_store.clone(),
+                // 唤醒轮次的跟踪端口包：与后台执行形态共用同一份在途 activation 表、任务端口、
+                // 进度上报表与工作副本端口——投递与续命因此走和首轮派发同一条登记、跟踪、
+                // 结算链路。
+                Some(DeliverTracking {
+                    activations: activations.clone(),
+                    task_runtime: task_runtime.clone(),
+                    progress: progress.clone(),
+                    workspace: workspace.clone(),
+                }),
             )),
             task_runtime: task_runtime.clone(),
             runtime: agent_runtime.clone(),

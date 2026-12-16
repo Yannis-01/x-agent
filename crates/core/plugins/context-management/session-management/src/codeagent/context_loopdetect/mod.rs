@@ -576,17 +576,6 @@ impl ContextLoopdetectApi for ContextLoopdetect {
                 }
             },
         );
-        tracing::debug!(
-            target: LOG_TARGET,
-            session_id = %session_id,
-            retried = outcome.retried,
-            self_healed = outcome.self_healed,
-            content_retry_count = outcome.content_retry_count,
-            tool_retry_count = outcome.tool_retry_count,
-            non_tool_loop_turns = outcome.non_tool_loop_turns,
-            skip_detection = outcome.skip_detection,
-            "loop_turn_recorded"
-        );
         outcome
     }
 

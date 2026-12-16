@@ -240,11 +240,6 @@ impl LoadCache {
             }
         };
         if result.records.is_empty() {
-            tracing::debug!(
-                target: LOG_TARGET,
-                path = %path.display(),
-                "empty transcript not cached"
-            );
             return result;
         }
         match stat(path).await {

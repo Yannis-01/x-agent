@@ -242,14 +242,7 @@ impl TranscriptApi for Transcript {
             // 同类后端已在位：只有两边都给出且相等的配置指纹才算幂等重注册（先注册者保留）；
             // 指纹不同或任一方缺失都是冲突。
             return match (registered.config_fingerprint(), fingerprint) {
-                (Some(registered), Some(incoming)) if registered == incoming => {
-                    tracing::info!(
-                        target: LOG_TARGET,
-                        backend_kind = %kind,
-                        "transcript_backend_re_registered_with_an_identical_config"
-                    );
-                    Ok(())
-                }
+                (Some(registered), Some(incoming)) if registered == incoming => Ok(()),
                 _ => {
                     tracing::warn!(target: LOG_TARGET, backend_kind = %kind, "transcript_backend_already_registered");
                     Err(StoreError::AlreadyRegistered { backend_kind: kind })
@@ -257,7 +250,6 @@ impl TranscriptApi for Transcript {
             };
         }
         candidates.push(backend);
-        tracing::info!(target: LOG_TARGET, backend_kind = %kind, "transcript_backend_registered");
         Ok(())
     }
 

@@ -260,17 +260,9 @@ impl Inner {
         };
         match meter.api.get_token_category(session_id, category, &opts) {
             Ok(tokens) => tokens,
-            Err(error) => {
-                // TODO(design): meter provider not implemented——提供方未落地时该分类按 0 记录。
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    session_id = %session_id,
-                    category = ?category,
-                    error = ?error,
-                    "context_category_unavailable"
-                );
-                0
-            }
+            // TODO(design): meter provider not implemented——提供方未落地时该分类按 0 记录；
+            // 提供方缺席是持续状态，不逐次记日志。
+            Err(_) => 0,
         }
     }
 
@@ -293,16 +285,8 @@ impl Inner {
         };
         match meter.api.get_token_details(session_id, model) {
             Ok(details) => details,
-            Err(error) => {
-                // TODO(design): meter provider not implemented——明细数据源未落地时返回空明细。
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    session_id = %session_id,
-                    error = ?error,
-                    "context_token_details_unavailable"
-                );
-                TokenDetails::default()
-            }
+            // TODO(design): meter provider not implemented——明细数据源未落地时返回空明细。
+            Err(_) => TokenDetails::default(),
         }
     }
 

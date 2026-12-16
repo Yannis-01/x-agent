@@ -878,10 +878,7 @@ impl CompactApi for Compact {
 
     fn register_engine(&self, engine: Box<dyn CompactEngine>) -> Result<(), CompactError> {
         match self.engine.set(engine) {
-            Ok(()) => {
-                tracing::info!(target: LOG_TARGET, "compaction_engine_registered");
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(_) => {
                 tracing::warn!(target: LOG_TARGET, "compaction_engine_already_registered");
                 Err(CompactError::EngineAlreadyRegistered)

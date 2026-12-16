@@ -40,7 +40,7 @@ use model_access_contracts::ModelSelectionBackend;
 use model_selection_contracts::services::model_selection::ModelSelector;
 
 use crate::ContextServiceSnapshot;
-use crate::codeagent::context_history_prune::{HistoryPruner, LOG_TARGET, PressureThresholds};
+use crate::codeagent::context_history_prune::{HistoryPruner, PressureThresholds};
 use crate::codeagent::event_envelope::unpack;
 
 /// 挂载失败原因：服务发布或事件订阅被拒，或会话服务不可用。
@@ -149,12 +149,6 @@ impl Plugin for ContextHistoryPrunePlugin {
                 pruner: Arc::clone(&pruner),
             }),
         }))?;
-        tracing::debug!(
-            target: LOG_TARGET,
-            soft_pct = pruner.thresholds().soft(),
-            hard_pct = pruner.thresholds().hard(),
-            "history_prune_plugin_started"
-        );
         Ok(())
     }
 }

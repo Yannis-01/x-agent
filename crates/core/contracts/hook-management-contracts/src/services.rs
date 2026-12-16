@@ -16,7 +16,6 @@ impl Event for ExecuteCodeAgentHook {
     type Args = ExecuteCodeAgentHookRequest;
     type Output = HookBatchResult;
 }
-
 /// Refresh the settings snapshot owned by the Hooks plugin.
 pub struct SessionReload;
 impl Event for SessionReload {
@@ -280,3 +279,4 @@ impl Event for MessageDisplayHook {
     type Args = ExecuteCodeAgentHookRequest;
     type Output = HookBatchResult;
 }
+
