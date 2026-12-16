@@ -168,7 +168,7 @@ if (-not $SkipCargoBuild) {
     try {
         $cargoArgs = @()
         if ($Toolchain) { $cargoArgs += "+$Toolchain" }
-        $cargoArgs += @("build", "--release", "-p", "codeagent-installer-app", "-p", "codeagent-stub", "-p", "codeagent-tui-bridge")
+        $cargoArgs += @("build", "--release", "-p", "codeagent-installer-app", "-p", "codeagent-stub")
         & cargo @cargoArgs
         if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
     } finally {
