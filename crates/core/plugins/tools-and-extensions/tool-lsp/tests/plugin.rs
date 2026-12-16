@@ -22,6 +22,8 @@ use tool_execution_contracts::*;
 #[derive(Default)]
 struct StubLanguage {
     connected: Mutex<bool>,
+    /// Arguments of every file-scoped call, in call order.
+    paths: Mutex<Vec<PathBuf>>,
     definitions: Mutex<Vec<SymbolLocation>>,
     symbols: Mutex<Vec<Symbol>>,
     items: Mutex<Vec<CallHierarchyItem>>,
@@ -35,10 +37,11 @@ impl LanguageService for StubLanguage {
     }
     fn definition<'a>(
         &'a self,
-        _path: &'a Path,
+        path: &'a Path,
         _position: LspPosition,
     ) -> LanguageFuture<'a, LspResult<Vec<SymbolLocation>>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.paths.lock().unwrap().push(path.to_path_buf());
         Box::pin(std::future::ready(Some(Ok(self
             .definitions
             .lock()
@@ -252,6 +255,38 @@ async fn hover_and_definition_are_shaped_from_the_service() {
     // Positions are reported 1-based to the model.
     assert_eq!(structured["symbols"][0]["line"], 10);
     assert_eq!(structured["symbols"][0]["character"], 3);
+    owner.dispose().await.unwrap();
+    f.close().await;
+}
+
+/// A relative path belongs to the session's working directory, which the
+/// runtime freezes into the call before rewrite. Without it the path would be
+/// resolved against the directory the process was started from.
+#[tokio::test]
+async fn a_relative_path_resolves_in_the_session_directory() {
+    let f = Fixture::new().await;
+    let language = Arc::new(StubLanguage::default());
+    *language.connected.lock().unwrap() = true;
+    let owner = mount(&f, language.clone(), true).await;
+    let selected = f.main.join("session-project");
+
+    let mut request = f.call_context().request().clone();
+    request.workspace_id = Some(selected.to_str().unwrap().to_owned().into());
+    let context = ToolCallContext::new(request, f.policy()).unwrap();
+    let input = call(
+        LSP_TOOL_NAME,
+        json!({"operation":"goToDefinition","filePath": "src/lib.rs", "line":4, "character":2}),
+    );
+    let ToolPreparation::Ready(prepared) = f.service.prepare(input, context).await.unwrap() else {
+        panic!("expected an LSP call");
+    };
+    f.service.invoke(prepared).await.unwrap();
+
+    assert_eq!(
+        *language.paths.lock().unwrap(),
+        vec![selected.join("src").join("lib.rs")],
+        "the relative path must be resolved against the session directory"
+    );
     owner.dispose().await.unwrap();
     f.close().await;
 }
