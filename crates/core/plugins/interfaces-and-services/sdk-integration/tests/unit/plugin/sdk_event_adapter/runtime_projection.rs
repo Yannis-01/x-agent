@@ -1,4 +1,4 @@
-//! 领域事件到公开事件名和 wire 载荷的投影测试。
+//! 领域事件到 wire 载荷的投影测试：时间是入参（读侧取信封时间戳）。
 
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::{
@@ -28,7 +28,7 @@ fn block(content: ev::LlmBlockContent) -> ev::LlmBlockReceived {
 fn blocks_map_to_wire_parts() {
     let updated = part_updated(&block(ev::LlmBlockContent::Text {
         text: "hello".into(),
-    }))
+    }), 1.0)
     .unwrap();
     assert_eq!(updated.session_id, "s");
     let Part::TextPart(text) = updated.part else {
@@ -42,7 +42,7 @@ fn blocks_map_to_wire_parts() {
     let reasoning = part_updated(&block(ev::LlmBlockContent::Reasoning {
         text: "think".into(),
         signature: Some("sig".into()),
-    }))
+    }), 1.0)
     .unwrap();
     let Part::ReasoningPart(part) = reasoning.part else {
         panic!("expected a reasoning part");
@@ -53,7 +53,7 @@ fn blocks_map_to_wire_parts() {
         call_id: "call-1".into(),
         tool: "read".into(),
         input: json!({ "path": "a" }),
-    }))
+    }), 1.0)
     .unwrap();
     let Part::ToolPart(part) = tool.part else {
         panic!("expected a tool part");
@@ -82,7 +82,7 @@ fn tool_call(result: ToolResult) -> ev::ToolCallCompleted {
 
 #[test]
 fn tool_call_results_update_the_tool_part_unless_skipped() {
-    let done = tool_call_part_updated(&tool_call(ToolResult::Completed("ok".into()))).unwrap();
+    let done = tool_call_part_updated(&tool_call(ToolResult::Completed("ok".into())), 1.0).unwrap();
     let Part::ToolPart(part) = done.part else {
         panic!("expected a tool part");
     };
@@ -90,7 +90,7 @@ fn tool_call_results_update_the_tool_part_unless_skipped() {
     let state = serde_json::to_value(&part.state).unwrap();
     assert_eq!(state["output"], "ok");
 
-    let failed = tool_call_part_updated(&tool_call(ToolResult::Cancelled)).unwrap();
+    let failed = tool_call_part_updated(&tool_call(ToolResult::Cancelled), 1.0).unwrap();
     let Part::ToolPart(part) = failed.part else {
         panic!("expected a tool part");
     };
@@ -100,8 +100,8 @@ fn tool_call_results_update_the_tool_part_unless_skipped() {
             .contains("cancelled")
     );
 
-    assert!(tool_call_part_updated(&tool_call(ToolResult::Skipped)).is_none());
-    assert!(tool_call_part_updated(&tool_call(ToolResult::OutcomeUnknown)).is_none());
+    assert!(tool_call_part_updated(&tool_call(ToolResult::Skipped), 1.0).is_none());
+    assert!(tool_call_part_updated(&tool_call(ToolResult::OutcomeUnknown), 1.0).is_none());
 }
 
 /// `Completed` 只是“调用执行完了”，不代表成功：`is_error` 是工具判定的业务错误，
@@ -114,7 +114,7 @@ fn a_completed_result_that_is_a_business_error_is_published_as_an_error() {
         truncated: false,
         is_error: true,
     });
-    let updated = tool_call_part_updated(&tool_call(result)).unwrap();
+    let updated = tool_call_part_updated(&tool_call(result), 1.0).unwrap();
     let Part::ToolPart(part) = updated.part else {
         panic!("expected a tool part");
     };
@@ -130,7 +130,7 @@ fn failed_and_rejected_results_publish_their_own_error_text() {
     let failed = tool_call_part_updated(&tool_call(ToolResult::Failed {
         kind: ToolFailureKind::Execution,
         detail: "tool crashed".into(),
-    }))
+    }), 1.0)
     .unwrap();
     let Part::ToolPart(part) = failed.part else {
         panic!("expected a tool part");
@@ -142,7 +142,7 @@ fn failed_and_rejected_results_publish_their_own_error_text() {
     let rejected = tool_call_part_updated(&tool_call(ToolResult::Rejected {
         reason: "policy denied".into(),
         code: Some("policy_denied".into()),
-    }))
+    }), 1.0)
     .unwrap();
     let Part::ToolPart(part) = rejected.part else {
         panic!("expected a tool part");
@@ -171,9 +171,8 @@ fn chunks_carry_the_wire_field_name() {
 }
 
 #[test]
-fn runtime_public_projection_emits_tool_progress() {
-    use core_runtime_services::runtime_public_events::{RuntimePublicEvent, ToolCallProgress};
-    let event = RuntimePublicEvent::ToolProgress(ToolCallProgress {
+fn tool_progress_projection_carries_the_wire_fields() {
+    let projected = tool_progress_properties(&ev::ToolCallProgress {
         session_id: SessionId::from("s"),
         message_id: "msg-1".into(),
         call_id: "call-1".into(),
@@ -182,27 +181,22 @@ fn runtime_public_projection_emits_tool_progress() {
         elapsed_time: 3.0,
         line_count: 1,
         byte_count: 5,
-    });
-    let projected = project_public_event(&event).unwrap().unwrap();
-    assert_eq!(projected.event_type, "session.next.tool.progress");
-    assert_eq!(projected.session_id.as_deref(), Some("s"));
-    assert_eq!(projected.payload["sessionID"], "s");
-    assert_eq!(projected.payload["messageID"], "msg-1");
-    assert_eq!(projected.payload["callID"], "call-1");
-    assert_eq!(projected.payload["output"], "line\n");
-    assert_eq!(projected.payload["fullOutput"], "line\n");
-    assert_eq!(projected.payload["elapsedTime"], 3.0);
-    assert_eq!(projected.payload["lineCount"], 1.0);
-    assert_eq!(projected.payload["byteCount"], 5.0);
-    assert!(projected.payload["timestamp"].as_f64().unwrap() > 0.0);
+    }, 123.0);
+    let projected = serde_json::to_value(&projected).unwrap();
+    assert_eq!(projected["sessionID"], "s");
+    assert_eq!(projected["messageID"], "msg-1");
+    assert_eq!(projected["callID"], "call-1");
+    assert_eq!(projected["output"], "line\n");
+    assert_eq!(projected["fullOutput"], "line\n");
+    assert_eq!(projected["elapsedTime"], 3.0);
+    assert_eq!(projected["lineCount"], 1.0);
+    assert_eq!(projected["byteCount"], 5.0);
+    assert_eq!(projected["timestamp"], 123.0);
 }
 
 #[test]
-fn runtime_public_projection_emits_file_edited_and_watcher_updated() {
-    use core_runtime_services::runtime_public_events::{
-        FileEditOperation, RuntimePublicEvent, ToolCallFileEdit,
-    };
-    let edit = |operation| ToolCallFileEdit {
+fn file_edit_projections_carry_both_perspectives() {
+    let edit = |operation| ev::ToolCallFileEdit {
         session_id: SessionId::from("s"),
         call_id: "call-1".into(),
         tool_name: "Write".into(),
@@ -210,33 +204,25 @@ fn runtime_public_projection_emits_file_edited_and_watcher_updated() {
         operation,
     };
 
-    let edited = project_public_event(&RuntimePublicEvent::FileEdited(edit(
-        FileEditOperation::Add,
-    )))
-    .unwrap()
-    .unwrap();
-    assert_eq!(edited.event_type, "file.edited");
-    assert_eq!(edited.session_id.as_deref(), Some("s"));
-    assert_eq!(edited.payload["sessionID"], "s");
-    assert_eq!(edited.payload["tool"], "Write");
-    assert_eq!(edited.payload["file"], "C:/work/a.txt");
-    assert_eq!(edited.payload["path"], "C:/work/a.txt");
+    let edited = serde_json::to_value(&file_edited_properties(&edit(ev::FileEditOperation::Add)))
+        .unwrap();
+    assert_eq!(edited["sessionID"], "s");
+    assert_eq!(edited["tool"], "Write");
+    assert_eq!(edited["file"], "C:/work/a.txt");
+    assert_eq!(edited["path"], "C:/work/a.txt");
 
-    let created = project_public_event(&RuntimePublicEvent::FileWatcherUpdated(edit(
-        FileEditOperation::Add,
+    let created = serde_json::to_value(&file_watcher_updated_properties(&edit(
+        ev::FileEditOperation::Add,
     )))
-    .unwrap()
     .unwrap();
-    assert_eq!(created.event_type, "file.watcher.updated");
-    assert_eq!(created.payload["sessionID"], "s");
-    assert_eq!(created.payload["file"], "C:/work/a.txt");
-    assert_eq!(created.payload["event"], "add");
+    assert_eq!(created["sessionID"], "s");
+    assert_eq!(created["file"], "C:/work/a.txt");
+    assert_eq!(created["event"], "add");
 
-    let changed = project_public_event(&RuntimePublicEvent::FileWatcherUpdated(edit(
-        FileEditOperation::Change,
+    let changed = serde_json::to_value(&file_watcher_updated_properties(&edit(
+        ev::FileEditOperation::Change,
     )))
-    .unwrap()
     .unwrap();
-    assert_eq!(changed.payload["event"], "change");
+    assert_eq!(changed["event"], "change");
 }
 

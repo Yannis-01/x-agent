@@ -57,7 +57,7 @@ async fn default_http_stream_keeps_legacy_frames_and_process_events_out_of_works
         .publish(
             "legacy-data".into(),
             time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
-            "message.part.delta".into(),
+            "message.part.updated".into(),
             serde_json::json!({"text": "hello"}),
         )
         .await
@@ -68,9 +68,9 @@ async fn default_http_stream_keeps_legacy_frames_and_process_events_out_of_works
         .unwrap()
         .unwrap();
     let text = std::str::from_utf8(&frame).unwrap();
-    assert!(text.contains("event: message.part.delta\n"), "{text}");
+    assert!(text.contains("event: message.part.updated\n"), "{text}");
     assert!(!text.lines().any(|line| line.starts_with("id:")), "{text}");
-    let (_, wrapped) = support::next_event(&mut global, "message.part.delta").await;
+    let (_, wrapped) = support::next_event(&mut global, "message.part.updated").await;
     assert!(wrapped["directory"].is_string());
     assert!(wrapped.get("workspace").is_none());
 }
@@ -156,6 +156,37 @@ async fn typed_model_chunks_reach_the_workspace_stream_without_business_publish_
     let (_, part) = support::next_event(&mut instance, "message.part.updated").await;
     assert_eq!(part["properties"]["part"]["text"], "你好");
     assert_eq!(part["properties"]["sessionID"], "typed-session");
+    // 模型实时流：宿主只发布类型化事件，接收边界投影成实时 wire 形态。
+    runtime
+        .context()
+        .emit::<ev::LiveTokenEvent>(
+            ev::EventEnvelope::new(
+                "00000000-0000-7000-8000-0000000000ac",
+                ev::LiveTokenEvent::NAME,
+                "2026-12-15T00:00:00.000Z",
+                ev::LiveToken {
+                    turn_id: core_contracts::TurnId::from("t"),
+                    attempt_id: "a1".into(),
+                    text: "你".into(),
+                    stream_sequence: 1,
+                    turn_state_version: 2,
+                    token_index: 1,
+                },
+            )
+            .with_visibility(ev::LiveTokenEvent::VISIBILITY)
+            .with_session_id("typed-session")
+            .with_source(ev::SOURCE),
+        )
+        .unwrap();
+    let (_, live) = support::next_event(&mut instance, "message.part.delta").await;
+    let properties = &live["properties"];
+    assert_eq!(properties["text"], "你");
+    assert_eq!(properties["token_index"], 1);
+    assert_eq!(properties["turnID"], "t");
+    assert_eq!(properties["turnStateVersion"], 2);
+    assert_eq!(properties["attemptID"], "a1");
+    assert_eq!(properties["streamSequence"], 1);
+    assert!(properties["occurredAt"].is_string());
 }
 
 #[tokio::test]
@@ -319,7 +350,7 @@ async fn explicit_replay_keeps_the_fixed_server_format_and_validates_cursor_view
             .publish(
                 format!("delta-{index}"),
                 time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
-                "message.part.delta".into(),
+                "message.part.updated".into(),
                 serde_json::json!({"text": index.to_string()}),
             )
             .await
@@ -339,8 +370,8 @@ async fn explicit_replay_keeps_the_fixed_server_format_and_validates_cursor_view
     let mut global = support::open(&app, "/api/v2/global/event", Some(&global_cursor), None).await;
     support::next_event(&mut instance, "server.connected").await;
     support::next_event(&mut global, "server.connected").await;
-    let (instance_position, first) = support::next_event(&mut instance, "message.part.delta").await;
-    let (global_position, wrapped) = support::next_event(&mut global, "message.part.delta").await;
+    let (instance_position, first) = support::next_event(&mut instance, "message.part.updated").await;
+    let (global_position, wrapped) = support::next_event(&mut global, "message.part.updated").await;
     assert_eq!(wrapped["directory"], key);
     assert!(wrapped.get("workspace").is_none());
     assert_eq!(wrapped["payload"], first);
@@ -363,14 +394,14 @@ async fn explicit_replay_keeps_the_fixed_server_format_and_validates_cursor_view
         assert_eq!(connected.as_object().unwrap().len(), 1);
         assert!(connected["epoch"].is_string());
         let (alias_position, alias_event) =
-            support::next_event(&mut alias_stream, "message.part.delta").await;
+            support::next_event(&mut alias_stream, "message.part.updated").await;
         assert_eq!(alias_event, first);
         assert_eq!(alias_position, instance_position);
     }
-    let (_, last) = support::next_event(&mut instance, "message.part.delta").await;
+    let (_, last) = support::next_event(&mut instance, "message.part.updated").await;
     assert_eq!(last["properties"]["text"], "3");
     for expected in ["2", "3"] {
-        let (_, event) = support::next_event(&mut global, "message.part.delta").await;
+        let (_, event) = support::next_event(&mut global, "message.part.updated").await;
         assert_eq!(event["payload"]["properties"]["text"], expected);
     }
     drop(instance);
@@ -380,7 +411,7 @@ async fn explicit_replay_keeps_the_fixed_server_format_and_validates_cursor_view
     let url = format!("/api/v2/event?{}&cursor={instance_cursor}", query(&origin));
     let mut reconnected = support::open(&app, &url, Some(&resume), None).await;
     support::next_event(&mut reconnected, "server.connected").await;
-    let (id, resumed) = support::next_event(&mut reconnected, "message.part.delta").await;
+    let (id, resumed) = support::next_event(&mut reconnected, "message.part.updated").await;
     assert!(id.is_none());
     assert_eq!(resumed, last);
     let response = app

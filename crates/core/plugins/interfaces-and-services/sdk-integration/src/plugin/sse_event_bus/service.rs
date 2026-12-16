@@ -113,6 +113,10 @@ fn progress_observer(
             let tool = (*tool).clone();
             Box::new(move || record(AcceptedProgress::ToolCompleted(&tool)))
         }
+        AcceptedProgress::ToolProgress(progress) => {
+            let progress = (*progress).clone();
+            Box::new(move || record(AcceptedProgress::ToolProgress(&progress)))
+        }
     }
 }
 

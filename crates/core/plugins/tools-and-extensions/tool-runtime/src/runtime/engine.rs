@@ -1023,7 +1023,6 @@ impl Call {
                 &engine.context,
                 self.context.request(),
                 self.call.call_id.as_str(),
-                self.context.request().request_id.as_str(),
                 &fields,
             );
         }
@@ -1183,7 +1182,6 @@ impl Call {
                     &engine.context,
                     self.context.request(),
                     self.call.call_id.as_str(),
-                    self.context.request().request_id.as_str(),
                     self.call.name.as_str(),
                     edit,
                 );

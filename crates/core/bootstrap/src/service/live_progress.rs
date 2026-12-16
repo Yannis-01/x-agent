@@ -9,7 +9,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use codeagent_plugin_sdk_integration::sse_event_bus::{AcceptedProgress, SseEventBusService};
-use core_runtime_services::runtime_public_events::RuntimePublicEvent;
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -170,28 +169,25 @@ impl LiveProgress {
                     t.finished = true;
                 }
             }
-            _ => {}
-        }
-    }
-
-    pub(super) fn record(&self, event: &RuntimePublicEvent) {
-        if let RuntimePublicEvent::ToolProgress(e) = event
-            && let Ok(mut views) = self.0.lock()
-        {
-            for ((sid, _), v) in views.iter_mut() {
-                if sid != e.session_id.as_str() || v.message_id != e.message_id {
-                    continue;
-                }
-                if let Some(t) = v
-                    .tools
-                    .iter_mut()
-                    .find(|t| !t.finished && t.call_id == e.call_id)
-                {
-                    t.bytes = t.bytes.max(e.byte_count);
-                    t.lines = t.lines.max(e.line_count);
-                    v.touched = Instant::now();
+            AcceptedProgress::ToolProgress(e) => {
+                if let Ok(mut views) = self.0.lock() {
+                    for ((sid, _), v) in views.iter_mut() {
+                        if sid != e.session_id.as_str() || v.message_id != e.message_id {
+                            continue;
+                        }
+                        if let Some(t) = v
+                            .tools
+                            .iter_mut()
+                            .find(|t| !t.finished && t.call_id == e.call_id)
+                        {
+                            t.bytes = t.bytes.max(e.byte_count);
+                            t.lines = t.lines.max(e.line_count);
+                            v.touched = Instant::now();
+                        }
+                    }
                 }
             }
+            _ => {}
         }
     }
     fn get(&self, sid: &str, run: Option<&str>) -> Option<Draft> {
