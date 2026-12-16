@@ -27,7 +27,11 @@ use codeagent_plugin_tool_runtime::{
     ToolInputRewriterPlugin,
 };
 use context_management_contracts::DecisionAction;
+use context_management_contracts::EventEnvelope;
+use context_management_contracts::SessionEventEnvelope;
 use context_management_contracts::session::service::SessionInfoGetEvent;
+use context_management_contracts::session::service::SessionStateRestoredEvent;
+use context_management_contracts::session::session::SessionStateRestoredPayload;
 use context_management_contracts::session_management::compact::{
     CompactTrigger, PostCompactPayload, PreCompactPayload,
 };
@@ -1445,6 +1449,37 @@ async fn command_definitions(
         .cloned()
         .and_then(|value| serde_json::from_value(value).ok())
         .unwrap_or(args.commands)
+}
+
+/// 会话恢复不上公共事件总线，也不发 `session.created` 或 `message.created`。
+/// 参考 hook-management 的 SessionStart：直接订阅领域事件 `session/state-restored`，
+/// 桥成 `session.updated` 通知 sidecar，让 Worker 的全局活跃会话在恢复时刻生效。
+pub(crate) fn install_session_restore(
+    context: &PluginRunContext,
+    bridge: &SidecarBridge,
+) -> io::Result<()> {
+    let bridge = bridge.clone();
+    context
+        .on(Listener::<SessionStateRestoredEvent>::observer(
+            move |_, envelope: EventEnvelope<SessionStateRestoredPayload>| {
+                let bridge = bridge.clone();
+                async move {
+                    let session_id = envelope.session_id();
+                    notify(
+                        &bridge,
+                        "session.updated",
+                        json!({
+                            "sessionID": session_id.as_str(),
+                            "source": "restore",
+                        }),
+                    )
+                    .await;
+                    Ok(())
+                }
+            },
+        ))
+        .map_err(io::Error::other)?;
+    Ok(())
 }
 
 pub(crate) fn install_command_execute(

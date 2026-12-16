@@ -125,6 +125,10 @@ impl Plugin for ExtensionSidecarPlugin {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar session info setup failed");
             return Err(error);
         }
+        if let Err(error) = hooks::install_session_restore(&context, &config.bridge) {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar session restore setup failed");
+            return Err(error);
+        }
         if let Err(error) = hooks::install_command_execute(&context, &config.bridge) {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar command execute setup failed");
             return Err(error);
