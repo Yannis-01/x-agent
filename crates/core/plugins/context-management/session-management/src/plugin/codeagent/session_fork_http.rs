@@ -6,7 +6,8 @@
 //! 请求体按 `session.fork` 契约（`core-wire` 的 `SessionForkBody`）有 `messageID` / `customTitle` /
 //! `full` / `disablePersistence` 四个字段；内容形态（clone / 子代理）暂不经 HTTP 暴露，缺省为 clone。
 //! `disablePersistence` 为真时分叉出来的会话只存在于内存、不写转录。响应是分叉出来的会话对象，
-//! 投影规则与会话端点一致。
+//! 投影规则与会话端点一致：先 `session_json`，再派发 `post/session/get` waterfall，由各领域补齐
+//! 自己负责的字段（例如从继承元数据解析出的顶层 `model`）。
 
 use std::io;
 use std::sync::Arc;
@@ -15,28 +16,35 @@ use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path};
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session::{ForkError, ForkOptions};
 use context_management_contracts::session::{MessageAnchor, MessageId};
-use cordis_plugin_sdk::PluginRunContext;
+use cordis_plugin_sdk::{Context, PluginRunContext};
 use core_contracts::SessionId;
 use core_wire::requests::session::SessionForkBody;
 
-use super::super::session_view::{check_session_id, session_error, session_json};
+use super::super::session_view::{
+    check_session_id, dispatch_info_get_waterfall, session_error, session_json,
+};
 
 /// 注册的 API 版本前缀；两个版本的会话端点参数与响应相同。
 const VERSIONS: [&str; 2] = ["/api/v1", "/api/v2"];
 
 /// 把分叉端点注册到当前运行代次的 HTTP 路由上，V1 与 V2 各注册一次，处理相同。
+///
+/// `root` 是根访问视图：响应投影与会话查询端点一样要派发 `post/session/get` waterfall。
 pub(super) fn register(
     ctx: &PluginRunContext,
     http: &HttpRegistrar,
     sessions: Arc<SessionService>,
+    root: Context,
 ) -> io::Result<()> {
     for prefix in VERSIONS {
         let path = format!("{prefix}/session/{{session_id}}/fork");
         http.register(ctx, Method::POST, &path, {
             let sessions = sessions.clone();
+            let root = root.clone();
             move |Path(session_id): Path<String>, Json(body): Json<SessionForkBody>| {
                 let sessions = sessions.clone();
-                async move { fork_session(sessions, session_id, body).await }
+                let root = root.clone();
+                async move { fork_session(sessions, root, session_id, body).await }
             }
         })?;
     }
@@ -45,6 +53,7 @@ pub(super) fn register(
 
 async fn fork_session(
     sessions: Arc<SessionService>,
+    root: Context,
     session_id: String,
     body: SessionForkBody,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -69,7 +78,9 @@ async fn fork_session(
         .get_session(&outcome.session_id)
         .await
         .map_err(session_error)?;
-    Ok(Json(session_json(&session)))
+    // 与会话查询端点同一条链路：领域补齐的字段（顶层 `model`、`tokens` 等）在分叉响应里同样可见。
+    let value = dispatch_info_get_waterfall(&root, session_json(&session)).await;
+    Ok(Json(value))
 }
 
 /// fork 的业务错误按语义映射状态码：源会话不存在 404，锚点/入参问题 400，落盘失败 500。
