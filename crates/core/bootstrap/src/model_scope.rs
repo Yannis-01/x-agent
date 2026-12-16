@@ -5,11 +5,14 @@ use agent_runtime_contracts::TurnAdmissionScope;
 use codeagent_plugin_configuration_and_feature_flags::{
     WorkspaceConfigResolver, WorkspaceConfigScopeError,
 };
+use codeagent_plugin_model_custom::CustomModels;
 use codeagent_plugin_session_management::plugin::codeagent::session::SessionDirectoryLookup;
-use codeagent_plugin_session_management::storage::ModelWorkspaceMatch;
-use codeagent_plugin_workspace_management::{WorkspaceId, WorkspaceService};
+use codeagent_plugin_session_management::storage::{ModelWorkspaceMatch, SqliteStore};
+use codeagent_plugin_workspace_management::{WorkspaceError, WorkspaceId, WorkspaceService};
+use cordis_rs::{Context, ServiceLookupError, ServiceRef};
 use core_contracts::ModelRouteScope;
 use model_access_contracts::ModelSelectionError;
+use std::io;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -19,24 +22,174 @@ pub(crate) enum ModelScopeError {
     Unavailable,
 }
 
+/// Storage and Settings view used by the model provider HTTP adapter.
+#[derive(Clone)]
+pub(crate) struct ModelScopeInputs {
+    pub(crate) storage: Option<SqliteStore>,
+    pub(crate) context: Option<Context>,
+    pub(crate) has_launcher_token: bool,
+    pub(crate) desktop_install_bin: Option<PathBuf>,
+}
+
+impl From<&ServerState> for ModelScopeInputs {
+    fn from(state: &ServerState) -> Self {
+        Self {
+            storage: state.storage.clone(),
+            context: state.lifecycle_context(),
+            has_launcher_token: state.auth_token.is_some(),
+            desktop_install_bin: state.desktop_install_bin.clone(),
+        }
+    }
+}
+
 pub(crate) fn authorize_model_catalog_scope(
     state: &ServerState,
     owner: Option<&str>,
     workspace: Option<&str>,
     directory: Option<&str>,
 ) -> Result<Option<ModelRouteScope>, ModelScopeError> {
-    let resolved = if state.auth_token.is_none() && owner.is_none() && workspace.is_none() {
-        resolve_workspace(state, owner, workspace, directory, None)?
+    authorize_model_scope(&state.into(), owner, workspace, directory)
+}
+
+pub(crate) fn authorize_model_scope(
+    inputs: &ModelScopeInputs,
+    owner: Option<&str>,
+    workspace: Option<&str>,
+    directory: Option<&str>,
+) -> Result<Option<ModelRouteScope>, ModelScopeError> {
+    let resolved = if !inputs.has_launcher_token && owner.is_none() && workspace.is_none() {
+        resolve_workspace(inputs.storage.as_ref(), owner, workspace, directory, None)?
     } else {
-        resolve_model_workspace(state, owner, workspace, directory)?
+        resolve_model_workspace(inputs.storage.as_ref(), owner, workspace, directory)?
     };
     let Some((scope, root)) = resolved else {
         return Ok(owner.map(|owner| ModelRouteScope::new(owner, None)));
     };
-    load_catalog_workspace(state, scope, &root)
+    load_catalog_workspace(inputs.context.clone(), scope, &root)
+}
+
+/// The local workspace service has no device owner. Only the authenticated
+/// launcher may use its records, and only after the owner-aware store missed.
+#[derive(Clone)]
+pub(crate) struct LauncherProjects {
+    store: SqliteStore,
+    workspaces: ServiceRef<WorkspaceService>,
+    custom: ServiceRef<CustomModels>,
+}
+
+impl LauncherProjects {
+    pub(crate) fn from_state(state: &ServerState) -> Option<Self> {
+        Self::from_inputs(&state.into())
+    }
+
+    fn from_inputs(inputs: &ModelScopeInputs) -> Option<Self> {
+        let context = inputs.context.as_ref()?;
+        let custom = context.get::<CustomModels>().ok()?;
+        if !custom
+            .call(|models, _| models.has_project_settings_loader())
+            .ok()?
+        {
+            return None;
+        }
+        Some(Self {
+            store: inputs.storage.clone()?,
+            workspaces: context.get::<WorkspaceService>().ok()?,
+            custom,
+        })
+    }
+
+    /// Match the same durable workspace as the catalog and session route lookup.
+    /// Never interpret an ambiguous match as permission to read a local file.
+    pub(crate) async fn for_creation(
+        &self,
+        workspace: Option<String>,
+        directory: Option<String>,
+    ) -> Result<Option<ModelRouteScope>, ModelScopeError> {
+        if directory
+            .as_deref()
+            .is_some_and(|path| !Path::new(path).is_absolute())
+        {
+            return Ok(None);
+        }
+        let store = self.store.clone();
+        let load = project_settings_loader(Some(self.custom.clone()));
+        let id = workspace.clone();
+        let path = directory.clone();
+        let durable = tokio::task::spawn_blocking(move || -> Result<_, ModelScopeError> {
+            let found =
+                resolve_workspace(Some(&store), None, id.as_deref(), path.as_deref(), None)?;
+            if let Some((scope, root)) = found {
+                load(&scope, &root).map_err(|_| ModelScopeError::Unavailable)?;
+                return Ok(Some(scope));
+            }
+            Ok(None)
+        })
+        .await
+        .map_err(|_| ModelScopeError::Unavailable)??;
+        if durable.is_some() {
+            return Ok(durable);
+        }
+        self.resolve(workspace, directory).await
+    }
+
+    pub(crate) async fn resolve(
+        &self,
+        workspace: Option<String>,
+        directory: Option<String>,
+    ) -> Result<Option<ModelRouteScope>, ModelScopeError> {
+        if workspace.as_deref().is_some_and(|id| !valid_selector(id))
+            || directory.as_deref().is_some_and(|path| {
+                !valid_selector(path)
+                    || !Path::new(path).is_absolute()
+                    || Path::new(path)
+                        .components()
+                        .any(|part| part == std::path::Component::ParentDir)
+            })
+        {
+            return Err(ModelScopeError::InvalidSelector);
+        }
+        let expected = workspace.clone();
+        let record = self
+            .workspaces
+            .call_async(move |service, _| async move {
+                match (workspace, directory) {
+                    (_, Some(path)) => service.get_workspace_by_path(path).await,
+                    (Some(id), None) => service.get_workspace(&id).await.map(Some),
+                    (None, None) => Ok(None),
+                }
+            })
+            .await
+            .map_err(|_| ModelScopeError::Unavailable)?
+            .map_err(|error| match error {
+                WorkspaceError::NotFound | WorkspaceError::InvalidId => {
+                    ModelScopeError::WorkspaceNotFound
+                }
+                _ => ModelScopeError::Unavailable,
+            })?;
+        if expected.is_some() && record.as_ref().map(|w| &w.id) != expected.as_ref() {
+            return Err(ModelScopeError::WorkspaceNotFound);
+        }
+        let Some(record) = record else {
+            return Ok(None);
+        };
+        let load = project_settings_loader(Some(self.custom.clone()));
+        tokio::task::spawn_blocking(move || {
+            let scope = ModelRouteScope::new("local-user", Some(record.id));
+            load(&scope, &record.cwd).map_err(|_| ModelScopeError::Unavailable)?;
+            Ok(Some(scope))
+        })
+        .await
+        .map_err(|_| ModelScopeError::Unavailable)?
+    }
 }
 
 pub(crate) enum CatalogScopeResolution {
+    LauncherProject {
+        projects: LauncherProjects,
+        workspace: Option<String>,
+        directory: Option<String>,
+        allow_global: bool,
+    },
     Resolved(Option<ModelRouteScope>),
     RegisteredLauncherDirectory(PathBuf),
 }
@@ -44,13 +197,26 @@ pub(crate) enum CatalogScopeResolution {
 impl CatalogScopeResolution {
     pub(crate) async fn resolve(
         self,
-        state: &ServerState,
+        inputs: &ModelScopeInputs,
     ) -> Result<Option<ModelRouteScope>, ModelScopeError> {
         match self {
             Self::Resolved(scope) => Ok(scope),
+            Self::LauncherProject {
+                projects,
+                workspace,
+                directory,
+                allow_global,
+            } => {
+                let project = projects.resolve(workspace, directory).await?;
+                if project.is_none() && !allow_global {
+                    return Err(ModelScopeError::WorkspaceNotFound);
+                }
+                Ok(project)
+            }
             Self::RegisteredLauncherDirectory(directory) => {
-                let workspaces = state
-                    .lifecycle_context()
+                let workspaces = inputs
+                    .context
+                    .as_ref()
                     .ok_or(ModelScopeError::WorkspaceNotFound)?
                     .get::<WorkspaceService>()
                     .map_err(|_| ModelScopeError::WorkspaceNotFound)?;
@@ -69,64 +235,95 @@ impl CatalogScopeResolution {
 }
 
 pub(crate) fn launcher_catalog_scope(
-    state: &ServerState,
+    inputs: &ModelScopeInputs,
     directory: &str,
 ) -> Result<CatalogScopeResolution, ModelScopeError> {
-    if let Some((scope, root)) = resolve_workspace(state, None, None, Some(directory), None)? {
-        return load_catalog_workspace(state, scope, &root).map(CatalogScopeResolution::Resolved);
+    if let Some((scope, root)) =
+        resolve_workspace(inputs.storage.as_ref(), None, None, Some(directory), None)?
+    {
+        return load_catalog_workspace(inputs.context.clone(), scope, &root)
+            .map(CatalogScopeResolution::Resolved);
     }
     let directory = canonical_launcher_directory(directory)?;
-    if state.desktop_install_bin.is_none() {
-        return Ok(CatalogScopeResolution::Resolved(None));
-    }
-    if let Some(sessions) = state
-        .lifecycle_context()
+    let allow_global = match inputs
+        .context
+        .as_ref()
+        .filter(|_| inputs.desktop_install_bin.is_some())
         .and_then(|context| context.get::<SessionDirectoryLookup>().ok())
-        && sessions
+    {
+        Some(sessions) => sessions
             .call(|sessions, _| sessions.contains(&directory))
             .map_err(|_| ModelScopeError::Unavailable)?
-            .map_err(|_| ModelScopeError::Unavailable)?
-    {
+            .map_err(|_| ModelScopeError::Unavailable)?,
+        None => inputs.desktop_install_bin.is_none(),
+    };
+    if let Some(projects) = LauncherProjects::from_inputs(inputs) {
+        return Ok(CatalogScopeResolution::LauncherProject {
+            projects,
+            workspace: None,
+            directory: Some(directory.to_string_lossy().into_owned()),
+            allow_global,
+        });
+    }
+    if allow_global {
         return Ok(CatalogScopeResolution::Resolved(None));
     }
-    // 工作区登记可跨重启复用。目录仅授权读取部署目录，项目作用域仍由模型存储解析。
+    // Static catalogs still use workspace registration only for authorization.
     Ok(CatalogScopeResolution::RegisteredLauncherDirectory(
         directory,
     ))
 }
 
 fn load_catalog_workspace(
-    state: &ServerState,
+    context: Option<Context>,
     scope: ModelRouteScope,
     root: &str,
 ) -> Result<Option<ModelRouteScope>, ModelScopeError> {
-    load_workspace_settings(state, &scope, root).map_err(|_| ModelScopeError::Unavailable)?;
+    let service = project_settings_service(context).map_err(|_| ModelScopeError::Unavailable)?;
+    project_settings_loader(service)(&scope, root).map_err(|_| ModelScopeError::Unavailable)?;
     Ok(Some(scope))
 }
 
-/// Resolve only the model store's trusted root. An ordinary unregistered
-/// directory retains the caller's user routes.
+/// Device requests must stay within the owner-aware store. Local registration
+/// is a fallback only for the launcher, never for an ambiguous match.
 pub(crate) fn transcript_routes(
-    state: &ServerState,
+    inputs: &ModelScopeInputs,
     owner: Option<&str>,
     workspace: Option<&str>,
     directory: Option<&str>,
-) -> Result<Option<ModelRouteScope>, ModelScopeError> {
-    let resolved = resolve_workspace(state, owner, workspace, directory, None)?;
-    match resolved {
-        Some((scope, root)) => load_catalog_workspace(state, scope, &root),
-        None if workspace.is_some() => Err(ModelScopeError::WorkspaceNotFound),
-        None => Ok(owner.map(|owner| ModelRouteScope::new(owner, None))),
+) -> Result<CatalogScopeResolution, ModelScopeError> {
+    if let Some((scope, root)) =
+        resolve_workspace(inputs.storage.as_ref(), owner, workspace, directory, None)?
+    {
+        return load_catalog_workspace(inputs.context.clone(), scope, &root)
+            .map(CatalogScopeResolution::Resolved);
     }
+    if owner.is_none()
+        && (workspace.is_some() || directory.is_some())
+        && let Some(projects) = LauncherProjects::from_inputs(inputs)
+    {
+        return Ok(CatalogScopeResolution::LauncherProject {
+            projects,
+            workspace: workspace.map(str::to_owned),
+            directory: directory.map(str::to_owned),
+            allow_global: workspace.is_none(),
+        });
+    }
+    if workspace.is_some() {
+        return Err(ModelScopeError::WorkspaceNotFound);
+    }
+    Ok(CatalogScopeResolution::Resolved(
+        owner.map(|owner| ModelRouteScope::new(owner, None)),
+    ))
 }
 
 pub(crate) fn resolve_model_workspace(
-    state: &ServerState,
+    storage: Option<&SqliteStore>,
     owner: Option<&str>,
     workspace: Option<&str>,
     directory: Option<&str>,
 ) -> Result<Option<(ModelRouteScope, String)>, ModelScopeError> {
-    let resolved = resolve_workspace(state, owner, workspace, directory, None)?;
+    let resolved = resolve_workspace(storage, owner, workspace, directory, None)?;
     if resolved.is_none() && (workspace.is_some() || directory.is_some()) {
         return Err(ModelScopeError::WorkspaceNotFound);
     }
@@ -219,18 +416,31 @@ fn canonical_launcher_directory(directory: &str) -> Result<PathBuf, ModelScopeEr
 }
 
 pub(crate) fn authorize_desktop_catalog_scope(
-    state: &ServerState,
+    inputs: &ModelScopeInputs,
     owner: Option<&str>,
     directory: &str,
     desktop_directory: &str,
 ) -> Result<Option<ModelRouteScope>, ModelScopeError> {
-    let resolved = resolve_workspace(state, owner, None, Some(directory), Some(desktop_directory))?;
+    let resolved = resolve_workspace(
+        inputs.storage.as_ref(),
+        owner,
+        None,
+        Some(directory),
+        Some(desktop_directory),
+    )?;
     if let Some((scope, root)) = resolved {
-        return load_catalog_workspace(state, scope, &root);
+        return load_catalog_workspace(inputs.context.clone(), scope, &root);
     }
     // The desktop fallback applies only when the directory is unregistered for every owner.
     if owner.is_some()
-        && resolve_workspace(state, None, None, Some(directory), Some(desktop_directory))?.is_some()
+        && resolve_workspace(
+            inputs.storage.as_ref(),
+            None,
+            None,
+            Some(directory),
+            Some(desktop_directory),
+        )?
+        .is_some()
     {
         return Err(ModelScopeError::WorkspaceNotFound);
     }
@@ -238,7 +448,7 @@ pub(crate) fn authorize_desktop_catalog_scope(
 }
 
 fn resolve_workspace(
-    state: &ServerState,
+    storage: Option<&SqliteStore>,
     owner: Option<&str>,
     workspace: Option<&str>,
     directory: Option<&str>,
@@ -254,7 +464,7 @@ fn resolve_workspace(
     {
         return Err(ModelScopeError::InvalidSelector);
     }
-    let store = state.storage.as_ref().ok_or(ModelScopeError::Unavailable)?;
+    let store = storage.ok_or(ModelScopeError::Unavailable)?;
     match store
         .model_workspace_scope(
             admission_scope(owner),
@@ -270,28 +480,64 @@ fn resolve_workspace(
     }
 }
 
+pub(crate) fn project_settings_service(
+    context: Option<Context>,
+) -> Result<Option<ServiceRef<CustomModels>>, ModelSelectionError> {
+    match context.map(|context| context.get::<CustomModels>()) {
+        None
+        | Some(Err(ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. })) => {
+            Ok(None)
+        }
+        Some(Ok(service)) => Ok(Some(service)),
+        Some(Err(_)) => Err(ModelSelectionError::Unavailable),
+    }
+}
+
+type ModelSettingsLoader<'a> = dyn Fn(&ModelRouteScope, &str) -> io::Result<()> + 'a;
+
+pub(crate) fn project_settings_loader(
+    service: Option<ServiceRef<CustomModels>>,
+) -> impl Fn(&ModelRouteScope, &str) -> io::Result<()> {
+    move |scope, root| match &service {
+        Some(service) => service
+            .call(|models, _| models.ensure_project_settings(scope, root))
+            .map_err(io::Error::other)?,
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn load_session_model_scope(
     state: &ServerState,
     session_id: &str,
     identity: TurnAdmissionScope<'_>,
 ) -> Result<Option<ModelRouteScope>, ModelSelectionError> {
-    let Some(store) = state.storage.as_ref() else {
+    let load = project_settings_loader(project_settings_service(state.lifecycle_context())?);
+    load_session_scope(state.storage.as_ref(), Some(&load), session_id, identity)
+}
+
+pub(crate) fn load_session_scope(
+    store: Option<&SqliteStore>,
+    loader: Option<&ModelSettingsLoader<'_>>,
+    session_id: &str,
+    identity: TurnAdmissionScope<'_>,
+) -> Result<Option<ModelRouteScope>, ModelSelectionError> {
+    let Some(store) = store else {
         return Ok(None);
     };
     let (scope, root) = store
         .model_session_scope(session_id, identity)
         .map_err(|_| ModelSelectionError::Unavailable)?
         .ok_or(ModelSelectionError::SessionNotFound)?;
-    load_workspace_settings(state, &scope, &root)?;
+    load_workspace_settings(loader, &scope, &root)?;
     Ok(Some(scope))
 }
 
-pub(crate) fn load_workspace_settings(
-    state: &ServerState,
+fn load_workspace_settings(
+    loader: Option<&ModelSettingsLoader<'_>>,
     scope: &ModelRouteScope,
     stored_root: &str,
 ) -> Result<(), ModelSelectionError> {
-    let Some(load) = state.model_settings_loader.as_ref() else {
+    let Some(load) = loader else {
         return Ok(());
     };
     load(scope, stored_root).map_err(|_| ModelSelectionError::Unavailable)

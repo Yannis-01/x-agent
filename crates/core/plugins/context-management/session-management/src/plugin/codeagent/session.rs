@@ -4,10 +4,11 @@
 //! `prepare` 生成运行输入 → `inject` 声明服务依赖 → `apply` 提供服务实例；
 //! 调用方只依赖 `core-services` 即可按 `SessionService::NAME` 解析，不需要依赖本插件。
 //!
-//! 事件接线：`session/created` / `session/state-restored` / `session/next/closed` /
-//! `message/created` / `message/removed` 由 `CordisEventSink` 经 `ctx.emit` 发布，`session-meta`
-//! 等订阅方按需回填；`session/next/deleted` 是通知型事件，改用 `ctx.parallel` 分发并在删除
-//! 返回前等待订阅方完成。
+//! 事件接线：`session/next/closed` / `message/created` / `message/removed` 由 `CordisEventSink`
+//! 经 `ctx.emit` 发布，`session-meta` 等订阅方按需回填；`session/created` /
+//! `session/state-restored` / `session/next/deleted` 是通知型事件，改用 `ctx.parallel` 分发并在
+//! 返回前等待订阅方完成——创建与恢复要等订阅方跑完 SessionStart hook 与创建期写入（例如日期
+//! 附件），否则首轮"读修订再追加"会与它们并发抢修订。
 
 use std::convert::Infallible;
 use std::path::Path;
@@ -16,6 +17,7 @@ use std::sync::Arc;
 use crate::codeagent::session::Session;
 use crate::codeagent::session::config::SessionConfig;
 use crate::codeagent::session::events::SessionEventSink;
+use crate::codeagent::transcript::PendingInits;
 use crate::storage::{ModelWorkspaceMatch, SqliteStore};
 use agent_runtime_contracts::TurnAdmissionScope;
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
@@ -133,6 +135,20 @@ impl Service for SessionDirectoryLookup {
 }
 
 impl SessionDirectoryLookup {
+    /// 后台写者与会话打开共用准入门。清理已开始时，调用方不能再启动作业。
+    pub fn protect_from_cleanup(&self, id: &SessionId) -> Option<Box<dyn Send + Sync>> {
+        self.0
+            .inner
+            .archive_gate
+            .opening(id)
+            .ok()
+            .map(|g| Box::new(g) as Box<dyn Send + Sync>)
+    }
+
+    pub(super) fn archive_gate(&self) -> crate::codeagent::session_gate::ArchiveGate {
+        self.0.inner.archive_gate.clone()
+    }
+
     /// 仅供同一插件包内的 worktree 生命周期使用，不执行普通 `cd` 的项目数据迁移。
     pub(crate) fn change_worktree_cwd(
         &self,
@@ -168,6 +184,7 @@ impl Plugin for SessionPlugin {
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
         InjectSpec::none()
             .require::<TranscriptService>()
+            .require::<PendingInits>()
             .require::<SessionMetaService>()
             .optional::<ConfigSchemaRegistry>()
             .optional::<SettingsProvider>()
@@ -183,6 +200,7 @@ impl Plugin for SessionPlugin {
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         let transcript = ctx.service_snapshot::<TranscriptService>()?;
+        let pending = ctx.service_snapshot::<PendingInits>()?;
         let meta = ctx.service_snapshot::<SessionMetaService>()?;
         // 设置服务可选：有它时登记本插件拥有的设置项（`showPreCompactMessages` 等），并按
         // 设置决定 compact 前消息的可见性；缺席时沿用默认值。
@@ -221,6 +239,7 @@ impl Plugin for SessionPlugin {
                     .and_then(|service| service.call(|service, _| service.0.clone()).ok()),
             }),
             config.clone(),
+            (*pending).clone(),
         );
 
         ctx.provide(Arc::new(SessionDirectoryLookup(session.clone())))?;
@@ -305,12 +324,39 @@ impl SessionEventSink for CordisEventSink {
             scopes.release_session(session, generation);
         }
     }
-    fn created(&self, payload: SessionCreatedPayload) {
-        self.emit::<SessionCreatedEvent>(payload);
+    fn created<'a>(&'a self, payload: SessionCreatedPayload) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            // 创建通知要等全部订阅方完成：它们可能在创建返回前跑 rollout hook、写会话消息
+            // （例如日期附件）；不等会让首轮"读修订再追加"与这些写入并发抢修订。
+            // 订阅方失败只记 warn，不外溢到创建结果。
+            if let Err(error) = self.ctx.parallel::<SessionCreatedEvent>(payload).await {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    event = SessionCreatedEvent::NAME,
+                    error = %error,
+                    "session_event_emit_failed"
+                );
+            }
+        })
     }
 
-    fn state_restored(&self, payload: SessionStateRestoredPayload) {
-        self.emit::<SessionStateRestoredEvent>(payload);
+    fn state_restored<'a>(&'a self, payload: SessionStateRestoredPayload) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            // 恢复通知同样要等全部订阅方完成：它们在恢复返回前重放状态、跑 SessionStart hook。
+            // 订阅方失败只记 warn，不外溢到恢复结果。
+            if let Err(error) = self
+                .ctx
+                .parallel::<SessionStateRestoredEvent>(payload)
+                .await
+            {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    event = SessionStateRestoredEvent::NAME,
+                    error = %error,
+                    "session_event_emit_failed"
+                );
+            }
+        })
     }
 
     fn closed(&self, payload: SessionClosedPayload) {

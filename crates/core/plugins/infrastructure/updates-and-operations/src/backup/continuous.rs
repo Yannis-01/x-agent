@@ -1,4 +1,4 @@
-//! 连续 WAL 代际目录、覆盖缺口标记与保留清理。
+//! 连续 WAL 代际目录、归档校验、覆盖缺口标记与保留清理。
 
 use super::catalog::{
     DATABASE_FILE, MANIFEST_FILE, invalid_directory, plain_directory, require_regular,
@@ -15,6 +15,7 @@ pub const PREFIX: &str = "generation-";
 pub const ARCHIVE: &str = "archive.json";
 pub const COVERAGE_GAP: &str = "coverage-gap.json";
 
+const MANIFEST_LIMIT: u64 = 8 * 1024 * 1024;
 const RETIRED_PREFIX: &str = "retired-";
 const PAYLOAD: &str = "generation";
 const INTENT: &str = "retention-intent";
@@ -65,6 +66,64 @@ pub fn is_sha256_digest(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn recovered_at(base_completed_at: u64, replayed_completed_at: Option<u64>) -> u64 {
+    replayed_completed_at.unwrap_or(base_completed_at)
+}
+
+pub fn validate_base_size(actual: u64, expected: u64) -> io::Result<()> {
+    if actual != expected {
+        return Err(invalid("WAL generation base size differs from manifest"));
+    }
+    Ok(())
+}
+
+pub fn read_archive_record<T: serde::de::DeserializeOwned>(reader: impl Read) -> io::Result<T> {
+    let mut bytes = Vec::new();
+    reader.take(MANIFEST_LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MANIFEST_LIMIT {
+        return Err(invalid("continuous WAL record exceeds byte limit"));
+    }
+    serde_json::from_slice(&bytes).map_err(io::Error::other)
+}
+
+/// Values projected from the storage manifests by the caller.
+pub struct ArchiveLineage<'a> {
+    pub base_matches: bool,
+    pub format_version: u32,
+    pub base_sha256: &'a str,
+    pub archive_base_sha256: &'a str,
+    pub final_image_sha256: &'a str,
+    pub replayed_sha256: &'a str,
+    pub base_completed_at: u64,
+    pub replayed_completed_at: u64,
+    pub captured_at_millis: u64,
+}
+
+impl ArchiveLineage<'_> {
+    pub fn validate<'a>(
+        self,
+        mut segment_digests: impl ExactSizeIterator<Item = &'a str>,
+    ) -> io::Result<()> {
+        if !self.base_matches
+            || self.format_version != 1
+            || self.archive_base_sha256 != self.base_sha256
+            || self.final_image_sha256 != self.replayed_sha256
+            || !(1..=128).contains(&segment_digests.len())
+            || self.replayed_completed_at < self.base_completed_at
+            || !(self.base_completed_at..=self.replayed_completed_at)
+                .contains(&(self.captured_at_millis / 1_000))
+            || segment_digests.any(|digest| !is_sha256_digest(digest))
+        {
+            return Err(invalid("continuous WAL record lineage is invalid"));
+        }
+        Ok(())
+    }
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 /// 调用方持有实例锁和当前备份保留许可。

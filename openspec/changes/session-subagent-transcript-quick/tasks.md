@@ -56,10 +56,10 @@
 
 ## 8. 黑盒与交付
 
-- 黑盒：`apps/server/tests/session_subagent_transcript.rs` 以真实 `LocalService`（生产组合根、真实
+- 黑盒：`apps/server/tests/integration/session_subagent_transcript.rs` 以真实 `LocalService`（生产组合根、真实
   `transcript-jsonl`、真实磁盘）驱动 `POST /api/v2/session` 建父/子会话，断言子代理转录落在
   `{parent}/subagents/agent-{child}.jsonl`、无自己的主文件、会话列表不含子会话、重启后按会话 ID
-  恢复、删除父会话后子转录消失。`cargo test -p codeagent-core --test session_subagent_transcript` 通过。
+  恢复、删除父会话后子转录消失。`cargo test -p codeagent-core --test integration session_subagent_transcript::` 通过。
 - 交付：契约 PR CodeAgentContracts !80；Core PR !300（单笔提交，基于 `upstream/master`）。
 - 合并方式：契约把 `create_transcripts` 改成带 `Option<SessionId>` 参数（契约仓不带实现、Rust 无默认参数），
   属于签名级破坏，**必须与 Core PR 同批合入**；用户已确认两个 PR 一起合。

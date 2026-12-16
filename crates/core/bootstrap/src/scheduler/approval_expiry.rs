@@ -1,9 +1,4 @@
-//! 单路观察持久审批检查点的时限并提交暂停事实。
-//!
-//! 到期观察、已验证时限与重试节奏由审批插件 `approval::expiry` 提供。检查点验签、
-//! 应用锁和暂停事务依赖组合根私有的 `ServerState`、`CheckpointSealKey` 与 Turn 快照，
-//! 因此保留在此；所需接口是按 Turn 与等待版本读取并验签检查点，以及带持久化回调的
-//! Turn 状态迁移。
+//! Host adapter for approval expiry processing.
 
 use crate::mock_runtime::agent_loop::{
     CheckpointSealKey, TurnCheckpoint, WaitingCheckpointBinding,
@@ -15,7 +10,7 @@ use crate::{
     turn_runner::{TurnRunnerError, capture_snapshot, selected_store},
 };
 use codeagent_plugin_authorization_and_approval::plugin::approval::expiry::{
-    ApprovalExpiry as PluginApprovalExpiry, ExpiryFailure, VerifiedDeadline, checkpoint_fingerprint,
+    ApprovalExpiry as PluginApprovalExpiry, ExpiryFailure, VerifiedDeadline, observe_checkpoint,
 };
 use core_contracts::{TurnId, TurnState};
 use std::{sync::Arc, time::Instant};
@@ -109,47 +104,41 @@ fn observe(
     verified: Option<VerifiedDeadline>,
 ) -> Result<Option<VerifiedDeadline>, TurnRunnerError> {
     let store = selected_store(state)?;
-    let Some(record) = store
-        .checkpoint(turn.turn_id.as_str(), turn.state_version)
-        .map_err(TurnRunnerError::CheckpointStorage)?
-    else {
-        return Ok(None);
-    };
-    let fingerprint = checkpoint_fingerprint(&record);
-    if !verified.is_some_and(|previous| {
-        previous.fingerprint == fingerprint && Instant::now() >= previous.deadline
-    }) {
-        let binding = WaitingCheckpointBinding {
-            turn_id: &record.turn_id,
-            session_id: &record.session_id,
-            workspace_id: &record.workspace_id,
-            subject_id: &record.owner_id,
-            waiting_version: record.waiting_version,
-        };
-        if let Some(deadline) = TurnCheckpoint::waiting_deadline(key, &record.sealed_json, binding)
-            .map_err(TurnRunnerError::Checkpoint)?
-        {
-            return Ok(Some(VerifiedDeadline {
-                deadline,
-                fingerprint,
-            }));
-        }
-    }
-    // 验签后的原始绑定和内容仍须在持久化写事务中匹配，避免取消与过期竞态。
-    let mut app = state
-        .lock_app()
-        .map_err(|_| TurnRunnerError::StateUnavailable)?;
-    let expired = app.transition_turn_with(
-        &turn.turn_id,
-        turn.state_version,
-        TurnState::Suspended,
-        |change, _| {
+    observe_checkpoint(
+        || {
             store
-                .suspend_checkpoint(durable_write(change), &record)
+                .checkpoint(turn.turn_id.as_str(), turn.state_version)
                 .map_err(TurnRunnerError::CheckpointStorage)
         },
-    )?;
-    drop(app);
-    capture_snapshot(store, &expired);
-    Ok(None)
+        verified,
+        |record| {
+            let binding = WaitingCheckpointBinding {
+                turn_id: &record.turn_id,
+                session_id: &record.session_id,
+                workspace_id: &record.workspace_id,
+                subject_id: &record.owner_id,
+                waiting_version: record.waiting_version,
+            };
+            TurnCheckpoint::waiting_deadline(key, &record.sealed_json, binding)
+                .map_err(TurnRunnerError::Checkpoint)
+        },
+        |record| {
+            let mut app = state
+                .lock_app()
+                .map_err(|_| TurnRunnerError::StateUnavailable)?;
+            let expired = app.transition_turn_with(
+                &turn.turn_id,
+                turn.state_version,
+                TurnState::Suspended,
+                |change, _| {
+                    store
+                        .suspend_checkpoint(durable_write(change), record)
+                        .map_err(TurnRunnerError::CheckpointStorage)
+                },
+            )?;
+            drop(app);
+            capture_snapshot(store, &expired);
+            Ok(())
+        },
+    )
 }

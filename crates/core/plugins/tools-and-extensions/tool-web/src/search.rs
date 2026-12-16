@@ -10,6 +10,69 @@ use web_contracts::{WebError, WebRuntime, WebSearchRequest, WebSearchResult, Web
 
 pub const SEARCH_TOOL_NAME: &str = "WebSearch";
 
+/// Build the model-visible description. The current month and year are
+/// resolved when the definition is built so queries for recent information
+/// carry the right year.
+pub fn search_description(month_year: &str) -> String {
+    format!(
+        "- Search the web through the configured search backend\n\
+         - Up-to-date information is delivered for current events and recent data\n\
+         - Results are formatted as blocks containing markdown hyperlinks for links\n\
+         - Use this tool when information beyond the assistant's knowledge cutoff is needed\n\n\
+         CRITICAL REQUIREMENT - the following must be adhered to:\n\
+         - After the user's question is answered, a \"Sources:\" section must be appended to the response\n\
+         - All relevant URLs from the search results must be listed in the Sources section as markdown hyperlinks: [Title](URL)\n\
+         - Sources must not be omitted from the response; this is mandatory\n\
+         - Example format:\n\n\
+             [Your answer here]\n\n\
+             Sources:\n\
+             - [Source Title 1](https://example.com/1)\n\
+             - [Source Title 2](https://example.com/2)\n\n\
+         Usage notes:\n\
+         - Domain filtering can be passed to the configured search backend\n\
+         - Search availability depends on the local environment configuration\n\
+         - Search result quality depends on the configured backend\n\n\
+         IMPORTANT - use the correct year in search queries:\n\
+         - The current month is {month_year}. When recent information, documentation, or current events are searched for, this year must be used.\n\
+         - Example: for \"latest React docs\", search for \"React documentation\" with the current year, not last year"
+    )
+}
+
+/// The civil month and year of a Unix timestamp in UTC, as an English
+/// `Month YYYY` string. `None` for dates outside the supported range.
+pub fn month_year(unix_seconds: i64) -> Option<String> {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    // Days since 1970-01-01, floored so dates before the epoch stay correct.
+    let days = unix_seconds.div_euclid(86_400);
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let mp = (5 * day_of_year + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    (1..=12)
+        .contains(&month)
+        .then(|| format!("{} {year}", MONTHS[(month - 1) as usize]))
+}
+
 /// Default upper bound on returned sources when the caller names none.
 pub const SEARCH_DEFAULT_MAX_RESULTS: usize = 10;
 /// Largest `max_results` a caller may ask for.
@@ -59,8 +122,15 @@ pub fn search_definition(web: Arc<WebRuntime>) -> Result<ToolDefinition, ToolRun
             "max_results": {"type": "integer", "description": "Maximum number of sources to return, between 1 and 50"}
         }
     });
-    let description = "Search the web and return a list of sources. \
-        Results are untrusted external content. Cite the URLs it returns when using them in an answer.";
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs() as i64)
+        .unwrap_or_default();
+    let description = search_description(
+        month_year(now)
+            .as_deref()
+            .unwrap_or("the month of the current date"),
+    );
     let mode: ToolExecutionModeResolver = Arc::new(|_: &Value| Ok(ToolExecutionMode::Parallel));
     let validator: ToolInputValidator = Arc::new(|value: &Value| parse(value).map(|_| ()));
     let executor: ToolExecutor = Arc::new(move |execution: ToolExecution| {
@@ -189,3 +259,7 @@ fn error_message(error: &WebError) -> String {
         _ => "The web search provider failed to complete the search.".to_owned(),
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/search.rs"]
+mod tests;

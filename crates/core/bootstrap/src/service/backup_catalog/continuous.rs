@@ -3,7 +3,8 @@
 use super::{DATABASE_FILE, MANIFEST_FILE, invalid_directory, plain_directory, require_regular};
 use codeagent_plugin_session_management::storage::{BackupManifest, WalCaptureRecord};
 use codeagent_plugin_updates_and_operations::backup::continuous::{
-    ARCHIVE, ROOT, is_generation_name, is_sha256_digest,
+    ARCHIVE, ArchiveLineage, ROOT, is_generation_name, read_archive_record, recovered_at,
+    validate_base_size,
 };
 pub(crate) use codeagent_plugin_updates_and_operations::backup::continuous::{
     CoverageGapReason, create_generation, finish_removal, mark_coverage_gap, pending_removals,
@@ -11,11 +12,9 @@ pub(crate) use codeagent_plugin_updates_and_operations::backup::continuous::{
 };
 use std::{
     fs::{self, File},
-    io::{self, Read},
+    io,
     path::{Path, PathBuf},
 };
-
-const MANIFEST_LIMIT: u64 = 8 * 1024 * 1024;
 
 pub(crate) struct Candidate {
     pub(crate) path: PathBuf,
@@ -25,11 +24,12 @@ pub(crate) struct Candidate {
 
 impl Candidate {
     pub(crate) fn recovered_at(&self) -> u64 {
-        self.record
-            .as_ref()
-            .map_or(self.base.completed_at_unix_seconds, |record| {
-                record.replayed.completed_at_unix_seconds
-            })
+        recovered_at(
+            self.base.completed_at_unix_seconds,
+            self.record
+                .as_ref()
+                .map(|record| record.replayed.completed_at_unix_seconds),
+        )
     }
 }
 
@@ -66,9 +66,7 @@ fn read_candidate(path: PathBuf) -> io::Result<Candidate> {
     let database = fs::symlink_metadata(path.join(DATABASE_FILE))?;
     require_regular(&database)?;
     let base = BackupManifest::read_json(base_path).map_err(io::Error::other)?;
-    if database.len() != base.file_size_bytes {
-        return Err(invalid("WAL generation base size differs from manifest"));
-    }
+    validate_base_size(database.len(), base.file_size_bytes)?;
     let record = match read_archive(&path.join(ARCHIVE), &base) {
         Ok(record) => Some(record),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -84,32 +82,24 @@ fn read_archive(path: &Path, base: &BackupManifest) -> io::Result<WalCaptureReco
     require_regular(&fs::symlink_metadata(path)?)?;
     let file = File::open(path)?;
     require_regular(&file.metadata()?)?;
-    let mut bytes = Vec::new();
-    file.take(MANIFEST_LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MANIFEST_LIMIT {
-        return Err(invalid("continuous WAL record exceeds byte limit"));
+    let record: WalCaptureRecord = read_archive_record(file)?;
+    ArchiveLineage {
+        base_matches: record.base == *base,
+        format_version: record.archive.format_version,
+        base_sha256: &base.sha256,
+        archive_base_sha256: &record.archive.base_sha256,
+        final_image_sha256: &record.archive.final_image_sha256,
+        replayed_sha256: &record.replayed.sha256,
+        base_completed_at: base.completed_at_unix_seconds,
+        replayed_completed_at: record.replayed.completed_at_unix_seconds,
+        captured_at_millis: record.captured_at_unix_millis,
     }
-    let record: WalCaptureRecord = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-    if record.base != *base
-        || record.archive.format_version != 1
-        || record.archive.base_sha256 != base.sha256
-        || record.archive.final_image_sha256 != record.replayed.sha256
-        || record.archive.segments.is_empty()
-        || record.archive.segments.len() > 128
-        || record.replayed.completed_at_unix_seconds < base.completed_at_unix_seconds
-        || !(base.completed_at_unix_seconds..=record.replayed.completed_at_unix_seconds)
-            .contains(&(record.captured_at_unix_millis / 1_000))
-        || record
+    .validate(
+        record
             .archive
             .segments
             .iter()
-            .any(|segment| !is_sha256_digest(&segment.sha256))
-    {
-        return Err(invalid("continuous WAL record lineage is invalid"));
-    }
+            .map(|segment| segment.sha256.as_str()),
+    )?;
     Ok(record)
-}
-
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
 }

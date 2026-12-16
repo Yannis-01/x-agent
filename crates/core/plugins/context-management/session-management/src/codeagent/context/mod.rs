@@ -14,10 +14,13 @@ mod report;
 pub(crate) mod request;
 mod serialize;
 pub(crate) mod session_usage;
+mod tool_phase;
+mod tool_result_backfill;
 mod usage;
 
 pub use message_adapter::{FnMessageAdapter, MessageAdapters};
 pub(crate) use request::adapter_messages;
+pub(crate) use tool_phase::ToolPhaseTracker;
 
 use context_management_contracts::session::MessageExt;
 use std::collections::{HashMap, HashSet};
@@ -41,6 +44,7 @@ use context_management_contracts::context::{
     SystemMessageEdit, TokenCategory, TokenDetails, ViewError,
 };
 // 静态段的旧字段 `collect_type` 仍是必填字段，只有构造请求上下文时需要这个已被弃用的枚举。
+use agent_runtime_contracts::execution_and_scheduling::runtime::AgentIdentity;
 use context_management_contracts::QuerySource;
 use context_management_contracts::ToolCatalogService;
 #[allow(deprecated)]
@@ -101,28 +105,43 @@ struct Inner {
     system_prompts: Mutex<HashMap<SessionId, SystemPromptOverride>>,
     /// 模型侧消息适配器：会话消息转成模型消息之后求值，登记方由其他插件负责。
     message_adapters: Arc<MessageAdapters>,
+    /// 工具执行阶段的在途调用：由 agent-runtime 的轮次阶段通知维护。
+    tool_phase: Arc<ToolPhaseTracker>,
     session: Arc<SessionService>,
     prompt: Arc<ContextPromptService>,
     run: PluginRunContext,
 }
 
 impl Context {
-    pub fn new(
+    pub(crate) fn new(
         session: Arc<SessionService>,
         prompt: Arc<ContextPromptService>,
         run: PluginRunContext,
         message_adapters: Arc<MessageAdapters>,
+        tool_phase: Arc<ToolPhaseTracker>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 sessions: Mutex::new(HashSet::new()),
                 system_prompts: Mutex::new(HashMap::new()),
                 message_adapters,
+                tool_phase,
                 session,
                 prompt,
                 run,
             }),
         }
+    }
+
+    /// 记录一次工具执行：读取本轮 assistant 消息里的调用标识，登记为在途。
+    pub(crate) fn begin_tool_execution(&self, session_id: &SessionId) {
+        let ids = self.inner.last_assistant_tool_use_ids(session_id);
+        self.inner.tool_phase.begin(session_id, ids);
+    }
+
+    /// 工具执行结束或运行收尾：清除该会话的在途登记。
+    pub(crate) fn end_tool_execution(&self, session_id: &SessionId) {
+        self.inner.tool_phase.end(session_id);
     }
 
     /// 登记一条模型侧消息适配器：`Message` 转换成 `AdapterMessage` 之后求值。
@@ -230,6 +249,43 @@ impl Inner {
             .map_err(map_session_error)
     }
 
+    /// 最近一条 assistant 回复里的工具调用标识。
+    ///
+    /// 流式回复的每个内容块各写入一条 assistant 消息，同一回复共享 `head.id`；从最后一条
+    /// assistant 消息向前收集同 `head.id` 的连续消息，得到这条回复的全部调用。读取失败或
+    /// 没有 assistant 消息时返回空集合。
+    fn last_assistant_tool_use_ids(&self, session_id: &SessionId) -> HashSet<String> {
+        let Ok(view) = self.messages(session_id, None) else {
+            return HashSet::new();
+        };
+        let Some(last_index) = view
+            .messages
+            .iter()
+            .rposition(|message| matches!(message, Message::Assistant(_)))
+        else {
+            return HashSet::new();
+        };
+        let Message::Assistant(last) = &view.messages[last_index] else {
+            return HashSet::new();
+        };
+        let reply_id = &last.head.id;
+        let mut ids = HashSet::new();
+        for message in view.messages[..=last_index].iter().rev() {
+            let Message::Assistant(body) = message else {
+                break;
+            };
+            if &body.head.id != reply_id {
+                break;
+            }
+            for block in &body.content {
+                if let MessageBlock::ToolUse { id, .. } = block {
+                    ids.insert(id.as_str().to_owned());
+                }
+            }
+        }
+        ids
+    }
+
     /// 计量服务句柄：缺席时记一次 debug 并返回 `None`，相关分类按 0 记录（不做本地粗估）。
     fn meter(&self) -> Option<Arc<ContextTokenMeterService>> {
         match service_snapshot::<ContextTokenMeterService>(&self.run) {
@@ -265,7 +321,12 @@ impl Inner {
     }
 
     /// 工具清单：经 tools 域的目录服务查询；服务缺席记一次 debug 并返回空清单。
-    fn tools(&self, session_id: &SessionId, model: &ModelRef) -> Vec<ToolSchema> {
+    fn tools(
+        &self,
+        session_id: &SessionId,
+        agent: Option<&AgentIdentity>,
+        model: &ModelRef,
+    ) -> Vec<ToolSchema> {
         let catalog = match service_snapshot::<ToolCatalogService>(&self.run) {
             Ok(catalog) => catalog,
             Err(error) => {
@@ -281,7 +342,7 @@ impl Inner {
                 return Vec::new();
             }
         };
-        match catalog.api.list_tools(session_id, model) {
+        match catalog.api.list_tools(session_id, agent, model) {
             Ok(tools) => tools,
             Err(error) => {
                 tracing::warn!(

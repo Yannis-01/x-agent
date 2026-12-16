@@ -20,6 +20,11 @@ use std::time::{Duration, Instant};
 
 use agent_runtime_contracts::TurnAdmissionScope;
 use agent_runtime_contracts::execution_and_scheduling::ids::RunId;
+
+use agent_runtime_contracts::execution_and_scheduling::runtime::AgentIdentity;
+
+use agent_runtime_contracts::execution_and_scheduling::{Phase, PhaseResult};
+
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopStageEvent;
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
@@ -399,6 +404,7 @@ impl ToolCatalogApi for FakeCatalog {
     fn list_tools(
         &self,
         session_id: &SessionId,
+        agent: Option<&AgentIdentity>,
         model: &ModelRef,
     ) -> Result<Vec<ToolSchema>, ToolCatalogError> {
         self.received
@@ -901,6 +907,8 @@ async fn turn_end_publishes_context_usage() {
     assert_eq!(seen[0].output_usage, 3);
     assert_eq!(seen[0].cache_usage, 9);
     assert_eq!(seen[0].estimate_total_usage, 14);
+    // 窗口上限取自计量服务的有效窗口（模型服务不可用时回退计量服务）。
+    assert_eq!(seen[0].context_window, 200_000);
     drop(seen);
     drop(runtime);
 }

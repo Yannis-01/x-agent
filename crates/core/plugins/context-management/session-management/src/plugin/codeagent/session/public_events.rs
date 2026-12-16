@@ -17,7 +17,7 @@ use context_management_contracts::session::service::{
 };
 use context_management_contracts::session::session_meta::MetaChangedEntry;
 use context_management_contracts::session::session_revert::events::MessageRemovedPayload;
-use context_management_contracts::session::{Message, MessageExt};
+use context_management_contracts::session::{Message, MessageBlock, MessageExt};
 use context_management_contracts::session_management::compact::{
     CompactBoundary, CompactTrigger, CompactionDelta, CompactionEnded, CompactionStarted,
     SessionCompacted,
@@ -38,7 +38,7 @@ use core_wire::requests::prompt::PermissionModeInput;
 use permission_contracts::PERMISSION_MODE_META_NAME;
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -75,6 +75,8 @@ struct SessionFacts {
 #[derive(Clone, Default)]
 struct SessionEntry {
     cwd: PathBuf,
+    /// 最近一次对外发布的显示标题；关闭/删除通知用它补齐 `info.title`。
+    title: Option<String>,
     /// 创建时刻，Unix 毫秒。
     created_at: f64,
     /// 关闭时刻；`None` 表示会话仍打开。
@@ -143,6 +145,20 @@ impl SessionFactsCache {
         })
     }
 
+    /// 最近一次对外发布的显示标题；会话没登记过时没有标题。
+    fn title(&self, session_id: &str) -> Option<String> {
+        self.get(session_id)?.title
+    }
+
+    /// 记下本次对外发布的显示标题，供关闭/删除通知补齐 `info`。
+    fn set_title(&self, session_id: &str, title: &str) {
+        self.with(|sessions| {
+            if let Some(session) = sessions.get_mut(session_id) {
+                session.title = Some(title.to_owned());
+            }
+        });
+    }
+
     fn with<R>(&self, update: impl FnOnce(&mut HashMap<String, SessionEntry>) -> R) -> R {
         update(
             &mut *self
@@ -172,7 +188,9 @@ fn mappings() -> Vec<ErasedMapping> {
                 );
                 // 标题取创建请求里的 `title`，没有给出时用默认标题；随后的标题变更由
                 // `session.updated` 通知。
-                let title = requested_title(&payload.params);
+                let title = requested_title(&payload.params)
+                    .unwrap_or_else(|| DEFAULT_TITLE.to_owned());
+                sessions.set_title(payload.session_id.as_str(), &title);
                 let session_facts = sessions.facts(payload.session_id.as_str())?;
                 Some(Notification {
                     event_type: "session.created",
@@ -185,7 +203,7 @@ fn mappings() -> Vec<ErasedMapping> {
                         "info": session_info(
                             payload.session_id.as_str(),
                             &session_facts,
-                            title.as_deref().unwrap_or(DEFAULT_TITLE),
+                            &title,
                             &[],
                         ),
                     }),
@@ -228,17 +246,24 @@ fn mappings() -> Vec<ErasedMapping> {
             &["session.deleted"],
             EventVisibility::Workspace,
             move |payload| {
+                let session_id = payload.session_id.as_str();
                 // 关闭后会话不再可用：对外沿用 `session.deleted`，兼容既有客户端。
+                // 载荷按契约带完整 `info`：客户端按类型解码，缺字段会整条丢弃这个事件。
                 let notification = Notification {
                     event_type: "session.deleted",
                     scope: NotificationScope::Session {
-                        session_id: payload.session_id.as_str().to_owned(),
+                        session_id: session_id.to_owned(),
                     },
                     parent_session_id: None,
-                    payload: serde_json::json!({ "sessionID": payload.session_id.as_str() }),
+                    payload: session_deleted_payload(
+                        session_id,
+                        sessions.facts(session_id),
+                        payload.cwd.as_deref(),
+                        sessions.title(session_id).as_deref(),
+                    ),
                 };
                 // 保留显示缓存供紧接着的 session/next/deleted 使用，不改变业务 Scope 绑定。
-                sessions.close(payload.session_id.as_str());
+                sessions.close(session_id);
                 Some(notification)
             },
         )
@@ -269,36 +294,12 @@ fn mappings() -> Vec<ErasedMapping> {
     // 追加成功发 `message.created`：消息内容由随后的 `message.part.*` 事件携带。
     let message_created = {
         let sessions = Arc::clone(&sessions);
-        EventMapping::<MessageCreatedEvent>::new(
+        EventMapping::<MessageCreatedEvent>::many(
             "message_created",
-            &["message.created"],
+            &["message.created", "message.part.updated"],
             EventVisibility::Workspace,
             move |payload| {
-                let session_id = payload.session_id.as_str();
-                let message = &payload.message;
-                // 客户端按 parentID 把助手消息归到一轮：父消息是开始这一轮的用户输入或工具结果。
-                // 请求组装期写进会话的附件和扩展消息（日期、上一轮用量、技能清单等）属于同一次
-                // 请求，不改变归属——把它们记成父消息会让客户端把回复归到附件上，那一轮就被判成
-                // 没有回答。
-                let starts_turn = matches!(message, Message::User(_) | Message::Tool(_));
-                if starts_turn {
-                    sessions.note_user_message(session_id, &message.head().id.0);
-                }
-                let parent_id = matches!(message, Message::Assistant(_))
-                    .then(|| sessions.parent_for_assistant(session_id))
-                    .flatten();
-                let mut notification_payload = serde_json::json!({ "sessionID": session_id });
-                // system 角色没有可表达的消息头；`message.created` 拿不到可显示内容时没有通知。
-                notification_payload["info"] =
-                    message_info(message, session_id, parent_id.as_deref())?;
-                Some(Notification {
-                    event_type: "message.created",
-                    scope: NotificationScope::Session {
-                        session_id: session_id.to_owned(),
-                    },
-                    parent_session_id: None,
-                    payload: notification_payload,
-                })
+                created_notifications(&sessions, payload.session_id.as_str(), &payload.message)
             },
         )
         .into()
@@ -423,6 +424,7 @@ fn mappings() -> Vec<ErasedMapping> {
             EventVisibility::Workspace,
             // 每次写入各发一条：通知带的是本次变更，合并会丢掉中间那次写入的键。
             move |payload| {
+                sessions.set_title(payload.session_id.as_str(), &payload.title);
                 let session_facts = sessions.facts(payload.session_id.as_str())?;
                 Some(Notification {
                     event_type: "session.updated",
@@ -537,36 +539,29 @@ fn mappings() -> Vec<ErasedMapping> {
     )
     .into();
     // 上下文用量：`context/usage` 只在轮次结束时发布，不设节流；按 core-wire 的
-    // `session.updated` 通知发出，`info` 只带会话 ID 与 `tokens`。
-    let context_usage = EventMapping::<ContextUsageEvent>::new(
-        "context_usage",
-        &["session.updated"],
-        EventVisibility::Workspace,
-        move |payload: &ContextUsage| {
-            // `SessionTokens` 没有独立的估算字段：缓存合并值放在 `read`，估算总量放在
-            // `contextWindow`。
-            Some(Notification {
-                event_type: "session.updated",
-                scope: NotificationScope::Session {
-                    session_id: payload.session_id.as_str().to_owned(),
-                },
-                parent_session_id: None,
-                payload: serde_json::json!({
-                    "sessionID": payload.session_id.as_str(),
-                    "info": {
-                        "id": payload.session_id.as_str(),
-                        "tokens": {
-                            "input": payload.input_usage as f64,
-                            "output": payload.output_usage as f64,
-                            "cache": { "read": payload.cache_usage as f64 },
-                            "contextWindow": payload.estimate_total_usage as f64,
-                        },
+    // `session.updated` 通知发出，`info` 是给客户端做增量刷新的最小快照。
+    let context_usage = {
+        let sessions = Arc::clone(&sessions);
+        EventMapping::<ContextUsageEvent>::new(
+            "context_usage",
+            &["session.updated"],
+            EventVisibility::Workspace,
+            move |payload: &ContextUsage| {
+                let directory = sessions
+                    .facts(payload.session_id.as_str())
+                    .map(|facts| facts.directory);
+                Some(Notification {
+                    event_type: "session.updated",
+                    scope: NotificationScope::Session {
+                        session_id: payload.session_id.as_str().to_owned(),
                     },
-                }),
-            })
-        },
-    )
-    .into();
+                    parent_session_id: None,
+                    payload: context_usage_payload(payload, directory.as_deref()),
+                })
+            },
+        )
+        .into()
+    };
     let compaction_started = EventMapping::<CompactionStartedEvent>::new(
         "compaction_started",
         &["session.next.compaction.started"],
@@ -642,6 +637,61 @@ fn requested_title(
     }
 }
 
+/// `session.deleted` 的载荷。
+///
+/// 契约要求 `info` 是完整的会话结构：客户端按它解码，缺字段会连整个事件一起丢弃（删除就
+/// 感知不到）。会话此刻可能不在本代次的登记表里（服务重启后还没打开过），因此用关闭载荷
+/// 带回的 `cwd` 兜底，标题缺省用 [`DEFAULT_TITLE`]。
+fn session_deleted_payload(
+    session_id: &str,
+    facts: Option<SessionFacts>,
+    cwd: Option<&Path>,
+    title: Option<&str>,
+) -> serde_json::Value {
+    let title = title
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or(DEFAULT_TITLE);
+    let facts = facts.unwrap_or_else(|| SessionFacts {
+        directory: cwd
+            .map(|cwd| cwd.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        created_at: now_ms(),
+        updated_at: now_ms(),
+    });
+    serde_json::json!({
+        "sessionID": session_id,
+        "info": session_info(session_id, &facts, title, &[]),
+    })
+}
+
+/// `context/usage` → `session.updated` 的载荷。
+///
+/// `SessionTokens` 没有独立的估算字段：缓存写入与命中之和放在 `cache.read`，已用的上下文
+/// 总量放在 `contextTokens`，当前模型的窗口上限放在 `contextWindow`。客户端要「已用 + 窗口」
+/// 两项都齐才换算占用比例，所以窗口解析不到（0）时仍照发，由客户端按未知处理。
+///
+/// `directory` 只在会话登记过工作目录时带上：客户端用它把这次测量绑定到当前工作区，缺了就
+/// 丢弃整条测量——用量是会话级的，跨工作区的样本会让侧栏显示错误的占用。
+fn context_usage_payload(payload: &ContextUsage, directory: Option<&str>) -> serde_json::Value {
+    let mut info = serde_json::json!({
+        "id": payload.session_id.as_str(),
+        "tokens": {
+            "input": payload.input_usage as f64,
+            "output": payload.output_usage as f64,
+            "cache": { "read": payload.cache_usage as f64 },
+            "contextTokens": payload.estimate_total_usage as f64,
+            "contextWindow": payload.context_window as f64,
+        },
+    });
+    if let Some(directory) = directory {
+        info["directory"] = serde_json::Value::String(directory.to_owned());
+    }
+    serde_json::json!({
+        "sessionID": payload.session_id.as_str(),
+        "info": info,
+    })
+}
+
 /// `session.created` 与 `session.updated` 的 `info`：`core-wire` 定义的会话结构。
 ///
 /// `title` 是事件的发布方解析好的显示标题。`core-wire` 要求必填、而会话没有对应数据的字段取
@@ -711,6 +761,63 @@ fn mirror_top_level_field(info: &mut serde_json::Value, name: &str, text: &str) 
     }
 }
 
+fn created_notifications(
+    sessions: &SessionFactsCache,
+    session_id: &str,
+    message: &Message,
+) -> Vec<Notification> {
+    // 客户端按 parentID 把助手消息归到一轮：父消息是开始这一轮的用户输入或工具结果。
+    // 请求组装期写进会话的附件和扩展消息（日期、上一轮用量、技能清单等）属于同一次
+    // 请求，不改变归属——把它们记成父消息会让客户端把回复归到附件上，那一轮就被判成
+    // 没有回答。
+    let parent_id = matches!(message, Message::Assistant(_))
+        .then(|| sessions.parent_for_assistant(session_id))
+        .flatten();
+    let Some(info) = message_info(message, session_id, parent_id.as_deref()) else {
+        return Vec::new();
+    };
+    let head = message.head();
+    if matches!(message, Message::User(_) | Message::Tool(_)) {
+        sessions.note_user_message(session_id, &head.id.0);
+    }
+    let scope = || NotificationScope::Session {
+        session_id: session_id.to_owned(),
+    };
+    let mut events = vec![Notification {
+        event_type: "message.created",
+        scope: scope(),
+        parent_session_id: None,
+        payload: serde_json::json!({ "sessionID": session_id, "info": info }),
+    }];
+    // 用户输入没有模型增量。仅补发可持久化的用户正文，片段标识与历史查询一致。
+    if matches!(message, Message::User(_))
+        && head.is_persist
+        && head
+            .meta
+            .get("isCompactSummary")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+    {
+        for (index, block) in message.blocks().iter().enumerate() {
+            if let MessageBlock::Text { text } = block {
+                let part =
+                    crate::codeagent::session::view::text_part(session_id, &head.id.0, index, text);
+                events.push(Notification {
+                    event_type: "message.part.updated",
+                    scope: scope(),
+                    parent_session_id: None,
+                    payload: serde_json::json!({
+                        "sessionID": session_id,
+                        "part": part,
+                        "time": now_ms(),
+                    }),
+                });
+            }
+        }
+    }
+    events
+}
+
 /// `message.created` 与 `message.removed` 的 `info`。
 ///
 /// 结构与 SDK 契约里的 `UserMessage` / `AssistantMessage` 一致：`id`、`sessionID`、`role` 直接放在
@@ -721,6 +828,9 @@ fn message_info(
     session_id: &str,
     parent_id: Option<&str>,
 ) -> Option<serde_json::Value> {
+    if message.head().is_mute {
+        return None;
+    }
     let role = match message {
         Message::System(_) | Message::CompactBoundary(_) | Message::RevertBoundary(_) => {
             return None;

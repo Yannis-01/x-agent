@@ -18,14 +18,16 @@ impl Context {
         latest_usage_anchor(&view.messages)
     }
 
-    /// 轮次结束处理器：读取会话消息、最近一次 API usage 与上下文估算后发布 `context/usage`。
+    /// 轮次结束处理器：读取会话消息、最近一次 API usage、上下文估算与模型窗口后发布
+    /// `context/usage`。
     ///
     /// `anchor_at_start` 是本轮开始时的用量锚点（开始时没有锚点就是 `None`）。只发布本轮新
     /// 出现的锚点：最新锚点与开始时相同，说明本轮没有新的模型用量，不把上一轮的用量再发
     /// 一次。计量服务缺席或压缩之后还没有 API usage 时不发布：没有真实用量就没有可对外
     /// 表达的数值，不发全零通知。模型解析失败时 `estimate_total_usage` 退回最近一次 API
-    /// usage 的合计，不伪造新增消息的估算。
-    pub fn publish_usage(&self, session_id: &SessionId, anchor_at_start: Option<MessageId>) {
+    /// usage 的合计，不伪造新增消息的估算；窗口上限也按会话当前模型解析，客户端要两者都
+    /// 有才能算出占用比例。
+    pub async fn publish_usage(&self, session_id: &SessionId, anchor_at_start: Option<MessageId>) {
         let inner = &self.inner;
         let Some(meter) = inner.meter() else {
             return;
@@ -71,13 +73,22 @@ impl Context {
         let estimate_total_usage = model
             .as_ref()
             .and_then(|model| {
-                let tools = inner.tools(session_id, model);
+                let tools = inner.tools(session_id, None, model);
                 meter
                     .api
                     .get_token(session_id, &view.messages, &tools, model, false)
                     .ok()
             })
             .unwrap_or(total_usage);
+        // 窗口上限与会话当前模型绑定：模型没解析出来时交给窗口查询自己按会话解析。
+        let window_model = model.clone().unwrap_or(ModelRef {
+            provider_id: None,
+            model_id: String::new(),
+        });
+        let context_window =
+            crate::codeagent::model_service::window_limits(&inner.run, session_id, &window_model)
+                .await
+                .context_window;
         let payload = ContextUsage {
             session_id: session_id.clone(),
             input_usage: usage.input_tokens,
@@ -86,6 +97,7 @@ impl Context {
                 .cache_creation_input_tokens
                 .saturating_add(usage.cache_read_input_tokens),
             estimate_total_usage,
+            context_window,
         };
         if let Err(error) = inner.run.context().emit::<ContextUsageEvent>(payload) {
             tracing::warn!(

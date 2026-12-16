@@ -227,6 +227,17 @@ where
             return Err(AgentError::RuntimeClosed);
         }
         normalize_request(&mut request)?;
+        use core_runtime_services::llm::profiles::{PROFILE_IDENTITY, SessionProfiles};
+        match self.ctx.get::<SessionProfiles>() {
+            Ok(views) => views
+                .call(|v, _| v.bind_request(&mut request))
+                .map_err(|_| AgentError::SessionUnavailable)??,
+            Err(
+                cordis_plugin_sdk::ServiceLookupError::Missing { .. }
+                | cordis_plugin_sdk::ServiceLookupError::Undeclared { .. },
+            ) if !request.agent_options.extras.contains_key(PROFILE_IDENTITY) => {}
+            Err(_) => return Err(AgentError::SessionUnavailable),
+        }
         let session_id = request.session_id.clone();
         let (agent_instance, needs_session) = match registry::acquire_instance(
             &self.instance_directory,
@@ -277,10 +288,11 @@ where
         }
         // 未声明插队语义时按插队受理。
         let steer = request.steer.unwrap_or(true);
-        let receipt = agent_instance.accept_input(
+        let receipt = agent_instance.accept_bound_input(
             request.prompt,
             QueueKind::from_steer(steer),
             request.limits,
+            &request.agent_options,
         )?;
         Ok((
             receipt,
@@ -335,6 +347,10 @@ where
         let loop_factory = self.loop_factory.clone();
         let inheritance = Arc::clone(&self.inheritance);
         let generation = tokens.generation;
+        let recovery_claim = core_runtime_services::recovery::current_claim();
+        let device = super::recovery::device_admission();
+        let managed = core_runtime_services::recovery::work_item_turn();
+        let request_principal = core_runtime_services::llm::model_route_principal();
         let future: BoxFuture<'static, Result<registry::CreatedInstance<F::Handle>, AgentError>> =
             Box::pin(async move {
                 let fail = |error: AgentError| {
@@ -371,6 +387,7 @@ where
                 // 调用方没有声明工具名单时，用运行时默认策略补全；合并规则不会替它补。
                 let mut agent_options = agent_options;
                 agent_options
+                    .presenter
                     .tool_policy
                     .get_or_insert_with(|| runtime_config.default_tool_policy.clone());
                 let agent_instance = AgentInstance::new(AgentInstanceAssembly {
@@ -384,12 +401,27 @@ where
                     loop_factory,
                     inheritance,
                 });
-                let receipt =
-                    match agent_instance.accept_input(prompt, QueueKind::from_steer(steer), limits)
-                    {
-                        Ok(receipt) => receipt,
-                        Err(error) => return Err(fail(error)),
-                    };
+                let accept = async {
+                    agent_instance.accept_input(prompt, QueueKind::from_steer(steer), limits)
+                };
+                let accept = super::recovery::with_device_admission(device, accept);
+                let accept = core_runtime_services::recovery::with_work_item_turn(managed, accept);
+                let accepted = core_runtime_services::llm::with_model_route_principal(
+                    request_principal,
+                    async {
+                        match recovery_claim {
+                            Some(key) => {
+                                core_runtime_services::recovery::with_claim(key, accept).await
+                            }
+                            None => accept.await,
+                        }
+                    },
+                )
+                .await;
+                let receipt = match accepted {
+                    Ok(receipt) => receipt,
+                    Err(error) => return Err(fail(error)),
+                };
                 let published = {
                     let mut registry = registry_handle.lock().unwrap();
                     if registry.lifecycle != RuntimeLifecycle::Open {
@@ -482,7 +514,7 @@ fn normalize_request(request: &mut RunAgentRequest) -> Result<(), AgentError> {
     }
     // 调用方未指定模型时保持为空：模型由模型服务按会话选择或部署默认值解析，
     // Runtime 不注入 `default_model` 这类占位快照，避免把它当成真实模型传给下游。
-    if let Some(model) = &mut agent_options.model {
+    if let Some(model) = &mut agent_options.presenter.model {
         // 模型目标的两个字段都必填：provider 是路由的一部分，空串无法路由到任何接入；
         // 模型标识同样必填。
         model.provider = model.provider.trim().to_owned();
@@ -507,7 +539,7 @@ fn normalize_request(request: &mut RunAgentRequest) -> Result<(), AgentError> {
         values.sort();
         values.dedup()
     }
-    if let Some(policy) = &mut agent_options.tool_policy {
+    if let Some(policy) = &mut agent_options.presenter.tool_policy {
         names(&mut policy.deny);
         if let Some(allow) = &mut policy.allow {
             names(allow)

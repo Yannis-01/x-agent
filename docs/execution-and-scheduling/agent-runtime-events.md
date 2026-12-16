@@ -115,9 +115,9 @@
 
 ### 4.1 emit 通知
 
-共 22 个。
+共 23 个。
 
-**Agent 实例（9 个）**
+**Agent 实例（10 个）**
 
 | 事件名                                  | 类型                        | 业务含义                       | 发布时机                      |
 | ------------------------------------ | ------------------------- | -------------------------- | ------------------------- |
@@ -130,6 +130,7 @@
 | `agent-runtime/agent.disposing`      | `AgentDisposingEvent`     | Agent 进入关闭流程，不再受理新输入       | 关闭请求被受理时                  |
 | `agent-runtime/agent.disposed`       | `AgentDisposedEvent`      | Agent 已关闭，worker 已退出       | 关闭流程排空完成时                 |
 | `agent-runtime/agent.status_changed` | `AgentStatusChangedEvent` | Agent 的对外状态变了：空闲、忙碌或等待用户操作 | 对外状态发生变化时，包括没有状态机迁移的场景    |
+| `agent-runtime/agent.loop_start`     | `AgentLoopStartEvent`     | 一次 Run 即将进入 Loop，载荷是实例上下文（含呈现快照） | worker 发布启动迁移后、调用 `LoopHandle::run()` 之前；以 parallel 分发 |
 
 **Loop（3 个）**
 
@@ -471,6 +472,24 @@ pub struct QueueConsumed {
 | `submission_id` | 提交标识；与受理回执里的 `commandUuid` 相同   |
 | `queued_at_ms`  | 受理时刻的 Unix 毫秒；输入在两条队列间转移时保持不变   |
 
+### 5.10 Loop 开始
+
+```rust,ignore
+pub struct AgentLoopStart {
+    pub session_id: SessionId,
+    pub submission_id: SubmissionId,
+    pub agent_context: AgentContext,
+}
+```
+
+`agent-runtime/agent.loop_start` 的载荷是这次 Run 的实例上下文，与 `LoopInput.agent_context` 是同一份快照：
+
+- `session_id` 和 `submission_id` 用来把事件归因到具体的提交；外层同样填了 `session_id`。
+- `agent_context.presenter` 是受理时冻结的配置快照：工具策略与模型参与运行期决策（模型选择、工具可达性），其余字段与 `agent.md` 的 frontmatter 同名（`mcpServers`、`skills`、`hooks`、`effort`、`memory`、`permissionMode`、`maxTurns`、`initialPrompt`）只用于展示；每个字段都可选，`None` 表示定义或请求没有声明，订阅方不得自行补全。
+- `agent_context` 里的身份、模型和工具策略与运行期使用的一致；订阅方不需要再查询运行时。
+
+业务订阅方注册 `AgentLoopStartEvent` 的监听器读取自己关心的字段；发布方以 parallel 分发并等待监听器完成，监听器返回的值被忽略，也不参与调度决策。
+
 ## 6. 发布约定
 
 ### 6.1 规则
@@ -509,7 +528,7 @@ LoopEnd
 | ----------- | ------------------------------------------------------------------------------------------------ |
 | 创建实例        | `agent.created`                                                                                  |
 | 受理输入，对外状态变化 | `agent.status_changed`                                                                           |
-| 启动 Run      | `agent.started` → `loop.started` → `agent.status_changed`（状态有变化时）→ `loop.stage`（从 `LoopStart` 起） |
+| 启动 Run      | `agent.started` → `loop.started` → `agent.status_changed`（状态有变化时）→ `agent-runtime/agent.loop_start` → `loop.stage`（从 `LoopStart` 起） |
 | 中止 Run      | `agent.aborting` → `loop.aborting` → `agent.status_changed`（状态有变化时）                              |
 | Run 结算      | `agent.completed` → `agent.status_changed`（状态有变化时）                                               |
 | Run 未能启动 | `agent.completed`。Loop 创建失败或启动前被取消时，没有任何 Loop 事件 |
@@ -559,7 +578,7 @@ SSE 事件的名称和载荷保持现状。转换全部放在组合根的映射�
 | `agent-runtime/agent.status_changed`     | `session.state_changed` | 对外状态“忙碌”对应 wire 里的 `running`                 |
 | `agent-runtime/agent.status_changed`     | `session.idle`          | 仅当新状态为空闲时发布                                  |
 | `agent-runtime/agent.completed`          | `session.completed`     | `outcome` 转换为原因：完成、失败、中止                     |
-| `agent-runtime/agent.completed`          | `session.error`         | 仅当有错误信息时发布                                   |
+| `agent-runtime/agent.completed`          | `session.error`         | 显式中止或有错误信息时发布                             |
 | `agent-runtime/loop.llm_reply_started`   | `message.created`       | 助手消息头，正文为空                                   |
 | `agent-runtime/loop.llm_reply_completed` | `message.updated`       | 仅当 `outcome` 是被放弃或失败时发布，`finish` 为失败并带原因     |
 | `agent-runtime/loop.llm_block_received`  | `message.part.updated`  | `LlmBlock` 转换为 wire 的内容块结构                   |
@@ -572,12 +591,13 @@ SSE 事件的名称和载荷保持现状。转换全部放在组合根的映射�
 
 - **一个内部事件对应多条 SSE 事件时，注册多条映射。** `agent.status_changed` 和 `agent.completed` 各注册两条，每条映射只产生一种 SSE 事件。
 - **节流设置不变。** `session.state_changed` 保留现有的最小发射间隔；`session.idle` 和 `session.error` 不节流。
-- **错误信息的取法不变。** `session.error` 优先取错误列表里的最后一条 Loop 错误，没有时取实例级故障。
+- **显式中止由 `abort_requested` 标识。** `session.error` 的 `result` 为 `aborted`，`error.name` 为 `MessageAbortedError`，`error.error_code` 为 `MessageAbortedError_001`，`error.data.message` 为 `Request was aborted.`。
+- **运行错误取最后一条 Loop 错误。** 错误列表为空时取实例级故障，`session.error` 的 `result` 为 `error`，`final` 为 `true`。
 - **工具内容块的状态来自工具调用事件。** 模型输出完一次工具调用时，`llm_block_received` 把这个内容块发布为运行中；调用结束后，映射层按 `tool_call_completed` 里的 `block` 定位同一个内容块，用 `result` 生成完成或出错状态。
 - **转换逻辑是纯函数。** 领域载荷到 wire 结构的转换写成不依赖总线状态的函数，放在独立模块里；`startup.rs` 只负责注册映射。
 - **只读取外层的业务载荷。** 内部事件带有统一的外层（见 3.1），映射层从 `properties` 取业务数据；外层的 `uuid` 不对外使用，对外事件的标识仍由总线分配。
 
-有错误的运行里，SSE 上的顺序是 `session.completed` → `session.error` → `session.state_changed` → `session.idle`。改造前 `session.error` 排在最后；现在错误信息随 `agent.completed` 一起产生，所以紧跟在 `session.completed` 之后。一次运行的终态仍以 `session.completed` 的原因为准，`session.error` 只是补充说明。
+显式中止或带错误信息的运行中，SSE 上的顺序是 `session.completed` → `session.error` → `session.state_changed` → `session.idle`。一次运行的终态由 `session.completed` 的 `reason` 给出，`session.error` 提供中止或故障的详情。
 
 `session.status` 不在映射表中。它由 session-controller 监听 `agent.created` 和 `agent.status_changed` 后发布，是 session-controller 的事件。改造后它读取领域载荷，对外输出不变。
 

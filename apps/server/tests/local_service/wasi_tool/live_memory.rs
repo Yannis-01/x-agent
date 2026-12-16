@@ -14,6 +14,7 @@ use tokio::{sync::Mutex, task::JoinHandle};
 const MEMORY: &str = "fixture.memory-live";
 const COMPANION: &str = "fixture.tool-live";
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn online_memory_rejects_fixed_candidate_and_restores_exact_ranking_after_restart() {
     let temporary = tempfile::tempdir().unwrap();

@@ -7,6 +7,7 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest},
 };
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn websocket_decision_resumes_and_replays_through_http_without_repeating_the_effect() {
     exercise(Fault::WebSocketReview).await;

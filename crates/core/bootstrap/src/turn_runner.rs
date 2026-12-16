@@ -231,7 +231,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
                     .bind_routed(
                         &mut context.call,
                         machine.state_version,
-                        state.event_scopes(),
+                        state.lifecycle_context(),
                     )
                     .await;
                 if let Some(budget) = budget {
@@ -289,7 +289,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
             .bind_routed(
                 &mut context.call,
                 machine.state_version,
-                state.event_scopes(),
+                state.lifecycle_context(),
             )
             .await;
         let outcome = self
@@ -409,7 +409,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
             .bind_routed(
                 &mut context.call,
                 machine.state_version,
-                state.event_scopes(),
+                state.lifecycle_context(),
             )
             .await;
         let outcome = self
@@ -618,4 +618,44 @@ async fn transition(
     .await
     .map_err(TurnRunnerError::Background)?
     .map_err(TurnRunnerError::Persistence)
+}
+
+/// Project runner and storage errors into the supervisor's execution vocabulary.
+pub(crate) fn dispatch_result(
+    result: Result<Option<TurnRunOutcome>, TurnRunnerError>,
+) -> codeagent_plugin_agent_runtime::dispatch_supervisor::DispatchResult<PendingApproval> {
+    use crate::TurnPersistenceError;
+    use codeagent_plugin_agent_runtime::dispatch_supervisor::{DispatchFailure, DispatchResult};
+    use codeagent_plugin_authorization_and_approval::approval::is_dispatch_checkpoint_failure;
+
+    let error = match result {
+        Ok(None | Some(TurnRunOutcome::Completed { .. })) => return DispatchResult::Released,
+        Ok(Some(TurnRunOutcome::WaitingApproval(pending))) => {
+            return DispatchResult::WaitingApproval {
+                durable: pending.is_durable(),
+                pending,
+            };
+        }
+        Err(TurnRunnerError::Shutdown) => return DispatchResult::Stopping,
+        Err(error) => error,
+    };
+    DispatchResult::Failed(match error {
+        TurnRunnerError::KernelUnavailable => DispatchFailure::Unavailable,
+        TurnRunnerError::PinnedRouteUnavailable => DispatchFailure::PinnedRouteUnavailable,
+        TurnRunnerError::NotActive
+        | TurnRunnerError::AlreadyClaimed
+        | TurnRunnerError::Kernel(_) => DispatchFailure::Terminal,
+        TurnRunnerError::CheckpointStorage(ref source)
+            if is_dispatch_checkpoint_failure(source) =>
+        {
+            DispatchFailure::ApprovalCheckpoint(std::io::Error::other(error))
+        }
+        TurnRunnerError::Storage(ref source)
+        | TurnRunnerError::Persistence(TurnPersistenceError::Storage(ref source))
+            if source.is_dispatch_storage_failure() =>
+        {
+            DispatchFailure::Storage(std::io::Error::other(error))
+        }
+        error => DispatchFailure::Other(std::io::Error::other(error)),
+    })
 }

@@ -207,6 +207,24 @@ impl Service for ModelProviderSettings {
 }
 
 impl ModelProviderSettings {
+    /// Transient process inputs, separate from the writable user snapshot.
+    pub fn startup_model_layers(&self) -> Result<(Document, Document), SettingsError> {
+        let _permit = self.0.admit()?;
+        Ok((
+            self.0.engine.model_selectors(None)?,
+            self.0.engine.model_flags(),
+        ))
+    }
+
+    /// Only the model and provider selectors of an authorized shared project.
+    pub fn project_selectors(
+        &self,
+        project: &crate::settings::ProjectModelSettings,
+    ) -> Result<Document, SettingsError> {
+        let _permit = self.0.admit()?;
+        self.0.engine.model_selectors(Some(project))
+    }
+
     pub fn user_snapshot(&self) -> Result<Option<Document>, SettingsError> {
         let _permit = self.0.admit()?;
         self.0.engine.user_model_settings()
@@ -407,8 +425,14 @@ impl Plugin for SettingsPlugin {
         ctx: PluginRunContext,
         engine: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
+        let model_lookup = self.model_lookup.clone().or_else(|| {
+            // The selector mounts later and consumes Settings. Resolve it on
+            // each preference request without remounting the settings service.
+            let root = ctx.context().clone().root();
+            Some(Arc::new(move || root.get::<ModelSelector>().ok()))
+        });
         let services = Arc::new(Services {
-            model_lookup: self.model_lookup.clone(),
+            model_lookup,
             engine: engine.clone(),
             active: ctx.cancellation(),
             activity: DetachedWrites::default(),

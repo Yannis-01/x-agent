@@ -1,7 +1,4 @@
-//! W1: the final Write definition implements atomic creation and explicit
-//! version-checked overwrite. No model read-state, editing proof, history or
-//! direct OS I/O. Overwrite observes the version within this call; the model never supplies
-//! a version token.
+//! Atomic creation and conditional replacement. The model never supplies version tokens.
 use crate::file_workflow::{FileControl, WriteOptions, expand, normalize, unc};
 use crate::kia_files::{KIA_FILE_DENY_MESSAGE, KiaFileInterceptor};
 use cordis_plugin_sdk::GenerationCancellation;
@@ -12,6 +9,18 @@ use std::{path::Path, sync::Arc};
 use tool_execution_contracts::*;
 
 pub const WRITE_TOOL_NAME: &str = "Write";
+const WRITE_DESCRIPTION: &str = "Create a new file or completely overwrite an \
+existing one.\n\
+- Relative paths use the trusted working directory; new text uses LF line endings\n\
+- By default this tool creates absent targets and rejects existing files\n\
+- Before overwriting an existing file, it must be read with the Read tool in the \
+current session. Pass overwrite=true to replace it; this fails otherwise\n\
+- Overwrite re-reads the file version and replaces the file only if the version is \
+unchanged at publication and the file still matches what the session read; a \
+concurrent change is rejected and the file must be read again before retrying\n\
+- For modifications to existing files, prefer the Edit tool. It transmits only the \
+diff. Write is for creating new files or performing complete rewrites where the \
+entire content is replaced";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -86,6 +95,7 @@ pub(crate) async fn preflight(
     );
     if !control.kia(kia, &options.main_cwd, path).await? {
         return Ok(PreToolDecision::Deny {
+            code: None,
             reason: KIA_FILE_DENY_MESSAGE.into(),
         });
     }
@@ -98,9 +108,10 @@ pub(crate) async fn preflight(
 }
 pub(crate) fn definition(
     options: Arc<WriteOptions>,
-    fs: Arc<FileSystemService>,
+    fs: crate::file_workflow::FileAccess,
     kia: Arc<dyn KiaFileInterceptor>,
     owner: GenerationCancellation,
+    require_read: bool,
     capabilities: Vec<ToolCapability>,
     rewrite: ToolInputRewriteRegistration,
     policy: ToolPolicyId,
@@ -108,7 +119,7 @@ pub(crate) fn definition(
     let (guard_options, guard_kia, guard_owner) = (options.clone(), kia.clone(), owner.clone());
     Ok(ToolDefinition::new(
         ToolName::new(WRITE_TOOL_NAME)?,
-        "Write a UTF-8 file from file_path and content. Relative paths use the trusted working directory; new text uses LF. By default this assembly atomically creates absent targets and rejects existing files. With overwrite=true it observes the existing file version and replaces the file only if the version is unchanged at publication; a concurrent change is rejected. The result is a bounded diff and grants no editing baseline.",
+        WRITE_DESCRIPTION,
         json!({"type":"object","additionalProperties":false,"required":["file_path","content"],"properties":{
             "file_path":{"type":"string","minLength":1},"content":{"type":"string"},
             "overwrite":{"type":"boolean"}}}),
@@ -116,7 +127,7 @@ pub(crate) fn definition(
         None, // Mutating calls remain Exclusive; no readonly/parallel assertion.
         Arc::new(move |execution| {
             let (options, fs, kia, owner) = (options.clone(), fs.clone(), kia.clone(), owner.clone());
-            Box::pin(async move { execute(&options, &fs, &kia, owner, execution).await })
+            Box::pin(async move { execute(&options, &fs, &kia, owner, require_read, execution).await })
         }),
         Arc::new(describe),
     )?.with_required_rewrites(vec![rewrite]).with_required_before(vec![policy])
@@ -134,7 +145,7 @@ pub(crate) fn definition(
                 // The mandatory before already declared any network Ask. This
                 // post-approval guard can only restrict that same frozen call.
                 Ok(match preflight(&options, &kia, owner, input).await? {
-                    PreToolDecision::Deny { reason } => ToolGuardDecision::Deny { reason },
+                    PreToolDecision::Deny { reason, .. } => ToolGuardDecision::Deny { reason },
                     PreToolDecision::Allow | PreToolDecision::Ask { .. } => ToolGuardDecision::Allow,
                 })
             })
@@ -184,13 +195,15 @@ fn denied() -> ToolBodyOutput {
 }
 async fn execute(
     options: &WriteOptions,
-    fs: &FileSystemService,
+    access: &crate::file_workflow::FileAccess,
     kia: &Arc<dyn KiaFileInterceptor>,
     owner: GenerationCancellation,
+    require_read: bool,
     execution: ToolExecution,
 ) -> Result<ToolBodyOutput, ToolRuntimeError> {
     let input = parse(execution.prepared().effective_arguments())?;
     let path = Path::new(&input.file_path);
+    let fs = &access.storage;
     let request = execution.prepared().context().request();
     let control = FileControl::new(
         ToolCallOrigin::from_context(request),
@@ -216,8 +229,14 @@ async fn execute(
         return Ok(denied());
     }
     let reported_path = target.display_path().to_string_lossy().into_owned();
+    // 覆盖已有文件前，同一会话必须读过它；新建文件不受限制。
+    if input.overwrite && require_read && !access.retained(&control, &target) {
+        return known(
+            "File has not been read in this session; use the Read tool on it before overwriting it",
+        );
+    }
     let intent = if input.overwrite {
-        match control.run(fs.stat(&target, control.signal())).await? {
+        match control.run(access.expected(&target, &control)).await? {
             Ok(Some(stat)) => FsWriteIntent::ReplaceIfVersion {
                 version: stat.version,
             },
@@ -255,6 +274,12 @@ async fn execute(
             path: reported_path,
         }
     };
+    access.observe(
+        &control,
+        &target,
+        outcome.version.clone(),
+        Some(&outcome.after),
+    );
     let _ = execution.report_file_edit(report);
     let cut = |s: &str| {
         let mut end = s.len().min(options.max_preview_bytes);
@@ -293,7 +318,7 @@ fn fs_error(error: FsError) -> Result<ToolBodyOutput, ToolRuntimeError> {
             detail: "Write filesystem operation did not complete with a known result".into(),
         }),
         FsErrorCode::AlreadyExists => known(
-            "File already exists; set overwrite=true to replace it after an in-call version check",
+            "File already exists; read the file and set overwrite=true to conditionally replace it",
         ),
         FsErrorCode::NotRegularFile => known("Write requires a regular-file target"),
         FsErrorCode::NotFound => known("The write target could not be resolved"),
@@ -307,7 +332,9 @@ fn fs_error(error: FsError) -> Result<ToolBodyOutput, ToolRuntimeError> {
             detail: "Filesystem returned an unexpected error for a write".into(),
         }),
         FsErrorCode::PermissionDenied => known("Host permissions denied the write"),
-        FsErrorCode::StaleVersion => known("Write target identity changed; the write was refused"),
+        FsErrorCode::StaleVersion => {
+            known("Write target identity changed; the write was refused, re-read and retry")
+        }
     }
 }
 fn describe(raw: &ToolRawOutput) -> Result<ToolResult, ToolRuntimeError> {

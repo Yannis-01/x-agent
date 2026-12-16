@@ -13,6 +13,37 @@ SPEC.loader.exec_module(CHECKER)
 
 
 class PluginBoundaries(unittest.TestCase):
+    def test_host_assembly_rejects_mutable_server_state(self):
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / "host_assembly.rs"
+            source.write_text(
+                "impl AssemblyContext<'_> {\n"
+                "    pub fn data_dir(&self) -> &Path { self.data_dir }\n"
+                "    pub fn state(&mut self) -> &mut crate::models::ServerState { self.state }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            problems = CHECKER.assembly_context_problems(source)
+            self.assertEqual(len(problems), 1)
+            self.assertIn("host_assembly.rs:3:", problems[0])
+            self.assertIn("mutable ServerState", problems[0])
+
+    def test_bootstrap_rejects_added_business_routes(self):
+        root = self.fixture('', owner="crates/core/bootstrap")
+        source = root / CHECKER.BOOTSTRAP_SOURCE / "lib.rs"
+        source.write_text(
+            'fn router() { router.route("/api/fixture", handler); }\n'
+            * (CHECKER.BOOTSTRAP_API_LITERAL_BASELINE + 1), encoding="utf-8",
+        )
+        problems = CHECKER.bootstrap_scope_problems(root)
+        self.assertTrue(any("/api/" in problem and "HTTP routes" in problem for problem in problems))
+        self.assertTrue(any("lib.rs" in problem and ".route(" in problem for problem in problems))
+
+    def test_bootstrap_rejects_production_client_dependency(self):
+        root = self.fixture('client = { path = "../../../clients/fixture" }', owner="crates/core/bootstrap")
+        problems = CHECKER.bootstrap_scope_problems(root)
+        self.assertTrue(any("client must not use clients/" in problem for problem in problems))
+
     def test_removed_cordis_service_calls_are_rejected_in_every_rust_target(self):
         root = self.fixture(
             'cordis-plugin-sdk = { git="ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }'
@@ -434,11 +465,21 @@ fn example(ctx: &Context) { ctx.get::<Tools>(); ctx.reflect().get::<Tools>(visib
             (crate / "src").mkdir(parents=True)
             (crate / "src/plugin.rs").write_text("", encoding="utf-8")
             (crate / "src/lib.rs").write_text("", encoding="utf-8")
+            if name == "crates/core/bootstrap":
+                for struct_name, (relative, _) in CHECKER.BOOTSTRAP_STATE_FIELD_BASELINES.items():
+                    (root / relative).write_text(f"pub struct {struct_name} {{}}\n", encoding="utf-8")
             (crate / "Cargo.toml").write_text('[package]\nname="' + ("codeagent-plugin-" + crate.name if name.startswith("crates/core/plugins/") else crate.name) + '"\nversion="0.1.0"\n', encoding="utf-8")
             if name.startswith("crates/core/plugins/"):
                 with (crate / "Cargo.toml").open("a", encoding="utf-8") as output:
                     domain = Path(name).parts[3]
                     output.write(f'\n[package.metadata.codeagent]\ndomain="{domain}"\nplugin_id="{crate.name.replace(chr(45),chr(95))}"\nlogical_plugins=["{crate.name.replace(chr(45),chr(95))}"]\n')
+        bootstrap = root / "crates/core/bootstrap/src"
+        bootstrap.mkdir(parents=True, exist_ok=True)
+        (bootstrap.parent / "Cargo.toml").touch()
+        (bootstrap / "lib.rs").touch()
+        (bootstrap / "models.rs").write_text("pub struct ServerState {}", encoding="utf-8")
+        (bootstrap / "service.rs").write_text("pub struct LocalService {}", encoding="utf-8")
+
         def canonical_dependency(match):
             path=match[1]
             if path.endswith("model-management/provider"):
@@ -747,6 +788,26 @@ const EXAMPLE: &str = "codeagent_plugin_environment_management::EnvironmentManag
                             owner="crates/core/plugins/infrastructure/workspace-management")
         self.assertTrue(any("production dependency provider must use shared contracts"
                             for item in CHECKER.check_boundaries(root)))
+
+    def test_ecosystem_compatibility_may_depend_on_sdk_integration_service(self):
+        root = self.fixture('', owner="crates/core/plugins/tools-and-extensions/ecosystem-compatibility")
+        sdk = root / "crates/core/plugins/interfaces-and-services/sdk-integration"
+        (sdk / "src").mkdir(parents=True)
+        (sdk / "src/plugin.rs").write_text("", encoding="utf-8")
+        (sdk / "src/lib.rs").write_text("", encoding="utf-8")
+        (sdk / "Cargo.toml").write_text(
+            '[package]\nname="codeagent-plugin-sdk-integration"\nversion="0.1.0"\n\n'
+            '[package.metadata.codeagent]\ndomain="interfaces-and-services"\nplugin_id="sdk_integration"\n'
+            'logical_plugins=["sdk_integration"]\n', encoding="utf-8")
+        workspace = root / "Cargo.toml"
+        members = workspace.read_text(encoding="utf-8").rstrip()
+        assert members.endswith("]")
+        workspace.write_text(
+            members[:-1] + ',"crates/core/plugins/interfaces-and-services/sdk-integration"]\n',
+            encoding="utf-8")
+        with (root / "crates/core/plugins/tools-and-extensions/ecosystem-compatibility/Cargo.toml").open("a", encoding="utf-8") as output:
+            output.write('\ncodeagent-plugin-sdk-integration = { path="../../interfaces-and-services/sdk-integration" }\n')
+        self.assertEqual(CHECKER.check_boundaries(root), [])
 
     def test_search_backend_abstraction_is_forbidden_in_tool_contracts(self):
         root = self.fixture('', owner="crates/core/contracts/consumer")
@@ -1148,6 +1209,22 @@ const EXAMPLE: &str = "codeagent_plugin_environment_management::EnvironmentManag
                 self.assertTrue(any("Cargo.lock: Core workspace must not resolve FlagHubSDK" in problem
                                     for problem in problems), problems)
 
+    def test_boundary_wire_requires_official_contracts_repository(self):
+        root = self.fixture("boundary-wire = { workspace = true }", owner="crates/compatibility/external-wire")
+        manifest = root / "Cargo.toml"
+        workspace = manifest.read_text(encoding="utf-8") + "\n[workspace.dependencies]\n"
+        for owner in ("rit-cac", "other"):
+            with self.subTest(owner=owner):
+                manifest.write_text(
+                    workspace + f'boundary-wire = {{ git = "ssh://git@gitcode.com/{owner}/CodeAgentContracts.git" }}\n',
+                    encoding="utf-8",
+                )
+                problems = CHECKER.check_boundaries(root)
+                if owner == "rit-cac":
+                    self.assertEqual(problems, [])
+                else:
+                    self.assertTrue(any("git dependency boundary-wire must come from" in p for p in problems), problems)
+
     def test_contracts_require_gitcode_ssh_for_all_selectors(self):
         root = self.fixture('core-contracts = { workspace=true }', owner="clients/example")
         manifest = root / "Cargo.toml"
@@ -1174,6 +1251,18 @@ const EXAMPLE: &str = "codeagent_plugin_environment_management::EnvironmentManag
                     self.assertEqual(problems, [])
                 else:
                     self.assertTrue(any(expected in problem for problem in problems), problems)
+
+    def test_boundary_wire_uses_the_contracts_repository(self):
+        location = Path("crates/compatibility/external-wire")
+        for source in (CHECKER.CONTRACTS_REPOSITORY, CHECKER.CORDIS_REPOSITORY):
+            with self.subTest(source=source):
+                problems = CHECKER.dependency_problems(
+                    CHECKER.ROOT, location, "boundary-wire", {"git": source}, CHECKER.ROOT
+                )
+                if source == CHECKER.CONTRACTS_REPOSITORY:
+                    self.assertEqual(problems, [])
+                else:
+                    self.assertTrue(any("git dependency boundary-wire must come from" in problem for problem in problems))
 
     def test_wire_cannot_inherit_a_local_dependency_disguised_as_serde(self):
         root = self.fixture('serde = { workspace=true }', owner="crates/core/wire/core-wire")

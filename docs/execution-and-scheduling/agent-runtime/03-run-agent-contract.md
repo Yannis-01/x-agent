@@ -40,11 +40,24 @@ pub struct AgentOptions {
     pub parent_agent_id: Option<AgentId>,
     pub agent_name: String,
     pub agent_type: String,                   // 契约当前为字符串标签
-    // 进入 AgentContext 的扩展、工具名单与模型
+    // 进入 AgentContext 的扩展与配置快照
     pub system_prompt: String,
     pub extras: AgentExtras,                  // 默认 {}
+    pub presenter: AgentPresenter,            // 工具策略、模型与定义里的展示字段
+}
+
+/// 实例配置快照：工具策略与模型参与运行期决策，其余字段只用于展示，全部可选。
+pub struct AgentPresenter {
     pub tool_policy: Option<ToolPolicy>,      // 缺省为不额外限制
     pub model: Option<ModelRef>,              // 缺省为 None，由模型服务解析
+    pub mcp_servers: Option<Vec<AgentPresenterMcpServer>>,
+    pub skills: Option<Vec<String>>,
+    pub hooks: Option<BTreeMap<String, Value>>,
+    pub effort: Option<AgentPresenterEffort>,
+    pub memory: Option<String>,
+    pub permission_mode: Option<String>,
+    pub max_turns: Option<u32>,
+    pub initial_prompt: Option<String>,
 }
 
 /// 只表达工具名单：Runtime 规范化后透传，不做工具解析与权限判定。
@@ -64,14 +77,13 @@ pub struct ToolPolicy {
 | `agent_name` / `agent_type` | 是 | `agent_name = "main"`、`agent_type = ""`（未指定） | 展示名与类型；参与日志与指标的低基数标签 |
 | `system_prompt` | 是 | 无 | 实例级 system prompt。Loop 阶段装配时读取 |
 | `extras` | 是 | `{}` | 按命名空间划分的扩展 JSON，Runtime 不解释 |
-| `tool_policy` | 是 | `allow = None`、`deny` 为空（不额外限制） | 只含 allow / deny 名单；不含并发上限，也不做判定 |
-| `model` | 是 | `None`（未设置） | provider / model / reasoning effort / max_tokens 的组合；调用方未指定时保持 `None`，不注入运行时默认值 |
+| `presenter` | 是 | 空快照（各字段 `None`） | 实例配置快照：`tool_policy` 只含 allow / deny 名单，不含并发上限，也不做判定；`model` 是 provider / model / reasoning effort / max_tokens 的组合，调用方未指定时保持 `None`，不注入运行时默认值；其余为 agent.md 定义里的展示字段 |
 
-`tool_policy` 是唯一的工具能力表达。Runtime 只负责规范化（去重、排序、剔除空名）并把结果写进 `AgentContext`；工具集解析、权限判定与执行并发全部由工具与权限模块负责，`allow = None` 也不是"一定可执行"的承诺，只是"Runtime 不额外收窄"。工作区、运行预算与实例队列容量都不是 Agent 属性：工作区属于会话配置，预算属于 Loop 模块，队列容量是 Runtime 的全局配置项，三者都不进入 `AgentOptions`。
+`presenter.tool_policy` 是唯一的工具能力表达。Runtime 只负责规范化（去重、排序、剔除空名）并把结果写进 `AgentContext.presenter`；工具集解析、权限判定与执行并发全部由工具与权限模块负责，`allow = None` 也不是"一定可执行"的承诺，只是"Runtime 不额外收窄"。工作区、运行预算与实例队列容量都不是 Agent 属性：工作区属于会话配置，预算属于 Loop 模块，队列容量是 Runtime 的全局配置项，三者都不进入 `AgentOptions`。
 
-V2 的 `/prompt_async` 适配层把请求体的 `model.providerID` / `model.modelID` 映射为 `AgentOptions.model`；请求未携带模型时保持 `None`，由模型服务解析会话选择或部署默认模型。
+V2 的 `/prompt_async` 适配层把请求体的 `model.providerID` / `model.modelID` 映射为 `AgentOptions.presenter.model`；请求未携带模型时保持 `None`，由模型服务解析会话选择或部署默认模型。
 
-请求体的 `agent` 是实例的代理类型：非空时适配层按名称到子代理目录取定义，把定义里运行期能表达的字段一并写进 `AgentOptions`。系统提示只在请求没有声明时补入；工具名单与请求合并，白名单取交集、黑名单取并集（任一侧禁止即禁止，两侧都限制时谁也不能放宽）；模型仅在请求未指定时采用定义里的值，`inherit` 与未声明等价，角色别名（`mainModel` / `smallModel` / `deepModel` / `vlModel`）交给选模服务按本会话解析，`provider/model` 直接拆分。定义里的 `mode`、`permissionMode`、`maxTurns`、`background`、`isolation` 等字段在 `AgentOptions` 里没有对应项，适配层不解释、也不假装生效。目录里没有该名称时请求以 `validation` 拒绝，目录或选模服务缺席时以 `unavailable` 拒绝；`agent` 为空或纯空白时保持标签语义，不查目录。
+请求体的 `agent` 是实例的代理类型：非空时适配层按名称到子代理目录取定义，把定义里运行期能表达的字段一并写进 `AgentOptions.presenter`。系统提示只在请求没有声明时补入；工具名单与请求合并，白名单取交集、黑名单取并集（任一侧禁止即禁止，两侧都限制时谁也不能放宽）；模型仅在请求未指定时采用定义里的值，`inherit` 与未声明等价，角色别名（`mainModel` / `smallModel` / `deepModel` / `vlModel`）交给选模服务按本会话解析，`provider/model` 直接拆分。定义里的 `mode`、`permissionMode`、`maxTurns`、`background`、`isolation` 等字段没有运行期通道，其中能展示的部分原样收进 `presenter`，适配层不解释、也不假装生效。目录里没有该名称时请求以 `validation` 拒绝，目录或选模服务缺席时以 `unavailable` 拒绝；`agent` 为空或纯空白时保持标签语义，不查目录。
 
 ### 4.3 补充参数的取舍
 

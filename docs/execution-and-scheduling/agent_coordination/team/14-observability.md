@@ -93,7 +93,7 @@ span 作用域约定：`team.spawn_member` 只包住"受理"阶段，成员后�
 
 1. **通道**：复用 `tracing` 与宿主请求链路做关联；span 与指标经 observability-service 上报（**预留**）。现状是该插件只提供工具与存储两类遥测后端，没有团队/子代理/Task 的操作类型与指标注册入口；需先在 `observability-service-contracts` 登记 `OperationKind` 与指标名，才能接入本节内容（待落地）。团队不引入独立 APM 客户端，不自行落上报文件。
 2. **成员任务的可观测性由 Task 服务承担，团队不重复上报**：任务生命周期、输出截断、投递重试、恢复候选全部落在 `task.register` / `task.mode_changed` / `task.finish` / `task.cleanup`、`task.output_truncated` / `task.delivery`、`subagent.recovery` 与 `task.*` 事件上；团队不另发任务事件、不另记任务日志、不另计成员计数。
-3. **团队只发团队语义事件**：13 类 `team.*`（成员模式/状态/终止、团队解散、消息投递、权限与计划审批、规则与模式变更、沙箱权限）经 `context.emit::<E>()` 发出，由 bootstrap 的 `EventMapping` 映射为 SSE。发布失败只记 `team event not routed`（WARN）并继续，不阻塞主流程；事件丢失时界面靠 5 个 REST 查询恢复。
+3. **团队只发团队语义事件**：13 类 `team.*` 已声明，其中 5 类（成员状态/档位/终止、收件箱消息、团队删除）经插件内唯一出口 `context.emit::<E>()`（`team::events::TeamEventSink`）发出，由插件自己的 `EventMapping` 公开投影映射为 SSE；其余 8 类缺事实来源，未发射、未登记。发布失败只记 `team event not routed`（WARN）并继续，不阻塞主流程；事件丢失时界面靠 5 个 REST 查询恢复。
 4. **失败不重投**：事件与指标都不是可靠队列，没有本地落盘重投；投递重试语义属于 Task 服务的 outbox 与 SSE 重连，团队不复用。
 
 ---

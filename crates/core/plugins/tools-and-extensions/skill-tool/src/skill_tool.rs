@@ -12,6 +12,7 @@
 //!
 //! This module is Cordis-free so the tool can be unit-tested directly.
 
+use cordis_plugin_sdk::sdk::PropertyContextExt;
 use permission_contracts::ApplyRunPermissionRules;
 use serde_json::{Value, json};
 use skill_command_contracts::{
@@ -389,27 +390,51 @@ impl SkillTool {
         else {
             return;
         };
-        let deny = loaded
-            .disallowed_tools
-            .iter()
-            .filter(|entry| entry.contains('('))
-            .cloned()
-            .collect();
+        let (allow, deny) = skill_command_contracts::tool_policy::permission_rules(
+            &loaded.allowed_tools,
+            &loaded.disallowed_tools,
+        );
         let rules = permission_contracts::RunPermissionRules {
             session: session_id.to_owned(),
             run: run_id.to_owned(),
-            allow: loaded.allowed_tools.clone(),
+            allow,
             deny,
         };
         if rules.allow.is_empty() && rules.deny.is_empty() {
             return;
         }
-        let Ok(service) = context.get::<permission_contracts::RunPermissionRulesService>() else {
+        let count = rules.allow.len() + rules.deny.len();
+        // The permission plugin publishes its service in its own scope. A plain
+        // `get` does not find it there, so look the service up among the
+        // published ones, the way the hook and shell services are looked up.
+        let Some(service) = context
+            .reflect()
+            .get::<permission_contracts::RunPermissionRulesService>(
+                cordis_plugin_sdk::ServiceVisibility::Published,
+            )
+            .ok()
+            .flatten()
+        else {
+            tracing::warn!(
+                rules = count,
+                "the permission plugin is not mounted; the tool rules of the asset were not registered"
+            );
             return;
         };
-        let _ = service
-            .call_async(|service, _| async move { service.apply_run_permission_rules(rules).await })
-            .await;
+        match service.apply_run_permission_rules(rules).await {
+            Ok(receipt) if receipt.skipped == 0 => {}
+            Ok(receipt) => tracing::warn!(
+                rules = count,
+                applied = receipt.applied,
+                skipped = receipt.skipped,
+                "some tool rules of the asset are written incorrectly and were skipped"
+            ),
+            Err(error) => tracing::warn!(
+                rules = count,
+                error = ?error,
+                "the tool rules of the asset could not be registered"
+            ),
+        }
     }
 
     /// Run the inline commands of a loaded asset and return its body with

@@ -1,5 +1,6 @@
 //! 处理本机服务启动和恢复。准备完成后才允许接纳请求。
 
+mod session_profiles;
 use super::public_events::{PublicEventAdapters, PublicEventAdaptersPlugin};
 use super::{
     LocalService, PersistenceService, ReasonCode, StatusFile, assembly_plan, backup_scheduler,
@@ -86,6 +87,8 @@ pub(crate) struct TrustedStartupPlugins {
     pub(super) declarative_hooks: Option<CodeAgentHooksConfig>,
     /// 本次进程的启动方式，在任何业务插件挂载之前发布；只有一次性的 CLI 运行是非交互式。
     pub(super) launch: core_runtime_services::LaunchMode,
+    /// AgentKernel 并行装配开关（默认关闭）。开启后内核代次并行 active，不切流。
+    pub(super) agent_kernel: super::AgentKernelStartup,
     pub(super) mounts: Vec<HostMountEntry>,
     /// 本进程显式选择的 inspector 端口；`None` 表示不启动 inspector。
     pub(super) inspector_port: Option<u16>,
@@ -107,6 +110,7 @@ impl Default for TrustedStartupPlugins {
                 Vec::new(),
             )),
             launch: core_runtime_services::LaunchMode::Interactive,
+            agent_kernel: super::AgentKernelStartup::default(),
             mounts: Vec::new(),
             inspector_port: None,
         }
@@ -136,6 +140,7 @@ impl From<HostAssembly> for TrustedStartupPlugins {
             tool_telemetry: None,
             declarative_hooks,
             launch,
+            agent_kernel: super::AgentKernelStartup::default(),
             mounts,
             inspector_port,
         }
@@ -200,18 +205,11 @@ impl LocalService {
         profile: &Profile,
         assembly: HostAssembly,
     ) -> io::Result<Self> {
-        codeagent_plugin_security_checks::validate_rules(assembly.policy_rules().iter().cloned())
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        Self::open_configured(
-            data_dir,
-            addr,
-            bearer,
-            profile,
-            assembly,
-            async |_: &mut Self| Ok(()),
-            |_| Ok(()),
-        )
-        .await
+        super::AssemblyRequest::new(data_dir, addr, bearer)
+            .with_profile(profile.clone())
+            .with_assembly(assembly)
+            .open(async |_: &mut Self| Ok(()), |_| Ok(()))
+            .await
     }
 
     /// Start an embedded Core with a provider selected by its trusted host.
@@ -266,6 +264,30 @@ impl LocalService {
         profile: &Profile,
     ) -> io::Result<Self> {
         Self::open_with_assembly(data_dir, addr, bearer, profile, HostAssembly::default()).await
+    }
+
+    /// 受信任启动器开启 AgentKernel 并行装配（默认关闭）。开启后内核代次
+    /// 并行 active，但 v2 仍是唯一权威：不切流、不驱动公开执行、不改公开协议。
+    pub async fn open_with_agent_kernel(
+        data_dir: &Path,
+        addr: SocketAddr,
+        bearer: &str,
+        profile: &Profile,
+        agent_kernel: super::AgentKernelStartup,
+    ) -> io::Result<Self> {
+        Self::open_configured(
+            data_dir,
+            addr,
+            bearer,
+            profile,
+            TrustedStartupPlugins {
+                agent_kernel,
+                ..Default::default()
+            },
+            async |_: &mut Self| Ok(()),
+            |_| Ok(()),
+        )
+        .await
     }
 
     /// 受信任启动器可为此服务实例显式启用附加能力规则。
@@ -358,6 +380,7 @@ impl LocalService {
             tool_telemetry,
             declarative_hooks,
             launch,
+            agent_kernel,
             mounts,
             inspector_port,
         } = plugins.into();
@@ -374,6 +397,9 @@ impl LocalService {
         let database_path = data_dir.join("db").join("codeagent.sqlite");
         let backup_directory = data_dir.join("backups");
         let service_data_dir = data_dir.clone();
+        // Discovery and HTTP must identify the same owner, including after credential renewal.
+        let mut boot_nonce = [0_u8; 16];
+        getrandom::fill(&mut boot_nonce).map_err(io::Error::other)?;
         let backup_profile = profile.backup.clone();
         let backup_status = backup_status::BackupStatus::default();
         let snapshot_wake = Arc::new(tokio::sync::Notify::new());
@@ -385,6 +411,7 @@ impl LocalService {
         let bucket = rate_limit::TokenBucket::new(&profile.rate_limit)?;
         let storage = profile.storage.clone();
         let queue_limit = usize::from(profile.session.queue_limit);
+        let agent_kernel_startup = agent_kernel;
         let StartupStorage {
             store,
             verified_backup_recovery_started,
@@ -414,6 +441,26 @@ impl LocalService {
         let recovery_lock = instance_lock.clone();
         let recovery_inventory = plugin_inventory.clone();
         let mut runtime = BuiltinRuntime::new().with_instance_lock(instance_lock.clone());
+        if std::env::var_os("CODEAGENT_BOOTSTRAP_ACCEPTANCE_TRACE").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            let ready = std::sync::Mutex::new(std::collections::HashSet::new());
+            runtime = runtime.with_lifecycle_observer(move |phase, id| {
+                let mut ready = ready
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if phase == "mount" {
+                    ready.remove(id);
+                }
+                if phase == "ready" && !ready.insert(id.clone()) {
+                    return;
+                }
+                eprintln!(
+                    "bootstrap-acceptance {}",
+                    serde_json::json!({"phase": phase, "plugin": id.as_str()})
+                );
+            });
+        }
         // 先完成 Cordis 装配。后续任一步失败时，使用同一个 Runtime 逆序退役已挂载插件。
         let init = async {
             super::builtin_runtime::initialize(
@@ -488,7 +535,13 @@ impl LocalService {
                     persistence.clone(),
                 )
                 .await?;
-            mount_sse_event_bus_at(&mut runtime, service_data_dir.join("events")).await?;
+            let live_progress = super::live_progress::LiveProgress::default();
+            mount_sse_event_bus_at(
+                &mut runtime,
+                service_data_dir.join("events"),
+                live_progress.clone(),
+            )
+            .await?;
             runtime
                 .mount_service::<_, crate::mock_runtime::recovery::RecoveryEvidenceService>(
                     crate::mock_runtime::recovery::RecoveryEvidencePlugin,
@@ -496,7 +549,30 @@ impl LocalService {
                 )
                 .await?;
             let mut state = ServerState::with_storage(store.clone());
+            state.host.boot_id = hex::encode(boot_nonce);
+            state.host.live_progress = live_progress;
+            state.execution_host.agent_kernel_startup = agent_kernel_startup;
+            let mut runtime_mounts = runtime_plugins::RuntimeMounts::default();
             state.bind_lifecycle_context(runtime.context());
+            if launch.is_interactive() {
+                let journal = super::execution_recovery::Journal::open(&service_data_dir)?
+                    .with_device_store(store.clone());
+                session_profiles::mount(
+                    &mut runtime,
+                    &service_data_dir,
+                    journal.requirements.clone(),
+                )
+                .await?;
+                use agent_runtime_contracts::services::execution_and_scheduling::AgentRecoveryService;
+                let service = Arc::new(AgentRecoveryService { api: Box::new(journal.clone()) });
+                runtime
+                    .mount_service::<_, AgentRecoveryService>(
+                        codeagent_plugin_agent_runtime::RecoveryPlugin,
+                        service,
+                    )
+                    .await?;
+                state.host.execution_recovery = Some(journal);
+            }
             let recovery = if recovered {
                 None
             } else {
@@ -509,6 +585,7 @@ impl LocalService {
                         return Ok((state, true, None));
                     };
                     // 局部回放异常只隔离对应 Session。主库级损坏仍进入全局维护。
+                    tracing::debug!(phase = ?core_runtime_services::shutdown::LifecyclePhase::Recovery, "Core lifecycle phase entered");
                     let validation = runtime_plugins::synchronize_startup(&recovery);
                     match validation {
                         Ok(report) => {
@@ -529,7 +606,7 @@ impl LocalService {
             state.auth_token = Some(bearer);
             if maintenance {
                 // 只读恢复保留存储与诊断入口，业务插件退出。
-                runtime_plugins::retire(&mut runtime, &mut state).await?;
+                runtime_plugins::retire(&mut runtime, &mut runtime_mounts, &mut state).await?;
                 state.disable_policy();
             } else {
                 // Settings starts before the environment service. Only the user settings.json
@@ -573,6 +650,13 @@ impl LocalService {
                 )
             };
             // 核心服务已经在进入计划执行前挂载完成；按合并后的计划执行其余条目。
+            let mut schedule = schedule;
+            let flag_slot = configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk::NAME;
+            let mut flag_replacement = assembly_plan::take_replacement(&mut schedule, flag_slot);
+            let mut skill_replacement = assembly_plan::take_replacement(
+                &mut schedule,
+                codeagent_plugin_skill_tool::PLUGIN_ID,
+            );
             let mut pending_replacements = Vec::new();
             for entry in schedule {
                 let assembly_plan::ScheduledEntry {
@@ -589,15 +673,16 @@ impl LocalService {
                         runtime_plugins::mount(
                             &mut runtime,
                             &mut state,
+                            &mut runtime_mounts,
                             startup_profile
                                 .as_ref()
                                 .map(hot_profile::StartupProfile::publication),
                             &service_data_dir,
                             deletion_fence.clone(),
                             flag_settings_path.as_deref(),
-                            feature_flags
-                                .take()
-                                .map_or_else(FeatureFlagStartup::default, |factory| factory()),
+                            feature_flags.take(),
+                            flag_replacement.take(),
+                            skill_replacement.take(),
                             plugin_inventory_trust.clone(),
                         )
                         .await?;
@@ -643,7 +728,6 @@ impl LocalService {
                                         run_host_mount(
                                             mount,
                                             &mut runtime,
-                                            &mut state,
                                             &service_data_dir,
                                         )
                                         .await?;
@@ -674,7 +758,6 @@ impl LocalService {
                                 run_host_mount(
                                     mount,
                                     &mut runtime,
-                                    &mut state,
                                     &service_data_dir,
                                 )
                                 .await?;
@@ -719,11 +802,51 @@ impl LocalService {
                 .ready()
                 .await
                 .map_err(io::Error::other)?;
-            Ok((state, maintenance, startup_profile, recovery_summary, http))
+            // 托管模式由 HTTP 代次登记 reload/dispose；独立路由仍由 router() 直接合并。
+            let lifecycle_context = runtime.context().clone();
+            let publish_context = lifecycle_context.clone();
+            let auth_token = state.auth_token.clone();
+            let devices = state.devices.clone();
+            runtime
+                .mount_handle(
+                    PluginId::from(codeagent_plugin_http_server::LIFECYCLE_ROUTES_ID),
+                    codeagent_plugin_http_server::LifecycleRoutesPlugin {
+                        config:
+                            codeagent_plugin_http_server::LifecycleRoutesConfig {
+                                context: Some(lifecycle_context),
+                                allows_write: Arc::new(move |headers| {
+                                    ServerState::identify_with_credentials(
+                                        auth_token.as_deref(),
+                                        devices.as_ref(),
+                                        headers,
+                                        crate::device_credentials::TokenScope::Write,
+                                    )
+                                    .is_some()
+                                }),
+                                publish: Arc::new(move |event: codeagent_plugin_http_server::LifecycleEvent| {
+                                    use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
+                                    if let Ok(bus) = publish_context.get::<SseEventBusService>() {
+                                        let input = core_contracts::sse_event::EventAppendInput::new(
+                                            event.event_type,
+                                            None,
+                                            event.payload,
+                                        );
+                                        let _ = bus.call(|service, _| service.append(input));
+                                    }
+                                }),
+                            },
+                    },
+                    (),
+                )
+                .await?
+                .ready()
+                .await
+                .map_err(io::Error::other)?;
+            Ok((state, runtime_mounts, maintenance, startup_profile, recovery_summary, http))
         }
         .await;
         match init {
-            Ok((state, maintenance, startup_profile, recovery_summary, http)) => {
+            Ok((state, runtime_mounts, maintenance, startup_profile, recovery_summary, http)) => {
                 let profile_publication = startup_profile
                     .as_ref()
                     .map(hot_profile::StartupProfile::publication);
@@ -748,17 +871,16 @@ impl LocalService {
                         return Err(error);
                     }
                 };
-                let subprocess_host = state.subprocess_host.clone();
                 let service = Self {
                     state,
+                    runtime_mounts,
                     snapshot_wake,
                     data_dir: service_data_dir,
                     http,
                     instance_lock,
                     platform_login: None,
                     runtime,
-                    subprocess_host,
-                    sdk_ready: None,
+                    readiness: super::StartupReadiness::default(),
                     transport,
                     bucket,
                     status_file,
@@ -902,6 +1024,7 @@ impl LocalService {
             service.abort_startup(ReasonCode::InvalidCredential).await;
             return Err(error);
         }
+        tracing::debug!(phase = ?core_runtime_services::shutdown::LifecyclePhase::WorkerStartup, "Core lifecycle phase entered");
         if let Some(worker) = &service.installed_worker
             && let Err(error) = worker.validate_ready()
         {
@@ -934,7 +1057,12 @@ impl LocalService {
                 if let Some(login) = service.platform_login.take() {
                     login.close().await?;
                 }
-                runtime_plugins::retire(&mut service.runtime, &mut service.state).await?;
+                runtime_plugins::retire(
+                    &mut service.runtime,
+                    &mut service.runtime_mounts,
+                    &mut service.state,
+                )
+                .await?;
                 critical_services::retire_execution_services(
                     &mut service.runtime,
                     &mut service.state,
@@ -1130,12 +1258,13 @@ pub async fn mount_sse_event_bus(
 ) -> io::Result<Arc<SseEventBusService>> {
     let journal =
         Arc::new(agent_event_journal::EventJournal::temporary().map_err(io::Error::other)?);
-    mount_sse_event_bus_with_journal(runtime, journal).await
+    mount_sse_event_bus_with_journal(runtime, journal, Default::default()).await
 }
 
 async fn mount_sse_event_bus_at(
     runtime: &mut BuiltinRuntime,
     directory: PathBuf,
+    live_progress: super::live_progress::LiveProgress,
 ) -> io::Result<Arc<SseEventBusService>> {
     let journal = tokio::task::spawn_blocking(move || {
         agent_event_journal::EventJournal::open(agent_event_journal::JournalOptions::new(directory))
@@ -1143,18 +1272,20 @@ async fn mount_sse_event_bus_at(
     .await
     .map_err(io::Error::other)?
     .map_err(io::Error::other)?;
-    mount_sse_event_bus_with_journal(runtime, Arc::new(journal)).await
+    mount_sse_event_bus_with_journal(runtime, Arc::new(journal), live_progress).await
 }
 
 async fn mount_sse_event_bus_with_journal(
     runtime: &mut BuiltinRuntime,
     journal: Arc<agent_event_journal::EventJournal>,
+    live_progress: super::live_progress::LiveProgress,
 ) -> io::Result<Arc<SseEventBusService>> {
     use core_runtime_services::event_scopes::EventScopesService;
     let scopes = runtime
         .service::<EventScopesService>()
         .map_err(io::Error::other)?;
     // 来源映射、模型保存端口与兼容发送头归同一插件代次，宿主只负责装配。
+    let preview = live_progress.clone();
     let mappings = Vec::new();
     let catalog = super::public_events::catalog_for(&mappings).map_err(io::Error::other)?;
     runtime
@@ -1164,7 +1295,10 @@ async fn mount_sse_event_bus_with_journal(
                 mappings,
                 runtime: Some(
                     core_runtime_services::runtime_public_events::RuntimePublicEvents {
-                        project: super::runtime_events::project_public_event,
+                        // 实时预览从总线接收侧的进度回调取数，投影只负责落盘投影。
+                        project: Arc::new(|event| {
+                            codeagent_plugin_sdk_integration::plugin::sdk_event_adapter::project_public_event(event)
+                        }),
                     },
                 ),
             },
@@ -1189,9 +1323,26 @@ async fn mount_sse_event_bus_with_journal(
                 catalog,
                 options: EventBusOptions {
                     journal: Some(journal),
+                    ..Default::default()
                 },
                 scopes: Some(scopes),
                 output: Some(output),
+            },
+        )
+        .await?;
+    preview.bind(&service)?;
+    // PR-5：以同一总线的 journal 与发布键去重发布内核生产 EventSink 服务槽。
+    runtime
+        .mount_service::<_, codeagent_plugin_agent_kernel::AgentKernelEventSinkService>(
+            codeagent_plugin_agent_kernel::AgentKernelEventSinkPlugin,
+            codeagent_plugin_agent_kernel::AgentKernelEventSinkConfig {
+                bus: std::sync::Arc::new(crate::events::agent_kernel_sink::SsePublicationBus::new(
+                    (*service).clone(),
+                )),
+                workspace: None,
+                contexts: None,
+                // 启动期的临时出口：内核就绪后由生产装配以带完整配置的版本替换。
+                tool_names: None,
             },
         )
         .await?;

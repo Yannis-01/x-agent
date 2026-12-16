@@ -54,6 +54,20 @@ impl SegmentRuntime for BuiltinRuntime {
     }
 }
 
+/// Select all overrides before invoking any factory in the segment.
+pub(super) fn select_actions<R>(
+    entries: &[PlanEntry],
+    actions: &mut MountActions<R>,
+    mut replacement: impl FnMut(&PluginId) -> io::Result<Option<MountAction<R>>>,
+) -> io::Result<()> {
+    for entry in entries {
+        if let Some(action) = replacement(&entry.plugin_id)? {
+            actions.insert(entry.plugin_id.clone(), action);
+        }
+    }
+    Ok(())
+}
+
 /// 按声明顺序执行一段默认装配。
 ///
 /// `entries` 是声明中的一个连续片段，其顺序就是挂载顺序；`actions` 按插件 ID

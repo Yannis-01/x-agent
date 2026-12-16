@@ -339,3 +339,35 @@ pub fn accepted(result: Result<String, ApprovalHttpError>) -> Response {
         Err(error) => error.into_response(),
     }
 }
+
+/// Validate and commit a decision carried by the session transport.
+pub fn execute_linked_decision(
+    backend: &dyn crate::ApprovalHttpBackend,
+    input: &RuntimeDecision,
+    expected_approval: Option<&str>,
+    expected_session: Option<&str>,
+    resolve_owner: impl FnOnce(&str) -> Result<Option<DecisionOwner>, ApprovalHttpError>,
+) -> Response {
+    let Some((decision, _)) = parse_decision(&input.decision) else {
+        return validation("decision must be approved, denied, or cancelled", None);
+    };
+    if expected_approval.is_some_and(|id| id != input.approval_id) {
+        return validation("approval identifier must match the request path", None);
+    }
+    if let Err(error) = validate_runtime_decision(input) {
+        return error.into_response();
+    }
+    let owner = match resolve_owner(&input.approval_id) {
+        Ok(owner) => owner,
+        Err(error) => return error.into_response(),
+    };
+    let result = commit_runtime_decision(
+        backend,
+        &input.approval_id,
+        input,
+        decision,
+        owner.as_ref(),
+        expected_session,
+    );
+    accepted(result.map(|()| input.approval_id.clone()))
+}

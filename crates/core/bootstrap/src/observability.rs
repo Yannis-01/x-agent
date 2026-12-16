@@ -29,7 +29,7 @@ use providers::Providers;
 const TARGET: &str = "codeagent_observability";
 pub(crate) const LOCAL_SECURITY_TARGET: &str = "codeagent_security";
 pub(crate) const LOCAL_EXTENSION_SIDECAR_TARGET: &str = "codeagent_extension_sidecar";
-pub(crate) const LOCAL_WORKER_DEPENDENCY_TARGET: &str = "codeagent_worker_dependencies";
+pub(crate) use codeagent_plugin_runtime_diagnostics::worker_dependencies::LOCAL_WORKER_DEPENDENCY_TARGET;
 pub(crate) const LOCAL_WASI_DEPENDENCY_TARGET: &str = "codeagent_wasi_dependencies";
 static HTTP: OnceLock<HttpMetrics> = OnceLock::new();
 
@@ -199,6 +199,9 @@ fn local_diagnostic_level() -> LevelFilter {
 }
 
 /// 判断事件是否属于本机诊断：宿主自有诊断，以及已在白名单内的插件诊断。
+///
+/// Agent Runtime 一族（Loop、工具运行时、后台任务、子代理派发）同时登记为滚动文件的
+/// 写入对象；这里再收一份，使联调时能在标准错误上看到同一条日志。
 fn is_local_diagnostic(metadata: &tracing::Metadata<'_>) -> bool {
     matches!(
         metadata.target(),
@@ -215,6 +218,10 @@ fn is_local_diagnostic(metadata: &tracing::Metadata<'_>) -> bool {
             | codeagent_plugin_session_management::codeagent::context_attachments::LOG_TARGET
             | codeagent_plugin_session_management::codeagent::model_service::WINDOW_LOG_TARGET
             | codeagent_plugin_execution_plans::LOG_TARGET
+            | codeagent_plugin_agent_coordination::LOG_TARGET
+            | AGENT_RUNTIME_LOG_TARGET
+            | codeagent_plugin_tool_runtime::LOG_TARGET
+            | LOCAL_BACKGROUND_JOBS_TARGET
     )
 }
 
@@ -223,14 +230,18 @@ pub(crate) const LOCAL_BACKGROUND_JOBS_TARGET: &str = "codeagent_background_jobs
 
 /// 判断事件是否属于 Agent Runtime 的诊断日志。
 ///
-/// Agent Runtime、工具运行时和后台任务由同一次 Loop 驱动，诊断合并写入同一个滚动文件，
-/// 可以按会话标识串起一次工具调用和它转出的后台任务。它们的 target 不在本机诊断白名单内，
-/// 因此只写入滚动文件，不写标准错误。
+/// Agent Runtime、工具运行时、后台任务与子代理派发由同一次 Loop 驱动，诊断合并写入同一个
+/// 滚动文件，可以按会话标识串起一次子代理派发、它驱动的工具调用和转出的后台任务。子代理
+/// 派发取本插件自己的 target；它们同时也在本机诊断白名单里，因此同一条日志还会写标准错误
+/// （SDK 终端模式下写 `core-stderr.log`，且按上面的级别规则只留 WARN 及以上）。
+pub(crate) const AGENT_RUNTIME_LOG_TARGET: &str = "codeagent_agent_runtime";
+
 fn is_agent_runtime_log(metadata: &tracing::Metadata<'_>) -> bool {
     matches!(
         metadata.target(),
-        codeagent_plugin_agent_runtime::LOG_TARGET
+        crate::observability::AGENT_RUNTIME_LOG_TARGET
             | codeagent_plugin_tool_runtime::LOG_TARGET
+            | codeagent_plugin_agent_coordination::LOG_TARGET
             | LOCAL_BACKGROUND_JOBS_TARGET
     )
 }

@@ -3,6 +3,7 @@
 //!
 //! SDK 创建会话并订阅事件流；服务进程内按测试的指示发起工具调用。收到的事件必须能按 SDK 的类型解码。
 //! 服务进程内另挂一个 Cordis 监听器，核对内部事件确实发到了 Cordis 事件总线。
+use codeagent_plugin_http_server::{HttpRegistrar, Json, Method};
 use codeagent_sdk::{
     ClientCredentials, EventData, ServerOptions, SseOptions, create_code_agent,
     generated::v2::Client,
@@ -24,7 +25,8 @@ use codeagent_sdk::{
             },
             prompt::PermissionModeInput,
             session::{
-                SessionCreateQuery, SessionCreateRequest, SessionUpdateQuery, SessionUpdateRequest,
+                SessionCreateQuery, SessionCreateRequest, SessionUpdateQuery,
+                SessionUpdateRequestV2,
             },
         },
     },
@@ -40,6 +42,7 @@ use permission_contracts::events::{
     PermissionRequestTimedOutProperties, PermissionRulesUpdated, PermissionRulesUpdatedProperties,
     PermissionSessionModeChanged, PermissionSessionModeChangedProperties,
 };
+use serde::Deserialize;
 use serde_json::json;
 use std::{
     collections::BTreeSet,
@@ -64,6 +67,14 @@ const SESSION: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f3";
 const CALLS: &str = "calls";
 /// 每次工具调用的结束状态写到这个目录，文件名是 `result-<工具名>.json`。
 const RESULTS: &str = "results";
+/// `--exact` name of a test in this file, whether it builds alone or as a module.
+fn exact_test_name(name: &str) -> String {
+    match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::{name}"),
+        None => name.to_owned(),
+    }
+}
+
 /// 服务进程内 Cordis 监听器收到的内部事件，每行一条。
 const CORDIS_LOG: &str = "permission-events-cordis.log";
 /// 审批等待超时（毫秒）。
@@ -73,6 +84,79 @@ const DEADLINE: Duration = Duration::from_secs(20);
 const TOOLS: [&str; 4] = ["AskOnce", "AskReject", "AskAlways", "AskTimeout"];
 /// 测试数据目录；等待超时时用它读取服务进程内的监听记录。
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+struct NoTools;
+
+impl core_bootstrap::mock_runtime::agent_loop::KernelTextGateway for NoTools {
+    async fn invoke(
+        &self,
+        _: &core_bootstrap::mock_runtime::agent_loop::TextToolCall,
+        _: Option<&core_contracts::ApprovalId>,
+        _: core_contracts::CallContext,
+    ) -> Result<
+        core_bootstrap::mock_runtime::agent_loop::TextToolOutcome,
+        core_contracts::ErrorCategory,
+    > {
+        panic!("the permission-event fixture model must not request tools")
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Credentials {
+    app_id: String,
+    api_key: String,
+}
+
+/// Mounts the admission routes consumed by the SDK launcher.
+struct AuthFixturePlugin;
+
+impl Plugin for AuthFixturePlugin {
+    type Config = HttpRegistrar;
+    type Input = HttpRegistrar;
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        "test.permission-events-auth"
+    }
+
+    fn prepare(&self, registrar: HttpRegistrar) -> Result<HttpRegistrar, Infallible> {
+        Ok(registrar)
+    }
+
+    fn inject(&self, _: &HttpRegistrar) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        http: &HttpRegistrar,
+    ) -> Result<(), Self::ApplyError> {
+        for version in ["v1", "v2"] {
+            http.register(
+                &ctx,
+                Method::POST,
+                &format!("/api/{version}/auth/validate"),
+                |Json(credentials): Json<Credentials>| async move {
+                    let accepted = credentials.app_id == "test.codeagent.sdk"
+                        && credentials.api_key == "fixture-key";
+                    if accepted {
+                        Json(json!({"success": true, "message": "OK"}))
+                    } else {
+                        Json(json!({
+                            "success": false,
+                            "message": "Denied",
+                            "errorCode": "INVALID_CREDENTIALS"
+                        }))
+                    }
+                },
+            )?;
+        }
+        Ok(())
+    }
+}
 
 /// 测试专用的 Cordis 插件：监听权限插件和审批插件发布的内部事件，并逐条写入日志文件。
 struct ListenerPlugin;
@@ -206,8 +290,21 @@ async fn sdk_permission_events_child_host() {
     // 审批等待超时来自项目配置；把进程的工作目录切到数据目录，配置模块就会读到它。
     std::fs::create_dir_all(data.join(".cac")).unwrap();
     std::fs::write(
-        data.join(".cac").join("settings.json"),
-        json!({ "permissionWaitTimeoutMs": WAIT_TIMEOUT_MS }).to_string(),
+        data.join("settings.json"),
+        json!({
+            "permissionWaitTimeoutMs": WAIT_TIMEOUT_MS,
+            "enterprise": {
+                "providers": {
+                    "fixture": {
+                        "name": "Permission fixture",
+                        "apiBaseUrl": "http://127.0.0.1:1/v1",
+                        "apiKey": "fixture-key",
+                        "mainModel": "fixture-model"
+                    }
+                }
+            }
+        })
+        .to_string(),
     )
     .unwrap();
     std::env::set_current_dir(&data).unwrap();
@@ -217,6 +314,15 @@ async fn sdk_permission_events_child_host() {
     let mut service = LocalService::open(&data, "127.0.0.1:0".parse().unwrap(), TOKEN)
         .await
         .unwrap();
+    let auth = service
+        .mount_http_plugin(
+            PluginId::from("test.permission-events-auth"),
+            AuthFixturePlugin,
+            |http| http,
+        )
+        .await
+        .unwrap();
+    auth.ready().await.unwrap();
     let runtime = service
         .tool_runtime()
         .expect("the server mounts the tool runtime");
@@ -296,7 +402,7 @@ async fn sdk_permission_events_child_host() {
         })
     );
     service
-        .serve_until(async move {
+        .serve_with_settings_models(NoTools, async move {
             let _ = invoking.await;
             std::future::pending::<()>().await;
         })
@@ -348,7 +454,7 @@ async fn sdv_sdk_receives_all_permission_events_over_v2() {
     options.binary_path = Some(std::env::current_exe().unwrap());
     options.binary_args = [
         "--exact",
-        "sdk_permission_events_child_host",
+        exact_test_name("sdk_permission_events_child_host").as_str(),
         "--nocapture",
         "--",
     ]
@@ -357,6 +463,9 @@ async fn sdv_sdk_receives_all_permission_events_over_v2() {
     options
         .env
         .insert(FIXTURE_DATA.into(), data_path.as_os_str().into());
+    options
+        .env
+        .insert("CODEAGENT_ALLOW_INSECURE_MODEL_HTTP".into(), "1".into());
     options.timeout_ms = Some(20_000);
     options.credentials = Some(ClientCredentials {
         app_id: "test.codeagent.sdk".into(),
@@ -550,13 +659,14 @@ async fn update(v2: &Client, workspace: &str, permission_mode: Option<Permission
             directory: Some(workspace.to_owned()),
             workspace: None,
         }),
-        &SessionUpdateRequest {
+        &SessionUpdateRequestV2 {
             title: None,
             tag: None,
             metadata: None,
             permission: None,
             permission_mode,
             time: None,
+            model: None,
         },
     )
     .await

@@ -14,8 +14,8 @@
 
 > **已交付**：契约 crate 落在本仓 `crates/core/contracts/agent-coordination-contracts`（`subagent/{type,api}.rs`），
 > 插件 crate 在 `crates/core/plugins/execution-and-scheduling/agent-coordination`。本轮（收口轮）把任务注册表（`task-jobs`）接成真实端口：
-> 后台子代理与继承型 fork **不再降级**，终态由后台监控台账等待并结算；7 条 REST（5 团队 + 2 恢复）
-> 在插件内注册；模型支持**四类**取值（角色别名在协同层派发前解析）。团队侧 SSE 事件**本轮不发布**（已回退）。
+> 后台子代理与继承型 fork **不再降级**，终态由在途 activation 表等待并结算；7 条 REST（5 团队 + 2 恢复）
+> 在插件内注册；模型支持**四类**取值（角色别名在协同层派发前解析）。团队侧 SSE 事件**声明 13 类、发射 5 类**（成员状态/档位/终止、收件箱消息、团队删除），其余 8 类待事实来源，见 [团队 SSE 事件与映射](../team/13-events-and-sse.md)。
 > 另外，三种执行形态在**建出子会话之后、`run_agent` 之前**把派发元数据落到父会话的
 > `subagents/agent-<id>.meta.json`（`SubagentMetadataStore`；父会话的数据目录由会话服务的
 > `get_session_data_dir` 回答，`cd` 迁移转录后跟着搬，见 §3.1.6.12）。子代理收场时由结果层读回同一份
@@ -75,8 +75,8 @@
    宿主没有发布该服务时协同插件的代次停在 `Pending`、不进入 `apply`——不发布
    `AgentCoordinationService` / `SubagentMetadataService`、不注册任何工具与 REST，
    因此**不存在**“后台请求降级为同步执行”这种装配形态。接通后的行为：
-   后台子代理登记真实任务后立即返回，继承型先分叉再登记；两者的终态都由**后台监控台账**
-   （`subagent/background_ledger.rs`）等待 `wait_submission` 后结算，因此任务不会停在 `Running`；
+   后台子代理登记真实任务后立即返回，继承型先分叉再登记；两者的终态都由**在途 activation 表**
+   （`subagent/execution/activation.rs`）等待 `wait_submission` 后结算，因此任务不会停在 `Running`；
    代次退出时台账取消并 join 全部监控任务。同步子代理不登记任务（跟随父回合，不独立生命周期）。
 
 5. **与团队/workflow 的关系**：子代理是三者中最基础的执行单元，被 Agent Team 与 Workflow 复用为执行底座。团队成员本身以子代理方式执行但拥有跨轮团队身份（团队档案 + 消息箱）；Workflow 通过 `agent()` 原语派生子代理会话（每个子代理独立上下文 + 独立工具集 + 隔离档位）。三者之间没有身份互通、没有跨模块状态共享。

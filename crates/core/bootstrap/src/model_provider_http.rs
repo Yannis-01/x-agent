@@ -4,12 +4,14 @@
 //! the host-owned state that the catalog snapshot and model selection still
 //! read, and adapts the host's workspace and Settings access for the plugin.
 
-use crate::{ServerState, service::settings_model_credentials};
+#[cfg(test)]
+use crate::ServerState;
 use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway};
 use codeagent_plugin_configuration_and_feature_flags::{
     ModelProviderSettings,
     settings::{ModelProviderWrite, ProjectModelSettings},
 };
+use codeagent_plugin_identity_and_credentials::protect_settings_model_credential;
 use codeagent_plugin_model_custom::{
     HttpConfig, LockedProviderSettings, ModelWorkspaceError, ModelWorkspaceHost,
     ProviderManagement as ManagedProviders, ProviderManagementPolicy, SettingsModelConnections,
@@ -34,7 +36,11 @@ impl ProviderManagement {
         settings: ServiceRef<ModelProviderSettings>,
         document: Document,
     ) -> io::Result<Self> {
-        let providers = ManagedProviders::new(
+        let (additional, flag) = settings
+            .call(|service, _| service.startup_model_layers())
+            .map_err(io::Error::other)?
+            .map_err(|_| io::Error::other("model settings unavailable"))?;
+        let providers = ManagedProviders::with_startup_layers(
             document,
             ProviderManagementPolicy {
                 valid_base_url: HttpsModelGateway::is_supported_base_url,
@@ -45,8 +51,10 @@ impl ProviderManagement {
                         .is_some_and(|value| !value.trim().is_empty())
                 },
                 profile_available: |profile| HttpsCodecRegistry::builtins().contains(profile),
-                protect_credential: settings_model_credentials::encrypt,
+                protect_credential: protect_settings_model_credential,
             },
+            additional,
+            flag,
         )?;
         Ok(Self {
             settings,
@@ -111,33 +119,18 @@ impl ProviderManagement {
         file: Option<&ProjectModelSettings>,
     ) -> Result<Option<Document>, SettingsError> {
         let Some(file) = file else { return Ok(None) };
-        self.settings
-            .call(|service, _| service.project_snapshot(file))
+        let (shared, local) = self
+            .settings
+            .call(|service, _| {
+                Ok::<_, SettingsError>((
+                    service.project_selectors(file)?,
+                    service.project_snapshot(file)?,
+                ))
+            })
+            .map_err(|_| settings_unavailable())??;
+        self.providers
+            .project_inputs(shared, local)
             .map_err(|_| settings_unavailable())
-            .and_then(|result| result)
-    }
-
-    pub(crate) fn model_display_name(
-        &self,
-        model: &core_contracts::ModelRef,
-    ) -> io::Result<Option<String>> {
-        self.model_display_name_for(None, model)
-    }
-
-    pub(crate) fn model_display_name_for(
-        &self,
-        scope: Option<&ModelRouteScope>,
-        model: &core_contracts::ModelRef,
-    ) -> io::Result<Option<String>> {
-        self.providers.model_display_name(scope, model)
-    }
-
-    pub(crate) fn model_display_names(
-        &self,
-        scope: &ModelRouteScope,
-    ) -> io::Result<std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>>
-    {
-        self.providers.model_display_names(scope)
     }
 }
 
@@ -162,7 +155,7 @@ impl LockedProviderSettings for LockedSettings {
 }
 
 /// Adapts the host's storage-backed model scope resolution for the plugin.
-pub(crate) struct ModelWorkspaceAccess(pub(crate) ServerState);
+pub(crate) struct ModelWorkspaceAccess(pub(crate) crate::model_scope::ModelScopeInputs);
 
 impl ModelWorkspaceHost for ModelWorkspaceAccess {
     fn authorize_catalog_scope(
@@ -171,7 +164,7 @@ impl ModelWorkspaceHost for ModelWorkspaceAccess {
         workspace: Option<&str>,
         directory: Option<&str>,
     ) -> Result<Option<ModelRouteScope>, ModelWorkspaceError> {
-        crate::model_scope::authorize_model_catalog_scope(&self.0, owner, workspace, directory)
+        crate::model_scope::authorize_model_scope(&self.0, owner, workspace, directory)
             .map_err(ModelWorkspaceError::from)
     }
 
@@ -181,7 +174,7 @@ impl ModelWorkspaceHost for ModelWorkspaceAccess {
         workspace: Option<&str>,
         directory: Option<&str>,
     ) -> Result<Option<(ModelRouteScope, String)>, ModelWorkspaceError> {
-        crate::model_scope::resolve_model_workspace(&self.0, owner, workspace, directory)
+        crate::model_scope::resolve_model_workspace(self.0.storage.as_ref(), owner, workspace, directory)
             .map_err(ModelWorkspaceError::from)
     }
 }

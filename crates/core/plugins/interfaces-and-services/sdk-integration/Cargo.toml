@@ -44,6 +44,9 @@ path = "../../../../common/event-journal"
 [ "dependencies"."core-wire" ]
 "workspace" = true
 
+[dependencies.agent-runtime-contracts]
+workspace = true
+
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
 

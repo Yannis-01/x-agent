@@ -58,11 +58,11 @@ fn build_fixture_payload(payload_dir: &Path) {
             ("config/default.yaml", b"mode: local\n"),
         ],
     );
-    let browser_zip = payload_dir.join("components/browser.zip");
-    create_zip(&browser_zip, &[("driver.txt", b"chromium-driver")]);
+    let ext_zip = payload_dir.join("components/sample_ext.zip");
+    create_zip(&ext_zip, &[("driver.txt", b"sample-extension")]);
 
     let (core_sha, core_sz) = sha256_file(&core_zip).unwrap();
-    let (browser_sha, browser_sz) = sha256_file(&browser_zip).unwrap();
+    let (ext_sha, ext_sz) = sha256_file(&ext_zip).unwrap();
 
     let manifest = PayloadManifest {
         version: "2.4.0".to_string(),
@@ -75,10 +75,10 @@ fn build_fixture_payload(payload_dir: &Path) {
                 unpacked_bytes: 0,
             },
             PayloadEntry {
-                id: "browser".to_string(),
-                rel_path: "components/browser.zip".to_string(),
-                sha256: browser_sha,
-                size_bytes: browser_sz,
+                id: "sample_ext".to_string(),
+                rel_path: "components/sample_ext.zip".to_string(),
+                sha256: ext_sha,
+                size_bytes: ext_sz,
                 unpacked_bytes: 0,
             },
         ],
@@ -86,6 +86,32 @@ fn build_fixture_payload(payload_dir: &Path) {
     fs::write(
         payload_dir.join("payload-manifest.json"),
         serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    fs::create_dir_all(payload_dir.join("plugins")).unwrap();
+    let ext_manifest = serde_json::json!({
+        "id": "test.sample_ext",
+        "display_name": "Sample Extension",
+        "api_version": 1,
+        "components": [
+            {
+                "id": "sample_ext",
+                "name_zh": "示例扩展",
+                "name_en": "Sample Extension",
+                "desc_zh": "测试用外部扩展",
+                "desc_en": "Test external extension",
+                "size_mb": 1.0,
+                "required": false,
+                "default_selected": true,
+                "payload_zip": "components/sample_ext.zip",
+                "target_subdir": "extensions/sample_ext"
+            }
+        ]
+    });
+    fs::write(
+        payload_dir.join("plugins/sample-ext.plugin.json"),
+        serde_json::to_vec_pretty(&ext_manifest).unwrap(),
     )
     .unwrap();
 }
@@ -97,11 +123,12 @@ fn env_checks_and_disk_space_return_real_windows_data() {
     let checks = engine.run_env_checks(temp.path());
     assert!(checks.len() >= 4);
     assert!(checks.iter().any(|c| c.key == "os"));
-    assert!(checks.iter().any(|c| c.key == "webview2"));
     assert!(checks.iter().any(|c| c.key == "disk"));
     assert!(checks.iter().any(|c| c.key == "memory"));
-    assert!(checks.iter().any(|c| c.key == "gpu_terminal"));
+    assert!(checks.iter().any(|c| c.key == "terminal"));
     assert!(checks.iter().any(|c| c.key == "running_process"));
+    assert!(!checks.iter().any(|c| c.key == "webview2"));
+    assert!(!checks.iter().any(|c| c.key == "gpu_terminal"));
 
     let disk = engine.inspect_disk_space(temp.path());
     assert!(disk.valid);
@@ -124,7 +151,7 @@ fn transactional_install_and_uninstall_succeed_without_touching_registry() {
         install_dir: install_dir.clone(),
         data_dir: data_dir.clone(),
         scope: InstallScope::CurrentUser,
-        selected_components: vec!["browser".to_string()],
+        selected_components: vec!["sample_ext".to_string()],
         desktop_shortcut: false,
         add_to_path: false,
         auto_start: false,
@@ -137,7 +164,7 @@ fn transactional_install_and_uninstall_succeed_without_touching_registry() {
     assert_eq!(receipt.version, "2.4.0");
     assert!(install_dir.join("bin/codeagent.exe").is_file());
     assert!(install_dir.join("bin/tui/codeagent-tui.exe").is_file());
-    assert!(install_dir.join("extensions/browser/driver.txt").is_file());
+    assert!(install_dir.join("extensions/sample_ext/driver.txt").is_file());
     assert!(install_dir.join("install.complete").is_file());
     assert!(install_dir.join("install-receipt.json").is_file());
     assert!(data_dir.is_dir());
@@ -267,7 +294,7 @@ fn external_manifest_plugin_discovery_and_custom_rust_plugin_work() {
     installer_core::plugins::register_default_plugins(&mut manager);
     manager.register(CustomRustPlugin);
     let count = manager.discover_external_plugins(&[plugins_dir]).unwrap();
-    assert_eq!(count, 1);
+    assert_eq!(count, 2);
 
     let engine = InstallerEngine::new(Default::default(), payload_dir, manager);
     let comps = engine.list_components();
@@ -299,7 +326,13 @@ fn external_profile_loads_components_and_env_checks() {
     let temp = TempDir::new().unwrap();
     let payload_dir = temp.path().join("payload");
     fs::create_dir_all(payload_dir.join("plugins")).unwrap();
-    build_fixture_payload(&payload_dir);
+    create_zip(
+        &payload_dir.join("core.zip"),
+        &[
+            ("bin/codeagent.exe", b"stub-core"),
+            ("bin/tui/codeagent-tui.exe", b"stub-tui"),
+        ],
+    );
 
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -312,19 +345,14 @@ fn external_profile_loads_components_and_env_checks() {
         payload_dir.join("installer-profile.json"),
     )
     .unwrap();
-    fs::copy(
-        ext_profile.join("plugins/external-extensions.plugin.json"),
-        payload_dir.join("plugins/external-extensions.plugin.json"),
-    )
-    .unwrap();
 
     let engine = InstallerEngine::with_defaults(payload_dir).unwrap();
     let ids: Vec<String> = engine.list_components().into_iter().map(|c| c.id).collect();
-    assert_eq!(ids, vec!["core", "browser", "semantic", "docparse"]);
+    assert_eq!(ids, vec!["core"]);
 
     let checks = engine.run_env_checks(temp.path());
     assert!(checks.iter().any(|c| c.key == "memory"));
-    assert!(checks.iter().any(|c| c.key == "gpu_terminal"));
+    assert!(checks.iter().any(|c| c.key == "terminal"));
     assert!(checks.iter().any(|c| c.key == "running_process"));
 }
 
@@ -374,7 +402,7 @@ fn airgap_profile_customizes_env_checks_and_plugins() {
     assert!(!ids.contains(&"browser".to_string()));
 
     let checks = engine.run_env_checks(temp.path());
-    assert!(!checks.iter().any(|c| c.key == "gpu_terminal"));
+    assert!(!checks.iter().any(|c| c.key == "terminal"));
     let bundle_check = checks
         .iter()
         .find(|c| c.key == "airgap_payload_bundle")
@@ -414,8 +442,8 @@ fn airgap_profile_customizes_env_checks_and_plugins() {
 fn plugin_can_override_builtin_env_check_by_key() {
     use installer_plugin_api::{EnvCheckItem, EnvCheckStatus};
 
-    struct OverrideGpuPlugin;
-    impl InstallerPlugin for OverrideGpuPlugin {
+    struct OverrideTerminalPlugin;
+    impl InstallerPlugin for OverrideTerminalPlugin {
         fn id(&self) -> &str {
             "custom.env_override"
         }
@@ -424,9 +452,9 @@ fn plugin_can_override_builtin_env_check_by_key() {
         }
         fn env_checks(&self, _install_dir: &Path) -> Vec<EnvCheckItem> {
             vec![EnvCheckItem {
-                key: "gpu_terminal".to_string(),
-                label_zh: "定制渲染检测".to_string(),
-                label_en: "Custom Render Check".to_string(),
+                key: "terminal".to_string(),
+                label_zh: "定制终端检测".to_string(),
+                label_en: "Custom Terminal Check".to_string(),
                 detail_zh: "已由插件覆盖".to_string(),
                 detail_en: "Overridden by plugin".to_string(),
                 badge_zh: "定制".to_string(),
@@ -440,12 +468,12 @@ fn plugin_can_override_builtin_env_check_by_key() {
     let temp = TempDir::new().unwrap();
     let mut manager = PluginManager::new();
     installer_core::plugins::register_core_plugin(&mut manager, None, false);
-    manager.register(OverrideGpuPlugin);
+    manager.register(OverrideTerminalPlugin);
     let engine = InstallerEngine::new(Default::default(), temp.path().to_path_buf(), manager);
     let checks = engine.run_env_checks(temp.path());
-    let matches: Vec<_> = checks.iter().filter(|c| c.key == "gpu_terminal").collect();
+    let matches: Vec<_> = checks.iter().filter(|c| c.key == "terminal").collect();
     assert_eq!(matches.len(), 1);
-    assert_eq!(matches[0].label_zh, "定制渲染检测");
+    assert_eq!(matches[0].label_zh, "定制终端检测");
 }
 
 #[cfg(windows)]
@@ -528,7 +556,7 @@ fn detect_previous_install_restores_paths_components_and_options() {
         install_dir: install_dir.clone(),
         data_dir: data_dir.clone(),
         scope: InstallScope::CurrentUser,
-        selected_components: vec!["browser".to_string()],
+        selected_components: vec!["sample_ext".to_string()],
         desktop_shortcut: false,
         add_to_path: false,
         auto_start: false,
@@ -549,7 +577,7 @@ fn detect_previous_install_restores_paths_components_and_options() {
     assert_eq!(prev.data_dir, data_dir);
     assert_eq!(prev.scope, InstallScope::CurrentUser);
     assert!(prev.components.contains(&"core".to_string()));
-    assert!(prev.components.contains(&"browser".to_string()));
+    assert!(prev.components.contains(&"sample_ext".to_string()));
     assert!(!prev.desktop_shortcut);
     assert!(!prev.add_to_path);
     assert!(!prev.auto_start);
@@ -586,7 +614,7 @@ fn uninstall_with_progress_streams_events_and_respects_remove_data_flag() {
         install_dir: install1.clone(),
         data_dir: data1.clone(),
         scope: InstallScope::CurrentUser,
-        selected_components: vec!["browser".to_string()],
+        selected_components: vec!["sample_ext".to_string()],
         desktop_shortcut: false,
         add_to_path: false,
         auto_start: false,
@@ -639,4 +667,105 @@ fn uninstall_with_progress_streams_events_and_respects_remove_data_flag() {
     assert!(!install2.exists());
     assert!(!data2.exists());
     assert_eq!(uninst_sink2.snapshot().last().map(|e| e.percent), Some(100));
+}
+
+#[test]
+fn default_config_dir_points_to_user_home_dot_cac() {
+    use installer_core::paths::{default_paths, is_default_config_dir};
+    use installer_plugin_api::ProductBranding;
+
+    let branding = ProductBranding::default();
+    assert_eq!(branding.default_data_subpath, ".cac");
+
+    let (_, user_cfg) = default_paths(InstallScope::CurrentUser, &branding);
+    let (_, all_cfg) = default_paths(InstallScope::AllUsers, &branding);
+    assert_eq!(user_cfg, all_cfg);
+    assert_eq!(
+        user_cfg.file_name().and_then(|n| n.to_str()),
+        Some(".cac")
+    );
+    assert!(is_default_config_dir(&user_cfg, &branding));
+    assert!(!is_default_config_dir(
+        &user_cfg.with_file_name("custom-cac"),
+        &branding
+    ));
+}
+
+#[test]
+fn validate_config_dir_rejects_relative_and_invalid_paths() {
+    use installer_core::paths::validate_config_dir;
+
+    assert!(validate_config_dir(Path::new("")).is_err());
+    assert!(validate_config_dir(Path::new(".cac")).is_err());
+    assert!(validate_config_dir(Path::new(r"C:\Users\Dev\bad*path")).is_err());
+    assert!(validate_config_dir(Path::new(r"C:\Users\Dev\.cac")).is_ok());
+}
+
+#[test]
+fn current_hhmmss_returns_valid_hh_mm_ss() {
+    let ts = installer_plugin_api::current_hhmmss();
+    let parts: Vec<&str> = ts.split(':').collect();
+    assert_eq!(parts.len(), 3);
+    assert!(parts.iter().all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_digit())));
+}
+
+#[test]
+fn auto_start_is_disabled_even_when_requested_in_options() {
+    let temp = TempDir::new().unwrap();
+    let payload_dir = temp.path().join("payload");
+    let install_dir = temp.path().join("install");
+    let data_dir = temp.path().join("data");
+    build_fixture_payload(&payload_dir);
+
+    let engine = InstallerEngine::with_defaults(payload_dir).unwrap();
+    let options = InstallOptions {
+        install_dir,
+        data_dir,
+        scope: InstallScope::CurrentUser,
+        selected_components: vec![],
+        desktop_shortcut: false,
+        add_to_path: false,
+        auto_start: true,
+        upgrade: false,
+        silent: true,
+        register_uninstaller: false,
+    };
+
+    let receipt = engine
+        .execute_install(&options, &MemoryProgressSink::new())
+        .unwrap();
+    assert!(receipt.auto_start_name.is_none());
+}
+
+#[test]
+fn default_install_dirs_prefer_d_drive_then_user_home_and_program_files() {
+    use installer_core::paths::{default_paths, default_user_install_dir_with_d_drive_check};
+    use installer_plugin_api::ProductBranding;
+
+    let branding = ProductBranding::default();
+    assert_eq!(branding.default_user_install_subpath, "CodeAgentCLI");
+    assert_eq!(branding.default_all_users_install_subpath, "CodeAgentCLI");
+
+    let with_d = default_user_install_dir_with_d_drive_check(&branding, || true);
+    assert_eq!(with_d, Path::new(r"D:\CodeAgentCLI"));
+
+    let without_d = default_user_install_dir_with_d_drive_check(&branding, || false);
+    assert_eq!(
+        without_d.file_name().and_then(|n| n.to_str()),
+        Some("CodeAgentCLI")
+    );
+    assert!(
+        !without_d.to_string_lossy().starts_with(r"D:\"),
+        "fallback should target user profile instead of D:\\: {without_d:?}"
+    );
+
+    let (all_users_inst, _) = default_paths(InstallScope::AllUsers, &branding);
+    assert_eq!(
+        all_users_inst.file_name().and_then(|n| n.to_str()),
+        Some("CodeAgentCLI")
+    );
+    assert!(
+        all_users_inst.to_string_lossy().to_ascii_lowercase().contains("program files"),
+        "all-users default install dir should live under Program Files: {all_users_inst:?}"
+    );
 }

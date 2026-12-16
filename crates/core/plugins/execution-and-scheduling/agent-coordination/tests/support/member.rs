@@ -27,8 +27,8 @@ use agent_coordination_contracts::team::{
     TeamManifest,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentId as RuntimeAgentId, AgentOptions, ModelRef, RunAgentRequest, UsageSummary,
-    VisibilityStatus,
+    AgentId as RuntimeAgentId, AgentOptions, AgentPresenter, ModelRef, RunAgentRequest,
+    UsageSummary, VisibilityStatus,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use chrono::Utc;
@@ -37,7 +37,7 @@ use core_contracts::{AgentId, CancellationToken, SessionId};
 
 use codeagent_plugin_agent_coordination::team::{
     IdentityResolver, LifecycleLayer, MemberLedger, MemberLifecycle, NewMailboxEntry,
-    ShutdownCoordinator, SpawnMember,
+    ShutdownCoordinator, SpawnMember, TeamEventSink,
 };
 
 use super::fake_services::{
@@ -126,6 +126,7 @@ impl MemberHarness {
             Arc::new(team.identity()),
             ledger.clone(),
             task_runtime,
+            TeamEventSink::disabled(),
         );
         Self {
             team,
@@ -152,6 +153,7 @@ impl MemberHarness {
             self.ledger.clone(),
             Arc::new(self.tasks.clone()),
             self.signal.clone(),
+            TeamEventSink::disabled(),
         )
     }
 
@@ -430,9 +432,11 @@ impl MemberHarness {
             agent_kind: None,
             system_prompt: format!("You lead the {tag} team."),
             extras: Default::default(),
-            tool_policy: None,
-            model: Some(ModelRef::new("main", "model-x")),
             source: "primary".to_owned(),
+            presenter: AgentPresenter {
+                model: Some(ModelRef::new("main", "model-x")),
+                ..AgentPresenter::default()
+            },
         }
     }
 

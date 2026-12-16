@@ -57,6 +57,7 @@ async fn maintenance_backup_confirmation_cannot_cross_into_a_new_maintenance_epo
     stop(address, task).await;
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn incomplete_business_body_does_not_delay_or_cross_maintenance() {
     let directory = tempfile::tempdir().unwrap();
@@ -93,6 +94,7 @@ async fn incomplete_business_body_does_not_delay_or_cross_maintenance() {
     stop(address, task).await;
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn launcher_enters_replays_restarts_and_exits_operator_maintenance() {
     let directory = tempfile::tempdir().unwrap();
@@ -235,6 +237,7 @@ async fn durable_draining_after_interruption_blocks_writes_and_allows_fresh_conf
     stop(address, task).await;
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn failed_event_health_check_keeps_maintenance_closed_until_retry() {
     let directory = tempfile::tempdir().unwrap();

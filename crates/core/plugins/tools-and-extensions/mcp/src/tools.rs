@@ -344,7 +344,12 @@ fn define(
                     .clone();
                 let _session = sessions.enter(&server, session);
                 let arguments = execution.prepared().effective_arguments().clone();
-                let output = match service.call_tool(&server, &tool_name, arguments).await {
+                let output = match crate::receipts::for_execution(
+                    &execution,
+                    service.call_tool(&server, &tool_name, arguments),
+                )
+                .await
+                {
                     Ok(result) => serde_json::json!({
                         "content": render(&result),
                         "isError": result.is_error,

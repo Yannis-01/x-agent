@@ -19,6 +19,7 @@ use tool_execution_contracts::{
 use tool_execution_contracts::{ToolInputRewriteInput, ToolInputRewriter, ToolRuntimeError};
 
 pub(crate) struct Assessment {
+    approval: Option<core_runtime_services::recovery::ApprovalBridge>,
     input: Arc<ToolInputRewriteInput>,
     max_depth: usize,
     state: Mutex<State>,
@@ -157,6 +158,11 @@ impl Assessment {
         let attempt =
             AssertUnwindSafe(async { call.run()?.resolve::<ToolInputRewriteReceipt>().await })
                 .catch_unwind();
+        // Cordis can resume a suspended listener on its microtask executor.
+        let attempt = core_runtime_services::recovery::with_approval_bridge(
+            assessment.approval.clone(),
+            attempt,
+        );
         let returned = tokio::select! {
             biased;
             _=assessment.cancelled()=>Err(CallbackError::new("input rewrite layer cancelled")),
@@ -280,6 +286,7 @@ pub(super) async fn evaluate(
     max_depth: usize,
 ) -> Result<Arc<Value>, ToolRuntimeError> {
     let assessment = Arc::new(Assessment {
+        approval: core_runtime_services::recovery::approval_bridge(),
         input: input.clone(),
         max_depth,
         state: Mutex::new(State::default()),

@@ -59,6 +59,7 @@ use super::ids::generate_message_id;
 use super::message_log::{MessageLog, Op, revision_id, revision_number};
 use super::registry::SessionEntry;
 use super::session::{Session, map_write_error, registry_poisoned_write};
+use crate::codeagent::transcript::{entry_value, with_entry_envelope};
 
 /// 日志 target。
 const LOG_TARGET: &str = "codeagent_session";
@@ -402,7 +403,7 @@ impl Session {
         let (_, now) = self.now();
         let cwd = entry.workspace_cwd().to_path_buf();
         self.complete(&mut messages, &now);
-        let inline = inline_entries(&messages, &cwd);
+        let inline = inline_entries(&messages, &cwd, &entry.context.session_id);
         // 压缩的写入序列固定是 [compact 边界, 摘要]：带 CompactBoundary 的替换记为 `compact` op，
         // 供 `post_compact_only` / `keep_pre_compact` 使用；其余替换记为 `replace`。
         let is_compact = messages
@@ -477,7 +478,7 @@ impl Session {
         let (_, now) = self.now();
         let cwd = entry.workspace_cwd().to_path_buf();
         self.complete(&mut messages, &now);
-        let inline = inline_entries(&messages, &cwd);
+        let inline = inline_entries(&messages, &cwd, &entry.context.session_id);
         let entries = if inline.is_empty() {
             Vec::new()
         } else {
@@ -664,11 +665,13 @@ fn message_input(message: &Message, cwd: &Path) -> EntryInput {
 }
 
 /// op 载荷里的内联消息：只编码要落盘的新消息，`is_persist == false` 的不写。
-fn inline_entries(messages: &[Message], cwd: &Path) -> Vec<Value> {
+///
+/// 内联消息与直接追加走同一条编码（含会话归属），重放时与独立条目同形。
+fn inline_entries(messages: &[Message], cwd: &Path, session_id: &SessionId) -> Vec<Value> {
     messages
         .iter()
         .filter(|message| message.head().is_persist)
-        .map(|message| serde_json::to_value(message_entry(message, cwd)).unwrap_or(Value::Null))
+        .map(|message| with_entry_envelope(session_id, entry_value(message_input(message, cwd))))
         .collect()
 }
 

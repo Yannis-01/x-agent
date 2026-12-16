@@ -24,7 +24,7 @@
 | crates/core/plugins/context-management/session-management/tests/codeagent_context_attachments.rs | `is_self_retained` 过滤表去掉已移除的提供方类型 | 同上 |
 | crates/core/bootstrap/tests/session_attachment_injection.rs | 黑盒：跨日通知进模型请求、会话文件与 `/context`，但不出现在消息接口 | 同上 |
 | crates/core/plugins/context-management/session-management/src/codeagent/file_backup/file_backup.rs | 轮次边界注释的附件举例改引用仍存在的提供方类型 | 文档一致性 |
-| crates/core/plugins/context-management/session-management/tests/codeagent_file_backup.rs、crates/core/bootstrap/tests/revert_context_http.rs | 附件夹具改用 `token_usage`，不再引用已移除的提供方类型 | 文档一致性 |
+| crates/core/plugins/context-management/session-management/tests/codeagent_file_backup.rs、crates/core/bootstrap/tests/integration/revert_context_http.rs | 附件夹具改用 `token_usage`，不再引用已移除的提供方类型 | 文档一致性 |
 
 上表 Rust 相对路径均位于仓库根下。测试按仓库规则放在各 crate 与 `src/` 同级的 `tests/`。
 

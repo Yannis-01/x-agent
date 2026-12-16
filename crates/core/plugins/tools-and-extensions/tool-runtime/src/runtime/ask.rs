@@ -14,6 +14,7 @@ use tool_execution_contracts::{AskResolution, ToolAskHandler, ToolAskInput, Tool
 use tool_execution_contracts::{ToolAskEvent, ToolAskRequest};
 
 pub(crate) struct Assessment {
+    approval: Option<core_runtime_services::recovery::ApprovalBridge>,
     input: Arc<ToolAskInput>,
     state: Mutex<State>,
     changed: Notify,
@@ -253,6 +254,9 @@ pub(crate) async fn intercept_layer(
         }
     })
     .catch_unwind();
+    // Cordis can resume a suspended listener on its microtask executor.
+    let attempt =
+        core_runtime_services::recovery::with_approval_bridge(assessment.approval.clone(), attempt);
     let result = tokio::select! { biased;
         _ = assessment.cancelled() => Err(CallbackError::new("Ask assessment cancelled")),
         result = attempt => result.unwrap_or_else(|_| Err(CallbackError::new("Ask listener panicked"))),
@@ -266,6 +270,7 @@ pub(super) async fn evaluate(
     poll: Duration,
 ) -> AskResolution {
     let assessment = Arc::new(Assessment {
+        approval: core_runtime_services::recovery::approval_bridge(),
         input,
         state: Mutex::new(State::default()),
         changed: Notify::new(),

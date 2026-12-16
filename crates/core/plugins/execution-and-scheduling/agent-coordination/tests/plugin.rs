@@ -25,8 +25,12 @@ use std::time::{Duration, Instant};
 
 use agent_coordination_contracts::AgentCoordinationService;
 use agent_coordination_contracts::subagent::{CallerContext, SubagentStatus};
-use agent_coordination_contracts::team::{CreateMemberRequest, CreateTeamRequest, MemberStatus};
-use agent_runtime_contracts::execution_and_scheduling::{RunId, ToolResult, VisibilityStatus};
+use agent_coordination_contracts::team::{
+    CreateMemberRequest, CreateTeamRequest, MemberStatus, SendMessageRequest, TeamManifest,
+};
+use agent_runtime_contracts::execution_and_scheduling::{
+    AgentError, RunId, ToolResult, VisibilityStatus,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
     self as ev, BlockLocation, EventEnvelope, LoopStageEvent, ToolCallCompleted,
@@ -34,6 +38,14 @@ use agent_runtime_contracts::services::execution_and_scheduling::events::{
 };
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
+};
+use chrono::{Duration as ChronoDuration, Utc};
+use codeagent_plugin_plugin_framework::EventScopesPlugin;
+use codeagent_plugin_sdk_integration::plugin::public_events::{
+    PublicEventAdapterConfig, PublicEventAdaptersPlugin,
+};
+use codeagent_plugin_sdk_integration::sse_event_bus::{
+    EventBusOptions, PublicEventCatalog, SseEventBusConfig, SseEventBusPlugin, SseEventBusService,
 };
 use codeagent_plugin_task_jobs::plugin::jobs::{TaskJobsPlugin, TaskJobsPluginConfig};
 use context_management_contracts::QuerySource;
@@ -44,7 +56,12 @@ use context_management_contracts::context::context_attachments::{
 use context_management_contracts::context::service::context_attachments::AttachmentCollectEvent;
 use context_management_contracts::session::AttachmentMessage;
 use context_management_contracts::session::PartKind;
-use context_management_contracts::session::service::{SessionMetaService, SessionService};
+use context_management_contracts::session::service::{
+    SessionClosedEvent, SessionDeletedEvent, SessionMetaService, SessionService,
+};
+use context_management_contracts::session::session::{
+    SessionCloseReason, SessionClosedPayload, SessionDeletedPayload,
+};
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{
     Context, Event as _, FiberHandle, FiberState, PreparedPlugin, Runtime, Service,
@@ -54,6 +71,7 @@ use core_contracts::{
     AgentId, CallContext, CancellationToken, ModelRef, RequestId, SessionId, SubjectId, ToolCallId,
     TraceId, TurnId,
 };
+use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
 use fs_contracts::FileSystemService;
 use serde_json::{Value, json};
 use storage_contracts::StorageService;
@@ -151,6 +169,13 @@ struct PluginHarness {
     fiber: Option<FiberHandle>,
     /// 挂载时用的工具运行时服务句柄：用例用它按真实路径调用工具。
     tool_runtime: Option<Arc<ToolRuntimeService>>,
+    /// 是否挂载公开事件链路（作用域、事件总线与传输适配器）。
+    ///
+    /// 只在断言 SSE 投影的用例里打开：装配顺序是"作用域 → 总线 → 适配器 → 被测插件"，插件激活时
+    /// 才能读到 `PublicEventMappingService` 并登记团队事件映射。
+    public_events: bool,
+    /// 事件总线服务句柄：只在 [`PluginHarness::public_events`] 打开时存在。
+    bus: Option<SseEventBusService>,
 }
 
 /// 任务注册表的挂载形状。
@@ -222,6 +247,8 @@ impl PluginHarness {
             context: None,
             fiber: None,
             tool_runtime: None,
+            public_events: false,
+            bus: None,
         }
     }
 
@@ -275,6 +302,7 @@ impl PluginHarness {
                 let prepared = PreparedPlugin::prepare(
                     TaskJobsPlugin,
                     TaskJobsPluginConfig {
+                        activity: Default::default(),
                         enabled: true,
                         max_running_per_session: 4,
                         output_limit: 1024 * 1024,
@@ -313,6 +341,11 @@ impl PluginHarness {
         if self.team_flag != TeamFlag::Absent {
             mount_service(&context, self.flags.service()).await?;
         }
+        // 公开事件链路先于被测插件挂载：插件激活时要能读到映射登记服务，才能把 5 条团队事件映射
+        // 登记进事件目录。
+        if self.public_events {
+            self.mount_public_events(&context).await?;
+        }
         // 被测插件。子代理元数据与派发台账的落点都由会话服务回答父会话数据目录，配置里没有
         // 它们的路径字段。
         let config = AgentCoordinationConfig {
@@ -328,6 +361,71 @@ impl PluginHarness {
         self.fiber = Some(fiber.clone());
         self.tool_runtime = Some(tool_runtime);
         Ok(fiber)
+    }
+
+    /// 挂载公开事件链路（作用域 → 总线 → 传输适配器）并把 leader 会话绑进作用域。
+    ///
+    /// 绑定是会话级团队事件能投递的前提：传输适配器只按已建立的 Scope 绑定发布，缺绑定时
+    /// `NotificationScope::Session` 会以 `InvalidContext` 拒收——那正是"没有客户端在听"的形态。
+    async fn mount_public_events(&mut self, context: &Context) -> io::Result<()> {
+        let scopes_plugin = context
+            .plugin(EventScopesPlugin, ())
+            .await
+            .map_err(io::Error::other)?;
+        scopes_plugin.ready().await.map_err(io::Error::other)?;
+        let scopes = context
+            .get::<EventScopesService>()
+            .map_err(|_| io::Error::other("the event scopes service is published"))?
+            .call(|service, _| service.clone())
+            .map_err(io::Error::other)?;
+        let bus_plugin = context
+            .plugin(
+                SseEventBusPlugin,
+                SseEventBusConfig {
+                    catalog: PublicEventCatalog::default(),
+                    options: EventBusOptions::default(),
+                    scopes: Some(Arc::new(scopes.clone())),
+                    output: None,
+                },
+            )
+            .await
+            .map_err(io::Error::other)?;
+        bus_plugin.ready().await.map_err(io::Error::other)?;
+        let adapter = context
+            .plugin(
+                PublicEventAdaptersPlugin,
+                PublicEventAdapterConfig::default(),
+            )
+            .await
+            .map_err(io::Error::other)?;
+        adapter.ready().await.map_err(io::Error::other)?;
+        // 绑定用的工作区只要求是绝对路径：本用例不落盘，取临时目录下一个固定名字。
+        let workspace = normalize_workspace(
+            &std::env::temp_dir()
+                .join("agent-coordination-public-events")
+                .to_string_lossy(),
+        )
+        .map_err(io::Error::other)?;
+        scopes
+            .0
+            .bind_session(LEADER_SESSION, &workspace, 1)
+            .map_err(io::Error::other)?;
+        self.bus = Some(
+            context
+                .get::<SseEventBusService>()
+                .map_err(|_| io::Error::other("the event bus service is published"))?
+                .call(|service, _| service.clone())
+                .map_err(io::Error::other)?,
+        );
+        Ok(())
+    }
+
+    /// 事件总线句柄：只在 [`PluginHarness::public_events`] 打开时存在。
+    fn bus(&self) -> SseEventBusService {
+        self.bus
+            .as_ref()
+            .expect("the harness mounts the public event bus")
+            .clone()
     }
 
     /// 发布后的服务槽；没有发布时 `None`。
@@ -448,6 +546,7 @@ impl PluginHarness {
             description: Some("a parallel refactor team".to_owned()),
             session_id: SessionId::from(LEADER_SESSION),
             leader_agent_id: AgentId::from(LEADER_AGENT),
+            teammate_mode: None,
         }
     }
 
@@ -2020,4 +2119,294 @@ async fn settling_a_member_round_wakes_the_idle_leader() {
     );
 
     harness.dispose().await;
+}
+
+/// 团队事件确实走完"发射 → 公开投影 → 事件总线"：会话级事件带 leader 会话，全局事件不带。
+///
+/// 断言的是端到端形状（帧里的 `type`、`session_id` 与 `properties`），而不是中间对象：映射漏登记、
+/// 可见性写错、载荷塞了 wire 信封，都会让这里的断言失败。
+#[tokio::test]
+async fn team_events_reach_the_public_event_bus() {
+    let mut harness = PluginHarness::new();
+    harness.public_events = true;
+    harness.mount().await.expect("the assembly succeeds");
+    let bus = harness.bus();
+    let mut events = bus.subscribe();
+    let service = harness.service();
+
+    service
+        .team
+        .create_team(harness.team_request())
+        .await
+        .expect("the team is created");
+    service
+        .team
+        .create_member(harness.member_request())
+        .await
+        .expect("the member is spawned");
+
+    // 成员受理之后先到的是 `running`；结算的 `idle` 可能紧跟着来，按类型筛掉。
+    let running = loop {
+        let event = tokio::time::timeout(WAIT_TIMEOUT, events.recv())
+            .await
+            .expect("a team event arrives")
+            .expect("the bus is alive");
+        if event.event_type == "team.member.status.changed" {
+            break event;
+        }
+    };
+    assert_eq!(running.session_id.as_deref(), Some(LEADER_SESSION));
+    assert_eq!(running.payload["team_name"], TEAM);
+    assert_eq!(running.payload["member_name"], MEMBER);
+    assert_eq!(running.payload["member_status"], "running");
+    assert!(
+        running.payload["member_agent_id"].is_string(),
+        "the member agent id is present in the payload"
+    );
+    assert!(
+        running.payload.get("properties").is_none(),
+        "the payload is the properties body, not the wire envelope"
+    );
+
+    service
+        .team
+        .send_message(SendMessageRequest {
+            team_name: TEAM.to_owned(),
+            recipient_name: MEMBER.to_owned(),
+            message: "explore the tests".to_owned(),
+            sender_name: None,
+            caller: CallerContext {
+                session_id: SessionId::from(LEADER_SESSION),
+                agent_id: AgentId::from(LEADER_AGENT),
+                agent_type: None,
+            },
+        })
+        .await
+        .expect("the message is delivered");
+
+    let message = loop {
+        let event = tokio::time::timeout(WAIT_TIMEOUT, events.recv())
+            .await
+            .expect("a team event arrives")
+            .expect("the bus is alive");
+        if event.event_type == "team.inbox.message" {
+            break event;
+        }
+    };
+    assert!(
+        message.session_id.is_none(),
+        "the inbox message is a process-level fact and carries no session"
+    );
+    assert_eq!(message.payload["team_name"], TEAM);
+    assert_eq!(message.payload["recipient_name"], MEMBER);
+    assert_eq!(message.payload["message_text"], "explore the tests");
+
+    harness.dispose().await;
+}
+
+#[tokio::test]
+async fn closing_a_session_reclaims_its_teams_and_leaves_other_sessions_alone() {
+    // 三时机之一：会话销毁时收尾本会话登记的团队——终止成员、删除团队目录，并保持别的会话的
+    // 团队原样。事件经真实 Cordis 上下文派发，验证的是"装配真的订阅了它"。
+    let mut harness = PluginHarness::new();
+    harness.mount().await.expect("the assembly succeeds");
+    let service = harness.service();
+    harness.agent.hold_waits();
+    harness.agent.script_status(VisibilityStatus::Busy);
+    service
+        .team
+        .create_team(harness.team_request())
+        .await
+        .expect("the team is created");
+    service
+        .team
+        .create_member(harness.member_request())
+        .await
+        .expect("the member is spawned");
+    let detail = service
+        .team
+        .get_member_detail(TEAM, MEMBER)
+        .await
+        .expect("the member is on the roster");
+    let member_session = SessionId::from(detail.member.member_agent_id.as_str());
+    service
+        .team
+        .create_team(CreateTeamRequest {
+            name: "other-team".to_owned(),
+            description: None,
+            session_id: SessionId::from(OTHER_SESSION),
+            leader_agent_id: AgentId::from("other-lead"),
+            teammate_mode: None,
+        })
+        .await
+        .expect("a team of another session is created");
+
+    let teams_root = harness.teams_root();
+    assert!(teams_root.join(TEAM).join("team.json").exists());
+
+    harness
+        .context()
+        .emit::<SessionClosedEvent>(SessionClosedPayload {
+            session_id: SessionId::from(LEADER_SESSION),
+            cwd: None,
+            reason: SessionCloseReason::UserRequest,
+        })
+        .expect("the closed event is dispatched");
+
+    wait_until("the closed session's team directory is removed", || {
+        !teams_root.join(TEAM).exists()
+    })
+    .await;
+    assert!(
+        teams_root.join("other-team").join("team.json").exists(),
+        "another session's team is not touched"
+    );
+    assert!(
+        harness.agent.aborts().contains(&member_session),
+        "the member run is aborted before the directory is removed"
+    );
+    assert!(
+        harness.agent.disposes().contains(&member_session),
+        "the member instance is disposed before the directory is removed"
+    );
+
+    harness.dispose().await;
+}
+
+#[tokio::test]
+async fn an_already_disposed_member_is_not_a_session_cleanup_failure() {
+    // `agent-runtime` 也订阅 `SessionClosedEvent`：监听器顺序没有约定时，成员实例可能先被它释放。
+    // 此时团队收尾的 `abort` 报 `Disposed` 是正常形状——不记 WARN，且名册/指针/任务照样收敛。
+    let warnings = CapturedWarnings::new();
+    let _guard = tracing::subscriber::set_default(warnings.clone());
+    let mut harness = PluginHarness::new();
+    harness.mount().await.expect("the assembly succeeds");
+    let service = harness.service();
+    harness.agent.hold_waits();
+    service
+        .team
+        .create_team(harness.team_request())
+        .await
+        .expect("the team is created");
+    service
+        .team
+        .create_member(harness.member_request())
+        .await
+        .expect("the member is spawned");
+    harness.agent.fail_abort(AgentError::Disposed);
+
+    let teams_root = harness.teams_root();
+    let stops_before = harness.task_jobs.stop_calls().len();
+    harness
+        .context()
+        .emit::<SessionClosedEvent>(SessionClosedPayload {
+            session_id: SessionId::from(LEADER_SESSION),
+            cwd: None,
+            reason: SessionCloseReason::UserRequest,
+        })
+        .expect("the closed event is dispatched");
+
+    wait_until("the team directory is removed", || {
+        !teams_root.join(TEAM).exists()
+    })
+    .await;
+    assert!(
+        !warnings.messages().iter().any(
+            |message| message.contains("could not be terminated while its session was closing")
+        ),
+        "an already released instance is not reported as a failure"
+    );
+    assert!(
+        harness.task_jobs.stop_calls().len() > stops_before,
+        "the fallback convergence still requests the member task's terminal state"
+    );
+
+    harness.dispose().await;
+}
+
+#[tokio::test]
+async fn deleting_a_session_reclaims_its_teams() {
+    // 第二个事件入口：删除完成后的 `session/next/deleted` 同样收尾该会话登记的团队。
+    let mut harness = PluginHarness::new();
+    harness.mount().await.expect("the assembly succeeds");
+    let service = harness.service();
+    service
+        .team
+        .create_team(CreateTeamRequest {
+            name: "deleted-team".to_owned(),
+            description: None,
+            session_id: SessionId::from(OTHER_SESSION),
+            leader_agent_id: AgentId::from("other-lead"),
+            teammate_mode: None,
+        })
+        .await
+        .expect("the team is created");
+
+    let teams_root = harness.teams_root();
+    assert!(teams_root.join("deleted-team").join("team.json").exists());
+
+    harness
+        .context()
+        .emit::<SessionDeletedEvent>(SessionDeletedPayload {
+            session_id: SessionId::from(OTHER_SESSION),
+        })
+        .expect("the deleted event is dispatched");
+
+    wait_until("the deleted session's team directory is removed", || {
+        !teams_root.join("deleted-team").exists()
+    })
+    .await;
+
+    harness.dispose().await;
+}
+
+#[tokio::test]
+async fn an_old_orphan_team_is_reclaimed_when_the_plugin_mounts() {
+    // 三时机之三：装配期扫描。装配时本进程还没有会话，因此不排除任何会话；保留期是唯一的时间
+    // 边界——30 天前、无成员的团队被整目录删除，保留期内的团队保持原样。
+    let mut harness = PluginHarness::new();
+    let teams_root = harness.teams_root();
+    let old = orphan_manifest("old-team", Utc::now() - ChronoDuration::days(30));
+    write_manifest(&teams_root, "old-team", &old);
+    let fresh = orphan_manifest("fresh-team", Utc::now());
+    write_manifest(&teams_root, "fresh-team", &fresh);
+
+    harness.mount().await.expect("the assembly succeeds");
+
+    wait_until("the old orphan team is reclaimed at startup", || {
+        !teams_root.join("old-team").exists()
+    })
+    .await;
+    assert!(
+        teams_root.join("fresh-team").join("team.json").exists(),
+        "a team within the retention window is not reclaimed"
+    );
+
+    harness.dispose().await;
+}
+
+/// 一份不属于任何活跃会话的团队档案：无成员，只有名字与创建时间随入参变化。
+fn orphan_manifest(team_name: &str, created_at: chrono::DateTime<Utc>) -> TeamManifest {
+    TeamManifest {
+        team_id: format!("team-id-{team_name}"),
+        name: team_name.to_owned(),
+        description: None,
+        created_at,
+        updated_at: created_at,
+        leader_id: AgentId::from("dead-lead"),
+        leader_session: Some(SessionId::from("dead-session")),
+        allowed_paths: Vec::new(),
+        hidden_terminal_pages: Vec::new(),
+        revision: 0,
+        members: Vec::new(),
+    }
+}
+
+/// 在团队根目录下直接写一份档案（模拟上一次进程留下的团队目录）。
+fn write_manifest(root: &std::path::Path, team_name: &str, manifest: &TeamManifest) {
+    let directory = root.join(team_name);
+    std::fs::create_dir_all(&directory).expect("the temporary directory accepts a team directory");
+    let text = serde_json::to_string(manifest).expect("the manifest serialises");
+    std::fs::write(directory.join("team.json"), text)
+        .expect("the temporary directory accepts the manifest");
 }

@@ -145,7 +145,7 @@ async fn session_directory_resolves_to_global_scope_before_registered_workspace(
     let mut state = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());
     state.desktop_install_bin = Some(data.path().join("bin"));
     state.bind_lifecycle_context(runtime.context());
-    let resolution = launcher_catalog_scope(&state, directory.to_str().unwrap()).unwrap();
+    let resolution = launcher_catalog_scope(&(&state).into(), directory.to_str().unwrap()).unwrap();
     assert!(matches!(resolution, CatalogScopeResolution::Resolved(None)));
 }
 
@@ -157,13 +157,13 @@ async fn registered_launcher_directory_without_workspace_service_is_not_found() 
     let mut state = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());
     state.desktop_install_bin = Some(data.path().join("bin"));
 
-    let resolution = launcher_catalog_scope(&state, directory.to_str().unwrap()).unwrap();
+    let resolution = launcher_catalog_scope(&(&state).into(), directory.to_str().unwrap()).unwrap();
     assert!(matches!(
         resolution,
         CatalogScopeResolution::RegisteredLauncherDirectory(_)
     ));
     assert!(matches!(
-        resolution.resolve(&state).await,
+        resolution.resolve(&(&state).into()).await,
         Err(ModelScopeError::WorkspaceNotFound)
     ));
 }
@@ -247,12 +247,56 @@ async fn registered_launcher_directory_resolves_to_global_scope_with_workspace_s
     let mut state = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());
     state.desktop_install_bin = Some(data.path().join("bin"));
     state.bind_lifecycle_context(runtime.context());
-    let resolution = launcher_catalog_scope(&state, directory.to_str().unwrap()).unwrap();
+    let resolution = launcher_catalog_scope(&(&state).into(), directory.to_str().unwrap()).unwrap();
     assert!(matches!(
         resolution,
         CatalogScopeResolution::RegisteredLauncherDirectory(_)
     ));
-    assert_eq!(resolution.resolve(&state).await.unwrap(), None);
+    assert_eq!(resolution.resolve(&(&state).into()).await.unwrap(), None);
+}
+
+#[test]
+fn session_scope_preserves_owner_boundary_and_reports_settings_failure() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().to_str().unwrap();
+    store
+        .create_workspace("workspace", "owner", root, "policy", "now")
+        .unwrap();
+    store
+        .create_session("session", "workspace", "config", "later", "now")
+        .unwrap();
+    let owner = TurnAdmissionScope::Owner("owner");
+    let expected = ModelRouteScope::new("owner", Some("workspace".into()));
+    assert_eq!(
+        load_session_scope(Some(&store), None, "session", owner).unwrap(),
+        Some(expected.clone())
+    );
+
+    let loading = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = loading.clone();
+    let requested_root = root.to_owned();
+    let loader = move |scope: &ModelRouteScope, loaded_root: &str| {
+        assert_eq!(scope, &expected);
+        assert_eq!(loaded_root, requested_root);
+        calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Err(std::io::Error::other("fixture refresh failure"))
+    };
+    assert!(matches!(
+        load_session_scope(
+            Some(&store),
+            Some(&loader),
+            "session",
+            TurnAdmissionScope::Owner("other")
+        ),
+        Err(ModelSelectionError::SessionNotFound)
+    ));
+    assert_eq!(loading.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert!(matches!(
+        load_session_scope(Some(&store), Some(&loader), "session", owner),
+        Err(ModelSelectionError::Unavailable)
+    ));
+    assert_eq!(loading.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
 #[tokio::test]

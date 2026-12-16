@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 use time::OffsetDateTime;
@@ -257,60 +257,77 @@ impl Storage {
             .transpose()
     }
 
-    pub(super) fn append(&mut self, record: &JournalRecord) -> Result<(), JournalError> {
+    /// 按序追加一批记录：先统一校验和序列化，再逐条写入，最后只刷一次盘。
+    ///
+    /// 批内任意一条校验失败时整批都不写入；写入中途的 IO 错误会污染写入器，
+    /// 之后的追加全部失败（与单条追加的既有语义一致）。
+    pub(super) fn append(&mut self, records: &[JournalRecord]) -> Result<(), JournalError> {
         if self.failed {
             return Err(JournalError::Io(std::io::Error::other(
                 "journal writer failed",
             )));
         }
-        let bytes = serde_json::to_vec(record).map_err(|_| JournalError::InvalidPublication)?;
-        let frame_bytes = HEADER_BYTES + bytes.len() as u64 + COMMIT.len() as u64;
-        if bytes.len() > MAX_RECORD_BYTES || frame_bytes > self.options.max_bytes {
-            return Err(JournalError::InvalidPublication);
-        }
-        let active = self.segments.last().ok_or(JournalError::Corrupt)?;
-        let rotate = active.bytes != 0
-            && (active.bytes + frame_bytes > self.options.segment_bytes
-                || self.entries.len() >= self.options.max_records);
-        let prepared = (|| {
-            if rotate {
-                self.rotate()?;
+        let mut frames = Vec::with_capacity(records.len());
+        for record in records {
+            let bytes =
+                serde_json::to_vec(record).map_err(|_| JournalError::InvalidPublication)?;
+            let frame_bytes = HEADER_BYTES + bytes.len() as u64 + COMMIT.len() as u64;
+            if bytes.len() > MAX_RECORD_BYTES || frame_bytes > self.options.max_bytes {
+                return Err(JournalError::InvalidPublication);
             }
-            self.prune(frame_bytes)
-        })();
-        if let Err(error) = prepared {
-            self.failed = true;
-            return Err(error);
+            frames.push((bytes, frame_bytes));
         }
-        if record.issued_at <= self.manifest.retry_floor {
-            return Err(JournalError::PublicationExpired);
+        for (record, (bytes, frame_bytes)) in records.iter().zip(frames) {
+            let active = self.segments.last().ok_or(JournalError::Corrupt)?;
+            let rotate = active.bytes != 0
+                && (active.bytes + frame_bytes > self.options.segment_bytes
+                    || self.entries.len() >= self.options.max_records);
+            let prepared = (|| {
+                if rotate {
+                    self.rotate()?;
+                }
+                self.prune(frame_bytes)
+            })();
+            if let Err(error) = prepared {
+                self.failed = true;
+                return Err(error);
+            }
+            if record.issued_at <= self.manifest.retry_floor {
+                return Err(JournalError::PublicationExpired);
+            }
+            let active = self.segments.last_mut().ok_or(JournalError::Corrupt)?;
+            let offset = active.bytes;
+            let written = (|| -> std::io::Result<()> {
+                self.writer.write_all(&(bytes.len() as u32).to_le_bytes())?;
+                self.writer.write_all(&Sha256::digest(&bytes))?;
+                self.writer.write_all(&bytes)?;
+                self.writer.write_all(COMMIT)
+            })();
+            if let Err(error) = written {
+                self.failed = true;
+                return Err(error.into());
+            }
+            active.bytes += frame_bytes;
+            active.last = record.event.sequence;
+            active.first_at.get_or_insert(record.recorded_at);
+            active.last_issued_at = active.last_issued_at.max(record.issued_at);
+            let segment = u32::try_from(
+                self.segments
+                    .len()
+                    .checked_sub(1)
+                    .ok_or(JournalError::Corrupt)?,
+            )
+            .map_err(|_| JournalError::Corrupt)?;
+            self.position = record.event.sequence;
+            self.index(record, segment, offset, frame_bytes)?;
         }
-        let active = self.segments.last_mut().ok_or(JournalError::Corrupt)?;
-        let offset = active.bytes;
-        let written = (|| -> std::io::Result<()> {
-            self.writer.write_all(&(bytes.len() as u32).to_le_bytes())?;
-            self.writer.write_all(&Sha256::digest(&bytes))?;
-            self.writer.write_all(&bytes)?;
-            self.writer.write_all(COMMIT)?;
-            self.writer.sync_all()
-        })();
-        if let Err(error) = written {
-            self.failed = true;
-            return Err(error.into());
+        if !records.is_empty() {
+            // 整批共用一次 fsync：顺序写入多个帧后只确认一次持久化边界。
+            if let Err(error) = self.writer.sync_all() {
+                self.failed = true;
+                return Err(error.into());
+            }
         }
-        active.bytes += frame_bytes;
-        active.last = record.event.sequence;
-        active.first_at.get_or_insert(record.recorded_at);
-        active.last_issued_at = active.last_issued_at.max(record.issued_at);
-        let segment = u32::try_from(
-            self.segments
-                .len()
-                .checked_sub(1)
-                .ok_or(JournalError::Corrupt)?,
-        )
-        .map_err(|_| JournalError::Corrupt)?;
-        self.position = record.event.sequence;
-        self.index(record, segment, offset, frame_bytes)?;
         Ok(())
     }
 
@@ -404,6 +421,7 @@ impl Storage {
         view: &EventView,
         after: u64,
         limit: usize,
+        max_bytes: u64,
     ) -> Result<ReadPlan, JournalError> {
         self.check_position(after)?;
         let candidates: Vec<_> = match &view.workspace {
@@ -444,6 +462,16 @@ impl Storage {
             let index = usize::try_from(position - self.manifest.floor - 1)
                 .map_err(|_| JournalError::Corrupt)?;
             bytes += u64::from(self.entries.get(index).ok_or(JournalError::Corrupt)?.bytes);
+            if bytes > max_bytes {
+                if positions.is_empty() {
+                    return Err(JournalError::Io(io::Error::new(
+                        io::ErrorKind::FileTooLarge,
+                        "event exceeds subscriber page budget",
+                    )));
+                }
+                more = true;
+                break;
+            }
             positions.push(position);
         }
         let position = if more {

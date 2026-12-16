@@ -18,6 +18,7 @@ use task_jobs_contracts::TaskEventRouting;
 
 fn config(dir: &std::path::Path) -> TaskJobsPluginConfig {
     TaskJobsPluginConfig {
+        activity: Default::default(),
         enabled: true,
         max_running_per_session: 2,
         output_limit: 1024,
@@ -207,6 +208,7 @@ async fn task_notifications_use_bound_scopes_without_sql_or_global_fallback() {
                 scopes: Some(Arc::new(scopes.clone())),
                 options: EventBusOptions {
                     journal: Some(journal.clone()),
+                    ..Default::default()
                 },
             },
         )

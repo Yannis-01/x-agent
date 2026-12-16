@@ -7,6 +7,7 @@ description = "Domain ports and typed events of the standalone declarative Hooks
 
 [dependencies]
 configuration-and-feature-flags-contracts = { workspace = true }
+core-domain-events = { workspace = true }
 cordis-plugin-sdk = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

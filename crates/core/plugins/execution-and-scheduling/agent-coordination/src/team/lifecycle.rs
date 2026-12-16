@@ -191,9 +191,9 @@ use agent_coordination_contracts::team::{
     MembershipPointer, StructuredMessage, TeamManifest, TeamRole,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentError, AgentExtras, AgentId as RuntimeAgentId, AgentOptions, LoopOutcome, ModelRef,
-    NotProcessedReason, Prompt, RunAgentRequest, RunReport, SubmissionId, SubmissionOutcome,
-    UsageSummary, VisibilityStatus,
+    AgentError, AgentExtras, AgentId as RuntimeAgentId, AgentOptions, AgentPresenter, LoopOutcome,
+    ModelRef, NotProcessedReason, Prompt, RunAgentRequest, RunReport, SubmissionId,
+    SubmissionOutcome, UsageSummary, VisibilityStatus,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use chrono::{DateTime, Utc};
@@ -203,11 +203,12 @@ use core_contracts::{AgentId, SessionId};
 use serde_json::Value;
 
 use super::archive::TeamArchive;
+use super::events::TeamEventSink;
 use super::identity::IdentityResolver;
 use super::lock;
 use super::mailbox::{Mailbox, NewMailboxEntry};
 use super::members::{MemberLedger, MemberRound, SettleFuture, join_rounds, stop_registered_task};
-use crate::subagent::execute_sync::permission_mode;
+use crate::subagent::execution::session::permission_mode;
 use crate::subagent::{WAKEUP_SUMMARY_MAX_CHARS, truncate_tail};
 
 /// 成员会话的代理类型名，同时写进 `CreateSessionParams.agent` 与 `AgentOptions.agent_type`。
@@ -421,6 +422,7 @@ impl LifecycleLayer {
     /// 是必需依赖，装配只注入 [`TaskJobsRuntime`](crate::ports::TaskJobsRuntime)，它恒报可用；本层
     /// 仍先看 [`TaskRuntimePort::is_available`] 再决定是否登记，那是端口契约的自述能力，生产实现
     /// 不会说"不可用"。
+    #[allow(clippy::too_many_arguments)] // 注入形状由契约裁决固定：八项上游端口。
     pub fn new(
         runtime: Arc<AgentRuntimeService>,
         session: Arc<SessionService>,
@@ -429,6 +431,7 @@ impl LifecycleLayer {
         identity: Arc<dyn IdentityResolver>,
         ledger: Arc<Mutex<MemberLedger>>,
         task_runtime: Arc<dyn TaskRuntimePort>,
+        events: TeamEventSink,
     ) -> Self {
         Self {
             inner: Arc::new(LifecycleInner {
@@ -439,6 +442,7 @@ impl LifecycleLayer {
                 identity,
                 ledger,
                 task_runtime,
+                events,
                 leader_options: Mutex::new(BTreeMap::new()),
             }),
         }
@@ -524,6 +528,8 @@ struct LifecycleInner {
     ledger: Arc<Mutex<MemberLedger>>,
     /// 任务登记簿端口：每轮登记一条任务、结算时写终态；不可用时本层不登记任何任务。
     task_runtime: Arc<dyn TaskRuntimePort>,
+    /// 团队事件的唯一发射出口：轮次受理发 `running`、结算发 `idle`，失败只记 WARN。
+    events: TeamEventSink,
     /// 按团队名索引的 leader 冻结选项；没有条目的团队结算不唤醒。
     leader_options: Mutex<BTreeMap<String, AgentOptions>>,
 }
@@ -615,7 +621,19 @@ impl LifecycleInner {
         let task_id = self
             .register_round_task(&team_name, &member, &leader_session)
             .await;
-        // 7. 登记台账：这一轮此后由台账拥有。
+        // 7. 事件：`run_agent` 已经受理，发 `running`。放在登记台账之前：此刻结算 future 还没
+        //    被创建，事件顺序因此必然是 `running` → `idle`（多线程运行时上也不会倒序）。代价是
+        //    不对称：若紧随其后的 `ledger.spawn` 失败（代次恰在此刻退出），事件流会留下一条没有
+        //    `idle` 的 `running`。这里接受这个不对称——受理是已经成立的事实，台账登记失败只记
+        //    WARN、没有可重试的接收方，也不该为了事件顺序把已受理的轮次说成没发生。
+        self.events.member_status_changed(
+            &team_name,
+            &member.name,
+            Some(member.member_agent_id.as_str()),
+            Some(leader_session.as_str()),
+            MemberStatus::Running,
+        );
+        // 8. 登记台账：这一轮此后由台账拥有。
         let round = MemberRound {
             team_name: team_name.clone(),
             member_name: member.name.clone(),
@@ -641,6 +659,7 @@ impl LifecycleInner {
                 CancelOrigin::Shutdown,
             );
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 team_name = %team_name,
                 member_name = %member.name,
                 code = error.code(),
@@ -706,6 +725,7 @@ impl LifecycleInner {
             Ok(receipt) => receipt.handle.task_id,
             Err(error) => {
                 tracing::warn!(
+                    target: crate::LOG_TARGET,
                     team_name,
                     member_name = %member.name,
                     code = crate::error::task_error(error).code(),
@@ -718,6 +738,7 @@ impl LifecycleInner {
             write_member_task(&*self.archive, team_name, &member.name, &task_id).await
         {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 team_name,
                 member_name = %member.name,
                 code = error.code(),
@@ -735,6 +756,7 @@ impl LifecycleInner {
     async fn discard_pointer(&self, team_name: &str, member: &Member, session_id: &SessionId) {
         if let Err(error) = self.identity.unbind(session_id).await {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 team_name,
                 member_name = %member.name,
                 code = error.code(),
@@ -852,7 +874,7 @@ impl LifecycleInner {
     /// 把这一轮的终态写进任务登记簿；这一轮没有登记任务（端口不可用或登记失败）时什么也不做。
     ///
     /// 返回值刻意丢弃：并发 `stop` 抢先时登记簿给出的是它自己的记录，把返回值当事实会制造第二个
-    /// 事实源（与后台监控台账同一口径）。失败只记 WARN——结算没有接收方，重试只会把同一条终态
+    /// 事实源（与在途 activation 表同一口径）。失败只记 WARN——结算没有接收方，重试只会把同一条终态
     /// 写两次；任务登记簿的收场不再阻塞名册与汇报。
     fn settle_task(
         &self,
@@ -876,6 +898,7 @@ impl LifecycleInner {
             result,
         ) {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 team_name = %round.team_name,
                 member_name = %round.member_name,
                 code = crate::error::task_error(error).code(),
@@ -905,6 +928,16 @@ impl LifecycleInner {
             Utc::now(),
         )
         .await?;
+        // 名册已经写稳（写后重读确认）——`idle` 事件跟着名册事实走，不跟着汇报的投递走：汇报写
+        // 失败时这一轮也结束了、没有重试机会；事件若排在汇报之后，下游会永远停在 `running`。
+        // 汇报本身仍尽力写，失败按结算失败记 WARN（见模块文档的取舍）。
+        self.events.member_status_changed(
+            team_name,
+            member_name,
+            Some(member.member_agent_id.as_str()),
+            manifest.leader_session.as_ref().map(SessionId::as_str),
+            MemberStatus::Idle,
+        );
         // 唤醒 prompt 只放一句摘要：消息体走 leader 下一轮的邮箱附件，不重复注入。
         let prompt = wake_prompt(member_name, last_turn_summary.as_deref());
         self.mailbox
@@ -943,6 +976,7 @@ impl LifecycleInner {
     async fn wake_settled_leader(&self, manifest: &TeamManifest, member_name: &str, prompt: &str) {
         let Some(options) = lock(&self.leader_options).get(&manifest.name).cloned() else {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 team_name = %manifest.name,
                 member_name,
                 "the coordinator has not supplied the leader options of this team; the idle report waits for the leader's next turn"
@@ -952,6 +986,7 @@ impl LifecycleInner {
         // 结算路径没有异步接收方：唤醒失败只记日志（直接调 `wake_leader` 的调用方仍拿到错误）。
         if let Err(error) = self.wake_leader(&manifest.name, options, prompt).await {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 team_name = %manifest.name,
                 member_name,
                 code = error.code(),
@@ -977,6 +1012,7 @@ impl LifecycleInner {
         let manifest = self.archive.load(team_name).await?;
         let Some(leader_session) = manifest.leader_session else {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 team_name,
                 "the team archive does not record the leader session; the idle report waits for the leader's next turn"
             );
@@ -1012,6 +1048,7 @@ impl LifecycleInner {
             // 排队输入已满：本轮不唤醒，汇报仍在邮箱里等 leader 下次空闲（设计约定的降级）。
             Err(AgentError::QueueFull) => {
                 tracing::warn!(
+                    target: crate::LOG_TARGET,
                     session_id = %leader_session,
                     "the leader input queue is full; the wake-up is skipped and the report stays in the mailbox"
                 );
@@ -1022,6 +1059,7 @@ impl LifecycleInner {
             // WARN 后按"本轮不唤醒"处理（装配契约见设计 §14.1）。
             Err(AgentError::AgentOptionsConflict) => {
                 tracing::warn!(
+                    target: crate::LOG_TARGET,
                     session_id = %leader_session,
                     team_name,
                     "the leader instance was assembled with different agent options; the wake-up is skipped and the report stays in the mailbox"
@@ -1137,10 +1175,12 @@ fn member_options(member: &Member, caller_agent: &AgentId, team_name: &str) -> A
         agent_kind: None,
         system_prompt: TEAM_SYSTEM_PROMPT.to_owned(),
         extras: member_extras(member, team_name),
-        // 成员不额外收窄工具名单：本期由权限模式与 leader 的装配决定。
-        tool_policy: None,
-        model: member_model(member.model.as_ref()),
+        // 团队成员没有 agent.md 定义：快照只带成员模型，其余展示字段为空。
         source: TEAM_SOURCE.to_owned(),
+        presenter: AgentPresenter {
+            model: member_model(member.model.as_ref()),
+            ..AgentPresenter::default()
+        },
     }
 }
 
@@ -1183,9 +1223,9 @@ pub(crate) fn leader_options(
             (EXTRA_COLOR.to_owned(), extra_color),
             (EXTRA_ROLE.to_owned(), Value::String(LEADER_ROLE.to_owned())),
         ]),
-        tool_policy: None,
-        model: None,
         source: TEAM_SOURCE.to_owned(),
+        // leader 的配置快照由主会话首轮装配决定；本层没有依据补全。
+        presenter: AgentPresenter::default(),
     }
 }
 
@@ -1449,6 +1489,7 @@ fn outcome_reason(outcome: LoopOutcome) -> &'static str {
 /// 记一条结算失败：结算没有接收方，日志是唯一出口；属性只放稳定错误码与两个名字。
 fn log_settle_failure(round: &MemberRound, error: &AgentCoordinationError) {
     tracing::warn!(
+        target: crate::LOG_TARGET,
         team_name = %round.team_name,
         member_name = %round.member_name,
         code = error.code(),

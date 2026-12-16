@@ -160,11 +160,13 @@ impl ApprovalBridge for ApprovalBridgeLayer {
                         // 宿主没有审批插件是已记录的降级，不是故障：INFO 足够，WARN 会把它
                         // 伪装成本次答复出了问题。
                         tracing::info!(
+                            target: crate::LOG_TARGET,
                             code = mapped.code(),
                             "the approval reply was not forwarded because the approval service is unavailable"
                         );
                     } else {
                         tracing::warn!(
+                            target: crate::LOG_TARGET,
                             code = mapped.code(),
                             "the approval reply could not be forwarded to the approval service"
                         );

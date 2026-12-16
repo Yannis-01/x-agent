@@ -26,5 +26,6 @@ pub use plugin::{
 };
 pub use powershell::{
     POWERSHELL_DEFAULT_TIMEOUT_MS, POWERSHELL_MAX_TIMEOUT_MS, POWERSHELL_TOOL_NAME,
+    PowerShellEdition,
 };
 pub use shell::{LocalShellExecutor, ShellExecutorConfig};

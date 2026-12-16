@@ -636,13 +636,7 @@ fn part_json(
             } else {
                 text.as_str()
             };
-            Some(serde_json::json!({
-                "id": id,
-                "sessionID": session_id,
-                "messageID": message_id,
-                "type": "text",
-                "text": text,
-            }))
+            Some(view::text_part(session_id, message_id, index, text))
         }
         MessageBlock::Thinking { thinking: text } => Some(serde_json::json!({
             "id": id,

@@ -12,14 +12,13 @@
 //! not an error.
 
 mod descriptor;
-mod language;
 mod lsp;
 mod plugin;
 
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
-pub use language::{
-    CallEdge, CallHierarchyItem, Hover, LanguageService, LspPosition, SharedLanguageService,
-    Symbol, SymbolLocation,
+pub use language_service_contracts::{
+    CallEdge, CallHierarchyItem, Hover, LanguageFuture, LanguageService, LspPosition, LspResult,
+    SharedLanguageService, Symbol, SymbolLocation,
 };
 pub use lsp::{
     LSP_DESCRIPTION, LSP_MAX_FILE_BYTES, LSP_SEARCH_HINT, LSP_TOOL_NAME, LspOperation, LspOptions,

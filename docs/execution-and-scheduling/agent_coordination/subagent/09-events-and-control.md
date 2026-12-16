@@ -11,16 +11,16 @@
 > （`agent-runtime-events`），bootstrap 已映射。协同插件**不**声明、不发射任何 `task.*`。
 >
 > **`task.progress` 的生产调用方（2026-12-14）**：协同层不驱动子代理的 Loop，因此“每轮调
-> `progress`”由观察运行时事件实现——`subagent/progress.rs::SubagentProgress` 在装配期挂两个全局
+> `progress`”由观察运行时事件实现——`subagent/execution/task/progress.rs::SubagentProgress` 在装配期挂两个全局
 > 监听器：`agent-runtime/loop.tool_call_completed` 记下本轮最近工具，`agent-runtime/loop.stage` 的
 > `TurnEnd` 在本轮调用过工具时调用一次 `TaskRuntimePort::progress`（`round` 每轮加一）。表项由执行层
-> 在 `run_agent` 之前写入、由后台监控台账在收场时删除，因此终态之后的迟到事件不会产生进度。
+> 在 `run_agent` 之前写入、由在途 activation 表在收场时删除，因此终态之后的迟到事件不会产生进度。
 > 三种子代理形态（同步前台、后台、继承型）都跟踪——同步前台由执行层自己在等待返回后删除表项；
 > 团队成员轮次不跟踪（团队口径本轮不上报轮内进度）。
 >
-> **团队事件已回退**：13 类 `team.*` 的声明 crate、插件内的发射出口与 bootstrap 的公开投影都已移除，
-> 本轮**不发布团队 SSE 事件**；相关设计与后续接入条件见
-> [团队 SSE 事件与映射](team/13-events-and-sse.md)。
+> **团队事件已接入（5/13）**：13 类 `team.*` 在 `agent-coordination-contracts::team::events` 声明，其中
+> 5 类经插件内唯一出口 `TeamEventSink` 发射并由插件自己的公开投影登记进 SSE；其余 8 类缺事实来源，
+> 未发射、未登记。逐类状态与接入条件见 [团队 SSE 事件与映射](../team/13-events-and-sse.md)。
 > §3.2 的字段表是设计期草案，**权威定义是 `core-wire` 的 `events/task`**；已知差异：
 > `task.started` 必填 `description`、无 `agentId/isRecovery`；`task.progress` 的 `usage` 是 map、
 > 字段是 `last_tool_name`；`task.notification` 必填 `output_file/summary`、状态是
@@ -31,7 +31,7 @@
 | 事件 | 功能说明 | 触发时机 | 不触发 | 实现归属 |
 |---|---|---|---|---|
 | task.started（任务开始） | 任务注册成功后发布，标记任务开始并关联父会话 | 任务注册成功；恢复后重新注册；后台和继承型发布（同步不登记任务，不发布） | 运行中重复注册；注册或前置校验失败 | **Task 插件**发布（`TaskRuntimePort::register` 受理后） |
-| task.progress（任务进度） | 任务运行中发布，汇报工具调用、用量和当前进度 | 完成一次工具调用轮次；产生新的用量或最近工具信息 | 无新工具轮次或进度变化；任务已进入终态 | **Task 插件**发布（执行层每轮调 `TaskRuntimePort::progress`；协同层由 `subagent/progress.rs` 观察 `loop.stage` 的 `TurnEnd` 与 `loop.tool_call_completed` 驱动） |
+| task.progress（任务进度） | 任务运行中发布，汇报工具调用、用量和当前进度 | 完成一次工具调用轮次；产生新的用量或最近工具信息 | 无新工具轮次或进度变化；任务已进入终态 | **Task 插件**发布（执行层每轮调 `TaskRuntimePort::progress`；协同层由 `subagent/execution/task/progress.rs` 观察 `loop.stage` 的 `TurnEnd` 与 `loop.tool_call_completed` 驱动） |
 | task.notification（任务通知） | 任务进入终态后发布，携带摘要和输出位置 | 完成、失败、被终止、回退放弃、恢复后再次进入终态 | 仍在运行；同一任务已发布终态；任务未注册 | **Task 插件**发布（执行层终态调 `TaskRuntimePort::finish`） |
 | task.subagent_idle（子代理空闲） | 所有直接子代理都不再运行时发布 | 最后一个直接子代理完成、失败或终止；运行计数从大于零变为零 | 还有直接子代理在运行；只有未计入后台计数的同步前台子代理 | **Task 插件发布**（并发计数归零时，见 §3.1.6.12）；本模块不发射 |
 | message.part.delta（消息片段增量） | 子代理模型输出文本或思考增量时发布 | 流式返回文本增量或思考增量 | 非流式返回；无文本或思考增量；工具结果整段返回；任务未运行或已终态 | **agent_runtime** 发布（驱动循环中流式输出增量） |
@@ -98,11 +98,12 @@
 
 #### 3.3 事件实现归属说明（已落地）
 
-> **状态（2026-12-09，团队事件回退）**：`task.*` 四类由任务注册表发射、`message.part.*` 由 agent_runtime
-> 发射，两者都已在 bootstrap 有公开投影，会出现在 SSE。协同插件**不**发布团队 SSE 事件：13 类
-> `team.*` 的声明 crate（`agent-coordination-events`）、插件内的 `TeamEventSink` 与 bootstrap 的公开
-> 投影（`agent_coordination_events.rs` 及其在 `service/public_events.rs`、`service/startup.rs` 的接入）
-> 都已随本轮回退删除。本节字段仍以 `core-wire` 为准（差异见 §3 顶部说明）。
+> **状态（2026-12-15）**：`task.*` 四类由任务注册表发射、`message.part.*` 由 agent_runtime
+> 发射，两者都已在 bootstrap 有公开投影，会出现在 SSE。协同插件的 13 类 `team.*` 在
+> `agent-coordination-contracts::team::events` 声明，其中 5 类由插件内唯一出口 `TeamEventSink`
+> 发射、由插件自己的 `src/plugin/public_events.rs` 登记进 SSE；另外 8 类缺事实来源，未发射、未登记
+> （逐类条件见 [团队 SSE 事件与映射](../team/13-events-and-sse.md)）。本节字段仍以 `core-wire` 为准
+> （差异见 §3 顶部说明）。
 
 | 事件 | 发射方 | 发布时机 | 当前是否会出现在 SSE |
 |------|--------|---------|------|

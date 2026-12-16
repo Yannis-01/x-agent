@@ -9,8 +9,12 @@ mod support;
 pub mod turn_storage;
 
 mod descriptor;
+mod shutdown_snapshot;
+mod snapshot_worker;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, Factory};
+pub use shutdown_snapshot::capture_shutdown_snapshots;
+pub use snapshot_worker::spawn_snapshot_worker;
 
 /// Compatibility accessor for tests that hold a root `Context`.
 pub trait ContextServiceSnapshot {
@@ -36,3 +40,4 @@ impl ContextServiceSnapshot for cordis_plugin_sdk::Context {
 }
 
 mod env_access;
+pub mod session_recovery;

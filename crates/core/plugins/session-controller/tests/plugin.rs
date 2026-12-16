@@ -16,13 +16,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
 };
 use axum::{Router, body::Body, extract::Request, http::StatusCode, response::Response};
 use context_management_contracts::CancellationToken;
-use context_management_contracts::QuerySource;
-use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
-use context_management_contracts::context::service::ContextService;
-use context_management_contracts::context::{
-    ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData, RequestContext,
-    RequestContextOption, ViewError,
-};
+use context_management_contracts::context::system_prompt_request::SYSTEM_PROMPT_REQUEST_KEY;
 use context_management_contracts::session::service::{
     SessionArchiveService, SessionMetaCwdService, SessionMetaService, SessionMetaTagService,
     SessionMetaTitleService, SessionService,
@@ -79,6 +73,7 @@ const CD_PATH: &str = "/api/v2/session/session-1/cd";
 
 /// 记录收到的请求并返回固定结果的 Runtime 替身；克隆之间共享同一份记录。
 struct FakeRuntime {
+    steering: Arc<std::sync::Mutex<Vec<Option<bool>>>>,
     runs: Arc<std::sync::Mutex<Vec<(String, Prompt, AgentOptions)>>>,
     aborts: Arc<std::sync::Mutex<Vec<String>>>,
     snapshots: Arc<std::sync::Mutex<Vec<AgentSnapshot>>>,
@@ -91,6 +86,7 @@ impl Clone for FakeRuntime {
     fn clone(&self) -> Self {
         Self {
             runs: Arc::clone(&self.runs),
+            steering: Arc::clone(&self.steering),
             aborts: Arc::clone(&self.aborts),
             snapshots: Arc::clone(&self.snapshots),
             list_error: self.list_error,
@@ -104,6 +100,7 @@ impl FakeRuntime {
     fn new() -> Self {
         Self {
             runs: Arc::new(std::sync::Mutex::new(Vec::new())),
+            steering: Arc::default(),
             aborts: Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshots: Arc::new(std::sync::Mutex::new(Vec::new())),
             list_error: None,
@@ -119,6 +116,7 @@ impl AgentRuntimeApi for FakeRuntime {
         request: agent_runtime_contracts::execution_and_scheduling::RunAgentRequest,
     ) -> BoxFuture<'a, Result<RunAgentReceipt, AgentError>> {
         Box::pin(async move {
+            self.steering.lock().unwrap().push(request.steer);
             self.runs.lock().expect("runs lock").push((
                 request.session_id.to_string(),
                 request.prompt,
@@ -557,9 +555,12 @@ fn known_session(session_id: &SessionId) -> SessionResponse {
     }
 }
 
+/// 标签服务替身记录的调用：会话与目标标签。
+type TagCalls = Vec<(String, Option<String>)>;
+
 /// 标签服务替身：记录收到的 `(会话, 标签)`，并按脚本决定是否失败。
 struct FakeTags {
-    calls: Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>,
+    calls: Arc<std::sync::Mutex<TagCalls>>,
     failure: Option<MetaError>,
 }
 
@@ -1188,6 +1189,27 @@ fn snapshot(session: &str, status: VisibilityStatus) -> AgentSnapshot {
 }
 
 #[tokio::test]
+async fn queue_and_steer_reach_the_session_owner_with_legacy_default_preserved() {
+    let host = start().await;
+    host.mount().await;
+    for mode in [Some(true), Some(false), None] {
+        let mut input: serde_json::Value =
+            serde_json::from_str(&prompt_body("same content")).unwrap();
+        if let Some(queued) = mode {
+            input["queued"] = serde_json::json!(queued);
+        }
+        let reply = host
+            .send(axum::http::Method::POST, PROMPT_PATH, &input.to_string())
+            .await;
+        assert_eq!(reply.status(), StatusCode::ACCEPTED);
+    }
+    assert_eq!(
+        *host.runtime.steering.lock().unwrap(),
+        [Some(false), Some(true), None]
+    );
+}
+
+#[tokio::test]
 async fn prompt_async_accepts_input() {
     let host = start().await;
     host.mount().await;
@@ -1219,9 +1241,9 @@ async fn prompt_async_accepts_input() {
     );
     assert_eq!(options.agent_name, "main");
     assert!(options.agent_type.is_empty());
-    assert!(options.tool_policy.is_none());
+    assert!(options.presenter.tool_policy.is_none());
     assert!(
-        options.model.is_none(),
+        options.presenter.model.is_none(),
         "a request without a model must leave it unset"
     );
 }
@@ -1242,7 +1264,7 @@ async fn prompt_async_forwards_the_requested_model_to_the_runtime() {
     let runs = host.runtime.runs.lock().expect("runs lock");
     let (_, _, options) = &runs[0];
     assert_eq!(
-        options.model,
+        options.presenter.model,
         Some(ModelRef::new("provider", "model")),
         "the requested model must reach the runtime unchanged"
     );
@@ -1270,7 +1292,7 @@ async fn prompt_async_accepts_a_second_model_for_the_same_session() {
     let runs = host.runtime.runs.lock().expect("runs lock");
     assert_eq!(runs.len(), 2);
     assert_eq!(
-        runs[1].2.model,
+        runs[1].2.presenter.model,
         Some(ModelRef::new("provider", "model-b")),
         "the runtime is the only place that decides how a changed model is applied"
     );
@@ -1399,6 +1421,63 @@ async fn session_update_is_served_on_both_versions() {
         body_json(response).await["error"]["error_code"],
         "session.invalid_request"
     );
+}
+
+#[tokio::test]
+async fn model_update_restricts_access_before_resolving_the_selector() {
+    use axum::http::Method;
+    use core_runtime_services::http_server::NativeResidentClient;
+
+    let host = start().await;
+    host.mount().await;
+    let path = format!("/api/v2/session/{TITLE_SESSION}");
+    let restore = r#"{"model":null}"#;
+    let device = || RequestPrincipal::Device {
+        owner_id: "owner".into(),
+    };
+    // 测试宿主不提供选择服务。只有通过身份校验才应到达服务查询并返回 503。
+    for (principal, native, status) in [
+        (None, false, StatusCode::UNAUTHORIZED),
+        (Some(device()), false, StatusCode::NOT_FOUND),
+        (Some(device()), true, StatusCode::SERVICE_UNAVAILABLE),
+        (
+            Some(RequestPrincipal::Launcher),
+            false,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        let mut req = Request::builder()
+            .method(Method::PATCH)
+            .uri(&path)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(restore))
+            .unwrap();
+        if let Some(principal) = principal {
+            req.extensions_mut().insert(principal);
+        }
+        if native {
+            req.extensions_mut().insert(NativeResidentClient);
+        }
+        let response = host.router.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), status);
+    }
+    let v1 = format!("/api/v1/session/{TITLE_SESSION}");
+    assert_eq!(
+        host.send(Method::PATCH, &v1, restore).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    for body in [
+        r#"{"model":null,"tag":"mixed"}"#,
+        r#"{"model":{"providerID":"provider"}}"#,
+        r#"{"model":{"id":"model"}}"#,
+        r#"{"unknown":true}"#,
+    ] {
+        assert_eq!(
+            host.send(Method::PATCH, &path, body).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{body}"
+        );
+    }
 }
 
 /// 改名走 `PATCH /session/{sessionID}` 的 `title` 字段（core-wire 的 `SessionUpdateRequest`），
@@ -1693,7 +1772,7 @@ async fn tool_switches_are_mapped_into_the_tool_policy() {
     let (_, _, options) = &runs[0];
     // 只给开关表时，显式启用的工具构成白名单，未提及的工具不可用。
     assert_eq!(
-        options.tool_policy,
+        options.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(vec!["edit".to_owned()]),
             deny: vec!["bash".to_owned()],
@@ -1719,7 +1798,7 @@ async fn allowlist_is_authoritative_and_deny_overrides_it() {
     let runs = host.runtime.runs.lock().expect("runs lock");
     let (_, _, options) = &runs[0];
     assert_eq!(
-        options.tool_policy,
+        options.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(vec!["bash".to_owned(), "read".to_owned()]),
             deny: vec!["bash".to_owned()],
@@ -1744,7 +1823,7 @@ async fn empty_allowlist_disables_every_tool() {
     let runs = host.runtime.runs.lock().expect("runs lock");
     let (_, _, options) = &runs[0];
     assert_eq!(
-        options.tool_policy,
+        options.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(Vec::new()),
             deny: Vec::new(),
@@ -1779,14 +1858,14 @@ async fn agent_selects_the_definition() {
     assert_eq!(options.agent_name, "main");
     assert_eq!(options.system_prompt, "You are the reviewer agent.");
     assert_eq!(
-        options.tool_policy,
+        options.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(vec!["Grep".to_owned(), "Read".to_owned()]),
             deny: vec!["Bash".to_owned()],
             ..ToolPolicy::default()
         })
     );
-    assert_eq!(options.model, Some(ModelRef::new("acme", "opus")));
+    assert_eq!(options.presenter.model, Some(ModelRef::new("acme", "opus")));
 }
 
 /// 请求的白名单与定义的白名单取交集，黑名单取并集。
@@ -1814,7 +1893,7 @@ async fn request_tools_are_intersected_with_the_definition() {
     let runs = host.runtime.runs.lock().expect("runs lock");
     let (_, _, options) = &runs[0];
     assert_eq!(
-        options.tool_policy,
+        options.presenter.tool_policy,
         Some(ToolPolicy {
             allow: Some(vec!["Read".to_owned()]),
             deny: vec!["Bash".to_owned(), "Grep".to_owned()],
@@ -1885,8 +1964,8 @@ async fn blank_agent_leaves_the_instance_type_empty() {
     let (_, _, options) = &runs[0];
     assert!(options.agent_type.is_empty());
     assert!(options.system_prompt.is_empty());
-    assert_eq!(options.tool_policy, None);
-    assert_eq!(options.model, None);
+    assert_eq!(options.presenter.tool_policy, None);
+    assert_eq!(options.presenter.model, None);
 }
 
 /// 状态接口直接读 `snapshot.agent_state.status`，本层不做任何判定。
@@ -2399,187 +2478,6 @@ async fn children_resolves_a_metadata_service_mounted_after_the_controller() {
     assert_eq!(body_json(response).await, serde_json::json!([]));
 }
 
-/// 会话上下文替身收到的系统提示词写入：用于断言 `prompt_async` 把参数落到了上下文上。
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ContextWrite {
-    Set {
-        session: String,
-        text: Option<String>,
-    },
-    Append {
-        session: String,
-        text: Option<String>,
-    },
-}
-
-/// 会话上下文替身：记录两次写入，其余查询给出空上下文。
-///
-/// `fail_writes` 为真时两次写入都返回内部错误，用来覆盖「参数无法落到上下文」的分支。
-#[derive(Clone, Default)]
-struct FakeSessionContext {
-    writes: Arc<std::sync::Mutex<Vec<ContextWrite>>>,
-    fail_writes: bool,
-}
-
-impl FakeSessionContext {
-    /// 记录下来的写入，按发生顺序。
-    fn writes(&self) -> Vec<ContextWrite> {
-        self.writes.lock().expect("writes lock").clone()
-    }
-
-    fn record(&self, write: ContextWrite) -> Result<(), ViewError> {
-        if self.fail_writes {
-            return Err(ViewError::Internal(
-                "fake context refused the write".to_owned(),
-            ));
-        }
-        self.writes.lock().expect("writes lock").push(write);
-        Ok(())
-    }
-}
-
-impl ContextApi for FakeSessionContext {
-    fn create_session_context<'a>(
-        &'a self,
-        _: &'a SessionId,
-    ) -> BoxFuture<'a, Result<ContextContext, ViewError>> {
-        Box::pin(async { Ok(Arc::new(self.clone()) as ContextContext) })
-    }
-
-    fn get_session_context<'a>(
-        &'a self,
-        _: &'a SessionId,
-    ) -> BoxFuture<'a, Result<Option<ContextContext>, ViewError>> {
-        Box::pin(async { Ok(Some(Arc::new(self.clone()) as ContextContext)) })
-    }
-
-    fn delete_session_context<'a>(
-        &'a self,
-        _: &'a SessionId,
-    ) -> BoxFuture<'a, Result<(), ViewError>> {
-        Box::pin(async { Ok(()) })
-    }
-}
-
-impl ContextContextApi for FakeSessionContext {
-    fn get_request_context<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        _: Option<MessageRevision>,
-        model: core_contracts::ModelRef,
-        query_source: QuerySource,
-        _: Option<RequestContextOption>,
-    ) -> BoxFuture<'a, Result<RequestContext, ViewError>> {
-        Box::pin(async move {
-            Ok(RequestContext {
-                session_id: session_id.clone(),
-                revision: MessageRevision {
-                    revision_id: "1".to_owned(),
-                },
-                model,
-                query_source,
-                system: Vec::new(),
-                messages: Vec::new(),
-                tools: Vec::new(),
-            })
-        })
-    }
-
-    fn get_usage<'a>(
-        &'a self,
-        _: &'a SessionId,
-        _: Option<MessageRevision>,
-    ) -> BoxFuture<'a, Result<Option<NormalizedTokenUsage>, ViewError>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn analyze_context<'a>(
-        &'a self,
-        _: &'a SessionId,
-        _: Option<MessageRevision>,
-        _: core_contracts::ModelRef,
-    ) -> BoxFuture<'a, Result<ContextData, ViewError>> {
-        Box::pin(async { unimplemented!("prompt_async never analyses the context") })
-    }
-
-    fn run_context_command<'a>(
-        &'a self,
-        _: &'a SessionId,
-        _: ContextCommandArgs,
-        _: core_contracts::ModelRef,
-    ) -> BoxFuture<'a, Result<ContextData, ViewError>> {
-        Box::pin(async { unimplemented!("prompt_async never runs a context command") })
-    }
-
-    fn set_system_prompt<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        system_prompt: Option<String>,
-    ) -> BoxFuture<'a, Result<(), ViewError>> {
-        Box::pin(async move {
-            self.record(ContextWrite::Set {
-                session: session_id.to_string(),
-                text: system_prompt,
-            })
-        })
-    }
-
-    fn append_system_prompt<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        append_system_prompt: Option<String>,
-    ) -> BoxFuture<'a, Result<(), ViewError>> {
-        Box::pin(async move {
-            self.record(ContextWrite::Append {
-                session: session_id.to_string(),
-                text: append_system_prompt,
-            })
-        })
-    }
-}
-
-/// 把会话上下文替身发布为当前代次的 `ContextService`。
-struct ContextServicePlugin;
-
-impl Plugin for ContextServicePlugin {
-    type Config = Arc<FakeSessionContext>;
-    type Input = Self::Config;
-    type PrepareError = Infallible;
-    type ApplyError = io::Error;
-
-    fn name(&self) -> &str {
-        "test.session_controller.context"
-    }
-
-    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Infallible> {
-        Ok(config)
-    }
-
-    fn inject(&self, _: &Self::Input) -> InjectSpec {
-        InjectSpec::none()
-    }
-
-    async fn apply(&self, ctx: PluginRunContext, context: &Self::Input) -> io::Result<()> {
-        ctx.provide(Arc::new(ContextService {
-            api: Box::new((**context).clone()),
-        }))
-        .map_err(io::Error::other)?;
-        Ok(())
-    }
-}
-
-/// 在挂载会话路由之前发布上下文替身：`prompt_async` 只在收到参数时按名称解析它。
-async fn mount_fake_context(host: &Host, context: Arc<FakeSessionContext>) {
-    host.host
-        .context()
-        .plugin(ContextServicePlugin, context)
-        .await
-        .expect("context service plugin")
-        .ready()
-        .await
-        .expect("context service ready");
-}
-
 /// 带系统提示词参数的请求体：两项都可省略。
 ///
 /// 字段名取自 `core-wire` 的 `PromptAsyncRequest`：`append_system_prompt` 没有 `rename`，
@@ -2595,11 +2493,16 @@ fn prompt_body_with_system(text: &str, system: Option<&str>, append: Option<&str
     body.to_string()
 }
 
+/// Runtime 替身收到的最后一条输入里，实例配置扩展字段中约定键下的系统提示词请求。
+fn system_prompt_request_of(host: &Host) -> Option<serde_json::Value> {
+    let runs = host.runtime.runs.lock().expect("runs lock");
+    let (_, _, options) = runs.last().expect("the runtime received one input");
+    options.extras.get(SYSTEM_PROMPT_REQUEST_KEY).cloned()
+}
+
 #[tokio::test]
-async fn prompt_async_writes_both_system_prompt_parameters_into_the_session_context() {
+async fn prompt_async_carries_both_system_prompt_parameters_to_the_runtime() {
     let host = start().await;
-    let context = Arc::new(FakeSessionContext::default());
-    mount_fake_context(&host, Arc::clone(&context)).await;
     host.mount().await;
 
     let response = host
@@ -2610,30 +2513,18 @@ async fn prompt_async_writes_both_system_prompt_parameters_into_the_session_cont
         )
         .await;
 
+    // 参数不再由本插件写进会话上下文，而是随实例配置交给 Runtime，
+    // 由 context 插件在该 Run 的 `agent.loop_start` 上落地。
     assert_eq!(response.status(), StatusCode::ACCEPTED);
-    // 两项各自一次写入，替换先于追加；两者都落在请求里的会话上。
     assert_eq!(
-        context.writes(),
-        vec![
-            ContextWrite::Set {
-                session: SESSION.to_owned(),
-                text: Some("CUSTOM".to_owned()),
-            },
-            ContextWrite::Append {
-                session: SESSION.to_owned(),
-                text: Some("APPEND".to_owned()),
-            },
-        ]
+        system_prompt_request_of(&host),
+        Some(serde_json::json!({ "system": "CUSTOM", "append": "APPEND" }))
     );
-    // 参数不进实例配置：仍然只有一条输入被受理。
-    assert_eq!(host.runtime.runs.lock().expect("runs lock").len(), 1);
 }
 
 #[tokio::test]
-async fn prompt_async_writes_only_the_system_prompt_parameter_that_was_given() {
+async fn prompt_async_carries_only_the_system_prompt_parameter_that_was_given() {
     let host = start().await;
-    let context = Arc::new(FakeSessionContext::default());
-    mount_fake_context(&host, Arc::clone(&context)).await;
     host.mount().await;
 
     let response = host
@@ -2644,23 +2535,19 @@ async fn prompt_async_writes_only_the_system_prompt_parameter_that_was_given() {
         )
         .await;
 
+    // 只传追加时请求里只有追加项：context 插件据此不触碰替换项。
     assert_eq!(response.status(), StatusCode::ACCEPTED);
-    // 没传的那一项必须保持原值：不能因为只传了追加就清掉替换。
     assert_eq!(
-        context.writes(),
-        vec![ContextWrite::Append {
-            session: SESSION.to_owned(),
-            text: Some("APPEND".to_owned()),
-        }]
+        system_prompt_request_of(&host),
+        Some(serde_json::json!({ "append": "APPEND" }))
     );
 }
 
 #[tokio::test]
-async fn prompt_async_without_system_prompt_parameters_does_not_need_a_context_service() {
+async fn prompt_async_without_system_prompt_parameters_carries_no_request() {
     let host = start().await;
     host.mount().await;
 
-    // 一个上下文服务都没挂：不带这两个参数的输入照常受理。
     let response = host
         .send(
             axum::http::Method::POST,
@@ -2669,11 +2556,229 @@ async fn prompt_async_without_system_prompt_parameters_does_not_need_a_context_s
         )
         .await;
 
+    // 两项都没传时不写约定键：context 插件在 `agent.loop_start` 上什么都不做。
     assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(system_prompt_request_of(&host), None);
+}
+
+/// 权限切换替身收到的请求：会话与目标模式。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ModeSwitch {
+    session: String,
+    mode: String,
+}
+
+/// 权限插件的切换服务替身：记录收到的切换；`reject` 为真时拒绝目标模式。
+#[derive(Clone, Default)]
+struct FakePermissionSwitch {
+    switches: Arc<std::sync::Mutex<Vec<ModeSwitch>>>,
+    reject: bool,
+}
+
+impl FakePermissionSwitch {
+    /// 记录下来的切换，按发生顺序。
+    fn switches(&self) -> Vec<ModeSwitch> {
+        self.switches.lock().expect("switches lock").clone()
+    }
+}
+
+impl permission_contracts::SwitchSessionPermissionMode for FakePermissionSwitch {
+    fn switch_session_permission_mode<'a>(
+        &'a self,
+        switch: permission_contracts::SessionModeSwitch,
+    ) -> BoxFuture<'a, Result<String, permission_contracts::SessionModeSwitchError>> {
+        Box::pin(async move {
+            self.switches
+                .lock()
+                .expect("switches lock")
+                .push(ModeSwitch {
+                    session: switch.session,
+                    mode: switch.mode,
+                });
+            if self.reject {
+                return Err(permission_contracts::SessionModeSwitchError::Rejected(
+                    "fake plugin refused the mode".to_owned(),
+                ));
+            }
+            Ok("default".to_owned())
+        })
+    }
+}
+
+/// 把权限切换替身发布为当前代次的 `SessionPermissionModeSwitchService`。
+struct PermissionSwitchPlugin;
+
+impl Plugin for PermissionSwitchPlugin {
+    type Config = Arc<FakePermissionSwitch>;
+    type Input = Self::Config;
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        "test.session_controller.permission_switch"
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Infallible> {
+        Ok(config)
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(&self, ctx: PluginRunContext, service: &Self::Input) -> io::Result<()> {
+        ctx.provide(Arc::new(
+            permission_contracts::SessionPermissionModeSwitchService::new(Arc::new(
+                (**service).clone(),
+            )),
+        ))
+        .map_err(io::Error::other)?;
+        Ok(())
+    }
+}
+
+/// 在挂载会话路由之前发布权限切换替身。
+async fn mount_fake_permission_switch(host: &Host, service: Arc<FakePermissionSwitch>) {
+    host.host
+        .context()
+        .plugin(PermissionSwitchPlugin, service)
+        .await
+        .expect("permission switch plugin")
+        .ready()
+        .await
+        .expect("permission switch ready");
+}
+
+/// 带 `permission_mode` 的请求体；字段名取自 `core-wire` 的 `PromptAsyncRequest`。
+fn prompt_body_with_permission_mode(text: &str, mode: &str) -> String {
+    let mut body = serde_json::json!({ "parts": [{ "type": "text", "text": text }] });
+    body["permission_mode"] = serde_json::Value::from(mode);
+    body.to_string()
 }
 
 #[tokio::test]
-async fn prompt_async_reports_unavailable_when_the_context_service_is_missing() {
+async fn blocked_session_ready_leaves_shared_settings_and_runtime_untouched() {
+    use cordis_plugin_sdk::{Listener, ResourceError, sdk::FunctionPlugin};
+    use session_controller_contracts::{SessionReadyDecision, SessionReadyWaterfall};
+
+    let host = start().await;
+    let permissions = Arc::new(FakePermissionSwitch::default());
+    mount_fake_permission_switch(&host, permissions.clone()).await;
+    let gate = FunctionPlugin::new(
+        "test.session_controller.ready",
+        |ctx: PluginRunContext, _: Arc<()>| async move {
+            ctx.on(Listener::<SessionReadyWaterfall>::around(
+                |_, input, next| {
+                    Box::pin(async move {
+                        if input.model.as_deref() == Some("provider/blocked") {
+                            return Ok(SessionReadyDecision::Block {
+                                reason: "model blocked".into(),
+                            });
+                        }
+                        next.run(input).await
+                    })
+                },
+            ))?;
+            Ok::<_, ResourceError>(())
+        },
+    );
+    host.host
+        .context()
+        .plugin(gate, ())
+        .await
+        .unwrap()
+        .ready()
+        .await
+        .unwrap();
+    host.mount().await;
+    let mut body: serde_json::Value =
+        serde_json::from_str(&prompt_body_with_model("hello", "provider", "blocked")).unwrap();
+    body["system"] = "should not persist".into();
+    body["permission_mode"] = "plan".into();
+    body["queued"] = true.into();
+    let response = host
+        .send(axum::http::Method::POST, PROMPT_PATH, &body.to_string())
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(permissions.switches().is_empty());
+    assert!(host.runtime.runs.lock().unwrap().is_empty());
+
+    body["model"]["modelID"] = "allowed".into();
+    let response = host
+        .send(axum::http::Method::POST, PROMPT_PATH, &body.to_string())
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(permissions.switches().len(), 1);
+    assert_eq!(*host.runtime.steering.lock().unwrap(), [Some(false)]);
+}
+
+/// 输入里的 `permission_mode` 经共享契约交给权限插件，目标会话就是路径里的会话；
+/// 切换完成后输入才被 Runtime 受理。
+#[tokio::test]
+async fn prompt_async_switches_the_session_permission_mode_before_the_runtime_accepts() {
+    let host = start().await;
+    let service = Arc::new(FakePermissionSwitch::default());
+    mount_fake_permission_switch(&host, Arc::clone(&service)).await;
+    host.mount().await;
+
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            PROMPT_PATH,
+            &prompt_body_with_permission_mode("hello", "plan"),
+        )
+        .await;
+
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        service.switches(),
+        vec![ModeSwitch {
+            session: SESSION.to_owned(),
+            mode: "plan".to_owned(),
+        }]
+    );
+    assert_eq!(host.runtime.runs.lock().expect("runs lock").len(), 1);
+}
+
+/// 契约里的模式取值原样成为权限插件记录的模式 ID，不做别名映射。
+#[tokio::test]
+async fn prompt_async_forwards_the_contract_permission_mode_text() {
+    let host = start().await;
+    let service = Arc::new(FakePermissionSwitch::default());
+    mount_fake_permission_switch(&host, Arc::clone(&service)).await;
+    host.mount().await;
+
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            PROMPT_PATH,
+            &prompt_body_with_permission_mode("hello", "acceptEdits"),
+        )
+        .await;
+
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(service.switches()[0].mode, "acceptEdits");
+}
+
+/// 不带 `permission_mode` 的输入完全不触碰权限服务：没有挂载时也照常受理。
+#[tokio::test]
+async fn prompt_async_without_a_permission_mode_does_not_need_the_permission_service() {
+    let host = start().await;
+    let service = Arc::new(FakePermissionSwitch::default());
+    mount_fake_permission_switch(&host, Arc::clone(&service)).await;
+    host.mount().await;
+
+    let response = host
+        .send(axum::http::Method::POST, PROMPT_PATH, &prompt_body("hello"))
+        .await;
+
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert!(service.switches().is_empty());
+}
+
+/// 带 `permission_mode` 但宿主没有挂载权限插件：按能力缺席拒绝，输入不交给 Runtime。
+#[tokio::test]
+async fn prompt_async_reports_unavailable_when_the_permission_service_is_missing() {
     let host = start().await;
     host.mount().await;
 
@@ -2681,35 +2786,35 @@ async fn prompt_async_reports_unavailable_when_the_context_service_is_missing() 
         .send(
             axum::http::Method::POST,
             PROMPT_PATH,
-            &prompt_body_with_system("hello", Some("CUSTOM"), None),
+            &prompt_body_with_permission_mode("hello", "plan"),
         )
         .await;
 
-    // 参数无法落到上下文时不能静默丢弃：按能力缺席拒绝，且不把输入交给 Runtime。
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body_json(response).await["code"], "unavailable");
     assert!(host.runtime.runs.lock().expect("runs lock").is_empty());
 }
 
+/// 权限插件拒绝目标模式：按无效请求拒绝，输入不交给 Runtime。
 #[tokio::test]
-async fn prompt_async_reports_unavailable_when_the_context_write_fails() {
+async fn prompt_async_reports_validation_when_the_permission_plugin_rejects_the_mode() {
     let host = start().await;
-    let context = Arc::new(FakeSessionContext {
-        fail_writes: true,
-        ..FakeSessionContext::default()
+    let service = Arc::new(FakePermissionSwitch {
+        reject: true,
+        ..FakePermissionSwitch::default()
     });
-    mount_fake_context(&host, Arc::clone(&context)).await;
+    mount_fake_permission_switch(&host, Arc::clone(&service)).await;
     host.mount().await;
 
     let response = host
         .send(
             axum::http::Method::POST,
             PROMPT_PATH,
-            &prompt_body_with_system("hello", Some("CUSTOM"), None),
+            &prompt_body_with_permission_mode("hello", "plan"),
         )
         .await;
 
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body_json(response).await["code"], "unavailable");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(response).await["code"], "validation");
     assert!(host.runtime.runs.lock().expect("runs lock").is_empty());
 }

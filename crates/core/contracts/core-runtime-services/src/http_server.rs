@@ -2,6 +2,18 @@ use axum::Router;
 use futures_util::future::BoxFuture;
 use std::{io, sync::Arc};
 
+/// Host shutdown notification for in-flight HTTP handlers and plugin routes.
+#[derive(Clone)]
+pub struct ShutdownSignal(pub tokio::sync::watch::Receiver<bool>);
+
+impl ShutdownSignal {
+    /// Completes when the host stops, including when its sender is dropped.
+    pub async fn cancelled(&self) {
+        let mut receiver = self.0.clone();
+        let _ = receiver.wait_for(|stopped| *stopped).await;
+    }
+}
+
 /// 已由宿主访问中间件鉴别的请求调用者，随请求传给插件路由的处理函数。
 ///
 /// 令牌校验和浏览器 CSRF 检查都由宿主在中间件内完成；插件只读取鉴别结果，
@@ -31,6 +43,16 @@ pub struct DeviceIdentity {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NativeResidentClient;
 
+/// Active plugin registration observed in one HTTP server generation.
+#[derive(Clone, Debug)]
+pub struct RegisteredRoute {
+    pub method: axum::http::Method,
+    pub path: Arc<str>,
+    pub plugin_name: Arc<str>,
+    pub operation_id: Option<&'static str>,
+    pub auth: Option<agent_plugin_http::Auth>,
+}
+
 /// HTTP endpoint published by the built-in plugin for its active generation.
 pub struct HttpServerService(pub Arc<dyn HttpServer>);
 
@@ -39,6 +61,12 @@ impl cordis_rs::Service for HttpServerService {
 }
 
 impl HttpServerService {
+    /// Active plugin routes, sorted by method and template. Host routes and 503
+    /// declarations are outside this inventory.
+    pub fn route_inventory(&self) -> io::Result<Vec<RegisteredRoute>> {
+        self.0.route_inventory()
+    }
+
     /// Declares routes that answer 503 while their plugin has no active
     /// registration. The host calls this before assembling its router.
     pub fn declare_routes(
@@ -71,6 +99,13 @@ impl HttpServerService {
 }
 
 pub trait HttpServer: Send + Sync + 'static {
+    fn route_inventory(&self) -> io::Result<Vec<RegisteredRoute>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "HTTP route inventory unavailable",
+        ))
+    }
+
     fn local_addr(&self) -> io::Result<std::net::SocketAddr>;
     /// Pins the listening address while an outstanding credential publication finishes.
     fn listener_lease(&self) -> io::Result<Arc<std::net::TcpListener>>;

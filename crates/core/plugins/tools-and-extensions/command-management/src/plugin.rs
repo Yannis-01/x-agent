@@ -79,7 +79,11 @@ impl Plugin for CommandPlugin {
             context.service_snapshot::<skill_command_contracts::SlashCommandRegistryService>()
         {
             let sync = Arc::new(
-                crate::slash::CommandSlashSync::new().with_inline(Arc::new(inline_shell(&context))),
+                crate::slash::CommandSlashSync::new()
+                    .with_inline(Arc::new(inline_shell(&context)))
+                    .with_subtasks(Arc::new(skill_command_contracts::BackgroundSubtasks::new(
+                        context.context().clone(),
+                    ))),
             );
             // 目录扫描在阻塞线程池上完成，不占 Tokio 的执行线程。
             if let Some(commands) = crate::slash::CommandSlashSync::snapshot(catalog.clone()).await

@@ -87,7 +87,6 @@ fn out_of_range_result_writes_are_ignored() {
     assert_eq!(batch.results(), None);
 }
 
-
 #[test]
 fn duplicate_call_ids_with_conflicting_arguments_are_rejected() {
     let first = ContentBlock::ToolUse {

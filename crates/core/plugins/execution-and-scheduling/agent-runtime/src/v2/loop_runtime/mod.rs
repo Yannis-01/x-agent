@@ -1,5 +1,6 @@
 //! 为每次 Run 创建单独句柄，处理业务执行、取消受理和报告结算。
 
+mod approval;
 mod context;
 mod context_assembly_invoke;
 mod continuation_input;
@@ -12,14 +13,13 @@ mod llm_request_invoke;
 pub(crate) mod log;
 mod phases;
 mod prompt_waterfall;
-mod public_events;
 mod reply_events_invoke;
 mod session_append_invoke;
 mod stop_state;
 mod tool_batch;
-mod turn;
 mod tool_execution_invoke;
 mod tool_runtime;
+mod turn;
 
 use agent_runtime_contracts::execution_and_scheduling::LoopInput;
 pub use agent_runtime_contracts::execution_and_scheduling::{
@@ -53,6 +53,7 @@ pub type DefaultLoopFactory = LoopEngine;
 fn allow_background(input: &LoopInput) -> bool {
     input
         .agent_context
+        .presenter
         .tool_policy
         .as_ref()
         .and_then(|policy| policy.allow_background)

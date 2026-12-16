@@ -32,6 +32,16 @@ use fs_contracts::{FsError, FsErrorCode};
 const MANIFEST_FILE: &str = "team.json";
 /// 邮箱目录名；收件人目录与发送者分片都在它下面。
 const MAILBOX_DIR: &str = "mailbox";
+/// 成员运行目录名：每个分屏成员的启动规格、控制期刊、租约与轮次结果都在它下面。
+const MEMBERS_DIR: &str = "members";
+/// 分屏成员的启动规格文件名。
+const SPEC_FILE: &str = "spec.json";
+/// 分屏成员的控制期刊文件名：leader 追加命令、成员宿主按游标消费。
+const CONTROL_FILE: &str = "control.jsonl";
+/// 分屏成员的租约文件名：成员宿主单写者、leader 只读。
+const LEASE_FILE: &str = "lease.json";
+/// 分屏成员的轮次结果目录名：成员宿主每轮写一份 `<round>.json`。
+const OUTBOX_DIR: &str = "outbox";
 /// 邮箱分片的扩展名；`<sender>.jsonl`。
 pub(crate) const SHARD_EXTENSION: &str = "jsonl";
 
@@ -95,6 +105,47 @@ impl TeamPaths {
         );
         self.mailbox_dir(team_name, recipient)
             .join(format!("{sender}.{SHARD_EXTENSION}"))
+    }
+
+    /// 返回一个成员的运行目录：`{root}/<team>/members/<member_id>`。
+    ///
+    /// 分屏成员的启动规格、控制期刊、租约与轮次结果都落在这里。它与邮箱一样是**单段名字**：
+    /// `member_id` 由协调器生成（UUID），不接受外部输入；这里仍过同一道 `debug_assert`，因为
+    /// 该目录是跨进程写入的边界，路径错误会让成员宿主写到别人的目录里。
+    pub fn member_dir(&self, team_name: &str, member_id: &str) -> PathBuf {
+        debug_assert!(
+            is_single_segment(member_id),
+            "a member id must be one nonempty path segment without separators or `..`"
+        );
+        self.team_dir(team_name).join(MEMBERS_DIR).join(member_id)
+    }
+
+    /// 返回启动规格路径：`{root}/<team>/members/<member_id>/spec.json`。
+    pub fn spec_path(&self, team_name: &str, member_id: &str) -> PathBuf {
+        self.member_dir(team_name, member_id).join(SPEC_FILE)
+    }
+
+    /// 返回控制期刊路径：`{root}/<team>/members/<member_id>/control.jsonl`。
+    ///
+    /// 期刊由 leader 单写者追加、成员宿主只读消费；写成 `.jsonl` 是为了与邮箱分片共用同一种
+    /// "每行一个 JSON" 的读写约定。
+    pub fn control_path(&self, team_name: &str, member_id: &str) -> PathBuf {
+        self.member_dir(team_name, member_id).join(CONTROL_FILE)
+    }
+
+    /// 返回租约路径：`{root}/<team>/members/<member_id>/lease.json`。
+    ///
+    /// 单写者是成员宿主的心跳任务，leader 只读。读方永远看到整份 JSON（临时文件 + rename
+    /// 原子替换由写方负责）。
+    pub fn lease_path(&self, team_name: &str, member_id: &str) -> PathBuf {
+        self.member_dir(team_name, member_id).join(LEASE_FILE)
+    }
+
+    /// 返回轮次结果目录：`{root}/<team>/members/<member_id>/outbox`。
+    ///
+    /// 成员宿主每轮写一份 `<round>.json`，leader 读后结算并从名册外的这份事实里取摘要。
+    pub fn outbox_dir(&self, team_name: &str, member_id: &str) -> PathBuf {
+        self.member_dir(team_name, member_id).join(OUTBOX_DIR)
     }
 
     /// 建团队根目录；`std::fs` 的第一个允许点（见模块文档）。
@@ -196,7 +247,7 @@ pub(crate) fn directory_missing(error: &FsError) -> bool {
 ///
 /// 本批只定义形状：由装配（`apply`）为每个 leader 会话持有一份，运行位置层与会话层分别读写
 /// 两个字段。它是进程内状态，进程重启后由档案重新推导，因此不落盘、不序列化。
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TeamSessionState {
     /// 运行位置是否已降级：显式请求分屏但宿主不支持时置位，同一会话后续请求不再重复尝试，
     /// 而是直接按进程内后端执行并给出一次说明。

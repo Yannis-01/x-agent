@@ -26,11 +26,16 @@ use std::{
 mod factory;
 pub use factory::Factory;
 
+type ProjectSettingsLoader =
+    dyn Fn(&CustomModels, &ModelRouteScope, &str) -> io::Result<()> + Send + Sync;
+
 pub struct CustomModels {
     published: Mutex<PublishedModels>,
     probe: tokio::sync::Mutex<()>,
     catalog_database: Option<Arc<CatalogDatabase>>,
+    provider_settings: Option<Arc<ProviderManagement>>,
     project_snapshots: OnceLock<Arc<crate::ProjectModelSnapshots>>,
+    project_settings_loader: OnceLock<Box<ProjectSettingsLoader>>,
 }
 
 struct PublishedModels {
@@ -41,6 +46,11 @@ struct PublishedModels {
 }
 
 impl CustomModels {
+    /// Settings publication shared by management, admission and catalog readers.
+    pub fn provider_settings(&self) -> Option<Arc<ProviderManagement>> {
+        self.provider_settings.clone()
+    }
+
     pub fn try_probe(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
         self.probe.try_lock().ok()
     }
@@ -54,15 +64,48 @@ impl CustomModels {
         let _ = self.project_snapshots.set(snapshots);
     }
 
+    pub fn bind_project_settings_loader(
+        &self,
+        load: impl Fn(&Self, &ModelRouteScope, &str) -> io::Result<()> + Send + Sync + 'static,
+    ) -> io::Result<()> {
+        self.project_settings_loader
+            .set(Box::new(load))
+            .map_err(|_| io::Error::other("project Settings loader already configured"))
+    }
+
+    pub fn has_project_settings_loader(&self) -> bool {
+        self.project_settings_loader.get().is_some()
+    }
+
+    pub fn ensure_project_settings(&self, scope: &ModelRouteScope, root: &str) -> io::Result<()> {
+        match self.project_settings_loader.get() {
+            Some(load) => load(self, scope, root),
+            None => Ok(()),
+        }
+    }
+
     /// Explicit default from the same published snapshot as the workspace routes.
     pub fn project_default(
         &self,
         scope: &ModelRouteScope,
     ) -> Result<Option<ModelRef>, ErrorCategory> {
         match self.project_snapshots.get() {
-            Some(projects) => projects.selected_model(scope),
+            Some(projects) => Ok(projects.selected_model(scope)?.map(|(model, _)| model)),
             None => Ok(None),
         }
+    }
+
+    pub fn resolved_project_default(
+        &self,
+        catalog: &LlmRuntime,
+        scope: &ModelRouteScope,
+    ) -> Result<Option<ModelRef>, ErrorCategory> {
+        let Some(projects) = self.project_snapshots.get() else {
+            return Ok(None);
+        };
+        Ok(projects.selected_model(scope)?.and_then(|(model, hint)| {
+            crate::settings::resolve_published_choice(catalog, Some(scope), model, hint.as_deref())
+        }))
     }
 
     fn output_provider<'a>(
@@ -529,7 +572,9 @@ impl Plugin for CustomModelPlugin {
             }),
             probe: tokio::sync::Mutex::new(()),
             catalog_database,
+            provider_settings: input.http.as_ref().and_then(|http| http.management.clone()),
             project_snapshots: OnceLock::new(),
+            project_settings_loader: OnceLock::new(),
         });
         let retired = service.clone();
         context

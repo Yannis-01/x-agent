@@ -89,7 +89,45 @@ pub fn strip_in_progress_assistant(messages: &[AdapterMessage]) -> Vec<AdapterMe
     {
         messages.pop();
     }
+    // 末尾仍有未配对的工具调用：它要么正在执行（上下文已按阶段剔除，这里兜底），要么是
+    // 结果丢失但未回填的调用。旁路提问不需要它，截断到该调用之前。
+    strip_unpaired_tool_exchange(&mut messages);
     messages
+}
+
+/// 从最后一条 assistant 消息起，若其中的工具调用没有后续结果，截断这条消息及其后的内容。
+fn strip_unpaired_tool_exchange(messages: &mut Vec<AdapterMessage>) {
+    let Some(index) = messages
+        .iter()
+        .rposition(|message| message.role == Role::Assistant)
+    else {
+        return;
+    };
+    let MessageContent::Blocks(blocks) = &messages[index].content else {
+        return;
+    };
+    let unpaired = blocks.iter().any(|block| match block {
+        ContentBlock::ToolUse { id, .. } => !has_tool_result_after(messages, index, id),
+        _ => false,
+    });
+    if unpaired {
+        messages.truncate(index);
+    }
+}
+
+/// 指定消息之后是否有该调用的结果。
+fn has_tool_result_after(messages: &[AdapterMessage], index: usize, id: &str) -> bool {
+    messages[index + 1..]
+        .iter()
+        .any(|message| match &message.content {
+            MessageContent::Blocks(blocks) => blocks.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id
+                )
+            }),
+            MessageContent::Text(_) => false,
+        })
 }
 
 /// 一条消息是否是「进行中」的 assistant 消息：没有正文、也没有工具调用。

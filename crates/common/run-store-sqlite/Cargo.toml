@@ -1,0 +1,15 @@
+[package]
+name = "run-store-sqlite"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Transactional execution ledger adapter independent of product hosts"
+
+[dependencies]
+agent-core-spec.workspace = true
+agent-core-kernel = { path = "../agent-core-kernel" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+futures-util = "0.3"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = "1"
+serde_json = "1"

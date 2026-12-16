@@ -138,6 +138,8 @@ pub enum PermissionDecision {
     Deny {
         /// Business explanations.
         reasons: Vec<String>,
+        /// Stable denial category for downstream consumers; see `permission_contracts`.
+        code: Option<String>,
     },
     /// Caller must obtain a separate approval.
     Ask(AskDetails),

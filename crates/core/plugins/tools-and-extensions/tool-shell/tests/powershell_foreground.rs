@@ -74,6 +74,7 @@ async fn powershell_before_policy_deny_blocks_native_execution() {
         ShellKind::PowerShell,
         |_, _| {},
         Some(PreToolDecision::Deny {
+            code: None,
             reason: "blocked".into(),
         }),
     )

@@ -1,0 +1,527 @@
+{
+  "schema_version": 2,
+  "fixture_id": "agent_kernel.digest_golden_vectors.candidate.v2",
+  "generated_by": "independent Python RFC8785-style canonicalization + SHA-256 (hashlib); envelope {domain,schema_version,payload}",
+  "algorithm": "SHA256( canonical_json({\"domain\":domain,\"schema_version\":schema_version,\"payload\":input})_utf8 ); canonical_json sorts object keys, compact separators, UTF-8; duplicate keys / NaN / Infinity / non-JSON / integer overflow rejected",
+  "envelope_note": "Aligned to the contract_freeze.md 3.3 line 163 CANDIDATE target envelope {domain,schema_version,payload}: compose the envelope object, RFC 8785 canonical JSON, then SHA-256 over the canonical UTF-8 bytes. schema_version source: the DTO's own schema_version when the projection carries one (run_binding, public_event), otherwise the documented candidate default 1 (fact_payload, tool_outcome, grant_mirror, model_request, tool args/binding/catalog/receipt, request/host/control projections). This alignment is candidate_pending_freeze, NOT frozen; freezing requires contract review. Replaces the former domain||0x00||canonical_json(payload) reference algorithm.",
+  "freeze_notice": "All vectors are CANDIDATE pending contract freeze. status: production=used by src, test_facility=used by tests/examples, contract_candidate=named in contract_freeze.md 5.2. Envelope alignment follows the design candidate target; no freeze is claimed.",
+  "vectors": [
+    {
+      "domain": "agent_kernel.run_binding.v1",
+      "schema_version": 1,
+      "status": "production",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "schema_version": 1,
+        "subject": {
+          "subject_kind": "user",
+          "subject_id": "subject-1"
+        },
+        "model": {
+          "logical": {
+            "provider_id": null,
+            "model_id": "model-a"
+          },
+          "resolved": {
+            "provider_id": null,
+            "model_id": "model-a"
+          }
+        },
+        "policy_generation": 1,
+        "limits": {
+          "max_turns": 8,
+          "max_total_tokens": 100000,
+          "total_time_ms": 60000
+        },
+        "tool_catalog_digest": "catalog",
+        "permission_boundary_digest": "boundary",
+        "config_snapshot_digest": "config",
+        "subject_digest": "subject",
+        "policy_digest": "policy"
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.run_binding.v1\",\"payload\":{\"config_snapshot_digest\":\"config\",\"limits\":{\"max_total_tokens\":100000,\"max_turns\":8,\"total_time_ms\":60000},\"model\":{\"logical\":{\"model_id\":\"model-a\",\"provider_id\":null},\"resolved\":{\"model_id\":\"model-a\",\"provider_id\":null}},\"permission_boundary_digest\":\"boundary\",\"policy_digest\":\"policy\",\"policy_generation\":1,\"schema_version\":1,\"subject\":{\"subject_id\":\"subject-1\",\"subject_kind\":\"user\"},\"subject_digest\":\"subject\",\"tool_catalog_digest\":\"catalog\"},\"schema_version\":1}",
+      "expected_digest_hex": "43ac9afa98c95e8da189ac0894bdad6bfdac29408c9afd928169a311beb47d86"
+    },
+    {
+      "domain": "agent_kernel.fact_payload.v1",
+      "schema_version": 1,
+      "status": "production",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "tool_outcome_committed": {
+          "call_id": "call-a",
+          "permit_id": "permit-1",
+          "outcome": {
+            "succeeded": {
+              "content": {
+                "ok": true
+              }
+            }
+          },
+          "result_digest": "result"
+        }
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.fact_payload.v1\",\"payload\":{\"tool_outcome_committed\":{\"call_id\":\"call-a\",\"outcome\":{\"succeeded\":{\"content\":{\"ok\":true}}},\"permit_id\":\"permit-1\",\"result_digest\":\"result\"}},\"schema_version\":1}",
+      "expected_digest_hex": "d8df87224255428e880106f6d0ffd0a0b0e1ca837d677b4fbb4570d90686d5f0"
+    },
+    {
+      "domain": "agent_kernel.tool_outcome.v1",
+      "schema_version": 1,
+      "status": "production",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "succeeded": {
+          "content": {
+            "ok": true,
+            "n": 3
+          }
+        }
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.tool_outcome.v1\",\"payload\":{\"succeeded\":{\"content\":{\"n\":3,\"ok\":true}}},\"schema_version\":1}",
+      "expected_digest_hex": "21baafb30d3d71198ba7321a674466c85d9f22fe8e66ba72ce8fd44f41a3f1fe"
+    },
+    {
+      "domain": "agent_kernel.grant_mirror.v1",
+      "schema_version": 1,
+      "status": "production",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "grant_id": "grant-call-a",
+        "call_id": "call-a",
+        "kind": "once",
+        "policy_generation": 1
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.grant_mirror.v1\",\"payload\":{\"call_id\":\"call-a\",\"grant_id\":\"grant-call-a\",\"kind\":\"once\",\"policy_generation\":1},\"schema_version\":1}",
+      "expected_digest_hex": "d0eafd6b28ed53a73bc0d1e47a787089859810dbd18436c37a681cd45e9eefc3"
+    },
+    {
+      "domain": "agent_kernel.model_request.v1",
+      "schema_version": 1,
+      "status": "production",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "text": "hi"
+              }
+            ]
+          }
+        ],
+        "model": {
+          "logical": {
+            "model_id": "model-a"
+          },
+          "resolved": {
+            "model_id": "model-a"
+          }
+        },
+        "safety": {
+          "max_tokens": 1024,
+          "temperature": 0
+        }
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.model_request.v1\",\"payload\":{\"messages\":[{\"content\":[{\"text\":\"hi\"}],\"role\":\"user\"}],\"model\":{\"logical\":{\"model_id\":\"model-a\"},\"resolved\":{\"model_id\":\"model-a\"}},\"safety\":{\"max_tokens\":1024,\"temperature\":0}},\"schema_version\":1}",
+      "expected_digest_hex": "c689126693da20ac041de744ff49feb78dca27f2445c52e3ff3196a7c13b5617"
+    },
+    {
+      "domain": "agent_kernel.tool_args.v1",
+      "schema_version": 1,
+      "status": "production",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "x": 1,
+        "nested": {
+          "b": 2,
+          "a": 1
+        },
+        "flag": true
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.tool_args.v1\",\"payload\":{\"flag\":true,\"nested\":{\"a\":1,\"b\":2},\"x\":1},\"schema_version\":1}",
+      "expected_digest_hex": "062f92c54fdfbff739b3d0d7a50ce675f2f703c43e2c6f8e9cf42a5f551991b0"
+    },
+    {
+      "domain": "agent_kernel.tool_binding.v1",
+      "schema_version": 1,
+      "status": "production",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "tool_name": "tool-a",
+        "catalog_digest": "catalog",
+        "version": 1
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.tool_binding.v1\",\"payload\":{\"catalog_digest\":\"catalog\",\"tool_name\":\"tool-a\",\"version\":1},\"schema_version\":1}",
+      "expected_digest_hex": "cc61f58dd3ea683bc4a3a6d6afda2f8afeb7b27087899271d67354bea6adfe52"
+    },
+    {
+      "domain": "agent_kernel.tool_receipt.v1",
+      "schema_version": 1,
+      "status": "production",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "call_id": "call-a",
+        "permit_id": "permit-1",
+        "receipt_id": "receipt-call-a",
+        "outcome": {
+          "succeeded": {
+            "content": {
+              "ok": true
+            }
+          }
+        }
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.tool_receipt.v1\",\"payload\":{\"call_id\":\"call-a\",\"outcome\":{\"succeeded\":{\"content\":{\"ok\":true}}},\"permit_id\":\"permit-1\",\"receipt_id\":\"receipt-call-a\"},\"schema_version\":1}",
+      "expected_digest_hex": "d95105f43f066d0d0a9c088ed01a6765ca737db39a34b58deabf42411971eed2"
+    },
+    {
+      "domain": "agent_kernel.commit_request.v1",
+      "schema_version": 1,
+      "status": "production",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "turn_id": "turn-1",
+        "run_id": "run-1",
+        "operation_id": "op-1",
+        "facts": [
+          {
+            "fact_id": "f-1",
+            "kind": "run_admitted"
+          }
+        ]
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.commit_request.v1\",\"payload\":{\"facts\":[{\"fact_id\":\"f-1\",\"kind\":\"run_admitted\"}],\"operation_id\":\"op-1\",\"run_id\":\"run-1\",\"turn_id\":\"turn-1\"},\"schema_version\":1}",
+      "expected_digest_hex": "02d3fe6679ebf58c04f169fb39f233cbe485603352b40c3506a0250fc2548f1e"
+    },
+    {
+      "domain": "agent_kernel.gate_request.v1",
+      "schema_version": 1,
+      "status": "production",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "turn_id": "turn-1",
+        "run_id": "run-1",
+        "call_id": "call-a",
+        "grant_id": "grant-call-a",
+        "args_digest": "args",
+        "tool_binding_digest": "tool-binding"
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.gate_request.v1\",\"payload\":{\"args_digest\":\"args\",\"call_id\":\"call-a\",\"grant_id\":\"grant-call-a\",\"run_id\":\"run-1\",\"tool_binding_digest\":\"tool-binding\",\"turn_id\":\"turn-1\"},\"schema_version\":1}",
+      "expected_digest_hex": "70c116f35d0360631745e92b7e60eeb7f80e1f11265dcf1aff9841b5d4286877"
+    },
+    {
+      "domain": "agent_kernel.admit_request.v1",
+      "schema_version": 1,
+      "status": "production",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "turn_id": "turn-1",
+        "run_id": "run-1",
+        "operation_id": "op-admit",
+        "input": "hello",
+        "binding": {
+          "schema_version": 1
+        }
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.admit_request.v1\",\"payload\":{\"binding\":{\"schema_version\":1},\"input\":\"hello\",\"operation_id\":\"op-admit\",\"run_id\":\"run-1\",\"turn_id\":\"turn-1\"},\"schema_version\":1}",
+      "expected_digest_hex": "9578b4cd2103b5702ad38bf86a592f18bf2b5f49ebcf7e74ead85852febfec01"
+    },
+    {
+      "domain": "agent_kernel.resume_request.v1",
+      "schema_version": 1,
+      "status": "production",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "turn_id": "turn-1",
+        "run_id": "run-1",
+        "operation_id": "op-resume",
+        "expected_revision": 3
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.resume_request.v1\",\"payload\":{\"expected_revision\":3,\"operation_id\":\"op-resume\",\"run_id\":\"run-1\",\"turn_id\":\"turn-1\"},\"schema_version\":1}",
+      "expected_digest_hex": "173322210cc1e9beea035c6e89cfcb017d17f5501b84e0ea2a33837c00d66dac"
+    },
+    {
+      "domain": "agent_kernel.control_request.v1",
+      "schema_version": 1,
+      "status": "production",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "run_id": "run-1",
+        "operation_id": "op-cancel",
+        "reason": "user",
+        "kind": "cancel"
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.control_request.v1\",\"payload\":{\"kind\":\"cancel\",\"operation_id\":\"op-cancel\",\"reason\":\"user\",\"run_id\":\"run-1\"},\"schema_version\":1}",
+      "expected_digest_hex": "8c0ac4dffeaf3807e9ab3934cd39884a0e99ec1aa87b7f877dde91e47165b214"
+    },
+    {
+      "domain": "agent_kernel.model_binding.v1",
+      "schema_version": 1,
+      "status": "production",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "logical": {
+          "provider_id": null,
+          "model_id": "model-a"
+        },
+        "resolved": {
+          "provider_id": null,
+          "model_id": "model-a"
+        }
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.model_binding.v1\",\"payload\":{\"logical\":{\"model_id\":\"model-a\",\"provider_id\":null},\"resolved\":{\"model_id\":\"model-a\",\"provider_id\":null}},\"schema_version\":1}",
+      "expected_digest_hex": "215c39100a6c0da57a34811305ec4a68dc239e0d599942dbebf4db33b3fa31d0"
+    },
+    {
+      "domain": "agent_kernel.public_event.v1",
+      "schema_version": 1,
+      "status": "production",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "schema_version": 1,
+        "projection_version": "agent_kernel.public_projection.v1",
+        "event_type": "session.completed",
+        "object_key": "session-1",
+        "object_revision": 2,
+        "source_turn_id": "turn-1",
+        "source_run_id": "run-1",
+        "source_fact_id": "f-1",
+        "source_commit_seq": 5,
+        "wire_payload": {
+          "reason": "completed"
+        }
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.public_event.v1\",\"payload\":{\"event_type\":\"session.completed\",\"object_key\":\"session-1\",\"object_revision\":2,\"projection_version\":\"agent_kernel.public_projection.v1\",\"schema_version\":1,\"source_commit_seq\":5,\"source_fact_id\":\"f-1\",\"source_run_id\":\"run-1\",\"source_turn_id\":\"turn-1\",\"wire_payload\":{\"reason\":\"completed\"}},\"schema_version\":1}",
+      "expected_digest_hex": "4dd7562c44ee9692d4e23b9b4c428032f3e3cb4fd3edd63e2bfa435d5761b6b8"
+    },
+    {
+      "domain": "agent_kernel.grant_mirror_write.v1",
+      "schema_version": 1,
+      "status": "test_facility",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "request": {
+          "call_id": "call-a"
+        },
+        "decision": {
+          "allow": {
+            "grant_id": "grant-call-a"
+          }
+        },
+        "operation_id": "mirror-call-a"
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.grant_mirror_write.v1\",\"payload\":{\"decision\":{\"allow\":{\"grant_id\":\"grant-call-a\"}},\"operation_id\":\"mirror-call-a\",\"request\":{\"call_id\":\"call-a\"}},\"schema_version\":1}",
+      "expected_digest_hex": "617666d883c4606eca7d1a268aa9ce16b0bca8951ab16b8facef30711ccc8266"
+    },
+    {
+      "domain": "agent_kernel.tool_catalog.v1",
+      "schema_version": 1,
+      "status": "test_facility",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "catalog": [
+          "echo-a",
+          "echo-b"
+        ]
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.tool_catalog.v1\",\"payload\":{\"catalog\":[\"echo-a\",\"echo-b\"]},\"schema_version\":1}",
+      "expected_digest_hex": "055a976fdf7b939062a1568e92514dfd168427a088951156cb8bbc2ba74e1dc5"
+    },
+    {
+      "domain": "agent_kernel.subject.v1",
+      "schema_version": 1,
+      "status": "test_facility",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": "demo-subject",
+      "canonical_json": "{\"domain\":\"agent_kernel.subject.v1\",\"payload\":\"demo-subject\",\"schema_version\":1}",
+      "expected_digest_hex": "b258358bb649a8636d093fa455a3599f695e5fea62f3b5615dc7e73c8e152649"
+    },
+    {
+      "domain": "agent_kernel.policy.v1",
+      "schema_version": 1,
+      "status": "test_facility",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": "demo-policy",
+      "canonical_json": "{\"domain\":\"agent_kernel.policy.v1\",\"payload\":\"demo-policy\",\"schema_version\":1}",
+      "expected_digest_hex": "cb83e0f7fc0df300fde384273ca6401579ebe2eeeb22c7fe928f5503cc1d774e"
+    },
+    {
+      "domain": "agent_kernel.boundary.v1",
+      "schema_version": 1,
+      "status": "test_facility",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": "demo-boundary",
+      "canonical_json": "{\"domain\":\"agent_kernel.boundary.v1\",\"payload\":\"demo-boundary\",\"schema_version\":1}",
+      "expected_digest_hex": "32c98344f7370d0ed9e0d8ccb4ee7c2f3093c14a492c6888315346f10a15c69e"
+    },
+    {
+      "domain": "agent_kernel.config.v1",
+      "schema_version": 1,
+      "status": "test_facility",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": "demo-config",
+      "canonical_json": "{\"domain\":\"agent_kernel.config.v1\",\"payload\":\"demo-config\",\"schema_version\":1}",
+      "expected_digest_hex": "a710ccf0442f48c0559fea138c024185441f8934ab255d7abe2a4c00f1e2318d"
+    },
+    {
+      "domain": "agent_kernel.start_run.v1",
+      "schema_version": 1,
+      "status": "contract_candidate",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "operation_id": "op-start",
+        "turn_id": "turn-1",
+        "input": "hello",
+        "binding": {
+          "schema_version": 1
+        }
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.start_run.v1\",\"payload\":{\"binding\":{\"schema_version\":1},\"input\":\"hello\",\"operation_id\":\"op-start\",\"turn_id\":\"turn-1\"},\"schema_version\":1}",
+      "expected_digest_hex": "c8b6342c080c89d1cce3b039f57de8b88546834b36ebb01e8f6a99ae7d8ca580"
+    },
+    {
+      "domain": "agent_kernel.commit_facts.v1",
+      "schema_version": 1,
+      "status": "contract_candidate",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "turn_id": "turn-1",
+        "run_id": "run-1",
+        "operation_id": "op-commit",
+        "facts": [
+          {
+            "fact_id": "f-1",
+            "kind": "model_response_committed"
+          }
+        ]
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.commit_facts.v1\",\"payload\":{\"facts\":[{\"fact_id\":\"f-1\",\"kind\":\"model_response_committed\"}],\"operation_id\":\"op-commit\",\"run_id\":\"run-1\",\"turn_id\":\"turn-1\"},\"schema_version\":1}",
+      "expected_digest_hex": "dbfb482c8e79fe27b94d6fe3830c1664a53445357890e300166608059b2e88e6"
+    },
+    {
+      "domain": "agent_kernel.audit_deletion.v1",
+      "schema_version": 1,
+      "status": "contract_candidate",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "deletion_id": "del-1",
+        "selector": {
+          "audit_id": "audit-1"
+        },
+        "requester": {
+          "subject_kind": "user",
+          "subject_id": "subject-1"
+        },
+        "reason": "retention",
+        "operation_id": "op-del"
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.audit_deletion.v1\",\"payload\":{\"deletion_id\":\"del-1\",\"operation_id\":\"op-del\",\"reason\":\"retention\",\"requester\":{\"subject_id\":\"subject-1\",\"subject_kind\":\"user\"},\"selector\":{\"audit_id\":\"audit-1\"}},\"schema_version\":1}",
+      "expected_digest_hex": "e3a3926ce02b62cb2cf22c21f215bcb30ae230238396c794d00e3f8b07e2011a"
+    },
+    {
+      "domain": "agent_kernel.host.turn.v1",
+      "schema_version": 1,
+      "status": "production",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "session_id": "session-1",
+        "prompt_key": "prompt-1"
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.host.turn.v1\",\"payload\":{\"prompt_key\":\"prompt-1\",\"session_id\":\"session-1\"},\"schema_version\":1}",
+      "expected_digest_hex": "75c81c7e19ba5960c6517f97c9b9c4482a2e64ad6fbb7d0a63e4b6a310b654cb"
+    },
+    {
+      "domain": "agent_kernel.host.prompt.v1",
+      "schema_version": 1,
+      "status": "production",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "session_id": "session-1",
+        "prompt_key": "prompt-1"
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.host.prompt.v1\",\"payload\":{\"prompt_key\":\"prompt-1\",\"session_id\":\"session-1\"},\"schema_version\":1}",
+      "expected_digest_hex": "d95a564cc31d6e983c2f44817355701192a3bf835d417717c28f470324a75959"
+    },
+    {
+      "domain": "agent_kernel.host.control.v1",
+      "schema_version": 1,
+      "status": "production",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "kind": "abort",
+        "turn_id": "turn-1",
+        "key": "key-1"
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.host.control.v1\",\"payload\":{\"key\":\"key-1\",\"kind\":\"abort\",\"turn_id\":\"turn-1\"},\"schema_version\":1}",
+      "expected_digest_hex": "cec265751e872ec5260db382f3c5539eca4e786f046a10857efe1d9e776208b4"
+    },
+    {
+      "domain": "agent_kernel.host.subject.v1",
+      "schema_version": 1,
+      "status": "production",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "subject_kind": "user",
+        "subject_id": "subject-1"
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.host.subject.v1\",\"payload\":{\"subject_id\":\"subject-1\",\"subject_kind\":\"user\"},\"schema_version\":1}",
+      "expected_digest_hex": "6822fafa3dade87707bee0e8347c7724cfda5cae5a50d77f03af72588af49bc8"
+    },
+    {
+      "domain": "agent_kernel.host.config.v1",
+      "schema_version": 1,
+      "status": "production",
+      "freeze_state": "candidate_pending_freeze",
+      "digest_algorithm": "sha256_rfc8785",
+      "input": {
+        "theme": "dark",
+        "prompt": {
+          "agent_options": null,
+          "limits": null,
+          "steer": null
+        }
+      },
+      "canonical_json": "{\"domain\":\"agent_kernel.host.config.v1\",\"payload\":{\"prompt\":{\"agent_options\":null,\"limits\":null,\"steer\":null},\"theme\":\"dark\"},\"schema_version\":1}",
+      "expected_digest_hex": "b3d4f7deaf0af2e85fd49ee7721a36cf36a7062353b57f76359686111bced19b"
+    }
+  ],
+  "pending_domains_without_implementation": [
+    {
+      "domain": "agent_kernel.host_turn.v1",
+      "reason": "no production digest helper; host turn projection domain pending freeze"
+    },
+    {
+      "domain": "agent_kernel.prompt.v1",
+      "reason": "no production digest helper; prompt projection domain pending freeze"
+    }
+  ]
+}

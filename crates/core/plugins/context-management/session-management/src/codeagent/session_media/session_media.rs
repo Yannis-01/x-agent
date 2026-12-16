@@ -53,6 +53,32 @@ pub struct SessionMedia {
     store: Arc<MediaStore>,
 }
 
+/// 同步事件发布线程使用弱引用，插件退役后不延长存储的生命周期。
+#[derive(Clone, Debug, Default)]
+pub struct SessionMediaWriter(Arc<RwLock<std::sync::Weak<MediaStore>>>);
+
+impl SessionMediaWriter {
+    pub fn bind(&self, owner: &SessionMedia) {
+        *self.0.write().unwrap_or_else(poisoned) = Arc::downgrade(&owner.store);
+    }
+
+    pub fn store(
+        &self,
+        session: &SessionId,
+        kind: MediaType,
+        subtype: Option<&str>,
+        bytes: &[u8],
+    ) -> Result<MediaPath, MediaError> {
+        let store = self
+            .0
+            .read()
+            .unwrap_or_else(poisoned)
+            .upgrade()
+            .ok_or(MediaError::NotFound)?;
+        store.to_media(session, kind, subtype, bytes)
+    }
+}
+
 struct MediaStore {
     layout: MediaLayout,
     /// 媒体哈希索引；用于按内容去重，并在删除/淘汰时同步删除条目。

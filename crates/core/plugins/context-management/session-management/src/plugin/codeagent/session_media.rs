@@ -42,6 +42,7 @@ pub struct SessionMediaConfig {
     pub config_home: PathBuf,
     /// 空间策略的周期；`None` 使用默认值（10 分钟）。
     pub enforce_interval: Option<Duration>,
+    pub event_writer: crate::codeagent::session_media::SessionMediaWriter,
 }
 
 impl Default for SessionMediaConfig {
@@ -49,6 +50,7 @@ impl Default for SessionMediaConfig {
         Self {
             config_home: default_config_home(),
             enforce_interval: None,
+            event_writer: Default::default(),
         }
     }
 }
@@ -96,6 +98,7 @@ impl Plugin for SessionMediaPlugin {
     ) -> Result<(), SessionMediaPluginError> {
         let media = SessionMedia::new(input.config_home.clone())
             .map_err(|error| SessionMediaPluginError::Setup(error.to_string()))?;
+        input.event_writer.bind(&media);
         context.provide(Arc::new(SessionMediaService {
             api: Box::new(media.clone()),
         }))?;

@@ -375,3 +375,69 @@ fn a_missing_event_anchor_does_not_mask_an_independent_snapshot_digest_failure()
             .any(|issue| issue.code == "snapshot_digest_mismatch")
     );
 }
+
+#[test]
+fn repair_write_failure_survives_reopen_and_retries_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("recovery.sqlite");
+    let store = SqliteStore::open(&path).unwrap();
+    store.create_workspace("w", "u", ".", "p", TIME).unwrap();
+    store
+        .create_session("damaged", "w", "c", "2027-02-20T00:00:00Z", TIME)
+        .unwrap();
+    assert_eq!(append(&store, "damaged", "damaged").unwrap(), 1);
+    rewrite_payload(&store, r#"{"changed":true}"#);
+    let initial = store
+        .quarantine_session(&observed_issue(&store, 0))
+        .unwrap()
+        .unwrap();
+    rewrite_payload(&store, "{}");
+    store
+        .with_connection(|db| {
+            db.execute_batch(
+                "CREATE TEMP TRIGGER fail_recovery_completion BEFORE INSERT ON events
+                 WHEN NEW.event_type = 'SessionRecoveryCompleted'
+                 BEGIN SELECT RAISE(ABORT, 'injected completion failure'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let error = store
+        .repair_session_recovery("damaged", initial.revision, "v1")
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("injected completion failure"),
+        "{error}"
+    );
+    drop(store);
+
+    let store = SqliteStore::open(&path).unwrap();
+    let pending = store.session_recovery("damaged").unwrap().unwrap();
+    assert_eq!(pending.state, "Recovering");
+    assert!(store.restore_turn_queue().unwrap().0.is_empty());
+    assert_eq!(audit_count(&store, "session.recovery.begin"), 1);
+    assert_eq!(audit_count(&store, "session.recovery.complete"), 0);
+
+    let complete = store
+        .repair_session_recovery("damaged", initial.revision, "v1")
+        .unwrap();
+    assert_eq!(complete.state, "Active");
+    drop(store);
+
+    let store = SqliteStore::open(&path).unwrap();
+    assert_eq!(
+        store
+            .repair_session_recovery("damaged", initial.revision, "v1")
+            .unwrap(),
+        complete
+    );
+    assert_eq!(store.restore_turn_queue().unwrap().0, ["damaged"]);
+    assert_eq!(audit_count(&store, "session.recovery.begin"), 1);
+    assert_eq!(audit_count(&store, "session.recovery.complete"), 1);
+    let VerifiedEventPage::Page(events) = store.read_verified_events("damaged", 1, 10).unwrap()
+    else {
+        panic!("expected completed recovery event");
+    };
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_type, "SessionRecoveryCompleted");
+}

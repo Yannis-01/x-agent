@@ -77,7 +77,13 @@
 | `CODEAGENT_CLEANUP_ORPHANED_TEAMS_DISABLED` | 默认**未禁用**；禁用值为 `1`。置位后整体关闭孤儿团队清理，不做保留期判定 |
 | 优先级口径 | 两者与 `team.orphanRetentionDays` 指向同一语义，以宿主解析后的有效值为准；团队侧只读一处有效值，避免两个默认值打架（**待落地**：最终由谁持有权威值需与 Task/配置负责人确认） |
 
-回收动作：只清理"能解析 + 非当前会话 + 无活跃分屏成员 + 超保留期"的档案；先处理已登记工作树，再清团队目录；任务记录按 `cleanupPeriodDays`（默认 30 天）归档或删除；无法确认时记待处理，其它团队继续。
+回收动作：只清理"能解析 + 无活跃成员 + 超保留期"的档案；先处理已登记工作树，再清团队目录；任务记录按 `cleanupPeriodDays`（默认 30 天）归档或删除；无法确认时记待处理，其它团队继续。
+
+**落地口径（2026-12-15）**：触发点已接线——插件装配（`apply`）完成时用代次任务调用
+`sweep_orphans_as` → `sweep_all`（装配期没有会话，因此不排除任何会话）；`SessionClosedEvent` /
+`SessionDeletedEvent` 到达时调用 `reclaim_session_teams_as`，收尾事件会话登记的团队（先终止成员，
+再整目录删除）。上表两个环境变量**仍未读取**：保留期当前是装配常量 `ORPHAN_RETENTION_DAYS = 7`，
+禁用开关也没有实现；接入环境插件时再按"唯一权威值"口径补上。
 
 ### 6. 通知预算（**未落地**：归属附件注入路径按轮计数）
 
@@ -105,7 +111,7 @@
 | 项 | 状态 | 说明 |
 |---|---|---|
 | 总开关是否迁到特性开关接口 | ⛔ 待落地 | 本期按 `--agent-teams` / `CODEAGENT3_EXPERIMENTAL_AGENT_TEAMS` 执行；`FeatureFlagSdk::is_on` 的键与注册时机需配置插件确认 |
-| `teammateMode` 的 `auto` / 分屏枚举值 | ⛔ 后置 | 依赖跨进程成员形态与分屏探测，本期只接受 `in-process` |
+| `teammateMode` 的 `auto` / 分屏枚举值 | 🟡 S1 基础层已落地 | 枚举解析、探测快照与 `auto` 决策、显式请求的可操作拒绝、启动器与租约判定见[分屏成员后端](20-split-pane-backend.md)；建队请求字段、团队级模式缓存、成员宿主与端到端执行 ⛔ 未落地（S2/S3） |
 | 保留期三处来源的权威值 | ⛔ 待落地 | `CODEAGENT_CLEANUP_ORPHANED_TEAMS_DAYS`、`..._DISABLED` 与 `team.orphanRetentionDays` 需与 Task/配置负责人定唯一权威 |
 | `TASK_NOTIFICATION_MAX_PER_TURN` 默认值冲突 | ⛔ 待落地 | 5 条与 10 条取一，需接口/客户端负责人确认 |
 | settings 字段注册的 schema 版本与迁移 | ⛔ 待落地 | 注册单元与命名空间需与配置插件确认后再定 |

@@ -170,6 +170,7 @@ pub(crate) fn register(
                         collect(identity.as_ref(), mailbox.as_ref(), &mut payload).await
                     {
                         tracing::warn!(
+                            target: crate::LOG_TARGET,
                             session_id = %payload.session_id,
                             code = error.code(),
                             "the teammate mailbox attachment could not be collected"

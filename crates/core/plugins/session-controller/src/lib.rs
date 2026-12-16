@@ -9,7 +9,7 @@ mod instance_dispose;
 mod plugin;
 mod prompt_history;
 
-pub use api::MAX_PROMPT_BYTES;
+pub use api::{ABORT_PATH, MAX_PROMPT_BYTES, PROMPT_ASYNC_PATH, shared};
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use event::SessionStatusEvent;
 pub use plugin::{

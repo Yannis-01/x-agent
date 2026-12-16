@@ -16,6 +16,8 @@ use std::{
 };
 
 mod continuous;
+mod migration_gate;
+pub(in crate::service) use migration_gate::{confirm_startup, pending_backup, recover_pending};
 pub(in crate::service) mod migration_backup;
 mod trusted_wal;
 
@@ -43,6 +45,26 @@ pub(super) fn open_primary(
 ) -> io::Result<SqliteStore> {
     probe_existing_database(path, backups)?;
     validate_primary_schema(SqliteStore::open_with_read_connections(
+        path,
+        read_connections,
+    ))
+}
+
+/// The instance lock covers preflight, migration and publication of readiness.
+/// A crash in between leaves the exact pre-upgrade image pinned for the next boot.
+pub(super) fn open_startup_primary(
+    path: &Path,
+    read_connections: usize,
+    backups: &Path,
+    fence: &SessionDeletionFence,
+) -> io::Result<SqliteStore> {
+    if !path.try_exists()? {
+        return open_expected_primary(path, read_connections, backups, fence);
+    }
+    if let Some(name) = probe_existing_database(path, backups)? {
+        migration_gate::begin(backups, &name)?;
+    }
+    validate_primary_schema(SqliteStore::open_existing_with_read_connections(
         path,
         read_connections,
     ))
@@ -89,14 +111,19 @@ fn validate_primary_schema(store: Result<SqliteStore, StorageError>) -> io::Resu
     Ok(store)
 }
 
-fn probe_existing_database(path: &Path, backups: &Path) -> io::Result<()> {
+fn probe_existing_database(path: &Path, backups: &Path) -> io::Result<Option<String>> {
+    if pending_backup(backups)?.is_some() {
+        return Err(io::Error::other(
+            "unconfirmed migration; use the verified maintenance image",
+        ));
+    }
     let parent = path.parent().ok_or_else(invalid_directory)?;
     if !plain_directory(parent)? {
         return Err(invalid_directory());
     }
     match fs::symlink_metadata(path) {
         Ok(metadata) => require_regular(&metadata)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     }
     let temp = tempfile::tempdir_in(parent)?;
@@ -114,17 +141,21 @@ fn probe_existing_database(path: &Path, backups: &Path) -> io::Result<()> {
             Err(error) => return Err(error),
         }
     }
-    if SqliteStore::needs_startup_migration_backup(&image).map_err(io::Error::other)? {
-        // 发布完成的升级前快照后，才允许 SQLx 修改探测副本或主库。
-        migration_backup::prepare(path, &image, backups)?;
-    }
+    let migration =
+        if SqliteStore::needs_startup_migration_backup(&image).map_err(io::Error::other)? {
+            // 发布完成的升级前快照后，才允许 SQLx 修改探测副本或主库。
+            Some(migration_backup::prepare(path, &image, backups)?)
+        } else {
+            None
+        };
     // 打开和迁移成功后仍可能存在坏页或索引损坏，在触及原库前检查副本。
     SqliteStore::open(image)
         .and_then(|store| {
             store.validate_sqlite_structure()?;
             store.validate_critical_schema()
         })
-        .map_err(io::Error::other)
+        .map_err(io::Error::other)?;
+    Ok(migration)
 }
 
 fn append_suffix(path: &Path, suffix: &str) -> PathBuf {

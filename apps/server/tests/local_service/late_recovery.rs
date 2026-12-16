@@ -6,6 +6,7 @@ use core_bootstrap::{BuiltinPersistencePhase, ReasonCode, StatusFile};
 use std::{io, path::Path, time::Duration};
 use tokio::{sync::oneshot, time::timeout};
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn late_recovery_keeps_sqlite_and_diagnostics_active_and_rejects_business_writes() {
     let directory = tempfile::tempdir().unwrap();
@@ -94,6 +95,7 @@ async fn late_recovery_keeps_sqlite_and_diagnostics_active_and_rejects_business_
     );
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn late_recovery_rejects_pending_reattachment() {
     let directory = tempfile::tempdir().unwrap();

@@ -13,7 +13,10 @@ use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLif
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextTokenMeterService,
 };
-use context_management_contracts::session::service::{SessionClosedEvent, SessionService};
+use context_management_contracts::session::SessionCreatedPayload;
+use context_management_contracts::session::service::{
+    SessionClosedEvent, SessionCreatedEvent, SessionService,
+};
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
     ServiceLookupError,
@@ -75,6 +78,20 @@ impl Plugin for ContextAttachmentsPlugin {
             return Err(ContextAttachmentsPluginError::SerializerRegistration);
         }
         ContextAttachments::subscribe_self_retained(&attachments, &context)?;
+
+        // 会话创建：系统提示词不再注入日期，首日日期改由一条静音附件给出。`session/created`
+        // 由会话等待订阅方完成，因此这次写入发生在 `create_session` 返回之前。
+        context.on(Listener::<SessionCreatedEvent>::observer({
+            let attachments = Arc::clone(&attachments);
+            move |_, payload: SessionCreatedPayload| {
+                let attachments = Arc::clone(&attachments);
+                Box::pin(async move {
+                    attachments.on_session_created(&payload.session_id).await;
+                    Ok(())
+                })
+            }
+        })
+        .options(ListenerOptions::global()))?;
 
         // 用户输入提交 / 轮次开始 / 轮次结束三个时机都来自 agent loop 的生命周期：
         // 本插件只订阅，不要求执行侧发出任何附件相关事件。生命周期是 waterfall，

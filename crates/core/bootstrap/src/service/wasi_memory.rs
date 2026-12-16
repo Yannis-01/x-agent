@@ -217,12 +217,17 @@ impl LocalService {
             return self
                 .serve(
                     stop,
-                    Some(Box::new(move |state, signal| {
-                        Box::pin(async move { dispatch.run(state, signal).await })
+                    Some(Box::new(move |input, signal| {
+                        Box::pin(async move { dispatch.run(input.state, input.maintenance_dispatch, signal).await })
                     })),
                 )
                 .await;
         }
+        self.publish_fixed_model(codeagent_plugin_cac_llm::fixed_provider_catalog(
+            provider.model_ref(),
+            Arc::new(provider.clone()),
+        )?)
+        .await?;
         let model_route = crate::model_inference::bound_loopback_provider(&provider);
         self.serve_with_model_inner(
             provider,

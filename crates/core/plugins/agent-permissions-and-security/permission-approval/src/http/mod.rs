@@ -1,5 +1,5 @@
 //! SDK 权限接口的 HTTP 边界：待审批列表、回复审批、审批风险解释，权限规则的查询、新增和删除，
-//! 以及会话额外工作目录的添加和删除。
+//! 以及会话额外工作目录的查询、添加和删除。
 //!
 //! 请求和响应都使用 SDK 契约库定义的类型；审批业务由本插件完成，规则和工作目录业务由权限
 //! 插件发布的服务完成。宿主访问中间件统一鉴别调用者，这里的处理器只读取请求扩展里的身份，
@@ -21,7 +21,7 @@ use axum::{
         rejection::{JsonRejection, PathRejection, QueryRejection},
     },
     handler::Handler,
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use codeagent_plugin_permission::contracts::permission::{
@@ -95,6 +95,12 @@ pub const HTTP_ROUTES: &[DeclaredRoute] = &[
         unavailable_message: "permission service is unavailable",
     },
     DeclaredRoute {
+        method: Method::GET,
+        path: "/api/v2/session/{sessionID}/working-directory",
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: "permission service is unavailable",
+    },
+    DeclaredRoute {
         method: Method::DELETE,
         path: "/api/v2/session/{sessionID}/working-directory",
         plugin_id: crate::PLUGIN_ID,
@@ -123,6 +129,7 @@ pub const HTTP_ROUTES: &[DeclaredRoute] = &[
 /// 一个已激活代次的审批服务与 Cordis 上下文，随路由闭包共享。
 #[derive(Clone)]
 struct HttpState {
+    kernel_bridge: Option<Arc<dyn crate::permission_approval::config::KernelApprovalBridge>>,
     approval: Arc<PermissionApprovalService>,
     context: Context,
     /// 解释服务由独立组件发布，不声明为依赖，避免解释组件重建时重启审批并丢失待审批请求。
@@ -144,6 +151,16 @@ fn unauthorized() -> Response {
 /// 宿主中间件已经完成令牌和浏览器校验；处理器只要求请求里带有已鉴别的身份。
 fn require_principal(principal: Option<RequestPrincipal>) -> Result<(), Response> {
     principal.map(|_| ()).ok_or_else(unauthorized)
+}
+
+fn kernel_principal(
+    principal: &RequestPrincipal,
+) -> crate::permission_approval::config::KernelApprovalPrincipal {
+    use crate::permission_approval::config::KernelApprovalPrincipal;
+    match principal {
+        RequestPrincipal::Launcher => KernelApprovalPrincipal::LocalOperator,
+        RequestPrincipal::Device { owner_id } => KernelApprovalPrincipal::User(owner_id.clone()),
+    }
 }
 
 fn validation(message: impl Into<String>) -> Response {
@@ -177,13 +194,21 @@ impl HttpState {
     async fn list(
         &self,
         principal: Option<RequestPrincipal>,
+        headers: HeaderMap,
         query: Result<Query<PermissionListQuery>, QueryRejection>,
     ) -> Response {
-        if let Err(response) = require_principal(principal) {
-            return response;
-        }
+        let Some(principal) = principal else {
+            return unauthorized();
+        };
         let Ok(Query(query)) = query else {
             return validation("invalid permission query");
+        };
+        let Ok(session) = headers
+            .get("x-codeagent-run-session")
+            .map(|h| h.to_str())
+            .transpose()
+        else {
+            return validation("invalid permission session");
         };
         match self
             .approval
@@ -193,10 +218,20 @@ impl HttpState {
             })
             .await
         {
-            Ok(pending) => match pending_requests(&pending.permissions) {
-                Ok(requests) => Json(requests).into_response(),
-                Err(_) => unavailable(),
-            },
+            Ok(mut pending) => {
+                if let Some(bridge) = &self.kernel_bridge {
+                    match bridge.pending(kernel_principal(&principal)).await {
+                        Ok(kernel) => pending.permissions.extend(kernel),
+                        Err(error) => {
+                            return request_failed(error.http_status(), &error.to_string());
+                        }
+                    }
+                }
+                match pending_requests(&pending.permissions, session) {
+                    Ok(requests) => Json(requests).into_response(),
+                    Err(_) => unavailable(),
+                }
+            }
             Err(error) => request_failed(error.http_status(), &error.to_string()),
         }
     }
@@ -208,24 +243,31 @@ impl HttpState {
         path: Result<Path<PermissionReplyPath>, PathRejection>,
         body: Result<Json<PermissionReplyRequest>, JsonRejection>,
     ) -> Response {
-        if let Err(response) = require_principal(principal) {
-            return response;
-        }
+        let Some(principal) = principal else {
+            return unauthorized();
+        };
         let Ok(Path(path)) = path else {
             return validation("invalid permission request id");
         };
         let Ok(Json(body)) = body else {
             return validation("invalid permission reply");
         };
-        match self
-            .approval
-            .reply_permission(ReplyPermission {
-                request_id: path.request_id,
-                reply: body.reply.map(reply_choice),
-                message: body.message,
-            })
-            .await
-        {
+        let request = ReplyPermission {
+            request_id: path.request_id.clone(),
+            reply: body.reply.map(reply_choice),
+            message: body.message.clone(),
+        };
+        if let Some(bridge) = &self.kernel_bridge {
+            match bridge
+                .reply(kernel_principal(&principal), request.clone())
+                .await
+            {
+                Ok(Some(replied)) => return Json(replied).into_response(),
+                Ok(None) => {}
+                Err(error) => return request_failed(error.http_status(), &error.to_string()),
+            }
+        }
+        match self.approval.reply_permission(request).await {
             Ok(replied) => Json(replied).into_response(),
             Err(error) => request_failed(error.http_status(), &error.to_string()),
         }
@@ -333,6 +375,33 @@ impl HttpState {
             Ok(deleted) => Json(deleted).into_response(),
             Err(error) => request_failed(error.http_status(), &error.to_string()),
         }
+    }
+
+    /// 列出会话当前生效的额外工作目录：会话级目录在前，其后是各层配置里的目录。
+    async fn list_working_directories(
+        &self,
+        principal: Option<RequestPrincipal>,
+        path: Result<Path<SessionAddWorkingDirectoryPath>, PathRejection>,
+        query: Result<Query<SessionAddWorkingDirectoryQuery>, QueryRejection>,
+    ) -> Response {
+        if let Err(response) = require_principal(principal) {
+            return response;
+        }
+        let Ok(Path(path)) = path else {
+            return validation("invalid session id");
+        };
+        let Ok(Query(query)) = query else {
+            return validation("invalid working directory query");
+        };
+        let result = permission_call!(self.context, AdditionalDirectoriesService, |manager| {
+            manager
+                .list_additional_directories(
+                    &path.session_id,
+                    query.directory.as_deref().map(std::path::Path::new),
+                )
+                .await
+        });
+        working_directory_response(result)
     }
 
     /// 向会话添加一个额外工作目录。请求里选择持久化时写入用户级配置文件，
@@ -493,8 +562,13 @@ fn explain_response(outcome: PermissionExplainOutcome) -> Json<PermissionExplain
 // 插件的出参和 SDK 的类型字段相同，转换时经过 JSON，保证返回的内容符合 SDK 的定义。
 fn pending_requests(
     pending: &[PendingPermission],
+    session: Option<&str>,
 ) -> Result<Vec<PermissionRequest>, serde_json::Error> {
-    serde_json::from_value(serde_json::to_value(pending)?)
+    let visible: Vec<_> = pending
+        .iter()
+        .filter(|item| session.is_none_or(|s| item.session_id.as_deref() == Some(s)))
+        .collect();
+    serde_json::from_value(serde_json::to_value(visible)?)
 }
 
 fn rule_items(
@@ -597,9 +671,11 @@ pub(crate) fn register(
     registrar: &HttpRegistrar,
     approval: Arc<PermissionApprovalService>,
     context: Context,
+    kernel_bridge: Option<Arc<dyn crate::permission_approval::config::KernelApprovalBridge>>,
 ) -> io::Result<()> {
     let root = context.root();
     let state = HttpState {
+        kernel_bridge,
         approval,
         context,
         root,
@@ -611,11 +687,16 @@ pub(crate) fn register(
         Method::GET,
         "/api/v1/permission",
         move |principal: Option<Extension<RequestPrincipal>>,
+              headers: HeaderMap,
               query: Result<Query<PermissionListQuery>, QueryRejection>| {
             let permission = permission.clone();
             async move {
                 permission
-                    .list(principal.map(|Extension(principal)| principal), query)
+                    .list(
+                        principal.map(|Extension(principal)| principal),
+                        headers,
+                        query,
+                    )
                     .await
             }
         },
@@ -627,11 +708,16 @@ pub(crate) fn register(
         Method::GET,
         "/api/v2/permission",
         move |principal: Option<Extension<RequestPrincipal>>,
+              headers: HeaderMap,
               query: Result<Query<PermissionListQuery>, QueryRejection>| {
             let permission = permission.clone();
             async move {
                 permission
-                    .list(principal.map(|Extension(principal)| principal), query)
+                    .list(
+                        principal.map(|Extension(principal)| principal),
+                        headers,
+                        query,
+                    )
                     .await
             }
         },
@@ -685,6 +771,29 @@ pub(crate) fn register(
                     .await
             }
         },
+    )?;
+
+    let permission = state.clone();
+    let list_directory =
+        move |principal: Option<Extension<RequestPrincipal>>,
+              path: Result<Path<SessionAddWorkingDirectoryPath>, PathRejection>,
+              query: Result<Query<SessionAddWorkingDirectoryQuery>, QueryRejection>| {
+            let permission = permission.clone();
+            async move {
+                permission
+                    .list_working_directories(
+                        principal.map(|Extension(principal)| principal),
+                        path,
+                        query,
+                    )
+                    .await
+            }
+        };
+    registrar.register(
+        ctx,
+        Method::GET,
+        "/api/v2/session/{sessionID}/working-directory",
+        list_directory,
     )?;
 
     let permission = state.clone();

@@ -5,10 +5,10 @@
 //!
 //! # 约定
 //!
-//! - [`GoalTransition::Applied(Some(goal))`]：目标在这次操作之后的新状态。每次得到它时
+//! - [`GoalTransition::Applied`] (`Some(goal)`)：目标在这次操作之后的新状态。每次得到它时
 //!   `revision` 比原来加一；新建或替换得到的目标从 1 开始。
-//! - [`GoalTransition::Applied(None)`]：目标被删除。
-//! - [`GoalTransition::Rejected(reason)`]：操作对当前状态不成立，目标不变。
+//! - [`GoalTransition::Applied`] (`None`)：目标被删除。
+//! - [`GoalTransition::Rejected`] (`reason`)：操作对当前状态不成立，目标不变。
 //!
 //! `created_at` 与 `updated_at` 由调用方在写入之前填入，本模块不读取时钟。
 
@@ -288,7 +288,7 @@ pub enum Rejection {
 
 /// 计算一次状态迁移。
 ///
-/// 规则见设计 5.3 节的状态表。返回 [`GoalTransition::Applied(Some(_))`] 时，新目标的 `revision`
+/// 规则见设计 5.3 节的状态表。返回 [`GoalTransition::Applied`] (`Some(_)`) 时，新目标的 `revision`
 /// 比原来加一（新建或替换的目标为 1）。
 ///
 /// # 只改状态的操作

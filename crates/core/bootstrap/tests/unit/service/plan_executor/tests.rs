@@ -175,3 +175,32 @@ async fn reports_a_missing_action_before_mounting_anything() {
     assert!(events(&runtime).is_empty());
     assert!(runtime.mounted.is_empty());
 }
+
+#[tokio::test]
+async fn selected_factory_runs_once_and_discarded_default_never_runs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn counted(calls: Arc<AtomicUsize>) -> MountAction<FakeRuntime> {
+        action(move |runtime| {
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::Relaxed);
+                mount_action("slot")(runtime).await
+            })
+        })
+    }
+
+    let mut runtime = FakeRuntime::new();
+    let default_calls = Arc::new(AtomicUsize::new(0));
+    let replacement_calls = Arc::new(AtomicUsize::new(0));
+    let entries = [entry("slot")];
+    let mut actions =
+        MountActions::from([(PluginId::from("slot"), counted(default_calls.clone()))]);
+    select_actions(&entries, &mut actions, |id| {
+        assert_eq!(id.as_str(), "slot");
+        Ok(Some(counted(replacement_calls.clone())))
+    })
+    .unwrap();
+    execute(&mut runtime, &entries, &mut actions).await.unwrap();
+    assert_eq!(default_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(replacement_calls.load(Ordering::Relaxed), 1);
+}

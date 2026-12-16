@@ -36,4 +36,4 @@ fs:
   max_text_bytes: 16777216
 ```
 
-[服务契约](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/fs-contracts/src/services/file_system.rs) · [fs 插件实现](../crates/core/plugins/infrastructure/fs/src/file_system.rs) · [启动装配](../crates/core/bootstrap/src/service/runtime_plugins/file_system.rs) · [Core 启停验证](../crates/core/bootstrap/tests/file_system.rs) · [Cordis 组件测试](../crates/core/plugins/infrastructure/fs/tests/plugin.rs)
+[服务契约](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/fs-contracts/src/services/file_system.rs) · [fs 插件实现](../crates/core/plugins/infrastructure/fs/src/file_system.rs) · [启动装配](../crates/core/bootstrap/src/service/runtime_plugins/file_system.rs) · [Core 启停验证](../crates/core/bootstrap/tests/integration/file_system.rs) · [Cordis 组件测试](../crates/core/plugins/infrastructure/fs/tests/plugin.rs)

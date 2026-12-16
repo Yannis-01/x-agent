@@ -79,6 +79,10 @@ impl MemoryFs {
             .map(|(text, _)| text.clone())
             .unwrap_or_default()
     }
+    pub fn rewrite_preserving_version(&self, path: &Path, content: &str) {
+        self.files.lock().unwrap().get_mut(path).unwrap().0 = content.to_owned();
+    }
+
     pub fn bump_before_replace(&self) {
         *self.bump_before_replace.lock().unwrap() = true;
     }
@@ -416,12 +420,14 @@ impl FileStore for MemoryFs {
 /// Configurable KIA port: denies exactly the listed paths.
 pub struct Kia {
     pub denied: Mutex<Vec<PathBuf>>,
+    pub seen: Mutex<Vec<(PathBuf, PathBuf)>>,
     pub calls: AtomicUsize,
 }
 impl Kia {
     pub fn new() -> Self {
         Self {
             denied: Mutex::new(Vec::new()),
+            seen: Mutex::new(Vec::new()),
             calls: AtomicUsize::new(0),
         }
     }
@@ -438,6 +444,12 @@ impl KiaFileInterceptor for Kia {
         request: KiaFilesRequest,
     ) -> codeagent_plugin_tool_fs::KiaFilesFuture<'_> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.seen.lock().unwrap().extend(
+            request
+                .files
+                .iter()
+                .map(|path| (request.main_cwd.clone(), path.clone())),
+        );
         let denied = self.denied.lock().unwrap().clone();
         Box::pin(async move {
             let decisions = request
@@ -464,7 +476,7 @@ impl KiaFileInterceptor for Kia {
 pub struct Fixture {
     pub runtime: Runtime,
     pub context: Context,
-    pub authority: ToolAuthority,
+    pub authority: Arc<ToolAuthority>,
     pub host: Arc<ToolRuntimeHost>,
     pub runtime_owner: FiberHandle,
     pub service: Arc<ToolRuntimeService>,
@@ -476,10 +488,10 @@ pub struct Fixture {
 }
 impl Fixture {
     pub async fn new() -> Self {
-        let authority = ToolAuthority::new();
+        let authority = Arc::new(ToolAuthority::new());
         let host = Arc::new(
             ToolRuntimeHost::new(
-                authority.verifier(),
+                Arc::clone(&authority),
                 limits(),
                 tokio::runtime::Handle::current(),
                 recorder(),
@@ -588,12 +600,42 @@ impl Fixture {
         output.lock().unwrap().take().unwrap()
     }
     pub async fn invoke(&self, call: ToolCall) -> Arc<ToolInvocationResult> {
-        match self
-            .service
-            .prepare(call, self.call_context())
+        self.invoke_with(call, self.call_context()).await
+    }
+
+    pub async fn invoke_in(
+        &self,
+        session: &str,
+        cwd: &Path,
+        call: ToolCall,
+    ) -> Arc<ToolInvocationResult> {
+        let mut request = CallContext::new(
+            format!("request-{session}").into(),
+            "trace".into(),
+            Instant::now() + Duration::from_secs(10),
+            "subject".into(),
+        );
+        request.session_id = Some(session.to_owned().into());
+        request.workspace_id = Some(cwd.to_str().unwrap().to_owned().into());
+        let policy = ToolAccessPolicy::new(
+            self.authority
+                .caller("caller".into(), session.to_owned().into(), vec![])
+                .unwrap(),
+            self.authority.root_scope(),
+            None,
+            BTreeSet::new(),
+        )
+        .unwrap();
+        self.invoke_with(call, ToolCallContext::new(request, policy).unwrap())
             .await
-            .unwrap()
-        {
+    }
+
+    async fn invoke_with(
+        &self,
+        call: ToolCall,
+        context: ToolCallContext,
+    ) -> Arc<ToolInvocationResult> {
+        match self.service.prepare(call, context).await.unwrap() {
             ToolPreparation::Ready(prepared) => self.service.invoke(prepared).await.unwrap(),
             ToolPreparation::Finished(result) => result,
         }

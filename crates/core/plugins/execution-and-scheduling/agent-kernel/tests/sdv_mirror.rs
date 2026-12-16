@@ -2,6 +2,7 @@
 //! fails closed on drift and never revives terminal decisions
 //! (storage_and_policy.md 3.5).
 
+#[macro_use]
 #[path = "support/mod.rs"]
 mod support;
 
@@ -11,7 +12,7 @@ use core_contracts::agent_kernel::{
 };
 use support::*;
 
-async fn prepared(store: &MemoryRunStore) -> u64 {
+async fn prepared<S: RunStore + ExecutionGrantMirrorWriter>(store: &S) -> u64 {
     let lease = admit(store, "turn-1", "run-1", "op-admit").await;
     store
         .commit(commit_request(
@@ -30,14 +31,14 @@ async fn prepared(store: &MemoryRunStore) -> u64 {
     lease.handle.accepted_revision
 }
 
-#[tokio::test]
-async fn mirror_allow_advances_revision_without_commit_seq() {
-    let store = MemoryRunStore::new();
+sdv_dual!(mirror_allow_advances_revision_without_commit_seq, store, {
     prepared(&store).await;
     let before = facts(&store, "turn-1").await.len();
     let receipt = store
         .apply(mirror_allow_write(
-            "turn-1", "run-1", "call-1",
+            "turn-1",
+            "run-1",
+            "call-1",
             grant("turn-1", "run-1", "call-1", "grant-1"),
             "op-mirror",
         ))
@@ -46,14 +47,14 @@ async fn mirror_allow_advances_revision_without_commit_seq() {
     assert_eq!(receipt.turn_revision.0, 3);
     assert_eq!(facts(&store, "turn-1").await.len(), before);
     assert_eq!(revision(&store, "turn-1", "run-1").await, 3);
-}
+});
 
-#[tokio::test]
-async fn mirror_replay_same_digest_returns_original_receipt() {
-    let store = MemoryRunStore::new();
+sdv_dual!(mirror_replay_same_digest_returns_original_receipt, store, {
     prepared(&store).await;
     let write = mirror_allow_write(
-        "turn-1", "run-1", "call-1",
+        "turn-1",
+        "run-1",
+        "call-1",
         grant("turn-1", "run-1", "call-1", "grant-1"),
         "op-mirror",
     );
@@ -61,31 +62,31 @@ async fn mirror_replay_same_digest_returns_original_receipt() {
     let replay = store.apply(write).await.unwrap();
     assert_eq!(replay, first);
     assert_eq!(revision(&store, "turn-1", "run-1").await, 3);
-}
+});
 
-#[tokio::test]
-async fn mirror_same_operation_different_digest_conflicts() {
-    let store = MemoryRunStore::new();
+sdv_dual!(mirror_same_operation_different_digest_conflicts, store, {
     prepared(&store).await;
     let write = mirror_allow_write(
-        "turn-1", "run-1", "call-1",
+        "turn-1",
+        "run-1",
+        "call-1",
         grant("turn-1", "run-1", "call-1", "grant-1"),
         "op-mirror",
     );
     store.apply(write).await.unwrap();
     let mut changed = mirror_allow_write(
-        "turn-1", "run-1", "call-1",
+        "turn-1",
+        "run-1",
+        "call-1",
         grant("turn-1", "run-1", "call-1", "grant-1"),
         "op-mirror",
     );
     changed.request_digest = test_digest("different");
     let error = store.apply(changed).await.unwrap_err();
     assert_eq!(error.code, KernelErrorCode::IdempotencyConflict);
-}
+});
 
-#[tokio::test]
-async fn mirror_deny_blocks_the_gate() {
-    let store = MemoryRunStore::new();
+sdv_dual!(mirror_deny_blocks_the_gate, store, {
     prepared(&store).await;
     let deny = agent_runtime_contracts::agent_kernel::GrantMirrorWrite {
         decision_request: decision_request("turn-1", "run-1", "call-1"),
@@ -99,16 +100,20 @@ async fn mirror_deny_blocks_the_gate() {
     let receipt = store.apply(deny).await.unwrap();
     let error = store
         .open_execution_gate(gate_request(
-            "turn-1", "run-1", "call-1", "grant-1", "op-gate", 1, receipt.turn_revision.0,
+            "turn-1",
+            "run-1",
+            "call-1",
+            "grant-1",
+            "op-gate",
+            1,
+            receipt.turn_revision.0,
         ))
         .await
         .unwrap_err();
     assert_eq!(error.code, KernelErrorCode::CallNotApproved);
-}
+});
 
-#[tokio::test]
-async fn mirror_pending_supersedes_an_active_grant() {
-    let store = MemoryRunStore::new();
+sdv_dual!(mirror_pending_supersedes_an_active_grant, store, {
     prepared(&store).await;
     mirror_allow(&store, "turn-1", "run-1", "call-1", "grant-1", "op-mirror").await;
     let pending = agent_runtime_contracts::agent_kernel::GrantMirrorWrite {
@@ -128,16 +133,20 @@ async fn mirror_pending_supersedes_an_active_grant() {
     let receipt = store.apply(pending).await.unwrap();
     let error = store
         .open_execution_gate(gate_request(
-            "turn-1", "run-1", "call-1", "grant-1", "op-gate", 1, receipt.turn_revision.0,
+            "turn-1",
+            "run-1",
+            "call-1",
+            "grant-1",
+            "op-gate",
+            1,
+            receipt.turn_revision.0,
         ))
         .await
         .unwrap_err();
     assert_eq!(error.code, KernelErrorCode::GrantRevoked);
-}
+});
 
-#[tokio::test]
-async fn mirror_late_answer_of_an_old_run_is_stale() {
-    let store = MemoryRunStore::new();
+sdv_dual!(mirror_late_answer_of_an_old_run_is_stale, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     store
         .commit(commit_request(
@@ -148,7 +157,9 @@ async fn mirror_late_answer_of_an_old_run_is_stale() {
             1,
             vec![new_fact(
                 "fact-terminal",
-                DurableFact::RunTerminal { terminal: RunTerminal::Completed },
+                DurableFact::RunTerminal {
+                    terminal: RunTerminal::Completed,
+                },
             )],
         ))
         .await
@@ -160,21 +171,23 @@ async fn mirror_late_answer_of_an_old_run_is_stale() {
     // The old Run never prepared this call; even so the stale-run check fires first.
     let error = store
         .apply(mirror_allow_write(
-            "turn-1", "run-1", "call-1",
+            "turn-1",
+            "run-1",
+            "call-1",
             grant("turn-1", "run-1", "call-1", "grant-1"),
             "op-mirror",
         ))
         .await
         .unwrap_err();
     assert_eq!(error.code, KernelErrorCode::StaleRun);
-}
+});
 
-#[tokio::test]
-async fn mirror_rejects_argument_drift() {
-    let store = MemoryRunStore::new();
+sdv_dual!(mirror_rejects_argument_drift, store, {
     prepared(&store).await;
     let mut write = mirror_allow_write(
-        "turn-1", "run-1", "call-1",
+        "turn-1",
+        "run-1",
+        "call-1",
         grant("turn-1", "run-1", "call-1", "grant-1"),
         "op-mirror",
     );
@@ -182,4 +195,4 @@ async fn mirror_rejects_argument_drift() {
     let error = store.apply(write).await.unwrap_err();
     assert_eq!(error.code, KernelErrorCode::ArgumentsChanged);
     assert_eq!(revision(&store, "turn-1", "run-1").await, 2);
-}
+});

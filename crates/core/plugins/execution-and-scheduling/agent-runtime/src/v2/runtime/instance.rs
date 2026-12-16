@@ -231,15 +231,14 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             system_prompt: options.system_prompt.clone(),
             // 空扩展与未声明等价；空来源表示调用方未声明，二者都不占位。
             extras: (!options.extras.is_empty()).then(|| options.extras.clone()),
-            // 未指定模型时保持 `None`；Loop 请求阶段据此不提交模型目标，交由模型服务解析。
-            model: options.model.clone(),
             // 发起来源与受理时保持一致，供装配与适配阶段识别 compact 等实例。
             source: (!options.source.is_empty()).then(|| options.source.clone()),
-            tool_policy: options.tool_policy.clone(),
             interactive: self.interactive,
             // 索引在受理时登记过本代理：自根向下建树，并把本次 Run 的节点标成当前。
             // 未登记（理论上的旧实例/空标识）时保持未知，不合成根节点。
             inheritance_tree: self.inheritance.lock().unwrap().tree_for(&options.agent_id),
+            // 配置快照随选项冻结：工具策略、模型与展示字段都在这里，同一实例的 Run 共享。
+            presenter: options.presenter.clone(),
         }
     }
     /// 状态机动作：校验通过才变更；返回本次迁移（Agent 事件 + 前后对外状态），
@@ -361,6 +360,12 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     pub fn apply_requested_options(&self, requested: &AgentOptions) -> Result<(), AgentError> {
         let mut state = self.state.lock().unwrap();
         state.ensure_accepting()?;
+        use core_runtime_services::llm::profiles::PROFILE_IDENTITY;
+        if state.active_run.is_some()
+            && state.options.extras.get(PROFILE_IDENTITY) != requested.extras.get(PROFILE_IDENTITY)
+        {
+            return Err(AgentError::AgentOptionsConflict);
+        }
         let merged = admission::merge_options(&state.options, requested)?;
         if merged != state.options {
             state.options = merged;
@@ -380,7 +385,17 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         kind: QueueKind,
         limits: LoopLimits,
     ) -> Result<RunAgentReceipt, AgentError> {
-        self.accept(prompt, kind, false, limits)
+        self.accept(prompt, kind, None, limits, None)
+    }
+
+    pub(super) fn accept_bound_input(
+        &self,
+        prompt: Prompt,
+        kind: QueueKind,
+        limits: LoopLimits,
+        requested: &AgentOptions,
+    ) -> Result<RunAgentReceipt, AgentError> {
+        self.accept(prompt, kind, None, limits, Some(requested))
     }
 
     /// 受理一条由 Runtime 自己产生的输入（任务通知）。
@@ -391,8 +406,15 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         &self,
         prompt: Prompt,
         kind: QueueKind,
+        notification: SubmissionId,
     ) -> Result<RunAgentReceipt, AgentError> {
-        self.accept(prompt, kind, true, LoopLimits::default())
+        self.accept(
+            prompt,
+            kind,
+            Some(notification),
+            LoopLimits::default(),
+            None,
+        )
     }
 
     /// 原子分配提交标识，并按调度语义预留活动位置或加入对应队列。
@@ -403,22 +425,20 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         &self,
         prompt: Prompt,
         kind: QueueKind,
-        is_mute: bool,
+        notification: Option<SubmissionId>,
         limits: LoopLimits,
+        requested: Option<&AgentOptions>,
     ) -> Result<RunAgentReceipt, AgentError> {
         let mut state = self.state.lock().unwrap();
         state.ensure_accepting()?;
-        let principal = core_runtime_services::llm::model_route_principal();
-        let kind = if kind == QueueKind::Steer
-            && state
-                .active_run
-                .as_ref()
-                .is_some_and(|run| run.principal != principal)
+        // Preparation can yield after admission. Recheck the binding in the queue lock.
+        use core_runtime_services::llm::profiles::PROFILE_IDENTITY;
+        if let Some(options) = requested
+            && options.extras.get(PROFILE_IDENTITY) != state.options.extras.get(PROFILE_IDENTITY)
         {
-            QueueKind::Followup
-        } else {
-            kind
-        };
+            return Err(AgentError::AgentOptionsConflict);
+        }
+        let principal = core_runtime_services::llm::model_route_principal();
         let queued = match kind {
             QueueKind::Steer => state.steer.len(),
             QueueKind::Followup => state.followup.len(),
@@ -435,8 +455,43 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         );
         state.next_submission_seq += 1;
         let instance_id = self.identity.agent_instance_id.clone();
-        let submission_id =
-            SubmissionId::new(format!("{instance_id}-s{}", state.next_submission_seq));
+        let claim = core_runtime_services::recovery::current_claim();
+        let submission_id = claim
+            .as_ref()
+            .map(|k| k.submission_id.clone())
+            .or(notification)
+            .unwrap_or_else(|| {
+                SubmissionId::new(format!("{instance_id}-s{}", state.next_submission_seq))
+            });
+        let is_mute = core_runtime_services::recovery::is_notification(&submission_id.to_string());
+        if is_mute
+            && (state.active_run.as_ref().is_some_and(|run| {
+                run.submission_id == submission_id || run.consumed_steers.contains(&submission_id)
+            }) || state
+                .steer
+                .iter()
+                .chain(state.followup.iter())
+                .any(|input| input.submission_id == submission_id)
+                || state
+                    .settled_reports
+                    .iter()
+                    .any(|(_, report)| report.submission_id == submission_id))
+        {
+            return Err(AgentError::CancelledBeforeStart);
+        }
+        recovery::admit(
+            &self.ctx,
+            RunAgentRequest {
+                session_id: self.session_id.clone(),
+                prompt: prompt.clone(),
+                agent_options: state.options.clone(),
+                steer: Some(kind == QueueKind::Steer),
+                limits: limits.clone(),
+            },
+            &submission_id,
+            is_mute,
+            claim.as_ref(),
+        )?;
         let input = AcceptedInput {
             submission_id: submission_id.clone(),
             kind,
@@ -509,7 +564,36 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     /// 上下文装配阶段调用：这些输入不再属于任何队列，由调用方注入当前 Run。取走的
     /// 可见输入作为出队事实发布；`is_mute` 的任务通知不对外可见。
     pub fn take_steer_inputs(&self) -> Vec<AcceptedInput> {
-        let taken = self.state.lock().unwrap().take_steer_inputs();
+        let taken = {
+            let mut state = self.state.lock().unwrap();
+            let Some(run) = state.active_run.as_ref() else {
+                return Vec::new();
+            };
+            // Cross-principal inputs keep priority but must start with their own
+            // authority. Never attach them to a more privileged execution.
+            let count = state
+                .steer
+                .iter()
+                .take_while(|input| input.principal == run.principal)
+                .count();
+            {
+                for input in state.steer.iter().take(count) {
+                    if recovery::checkpoint(
+                        &self.ctx,
+                        &self.session_id,
+                        &input.submission_id,
+                        Some(&run.run_id),
+                        RecoveryPhase::Consumed,
+                    )
+                    .is_err()
+                    {
+                        run.cancellation_token.cancel();
+                        return Vec::new();
+                    }
+                }
+            }
+            state.take_steer_inputs(count)
+        };
         let consumed = queue_events::consumed(&self.session_id.to_string(), taken.iter());
         if !consumed.items.is_empty() {
             queue_events::emit(&self.ctx, &[queue_events::QueueEvent::Consumed(consumed)]);
@@ -855,6 +939,17 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         let inputs = merge_in_acceptance_order(state.followup.take_all(), state.steer.take_all());
         let purged_visible = inputs.iter().any(|input| !input.is_mute);
         for input in inputs {
+            if recovery::checkpoint(
+                &self.ctx,
+                &self.session_id,
+                &input.submission_id,
+                None,
+                RecoveryPhase::Cancelled,
+            )
+            .is_err()
+            {
+                tracing::warn!("queued cancellation checkpoint failed");
+            }
             self.record_settlement(
                 state,
                 SubmissionReport {
@@ -1070,8 +1165,8 @@ impl<H> InstanceState<H> {
     ///
     /// 上下文装配阶段由插队监听器调用：这些输入不再属于任何队列，由监听器转成附件
     /// 注入当前 Run。被消费的输入登记到活动 Run 上，终态随这次 Run 的报告一起交付。
-    pub(super) fn take_steer_inputs(&mut self) -> Vec<AcceptedInput> {
-        let taken = self.steer.take_all();
+    pub(super) fn take_steer_inputs(&mut self, count: usize) -> Vec<AcceptedInput> {
+        let taken = self.steer.take_prefix(count);
         if let Some(run) = self.active_run.as_mut() {
             run.consumed_steers
                 .extend(taken.iter().map(|input| input.submission_id.clone()));
@@ -1084,7 +1179,7 @@ impl<H> InstanceState<H> {
     /// 其余留在插队队列，由下一次 Run 的上下文装配阶段注入。
     pub(super) fn promote_first_steer(&mut self) {
         if let Some(input) = self.steer.take_first() {
-            self.followup.insert_ordered(input);
+            self.followup.promote(input);
         }
     }
 }

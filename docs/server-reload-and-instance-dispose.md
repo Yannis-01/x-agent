@@ -6,7 +6,7 @@
 
 1. `server.reload` 不是重启进程，也不是重新挂载整个 Cordis Runtime。它是一个**扩展重载编排器**：按类型重载 skills/commands、agents、extensions、MCP、plugins，聚合成每个类型的成功/失败结果。
 2. `instance.dispose` 不是关闭服务进程。它按 `directory` 或 `workspace` 定位一个工作区实例，中止该实例下的活动 prompt，清理会话等待项，并发布 `server.instance.disposed` 事件。
-3. 当前 Rust 仓只有这两个接口的 OpenAPI 契约和 SDK 客户端方法；生产 HTTP handler 尚未实现。`instance.dispose` 只在 `apps/server/tests/rust_sdk.rs` 的测试 fixture 中注册了一个固定返回 `true` 的路由。
+3. 当前 Rust 仓只有这两个接口的 OpenAPI 契约和 SDK 客户端方法；生产 HTTP handler 尚未实现。`instance.dispose` 只在 `apps/server/tests/integration/rust_sdk.rs` 的测试 fixture 中注册了一个固定返回 `true` 的路由。
 4. 推荐用**可注册的重载参与者端口 + 编排器**实现 `server.reload`；用**实例生命周期服务**实现 `instance.dispose`。两者都由 Core Bootstrap 的组合根注册 HTTP 路由，业务 crate 只实现端口，不感知 HTTP。
 
 ## 2. 旧能力盘点
@@ -620,7 +620,7 @@ flowchart TD
 5. 确认 MCP owner，接 `mcp` participant；`plugins` 只重载 MCP 定义并触发重连，不直接重启 MCP 进程。
 6. Bootstrap 注册 `server.reload` 路由，接 409/207/500；HTTP 边界负责 `core_wire` 类型与领域枚举转换。
 7. 实现 `InstanceLifecycle`，使用 `AgentRuntimeApi::abort`，接 `instance.dispose` 路由和 `server.instance.disposed` 事件；保留旧实例流关闭语义。
-8. 删除 `apps/server/tests/rust_sdk.rs` 中 `FixturePlugin` 的 `/api/{v1,v2}/instance/dispose` 固定路由，改为验证生产路由；保留必要的 SDK 兼容测试。
+8. 删除 `apps/server/tests/integration/rust_sdk.rs` 中 `FixturePlugin` 的 `/api/{v1,v2}/instance/dispose` 固定路由，改为验证生产路由；保留必要的 SDK 兼容测试。
 9. 补齐 v1/v2 契约测试、旧类型兼容测试、207/500/409 响应体和 SDK 处理测试。
 
 ## 10. 待确认

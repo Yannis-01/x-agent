@@ -39,7 +39,7 @@ struct Harness {
     project_file: std::path::PathBuf,
     /// 测试用的主目录，全局状态文件在它的 `user/.cac.json`。
     home: support::settings::Home,
-    authority: ToolAuthority,
+    authority: Arc<ToolAuthority>,
     tools: Arc<ToolRuntimeService>,
     mcp: Arc<McpService>,
     /// mcp_tool 型 Hook 的执行入口。
@@ -112,7 +112,7 @@ async fn mount_at(
         std::fs::write(&home.global_store, document.to_string()).unwrap();
     }
     home.mount(&context).await;
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let limit = |value| NonZeroUsize::new(value).expect("nonzero limit");
     let limits = OperationRecordLimits {
         max_operations: limit(256),
@@ -123,7 +123,7 @@ async fn mount_at(
     };
     let recorder = OperationRecordsHost::new(limits).unwrap().recorder();
     let host = ToolRuntimeHost::new(
-        authority.verifier(),
+        Arc::clone(&authority),
         ToolRuntimeLimits::default(),
         Handle::current(),
         recorder,
@@ -1307,4 +1307,211 @@ async fn a_hook_call_honours_the_deadline_and_the_cancellation() {
     // 测试用的服务器逐个处理请求，等它做完被取消的那一次再结束。
     tokio::time::sleep(Duration::from_millis(700)).await;
     harness.fiber.dispose().await.unwrap();
+}
+/// 代理定义里内联声明的 MCP 服务器：随代理的开始登记，随代理的关闭移除。
+mod agent_definition_servers {
+    use super::{Harness, mount};
+    use agent_runtime_contracts::execution_and_scheduling::{
+        AgentContext, AgentPresenterMcpServer,
+    };
+    use agent_runtime_contracts::services::execution_and_scheduling::events::{
+        AgentDisposedEvent, AgentLifecycle, AgentLoopStart, AgentLoopStartEvent, EventEnvelope,
+    };
+    use codeagent_plugin_subagent_management::{AgentCatalog, SubagentConfig};
+    use cordis_plugin_sdk::Event as _;
+    use cordis_plugin_sdk::{DispatchMode, EventRouting, InjectSpec, Plugin, PluginRunContext};
+    use serde_json::json;
+    use std::{collections::BTreeMap, convert::Infallible, io, sync::Arc};
+    use subagent_management_contracts::SubagentCatalogService;
+
+    /// 把一个子代理目录发布到运行时，与真实的挂载方式相同。
+    struct Catalogue(SubagentCatalogService);
+
+    impl Plugin for Catalogue {
+        type Config = ();
+        type Input = ();
+        type PrepareError = Infallible;
+        type ApplyError = io::Error;
+
+        fn name(&self) -> &str {
+            "test.subagent.catalogue"
+        }
+
+        fn prepare(&self, (): Self::Config) -> Result<Self::Input, Self::PrepareError> {
+            Ok(())
+        }
+
+        fn inject(&self, (): &Self::Input) -> InjectSpec {
+            InjectSpec::none()
+        }
+
+        async fn apply(&self, context: PluginRunContext, (): &Self::Input) -> io::Result<()> {
+            context
+                .provide(Arc::new(self.0.clone()))
+                .map(|_| ())
+                .map_err(io::Error::other)
+        }
+    }
+
+    /// 登记表当前列出的服务器名称，按名称排序。
+    async fn server_names(harness: &Harness) -> Vec<String> {
+        let mut names: Vec<String> = harness
+            .mcp
+            .servers()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|status| status.name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// 像运行时一样，通知一个带内联服务器的代理开始运行。
+    async fn loop_starts(harness: &Harness, session: &str, agent_type: &str) {
+        let mut agent_context: AgentContext = serde_json::from_value(json!({
+            "identity": {
+                "runtime_id": "runtime",
+                "session_id": session,
+                "agent_instance_id": "instance",
+            },
+            "generation": 1,
+            "agent_id": "agent",
+            "parent_agent_id": "parent",
+            "agent_name": agent_type,
+            "agent_type": agent_type,
+            "system_prompt": "You review changes.",
+            "presenter": {},
+        }))
+        .unwrap();
+        // 端口 9 没有服务在监听：连接会失败，但登记照常完成，测试不依赖任何服务器。
+        agent_context.presenter.mcp_servers =
+            Some(vec![AgentPresenterMcpServer::Inline(BTreeMap::from([
+                ("type".to_owned(), json!("http")),
+                ("url".to_owned(), json!("http://127.0.0.1:9/mcp")),
+            ]))]);
+        let envelope = EventEnvelope::new(
+            "event-1".to_owned(),
+            AgentLoopStartEvent::NAME,
+            "2026-12-15T00:00:00.000Z".to_owned(),
+            AgentLoopStart {
+                session_id: agent_context.identity.session_id.clone(),
+                submission_id: serde_json::from_value(json!("submission-1")).unwrap(),
+                agent_context,
+            },
+        )
+        .with_session_id(session.to_owned());
+        harness
+            .runtime
+            .context()
+            .with_event_routing(EventRouting::Broadcast)
+            .events()
+            .dispatch::<AgentLoopStartEvent>(DispatchMode::Parallel, envelope)
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+    }
+
+    /// 像运行时一样，通知一个代理实例已经关闭。
+    async fn agent_closes(harness: &Harness, session: &str) {
+        let lifecycle: AgentLifecycle = serde_json::from_value(json!({
+            "identity": {
+                "runtime_id": "runtime",
+                "session_id": session,
+                "agent_instance_id": "instance",
+            },
+            "agent_state": {
+                "status": "Idle",
+                "loop_status": "Idle",
+                "agent_status": "Disposed",
+            },
+            "run_id": null,
+            "agent_kind": null,
+        }))
+        .unwrap();
+        let envelope = EventEnvelope::new(
+            "event-2".to_owned(),
+            AgentDisposedEvent::NAME,
+            "2026-12-15T00:00:01.000Z".to_owned(),
+            lifecycle,
+        )
+        .with_session_id(session.to_owned());
+        harness
+            .runtime
+            .context()
+            .with_event_routing(EventRouting::Broadcast)
+            .events()
+            .dispatch::<AgentDisposedEvent>(DispatchMode::Parallel, envelope)
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn inline_servers_follow_the_lifetime_of_their_agent() {
+        let harness = mount(json!({})).await;
+        let user = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let user_agents = user.path().join("agents");
+        let project_agents = project.path().join("agents");
+        std::fs::create_dir_all(&user_agents).unwrap();
+        std::fs::create_dir_all(&project_agents).unwrap();
+        std::fs::write(
+            user_agents.join("reviewer.md"),
+            "---\nname: reviewer\ndescription: Reviews changes\n---\nYou review changes.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project_agents.join("auditor.md"),
+            "---\nname: auditor\ndescription: Audits changes\n---\nYou audit changes.\n",
+        )
+        .unwrap();
+        let catalogue = SubagentCatalogService::new(AgentCatalog::load(&SubagentConfig::new(
+            &user_agents,
+            &project_agents,
+        )));
+        harness
+            .runtime
+            .context()
+            .plugin(Catalogue(catalogue), ())
+            .await
+            .unwrap();
+        assert!(server_names(&harness).await.is_empty());
+
+        // 用户级定义的内联服务器：代理开始时登记。
+        loop_starts(&harness, "session-1", "reviewer").await;
+        let names = server_names(&harness).await;
+        let registered: Vec<&String> = names
+            .iter()
+            .filter(|name| name.starts_with("agent:reviewer:"))
+            .collect();
+        assert_eq!(registered.len(), 1, "{names:?}");
+        assert!(registered[0].ends_with("-0"), "{}", registered[0]);
+
+        // 项目级定义的内联服务器不登记：它可能来自克隆下来的代码仓库。
+        loop_starts(&harness, "session-2", "auditor").await;
+        let names = server_names(&harness).await;
+        assert!(
+            !names.iter().any(|name| name.starts_with("agent:auditor:")),
+            "{names:?}"
+        );
+        assert_eq!(names.len(), 1, "{names:?}");
+
+        // 另一个代理实例使用自己的名称，不会覆盖前一个实例的服务器。
+        loop_starts(&harness, "session-3", "reviewer").await;
+        assert_eq!(server_names(&harness).await.len(), 2);
+
+        // 代理实例关闭时，只移除它自己登记的服务器。
+        agent_closes(&harness, "session-1").await;
+        let names = server_names(&harness).await;
+        assert_eq!(names.len(), 1, "{names:?}");
+        agent_closes(&harness, "session-3").await;
+        assert!(server_names(&harness).await.is_empty());
+        // 再次关闭不报错，也没有东西可移除。
+        agent_closes(&harness, "session-3").await;
+
+        harness.fiber.dispose().await.unwrap();
+    }
 }

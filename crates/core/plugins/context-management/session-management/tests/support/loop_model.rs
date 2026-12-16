@@ -3,6 +3,7 @@
 //! 与 `fake_model`（v1 目录模型）不同，这里实现的是 v2 的 `LlmRuntimeService` 契约：
 //! 每次分派把 `AdapterCall` 原样录下，再回一段固定文本，让运行正常收敛。
 
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
@@ -22,6 +23,8 @@ pub struct RecordingModel {
     calls: AdapterCallLog,
     /// 回复的内容块；为空时只发布结束分片。
     blocks: Arc<Vec<ContentBlock>>,
+    /// 按调用顺序消费的脚本；为空时使用 `blocks`。
+    script: Arc<Mutex<VecDeque<Vec<ContentBlock>>>>,
 }
 
 impl RecordingModel {
@@ -29,6 +32,7 @@ impl RecordingModel {
         Self {
             calls: Arc::clone(calls),
             blocks: Arc::default(),
+            script: Arc::default(),
         }
     }
 
@@ -38,6 +42,16 @@ impl RecordingModel {
         Self {
             calls: Arc::clone(calls),
             blocks: Arc::new(blocks),
+            script: Arc::default(),
+        }
+    }
+
+    /// 按调用顺序回复不同内容块的模型：每次分派消费脚本里的一帧。
+    pub fn with_script(calls: &AdapterCallLog, script: Vec<Vec<ContentBlock>>) -> Self {
+        Self {
+            calls: Arc::clone(calls),
+            blocks: Arc::default(),
+            script: Arc::new(Mutex::new(script.into())),
         }
     }
 }
@@ -56,12 +70,18 @@ impl LlmRuntimeBinder for RecordingModel {
 struct RecordingBackend {
     calls: AdapterCallLog,
     blocks: Arc<Vec<ContentBlock>>,
+    script: Arc<Mutex<VecDeque<Vec<ContentBlock>>>>,
 }
 
 impl PreparedCallBackend for RecordingBackend {
     fn stream(&self, input: AdapterCall) -> ChunkStream {
         self.calls.lock().unwrap().push(input);
-        let blocks = self.blocks.as_ref().clone();
+        let blocks = self
+            .script
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front()
+            .unwrap_or_else(|| self.blocks.as_ref().clone());
         if blocks.is_empty() {
             // 不带分片的模型：回复只在结束分片里给出。
             return stream::iter([finish_chunk(reply_text())]).boxed();
@@ -136,6 +156,7 @@ impl LlmRuntimeApi for RecordingModel {
                 RecordingBackend {
                     calls,
                     blocks: Arc::clone(&self.blocks),
+                    script: Arc::clone(&self.script),
                 },
             ))
         })
@@ -175,6 +196,15 @@ pub async fn mount_recording_model(root: &Context, calls: &AdapterCallLog) {
 /// 把回复一段文本并带完成分片的记录型模型发布为当前代次的 `LlmRuntimeService`。
 pub async fn mount_block_model(root: &Context, calls: &AdapterCallLog) {
     mount_recording_model_with(root, RecordingModel::with_blocks(calls, reply_text())).await;
+}
+
+/// 把按调用顺序回复不同内容块的记录型模型发布为当前代次的 `LlmRuntimeService`。
+pub async fn mount_scripted_model(
+    root: &Context,
+    calls: &AdapterCallLog,
+    script: Vec<Vec<ContentBlock>>,
+) {
+    mount_recording_model_with(root, RecordingModel::with_script(calls, script)).await;
 }
 
 /// 把记录型模型发布为当前代次的 `LlmRuntimeService`。

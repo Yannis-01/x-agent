@@ -129,14 +129,14 @@ fn local_logging_accepts_permission_approval_workspace_and_sandbox_diagnostics()
     );
 }
 
-/// SDV for `subscriber` 中 Agent Runtime 日志层与本机日志层的分工
+/// SDV for `subscriber` 中 Agent Runtime 一族与两个输出层的关系
 ///
 /// # Brief
 /// 1. 用两个内存 writer 分别作为本机日志层和 Agent Runtime 文件层的输出。
-/// 2. 先后以 Agent Runtime、工具运行时、后台任务的 target、宿主自己的 target 和无关 target 各发一条事件。
-/// 3. 断言前三个 target 的事件只进入文件层，宿主事件只进入本机层，无关 target 两处都不进入。
+/// 2. 以子代理派发、Agent Runtime、工具运行时、后台任务的 target，以及宿主自己的 target 和无关 target 各发一条事件。
+/// 3. 断言前四个 target 的事件同时进入文件层与本机层，宿主事件只进入本机层，无关 target 两处都不进入。
 #[test]
-fn sdv_observability_routes_agent_runtime_tracing_events_only_to_the_runtime_log() {
+fn sdv_observability_routes_agent_runtime_family_to_the_runtime_log_and_local_diagnostics() {
     let local = Captured::default();
     let runtime_log = Captured::default();
     let local_writer = local.clone();
@@ -151,7 +151,12 @@ fn sdv_observability_routes_agent_runtime_tracing_events_only_to_the_runtime_log
         ),
         || {
             tracing::info!(
-                target: codeagent_plugin_agent_runtime::LOG_TARGET,
+                target: codeagent_plugin_agent_coordination::LOG_TARGET,
+                agent_id = "agent-1",
+                "fixture subagent dispatch event"
+            );
+            tracing::info!(
+                target: crate::observability::AGENT_RUNTIME_LOG_TARGET,
                 "fixture runtime event"
             );
             tracing::info!(
@@ -170,22 +175,43 @@ fn sdv_observability_routes_agent_runtime_tracing_events_only_to_the_runtime_log
     );
 
     let runtime_lines = runtime_log.lines();
-    assert_eq!(runtime_lines.len(), 3);
-    assert_eq!(runtime_lines[0]["target"], "codeagent_agent_runtime");
+    assert_eq!(runtime_lines.len(), 4);
+    assert_eq!(
+        runtime_lines[0]["target"],
+        codeagent_plugin_agent_coordination::LOG_TARGET
+    );
+    assert_eq!(runtime_lines[0]["fields"]["agent_id"], "agent-1");
     assert_eq!(
         runtime_lines[0]["fields"]["message"],
+        "fixture subagent dispatch event"
+    );
+    assert_eq!(runtime_lines[1]["target"], "codeagent_agent_runtime");
+    assert_eq!(
+        runtime_lines[1]["fields"]["message"],
         "fixture runtime event"
     );
-    assert_eq!(runtime_lines[0]["level"], "INFO");
-    assert_eq!(runtime_lines[1]["target"], "codeagent_tool_runtime");
-    assert_eq!(runtime_lines[1]["fields"]["call_id"], "call-1");
-    assert_eq!(runtime_lines[2]["target"], "codeagent_background_jobs");
-    assert_eq!(runtime_lines[2]["fields"]["task_id"], "task-1");
+    assert_eq!(runtime_lines[1]["level"], "INFO");
+    assert_eq!(runtime_lines[2]["target"], "codeagent_tool_runtime");
+    assert_eq!(runtime_lines[2]["fields"]["call_id"], "call-1");
+    assert_eq!(runtime_lines[3]["target"], "codeagent_background_jobs");
+    assert_eq!(runtime_lines[3]["fields"]["task_id"], "task-1");
 
     let local_lines = local.lines();
-    assert_eq!(local_lines.len(), 1);
-    assert_eq!(local_lines[0]["target"], super::TARGET);
-    assert_eq!(local_lines[0]["fields"]["message"], "fixture host event");
+    assert_eq!(local_lines.len(), 5);
+    let local_targets: Vec<&str> = local_lines
+        .iter()
+        .map(|line| line["target"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        local_targets,
+        [
+            "codeagent_agent_coordination",
+            "codeagent_agent_runtime",
+            "codeagent_tool_runtime",
+            "codeagent_background_jobs",
+            super::TARGET,
+        ]
+    );
 }
 
 /// SDV for `subscriber` 中 context-management 文件层的路由

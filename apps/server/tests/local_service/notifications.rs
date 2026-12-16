@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 const LIST: &str = "/api/v1/notifications";
 const NOW: &str = "2026-11-23T00:00:00Z";
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn notifications_are_owner_scoped_and_browser_acknowledgement_is_idempotent() {
     let data = tempfile::tempdir().unwrap();

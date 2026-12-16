@@ -250,7 +250,7 @@ pub fn first_request_labels(calls: &AdapterCallLog) -> Vec<String> {
     let request = calls.first().expect("the turn sends a model request");
     labels(&request.messages)
         .into_iter()
-        .filter(|label| !label.contains("Today's date is now"))
+        .filter(|label| !label.contains("Today's date is"))
         .collect()
 }
 

@@ -13,7 +13,7 @@
 | 接口名 | Subagent（契约 crate `subagent/api.rs`） |
 | 接口职责 | 子代理派发、终止、续命、恢复与查询——定义层/派发层/执行层(同步/后台/继承型)/结果与生命周期/恢复续命；三态是实现细节，不在端口上 |
 | 调用方 | 派发/终止/续命：Tool Runtime 的 `invoke` → `Agent` 工具执行体；查询类：agent-loop 等经 trait 直接调用 |
-| 被调用方 | `SubagentCoordinator`（插件 `src/subagent/mod.rs`） |
+| 被调用方 | `SubagentCoordinator`（插件 `src/subagent/coordinator.rs`） |
 | 方法签名 | 8 个方法，全部 `fn .. -> BoxFuture<'a, T>`（对象安全，不用 `#[async_trait]`）：`dispatch(input, caller)`、`terminate(caller, agent_id)`、`resume_stopped(parent_session, agent_id, message)`、`query_recovery_candidates(parent_session)`、`batch_recover(parent_session, agent_ids)`、`get_subagent_result(parent_session, agent_id)`、`wait_subagents(parent_session, agent_ids, timeout)`、`list_subagents(parent_session)` |
 | 入参 | `DispatchInput { description, task_prompt, agent_type?, run_mode?, register_name?, isolation? }` + `CallerContext { session_id, agent_id, agent_type? }`；`run_mode` 四态：`Sync` / `Background` / `Fork` / `SilentFork` |
 | 出参 | `Result<DispatchResult, AgentCoordinationError>`（`Sync(SyncResult)` / `Background(BackgroundResult)` / `Inherited(InheritedResult)` / `SilentFork(SilentForkResult { agent_id })`，按实际形态） |
@@ -50,7 +50,7 @@
 | 被调用方 | `DefinitionLayer`（服务 `codeagent.subagent.catalog`） |
 | 方法签名 | `fn resolve_definition<'a>(&'a self, agent_type: Option<&'a str>, caller: &'a CallerContext) -> BoxFuture<'a, Result<ResolvedDefinition, AgentCoordinationError>>` |
 | 入参 | `agent_type: Option<&str>`（`None` 走内置 `general-purpose`）；`caller` 目前不参与解析，保留为调用方一路带下去的形状 |
-| 出参 | `Result<ResolvedDefinition, AgentCoordinationError>`（定义名/系统提示/工具策略/模型/权限模式/后台标志/最大轮次） |
+| 出参 | `Result<ResolvedDefinition, AgentCoordinationError>`（定义名/系统提示词/配置快照 `presenter`/隔离/后台标志） |
 | 异常约定 | AgentTypeNotFound / AgentModeNotSubagent / CatalogueUnavailable / UnsupportedModelAlias |
 | 备注 | mode 只接受 subagent/all；`Primary` 拒绝且不回退通用代理；每次派发都按当前目录重新解析，不缓存 |
 
@@ -61,7 +61,7 @@
 | 接口名 | SubagentDispatch |
 | 接口职责 | 派发层——形态判定、深度计算与门控的唯一入口，产出执行计划与已占用的门控槽位 |
 | 调用方 | `SubagentCoordinator::dispatch` |
-| 被调用方 | `DispatchLayer`（`subagent/dispatch.rs`） |
+| 被调用方 | `DispatchLayer`（`subagent/dispatch/mod.rs`） |
 | 方法签名 | `fn route_and_gate<'a>(&'a self, resolved: ResolvedDefinition, input: &'a DispatchInput, caller: &'a CallerContext) -> BoxFuture<'a, Result<PlannedDispatch, AgentCoordinationError>>` |
 | 入参 | 已解析定义、派发输入、调用方上下文；本方法不回查定义目录 |
 | 出参 | `PlannedDispatch { plan: DispatchPlan, slot: GateSlot }`（槽位在 `execute` 返回后立即归还） |
@@ -77,7 +77,7 @@
 | 调用方 | `SubagentCoordinator::execution(form)` |
 | 被调用方 | 各形态实现各自注入：`execute_sync::SyncExecution` / `execute_background::BackgroundExecution` / `execute_fork::ForkExecution`（`tracked` 为继承型，`silent` 为静默 fork） |
 | 方法签名 | `fn execute<'a>(&'a self, plan: DispatchPlan) -> BoxFuture<'a, Result<DispatchResult, AgentCoordinationError>>` |
-| 入参 | plan: DispatchPlan（含父会话 ID、父 agent ID、子代理 ID、深度、形态、模型、工具策略、权限模式、隔离方式、`max_turns`） |
+| 入参 | plan: DispatchPlan（含父会话 ID、父 agent ID、子代理 ID、深度、形态、配置快照 `presenter`、隔离方式） |
 | 出参 | `Result<DispatchResult, AgentCoordinationError>` |
 | 异常约定 | 上游失败按 `crate::error` 映射；执行侧取消 → `Cancelled`，失败 → `Runtime`；继承型缺后台能力 → `BackgroundUnavailable`，分叉持久化失败 → `Internal` |
 | 备注 | 普通子代理 `create_session(session_id=agent_id)`，继承型 `fork_session`；后台/继承型 `TaskRuntimePort::register`，同步不登记；四种形态都按 `plan.isolation` 决定是否建立隔离副本：能力检查先于建会话/分叉，子会话建好后建立，运行收场后收尾。继承型结果里的 `workspace_path`/`workspace_branch` 只在请求隔离时有值，且同时有值或同时为 `None` |
@@ -89,7 +89,7 @@
 | 接口名 | SubagentResults |
 | 接口职责 | 结果与生命周期层——台账的唯一写入口，也是查询、列表与批量等待的来源 |
 | 调用方 | 协调器（成功/失败结算）与三个执行实现（登记终态、记录任务编号） |
-| 被调用方 | `ResultLayer`（`subagent/result.rs`） |
+| 被调用方 | `ResultLayer`（`subagent/result/mod.rs`） |
 | 方法签名 | `register(plan) -> SubagentTask`、`notify_terminal(agent_id, status, summary)`、`get_result(parent_session, agent_id) -> SubagentResult`、`wait_many(parent_session, agent_ids, timeout)`、`list(parent_session)`、`record(parent_session, agent_id) -> DispatchRecord`、`is_owned_by_another_session(parent_session, agent_id) -> bool`、`classify_failure(agent_id, error_type)`、`attach_task(agent_id, task_id)`、`claim_termination(parent_session, agent_id)`、`release_termination(parent_session, agent_id)`、`settle_background(_classified)(parent_session, agent_id, status, summary[, error_type])`，全部返回 `BoxFuture<Result<_, AgentCoordinationError>>` |
 | 异常约定 | 没有记录 → AgentNotFound；`notify_terminal` 的 `status` 不是终态（`Completed`/`Failed`/`Terminated`）→ Internal |
 | 备注 | 首个终态生效；摘要在 `notify_terminal` 内按 `RESULT_MAX_CHARS` 截断；去重/预算规则仍随 Task 落地（§3.1.6.12）。**哪些方法读盘**：`get_result`/`wait_many`/`record`/`claim_termination`/`release_termination`/`settle_background` 在内存未命中时回读 `{session_data_dir(parent_session)}/subagents/agent-<id>.ledger.json`；`notify_terminal`/`classify_failure`/`attach_task`/`attach_submission` 只接受本进程内存里的活记录（调用方是这次运行的收场方），记录已离开内存时按 AgentNotFound 报出、不跨重启。**父会话是查询范围**：内存命中同样按 `(parent_session, agent_id)` 过滤，挂在别的父会话下的记录按“没有这条记录”报出；`is_owned_by_another_session` 是唯一例外，只回答布尔归属（终止链路据此回答 `NotOwner`），不返回记录内容 |
@@ -101,7 +101,7 @@
 | 接口名 | SubagentRecovery |
 | 接口职责 | 续命与恢复——续跑已停止的子代理、算恢复候选、批量恢复 |
 | 调用方 | `SubagentCoordinator` |
-| 被调用方 | `RecoveryLayer`（`subagent/recovery.rs`） |
+| 被调用方 | `RecoveryLayer`（`subagent/recovery/mod.rs`） |
 | 方法签名 | `resume_stopped(parent_session, agent_id, message) -> ResumeResult`、`candidates(parent_session) -> Vec<RecoveryCandidate>`、`batch_recover(parent_session, agent_ids) -> RecoveryPipelineResult`，全部返回 `BoxFuture<Result<_, AgentCoordinationError>>` |
 | 入参 | `agent_id`/`message`/`parent_session`/`agent_ids`（标识一律 `core_contracts::AgentId`/`SessionId`） |
 | 出参 | `ResumeResult`（终态与新的 submission 标识）、`Vec<RecoveryCandidate>`、`RecoveryPipelineResult` |
@@ -115,7 +115,7 @@
 | 接口名 | `SubagentMetadataStore`（契约 crate `subagent/api.rs`） |
 | 接口职责 | 元数据存储层——把一次派发的元数据写到父会话的 `subagents/agent-<id>.meta.json`，按标识读回，并在收场时补终态 |
 | 调用方 | 写元数据的执行实现（`SyncExecution` / `BackgroundExecution` / `ForkExecution::tracked`）：**建出子会话之后、`run_agent` 受理之前**各写一次身份元数据（静默 fork 不写）；结果层（`ResultLayer`）在首次写入台账终态时读回并补 `status`/`endTime`；`session.children` 端点只读 |
-| 被调用方 | `MetadataStoreLayer`（`subagent/metadata_store.rs`），上游是 `FileSystemService` 与 `SessionService`（`SessionApi::get_session_data_dir`） |
+| 被调用方 | `MetadataStoreLayer`（`subagent/result/metadata.rs`），上游是 `FileSystemService` 与 `SessionService`（`SessionApi::get_session_data_dir`） |
 | 方法签名 | `write_metadata(location, metadata) -> Result<(), AgentCoordinationError>`、`read_metadata(location) -> Result<Option<SubagentMetadata>, AgentCoordinationError>`，两者都返回 `BoxFuture`（对象安全） |
 | 入参 | `SubagentMetadataLocation { parent_session_id, agent_id }` + `SubagentMetadata { agent_type?, worktree_path?, nested_agent_depth?, description?, parent_session_id?, status?, start_time?, end_time? }` |
 | 出参 | 写入 `Result<(), _>`；读取 `Result<Option<SubagentMetadata>, _>`（没有记录是 `Ok(None)`，不是错误） |

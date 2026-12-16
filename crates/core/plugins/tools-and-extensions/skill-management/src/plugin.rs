@@ -128,7 +128,11 @@ impl Plugin for SkillPlugin {
             context.service_snapshot::<skill_command_contracts::SlashCommandRegistryService>()
         {
             let sync = Arc::new(
-                crate::slash::SkillSlashSync::new().with_inline(Arc::new(inline_shell(&context))),
+                crate::slash::SkillSlashSync::new()
+                    .with_inline(Arc::new(inline_shell(&context)))
+                    .with_subtasks(Arc::new(skill_command_contracts::BackgroundSubtasks::new(
+                        context.context().clone(),
+                    ))),
             );
             // 目录扫描在阻塞线程池上完成，不占 Tokio 的执行线程。
             if let Some(skills) = crate::slash::SkillSlashSync::snapshot(catalog.clone()).await {

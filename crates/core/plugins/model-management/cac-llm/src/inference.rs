@@ -26,7 +26,9 @@ use model_access_contracts::{
 use model_providers_contracts::model_defaults::{
     ModelCallDefaults, RequestOverrides, ResolvedCallDefaults,
 };
-use model_selection_contracts::TranscriptModelSelection;
+use model_selection_contracts::{
+    SessionModelRequest, TranscriptModelSelector, services::ModelSelector,
+};
 use std::{
     collections::BTreeMap,
     num::NonZeroU32,
@@ -115,12 +117,42 @@ enum RouteSource<'a> {
     },
 }
 
+/// A dedicated host can bind one fixed model without a selection store.
+/// Losing a dynamic selector must never turn into a global default.
+#[derive(Clone, Copy)]
+pub(crate) enum SessionDefault {
+    RequireSelection,
+    FixedCatalog,
+}
+
+#[derive(Clone)]
 struct CatalogScope<'a> {
+    session_default: SessionDefault,
     catalog: &'a LlmRuntime,
-    selector: Option<&'a dyn ModelSelectionBackend>,
+    selector: Option<CatalogSelector<'a>>,
     routes: Option<&'a ModelRouteScope>,
-    session_models: Option<&'a ServiceRef<TranscriptModelSelection>>,
+    session_models: Option<&'a ServiceRef<TranscriptModelSelector>>,
     call_defaults: Option<ServiceRef<ModelCallDefaults>>,
+}
+
+#[derive(Clone)]
+enum CatalogSelector<'a> {
+    Borrowed(&'a dyn ModelSelectionBackend),
+    Service(ServiceRef<ModelSelector>),
+}
+
+impl CatalogSelector<'_> {
+    fn call<T>(
+        &self,
+        read: impl FnOnce(&dyn ModelSelectionBackend) -> Result<T, ModelSelectionError>,
+    ) -> Result<T, ModelSelectionError> {
+        match self {
+            Self::Borrowed(selector) => read(*selector),
+            Self::Service(selector) => selector
+                .call(|selector, _| read(selector))
+                .map_err(|_| ModelSelectionError::Unavailable)?,
+        }
+    }
 }
 
 impl<'a> ScopedModelRuntime<'a> {
@@ -133,7 +165,15 @@ impl<'a> ScopedModelRuntime<'a> {
         context: CallContext,
         codecs: CodecRegistry,
     ) -> Self {
-        Self::for_catalog_with_session_models(catalog, selector, routes, context, codecs, None)
+        Self::for_catalog_with_session_models(
+            catalog,
+            selector,
+            routes,
+            context,
+            codecs,
+            None,
+            SessionDefault::RequireSelection,
+        )
     }
 
     pub(crate) fn for_catalog_with_session_models(
@@ -142,13 +182,15 @@ impl<'a> ScopedModelRuntime<'a> {
         routes: Option<&'a ModelRouteScope>,
         context: CallContext,
         codecs: CodecRegistry,
-        session_models: Option<&'a ServiceRef<TranscriptModelSelection>>,
+        session_models: Option<&'a ServiceRef<TranscriptModelSelector>>,
+        session_default: SessionDefault,
     ) -> Self {
         Self {
             request_log: None,
             source: RouteSource::Catalog(CatalogScope {
+                session_default,
                 catalog,
-                selector,
+                selector: selector.map(CatalogSelector::Borrowed),
                 routes,
                 session_models,
                 call_defaults: None,
@@ -156,6 +198,14 @@ impl<'a> ScopedModelRuntime<'a> {
             context,
             codecs,
         }
+    }
+
+    /// Resolve model selection through the published plugin service.
+    pub fn with_model_selector(mut self, selector: Option<ServiceRef<ModelSelector>>) -> Self {
+        if let RouteSource::Catalog(scope) = &mut self.source {
+            scope.selector = selector.map(CatalogSelector::Service);
+        }
+        self
     }
 
     /// Attach the optional host service that owns per-session request recording.
@@ -197,6 +247,37 @@ impl<'a> ScopedModelRuntime<'a> {
 }
 
 impl CatalogScope<'_> {
+    // A local transcript can have a registered project even when the durable
+    // session lookup has no row. Never replace a scope supplied by the binder.
+    async fn launcher_project(
+        &self,
+        context: &CallContext,
+    ) -> Result<Option<ModelRouteScope>, CoreError> {
+        if self.routes.is_some()
+            || !matches!(
+                core_runtime_services::llm::model_route_principal(),
+                Some(core_runtime_services::http_server::RequestPrincipal::Launcher)
+            )
+        {
+            return Ok(None);
+        }
+        let (Some(store), Some(id)) = (self.session_models, context.session_id.clone()) else {
+            return Ok(None);
+        };
+        store
+            .call_async(move |store, _| async move { store.0.launcher_session_routes(&id).await })
+            .await
+            .map_err(|_| MODEL_UNAVAILABLE)?
+            .map_err(|_| MODEL_UNAVAILABLE)
+    }
+
+    fn with_project<'a>(&'a self, project: &'a Option<ModelRouteScope>) -> CatalogScope<'a> {
+        CatalogScope {
+            routes: self.routes.or(project.as_ref()),
+            ..self.clone()
+        }
+    }
+
     /// 在可见目录中解析指定模型，或按 `context` 解析默认模型。
     /// 仅提供模型 ID 时取按接入 ID 排序的首条可用路由。仅提供接入时须与默认模型的接入一致。
     async fn target(
@@ -236,47 +317,70 @@ impl CatalogScope<'_> {
         let admission = self.routes.map_or(TurnAdmissionScope::Launcher, |scope| {
             TurnAdmissionScope::Owner(&scope.owner_id)
         });
-        let model = match (self.selector, &context.session_id) {
+        let model = match (self.selector.as_ref(), &context.session_id) {
             (Some(selector), Some(session)) => {
-                match selector.current(session.as_str(), admission) {
-                    Ok(choice) => choice.model,
-                    Err(ModelSelectionError::SessionNotFound) if target.route.is_none() => {
-                        match SessionModelFallback::for_call(context) {
-                            Some(SessionModelFallback::Selected(model)) => model,
-                            Some(SessionModelFallback::Initial) => {
-                                let stored = match self.session_models {
-                                    Some(store) => {
-                                        let id = session.clone();
-                                        store
-                                            .call_async(
-                                                |store, _| async move { store.0.get(&id).await },
-                                            )
-                                            .await
-                                            .map_err(|_| MODEL_UNAVAILABLE)?
-                                            .map_err(|_| MODEL_UNAVAILABLE)?
-                                    }
-                                    None => None,
-                                };
-                                match stored {
-                                    Some(model) => model,
-                                    None => crate::initial_transcript_model(
-                                        self.catalog,
-                                        selector,
-                                        admission,
-                                        self.routes,
-                                    )
-                                    .map_err(|_| MODEL_UNAVAILABLE)?,
-                                }
-                            }
-                            None => return Err(MODEL_UNAVAILABLE),
-                        }
+                let agent = SessionModelFallback::for_call(context);
+                if let Some(store) = self.session_models {
+                    // 显式指定的本次 Agent 模型不改变会话选择。
+                    if target.route.is_none()
+                        && let Some(SessionModelFallback::Selected(model)) = agent
+                    {
+                        model
+                    } else {
+                        let id = session.clone();
+                        let routes = self.routes.cloned();
+                        store
+                            .call_async(move |service, _| async move {
+                                service
+                                    .0
+                                    .select(&id, routes, SessionModelRequest::Read)
+                                    .await
+                            })
+                            .await
+                            .map_err(|_| MODEL_UNAVAILABLE)?
+                            .map_err(|_| MODEL_UNAVAILABLE)?
                     }
-                    Err(_) => return Err(MODEL_UNAVAILABLE),
+                } else {
+                    // 独立注入的推理后端可以不发布会话服务。
+                    match selector.call(|selector| selector.current(session.as_str(), admission)) {
+                        Ok(choice) => choice.model,
+                        Err(ModelSelectionError::SessionNotFound) if target.route.is_none() => {
+                            match agent {
+                                Some(SessionModelFallback::Selected(model)) => model,
+                                Some(SessionModelFallback::Initial) => selector
+                                    .call(|selector| {
+                                        crate::initial_transcript_model(
+                                            self.catalog,
+                                            selector,
+                                            admission,
+                                            self.routes,
+                                        )
+                                    })
+                                    .map_err(|_| MODEL_UNAVAILABLE)?,
+                                None => return Err(MODEL_UNAVAILABLE),
+                            }
+                        }
+                        Err(_) => return Err(MODEL_UNAVAILABLE),
+                    }
                 }
             }
-            (Some(selector), None) => self.initial_model(selector, admission)?,
-            (None, Some(_)) => return Err(MODEL_UNAVAILABLE),
-            (None, None) => self
+            (Some(selector), None) => selector
+                .call(|selector| match self.routes {
+                    Some(scope) => selector.initial_model_for(admission, scope),
+                    None => selector.initial_model(admission),
+                })
+                .map_err(|_| MODEL_UNAVAILABLE)?,
+            (None, Some(_))
+                if !matches!(self.session_default, SessionDefault::FixedCatalog)
+                    || target.route.is_some()
+                    || !matches!(
+                        SessionModelFallback::for_call(context),
+                        Some(SessionModelFallback::Initial)
+                    ) =>
+            {
+                return Err(MODEL_UNAVAILABLE);
+            }
+            (None, _) => self
                 .routes
                 .map_or_else(
                     || self.catalog.effective_default(),
@@ -294,18 +398,6 @@ impl CatalogScope<'_> {
                 .ok_or(MODEL_UNAVAILABLE);
         }
         Ok(model)
-    }
-
-    fn initial_model(
-        &self,
-        selector: &dyn ModelSelectionBackend,
-        admission: TurnAdmissionScope<'_>,
-    ) -> Result<ModelRef, CoreError> {
-        match self.routes {
-            Some(scope) => selector.initial_model_for(admission, scope),
-            None => selector.initial_model(admission),
-        }
-        .map_err(|_| MODEL_UNAVAILABLE)
     }
 }
 
@@ -346,9 +438,16 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
             {
                 return Err(CoreError::InvalidConfig);
             }
+            let mut context = self.context.clone();
             let (route, budget, defaults) = match &self.source {
                 RouteSource::Catalog(scope) => {
+                    let project = scope.launcher_project(&self.context).await?;
+                    let scope = scope.with_project(&project);
                     let model = scope.target(options.target, &self.context).await?;
+                    if let Some(project) = &project {
+                        context.subject_id = project.owner_id.clone().into();
+                        context.workspace_id = project.workspace_id.clone().map(Into::into);
+                    }
                     if let Some(defaults) = &scope.call_defaults {
                         let provider = scope
                             .routes
@@ -414,7 +513,6 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                 });
             }
             let model = route.model_ref().clone();
-            let context = self.context.clone();
             let request_log = self.request_log.clone();
             Ok(crate::prepared_call::prepare_dispatch(
                 ModelInfo {
@@ -425,7 +523,10 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                     max_attempts: route.retry_max_attempts(),
                 },
                 route.publication_revision(),
-                move |call| {
+                move |mut call| {
+                    if let Some(id) = &context.session_id {
+                        call.metadata.session_id = Some(id.as_str().to_owned());
+                    }
                     let purpose = call.purpose;
                     let call_signal = call.signal.clone();
                     // Share the pre-codec request with the writer, including large images.
@@ -477,6 +578,8 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
         Box::pin(async move {
             let (model, capabilities) = match &self.source {
                 RouteSource::Catalog(scope) => {
+                    let project = scope.launcher_project(&self.context).await?;
+                    let scope = scope.with_project(&project);
                     let model = scope.target(target, &self.context).await?;
                     let capabilities = scope
                         .catalog
@@ -601,7 +704,7 @@ fn stream_route(
             RequestOverrides { stop: controls.stop.clone(), ..RequestOverrides::default() }
         };
         let has_tools = !call.tools.is_empty();
-        let openai_chat = route.protocol_profile() == Some("openai-chat");
+        let structured_profile = matches!(route.protocol_profile(), Some("openai-chat" | "openai-responses"));
         for control in unsupported_controls(&controls, supports_controls) {
             yield Chunk::Extension {
                 block_index: None,
@@ -610,7 +713,7 @@ fn stream_route(
             };
         }
         // Bound Turns use the kernel request to preserve their admitted tool set and budget.
-        let use_structured = turn.is_none() && (has_tools || openai_chat);
+        let use_structured = turn.is_none() && (has_tools || structured_profile);
         if use_structured {
             let result = require_text(capabilities, !call.system.is_empty() || !call.messages.is_empty())
                 .map_err(CallFailure::from)
@@ -860,12 +963,10 @@ fn validate_call(
                             block_type,
                             payload,
                         } if block_type == CONTEXT_ATTACHMENT_BLOCK => {
-                            context_attachment_text(payload).map(|text| {
-                                ContentBlock::Text {
-                                    text: text.to_owned(),
-                                    citations: None,
-                                    cache_control: None,
-                                }
+                            context_attachment_text(payload).map(|text| ContentBlock::Text {
+                                text: text.to_owned(),
+                                citations: None,
+                                cache_control: None,
                             })
                         }
                         block => Some(block.clone()),

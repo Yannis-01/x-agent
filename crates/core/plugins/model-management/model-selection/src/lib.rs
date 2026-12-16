@@ -7,9 +7,9 @@ pub use http::{
     CatalogAuthorization, CatalogCaller, CatalogProviderRead, CatalogRead, CatalogReader,
     CatalogScopeError, CatalogScopeFuture, CatalogScopeResolver, DeclaredProviderRead,
     DeclaredUnavailable, DefaultModelUpdater, HTTP_ROUTES, ModelCatalogQuery, ProvidersReadCheck,
-    RefreshFuture, RefreshPublisher, SessionScopeResolver, TranscriptScopeResolver,
+    RefreshFuture, RefreshPublisher, TranscriptScopeResolver,
 };
-pub use plugin::{ModelSelectionPlugin, SelectionConfig};
+pub use plugin::{ModelSelectionPlugin, SelectionConfig, with_launcher_project};
 pub use session_model_selection::{TranscriptModelError, TranscriptModelStore};
 
 mod descriptor;

@@ -6,36 +6,61 @@ use std::{fs, path::Path};
 
 const NOW: &str = "2026-11-22T00:00:00Z";
 
+#[path = "../../../../../../../apps/server/tests/support/recovery_http.rs"]
+mod http;
+
 #[tokio::test]
-#[ignore = "v1 持久 Turn 已删除；mock 不执行 Turn，原用例等待 V2 宿主接入"]
 async fn maintenance_recovery_serves_without_permission_business_dependencies() {
+    use codeagent_plugin_permission_approval::contracts::services::permission_approval::PermissionApprovalService;
+    use configuration_and_feature_flags_contracts::services::SettingsProvider;
+
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path();
     publish_backup(data, "2026-11-22", "maintenance-session", "v1");
     fs::create_dir_all(data.join("db")).unwrap();
     let primary = data.join("db/codeagent.sqlite");
     fs::write(&primary, "unreadable database").unwrap();
-    let service = crate::service::LocalService::open(
-        data,
-        "127.0.0.1:0".parse().unwrap(),
-        "maintenance-test-token",
-    )
-    .await
-    .unwrap();
+    let mut service =
+        crate::service::LocalService::open(data, "127.0.0.1:0".parse().unwrap(), http::TOKEN)
+            .await
+            .unwrap();
     assert!(service.maintenance);
     assert!(
         service
-            .runtime
-            .service::<configuration_and_feature_flags_contracts::services::SettingsProvider>()
-            .is_err()
+            .state
+            .storage
+            .as_ref()
+            .unwrap()
+            .session_exists("maintenance-session")
+            .unwrap()
     );
-    tokio::time::timeout(
-        Duration::from_secs(15),
-        service.serve_until(std::future::ready(())),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    service.bind_resident_sdk_device("maintenance-test-device".into(), |_| Ok(()));
+    let context = service.runtime.context();
+    let address = service.local_addr().unwrap();
+    let (stop, stopping) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(service.serve_until(async {
+        let _ = stopping.await;
+    }));
+
+    let status = http::request(address, "GET", "/api/v1/status", "").await;
+    assert_eq!(http::json_body(&status)["status"], "maintenance");
+
+    let health = http::request(address, "GET", "/api/v2/global/health", "").await;
+    assert!(health.starts_with("HTTP/1.1 503"), "{health}");
+    let body: serde_json::Value =
+        serde_json::from_str(health.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["healthy"], false);
+    assert!(context.get::<SettingsProvider>().is_err());
+    assert!(context.get::<PermissionApprovalService>().is_err());
+    let create = http::request(address, "POST", "/api/v2/session", "{}").await;
+    assert!(create.starts_with("HTTP/1.1 503"), "{create}");
+
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(fs::read_to_string(primary).unwrap(), "unreadable database");
 }
 

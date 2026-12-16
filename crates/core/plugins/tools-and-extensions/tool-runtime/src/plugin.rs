@@ -19,7 +19,10 @@ mod catalog;
 mod discovery;
 pub use discovery::{DeferredTool, ToolSessionDiscoveryService};
 mod gateway;
+mod kernel_tool_port;
 mod text_catalog;
+
+pub use kernel_tool_port::{KernelToolPortConfig, KernelToolPortPlugin};
 
 pub use catalog::{ToolCatalogProviderInput, ToolCatalogProviderPlugin};
 pub use gateway::{ToolGatewayPlugin, ToolGatewayService};

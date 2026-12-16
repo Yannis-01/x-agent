@@ -8,6 +8,7 @@ use context_management_contracts::{
     session::{ConversationMessage, ConversationMessageExt, MessageBlock, MessageId},
 };
 use serde_json::{Value, json};
+use std::path::Path;
 
 fn facts() -> SessionFacts {
     SessionFacts {
@@ -61,6 +62,61 @@ fn message(
     let mut message = wrap(ConversationMessage::new(blocks));
     message.head_mut().id = MessageId(id.to_owned());
     message
+}
+
+#[test]
+fn user_input_projects_visible_text_in_order_with_transcript_part_ids() {
+    let sessions = SessionFactsCache::default();
+    sessions.insert("s", SessionEntry::default());
+    let mut user = message(
+        Message::User,
+        "u",
+        vec![
+            MessageBlock::Text {
+                text: "输入".into(),
+            },
+            MessageBlock::ToolResult {
+                tool_use_id: ToolCallId::new("c"),
+                content: "secret".into(),
+                is_error: false,
+            },
+            MessageBlock::Text {
+                text: "第二段".into(),
+            },
+        ],
+    );
+    let records = created_notifications(&sessions, "s", &user);
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0].event_type, "message.created");
+    for (event, expected_index, expected_text) in
+        [(&records[1], 0, "输入"), (&records[2], 2, "第二段")]
+    {
+        assert_eq!(event.event_type, "message.part.updated");
+        assert_eq!(
+            event.payload["part"],
+            crate::codeagent::session::view::text_part("s", "u", expected_index, expected_text)
+        );
+    }
+    assert!(
+        records
+            .iter()
+            .all(|n| !n.payload.to_string().contains("secret"))
+    );
+    user.head_mut().id = MessageId("hidden".into());
+    user.head_mut().is_mute = true;
+    assert!(created_notifications(&sessions, "s", &user).is_empty());
+    assert!(message_body_info(&user, "s", None).is_none());
+    let assistant = message(Message::Assistant, "a", vec![]);
+    let reply = created_notifications(&sessions, "s", &assistant);
+    assert_eq!(reply[0].payload["info"]["parentID"], "u");
+    user.head_mut().is_mute = false;
+    user.head_mut().is_persist = false;
+    assert_eq!(created_notifications(&sessions, "s", &user).len(), 1);
+    user.head_mut().is_persist = true;
+    user.head_mut()
+        .meta
+        .insert("isCompactSummary".into(), json!(true));
+    assert_eq!(created_notifications(&sessions, "s", &user).len(), 1);
 }
 
 #[test]
@@ -130,4 +186,79 @@ fn message_body_info_is_a_complete_message_that_names_its_parent() {
 
     let system = message(Message::System, "m-0", vec![]);
     assert!(message_body_info(&system, "s", None).is_none());
+}
+
+fn usage() -> ContextUsage {
+    ContextUsage {
+        session_id: context_management_contracts::SessionId::from("s1"),
+        input_usage: 12,
+        output_usage: 3,
+        cache_usage: 9,
+        estimate_total_usage: 14,
+        context_window: 200_000,
+    }
+}
+
+/// 轮尾用量通知必须同时给出「已用」和「窗口」：客户端只有两者都在时才能换算占用比例，
+/// 少一项就整条丢弃（侧栏保持上一轮的数字）。
+#[test]
+fn context_usage_carries_the_measured_tokens_and_the_current_window() {
+    let payload = context_usage_payload(&usage(), Some("/proj"));
+    assert_eq!(payload["sessionID"], json!("s1"), "{payload}");
+    assert_eq!(payload["info"]["id"], json!("s1"), "{payload}");
+    assert_eq!(payload["info"]["tokens"]["input"], json!(12.0), "{payload}");
+    assert_eq!(payload["info"]["tokens"]["output"], json!(3.0), "{payload}");
+    assert_eq!(
+        payload["info"]["tokens"]["cache"]["read"],
+        json!(9.0),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["info"]["tokens"]["contextTokens"],
+        json!(14.0),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["info"]["tokens"]["contextWindow"],
+        json!(200_000.0),
+        "{payload}"
+    );
+}
+
+/// 工作目录是客户端绑定样本的依据：会话没登记过目录时不写这个键，而不是写空串。
+#[test]
+fn context_usage_omits_the_directory_when_the_session_was_never_registered() {
+    let payload = context_usage_payload(&usage(), None);
+    assert!(payload["info"].get("directory").is_none(), "{payload}");
+    let payload = context_usage_payload(&usage(), Some("/proj"));
+    assert_eq!(payload["info"]["directory"], json!("/proj"), "{payload}");
+}
+
+/// `session.deleted` 必须带完整的会话结构：客户端按类型解码，缺字段会连事件一起丢弃，
+/// 删除就永远感知不到。
+#[test]
+fn session_deleted_carries_a_complete_session_info() {
+    let payload = session_deleted_payload("s1", Some(facts()), None, Some("Fix login"));
+    assert_eq!(payload["sessionID"], json!("s1"), "{payload}");
+    let info = &payload["info"];
+    assert_eq!(info["id"], json!("s1"), "{payload}");
+    assert_eq!(info["directory"], json!("/proj"), "{payload}");
+    assert_eq!(info["title"], json!("Fix login"), "{payload}");
+    assert_eq!(info["time"]["created"], json!(1000.0), "{payload}");
+    assert_eq!(info["time"]["updated"], json!(2000.0), "{payload}");
+    for key in ["slug", "projectID", "version"] {
+        assert!(info.get(key).is_some(), "missing {key}: {payload}");
+    }
+}
+
+/// 会话不在本代次登记表里时用关闭载荷的 `cwd` 兜底，标题回退默认值而不是空串。
+#[test]
+fn session_deleted_falls_back_to_the_close_cwd_and_the_default_title() {
+    let payload = session_deleted_payload("s1", None, Some(Path::new("/closed")), None);
+    assert_eq!(payload["info"]["directory"], json!("/closed"), "{payload}");
+    assert_eq!(payload["info"]["title"], json!(DEFAULT_TITLE), "{payload}");
+
+    let payload = session_deleted_payload("s1", None, None, Some("   "));
+    assert_eq!(payload["info"]["directory"], json!(""), "{payload}");
+    assert_eq!(payload["info"]["title"], json!(DEFAULT_TITLE), "{payload}");
 }

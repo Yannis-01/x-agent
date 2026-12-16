@@ -14,6 +14,7 @@ source_components = ["agent-plugins-tool"]
 codeagent-plugin-tool-runtime.path = "../tool-runtime"
 cordis-plugin-sdk.workspace = true
 core-contracts.workspace = true
+language-service-contracts.workspace = true
 core-plugin-catalog.path = "../../../../../crates/core/contracts/core-plugin-catalog"
 serde.version = "1"
 serde.features = ["derive"]

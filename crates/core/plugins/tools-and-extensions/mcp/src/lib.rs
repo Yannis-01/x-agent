@@ -7,7 +7,12 @@
 //!
 //! 工具是否进入模型的上下文、按需加载与搜索，由消费工具运行时的一方决定；
 //! 本插件只负责登记与转发。依赖方向是单向的：本插件不依赖对话运行时或会话。
+//!
+//! 带定义的代理可以在定义里内联声明 MCP 服务器。本插件订阅运行时的
+//! `agent.loop_start` 通知，在代理开始时为它登记这些服务器，在代理关闭时移除，
+//! 见 `agent_servers` 模块。
 
+mod agent_servers;
 mod config;
 mod connection;
 mod decision;
@@ -17,6 +22,7 @@ mod events;
 mod http;
 mod plugin;
 mod registry;
+pub use registry::receipts;
 mod reload;
 mod stdio_launcher;
 mod store;
@@ -41,6 +47,7 @@ pub struct McpConfig {
     /// 用户级和项目本地服务器所在的全局状态文件。为空时是用户主目录下的 `.cac.json`。
     /// 它只用于向接口报告配置文件的位置；读写由配置插件完成。
     global_store: Option<PathBuf>,
+    receipts: Option<Arc<dyn receipts::ReceiptJournal>>,
 }
 
 impl McpConfig {
@@ -52,7 +59,15 @@ impl McpConfig {
             launcher,
             tool_scope: ToolAuthority::new().root_scope(),
             global_store: None,
+            receipts: None,
         }
+    }
+
+    /// Bind the host journal for negotiated operation receipts.
+    #[must_use]
+    pub fn with_receipts(mut self, journal: Arc<dyn receipts::ReceiptJournal>) -> Self {
+        self.receipts = Some(journal);
+        self
     }
 
     /// 改用宿主签发的工具作用域。

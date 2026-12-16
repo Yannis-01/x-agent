@@ -221,6 +221,8 @@ pub enum StoreError {
     InvalidDocument,
     BuiltIn,
     ProjectOverride,
+    /// The requested provider is supplied by read-only startup settings.
+    FlagOverride,
     AlreadyExists,
     NotFound,
     LegacyReadOnly,
@@ -234,6 +236,7 @@ impl StoreError {
             Self::InvalidDocument => "provider_invalid_settings",
             Self::BuiltIn => "provider_builtin_read_only",
             Self::ProjectOverride => PROJECT_OVERRIDE,
+            Self::FlagOverride => "provider_flag_override",
             Self::AlreadyExists => "provider_already_exists",
             Self::NotFound => "provider_not_found",
             Self::LegacyReadOnly => LEGACY_READ_ONLY,
@@ -246,6 +249,7 @@ impl StoreError {
             Self::InvalidRequest => "Invalid provider request",
             Self::InvalidDocument => "Invalid model provider settings",
             Self::BuiltIn => "Built-in providers cannot be changed",
+            Self::FlagOverride => "Providers from startup settings are read-only",
             Self::ProjectOverride => "Edit the workspace settings file to change this provider",
             Self::AlreadyExists => "Provider already exists",
             Self::NotFound => "Provider does not exist",
@@ -258,6 +262,7 @@ impl StoreError {
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ProviderSource {
+    Flag,
     User,
     Project,
     Legacy,
@@ -409,6 +414,64 @@ fn unavailable_reason(
         return CandidateUnavailable::MissingCredential;
     }
     CandidateUnavailable::Unavailable
+}
+
+impl ProviderSummary {
+    pub(super) fn mark_flag(&mut self, ids: &BTreeSet<String>) {
+        if ids.contains(&self.provider_id) {
+            self.source = ProviderSource::Flag;
+            self.readonly = true;
+            self.readonly_reason = Some(StoreError::FlagOverride.code());
+        }
+    }
+}
+
+/// IDs in the transient layer shadow either format of the same provider.
+pub(super) fn provider_ids(document: &Document) -> Result<BTreeSet<String>, StoreError> {
+    Ok([table(document, "providers")?, custom_providers(document)?]
+        .into_iter()
+        .flatten()
+        .flat_map(|map| map.keys().cloned())
+        .collect())
+}
+
+pub(super) fn remove_providers(document: &mut Document, ids: &BTreeSet<String>) {
+    if ids.is_empty() {
+        return;
+    }
+    let remove = |map: &mut Document| {
+        if let Some(providers) = map
+            .get_mut("providers")
+            .and_then(SettingsValue::as_object_mut)
+        {
+            providers.retain(|id, _| !ids.contains(id));
+        }
+    };
+    remove(document);
+    if let Some(enterprise) = document
+        .get_mut("enterprise")
+        .and_then(SettingsValue::as_object_mut)
+    {
+        remove(enterprise);
+    }
+}
+
+pub(super) fn overlay_providers(
+    document: &mut Document,
+    flag: &Document,
+) -> Result<(), StoreError> {
+    if let Some(legacy) = table(flag, "providers")? {
+        table_mut(document, "providers")?.extend(legacy.clone());
+    }
+    if let Some(enterprise) = table(flag, "enterprise")? {
+        let target = table_mut(document, "enterprise")?;
+        for key in ["providers", "modelCapabilities"] {
+            if let Some(entries) = table(enterprise, key)? {
+                table_mut(target, key)?.extend(entries.clone());
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn summaries(

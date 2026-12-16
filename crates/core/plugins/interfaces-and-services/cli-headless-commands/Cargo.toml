@@ -14,6 +14,13 @@ cordis-plugin-sdk = { workspace = true }
 core-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+agent-runtime-contracts = { workspace = true }
+context-management-contracts = { workspace = true }
+core-runtime-services = { path = "../../../contracts/core-runtime-services" }
+agent-plugin-http = { path = "../../../../common/plugin-http" }
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "sync"] }
 
 [dev-dependencies]
 cli-framework = { path = "../../../../common/cli-framework" }

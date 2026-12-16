@@ -14,7 +14,7 @@
 |---|---|---|---|
 | §1 | 内部 trait（crate 内部端口，六层） | 本设计（无 wire 类型） | ✅ 已落地 |
 | §2 | 对外 API（5 个 REST，`/api/v2` 前缀） | `core-openapi::v2::team` + `core-wire` | ✅ 已落地（插件内 `src/http/team.rs`） |
-| §3 | SSE 事件（13 类） | 原计划 `core-wire::events::team` | ⏸ 本轮**不发布**（已回退：事件契约 crate、`TeamEventSink` 与公开事件登记均已移除） |
+| §3 | SSE 事件（13 类） | `agent-coordination-contracts::team::events`（载荷复用 `core-wire::events::team`） | ✅ 声明 13 类、发射 5 类（成员状态/档位/终止、收件箱消息、团队删除）；其余 8 类待事实来源，见 [SSE 事件与映射](13-events-and-sse.md) |
 | §4 | 与 SSE/HTTP 的对应关系（取代原独立控制通道小节） | — | — |
 
 ### 1. 内部 trait 契约（六层）

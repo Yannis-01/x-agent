@@ -1,6 +1,6 @@
 //! Extension custom tools registered into the native Tool Runtime.
 
-use codeagent_compatibility_sidecar_manager::{
+use codeagent_compatibility_plugin_host_manager::{
     PluginTool, SidecarBridge, SidecarError, SidecarErrorKind, ToolContext, ToolExecuteRequest,
     ToolExecuteResponse,
 };
@@ -26,14 +26,14 @@ impl ExtensionTools {
         runtime: &ToolRuntimeService,
         scope: &ScopeKey,
         workspace: &str,
+        declarations: Vec<PluginTool>,
     ) -> Self {
-        let declarations = bridge.tools().await;
         let mut owners = HashMap::<String, ToolRegistrationOwner>::new();
         let mut registrations = Vec::new();
         for declaration in declarations {
             let owner = owners
                 .entry(declaration.plugin_id.clone())
-                .or_insert_with(ToolRegistrationOwner::new)
+                .or_default()
                 .clone();
             match register_tool(bridge, runtime, scope, declaration, owner, workspace) {
                 Ok(registration) => registrations.push(registration),
@@ -94,7 +94,7 @@ fn build_definition(
     ToolDefinition::new(
         ToolName::new(name)?,
         tool.description,
-        tool.parameters,
+        serde_json::Value::Object(tool.parameters),
         Vec::new(),
         None,
         executor,
@@ -129,7 +129,17 @@ async fn execute_extension_tool(
     let request = ToolExecuteRequest {
         plugin_id: plugin_id.to_string(),
         tool: tool.to_string(),
-        args: prepared.effective_arguments().clone(),
+        // 边界契约里工具参数是 JSON 对象；模型给出的不是对象时按工具错误返回，不发给单元。
+        args: match prepared.effective_arguments() {
+            serde_json::Value::Object(arguments) => arguments.clone(),
+            _ => {
+                return Ok(produced(ToolExecuteResponse {
+                    output: "tool arguments must be a JSON object".to_owned(),
+                    is_error: true,
+                    metadata: None,
+                }));
+            }
+        },
         context,
         budget_ms,
     };

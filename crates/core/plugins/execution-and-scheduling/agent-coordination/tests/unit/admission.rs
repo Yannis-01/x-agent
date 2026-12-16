@@ -31,7 +31,7 @@ fn a_plain_prompt_is_not_owned_even_with_an_agent_name() {
 fn team_and_subagent_instances_are_owned() {
     assert!(owns(&team_options()));
     let mut subagent = AgentOptions::new("worker".into(), "worker");
-    subagent.source = crate::subagent::run_options::SOURCE.into();
+    subagent.source = crate::subagent::execution::options::SOURCE.into();
     subagent.agent_kind = Some(AgentKind::Background);
     assert!(owns(&subagent));
 }
@@ -62,7 +62,7 @@ fn a_different_identity_is_a_conflict() {
 #[test]
 fn a_different_model_is_not_an_identity_conflict() {
     let mut requested = team_options();
-    requested.model = Some(ModelRef::new("provider", "model-b"));
+    requested.presenter.model = Some(ModelRef::new("provider", "model-b"));
     requested.system_prompt = "new instructions".into();
     assert!(
         !identity_conflict(&team_options(), &requested),

@@ -1,6 +1,6 @@
 ## Context
 
-`core-openapi` 与 `core-wire` 已定义 `server.reload`（`ReloadRequest` / `ReloadResult`）与 `instance.dispose`（`InstanceDisposeQuery` / `BooleanResponse`）的 v1/v2 契约，但 Core Bootstrap 没有注册路由；`apps/server/tests/rust_sdk.rs` 用夹具路由让 `instance.dispose` 固定返回 `true`。工作区已有一版基于 Cordis 事件转发的实现（未提交），本 change 以本设计为对照对其进行对齐、补齐测试并提交。
+`core-openapi` 与 `core-wire` 已定义 `server.reload`（`ReloadRequest` / `ReloadResult`）与 `instance.dispose`（`InstanceDisposeQuery` / `BooleanResponse`）的 v1/v2 契约，但 Core Bootstrap 没有注册路由；`apps/server/tests/integration/rust_sdk.rs` 用夹具路由让 `instance.dispose` 固定返回 `true`。工作区已有一版基于 Cordis 事件转发的实现（未提交），本 change 以本设计为对照对其进行对齐、补齐测试并提交。
 
 ### 横切约定
 
@@ -52,8 +52,8 @@ routed_skills: []
 | `crates/core/bootstrap/src/lib.rs` | 注册 v1/v2 路由 | `docs/server-reload-and-instance-dispose.md:305-325`、`:446-459` | 1 |
 | `crates/core/bootstrap/src/models.rs` | `ServerState` 持有生命周期事件上下文与实例级重载锁 | `docs/server-reload-and-instance-dispose.md:262-264` | 1 |
 | `crates/core/bootstrap/src/service/startup.rs` | 启动时把运行时上下文绑定到 `ServerState` | `docs/server-reload-and-instance-dispose.md:305-311` | 1 |
-| `crates/core/bootstrap/tests/server_lifecycle.rs` | 通过公开 HTTP/SSE 接口验证事件转发 | `specs/server-reload-forwarding/spec.md`；`specs/instance-dispose-forwarding/spec.md`；`docs/server-reload-and-instance-dispose.md:576-610` | 1 |
-| `apps/server/tests/rust_sdk.rs` | 删除固定返回 `true` 的 dispose 夹具路由 | `docs/server-reload-and-instance-dispose.md:621` | 1 |
+| `crates/core/bootstrap/tests/integration/server_lifecycle.rs` | 通过公开 HTTP/SSE 接口验证事件转发 | `specs/server-reload-forwarding/spec.md`；`specs/instance-dispose-forwarding/spec.md`；`docs/server-reload-and-instance-dispose.md:576-610` | 1 |
+| `apps/server/tests/integration/rust_sdk.rs` | 删除固定返回 `true` 的 dispose 夹具路由 | `docs/server-reload-and-instance-dispose.md:621` | 1 |
 | `crates/core/plugins/session-controller/src/instance_dispose.rs` | 订阅 dispose 事件，列出目标会话并中止活动 Run（兼容模式，不关闭会话） | `instanceDisposeRuntime-cac.ts::createInstanceDisposeRuntime`（36-45 行） | 1 |
 | `crates/core/bootstrap/src/service/public_events.rs` | 把 `server.reloaded` 与 `server.instance.disposed` 登记为进程级公开事件 | `specs/server-reload-forwarding/spec.md`；`specs/instance-dispose-forwarding/spec.md` | 1 |
 | `docs/server-reload-and-instance-dispose.md` | 用户指定的参考设计，随 change 入库 | 用户指定参考文档 | 1 |
@@ -101,7 +101,7 @@ HTTP 转发实现为 `crates/core/bootstrap/src/server_lifecycle.rs`，在 `rout
 
 ### D1-6. 测试夹具
 
-删除 `apps/server/tests/rust_sdk.rs` 中 `FixturePlugin` 注册的 `/api/v1|v2/instance/dispose` 固定路由，避免与生产路由重叠；SDK 测试继续断言 `instance_dispose` 返回 `true`，但走生产路由。
+删除 `apps/server/tests/integration/rust_sdk.rs` 中 `FixturePlugin` 注册的 `/api/v1|v2/instance/dispose` 固定路由，避免与生产路由重叠；SDK 测试继续断言 `instance_dispose` 返回 `true`，但走生产路由。
 
 ### D1-7. 鉴权响应体沿用 Core 中间件
 
@@ -133,7 +133,7 @@ SSE 总线上游已重构为“按业务 Scope 绑定 workspace、独立事件�
 ### 测试策略
 
 - 单元测试: 无。`src/` 内禁止测试；转发逻辑全部通过公开 HTTP 与 SSE 接口验证。
-- 集成测试: `crates/core/bootstrap/tests/server_lifecycle.rs` 以 `LocalService::open` 启动服务，挂载一个订阅两个事件的测试插件，用原始 TCP 客户端发送 HTTP 请求与读取 SSE 帧；`apps/server/tests/rust_sdk.rs` 验证 SDK v1/v2 通过生产路由调用 `instance_dispose`。
+- 集成测试: `crates/core/bootstrap/tests/integration/server_lifecycle.rs` 以 `LocalService::open` 启动服务，挂载一个订阅两个事件的测试插件，用原始 TCP 客户端发送 HTTP 请求与读取 SSE 帧；`apps/server/tests/integration/rust_sdk.rs` 验证 SDK v1/v2 通过生产路由调用 `instance_dispose`。
 
 ### Spec → Test 映射
 

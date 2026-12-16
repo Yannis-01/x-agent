@@ -17,16 +17,18 @@ agent-runtime-activity = { path = "../../../../common/runtime-activity" }
 axum = "0.8"
 cordis-plugin-sdk.workspace = true
 core-contracts = { workspace = true }
+core-wire.workspace = true
 futures-util = "0.3"
 matchit = "=0.8.4"
 socket2 = "0.6"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tower = { version = "0.5", features = ["util"] }
 
+serde_json = "1"
+
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 tokio = { version = "1", features = ["time"] }
 
 [ "dependencies"."core-plugin-catalog" ]

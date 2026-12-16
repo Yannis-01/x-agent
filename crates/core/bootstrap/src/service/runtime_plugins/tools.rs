@@ -17,9 +17,7 @@ use codeagent_plugin_tool_fs::{
 use codeagent_plugin_tool_fs_search::{
     GlobOptions, GrepEngineOptions, ToolFsSearchConfig, ToolFsSearchPlugin,
 };
-use codeagent_plugin_tool_lsp::{
-    CallEdge, CallHierarchyItem, Hover, LanguageService, LspPosition, Symbol, SymbolLocation,
-};
+#[cfg(feature = "default-tool-lsp")]
 use codeagent_plugin_tool_lsp::{LspConfig, LspOptions, LspPlugin, NoGitignore};
 use codeagent_plugin_tool_mcp_resources::{McpResourcesConfig, McpResourcesPlugin};
 use codeagent_plugin_tool_notebook::{NotebookEditConfig, NotebookEditOptions, NotebookEditPlugin};
@@ -98,6 +96,7 @@ pub(super) async fn mount(
     data_dir: &Path,
     storage: Option<Arc<storage_contracts::services::StorageService>>,
     flag_settings_path: Option<&Path>,
+    recovery: Option<&crate::service::execution_recovery::Journal>,
 ) -> io::Result<(ToolAssembly, Arc<LocalSubprocessHost>)> {
     let mut mounted = Vec::new();
     let scope = tools.authority.root_scope();
@@ -128,6 +127,10 @@ pub(super) async fn mount(
         Arc::new(crate::mcp_stdio::LocalStdioLauncher::new(subprocess)),
     )
     .with_tool_scope(scope.clone());
+    let mcp_config = match recovery {
+        Some(journal) => journal.bind_receipts(mcp_config),
+        None => mcp_config,
+    };
     runtime
         .mount_service::<_, McpService>(McpPlugin, mcp_config)
         .await?;
@@ -141,6 +144,7 @@ pub(super) async fn mount(
             cwd,
             jobs.clone(),
             flag_settings_path,
+            powershell.as_deref(),
         ));
     }
     if powershell.is_some() {
@@ -149,6 +153,7 @@ pub(super) async fn mount(
             cwd,
             None,
             flag_settings_path,
+            powershell.as_deref(),
         ));
     }
     if !shells.is_empty() {
@@ -260,9 +265,36 @@ pub(super) async fn mount(
         )
         .await?;
     }
-    // LSP 注册门控：语言服务宿主尚未落地时使用未连接的占位实现，工具登记后
-    // 每次调用都返回"未连接"的引导文本，而不是让工具从模型面消失。
+    // 语言服务宿主：按目录管理语言服务器并向 LSP 工具发布服务。它不注册工具，
+    // 激活时也不启动任何进程；服务器在第一次被需要时才启动。挂载在 LSP 工具
+    // 之前，工具在装配时取用这里发布的服务。
+    #[cfg(feature = "default-tool-lsp")]
     if std::env::var_os("ENABLE_LSP_TOOL").is_none_or(|value| value != "0") {
+        let language = if let Ok(subprocess) =
+            runtime.service::<subprocess_contracts::SubprocessExecutorService>()
+        {
+            runtime
+                .mount_service::<_, language_service_contracts::LanguageServiceSlot>(
+                    codeagent_plugin_language_service::LanguageServicePlugin,
+                    codeagent_plugin_language_service::LanguageServiceConfig {
+                        directory: Arc::from(cwd),
+                        launcher: Arc::new(
+                            codeagent_plugin_language_service::StreamingServerLauncher::new(
+                                subprocess,
+                            ),
+                        ),
+                    },
+                )
+                .await?;
+            let service = runtime
+                .service::<language_service_contracts::LanguageServiceSlot>()
+                .map_err(io::Error::other)?;
+            Arc::clone(&service.0)
+        } else {
+            return Err(io::Error::other(
+                "the language service host requires the subprocess executor",
+            ));
+        };
         mount_one(
             runtime,
             &mut mounted,
@@ -272,7 +304,7 @@ pub(super) async fn mount(
                 scope: scope.clone(),
                 registration: registration("codeagent/tool/lsp"),
                 options: LspOptions::new(cwd.to_path_buf()),
-                language: Arc::new(NoLanguageService),
+                language,
                 ignore: Arc::new(NoGitignore),
                 enabled: true,
             },
@@ -375,6 +407,7 @@ pub(super) async fn mount(
                     run: runtime.context(),
                 },
             ))),
+            policies: Arc::clone(&tools.policies),
         },
     )
     .await?;
@@ -389,7 +422,19 @@ pub(super) async fn mount_task_list(
     tools: &ToolRuntimeHandle,
     data_dir: &Path,
 ) -> io::Result<()> {
-    let id = PluginId::from("codeagent.tools.task-list");
+    let slot = "codeagent.tools.task-list";
+    if let Some(replacement) =
+        super::super::host_assembly::take_serving_replacement(&runtime.context(), slot)?
+    {
+        return super::super::host_assembly::mount_selected_replacement(
+            slot,
+            replacement,
+            runtime,
+            data_dir,
+        )
+        .await;
+    }
+    let id = PluginId::from(slot);
     if runtime
         .settled_state(&id)
         .await
@@ -442,6 +487,7 @@ fn shell_tool(
     cwd: &Path,
     jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
     flag_settings_path: Option<&Path>,
+    powershell: Option<&std::ffi::OsStr>,
 ) -> ShellToolConfig {
     ShellToolConfig {
         kind,
@@ -461,10 +507,27 @@ fn shell_tool(
             )]
             .into(),
             output_limit_bytes: nonzero(65_536),
+            powershell_edition: powershell
+                .map(codeagent_plugin_tool_shell::PowerShellEdition::from_executable)
+                .unwrap_or(codeagent_plugin_tool_shell::PowerShellEdition::Unknown),
+            powershell_available: powershell.is_some(),
+            // Plugins cannot read the host environment; these two feed the
+            // conditional sections of the Bash description.
+            entrypoint: process_value("CODEAGENT3_ENTRYPOINT"),
+            embedded_search_tools: process_value("EMBEDDED_SEARCH_TOOLS"),
         },
         jobs,
         required_before: Vec::new(),
     }
+}
+
+/// A set, non-empty process variable. Read here rather than in the plugin so
+/// the boundary gate keeps plugins free of host environment access.
+fn process_value(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 async fn mount_one<P: Plugin>(
@@ -489,47 +552,6 @@ fn registration(source: &str) -> ToolRegistrationOptions {
 
 fn nonzero(value: usize) -> NonZeroUsize {
     NonZeroUsize::new(value).expect("nonzero limit")
-}
-
-/// 未连接的语言服务占位实现：语言服务宿主尚未接入 Core 时使用。工具仍登记，
-/// 模型调用它时得到明确的"未连接"引导文本，而不是错误或静默失败。
-struct NoLanguageService;
-impl LanguageService for NoLanguageService {
-    fn is_connected(&self) -> bool {
-        false
-    }
-    fn definition(&self, _path: &Path, _position: LspPosition) -> Option<Vec<SymbolLocation>> {
-        None
-    }
-    fn references(&self, _path: &Path, _position: LspPosition) -> Option<Vec<SymbolLocation>> {
-        None
-    }
-    fn hover(&self, _path: &Path, _position: LspPosition) -> Option<Hover> {
-        None
-    }
-    fn document_symbols(&self, _path: &Path) -> Option<Vec<Symbol>> {
-        None
-    }
-    fn workspace_symbols(&self, _query: &str) -> Option<Vec<Symbol>> {
-        None
-    }
-    fn implementation(&self, _path: &Path, _position: LspPosition) -> Option<Vec<SymbolLocation>> {
-        None
-    }
-    fn call_hierarchy_prepare(
-        &self,
-        _path: &Path,
-        _position: LspPosition,
-    ) -> Option<Vec<CallHierarchyItem>> {
-        None
-    }
-    fn incoming_calls(&self, _item: &CallHierarchyItem) -> Option<Vec<CallEdge>> {
-        None
-    }
-    fn outgoing_calls(&self, _item: &CallHierarchyItem) -> Option<Vec<CallEdge>> {
-        None
-    }
-    fn did_change(&self, _path: &Path) {}
 }
 
 fn find_bash() -> Option<std::ffi::OsString> {
@@ -564,11 +586,21 @@ fn find_bash() -> Option<std::ffi::OsString> {
 fn find_powershell() -> Option<std::ffi::OsString> {
     #[cfg(windows)]
     {
-        std::env::var_os("SystemRoot")
-            .map(std::path::PathBuf::from)
-            .map(|root| root.join("System32/WindowsPowerShell/v1.0/powershell.exe"))
-            .filter(|path| path.is_file())
-            .map(|path| path.into_os_string())
+        // Prefer PowerShell 7+ the same way the CLI does; the edition then
+        // follows from the binary name for the version-specific prompt.
+        let pwsh = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .filter(|path| path.is_absolute())
+            .find_map(|directory| {
+                let path = directory.join("pwsh.exe");
+                path.is_file().then(|| path.into_os_string())
+            });
+        pwsh.or_else(|| {
+            std::env::var_os("SystemRoot")
+                .map(std::path::PathBuf::from)
+                .map(|root| root.join("System32/WindowsPowerShell/v1.0/powershell.exe"))
+                .filter(|path| path.is_file())
+                .map(|path| path.into_os_string())
+        })
     }
     #[cfg(not(windows))]
     {

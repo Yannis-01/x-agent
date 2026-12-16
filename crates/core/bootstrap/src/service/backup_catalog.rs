@@ -10,10 +10,19 @@ use std::{
 pub(super) mod continuous;
 
 pub(super) use codeagent_plugin_updates_and_operations::backup::catalog::{
-    DATABASE_FILE, LEGACY_WAL_FILE, LEGACY_WAL_MANIFEST_FILE, MANIFEST_FILE, MANUAL_PREFIX,
-    MIGRATION_BASE_FILE, MIGRATION_FILES_MANIFEST, MIGRATION_JOURNAL_FILE, MIGRATION_PREFIX,
-    MIGRATION_WAL_FILE, PREFIX, date_suffix, invalid_directory, is_backup_name, is_manual_name,
-    is_migration_name, plain_directory, remove_daily_backup, require_regular,
+    DATABASE_FILE, MANIFEST_FILE, MANUAL_PREFIX, MIGRATION_BASE_FILE, MIGRATION_FILES_MANIFEST,
+    MIGRATION_JOURNAL_FILE, MIGRATION_PREFIX, MIGRATION_WAL_FILE, PREFIX, date_suffix,
+    invalid_directory, is_backup_name, is_manual_name, is_migration_name, plain_directory,
+    require_regular,
+};
+
+use codeagent_plugin_updates_and_operations::backup::catalog::{
+    validate_bundle_layout, validate_bundle_size,
+};
+
+#[cfg(test)]
+pub(super) use codeagent_plugin_updates_and_operations::backup::catalog::{
+    LEGACY_WAL_FILE, LEGACY_WAL_MANIFEST_FILE,
 };
 
 /// 报告与启动恢复按同一顺序选择已校验的全量镜像，报告无需发布维护副本。
@@ -123,46 +132,9 @@ pub(super) fn backup_io_error(error: BackupError) -> io::Error {
 }
 
 pub(super) fn read_completed_bundle(directory: &Path) -> io::Result<BackupManifest> {
-    if !plain_directory(directory)? {
-        return Err(invalid_directory());
-    }
-    let migration = directory
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(is_migration_name);
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        require_regular(&fs::symlink_metadata(entry.path())?)?;
-        let name = name.to_str();
-        let regular = matches!(
-            name,
-            Some(DATABASE_FILE | MANIFEST_FILE | LEGACY_WAL_FILE | LEGACY_WAL_MANIFEST_FILE)
-        );
-        let pre_migration = migration
-            && matches!(
-                name,
-                Some(
-                    MIGRATION_BASE_FILE
-                        | MIGRATION_WAL_FILE
-                        | MIGRATION_JOURNAL_FILE
-                        | MIGRATION_FILES_MANIFEST
-                )
-            );
-        if !regular && !pre_migration {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "daily backup directory has unexpected files",
-            ));
-        }
-    }
+    validate_bundle_layout(directory)?;
     let manifest =
         BackupManifest::read_json(directory.join(MANIFEST_FILE)).map_err(io::Error::other)?;
-    if fs::metadata(directory.join(DATABASE_FILE))?.len() != manifest.file_size_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "daily backup file size differs from its manifest",
-        ));
-    }
+    validate_bundle_size(directory, manifest.file_size_bytes)?;
     Ok(manifest)
 }

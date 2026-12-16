@@ -228,13 +228,15 @@ CORDIS_REPOSITORY = "ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git"
 CORDIS_PACKAGES = {"cordis-rs", "cordis-plugin-sdk", "cordis-loader"}
 CONTRACTS_REPOSITORY = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git"
 CONTRACTS_PACKAGES = {
-    "core-contracts", "core-domain-events", "core-wire", "core-proto",
+    "agent-core-spec",
+    "core-contracts", "core-domain-events", "core-wire", "boundary-wire", "core-proto",
     "context-management-contracts", "agent-runtime-contracts", "tool-execution-contracts",
     "model-access-contracts", "configuration-and-feature-flags-contracts",
     "identity-and-credentials-contracts", "authorization-and-approval-contracts",
     "background-jobs-contracts", "observability-service-contracts", "storage-contracts",
     "fs-contracts", "plugin-framework-contracts", "sdk-integration-contracts",
     "task-jobs-contracts", "environment-management-contracts",
+    "session-controller-contracts",
 }
 FLAGHUB_PACKAGE = "codeagent-flaghub-sdk"
 FLAGHUB_REPOSITORY = re.compile(
@@ -262,6 +264,7 @@ LIFECYCLE_EXCLUDED_TARGET_KINDS = NON_PRODUCTION_TARGET_KINDS | {"example"}
 LIFECYCLE_EXCLUDED_SOURCE_DIRECTORIES = NON_PRODUCTION_SOURCE_DIRECTORIES | {"examples"}
 TOOL_RUNTIME = Path("crates/core/plugins/tools-and-extensions/tool-runtime")
 WORKSPACE_MANAGEMENT = Path("crates/core/plugins/infrastructure/workspace-management")
+SDK_INTEGRATION = Path("crates/core/plugins/interfaces-and-services/sdk-integration")
 MODEL_SELECTION_STORAGE = Path("crates/core/model-management/model-selection-storage")
 
 
@@ -379,11 +382,20 @@ def dependency_problems(root, location, name, dependency, base):
         # depend on it to call the Workspace service.
         workspace_management_dependency = (name == "codeagent-plugin-workspace-management"
                                            and destination == WORKSPACE_MANAGEMENT)
+        # ecosystem-compatibility consumes the platform-owned SSE event-bus service.
+        # The port currently lives in the sdk-integration plugin crate; until it moves
+        # to a shared contract crate, this edge is the one allowed consumer.
+        sdk_integration_dependency = (
+            location == Path("crates/core/plugins/tools-and-extensions/ecosystem-compatibility")
+            and name == "codeagent-plugin-sdk-integration"
+            and destination == SDK_INTEGRATION
+        )
         allowed_plugin_dependency = (
             allowed_plugin_dependency
             or tool_suite_dependency
             or task_notification_dependency
             or workspace_management_dependency
+            or sdk_integration_dependency
         )
         if not (target_layer == "plugin" and allowed_plugin_dependency):
             problems.append(f"{location}: production dependency {name} must use shared contracts instead of {destination}")
@@ -1116,11 +1128,30 @@ def struct_field_count(path, struct_name):
     return sum(1 for item in split_struct_fields(body) if field.match(item))
 
 
+def assembly_context_problems(path):
+    """Keep mutable business state out of the trusted host assembly API."""
+    code = rust_code(path.read_text(encoding="utf-8-sig"))
+    mutable_state_return = re.compile(
+        r"\bpub\s+fn\s+\w+\s*\([^)]*\)\s*->\s*"
+        r"&\s*(?:'\w+\s+)?mut\s+(?:[\w:]+::)?ServerState\b"
+    )
+    return [
+        f"{path}:{code.count(chr(10), 0, match.start()) + 1}: "
+        "host assembly must expose typed services instead of mutable ServerState"
+        for match in mutable_state_return.finditer(code)
+    ]
+
+
 def bootstrap_scope_problems(root):
     """Ratchet the composition root's route surface, state size and dependencies."""
     root = root.resolve()
+    if not (root / BOOTSTRAP_MANIFEST).is_file():
+        return []
     source_root = root / BOOTSTRAP_SOURCE
     problems = []
+    host_assembly = source_root / "service" / "host_assembly.rs"
+    if host_assembly.is_file():
+        problems.extend(assembly_context_problems(host_assembly))
     api_literals = sum(
         sum(1 for literal in rust_string_literals(source.read_text(encoding="utf-8-sig"))
             if literal.startswith("/api/"))

@@ -58,6 +58,55 @@ pub fn date_suffix(name: &str) -> Option<&str> {
     }
 }
 
+/// 校验已完成备份的目录与附件，读取清单前调用。
+pub fn validate_bundle_layout(directory: &Path) -> io::Result<()> {
+    if !plain_directory(directory)? {
+        return Err(invalid_directory());
+    }
+    let migration = directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(is_migration_name);
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        require_regular(&fs::symlink_metadata(entry.path())?)?;
+        let name = name.to_str();
+        let regular = matches!(
+            name,
+            Some(DATABASE_FILE | MANIFEST_FILE | LEGACY_WAL_FILE | LEGACY_WAL_MANIFEST_FILE)
+        );
+        let pre_migration = migration
+            && matches!(
+                name,
+                Some(
+                    MIGRATION_BASE_FILE
+                        | MIGRATION_WAL_FILE
+                        | MIGRATION_JOURNAL_FILE
+                        | MIGRATION_FILES_MANIFEST
+                )
+            );
+        if !regular && !pre_migration {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "daily backup directory has unexpected files",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 校验数据库文件大小与已读取的清单一致。
+pub fn validate_bundle_size(directory: &Path, expected_size_bytes: u64) -> io::Result<()> {
+    if fs::metadata(directory.join(DATABASE_FILE))?.len() != expected_size_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "daily backup file size differs from its manifest",
+        ));
+    }
+    Ok(())
+}
+
 pub fn require_regular(metadata: &Metadata) -> io::Result<()> {
     if !metadata.is_file() || reparse_or_symlink(metadata) {
         return Err(io::Error::new(

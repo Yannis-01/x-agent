@@ -40,7 +40,7 @@
 
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
-"features" = ["macros", "rt"]
+"features" = ["macros", "rt", "rt-multi-thread", "sync", "time"]
 
 [ "dev-dependencies"."codeagent-plugin-observability-service" ]
 "path" = "../../observability/observability-service"
@@ -61,6 +61,10 @@
 [ "dependencies"."agent-runtime-contracts" ]
 "workspace" = true
 
+[ "dependencies"."time" ]
+"version" = "0.3"
+"features" = [ "formatting" ]
+
 [ "dependencies"."futures-util" ]
 "version" = "0.3"
 
@@ -70,4 +74,22 @@
 
 [ "dependencies"."context-management-contracts" ]
 "workspace" = true
+
+[ "dependencies"."rusqlite" ]
+"version" = "0.32"
+"features" = ["bundled"]
+
+[ "dependencies"."sha2" ]
+"version" = "0.10"
+
+[ "dependencies"."chrono" ]
+"version" = "0.4"
+"default-features" = false
+"features" = ["clock", "std"]
+
+[ "dev-dependencies"."codeagent-plugin-agent-kernel" ]
+"path" = "../../execution-and-scheduling/agent-kernel"
+
+[ "dev-dependencies"."codeagent-plugin-authorization-and-approval" ]
+"path" = "../../agent-permissions-and-security/authorization-and-approval"
 

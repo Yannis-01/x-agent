@@ -1,4 +1,7 @@
 //! `POST /api/v2/session/{session_id}/prompt_async`：受理一条输入并返回受理回执。
+//!
+//! 请求里的 `permission_mode` 不经实例配置表达：有值时在受理前经共享契约交给权限插件，
+//! 切换这个会话的权限模式，本次输入的工具调用就按新模式裁决。
 
 use super::{
     ApiResult, Generation, MAX_PROMPT_BYTES, agent_error, error_response, problem, read_json,
@@ -16,15 +19,20 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use context_management_contracts::context::service::ContextService;
-use context_management_contracts::context::{ContextApi, ContextContext, ViewError};
+use context_management_contracts::context::system_prompt_request::{
+    SYSTEM_PROMPT_REQUEST_KEY, SystemPromptRequest,
+};
+use context_management_contracts::session::service::SessionService;
 use core_contracts::SessionId;
 use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::ErrorResponse;
 use core_wire::requests::prompt::{
-    PromptAsyncRequest, PromptAsyncRequestPartsItem, SessionPromptAsyncQuery,
+    PermissionModeInput, PromptAsyncRequest, PromptAsyncRequestPartsItem, SessionPromptAsyncQuery,
 };
 use core_wire::responses::prompt::{AcceptedPromptResponse, AcceptedPromptResponseStatus};
+use permission_contracts::{
+    SessionModeSwitch, SessionPermissionModeSwitchService, SwitchSessionPermissionMode,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use subagent_management_contracts::AgentCatalogError;
@@ -224,6 +232,44 @@ fn accepted_prompt_response(
     }
 }
 
+async fn ensure_session_ready(generation: &Generation, request: &RunAgentRequest) -> ApiResult<()> {
+    let cwd = generation
+        .root
+        .get::<SessionService>()
+        .ok()
+        .and_then(|sessions| {
+            sessions
+                .call(|service, _| service.api.get_cwd(&request.session_id))
+                .ok()
+                .and_then(|result| result.ok())
+        })
+        .unwrap_or_default();
+    let ready = session_controller_contracts::SessionReadyInput {
+        session_id: Some(request.session_id.clone()),
+        cwd,
+        source: session_controller_contracts::SessionStartSource::Startup,
+        model: request
+            .agent_options
+            .presenter
+            .model
+            .as_ref()
+            .map(|model| format!("{}/{}", model.provider, model.model)),
+        agent_type: Some(request.agent_options.agent_type.clone()).filter(|kind| !kind.is_empty()),
+        startup: session_controller_contracts::StartupContext::default(),
+    };
+    let decision = generation
+        .root
+        .waterfall::<session_controller_contracts::SessionReadyWaterfall, _, _>(ready, |_| async {
+            Ok(session_controller_contracts::SessionReadyDecision::Continue)
+        })
+        .await
+        .map_err(|_| problem("unavailable", "session ready barrier failed", true))?;
+    if let session_controller_contracts::SessionReadyDecision::Block { reason } = decision {
+        return Err(Box::new(problem("permission_denied", &reason, false)));
+    }
+    Ok(())
+}
+
 /// 校验输入与实例配置，把 v2 parts 交给 Runtime 受理；会话由 Runtime 获取，不存在时创建。
 async fn submit_prompt(
     generation: &Generation,
@@ -242,6 +288,7 @@ async fn submit_prompt(
         model,
         system,
         append_system_prompt,
+        permission_mode,
         ..
     } = prompt_request;
     let prompt = prompt_from_parts(parts).map_err(|error| {
@@ -251,17 +298,31 @@ async fn submit_prompt(
         };
         Box::new(problem("validation", detail, false))
     })?;
-    // 同一会话复用实例时配置必须一致，因此这里只映射请求里能稳定表达的项；
-    // 系统提示词不经实例配置表达，而是写进会话上下文，见下面的 `apply_system_prompt`。
+    // 同一会话复用实例时配置必须一致，因此这里只映射请求里能稳定表达的项；系统提示词参数
+    // 作为扩展字段随输入进入 Runtime，由 context 插件在该 Run 的 `agent.loop_start` 上写进
+    // 会话上下文。
     let mut options = AgentOptions::new(AgentId::new(session_id.to_owned()), "main");
     options.agent_type = agent_type(agent);
-    options.model = model.map(|model| ModelRef::new(model.provider_id, model.model_id));
-    options.tool_policy = tool_policy(tools, allowed_tools);
+    options.presenter.model = model.map(|model| ModelRef::new(model.provider_id, model.model_id));
+    options.presenter.tool_policy = tool_policy(tools, allowed_tools);
     // 有 `agent` 时实例配置由定义补全：系统提示、工具约束与模型都从这里带进 Runtime。
     apply_definition(generation, session_id, &mut options)?;
-    // 系统提示词先落到会话上下文，再受理输入：本次输入的第一个 Turn 就已经按新提示词组装。
-    apply_system_prompt(generation, session_id, system, append_system_prompt).await?;
-    let request = RunAgentRequest::new(SessionId::from(session_id.to_owned()), prompt, options);
+    write_system_prompt_request(&mut options, system, append_system_prompt);
+    let mut request = RunAgentRequest::new(SessionId::from(session_id.to_owned()), prompt, options);
+    request.steer = prompt_request.queued.map(|queued| !queued);
+    // 钩子使用会话绑定后的模型。拒绝启动时保留原有权限模式和系统提示词。
+    use cordis_plugin_sdk::ServiceLookupError;
+    use core_runtime_services::llm::profiles::SessionProfiles;
+    match generation.root.get::<SessionProfiles>() {
+        Ok(profiles) => profiles
+            .call(|profiles, _| profiles.bind_request(&mut request))
+            .map_err(|_| Box::new(runtime_unavailable()))?
+            .map_err(agent_error)?,
+        Err(ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. }) => {}
+        Err(_) => return Err(Box::new(runtime_unavailable())),
+    }
+    ensure_session_ready(generation, &request).await?;
+    apply_permission_mode(generation, session_id, permission_mode).await?;
     let receipt = generation
         .runtime
         .api
@@ -276,96 +337,85 @@ async fn submit_prompt(
     ))
 }
 
-/// 把输入里的系统提示词参数写进会话上下文；两个参数都没传时完全不碰上下文。
+/// 把输入里的权限模式交给权限插件切换；没传时不触碰权限服务。
 ///
-/// 两项逐项独立：只传其一时另一项保持原值。写入发生在 Runtime 受理之前，因此本次输入的第一个
-/// Turn 就按新提示词组装；替换链只覆盖系统提示，不改写已写入会话的历史。
-async fn apply_system_prompt(
+/// 切换必须发生在 Runtime 受理之前：受理后第一个 Turn 可能立刻发起工具调用，再切换就晚了。
+/// 权限插件没有挂载属于宿主能力缺席，按 `unavailable` 拒绝；插件拒绝目标模式属于请求问题，
+/// 按 `validation` 拒绝。两种情况都不把输入交给 Runtime。
+async fn apply_permission_mode(
     generation: &Generation,
     session_id: &str,
-    system: Option<String>,
-    append_system_prompt: Option<String>,
+    mode: Option<PermissionModeInput>,
 ) -> ApiResult<()> {
-    if system.is_none() && append_system_prompt.is_none() {
+    let Some(mode) = mode else {
         return Ok(());
-    }
-    // 上下文插件可能晚于本插件挂载：每次请求从根上下文解析，拿到的是当下存活的那一份。
-    let service = generation.root.get::<ContextService>().map_err(|_| {
-        Box::new(problem(
-            "unavailable",
-            "the session context service is unavailable",
-            true,
-        ))
-    })?;
-    let requested = SessionId::from(session_id.to_owned());
-    // 句柄借自服务内部，只能在调用作用域内使用：整个写入过程都在同一次服务调用里完成。
+    };
+    // 权限插件可能晚于本插件挂载：每次请求从根上下文解析，拿到的是当下存活的那一份。
+    let service = generation
+        .root
+        .get::<SessionPermissionModeSwitchService>()
+        .map_err(|_| {
+            Box::new(problem(
+                "unavailable",
+                "the permission service is unavailable",
+                true,
+            ))
+        })?;
+    let switch = SessionModeSwitch {
+        session: session_id.to_owned(),
+        mode: permission_mode_text(mode),
+    };
     service
         .call_async(move |service, _| async move {
-            let handle = session_context(service.api.as_ref(), &requested).await?;
-            if let Some(system) = system {
-                handle
-                    .set_system_prompt(&requested, Some(system))
-                    .await
-                    .map_err(context_error)?;
-            }
-            if let Some(append_system_prompt) = append_system_prompt {
-                handle
-                    .append_system_prompt(&requested, Some(append_system_prompt))
-                    .await
-                    .map_err(context_error)?;
-            }
-            Ok(())
+            service.switch_session_permission_mode(switch).await
         })
         .await
         .map_err(|_| {
             Box::new(problem(
                 "unavailable",
-                "the session context service is unavailable",
+                "the permission service is unavailable",
                 true,
             ))
         })?
+        .map_err(|_| {
+            Box::new(problem(
+                "validation",
+                "permission_mode was not applied",
+                false,
+            ))
+        })?;
+    Ok(())
 }
 
-/// 取得会话的上下文访问句柄：未创建时创建它，与 Runtime 首轮创建等价，并发创建时改用已有的。
-async fn session_context(
-    api: &dyn ContextApi,
-    session_id: &SessionId,
-) -> ApiResult<ContextContext> {
-    if let Some(context) = api
-        .get_session_context(session_id)
-        .await
-        .map_err(context_error)?
-    {
-        return Ok(context);
-    }
-    match api.create_session_context(session_id).await {
-        Err(ViewError::SessionAlreadyExists) => api
-            .get_session_context(session_id)
-            .await
-            .map_err(context_error)?
-            .ok_or_else(|| context_error(ViewError::SessionNotFound)),
-        result => result.map_err(context_error),
-    }
+/// 权限模式的权威文本：契约枚举的线上取值就是权限插件记录的模式 ID。
+fn permission_mode_text(mode: PermissionModeInput) -> String {
+    serde_json::to_value(mode)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .expect("a serialised permission mode is a string")
 }
 
-/// 会话上下文的错误映射：会话不存在 404，其余视为宿主能力不可用或内部失败。
-fn context_error(error: ViewError) -> Box<ErrorResponse> {
-    match error {
-        ViewError::SessionNotFound => Box::new(problem("not_found", "session not found", false)),
-        ViewError::SessionAlreadyExists => Box::new(problem(
-            "conflict",
-            "the session context already exists",
-            false,
-        )),
-        ViewError::InvalidRevision => {
-            Box::new(problem("validation", "invalid session revision", false))
-        }
-        // 上游正文可能带本机路径与文件片段，不向调用方转述。
-        ViewError::Internal(_) => Box::new(problem(
-            "unavailable",
-            "the session context is unavailable",
-            true,
-        )),
+/// 把系统提示词参数写进实例配置的扩展字段；两个参数都没传时不写。
+///
+/// context 插件在 `agent.loop_start` 上按约定键读回，调用 `set_system_prompt` /
+/// `append_system_prompt` 写进会话上下文，见 `SystemPromptRequest`。
+fn write_system_prompt_request(
+    options: &mut AgentOptions,
+    system: Option<String>,
+    append_system_prompt: Option<String>,
+) {
+    let request = SystemPromptRequest {
+        system,
+        append: append_system_prompt,
+    };
+    if request.is_empty() {
+        return;
+    }
+    // 参数来自已通过大小上限的请求体，序列化不会失败；失败时按未声明处理。
+    if let Ok(value) = serde_json::to_value(&request) {
+        options
+            .extras
+            .insert(SYSTEM_PROMPT_REQUEST_KEY.to_owned(), value);
     }
 }
 

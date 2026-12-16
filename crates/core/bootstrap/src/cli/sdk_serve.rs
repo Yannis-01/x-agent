@@ -146,7 +146,7 @@ pub(crate) fn write_ready(address: SocketAddr, token: &str) -> io::Result<()> {
             token,
         },
         pid: std::process::id(),
-        version: env!("CARGO_PKG_VERSION"),
+        version: crate::cli::installed_version(),
     };
     let mut stdout = io::stdout().lock();
     serde_json::to_writer(&mut stdout, &ready).map_err(io::Error::other)?;

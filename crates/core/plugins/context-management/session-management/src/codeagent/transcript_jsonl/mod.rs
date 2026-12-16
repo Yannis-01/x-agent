@@ -10,8 +10,9 @@ mod store;
 mod time;
 mod write_engine;
 
+pub use layout::TRANSCRIPT_SUFFIX;
 pub use layout::validate_session_id;
-pub use replay::{Diagnostic as ReplayDiagnostic, ReplayError, ReplayOptions, Replayed, replay};
+pub use replay::{Diagnostic as ReplayDiagnostic, ReplayOptions, Replayed, replay};
 pub use store::{JsonlStore, JsonlStoreConfig, SharedJsonlStore};
 pub(crate) use write_engine::WriteEngine;
 
