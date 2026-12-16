@@ -181,6 +181,10 @@ use context_management_contracts::session::session_media::MediaType;
 use serde_json::Value;
 
 /// 在进入 journal 前投影一次。会话原文和模型上下文不经过这个转换。
+///
+/// 新记录的载荷是领域信封的业务载荷（snake_case 领域字段）；迁移前的旧记录和
+/// 仍有 wire 写入方的记录（内核投影、session 映射）保持 wire 字段。两种形态都
+/// 在这里外置大输出，其余格式转换在读侧完成。
 pub(super) fn project(
     writer: &SessionMediaWriter,
     sid: &str,
@@ -188,6 +192,27 @@ pub(super) fn project(
     payload: &mut Value,
     limits: StreamLimits,
 ) {
+    // 领域信封记录：工具进度的 output/full_output，工具结束的 result 输出。
+    if event == "agent-runtime/loop.tool_call_progress" {
+        let session = SessionId::from(sid.to_owned());
+        let threshold = limits.artifact_inline_threshold_bytes;
+        for field in ["output", "full_output"] {
+            if let Some(value) = payload.get_mut(field) {
+                store_text(writer, &session, value, threshold);
+            }
+        }
+        return;
+    }
+    if event == "agent-runtime/loop.tool_call_completed" {
+        let session = SessionId::from(sid.to_owned());
+        let threshold = limits.artifact_inline_threshold_bytes;
+        for pointer in ["/result/Completed/content", "/result/Failed/detail"] {
+            if let Some(value) = payload.pointer_mut(pointer) {
+                store_text(writer, &session, value, threshold);
+            }
+        }
+        return;
+    }
     let progress = event == "session.next.tool.progress";
     if !progress && event != "message.part.updated" {
         return;

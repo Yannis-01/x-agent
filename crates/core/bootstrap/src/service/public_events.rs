@@ -19,14 +19,19 @@ pub(super) fn catalog_for(
             catalog.register(*event_type, mapping.visibility())?;
         }
     }
-    // 模型分片由总线在接收侧监听类型化领域事件写入；工具进度与文件变更仍由运行时
-    // 投影直接写入。两者都不经业务映射，需在此显式登记。
+    // 模型分片、工具事件与实时流由总线在接收侧监听类型化领域事件，以信封落盘；
+    // 事件名就是领域事件名，对外 wire 名称在读侧转换时生成，需在此显式登记。
+    // `message.part.updated` 仍有 wire 写入方（内核投影与 session 映射）。
     for event_type in [
-        "message.part.delta",
+        "agent-runtime/loop.llm_chunk_received",
+        "agent-runtime/loop.llm_block_received",
+        "agent-runtime/loop.tool_call_completed",
+        "agent-runtime/loop.tool_call_progress",
+        "agent-runtime/loop.tool_file_edited",
+        "agent-runtime/loop.tool_file_watcher_updated",
+        "agent-runtime/loop.live_token",
+        "agent-runtime/loop.live_tool_phase",
         "message.part.updated",
-        "session.next.tool.progress",
-        "file.edited",
-        "file.watcher.updated",
         "session.hook_execution",
         "session.hook_output",
     ] {

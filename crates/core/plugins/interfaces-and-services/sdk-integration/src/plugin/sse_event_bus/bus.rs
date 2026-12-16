@@ -98,7 +98,7 @@ impl EventBus {
                 let queue = queue.clone();
                 let max_records = options.write_batch_max_records.max(1);
                 let max_bytes = options.write_batch_max_bytes.max(1);
-                let mut credit = CreditController::new(
+                let credit = CreditController::new(
                     options.write_queue_min_capacity,
                     options.write_queue_capacity,
                     options.write_queue_target_wait,
@@ -189,7 +189,6 @@ impl EventBus {
             request,
             reply,
             on_commit,
-            queued_at: Instant::now(),
         };
         // 等待容量是设计好的背压；调用方负责在 tokio 环境下先腾挪任务。
         self.queue.push_blocking(entry)
@@ -420,7 +419,6 @@ impl SseEventBusBackend for EventBus {
             request,
             reply,
             on_commit: None,
-            queued_at: Instant::now(),
         };
         Box::pin(async move { queue.push_async(entry).await })
     }

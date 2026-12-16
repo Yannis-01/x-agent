@@ -607,7 +607,9 @@ impl RuntimeEngine {
                     call.boundary(self)?;
                     match resolution {
                         AskResolution::Allow => {}
-                        AskResolution::Rejected { reason } => return Ok(denied(reason, None)),
+                        AskResolution::Rejected { reason } => {
+                            return Ok(denied(reason, Some("user_denied".into())));
+                        }
                         AskResolution::Cancelled => return Err(ToolRuntimeError::Cancelled),
                         AskResolution::Unavailable => return Err(ToolRuntimeError::Unavailable),
                     }
@@ -1022,7 +1024,6 @@ impl Call {
                 &engine.context,
                 self.context.request(),
                 self.call.call_id.as_str(),
-                self.context.request().request_id.as_str(),
                 &fields,
             );
         }
@@ -1182,7 +1183,6 @@ impl Call {
                     &engine.context,
                     self.context.request(),
                     self.call.call_id.as_str(),
-                    self.context.request().request_id.as_str(),
                     self.call.name.as_str(),
                     edit,
                 );

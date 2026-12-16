@@ -574,7 +574,7 @@ async fn sdv_orchestration_rule_deny_short_circuit() {
     .await
     .unwrap();
     assert!(
-        matches!(&decision, PermissionDecision::Deny { reasons } if reasons.len() == 1 && reasons[0].contains("rules:"))
+        matches!(&decision, PermissionDecision::Deny { reasons, .. } if reasons.len() == 1 && reasons[0].contains("rules:"))
     );
     plugin.dispose().await.unwrap();
     environment.dispose().await.unwrap();
@@ -659,7 +659,7 @@ async fn sdv_non_interactive_launch_denies_asks() {
     let denied = decide(&root, "ask-tool", json!({ "isReadOnly": true }))
         .await
         .unwrap();
-    let PermissionDecision::Deny { reasons } = denied else {
+    let PermissionDecision::Deny { reasons, .. } = denied else {
         panic!("an ask in a non-interactive launch must be denied: {denied:?}")
     };
     assert!(

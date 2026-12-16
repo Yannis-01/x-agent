@@ -1,6 +1,8 @@
-//! agent-runtime 的领域事件到对外 wire 结构的转换。
+//! agent-runtime 领域信封到对外 wire 结构的读侧转换。
 //!
-//! agent-runtime 只发布领域事件；对外事件的名称和载荷在这里生成。
+//! 账本保存的是信封（领域事件名＋业务载荷）；这里的函数把业务载荷翻译成
+//! wire 结构，只读侧调用。时间字段一律取信封时间戳，不取当前时间，保证
+//! 同一条记录每次回放的输出一致。
 
 use agent_runtime_contracts::execution_and_scheduling::ToolResult;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
@@ -17,11 +19,12 @@ use std::collections::BTreeMap;
 /// `message.part.updated` 的载荷：内容块的完整状态。
 pub(crate) fn part_updated(
     payload: &ev::LlmBlockReceived,
+    time_ms: f64,
 ) -> Option<EventMessagePartUpdatedProperties> {
     Some(EventMessagePartUpdatedProperties {
         session_id: payload.session_id.to_string(),
         part: wire_part(&payload.session_id.to_string(), &payload.block)?,
-        time: now_ms() as f64,
+        time: time_ms,
         task_id: None,
         agent_id: None,
         background_query: None,
@@ -53,6 +56,7 @@ pub(crate) fn part_delta(payload: &ev::LlmChunkReceived) -> EventMessagePartDelt
 /// 退出码结束），这类结果按出错状态发布，与写入会话和模型历史时的判定一致。
 pub(crate) fn tool_call_part_updated(
     payload: &ev::ToolCallCompleted,
+    time_ms: f64,
 ) -> Option<EventMessagePartUpdatedProperties> {
     let state = match &payload.result {
         ToolResult::Completed(output) if output.is_error => tool_error(payload, &output.content),
@@ -86,7 +90,7 @@ pub(crate) fn tool_call_part_updated(
             state,
             metadata: None,
         }),
-        time: now_ms() as f64,
+        time: time_ms,
         task_id: None,
         agent_id: None,
         background_query: None,
@@ -172,14 +176,6 @@ fn tool_input(input: &Value) -> BTreeMap<String, Value> {
     }
 }
 
-/// 当前时间，Unix 纪元起的毫秒数。
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|passed| u64::try_from(passed.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-}
-
 pub fn project_public_event(
     event: &core_runtime_services::runtime_public_events::RuntimePublicEvent,
 ) -> Result<
@@ -188,49 +184,6 @@ pub fn project_public_event(
 > {
     use core_runtime_services::runtime_public_events::RuntimePublicEvent;
     let (event_type, session_id, payload) = match event {
-        RuntimePublicEvent::ToolProgress(event) => (
-            "session.next.tool.progress",
-            event.session_id.to_string(),
-            serde_json::to_value(
-                core_wire::events::session::EventSessionNextToolProgressProperties {
-                    timestamp: now_ms() as f64,
-                    session_id: event.session_id.to_string(),
-                    message_id: event.message_id.clone(),
-                    call_id: event.call_id.clone(),
-                    output: event.output.clone(),
-                    full_output: event.full_output.clone(),
-                    elapsed_time: event.elapsed_time,
-                    line_count: event.line_count as f64,
-                    byte_count: event.byte_count as f64,
-                },
-            ),
-        ),
-        RuntimePublicEvent::FileEdited(event) => (
-            "file.edited",
-            event.session_id.to_string(),
-            serde_json::to_value(core_wire::events::file::EventFileEditedProperties {
-                session_id: Some(event.session_id.to_string()),
-                file: event.path.clone(),
-                tool: Some(event.tool_name.clone()),
-                path: Some(event.path.clone()),
-            }),
-        ),
-        RuntimePublicEvent::FileWatcherUpdated(event) => (
-            "file.watcher.updated",
-            event.session_id.to_string(),
-            serde_json::to_value(core_wire::events::file::EventFileWatcherUpdatedProperties {
-                session_id: Some(event.session_id.to_string()),
-                file: event.path.clone(),
-                event: match event.operation {
-                    core_runtime_services::runtime_public_events::FileEditOperation::Add => {
-                        core_wire::events::file::EventFileWatcherUpdatedPropertiesEvent::Add
-                    }
-                    core_runtime_services::runtime_public_events::FileEditOperation::Change => {
-                        core_wire::events::file::EventFileWatcherUpdatedPropertiesEvent::Change
-                    }
-                },
-            }),
-        ),
         RuntimePublicEvent::HookExecution(event) => (
             "session.hook_execution",
             event
@@ -279,6 +232,88 @@ pub fn project_public_event(
         Some(session_id),
         payload,
     )))
+}
+
+
+/// 工具进度的 wire 载荷（`session.next.tool.progress`）。
+pub(crate) fn tool_progress_properties(
+    event: &ev::ToolCallProgress,
+    time_ms: f64,
+) -> core_wire::events::session::EventSessionNextToolProgressProperties {
+    core_wire::events::session::EventSessionNextToolProgressProperties {
+        timestamp: time_ms,
+        session_id: event.session_id.to_string(),
+        message_id: event.message_id.clone(),
+        call_id: event.call_id.clone(),
+        output: event.output.clone(),
+        full_output: event.full_output.clone(),
+        elapsed_time: event.elapsed_time,
+        line_count: event.line_count as f64,
+        byte_count: event.byte_count as f64,
+    }
+}
+
+/// 文件变更的工具视角 wire 载荷（`file.edited`）。
+pub(crate) fn file_edited_properties(
+    event: &ev::ToolCallFileEdit,
+) -> core_wire::events::file::EventFileEditedProperties {
+    core_wire::events::file::EventFileEditedProperties {
+        session_id: Some(event.session_id.to_string()),
+        file: event.path.clone(),
+        tool: Some(event.tool_name.clone()),
+        path: Some(event.path.clone()),
+    }
+}
+
+/// 文件变更的文件系统视角 wire 载荷（`file.watcher.updated`）。
+pub(crate) fn file_watcher_updated_properties(
+    event: &ev::ToolCallFileEdit,
+) -> core_wire::events::file::EventFileWatcherUpdatedProperties {
+    core_wire::events::file::EventFileWatcherUpdatedProperties {
+        session_id: Some(event.session_id.to_string()),
+        file: event.path.clone(),
+        event: match event.operation {
+            ev::FileEditOperation::Add => {
+                core_wire::events::file::EventFileWatcherUpdatedPropertiesEvent::Add
+            }
+            ev::FileEditOperation::Change => {
+                core_wire::events::file::EventFileWatcherUpdatedPropertiesEvent::Change
+            }
+        },
+    }
+}
+
+/// 模型实时文本分片的 wire 载荷（`message.part.delta` 的实时形态）。
+///
+/// 属性与既有实时流逐字段一致：接收端按 `streamSequence` 识别缺口；时间取信封
+/// 时间戳，回放输出保持一致。
+pub(crate) fn live_token_properties(event: &ev::LiveToken, occurred_at: &str) -> serde_json::Value {
+    serde_json::json!({
+        "text": event.text,
+        "token_index": event.token_index,
+        "turn_state_version": event.turn_state_version,
+        "turnID": event.turn_id.as_str(),
+        "turnStateVersion": event.turn_state_version,
+        "attemptID": event.attempt_id,
+        "streamSequence": event.stream_sequence,
+        "occurredAt": occurred_at,
+    })
+}
+
+/// 工具执行阶段实时信号的 wire 载荷（`message.part.updated` 的实时形态）。
+pub(crate) fn live_tool_phase_properties(
+    event: &ev::LiveToolPhase,
+    occurred_at: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "operation": event.operation,
+        "phase": event.phase,
+        "turnID": event.turn_id.as_str(),
+        "turnStateVersion": event.turn_state_version,
+        "attemptID": event.attempt_id,
+        "streamSequence": event.stream_sequence,
+        "occurredAt": occurred_at,
+    })
 }
 
 #[cfg(test)]

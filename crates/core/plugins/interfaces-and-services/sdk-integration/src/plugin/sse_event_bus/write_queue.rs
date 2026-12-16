@@ -29,7 +29,6 @@ pub(crate) struct WriteEntry {
     pub(crate) on_commit: Option<CommitObserver>,
     /// 批次字节封顶用的粗略估算。
     pub(crate) approx_bytes: usize,
-    pub(crate) queued_at: Instant,
 }
 
 #[derive(Default)]

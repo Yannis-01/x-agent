@@ -89,6 +89,31 @@ fn projection_externalizes_large_content_once_and_limits_combined_previews() {
     );
     assert_eq!(progress["output"], "ok");
     assert_eq!(progress["fullOutput"], tool["part"]["state"]["output"]);
+    // 领域信封记录：载荷是业务载荷，大输出同样外置成会话媒体。
+    let mut domain_progress = json!({"output":"ok","full_output":"x".repeat(32768)});
+    project(
+        &writer,
+        sid,
+        "agent-runtime/loop.tool_call_progress",
+        &mut domain_progress,
+        limits,
+    );
+    assert_eq!(domain_progress["output"], "ok");
+    assert_eq!(domain_progress["full_output"], tool["part"]["state"]["output"]);
+    let mut domain_completed = json!({"result":{"Completed":{"content":"y".repeat(32768),"is_error":false}}});
+    project(
+        &writer,
+        sid,
+        "agent-runtime/loop.tool_call_completed",
+        &mut domain_completed,
+        limits,
+    );
+    assert!(
+        domain_completed["result"]["Completed"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("/plain/")
+    );
     drop(media);
     let mut closed = json!({"part":file(&data[..40000])});
     project(&writer, sid, "message.part.updated", &mut closed, limits);
