@@ -98,7 +98,10 @@ impl Plugin for ExtensionSidecarPlugin {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar model request setup failed");
             return Err(error);
         }
-        if let Err(error) = hooks::install_subagent_lifecycle(&context, &config.bridge) {
+        let agent_index = hooks::shared_agent_index();
+        if let Err(error) =
+            hooks::install_subagent_lifecycle(&context, &config.bridge, agent_index.clone())
+        {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar subagent lifecycle setup failed");
             return Err(error);
         }
@@ -106,7 +109,7 @@ impl Plugin for ExtensionSidecarPlugin {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar model response setup failed");
             return Err(error);
         }
-        if let Err(error) = hooks::install_loop_llm_request(&context, &config.bridge) {
+        if let Err(error) = hooks::install_loop_llm_request(&context, &config.bridge, agent_index) {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar loop llm request setup failed");
             return Err(error);
         }

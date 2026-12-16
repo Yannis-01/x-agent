@@ -161,6 +161,42 @@ fn ut_chat_message_text_reads_legacy_content_message_content() {
 }
 
 #[test]
+fn ut_agent_index_resolves_by_run_id_and_evicts_oldest() {
+    let index = shared_agent_index();
+    {
+        let mut agents = index.lock().unwrap();
+        agents.record(
+            "run-1".to_owned(),
+            AgentContextInfo {
+                agent_id: "agent-1".to_owned(),
+                agent_type: "reviewer".to_owned(),
+            },
+        );
+    }
+
+    let info = agent_context_info(&index, "run-1").unwrap();
+    assert_eq!(info.agent_id, "agent-1");
+    assert_eq!(info.agent_type, "reviewer");
+    assert!(agent_context_info(&index, "missing").is_none());
+
+    {
+        let mut agents = index.lock().unwrap();
+        for sequence in 0..AGENT_INDEX_LIMIT {
+            agents.record(
+                format!("run-bulk-{sequence}"),
+                AgentContextInfo {
+                    agent_id: "agent-bulk".to_owned(),
+                    agent_type: "worker".to_owned(),
+                },
+            );
+        }
+    }
+    assert!(agent_context_info(&index, "run-1").is_none());
+    assert!(agent_context_info(&index, "run-bulk-0").is_some());
+    assert!(agent_context_info(&index, "run-bulk-255").is_some());
+}
+
+#[test]
 fn ut_request_params_map_and_protect_user_id() {
     let mut body = serde_json::json!({
         "temperature": 0.1,

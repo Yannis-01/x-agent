@@ -43,10 +43,10 @@ use serde_json::{Value, json};
 use shell_contracts::{ShellSpawnEvent, ShellSpawnRequest};
 use skill_command_contracts::{CommandDefinitionsArgs, CommandDefinitionsHook, HookCommand};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, VecDeque},
     ffi::OsString,
     io,
-    sync::Arc,
+    sync::{Arc, Mutex},
     sync::atomic::{AtomicU64, Ordering},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -310,14 +310,17 @@ pub(crate) fn install_model_request(
 pub(crate) fn install_loop_llm_request(
     context: &PluginRunContext,
     bridge: &SidecarBridge,
+    agents: SharedAgentIndex,
 ) -> io::Result<()> {
     let bridge = bridge.clone();
+    let agents = agents.clone();
     context
         .on(Listener::<LoopLlmRequestPreWaterfall>::around(
             move |_, mut args: LoopLlmRequestPreArgs, next| {
                 let bridge = bridge.clone();
+                let agents = agents.clone();
                 Box::pin(async move {
-                    loop_llm_request_hooks(&bridge, &mut args).await;
+                    loop_llm_request_hooks(&bridge, &agents, &mut args).await;
                     next.run(args).await
                 })
             },
@@ -326,10 +329,74 @@ pub(crate) fn install_loop_llm_request(
     Ok(())
 }
 
+/// Loop 生命周期上记录的 Agent 身份，供模型请求事件按 `run_id` 反查。
+///
+/// `LoopLlmRequestPreArgs` 契约暂无 `AgentContext`，但 `LoopLifecycleWaterfall`
+/// 的载荷带完整 Agent 快照，且一定先于第一次模型请求触发。这里用运行标识把
+/// 两边接起来，内存中保留最近 256 个运行。
+#[derive(Clone, Debug)]
+struct AgentContextInfo {
+    agent_id: String,
+    agent_type: String,
+}
+
+pub(crate) type SharedAgentIndex = Arc<Mutex<AgentIndex>>;
+const AGENT_INDEX_LIMIT: usize = 256;
+
+#[derive(Default)]
+pub(crate) struct AgentIndex {
+    agents: HashMap<String, AgentContextInfo>,
+    order: VecDeque<String>,
+}
+
+impl AgentIndex {
+    fn record(&mut self, run_id: String, info: AgentContextInfo) {
+        if !self.agents.contains_key(&run_id) {
+            self.order.push_back(run_id.clone());
+            while self.order.len() > AGENT_INDEX_LIMIT {
+                match self.order.pop_front() {
+                    Some(evicted) => {
+                        self.agents.remove(&evicted);
+                    }
+                    None => break,
+                }
+            }
+        }
+        self.agents.insert(run_id, info);
+    }
+}
+
+pub(crate) fn shared_agent_index() -> SharedAgentIndex {
+    Arc::new(Mutex::new(AgentIndex::default()))
+}
+
+fn agent_context_info(index: &SharedAgentIndex, run_id: &str) -> Option<AgentContextInfo> {
+    index.lock().ok()?.agents.get(run_id).cloned()
+}
+
 /// `loop.llm_request_pre_waterfall` 是语义层的模型请求改写入口：消息、系统提示和
 /// 工具清单的变更在这里消费；温度与请求头仍留在模型传输层的事件上。
-async fn loop_llm_request_hooks(bridge: &SidecarBridge, args: &mut LoopLlmRequestPreArgs) {
+async fn loop_llm_request_hooks(
+    bridge: &SidecarBridge,
+    agents: &SharedAgentIndex,
+    args: &mut LoopLlmRequestPreArgs,
+) {
     let session_id = args.session_id.to_string();
+    let agent_info = agent_context_info(agents, &args.run_id.to_string());
+    // 旧 CodeAgent 的取值顺序：优先 agentType，缺失时按来源推断 main/subagent。
+    let agent = agent_info
+        .as_ref()
+        .map(|info| info.agent_type.as_str())
+        .filter(|agent_type| !agent_type.is_empty())
+        .unwrap_or(if args.request.query_source == "subagent" {
+            "subagent"
+        } else {
+            "main"
+        });
+    let agent_id = agent_info
+        .as_ref()
+        .map(|info| info.agent_id.as_str())
+        .unwrap_or(agent);
     let model = args
         .request
         .model
@@ -390,7 +457,8 @@ async fn loop_llm_request_hooks(bridge: &SidecarBridge, args: &mut LoopLlmReques
         bridge,
         &mut args.request.messages,
         &session_id,
-        &args.request.query_source,
+        agent,
+        agent_id,
         &model,
     )
     .await;
@@ -403,14 +471,10 @@ async fn chat_message_hooks(
     bridge: &SidecarBridge,
     messages: &mut [AdapterMessage],
     session_id: &str,
-    query_source: &str,
+    agent: &str,
+    agent_id: &str,
     model: &Value,
 ) {
-    let agent = if query_source == "subagent" {
-        "subagent"
-    } else {
-        "main"
-    };
     for (index, message) in messages.iter_mut().enumerate() {
         let role = match message.role {
             Role::User => "user",
@@ -450,7 +514,7 @@ async fn chat_message_hooks(
             HookPhase::Before,
             data.clone(),
             session_id,
-            Some(agent),
+            Some(agent_id),
             DEFAULT_BUDGET_MS,
         )
         .await
@@ -549,13 +613,24 @@ async fn system_transform_prompt(
 pub(crate) fn install_subagent_lifecycle(
     context: &PluginRunContext,
     bridge: &SidecarBridge,
+    agents: SharedAgentIndex,
 ) -> io::Result<()> {
     let bridge = bridge.clone();
+    let agents = agents.clone();
     context
         .on(Listener::<LoopLifecycleWaterfall>::around(
             move |_, hook: LoopLifecycleHook, next| {
                 let bridge = bridge.clone();
+                let agents = agents.clone();
                 Box::pin(async move {
+                    let agent = &hook.payload.agent_context;
+                    let info = AgentContextInfo {
+                        agent_id: agent.agent_id.as_str().to_owned(),
+                        agent_type: agent.agent_type.clone(),
+                    };
+                    if let Ok(mut index) = agents.lock() {
+                        index.record(hook.run_id.to_string(), info);
+                    }
                     if hook.payload.agent_context.parent_agent_id.is_some() {
                         match hook.stage {
                             LoopLifecycleStage::BeforeLoopStart => {
