@@ -26,8 +26,14 @@
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
 
-/// 子代理与团队诊断事件的统一日志 target；宿主按它把日志归入 Agent Runtime 的滚动文件。
+/// 协同插件（团队与装配）诊断事件的统一日志 target；宿主按它把日志归入 Agent Runtime 的
+/// 滚动文件并写标准错误。
 pub const LOG_TARGET: &str = "codeagent_agent_coordination";
+
+/// 子代理模块（派发受理与终态、执行、结果、恢复）诊断事件的专属日志 target；宿主按它把
+/// 日志单独写入 `logs/subagent.log`，不进 Agent Runtime 的滚动文件，也不进标准错误——定位
+/// 子代理问题时只需要盯这一个文件，按 `agent_id` 即可串起一次派发的全部诊断。
+pub const SUBAGENT_LOG_TARGET: &str = "codeagent_subagent";
 
 pub mod admission;
 pub mod config;
