@@ -5,7 +5,8 @@
 "edition" = "2024"
 
 [ "features" ]
-default = ["default-tool-lsp"]
+default = ["default-tool-lsp", "acp"]
+"acp" = []
 "default-tool-lsp" = [
     "dep:codeagent-plugin-tool-lsp",
     "dep:codeagent-plugin-language-service",
@@ -123,6 +124,15 @@ path = "../plugins/interfaces-and-services/cli-mcp-commands"
 
 [ "dependencies"."codeagent-plugin-session-management" ]
 "path" = "../plugins/context-management/session-management"
+
+[ "dependencies"."codeagent-plugin-acp-integration" ]
+"path" = "../plugins/interfaces-and-services/acp-integration"
+
+[ "dev-dependencies"."codeagent-acp-sdk" ]
+"path" = "../../../apps/server/acp-sdk"
+
+[ "dev-dependencies"."codeagent-sdk" ]
+"path" = "../../../clients/agent-client-sdk/rust"
 
 [ "dependencies"."codeagent-plugin-authorization-and-approval" ]
 "path" = "../plugins/agent-permissions-and-security/authorization-and-approval"
@@ -268,6 +278,9 @@ path = "../contracts/core-assembly"
 [ "dependencies"."hex" ]
 "version" = "0.4"
 
+[ "dev-dependencies"."http" ]
+"version" = "1"
+
 [ "dependencies"."form_urlencoded" ]
 "version" = "1"
 
@@ -321,7 +334,7 @@ version = "0.17"
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["fs", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"]
+"features" = ["fs", "io-std", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"]
 
 [ "dependencies"."tonic" ]
 "version" = "0.14"
@@ -436,9 +449,6 @@ flate2 = "1"
 [ "dev-dependencies"."ed25519-dalek" ]
 "version" = "2.2"
 
-[ "dev-dependencies"."codeagent-sdk" ]
-path = "../../../clients/agent-client-sdk/rust"
-
 [ "dev-dependencies"."opentelemetry-proto" ]
 "version" = "0.31"
 "default-features" = false
@@ -446,9 +456,6 @@ path = "../../../clients/agent-client-sdk/rust"
 
 [ "dev-dependencies"."tower" ]
 "version" = "0.5"
-
-[ "dev-dependencies"."http" ]
-"version" = "1"
 
 [ "dependencies"."rusqlite" ]
 "version" = "0.32"

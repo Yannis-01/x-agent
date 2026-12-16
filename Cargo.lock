@@ -830,6 +830,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-acp-sdk"
+version = "0.1.0"
+dependencies = [
+ "codeagent-sdk",
+ "core-openapi",
+ "core-runtime-services",
+ "futures-util",
+ "http-body-util",
+ "percent-encoding",
+ "serde_json",
+]
+
+[[package]]
 name = "codeagent-compatibility-plugin-host-manager"
 version = "0.1.0"
 dependencies = [
@@ -852,6 +865,8 @@ dependencies = [
  "agent-runtime-contracts",
  "async-trait",
  "axum",
+ "codeagent-acp-sdk",
+ "codeagent-plugin-acp-integration",
  "codeagent-plugin-agent-runtime",
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-background-jobs",
@@ -913,6 +928,7 @@ dependencies = [
  "thiserror",
  "time",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-tungstenite 0.28.0",
  "tonic",
@@ -942,6 +958,23 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
+]
+
+[[package]]
+name = "codeagent-plugin-acp-integration"
+version = "0.1.0"
+dependencies = [
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "core-runtime-services",
+ "environment-management-contracts",
+ "futures-util",
+ "serde_json",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1761,6 +1794,7 @@ dependencies = [
  "agent-runtime-contracts",
  "axum",
  "codeagent-plugin-configuration-and-feature-flags",
+ "codeagent-plugin-environment-management",
  "codeagent-plugin-http-server",
  "codeagent-plugin-observability-service",
  "codeagent-plugin-plugin-framework",
@@ -1773,6 +1807,7 @@ dependencies = [
  "core-plugin-catalog",
  "core-runtime-services",
  "core-wire",
+ "environment-management-contracts",
  "extension-management-contracts",
  "http",
  "mcp-contracts",
@@ -2021,6 +2056,7 @@ dependencies = [
  "codeagent-extension-assets",
  "codeagent-plugin-command-management",
  "codeagent-plugin-configuration-and-feature-flags",
+ "codeagent-plugin-environment-management",
  "codeagent-plugin-http-server",
  "codeagent-plugin-skill-management",
  "codeagent-plugin-subagent-management",
@@ -3058,8 +3094,10 @@ dependencies = [
  "cli-framework",
  "cmdline-contracts",
  "cmdline-host",
+ "codeagent-acp-sdk",
  "codeagent-compatibility-plugin-host-manager",
  "codeagent-extension-assets",
+ "codeagent-plugin-acp-integration",
  "codeagent-plugin-agent-coordination",
  "codeagent-plugin-agent-kernel",
  "codeagent-plugin-agent-runtime",

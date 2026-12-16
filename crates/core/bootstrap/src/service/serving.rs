@@ -158,14 +158,23 @@ impl LocalService {
                 return Err(error);
             }
         };
-        Box::pin(self.serve_with_registered_models(catalog, gateway, stop)).await
+        Box::pin(self.serve_with_registered_models(catalog, gateway, stop, false)).await
     }
 
     /// Assemble the service user's Settings. Project providers are loaded only for authorized workspaces.
     pub async fn serve_with_settings_models<G: KernelTextGateway + 'static>(
+        self,
+        gateway: G,
+        stop: impl Future<Output = ()> + Send + 'static,
+    ) -> io::Result<()> {
+        Box::pin(self.serve_with_settings_models_inner(gateway, stop, false)).await
+    }
+
+    pub(crate) async fn serve_with_settings_models_inner<G: KernelTextGateway + 'static>(
         mut self,
         gateway: G,
         stop: impl Future<Output = ()> + Send + 'static,
+        acp_host: bool,
     ) -> io::Result<()> {
         if self.maintenance {
             return self.serve_until(stop).await;
@@ -211,6 +220,7 @@ impl LocalService {
             default_model,
             CustomModelPluginConfig::from_registrations(registrations),
             Some(management),
+            acp_host,
             gateway,
             stop,
         ))
@@ -219,10 +229,20 @@ impl LocalService {
 
     /// 装配 Custom 插件的网关和存储，挂载模型服务并启动调度。
     pub async fn serve_with_custom_models<G: KernelTextGateway + 'static>(
+        self,
+        config: CustomModelConfig,
+        gateway: G,
+        stop: impl Future<Output = ()> + Send + 'static,
+    ) -> io::Result<()> {
+        Box::pin(self.serve_with_custom_models_inner(config, gateway, stop, false)).await
+    }
+
+    pub(crate) async fn serve_with_custom_models_inner<G: KernelTextGateway + 'static>(
         mut self,
         config: CustomModelConfig,
         gateway: G,
         stop: impl Future<Output = ()> + Send + 'static,
+        acp_host: bool,
     ) -> io::Result<()> {
         if self.maintenance {
             return self.serve(stop, None).await;
@@ -238,8 +258,15 @@ impl LocalService {
                 return Err(error);
             }
         };
-        Box::pin(self.serve_with_custom_registrations(default_model, custom, None, gateway, stop))
-            .await
+        Box::pin(self.serve_with_custom_registrations(
+            default_model,
+            custom,
+            None,
+            acp_host,
+            gateway,
+            stop,
+        ))
+        .await
     }
 
     async fn serve_with_custom_registrations<G: KernelTextGateway + 'static>(
@@ -247,6 +274,7 @@ impl LocalService {
         default_model: ModelRef,
         custom: CustomModelPluginConfig,
         management: Option<Arc<ProviderManagement>>,
+        acp_host: bool,
         gateway: G,
         stop: impl Future<Output = ()> + Send + 'static,
     ) -> io::Result<()> {
@@ -312,7 +340,7 @@ impl LocalService {
                 return Err(error);
             }
         }
-        Box::pin(self.serve_with_registered_models(catalog, gateway, stop)).await
+        Box::pin(self.serve_with_registered_models(catalog, gateway, stop, acp_host)).await
     }
 
     async fn serve_with_registered_models<G: KernelTextGateway + 'static>(
@@ -320,6 +348,7 @@ impl LocalService {
         catalog: Arc<LlmRuntime>,
         gateway: G,
         stop: impl Future<Output = ()> + Send + 'static,
+        acp_host: bool,
     ) -> io::Result<()> {
         let Some(store) = self.state.storage.clone() else {
             self.abort_startup(ReasonCode::RuntimeUnavailable).await;
@@ -502,7 +531,7 @@ impl LocalService {
             self.abort_startup(ReasonCode::RuntimeUnavailable).await;
             return Err(error);
         }
-        super::runtime_plugins::mount_compact_llm(&mut self.runtime).await?;
+        super::runtime_plugins::mount_compact_llm(&mut self.runtime, acp_host).await?;
         // 对话运行时依赖模型服务，必须在模型服务发布之后再挂载。
         let tool_runtime = self.tool_runtime();
         super::runtime_plugins::mount_agent_runtime(

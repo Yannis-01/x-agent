@@ -494,6 +494,7 @@ impl ProviderSettings {
 
 /// 使用配置插件、项目文件和内存登记的存取实现。
 pub(crate) struct LocalConfigStore {
+    pub(super) locked_servers: std::collections::BTreeSet<String>,
     directory: PathBuf,
     /// 配置插件的读写入口。为空时没有用户级和项目本地的服务器，启停列表也保存不了。
     settings: Option<ProviderSettings>,
@@ -504,6 +505,7 @@ impl LocalConfigStore {
     /// `directory` 是服务工作目录。
     pub fn new(directory: impl AsRef<Path>, settings: Option<ProviderSettings>) -> Self {
         Self {
+            locked_servers: Default::default(),
             directory: directory.as_ref().to_path_buf(),
             settings,
             dynamic: Mutex::new(BTreeMap::new()),
@@ -615,7 +617,10 @@ impl ConfigStore for LocalConfigStore {
             };
             let directory = self.directory.clone();
             let project = blocking(move || read_project_file(directory)).await?;
-            let mut policy = Policy::default();
+            let mut policy = Policy {
+                locked: self.locked_servers.clone(),
+                ..Default::default()
+            };
             for layer in &layers {
                 policy.apply(&layer.document);
             }

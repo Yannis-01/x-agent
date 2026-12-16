@@ -186,8 +186,8 @@
       "plugin_id": "acp_integration",
       "domain": "interfaces-and-services",
       "directory": "crates/core/plugins/interfaces-and-services/acp-integration",
-      "package": null,
-      "delivery": "reserved"
+      "package": "codeagent-plugin-acp-integration",
+      "delivery": "mvp"
     },
     {
       "plugin_id": "cli_integration",

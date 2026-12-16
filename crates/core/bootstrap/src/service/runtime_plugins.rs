@@ -226,6 +226,7 @@ pub(super) async fn mount(
     profile: Option<PublishedProfile>,
     data_dir: &Path,
     _deletion_fence: SessionDeletionFence,
+    acp_session_root: Option<&Path>,
     flag_settings_path: Option<&Path>,
     feature_flags: Option<super::startup::FeatureFlagStartupFactory>,
     flag_replacement: Option<Box<dyn super::host_assembly::HostMount>>,
@@ -313,7 +314,13 @@ pub(super) async fn mount(
     runtime
         .mount_service::<_, GitService>(GitPlugin, GitPluginConfig::default())
         .await?;
-    mount_context(runtime, state, data_dir).await?;
+    mount_context(
+        runtime,
+        state,
+        data_dir,
+        acp_session_root.unwrap_or(data_dir),
+    )
+    .await?;
     if runtime
         .mount_service::<_, cac_llm_contracts::services::RequestLog>(
             codeagent_plugin_cac_llm::LlmRequestPlugin,
@@ -613,10 +620,11 @@ pub(super) async fn mount_context(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
     data_dir: &Path,
+    session_root: &Path,
 ) -> io::Result<()> {
     // 配置根目录沿用现网布局 `<data-dir>/.cac`：会话转录落在其下的 `projects/`，与技能、命令和
     // 设置的目录保持一致。
-    let config_home = data_dir.join(".cac");
+    let config_home = session_root.join(".cac");
     runtime
         .mount_service::<_, TranscriptService>(Transcript::new(), ())
         .await?;
@@ -953,7 +961,37 @@ pub(super) async fn mount_context(
 }
 
 /// 摘要引擎依赖模型运行时，必须在 `LlmRuntimeService` 发布之后再挂载。
-pub(super) async fn mount_compact_llm(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+pub(super) async fn mount_compact_llm(
+    runtime: &mut BuiltinRuntime,
+    acp_host: bool,
+) -> io::Result<()> {
+    if acp_host {
+        // Publishing the model runtime can reactivate compact through its context dependency.
+        let handle = runtime
+            .mount_handle(
+                PluginId::from(CompactLlmService::NAME),
+                CompactLlmPlugin,
+                (),
+            )
+            .await?;
+        return tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut state = handle.ready().await.map_err(io::Error::other)?;
+            while matches!(state.state, FiberState::Loading | FiberState::Pending) {
+                state = handle
+                    .wait_state(state.revision)
+                    .await
+                    .map_err(io::Error::other)?;
+            }
+            if state.state != FiberState::Active {
+                return Err(io::Error::other(format!(
+                    "ACP compact LLM startup ended in {:?}",
+                    state.state
+                )));
+            }
+            Ok(())
+        })
+        .await?;
+    }
     mount_after_model::<_, CompactLlmService>(runtime, CompactLlmPlugin, ()).await
 }
 

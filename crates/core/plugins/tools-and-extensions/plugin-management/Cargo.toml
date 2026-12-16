@@ -36,6 +36,7 @@ tokio = { version = "1", features = ["sync"] }
 tracing = "0.1"
 
 [dev-dependencies]
+codeagent-plugin-environment-management = { path = "../../infrastructure/environment-management", features = ["test-support"] }
 codeagent-plugin-command-management = { path = "../command-management" }
 codeagent-plugin-configuration-and-feature-flags = { path = "../../infrastructure/configuration-and-feature-flags" }
 codeagent-plugin-http-server = { path = "../../interfaces-and-services/http-server" }

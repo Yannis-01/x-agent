@@ -276,7 +276,8 @@ async fn start_with_upstream_probe(
 async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
     const ID: &str = "00000000-0000-4000-8000-000000000012";
     let directory = tempfile::tempdir().unwrap();
-    let (address, stop, server, context) = start_with_probe(directory.path()).await;
+    let root = directory.path().canonicalize().unwrap();
+    let (address, stop, server, context) = start_with_probe(&root).await;
     let (status, created) = request(
         address,
         "POST",
@@ -293,6 +294,46 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
 
     let path = format!("/api/v2/session/{ID}");
     let target = json!({"provider_id":"second","model_id":"model-b"});
+    #[cfg(feature = "acp")]
+    {
+        use core_runtime_services::acp::AcpOperation;
+        let mut options = codeagent_sdk::ClientOptions::new(
+            format!("http://{address}"),
+            codeagent_sdk::sdk_app_id(),
+            codeagent_sdk::sdk_api_key(),
+        );
+        options.auth_token = Some(AUTH.into());
+        let kernel = codeagent_acp_sdk::acp_sdk_kernel(options).await.unwrap();
+        let (status, other) = request(
+            address,
+            "POST",
+            "/api/v1/session",
+            Some(json!({"sessionId":"00000000-0000-4000-8000-000000000013"})),
+        )
+        .await;
+        assert_eq!(status, 200, "{other}");
+        let other_id = other["id"].as_str().unwrap();
+        assert_session_model(address, other_id, "first", "model-a").await;
+        let result = kernel
+            .call(
+                AcpOperation::SessionSelectModel,
+                json!({"sessionID":other["id"],"selection":{"kind":"fixed","model":target}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["model_selection"], target);
+        let restored = kernel
+            .call(
+                AcpOperation::SessionGetModel,
+                json!({"sessionID":other["id"]}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(restored, result);
+        assert_session_model(address, other_id, "second", "model-b").await;
+        assert_session_model(address, ID, "first", "model-a").await;
+    }
+
     // 接入标识为空时由目录解析，响应返回完整的接入与模型。
     set_selection(
         address,
