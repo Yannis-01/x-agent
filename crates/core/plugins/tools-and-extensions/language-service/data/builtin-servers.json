@@ -1,0 +1,184 @@
+{
+  "plugins": [
+    {
+      "name": "clangd-lsp",
+      "description": "# clangd-lsp\n\nC/C++ language server (clangd) for Claude Code, providing code intelligence, diagnostics, and formatting.\n\n## Supported Extensions\n`.c`, `.h`, `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hxx`, `.C`, `.H`\n\n## Installation\n\n### Via Homebrew (macOS)\n```bash\nbrew install llvm\n# Add to PATH: export PATH=\"/opt/homebrew/opt/llvm/bin:$PATH\"\n```\n\n### Via package manager (Linux)\n```bash\n# Ubuntu/Debian\nsudo apt install clangd\n\n# Fedora\nsudo dnf install clang-tools-extra\n\n# Arch Linux\nsudo pacman -S clang\n```\n\n### Windows\nDownload from [LLVM releases](https://github.com/llvm/llvm-project/releases) or install via:\n```bash\nwinget install LLVM.LLVM\n```\n\n## More Information\n- [clangd Website](https://clangd.llvm.org/)\n- [Getting Started Guide](https://clangd.llvm.org/installation)\n",
+      "lspServers": {
+        "clangd": {
+          "command": "clangd",
+          "args": [
+            "--background-index"
+          ],
+          "extensionToLanguage": {
+            ".C": "cpp",
+            ".cc": "cpp",
+            ".cpp": "cpp",
+            ".cxx": "cpp",
+            ".H": "cpp",
+            ".hpp": "cpp",
+            ".hxx": "cpp"
+          }
+        }
+      }
+    },
+    {
+      "name": "csharp-lsp",
+      "description": "# csharp-lsp\n\nC# language server for Claude Code, providing code intelligence and diagnostics.\n\n## Supported Extensions\n`.cs`\n\n## Installation\n\n### Via .NET tool (recommended)\n```bash\ndotnet tool install --global csharp-ls\n```\n\n### Via Homebrew (macOS)\n```bash\nbrew install csharp-ls\n```\n\n## Requirements\n- .NET SDK 6.0 or later\n\n## More Information\n- [csharp-ls GitHub](https://github.com/razzmatazz/csharp-language-server)\n- [.NET SDK Download](https://dotnet.microsoft.com/download)\n",
+      "lspServers": {
+        "csharp-ls": {
+          "command": "csharp-ls",
+          "extensionToLanguage": {
+            ".cs": "csharp"
+          }
+        }
+      }
+    },
+    {
+      "name": "gopls-lsp",
+      "description": "# gopls-lsp\n\nGo language server for Claude Code, providing code intelligence, refactoring, and analysis.\n\n## Supported Extensions\n`.go`\n\n## Installation\n\nInstall gopls using the Go toolchain:\n\n```bash\ngo install golang.org/x/tools/gopls@latest\n```\n\nMake sure `$GOPATH/bin` (or `$HOME/go/bin`) is in your PATH.\n\n## More Information\n- [gopls Documentation](https://pkg.go.dev/golang.org/x/tools/gopls)\n- [GitHub Repository](https://github.com/golang/tools/tree/master/gopls)\n",
+      "lspServers": {
+        "gopls": {
+          "command": "gopls",
+          "extensionToLanguage": {
+            ".go": "go"
+          }
+        }
+      }
+    },
+    {
+      "name": "jdtls-lsp",
+      "description": "# jdtls-lsp\n\nJava language server (Eclipse JDT.LS) for Claude Code, providing code intelligence and refactoring.\n\n## Supported Extensions\n`.java`\n\n## Installation\n\n### Via Homebrew (macOS)\n```bash\nbrew install jdtls\n```\n\n### Via package manager (Linux)\n```bash\n# Arch Linux (AUR)\nyay -S jdtls\n\n# Other distros: manual installation required\n```\n\n### Manual Installation\n1. Download from [Eclipse JDT.LS releases](https://download.eclipse.org/jdtls/snapshots/)\n2. Extract to a directory (e.g., `~/.local/share/jdtls`)\n3. Create a wrapper script named `jdtls` in your PATH\n\n## Requirements\n- Java 17 or later (JDK, not just JRE)\n\n## More Information\n- [Eclipse JDT.LS GitHub](https://github.com/eclipse-jdtls/eclipse.jdt.ls)\n- [VSCode Java Extension](https://github.com/redhat-developer/vscode-java) (uses JDT.LS)\n",
+      "lspServers": {
+        "jdtls": {
+          "command": "jdtls",
+          "extensionToLanguage": {
+            ".java": "java"
+          },
+          "startupTimeout": 120000
+        }
+      }
+    },
+    {
+      "name": "kotlin-lsp",
+      "description": "Kotlin language server for Claude Code, providing code intelligence, refactoring, and analysis.\n\n## Supported Extensions\n`.kt`\n`.kts`\n\n## Installation\n\nInstall the Kotlin LSP CLI.\n\n```bash\nbrew install JetBrains/utils/kotlin-lsp\n```\n\n## More Information\n- [kotlin LSP](https://github.com/Kotlin/kotlin-lsp)",
+      "lspServers": {
+        "kotlin-lsp": {
+          "command": "kotlin-lsp",
+          "args": [
+            "--stdio"
+          ],
+          "extensionToLanguage": {
+            ".kt": "kotlin",
+            ".kts": "kotlin"
+          },
+          "startupTimeout": 120000
+        }
+      }
+    },
+    {
+      "name": "lua-lsp",
+      "description": "# lua-lsp\n\nLua language server for Claude Code, providing code intelligence and diagnostics.\n\n## Supported Extensions\n`.lua`\n\n## Installation\n\n### Via Homebrew (macOS)\n```bash\nbrew install lua-language-server\n```\n\n### Via package manager (Linux)\n```bash\n# Ubuntu/Debian (via snap)\nsudo snap install lua-language-server --classic\n\n# Arch Linux\nsudo pacman -S lua-language-server\n\n# Fedora\nsudo dnf install lua-language-server\n```\n\n### Manual Installation\nDownload pre-built binaries from the [releases page](https://github.com/LuaLS/lua-language-server/releases).\n\n## More Information\n- [Lua Language Server GitHub](https://github.com/LuaLS/lua-language-server)\n- [Documentation](https://luals.github.io/)\n",
+      "lspServers": {
+        "lua": {
+          "command": "lua-language-server",
+          "extensionToLanguage": {
+            ".lua": "lua"
+          }
+        }
+      }
+    },
+    {
+      "name": "php-lsp",
+      "description": "# php-lsp\n\nPHP language server (Intelephense) for Claude Code, providing code intelligence and diagnostics.\n\n## Supported Extensions\n`.php`\n\n## Installation\n\nInstall Intelephense globally via npm:\n\n```bash\nnpm install -g intelephense\n```\n\nOr with yarn:\n\n```bash\nyarn global add intelephense\n```\n\n## More Information\n- [Intelephense Website](https://intelephense.com/)\n- [Intelephense on npm](https://www.npmjs.com/package/intelephense)\n",
+      "lspServers": {
+        "intelephense": {
+          "command": "intelephense",
+          "args": [
+            "--stdio"
+          ],
+          "extensionToLanguage": {
+            ".php": "php"
+          }
+        }
+      }
+    },
+    {
+      "name": "pyright-lsp",
+      "description": "# pyright-lsp\n\nPython language server (Pyright) for Claude Code, providing static type checking and code intelligence.\n\n## Supported Extensions\n`.py`, `.pyi`\n\n## Installation\n\nInstall Pyright globally via npm:\n\n```bash\nnpm install -g pyright\n```\n\nOr with pip:\n\n```bash\npip install pyright\n```\n\nOr with pipx (recommended for CLI tools):\n\n```bash\npipx install pyright\n```\n\n## More Information\n- [Pyright on npm](https://www.npmjs.com/package/pyright)\n- [Pyright on PyPI](https://pypi.org/project/pyright/)\n- [GitHub Repository](https://github.com/microsoft/pyright)\n",
+      "lspServers": {
+        "pyright": {
+          "command": "pyright-langserver",
+          "args": [
+            "--stdio"
+          ],
+          "extensionToLanguage": {
+            ".py": "python",
+            ".pyi": "python"
+          }
+        }
+      }
+    },
+    {
+      "name": "ruby-lsp",
+      "description": "# ruby-lsp\n\nRuby language server for Claude Code, providing code intelligence and analysis.\n\n## Supported Extensions\n`.rb`, `.rake`, `.gemspec`, `.ru`, `.erb`\n\n## Installation\n\n### Via gem (recommended)\n```bash\ngem install ruby-lsp\n```\n\n### Via Bundler\nAdd to your Gemfile:\n```ruby\ngem 'ruby-lsp', group: :development\n```\n\nThen run:\n```bash\nbundle install\n```\n\n## Requirements\n- Ruby 3.0 or later\n\n## More Information\n- [Ruby LSP Website](https://shopify.github.io/ruby-lsp/)\n- [GitHub Repository](https://github.com/Shopify/ruby-lsp)\n",
+      "lspServers": {
+        "ruby-lsp": {
+          "command": "ruby-lsp",
+          "extensionToLanguage": {
+            ".erb": "erb",
+            ".gemspec": "ruby",
+            ".rake": "ruby",
+            ".rb": "ruby",
+            ".ru": "ruby"
+          }
+        }
+      }
+    },
+    {
+      "name": "rust-analyzer-lsp",
+      "description": "# rust-analyzer-lsp\n\nRust language server for Claude Code, providing code intelligence and analysis.\n\n## Supported Extensions\n`.rs`\n\n## Installation\n\n### Via rustup (recommended)\n```bash\nrustup component add rust-analyzer\n```\n\n### Via Homebrew (macOS)\n```bash\nbrew install rust-analyzer\n```\n\n### Via package manager (Linux)\n```bash\n# Ubuntu/Debian\nsudo apt install rust-analyzer\n\n# Arch Linux\nsudo pacman -S rust-analyzer\n```\n\n### Manual download\nDownload pre-built binaries from the [releases page](https://github.com/rust-lang/rust-analyzer/releases).\n\n## More Information\n- [rust-analyzer Website](https://rust-analyzer.github.io/)\n- [GitHub Repository](https://github.com/rust-lang/rust-analyzer)\n",
+      "lspServers": {
+        "rust-analyzer": {
+          "command": "rust-analyzer",
+          "extensionToLanguage": {
+            ".rs": "rust"
+          }
+        }
+      }
+    },
+    {
+      "name": "swift-lsp",
+      "description": "# swift-lsp\n\nSwift language server (SourceKit-LSP) for Claude Code, providing code intelligence for Swift projects.\n\n## Supported Extensions\n`.swift`\n\n## Installation\n\nSourceKit-LSP is included with the Swift toolchain.\n\n### macOS\nInstall Xcode from the App Store, or install Swift via:\n```bash\nbrew install swift\n```\n\n### Linux\nDownload and install Swift from [swift.org](https://www.swift.org/download/).\n\nAfter installation, `sourcekit-lsp` should be available in your PATH.\n\n## More Information\n- [SourceKit-LSP GitHub](https://github.com/apple/sourcekit-lsp)\n- [Swift.org](https://www.swift.org/)\n",
+      "lspServers": {
+        "sourcekit-lsp": {
+          "command": "sourcekit-lsp",
+          "extensionToLanguage": {
+            ".swift": "swift"
+          }
+        }
+      }
+    },
+    {
+      "name": "typescript-lsp",
+      "description": "# typescript-lsp\n\nTypeScript/JavaScript language server for Claude Code, providing code intelligence features like go-to-definition, find references, and error checking.\n\n## Supported Extensions\n`.ts`, `.tsx`, `.js`, `.jsx`, `.mts`, `.cts`, `.mjs`, `.cjs`\n\n## Installation\n\nInstall the TypeScript language server globally via npm:\n\n```bash\nnpm install -g typescript-language-server typescript\n```\n\nOr with yarn:\n\n```bash\nyarn global add typescript-language-server typescript\n```\n\n## More Information\n- [typescript-language-server on npm](https://www.npmjs.com/package/typescript-language-server)\n- [GitHub Repository](https://github.com/typescript-language-server/typescript-language-server)\n",
+      "lspServers": {
+        "typescript": {
+          "command": "typescript-language-server",
+          "args": [
+            "--stdio"
+          ],
+          "extensionToLanguage": {
+            ".cjs": "javascript",
+            ".cts": "typescript",
+            ".js": "javascript",
+            ".jsx": "javascriptreact",
+            ".mjs": "javascript",
+            ".mts": "typescript",
+            ".ts": "typescript",
+            ".tsx": "typescriptreact"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -245,6 +245,12 @@ def detailed_diagnostics(step, output, root, cargo_target=None):
         normalized = {**item, "file": sources.source(file) if file else file}
         if file and normalized["file"] is None:
             continue
+        # BotGate adds the symbol to rustdoc's missing_docs text. Keep the
+        # compiler record with its Cargo target coverage for the same location.
+        if file and item.get("line") and item.get("code") == "missing_docs":
+            plain = re.sub(r": `[^`]+`$", "", item.get("message") or "")
+            if key({**normalized, "message": plain}) in diagnostics:
+                continue
         diagnostics.setdefault(key(normalized), normalized)
     step["cargoGeneratedFiles"] = {logical: [{"root": directory, "path": file} for directory, file in sorted(paths)]
                                   for logical, paths in sources.files.items()}

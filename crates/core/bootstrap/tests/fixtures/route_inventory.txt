@@ -1,0 +1,21 @@
+# Literal route baseline for the sources listed in bootstrap_route_inventory.rs.
+# One path per line. Lines starting with '#' are comments.
+# Only `.route(...)` calls with a string-literal first argument are listed.
+# Other route contributors and paths referenced through constants are out of scope.
+# Update this file only when the route table changes intentionally.
+# `/api/v2/global/config` is registered by configuration-and-feature-flags.
+# `/api/v2/plugin*` and `/api/v2/marketplaces*` are registered by plugin-management.
+# `/api/v1/plugins` is registered by extension-management.
+# `/api/v{1,2}/mcp*` are registered by the mcp plugin.
+# `/api/v{1,2}/skill*`, `/api/v{1,2}/command*` and `/api/v{1,2}/slash-command`
+# are registered by skill-management, command-management and slash-command.
+# `/api/v1/model-providers*` and `/api/v2/provider*` are registered by model-custom.
+# `/api/v1/recovery` and `/api/v1/recovery/report` are registered by updates-and-operations.
+/api/v1/approvals/{approval_id}/renew
+/api/v1/instance/dispose
+/api/v1/server/reload
+/api/v1/sessions/{session_id}/events/ws
+/api/v1/status
+/api/v2/instance/dispose
+/api/v2/server/reload
+/health

@@ -22,6 +22,21 @@ use task_jobs_contracts::{
 };
 use tokio::sync::oneshot;
 
+/// 后台任务诊断事件的统一日志 target；宿主按它把日志写入 Agent Runtime 的滚动文件。
+const LOG_TARGET: &str = "codeagent_background_jobs";
+
+/// 日志用的错误类别。只返回稳定的类别名，不带错误原文：原文可能含任务标识之外的细节。
+fn error_type(error: &JobsError) -> &'static str {
+    match error {
+        JobsError::NotFound(_) => "not_found",
+        JobsError::InvalidSpec => "invalid_spec",
+        JobsError::QuotaExceeded => "quota_exceeded",
+        JobsError::OutputUnavailable => "output_unavailable",
+        JobsError::UnsupportedType(_) => "unsupported_type",
+        JobsError::Unavailable => "unavailable",
+    }
+}
+
 /// 进程内注册表。所有状态由一把互斥锁保护，登记与门控计数在同一临界区内完成。
 pub struct TaskJobsRegistry {
     state: Arc<Shared>,
@@ -30,6 +45,7 @@ pub struct TaskJobsRegistry {
 /// 注册表的自持有部分：派发的等待任务在插件退役后仍可能到达，经它提交结算。
 pub(super) struct Shared {
     jobs: Mutex<Jobs>,
+    activity: std::sync::OnceLock<JobActivity>,
     config: task_jobs_contracts::TaskJobsConfig,
     events: task_jobs_contracts::JobEvents,
     /// 退役后关闭准入：旧服务副本不能再启动任务。
@@ -55,6 +71,68 @@ impl Jobs {
     }
 }
 
+/// 宿主按作业的实际生命周期保活。会话清理可以先摘掉索引，不能提前释放在途结算。
+#[derive(Clone, Default)]
+pub struct JobActivity(Arc<Activity>);
+
+type Admission = dyn Fn(&SessionId) -> Option<Box<dyn Send + Sync>> + Send + Sync;
+
+#[derive(Default)]
+struct Activity {
+    current: Mutex<std::sync::Weak<Shared>>,
+    protect: Mutex<Option<Arc<Admission>>>,
+    live: std::sync::atomic::AtomicUsize,
+}
+
+pub(super) struct JobLease {
+    activity: JobActivity,
+    session: Option<Box<dyn Send + Sync>>,
+}
+
+impl Drop for JobLease {
+    fn drop(&mut self) {
+        drop(self.session.take());
+        self.activity.0.live.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl JobActivity {
+    pub(super) fn bind(&self, registry: &TaskJobsRegistry) {
+        registry.state.activity.get_or_init(|| self.clone());
+        *self.0.current.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&registry.state);
+    }
+
+    /// 在输出文件创建和派发之前获取会话租约。归档已独占时，拒绝本次派发。
+    pub fn protect_sessions(
+        &self,
+        acquire: impl Fn(&SessionId) -> Option<Box<dyn Send + Sync>> + Send + Sync + 'static,
+    ) {
+        *self.0.protect.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(acquire));
+    }
+
+    fn acquire(&self, owner: &SessionId) -> Result<JobLease, JobsError> {
+        let acquire = self
+            .0
+            .protect
+            .lock()
+            .map_err(|_| JobsError::Unavailable)?
+            .clone();
+        let session = acquire
+            .map(|f| f(owner).ok_or(JobsError::Unavailable))
+            .transpose()?;
+        self.0.live.fetch_add(1, Ordering::AcqRel);
+        Ok(JobLease {
+            activity: self.clone(),
+            session,
+        })
+    }
+
+    pub fn live_count(&self) -> Option<usize> {
+        let _registry = self.0.current.lock().ok()?.upgrade()?;
+        Some(self.0.live.load(Ordering::Acquire))
+    }
+}
+
 impl TaskJobsRegistry {
     pub fn new(
         config: task_jobs_contracts::TaskJobsConfig,
@@ -63,6 +141,7 @@ impl TaskJobsRegistry {
         Self {
             state: Arc::new(Shared {
                 jobs: Mutex::new(Jobs::default()),
+                activity: Default::default(),
                 config,
                 events,
                 accepting: AtomicBool::new(true),
@@ -110,6 +189,10 @@ impl TaskJobsRegistry {
 
     fn validate(spec: &JobSpec) -> Result<(), JobsError> {
         if spec.label.trim().is_empty() {
+            return Err(JobsError::InvalidSpec);
+        }
+        // 生产方指定的编号会用作输出文件名：形态不合法时拒绝登记，不做改写。
+        if spec.task_id.as_ref().is_some_and(|id| !id.is_valid()) {
             return Err(JobsError::InvalidSpec);
         }
         if spec.validate_attributes().is_err() {
@@ -217,7 +300,14 @@ impl TaskJobsRegistry {
             return;
         }
         let supervised = record.clone();
+        // 终止宽限期届满时可先向客户端结算，但进程可能仍在写。监督者持有同一租约直到 wait 返回。
+        let lease = record
+            .lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         tokio::spawn(async move {
+            let _lease = lease;
             let handle = supervised
                 .process
                 .lock()
@@ -344,9 +434,17 @@ impl Shared {
         summary: Option<String>,
         cause: Option<StopCause>,
     ) -> bool {
+        // 结算前的形态：前台任务经 `promote` 转为后台后，通知不再带前台标记。
+        let was_foreground = record.status() == JobStatus::Foreground;
         if !record.settle(status, summary) {
             return false;
         }
+        // 首个终态独占租约，直到输出与终态通知全部处理完成。
+        let _lease = record
+            .lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         // 会话已清理的记录不再有读取方，结算后回收输出文件。
         if record.take_output_release() {
             let path = record
@@ -365,6 +463,29 @@ impl Shared {
             JobStatus::Terminated => "stopped",
             _ => return true,
         };
+        let stop_cause = match cause {
+            Some(StopCause::User) => "user",
+            Some(StopCause::System) => "system",
+            None => "none",
+        };
+        if status == JobStatus::Completed {
+            tracing::debug!(
+                target: LOG_TARGET,
+                task_id = record.id().as_str(),
+                session_id = record.spec().owner.as_str(),
+                status = status_word,
+                "background_task_settled"
+            );
+        } else {
+            tracing::warn!(
+                target: LOG_TARGET,
+                task_id = record.id().as_str(),
+                session_id = record.spec().owner.as_str(),
+                status = status_word,
+                stop_cause,
+                "background_task_settled"
+            );
+        }
         let output = record
             .output
             .lock()
@@ -392,7 +513,7 @@ impl Shared {
                 .unwrap_or_default(),
             summary,
             usage: Some(usage_json(&usage)),
-            foreground: Some(false),
+            foreground: Some(was_foreground),
             cancelled: (status == JobStatus::Terminated && cause == Some(StopCause::User))
                 .then_some(true),
             attributes: TaskJobsRegistry::properties(record, tool_attributes),
@@ -457,15 +578,33 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
         if Self::live_count(&jobs, &spec.owner) >= self.state.config.max_running_per_session {
             return Err(JobsError::QuotaExceeded);
         }
-        let id = Self::allocate_id(&jobs, &spec.label);
+        // 生产方指定编号时沿用该编号；与在册记录冲突则拒绝，不静默改写。
+        let id = match spec.task_id.clone() {
+            Some(id) if jobs.by_id.contains_key(&id) => return Err(JobsError::InvalidSpec),
+            Some(id) => id,
+            None => Self::allocate_id(&jobs, &spec.label),
+        };
+        let lease = self
+            .state
+            .activity
+            .get()
+            .map(|activity| activity.acquire(&spec.owner))
+            .transpose()?;
         let output = self.create_output(&id, &spec)?;
         let (done_tx, done_rx) = oneshot::channel::<()>();
+        // 前台与后台任务在登记、可见性与事件上一致；前台形态只表示它尚未转为后台。
+        let initial_status = if spec.foreground {
+            JobStatus::Foreground
+        } else {
+            JobStatus::Running
+        };
         let record = Arc::new(JobRecord::new(
             id.clone(),
             spec,
-            JobStatus::Running,
+            initial_status,
             output,
             done_tx,
+            lease.map(Arc::new),
         ));
         let registration = {
             let shared = self.shared();
@@ -505,6 +644,13 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             cancellation: cancellation.clone(),
             process: registration,
         }) {
+            tracing::warn!(
+                target: LOG_TARGET,
+                task_id = id.as_str(),
+                session_id = record.spec().owner.as_str(),
+                "error.type" = error_type(&error),
+                "background_task_start_failed"
+            );
             // 启动失败：撤销发布，释放等待方；记录不再对外可见。
             let mut jobs = self
                 .state
@@ -513,11 +659,23 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
                 .unwrap_or_else(|error| error.into_inner());
             jobs.remove(&id);
             drop(jobs);
-            record.settle(JobStatus::Terminated, None);
+            if record.settle(JobStatus::Terminated, None) {
+                record
+                    .lease
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+            }
             return Err(error);
         }
         self.state.emit_started(&record);
         Self::supervise(self.shared(), &record);
+        tracing::debug!(
+            target: LOG_TARGET,
+            task_id = id.as_str(),
+            session_id = record.spec().owner.as_str(),
+            "background_task_started"
+        );
         let _done_rx = done_rx;
         Ok(id)
     }
@@ -531,8 +689,14 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
         if *status == JobStatus::Foreground {
             *status = JobStatus::Running;
             drop(status);
+            // 转后台只改形态：登记时已经发过 `task.started`，这里不重复发。
             record.status_waiters.send_replace(JobStatus::Running);
-            self.state.emit_started(&record);
+            tracing::debug!(
+                target: LOG_TARGET,
+                task_id = id.as_str(),
+                session_id = record.spec().owner.as_str(),
+                "background_task_promoted"
+            );
         }
         Ok(())
     }
@@ -566,7 +730,15 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             return;
         }
         if let Err(error) = progress.validate_attributes() {
-            tracing::warn!(target: "codeagent_background_jobs", %error, "task_progress_rejected");
+            // The rejection text names the offending attribute key, which is
+            // supplied by the tool; log the category only.
+            tracing::warn!(
+                target: LOG_TARGET,
+                task_id = record.id().as_str(),
+                session_id = record.spec().owner.as_str(),
+                "error.type" = "invalid_attributes",
+                "task_progress_rejected"
+            );
             return;
         }
         let tool_call = record.spec().tool_call.clone();
@@ -600,16 +772,8 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             Terminal::Completed => JobStatus::Completed,
             Terminal::Failed | Terminal::Interrupted => JobStatus::Failed,
         };
-        if record.status() == JobStatus::Foreground {
-            if record.settle(status, summary) {
-                self.state
-                    .jobs
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .remove(id);
-            }
-            return;
-        }
+        // 前台形态的任务结束同样对外通知，但带 `foreground` 标记：结果已由调用方同步拿到，
+        // 运行时不应再把它作为新输入投递。
         self.state.settle(&record, status, summary, None);
     }
 
@@ -644,6 +808,17 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             return Ok(StopResult::AlreadyStopping);
         }
         record.set_stop_cause(cause);
+        let stop_cause = match cause {
+            StopCause::User => "user",
+            StopCause::System => "system",
+        };
+        tracing::info!(
+            target: LOG_TARGET,
+            task_id = id.as_str(),
+            session_id = record.spec().owner.as_str(),
+            stop_cause,
+            "background_task_stop_requested"
+        );
         match record.spec().termination {
             Termination::CancelClosure => {
                 if let Some(cancel) = record.spec().cancel.clone() {
@@ -680,7 +855,6 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
         };
         ids.iter()
             .filter_map(|id| jobs.by_id.get(id))
-            .filter(|record| record.status().is_listed())
             .map(|record| Self::view(record))
             .collect()
     }
@@ -692,7 +866,6 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             .unwrap_or_else(|error| error.into_inner())
             .by_id
             .get(id)
-            .filter(|record| record.status().is_listed())
             .map(|record| Self::view(record))
     }
 
@@ -703,7 +876,6 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             .unwrap_or_else(|error| error.into_inner())
             .by_id
             .values()
-            .filter(|record| record.status().is_listed())
             .map(|record| Self::view(record))
             .collect()
     }
@@ -717,6 +889,14 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
                 .unwrap_or_else(|error| error.into_inner());
             jobs.by_owner.get(owner).cloned().unwrap_or_default()
         };
+        if !ids.is_empty() {
+            tracing::info!(
+                target: LOG_TARGET,
+                session_id = owner.as_str(),
+                task_count = ids.len(),
+                "background_session_cleaned"
+            );
+        }
         for id in &ids {
             let _ = self.stop(id, StopCause::System);
         }

@@ -107,6 +107,7 @@ impl axum::serve::Listener for Listener {
                 Connection {
                     stream,
                     _dropped: dropped,
+                    stalled: WriteDeadline::default(),
                 },
                 addr,
             );
@@ -120,6 +121,7 @@ impl axum::serve::Listener for Listener {
 struct Connection {
     stream: TcpStream,
     _dropped: oneshot::Sender<()>,
+    stalled: WriteDeadline,
 }
 
 impl AsyncRead for Connection {
@@ -138,12 +140,46 @@ impl AsyncWrite for Connection {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
+        let progress = Pin::new(&mut self.stream).poll_write(cx, buf);
+        self.stalled.poll(cx, progress)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
+        let progress = Pin::new(&mut self.stream).poll_flush(cx);
+        self.stalled.poll(cx, progress)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
+
+/// Only arm the clock while the socket rejects a write. An idle stream has no deadline.
+#[derive(Default)]
+struct WriteDeadline(Option<Pin<Box<tokio::time::Sleep>>>);
+
+impl WriteDeadline {
+    fn poll<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        progress: Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        if progress.is_ready() {
+            self.0 = None;
+            return progress;
+        }
+        let timer = self.0.get_or_insert_with(|| {
+            Box::pin(tokio::time::sleep(std::time::Duration::from_secs(30)))
+        });
+        if timer.as_mut().poll(cx).is_ready() {
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "socket write stalled",
+            )))
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/transport.rs"]
+mod deadline_tests;

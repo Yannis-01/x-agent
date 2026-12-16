@@ -211,6 +211,46 @@ async fn sdv_sdk_reply_matches_spec() {
     owner.dispose().await.unwrap();
 }
 
+/// SDV: two devices race opposite decisions. A lost response can be retried
+/// without changing the revision or running the decision effect again.
+#[tokio::test]
+async fn sdv_sdk_opposite_replies_conflict_and_winner_replays() {
+    let rt = runtime();
+    let (owner, m) = mount_approval(&rt.context()).await;
+    for round in 0..16 {
+        let id = m
+            .create_permission_ask(tool_ask(&format!("two-devices-{round}")))
+            .await
+            .unwrap()
+            .request
+            .id;
+        let decide = |reply| ReplyPermission {
+            request_id: id.clone(),
+            reply: Some(reply),
+            message: None,
+        };
+        let (yes, no) = tokio::join!(
+            m.reply_permission(decide(ReplyChoice::Once)),
+            m.reply_permission(decide(ReplyChoice::Reject))
+        );
+        let (winner, loser, final_state) = match (yes, no) {
+            (Ok(true), Err(e)) => (ReplyChoice::Once, e, AskState::Approved),
+            (Err(e), Ok(true)) => (ReplyChoice::Reject, e, AskState::Rejected),
+            _ => panic!("exactly one decision must succeed"),
+        };
+        assert_eq!(loser.http_status(), 409);
+        let before = m.get_permission_ask(id.clone()).await.unwrap();
+        assert_eq!(before.state, final_state);
+        assert!(m.reply_permission(decide(winner)).await.unwrap());
+        let after = m.get_permission_ask(id.clone()).await.unwrap();
+        assert_eq!(
+            (after.state, after.revision),
+            (final_state, before.revision)
+        );
+    }
+    owner.dispose().await.unwrap();
+}
+
 async fn mount_permission_with_sessions(
     paths: SettingsPaths,
     directories: Vec<(&'static str, PathBuf)>,
@@ -366,6 +406,7 @@ async fn sdv_sdk_modes_and_session_mode_by_session_id() {
     let (rt, settings, permission) =
         mount_permission_with_sessions(paths, vec![], root_dir.clone()).await;
     let root = rt.context();
+    let environment = support::permission_evaluate::mount_environment(&root).await;
     // 三个参数都不传时只返回 default。
     assert_eq!(
         list_modes(&root, None, None).await,
@@ -453,6 +494,7 @@ async fn sdv_sdk_modes_and_session_mode_by_session_id() {
 
     permission.dispose().await.unwrap();
     settings.dispose().await.unwrap();
+    environment.dispose().await.unwrap();
     let _ = std::fs::remove_dir_all(&root_dir);
 }
 

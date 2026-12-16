@@ -13,7 +13,7 @@
 | ToolRuntimeService（插件 ID：tool_runtime） | 上游服务 | 工具注册（`ToolCatalog`）与执行（`ToolGateway`）、guard/审批绑定 |
 | SessionService（插件 ID：session_management） | 上游服务 | `create_session/open_session/close_session/delete_session/get_session_messages`；继承型子代理经它的 `SessionApi::fork_session` 分叉（**不再依赖**旧的 `SessionForkService`） |
 | AgentRuntimeService（插件 ID：agent_runtime） | 上游服务 | `run_agent/wait_submission/status/list/abort/dispose`；`status` 读取 `interactive`（契约已落地，§5.7） |
-| 任务运行时端口 `TaskRuntimePort`（本仓契约 crate `ports.rs`；服务槽 `TaskJobsService` 在契约仓 `task-jobs-contracts`） | 上游服务 + 本仓端口 | `is_available` / `register`（返回回执）/ `progress` / `finish` / `stop`；provider 是 `task-jobs` 插件，插件内由 `ports/task_jobs.rs::TaskJobsRuntime` 适配 |
+| 任务运行时端口 `TaskRuntimePort`（本仓契约 crate `ports.rs`；服务槽 `TaskJobsService` 在契约仓 `task-jobs-contracts`） | 上游服务（必需依赖）+ 本仓端口 | `is_available` / `register`（返回回执）/ `progress` / `finish` / `stop`；`task-jobs` 服务是 `inject` 里的必需依赖，插件内由 `ports/task_jobs.rs::TaskJobsRuntime` 适配，缺席时代次停在 `Pending`、不进入装配 |
 | 事件发布（Cordis `ctx.emit` + bootstrap `EventMapping`） | 上游机制 | `task.*` 由任务注册表（`codeagent-plugin-task-jobs`）发射并已映射；本插件只发 13 类 `team.*`，见 §2.3 |
 | 权限与审批（authorization_and_approval / permission） | 上游服务 | 工具调用审批、会话权限模式，见 §2.2 |
 | SubagentCatalogService（插件 ID：subagent_management） | 上游服务 | 代理定义目录 `get/list`；来源/优先级/内置与解析均由它负责（§2.7，已实现） |
@@ -107,6 +107,7 @@ impl cordis_rs::Service for TaskJobsService {
 
 槽放在契约 crate 是边界门禁的要求：协同插件只允许依赖契约 crate，不能在插件里
 `use codeagent_plugin_task_jobs::…`；`task-jobs` 插件 crate 只重导出这个槽（`plugin/jobs/record.rs`）。
+协同插件的 `inject` 用 `.require::<TaskJobsService>()` 声明它与另外八个上游服务并列，属于**必需依赖**。
 
 **协同层的端口**（`crates/core/contracts/agent-coordination-contracts/src/ports.rs`，本仓）：
 
@@ -161,7 +162,7 @@ pub trait TaskRuntimePort: Send + Sync {
 |---|---|
 | `is_available` | 恒 `true`：构造适配器就是"注册表在位"的证据 |
 | `register` | `JobSpec { kind: Managed, label: description, owner: owner_session_id, parent_session_id, owning_turn: None, tool_call, termination: Unsupported, cancel: None, output: Append, output_limit: None, liveness: ActivityObserved, counts_as_subagent }`；启动闭包只把 `LaunchContext.output_path` 存进回执 |
-| `progress` | `ProgressReport { last_tool_name, description: None, usage: None, summary: None }`；返回 `Running`（本端口入口目前没有生产调用方） |
+| `progress` | `ProgressReport { last_tool_name, description: None, usage: None, summary: None }`；返回 `Running`。生产调用方是 `subagent/execution/task/progress.rs::SubagentProgress`（三种子代理形态都登记）：它按 `loop.stage` 的 `TurnEnd` 逐轮上报，`last_tool_name` 取本轮最后一次 `loop.tool_call_completed` 的工具名；端口的 `round` 在登记簿没有对应字段，适配器丢弃 |
 | `finish` | 先 `append(摘要 + '\n')`（失败只记 WARN），再 `finish(Terminal::Completed|Failed, 摘要)`；用量被丢弃（登记簿没有该字段） |
 | `stop` | `Parent/User → StopCause::User`；`Shutdown/Crash → StopCause::System`；`AlreadyStopping → Running`；登记簿以 `UnsupportedType` 拒绝时先 `finish(Failed, "terminated by caller")` 再返回 `Failed`（见下方“协调任务的终止口径”） |
 | 状态 | `Foreground/Running/Stopping → Running`、`Completed → Completed`、`Failed → Failed`、`Terminated → Stopped` |
@@ -186,8 +187,8 @@ pub trait TaskRuntimePort: Send + Sync {
 
 | 场景 | 行为 |
 |------|------|
-| `TaskJobsService` 缺席 | 装配退回 `DisabledTaskRuntime`（`is_available() == false`，其余方法 `Unavailable`）：后台请求**降级同步**（`actual_form = Sync`）、不登记任务、不发 `task.*`；继承型在 `fork_session` **之前**拒绝（`BackgroundUnavailable`）；团队成员不登记任务，只走成员台账 |
-| 服务在位 | 后台子代理与继承型登记真实任务后立即返回；终态由**后台监控台账**（`subagent/background_ledger.rs`）等待 `wait_submission` 后 `finish` 结算，任务不会停在 `Running` |
+| `TaskJobsService` 缺席 | 属于**必需依赖**：协同插件的代次停在 `Pending`、不进入 `apply`，不发布 `AgentCoordinationService` / `SubagentMetadataService`、不注册任何工具与 REST；`DisabledTaskRuntime` 桩及其单测已删除，因此**不存在**“后台请求降级为同步执行、继承型在分叉前拒绝”的装配形态 |
+| 服务在位（生产唯一形态） | 后台子代理与继承型登记真实任务后立即返回；终态由**在途 activation 表**（`subagent/execution/activation.rs`）等待 `wait_submission` 后 `finish` 结算，任务不会停在 `Running` |
 | 已探测可用、登记却被拒 | **不降级**（会重走建会话/分叉），按任务真实失败报出 |
 | `start` 返回 `QuotaExceeded` | 按"并发超限"报出，不降级、不建会话 |
 | 监控等不到终态 | 按 `Failed` 结算并记 WARN；终止方已认领时记录写 `Terminated`，任务由 `stop` 收场 |
@@ -200,8 +201,7 @@ pub trait TaskRuntimePort: Send + Sync {
 **TODO（本轮不做）**：
 
 1. 通知去重/预算：去重已由登记簿"首个终态生效"保证；**每轮预算**（5 条 / 32000 字符）需要附件注入侧按轮计数。
-2. per-run 预算：`RunAgentRequest` 没有 `loop_limits`，定义的 `max_turns` 仍只记录不强制。
-3. 任务归档库恢复的 HTTP 入口：本轮恢复路由采用子代理语义（§7.7），归档恢复能力仍留在 `task-jobs` 内部。
+2. 任务归档库恢复的 HTTP 入口：本轮恢复路由采用子代理语义（§7.7），归档恢复能力仍留在 `task-jobs` 内部。
 
 
 #### 2.2 权限与审批（Tool Runtime guard + 审批插件）
@@ -235,9 +235,11 @@ pub trait TaskRuntimePort: Send + Sync {
 已注册 4 条映射；子代理不自定义 EventBus/TaskEventPublisher，只在登记、进度、结算与终止处调用
 端口。同步子代理不登记任务，因此不产生 `task.*`。
 
-团队侧 13 类 `team.*` 事件**本轮不发布**（已回退）：事件契约 crate、`TeamEventSink` 与
-公开事件登记都已删除，团队协作只走端口与 REST。`task.*`（4 类）不受影响，仍由 `task-jobs`
-插件声明、发射并在 bootstrap 注册映射。
+团队侧 13 类 `team.*` 事件**已声明、5 类已发射**：声明在
+`agent-coordination-contracts::team::events`，唯一发射出口是插件内的 `team::events::TeamEventSink`，
+公开投影在插件自己的 `src/plugin/public_events.rs`（登记时自动写事件目录）。其余 8 类缺事实来源，
+未发射、未登记，条件见 [团队 SSE 事件与映射](../team/13-events-and-sse.md)。`task.*`（4 类）不受影响，
+仍由 `task-jobs` 插件声明、发射并在 bootstrap 注册映射。
 
 **剩余 TODO**：
 
@@ -287,7 +289,7 @@ pub trait TaskRuntimePort: Send + Sync {
 | `close_session` | `session_id` | `Result<CloseReport, SessionError>` | 子代理收尾 | 租约归零才 dispose；失败返回 `CloseIncomplete` 并附报告 |
 | `delete_session` | `session_id` | `Result<(), SessionError>` | 显式清理 | 关会话 + 删元数据 + 删转录；父会话删除**不自动**级联子会话 |
 | `get_session_messages` | `session_id`、`revision?` | `Result<MessageView, SessionError>` | 恢复重建 | 读取会话消息视图（子代理自己的会话转录） |
-| `api.fork_session` | `&SessionId`、`ForkOptions { mode, agent_id, at_anchor, custom_title, full }` | `Result<ForkOutcome, ForkError>` | 继承型 fork 派发前 | 复制可达消息并登记新会话；`ForkOutcome.parent_session_id` 必须等于请求里的父会话，否则按实现违约报 `Internal` |
+| `api.fork_session` | `&SessionId`、`ForkOptions { mode, agent_id, at_anchor, custom_title, full, disable_persistence }` | `Result<ForkOutcome, ForkError>` | 继承型 / 静默 fork 派发前 | 复制可达消息并登记新会话；继承型 `disable_persistence: false`（要能按会话回溯），静默型 `true`（子会话只存在于内存，不写转录与 init 条目）；`ForkOutcome.parent_session_id` 必须等于请求里的父会话，否则按实现违约报 `Internal` |
 
 **关键约束**
 
@@ -303,38 +305,37 @@ pub trait TaskRuntimePort: Send + Sync {
    `agent_id` **刻意留空**——传 `Some` 会让转录以子代理形态落到源会话的 `subagents/` 下，
    不再是可被会话服务直接驱动的会话。分叉不可撤销：之后任何失败都留下孤儿会话，本层只报错、不回滚。
 
-#### 2.6 WorkspaceProvider（工作区管理，插件 ID：core_primitives）
+#### 2.6 隔离工作副本（`session-worktree`）
 
-> **实现状态：⛔ 未落地（隔离工作副本，实现设计 N6）。** 继承型 fork **默认不隔离**，子代理沿用
-> 父会话的工作目录；只有派发时显式请求隔离才涉及本节能力。该能力尚未落地，因此
-> `InheritedResult.workspace_path` 与 `workspace_branch` 恒为 `None`，不得据此认为隔离已经生效；
-> 插件也不把 `WorkspaceProvider` 列为上游依赖（`inject` 里没有它）。本节保留设计原文，供后续接入。
+> **实现状态：✅ 已落地。** 协同层不依赖某个“工作区插件”，而是经
+> `agent_coordination_contracts::workspace::SubagentWorkspacePort` 访问会话的 `session-worktree`
+> 服务（`codeagent.context.session-worktree`，由 session-management 发布，适配器在
+> `ports/session_worktree.rs`）。宿主没有该服务时注入 `DisabledWorkspace`：请求隔离的派发在任何
+> 会话动作之前被拒绝，未请求隔离的派发不受影响。
+>
+> 继承型 fork **默认不隔离**，子代理沿用父会话的工作目录；只有派发显式请求隔离
+> （`DispatchInput::isolation`）才建立副本。副本沿用 `agent-*` 抛弃式命名，因此也在陈旧清理的
+> 白名单里。
 
-**依赖的接口方法**：
+**端口方法**：
 
-| 方法 | 入参 | 返回值 | 调用时机 | 说明 |
-|---------|------|--------|---------|------|
-| `create_worktree` | cwd: &Path, branch: Option<&str> | `Worktree`（临时工作区，含路径与分支信息） | 派发显式请求隔离、为子代理创建临时工作区时 | 创建临时工作区 |
-| `remove_worktree` | worktree: &Worktree, force: bool | `Result<()>`（有未提交变更且 force=false 时返回 Err） | 任务结束清理时（无变更则清理） | 删除工作区 |
-| `has_changes` | worktree: &Worktree | `bool`（true=有未提交变更，保留；false=无变更，可清理） | 任务结束时决定保留或清理 | 检查工作区变更 |
-| `get_worktree_path` | worktree: &Worktree | `PathBuf`（临时工作区路径） | 派发显式请求隔离、子代理工作目录指向临时工作区时 | 获取工作区路径 |
-| 维度 | 说明 |
+| 方法 | 入参 | 返回值 | 调用时机 | 实现映射 |
+|------|------|--------|---------|------|
+| `is_available` | — | `bool` | 建会话/分叉**之前** | 服务在位即 `true` |
+| `create` | `session_id` | `Result<WorkspaceLease{path, branch}>` | 子会话建好之后 | `create_worktree_session(session_id, None)`（hook 优先，失败回退 `git worktree add`，并传播本地配置） |
+| `release` | `lease` | `Result<WorkspaceRelease{Removed, Kept}>` | 运行收场后 | `exit_worktree(Remove, discard_changes = false)`；`WriteConflict`（有未提交或未合并提交）翻译成 `Kept` |
+
+**调用说明**：
+
+| 场景 | 行为 |
 |------|------|
-| 调用时机 | 派发显式请求隔离时 `create_worktree`；任务结束时 `has_changes` 判断保留或 `remove_worktree` 清理 |
-| 数据流向 | cwd → `create_worktree` → 临时工作区；有变更保留并返回路径，无变更清理 |
-
-**子代理场景下的调用说明**：
-
-| 场景 | 调用的方法 | 说明 |
-|------|---------|------|
-| 派发阶段（显式请求隔离） | `create_worktree` | 创建临时工作区（仅派发显式请求隔离时；创建失败则任务失败，不回退主工作区） |
-| 派发阶段（显式请求隔离） | `get_worktree_path` | 子代理工作目录指向临时工作区 |
-| 派发阶段（同步/后台/继承型，默认不隔离） | `create_worktree` | 调用时要求隔离才创建临时工作区（所有形态都默认不隔离） |
-| 终态阶段（显式请求隔离） | `has_changes` | 检查临时工作区是否有未提交变更 |
-| 终态阶段（有变更） | 保留并返回路径与分支信息 | 不删除，提示父级合并 |
-| 终态阶段（无变更） | `remove_worktree` | 清理临时工作区 |
-| 终态阶段（清理失败仍有未提交变更） | 保留，不删除 | 不删除有未提交变更的目录 |
-| 恢复阶段（曾请求隔离的任务） | `get_worktree_path` | 恢复续跑时沿用原临时工作区路径 |
+| 派发阶段（显式请求隔离） | 能力检查先于建会话/分叉；子会话建好后建立副本并把子会话工作目录切进去；路径写进 `agent-<id>.meta.json` 的 `worktreePath`。建立失败按派发失败报出，**不回退**共享工作目录 |
+| 终态阶段 | 无未提交变更则删除目录与分支；有变更则保留，交给父级或用户处理。收尾失败只记 WARN，不改写已经成立的派发结果 |
+| 运行没有开始 | 登记被拒、提交失败等失败路径由执行层自己收尾，不留无人认领的目录 |
+| 取消 | 监控被取消时不收尾：运行可能仍在推进，副本留给陈旧清理 |
+| 默认（未请求隔离） | 完全不碰工作副本；`InheritedResult.workspace_path`/`workspace_branch` 为 `None`（两字段同时有值或同时为空） |
+| 同步/后台形态 | 同样生效；结果契约没有工作区字段，路径按子会话元数据与子会话查询 |
+| 恢复续跑 | 恢复路径**不重新建立**副本：按终态规则保留下来的副本仍在子会话工作目录里，续跑沿用；已清理的（无变更）续跑回到原目录。需要重新隔离时由调用方再次请求 |
 
 #### 2.7 subagent-management（子代理定义目录，插件 ID：subagent_management）
 
@@ -377,8 +378,8 @@ pub trait TaskRuntimePort: Send + Sync {
    - **时序**：`resolve_definition`（语法形状）→ `route_and_gate`（别名解析）→ `create_session`
      （子会话）→ `run_agent(AgentOptions.model)`。别名解析发生在派发层，协作方不再需要子会话
      已落库；解析用的是**调用方**会话作用域。
-4. **effort** 映射为 `ModelRef.reasoning_effort`；**max_turns** 本轮**没有可施加的位置**
-   （`RunAgentRequest` 没有 `loop_limits`，见 §3.1.6.12）：定义里的 `max_turns` 只记录，不强制。
+4. **effort** 映射为 `ModelRef.reasoning_effort`；**max_turns** 写进 `RunAgentRequest.limits`
+   的 `max_turns`（见 §3.1.6.12），由 Runtime 的 Loop 在本次 Run 内执行。
 
 
 5. **permission_mode**：`None` = 继承父会话；`Default` 是显式 default；映射到 `create_session.permission_mode`。
@@ -399,7 +400,7 @@ Run 生命周期，并驱动 Loop 的三阶段（上下文装配 → 模型请�
 
 | 方法 | 入参 | 返回值 | 调用时机 | 说明 |
 |------|------|--------|---------|------|
-| `run_agent` | `RunAgentRequest { session_id, prompt, agent_options }` | `Result<RunAgentReceipt, AgentError>`（含 `submission_id`、`instance_id`、`Started{run_id}`/`Queued{position}`） | 派发后、执行前 | 受理一次输入；排队输入在出队时才分配 `RunId` |
+| `run_agent` | `RunAgentRequest { session_id, prompt, agent_options, limits }` | `Result<RunAgentReceipt, AgentError>`（含 `submission_id`、`instance_id`、`Started{run_id}`/`Queued{position}`） | 派发后、执行前 | 受理一次输入；排队输入在出队时才分配 `RunId`；`limits` 是本次 Run 的预算 |
 | `wait_submission` | `session_id: &SessionId, submission_id: &SubmissionId` | `Result<SubmissionReport, AgentError>` | 同步子代理、恢复同步分支 | 等待终态；超时由调用方在 Future 外处理 |
 | `status` | `session_id: &SessionId` | `Result<AgentSnapshot, AgentError>` | 查询进度 | 只含身份与忙闲状态（idle/busy/requires_action + loop_status），不含用量 |
 | `list` | 无 | `Result<Vec<AgentSnapshot>, AgentError>` | 面板/诊断 | 列出全部已发布实例 |
@@ -422,9 +423,9 @@ Run 生命周期，并驱动 Loop 的三阶段（上下文装配 → 模型请�
    不是继承父级；`"inherit"` 同样落到 `None`。定义里的裸标识按运行期 `ModelRef { provider: "" }`
    提交（空串 = 未指定 provider），`provider/model` 按**第一个** `/` 切分；角色别名由协同层派发前
    解析成具体模型（§2.7），Runtime 不再做别名解析。
-3. **per-run 预算（未落地，C-3）**：`RunAgentRequest` **没有** `loop_limits` 字段；`LoopLimits` 只在
-   Runtime 内部装配，子代理无法按 Run 注入。因此定义的 `max_turns` 本轮只记录、不强制；等契约与
-   Runtime worker 补上 `loop_limits` 再接（§3.1.6.12）。
+3. **per-run 预算**：契约的 `RunAgentRequest.limits: LoopLimits` 按 Run 传入，未设置的项不设上限。
+   子代理执行层把定义里的 `max_turns` 写进 `limits.max_turns`，由 Loop 的 `allow_turn` 执行；其余上限
+   （`max_tokens`、`max_tool_calls`、`max_continuations`）由调用方按需声明（§3.1.6.12）。
 
 
 4. **终止与清理**：`abort` 只影响活动 Run；`dispose` 才把排队输入结算为 `NotProcessed(Closing)`。

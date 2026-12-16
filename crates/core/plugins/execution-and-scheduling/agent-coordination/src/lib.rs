@@ -7,26 +7,29 @@
 //!
 //! 本 crate 交付：插件身份、配置、上游依赖声明与错误映射，[`subagent::SubagentCoordinator`]
 //! 聚合的子代理各层（定义、派发、各执行形态、结果、恢复），[`tools`] 的四个工具定义与执行体
-//! （`Agent` 兼派发与团队派生，`TeamCreate`/`TeamDelete`/`SendMessage` 做团队操作），[`team`]
+//! （`Agent` 兼派发与团队派生，`TeamCreate`/`TeamDelete` 做团队操作，`SendMessage` 投递团队
+//! 邮箱或既有子代理），[`team`]
 //! 的基础设施（团队目录布局、团队档案层、成员消息箱层、成员身份层、运行位置层、存活判定）、
 //! 单轮执行（成员台账、生命周期层）、团队编排（[`team::TeamCoordinator`] 聚合建队、派生、投递、
 //! 关闭与终止、解散、查询与回收）、[`http`] 的七条 REST（五条团队 + 两条子代理恢复）与插件装配
 //! （[`plugin::AgentCoordinationPlugin`] 的 `apply`：发布服务槽、注册四个工具、团队名册静态段与
 //! 七条路由、登记一个有序 defer）。
 //!
-//! 装配期的任务运行时端口按宿主能力二选一：注册表服务（`TaskJobsService`）被发布时用真实适配器
-//! [`ports::TaskJobsRuntime`] 把端口映射到 `task-jobs` 的登记簿，后台请求因此真的被登记；服务缺席时
-//! 退回恒不可用的桩 [`ports::DisabledTaskRuntime`]，后台能力整体关闭、后台请求按同步执行，成员推进
-//! 只由成员台账承担。
+//! 任务运行时端口只有真实形态：注册表服务（`TaskJobsService`）是必需依赖，装配用
+//! [`ports::TaskJobsRuntime`] 把端口映射到 `task-jobs` 的登记簿，后台请求因此真的被登记、结算与
+//! 终止；宿主没有发布注册表时本代次停在 `Pending`，协同插件不装配。
 //!
-//! 后台任务的结算由后台监控台账承担：受理成功后由它等待运行终态，按报告把任务结算成
+//! 后台任务的结算由在途 activation 表承担：受理成功后由它等待运行终态，按报告把任务结算成
 //! `Completed`/`Failed`，并把派发记录结算成对应终态；等待出错时按 `Failed` 结算一次。代次退出时
 //! 它与成员台账在同一处 defer 里先取消、再 join。
 
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
 
-mod admission;
+/// 子代理与团队诊断事件的统一日志 target；宿主按它把日志归入 Agent Runtime 的滚动文件。
+pub const LOG_TARGET: &str = "codeagent_agent_coordination";
+
+pub mod admission;
 pub mod config;
 pub mod context;
 mod descriptor;
@@ -42,3 +45,5 @@ pub use config::{AgentCoordinationConfig, GateSettings};
 pub use context::CallerView;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, AgentCoordinationPlugin, Factory};
+
+mod env_access;

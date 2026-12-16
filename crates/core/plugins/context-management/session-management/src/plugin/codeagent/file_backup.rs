@@ -1,5 +1,5 @@
 //! `file-backup` 的 Cordis 适配入口：把 [`FileBackup`] 绑定进 `FileBackupService`、订阅工具完成
-//! 事件建立文件变更记录、把 `file-history/updated` 映射到事件总线，并注册文件视图查询的 HTTP
+//! 事件建立文件变更记录、把 `session-management/file-history/updated` 映射到事件总线，并注册文件视图查询的 HTTP
 //! 端点。
 //!
 //! 服务类型由共享契约层定义，本 crate 只负责生命周期：`prepare` 透传配置 → `inject` 声明
@@ -21,6 +21,7 @@ use std::convert::Infallible;
 use std::io;
 use std::sync::Arc;
 
+use crate::codeagent::event_envelope::envelope_for;
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path};
 use context_management_contracts::session::file_backup::{
     FileBackupApi, FileHistoryError, FileHistoryUpdatedPayload,
@@ -40,6 +41,7 @@ use core_wire::responses::session::{
     TurnDiffArrayValueItemFilesItemHunksItem, TurnDiffArrayValueItemStats, TurnDiffSummaryArray,
     TurnDiffSummaryArrayValueItem, TurnDiffSummaryArrayValueItemStats,
 };
+use git_contracts::GitService;
 use hook_management_contracts::services::PostToolUseHook;
 use tool_execution_contracts::services::tool_runtime::{ToolResultEvent, ToolResultNotice};
 
@@ -92,6 +94,7 @@ impl Plugin for FileBackupPlugin {
         InjectSpec::none()
             .require::<SessionHistoryService>()
             .require::<SessionService>()
+            .optional::<GitService>()
             .optional::<HttpServerService>()
     }
 
@@ -129,6 +132,17 @@ impl Plugin for FileBackupPlugin {
         if let Ok(http) = ctx.service_snapshot::<HttpServerService>() {
             let registrar = http.registrar_for(&ctx)?;
             mount_http(&ctx, &registrar, Arc::clone(&backup))?;
+            super::session_diff_http::register(
+                &ctx,
+                &registrar,
+                Arc::clone(&backup),
+                ctx.get::<SessionService>()?,
+                match ctx.get::<GitService>() {
+                    Ok(service) => Some(service),
+                    Err(cordis_plugin_sdk::ServiceLookupError::Missing { .. }) => None,
+                    Err(error) => return Err(error.into()),
+                },
+            )?;
         }
         ctx.provide(Arc::new(FileBackupService {
             api: Box::new((*backup).clone()),
@@ -182,19 +196,20 @@ fn mount_tool_result(ctx: &PluginRunContext, backup: FileBackup) -> Result<(), R
     Ok(())
 }
 
-/// 把 `file-history/updated` 端口映射到 Cordis 事件总线。
+/// 把 `session-management/file-history/updated` 端口映射到 Cordis 事件总线。
 struct CordisFileBackupEvents {
     ctx: Context,
 }
 
 impl FileBackupEvents for CordisFileBackupEvents {
     fn history_updated(&self, session_id: &SessionId) {
-        // 只带会话 ID：历史版本曾带全量状态副本导致事件膨胀（AR-FB-03）。
-        if let Err(error) = self
-            .ctx
-            .emit::<FileHistoryUpdatedEvent>(FileHistoryUpdatedPayload {
-                session_id: session_id.clone(),
-            })
+        // 业务属性为空、会话 ID 写在外层：历史版本曾带全量状态副本导致事件膨胀（AR-FB-03）。
+        if let Err(error) =
+            self.ctx
+                .emit::<FileHistoryUpdatedEvent>(envelope_for::<FileHistoryUpdatedEvent, _>(
+                    session_id,
+                    FileHistoryUpdatedPayload {},
+                ))
         {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -209,7 +224,7 @@ impl FileBackupEvents for CordisFileBackupEvents {
 /// 注册的 API 版本前缀；两个版本的端点参数与响应格式相同。
 const VERSIONS: [&str; 2] = ["/api/v1", "/api/v2"];
 
-/// 把文件视图端点注册到当前运行代次的 HTTP 路由上：文件列表、会话 diff、轮次 diff 与轮次摘要，
+/// 把文件视图端点注册到当前运行代次的 HTTP 路由上：文件列表、轮次 diff 与轮次摘要，
 /// V1 与 V2 各注册一次。
 fn mount_http(
     ctx: &PluginRunContext,
@@ -218,7 +233,6 @@ fn mount_http(
 ) -> io::Result<()> {
     for prefix in VERSIONS {
         let files = format!("{prefix}/session/{{session_id}}/files");
-        let diff = format!("{prefix}/session/{{session_id}}/diff");
         let turn_diffs = format!("{prefix}/session/{{session_id}}/turn-diffs");
         let turn_diff_summary = format!("{prefix}/session/{{session_id}}/turn-diffs/summary");
         http.register(ctx, Method::GET, &files, {
@@ -226,13 +240,6 @@ fn mount_http(
             move |Path(session_id): Path<String>| {
                 let backup = Arc::clone(&backup);
                 async move { files_of(&backup, session_id).await }
-            }
-        })?;
-        http.register(ctx, Method::GET, &diff, {
-            let backup = Arc::clone(&backup);
-            move |Path(session_id): Path<String>| {
-                let backup = Arc::clone(&backup);
-                async move { diff_of(&backup, session_id).await }
             }
         })?;
         http.register(ctx, Method::GET, &turn_diffs, {
@@ -272,19 +279,23 @@ async fn files_of(
     })))
 }
 
-/// `GET /session/{sessionID}/diff`：把各轮的文件 diff 按路径聚合成 `SnapshotFileDiff` 数组。
-async fn diff_of(
+/// 无 Git 的项目沿用会话编辑记录。Git 查询失败时不得以该结果冒充工作树差异。
+pub(super) fn history_diff(
     backup: &FileBackup,
-    session_id: String,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let session_id = parse_session_id(&session_id)?;
-    let turns = backup.get_turn_diffs(&session_id).map_err(file_error)?;
+    session_id: &SessionId,
+    include_patch: bool,
+) -> Result<Vec<core_wire::responses::session::SnapshotFileDiff>, ApiError> {
+    let turns = backup.get_turn_diffs(session_id).map_err(file_error)?;
     // 先按路径聚合，再投影成线上结构：同一个文件跨轮出现时累加增删行数并拼接 patch。
     let mut aggregates: Vec<FilePatch> = Vec::new();
     for turn in turns {
         for file in turn.files {
             let path = file.file_path.to_string_lossy().into_owned();
-            let patch = hunks_patch(&path, &file.hunks);
+            let patch = if include_patch {
+                hunks_patch(&path, &file.hunks)
+            } else {
+                String::new()
+            };
             match aggregates
                 .iter_mut()
                 .find(|aggregate| aggregate.path == path)
@@ -304,27 +315,29 @@ async fn diff_of(
             }
         }
     }
-    let files: Vec<serde_json::Value> = aggregates
+    use core_wire::responses::session::{SessionChangedFileStatus, SnapshotFileDiff};
+    Ok(aggregates
         .into_iter()
-        .map(|aggregate| {
-            serde_json::json!({
-                "file": aggregate.path,
-                "path": aggregate.path,
-                "status": if aggregate.is_new_file { "added" } else { "modified" },
-                "additions": aggregate.additions,
-                "deletions": aggregate.deletions,
-                "linesAdded": aggregate.additions,
-                "linesRemoved": aggregate.deletions,
-                "isNewFile": aggregate.is_new_file,
-                "isUntracked": false,
-                "isBinary": false,
-                "isLargeFile": false,
-                "isTruncated": false,
-                "patch": aggregate.patch,
-            })
+        .map(|file| SnapshotFileDiff {
+            file: file.path.clone(),
+            path: file.path,
+            status: if file.is_new_file {
+                SessionChangedFileStatus::Added
+            } else {
+                SessionChangedFileStatus::Modified
+            },
+            additions: Some(f64::from(file.additions)),
+            deletions: Some(f64::from(file.deletions)),
+            lines_added: Some(f64::from(file.additions)),
+            lines_removed: Some(f64::from(file.deletions)),
+            is_new_file: Some(file.is_new_file),
+            is_untracked: Some(false),
+            is_binary: Some(false),
+            is_large_file: Some(false),
+            is_truncated: Some(false),
+            patch: include_patch.then_some(file.patch),
         })
-        .collect();
-    Ok(Json(serde_json::Value::Array(files)))
+        .collect())
 }
 
 /// 会话 diff 里一个文件的聚合中间态。
@@ -345,11 +358,14 @@ async fn turn_diffs_of(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let session_id = parse_session_id(&session_id)?;
     let turns = backup.get_turn_diffs(&session_id).map_err(file_error)?;
+    // HTTP 轮次从 1 开始。没有文件变更的轮次会被省略，不能按结果数组重新编号。
+    let turns = turns
+        .iter()
+        .map(|turn| ((turn.summary.turn_index + 1) as f64, turn));
     let value = if summary_only {
         let items: TurnDiffSummaryArray = turns
-            .iter()
-            .map(|turn| TurnDiffSummaryArrayValueItem {
-                turn_index: turn.summary.turn_index as f64,
+            .map(|(turn_index, turn)| TurnDiffSummaryArrayValueItem {
+                turn_index,
                 message_id: (!turn.summary.message_id.0.is_empty())
                     .then(|| turn.summary.message_id.0.clone()),
                 user_prompt_preview: turn.summary.user_prompt_preview.clone(),
@@ -364,9 +380,8 @@ async fn turn_diffs_of(
         serde_json::to_value(items)
     } else {
         let items: TurnDiffArray = turns
-            .iter()
-            .map(|turn| TurnDiffArrayValueItem {
-                turn_index: turn.summary.turn_index as f64,
+            .map(|(turn_index, turn)| TurnDiffArrayValueItem {
+                turn_index,
                 message_id: (!turn.summary.message_id.0.is_empty())
                     .then(|| turn.summary.message_id.0.clone()),
                 user_prompt_preview: turn.summary.user_prompt_preview.clone(),
@@ -428,7 +443,7 @@ fn hunks_patch(
 }
 
 /// 会话 ID 校验：形状不对按参数非法（400），不交给会话存储报「后端不可用」。
-fn parse_session_id(session_id: &str) -> Result<SessionId, ApiError> {
+pub(super) fn parse_session_id(session_id: &str) -> Result<SessionId, ApiError> {
     let session_id = SessionId::from(session_id.to_owned());
     validate_session_id(&session_id)
         .map_err(|_| ApiError::invalid_request("session.invalid_request", "invalid session id"))?;
@@ -436,7 +451,7 @@ fn parse_session_id(session_id: &str) -> Result<SessionId, ApiError> {
 }
 
 /// 业务错误 → 错误信封：会话不存在 404，其余按内部错误（不回显存储细节）。
-fn file_error(error: FileHistoryError) -> ApiError {
+pub(super) fn file_error(error: FileHistoryError) -> ApiError {
     match error {
         FileHistoryError::SessionNotFound => {
             ApiError::not_found("session.not_found", "session not found")

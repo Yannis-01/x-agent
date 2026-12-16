@@ -3,21 +3,25 @@
 //!
 //! 服务类型由共享契约层定义，本 crate 只负责生命周期：
 //! `prepare` 生成运行输入 → `inject` 声明 `SessionService` / `TranscriptService` /
-//! `SessionMetaService` 依赖 → `apply` 订阅创建钩子并提供服务实例；调用方只依赖契约层即可按
-//! `SessionMetaCwdService::NAME` 解析。
+//! `SessionMetaService` / `PendingInits` 依赖 → `apply` 订阅创建钩子与 `session-management/message/created` 并提供
+//! 服务实例；调用方只依赖契约层即可按 `SessionMetaCwdService::NAME` 解析。
 //!
-//! 创建钩子：订阅 `session-meta/create`（由 `session/created` 触发，只有新建会话才会发布），把会话
-//! 当前的工作目录写入 session-meta；`cd` 成功后写入新目录。
+//! 工作目录记录的两个写入时机：
+//! - `session-management/session-meta/create`（由 `session-management/session/created` 触发，只有新建会话才会发布）：把会话当前的工作
+//!   目录写入 session-meta。会话还没有落盘时跳过——记账写入不制造会话文件；
+//! - `session-management/message/created`：会话落盘后的第一条消息补写上面被跳过的记录（按值比对，值没变什么都不写）。
+//!
+//! `cd` 成功后同样写入新目录；会话还没有落盘时这次记账也跳过，交给第一条消息补写。
 //!
 //! 事件出口：`cd` 完成后经 Cordis 事件总线适配层用 `ctx.emit::<SessionCwdChangeEvent>` 发布
-//! `session/cwd_change`；它只陈述"会话的工作目录已切换"，不针对任何消费方，由需要响应的插件自行
+//! `session-management/session/cwd_change`；它只陈述"会话的工作目录已切换"，不针对任何消费方，由需要响应的插件自行
 //! 订阅并完成各自的后续动作。订阅方失败只记 warn，不影响 `cd` 的结果（目录已切换完成）。
 //!
 //! 信任判定：目标目录是否受信任由宿主经
 //! [`DirectoryTrust`](crate::codeagent::workspace_trust::DirectoryTrust) 端口注入（配置里携带，
 //! `None` 表示宿主不提供，按未受信任处理）。
 //!
-//! 锁回收：订阅 `session/next/deleted`，会话删除后回收它的串行锁槽位。
+//! 锁回收：订阅 `session-management/session/next/deleted`，会话删除后回收它的串行锁槽位。
 //!
 //! 信任判定：目标目录是否受信任取自 `workspace_management` 发布的 `WorkspaceService`（可选依赖，
 //! 缺席时按未受信任处理，`cd` 需要显式 `trust=true`）；业务层经
@@ -36,17 +40,23 @@ use context_management_contracts::session::SessionDeletedPayload;
 use context_management_contracts::session::service::session_meta::SessionMetaCreateEvent;
 use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
 use context_management_contracts::session::service::{
-    SessionDeletedEvent, SessionMetaCwdService, SessionMetaService, SessionService,
+    MessageCreatedEvent, SessionDeletedEvent, SessionMetaCwdService, SessionMetaService,
+    SessionService,
 };
+use context_management_contracts::session::session::MessageCreatedPayload;
 use context_management_contracts::session::session_meta::MetaCreatePayload;
 use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
 use context_management_contracts::transcript::service::TranscriptService;
+use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::{
     Context, Event, InjectSpec, Listener, Plugin, PluginRunContext, ResourceError, Service,
     ServiceLookupError,
 };
+use core_contracts::SessionId;
 
+use crate::codeagent::event_envelope::envelope_for;
 use crate::codeagent::session_meta_cwd::{CwdEventSink, SessionMetaCwd, SystemClock};
+use crate::codeagent::transcript::PendingInits;
 use crate::codeagent::workspace_trust::DirectoryTrust;
 
 /// 日志 target。
@@ -81,12 +91,14 @@ impl Plugin for SessionMetaCwdPlugin {
     }
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
-        // 会话工作目录经 session 读写、转录迁移经 transcript、元数据记录经 session-meta，都不可缺席。
-        // 信任判定由 workspace_management 提供；它缺席时按未受信任处理，插件不因此不激活。
+        // 会话工作目录经 session 读写、转录迁移经 transcript、元数据记录经 session-meta、会话是否
+        // 已落盘经 pending-init，都不可缺席。信任判定由 workspace_management 提供；它缺席时按未受
+        // 信任处理，插件不因此不激活。
         InjectSpec::none()
             .require::<SessionService>()
             .require::<TranscriptService>()
             .require::<SessionMetaService>()
+            .require::<PendingInits>()
             .optional::<WorkspaceService>()
     }
 
@@ -98,6 +110,7 @@ impl Plugin for SessionMetaCwdPlugin {
         let session = ctx.service_snapshot::<SessionService>()?;
         let transcript = ctx.service_snapshot::<TranscriptService>()?;
         let meta = ctx.service_snapshot::<SessionMetaService>()?;
+        let pending = ctx.service_snapshot::<PendingInits>()?;
         let trust = ctx
             .service_snapshot::<WorkspaceService>()
             .ok()
@@ -106,20 +119,34 @@ impl Plugin for SessionMetaCwdPlugin {
             session,
             transcript,
             meta,
+            (*pending).clone(),
             Arc::new(CordisCwdEventSink {
                 ctx: ctx.context().clone(),
             }),
             Arc::new(SystemClock),
         )
         .with_directory_trust(trust);
-        // 新建会话时把工作目录写入 session-meta。写入在监听器里完成，发布 `session/created` 的一方
+        // 新建会话时把工作目录写入 session-meta。写入在监听器里完成，发布 `session-management/session/created` 的一方
         // 不等它。
         let created = cwd.clone();
         ctx.on(Listener::<SessionMetaCreateEvent>::new(
-            move |_ctx, payload: MetaCreatePayload| {
+            move |_ctx, envelope: EventEnvelope<MetaCreatePayload>| {
                 let created = created.clone();
                 async move {
-                    created.on_session_created(&payload.session_id).await;
+                    created.on_session_created(&envelope.session_id()).await;
+                    Ok(())
+                }
+            },
+        ))?;
+        // 会话落盘后的第一条消息补写创建时被跳过的 cwd 记录（按值比对，值没变什么都不写）。
+        let materialized = cwd.clone();
+        ctx.on(Listener::<MessageCreatedEvent>::new(
+            move |_ctx, envelope: EventEnvelope<MessageCreatedPayload>| {
+                let materialized = materialized.clone();
+                async move {
+                    materialized
+                        .on_session_message(&envelope.session_id())
+                        .await;
                     Ok(())
                 }
             },
@@ -127,10 +154,10 @@ impl Plugin for SessionMetaCwdPlugin {
         // 会话删除后回收它的串行锁槽位：锁表不随会话数无限增长。
         let reclaim = cwd.clone();
         ctx.on(Listener::<SessionDeletedEvent>::new(
-            move |_ctx, payload: SessionDeletedPayload| {
+            move |_ctx, envelope: EventEnvelope<SessionDeletedPayload>| {
                 let reclaim = reclaim.clone();
                 async move {
-                    reclaim.forget_session(&payload.session_id);
+                    reclaim.forget_session(&envelope.session_id());
                     Ok(())
                 }
             },
@@ -146,8 +173,13 @@ struct CordisCwdEventSink {
 }
 
 impl CwdEventSink for CordisCwdEventSink {
-    fn directory_changed(&self, payload: SessionCwdChangePayload) {
-        if let Err(error) = self.ctx.emit::<SessionCwdChangeEvent>(payload) {
+    fn directory_changed(&self, session_id: &SessionId, payload: SessionCwdChangePayload) {
+        if let Err(error) = self
+            .ctx
+            .emit::<SessionCwdChangeEvent>(envelope_for::<SessionCwdChangeEvent, _>(
+                session_id, payload,
+            ))
+        {
             tracing::warn!(
                 target: LOG_TARGET,
                 event = SessionCwdChangeEvent::NAME,

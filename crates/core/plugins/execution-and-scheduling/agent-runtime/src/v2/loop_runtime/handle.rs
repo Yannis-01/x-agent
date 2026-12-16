@@ -37,8 +37,6 @@ pub struct DefaultLoopHandle {
     control: Mutex<Control>,
     /// Loop 所处 Cordis 宿主的运行上下文，由工厂在创建时复制；未注入时为 `None`。
     plugin_ctx: Option<PluginRunContext>,
-    // 句柄继承业务所有者已建立的会话绑定，供每轮派生公开事件 Scope。
-    session_event_scope: Option<core_runtime_services::event_scopes::EventScopeBinding>,
 }
 
 impl DefaultLoopHandle {
@@ -55,16 +53,7 @@ impl DefaultLoopHandle {
                 turn_count: 0,
             }),
             plugin_ctx,
-            session_event_scope: None,
         }
-    }
-
-    pub(super) fn with_event_scope(
-        mut self,
-        scope: Option<core_runtime_services::event_scopes::EventScopeBinding>,
-    ) -> Self {
-        self.session_event_scope = scope;
-        self
     }
 
     /// 在取消操作使用的同一把锁下检查并开启新一轮。
@@ -105,17 +94,18 @@ impl LoopHandle for DefaultLoopHandle {
         // 本次 Run 的限额随输入给出：每次 Run 各自计数，由提交输入的一方声明。
         let mut ctx = LoopContext::new(
             self.input.clone(),
-            self.input.limits.clone(),
             Arc::clone(&self.stop),
+            self.input.cancellation.clone(),
         );
-        ctx.session_event_scope = self.session_event_scope.clone();
         self.execute(&mut ctx).await;
+        let report = ctx.build_report();
         tracing::debug!(
             target: super::LOG_TARGET,
-            report = ?ctx.report,
+            outcome = ?report.outcome,
+            turn_count = report.turns.len(),
             "loop_finished"
         );
-        ctx.report
+        report
     }
     fn run_id(&self) -> &RunId {
         &self.input.run_id
@@ -162,35 +152,29 @@ impl DefaultLoopHandle {
             self.engine.run_turns(ctx, self),
         )
         .await;
-        self.engine
-            .lifecycle_waterfall(ctx, LoopLifecycleStage::BeforeLoopEnd)
-            .await;
+        if !ctx.internal.handed_off {
+            self.engine
+                .lifecycle_waterfall(ctx, LoopLifecycleStage::BeforeLoopEnd)
+                .await;
+        }
         // 两轮之间被受理的中止没有轮次结算，在这里补写终止说明；已写过时不会重复。
         self.engine.append_interruption_notice(ctx).await;
-        self.finish_report(ctx);
+        self.seal();
         self.engine.emit_stage(
             ctx,
             LoopStage::LoopEnd {
-                outcome: ctx.report.outcome.clone(),
-                stop_reason: ctx.report.stop_reason.clone(),
-                turn_count: ctx.report.turns.len(),
+                outcome: ctx.outcome(),
+                stop_reason: ctx.stop_reason(),
+                turn_count: ctx.turns().len(),
             },
         );
     }
 
-    /// 结算运行报告：运行结果、停止原因和首条消息标识都取自运行上下文，然后封口句柄并回到 Idle。
-    fn finish_report(&self, ctx: &mut LoopContext) {
+    /// 封口句柄并回到 Idle：之后的运行和取消请求都被拒绝。
+    fn seal(&self) {
         // 取消请求和 Run 结算共用控制锁。
         let mut control = self.control.lock().unwrap();
         control.sealed = true;
-        let state = ctx.stop.lock().unwrap();
-        ctx.report.outcome = state.outcome();
-        ctx.report.stop_reason = state.stop_reason().cloned();
-        if ctx.report.outcome == LoopOutcome::Completed {
-            ctx.report.reply = ctx.latest_assistant_message.clone();
-        }
-        // 输入只要写进了会话，标识就随报告交出去，不论这次运行如何结束。
-        ctx.report.first_message_id = ctx.first_message_id.clone();
         control.status = LoopStatus::Idle;
     }
 }

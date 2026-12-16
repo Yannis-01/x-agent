@@ -26,7 +26,7 @@ use chrono::Utc;
 use core_contracts::{AgentId, CancellationToken, SessionId};
 
 use codeagent_plugin_agent_coordination::team::{
-    IdentityResolver, MemberLedger, MemberRound, SettleFuture, ShutdownCoordinator,
+    IdentityResolver, MemberLedger, MemberRound, SettleFuture, ShutdownCoordinator, TeamEventSink,
 };
 
 use super::fake_services::{
@@ -111,6 +111,7 @@ impl ShutdownHarness {
             Arc::clone(&ledger),
             Arc::new(tasks.clone()),
             signal.clone(),
+            TeamEventSink::disabled(),
         );
         Self {
             team,

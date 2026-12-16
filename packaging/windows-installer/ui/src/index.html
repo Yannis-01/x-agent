@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CodeAgent 安装器</title>
+  <link rel="stylesheet" href="styles/app.css" />
+</head>
+<body>
+  <div class="installer-window">
+    <!-- 左侧 216px 轻侧边导航 -->
+    <aside class="installer-sidebar w-[216px] shrink-0 border-r border-hairline flex flex-col justify-between px-[22px] py-[26px]">
+      <div>
+        <div class="flex items-center gap-2.5 mb-7 px-1.5 cursor-default" data-tauri-drag-region>
+          <img class="h-8 w-8 shrink-0 object-contain scale-125 pointer-events-none" src="assets/logo.png" alt="CodeAgent" />
+          <span id="brandName" class="text-[15.5px] font-semibold tracking-tight text-ink whitespace-nowrap pointer-events-none">CodeAgent</span>
+        </div>
+
+        <nav aria-label="安装步骤" data-i18n-attrs="aria-label">
+          <ol id="sidebarSteps" class="space-y-1.5 text-[13px]"></ol>
+        </nav>
+      </div>
+    </aside>
+
+    <!-- 右侧 704px 主区 -->
+    <div class="theme-panel flex-1 flex flex-col min-w-0 relative">
+      <div class="theme-panel h-[52px] px-[36px] flex items-center justify-between shrink-0">
+        <div class="flex-1 h-full" data-tauri-drag-region></div>
+        <div class="flex items-center gap-1 -mr-2">
+          <button type="button" data-action="toggle-theme" title="切换主题" data-i18n-attrs="title" class="win-ctrl-btn">
+            <svg class="w-4 h-4 pointer-events-none" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" /></svg>
+          </button>
+          <button id="languageToggle" type="button" data-action="toggle-language" class="btn-secondary-ca h-[30px] px-2.5 mr-1 rounded-md text-[12px] font-medium" title="Switch to English" aria-label="Switch to English" lang="en">English</button>
+          <button type="button" data-action="minimize" title="最小化" data-i18n-attrs="title" class="win-ctrl-btn">
+            <svg class="w-4 h-4 pointer-events-none" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" d="M6 12h12" /></svg>
+          </button>
+          <button id="winCloseBtn" type="button" data-action="close" title="关闭" data-i18n-attrs="title" class="win-ctrl-btn is-close">
+            <svg class="w-4 h-4 pointer-events-none" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" d="M6 6l12 12M18 6L6 18" /></svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- 步骤 1 视图：左文右图画幅 -->
+      <section id="step1View" class="theme-panel flex-1 flex flex-col overflow-hidden">
+        <div class="theme-panel flex-1 flex items-center px-[36px] pt-[6px] pb-[24px]">
+          <div class="w-[54%] pr-5 flex flex-col justify-center">
+            <div class="inline-flex items-center gap-2 self-start px-3 py-1 rounded-full bg-skywash text-azuretext text-[12px] font-medium mb-4">
+              <span class="w-1.5 h-1.5 rounded-full bg-azure"></span>
+              <span id="welcomeBadgeText">v2.4.0 · Windows 64 位原生构建</span>
+            </div>
+
+            <h1 class="welcome-title text-[30px] font-bold tracking-tight text-ink leading-[1.2] mb-3.5 whitespace-nowrap">
+              <span data-i18n>欢迎使用</span> <span id="welcomeAppName" class="bg-gradient-to-r from-azure to-skyclear bg-clip-text text-transparent">CodeAgent</span>
+            </h1>
+
+            <p id="welcomeTagline" class="text-[13.5px] text-muted leading-[1.75] mb-7">
+              面向开发者的本地智能编程助手，原生 Rust CLI &amp; TUI，轻量高效、本地优先。
+            </p>
+
+            <div class="grid grid-cols-3 pt-5 border-t border-hairline">
+              <div class="pr-3.5">
+                <div class="text-[11.5px] text-subtle mb-1 whitespace-nowrap" data-i18n>核心体积</div>
+                <div id="welcomeCoreSize" class="text-[14.5px] font-semibold text-ink tabular-nums whitespace-nowrap">42.8 MB</div>
+              </div>
+              <div class="px-3.5 border-l border-hairline">
+                <div class="text-[11.5px] text-subtle mb-1 whitespace-nowrap" data-i18n>运行形态</div>
+                <div id="welcomeRuntimeBadge" class="text-[14.5px] font-semibold text-ink whitespace-nowrap">CLI + TUI</div>
+              </div>
+              <div class="pl-3.5 border-l border-hairline">
+                <div class="text-[11.5px] text-subtle mb-1 whitespace-nowrap" data-i18n>扩展能力</div>
+                <div id="welcomeEcosystemBadge" class="text-[14.5px] font-semibold text-ink whitespace-nowrap">MCP / Skills</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="w-[46%] flex items-center justify-center">
+            <img class="w-full max-w-[300px] h-auto scale-[1.12] pointer-events-none" src="assets/hero.png" alt="代码窗口与机器人插图" data-i18n-attrs="alt" />
+          </div>
+        </div>
+      </section>
+
+      <!-- 步骤 2~7 动态内容容器 -->
+      <section id="stepDynamicWrapper" class="theme-panel hidden flex-1 flex-col overflow-hidden">
+        <div id="stepDynamicView" class="flex-1 flex flex-col px-[36px] pt-[20px] pb-[22px] overflow-hidden"></div>
+      </section>
+
+      <!-- 底部 68px 操作栏 -->
+      <footer id="installerFooter" class="theme-panel h-[68px] px-[36px] border-t border-hairline flex items-center justify-between shrink-0"></footer>
+    </div>
+  </div>
+
+  <!-- 软件许可协议模态框 -->
+  <div id="licenseModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-950/50 backdrop-blur-[2px] p-4" role="dialog" aria-modal="true" aria-labelledby="licenseModalTitle">
+    <div class="theme-panel w-full max-w-[560px] rounded-2xl border border-hairline shadow-2xl overflow-hidden flex flex-col">
+      <div class="px-6 py-4 border-b border-hairline flex items-center justify-between">
+        <div class="flex items-center gap-2.5">
+          <img class="w-6 h-6 shrink-0 object-contain" src="assets/logo.png" alt="" />
+          <h3 id="licenseModalTitle" class="text-[15px] font-semibold text-ink">CodeAgent 软件许可协议</h3>
+        </div>
+        <button type="button" data-action="close-license" class="win-ctrl-btn is-close" aria-label="关闭" data-i18n-attrs="aria-label">
+          <svg class="w-4 h-4 pointer-events-none" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" d="M6 6l12 12M18 6L6 18" /></svg>
+        </button>
+      </div>
+      <div id="licenseModalBody" class="px-6 py-5 max-h-[320px] overflow-y-auto text-[13px] text-muted leading-[1.75] space-y-3"></div>
+      <div class="px-6 py-4 border-t border-hairline bg-surface flex items-center justify-end gap-2.5">
+        <button type="button" data-action="close-license" class="btn-secondary-ca h-9 px-4 rounded-lg text-[13px] font-medium" data-i18n>关闭</button>
+        <button type="button" data-action="accept-license" class="btn-primary-ca h-9 px-5 rounded-lg text-[13px] font-medium" data-i18n>同意并继续</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 轻量 Toast 反馈 -->
+  <div id="toastBox" class="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 pointer-events-none opacity-0 translate-y-2 transition-all duration-200">
+    <div id="toastText" class="px-4 py-2.5 rounded-xl bg-slate-900/95 dark:bg-slate-800/95 border border-white/10 text-white text-[13px] font-medium shadow-lg whitespace-nowrap"></div>
+  </div>
+
+  <script src="bridge.js"></script>
+  <script src="i18n.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

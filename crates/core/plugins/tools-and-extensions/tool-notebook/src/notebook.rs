@@ -10,7 +10,18 @@ use tool_execution_contracts::*;
 
 pub const NOTEBOOK_EDIT_TOOL_NAME: &str = "NotebookEdit";
 pub const NOTEBOOK_EDIT_SEARCH_HINT: &str = "edit jupyter notebook cell";
-pub const NOTEBOOK_EDIT_DESCRIPTION: &str = "Replace, insert or delete one cell of a Jupyter notebook (.ipynb). notebook_path is required. cell_id addresses a cell by its nbformat cell id, falling back to a cell-N index; omit it to insert at the start. mode is replace, insert or delete and defaults to replace. new_source carries the replacement or new cell text; cell_type is code or markdown. replace resets the execution count and outputs of a code cell; replace one past the last cell becomes insert. The file is re-read and version-checked at publication, so a concurrent change is rejected rather than merged.";
+pub const NOTEBOOK_EDIT_DESCRIPTION: &str = "Replace, insert or delete one cell of a Jupyter notebook (.ipynb). \
+    Jupyter notebooks are interactive documents that combine code, text, and visualizations. \
+    notebook_path is required and must be an absolute path.\n\n\
+    Parameters:\n\
+    - notebook_path (required): the absolute path of the .ipynb file\n\
+    - cell_id: the nbformat cell id of the target cell, or a cell-N index. Omit it to insert at the start\n\
+    - mode: replace, insert or delete; defaults to replace\n\
+    - new_source: the replacement or new cell text\n\
+    - cell_type: code or markdown, for the inserted or replaced cell\n\n\
+    replace sets the whole contents of the cell and resets the execution count and outputs of a code cell. \
+    replace one past the last cell becomes an insert. The file is re-read and version-checked before it is written, \
+    so a concurrent change is rejected rather than merged.";
 
 /// Trusted bounds for the notebook write path.
 #[derive(Clone, Debug)]
@@ -527,6 +538,7 @@ async fn execute(
         Ok(target) => target,
         Err(error) => return fs_error(error, &input),
     };
+    let reported_path = target.display_path().to_string_lossy().into_owned();
     let physical = fs.process_path(&target);
     let extension = physical
         .extension()
@@ -600,6 +612,12 @@ async fn execute(
             detail: "filesystem returned an unexpected notebook mutation receipt".into(),
         });
     }
+    // Deleting a cell still rewrites the notebook file, so every mode is a
+    // change to an existing file. The file is already committed; a report the
+    // Runtime cannot accept must not fail a call the model would then retry.
+    let _ = execution.report_file_edit(ToolFileEdit::Changed {
+        path: reported_path,
+    });
     let source = input.new_source.clone().unwrap_or_default();
     let cut = source.len().min(options.max_source_bytes());
     let source = source.get(..cut).unwrap_or_default().to_owned();

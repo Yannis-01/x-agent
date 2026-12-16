@@ -53,10 +53,12 @@ impl<G: KernelTextGateway> OnlineDispatch<G> {
     pub(crate) async fn run(
         &self,
         state: ServerState,
+        maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
         shutdown: watch::Receiver<bool>,
     ) -> io::Result<()> {
         supervise(
             state,
+            maintenance_dispatch.as_ref(),
             self.settings,
             self.checkpoint_key.as_ref(),
             shutdown,
@@ -277,7 +279,7 @@ impl<G: KernelTextGateway> DispatchRuntime for OnlineDispatch<G> {
             .text_provider_identity()
             .map(|identity| TextObservation::new(store.clone(), identity));
         let provider = bound_loopback_provider(&snapshot.provider);
-        let runtime = BoundTurnRuntime(&provider);
+        let runtime = BoundTurnRuntime::new(&provider, state);
         self.runner(
             state,
             &snapshot.provider,

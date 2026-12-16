@@ -63,8 +63,10 @@ jobs:
         run: python -B -m unittest discover -s scripts/tests
       - name: Check plugin packaging, exact certification evidence and replay
         run: cargo +stable test --locked -p codeagent-plugin-extension-management --all-targets
-      - name: Validate native updater transactions and online operations
-        run: cargo +stable test --locked -p codeagent-plugin-updates-and-operations -p codeagent-core --test release_install --test http_updates
+      - name: Validate native updater transactions
+        run: cargo +stable test --locked -p codeagent-plugin-updates-and-operations --test release_install
+      - name: Validate native updater online operations
+        run: cargo +stable test --locked -p codeagent-core --test integration http_updates::
       - name: Validate managed launcher registration and removal
         run: cargo +stable test --locked -p core-bootstrap --lib cli::service_
       - name: Build and verify native delivery with a public test fixture

@@ -32,7 +32,7 @@ crates/core/contracts/agent-coordination-contracts/         # 本仓契约 crate
 
 crates/core/plugins/execution-and-scheduling/agent-coordination/
 ├── Cargo.toml                  # package.metadata.codeagent：domain=execution-and-scheduling, plugin_id=agent_coordination
-├── src/plugin.rs               # Cordis 入口：inject 声明七个必需 + 可选服务；apply 顺序注册工具/发布服务槽/注册静态段，
+├── src/plugin.rs               # Cordis 入口：inject 声明九个必需 + 可选服务；apply 顺序注册工具/发布服务槽/注册静态段，
 │                               # 并登记一个有序 defer（注销工具 → drain_registration → 成员台账 drain → 注销静态段）
 ├── src/plugin/factory.rs       # Factory / Activation
 ├── src/config.rs               # AgentCoordinationConfig（teams_root）+ GateSettings（门控阈值与环境变量）
@@ -40,27 +40,31 @@ crates/core/plugins/execution-and-scheduling/agent-coordination/
 ├── src/context.rs              # 可信调用方视图（CallerView）
 ├── src/descriptor.rs           # PLUGIN_ID / DESCRIPTOR（catalog 反查）
 ├── src/ports/
-│   ├── mod.rs
-│   └── task_runtime.rs         # DisabledTaskRuntime：Task 落地前的任务运行时桩（恒不可用）
+│   ├── mod.rs                  # 端口实现模块声明（重导出 TaskJobsRuntime / SessionWorktreeWorkspace）
+│   ├── session_worktree.rs     # SessionWorktreeWorkspace：隔离工作副本端口 → 会话 worktree 服务
+│   └── task_jobs.rs            # TaskJobsRuntime：把 TaskRuntimePort 映射到任务注册表（is_available 恒 true）
 ├── src/tools/                  # 四个工具定义与执行体
 │   ├── mod.rs
 │   ├── agent_tool.rs           # Agent：普通派发 + 团队派生（团队开关关闭时该分支固定 feature_disabled）
 │   ├── team_tools.rs           # TeamCreate（Exclusive 执行模式）/ TeamDelete
 │   └── message_tool.rs         # SendMessage
 ├── src/subagent/
-│   ├── mod.rs                  # 内部 trait 组合 + SubagentCoordinator（持 SubagentPorts，按 plan.form 选执行实现）
-│   ├── types.rs                # 内部类型：DispatchPlan / SubagentPorts / 台账记录
-│   ├── definition.rs           # 定义层（catalog.get + mode/工具/深度/MCP 校验）
-│   ├── dispatch.rs             # 派发层（路由/模型/隔离/同步后台优先级 + 门控）
-│   ├── execute_sync.rs         # SubagentExecution 实现之一：同步（create_session → 元数据落盘 → run_agent → wait_submission）
-│   ├── execute_background.rs   # SubagentExecution 实现之二：后台（create_session → 元数据落盘 → TaskRuntimePort::register → run_agent，立即返回）
-│   ├── execute_fork.rs         # SubagentExecution 实现之三：两种 fork 共用一条骨架（fork_session → 父链接校验 → 换键），继承型还要写元数据与台账、登记任务；静默 fork 不写盘、不登记任务
-│   ├── run_options.rs          # 计划 → AgentOptions 的唯一装配点（执行形态与续命共用）
-│   ├── outcome.rs              # 提交报告 → 台账状态/摘要/失败分类的唯一投影点（后台收场与续命收场共用）
-│   ├── metadata_store.rs       # 元数据存储层（MetadataStoreLayer）：父会话 `subagents/agent-<id>.meta.json` 的读写（会话目录由 `SessionService` 回答）
-│   ├── gating.rs               # DispatchGate：每父会话并发台账 + 每子代理深度台账（裁决 8）
-│   ├── result.rs               # 结果台账（去重/归属路由/空值标记/截断/批量等待）
-│   └── recovery.rs             # 续命与恢复（open_session/run_agent；候选来自进程内派发台账）
+│   ├── mod.rs                  # 模块声明、对外重导出与跨层不变量（裁决 47–51）
+│   ├── coordinator.rs          # SubagentCoordinator：持 SubagentPorts，按 plan.form 选执行实现
+│   ├── types.rs                # 进程内状态：DispatchPlan / DispatchRecord / ParentSessionState
+│   ├── definition/             # 定义层：mod（trait + DefinitionLayer）/ model（模型与角色别名）/ tools（C-3 裁剪）/ presenter（配置快照）
+│   ├── dispatch/               # 派发层：mod（形态判定与门控入口）/ gate（DispatchGate：并发 + 深度 + 记录表，同一把锁）
+│   ├── execution/              # 执行层
+│   │   ├── mod.rs              # SubagentExecution trait + 各形态再导出
+│   │   ├── forms/              # 一种 SubagentForm 一个文件：sync / background / fork（两种 fork 共骨架）
+│   │   ├── session.rs          # 建子会话 + 权限模式映射
+│   │   ├── options.rs          # 计划 → AgentOptions 的唯一装配点（执行形态与续命共用）
+│   │   ├── isolation.rs        # 工作副本的检查 / 建立 / 收尾
+│   │   ├── submission.rs       # 提交运行并把受理回执写回台账
+│   │   ├── activation.rs       # Activations：受理后的等待与结算（同步形态在 sync 内联完成）
+│   │   └── task/               # 任务登记簿接缝：registration / progress / cancel
+│   ├── result/                 # 结果层：mod（SubagentResults + ResultLayer）/ ledger（落盘与淘汰）/ metadata（元数据落盘）/ outcome（报告投影）
+│   └── recovery/               # 恢复层：mod（端口 + 续命/投递）/ candidates（候选与批量恢复）
 ├── src/team/                   # 团队六层与编排（archive/mailbox/identity/location/lifecycle/approval、
 │                               # members/membership 指针/liveness/shutdown/recovery/attachments）；详见团队文档
 └── tests/                      # 集成 tests/plugin.rs、tests/contract.rs 等；单元 tests/unit/；夹具 tests/support|fixtures/
@@ -100,7 +104,7 @@ impl cordis_rs::Service for SubagentMetadataService {
     const NAME: &'static str = "codeagent.agent.subagent-metadata";
 }
 
-// —— 插件 crate：src/subagent/mod.rs ——
+// —— 插件 crate：src/subagent/coordinator.rs ——
 /// 协调器的上游依赖，全部按 trait 注入；三种执行形态**各自**一个 `Arc<dyn SubagentExecution>`。
 pub struct SubagentPorts {
     pub definition: Arc<dyn SubagentDefinition>,
@@ -132,7 +136,7 @@ impl SubagentCoordinator {
     }
 }
 
-// —— 插件 crate：src/subagent/gating.rs ——
+// —— 插件 crate：src/subagent/dispatch/gate.rs ——
 /// 门控：每父会话的运行计数与派发记录 + 每子代理的深度台账；槽位释放时计数递减。
 pub struct DispatchGate { /* 内部为 Arc<Counters>：sessions + depths + limits */ }
 
@@ -275,7 +279,7 @@ pub struct DispatchInput {
     /// 运行方式（可选；`None` 表示由派发层按默认规则决定）。
     ///
     /// 唯一的形态入口：`Sync` / `Background` / `Fork`（可跟踪的继承型 fork）/
-    /// `SilentFork`（静默 fork：异步受理、不写 meta、不登记任务、不发通知、不写台账）。
+    /// `SilentFork`（静默 fork：异步受理、子会话不落盘、不写 meta、不登记任务、不发通知、不写台账）。
     pub run_mode: Option<RunMode>,
     /// 注册名（运行中续发消息的地址，可选）
     pub register_name: Option<String>,
@@ -378,16 +382,10 @@ pub struct ResolvedDefinition {
     pub definition_name: String,
     /// 定义给出的系统提示词；执行层原样使用
     pub system_prompt: String,
-    /// 定义给出的工具策略；`None` 表示不施加白名单或禁用限制
-    pub tool_policy: Option<ToolPolicy>,
-    /// 定义给出的模型；`None` 表示沿用宿主默认
-    pub model: Option<ModelRef>,
-    /// 定义给出的会话权限模式（`snake_case` 名称）
-    pub permission_mode: Option<String>,
+    /// 配置快照：工具策略、模型、权限模式与 agent.md 的展示字段；派发层会写回实际生效值
+    pub presenter: AgentPresenter,
     /// 定义给出的隔离方式；当前只支持临时 git worktree
     pub isolation: Option<IsolationMode>,
-    /// 本次运行的最大轮次；`None` 表示不额外限制
-    pub max_turns: Option<u32>,
     /// 定义是否要求后台执行（与请求的 `run_mode` 一起参与形态判定）
     pub background: bool,
 }
@@ -522,7 +520,7 @@ pub trait SubagentMetadataStore: Send + Sync {
     ) -> BoxFuture<'a, Result<Option<SubagentMetadata>, AgentCoordinationError>>;
 }
 
-// —— 插件 crate：src/subagent/metadata_store.rs ——
+// —— 插件 crate：src/subagent/result/metadata.rs ——
 /// 元数据存储层的实现：fs 服务 + 会话服务（回答父会话的数据目录）+ 域内取消信号。
 pub struct MetadataStoreLayer {
     fs: Arc<FileSystemService>,

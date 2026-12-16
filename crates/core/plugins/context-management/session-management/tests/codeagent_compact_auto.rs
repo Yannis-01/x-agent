@@ -18,6 +18,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopLifecycleHook, LoopLifecycleStage, LoopStage, LoopStageNotification,
 };
 use codeagent_plugin_session_management::codeagent::compact_auto::config::AutoCompactConfig;
+use codeagent_plugin_session_management::codeagent::event_envelope::envelope_for;
 use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
 use context_management_contracts::BoxFuture;
 use context_management_contracts::context::ContextTokenMeterApi;
@@ -430,7 +431,7 @@ async fn mount_warning_listener(
             async move {
                 run.on(
                     Listener::<TokenWarningStateChangedEvent>::observer(move |_, args| {
-                        captured.lock().unwrap().push(args.state);
+                        captured.lock().unwrap().push(args.properties.state);
                         async { Ok(()) }
                     })
                     .options(ListenerOptions::global()),
@@ -458,7 +459,7 @@ async fn mount_started_listener(
                 async move {
                     run.on(
                         Listener::<CompactionStartedEvent>::observer(move |_, args| {
-                            captured.lock().unwrap().push(args);
+                            captured.lock().unwrap().push(args.properties);
                             async { Ok(()) }
                         })
                         .options(ListenerOptions::global()),
@@ -486,7 +487,7 @@ async fn mount_ended_listener(
                 let captured = Arc::clone(&captured);
                 async move {
                     run.on(Listener::<CompactionEndedEvent>::observer(move |_, args| {
-                        captured.lock().unwrap().push(args);
+                        captured.lock().unwrap().push(args.properties);
                         async { Ok(()) }
                     })
                     .options(ListenerOptions::global()))?;
@@ -513,7 +514,7 @@ async fn mount_delta_listener(
                 let captured = Arc::clone(&captured);
                 async move {
                     run.on(Listener::<CompactionDeltaEvent>::observer(move |_, args| {
-                        captured.lock().unwrap().push(args);
+                        captured.lock().unwrap().push(args.properties);
                         async { Ok(()) }
                     })
                     .options(ListenerOptions::global()))?;
@@ -833,11 +834,13 @@ async fn closing_the_session_clears_its_breaker() {
 
     harness
         .root
-        .emit::<SessionClosedEvent>(SessionClosedPayload {
-            session_id: session.clone(),
-            cwd: None,
-            reason: SessionCloseReason::Other,
-        })
+        .emit::<SessionClosedEvent>(envelope_for::<SessionClosedEvent, _>(
+            &session.clone(),
+            SessionClosedPayload {
+                cwd: None,
+                reason: SessionCloseReason::Other,
+            },
+        ))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
 
@@ -859,11 +862,13 @@ async fn closing_the_session_during_compaction_does_not_resurrect_tracking_state
     assert!(wait_for_requests(&harness.compact, 1).await);
     harness
         .root
-        .emit::<SessionClosedEvent>(SessionClosedPayload {
-            session_id: session.clone(),
-            cwd: None,
-            reason: SessionCloseReason::Other,
-        })
+        .emit::<SessionClosedEvent>(envelope_for::<SessionClosedEvent, _>(
+            &session.clone(),
+            SessionClosedPayload {
+                cwd: None,
+                reason: SessionCloseReason::Other,
+            },
+        ))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     release.send(()).unwrap();

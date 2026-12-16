@@ -23,6 +23,7 @@ use tool_execution_contracts::{
     ToolResult, ToolRuntimeError,
 };
 
+use crate::team::parse_teammate_mode;
 use crate::tools::{
     TEAM_CREATE_TOOL, TEAM_DELETE_TOOL, denied, parse_arguments, tool_caller, tool_name,
 };
@@ -34,7 +35,7 @@ const CREATE_DESCRIPTION: &str = "Create a team led by the current session. A se
 const DELETE_DESCRIPTION: &str = "Disband a team led by the current session. Every member must have no work in flight; the team directory and its archive are deleted and cannot be restored.";
 
 /// `TeamCreate` 接受的字段：只写字段名，不引用取值。
-const CREATE_FIELDS: &str = "the name and the optional description";
+const CREATE_FIELDS: &str = "the name, the optional description and the optional teammate_mode";
 
 /// `TeamDelete` 接受的字段。
 const DELETE_FIELDS: &str = "the team name";
@@ -50,6 +51,11 @@ pub struct TeamCreateInput {
     pub name: String,
     /// 团队描述；`None` 表示没有描述。
     pub description: Option<String>,
+    /// 成员运行模式；`None` 表示按默认值 `auto`。
+    ///
+    /// 保留原始字符串而不是直接反序列化成枚举：命令行习惯的 `in-process` 与契约写法
+    /// `in_process` 都要接受，取值校验统一交给 [`crate::team::parse_teammate_mode`]。
+    pub teammate_mode: Option<String>,
 }
 
 /// `TeamDelete` 的输入。
@@ -65,7 +71,15 @@ pub struct TeamDeleteInput {
 /// 失败约定：字段缺失、类型不符或多出未知字段都返回 [`ToolRuntimeError::InvalidInput`]；它同时被
 /// 注册成 schema 校验器，模型侧与运行时侧看到的是同一条判定。
 pub fn parse_create(arguments: &Value) -> Result<TeamCreateInput, ToolRuntimeError> {
-    parse_arguments(TEAM_CREATE_TOOL, arguments, CREATE_FIELDS)
+    let input: TeamCreateInput = parse_arguments(TEAM_CREATE_TOOL, arguments, CREATE_FIELDS)?;
+    // 模式取值在入参校验阶段就拒绝：建队之后再报错会留下一个已经落盘的团队。
+    if let Some(raw) = input.teammate_mode.as_deref() {
+        parse_teammate_mode(raw).map_err(|error| ToolRuntimeError::InvalidInput {
+            name: tool_name(TEAM_CREATE_TOOL),
+            detail: format!("{error}"),
+        })?;
+    }
+    Ok(input)
 }
 
 /// 解析并校验 `TeamDelete` 的入参；失败约定同 [`parse_create`]。
@@ -118,7 +132,7 @@ pub fn delete_definition(team: Arc<dyn AgentTeam>) -> Result<ToolDefinition, Too
     .with_validate_input(Arc::new(|arguments| parse_delete(arguments).map(|_| ()))))
 }
 
-/// `TeamCreate` 的输入 schema：一个必填字段 + 一个可选字段，并且拒绝未声明的字段。
+/// `TeamCreate` 的输入 schema：一个必填字段 + 两个可选字段，并且拒绝未声明的字段。
 fn create_schema() -> Value {
     json!({
         "type": "object",
@@ -126,7 +140,12 @@ fn create_schema() -> Value {
         "required": ["name"],
         "properties": {
             "name": {"type": "string", "minLength": 1},
-            "description": {"type": "string"}
+            "description": {"type": "string"},
+            "teammate_mode": {
+                "type": "string",
+                "enum": ["auto", "in-process", "tmux", "iterm2"],
+                "description": "How teammates run: auto detects tmux or iTerm2 split panes, in-process keeps them in this process, tmux and iterm2 request a split pane explicitly."
+            }
         }
     })
 }
@@ -152,11 +171,21 @@ async fn execute_create(
 ) -> Result<ToolBodyOutput, ToolRuntimeError> {
     let input = parse_create(execution.prepared().effective_arguments())?;
     let caller = tool_caller(TEAM_CREATE_TOOL, execution.prepared().context())?;
+    let teammate_mode = input
+        .teammate_mode
+        .as_deref()
+        .map(parse_teammate_mode)
+        .transpose()
+        .map_err(|error| ToolRuntimeError::InvalidInput {
+            name: tool_name(TEAM_CREATE_TOOL),
+            detail: format!("{error}"),
+        })?;
     let request = CreateTeamRequest {
         name: input.name,
         description: input.description,
         session_id: caller.session_id,
         leader_agent_id: caller.agent_id,
+        teammate_mode,
     };
     match team.create_team(request).await {
         Ok(info) => Ok(ToolBodyOutput::Produced(ToolRawOutput::new(json!({

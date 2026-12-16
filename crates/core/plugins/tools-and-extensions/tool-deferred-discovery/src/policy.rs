@@ -23,7 +23,10 @@ pub struct EnvToolDeferralPolicy {
 impl EnvToolDeferralPolicy {
     /// Reads the variables from the process environment.
     pub fn new(windows: Arc<dyn ContextWindowReader>) -> Self {
-        Self::with_reader(windows, Arc::new(|name| std::env::var_os(name)))
+        Self::with_reader(
+            windows,
+            Arc::new(|name| crate::env_access::ENVIRONMENT.var_os(name)),
+        )
     }
 
     /// Reads the variables through the supplied function.

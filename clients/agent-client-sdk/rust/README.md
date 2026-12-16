@@ -4,6 +4,25 @@
 
 客户端工厂需要显式传入应用 ID 和 API Key。调用方可用 `sdk_app_id()` 和 `sdk_api_key()` 读取默认值。API Key 由运行时配置提供。
 
+## 选择本机执行方式
+
+新代码通过 `connect().await?` 连接默认共享宿主。需要指定目录时，使用 `connect_with(ConnectionMode::Shared(options))` 并传入 `ResidentOptions`。显式端点使用 `ConnectionMode::Attach(ClientOptions)`，失败后不会启动其他宿主。共享与直连模式的 `close().await?` 只释放客户端。新入口在独立模式下等待私有子进程退出，保留运行目录。旧 `ServerHandle::close` 仍在后台等待子进程退出。
+
+例如，脚本用独立子进程执行，结束时等待该子进程退出。
+
+```rust
+use codeagent_sdk::{ConnectionMode, ServerOptions, connect_with};
+
+let options = ServerOptions::new(std::env::current_dir()?, config_root);
+let connection = connect_with(ConnectionMode::Standalone(options)).await?;
+let health = connection.client.global_health().await?;
+connection.close().await?;
+```
+
+上例的 `config_root` 是用户配置根路径。每次在其 `runs/sdk-*` 下创建独立目录。关闭子进程后保留数据。旧版显式启动 API 继续按调用者提供的配置目录启动，已有应用可以按需迁移。
+
+## 兼容启动入口
+
 `create_code_agent_server` 启动服务并返回 `ServerHandle`。一次完成启动和客户端创建时，v2 使用 `create_code_agent`，v1 使用 `v1::create_code_agent`。同一个服务句柄可分别调用 `client()`、`client_v1()`、`data_client()` 和 `data_client_v1()`。
 
 `ClientOptions.base_url` 接受服务根地址或对应版本的 API 前缀，例如 `http://127.0.0.1:8765` 或 `http://127.0.0.1:8765/api/v2`。地址中的查询、片段或凭据会触发配置错误。
@@ -46,7 +65,7 @@ options.directory = Some(codeagent_sdk::Directory::Fixed(workspace));
 let client = codeagent_sdk::v2::create_code_agent_client_data(options).await?;
 ```
 
-应用退出时释放客户端即可。手动停止按需宿主使用 `codeagent resident-stop --data-dir <绝对路径>`。已通过 `service-install` 注册的目录继续由系统服务管理器启动和停止，保留其部署配置。宿主重启后再次调用 `connect_or_start_resident` 获取新客户端。
+应用退出时释放客户端即可。手动停止按需宿主使用 `codeagent resident-stop --data-dir <绝对路径>`。手动停止后，自动连接会被拒绝。先对同一目录执行 `codeagent start --data-dir <绝对路径>` 解除停机意图，再重新连接。已通过 `service-install` 注册的目录继续由系统服务管理器启动和停止，保留其部署配置。宿主重启后再次调用 `connect_or_start_resident` 获取新客户端。
 
 Windows 进程级回归需在允许 breakaway 的终端执行编译后的测试程序，避免 Cargo 测试 Job 的限制，见[原生宿主验收](../../../docs/local-development.md#windows-共享宿主测试)。
 
@@ -136,3 +155,9 @@ ID、方法和 URL。response 回调表示响应头已到达，之后的正文�
 SSE 不再提供状态快照接口。有效的已应用 cursor 用于普通断线回放；首次加载、日志身份更换或历史过期时，由客户端建立新的 workspace 订阅，再通过业务只读接口读取当前关注状态。读取期间变化标记对应资源并合并重读，成功后才确认游标，不能以具有执行副作用的 resume 替代读取。
 
 恢复编排使用 `sse_frames` 和 `SseProgress` 的显式确认，避免顺序消费接口在业务重读之前确认帧。不要把历史 delta 重复追加到新读到的状态。`server.connected` 和 `server.checkpoint` 只给日志位置，不保证业务状态完整。该方案采用最终对齐；准确接续增量需要业务版本，见 [SSE 设计](../../../docs/sse-event-bus.md)。
+
+## V2 主动选模
+
+用户确认切模时，用 `session_update` 单独提交 `model` 对象，包含 `providerID` 和 `id`，无需额外查询参数。Core 保存会话选择后，对有权限的持久会话同步个人偏好、用户配置和项目本地配置。`session.model_sync()` 返回可选的同步结果。`preference`、`user`、`project` 为 `false` 表示对应目标未同步，已保存的会话选择仍然生效。
+
+`SessionUpdateRequestV2.model` 传 `None` 保留原选择，传 `Some(Some(target))` 切换并同步偏好，传 `Some(None)` 仅让当前会话恢复默认。`session_create` 提供的模型只用于初始化会话。若用户在欢迎页主动选模，创建成功后再对返回的会话 ID 提交一次选模 PATCH，即使模型相同也会同步偏好。

@@ -1,21 +1,16 @@
-//! 任务运行时端口（`agent_coordination_contracts::ports::TaskRuntimePort`）的实现：真实适配器与
-//! 禁用形态。
+//! 契约端口在本 crate 的实现。
 //!
-//! 端口本身属于契约（`agent_coordination_contracts::ports`），本节放**实现**。两个实现按宿主能力
-//! 二选一，由装配（[`crate::plugin`]）决定装哪一个：
+//! 端口本身属于契约（`agent_coordination_contracts::ports`、`…::SubagentWorkspacePort`），本节放
+//! **实现**：把宿主服务逐字段映射成端口形状。实现里不放业务逻辑——适配器只翻译形状，所以它们不
+//! 属于 [`crate::team`] 或 [`crate::subagent`]。
 //!
-//! - [`task_jobs`]：把端口逐字段映射到任务注册表（`task_jobs_contracts::TaskJobs`）。注册表服务
-//!   在位时用它，后台任务因此真的被登记与结算。端口的 `progress` 目前没有生产调用方（执行层
-//!   只登记、结算与终止），适配器仍实现它以免端口形状退化成“只有用到的三个方法”。
-//! - [`disabled_task_runtime`]：恒不可用的桩。宿主没有注册表时用它，后台请求按同步执行、团队成员
-//!   推进只由插件内的成员台账承担。
-//!
-//! 两者都不放业务逻辑：适配器只翻译形状，桩只返回稳定的拒绝值，所以它们不属于 [`crate::team`]
-//! 或 [`crate::subagent`]。禁用形态是**能力探测**的一部分（`is_available` 为 `false` 即降级信号），
-//! 适配器被构造出来本身就是“注册表在位”的证据。
+//! - [`task_jobs`]：任务运行时端口 → 任务注册表（`task_jobs_contracts`）。注册表是必需依赖，装配
+//!   只装这一个实现，后台任务因此真的被登记与结算。
+//! - [`session_worktree`]：隔离工作副本端口 → 会话的 worktree 服务。宿主没有挂载它时装配改用
+//!   `DisabledWorkspace`：请求隔离的派发在任何会话动作之前被拒绝，未请求隔离的不受影响。
 
-pub mod disabled_task_runtime;
+pub mod session_worktree;
 pub mod task_jobs;
 
-pub use disabled_task_runtime::DisabledTaskRuntime;
+pub use session_worktree::SessionWorktreeWorkspace;
 pub use task_jobs::TaskJobsRuntime;

@@ -13,6 +13,7 @@ source_components = ["agent-plugins-tool"]
 [dependencies]
 configuration-and-feature-flags-contracts = { workspace = true }
 core-contracts.workspace = true
+core-runtime-services = { path = "../../../contracts/core-runtime-services" }
 cordis-plugin-sdk.workspace = true
 core-plugin-catalog.path = "../../../../../crates/core/contracts/core-plugin-catalog"
 hook-management-contracts.workspace = true
@@ -26,6 +27,9 @@ tokio.features = ["macros", "rt", "sync", "time"]
 tool-execution-contracts.workspace = true
 
 [dev-dependencies]
+agent-event-journal = { path = "../../../../common/event-journal" }
+codeagent-plugin-plugin-framework = { path = "../../infrastructure/plugin-framework" }
+codeagent-plugin-sdk-integration = { path = "../../interfaces-and-services/sdk-integration" }
 codeagent-plugin-observability-service.path = "../../observability/observability-service"
 codeagent-plugin-tool-runtime.path = "../tool-runtime"
 observability-service-contracts.workspace = true

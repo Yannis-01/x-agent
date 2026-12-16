@@ -1,0 +1,22 @@
+{
+  "profile_id": "external",
+  "display_name_zh": "通用外部环境",
+  "display_name_en": "External Standard Profile",
+  "branding": {
+    "env_check_subtitle_zh": "自动核验操作系统、磁盘可用空间、系统内存、终端环境与运行进程状态。",
+    "env_check_subtitle_en": "Checks Windows, disk space, memory, terminal environment, and running processes."
+  },
+  "env_checks": {
+    "disabled_keys": [],
+    "overrides": {
+      "disk": { "required": true, "min_mb": 512 },
+      "memory": { "required": false, "min_gb": 4 }
+    },
+    "custom_checks": []
+  },
+  "plugins": {
+    "include_legacy_builtin_extensions": false,
+    "disabled_plugin_ids": [],
+    "disabled_component_ids": []
+  }
+}

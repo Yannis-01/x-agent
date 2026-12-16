@@ -4,7 +4,7 @@
 
 ## 3.1.6.9 资产兼容
 
-> **实现状态**：✅ Team 侧的持久化/档案/邮箱/身份/生命周期已落地，兼容性结论为实测口径；⛔ 未落地项（13 类事件、5 个 REST、Task 服务集成、fork、分屏、工作副本隔离、附件瀑布 Mapper）的兼容性需在其落地后按第 4 小节的必测场景回归。
+> **实现状态**：✅ Team 侧的持久化/档案/邮箱/身份/生命周期已落地，兼容性结论为实测口径；13 类事件已声明、5 类已发射，5 个 REST 与 7 条路由已注册。⛔ 仍未落地项（其余 8 类事件的事实来源、Task 服务集成、fork、分屏、工作副本隔离、附件瀑布 Mapper）的兼容性需在其落地后按第 4 小节的必测场景回归。
 
 本节按"会话持久化 / 文件写入 / 接口规格 / 内部逻辑 / TUI 影响"五个维度逐项核实，**结论按维度分档给出**，不用一句"兼容"概括：`新增（加性）` / `格式微增` / `布局变更` / `契约对齐但无实现` / `行为等价但实现路径不同` / `不适用`。
 
@@ -39,7 +39,7 @@
 | 13 类 SSE 事件 | 事件名与 `core-wire::events::team` **一致**，payload 字段已按 `core-wire` 校正：会话 ID 字段是 `sessionID`（命名例外），标"required"的字段在 schema 中必填但类型为 `Option` + `present`；`team.permission_request` 用下划线、`team.sandbox.permission.request` 用点号 |
 | 内部服务方法 | 以契约 crate 的 `AgentTeam`（13 方法）为准：`create_team` / `disband_team` / `create_member` / `send_message` / `shutdown_member` / `terminate_member` / `list_teams` / `set_member_modes` / `get_member_detail` / `resolve_identity` / `restore_team_context` / `cleanup_orphan_teams` / `check_heartbeat`（合并设计的 `disband_team`/`create_member`/`get_member_detail`/`shutdown_member` 旧命名不再使用）。成员状态仍是 `running` / `idle` / `shutdown_requested`，**Task 执行状态与成员状态独立** |
 | 无 REST 契约的操作 | `create_team`、`disband_team`、`get_member_detail` 不对外暴露 REST，只经 `TeamCreate` / `TeamDelete` 工具或内部服务调用；`get_member_detail` 若要对外必须先补 `core-wire` |
-| 落地前置 | 13 类事件**当前没有发射方**、bootstrap 没有 `EventMapping`；SSE 路由白名单目前只登记了 `team.member.status.changed`、`team.member.mode.changed`、`team.member.terminated`、`team.deleted` 四个，其余 9 个**待落地** |
+| 落地前置 | 13 类事件已声明（`agent-coordination-contracts::team::events`），其中 5 类已发射并登记进事件目录；其余 8 类缺事实来源，未发射、未登记（条件见 [SSE 事件与映射](13-events-and-sse.md)） |
 | 旧稿中被删除的对外面 | 4 个"通道"方法（权限询问、模式切换、关闭请求、强制终止）在本期不存在：in-process 成员经服务调用与上述 REST 完成；跨进程分屏属后置形态，不再预留该通道 |
 
 ### 4. 内部逻辑变化 —— **行为等价但实现路径不同，需端到端验证**
@@ -81,11 +81,11 @@ TUI 侧目前没有 Agent Team 实现，因此不存在需要迁移或适配的�
 |---|---|---|---|---|
 | 会话持久化 | 新增团队目录与 session-meta 指针，成员复用会话；任务元数据进 SQLite | 新增（加性） | 低 | 无迁移；只需确认 `{config_home}/teams` 白名单已生效 |
 | 文件写入 | 档案新增 `team_id`/`revision`/`leader_id`/`member_id`/`memberAgentId`/`updatedAt`/`taskId`；邮箱改为每收件人追加式 | 格式微增 + 布局变更 | 中 | 旧邮箱文件的迁移/共存策略**待落地** |
-| 接口规格 | URL/Method 与 core-openapi 一致，字段以 core-wire 为准；13 类事件名一致、payload 已校正 | 契约对齐但**无实现** | 中 | 发射方、bootstrap `EventMapping`、9 个 SSE 路由白名单**待落地** |
+| 接口规格 | URL/Method 与 core-openapi 一致，字段以 core-wire 为准；13 类事件名一致、payload 已校正 | 契约对齐，5 类事件已发射、5 个 REST 已注册 | 中 | 其余 8 类事件的发射方**待落地**（事实来源缺失） |
 | 内部逻辑 | 调用链、任务归属（Task 服务）、身份落点三处变更 | 行为等价、实现路径不同 | 中-高 | 第 4 小节 12 个场景端到端验证 |
 | TUI 影响 | 无实现，无迁移 | 不适用 | 无 | 无 |
 
-**整体结论**：本次不是"零变化"兼容，而是"对外规格对齐 `core-wire` + 新增持久化面 + 内部实现路径替换（任务归属迁到 Task 服务）"。风险集中在两处：一是内部逻辑的调用链与任务归属替换（需端到端回归），二是 13 类事件与 5 个接口目前只有契约没有实现（发射方、事件映射、路由白名单均待补）。
+**整体结论**：本次不是"零变化"兼容，而是"对外规格对齐 `core-wire` + 新增持久化面 + 内部实现路径替换（任务归属迁到 Task 服务）"。风险集中在两处：一是内部逻辑的调用链与任务归属替换（需端到端回归），二是 13 类事件里仍有 8 类缺事实来源（未发射、未登记）。
 
 ---
 

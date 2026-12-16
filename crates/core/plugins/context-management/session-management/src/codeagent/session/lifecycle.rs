@@ -21,13 +21,12 @@ use context_management_contracts::session::{
     SessionInfo,
 };
 use context_management_contracts::transcript::{
-    EntryInput, EntryRecord, OperationKind, ReadOptions, ReadParams, TranscriptError,
-    TranscriptTarget,
+    EntryInput, EntryRecord, OperationKind, ReadParams, TranscriptError, TranscriptTarget,
 };
 use core_contracts::{SessionId, WorkspaceId};
 use serde_json::Value;
 
-use super::codec::{InitInfo, Projected, init_entry, op_entry, project};
+use super::codec::{InitInfo, Projected, init_entry, op_entry, permission_mode_name, project};
 use super::ids::{APP_VERSION, generate_session_id, legacy_message_id};
 use super::message_api::{live_entry, lock_target};
 use super::message_log::{MessageLog, Op};
@@ -62,15 +61,25 @@ impl Session {
         &self,
         params: CreateSessionParams,
     ) -> Result<SessionHandle, SessionError> {
-        // 创建请求的参数原样转交给 `session/created` 的订阅方，会话层不解释它们。
+        // 创建请求的参数原样转交给 `session-management/session/created` 的订阅方；typed 权限模式除外：
+        // 权限插件监听的是公开参数，这里补一份公开名称，保持两侧模式一致。
         let mut params = params;
-        let create_params = std::mem::take(&mut params.params);
+        let mut create_params = std::mem::take(&mut params.params);
         let parts = CreateParts::from(params);
+        if let Some(mode) = parts.permission_mode
+            && !create_params.contains_key("permission_mode")
+        {
+            create_params.insert(
+                "permission_mode".to_owned(),
+                Value::String(permission_mode_name(mode).to_owned()),
+            );
+        }
         self.validate_create(parts.session_id.as_ref(), parts.dispose_session_id.as_ref())?;
         let (entry, init) = self.plan_create(parts).await?;
         let context = entry.context.clone();
         let generation = entry.generation;
         let session_id = context.session_id.clone();
+        let _opening = self.inner.archive_gate.opening(&session_id)?;
         // ④ 同步登记：ID 已登记则拒绝，不登记半初始化条目。
         if self.register(entry)?.is_some() {
             return Err(already_registered());
@@ -98,10 +107,11 @@ impl Session {
         let cwd = resolve_create_cwd(cwd, workspace_id.as_ref())?;
         let workspace = new_workspace(cwd, workspace_id)?;
         let cwd = project_cwd(&workspace)?;
-        // 先销毁旧会话；旧会话未登记时无事发生。这里直接走 dispose（与设计的
-        // disposeSession 一致）。
+        // 先销毁旧会话；旧会话未登记时无事发生。这里走 dispose 树（与设计的 disposeSession
+        // 一致）：旧会话的下级同样不该留在注册表里。
         if let Some(previous) = dispose_session_id {
-            self.dispose(&previous, SessionCloseReason::Switch).await;
+            self.dispose_tree(&previous, SessionCloseReason::Switch)
+                .await;
         }
         let (created_at_ms, now) = self.now();
         // 未指定 ID 时分配 UUID v4；随机数取自注入的随机源。
@@ -126,6 +136,7 @@ impl Session {
             created_at_ms,
             permission_mode,
             disable_persistence,
+            parent_type,
         }
         .into_entry();
         Ok((entry, init))
@@ -158,7 +169,7 @@ impl Session {
     }
 
     /// 新建会话的上下文：创建时的工作目录等于本次 cwd，项目目录（数据所在目录）由配置推导。
-    fn new_context(
+    pub(super) fn new_context(
         &self,
         session_id: &SessionId,
         workspace: SessionDirectory,
@@ -203,6 +214,7 @@ impl Session {
         generation: u64,
     ) -> CreationGateGuard<'a> {
         let registry = &self.inner.registry;
+        let pending = &self.inner.pending;
         let events = &self.inner.events;
         let cleanup_session = session_id.clone();
         CreationGateGuard {
@@ -217,6 +229,8 @@ impl Session {
                 {
                     registry.remove(&cleanup_session);
                 }
+                // 待落盘的 init 随登记一起撤销：失败的创建不留任何可落盘的痕迹。
+                pending.forget(&cleanup_session);
                 // 创建失败或 Future 被取消时撤销作用域；回调可能查会话，所以先释放注册表锁。
                 events.release_scope(cleanup_session.as_str(), generation);
             })),
@@ -231,7 +245,7 @@ impl Session {
         init: Option<EntryInput>,
         params: std::collections::BTreeMap<String, Value>,
     ) -> Result<SessionHandle, SessionError> {
-        // 登记成功后立刻打开元数据门闩：此后到达的 `session-meta/create` 初值写入才被允许。
+        // 登记成功后立刻打开元数据门闩：此后到达的 `session-management/session-meta/create` 初值写入才被允许。
         self.inner.meta.lifecycle.session_opened(&session_id);
         let mut gate = self.creation_gate(&session_id, generation);
         // 只为赢得登记的会话建立作用域，并在首个 created 通知前完成 SSE 桥接。
@@ -241,23 +255,17 @@ impl Session {
             .bind_scope(session_id.as_str(), workspace_cwd(&context), generation)
             .map_err(SessionError::Internal)?;
         if let Some(init) = init {
-            match self.write_init_entry(&session_id, &context, init).await {
-                Ok(init_uuid) => self.record_init_uuid(&session_id, generation, init_uuid),
-                Err(error) => {
-                    // 只撤销本次登记的条目：期间该 ID 可能已被销毁并重新登记。
-                    if let Ok(mut registry) = self.write_registry()
-                        && registry
-                            .get(&session_id)
-                            .is_some_and(|entry| entry.generation == generation)
-                    {
-                        registry.remove(&session_id);
-                    }
-                    return Err(map_session_error(error));
-                }
-            }
+            // 只登记待落盘的 init，不碰磁盘：会话文件在第一次真实写入时才创建（见 `PendingInits`）。
+            self.inner.pending.defer(
+                &session_id,
+                workspace_cwd(&context).to_path_buf(),
+                context.parent_session_id.clone(),
+                init,
+            );
         }
         gate.armed = false;
-        // ⑥ 登记完成，发布 `created`；订阅方失败不外溢到发布方。
+        // ⑥ 登记完成，发布 `created` 并等待订阅方：订阅方在创建返回前跑 hook、写会话消息，
+        // 不等待会让首轮"读修订再追加"与它们并发抢修订。订阅方失败不外溢到发布方。
         let handle = SessionHandle {
             context,
             generation,
@@ -269,12 +277,41 @@ impl Session {
             .as_deref()
             .unwrap_or(Path::new(""))
             .to_path_buf();
-        self.inner.events.created(SessionCreatedPayload {
-            session_id,
-            cwd,
-            params,
-        });
+        self.inner
+            .events
+            .created(&session_id, SessionCreatedPayload { cwd, params })
+            .await;
         Ok(handle)
+    }
+
+    /// 登记一个没有转录的会话条目（不落盘分叉）并打开它的元数据门闩：绑定事件作用域、不写任何
+    /// 转录文件、不发事件——调用方在登记成功之后自己发布 `session-management/session/created`，与落盘分叉保持同一
+    /// 事件顺序（注册表里已有可读会话，再通知订阅方）。
+    ///
+    /// ID 已登记返回 `AlreadyExists`，本次登记随之撤销；作用域绑定失败按 `Internal` 报告。会话的
+    /// 触发字段（代次、禁持久化开关）由调用方在条目里给出，本方法不改写它们。
+    pub(super) fn register_in_memory(
+        &self,
+        entry: SessionEntry,
+    ) -> Result<SessionHandle, SessionError> {
+        let session_id = entry.context.session_id.clone();
+        let context = entry.context.clone();
+        let generation = entry.generation;
+        if self.register(entry)?.is_some() {
+            return Err(SessionError::AlreadyExists);
+        }
+        let mut gate = self.creation_gate(&session_id, generation);
+        // 作用域绑定在会话登记时的工作目录上；失败只撤销本次登记（条目尚未发布）。
+        self.inner
+            .events
+            .bind_scope(session_id.as_str(), workspace_cwd(&context), generation)
+            .map_err(SessionError::Internal)?;
+        self.inner.meta.lifecycle.session_opened(&session_id);
+        gate.armed = false;
+        Ok(SessionHandle {
+            context,
+            generation,
+        })
     }
 
     pub(super) async fn open(
@@ -283,14 +320,13 @@ impl Session {
         cwd: Option<PathBuf>,
         parent_session_id: Option<&SessionId>,
     ) -> Result<SessionHandle, SessionError> {
+        let _opening = self.inner.archive_gate.opening(session_id)?;
         // ① 已登记：幂等返回其句柄，不重发事件，忽略 cwd 覆写。已标记 `disposed` 的条目正在
         //    销毁、即将从注册表移除，不交出它的句柄：按未登记（NotFound）处理。
         if let Some(handle) = self.registered_live_handle(session_id)? {
             return Ok(handle);
         }
-        let records = self
-            .read_history(session_id, cwd.as_deref(), parent_session_id)
-            .await?;
+        let records = self.read_history(session_id, parent_session_id).await?;
         let restored = restore(session_id, &records);
         let entry = self.restored_entry(session_id, restored, &records, cwd, parent_session_id)?;
         let context = entry.context.clone();
@@ -322,21 +358,25 @@ impl Session {
         // 恢复同样开启新的元数据代次：门闩先于 `state_restored` 的异步重建，重建期间写入即可用。
         self.inner.meta.lifecycle.session_opened(session_id);
         gate.armed = false;
-        // ⑤ 只发布 `state_restored`：恢复不是新建，不重发 `created`（否则 `session-meta/create`
-        //    的初值逻辑会在每次恢复时覆盖已持久化的元数据）。
+        // ⑤ 只发布 `state_restored` 并等待订阅方：恢复不是新建，不重发 `created`（否则
+        //    `session-management/session-meta/create` 的初值逻辑会在每次恢复时覆盖已持久化的元数据）。订阅方在恢复
+        //    返回前重放状态、跑 SessionStart hook，不等待会让首轮"读修订再追加"与它们并发抢修订。
         self.inner
             .events
-            .state_restored(SessionStateRestoredPayload {
-                session_id: session_id.clone(),
-                source: SessionRestoreSource::Open,
-                cwd: context
-                    .workspace
-                    .cwd
-                    .as_deref()
-                    .unwrap_or(Path::new(""))
-                    .to_path_buf(),
-                created_at,
-            });
+            .state_restored(
+                session_id,
+                SessionStateRestoredPayload {
+                    source: SessionRestoreSource::Open,
+                    cwd: context
+                        .workspace
+                        .cwd
+                        .as_deref()
+                        .unwrap_or(Path::new(""))
+                        .to_path_buf(),
+                    created_at,
+                },
+            )
+            .await;
         Ok(SessionHandle {
             context,
             generation,
@@ -345,36 +385,18 @@ impl Session {
 
     /// ② 读取转录：读不到历史（无后端可路由）与确实没有历史都视为 NotFound。
     ///
-    /// `keep_pre_compact` 取 `showPreCompactMessages` 设置（默认 `true`）：
-    /// - 展示视角保留 compact 前消息：建链在 CompactBoundary 处沿 `logicalParentUuid` 继续回到
-    ///   压缩前的链；
-    /// - 关闭时在最后一个 CompactBoundary 处截断，恢复出的视图与对外展示都不含 compact 前消息。
+    /// 这里读的是**模型视图**：`compact` op 照常替换它覆盖的区间，因此恢复出的消息列表与压缩后
+    /// 的列表一致。`showPreCompactMessages` 不影响它——那份「压缩前也要在」的全量列表只用于
+    /// `/message` 的展示读取（见 [`super::display`]），两者不是同一份数据。
     ///
     /// `parent_session_id` 是父会话断言：`Some` 时只在 `{父会话目录}/subagents/agent-{session_id}.jsonl`
     /// 定位，定位不到按 `NotFound` 处理，**不回落**按会话 ID 的全局扫描；`None` 时按会话 ID 两级定位。
-    ///
-    /// 环境变量 `CODEAGENT3_DISABLE_PRECOMPACT_SKIP` 为真值时禁用跳过（kill switch），强制保留。
     async fn read_history(
         &self,
         session_id: &SessionId,
-        directory: Option<&Path>,
         parent_session_id: Option<&SessionId>,
     ) -> Result<Vec<EntryRecord>, SessionError> {
-        let directory = directory
-            .map(Path::to_path_buf)
-            .or_else(|| std::env::current_dir().ok());
-        let keep_pre_compact = super::pre_compact::show_pre_compact_messages(
-            self.inner.settings.as_ref(),
-            directory.as_deref(),
-        )
-        .await;
-        let params = ReadParams {
-            opts: ReadOptions {
-                keep_pre_compact,
-                ..ReadOptions::default()
-            },
-            ..ReadParams::default()
-        };
+        let params = ReadParams::default();
         // 父子关系由落点直接给出：给出断言就只认该父会话目录下的那一份文件，扫到别的父目录里的
         // 同名文件反而会把「不属于这个父会话」掩盖掉。
         let target = match parent_session_id {
@@ -408,36 +430,10 @@ impl Session {
     ) -> Result<SessionEntry, SessionError> {
         let Restored {
             init,
-            init_uuid,
             messages: _,
             entry_cwd,
         } = restored;
-        let mut log = MessageLog::new();
-        // 按记录逐条重放：消息记录追加一条消息，init/其他记录用空 Append 占一个修订，
-        // 使恢复后的修订号与转录修订一致，旧修订号不会指向另一份快照。
-        let mut message_index = 0;
-        let mut dropped_unreadable = 0_u32;
-        for record in records {
-            match project(&record.entry) {
-                Projected::Message(mut message) => {
-                    message_index += 1;
-                    if message.head().id.0.is_empty() {
-                        message.head_mut().id = legacy_message_id(session_id, message_index);
-                    }
-                    log.apply(Op::Append(vec![message]));
-                }
-                // init 条目不属于消息日志的修订序列：实时写入只为消息操作分配修订，恢复时若
-                // 替它占号，同一数字重开前后会指向不同快照。
-                Projected::Init(_) => {}
-                // 其余条目不进入消息日志。其中带消息体却读不出消息的条目（例如未知角色）
-                // 是被丢弃的会话内容：只计数，循环结束后汇总记一条。
-                Projected::Other => {
-                    if record.entry.get("message").is_some() {
-                        dropped_unreadable += 1;
-                    }
-                }
-            }
-        }
+        let (log, dropped_unreadable) = replay_records(records.iter(), session_id);
         // 汇总后只记一条：恢复循环会遍历整份转录，逐条记录只会在高频读路径上刷屏。
         if dropped_unreadable > 0 {
             tracing::debug!(
@@ -470,7 +466,8 @@ impl Session {
                 .and_then(|info| info.permission_mode)
                 .unwrap_or(PermissionMode::Default),
             disable_persistence: false,
-            init_uuid,
+            // 旧转录缺 `parentType` 时按独立会话处理：不随父会话关闭。
+            parent_type: init.as_ref().and_then(|info| info.parent_type),
             disposed: false,
             write_lock: Arc::default(),
         })
@@ -554,44 +551,12 @@ impl Session {
         })
     }
 
-    /// 初始化会话转录并追加 init 条目，返回转录层给 init 条目分配的 uuid。
-    async fn write_init_entry(
-        &self,
-        session_id: &SessionId,
-        context: &SessionContext,
-        init: EntryInput,
-    ) -> Result<String, TranscriptError> {
-        let transcript = &self.inner.transcript.api;
-        transcript
-            .create_transcripts(
-                session_id,
-                workspace_cwd(context),
-                context.parent_session_id.clone(),
-            )
-            .await?;
-        let receipt = transcript
-            .append_entry(session_id, init, None, None)
-            .await?;
-        Ok(receipt.uuid)
-    }
-
-    /// 记下 init 条目的 uuid。只写回本次登记的那个会话：它在 init 落盘前已被撤销登记或被
-    /// 重新登记时无事发生。
-    fn record_init_uuid(&self, session_id: &SessionId, generation: u64, init_uuid: String) {
-        if let Ok(mut registry) = self.write_registry()
-            && let Some(entry) = registry.get_mut(session_id)
-            && entry.generation == generation
-        {
-            entry.init_uuid = Some(init_uuid);
-        }
-    }
-
     /// 变更当前工作目录：改 `workspace.cwd` 与 `session_project_dir`（会话数据随 `cd` 迁到新工作
     /// 目录的项目目录），创建时的工作目录不变；返回变更前的当前工作目录。调用方
     /// （session-meta-cwd）在转录迁移成功后调用，`get_session_data_dir` 因此指向磁盘上的实际位置。
     ///
-    /// worktree 的临时切换只改当前工作目录、不搬数据，不得走本方法（`TODO(worktree-cwd)`：接入
-    /// 单独的入口）。会话未登记返回 `Err(NotFound)`；变更前没有工作目录（工作区只有 `id`）返回
+    /// worktree 的临时切换走 `change_worktree_cwd`。会话未登记返回 `Err(NotFound)`；
+    /// 变更前没有工作目录（工作区只有 `id`）返回
     /// `Err(InvalidInput)`（`TODO(workspace-table)`：工作区表落地后按表补全，不再缺失）。
     pub(super) fn change_cwd(
         &self,
@@ -606,6 +571,26 @@ impl Session {
         entry.context.session_project_dir = self.inner.config.session_project_dir(&target_dir);
         entry.context.workspace.cwd = Some(target_dir);
         Ok(previous)
+    }
+
+    /// 临时切换本会话的工作目录。转录与文件历史没有迁移，仍从原项目目录读取。
+    pub(crate) fn change_worktree_cwd(
+        &self,
+        session_id: &SessionId,
+        target_dir: PathBuf,
+    ) -> Result<PathBuf, SessionError> {
+        let mut registry = self.write_registry()?;
+        let entry = registry
+            .get_mut(session_id)
+            .filter(|entry| !entry.disposed)
+            .ok_or(SessionError::NotFound)?;
+        let cwd = entry
+            .context
+            .workspace
+            .cwd
+            .as_mut()
+            .ok_or_else(workspace_cwd_missing)?;
+        Ok(std::mem::replace(cwd, target_dir))
     }
 
     /// 读取工作区的主工作目录。工作区只有 `id`、`cwd` 需按工作区表补全时无法给出。
@@ -692,16 +677,19 @@ impl Session {
             .await
     }
 
-    /// 按给定原因关闭会话；dispose 链把原因随 `session/next/closed` 发给订阅方。
+    /// 按给定原因关闭会话；dispose 链把原因随 `session-management/session/next/closed` 发给订阅方。
+    ///
+    /// 关闭连带它的全部已登记下级会话：先更深的下级、再直接下级，最后是本会话（顺序由
+    /// [`Session::close_order`] 给出）。下级沿用本次调用的原因，不另造「父会话关闭」这类原因；
+    /// 下级的收尾失败（并发关闭已经把它撤掉）不阻断本次关闭，调用方点名会话的结果才是本次调用的
+    /// 结果。会话未登记时返回 `Err(NotFound)`，与变更前一致。
     pub(super) async fn close_with_reason(
         &self,
         session_id: &SessionId,
         reason: SessionCloseReason,
     ) -> Result<CloseReport, SessionError> {
-        let Some(ticket) = self.mark_disposed(session_id) else {
-            return Err(SessionError::NotFound);
-        };
-        let disposed = self.finish_dispose(session_id, ticket, reason).await;
+        let descendants = self.close_order(session_id)?;
+        let disposed = self.dispose_in_order(descendants, session_id, reason).await;
         Ok(CloseReport {
             hooks_elapsed: None,
             mcp_disconnect_failures: Vec::new(),
@@ -728,7 +716,10 @@ impl Session {
     /// 未登记的会话（例如服务重启后尚未加载）没有进行中的写入，不需要关闭，直接删除元数据
     /// 与转录。
     ///
-    /// 删除成功后发布 `session/next/deleted`。它是通知型事件：只在删除已生效后发出，删除返回前
+    /// 关闭走 [`Self::close`]，因此挂在它下面的已登记子会话一并关闭；转录删除同时清掉会话数据
+    /// 目录（`get_session_data_dir` 指向的目录），会话没有主转录文件时同样清目录。
+    ///
+    /// 删除成功后发布 `session-management/session/next/deleted`。它是通知型事件：只在删除已生效后发出，删除返回前
     /// 等待全部订阅方执行完成，某个订阅方失败不影响删除结果。
     pub(crate) async fn delete(&self, session_id: &SessionId) -> Result<(), SessionError> {
         self.get_session(session_id).await?;
@@ -745,6 +736,8 @@ impl Session {
             .delete_session_meta(session_id)
             .await
             .map_err(|error| SessionError::Internal(format!("{error:?}")))?;
+        // 从未落盘的会话也要丢掉待落盘登记：删除之后同 ID 的写入不能凭空把它复活。
+        self.inner.pending.forget(session_id);
         self.inner
             .transcript
             .api
@@ -753,9 +746,7 @@ impl Session {
             .map_err(SessionError::Transcript)?;
         self.inner
             .events
-            .deleted(SessionDeletedPayload {
-                session_id: session_id.clone(),
-            })
+            .deleted(session_id, SessionDeletedPayload {})
             .await;
         // 删除事件先交给现有作用域，之后只退役这一次会话，不能影响同 ID 的新代次。
         if let Some(generation) = generation {
@@ -829,8 +820,6 @@ impl Session {
 struct Restored {
     /// 首个 init 条目记录的会话身份。
     init: Option<InitInfo>,
-    /// 首个 init 条目的 uuid；条目没有 uuid 时为 `None`。
-    init_uuid: Option<String>,
     /// 可进入会话视图的消息，按文件顺序。
     messages: Vec<Message>,
     /// 首条带非空顶层 `cwd` 的条目记录的工作目录。
@@ -854,12 +843,6 @@ fn restore(session_id: &SessionId, records: &[EntryRecord]) -> Restored {
             Projected::Init(info) => {
                 if restored.init.is_none() {
                     restored.init = Some(info);
-                    restored.init_uuid = record
-                        .entry
-                        .get("uuid")
-                        .and_then(Value::as_str)
-                        .filter(|uuid| !uuid.is_empty())
-                        .map(str::to_owned);
                 }
             }
             Projected::Message(mut message) => {
@@ -875,7 +858,42 @@ fn restore(session_id: &SessionId, records: &[EntryRecord]) -> Restored {
     restored
 }
 
-fn next_generation() -> u64 {
+/// 按记录逐条重放成消息日志：消息记录追加一条消息，init 与其他记录不产生消息、也不占修订。
+///
+/// 恢复与不落盘分叉共用这份重放规则：它决定「哪些条目算会话内容」。返回日志与带消息体却读不出
+/// 消息的条目数（被丢弃的会话内容），由调用方决定如何汇总记录。
+pub(super) fn replay_records<'a>(
+    records: impl IntoIterator<Item = &'a EntryRecord>,
+    session_id: &SessionId,
+) -> (MessageLog, u32) {
+    let mut log = MessageLog::new();
+    let mut message_index = 0;
+    let mut dropped_unreadable = 0_u32;
+    for record in records {
+        match project(&record.entry) {
+            Projected::Message(mut message) => {
+                message_index += 1;
+                if message.head().id.0.is_empty() {
+                    message.head_mut().id = legacy_message_id(session_id, message_index);
+                }
+                log.apply(Op::Append(vec![message]));
+            }
+            // init 条目不属于消息日志的修订序列：实时写入只为消息操作分配修订，恢复时若
+            // 替它占号，同一数字重开前后会指向不同快照。
+            Projected::Init(_) => {}
+            // 其余条目不进入消息日志。其中带消息体却读不出消息的条目（例如未知角色）
+            // 是被丢弃的会话内容：只计数，调用方汇总记一条。
+            Projected::Other => {
+                if record.entry.get("message").is_some() {
+                    dropped_unreadable += 1;
+                }
+            }
+        }
+    }
+    (log, dropped_unreadable)
+}
+
+pub(super) fn next_generation() -> u64 {
     NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -1010,6 +1028,7 @@ struct NewSession {
     created_at_ms: u64,
     permission_mode: PermissionMode,
     disable_persistence: bool,
+    parent_type: ParentType,
 }
 
 impl NewSession {
@@ -1021,7 +1040,7 @@ impl NewSession {
             created_at_ms: self.created_at_ms,
             permission_mode: self.permission_mode,
             disable_persistence: self.disable_persistence,
-            init_uuid: None,
+            parent_type: Some(self.parent_type),
             disposed: false,
             write_lock: Arc::default(),
         }

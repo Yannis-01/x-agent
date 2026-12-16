@@ -1,4 +1,16 @@
 //! 版本化插件管理接口。权限来源于真实本机监听入口，命令使用短期二次确认。
+//!
+//! 只读的已安装插件清单（`GET /api/v1/plugins`）已迁至 `extension-management`
+//! 插件，由宿主在启动时把 `PluginInventorySource` 作为构造参数传入。
+//!
+//! 以下路由依赖尚未契约化的宿主能力，因此保留在组合根：
+//!
+//! * `GET /api/v1/plugins/{plugin_id}/runtime` 需要进程级运行监管的可观察句柄：
+//!   `PluginAdminRegistry`、`FixedWorkerHealth` 与 `WasiOnline`。
+//! * `POST /api/v1/plugins/{plugin_id}/upgrade|rollback|disable` 需要代次切换与
+//!   持久命令审计（`PluginAdminRuntime` 状态机），以及维护许可、实例租约和停机
+//!   信号（`MaintenanceWrite`、`MaintenanceControl`、`LocalAccess`、
+//!   `ShutdownSignal`）。
 
 mod confirmation;
 mod persistence;
@@ -18,11 +30,10 @@ use crate::{
     write_json::WriteJson,
 };
 use axum::{
-    Extension, Json, Router,
+    Extension, Json,
     extract::{DefaultBodyLimit, FromRequestParts, MatchedPath, Path, State},
     http::{Method, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
-    routing::{get, post},
 };
 use codeagent_plugin_extension_management::PluginPackagePin;
 use serde::{Deserialize, Serialize};
@@ -40,12 +51,21 @@ pub(crate) fn is_operator_route(method: &Method, path: &str) -> bool {
         || (method == Method::POST && matches!(path, UPGRADE | ROLLBACK | DISABLE))
 }
 
-pub(crate) fn routes() -> Router<ServerState> {
-    Router::new()
-        .route(RUNTIME, get(status))
-        .route(UPGRADE, post(write).layer(DefaultBodyLimit::max(2048)))
-        .route(ROLLBACK, post(write).layer(DefaultBodyLimit::max(2048)))
-        .route(DISABLE, post(write).layer(DefaultBodyLimit::max(2048)))
+pub(crate) fn routes() -> agent_plugin_http::HostRoutes<crate::RouteState> {
+    agent_plugin_http::HostRoutes::new()
+        .route(RUNTIME, agent_plugin_http::HostMethod::get(status))
+        .route(
+            UPGRADE,
+            agent_plugin_http::HostMethod::post(write).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            ROLLBACK,
+            agent_plugin_http::HostMethod::post(write).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            DISABLE,
+            agent_plugin_http::HostMethod::post(write).layer(DefaultBodyLimit::max(2048)),
+        )
         .layer(Extension(Confirmations::default()))
 }
 

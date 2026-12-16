@@ -1,6 +1,6 @@
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::{
-    InputOrigin, LoopInput, LoopLimits, Prompt, ToolFailureKind, ToolResult, ToolResultData,
+    InputOrigin, ToolFailureKind, ToolResult, ToolResultData,
 };
 use context_management_contracts::session::MessageBlock;
 use context_management_contracts::session::MessageExt;
@@ -45,7 +45,7 @@ fn describe(message: &Message) -> Vec<String> {
             MessageBlock::Text { text } => format!("text:{text}"),
             MessageBlock::Thinking { thinking: text } => format!("thinking:{text}"),
             MessageBlock::ToolUse { id, name, input } => {
-                format!("tool:{}:{name}:{input}", id.0)
+                format!("tool:{}:{name}:{input}", id.as_str())
             }
             other => format!("other:{other:?}"),
         })
@@ -379,7 +379,7 @@ fn describe_result(message: &Message) -> Vec<String> {
                 tool_use_id,
                 content,
                 is_error,
-            } => format!("{}:{content}:{is_error}", tool_use_id.0),
+            } => format!("{}:{content}:{is_error}", tool_use_id.as_str()),
             other => format!("other:{other:?}"),
         })
         .collect()
@@ -395,4 +395,82 @@ fn input_message_keeps_the_submission_id_so_clients_can_attribute_replies() {
         message.blocks(),
         [MessageBlock::Text { text }] if text == "帮我看看这个文件"
     ));
+}
+
+#[test]
+fn recovery_receipt_requires_a_persistent_unique_success_for_every_tool_in_a_batch() {
+    let mut messages = vec![input_message("inspect", &InputOrigin::User, "submission")];
+    messages[0].head_mut().uuid = "input".to_owned();
+    let before = turn_receipt(&messages, "input").unwrap().0;
+    for index in 0..64 {
+        let mut m = block_message(&tool_use(&format!("call-{index}")), MESSAGE_ID).unwrap();
+        m.head_mut().uuid = format!("assistant-{index}");
+        messages.push(m);
+    }
+    for index in (0..64).rev() {
+        assert!(turn_receipt(&messages, "input").is_none());
+        let mut m = tool_result_message(
+            &format!("call-{index}"),
+            &ToolResult::Completed("ok".into()),
+        );
+        m.head_mut().uuid = format!("result-{index}");
+        messages.push(m);
+    }
+    let (after, calls) = turn_receipt(&messages, "input").unwrap();
+    assert_ne!(before, after);
+    assert_eq!(calls.len(), 64);
+    messages.push(messages.last().unwrap().clone());
+    assert!(turn_receipt(&messages, "input").is_none());
+    messages.pop();
+    messages[1].head_mut().is_persist = false;
+    assert!(turn_receipt(&messages, "input").is_none());
+    messages[1].head_mut().is_persist = true;
+    messages.push(input_message("new input", &InputOrigin::User, "another"));
+    assert!(turn_receipt(&messages, "input").is_none());
+}
+
+#[test]
+fn changes_to_a_context_attachment_invalidate_the_saved_digest() {
+    use context_management_contracts::session::{AttachmentMessage, AttachmentMessageExt};
+    let mut user = input_message("inspect", &InputOrigin::User, "submission");
+    user.head_mut().uuid = "user".into();
+    let mut date = AttachmentMessage::text("date", "Monday".to_owned());
+    date.head.uuid = "date".into();
+    let before = turn_receipt(&[user.clone(), Message::Attachment(date.clone())], "user").unwrap();
+    date.content = serde_json::json!("Tuesday");
+    let after = turn_receipt(&[user, Message::Attachment(date)], "user").unwrap();
+    assert_ne!(before.0, after.0);
+}
+
+#[test]
+fn approval_resume_requires_exactly_one_durable_trailing_tool_call() {
+    use super::super::approval::pending_call;
+    let mut input = input_message("inspect", &InputOrigin::User, "submission");
+    input.head_mut().uuid = "start".into();
+    let mut first = block_message(&tool_use("first"), MESSAGE_ID).unwrap();
+    first.head_mut().uuid = "one".into();
+    let mut second = block_message(&tool_use("second"), MESSAGE_ID).unwrap();
+    second.head_mut().uuid = "two".into();
+    let mut intro = block_message(&thinking("plan"), MESSAGE_ID).unwrap();
+    intro.head_mut().uuid = "intro".into();
+    let mut explanation = block_message(&text("explain"), MESSAGE_ID).unwrap();
+    explanation.head_mut().uuid = "tail".into();
+    let mut messages = vec![input, intro, first.clone(), explanation];
+    assert!(pending_call(&messages, "start").is_some());
+    messages.pop();
+    assert!(pending_call(&messages, "start").is_some());
+    assert!(pending_call(&messages, "wrong").is_none());
+    messages.push(second.clone());
+    assert!(pending_call(&messages, "start").is_none());
+    messages.pop();
+    let mut result = tool_result_message("first", &ToolResult::Completed("ok".into()));
+    result.head_mut().uuid = "result".into();
+    messages.push(result);
+    messages.push(first);
+    assert!(pending_call(&messages, "start").is_none());
+    messages.pop();
+    messages.push(second);
+    assert!(pending_call(&messages, "start").is_some());
+    messages.last_mut().unwrap().head_mut().is_persist = false;
+    assert!(pending_call(&messages, "start").is_none());
 }

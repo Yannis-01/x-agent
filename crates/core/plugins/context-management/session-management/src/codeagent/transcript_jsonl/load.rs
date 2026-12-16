@@ -41,7 +41,9 @@ use context_management_contracts::transcript::transcript::{EntryRecord, Revision
 use tokio::sync::OnceCell;
 use tokio::task::spawn_blocking;
 
-use super::format::{BranchHead, RecordKind, branch_head, parse_record, record_kind, split_lines};
+use super::format::{
+    BranchHead, RecordKind, branch_head, format_version, parse_record, record_kind, split_lines,
+};
 
 const LOG_TARGET: &str = "codeagent_transcript_jsonl";
 
@@ -63,13 +65,13 @@ const FIRST_LINE: usize = 1;
 /// 一次加载的结果：按修订序排列的记录。
 #[derive(Debug)]
 pub struct LoadedTranscript {
-    /// 已解析记录；每条的 `revision` 优先取行内持久化值。版本头固定标为修订 0，不占号。
+    /// 已解析记录；每条的 `revision` 优先取行内持久化值。分支指针不占号。
     pub records: Vec<EntryRecord>,
     /// 分支基线指针：文件头部声明了父会话时给出（branch 形态 fork 的产物）。
     pub(crate) branch: Option<BranchHead>,
     /// 读取失败（区别于文件确实不存在/为空）；失败结果不得用于初始化写入修订与父链。
     pub(crate) read_failed: bool,
-    /// 版本头声明的格式版本；文件为空或没有版本头时为 `None`。
+    /// 文件第一条条目声明的格式版本；文件为空或第一条条目没有该字段时为 `None`。
     pub(crate) format: Option<u64>,
 }
 
@@ -78,12 +80,7 @@ impl LoadedTranscript {
     pub fn revision(&self) -> Revision {
         self.records
             .iter()
-            .filter(|record| {
-                !matches!(
-                    record_kind(&record.entry),
-                    Some(RecordKind::Format | RecordKind::Branch)
-                )
-            })
+            .filter(|record| record_kind(&record.entry) != Some(RecordKind::Branch))
             .map(|record| record.revision)
             .max()
             .map_or(0, |revision| revision.saturating_add(1))
@@ -350,7 +347,11 @@ fn load_from_disk(path: &Path) -> Arc<LoadedTranscript> {
         read_whole_checked(path)
     };
     let mut records = records;
-    let format = mark_version_header(&mut records);
+    normalize_branch_pointer(&mut records);
+    // 格式版本写在文件第一条条目上（普通会话是 init 条目，分支会话是基线指针）。
+    let format = records
+        .first()
+        .and_then(|record| format_version(&record.entry));
     let branch = records.iter().find_map(|record| branch_head(&record.entry));
     Arc::new(LoadedTranscript {
         records,
@@ -360,39 +361,19 @@ fn load_from_disk(path: &Path) -> Arc<LoadedTranscript> {
     })
 }
 
-/// 把首行的版本头标成修订 0，并把它之后的修订号整体前移一位。
+/// 分支基线指针不占修订号：按物理位置编号时把首条内容条目整体前移一位，与无指针的文件一致。
 ///
-/// 版本头（`{"type":"format","version":2}`）只在盘上标记格式，不占修订号：读侧记录因此与
-/// 「内容条目从 0 计修订」的语义一致。返回头里的 `version`；首行不是版本头时返回 `None`
-/// （空文件或没有版本头的旧文件）。
-fn mark_version_header(records: &mut [EntryRecord]) -> Option<u64> {
-    let is_header = records.first().is_some_and(|record| {
-        record.entry.get("type").and_then(serde_json::Value::as_str)
-            == Some(super::format::TYPE_FORMAT)
-    });
-    if !is_header {
-        return None;
+/// 本后端写出的条目带行内修订号，不受影响；只有手写夹具等没有行内修订号的文件需要这一步。
+fn normalize_branch_pointer(records: &mut [EntryRecord]) {
+    if records.first().map(|record| record_kind(&record.entry)) != Some(Some(RecordKind::Branch)) {
+        return;
     }
-    let version = records[0]
-        .entry
-        .get("version")
-        .and_then(serde_json::Value::as_u64);
     records[0].revision = 0;
-    // 有行内修订号的条目（本后端自己写的）已经是「版本头不占号」的口径；只有按物理位置
-    // 兜底编号的条目（手写夹具）才需要整体前移一位。
-    // 分支基线指针同样不占修订号：它只声明基线来源，读侧在拼接基线时剔除。
-    let mut content_index: Revision = 0;
     for record in records.iter_mut().skip(1) {
-        if record_kind(&record.entry) == Some(RecordKind::Branch) {
-            record.revision = 0;
-            continue;
-        }
         if record.entry.get(super::format::INTERNAL_REVISION).is_none() {
-            record.revision = content_index;
+            record.revision = record.revision.saturating_sub(1);
         }
-        content_index = content_index.saturating_add(1);
     }
-    Some(version.unwrap_or(0))
 }
 
 #[cfg(test)]

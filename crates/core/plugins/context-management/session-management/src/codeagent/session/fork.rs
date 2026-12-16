@@ -9,16 +9,28 @@
 //! ① 读源会话转录（可达视图）→ ② 从 init 条目取工作目录与权限模式 → ③ 把锚点解析成修订边界 →
 //! ④ 调转录层 fork（clone 复制上下文 / branch 写基线指针；给出 agent_id 时落子代理目录）→
 //! ⑤ 追加新会话的 init 条目（身份、父会话、工作目录）→ ⑥ 以 `open_session` 登记新会话，
-//! 恢复链把刚写下的历史载入内存视图并发布 `session/state-restored` → ⑦ 发布 `session/created`
+//! 恢复链把刚写下的历史载入内存视图并发布 `session-management/session/state-restored` → ⑦ 发布 `session-management/session/created`
 //! （对订阅方而言这是一次新建，元数据初值 hook 要走一次）→ ⑧ 透传自定义标题 →
 //! ⑨ 登记失败时删除刚建的转录，不留下无人认领的文件。
 //!
+//! # 不落盘形态
+//! `ForkOptions::disable_persistence` 为真时分叉不写任何转录：④ 不再调转录层的 fork，而是把可达
+//! 视图（按锚点截断）逐条重放进新会话的内存消息日志，⑥ 改走 `register_in_memory` 登记——不写 init
+//! 条目、不发布 `state-restored`，会话关闭即从注册表消失。该形态只有一份内存视图：`full` 没有落盘
+//! 对象可保留，`Branch` 没有可共享的基线，因此 `full` 被忽略、`Branch` 直接拒绝。
+//!
 //! 登记用恢复而不是创建：fork 的历史已经在盘上，创建路径只会得到一个空视图（会话创建不重读
-//! 转录）。`session/created` 在登记之后发布：注册表里此时已是可读的会话，订阅方拿到事件就能读到
+//! 转录）。`session-management/session/created` 在登记之后发布：注册表里此时已是可读的会话，订阅方拿到事件就能读到
 //! 历史；先 `state-restored` 后 `created` 的顺序也是 `session-meta` 的期望——恢复先重放已持久化的
 //! 元数据，创建再补初值，两者不会互相覆盖。
 //!
 //! 源会话全程只读。
+//!
+//! # `created` 的附带参数
+//! 分叉没有创建请求，`session-management/session/created` 的参数由 [`ForkOrigin`] 合成：显式标记 `isFork`、来源会话、
+//! 内容形态、父类型与子代理标识，给出 `custom_title` 时再附带 `title`（与创建请求同名，标题插件按
+//! 同一条路径写入）。session-meta 据此把来源会话的元数据补进新会话；键名与解析只在
+//! [`super::fork_origin`] 一处。
 
 use context_management_contracts::context::context_token_meter::PermissionMode;
 use context_management_contracts::session::MessageExt;
@@ -27,7 +39,7 @@ use context_management_contracts::session::session::{
 };
 use context_management_contracts::session::session_meta::{MetaValue, SetSessionMetaParams};
 use context_management_contracts::session::{
-    MessageAnchor, ParentType, SessionError, SessionResponse,
+    MessageAnchor, ParentType, SessionDirectory, SessionError, SessionResponse,
 };
 use context_management_contracts::transcript::transcript::{
     EntryRecord, ReadParams, TranscriptError, TranscriptTarget,
@@ -37,10 +49,15 @@ use context_management_contracts::transcript::{
 };
 use core_contracts::SessionId;
 use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use super::Session;
 use super::codec::{InitInfo, Projected, init_entry, project};
+use super::fork_origin::{ForkOrigin, ForkRequestParams};
 use super::ids::{generate_session_id, new_random, now_iso8601};
+use super::lifecycle::{next_generation, replay_records};
+use super::registry::SessionEntry;
 use crate::codeagent::session_meta::projection::TITLE_PLUGIN_NAME;
 use crate::codeagent::session_meta_title::CUSTOM_TITLE;
 
@@ -67,6 +84,93 @@ impl Session {
         source_session_id: &SessionId,
         options: ForkOptions,
     ) -> Result<ForkOutcome, ForkError> {
+        let (records, init) = self.read_fork_source(source_session_id).await?;
+        // 锚点在视图上的修订号：clone 用它作包含边界，branch 用它算排他边界。
+        let anchor_revision = match options.at_anchor.as_ref() {
+            None => None,
+            Some(anchor) => Some(resolve_anchor(&records, anchor)?),
+        };
+        let source_next = records
+            .iter()
+            .map(|record| record.revision)
+            .max()
+            .map_or(0, |revision| revision.saturating_add(1));
+        // 落点形态：给出 `agent_id` 即子代理形态，落源会话目录的 `subagents/`；文件名用的是
+        // 子会话 ID（按会话 ID 才能两级反查）。
+        let target_session_id = generate_session_id(new_random());
+        let parent_type = match options.agent_id.as_ref() {
+            Some(_) => ParentType::Parent,
+            None => ParentType::ForkRoot,
+        };
+        let (copied_records, path) = if options.disable_persistence {
+            // 不落盘形态只有一个内存视图，没有可与父会话共享的持久化基线：分支语义无从表达。
+            if options.mode == ForkMode::Branch {
+                return Err(ForkError::InvalidInput(
+                    "a branch fork needs a persisted baseline and cannot be kept in memory".into(),
+                ));
+            }
+            let copied = self.fork_in_memory(
+                source_session_id,
+                &target_session_id,
+                &init,
+                &records,
+                anchor_revision,
+                parent_type,
+            )?;
+            (copied, None)
+        } else {
+            let (copied, path) = self
+                .fork_persisted(
+                    source_session_id,
+                    &target_session_id,
+                    &options,
+                    &init,
+                    anchor_revision,
+                    source_next,
+                    parent_type,
+                )
+                .await?;
+            (copied, Some(path))
+        };
+        // 登记之后发布 `session-management/session/created` 并等待订阅方：订阅方此时已能读到会话与历史，
+        // 它们的创建期写入（hook、日期附件、分叉元数据继承等）要在返回前完成。参数由
+        // `ForkOrigin` 统一组装（显式分叉标记、来源、形态、父类型，以及分叉请求给出的自定义
+        // 标题与不落盘标记），订阅方按同一处键名解析。
+        self.inner
+            .events
+            .created(
+                &target_session_id,
+                SessionCreatedPayload {
+                    cwd: init.cwd.clone(),
+                    params: ForkOrigin::new(
+                        source_session_id.clone(),
+                        options.mode,
+                        options.agent_id.clone(),
+                    )
+                    .into_create_params(ForkRequestParams {
+                        title: options.custom_title.as_deref(),
+                        disable_persistence: options.disable_persistence,
+                    }),
+                },
+            )
+            .await;
+        self.register_custom_title(&target_session_id, options.custom_title.as_deref())
+            .await;
+        Ok(ForkOutcome {
+            session_id: target_session_id,
+            mode: options.mode,
+            path,
+            parent_session_id: source_session_id.clone(),
+            copied_records,
+        })
+    }
+
+    /// 读分叉源：可达视图（模型视图，压缩后）与链头的 init 条目。会话不存在、缺 init 条目、没有
+    /// 任何对话这三种「没有可复制内容」的情形都在这里统一报告。
+    async fn read_fork_source(
+        &self,
+        source_session_id: &SessionId,
+    ) -> Result<(Vec<EntryRecord>, InitInfo), ForkError> {
         let records = self.read_source(source_session_id).await?;
         if records.is_empty() {
             return Err(ForkError::SessionNotFound);
@@ -82,22 +186,27 @@ impl Session {
                 "source session transcript has no init entry".into(),
             ));
         };
-        let has_messages = records
+        if !records
             .iter()
-            .any(|record| matches!(project(&record.entry), Projected::Message(_)));
-        if !has_messages {
+            .any(|record| matches!(project(&record.entry), Projected::Message(_)))
+        {
             return Err(ForkError::InvalidInput("no conversation to branch".into()));
         }
-        // 锚点在视图上的修订号：clone 用它作包含边界，branch 用它算排他边界。
-        let anchor_revision = match options.at_anchor.as_ref() {
-            None => None,
-            Some(anchor) => Some(resolve_anchor(&records, anchor)?),
-        };
-        let source_next = records
-            .iter()
-            .map(|record| record.revision)
-            .max()
-            .map_or(0, |revision| revision.saturating_add(1));
+        Ok((records, init))
+    }
+
+    /// 落盘分叉：调转录层写目标文件，再补写新会话的 init 条目并按恢复链登记（历史因此立即进入
+    /// 内存视图）；登记失败时删除刚建的转录，不留下无人认领的文件。返回复制的记录条数与文件路径。
+    async fn fork_persisted(
+        &self,
+        source_session_id: &SessionId,
+        target_session_id: &SessionId,
+        options: &ForkOptions,
+        init: &InitInfo,
+        anchor_revision: Option<u64>,
+        source_next: u64,
+        parent_type: ParentType,
+    ) -> Result<(u64, PathBuf), ForkError> {
         let content = match options.mode {
             ForkMode::Clone => TranscriptForkContent::Clone {
                 full: options.full.unwrap_or(false),
@@ -108,13 +217,6 @@ impl Session {
                     .map(|revision| revision.saturating_add(1))
                     .unwrap_or(source_next),
             },
-        };
-        // 落点形态：给出 `agent_id` 即子代理形态，落源会话目录的 `subagents/`；文件名用的是
-        // 子会话 ID（按会话 ID 才能两级反查）。
-        let target_session_id = generate_session_id(new_random());
-        let parent_type = match options.agent_id.as_ref() {
-            Some(_) => ParentType::Parent,
-            None => ParentType::ForkRoot,
         };
         let location = match parent_type {
             ParentType::Parent => TranscriptForkLocation::AgentFile {
@@ -134,9 +236,8 @@ impl Session {
             })
             .await
             .map_err(map_fork_error)?;
-        // 转录已就位：补写新会话的 init 条目，再按恢复链登记（历史因此立即进入内存视图）。
         let registered = self
-            .register_forked_session(&target_session_id, source_session_id, &init, parent_type)
+            .register_forked_session(target_session_id, source_session_id, init, parent_type)
             .await;
         if let Err(error) = registered {
             // 回滚：删除刚建的转录，避免留下无人认领的文件。
@@ -144,55 +245,105 @@ impl Session {
                 .inner
                 .transcript
                 .api
-                .delete_transcript(&target_session_id, true)
+                .delete_transcript(target_session_id, true)
                 .await;
             return Err(map_session_error(error));
         }
-        // 登记之后发布 `session/created`：订阅方此时已能读到会话与历史。
-        self.inner.events.created(SessionCreatedPayload {
-            session_id: target_session_id.clone(),
-            cwd: init.cwd.clone(),
-            params: fork_params(
-                source_session_id,
-                options.mode,
-                options.agent_id.as_deref(),
-                parent_type,
-            ),
-        });
-        if let Some(title) = options.custom_title.as_deref().map(str::trim)
-            && !title.is_empty()
-        {
-            let registered = self
-                .inner
-                .meta
-                .api
-                .set_session_meta(SetSessionMetaParams {
-                    session_id: target_session_id.clone(),
-                    plugin_name: TITLE_PLUGIN_NAME.to_owned(),
-                    name: CUSTOM_TITLE.to_owned(),
-                    value: MetaValue::from(title),
-                    operation_id: None,
-                    expected_revision: None,
-                    expected_metadata_projection_revision: None,
-                })
-                .await;
-            if let Err(error) = registered {
-                // 标题只是透传：登记失败不影响 fork 结果，留待会话自身的标题机制补全。
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    session_id = target_session_id.as_str(),
-                    ?error,
-                    "fork_custom_title_not_registered"
-                );
-            }
+        Ok((report.copied_records, report.path))
+    }
+
+    /// 透传自定义标题：登记失败不影响 fork 结果，留待会话自身的标题机制补全。
+    async fn register_custom_title(&self, target_session_id: &SessionId, title: Option<&str>) {
+        let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) else {
+            return;
+        };
+        let registered = self
+            .inner
+            .meta
+            .api
+            .set_session_meta(SetSessionMetaParams {
+                session_id: target_session_id.clone(),
+                plugin_name: TITLE_PLUGIN_NAME.to_owned(),
+                name: CUSTOM_TITLE.to_owned(),
+                value: MetaValue::from(title),
+                operation_id: None,
+                expected_revision: None,
+                expected_metadata_projection_revision: None,
+            })
+            .await;
+        if let Err(error) = registered {
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id = target_session_id.as_str(),
+                ?error,
+                "fork_custom_title_not_registered"
+            );
         }
-        Ok(ForkOutcome {
-            session_id: target_session_id,
-            mode: options.mode,
-            path: report.path,
-            parent_session_id: source_session_id.clone(),
-            copied_records: report.copied_records,
-        })
+    }
+
+    /// 不落盘分叉：把源会话的可达视图复制进只存在于进程内存的新会话，不写任何转录文件。
+    ///
+    /// 复制的是**模型视图**（压缩后的可达消息），因此 `full` 在这里没有落盘对象可保留：不落盘会话
+    /// 的会话内容就是这份视图。`cut` 是闭区间上界（锚点修订号），`None` 表示复制到最新。
+    ///
+    /// 登记成功后调用方发布 `session-management/session/created`；关闭会话时条目直接从注册表移除，没有 flush。因此
+    /// `list_children` 与转录摘要都看不到它——父会话派生关系只留在注册表里（关闭父会话时据此收尾）。
+    ///
+    /// 返回复制的消息条数。
+    fn fork_in_memory(
+        &self,
+        source_session_id: &SessionId,
+        target_session_id: &SessionId,
+        init: &InitInfo,
+        records: &[EntryRecord],
+        cut: Option<u64>,
+        parent_type: ParentType,
+    ) -> Result<u64, ForkError> {
+        let kept: Vec<&EntryRecord> = records
+            .iter()
+            .filter(|record| cut.is_none_or(|cut| record.revision <= cut))
+            .collect();
+        let (log, dropped_unreadable) = replay_records(kept.iter().copied(), target_session_id);
+        if dropped_unreadable > 0 {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = target_session_id.as_str(),
+                count = dropped_unreadable,
+                kind = "unreadable_message",
+                "transcript_entry_dropped_on_fork"
+            );
+        }
+        let copied_records = kept
+            .iter()
+            .filter(|record| matches!(project(&record.entry), Projected::Message(_)))
+            .count();
+        // 工作区沿用源会话 init 记录的目录与标识：分叉不改变工作目录，也没有新的工作区表项。
+        let workspace = SessionDirectory {
+            id: init.workspace_id.clone(),
+            cwd: Some(init.cwd.clone()),
+        };
+        let context = self.new_context(
+            target_session_id,
+            workspace,
+            &init.cwd,
+            Some(source_session_id.clone()),
+        );
+        let (created_at_ms, _) = (self.inner.clock)();
+        let entry = SessionEntry {
+            context,
+            log,
+            generation: next_generation(),
+            created_at_ms,
+            permission_mode: init.permission_mode.unwrap_or(PermissionMode::Default),
+            disable_persistence: true,
+            disposed: false,
+            // 子代理形态（给出 `agent_id`）仍标 `Parent`：内存里没有转录落点，父子关系只剩注册表
+            // 这一份，关闭父会话时按它连带收尾。
+            parent_type: Some(parent_type),
+            write_lock: Arc::default(),
+        };
+        self.register_in_memory(entry).map_err(map_session_error)?;
+        Ok(u64::try_from(copied_records).unwrap_or(u64::MAX))
     }
 
     /// 下级会话查询；语义见 [`SessionApi::list_children`]。
@@ -300,39 +451,6 @@ fn resolve_anchor(records: &[EntryRecord], anchor: &MessageAnchor) -> Result<u64
             })
             .ok_or(ForkError::AnchorNotFound),
     }
-}
-
-/// `session/created` 的附带参数：订阅方据此知道这不是普通新建，而是从哪个会话分叉出来的。
-fn fork_params(
-    source_session_id: &SessionId,
-    mode: ForkMode,
-    agent_id: Option<&str>,
-    parent_type: ParentType,
-) -> std::collections::BTreeMap<String, Value> {
-    let mut params = std::collections::BTreeMap::new();
-    if let Some(agent_id) = agent_id {
-        params.insert("agentId".to_owned(), Value::from(agent_id));
-    }
-    params.insert(
-        "parentSessionId".to_owned(),
-        Value::from(source_session_id.as_str()),
-    );
-    params.insert(
-        "forkMode".to_owned(),
-        Value::from(match mode {
-            ForkMode::Clone => "clone",
-            ForkMode::Branch => "branch",
-        }),
-    );
-    params.insert(
-        "parentType".to_owned(),
-        Value::from(match parent_type {
-            ParentType::Root => "root",
-            ParentType::ForkRoot => "fork_root",
-            ParentType::Parent => "parent",
-        }),
-    );
-    params
 }
 
 /// 读取源会话的错误映射：路由失败或会话没有转录都按「会话不存在」报告。

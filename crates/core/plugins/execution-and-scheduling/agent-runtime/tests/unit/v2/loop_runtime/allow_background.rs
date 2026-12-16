@@ -5,7 +5,9 @@
 //! 端到端的工具行为在 `tests/plugin.rs`。
 
 use super::*;
-use agent_runtime_contracts::execution_and_scheduling::{AgentContext, Prompt, ToolPolicy};
+use agent_runtime_contracts::execution_and_scheduling::{
+    AgentContext, AgentPresenter, Prompt, ToolPolicy,
+};
 use core_contracts::CancellationToken;
 use std::sync::Arc;
 
@@ -20,7 +22,10 @@ fn input(tool_policy: Option<ToolPolicy>) -> LoopInput {
         prompt: Prompt::text("test"),
         is_mute: None,
         agent_context: Arc::new(AgentContext {
-            tool_policy,
+            presenter: AgentPresenter {
+                tool_policy,
+                ..AgentPresenter::default()
+            },
             ..AgentContext::default()
         }),
         cancellation: CancellationToken::new(),
@@ -45,10 +50,10 @@ fn an_undeclared_background_capability_allows_background_work() {
         let run = input(tool_policy);
         assert!(allow_background(&run), "{label}");
         assert!(
-            llm_request_invoke::call_context(&run).allow_background,
+            llm_request_invoke::call_context(&run, None).allow_background,
             "the model call context of {label}"
         );
-        let ctx = LoopContext::for_test(run, LoopLimits::default());
+        let ctx = LoopContext::for_test(run);
         assert!(
             LoopEngine::new()
                 .tool_request_context(&ctx, None)
@@ -63,8 +68,8 @@ fn an_undeclared_background_capability_allows_background_work() {
 fn a_disabled_background_capability_forbids_background_work() {
     let run = input(policy(Some(false)));
     assert!(!allow_background(&run));
-    assert!(!llm_request_invoke::call_context(&run).allow_background);
-    let ctx = LoopContext::for_test(run, LoopLimits::default());
+    assert!(!llm_request_invoke::call_context(&run, None).allow_background);
+    let ctx = LoopContext::for_test(run);
     assert!(
         !LoopEngine::new()
             .tool_request_context(&ctx, None)

@@ -11,6 +11,7 @@ plugin_id = "extension_context"
 logical_plugins = ["extension_context"]
 
 [dependencies]
+environment-management-contracts = { workspace = true }
 context-management-contracts = { workspace = true }
 core-contracts = { workspace = true }
 cordis-plugin-sdk = { workspace = true }
@@ -19,6 +20,9 @@ skill-command-contracts = { workspace = true }
 mcp-contracts = { workspace = true }
 # The listing also names the subagents that can be dispatched, read from the subagent catalogue.
 subagent-management-contracts = { workspace = true }
+# The definition of the running agent (system prompt, preloaded skills) arrives through the
+# runtime's `agent.loop_start` notification.
+agent-runtime-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
 serde_json = "1"
 

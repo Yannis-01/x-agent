@@ -14,7 +14,7 @@ use codeagent_plugin_permission::{
     permission_modes::{AutoClassifier, AutoClassify},
     permission_rules::workspace_rule_scope,
 };
-use context_management_contracts::SessionId;
+use context_management_contracts::EventEnvelope;
 use context_management_contracts::session::service::session::events::SessionCreatedEvent;
 use context_management_contracts::session::session::events::SessionCreatedPayload;
 use serde_json::{Value, json};
@@ -98,6 +98,7 @@ const MODES: [&str; 6] = [
 async fn sdv_mode_decision_matrix() {
     let (runtime, plugin) = mounted(config()).await;
     let root = runtime.context();
+    let environment = mount_environment(&root).await;
     for mode in MODES {
         set_mode(&root, mode).await;
         assert_eq!(
@@ -131,6 +132,7 @@ async fn sdv_mode_decision_matrix() {
         );
     }
     plugin.dispose().await.unwrap();
+    environment.dispose().await.unwrap();
 }
 
 /// SDV for the permission mode given at session creation.
@@ -143,11 +145,18 @@ async fn sdv_mode_from_session_creation_decides() {
     let root = runtime.context();
     let mut params = std::collections::BTreeMap::new();
     params.insert("permission_mode".to_owned(), json!("plan"));
-    root.emit::<SessionCreatedEvent>(SessionCreatedPayload {
-        session_id: SessionId::from("s"),
-        cwd: WORKSPACE.into(),
-        params,
-    })
+    root.emit::<SessionCreatedEvent>(
+        EventEnvelope::new(
+            "00000000-0000-7000-8000-000000000000",
+            "test",
+            "1970-01-01T00:00:00.000Z",
+            SessionCreatedPayload {
+                cwd: WORKSPACE.into(),
+                params,
+            },
+        )
+        .with_session_id("s"),
+    )
     .unwrap();
 
     let read_only = json!({ "isReadOnly": true });
@@ -411,6 +420,7 @@ async fn sdv_path_safety_external_allow() {
 async fn sdv_path_safety_bypass_skips_directory_check() {
     let (runtime, plugin) = mounted(config()).await;
     let root = runtime.context();
+    let environment = mount_environment(&root).await;
     let outside_write = json!({ "isReadOnly": false, "resolvedFilePath": "/outside/a.txt" });
     let inside_write = json!({ "isReadOnly": false, "resolvedFilePath": "/work/project/a.txt" });
     let cd_git = json!({ "command": "cd /outside && git status", "isReadOnly": true });
@@ -458,6 +468,7 @@ async fn sdv_path_safety_bypass_skips_directory_check() {
         "allow"
     );
     plugin.dispose().await.unwrap();
+    environment.dispose().await.unwrap();
 }
 
 /// SDV for auto mode keeping the classifier's result outside the allowed directories.
@@ -560,6 +571,7 @@ async fn sdv_orchestration_whitelist_first() {
 async fn sdv_orchestration_rule_deny_short_circuit() {
     let (runtime, plugin) = mounted(config()).await;
     let root = runtime.context();
+    let environment = mount_environment(&root).await;
     set_mode(&root, "bypassPermissions").await;
     let decision = decide(
         &root,
@@ -569,9 +581,10 @@ async fn sdv_orchestration_rule_deny_short_circuit() {
     .await
     .unwrap();
     assert!(
-        matches!(&decision, PermissionDecision::Deny { reasons } if reasons.len() == 1 && reasons[0].contains("rules:"))
+        matches!(&decision, PermissionDecision::Deny { reasons, .. } if reasons.len() == 1 && reasons[0].contains("rules:"))
     );
     plugin.dispose().await.unwrap();
+    environment.dispose().await.unwrap();
 }
 
 /// SDV for the worked examples of the four layers.
@@ -581,6 +594,7 @@ async fn sdv_orchestration_rule_deny_short_circuit() {
 async fn sdv_orchestration_examples() {
     let (runtime, plugin) = mounted(config()).await;
     let root = runtime.context();
+    let environment = mount_environment(&root).await;
     let write_inside = json!({ "isReadOnly": false, "resolvedFilePath": "/work/project/a.txt" });
     let cases: [(&str, &str, Value, &str); 6] = [
         ("acceptEdits", "Write", write_inside.clone(), "allow"),
@@ -619,6 +633,7 @@ async fn sdv_orchestration_examples() {
         );
     }
     plugin.dispose().await.unwrap();
+    environment.dispose().await.unwrap();
 }
 
 /// SDV for input without a read-only flag.
@@ -631,6 +646,62 @@ async fn sdv_input_missing_read_only() {
     set_mode(&root, "plan").await;
     let input = json!({ "resolvedFilePath": "/work/project/a.txt" });
     assert_eq!(code(&decide(&root, "ask-tool", input).await), "deny");
+    plugin.dispose().await.unwrap();
+}
+
+/// SDV for a non-interactive launch.
+/// # Brief
+/// Without a caller who can reply, a decision that would ask is denied instead; allow and deny
+/// results are unchanged, and no ask is produced for the tool runtime to pick up.
+#[tokio::test]
+async fn sdv_non_interactive_launch_denies_asks() {
+    let non_interactive = PermissionConfig {
+        interactive: false,
+        ..config()
+    };
+    let (runtime, plugin) = mounted(non_interactive).await;
+    let root = runtime.context();
+    set_mode(&root, "default").await;
+
+    let denied = decide(&root, "ask-tool", json!({ "isReadOnly": true }))
+        .await
+        .unwrap();
+    let PermissionDecision::Deny { reasons, .. } = denied else {
+        panic!("an ask in a non-interactive launch must be denied: {denied:?}")
+    };
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason.contains("non-interactive")),
+        "{reasons:?}"
+    );
+
+    assert_eq!(
+        code(&decide(&root, "allow-tool", json!({})).await),
+        "allow",
+        "an allow rule still allows"
+    );
+    assert_eq!(
+        code(&decide(&root, "deny-tool", json!({})).await),
+        "deny",
+        "a deny rule still denies"
+    );
+    plugin.dispose().await.unwrap();
+}
+
+/// SDV for the default configuration.
+/// # Brief
+/// A host that declares nothing is interactive, so an ask stays an ask.
+#[tokio::test]
+async fn an_undeclared_launch_keeps_asks() {
+    assert!(config().interactive);
+    let (runtime, plugin) = mounted(config()).await;
+    let root = runtime.context();
+    set_mode(&root, "default").await;
+    assert_eq!(
+        code(&decide(&root, "ask-tool", json!({ "isReadOnly": true })).await),
+        "ask"
+    );
     plugin.dispose().await.unwrap();
 }
 
@@ -747,6 +818,7 @@ async fn sdv_settings_bypass_disabled() {
     }))
     .await;
     let root = runtime.context();
+    let environment = mount_environment(&root).await;
     let service = root
         .get::<codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService>()
         .unwrap();
@@ -762,4 +834,5 @@ async fn sdv_settings_bypass_disabled() {
         .unwrap();
     assert!(matches!(result, Err(PermissionError::ModeUnavailable(_))));
     plugin.dispose().await.unwrap();
+    environment.dispose().await.unwrap();
 }

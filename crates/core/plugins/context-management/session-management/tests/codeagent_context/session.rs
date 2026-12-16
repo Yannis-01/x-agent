@@ -1,19 +1,23 @@
 use super::*;
 use codeagent_plugin_session_management::ContextServiceSnapshot;
+use codeagent_plugin_session_management::codeagent::event_envelope::envelope_for;
 use codeagent_plugin_session_management::codeagent::session::Session;
 
 #[tokio::test]
 async fn second_submission_restores_closed_session_history() {
     let dir = tempfile::tempdir().unwrap();
     let config = support::test_config(dir.path());
+    let (transcript, pending) =
+        support::transcript_service_with_pending(&support::InMemoryBackend::new());
     let session = Session::new(
-        support::transcript_service(&support::InMemoryBackend::new()),
+        transcript,
         support::meta_service().0,
         Arc::new(support::RecordingEventSink {
             events: Arc::default(),
             fail: Arc::default(),
         }),
         config,
+        pending,
     );
     let (_runtime, root) = support::runtime();
     let published_session = session.clone();
@@ -76,7 +80,7 @@ async fn second_submission_restores_closed_session_history() {
         .await
         .unwrap();
     let request = handle
-        .get_request_context(&id, None, model(), query_source())
+        .get_request_context(&id, None, model(), query_source(), None)
         .await
         .unwrap();
 
@@ -166,21 +170,25 @@ async fn session_closed_event_unregisters_the_context() {
     let (_runtime, root, context) = mounted(fake.clone()).await;
     let closed = SessionId::from("closed");
     fake.register(&closed);
-    root.emit::<SessionCreatedEvent>(SessionCreatedPayload {
-        session_id: closed.clone(),
-        cwd: fake.cwd(),
-        params: Default::default(),
-    })
+    root.emit::<SessionCreatedEvent>(envelope_for::<SessionCreatedEvent, _>(
+        &closed.clone(),
+        SessionCreatedPayload {
+            cwd: fake.cwd(),
+            params: Default::default(),
+        },
+    ))
     .unwrap();
     wait_registered(&context, &closed).await;
 
     // 会话关闭后必须撤销登记：否则后续读取会撞上已不在内存里的会话，
     // 也不会再走恢复路径。
-    root.emit::<SessionClosedEvent>(SessionClosedPayload {
-        session_id: closed.clone(),
-        cwd: None,
-        reason: SessionCloseReason::Other,
-    })
+    root.emit::<SessionClosedEvent>(envelope_for::<SessionClosedEvent, _>(
+        &closed.clone(),
+        SessionClosedPayload {
+            cwd: None,
+            reason: SessionCloseReason::Other,
+        },
+    ))
     .unwrap();
     wait_unregistered(&context, &closed).await;
 }
@@ -222,21 +230,25 @@ async fn session_events_register_sessions_for_recovery() {
 
     // 插件重启后存活会话不会重走 create_session_context：只能由会话事件补登记。
     fake.register(&created);
-    root.emit::<SessionCreatedEvent>(SessionCreatedPayload {
-        session_id: created.clone(),
-        cwd: fake.cwd(),
-        params: Default::default(),
-    })
+    root.emit::<SessionCreatedEvent>(envelope_for::<SessionCreatedEvent, _>(
+        &created.clone(),
+        SessionCreatedPayload {
+            cwd: fake.cwd(),
+            params: Default::default(),
+        },
+    ))
     .unwrap();
     wait_registered(&context, &created).await;
 
     fake.register(&restored);
-    root.emit::<SessionStateRestoredEvent>(SessionStateRestoredPayload {
-        session_id: restored.clone(),
-        source: SessionRestoreSource::Open,
-        cwd: Default::default(),
-        created_at: None,
-    })
+    root.emit::<SessionStateRestoredEvent>(envelope_for::<SessionStateRestoredEvent, _>(
+        &restored.clone(),
+        SessionStateRestoredPayload {
+            source: SessionRestoreSource::Open,
+            cwd: Default::default(),
+            created_at: None,
+        },
+    ))
     .unwrap();
     wait_registered(&context, &restored).await;
 }

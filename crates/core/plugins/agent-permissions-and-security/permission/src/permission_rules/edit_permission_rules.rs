@@ -7,6 +7,7 @@ use crate::contracts::permission::{PermissionError, PermissionFuture};
 use crate::contracts::permission_rules::{
     AddPermissionRuleReceipt, AddPermissionRuleRequest, DeletePermissionRuleRequest,
     EditPermissionRules, ListPermissionRulesQuery, PermissionRuleItem, PermissionRuleSource,
+    RulesOfSource,
 };
 use crate::permission_evaluate::write_permission_settings::SettingsPermissionRuleWriter;
 use std::path::PathBuf;
@@ -110,6 +111,22 @@ impl EditPermissionRules for EditConfiguredPermissionRules {
             self.writer
                 .list_permission_rules(directory.as_deref(), query.behavior)
                 .await
+        })
+    }
+    fn replace_permission_rules(
+        &self,
+        rules: RulesOfSource,
+        directory: Option<String>,
+    ) -> PermissionFuture<'_, bool> {
+        Box::pin(async move {
+            let directory = self.directory(directory, None)?;
+            let source = rules.source;
+            let changed = self
+                .writer
+                .replace_permission_rules(directory.as_deref(), &rules)
+                .await?;
+            self.reload(source, directory).await;
+            Ok(changed)
         })
     }
 }
@@ -219,6 +236,25 @@ impl EditPermissionRules for EditAllPermissionRules {
                 );
             }
             Ok(items)
+        })
+    }
+    fn replace_permission_rules(
+        &self,
+        rules: RulesOfSource,
+        directory: Option<String>,
+    ) -> PermissionFuture<'_, bool> {
+        Box::pin(async move {
+            match rules.source {
+                PermissionRuleSource::Session => {
+                    let Some(session_id) = directory else {
+                        return Err(PermissionError::InvalidRequest(
+                            "source session requires sessionId in directory".into(),
+                        ));
+                    };
+                    self.sessions.replace_permission_rules(&session_id, &rules).await
+                }
+                _ => self.configured.replace_permission_rules(rules, directory).await,
+            }
         })
     }
 }

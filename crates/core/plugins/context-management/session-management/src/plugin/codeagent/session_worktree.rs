@@ -1,11 +1,13 @@
 //! Cordis lifecycle adapter for `session-worktree`: publishes `SessionWorktreeService`,
 //! registers `worktree.*` config schema, attaches session lifecycle / `ToolBeforeEvent` escape
-//! guards, emits `session/cwd_change` / `session/worktree_enter` / `session/worktree_exit`,
+//! guards, emits `session-management/session/cwd_change` / `session-management/session/worktree_enter` / `session-management/session/worktree_exit`,
 //! and mounts `POST /api/v2/worktree/exit`.
 
 #[path = "session_worktree_http.rs"]
 mod session_worktree_http;
 
+use crate::codeagent::event_envelope::envelope_for;
+use crate::codeagent::event_envelope::unpack;
 use crate::codeagent::session_worktree::config::register_fields;
 use crate::codeagent::session_worktree::guard::evaluate_tool_before;
 use crate::codeagent::session_worktree::{
@@ -13,6 +15,7 @@ use crate::codeagent::session_worktree::{
     SessionWorktreeState,
 };
 use crate::codeagent::workspace_trust::{DirectoryTrust, directory_trusted};
+use crate::plugin::codeagent::session::SessionDirectoryLookup;
 use codeagent_plugin_workspace_management::WorkspaceService;
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
 use context_management_contracts::BoxFuture;
@@ -23,13 +26,14 @@ use context_management_contracts::session::service::{
 };
 use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
 use context_management_contracts::session::session_worktree::{
-    SessionWorktreeEnterPayload, SessionWorktreeExitPayload,
+    SessionWorktreeEnterPayload, SessionWorktreeExitPayload, WorktreeError,
 };
 use cordis_plugin_sdk::{
     CallbackError, Context, DispatchMode, Event, EventRouting, FiberId, GenerationCancellation,
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
-    ServiceLookupError, ServiceVisibility, sdk::PropertyContextExt,
+    ServiceLookupError, ServiceRef, ServiceVisibility, sdk::PropertyContextExt,
 };
+use core_contracts::SessionId;
 use core_runtime_services::http_server::HttpServerService;
 use git_contracts::GitService;
 use hook_management_contracts::{
@@ -38,7 +42,7 @@ use hook_management_contracts::{
 };
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tool_execution_contracts::{PreToolDecision, ToolBeforeEvent, ToolBeforeRequest};
 
@@ -48,6 +52,7 @@ struct CordisWorktreeHost {
     ctx: Context,
     root: Context,
     generation: GenerationCancellation,
+    directories: Option<ServiceRef<SessionDirectoryLookup>>,
     settings: Option<Arc<SettingsProvider>>,
 }
 
@@ -70,6 +75,22 @@ impl SessionWorktreeHost for CordisWorktreeHost {
             .get::<SessionService>(ServiceVisibility::Published)
             .ok()
             .flatten()
+    }
+
+    fn change_worktree_cwd(
+        &self,
+        session_id: &SessionId,
+        target: &Path,
+    ) -> Option<Result<PathBuf, WorktreeError>> {
+        let directories = self.directories.as_ref()?;
+        Some(
+            directories
+                .call(|lookup, _| lookup.change_worktree_cwd(session_id, target.to_owned()))
+                .map_err(|_| WorktreeError::Io("session directory service unavailable".into()))
+                .and_then(|result| {
+                    result.map_err(|_| WorktreeError::Io("session cwd switch failed".into()))
+                }),
+        )
     }
 
     fn metas(&self) -> Option<Arc<SessionMetaService>> {
@@ -95,8 +116,13 @@ impl SessionWorktreeHost for CordisWorktreeHost {
         Box::pin(async move { directory_trusted(trust.as_deref(), directory).await })
     }
 
-    fn emit_cwd_changed(&self, payload: SessionCwdChangePayload) {
-        if let Err(error) = self.ctx.emit::<SessionCwdChangeEvent>(payload) {
+    fn emit_cwd_changed(&self, session_id: &SessionId, payload: SessionCwdChangePayload) {
+        if let Err(error) = self
+            .ctx
+            .emit::<SessionCwdChangeEvent>(envelope_for::<SessionCwdChangeEvent, _>(
+                session_id, payload,
+            ))
+        {
             tracing::warn!(
                 target: LOG_TARGET,
                 event = SessionCwdChangeEvent::NAME,
@@ -106,8 +132,12 @@ impl SessionWorktreeHost for CordisWorktreeHost {
         }
     }
 
-    fn emit_worktree_entered(&self, payload: SessionWorktreeEnterPayload) {
-        if let Err(error) = self.ctx.emit::<SessionWorktreeEnterEvent>(payload) {
+    fn emit_worktree_entered(&self, session_id: &SessionId, payload: SessionWorktreeEnterPayload) {
+        if let Err(error) =
+            self.ctx.emit::<SessionWorktreeEnterEvent>(
+                envelope_for::<SessionWorktreeEnterEvent, _>(session_id, payload),
+            )
+        {
             tracing::warn!(
                 target: LOG_TARGET,
                 event = SessionWorktreeEnterEvent::NAME,
@@ -117,8 +147,13 @@ impl SessionWorktreeHost for CordisWorktreeHost {
         }
     }
 
-    fn emit_worktree_exited(&self, payload: SessionWorktreeExitPayload) {
-        if let Err(error) = self.ctx.emit::<SessionWorktreeExitEvent>(payload) {
+    fn emit_worktree_exited(&self, session_id: &SessionId, payload: SessionWorktreeExitPayload) {
+        if let Err(error) = self
+            .ctx
+            .emit::<SessionWorktreeExitEvent>(envelope_for::<SessionWorktreeExitEvent, _>(
+                session_id, payload,
+            ))
+        {
             tracing::warn!(
                 target: LOG_TARGET,
                 event = SessionWorktreeExitEvent::NAME,
@@ -177,6 +212,8 @@ impl SessionWorktreeHost for CordisWorktreeHost {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionWorktreePluginError {
+    #[error("session directory service unavailable")]
+    Lookup(#[from] ServiceLookupError),
     #[error("session worktree has no owning fiber")]
     MissingOwner,
     #[error("session worktree resource error: {0}")]
@@ -227,6 +264,7 @@ impl Plugin for SessionWorktree {
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
         InjectSpec::none()
             .optional::<SessionService>()
+            .optional::<SessionDirectoryLookup>()
             .optional::<SessionMetaService>()
             .optional::<GitService>()
             .optional::<WorkspaceService>()
@@ -255,16 +293,22 @@ impl Plugin for SessionWorktree {
             ctx: context.context().clone(),
             root: context.context().root(),
             generation: context.cancellation(),
+            directories: match context.get::<SessionDirectoryLookup>() {
+                Ok(directories) => Some(directories),
+                Err(ServiceLookupError::Missing { .. }) => None,
+                Err(err) => return Err(err.into()),
+            },
             settings: register_settings(&context),
         });
         let manager = Arc::new(SessionWorktreeManager::with_state(host, state));
 
         context.on(Listener::<SessionStateRestoredEvent>::observer({
             let mgr = Arc::clone(&manager);
-            move |_, payload| {
+            move |_, envelope| {
+                let (session_id, _) = unpack(envelope);
                 let mgr = Arc::clone(&mgr);
                 async move {
-                    mgr.on_session_state_restored(&payload.session_id).await;
+                    mgr.on_session_state_restored(&session_id).await;
                     Ok(())
                 }
             }
@@ -273,10 +317,11 @@ impl Plugin for SessionWorktree {
 
         context.on(Listener::<SessionClosedEvent>::observer({
             let mgr = Arc::clone(&manager);
-            move |_, payload| {
+            move |_, envelope| {
+                let (session_id, _) = unpack(envelope);
                 let mgr = Arc::clone(&mgr);
                 async move {
-                    mgr.on_session_closed(&payload.session_id).await;
+                    mgr.on_session_closed(&session_id).await;
                     Ok(())
                 }
             }

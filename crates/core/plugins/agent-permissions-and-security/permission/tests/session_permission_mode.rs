@@ -9,7 +9,6 @@ use codeagent_plugin_permission::{
         StoreSessionPermissionMode,
     },
 };
-use context_management_contracts::SessionId;
 use context_management_contracts::session::service::session::events::SessionCreatedEvent;
 use context_management_contracts::session::session::events::SessionCreatedPayload;
 use cordis_plugin_sdk::{Context, FiberHandle, PreparedPlugin};
@@ -62,7 +61,19 @@ impl ReadSessionDirectory for Paths {
     }
 }
 
+use context_management_contracts::EventEnvelope;
 use std::{collections::BTreeMap, sync::Mutex};
+
+/// 测试用统一外层：会话标识写在 `session_id`，业务属性不再带会话。
+fn session_envelope<P>(session_id: &str, properties: P) -> EventEnvelope<P> {
+    EventEnvelope::new(
+        "00000000-0000-7000-8000-000000000000",
+        "test",
+        "1970-01-01T00:00:00.000Z",
+        properties,
+    )
+    .with_session_id(session_id)
+}
 
 const MODES: [&str; 6] = [
     "default",
@@ -73,9 +84,9 @@ const MODES: [&str; 6] = [
     "auto",
 ];
 
-async fn mount_modes(_root: &Context) -> Vec<FiberHandle> {
-    // 六种内置模式由权限插件自己注册，这里不需要再挂载同名的测试模式。
-    Vec::new()
+async fn mount_modes(root: &Context) -> Vec<FiberHandle> {
+    // 六种模式由权限插件注册，bypassPermissions 还要查询环境禁用开关。
+    vec![support::permission_evaluate::mount_environment(root).await]
 }
 
 async fn mount_with(
@@ -985,11 +996,13 @@ async fn sdv_mode_from_session_creation() {
         if let Some(mode) = mode {
             params.insert("permission_mode".to_owned(), serde_json::json!(mode));
         }
-        root.emit::<SessionCreatedEvent>(SessionCreatedPayload {
-            session_id: SessionId::from(session),
-            cwd: Default::default(),
-            params,
-        })
+        root.emit::<SessionCreatedEvent>(session_envelope(
+            session,
+            SessionCreatedPayload {
+                cwd: Default::default(),
+                params,
+            },
+        ))
         .unwrap();
     };
     let named = |name: &str| name.to_owned();
@@ -1020,11 +1033,13 @@ async fn sdv_mode_from_session_creation() {
     // 早期接口和命令行使用的键名 `permissionMode` 仍然识别。
     let mut legacy = BTreeMap::new();
     legacy.insert("permissionMode".to_owned(), serde_json::json!("plan"));
-    root.emit::<SessionCreatedEvent>(SessionCreatedPayload {
-        session_id: SessionId::from("legacy"),
-        cwd: Default::default(),
-        params: legacy,
-    })
+    root.emit::<SessionCreatedEvent>(session_envelope(
+        "legacy",
+        SessionCreatedPayload {
+            cwd: Default::default(),
+            params: legacy,
+        },
+    ))
     .unwrap();
     assert_eq!(
         get(&root, named("legacy")).await.unwrap().binding.mode_id,

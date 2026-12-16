@@ -8,7 +8,8 @@ use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::AgentCoordinationService;
 use agent_coordination_contracts::subagent::{
     BoxFuture, CallerContext, DispatchInput, DispatchResult, RecoveryCandidate,
-    RecoveryPipelineResult, ResumeResult, Subagent, SubagentResult, SubagentTask, TerminateResult,
+    RecoveryPipelineResult, ResumeResult, Subagent, SubagentMessageResult, SubagentResult,
+    SubagentTask, TerminateResult,
 };
 use agent_coordination_contracts::team::{
     AgentTeam, CreateMemberRequest, CreateTeamRequest, Identity, LivenessReport, MemberDetail,
@@ -54,6 +55,15 @@ impl Subagent for SlotStub {
         _agent_id: &'a AgentId,
         _message: &'a str,
     ) -> BoxFuture<'a, Result<ResumeResult, AgentCoordinationError>> {
+        Box::pin(async { Err(SlotStub::unimplemented()) })
+    }
+
+    fn send_message<'a>(
+        &'a self,
+        _parent_session: &'a SessionId,
+        _agent_id: &'a AgentId,
+        _message: &'a str,
+    ) -> BoxFuture<'a, Result<SubagentMessageResult, AgentCoordinationError>> {
         Box::pin(async { Err(SlotStub::unimplemented()) })
     }
 

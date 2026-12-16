@@ -1,7 +1,7 @@
 //! 周期采集 WAL，并在最终快照提交后归档剩余帧。
 
 use super::{
-    BackupScheduler, CHECK_INTERVAL, SNAPSHOT_SCHEMA_VERSION, backup_io_error, busy_error, stopped,
+    BackupScheduler, SNAPSHOT_SCHEMA_VERSION, backup_io_error, busy_error, stopped,
     verify_backup_bundle,
 };
 use crate::service::backup_catalog::continuous;
@@ -17,6 +17,7 @@ use tempfile::TempDir;
 use tokio::sync::watch;
 
 const CAPTURE_BUDGET: Duration = Duration::from_secs(15);
+const HISTORY_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const HISTORY_CHECK_INTERVAL: Duration = Duration::from_secs(86_400);
 
 type Extension = (Option<(WalGeneration, TempDir)>, Option<WalCaptureRecord>);
@@ -133,7 +134,7 @@ impl BackupScheduler {
         let delay = if result.is_ok() {
             HISTORY_CHECK_INTERVAL
         } else {
-            CHECK_INTERVAL
+            HISTORY_RETRY_INTERVAL
         };
         wal.next_history_check = Some(Instant::now() + delay);
         result
@@ -177,14 +178,16 @@ impl BackupScheduler {
         if !has_expired {
             return first_failure.map_or(Ok(()), Err);
         }
-        let retained = self.retain_verified_history(
-            active,
-            candidates
-                .iter()
-                .filter(|candidate| candidate.path != active_path)
-                .map(|candidate| (candidate.path.as_path(), &candidate.base)),
-            cancelled.clone(),
-        )?;
+        let retained =
+            codeagent_plugin_updates_and_operations::backup::retention::select_verified_history(
+                self,
+                active,
+                candidates
+                    .iter()
+                    .filter(|candidate| candidate.path != active_path)
+                    .map(|candidate| (candidate.path.as_path(), &candidate.base)),
+                cancelled.clone(),
+            )?;
         for candidate in candidates.iter().filter(|candidate| expired(candidate)) {
             if cancelled() {
                 return Err(backup_io_error(BackupError::Cancelled));

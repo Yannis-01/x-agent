@@ -6,8 +6,9 @@
 
 > **实现状态（2026-12-09）**：🟡 本节按合并设计 §2.9 口径定稿；兼容环境变量由宿主统一解析，团队不自行解析、不另设读取点。
 > 任务侧已接通：服务槽 `TaskJobsService`（`codeagent.execution.task-jobs`）在契约仓
-> `task-jobs-contracts::services`，协同插件内用 `ports/task_jobs.rs::TaskJobsRuntime` 适配；槽缺席时退回
-> `DisabledTaskRuntime`。团队的 REST 与事件（见 [接口](12-interfaces.md) / [SSE](13-events-and-sse.md)）均已落地。
+> `task-jobs-contracts::services`，协同插件内用 `ports/task_jobs.rs::TaskJobsRuntime` 适配；它是**必需依赖**
+> （`.require`），槽缺席时代次停在 `Pending`、不进入装配（`DisabledTaskRuntime` 桩已删除）。
+> 团队的 REST 与事件（见 [接口](12-interfaces.md) / [SSE](13-events-and-sse.md)）均已落地。
 
 配置分三类，**不混用**：能力开关（兼容启动参数/环境变量，任一开启即启用）、团队侧 settings 强类型字段（行为参数）、任务侧配额（**通知预算未落地**，归属附件注入路径按轮计数，团队只消费结果、不读取）。
 
@@ -61,8 +62,8 @@
 （`TaskJobsRegistry::live_count` 只看 job 是否终态），而成员轮次的 `owner` 是 leader 会话。因此
 成员轮次**会占用 leader 会话的 `max_running_per_session` 配额**，与子代理共享同一条额度；这是与
 "不占子代理并发槽位"不同的第二重口径，不要混读。
-`TaskJobsService` 缺席时成员轮次不登记任务（`MemberInfo::task_id` 为 `None`，见 team/18 §2.1 降级
-第 1 条），并发口径不变。成员轮次**登记被拒只记一条 WARN**（`task_id` 按 `None` 处理、本轮继续，
+`TaskJobsService` 是必需依赖，缺席时代次停在 `Pending`、不进入装配（见 team/18 §2.1 第 1 条），
+并发口径不变。成员轮次**登记被拒只记一条 WARN**（`task_id` 按 `None` 处理、本轮继续，
 见 team/18 §2.1 降级第 0 条），不把任务侧错误上抛给成员派发的调用方；只有子代理派发侧的
 `QuotaExhausted` 才映射为"并发超限"。也就是说配额耗尽时两种形态的处理不对称：子代理派发失败，
 成员轮次则降级为 `task_id = None` 继续跑。`TaskRuntimePort` 的实现在插件内（`TaskJobsRuntime`），
@@ -76,7 +77,13 @@
 | `CODEAGENT_CLEANUP_ORPHANED_TEAMS_DISABLED` | 默认**未禁用**；禁用值为 `1`。置位后整体关闭孤儿团队清理，不做保留期判定 |
 | 优先级口径 | 两者与 `team.orphanRetentionDays` 指向同一语义，以宿主解析后的有效值为准；团队侧只读一处有效值，避免两个默认值打架（**待落地**：最终由谁持有权威值需与 Task/配置负责人确认） |
 
-回收动作：只清理"能解析 + 非当前会话 + 无活跃分屏成员 + 超保留期"的档案；先处理已登记工作树，再清团队目录；任务记录按 `cleanupPeriodDays`（默认 30 天）归档或删除；无法确认时记待处理，其它团队继续。
+回收动作：只清理"能解析 + 无活跃成员 + 超保留期"的档案；先处理已登记工作树，再清团队目录；任务记录按 `cleanupPeriodDays`（默认 30 天）归档或删除；无法确认时记待处理，其它团队继续。
+
+**落地口径（2026-12-15）**：触发点已接线——插件装配（`apply`）完成时用代次任务调用
+`sweep_orphans_as` → `sweep_all`（装配期没有会话，因此不排除任何会话）；`SessionClosedEvent` /
+`SessionDeletedEvent` 到达时调用 `reclaim_session_teams_as`，收尾事件会话登记的团队（先终止成员，
+再整目录删除）。上表两个环境变量**仍未读取**：保留期当前是装配常量 `ORPHAN_RETENTION_DAYS = 7`，
+禁用开关也没有实现；接入环境插件时再按"唯一权威值"口径补上。
 
 ### 6. 通知预算（**未落地**：归属附件注入路径按轮计数）
 
@@ -97,14 +104,14 @@
 2. 配额取有效正整数；非法值（负数、非数字、空串）**回退默认并对该配置项记录一次告警**——同一次进程生命周期内同一配置项只告警一次，不逐次刷屏。
 3. 硬上限是规格目标（如通知预算封顶 32,000 / 200 / 160,000）；**预算本身未落地**（见第 6 节），落地时配置试图超过上限按上限生效并告警一次。
 4. 团队总开关缺失或非法时按"关闭"处理，并记 `team switch unreadable`（WARN，与第 2 条第 2 点共用限频）。
-5. 后台总开关优先于自动切换（`CODEAGENT3_DISABLE_BACKGROUND_TASKS` / `CODEAGENT3_AUTO_BACKGROUND_TASKS` 等 Task 侧开关）：这些开关只影响任务注册表，团队不参与判定；`TaskJobsService` 缺席时成员轮次**仍按后台推进**（不登记任务、不发 `task.*`，只走成员台账与会话转录）。服务在位时成员每轮都登记任务并结算；注册表侧的后台开关不由团队判断——团队只探测 `TaskRuntimePort::is_available`。
+5. 后台总开关优先于自动切换（`CODEAGENT3_DISABLE_BACKGROUND_TASKS` / `CODEAGENT3_AUTO_BACKGROUND_TASKS` 等 Task 侧开关）：这些开关只影响任务注册表，团队不参与判定；`TaskJobsService` 是必需依赖，缺席时代次停在 `Pending`、不进入装配，因此**没有**“不登记任务、只走成员台账”的降级形态（`DisabledTaskRuntime` 桩已删除）。服务在位时成员每轮都登记任务并结算；注册表侧的后台开关不由团队判断——`TaskRuntimePort::is_available` 恒为 `true`，它只是端口自述能力，不是降级开关。
 
 ### 8. 待落地清单
 
 | 项 | 状态 | 说明 |
 |---|---|---|
 | 总开关是否迁到特性开关接口 | ⛔ 待落地 | 本期按 `--agent-teams` / `CODEAGENT3_EXPERIMENTAL_AGENT_TEAMS` 执行；`FeatureFlagSdk::is_on` 的键与注册时机需配置插件确认 |
-| `teammateMode` 的 `auto` / 分屏枚举值 | ⛔ 后置 | 依赖跨进程成员形态与分屏探测，本期只接受 `in-process` |
+| `teammateMode` 的 `auto` / 分屏枚举值 | 🟡 S1 基础层已落地 | 枚举解析、探测快照与 `auto` 决策、显式请求的可操作拒绝、启动器与租约判定见[分屏成员后端](20-split-pane-backend.md)；建队请求字段、团队级模式缓存、成员宿主与端到端执行 ⛔ 未落地（S2/S3） |
 | 保留期三处来源的权威值 | ⛔ 待落地 | `CODEAGENT_CLEANUP_ORPHANED_TEAMS_DAYS`、`..._DISABLED` 与 `team.orphanRetentionDays` 需与 Task/配置负责人定唯一权威 |
 | `TASK_NOTIFICATION_MAX_PER_TURN` 默认值冲突 | ⛔ 待落地 | 5 条与 10 条取一，需接口/客户端负责人确认 |
 | settings 字段注册的 schema 版本与迁移 | ⛔ 待落地 | 注册单元与命名空间需与配置插件确认后再定 |

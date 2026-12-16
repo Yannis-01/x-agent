@@ -161,7 +161,7 @@ impl SessionApi for RecordingSessions {
     }
 
     fn get_cwd(&self, _: &SessionId) -> Result<std::path::PathBuf, SessionError> {
-        unreachable!("the agent loop never reads the working directory")
+        Ok(std::env::temp_dir())
     }
 
     fn change_cwd(
@@ -175,6 +175,7 @@ impl SessionApi for RecordingSessions {
     fn close_session<'a>(
         &'a self,
         _: &'a SessionId,
+        _reason: Option<SessionCloseReason>,
     ) -> BoxFuture<'a, Result<CloseReport, SessionError>> {
         unreachable!("the agent loop never closes a session")
     }

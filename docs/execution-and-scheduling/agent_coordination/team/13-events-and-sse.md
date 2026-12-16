@@ -4,13 +4,17 @@
 
 ### 3. SSE 事件设计（13 类）
 
-**实现状态（2026-12-09，已回退）**：团队 SSE 事件本轮**不对外发布**。13 类 `team.*` 的声明 crate
-`crates/core/contracts/agent-coordination-events`、插件内的 `TeamEventSink` 发射出口，以及 bootstrap
-的公开投影与目录登记（`service/agent_coordination_events.rs`、`public_events.rs` 的登记循环、
-`startup.rs` 的接入行）都已随本轮回退移除，`NotificationScope::Process` 也回退成上游形状。协调能力
-（建队、派生、投递、关闭、终止、解散）不依赖事件，行为不变。下面的词汇与字段设计保留，作为后续
-迭代的输入：§3.1 的「发射点」是回退前的设计位置，**本轮没有任何一处仍在发射**，客户端不会收到
-任何 `team.*` 事件。
+**实现状态（2026-12-15）**：13 类 `team.*` 的**事件声明**在
+`crates/core/contracts/agent-coordination-contracts/src/team/events.rs`（载荷直接复用
+`core-wire::events::team` 的信封与 `properties`），其中 **5 类已真实发射并登记进公开事件目录**：
+成员状态变化、成员档位变化、成员终止、收件箱消息、团队删除。发射出口只有一个：插件内的
+`team::events::TeamEventSink`；公开投影是插件自己的 `src/plugin/public_events.rs`（激活时经
+`PublicEventMappingService::register` 登记，登记同时写入事件目录），bootstrap 不再持有任何团队映射。
+
+其余 **8 类只声明、未发射**（`team.permission_request` / `team.permission_response` /
+`team.permission_update` / `team.mode_set_request` / 计划审批 2 类 / 沙箱权限 2 类）：它们缺的是
+**事实来源**而不是接线，逐类原因见 §3.3。发射点落地之前它们不进公开事件目录——目录只列客户端真会
+收到的类型，登记一条永远不会到达的帧只会让订阅方白等。协调能力本身不依赖事件，行为不变。
 
 通用约定：
 
@@ -21,32 +25,36 @@
 
 #### 3.1 事件总览与发射点
 
-| 事件 | 发射点（回退前设计） | 公开投影（本轮不发布） | 目录可见性（回退前设计） |
+| 事件 | 状态 | 发射点（当前实现） | 目录可见性 |
 |---|---|:---:|---|
-| `team.member.status.changed` | 回退前：`LifecycleLayer::spawn_member`（`running`）、`LifecycleLayer::finish`（`idle`）、`ShutdownCoordinator::request_shutdown`（`shutdown_requested`） | — | Workspace |
-| `team.member.mode.changed` | 回退前：`TeamCoordinator::set_member_modes_as` 原子提交后逐项 | — | Workspace |
-| `team.member.terminated` | 回退前：`ShutdownCoordinator::terminate` 名册收敛后；`TeamCoordinator::disband_team_as` 每成员各一条 | — | Workspace |
-| `team.deleted` | 回退前：`TeamCoordinator::disband_team_as` 整目录与会话指针删除之后 | — | Process |
-| `team.inbox.message` | 回退前：`TeamCoordinator::send_message_as` 邮箱写入确认后 | — | Process |
-| `team.sandbox.permission.request` | 待上游能力（沙箱拦截） | — | Workspace |
-| `team.sandbox.permission.response` | 待上游能力 | — | Workspace |
-| `team.permission_request` | 待上游能力（审批链） | — | Process |
-| `team.permission_response` | 待上游能力 | — | Process |
-| `team.plan_approval_request` | 待上游能力（计划审批） | — | Process |
-| `team.plan_approval_response` | 待上游能力 | — | Process |
-| `team.permission_update` | 待上游能力（"始终允许"规则） | — | Process |
-| `team.mode_set_request` | 待上游能力 | — | Process |
+| `team.member.status.changed` | ✅ | `LifecycleLayer::spawn_member`（`running`）、`LifecycleLayer::finish`（`idle`）、`ShutdownCoordinator::request_shutdown`（`shutdown_requested`） | Workspace |
+| `team.member.mode.changed` | ✅ | `TeamCoordinator::set_member_modes_as` 名册写成功之后逐项 | Workspace |
+| `team.member.terminated` | ✅ | `ShutdownCoordinator::terminate_with_reason` 名册收敛之后（解散走同一路径，`reason` 取 `disbanded`） | Workspace |
+| `team.deleted` | ✅ | `TeamCoordinator::disband_team_as` 整目录与会话指针删除之后 | Process |
+| `team.inbox.message` | ✅ | `TeamCoordinator::send_message_as` 邮箱写入确认之后 | Process |
+| `team.permission_request` | TODO | 事实源在 `permission-approval` 的 `permission.asked`；团队视角需旁听上游事件，本轮不做 | — |
+| `team.permission_response` | TODO | 同上，事实源是 `permission.replied`；到期/取消没有 `reply`，无可派发取值 | — |
+| `team.permission_update` | TODO | 上游 `permission.rules_updated` 是 `allow/deny/ask` 三张表，与契约的 `tool_name + rules + behavior` 不是一一对应，拆分语义待定 | — |
+| `team.mode_set_request` | TODO | 契约里有 `StructuredMessage::ModeSetRequest`，但全仓没有生产者 | — |
+| `team.plan_approval_request` | TODO | 计划审批能力尚不存在 | — |
+| `team.plan_approval_response` | TODO | 同上 | — |
+| `team.sandbox.permission.request` | TODO | 沙箱权限拦截能力尚不存在 | — |
+| `team.sandbox.permission.response` | TODO | 同上 | — |
 
-**唯一发射出口（已回退）**：回退前插件内只有 `src/events.rs::TeamEventSink` 调 `ctx.emit`，各层
-只持有它的克隆；该模块本轮已删除，插件内没有任何 `team.*` 的 `ctx.emit`。发射失败只记 WARN、不回滚
-业务（先落事实、再发事件）的口径保留在未来的迭代约定里。
+**唯一发射出口**：5 类事件都只经插件内的 `team::events::TeamEventSink` 调 `ctx.emit`，协调器各层
+（生命周期层、关闭协调器、团队协调器）只持有它的克隆——"插件内只有一个发射模块"是结构性的，而不是
+约定。发射失败只记一条固定 WARN、不回滚业务（先落事实、再发事件）；没有 Cordis 上下文的单元测试
+装配用 `TeamEventSink::disabled()`，不需要为"测试里没有 `ctx`"写第二条代码路径。
 
-**作用域（回退前的目录设计，本轮不生效）**：公开事件目录按事件类型固定可见性。带 `sessionID` 的
-状态/模式/终止（以及沙箱权限请求/响应）登记为 `Workspace`，只按会话已有的 Scope 绑定发布；缺少会话
-标识时**丢弃**，不降级成进程事件（同一类型不能有两种可见性）。`team.inbox.message` 与
-`team.deleted` 登记为 `Process`，进入全局流。`team.deleted` 的载荷**确实**带可选的 `sessionID`
-（契约类型如此），只是回退前的发射点填的是缺省值。本轮这些登记已从公开事件目录移除，因此不存在
-任何 `team.*` 的可见性条目。
+**作用域**：可见性按事件类型固定，一次登记只用一个取值；传输适配器发布时还要求 scope 与可见性自洽，
+所以"按载荷决定发哪条流"做不到、也不该做。带会话作用的 3 类（状态、档位、终止）登记为 `Workspace`
+并把 `sessionID` 填成 **leader 会话**；缺少会话标识时**丢弃**，不降级成进程事件（同一类型不能有两种
+可见性）。`team.inbox.message` 与 `team.deleted` 登记为 `Process`，进入全局流：前者的载荷本来没有
+会话标识，后者的 `sessionID` 是可选字段，但删除之后不再依赖 leader 会话，因此保持缺省。
+
+**与"团队自己发事件、自己订阅"的边界**：本插件**不订阅**自己发的事件。事件唯一的消费者是公开投影
+（`src/plugin/public_events.rs`），它把事件摊平成 SSE 通知；唤醒 leader、推进轮次这类编排仍走端口
+调用，不经事件回流。
 
 #### 3.2 事件 properties 字段定义
 
@@ -183,33 +191,46 @@
 | `sessionID` | `String` | 是 | 会话 ID（必填） |
 | `timestamp` | `String` | 是 | 时间戳（字符串） |
 
-#### 3.3 落地清单（本轮回退）
+#### 3.3 落地清单（当前实现）
 
-**① 公开投影已移除**：`bootstrap/src/service/agent_coordination_events.rs`、
-`agent_coordination_event_mappings()` 与 `service/startup.rs::mount_sse_event_bus` 的
-`mappings.extend(...)` 接入行都已删除，公开事件目录不再登记任何 `team.*`。因此团队事件不进入
-SSE，也不进入持久事件流。
+**① 事件声明**：`crates/core/contracts/agent-coordination-contracts/src/team/events.rs` 声明 13 个
+`Event` 类型，载荷统一是**领域信封 + wire 属性**：`Args = core_domain_events::EventEnvelope<EventTeamXxxProperties>`
+（外层 `uuid`/`type`/`timestamp`/`source`/`session_id` 与业务数据分开，与 agent-runtime、permission-approval、
+mcp 的口径一致），属性体直接复用 `core-wire::events::team` 的 `Properties`。`TEAM_EVENT_NAMES` 是 13 类的
+镜像表，`LIVE_TEAM_EVENT_NAMES` 是其中已发射的 5 类。事件名、wire 枚举取值与镜像表三处的对齐由该 crate 的
+`tests/team_events.rs` 兜底（漂移即失败）。
 
-**② 事件目录登记已移除**：`bootstrap/src/service/public_events.rs::catalog` 不再遍历团队可见性表，
-下面这张表是回退前的设计口径，保留作为后续迭代的输入：
+**② 发射出口**：`agent-coordination` 插件的 `src/team/events.rs::TeamEventSink` 是唯一出口；属性装配
+（`*_properties`）与信封构造（`envelope()`）分开，前者可以在不启动 Cordis 的用例里逐字段校验，后者负责
+UUIDv7 布局的标识、RFC 3339 毫秒时间与固定来源 `agent-coordination`。带会话的 3 类把 leader 会话写进
+**信封锁的 `session_id`**（路由事实）并同步填 `properties.sessionID`（契约字段）；`inbox.message` 与
+`deleted` 两者都缺省，因此走进程级全局流。发射点全部排在"事实已落盘"之后：名册写后重读确认、邮箱写入
+确认、目录删除完成。退出原因取两个常量：`terminated`（显式强制终止）与 `disbanded`（团队解散级联终止）。
 
-| 可见性 | 事件 | 回退前的投递路径 |
+**③ 公开投影**：插件自己的 `src/plugin/public_events.rs` 登记 5 条映射（可见性见 §3.1）。载荷取信封里的
+`properties` 体——传输适配器把载荷展开成帧里的 `properties`，客户端按 `core-wire` 的结构严格解码，把
+领域信封整只塞进载荷会让客户端多出未知字段。会话路由优先取信封的 `session_id`，缺失时回退到
+`properties.sessionID`，两者都没有则丢弃。
+
+**④ 目录登记**：没有独立的目录表。映射登记时 `MappingRegistrar` 对每条映射的 `outputs()` 调
+`register_catalog(event_type, visibility)`，目录因此自动等于"已登记映射的输出类型集合"。bootstrap 的
+`public_events.rs::catalog_for` 只登记模型分片、工具进度与少数进程级类型，与团队事件无关。
+
+**⑤ 尚未接入的 8 类**：缺口都在事实来源，不在接线。补齐时的顺序是"先有事实、再发事件、最后登记
+映射"，并且仍然只经 `TeamEventSink` 一个出口（不要为某类事件新开 `ctx.emit` 调用点）：
+
+| 事件 | 缺什么 | 补齐条件 |
 |---|---|---|
-| `Workspace` | `team.member.status.changed`、`team.member.mode.changed`、`team.member.terminated`、`team.sandbox.permission.request`、`team.sandbox.permission.response` | 会话 Scope 绑定 → `accept_sync(Some(workspace), …)` |
-| `Process` | `team.inbox.message`、`team.deleted`、`team.permission_request`、`team.permission_response`、`team.plan_approval_request`、`team.plan_approval_response`、`team.permission_update`、`team.mode_set_request` | 进程 Scope 绑定 → `accept_sync(None, …)`，进入全局流 |
+| `team.permission_request` | 团队成员会话上的审批询问与团队身份的关联 | 订阅 `permission-approval` 的 `permission.asked`，用身份层反查该会话的成员身份；上游载荷没有 `description`，只能缺省 |
+| `team.permission_response` | 同上，答复侧 | 订阅 `permission.replied`；到期/取消没有 `reply`，不发 |
+| `team.permission_update` | 规则事件的形状与契约不对应 | 上游是 `allow/deny/ask_rules` 三张表，契约要 `tool_name + rules + behavior`；先定拆分语义 |
+| `team.mode_set_request` | "成员请求切换档位"的生产者 | `StructuredMessage::ModeSetRequest` 已在契约里，但没有写入方 |
+| `team.plan_approval_request` / `response` | 计划审批能力 | 上游能力落地后按同样两层接入 |
+| `team.sandbox.permission.request` / `response` | 沙箱权限拦截能力 | 同上 |
 
-**③ 发射路径已随 sink 一起删除**：插件不再有 `TeamEventSink`（`src/events.rs` 已删除），也没有
-任何 `ctx.emit::<TeamEventXxx>()`。回退后不存在新事件总线 trait 的接入，也不由业务插件直接拼接
-`EventAppendInput`——`SseEventBusService` 仍归接口层，业务插件不发团队事件。
-
-**④ 旧机制的历史说明**：上游重写总线时删除了 `sse_event_bus/mapping.rs` 与
-`GLOBAL_EVENT_TYPES: [&str; 38]` 白名单；本分支此前同步删除
-`bootstrap/src/events/agent_coordination.rs`、其单元测试与路由测试里的 38 项镜像断言。本轮把团队
-事件整体回退后，会话级团队事件不再出现在 workspace 流中，也不会进入全局流。
-
-回退后不再有可见性表，也没有 `TEAM_EVENT_NAMES` 对齐断言（`tests/unit/service/agent_coordination_events.rs`
-已删除）。将来重新接入时，需要同时恢复声明 crate、发射出口、公开投影与目录登记，并让这四处的
-事件集合互相对齐。
+**⑥ 历史说明**：上游重写总线时删除了 `sse_event_bus/mapping.rs` 与 `GLOBAL_EVENT_TYPES` 白名单，
+团队事件的公开投影因此从组合根迁到插件自身；`bootstrap` 不再持有任何团队映射，也不存在"团队可见性
+表"这种东西。
 
 #### 3.4 事件通用约束
 
@@ -234,8 +255,9 @@ SSE，也不进入持久事件流。
 结论：
 
 - **没有独立控制通道**：任何控制都必须落在 HTTP 路由（插件用 `HttpRegistrar::register` 注册）或模型面工具上，否则第三方（SDK/TUI/其他宿主）无法调用。
-- 团队自身的状态变化仍以 Cordis 事件为设计出口，但**本轮团队 SSE 事件已回退**：公开事件目录登记与
-  公开投影都不在代码里（见 §3.3），客户端只能通过 §2 的 REST 查询当前状态。
+- 团队自身的状态变化仍以 Cordis 事件为出口：5 类已发射的 `team.*` 经插件内唯一出口
+  `TeamEventSink` 发出、由插件自己的公开投影登记进 SSE（见 §3.1 与 §3.3）；另外 8 类在事实来源落地
+  之前不发射、也不进目录，客户端对这部分状态仍只能通过 §2 的 REST 查询。
 
 ---
 

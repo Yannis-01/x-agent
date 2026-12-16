@@ -37,8 +37,16 @@ pub(super) struct Grant {
 }
 #[derive(Serialize, Deserialize)]
 pub(super) struct Record {
-    pub grant: Grant,
+    #[serde(default)]
+    pub boot_id: Option<String>,
+    /// Native launcher only. Never include in SDK discovery replies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_issuer: Option<String>,
+    /// A maintenance owner publishes only its stop capability, never a session grant.
+    pub grant: Option<Grant>,
     pub stop: String,
+    #[serde(default)]
+    pub release: Option<super::Release>,
 }
 pub(super) struct Cipher {
     key: aead::LessSafeKey,
@@ -72,6 +80,17 @@ impl Cipher {
         tmp.write_all(&data)?;
         tmp.flush()?;
         tmp.as_file().lock_shared()?;
+        #[cfg(windows)]
+        {
+            // tempfile's MoveFileExW cannot replace a live discovery lease.
+            // std retries the rename with POSIX semantics while both files
+            // remain locked. Keep cleanup armed on failure.
+            let (file, path) = tmp.keep()?;
+            let path = tempfile::TempPath::try_from_path(path)?;
+            fs::rename(&path, dir.join(RECORD))?;
+            Ok(file)
+        }
+        #[cfg(not(windows))]
         Ok(tmp.persist(dir.join(RECORD))?)
     }
     pub fn read(&self, dir: &Path) -> io::Result<Option<Record>> {
@@ -98,7 +117,11 @@ impl Cipher {
             .open_in_place(nonce, self.aad(), data)
             .map_err(|_| invalid())?;
         let record: Record = serde_json::from_slice(plain)?;
-        if !record.grant.address.ip().is_loopback()
+        if record
+            .grant
+            .as_ref()
+            .is_some_and(|grant| !grant.address.ip().is_loopback())
+            || (record.grant.is_none() && record.browser_issuer.is_some())
             || record.stop.len() != 64
             || !record.stop.bytes().all(|b| b.is_ascii_hexdigit())
         {

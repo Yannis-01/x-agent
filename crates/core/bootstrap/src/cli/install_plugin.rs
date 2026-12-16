@@ -2,7 +2,7 @@
 
 use super::plugin_trust;
 use codeagent_plugin_extension_management::InstallDisposition;
-use core_bootstrap::install_local_plugin;
+use codeagent_plugin_extension_management::install_local_plugin;
 use std::{
     ffi::OsString,
     io::{self, Write},

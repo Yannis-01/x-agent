@@ -17,7 +17,9 @@ use tool_execution_contracts::*;
 pub(crate) struct SearchProcess<'a> {
     pub subprocess: &'a SubprocessExecutorService,
     pub program: &'a std::ffi::OsStr,
-    pub env: &'a SubprocessEnvironment,
+    /// The environment the host gave the search engine. The environment
+    /// contributors of the call are applied over it before any spawn.
+    pub env: SubprocessEnvironment,
     pub cwd: PathBuf,
     pub args: Vec<OsString>,
     pub context: &'a ToolCallContext,
@@ -73,17 +75,20 @@ impl Drop for StopOnDrop {
 pub(crate) async fn run(request: SearchProcess<'_>) -> Result<SubprocessOutcome, ToolRuntimeError> {
     let deadline = request.deadline.min(request.context.request().deadline);
     active(request.context, request.generation, deadline)?;
-    let resolving = request
-        .subprocess
-        .resolve_executable(request.program, request.env);
-    tokio::pin!(resolving);
-    let program = tokio::select! {
-        biased;
-        error = stopped(request.context, request.generation, deadline) => return Err(error),
-        result = &mut resolving => result.map_err(|error| match error {
-            SubprocessError::Unavailable | SubprocessError::ExecutableNotFound { .. } => ToolRuntimeError::Unavailable,
-            error => failure(error),
-        })?,
+    let env =
+        tool_execution_contracts::apply_environment(request.context.environment(), &request.env);
+    let resolving = request.subprocess.resolve_executable(request.program, &env);
+    let program = {
+        let resolving = resolving;
+        tokio::pin!(resolving);
+        tokio::select! {
+            biased;
+            error = stopped(request.context, request.generation, deadline) => return Err(error),
+            result = &mut resolving => result.map_err(|error| match error {
+                SubprocessError::Unavailable | SubprocessError::ExecutableNotFound { .. } => ToolRuntimeError::Unavailable,
+                error => failure(error),
+            })?,
+        }
     };
     active(request.context, request.generation, deadline)?;
     let stop = CancellationToken::new();
@@ -94,7 +99,7 @@ pub(crate) async fn run(request: SearchProcess<'_>) -> Result<SubprocessOutcome,
             program,
             args: request.args,
             cwd: request.cwd,
-            env: request.env.clone(),
+            env,
             stdin: SubprocessStdin::Ignore,
             stdout: SubprocessOutputMode::Capture {
                 max_bytes: request.output_limit,

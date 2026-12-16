@@ -6,8 +6,21 @@ license = "MIT"
 description = "Ports, Service slots and transport DTOs of the skill, command and slash-command plugins"
 
 [dependencies]
+agent-coordination-contracts = { workspace = true }
+agent-runtime-contracts = { workspace = true }
 cordis-rs = { workspace = true }
 codeagent-extension-assets = { path = "../../../common/extension-assets" }
+cordis-plugin-sdk = { workspace = true }
 core-contracts = { workspace = true }
+hook-management-contracts = { workspace = true }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+shell-contracts = { workspace = true }
 thiserror = "2"
+# Waiting for a subagent runs in the background; `rt` provides `tokio::spawn`.
+tokio = { version = "1", features = ["rt"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }

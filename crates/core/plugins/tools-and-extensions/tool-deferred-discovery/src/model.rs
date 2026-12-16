@@ -6,8 +6,24 @@ use std::collections::BTreeMap;
 pub const TOOL_SEARCH_NAME: &str = "ToolSearch";
 pub const EXECUTE_TOOL_NAME: &str = "ExecuteTool";
 
-pub const TOOL_SEARCH_DESCRIPTION: &str = "Search the deferred tool catalog. Use this when the available tools do not cover the task; it returns the matched tool names together with their full input schemas so they can be called next through ExecuteTool. Accepts 'select:<exact-name>' to pick one tool directly, 'discover:<exact-name>' for an explicit discovery, '+word' to require a term, or plain keywords.";
-pub const EXECUTE_TOOL_DESCRIPTION: &str = "Execute a tool that ToolSearch returned, by its exact name, with the given parameters. The target tool runs through the same guard chain as a direct call.";
+pub const TOOL_SEARCH_DESCRIPTION: &str = "Fetch the full schema definitions of deferred tools so they can be called.\n\
+    Deferred tools appear by name only. Until they are loaded, a tool cannot be invoked because its parameter schema is unknown. \
+    This tool matches a query against the deferred tool list and returns the matched tools' full input schemas; \
+    once a tool's schema appears in that result, it can be called through ExecuteTool like any other tool.\n\n\
+    Query forms:\n\
+    - \"select:Read,Edit,Grep\": fetch these exact tools by name\n\
+    - \"discover:github issue\": list relevant tools without loading their schemas\n\
+    - \"notebook jupyter\": keyword search, up to max_results best matches\n\
+    - \"+slack send\": \"slack\" is required in the name, ranked by the remaining terms\n\n\
+    Use this tool when the available tools do not cover the task.";
+pub const EXECUTE_TOOL_DESCRIPTION: &str = "Execute a deferred tool by name. This tool accepts a tool_name and a params object, \
+    looks the target tool up in the tool registry, and delegates execution to it through the same guard chain as a direct call.\n\n\
+    Use this tool after discovering a deferred tool via ToolSearch. The tool_name must match the exact name ToolSearch returned.\n\n\
+    Inputs:\n\
+    - tool_name: the exact name of the target tool (string)\n\
+    - params: the parameters to pass to the target tool (object)\n\n\
+    When the tool is not found, an error is returned suggesting ToolSearch. \
+    Do not use ExecuteTool to invoke ToolSearch or ExecuteTool itself; call ToolSearch directly so its discovery results take effect.";
 pub const EXECUTE_TOOL_SEARCH_HINT: &str =
     "execute run invoke call a deferred tool by name with parameters";
 

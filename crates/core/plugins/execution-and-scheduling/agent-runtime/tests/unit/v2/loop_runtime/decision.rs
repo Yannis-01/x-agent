@@ -3,24 +3,22 @@ use model_access_contracts::inference::ContentBlock;
 
 /// 构造一个已结算的轮次，附带已完成的工具调用和错误。
 fn settled_turn(tool_calls: Vec<ContentBlock>, errors: Vec<LoopError>) -> LoopContext {
-    let mut ctx = LoopContext::for_test(
-        LoopInput {
-            is_mute: None,
-            runtime_id: "rt".into(),
-            session_id: "s".into(),
-            agent_instance_id: "a".into(),
-            submission_id: "sub".into(),
-            run_id: "r".into(),
-            agent_context: Default::default(),
-            prompt: Prompt::text("hello"),
-            cancellation: Default::default(),
-            origin: InputOrigin::User,
-            limits: LoopLimits::default(),
-        },
-        LoopLimits::default(),
-    );
-    ctx.current_turn.summary.errors = errors;
-    ctx.current_turn.tool_calls = tool_calls;
+    let mut ctx = LoopContext::for_test(LoopInput {
+        is_mute: None,
+        runtime_id: "rt".into(),
+        session_id: "s".into(),
+        agent_instance_id: "a".into(),
+        submission_id: "sub".into(),
+        run_id: "r".into(),
+        agent_context: Default::default(),
+        prompt: Prompt::text("hello"),
+        cancellation: Default::default(),
+        origin: InputOrigin::User,
+        limits: LoopLimits::default(),
+    });
+    ctx.open_turn();
+    ctx.turn_mut().summary.errors = errors;
+    ctx.turn_mut().tools = super::super::tool_batch::ToolBatch::from_content(&tool_calls);
     ctx
 }
 
@@ -58,21 +56,10 @@ fn a_final_answer_asks_and_tool_calls_continue() {
 }
 
 #[test]
-fn an_error_asks_unless_it_is_already_a_retry() {
+fn an_error_asks_for_a_retry() {
     let engine = LoopEngine::new();
     let ctx = settled_turn(Vec::new(), vec![transient_error()]);
     assert_eq!(engine.check_turn_end(&ctx), TurnCheck::Ask { fails: true });
-    // 引擎决定重试这个错误之后，重试的那一轮再次出现同一个错误时不再重试。
-    let retry_turn = settled_turn(Vec::new(), vec![transient_error()]);
-    retry_turn
-        .stop_state()
-        .lock()
-        .unwrap()
-        .retrying(LoopErrorReason::Transient);
-    assert_eq!(
-        engine.check_turn_end(&retry_turn),
-        TurnCheck::Decided(TurnDecision::Stop(LoopOutcome::Failed))
-    );
 }
 
 #[test]

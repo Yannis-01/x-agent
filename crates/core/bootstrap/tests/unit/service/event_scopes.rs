@@ -2,7 +2,7 @@ use super::*;
 use agent_event_journal::EventView;
 use codeagent_plugin_plugin_framework::EventScopeDirectory as Registry;
 use codeagent_plugin_sdk_integration::sse_event_bus::{
-    EventBusOptions, SseEventBusConfig, SseEventBusPlugin, SseEventBusService,
+    EventBusOptions, EventVisibility, SseEventBusConfig, SseEventBusPlugin, SseEventBusService,
 };
 use cordis_rs::{Event, InjectSpec, Listener, ListenerOptions, Runtime};
 use core_contracts::sse_event::EventAppendError;
@@ -29,6 +29,7 @@ async fn native_loader_is_attached_before_event_scopes_are_mounted() {
         &mut runtime,
         directory.path(),
         core_runtime_services::LaunchMode::Interactive,
+        None,
     )
     .await
     .unwrap();
@@ -117,15 +118,22 @@ async fn first_scoped_event_is_confirmed_without_any_sqlite_session() {
         .call(|service, _| service.clone())
         .unwrap();
     let journal = Arc::new(agent_event_journal::EventJournal::temporary().unwrap());
+    // 生产装配由会话控制插件登记 `session.status`；本用例不挂载插件，显式补上
+    // 同一条登记，其余事件类型仍来自宿主的准入目录。
+    let catalog = crate::service::public_events::catalog().unwrap();
+    catalog
+        .register("session.status", EventVisibility::Workspace)
+        .unwrap();
     let bridge = context
         .plugin(
             SseEventBusPlugin,
             SseEventBusConfig {
-                catalog: crate::service::public_events::catalog().unwrap(),
+                catalog,
                 output: None,
                 scopes: Some(Arc::new(scopes.clone())),
                 options: EventBusOptions {
                     journal: Some(journal.clone()),
+                    ..Default::default()
                 },
             },
         )
@@ -358,77 +366,14 @@ async fn previous_generation_cannot_release_or_publish_into_a_reopened_session()
 
 #[tokio::test]
 async fn real_session_creation_binds_the_workspace_before_its_public_event() {
-    use crate::service::builtin_runtime::BuiltinRuntime;
-    use codeagent_plugin_session_management::{
-        codeagent::{
-            session::config::SessionConfig, session_meta::SessionMetaConfig,
-            transcript::Transcript, transcript_jsonl::JsonlStoreConfig,
-        },
-        plugin::codeagent::{
-            session::SessionPlugin, session_meta::SessionMetaPlugin,
-            transcript_jsonl::TranscriptJsonl,
-        },
-    };
-    use context_management_contracts::{
-        session::{
-            CreateSessionParams,
-            service::{SessionMetaService, SessionService},
-        },
-        transcript::service::TranscriptService,
-    };
-    let directory = tempfile::tempdir().unwrap();
-    let workspace = directory.path().join("workspace");
-    std::fs::create_dir(&workspace).unwrap();
-    let config_home = directory.path().join("config");
-    let mut runtime = BuiltinRuntime::new();
-    let scopes = runtime
-        .mount_service::<_, EventScopesService>(EventScopesPlugin, ())
-        .await
-        .unwrap();
-    let bus = crate::mount_sse_event_bus(&mut runtime).await.unwrap();
-    runtime
-        .mount_service::<_, TranscriptService>(Transcript::new(), ())
-        .await
-        .unwrap();
-    let backend = runtime
-        .context()
-        .plugin(TranscriptJsonl, JsonlStoreConfig::new(config_home.clone()))
-        .await
-        .unwrap();
-    backend.ready().await.unwrap();
-    runtime
-        .mount_service::<_, SessionMetaService>(
-            SessionMetaPlugin,
-            SessionMetaConfig {
-                config_home: Some(config_home.clone()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let session_service = runtime
-        .mount_service::<_, SessionService>(
-            SessionPlugin,
-            SessionConfig {
-                config_home,
-                brand: "fixture".into(),
-            },
-        )
-        .await
-        .unwrap();
-    let params = CreateSessionParams {
-        cwd: Some(workspace.clone()),
-        ..Default::default()
-    };
-    let handle = runtime
-        .context()
-        .get::<SessionService>()
-        .unwrap()
-        .call_async(move |service, _| async move { service.api.create_session(params).await })
-        .await
-        .unwrap()
-        .unwrap();
-    let session = handle.context.session_id.as_str().to_owned();
+    let crate::service::session_fixture::LiveSession {
+        mut runtime,
+        directory,
+        workspace,
+        session,
+        scopes,
+        bus,
+    } = crate::service::session_fixture::create().await;
     let key = normalize_workspace(&workspace.to_string_lossy()).unwrap();
     assert_eq!(
         scopes
@@ -481,8 +426,7 @@ async fn real_session_creation_binds_the_workspace_before_its_public_event() {
             .is_empty()
     );
     let mut state = crate::ServerState::default();
-    state.bind_session_service(session_service);
-    state.bind_sse_event_bus(bus);
+    state.bind_lifecycle_context(runtime.context());
     let (_host, app) = crate::tests::sse_bus_support::router(state).await;
     let query = form_urlencoded::Serializer::new(String::new())
         .append_pair("workspace", &workspace.to_string_lossy())

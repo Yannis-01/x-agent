@@ -14,6 +14,12 @@
 
 [ "dependencies" ]
 
+[ "dependencies"."axum" ]
+"version" = "0.8"
+
+[ "dependencies"."core-wire" ]
+"workspace" = true
+
 [ "dependencies"."cmdline-contracts" ]
 "path" = "../../../contracts/cmdline-contracts"
 
@@ -61,6 +67,9 @@
 "version" = "1"
 "features" = ["macros", "rt", "sync", "time"]
 
+[ "dependencies"."tracing" ]
+"version" = "0.1"
+
 [ "dependencies"."zeroize" ]
 "version" = "1"
 
@@ -85,3 +94,6 @@
 
 [ "dependencies"."identity-and-credentials-contracts" ]
 "workspace" = true
+
+[dependencies.agent-plugin-http]
+path = "../../../../common/plugin-http"

@@ -10,7 +10,10 @@ use std::sync::{
 /// 非 root 判断依赖宿主提供的运行环境信息；配置项依赖配置插件的读取方法。这两处接通前按“未禁用”处理。
 fn bypass_not_disabled(disabled: &AtomicBool) -> bool {
     // 环境变量开关之外，配置里的 permissions.disableBypassPermissionsMode 由插件启动时读入。
-    std::env::var_os("CODEAGENT_DISABLE_BYPASS_PERMISSIONS_MODE").is_none()
+    const DISABLE: &str = "CODEAGENT_DISABLE_BYPASS_PERMISSIONS_MODE";
+    let environment = &crate::env_access::ENVIRONMENT;
+    environment.declared(DISABLE)
+        && matches!(environment.read(DISABLE), Ok(None))
         && !disabled.load(Ordering::SeqCst)
 }
 

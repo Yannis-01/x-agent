@@ -1,5 +1,5 @@
 //! `session-meta-title` 的 Cordis 适配入口：把 `SessionMetaTitle` 绑定进
-//! `SessionMetaTitleService`，接入选模服务与模型目录，订阅 `session-meta/create` 按创建请求里的 `title`
+//! `SessionMetaTitleService`，接入选模服务与模型目录，订阅 `session-management/session-meta/create` 按创建请求里的 `title`
 //! 设置标题，订阅 `agent-runtime/loop.stage` 的 `TurnStart` 触发标题生成，并把 AI 标题门控挂到
 //! `pre/session-meta-change` waterfall 上。
 //!
@@ -52,6 +52,7 @@ use core_contracts::CancellationToken;
 use model_access_contracts::services::LlmRuntime;
 use model_selection_contracts::services::ModelSelector;
 
+use crate::codeagent::event_envelope::unpack;
 use crate::codeagent::session_meta_title::SessionMetaTitle;
 
 const LOG_TARGET: &str = "codeagent_session_meta_title";
@@ -131,34 +132,32 @@ fn selector_snapshot(context: &Context) -> Option<Arc<ModelSelector>> {
     Some(Arc::clone(selector.trace(context.clone()).original()))
 }
 
-/// 订阅 `session-meta/create`：创建请求里带有 `title` 时把它写成会话的自定义标题。
+/// 订阅 `session-management/session-meta/create`：创建请求里带有 `title` 时把它写成会话的自定义标题。
 ///
-/// 写入在监听器里完成，发布 `session/created` 的一方不等它。
+/// 写入在监听器里完成，发布 `session-management/session/created` 的一方不等它。
 fn mount_create_title(
     ctx: &PluginRunContext,
     title: &SessionMetaTitle,
 ) -> Result<(), ResourceError> {
     let title = title.clone();
-    ctx.on(
-        Listener::<SessionMetaCreateEvent>::new(move |_, payload: MetaCreatePayload| {
+    ctx.on(Listener::<SessionMetaCreateEvent>::new(
+        move |_, envelope: EventEnvelope<MetaCreatePayload>| {
+            let (session_id, payload) = unpack(envelope);
             let title = title.clone();
             async move {
-                if let Err(error) = title
-                    .on_session_created(&payload.session_id, &payload.params)
-                    .await
-                {
+                if let Err(error) = title.on_session_created(&session_id, &payload.params).await {
                     tracing::warn!(
                         target: LOG_TARGET,
-                        session_id = payload.session_id.as_str(),
+                        session_id = session_id.as_str(),
                         error = ?error,
                         "session_meta_title_create_failed"
                     );
                 }
                 Ok(())
             }
-        })
-        .options(ListenerOptions::global()),
-    )?;
+        },
+    )
+    .options(ListenerOptions::global()))?;
     Ok(())
 }
 

@@ -39,7 +39,7 @@ impl DeploymentArguments {
     }
 
     pub(super) fn validate(
-        self,
+        &self,
         directory: &str,
         bind: SocketAddr,
     ) -> io::Result<(Vec<String>, Transport)> {
@@ -51,7 +51,7 @@ impl DeploymentArguments {
         ];
         let mut arguments = Vec::new();
         let mut profile = Profile::default();
-        for (flag, raw) in self.0 {
+        for (flag, raw) in &self.0 {
             let value = if flag == "--profile" {
                 let path = normalized_path(Path::new(&raw))?;
                 if !Path::new(&path).is_absolute() || !Path::new(&path).metadata()?.is_file() {
@@ -66,7 +66,7 @@ impl DeploymentArguments {
                 })?;
                 path
             } else {
-                raw.into_string().map_err(|_| invalid())?
+                raw.clone().into_string().map_err(|_| invalid())?
             };
             // 参数不可改变 unit 行边界、插入 XML 控制字符或触发 Windows 环境展开。
             if value.is_empty()
@@ -77,7 +77,7 @@ impl DeploymentArguments {
             {
                 return Err(invalid());
             }
-            arguments.extend([flag, value]);
+            arguments.extend([flag.clone(), value]);
         }
         public_args.extend(arguments.iter().cloned());
         let options = crate::cli::options(public_args.into_iter().map(OsString::from))?

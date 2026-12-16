@@ -4,7 +4,8 @@ use crate::{
     CatalogDatabase, CustomSettings, GatewayRequestOptions, ModelProtocol, ProviderRegistration,
     ProviderSnapshot, replace_provider_snapshots, retire_replaced_discoveries,
 };
-use core_contracts::{ErrorCategory, ModelRouteScope};
+use configuration_and_feature_flags_contracts::settings::Document;
+use core_contracts::{ErrorCategory, ModelRef, ModelRouteScope};
 use model_access_contracts::services::{LlmRuntime, ScopedAdapterHandle};
 use model_providers_contracts::model_defaults::SettingsModelGateway;
 use sha2::{Digest, Sha256};
@@ -35,9 +36,9 @@ pub struct SettingsModelConnections {
 impl SettingsModelConnections {
     pub fn prepare_user(
         self,
-        input: Option<&[u8]>,
+        input: Option<&Document>,
     ) -> io::Result<Option<(core_contracts::ModelRef, Vec<ProviderRegistration>)>> {
-        CustomSettings::parse(input, None)?.prepare_models_with_request_options(
+        CustomSettings::from_documents(input, None)?.prepare_models_with_request_options(
             self.connect,
             self.decrypt,
             true,
@@ -57,6 +58,7 @@ pub struct ProjectModelSnapshots {
 
 struct ProjectModelSnapshot {
     revision: Option<[u8; 32]>,
+    selected: Option<(ModelRef, Option<String>)>,
     generation: Arc<()>,
     handle: ScopedAdapterHandle,
     providers: BTreeMap<String, ProviderSnapshot>,
@@ -76,6 +78,22 @@ impl ProjectModelSnapshots {
             profile_available,
             entries: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    pub(super) fn selected_model(
+        &self,
+        scope: &ModelRouteScope,
+    ) -> Result<Option<(ModelRef, Option<String>)>, ErrorCategory> {
+        let Some(workspace) = &scope.workspace_id else {
+            return Ok(None);
+        };
+        let entries = self
+            .entries
+            .lock()
+            .map_err(|_| ErrorCategory::Unavailable)?;
+        Ok(entries
+            .get(&(scope.owner_id.clone(), workspace.clone()))
+            .and_then(|entry| entry.selected.clone()))
     }
 
     pub(super) fn output_provider(
@@ -123,8 +141,8 @@ impl ProjectModelSnapshots {
         &self,
         catalog: &LlmRuntime,
         scope: &ModelRouteScope,
-        read_settings: impl FnOnce() -> io::Result<Option<Zeroizing<Vec<u8>>>>,
-        publish: impl FnOnce(Option<&[u8]>, PublishRoutes<'_>) -> io::Result<()>,
+        read_settings: impl FnOnce() -> io::Result<Option<Document>>,
+        publish: impl FnOnce(Option<&Document>, PublishRoutes<'_>) -> io::Result<()>,
     ) -> io::Result<()> {
         let Some(workspace) = &scope.workspace_id else {
             return Ok(());
@@ -135,18 +153,29 @@ impl ProjectModelSnapshots {
             .lock()
             .map_err(|_| io::Error::other("model settings snapshot is unavailable"))?;
         let document = read_settings()?;
-        let bytes = document.as_ref().map(|bytes| bytes.as_slice());
-        let revision = bytes.map(|bytes| Sha256::digest(bytes).into());
+        // Hash the projection directly so credential bytes never need a second buffer.
+        let revision = if let Some(document) = &document {
+            let mut digest = Sha256::new();
+            serde_json::to_writer(&mut digest, document)?;
+            Some(digest.finalize().into())
+        } else {
+            None
+        };
         if entries
             .get(&key)
             .is_some_and(|current| current.revision == revision)
         {
             return Ok(());
         }
-        if bytes.is_none() && !entries.contains_key(&key) {
+        if document.is_none() && !entries.contains_key(&key) {
             return Ok(());
         }
-        let settings = CustomSettings::parse(None, bytes)?;
+        let settings = CustomSettings::from_documents(None, document.as_ref())?;
+        // Effective selectors may reference an existing deployment route.
+        let selected = settings
+            .selected
+            .clone()
+            .map(|model| (model, settings.active_provider.clone()));
         let masks = settings
             .providers
             .keys()
@@ -181,7 +210,7 @@ impl ProjectModelSnapshots {
             .collect();
         let registration_error = |error: ErrorCategory| io::Error::other(error.code());
         publish(
-            bytes,
+            document.as_ref(),
             Box::new(|| {
                 let generation = Arc::new(());
                 if let Some(current) = entries.get_mut(&key) {
@@ -190,6 +219,7 @@ impl ProjectModelSnapshots {
                         .replace_with_visibility(registrations, masks, &unlisted)
                         .map_err(registration_error)?;
                     current.revision = revision;
+                    current.selected = selected;
                     current.generation = generation;
                     retire_replaced_discoveries(&current.providers, &providers);
                     current.providers = providers;
@@ -206,6 +236,7 @@ impl ProjectModelSnapshots {
                         key,
                         ProjectModelSnapshot {
                             revision,
+                            selected,
                             generation,
                             handle,
                             providers,

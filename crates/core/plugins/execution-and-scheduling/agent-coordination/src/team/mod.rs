@@ -68,16 +68,22 @@ use self::types::is_single_segment;
 pub mod approval;
 pub mod archive;
 pub mod attachments;
+pub mod events;
 pub mod identity;
+pub mod launch;
+pub mod lease;
 pub mod lifecycle;
 pub mod liveness;
 pub mod location;
 pub mod mailbox;
 pub mod members;
+pub mod mode;
+pub mod probe;
 pub mod recovery;
 pub mod shutdown;
 pub mod types;
 
+use self::events::DISBANDED_REASON;
 pub use approval::{ApprovalBridge, ApprovalBridgeLayer, AskIdentity};
 pub use archive::{ArchiveLayer, TeamArchive, TeamScanEntry};
 pub use attachments::{
@@ -85,12 +91,23 @@ pub use attachments::{
     TeamContextSource, TeammateHeartbeatAttachment, TeammateMailboxAttachment, member_line,
     register, register_mappers, unregister,
 };
+pub use events::TeamEventSink;
 pub use identity::{IdentityLayer, IdentityResolver, cross_check};
+pub use launch::{
+    LaunchFuture, LaunchSpec, LaunchedPane, PaneLauncher, SubprocessPaneLauncher, iterm2_script,
+    shell_quote, tmux_argv, tmux_session_name,
+};
+pub use lease::{LeaseDeath, LeaseReport, MemberLease, OwnerFacts, evaluate_lease};
 pub use lifecycle::{LifecycleLayer, MemberLifecycle, SpawnMember};
 pub use liveness::{LivenessInput, derive_phase, evaluate};
-pub use location::{InProcessLocation, LocationAdapter};
+pub use location::{LocationAdapter, ProbingLocation};
 pub use mailbox::{Mailbox, MailboxLayer, NewMailboxEntry};
 pub use members::{MemberLedger, MemberRound, SettleFuture};
+pub use mode::{DEFAULT_TEAMMATE_MODE, parse_teammate_mode, teammate_mode_name};
+pub use probe::{
+    DegradeReason, HostEnvironment, HostOs, RuntimeProbe, Selection, StaticProbe, backend_name,
+    current_os, select_backend,
+};
 pub use recovery::{OrphanSweeper, RetainReason, RetainedTeam};
 pub use shutdown::{ConvergenceReport, ShutdownCoordinator};
 pub use types::{TeamPaths, TeamSessionState};
@@ -168,6 +185,11 @@ pub struct TeamPorts {
     pub shutdown: Arc<ShutdownCoordinator>,
     /// 孤儿团队回收器：启动期清理。
     pub sweeper: Arc<OrphanSweeper>,
+    /// 团队事件的唯一发射出口：协调器在名册变化与解散之后用它发 `team.*` 事件。
+    ///
+    /// 装配时构造一次并克隆给生命周期层与关闭协调器：三条路径发出的事件因此共用同一个事件序号
+    /// 计数器，同一支团队的连续事件不会撞号。
+    pub events: TeamEventSink,
     /// 上下文附件服务的句柄（可选）。
     ///
     /// 静态段与序列化服务的注册由装配完成（契约同一代次只允许注册一次），协调器保留这份句柄，
@@ -182,6 +204,21 @@ pub struct TeamPorts {
     pub runtime: Arc<AgentRuntimeService>,
     /// 团队目录布局：解散团队时整目录删除。
     pub paths: TeamPaths,
+}
+
+/// 一条实际生效的档位变更，名册写入之后逐条发 `team.member.mode.changed`。
+///
+/// 与公开结果里的 [`MemberModeChange`] 分开：那个类型只带成员名与目标档位（契约形状），事件还需要
+/// 成员代理标识与变更前的档位，两者用途不同，不必为了发事件去扩大公开结果的形状。
+struct AppliedModeChange {
+    /// 成员名：团队内唯一。
+    member_name: String,
+    /// 成员的代理标识（等于成员会话标识）。
+    member_agent_id: String,
+    /// 变更前的档位；成员此前没有档位时缺省。
+    previous_mode: Option<String>,
+    /// 变更后的档位。
+    current_mode: String,
 }
 
 /// 团队协调器：把团队各层聚合成 [`AgentTeam`] 端口。
@@ -217,6 +254,15 @@ pub struct TeamCoordinator {
     cache: Arc<TeamContextCache>,
     /// 团队名 → 下一个识别色下标；取色时在同一把锁里推进，解散时移除该团队的条目。
     color_index: Mutex<BTreeMap<String, u32>>,
+    /// 团队名 → 本团队的成员运行模式（建队时定稿，派生复用）。
+    modes: Mutex<BTreeMap<String, RuntimeLocation>>,
+    /// 团队名 → 运行位置层看到的会话级状态（当前只有"是否已降级"）。
+    ///
+    /// 降级标记必须**跨调用保留**：派生一次成员就丢一次，会让同一会话反复探测、反复通知。状态由
+    /// 协调器写（运行位置层只读），解散团队时与识别色计数一起移除。识别色轮转的位置仍是
+    /// [`TeamSessionState::color_index`]，那份计数单独存放（[`TeamCoordinator::color_index`]），
+    /// 因为它按团队整体推进而不是按成员读回。
+    location_state: Mutex<BTreeMap<String, TeamSessionState>>,
 }
 
 impl TeamCoordinator {
@@ -237,6 +283,8 @@ impl TeamCoordinator {
             ports,
             cache,
             color_index: Mutex::new(BTreeMap::new()),
+            modes: Mutex::new(BTreeMap::new()),
+            location_state: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -286,6 +334,7 @@ impl TeamCoordinator {
         caller: &CallerIdentity,
         name: &str,
         description: Option<&str>,
+        teammate_mode: Option<RuntimeLocation>,
     ) -> Result<TeamInfo, AgentCoordinationError> {
         let name = name.trim();
         validate_team_name(name)?;
@@ -321,6 +370,14 @@ impl TeamCoordinator {
             members: Vec::new(),
         };
         let stored = self.ports.archive.save(manifest, 0).await?;
+        // 成员运行模式在建队时定稿：派生只读这里，不再重新读配置，会话内因此不会出现前后两次
+        // 派生落到不同后端。缺省值就是设计默认的 `auto`。
+        lock(&self.modes).insert(
+            stored.name.clone(),
+            teammate_mode.unwrap_or(DEFAULT_TEAMMATE_MODE),
+        );
+        // 会话级运行位置状态从建队这一刻开始存在：降级标记跨派生保留，解散时随团队一起丢弃。
+        lock(&self.location_state).insert(stored.name.clone(), TeamSessionState::default());
         // 5. leader 的冻结选项：成员轮次结算后唤醒 leader 的唯一来路（裁决 95）。
         self.supply_leader_options(&stored);
         self.refresh_cache(&caller.session_id).await;
@@ -374,14 +431,15 @@ impl TeamCoordinator {
         // 2. 逐个强制终止；成员已经不在册时 terminate 幂等返回 Terminated。
         //
         //    只有 terminate 真的把成员收场（`Terminated`，也就是名册里没有它）才算数：收敛失败时它
-        //    会返回成员当前的名册状态而**仍然是 `Ok`**，此时不能删目录。
+        //    会返回成员当前的名册状态而**仍然是 `Ok`**，此时不能删目录。退出原因取解散取值：同一份
+        //    `team.member.terminated` 在"用户点名终止"与"团队没了"两种情况下必须可区分。
         let current = self.ports.archive.load(team_name).await?;
         let mut active_members = Vec::new();
         for member in &current.members {
             let result = self
                 .ports
                 .shutdown
-                .terminate(team_name, &member.name)
+                .terminate_with_reason(team_name, &member.name, DISBANDED_REASON)
                 .await?;
             if result.status != MemberOperationStatus::Terminated {
                 active_members.push(member.name.clone());
@@ -409,6 +467,12 @@ impl TeamCoordinator {
         self.cache.forget_leader_identity(session_id);
         // 团队已经不在了：识别色计数也没有意义，留着会让同名重建的团队接着上一支的颜色继续轮转。
         lock(&self.color_index).remove(team_name);
+        // 运行位置状态与模式同理：同名重建的团队要重新探测、重新允许一次降级通知。
+        lock(&self.location_state).remove(team_name);
+        lock(&self.modes).remove(team_name);
+        // 目录与会话指针都删除之后才发 `team.deleted`：DTO 的 `sessionID` 可选，但删除之后不再
+        // 依赖 leader 会话，这里保持缺省，事件按进程级全局流映射。
+        self.ports.events.team_deleted(Some(team_name));
         Ok(())
     }
 
@@ -467,13 +531,49 @@ impl TeamCoordinator {
         if manifest.members.iter().any(|member| member.name == name) {
             return Err(AgentCoordinationError::MemberExists { member_name: name });
         }
-        // 运行位置：本期只有进程内后端；适配器拒绝显式分屏请求（未来接入分屏时由此分流）。
-        let backend = match self
-            .ports
-            .location
-            .resolve_location(RuntimeLocation::Auto, &TeamSessionState::default())?
+        // 运行位置：按会话级状态（降级标记）与装配期探测快照解析。请求字段还没接入建队入口，
+        // 因此这里按默认模式 `auto` 解析；解析结果与降级原因在此定稿并写回会话状态。
+        let state = lock(&self.location_state)
+            .get(&team_name)
+            .copied()
+            .unwrap_or_default();
+        // 模式在建队时定稿；团队目录由旧版本或恢复路径带出时按默认 `auto` 处理。
+        let requested = lock(&self.modes)
+            .get(&team_name)
+            .copied()
+            .unwrap_or(DEFAULT_TEAMMATE_MODE);
+        let selection = self.ports.location.resolve_location(requested, &state)?;
+        if let Some(reason) = selection.degraded
+            && !state.location_degraded
         {
+            lock(&self.location_state).insert(
+                team_name.clone(),
+                TeamSessionState {
+                    location_degraded: true,
+                    ..state
+                },
+            );
+            tracing::warn!(
+                target: crate::LOG_TARGET,
+                team_name = %team_name,
+                backend = probe::backend_name(selection.backend),
+                reason = reason.as_str(),
+                "the teammate mode was degraded to in-process"
+            );
+        }
+        let backend = match selection.backend {
             RuntimeBackend::InProcess => TeamBackend::InProcess,
+            // 成员宿主（独立进程 + 控制通道 + 租约）尚未接通：宁可拒绝派生，也不能在档案里
+            // 写 `tmux` 而让进程内生命周期去跑这个成员——那会让名册与真实形态不一致。
+            RuntimeBackend::Tmux | RuntimeBackend::Iterm2 => {
+                return Err(AgentCoordinationError::UnsupportedRuntime {
+                    location: probe::backend_name(selection.backend).to_owned(),
+                    hint: Some(
+                        "this build has no split-pane member host; use in-process teammates"
+                            .to_owned(),
+                    ),
+                });
+            }
         };
         let color = self.take_color(&team_name);
         let now = Utc::now();
@@ -517,6 +617,7 @@ impl TeamCoordinator {
                     remove_member(&*self.ports.archive, &team_name, &member.name).await
                 {
                     tracing::warn!(
+                        target: crate::LOG_TARGET,
                         team_name = %team_name,
                         member_name = %member.name,
                         code = cleanup.code(),
@@ -579,6 +680,8 @@ impl TeamCoordinator {
                 field: "sender_name".to_owned(),
             });
         }
+        // 事件正文要留一份：`request.message` 会随邮箱条目一起被移走。
+        let message_text = request.message.clone();
         self.ports
             .mailbox
             .append(
@@ -595,6 +698,14 @@ impl TeamCoordinator {
                 },
             )
             .await?;
+        // 邮箱写入确认之后才发 `team.inbox.message`（全局作用域，载荷没有会话标识）。
+        self.ports.events.inbox_message(
+            &team_name,
+            &recipient,
+            &sender,
+            &message_text,
+            &Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        );
         Ok(SendMessageResult {
             success: true,
             recipient_name: recipient,
@@ -706,6 +817,9 @@ impl TeamCoordinator {
         validate_team_name(&team_name)?;
         let manifest = self.ports.archive.load(&team_name).await?;
         ensure_leader(&manifest, caller)?;
+        // 事件作用域是 leader 会话：本方法只接受 leader，因此这里总是有值；先留一份，循环里读到的
+        // 档案会被改档位本身推高 revision，但 leader 会话不随之改变。
+        let leader_session = manifest.leader_session.clone();
         for change in &request.changes {
             if !manifest
                 .members
@@ -727,6 +841,7 @@ impl TeamCoordinator {
             let revision = manifest.revision;
             let mut next = manifest;
             let mut changed: Vec<MemberModeChange> = Vec::new();
+            let mut applied: Vec<AppliedModeChange> = Vec::new();
             for change in &request.changes {
                 let Some(member) = next
                     .members
@@ -738,6 +853,14 @@ impl TeamCoordinator {
                 if member.permission_mode.as_deref() == Some(change.mode.as_str()) {
                     continue;
                 }
+                // 变更前的档位只进事件：契约的 `MemberModeChange` 没有这个字段，也不该为了发事件
+                // 去扩大公开结果形状。
+                applied.push(AppliedModeChange {
+                    member_name: member.name.clone(),
+                    member_agent_id: member.member_agent_id.as_str().to_owned(),
+                    previous_mode: member.permission_mode.clone(),
+                    current_mode: change.mode.clone(),
+                });
                 member.permission_mode = Some(change.mode.clone());
                 member.updated_at = Utc::now();
                 changed.push(MemberModeChange {
@@ -754,6 +877,22 @@ impl TeamCoordinator {
                 });
             }
             self.ports.archive.save(next, revision).await?;
+            // 事件紧跟成功的 save（写入已被接受）而不是等确认读：确认读失败时 save 已经生效，
+            // 事件若排在它之后，调用方重试会读到"已经是目标档位"并提前返回 `updated_count = 0`，
+            // 事件就永久丢失了。确认读只决定是否重试；重试时已落地的成员不会再进 `applied`。
+            // 已知代价：若 save 的内容被磁盘优先合并掉、确认又失败，重试会对同一成员再发一次
+            // ——这里接受"重复"而不是"丢失"（消费方可按成员与 revision 去重）。
+            for change in &applied {
+                self.ports.events.member_mode_changed(
+                    &team_name,
+                    &change.member_name,
+                    Some(change.member_agent_id.as_str()),
+                    leader_session.as_ref().map(SessionId::as_str),
+                    change.previous_mode.as_deref(),
+                    &change.current_mode,
+                    caller.agent_id.as_str(),
+                );
+            }
             let stored = self.ports.archive.load(&team_name).await?;
             let confirmed = request.changes.iter().all(|change| {
                 stored
@@ -907,6 +1046,98 @@ impl TeamCoordinator {
         Ok(swept)
     }
 
+    /// 装配期全量回收孤儿团队：直接转交 [`OrphanSweeper::sweep_all`]。
+    ///
+    /// 与 [`TeamCoordinator::cleanup_orphan_teams_as`] 的差别只有一个：没有"当前会话"可以排除。
+    /// 插件装配（activation）时本进程还没有会话，因此这正是"下次启动"那次清理；保留期（默认
+    /// 7 天）与"无活跃成员"是它防误删的全部边界。同一进程里重新装配本插件时，这个前提不再成立，
+    /// 宿主需要保证没有别的活跃会话（见 [`recovery`] 的模块文档）。
+    pub(crate) async fn sweep_orphans_as(&self) -> Result<Vec<String>, AgentCoordinationError> {
+        let swept = self.ports.sweeper.sweep_all().await?;
+        // 与显式调用同一口径：删掉的团队可能还留在 leader 身份缓存里。
+        self.cache.clear_leader_identities();
+        Ok(swept)
+    }
+
+    /// 收尾一个正在销毁的会话登记的全部团队：终止成员，再整目录删除。
+    ///
+    /// 这是"三时机"里的**会话销毁**：与解散（[`TeamCoordinator::disband_team_as`]）的区别是
+    /// 不等成员收场、不看保留期——会话已经没用了，成员实例也不值得再等。步骤：
+    ///
+    /// 1. 列档案，筛出 `leader_session == session_id` 的团队；读不出档案的团队**不处理**（保留
+    ///    原件，留给启动期扫描与运维），同一个会话名下的一支团队失败不影响其它团队。
+    /// 2. 逐个 [`ShutdownCoordinator::terminate`]：取消在途轮次、`abort`、`dispose`、收敛名册/
+    ///    身份指针/任务终态。`abort`/`dispose` 报 `NotFound`/`Disposed`（实例已被宿主释放）记
+    ///    DEBUG，其余失败记 WARN；两种情况都补一次 [`ShutdownCoordinator::converge`]（`terminate`
+    ///    在中断/释放失败时会提前返回），目录仍然要删。
+    /// 3. 整目录删除（`TeamPaths::remove_team_dir`，`NotFound` 视为已达成）；失败只记 WARN，
+    ///    该团队留给启动期扫描。
+    /// 4. 无论删除成败，都丢掉该会话的名册快照、leader 身份缓存与该团队的识别色计数。
+    ///
+    /// **幂等**：两个会话事件（closed、deleted）可能先后到达，也可能并发；第二次列档案时已删的
+    /// 团队不再出现，目录删除本身也把 `NotFound` 当成功。返回本次确认收尾的团队名（按扫描顺序）。
+    pub(crate) async fn reclaim_session_teams_as(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Vec<String>, AgentCoordinationError> {
+        let manifests = self.ports.archive.list().await?;
+        let mut reclaimed = Vec::new();
+        for manifest in manifests {
+            if manifest.leader_session.as_ref() != Some(session_id) {
+                continue;
+            }
+            // 成员先收场：会话正在销毁，协商已经没有意义，只做强制终止；失败不阻止删目录。
+            for member in &manifest.members {
+                if let Err(error) = self
+                    .ports
+                    .shutdown
+                    .terminate(&manifest.name, &member.name)
+                    .await
+                {
+                    if expected_teardown_failure(&error) {
+                        // 宿主（agent-runtime）自己也订阅了同一个事件，实例可能已经被它释放。
+                        // 这不是故障：名册/指针/任务仍有下文那次收敛要收尾。
+                        tracing::debug!(
+                            team_name = %manifest.name,
+                            member_name = %member.name,
+                            code = error.code(),
+                            "a member instance was already gone when its session was closing"
+                        );
+                    } else {
+                        tracing::warn!(
+                            team_name = %manifest.name,
+                            member_name = %member.name,
+                            code = error.code(),
+                            "a team member could not be terminated while its session was closing"
+                        );
+                    }
+                    // `terminate` 在 `abort`/`dispose` 失败时提前返回，三处收敛没有执行；
+                    // 这里补一次（各项失败由收敛层自己记日志），免得成员任务一直停在 Running。
+                    let _ = self
+                        .ports
+                        .shutdown
+                        .converge(&manifest.name, &member.name)
+                        .await;
+                }
+            }
+            match self.ports.paths.remove_team_dir(&manifest.name) {
+                Ok(()) => reclaimed.push(manifest.name.clone()),
+                Err(error) => {
+                    tracing::warn!(
+                        team_name = %manifest.name,
+                        kind = ?error.kind(),
+                        "a team directory could not be removed while its session was closing"
+                    );
+                }
+            }
+            self.cache.clear(session_id);
+            // 团队已经不在：leader 身份反查的缓存也必须丢掉，否则下一次反查还会回答"它是 leader"。
+            self.cache.forget_leader_identity(session_id);
+            lock(&self.color_index).remove(&manifest.name);
+        }
+        Ok(reclaimed)
+    }
+
     /// 对一支团队的每个成员做一次存活观测，返回每个成员的报告。
     ///
     /// 团队名先按单段路径名校验，不合法返回 `Internal { detail: "invalid team name" }`。
@@ -974,6 +1205,7 @@ impl TeamCoordinator {
             .set_leader_options(&manifest.name, leader_options(manifest, leader))
         {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 team_name = %manifest.name,
                 code = error.code(),
                 "the leader options of the team could not be registered; the idle report waits for the leader's next turn"
@@ -996,6 +1228,7 @@ impl TeamCoordinator {
             .await
         {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 session_id = %session_id,
                 code = error.code(),
                 "the team context cache could not be refreshed"
@@ -1028,6 +1261,7 @@ impl TeamCoordinator {
             Err(AgentError::NotFound | AgentError::Disposed) => false,
             Err(error) => {
                 tracing::warn!(
+                    target: crate::LOG_TARGET,
                     member_name = %member.name,
                     code = error.code(),
                     "a member status could not be read while disbanding a team"
@@ -1112,8 +1346,13 @@ impl AgentTeam for TeamCoordinator {
                 session_id: request.session_id.clone(),
                 agent_id: request.leader_agent_id.clone(),
             };
-            self.create_team_as(&caller, &request.name, request.description.as_deref())
-                .await
+            self.create_team_as(
+                &caller,
+                &request.name,
+                request.description.as_deref(),
+                request.teammate_mode,
+            )
+            .await
         })
     }
 
@@ -1261,7 +1500,12 @@ impl AgentTeam for AgentTeamForCaller<'_> {
     ) -> BoxFuture<'a, Result<TeamInfo, AgentCoordinationError>> {
         Box::pin(async move {
             self.coordinator
-                .create_team_as(&self.caller, &request.name, request.description.as_deref())
+                .create_team_as(
+                    &self.caller,
+                    &request.name,
+                    request.description.as_deref(),
+                    request.teammate_mode,
+                )
                 .await
         })
     }
@@ -1448,6 +1692,20 @@ fn not_leader() -> AgentCoordinationError {
     AgentCoordinationError::Internal {
         detail: NOT_LEADER.to_owned(),
     }
+}
+
+/// 团队收尾时"实例已经不在"的两类运行时错误。
+///
+/// 会话销毁可能先于团队收尾释放实例：本插件与 `agent-runtime` 都订阅 `SessionClosedEvent`，
+/// 监听器顺序没有约定。`abort`/`dispose` 报 `NotFound`/`Disposed` 因此是正常形状，不是故障；
+/// 只对其它失败记 WARN（见 [`TeamCoordinator::reclaim_session_teams_as`]）。
+fn expected_teardown_failure(error: &AgentCoordinationError) -> bool {
+    matches!(
+        error,
+        AgentCoordinationError::Runtime { detail }
+            if detail.as_str() == AgentError::NotFound.code()
+                || detail.as_str() == AgentError::Disposed.code()
+    )
 }
 
 /// 名册三次都没被确认时的固定错误。

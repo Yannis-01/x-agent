@@ -8,20 +8,41 @@
 //! 下划线形式（`disable_model_invocation`）和小驼峰形式
 //! （`disableModelInvocation`）。
 //!
-//! # 解析之后还没有生效的字段
+//! # 调用策略字段何时生效
+//!
+//! 技能和命令的模块让下面七个字段生效：
+//!
+//! - `hooks`：技能或命令被加载时，它在加载它的那个会话里登记为会话级的钩子，
+//!   见 `skill_command_contracts::frontmatter_hooks`。
+//! - `paths`（仅技能）：带路径条件的技能在读写文件的工具碰到匹配的文件之后才
+//!   可用，由技能目录激活。
+//! - `shell`：正文里的内联命令在提交之前执行，这个字段指定执行它们的 shell。
+//!   内联命令默认关闭，由配置项 `allowInlineShellInSkills` 控制，见
+//!   `skill_command_contracts::inline_shell`。
+//! - `disallowed-tools`：技能或命令被执行的那一次运行里，发给模型的工具清单
+//!   不包含这些工具，见 `skill_command_contracts::tool_policy`。只有工具名的
+//!   写法这样处理；带有参数条件的写法（如 `Read(secret.txt)`）登记为这一次
+//!   运行的拒绝规则，由权限模块拒绝，对不经过模型的工具调用同样有效。
+//! - `allowed-tools`：技能或命令被执行的那一次运行里，列出的工具免确认使用。
+//!   它们登记为这一次运行的允许规则，由权限模块裁决，运行结束后由权限模块
+//!   删除。它不缩小可用的工具范围。规则按权限模块的写法解释：`Read` 放行
+//!   整个工具，`Bash(git status)` 只放行这一条命令，`Bash(git:*)` 放行以它
+//!   开头的命令。写法无效的条目被跳过，并记一条警告。
+//! - `context`：写成 `fork` 时，用户输入 `/名称` 调用的正文不提交到当前会话，
+//!   而是交给一个后台子代理执行，子代理结束后结果作为新的输入回到会话，见
+//!   `skill_command_contracts::subtask`。调用没有会话、或者派发模块不可用时，
+//!   退回到在当前对话中执行。模型通过 Skill 工具加载时，正文照常返回给模型，
+//!   这个字段不起作用。
+//! - `agent`：`context: fork` 时执行的子代理类型；没有写时使用通用子代理。
+//!   类型不存在时，调用被拒绝并说明原因。
 //!
 //! 下面这些字段已经解析并校验，通过技能和命令的摘要提供给调用方，但它们的
-//! 效果需要其他模块的能力。2026-12-07 核对仓库时这些能力还没有提供，所以
+//! 效果需要其他模块的能力。2026-12-15 核对仓库时这些能力还没有提供，所以
 //! 调用点只是读取字段，没有据此改变行为：
 //!
 //! | 字段 | 等待的能力 | 负责的模块 |
 //! |---|---|---|
-//! | `allowed-tools`、`disallowed-tools` | 只在一次技能或命令执行期间生效、结束后自动撤销的工具规则；现有的规则接口没有作用域，也不会自动撤销 | 权限 |
-//! | `model`、`effort` | 只覆盖当前这一轮的模型和推理力度；提交接口的模型是整个实例的，推理力度还没有传到模型请求 | 对话运行时、模型管理 |
-//! | `context`、`agent` | 在分叉的子代理中运行一段提示词并取回结果 | 子代理 |
-//! | `hooks` | 解释 hooks 的结构并在这一次执行期间注册 | 钩子 |
-//! | `paths` | 用户读写文件时的事件，用来激活条件技能 | 文件变更事件 |
-//! | `shell` | 执行正文中的内联 shell 命令，以及控制它的配置开关 | 命令执行、配置 |
+//! | `model`、`effort` | 只覆盖当前这一轮的模型和推理力度；运行时明确规定每次请求不能改写模型，推理力度也不能随普通的输入请求传递 | 对话运行时 |
 //!
 //! 兼容来源（`.claude`、`.agents`、`.opencode` 目录）的发现有同样的情况：
 //! 技能和命令的目录已经支持登记这样的来源（作用域是 `ExtensionScope::Compat`），
@@ -29,6 +50,7 @@
 
 use crate::frontmatter::Frontmatter;
 use serde_yaml::Value;
+use std::collections::BTreeMap;
 
 /// 技能或命令的正文在哪里执行。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -86,8 +108,9 @@ pub struct Policy {
     pub context: RunContext,
     /// `agent`：`context: fork` 时使用的子代理类型。
     pub agent: Option<String>,
-    /// `hooks`：只在这一次执行期间生效的钩子，结构由钩子模块定义。
-    pub hooks: Vec<Value>,
+    /// `hooks`：技能或命令被加载之后，在加载它的会话里生效的钩子。键是钩子事件
+    /// 的名称（例如 `PreToolUse`），值是匹配块的列表；块的结构由钩子模块定义。
+    pub hooks: BTreeMap<String, Vec<Value>>,
     /// `shell`：内联 shell 命令块使用的 shell。
     pub shell: Option<Shell>,
 }
@@ -106,7 +129,7 @@ impl Default for Policy {
             effort: None,
             context: RunContext::Inline,
             agent: None,
-            hooks: Vec::new(),
+            hooks: BTreeMap::new(),
             shell: None,
         }
     }
@@ -424,7 +447,7 @@ pub fn parse_policy(frontmatter: &Frontmatter) -> (Policy, FieldReport) {
         effort: text_field(frontmatter, "effort", &mut report),
         context: RunContext::Inline,
         agent: text_field(frontmatter, "agent", &mut report),
-        hooks: Vec::new(),
+        hooks: BTreeMap::new(),
         shell: None,
     };
     if let Some(context) = text_field(frontmatter, "context", &mut report) {
@@ -441,12 +464,30 @@ pub fn parse_policy(frontmatter: &Frontmatter) -> (Policy, FieldReport) {
     }
     if let Some(value) = lookup(frontmatter, "hooks") {
         match value {
-            Value::Sequence(items) => policy.hooks = items.clone(),
+            // 结构与钩子模块读取配置时相同：事件名对应一组匹配块。
+            Value::Mapping(events) => {
+                for (event, blocks) in events {
+                    let Some(event) = non_empty(event) else {
+                        continue;
+                    };
+                    match blocks {
+                        Value::Sequence(blocks) => {
+                            policy.hooks.insert(event, blocks.clone());
+                        }
+                        _ => report.push(
+                            "hooks",
+                            line_of(frontmatter, "hooks"),
+                            format!("the blocks of `{event}` must be a list"),
+                            Some("write one block per line starting with `-`"),
+                        ),
+                    }
+                }
+            }
             _ => report.push(
                 "hooks",
                 line_of(frontmatter, "hooks"),
-                "the value must be a list",
-                Some("write one item per line starting with `-`"),
+                "the value must be a mapping from hook events to lists of blocks".to_owned(),
+                Some("write an event name such as `PreToolUse:` followed by a list"),
             ),
         }
     }

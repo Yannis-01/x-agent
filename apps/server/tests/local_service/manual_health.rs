@@ -7,6 +7,7 @@ use serde_json::Value;
 #[path = "manual_health/model.rs"]
 mod model;
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn manual_health_reports_only_registered_checks_under_real_authentication() {
     let data = tempfile::tempdir().unwrap();

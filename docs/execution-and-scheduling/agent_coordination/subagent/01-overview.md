@@ -14,8 +14,8 @@
 
 > **已交付**：契约 crate 落在本仓 `crates/core/contracts/agent-coordination-contracts`（`subagent/{type,api}.rs`），
 > 插件 crate 在 `crates/core/plugins/execution-and-scheduling/agent-coordination`。本轮（收口轮）把任务注册表（`task-jobs`）接成真实端口：
-> 后台子代理与继承型 fork **不再降级**，终态由后台监控台账等待并结算；7 条 REST（5 团队 + 2 恢复）
-> 在插件内注册；模型支持**四类**取值（角色别名在协同层派发前解析）。团队侧 SSE 事件**本轮不发布**（已回退）。
+> 后台子代理与继承型 fork **不再降级**，终态由在途 activation 表等待并结算；7 条 REST（5 团队 + 2 恢复）
+> 在插件内注册；模型支持**四类**取值（角色别名在协同层派发前解析）。团队侧 SSE 事件**声明 13 类、发射 5 类**（成员状态/档位/终止、收件箱消息、团队删除），其余 8 类待事实来源，见 [团队 SSE 事件与映射](../team/13-events-and-sse.md)。
 > 另外，三种执行形态在**建出子会话之后、`run_agent` 之前**把派发元数据落到父会话的
 > `subagents/agent-<id>.meta.json`（`SubagentMetadataStore`；父会话的数据目录由会话服务的
 > `get_session_data_dir` 回答，`cd` 迁移转录后跟着搬，见 §3.1.6.12）。子代理收场时由结果层读回同一份
@@ -25,7 +25,7 @@
 > `SessionArray`（只填 `Session` 已声明字段），不再让消费方依赖整个协同服务。
 > 恢复候选另有一份跨重启派发台账（`{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json`，与元数据、
 > 转录同一目录，每会话 20 条终态），重启后把 Pending/Running 投影为 `Terminated` + `process_crashed` 并续命。
-> **仍未落地**项（隔离工作副本、分屏成员、审批/沙箱事件、per-run `loop_limits`、失败分类 C8、
+> **仍未落地**项（分屏成员、审批/沙箱事件、失败分类 C8、
 > 通知预算等）逐行登记在 §3.1.6.12；本文其余章节保留设计原文，逐项状态以 §3.1.6.12 为准。
 
 ---
@@ -33,8 +33,10 @@
 ## 3.1.6.1 方案概述
 
 > **架构标注**：任务运行时由任务注册表 `TaskJobsService`（服务 `codeagent.execution.task-jobs`，
-> 槽在契约仓 `task-jobs-contracts`）提供，本子模块经 Cordis 服务注入、由插件内适配器消费
-> `TaskRuntimePort` 的登记/进度/结算/终止能力；工具注册与执行走 tool_runtime 插件（`ToolRuntimeService`），
+> 槽在契约仓 `task-jobs-contracts`）提供，本子模块经 Cordis 服务槽以**必需依赖**
+> （`.require::<TaskJobsService>()`）注入、由插件内适配器消费 `TaskRuntimePort` 的登记/进度/结算/终止能力；
+> 该服务缺席时代次停在 `Pending`、不进入装配，没有“不登记任务”的降级形态；
+> 工具注册与执行走 tool_runtime 插件（`ToolRuntimeService`），
 > 子会话走 session 插件（含 `SessionApi::fork_session`），运行调度走 agent_runtime 插件。本子模块**不内联实现**
 > 任务运行时、工具运行时或会话调度，只做子代理层的定义/派发/门控/结果/恢复。
 
@@ -69,9 +71,12 @@
 4. **与任务运行时的交互（本轮已接通）**：子模块经 Cordis 服务槽注入 `TaskJobsService`
    （槽在契约仓 `task-jobs-contracts::services`，`Service::NAME = codeagent.execution.task-jobs`），
    插件内用适配器 `ports/task_jobs.rs::TaskJobsRuntime` 把它映射成领域端口 `TaskRuntimePort`；
-   宿主没有该服务时退回 `DisabledTaskRuntime`，这是**唯一**的降级来源。接通后的行为：
-   后台子代理登记真实任务后立即返回，继承型先分叉再登记；两者的终态都由**后台监控台账**
-   （`subagent/background_ledger.rs`）等待 `wait_submission` 后结算，因此任务不会停在 `Running`；
+   它是 `inject` 里与另外八个上游服务并列的**必需依赖**（`.require::<TaskJobsService>()`），
+   宿主没有发布该服务时协同插件的代次停在 `Pending`、不进入 `apply`——不发布
+   `AgentCoordinationService` / `SubagentMetadataService`、不注册任何工具与 REST，
+   因此**不存在**“后台请求降级为同步执行”这种装配形态。接通后的行为：
+   后台子代理登记真实任务后立即返回，继承型先分叉再登记；两者的终态都由**在途 activation 表**
+   （`subagent/execution/activation.rs`）等待 `wait_submission` 后结算，因此任务不会停在 `Running`；
    代次退出时台账取消并 join 全部监控任务。同步子代理不登记任务（跟随父回合，不独立生命周期）。
 
 5. **与团队/workflow 的关系**：子代理是三者中最基础的执行单元，被 Agent Team 与 Workflow 复用为执行底座。团队成员本身以子代理方式执行但拥有跨轮团队身份（团队档案 + 消息箱）；Workflow 通过 `agent()` 原语派生子代理会话（每个子代理独立上下文 + 独立工具集 + 隔离档位）。三者之间没有身份互通、没有跨模块状态共享。
@@ -94,9 +99,9 @@
 2. **三形态执行**：**同步子代理**（父回合阻塞等待；已实现）、**后台子代理**（立即返回标识、完成通知回流；
    本轮已接通真实任务登记）、**继承型 fork**（继承父消息+系统提示、强制后台、仅交互式会话，
    判定见 §5.7；本轮经 `SessionApi::fork_session` 真实分叉）。三态由派发层按同步与后台
-   优先级链决定。**降级只剩一处**：`TaskJobsService` 缺席时 `TaskRuntimePort::is_available() == false`，
-   后台请求降级同步、继承型在分叉**之前**拒绝（`BackgroundUnavailable`）；服务在位时两者都走真实登记，
-   不再降级。
+   优先级链决定。**没有降级装配形态**：`TaskRuntimePort` 只有 `TaskJobsRuntime` 一个实现，
+   `is_available()` 恒为 `true`（被构造出来就是“注册表在位”的证据），后台与继承型都走真实登记；
+   执行层（派发/后台/继承型/成员台账）仍会读 `is_available()`，那是端口自述能力，不是降级开关。
    **嵌套约束**：子代理内部只能派生**同步**子代理；嵌套层显式 `run_mode=background` 或 fork 一律拒绝
    （`NestedAsyncSubagentNotAllowed`），不静默降级。
 3. **派发门控**：嵌套深度 5 层（`CODEAGENT_MAX_NESTED_AGENT_DEPTH` 可配）/ 会话并发 10

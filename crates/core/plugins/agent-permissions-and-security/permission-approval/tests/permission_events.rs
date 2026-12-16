@@ -279,6 +279,57 @@ async fn sdv_permission_timeout_events() {
     owner.dispose().await.unwrap();
 }
 
+/// SDV for subagent terminal permission events.
+/// # Brief
+/// Timeout and resolved events preserve the ask's inheritance tree for host routing while keeping
+/// it out of the serialized public payload.
+#[tokio::test]
+async fn sdv_subagent_terminal_permission_events_carry_the_routing_tree() {
+    let rt = support::permission_evaluate::runtime();
+    let root = rt.context();
+    let (timeout_log, timeout_sink) = log::<EventEnvelope<PermissionRequestTimedOutProperties>>();
+    let (resolved_log, resolved_sink) = log::<EventEnvelope<PermissionRequestResolvedProperties>>();
+    listen::<_, PermissionRequestTimedOut>(&root, "log-subagent-timeout", timeout_sink).await;
+    listen::<_, PermissionRequestResolved>(&root, "log-subagent-resolved", resolved_sink).await;
+    let limits = ApprovalLimits {
+        default_timeout: Some(std::time::Duration::from_secs(5)),
+        ..Default::default()
+    };
+    let clock = Arc::new(TestClock::default());
+    let (owner, m) = support::permission_approval::mount(&root, clock.clone(), limits).await;
+    let id = m
+        .create_permission_ask(support::permission_approval::subagent_request("k"))
+        .await
+        .unwrap()
+        .request
+        .id;
+    clock.advance(5_000);
+    m.wait_permission_approval(id.clone()).await.unwrap();
+    let timeouts = take(&timeout_log);
+    let resolved = take(&resolved_log);
+    assert_eq!(timeouts.len(), 1);
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(timeouts[0].properties.request_id, id);
+    assert_eq!(resolved[0].properties.request_id, id);
+    for event in [
+        timeouts[0].properties.inheritance_tree.clone(),
+        resolved[0].properties.inheritance_tree.clone(),
+    ] {
+        let tree = event.expect("the routing tree is preserved");
+        assert_eq!(tree.agent_id, core_contracts::AgentId::from("root"));
+    }
+    for payload in [
+        serde_json::to_value(&timeouts[0].properties).unwrap(),
+        serde_json::to_value(&resolved[0].properties).unwrap(),
+    ] {
+        assert!(
+            payload.get("inheritance_tree").is_none(),
+            "the tree stays internal: {payload}"
+        );
+    }
+    owner.dispose().await.unwrap();
+}
+
 /// SDV for permission/session.mode_changed.
 /// # Brief
 /// Switching a session's mode emits the event with the new mode and the session revision; opening

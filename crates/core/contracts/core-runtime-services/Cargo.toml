@@ -24,7 +24,7 @@
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["io-util", "net", "rt", "sync", "time"]
+"features" = ["io-util", "net", "rt", "rt-multi-thread", "sync", "time"]
 
 [ "dependencies"."serde" ]
 "version" = "1"
@@ -42,6 +42,9 @@
 [ "dependencies"."thiserror" ]
 "version" = "2"
 
+[ "dependencies"."tracing" ]
+"version" = "0.1"
+
 [ "dependencies"."external-wire" ]
 "path" = "../../../compatibility/external-wire"
 
@@ -49,6 +52,13 @@
 "version" = "0.14.3"
 
 [ "dev-dependencies" ]
+
+[dev-dependencies.tokio]
+version = "1"
+features = ["macros", "rt-multi-thread"]
+
+[dev-dependencies.agent-event-journal]
+path = "../../../common/event-journal"
 
 [ "build-dependencies" ]
 

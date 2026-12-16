@@ -11,16 +11,16 @@
 //! 5. 持久化：禁用持久化时跳过；否则逐条 `append_entry`。边界之前失败时视图不变；回退边界已落盘
 //!    而后续条目失败时，磁盘上的活动链已在编辑点截断，内存以一次回退对齐磁盘；
 //! 6. 应用视图操作，修订 +1；
-//!    随后发布消息事件：每条新追加的消息一次 `message/created`，每条被删除或回退移除的消息一次
-//!    `message/removed`（插入、替换不算追加，也不移除消息，不发布这两种事件）。两种事件都带上
+//!    随后发布消息事件：每条新追加的消息一次 `session-management/message/created`，每条被删除或回退移除的消息一次
+//!    `session-management/message/removed`（插入、替换不算追加，也不移除消息，不发布这两种事件）。两种事件都带上
 //!    消息本身，订阅方不必回读会话；
 //!
 //! 消息的 `is_persist` 与 `is_mute` 分别控制两件事：
 //!
 //! - `is_persist == false`：消息不写转录（第 4、5 步），只留在当前进程的内存视图里，重启后从
 //!   转录恢复时不再出现。编辑类写入的边界锚点会跳过这些消息，指向前一条真实存在过的条目；
-//! - `is_mute == true`：消息不让上层感知，第 6 步不发布它的 `message/created` 与
-//!   `message/removed`；消息接口（HTTP）也不返回它。消息本身仍按 `is_persist` 落盘、仍在视图里，
+//! - `is_mute == true`：消息不让上层感知，第 6 步不发布它的 `session-management/message/created` 与
+//!   `session-management/message/removed`；消息接口（HTTP）也不返回它。消息本身仍按 `is_persist` 落盘、仍在视图里，
 //!   上下文组装请求时照常读取它。静音标记随条目落盘（条目顶层 `isMute`），重启恢复后仍然静音。
 //! 7. 返回回执：`entry_seq` 与 `revision` 都是新的会话修订，`receipt_id` 为 `{session_id}:{revision}`，
 //!    `uuid` 取首条写入消息的 uuid，没有写入消息时取回退边界的 uuid。
@@ -59,6 +59,7 @@ use super::ids::generate_message_id;
 use super::message_log::{MessageLog, Op, revision_id, revision_number};
 use super::registry::SessionEntry;
 use super::session::{Session, map_write_error, registry_poisoned_write};
+use crate::codeagent::transcript::{entry_value, with_entry_envelope};
 
 /// 日志 target。
 const LOG_TARGET: &str = "codeagent_session";
@@ -76,9 +77,9 @@ struct WritePlan {
     receipt_uuid: Option<String>,
     /// 本次会写入转录的消息（追加=全部；编辑=op 内联的持久化新消息）；失败时用它对齐内存视图。
     persisted: Vec<Message>,
-    /// 写入成功后要发布的 `message/created` 事件载荷，按消息顺序。
+    /// 写入成功后要发布的 `session-management/message/created` 事件载荷，按消息顺序。
     created: Vec<MessageCreatedPayload>,
-    /// 写入成功后要发布的 `message/removed` 事件载荷，按视图顺序。
+    /// 写入成功后要发布的 `session-management/message/removed` 事件载荷，按视图顺序。
     removed: Vec<MessageRemovedPayload>,
 }
 
@@ -90,10 +91,10 @@ pub(super) struct PersistFailure {
     landed: usize,
 }
 
-/// 一条被删除或回退移除的消息对应的 `message/removed` 事件载荷，带上被移除的消息本身。
-fn removed_payload(entry: &SessionEntry, message: &Message) -> MessageRemovedPayload {
+/// 一条被删除或回退移除的消息对应的 `session-management/message/removed` 业务属性，带上被移除的消息本身；
+/// 会话归属在外层，发布时单独传入。
+fn removed_payload(message: &Message) -> MessageRemovedPayload {
     MessageRemovedPayload {
-        session_id: entry.context.session_id.clone(),
         message_id: message.head().id.clone(),
         info: Some(RemovedMessageInfo {
             uuid: message.head().uuid.clone(),
@@ -283,12 +284,13 @@ impl Session {
             .update_locked_entry(session_id, &write_lock, |entry| entry.log.apply(op))
             .map_err(wrap)?;
         // 视图已更新，此时发布消息事件：订阅方读到的视图包含这次写入的结果。`is_mute` 的消息
-        // 不让上层感知：它们既不产生 `message/created`，被移除时也不产生 `message/removed`。
+        // 不让上层感知：它们既不产生 `session-management/message/created`，被移除时也不产生
+        // `session-management/message/removed`。
         for payload in created {
             if payload.message.head().is_mute {
                 continue;
             }
-            self.inner.events.message_created(payload);
+            self.inner.events.message_created(session_id, payload);
         }
         for payload in removed {
             if payload
@@ -298,7 +300,7 @@ impl Session {
             {
                 continue;
             }
-            self.inner.events.message_removed(payload);
+            self.inner.events.message_removed(session_id, payload);
         }
         // ⑦
         Ok(AppendReceipt {
@@ -338,7 +340,7 @@ impl Session {
     }
 
     /// 追加的写入计划：补全后整体追加。插入到末尾复用本计划，但那不是追加，
-    /// 由 `notify_created` 决定是否为新消息发布 `message/created`。
+    /// 由 `notify_created` 决定是否为新消息发布 `session-management/message/created`。
     fn plan_append(
         &self,
         entry: &SessionEntry,
@@ -353,7 +355,6 @@ impl Session {
             messages
                 .iter()
                 .map(|message| MessageCreatedPayload {
-                    session_id: entry.context.session_id.clone(),
                     message_id: message.head().id.clone(),
                     uuid: message.head().uuid.clone(),
                     message: message.clone(),
@@ -386,6 +387,9 @@ impl Session {
     ///
     /// 区间内没有持久化消息时，退化为「在区间之后第一条持久化消息之前插入」；两者都没有时
     /// 只改内存视图，不写转录。
+    ///
+    /// 替换的新消息**全部非持久化**时（视图投影：只改内存、重启后按转录重建得到原文），即使
+    /// 区间内有持久化消息也不写操作条目——否则重放会把这段从可见历史里删掉。
     fn plan_replace(
         &self,
         entry: &SessionEntry,
@@ -399,7 +403,7 @@ impl Session {
         let (_, now) = self.now();
         let cwd = entry.workspace_cwd().to_path_buf();
         self.complete(&mut messages, &now);
-        let inline = inline_entries(&messages, &cwd);
+        let inline = inline_entries(&messages, &cwd, &entry.context.session_id);
         // 压缩的写入序列固定是 [compact 边界, 摘要]：带 CompactBoundary 的替换记为 `compact` op，
         // 供 `post_compact_only` / `keep_pre_compact` 使用；其余替换记为 `replace`。
         let is_compact = messages
@@ -410,7 +414,12 @@ impl Session {
         } else {
             OperationKind::Replace
         };
+        // 视图投影：替换后的消息全部不落盘时，操作条目本身也不需要落盘。此条只对非空替换
+        // 生效——空替换表示删除区间，仍要写操作条目。
+        let view_only =
+            !messages.is_empty() && messages.iter().all(|message| !message.head().is_persist);
         let entries = match persisted_bounds(view, start, end) {
+            _ if view_only => Vec::new(),
             Some((from, to)) => vec![op_entry(
                 kind,
                 Some(from),
@@ -469,7 +478,7 @@ impl Session {
         let (_, now) = self.now();
         let cwd = entry.workspace_cwd().to_path_buf();
         self.complete(&mut messages, &now);
-        let inline = inline_entries(&messages, &cwd);
+        let inline = inline_entries(&messages, &cwd, &entry.context.session_id);
         let entries = if inline.is_empty() {
             Vec::new()
         } else {
@@ -520,10 +529,7 @@ impl Session {
             )],
             None => Vec::new(),
         };
-        let removed = view[start..=end]
-            .iter()
-            .map(|message| removed_payload(entry, message))
-            .collect();
+        let removed = view[start..=end].iter().map(removed_payload).collect();
         Ok(WritePlan {
             entries,
             op: Op::Delete { start, end },
@@ -574,10 +580,7 @@ impl Session {
                 None => Vec::new(),
             },
         };
-        let removed = view[keep..]
-            .iter()
-            .map(|message| removed_payload(entry, message))
-            .collect();
+        let removed = view[keep..].iter().map(removed_payload).collect();
         Ok(WritePlan {
             entries,
             op: Op::Rewind { keep },
@@ -656,32 +659,42 @@ fn message_input(message: &Message, cwd: &Path) -> EntryInput {
 }
 
 /// op 载荷里的内联消息：只编码要落盘的新消息，`is_persist == false` 的不写。
-fn inline_entries(messages: &[Message], cwd: &Path) -> Vec<Value> {
+///
+/// 内联消息与直接追加走同一条编码（含会话归属），重放时与独立条目同形。
+fn inline_entries(messages: &[Message], cwd: &Path, session_id: &SessionId) -> Vec<Value> {
     messages
         .iter()
         .filter(|message| message.head().is_persist)
-        .map(|message| serde_json::to_value(message_entry(message, cwd)).unwrap_or(Value::Null))
+        .map(|message| with_entry_envelope(session_id, entry_value(message_input(message, cwd))))
         .collect()
 }
 
 /// 视图 `[start, end]` 内第一条与最后一条持久化消息的 uuid；区间里没有持久化消息时为 `None`。
 fn persisted_bounds(view: &[Message], start: usize, end: usize) -> Option<(String, String)> {
-    let from = view[start..=end]
-        .iter()
-        .find(|message| message.head().is_persist)?;
-    let to = view[start..=end]
-        .iter()
-        .rev()
-        .find(|message| message.head().is_persist)?;
-    Some((from.head().uuid.clone(), to.head().uuid.clone()))
+    let from = view[start..=end].iter().find_map(anchor_uuid)?;
+    let to = view[start..=end].iter().rev().find_map(anchor_uuid)?;
+    Some((from, to))
 }
 
 /// `from` 起第一条持久化消息的 uuid；没有时为 `None`（盘上表示「追加到末尾」）。
 fn next_persisted(view: &[Message], from: usize) -> Option<String> {
-    view[from..]
-        .iter()
-        .find(|message| message.head().is_persist)
-        .map(|message| message.head().uuid.clone())
+    view[from..].iter().find_map(anchor_uuid)
+}
+
+/// 编辑锚点指向的消息 uuid：持久化消息用自身，视图投影副本用元数据里记录的原消息 uuid。
+///
+/// 投影把旧工具结果换成 `is_persist == false` 的副本（不写替换操作、原文留在转录里），副本在
+/// [`context_management_contracts::ORIGINAL_UUID_META`] 里记住原条目 uuid。锚点解析到这里时
+/// 还原成原条目，删除/回退/插入才能真正作用在持久化历史上，而不是被跳过后留下可重放的原文。
+fn anchor_uuid(message: &Message) -> Option<String> {
+    let head = message.head();
+    if head.is_persist {
+        return Some(head.uuid.clone());
+    }
+    head.meta
+        .get(context_management_contracts::ORIGINAL_UUID_META)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 /// 定位闭区间 `[range.start, range.end]`：两端都要在当前视图里，且起点不晚于终点。

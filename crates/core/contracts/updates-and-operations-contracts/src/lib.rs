@@ -5,5 +5,6 @@
 //! depend on this crate instead of the implementation crate.
 
 pub mod service;
+pub mod recovery;
 pub mod updates;
 pub mod wire;

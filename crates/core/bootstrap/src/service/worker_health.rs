@@ -15,7 +15,7 @@ use tokio::sync::watch;
 mod dependencies;
 mod probe;
 pub(super) use dependencies::PluginDependencies;
-pub(super) use dependencies::{OptionalDependencyDiagnostic, WorkerDependencyRole};
+pub(super) use dependencies::{WorkerDependencyRole, optional_dependency_diagnostic};
 pub(super) use probe::WorkerProbeFence;
 
 #[derive(Serialize)]
@@ -198,13 +198,20 @@ impl WorkerProbeTarget {
         let Some(fence) = &self.probe_fence else {
             return (CheckSource::Observation, CheckStatus::Unavailable);
         };
-        fence
-            .run(
+        let mut readiness = observation.readiness.clone();
+        codeagent_plugin_runtime_diagnostics::worker_probe::until_retired(
+            async move {
+                let _ = readiness
+                    .wait_for(|state| *state != WorkerReadiness::Ready)
+                    .await;
+            },
+            fence.run(
                 budget,
                 || observation.is_ready(),
                 |remaining| remote.manual_health_probe(remaining),
-            )
-            .await
+            ),
+        )
+        .await
     }
 
     pub(super) fn resources(&self) -> Option<WorkerResources> {
@@ -244,7 +251,7 @@ impl WorkerObservation {
             remote: worker.remote(),
             process: worker.process_observation(),
             host: worker.host_observation(),
-            dependencies: load.map(PluginDependencies::from),
+            dependencies: load.map(dependencies::summarize),
         }
     }
 

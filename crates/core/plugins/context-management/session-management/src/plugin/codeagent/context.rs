@@ -8,19 +8,28 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
+use agent_runtime_contracts::execution_and_scheduling::Phase;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
-    EventEnvelope, LoopStageEvent,
+    AgentLoopStart, AgentLoopStartEvent, EventEnvelope, LoopStageEvent,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
 };
-use context_management_contracts::ToolCatalogService;
+use context_management_contracts::context::message_adapter::{
+    MessageAdapterRegistration, MessageAdapterService,
+};
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextPromptService, ContextService, ContextTokenMeterService,
 };
-use context_management_contracts::session::service::{
-    SessionClosedEvent, SessionCreatedEvent, SessionService, SessionStateRestoredEvent,
+use context_management_contracts::context::system_prompt_request::{
+    SystemPromptRequest, SYSTEM_PROMPT_REQUEST_KEY,
 };
+use context_management_contracts::context::ContextContextApi;
+use context_management_contracts::session::service::{
+    SessionClosedEvent, SessionCreatedEvent, SessionInfoGetEvent, SessionService,
+    SessionStateRestoredEvent,
+};
+use context_management_contracts::ToolCatalogService;
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
     ServiceLookupError,
@@ -29,7 +38,8 @@ use core_runtime_services::http_server::HttpServerService;
 use model_access_contracts::LlmRuntimeService;
 use model_selection_contracts::services::ModelSelector;
 
-use crate::codeagent::context::Context;
+use crate::codeagent::context::{Context, MessageAdapters, ToolPhaseTracker};
+use crate::codeagent::event_envelope::unpack;
 
 /// 日志 target。
 const LOG_TARGET: &str = "codeagent_context";
@@ -88,9 +98,22 @@ impl Plugin for ContextPlugin {
         let session = context.service_snapshot::<SessionService>()?;
         let prompt = context.service_snapshot::<ContextPromptService>()?;
         let run = context.clone();
-        let api = Arc::new(Context::new(Arc::clone(&session), prompt, run));
+        // 消息适配器登记表由本插件创建：一份交给 Context 在转换后求值，一份随服务发布给
+        // 其他插件（例如 compact-range）登记改写函数。
+        let message_adapters = Arc::new(MessageAdapters::default());
+        let tool_phase = Arc::new(ToolPhaseTracker::default());
+        let api = Arc::new(Context::new(
+            Arc::clone(&session),
+            prompt,
+            run,
+            Arc::clone(&message_adapters),
+            Arc::clone(&tool_phase),
+        ));
         register_recovery(&context, &api)?;
         register_usage(&context, &api)?;
+        register_tool_phase(&context, &api)?;
+        register_system_prompt(&context, &api)?;
+        register_session_usage(&context, &session)?;
         let service = Arc::new(ContextService {
             api: Box::new((*api).clone()),
         });
@@ -115,46 +138,198 @@ impl Plugin for ContextPlugin {
                 "session_http_endpoints_not_registered"
             );
         }
+        let registration: Arc<dyn MessageAdapterRegistration> = message_adapters.clone();
+        context.provide(Arc::new(MessageAdapterService { api: registration }))?;
         context.provide(service)?;
         Ok(())
     }
 }
 
-/// 订阅轮次阶段，在轮次结束补发 `context/usage`：此时本轮模型回复已落库，可以读到最新的
+/// 订阅轮次阶段，在轮次结束补发 `session-management/context/usage`：此时本轮模型回复已落库，可以读到最新的
 /// API usage。轮次开始时记下当时的用量锚点，轮尾只发布本轮新出现的锚点：本轮没有模型回复
 /// 或回复失败时不把上一轮的用量再发一次。
 fn register_usage(context: &PluginRunContext, api: &Arc<Context>) -> Result<(), ResourceError> {
     context.on(Listener::<LoopStageEvent>::observer({
         let api = Arc::clone(api);
-        // 各运行在轮次开始时的用量锚点，轮次结束时取走。
-        let anchors_at_start = Mutex::new(HashMap::new());
+        // 各运行在轮次开始时的用量锚点，轮次结束时取走；观察器是异步的，状态要能跨 await
+        // 转移进每次调用的 future，因此用 Arc 共享而不是借用。
+        let anchors_at_start = Arc::new(Mutex::new(HashMap::new()));
         move |_, envelope: EventEnvelope<LoopStageNotification>| {
             let payload = envelope.properties;
             let key = (payload.session_id.clone(), payload.run_id);
-            match payload.stage {
-                LoopStage::TurnStart => {
-                    anchors_at_start
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .insert(key, api.usage_anchor(&payload.session_id));
-                }
-                LoopStage::TurnEnd => {
-                    // 没有看到本轮开始就没有开始时的锚点，无法判定用量是否属于本轮：不发布。
-                    if let Some(anchor_at_start) = anchors_at_start
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .remove(&key)
-                    {
-                        api.publish_usage(&payload.session_id, anchor_at_start);
+            let api = Arc::clone(&api);
+            let anchors = Arc::clone(&anchors_at_start);
+            async move {
+                match payload.stage {
+                    LoopStage::TurnStart => {
+                        let anchor = api.usage_anchor(&payload.session_id);
+                        anchors
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .insert(key, anchor);
                     }
+                    LoopStage::TurnEnd => {
+                        // 没有看到本轮开始就没有开始时的锚点，无法判定用量是否属于本轮：
+                        // 不发布。
+                        let anchor = anchors
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .remove(&key);
+                        if let Some(anchor_at_start) = anchor {
+                            api.publish_usage(&payload.session_id, anchor_at_start)
+                                .await;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
+                Ok(())
             }
-            async { Ok(()) }
         }
     })
     .options(ListenerOptions::global()))?;
     Ok(())
+}
+
+/// 订阅轮次阶段，维护每个会话当前正在执行的工具调用标识。
+///
+/// `Before(ToolExecution)` 登记本轮回复里的调用；`After(ToolExecution)` 与运行/轮次收尾
+/// 清除登记。上下文组装据此把在途调用从请求里移除，而不是补成“结果丢失”。
+fn register_system_prompt(
+    context: &PluginRunContext,
+    api: &Arc<Context>,
+) -> Result<(), ResourceError> {
+    context.on(Listener::<AgentLoopStartEvent>::observer({
+        let api = Arc::clone(api);
+        move |_, envelope: EventEnvelope<AgentLoopStart>| {
+            let api = Arc::clone(&api);
+            async move {
+                let start = envelope.properties;
+                let request = start
+                    .agent_context
+                    .extras
+                    .as_ref()
+                    .and_then(|extras| extras.get(SYSTEM_PROMPT_REQUEST_KEY))
+                    .and_then(|value| {
+                        serde_json::from_value::<SystemPromptRequest>(value.clone()).ok()
+                    })
+                    .filter(|request| !request.is_empty());
+                let Some(request) = request else {
+                    return Ok(());
+                };
+                if write_system_prompt(&api, &start.session_id, &request)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(target: LOG_TARGET, "system_prompt_write_failed_at_loop_start");
+                }
+                Ok(())
+            }
+        }
+    })
+    .options(ListenerOptions::global()))?;
+    Ok(())
+}
+
+/// 依次调用 `set_system_prompt` 与 `append_system_prompt`：替换先于追加，没传的一项不触碰。
+async fn write_system_prompt(
+    api: &Context,
+    session_id: &core_contracts::SessionId,
+    request: &SystemPromptRequest,
+) -> Result<(), context_management_contracts::context::ViewError> {
+    if let Some(system) = request.system.as_ref() {
+        api.set_system_prompt(session_id, Some(system.clone()))
+            .await?;
+    }
+    if let Some(append) = request.append.as_ref() {
+        api.append_system_prompt(session_id, Some(append.clone()))
+            .await?;
+    }
+    Ok(())
+}
+
+fn register_tool_phase(
+    context: &PluginRunContext,
+    api: &Arc<Context>,
+) -> Result<(), ResourceError> {
+    let api = Arc::clone(api);
+    context.on(Listener::<LoopStageEvent>::observer(
+        move |_, envelope: EventEnvelope<LoopStageNotification>| {
+            let payload = envelope.properties;
+            match payload.stage {
+                LoopStage::Before(Phase::ToolExecution) => {
+                    api.begin_tool_execution(&payload.session_id);
+                }
+                LoopStage::After {
+                    phase: Phase::ToolExecution,
+                    ..
+                }
+                | LoopStage::LoopStart
+                | LoopStage::TurnStart
+                | LoopStage::TurnEnd
+                | LoopStage::LoopEnd { .. } => {
+                    api.end_tool_execution(&payload.session_id);
+                }
+                _ => {}
+            }
+            async { Ok(()) }
+        },
+    )
+    .options(ListenerOptions::global()))?;
+    Ok(())
+}
+
+/// 在 `post/session/get` 上补齐会话对象的累计 `tokens`。
+///
+/// 用量归本插件：会话端点在返回前派发 waterfall，这里按会话消息里的 API usage 求和后写进
+/// 响应体。只填空缺的键——前面的订阅方已经写入 `tokens` 时保持原样。读消息失败只留痕，
+/// 详情其余字段照常返回。
+fn register_session_usage(
+    context: &PluginRunContext,
+    sessions: &Arc<SessionService>,
+) -> Result<(), ResourceError> {
+    let sessions = Arc::clone(sessions);
+    context.on(Listener::<SessionInfoGetEvent>::around(
+        move |_ctx, mut body: serde_json::Value, next| {
+            let sessions = Arc::clone(&sessions);
+            Box::pin(async move {
+                fill_session_usage(&sessions, &mut body);
+                next.run(body).await
+            })
+        },
+    )
+    .options(ListenerOptions::global()))?;
+    Ok(())
+}
+
+/// 把累计用量写进会话响应体；响应体没有 `id` 或读不到消息时不做任何事。
+fn fill_session_usage(sessions: &SessionService, body: &mut serde_json::Value) {
+    if body.get("tokens").is_some() {
+        return;
+    }
+    let Some(session_id) = body
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(|id| core_contracts::SessionId::from(id.to_owned()))
+    else {
+        return;
+    };
+    match sessions.api.get_session_messages(&session_id, None) {
+        Ok(view) => {
+            if let Some(tokens) =
+                crate::codeagent::context::session_usage::sum_session_usage(&view.messages)
+            {
+                body["tokens"] = tokens;
+            }
+        }
+        Err(error) => {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = %session_id,
+                error = ?error,
+                "session_usage_unavailable"
+            );
+        }
+    }
 }
 
 /// 订阅会话创建/恢复事件补登记上下文句柄：插件重启后存活会话不会再走
@@ -165,24 +340,27 @@ fn register_usage(context: &PluginRunContext, api: &Arc<Context>) -> Result<(), 
 fn register_recovery(context: &PluginRunContext, api: &Arc<Context>) -> Result<(), ResourceError> {
     context.on(Listener::<SessionCreatedEvent>::observer({
         let api = Arc::clone(api);
-        move |_, payload| {
-            api.register_session(&payload.session_id);
+        move |_, envelope| {
+            let (session_id, _) = unpack(envelope);
+            api.register_session(&session_id);
             async { Ok(()) }
         }
     })
     .options(ListenerOptions::global()))?;
     context.on(Listener::<SessionStateRestoredEvent>::observer({
         let api = Arc::clone(api);
-        move |_, payload| {
-            api.register_session(&payload.session_id);
+        move |_, envelope| {
+            let (session_id, _) = unpack(envelope);
+            api.register_session(&session_id);
             async { Ok(()) }
         }
     })
     .options(ListenerOptions::global()))?;
     context.on(Listener::<SessionClosedEvent>::observer({
         let api = Arc::clone(api);
-        move |_, payload| {
-            api.unregister_session(&payload.session_id);
+        move |_, envelope| {
+            let (session_id, _) = unpack(envelope);
+            api.unregister_session(&session_id);
             async { Ok(()) }
         }
     })

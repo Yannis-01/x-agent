@@ -15,6 +15,7 @@ use axum::{Router, handler::Handler};
 pub use axum::{
     extract::OriginalUri,
     http::{Method, StatusCode, header},
+    response::IntoResponse,
 };
 use cordis_rs::{FiberHandle, FiberState, PluginRunContext};
 use std::{
@@ -25,6 +26,39 @@ use std::{
 type RegisterRoute = dyn Fn(&PluginRunContext, Method, &str, Router, Option<&'static RouteDeclaration>) -> io::Result<()>
     + Send
     + Sync;
+
+/// A route advertised by a plugin even while that plugin is not mounted.
+///
+/// The host installs a 503 fallback for declared routes that have no active
+/// registration, so an unmounted plugin keeps the route's pre-migration
+/// semantics instead of leaking the host's generic 404.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeclaredRoute {
+    pub method: Method,
+    /// Uses the same Axum-style path syntax as [`HttpRegistrar::register`].
+    pub path: &'static str,
+    pub plugin_id: &'static str,
+    pub unavailable_message: &'static str,
+}
+
+impl DeclaredRoute {
+    /// The problem-details response served while the declaring plugin is not mounted.
+    pub fn unavailable_response(&self) -> axum::response::Response {
+        let body = serde_json::json!({
+            "type": "https://codeagent/errors/unavailable",
+            "title": "unavailable",
+            "status": StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+            "code": "unavailable",
+            "detail": self.unavailable_message,
+            "instance": serde_json::Value::Null,
+            "request_id": serde_json::Value::Null,
+            "retryable": true,
+            "retry_after": serde_json::Value::Null,
+            "details": serde_json::Map::new(),
+        });
+        (StatusCode::SERVICE_UNAVAILABLE, axum::Json(body)).into_response()
+    }
+}
 
 /// Capability given to one plugin to register handlers during activation.
 #[derive(Clone)]
@@ -131,3 +165,6 @@ impl HttpRegistrar {
         (self.0)(ctx, method, path, router, contract)
     }
 }
+
+mod host_routes;
+pub use host_routes::{HostMethod, HostRoutes};

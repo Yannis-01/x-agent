@@ -39,13 +39,25 @@ pub(crate) fn standard(frame: &SseOutputFrame) -> SseWireFrame {
     SseWireFrame { event, data }
 }
 
-pub(crate) fn frame(wire: SseWireFrame, cursor: Option<&str>) -> Result<SseEvent, io::Error> {
+pub(crate) fn frame(
+    wire: SseWireFrame,
+    cursor: Option<&str>,
+    max_bytes: usize,
+) -> Result<SseEvent, io::Error> {
     if wire.event.is_empty() || wire.event.contains(['\n', '\r', '\0']) {
         return Err(io::Error::other("invalid SSE event type"));
+    }
+    let data = serde_json::to_string(&wire.data).map_err(io::Error::other)?;
+    let size = wire.event.len() + data.len() + 16 + cursor.map_or(0, |id| 5 + id.len());
+    if size > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "event exceeds SSE frame budget",
+        ));
     }
     let mut event = SseEvent::default().event(wire.event);
     if let Some(cursor) = cursor {
         event = event.id(cursor);
     }
-    event.json_data(wire.data).map_err(io::Error::other)
+    Ok(event.data(data))
 }

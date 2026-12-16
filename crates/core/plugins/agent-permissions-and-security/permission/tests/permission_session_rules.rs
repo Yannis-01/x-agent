@@ -14,8 +14,9 @@ use codeagent_plugin_permission::permission_rules::{
     EditSessionPermissionRules, EvaluatePermissionRules, GetPermissionRuleMatcherWithDefaults,
     ManagePermissionRules, MemoryRuleStore, session_rule_scope,
 };
+use context_management_contracts::EventEnvelope;
 use context_management_contracts::session::service::SessionClosedEvent;
-use context_management_contracts::session::session::SessionClosedPayload;
+use context_management_contracts::session::session::{SessionCloseReason, SessionClosedPayload};
 use cordis_plugin_sdk::Runtime;
 use serde_json::json;
 use std::sync::{
@@ -176,9 +177,18 @@ async fn sdv_session_rules_cleared_on_session_closed() {
     deny_read_in_session(&root, "other").await;
     assert_eq!(session_revision(&root, "s").await, 1);
 
-    root.emit::<SessionClosedEvent>(SessionClosedPayload {
-        session_id: "s".into(),
-    })
+    root.emit::<SessionClosedEvent>(
+        EventEnvelope::new(
+            "00000000-0000-7000-8000-000000000000",
+            "test",
+            "1970-01-01T00:00:00.000Z",
+            SessionClosedPayload {
+                cwd: None,
+                reason: SessionCloseReason::UserRequest,
+            },
+        )
+        .with_session_id("s"),
+    )
     .unwrap();
     // 监听器异步执行：等到该会话的规则被清除为止。
     for _ in 0..100 {
@@ -244,6 +254,7 @@ fn evaluation(subject: &str, workspace: Option<&str>, session: &str) -> Evaluati
                 subject: subject.into(),
                 workspace: workspace.map(str::to_owned),
                 session: session.into(),
+                    run: None,
             },
             turn_id: "t".into(),
             tool_use_id: "u".into(),
@@ -540,6 +551,7 @@ async fn sdv_session_scope_is_normalized() {
         subject: "bob".into(),
         workspace: None,
         session: "session-1".into(),
+        run: None,
     };
     assert_eq!(
         h.rules

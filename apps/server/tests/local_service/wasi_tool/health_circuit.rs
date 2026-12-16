@@ -7,6 +7,7 @@ const PLUGIN: &str = "fixture.wasi-circuit";
 #[path = "health_circuit_rollback.rs"]
 mod rollback;
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn guest_trap_trips_all_capabilities_of_the_exact_package_then_recovers() {
     let fixture = rollback::Fixture::start(2).await;

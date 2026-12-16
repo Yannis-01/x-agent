@@ -1,15 +1,47 @@
 use super::*;
 use agent_model_inference_support::sse::{SseTimers, body_frames};
 use core_contracts::CallContext;
+use model_access_contracts::inference::CallFailure;
+fn header_for_test() -> BlockHeader {
+    BlockHeader {
+        attempt_id: 0,
+        message_id: None,
+        model_request_id: None,
+        generation: None,
+        resolved_model_id: "fixture".into(),
+        resolved_model_name: None,
+        logical_model_id: None,
+        logical_model_name: None,
+    }
+}
+fn text_of(reply: &ModelReply) -> String {
+    reply
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
 
 fn chunks<'a>(
     body: Full<Bytes>,
     tools: &'a [TextOperation],
     context: CallContext,
-) -> ModelChunkStream<'a> {
-    decode_frames(
-        body_frames(body, context, SseTimers::start(), has_model_content),
-        tools,
+) -> std::pin::Pin<Box<dyn Stream<Item = Chunk> + Send + 'a>> {
+    Box::pin(
+        decode_frames(
+            body_frames(body, context, SseTimers::start(), has_model_content),
+            ToolSet::Fixed(tools.to_vec()),
+            header_for_test(),
+        )
+        .filter(|chunk| {
+            futures_util::future::ready(!matches!(
+                chunk,
+                Chunk::BlockStart { .. } | Chunk::Usage(_)
+            ))
+        }),
     )
 }
 use core_contracts::TextToolCall;
@@ -139,26 +171,31 @@ async fn shares_terminal_validation_for_json_and_sse_and_deduplicates_text_snaps
         &[],
         context(),
     );
-    let Some(ModelChunk::Start(header)) = output.next().await else {
+    let Some(Chunk::Start(header)) = output.next().await else {
         panic!("missing header");
     };
-    assert_eq!(header.message_id.as_deref(), Some("resp_1"));
+    assert_eq!(header.model_request_id.as_deref(), Some("resp_1"));
     assert!(
-        matches!(output.next().await, Some(ModelChunk::TextDelta { block_index: 0, text }) if text == "Hello")
+        matches!(output.next().await, Some(Chunk::TextDelta { block_index: 0, text }) if text == "Hello")
     );
     assert!(
-        matches!(output.next().await, Some(ModelChunk::TextDelta { block_index: 0, text }) if text == " world")
+        matches!(output.next().await, Some(Chunk::TextDelta { block_index: 0, text }) if text == " world")
     );
     assert!(
-        matches!(output.next().await, Some(ModelChunk::BlockCompleted { block_index: 0, block: ModelContentBlock::Text { text }, .. }) if text == "Hello world")
+        matches!(output.next().await, Some(Chunk::BlockCompleted { block_index: 0, block: ContentBlock::Text { text,.. }, .. }) if text == "Hello world")
     );
-    let Some(ModelChunk::Finish(Ok(streamed))) = output.next().await else {
+    let Some(Chunk::Finish(Ok(streamed))) = output.next().await else {
         panic!("missing final reply");
     };
     assert!(output.next().await.is_none());
-    let json = decode(response.to_string().as_bytes(), &[]).unwrap();
-    assert!(matches!(streamed.action, ModelAction::Final(text) if text == "Hello world"));
-    assert!(matches!(json.action, ModelAction::Final(text) if text == "Hello world"));
+    let (_, json) = decode(
+        response.to_string().as_bytes(),
+        &ToolSet::Fixed(vec![]),
+        header_for_test(),
+    )
+    .unwrap();
+    assert_eq!(text_of(&streamed), "Hello world");
+    assert_eq!(text_of(&json), "Hello world");
     assert_eq!(streamed.usage, json.usage);
     assert_eq!(streamed.usage.cached_input_tokens, 3);
 }
@@ -179,23 +216,23 @@ async fn multiple_blocks_keep_indexes_and_final_snapshot_order() {
         &[],
         context(),
     );
-    assert!(matches!(model.next().await, Some(ModelChunk::Start(_))));
+    assert!(matches!(model.next().await, Some(Chunk::Start(_))));
     assert!(
-        matches!(model.next().await, Some(ModelChunk::TextDelta { block_index:0, text }) if text == " second")
+        matches!(model.next().await, Some(Chunk::TextDelta { block_index:0, text }) if text == " second")
     );
     assert!(
-        matches!(model.next().await, Some(ModelChunk::TextDelta { block_index:1, text }) if text == "first")
+        matches!(model.next().await, Some(Chunk::TextDelta { block_index:1, text }) if text == "first")
     );
     assert!(matches!(
         model.next().await,
-        Some(ModelChunk::BlockCompleted { block_index: 1, .. })
+        Some(Chunk::BlockCompleted { block_index: 1, .. })
     ));
     assert!(matches!(
         model.next().await,
-        Some(ModelChunk::BlockCompleted { block_index: 0, .. })
+        Some(Chunk::BlockCompleted { block_index: 0, .. })
     ));
     assert!(
-        matches!(model.next().await, Some(ModelChunk::Finish(Ok(ModelReply { action: ModelAction::Final(text), .. }))) if text == "first second")
+        matches!(model.next().await, Some(Chunk::Finish(Ok(reply))) if text_of(&reply) == "first second")
     );
     assert!(model.next().await.is_none());
 }
@@ -216,17 +253,17 @@ async fn function_fragments_use_call_id_and_never_expose_an_incomplete_tool() {
         json!({"type":"response.completed","response":response}),
     ];
     let output: Vec<_> = chunks(body(&events), &state, context()).collect().await;
-    assert!(matches!(output.as_slice(), [ModelChunk::Start(_),
-        ModelChunk::BlockCompleted { block: ModelContentBlock::ToolUse { id, .. }, .. },
-        ModelChunk::Finish(Ok(ModelReply { action: ModelAction::TextTool(call), .. }))
-    ] if id == "call_1" && call.call_id == "call_1"));
+    assert!(matches!(output.as_slice(), [Chunk::Start(_),
+        Chunk::BlockCompleted { block: ContentBlock::ToolUse { id, .. }, .. },
+        Chunk::Finish(Ok(ModelReply { finish:StopReason::ToolUse,content, .. }))
+    ] if id == "call_1" && matches!(content.as_slice(),[ContentBlock::ToolUse{id,..}] if id=="call_1")));
     for forbidden in [
         chunks(body(&events[..1]), &state, context()),
         chunks(body(&events), &[], context()),
     ] {
         assert!(matches!(
             forbidden.collect::<Vec<_>>().await.as_slice(),
-            [ModelChunk::Finish(Err(_))]
+            [Chunk::Finish(Err(_))]
         ));
     }
 }
@@ -243,10 +280,16 @@ async fn recognizes_quota_in_responses_error_events_and_failed_responses() {
         let output: Vec<_> = chunks(body(&[event]), &[], context()).collect().await;
         assert!(matches!(
             output.as_slice(),
-            [ModelChunk::Finish(Err(error))] if error.public_code() == "quota_exhausted"
+            [Chunk::Finish(Err(error))] if error.error_code.as_deref() == Some("quota_exhausted")
         ));
     }
-    let error = decode(br#"{"error":{"message":"Account credits exhausted"}}"#, &[]).unwrap_err();
+    let error = decode(
+        br#"{"error":{"message":"Account credits exhausted"}}"#,
+        &ToolSet::Fixed(vec![]),
+        header_for_test(),
+    )
+    .err()
+    .unwrap();
     assert_eq!(error.public_code(), "quota_exhausted");
 }
 
@@ -256,7 +299,7 @@ async fn a_failed_or_truncated_stream_has_one_failed_terminal() {
     let output: Vec<_> = chunks(body(&[error]), &[], context()).collect().await;
     assert!(matches!(
         output.as_slice(),
-        [ModelChunk::Finish(Err(ModelFailure {
+        [Chunk::Finish(Err(CallFailure {
             category: ErrorCategory::RateLimited,
             ..
         }))]
@@ -274,9 +317,9 @@ async fn a_failed_or_truncated_stream_has_one_failed_terminal() {
         assert!(matches!(
             output.as_slice(),
             [
-                ModelChunk::Start(_),
-                ModelChunk::TextDelta { .. },
-                ModelChunk::Finish(Err(_))
+                Chunk::Start(_),
+                Chunk::TextDelta { .. },
+                Chunk::Finish(Err(_))
             ]
         ));
     }
@@ -284,7 +327,13 @@ async fn a_failed_or_truncated_stream_has_one_failed_terminal() {
 
 #[test]
 fn successful_http_status_does_not_mask_json_error_envelope() {
-    let error = decode(br#"{"error":{"code":"rate_limit_exceeded"}}"#, &[]).unwrap_err();
+    let error = decode(
+        br#"{"error":{"code":"rate_limit_exceeded"}}"#,
+        &ToolSet::Fixed(vec![]),
+        header_for_test(),
+    )
+    .err()
+    .unwrap();
     assert_eq!(error.category, ErrorCategory::RateLimited);
     assert!(error.usage.is_none());
 }
@@ -301,11 +350,11 @@ async fn cancellation_between_events_never_publishes_a_successful_terminal() {
         &[],
         context,
     );
-    assert!(matches!(output.next().await, Some(ModelChunk::Start(_))));
+    assert!(matches!(output.next().await, Some(Chunk::Start(_))));
     cancel.cancel();
     assert!(matches!(
         output.next().await,
-        Some(ModelChunk::Finish(Err(ModelFailure {
+        Some(Chunk::Finish(Err(CallFailure {
             category: ErrorCategory::Cancelled,
             usage: None,
             ..
@@ -331,8 +380,8 @@ async fn validated_output_limit_keeps_text_but_never_runs_a_pending_tool() {
     .collect()
     .await;
     assert!(matches!(output.as_slice(), [
-        ModelChunk::Start(_), ModelChunk::TextDelta { .. },
-        ModelChunk::BlockCompleted { block: ModelContentBlock::Text { .. }, .. },
-        ModelChunk::Finish(Ok(ModelReply { action:ModelAction::Final(text), .. }))
-    ] if text == "partial"));
+        Chunk::Start(_), Chunk::TextDelta { .. },
+        Chunk::BlockCompleted { block: ContentBlock::Text { .. }, .. },
+        Chunk::Finish(Ok(reply))
+     ] if text_of(reply)=="partial" && reply.finish==StopReason::MaxTokens && reply.content.len()==1));
 }

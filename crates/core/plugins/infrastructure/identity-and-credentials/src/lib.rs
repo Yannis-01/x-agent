@@ -1,5 +1,8 @@
 //! 受信任本机启动器使用的设备凭据服务。
 
+pub use agent_local_credentials::{
+    protect_settings_model_credential, unprotect_settings_model_credential,
+};
 use cordis_plugin_sdk::GenerationCancellation;
 pub use identity_and_credentials_contracts::identity::{
     BROWSER_NONCE_TTL, CredentialError, DevicePrincipal, IssuedBrowserNonce, IssuedToken,
@@ -19,8 +22,12 @@ use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 mod browser;
+mod launcher_renewal;
+pub use launcher_renewal::{LAUNCHER_RENEWAL_INTERVAL, refresh_launcher_credential};
 mod platform_login;
 mod plugin;
+mod revocation;
+pub mod revocation_http;
 
 pub use plugin::{DeviceCredentialsPlugin, PublishAuthenticatedUserProfilePlugin, login_cli};
 pub use plugin::{
@@ -28,6 +35,8 @@ pub use plugin::{
     PlatformLoginCommandBinding, PlatformLoginCommandClient, PlatformLoginControl,
     PlatformLoginExtension, PlatformLoginPlugin, PlatformLoginPluginConfig,
 };
+
+pub use revocation::{LocalDeviceRevocationError, revoke_local_device};
 
 const SECRET_BYTES: usize = 32;
 

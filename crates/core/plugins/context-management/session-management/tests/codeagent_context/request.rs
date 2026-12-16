@@ -30,7 +30,7 @@ async fn request_context_appends_assembled_attachments_to_the_session() {
     let handle = context.api.create_session_context(&s).await.unwrap();
 
     let request = handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
 
@@ -82,7 +82,7 @@ async fn assembled_attachments_are_written_once_by_their_provider() {
 
     for _ in 0..2_u32 {
         let request = handle
-            .get_request_context(&s, None, model(), query_source())
+            .get_request_context(&s, None, model(), query_source(), None)
             .await
             .unwrap();
         assert_eq!(request.messages.len(), 3);
@@ -129,7 +129,7 @@ async fn get_request_context_at_a_revision_does_not_collect_attachments() {
     let revision = fake.get_session_messages(&s, None).unwrap().revision;
 
     let request = handle
-        .get_request_context(&s, Some(revision), model(), query_source())
+        .get_request_context(&s, Some(revision), model(), query_source(), None)
         .await
         .unwrap();
 
@@ -170,7 +170,7 @@ async fn assembly_phase_limits_come_from_the_model_service_not_the_meter() {
     let handle = context.api.create_session_context(&s).await.unwrap();
 
     handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
 
@@ -186,7 +186,7 @@ async fn get_request_context_on_unknown_session_returns_session_not_found() {
     assert!(matches!(
         context
             .api
-            .get_request_context(&ghost, None, model(), query_source())
+            .get_request_context(&ghost, None, model(), query_source(), None)
             .await,
         Err(ViewError::SessionNotFound)
     ));
@@ -231,7 +231,7 @@ async fn assembly_phase_limits_follow_the_session_model_when_the_caller_has_none
         model_id: String::new(),
     };
     handle
-        .get_request_context(&s, None, unnamed, query_source())
+        .get_request_context(&s, None, unnamed, query_source(), None)
         .await
         .unwrap();
 
@@ -250,7 +250,7 @@ async fn get_request_context_assembles_prompt_messages_and_tools() {
     let handle = context.api.create_session_context(&s).await.unwrap();
 
     let request = handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
 
@@ -270,11 +270,11 @@ async fn request_context_prepends_static_attachments_without_persisting_them() {
     let handle = context.api.create_session_context(&s).await.unwrap();
 
     let first = handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
     let second = handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
 
@@ -298,14 +298,14 @@ async fn get_request_context_with_stale_revision_returns_invalid_revision() {
 
     assert!(matches!(
         handle
-            .get_request_context(&s, stale, model(), query_source())
+            .get_request_context(&s, stale, model(), query_source(), None)
             .await,
         Err(ViewError::InvalidRevision)
     ));
 }
 
 #[tokio::test]
-async fn pre_context_final_appends_additional_attachments() {
+async fn post_context_final_appends_additional_attachments() {
     let fake = Arc::new(support::FakeSession::new());
     fake.set_messages(vec![msg("m1", Message::User)]);
     let session_messages = fake.messages_snapshot();
@@ -318,8 +318,8 @@ async fn pre_context_final_appends_additional_attachments() {
     let s = SessionId::from("s");
     let _hook = subscribe(
         &root,
-        Listener::<ContextPreContextEvent>::sync(|_, _| {
-            Ok(PreContextDecision {
+        Listener::<ContextPostContextEvent>::sync(|_, _| {
+            Ok(PostContextDecision {
                 action: DecisionAction::Final,
                 system_message_edits: vec![],
                 additional_attachments: vec![attachment("pre.txt")],
@@ -331,7 +331,7 @@ async fn pre_context_final_appends_additional_attachments() {
     let handle = context.api.create_session_context(&s).await.unwrap();
 
     let request = handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
 
@@ -356,8 +356,8 @@ async fn attachments_stay_out_of_the_request_without_an_attachments_service() {
     let s = SessionId::from("s");
     let _hook = subscribe(
         &root,
-        Listener::<ContextPreContextEvent>::sync(|_, _| {
-            Ok(PreContextDecision {
+        Listener::<ContextPostContextEvent>::sync(|_, _| {
+            Ok(PostContextDecision {
                 action: DecisionAction::Final,
                 system_message_edits: vec![],
                 additional_attachments: vec![attachment("pre.txt")],
@@ -369,7 +369,7 @@ async fn attachments_stay_out_of_the_request_without_an_attachments_service() {
     let handle = context.api.create_session_context(&s).await.unwrap();
 
     let request = handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
 
@@ -400,21 +400,16 @@ async fn pre_context_dispatch_error_falls_back_to_the_default_request() {
     let later_polls = Arc::clone(&polls);
     let _final = subscribe(
         &root,
-        Listener::<ContextPreContextEvent>::sync(move |_, _| {
+        Listener::<ContextPreContextEvent>::sync(move |_, payload| {
             later_polls.lock().unwrap().push("final");
-            Ok(PreContextDecision {
-                action: DecisionAction::Final,
-                system_message_edits: vec![SystemMessageEdit::Override(vec![system_block("X")])],
-                additional_attachments: vec![],
-                tools_override: None,
-            })
+            Ok(PreContextDecision::Continue(payload))
         }),
     )
     .await;
     let handle = context.api.create_session_context(&s).await.unwrap();
 
     let request = handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
 
@@ -449,7 +444,7 @@ async fn post_context_subscriber_sees_assembled_request() {
     let handle = context.api.create_session_context(&s).await.unwrap();
 
     let request = handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
 
@@ -492,7 +487,7 @@ async fn post_context_final_appends_attachment_message() {
     let handle = context.api.create_session_context(&s).await.unwrap();
 
     let request = handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
 
@@ -525,7 +520,7 @@ async fn attachment_with_non_string_content_is_skipped() {
     let handle = context.api.create_session_context(&s).await.unwrap();
 
     let request = handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
 
@@ -552,7 +547,7 @@ async fn get_request_context_passes_session_cwd_and_options_to_prompt() {
     let handle = context.api.create_session_context(&s).await.unwrap();
 
     let request = handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
 
@@ -573,7 +568,7 @@ async fn get_request_context_without_tool_catalog_yields_empty_tools() {
 
     // 未挂载工具目录：请求照常组装，工具清单为空并记录一次 debug（TODO 标注见实现）。
     let request = handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
 
@@ -600,7 +595,7 @@ async fn get_request_context_uses_tool_catalog() {
     let handle = context.api.create_session_context(&s).await.unwrap();
 
     let request = handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
 
@@ -631,11 +626,11 @@ async fn sdv_catalog_receives_request_model() {
     let handle = context.api.create_session_context(&s).await.unwrap();
 
     handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
     handle
-        .get_request_context(&s, None, another.clone(), query_source())
+        .get_request_context(&s, None, another.clone(), query_source(), None)
         .await
         .unwrap();
 
@@ -677,7 +672,7 @@ async fn attachment_without_a_model_message_is_dropped() {
     let handle = context.api.create_session_context(&s).await.unwrap();
 
     let request = handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
 
@@ -712,7 +707,7 @@ async fn string_attachment_is_dropped_when_the_attachments_service_declines() {
     let handle = context.api.create_session_context(&s).await.unwrap();
 
     let request = handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
 
@@ -773,7 +768,7 @@ async fn request_context_reassembles_blocks_of_one_model_reply() {
     let session = SessionId::from("s");
     let handle = context.api.create_session_context(&session).await.unwrap();
     let request = handle
-        .get_request_context(&session, None, model(), query_source())
+        .get_request_context(&session, None, model(), query_source(), None)
         .await
         .unwrap();
 
@@ -808,6 +803,237 @@ async fn request_context_reassembles_blocks_of_one_model_reply() {
     assert_eq!(fake.messages_snapshot().len(), 8);
 }
 
+/// 未配对调用的结果只补在请求里：会话视图保持原样，重复组装不会累积。
+#[tokio::test]
+async fn missing_tool_result_is_backfilled_in_memory() {
+    let fake = Arc::new(support::FakeSession::new());
+    fake.set_messages(vec![
+        msg("user", Message::User),
+        tool_use_message("tool-line", "call-0"),
+        msg("next", Message::User),
+    ]);
+    let (_runtime, _root, context) = mounted(fake.clone()).await;
+    let session = SessionId::from("s");
+    let handle = context.api.create_session_context(&session).await.unwrap();
+
+    for _ in 0..2_u32 {
+        let request = handle
+            .get_request_context(&session, None, model(), query_source(), None)
+            .await
+            .unwrap();
+        let [user, call, lost, next] = request.messages.as_slice() else {
+            panic!("expected user, tool call, backfilled result and next user message");
+        };
+        assert!(matches!(user.role, Role::User));
+        assert_tool_use(call, "call-0");
+        assert_lost_tool_result(lost, "call-0");
+        assert!(matches!(next.role, Role::User));
+        // 内存回填：请求组装不写会话。
+        assert_eq!(fake.messages_snapshot().len(), 3);
+    }
+}
+
+/// 不在工具执行阶段时，末尾无结果的调用按丢失处理；真实结果到达后只保留真实结果。
+#[tokio::test]
+async fn tail_tool_use_is_backfilled_outside_tool_execution() {
+    let fake = Arc::new(support::FakeSession::new());
+    fake.set_messages(vec![
+        msg("user", Message::User),
+        tool_use_message("tool-line", "call-0"),
+    ]);
+    let (_runtime, _root, context) = mounted(fake.clone()).await;
+    let session = SessionId::from("s");
+    let handle = context.api.create_session_context(&session).await.unwrap();
+
+    let first = handle
+        .get_request_context(&session, None, model(), query_source(), None)
+        .await
+        .unwrap();
+    assert_eq!(first.messages.len(), 3);
+    assert_lost_tool_result(&first.messages[2], "call-0");
+    assert_eq!(fake.messages_snapshot().len(), 2);
+
+    // 工具执行结束，真实结果写入会话；下一次请求只带真实结果。
+    fake.set_messages(vec![
+        msg("user", Message::User),
+        tool_use_message("tool-line", "call-0"),
+        tool_result_message("result-line", "call-0", "done"),
+    ]);
+    let second = handle
+        .get_request_context(&session, None, model(), query_source(), None)
+        .await
+        .unwrap();
+    assert_eq!(second.messages.len(), 3);
+    assert!(matches!(
+        &second.messages[2].content,
+        MessageContent::Blocks(blocks) if matches!(
+            blocks.as_slice(),
+            [ContentBlock::ToolResult {
+                tool_use_id,
+                content: Some(MessageContent::Text(text)),
+                is_error: Some(false),
+                ..
+            }] if tool_use_id == "call-0" && text == "done"
+        )
+    ));
+}
+
+/// 工具执行阶段：在途调用从本次请求里移除，不补“结果丢失”；执行结束后才按丢失回填。
+#[tokio::test]
+async fn in_flight_tool_use_is_removed_while_tool_execution_is_active() {
+    let fake = Arc::new(support::FakeSession::new());
+    fake.set_messages(vec![
+        msg("user", Message::User),
+        tool_use_message("tool-line", "call-0"),
+    ]);
+    let (_runtime, root, context) = mounted(fake.clone()).await;
+    let session = SessionId::from("s");
+    let handle = context.api.create_session_context(&session).await.unwrap();
+
+    emit_stage(
+        &root,
+        loop_stage(&session, LoopStage::Before(Phase::ToolExecution)),
+    );
+    let request = handle
+        .get_request_context(&session, None, model(), query_source(), None)
+        .await
+        .unwrap();
+    // 只有工具调用块的 assistant 消息被整条移除；不产生任何“结果丢失”。
+    assert_eq!(request.messages.len(), 1);
+    assert!(matches!(request.messages[0].role, Role::User));
+    assert_eq!(fake.messages_snapshot().len(), 2);
+
+    emit_stage(
+        &root,
+        loop_stage(
+            &session,
+            LoopStage::After {
+                phase: Phase::ToolExecution,
+                result: PhaseResult::Completed,
+                skipped: None,
+                error: None,
+                tool_call_count: Some(1),
+            },
+        ),
+    );
+    let request = handle
+        .get_request_context(&session, None, model(), query_source(), None)
+        .await
+        .unwrap();
+    assert_eq!(request.messages.len(), 3);
+    assert_lost_tool_result(&request.messages[2], "call-0");
+}
+
+/// 工具执行阶段只移除当前批次；更早的未配对调用仍按丢失回填。
+#[tokio::test]
+async fn only_the_current_batch_is_removed_while_tool_execution_is_active() {
+    let fake = Arc::new(support::FakeSession::new());
+    fake.set_messages(vec![
+        msg("user", Message::User),
+        tool_use_message("old-tool", "call-old"),
+        tool_use_message("running-tool", "call-running"),
+    ]);
+    let (_runtime, root, context) = mounted(fake.clone()).await;
+    let session = SessionId::from("s");
+    let handle = context.api.create_session_context(&session).await.unwrap();
+
+    emit_stage(
+        &root,
+        loop_stage(&session, LoopStage::Before(Phase::ToolExecution)),
+    );
+    let request = handle
+        .get_request_context(&session, None, model(), query_source(), None)
+        .await
+        .unwrap();
+
+    assert_eq!(request.messages.len(), 3);
+    assert_tool_use(&request.messages[1], "call-old");
+    assert_lost_tool_result(&request.messages[2], "call-old");
+    let text = format!("{:?}", request.messages);
+    assert!(!text.contains("call-running"), "{text}");
+}
+
+/// 已有完整交换：真实结果不会被替换或重复。
+#[tokio::test]
+async fn paired_tool_result_is_kept_verbatim() {
+    let fake = Arc::new(support::FakeSession::new());
+    fake.set_messages(vec![
+        tool_use_message("tool-line", "call-0"),
+        tool_result_message("result-line", "call-0", "ok"),
+    ]);
+    let (_runtime, _root, context) = mounted(fake.clone()).await;
+    let session = SessionId::from("s");
+    let handle = context.api.create_session_context(&session).await.unwrap();
+
+    let request = handle
+        .get_request_context(&session, None, model(), query_source(), None)
+        .await
+        .unwrap();
+
+    assert_eq!(request.messages.len(), 2);
+    assert!(matches!(
+        &request.messages[1].content,
+        MessageContent::Blocks(blocks) if matches!(
+            blocks.as_slice(),
+            [ContentBlock::ToolResult {
+                tool_use_id,
+                content: Some(MessageContent::Text(text)),
+                is_error: Some(false),
+                ..
+            }] if tool_use_id == "call-0" && text == "ok"
+        )
+    ));
+}
+
+fn tool_use_message(id: &str, tool_use_id: &str) -> Message {
+    block_message(
+        id,
+        Message::Assistant,
+        MessageBlock::ToolUse {
+            id: ToolCallId::new(tool_use_id),
+            name: "echo".into(),
+            input: serde_json::json!({}),
+        },
+    )
+}
+
+fn tool_result_message(id: &str, tool_use_id: &str, text: &str) -> Message {
+    block_message(
+        id,
+        Message::Tool,
+        MessageBlock::ToolResult {
+            tool_use_id: ToolCallId::new(tool_use_id),
+            content: serde_json::json!(text),
+            is_error: false,
+        },
+    )
+}
+
+fn assert_tool_use(message: &AdapterMessage, expected: &str) {
+    assert!(matches!(
+        &message.content,
+        MessageContent::Blocks(blocks) if matches!(
+            blocks.as_slice(),
+            [ContentBlock::ToolUse { id, .. }] if id == expected
+        )
+    ));
+}
+
+fn assert_lost_tool_result(message: &AdapterMessage, expected: &str) {
+    assert!(matches!(
+        &message.content,
+        MessageContent::Blocks(blocks) if matches!(
+            blocks.as_slice(),
+            [ContentBlock::ToolResult {
+                tool_use_id,
+                content: Some(MessageContent::Text(text)),
+                is_error: Some(true),
+                ..
+            }] if tool_use_id == expected && text == "tool result lost"
+        )
+    ));
+}
+
 #[tokio::test]
 async fn session_attachment_message_reaches_the_request_as_user_text() {
     let fake = Arc::new(support::FakeSession::new());
@@ -815,7 +1041,7 @@ async fn session_attachment_message_reaches_the_request_as_user_text() {
         session_attachment_message(
             "date",
             attachment_subtype::DATE_CHANGE,
-            serde_json::json!("Today's date is now 2026-12-08."),
+            serde_json::json!("Today's date is 2026-12-08."),
         ),
         msg_with_text("m1", Message::User, "hello"),
     ]);
@@ -829,13 +1055,19 @@ async fn session_attachment_message_reaches_the_request_as_user_text() {
     let handle = context.api.create_session_context(&s).await.unwrap();
 
     let request = handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
 
     // 附件正文经登记的序列化服务作为用户侧文本进入请求；请求里没有模型接入层不接受的扩展块。
     assert_eq!(request.messages.len(), 2);
-    assert_adapter_attachment_message(&request.messages[0], "Today's date is now 2026-12-08.");
+    // 日期提醒面向模型时包一层 system-reminder，并提醒模型不要向用户复述这次系统注入。
+    assert_adapter_attachment_message(
+        &request.messages[0],
+        "<system-reminder>\nToday's date is 2026-12-08.\n\
+         DO NOT mention this to user explicitly because they are already aware.\n\
+         </system-reminder>",
+    );
     assert_adapter_text_message(&request.messages[1], Role::User, "hello");
     assert!(request.messages.iter().all(|message| {
         !matches!(
@@ -859,7 +1091,7 @@ async fn session_attachment_message_without_text_is_dropped() {
     let handle = context.api.create_session_context(&s).await.unwrap();
 
     let request = handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
 
@@ -880,7 +1112,7 @@ async fn session_attachment_message_with_empty_text_is_dropped() {
     let handle = context.api.create_session_context(&s).await.unwrap();
 
     let request = handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
 
@@ -916,11 +1148,155 @@ async fn image_and_document_blocks_and_textless_extensions_are_dropped() {
     let handle = context.api.create_session_context(&s).await.unwrap();
 
     let request = handle
-        .get_request_context(&s, None, model(), query_source())
+        .get_request_context(&s, None, model(), query_source(), None)
         .await
         .unwrap();
 
     // 图片与文档块没有可以发给模型的文本，只保留文本块；只含这些块的消息与没有文本的扩展消息整条丢弃。
     assert_eq!(request.messages.len(), 1);
     assert_adapter_text_message(&request.messages[0], Role::User, "hello");
+}
+
+/// 请求级覆盖项：系统提示 override 整体替换、append 接在末尾。
+#[tokio::test]
+async fn request_option_overrides_and_appends_system() {
+    let (_runtime, _root, context) = mounted(Arc::new(support::FakeSession::new())).await;
+    let s = SessionId::from("s");
+    let handle = context.api.create_session_context(&s).await.unwrap();
+    let option = RequestContextOption {
+        system_override: Some(vec![system_block("X")]),
+        system_append: vec![system_block("Y")],
+        ..Default::default()
+    };
+
+    let request = handle
+        .get_request_context(&s, None, model(), query_source(), Some(option))
+        .await
+        .unwrap();
+
+    assert_eq!(system_texts(&request), ["X", "Y"]);
+}
+
+/// 请求级覆盖项：工具 override 在系统提示生成之前生效，append 接在末尾。
+#[tokio::test]
+async fn request_option_overrides_and_appends_tools() {
+    let fake = Arc::new(support::FakeSession::new());
+    fake.set_messages(vec![msg("m1", Message::User)]);
+    let prompt = FakePrompt::new("SYS");
+    let (_runtime, _root, context) = mounted_with_setup(fake, prompt.clone(), |root| async move {
+        root.plugin(
+            FakeCatalogPlugin,
+            FakeCatalogConfig::new(vec![tool()], Arc::new(Mutex::new(Vec::new()))),
+        )
+        .await
+        .unwrap();
+    })
+    .await;
+    let s = SessionId::from("s");
+    let handle = context.api.create_session_context(&s).await.unwrap();
+    let mut appended = tool_schema();
+    appended.name = "extra".into();
+    let option = RequestContextOption {
+        tools_override: Some(Vec::new()),
+        tools_append: vec![appended],
+        ..Default::default()
+    };
+
+    let request = handle
+        .get_request_context(&s, None, model(), query_source(), Some(option))
+        .await
+        .unwrap();
+
+    // override 清空目录工具，append 补一个；系统提示按最终清单生成。
+    assert_eq!(request.tools.len(), 1);
+    assert_eq!(request.tools[0].name, "extra");
+    assert_eq!(
+        prompt.seen().expect("prompt was assembled").tools[0].name,
+        "extra"
+    );
+}
+
+/// 请求级覆盖项：消息 override 整体替换转换后的消息，append 接在末尾。
+#[tokio::test]
+async fn request_option_overrides_and_appends_messages() {
+    let fake = Arc::new(support::FakeSession::new());
+    fake.set_messages(vec![msg("m1", Message::User)]);
+    let (_runtime, _root, context) = mounted(fake).await;
+    let s = SessionId::from("s");
+    let handle = context.api.create_session_context(&s).await.unwrap();
+    let adapter = |text: &str| AdapterMessage {
+        role: Role::User,
+        content: MessageContent::Text(text.to_owned()),
+    };
+    let option = RequestContextOption {
+        message_override: Some(vec![adapter("m")]),
+        message_append: vec![adapter("n")],
+        ..Default::default()
+    };
+
+    let request = handle
+        .get_request_context(&s, None, model(), query_source(), Some(option))
+        .await
+        .unwrap();
+
+    assert_eq!(request.messages.len(), 2);
+    assert_adapter_text_message(&request.messages[0], Role::User, "m");
+    assert_adapter_text_message(&request.messages[1], Role::User, "n");
+}
+
+/// 请求级覆盖项只对当次请求生效：下一次不带 option 时回到默认组装。
+#[tokio::test]
+async fn request_option_is_not_persisted() {
+    let fake = Arc::new(support::FakeSession::new());
+    fake.set_messages(vec![msg("m1", Message::User)]);
+    let (_runtime, _root, context) = mounted(fake).await;
+    let s = SessionId::from("s");
+    let handle = context.api.create_session_context(&s).await.unwrap();
+    let option = RequestContextOption {
+        system_override: Some(vec![system_block("OPT")]),
+        ..Default::default()
+    };
+
+    let first = handle
+        .get_request_context(&s, None, model(), query_source(), Some(option))
+        .await
+        .unwrap();
+    let second = handle
+        .get_request_context(&s, None, model(), query_source(), None)
+        .await
+        .unwrap();
+
+    assert_eq!(system_texts(&first), ["OPT"]);
+    assert_eq!(system_texts(&second), ["SYS"]);
+}
+
+/// post/context 的 Final 仍是最后一环：可以覆盖请求级 option 的结果。
+#[tokio::test]
+async fn post_context_final_wins_over_request_option() {
+    let (_runtime, root, context) = mounted(Arc::new(support::FakeSession::new())).await;
+    let s = SessionId::from("s");
+    let _hook = subscribe(
+        &root,
+        Listener::<ContextPostContextEvent>::sync(|_, _| {
+            Ok(PostContextDecision {
+                action: DecisionAction::Final,
+                system_message_edits: vec![SystemMessageEdit::Override(vec![system_block("POST")])],
+                additional_attachments: Vec::new(),
+                tools_override: None,
+            })
+        }),
+    )
+    .await;
+    let handle = context.api.create_session_context(&s).await.unwrap();
+    let option = RequestContextOption {
+        system_override: Some(vec![system_block("OPT")]),
+        ..Default::default()
+    };
+
+    let request = handle
+        .get_request_context(&s, None, model(), query_source(), Some(option))
+        .await
+        .unwrap();
+
+    assert_eq!(system_texts(&request), ["POST"]);
 }

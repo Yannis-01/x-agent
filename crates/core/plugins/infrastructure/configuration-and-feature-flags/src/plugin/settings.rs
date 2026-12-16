@@ -1,5 +1,5 @@
 use crate::settings::{
-    ChangeFuture, ChangeHook, ModelProviderWrite, SettingsEngine, SettingsPaths,
+    ChangeFuture, ChangeHook, ModelProviderWrite, SettingsEngine, SettingsPaths, StartupSettings,
     storage::SchemaExport,
 };
 use agent_runtime_activity::{DetachedWritePermit, DetachedWrites};
@@ -10,10 +10,10 @@ use configuration_and_feature_flags_contracts::services::{
 };
 use configuration_and_feature_flags_contracts::settings::*;
 use cordis_plugin_sdk::{
-    EventRouting, GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError,
-    Service,
+    EventRouting, GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service,
 };
-use std::{convert::Infallible, sync::Arc, time::Duration};
+use core_runtime_services::http_server::HttpServerService;
+use std::{convert::Infallible, io, path::PathBuf, sync::Arc, time::Duration};
 
 struct CordisHook(PluginRunContext, std::sync::Weak<SettingsEngine>);
 impl ChangeHook for CordisHook {
@@ -137,6 +137,24 @@ impl Service for ModelProviderSettings {
 }
 
 impl ModelProviderSettings {
+    /// Transient process inputs, separate from the writable user snapshot.
+    pub fn startup_model_layers(&self) -> Result<(Document, Document), SettingsError> {
+        let _permit = self.0.admit()?;
+        Ok((
+            self.0.engine.model_selectors(None)?,
+            self.0.engine.model_flags(),
+        ))
+    }
+
+    /// Only the model and provider selectors of an authorized shared project.
+    pub fn project_selectors(
+        &self,
+        project: &crate::settings::ProjectModelSettings,
+    ) -> Result<Document, SettingsError> {
+        let _permit = self.0.admit()?;
+        self.0.engine.model_selectors(Some(project))
+    }
+
     pub fn user_snapshot(&self) -> Result<Option<Document>, SettingsError> {
         let _permit = self.0.admit()?;
         self.0.engine.user_model_settings()
@@ -259,26 +277,56 @@ impl SettingsBackend for Services {
 
 /// Mounted once per Core. Workspace identity is an input to the published services.
 #[derive(Default)]
-pub struct SettingsPlugin;
+pub struct SettingsPlugin {
+    user_settings_dir: Option<PathBuf>,
+    startup: StartupSettings,
+}
+
+/// Preserve the unit-style mount for hosts supplying their own SettingsPaths.
+#[allow(non_upper_case_globals)]
+pub const SettingsPlugin: SettingsPlugin = SettingsPlugin {
+    user_settings_dir: None,
+    startup: StartupSettings {
+        enabled_sources: None,
+        flag_document: None,
+    },
+};
+
+impl SettingsPlugin {
+    /// Override only the user settings.json location when using the host environment.
+    pub fn with_user_settings_dir(dir: Option<PathBuf>) -> Self {
+        Self {
+            user_settings_dir: dir,
+            ..Self::default()
+        }
+    }
+
+    /// Apply process-wide source restrictions and in-memory settings to this mount.
+    pub fn with_startup_settings(mut self, settings: StartupSettings) -> Self {
+        self.startup = settings;
+        self
+    }
+}
 impl Plugin for SettingsPlugin {
     /// Explicit paths override the process environment for this plugin instance.
     type Config = Option<SettingsPaths>;
     /// Cordis keeps the field catalog and workspace bindings across restarts of this instance.
     type Input = Arc<SettingsEngine>;
     type PrepareError = SettingsError;
-    type ApplyError = ResourceError;
+    type ApplyError = io::Error;
     fn name(&self) -> &str {
         SettingsProvider::NAME
     }
     fn prepare(&self, paths: Self::Config) -> Result<Self::Input, Self::PrepareError> {
-        let paths = match paths {
-            Some(paths) => paths,
-            None => SettingsPaths::from_env()?,
-        };
-        Ok(Arc::new(SettingsEngine::new(paths)))
+        let engine = SettingsEngine::for_plugin(
+            paths,
+            self.user_settings_dir.as_deref(),
+            self.startup.clone(),
+        )?;
+        Ok(Arc::new(engine))
     }
     fn inject(&self, _: &Self::Input) -> InjectSpec {
-        InjectSpec::none()
+        InjectSpec::none().optional::<HttpServerService>()
     }
     async fn apply(
         &self,
@@ -290,11 +338,29 @@ impl Plugin for SettingsPlugin {
             active: ctx.cancellation(),
             activity: DetachedWrites::default(),
         });
-        ctx.provide(Arc::new(ConfigSchemaRegistry::new(services.clone())))?;
-        ctx.provide(Arc::new(SettingsProvider::new(services.clone())))?;
-        ctx.provide(Arc::new(SettingsWriter::new(services.clone())))?;
-        ctx.provide(Arc::new(UserGlobalSettings(services.clone())))?;
-        ctx.provide(Arc::new(ModelProviderSettings(services.clone())))?;
+        let user_settings = Arc::new(UserGlobalSettings(services.clone()));
+        ctx.provide(Arc::new(ConfigSchemaRegistry::new(services.clone())))
+            .map_err(io::Error::other)?;
+        ctx.provide(Arc::new(SettingsProvider::new(services.clone())))
+            .map_err(io::Error::other)?;
+        ctx.provide(Arc::new(SettingsWriter::new(services.clone())))
+            .map_err(io::Error::other)?;
+        super::remote_settings::mount(&ctx)?;
+        ctx.provide(Arc::new(UserGlobalSettings(services.clone())))
+            .map_err(io::Error::other)?;
+        ctx.provide(Arc::new(ModelProviderSettings(services.clone())))
+            .map_err(io::Error::other)?;
+        if let Ok(http) = ctx.service_snapshot::<HttpServerService>() {
+            let registrar = http.registrar_for(&ctx).map_err(io::Error::other)?;
+            crate::http::global_config::register(
+                &ctx,
+                &registrar,
+                user_settings,
+                // The selector mounts later and consumes Settings. Resolve it on
+                // each preference request without remounting the settings service.
+                ctx.context().clone().root(),
+            )?;
+        }
         let mut notices = engine.subscribe();
         let watcher = engine.clone();
         let lease = engine.watch_lease();
@@ -366,7 +432,7 @@ impl Plugin for SettingsPlugin {
         );
         if let Err(closed) = registered {
             engine.remove_change_hook(&hook);
-            return Err(closed.into());
+            return Err(io::Error::other(closed));
         }
         Ok(())
     }

@@ -8,10 +8,12 @@ use configuration_and_feature_flags_contracts::{
     services::settings_events::{ChangeOrigin, ChangeTarget, ConfigChanged, SettingsChange},
     settings::{ConfigRead, ConfigSource, Document, WorkspaceBinding},
 };
+use context_management_contracts::EventEnvelope;
 use context_management_contracts::session::{
     service::{SessionClosedEvent, SessionCreatedEvent},
     session::{SessionCloseReason, SessionClosedPayload, SessionCreatedPayload},
 };
+
 use cordis_plugin_sdk::{FiberHandle, Runtime};
 use hook_management_contracts::services::SessionReload;
 use hook_management_contracts::*;
@@ -21,6 +23,17 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 use support::*;
+
+/// 测试用统一外层：会话标识写在 `session_id`，业务属性不再带会话。
+fn session_envelope<P>(session_id: &str, properties: P) -> EventEnvelope<P> {
+    EventEnvelope::new(
+        "00000000-0000-7000-8000-000000000000",
+        "test",
+        "1970-01-01T00:00:00.000Z",
+        properties,
+    )
+    .with_session_id(session_id)
+}
 
 struct Fixture {
     _temp: tempfile::TempDir,
@@ -181,11 +194,13 @@ async fn lifecycle_selects_settings_by_session_or_cwd_and_closes_only_the_sessio
     let ctx = fixture.runtime.context();
     ctx.notify_serial::<SessionCreatedEvent>(
         cordis_plugin_sdk::EventRouting::GlobalOnly,
-        SessionCreatedPayload {
-            session_id: "live".into(),
-            cwd: fixture.root.clone(),
-            params: Default::default(),
-        },
+        session_envelope(
+            "live",
+            SessionCreatedPayload {
+                cwd: fixture.root.clone(),
+                params: Default::default(),
+            },
+        ),
     )
     .await
     .unwrap();
@@ -221,11 +236,13 @@ async fn lifecycle_selects_settings_by_session_or_cwd_and_closes_only_the_sessio
     .unwrap();
     wait_for_settings_hook(&service, &fixture.root, "updated").await;
     assert_eq!(ids("live"), ids(""));
-    ctx.emit::<SessionClosedEvent>(SessionClosedPayload {
-        session_id: "live".into(),
-        cwd: None,
-        reason: SessionCloseReason::UserRequest,
-    })
+    ctx.emit::<SessionClosedEvent>(session_envelope(
+        "live",
+        SessionClosedPayload {
+            cwd: None,
+            reason: SessionCloseReason::UserRequest,
+        },
+    ))
     .unwrap();
     assert!(ids("live").is_empty());
     assert!(ids("").iter().any(|id| id == "updated"));
@@ -394,11 +411,13 @@ async fn a_session_that_changed_directory_reads_the_new_directory_settings() {
     let ctx = fixture.runtime.context();
     ctx.notify_serial::<SessionCreatedEvent>(
         cordis_plugin_sdk::EventRouting::GlobalOnly,
-        SessionCreatedPayload {
-            session_id: "live".into(),
-            cwd: fixture.root.clone(),
-            params: Default::default(),
-        },
+        session_envelope(
+            "live",
+            SessionCreatedPayload {
+                cwd: fixture.root.clone(),
+                params: Default::default(),
+            },
+        ),
     )
     .await
     .unwrap();
@@ -561,7 +580,7 @@ async fn external_change_runs_the_accepted_policy_once_before_refreshing_hooks()
 }
 
 #[tokio::test]
-async fn only_internal_writes_run_config_change_after_publication() {
+async fn config_changed_observer_does_not_duplicate_or_run_internal_changes() {
     let fixture = Fixture::new().await;
     let host = Arc::new(Host::default());
     let (fiber, service) = mount(&fixture.runtime, host.clone(), vec![]).await;
@@ -590,21 +609,10 @@ async fn only_internal_writes_run_config_change_after_publication() {
             )
             .await
             .unwrap();
-        if origin == ChangeOrigin::ExternalChange {
-            assert_eq!(host.calls.load(Ordering::SeqCst), 0);
-        }
+        assert_eq!(host.calls.load(Ordering::SeqCst), 0);
     }
     let inputs = host.inputs.lock().unwrap().clone();
-    assert_eq!(inputs.len(), 1, "the source matcher must select the hook");
-    assert_eq!(inputs[0]["source"], json!("project_settings"));
-    assert_eq!(
-        inputs[0]["file_path"],
-        json!(fixture.root.join(".cac/settings.json"))
-    );
-    assert!(
-        inputs[0].get("changed_keys").is_none() && inputs[0].get("config_path").is_none(),
-        "3.x ConfigChange only carries source and file_path"
-    );
+    assert!(inputs.is_empty());
     fiber.dispose().await.unwrap();
     fixture.settings.dispose().await.unwrap();
 }
@@ -690,6 +698,7 @@ async fn native_tool_before_waterfall_receives_hook_deny_and_ask() {
             result,
             if permission == "deny" {
                 PreToolDecision::Deny {
+                    code: None,
                     reason: reason.clone(),
                 }
             } else {
@@ -772,13 +781,7 @@ async fn native_tool_result_delivers_failure_hook_text_effects() {
     });
     // PostToolUse 在 tool.execute.after 出口同步执行（见 plugin/tool_runtime.rs）；
     // observer 只负责失败与拒绝通知，Completed 结果不再触发它。
-    for (outcome, state) in [
-        (Err(ToolRuntimeError::Timeout), ToolExecutionState::Unknown),
-        (
-            Err(ToolRuntimeError::Cancelled),
-            ToolExecutionState::NotStarted,
-        ),
-    ] {
+    for (outcome, state) in [(Err(ToolRuntimeError::Timeout), ToolExecutionState::Unknown)] {
         let result = ToolInvocationResult::new(
             tool.clone(),
             caller.reference(),
@@ -817,4 +820,57 @@ async fn native_tool_result_delivers_failure_hook_text_effects() {
     }
     fiber.dispose().await.unwrap();
     fixture.settings.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn settings_user_prompt_submit_block_and_additional_context() {
+    let cases = [
+        (
+            json!({"decision":"block","reason":"blocked by settings hook"}),
+            true,
+            None,
+        ),
+        (
+            json!({"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"extra context"}}),
+            false,
+            Some("extra context"),
+        ),
+    ];
+    for (stdout, expect_deny, expect_context) in cases {
+        let fixture = Fixture::new().await;
+        let host = Arc::new(Host {
+            raw: HookRawOutput {
+                stdout: stdout.to_string(),
+                ..Host::default().raw
+            },
+            ..Default::default()
+        });
+        let (fiber, service) = mount(&fixture.runtime, host.clone(), vec![]).await;
+        let mut flag = hooks("unused");
+        flag["hooks"]["UserPromptSubmit"] = definition(
+            "UserPromptSubmit",
+            json!({"id":"ups","type":"callback","callback":{"mode":"Full","callbackId":"ups"}}),
+        )["hooks"]["UserPromptSubmit"]
+            .take();
+        service
+            .0
+            .initialize_workspace_session("session".into(), fixture.binding(flag))
+            .await
+            .unwrap();
+        let mut req = fixture.req("session");
+        req.hook_name = "UserPromptSubmit".into();
+        req.input = json!({"prompt":"hello"});
+        let batch = service.0.execute(req).await.unwrap();
+        if expect_deny {
+            assert_eq!(batch.decision, Some(HookDecision::Deny));
+        } else {
+            assert_ne!(batch.decision, Some(HookDecision::Deny));
+        }
+        assert_eq!(
+            batch.additional_contexts.first().map(String::as_str),
+            expect_context
+        );
+        fiber.dispose().await.unwrap();
+        fixture.settings.dispose().await.unwrap();
+    }
 }

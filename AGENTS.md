@@ -21,7 +21,7 @@
 ## 外部 Git 依赖
 
 - Cordis 框架（`cordis-rs`、`cordis-plugin-sdk`、`cordis-loader`）及其文档、API 生成链路和分层门禁在独立工程 CodeAgent-Cordis 维护；不在本仓修改、复制其实现或接口清单。
-- 本仓通过根 `Cargo.toml` 的 `[workspace.dependencies]` 引入 CodeAgent-Cordis（`ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git`）和 CodeAgentContracts（`https://gitcode.com/rit-cac/CodeAgentContracts.git`）的默认分支，各 crate 使用 `workspace = true`。升级时用 `cargo update` 刷新依赖，`Cargo.lock` 记录解析到的提交。开发者和 CI 需要具备两仓的读取权限。本机联调可临时通过 Cargo `[patch]` 指向本地检出。
+- 本仓通过根 `Cargo.toml` 的 `[workspace.dependencies]` 引入 CodeAgent-Cordis（`ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git`）和 CodeAgentContracts（`ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git`）的默认分支，各 crate 使用 `workspace = true`。升级时用 `cargo update` 刷新依赖，`Cargo.lock` 记录解析到的提交。开发者和 CI 需要具备两仓的读取权限。本机联调可临时通过 Cargo `[patch]` 指向本地检出。
 - Cordis 服务业务调用使用 `get` 返回的 `ServiceRef` 及 `call`/`call_async`；测试中的业务调用同样遵循此约定。配置、派生端口和拥有所有权的副本通过 `call` 提取；只有宿主接收接口要求 `Arc<S>`、比较服务的 Arc 身份，或必须持有不可克隆的旧服务验证其自身退役保护时，才显式获取原始 `Arc<S>`，例如使用 `get().trace(context.clone()).original().clone()` 或 Published 目录反射。生产代码、测试和示例均不得使用 Cordis 已移除的 `lookup_service`、`try_service`、`peek_service`；静态门禁只报告有 Cordis 类型或构造来源证据的调用，无法归因的接收者由全目标编译验证。提交前运行 `cargo check --workspace --all-targets --locked`。
 - 插件只使用 `cordis-plugin-sdk`。`bootstrap`、`core-runtime-services` 和 `apps/server` 的测试可直接使用 `cordis-rs`。客户端（`clients/`）不得依赖 Cordis。
 - 企业宿主在独立工作区接入 FlagHubSDK，通过 Core 的特性开关接口注入 provider。Core 的 Cargo 清单和锁文件不得引入 FlagHubSDK，包括测试和间接依赖。
@@ -35,6 +35,14 @@
 - 业务插件放在 `crates/core/plugins/<业务域>/<L2>/`，业务域使用 `docs/plugin-boundaries.md` 中的八个领域。`package.metadata.codeagent` 声明相同的领域及逻辑职责；每个已交付 L2 唯一一个 crate；Agent 核心插件与公共能力的契约在独立仓 CodeAgentContracts，按单元聚合为 `<名称>-contracts` crate（Service 槽在其 `services` 模块），每个单元的领域端口在 crate 的根模块；跨插件共享的基础契约在 `core-contracts`，事件语义在 `core-domain-events`，尚未按单元归位的传输 DTO 在 `core-wire`，Core 通过默认分支的 git 依赖引入；业务与扩展插件的端口、Service 槽和传输 DTO 放在 `crates/core/contracts/<插件>-contracts/`，由该插件的实现和直接消费方依赖，例如 `updates-and-operations-contracts`；归属按依赖方向判定，核心插件与公共能力消费或实现的契约进入契约仓。依赖 Core 自身 crate 或传输运行时的 Service 槽（HTTP 监听、边缘传输、Worker 宿主、生命周期、运维排空）放在 `crates/core/contracts/core-runtime-services/`；SDK、CLI 契约与插件清单也放在 `crates/core/contracts/`，其中插件清单由 `scripts/generate_core_plugin_catalog.py` 生成到 `core-plugin-catalog`。
 - `crates/core/plugins/` 下的 Rust crate 统一使用 `src/plugin.rs` 作为 Cordis 适配入口。生命周期实现、类型化 Service 发布及代次控制集中在 `plugin` 模块，较大的适配按职责拆入 `src/plugin/`。
 - 工具、模型和存储等业务实现保留各自的职责模块。插件入口通过 crate 根重新导出公共类型。验证插件生命周期的主集成套件使用 `tests/plugin.rs`。
+
+## 环境变量
+
+- [environment-management 插件](crates/core/plugins/infrastructure/environment-management/README.md) 只管理 Core 正常挂载后可无损接入的用户配置，例如会话压缩开关、Hook 超时和搜索服务凭据。插件自行决定支持 Settings、环境变量或两者。两套注册独立，不自动映射、同步或覆盖。同一功能支持两种配置时，由业务插件明确优先级并测试冲突行为。
+- 在 `crates/core/plugins/` 中，业务插件生产代码只依赖契约仓发布的 `environment-management-contracts`。内置插件在自己的 `src/env_access.rs` 用 `declare!` 和 `Field::new` 声明精确名称，Cordis 就绪后用自己的 `ENVIRONMENT` 读取。运行时插件按需声明 Registry、Provider、Writer 依赖，通过 `ctx.get::<…>()` 和 `call` 用自己的上下文先注册再访问。禁止借用其他组件的声明、按前缀放行或失败后回退到系统 API。注册目录、临时存储和系统读写实现保留在环境插件私有模块中。挂载配置不提供变量读写接口。Bootstrap 只在正常业务插件装配时挂载环境服务。迁移前检查所有生产调用路径，确保读取时服务已就绪，保留原来的优先级、默认值、空值和错误处理。已存在的启动前读取和无服务入口沿用原实现，不为接入调整 CLI、数据库、Cordis 启动顺序或业务逻辑。
+- 未注册读取返回 `None`，写入默认拒绝。写入须显式声明允许的 `Scope::Temporary`、`Scope::User` 或 `Scope::System`，禁止自动提权或降级到其他作用域。凭据标记 `.sensitive()`，不得记录值。`EnvironmentRegistry::catalog()` 可查声明者、文件和行号。
+- 不要把系统探测、进程间参数或内部调试状态注册成用户配置。新增内部状态用参数或服务传递。业务插件禁止新增直接读写、枚举或绕过服务的系统调用。既有内部读取和暂不能无损迁移的调用保留原实现，由 [历史清单](scripts/legacy_plugin_environment.json) 限定，移除旧调用时同步删除对应条目，不得借旧入口扩展读取范围。
+- 此门禁限于 Core 业务插件的生产库代码。Bootstrap、SDK、独立程序（含 launcher 和 updater）、编译期宏、构建脚本、测试夹具及子进程参数 `Command::env*` 不在范围内。提交前运行 `python -B scripts/check_plugin_boundaries.py`，并验证新增声明、未注册读取和越权写入的行为。
 
 ## 日志
 

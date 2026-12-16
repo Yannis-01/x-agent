@@ -57,7 +57,8 @@ class MrGate(unittest.TestCase):
                     mock.patch.object(gate, "gate_environment", return_value={"PATH": "mr-gate"}) as environment, \
                     mock.patch.object(gate.os, "execvpe") as execute:
                 gate.main()
-                args = ["bot-gate", "run", "pr", "--skip", "metric"]
+                args = ["bot-gate", "run", "pr", "--step-output-limit", "16777216",
+                        "--stream-logs", "never", "--skip", "metric"]
                 for name in packages:
                     args.extend(["--package", name])
                 environment.assert_called_once_with()

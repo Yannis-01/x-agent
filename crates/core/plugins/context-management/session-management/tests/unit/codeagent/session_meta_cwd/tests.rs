@@ -21,6 +21,7 @@ use tokio::time::{sleep, timeout};
 
 use super::SessionMetaCwd;
 use crate::support::trust::FakeDirectoryTrust;
+use codeagent_plugin_session_management::codeagent::transcript::PendingInits;
 use doubles::{CwdFakeMeta, CwdFakeSession, CwdFakeTranscript, RecordingEvents};
 
 /// 写入方插件名与字段名：工作目录记在 `session-meta-cwd` 的 `cwd` 字段。
@@ -161,7 +162,7 @@ async fn cd_switches_the_working_directory_and_announces_the_directory_change() 
     );
     let events = fixture.events.payloads();
     assert_eq!(events.len(), 1, "cd 完成后应发布一次目录变更事件");
-    assert_eq!(events[0].session_id, fixture.session_id);
+    assert_eq!(fixture.events.sessions()[0], fixture.session_id);
     assert_eq!(events[0].directory, to);
     assert_eq!(
         events[0].previous_directory, change.previous_directory,
@@ -198,6 +199,37 @@ async fn cd_leaves_the_directory_the_session_was_created_in_untouched() {
     assert_eq!(session.api.get_cwd(&fixture.session_id).unwrap(), to);
 }
 
+/// 目标目录的 `..` 在写入前被消解：会话状态、session-meta、迁移目标与事件里都是解析后的写法。
+#[tokio::test]
+async fn cd_resolves_the_target_directory() {
+    let fixture = Fixture::start();
+    let from = fixture.directory("from");
+    let parent = fixture.directory("parent");
+    let child = directory(&parent, "child");
+    fixture.register_at(&from);
+
+    let change = fixture
+        .business
+        .set_cwd(&fixture.session_id, child.join(".."), false)
+        .await
+        .unwrap();
+
+    assert_eq!(change.directory, parent, "`..` 应消解成父目录");
+    assert_eq!(change.session.info.directory, parent);
+    assert_eq!(fixture.cwd(), parent, "会话工作目录应是解析后的目录");
+    assert_eq!(
+        fixture.transcript.relocations(),
+        vec![(fixture.session_id.clone(), parent.clone())],
+        "迁移目标应是解析后的目录"
+    );
+    assert_eq!(fixture.meta.writes(), vec![cwd_write(&parent)]);
+    assert_eq!(
+        fixture.events.payloads()[0].directory,
+        parent,
+        "事件目录应是解析后的目录"
+    );
+}
+
 /// 目标即当前目录：幂等成功，不迁移、不更新、不发目录变更事件。
 #[tokio::test]
 async fn cd_to_the_current_directory_is_idempotent() {
@@ -230,6 +262,39 @@ async fn cd_to_the_current_directory_is_idempotent() {
         "幂等时不得发目录变更事件"
     );
     assert_eq!(fixture.cwd(), current);
+}
+
+/// 目标与当前目录相同、但写法里带 `..`：幂等成功，响应给解析后的目录。
+#[tokio::test]
+async fn cd_idempotent_target_reports_the_resolved_directory() {
+    let fixture = Fixture::start();
+    let current = fixture.directory("current");
+    fixture.register_at(&current);
+
+    let change = fixture
+        .business
+        .set_cwd(
+            &fixture.session_id,
+            current.join("..").join("current"),
+            false,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(change.previous_directory, current);
+    assert_eq!(change.directory, current, "幂等结果应是解析后的目录");
+    assert!(
+        fixture.transcript.flush_calls().is_empty(),
+        "幂等时不得 flush"
+    );
+    assert!(
+        fixture.meta.writes().is_empty(),
+        "幂等时不重复写入 session-meta"
+    );
+    assert!(
+        fixture.events.payloads().is_empty(),
+        "幂等时不得发目录变更事件"
+    );
 }
 
 /// 未受信任且调用方没有声明 `trust=true`：返回 `NotTrusted`，且不产生任何副作用。
@@ -680,7 +745,7 @@ async fn session_created_writes_nothing_for_a_session_without_a_directory() {
     assert!(fixture.meta.writes().is_empty(), "读不到工作目录时不应写入");
 }
 
-/// 创建钩子写入失败只记日志：会话创建不受影响，发布 `session/created` 的一方不会看到错误。
+/// 创建钩子写入失败只记日志：会话创建不受影响，发布 `session-management/session/created` 的一方不会看到错误。
 #[tokio::test]
 async fn a_failed_session_meta_write_on_create_is_not_propagated() {
     let fixture = Fixture::start();
@@ -716,6 +781,59 @@ async fn session_created_skips_session_meta_for_a_session_without_persistence() 
         fixture.meta.writes().is_empty(),
         "关闭持久化的会话不应写入 session-meta"
     );
+}
+
+/// 待落盘会话：创建钩子与 `cd` 都不写 cwd 记录（记账写入不制造会话文件），落盘后由第一条
+/// 消息补写；已有相同记录之后不再重复写。
+#[tokio::test]
+async fn a_pending_session_defers_the_cwd_record_until_it_is_materialized() {
+    let root = tempfile::tempdir().unwrap();
+    let from = directory(root.path(), "from");
+    let to = directory(root.path(), "to");
+    let session = Arc::new(CwdFakeSession::new());
+    let session_id = SessionId::from("pending-cwd");
+    session.register(&session_id, from.clone());
+    let transcript = CwdFakeTranscript::new();
+    let meta = CwdFakeMeta::new();
+    let events = RecordingEvents::new();
+    let pending = PendingInits::default();
+    pending.defer(
+        &session_id,
+        from.clone(),
+        None,
+        crate::codeagent::session::codec::init_entry(
+            &session_id,
+            &from,
+            context_management_contracts::context::context_token_meter::PermissionMode::Default,
+            None,
+            None,
+            None,
+            "2026-12-01T00:00:00.000Z",
+        ),
+    );
+    let business = doubles::business_with_pending(
+        &session,
+        &transcript,
+        &meta,
+        &events,
+        None,
+        pending.clone(),
+    );
+
+    // 待落盘：创建钩子与 `cd` 都跳过记账。
+    business.on_session_created(&session_id).await;
+    business
+        .set_cwd(&session_id, to.clone(), true)
+        .await
+        .unwrap();
+    assert!(meta.writes().is_empty(), "待落盘的会话不写 cwd 记录");
+
+    // 会话落盘后的第一条消息补写当前目录；之后不再重复写。
+    pending.forget(&session_id);
+    business.on_session_message(&session_id).await;
+    assert_eq!(meta.writes(), vec![cwd_write(&to)]);
+    business.on_session_message(&session_id).await;
+    assert_eq!(meta.writes().len(), 1);
 }
 
 /// 会话删除后回收锁槽位：回收后再发 `cd` 照常串行执行。

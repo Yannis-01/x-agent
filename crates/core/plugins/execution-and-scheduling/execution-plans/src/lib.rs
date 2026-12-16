@@ -11,7 +11,7 @@
 //!   是否续推，并把这两件事接到 Runtime 的事件上：每个 Turn 结束后核算用量，每次 Run 结算后
 //!   决定是否开启下一次 Run；
 //! - [`goal::evaluation`] 是评估器与暂停验证器：模型声明了完成，或者请求了暂停时，由一次旁路的
-//!   小模型调用给出结论，续推监听器据此更新目标；
+//!   模型调用给出结论，续推监听器据此更新目标；
 //! - [`goal::tools`] 是模型可用的两个工具：查看目标，声明完成或请求暂停；
 //! - [`goal::visibility`] 决定这两个工具在哪些会话里对模型可见：子代理会话里，组装模型请求之前把它们从
 //!   工具名单里去掉；
@@ -40,3 +40,8 @@ pub mod plugin;
 
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{ExecutionPlansConfig, ExecutionPlansPlugin, Factory};
+
+/// goal 相关日志的统一 target。
+///
+/// 该 target 由宿主观测性层识别，日志只记录固定事件名和分类字段，不包含目标文本、证据或模型输出。
+pub const LOG_TARGET: &str = "codeagent_execution_goal";

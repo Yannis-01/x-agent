@@ -1,23 +1,23 @@
 //! Compact 前消息的可见性：`showPreCompactMessages` 设置（默认 true）与进程级 kill switch。
 //!
-//! 设计依据（Core-Context 会话管理-转录稿 AR-J1-06d / 配置清单）：
-//! - `showPreCompactMessages` 默认 `true`：转录加载保留 compact 前字节（`keep_pre_compact`），
-//!   建链在 CompactBoundary 处沿 `logicalParentUuid` 继续回溯，前端展示包含 compact 前消息；
-//! - 设为 `false`：加载与建链都在最后一个 CompactBoundary 处截断，前端展示不显示 compact 前消息；
-//! - 环境变量 `CODEAGENT3_DISABLE_PRECOMPACT_SKIP` 为真值时禁用 preCompact 跳过（kill switch），
-//!   无论设置如何都展示 compact 前消息。
-
-use std::path::Path;
+//! 这个开关只管**展示**：`/session/{id}/message` 取消息列表时，为真按「压缩不执行消息替换」
+//! 读回压缩前的全量消息，为假直接用会话的模型视图（压缩后的列表）。模型视图本身——即
+//! `get_request_context` 组装上下文拿到的 message view、`get_session_messages` 返回的列表——
+//! 永远按压缩后的正常消息列表演算，不受这个设置影响，见 [`super::display`]。
+//!
+//! 环境变量 `CODEAGENT3_DISABLE_PRECOMPACT_SKIP` 为真值时禁用跳过（kill switch），无论设置
+//! 如何都展示压缩前的消息。
 
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
 use configuration_and_feature_flags_contracts::settings::{
     ConfigRead, FieldSpec, Registration, SettingsError, WorkspaceBinding,
 };
-use context_management_contracts::session::Message;
+use std::path::Path;
 
 use crate::codeagent::compact_auto::config::{
     FIELD_AUTO_COMPACT_ENABLED, FIELD_AUTO_COMPACT_THRESHOLD,
 };
+use crate::codeagent::compact_range::config::FIELD_COMPRESS_RANGE_ENABLED;
 
 /// 设置项：是否展示 compact 前的消息。
 pub const FIELD_SHOW_PRE_COMPACT_MESSAGES: &str = "showPreCompactMessages";
@@ -27,7 +27,9 @@ pub const ENV_DISABLE_PRECOMPACT_SKIP: &str = "CODEAGENT3_DISABLE_PRECOMPACT_SKI
 
 /// 环境开关真值判定：变量存在且值非空、不等于 `"0"`、不等于 `"false"`。
 fn env_flag(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| !value.is_empty() && value != "0" && value != "false")
+    crate::env_access::ENVIRONMENT
+        .var(name)
+        .is_ok_and(|value| !value.is_empty() && value != "0" && value != "false")
 }
 
 /// 进程级 kill switch 是否生效。
@@ -47,6 +49,7 @@ pub fn register_fields(registry: &ConfigSchemaRegistry) -> Result<(), SettingsEr
             FieldSpec::boolean(FIELD_SHOW_PRE_COMPACT_MESSAGES).default_value(true),
             FieldSpec::boolean(FIELD_AUTO_COMPACT_ENABLED).default_value(true),
             FieldSpec::number(FIELD_AUTO_COMPACT_THRESHOLD).range(0.0_f64, 1.0_f64),
+            FieldSpec::boolean(FIELD_COMPRESS_RANGE_ENABLED).default_value(false),
         ],
     ))
 }
@@ -63,16 +66,6 @@ pub async fn show_pre_compact_messages(
         return true;
     };
     configured(settings, directory).await.unwrap_or(true)
-}
-
-/// 展示视图：丢弃最后一个 CompactBoundary 之前的消息，边界本身保留为视图起点。
-pub fn drop_pre_compact_messages(messages: &mut Vec<Message>) {
-    if let Some(boundary) = messages
-        .iter()
-        .rposition(|message| matches!(message, Message::CompactBoundary(_)))
-    {
-        messages.drain(..boundary);
-    }
 }
 
 /// 读设置里的 `showPreCompactMessages`：工作目录决定合并哪一份项目配置，全局用户配置总是参与。
@@ -93,7 +86,3 @@ async fn configured(settings: &SettingsProvider, directory: &Path) -> Option<boo
     let effective = serde_json::to_value(&view.effective).ok()?;
     effective.get(FIELD_SHOW_PRE_COMPACT_MESSAGES)?.as_bool()
 }
-
-#[cfg(test)]
-#[path = "../../../tests/unit/codeagent/session/pre_compact/tests.rs"]
-mod tests;

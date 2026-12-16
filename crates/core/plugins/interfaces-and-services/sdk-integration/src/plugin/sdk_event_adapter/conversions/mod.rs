@@ -1,6 +1,8 @@
 //! 将公开事件和控制帧转换为 SDK 的 SSE 输出格式。
 mod data;
+mod message;
 mod permission;
+mod runtime;
 mod server;
 
 use core_contracts::sse_event::PublicEventEnvelope;
@@ -20,6 +22,7 @@ type EventAdapter = fn(&PublicEventEnvelope) -> Result<Option<AdaptedEvent>, Sse
 
 static EVENT_ADAPTERS: LazyLock<HashMap<&str, EventAdapter>> = LazyLock::new(|| {
     HashMap::from([
+        ("message.removed", message::removed as EventAdapter),
         ("permission.asked", permission::asked as EventAdapter),
         ("permission.replied", permission::replied as EventAdapter),
         ("permission.timeout", permission::timeout as EventAdapter),
@@ -30,6 +33,39 @@ static EVENT_ADAPTERS: LazyLock<HashMap<&str, EventAdapter>> = LazyLock::new(|| 
         (
             "permission.rules_updated",
             permission::rules_updated as EventAdapter,
+        ),
+        // 账本里的领域信封记录：读到这里才翻译成 SDK 帧；写入侧不做投影。
+        (
+            "agent-runtime/loop.llm_chunk_received",
+            runtime::llm_chunk_received as EventAdapter,
+        ),
+        (
+            "agent-runtime/loop.llm_block_received",
+            runtime::llm_block_received as EventAdapter,
+        ),
+        (
+            "agent-runtime/loop.tool_call_completed",
+            runtime::tool_call_completed as EventAdapter,
+        ),
+        (
+            "agent-runtime/loop.tool_call_progress",
+            runtime::tool_call_progress as EventAdapter,
+        ),
+        (
+            "agent-runtime/loop.tool_file_edited",
+            runtime::tool_file_edited as EventAdapter,
+        ),
+        (
+            "agent-runtime/loop.tool_file_watcher_updated",
+            runtime::tool_file_watcher_updated as EventAdapter,
+        ),
+        (
+            "agent-runtime/loop.live_token",
+            runtime::live_token as EventAdapter,
+        ),
+        (
+            "agent-runtime/loop.live_tool_phase",
+            runtime::live_tool_phase as EventAdapter,
         ),
     ])
 });

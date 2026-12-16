@@ -6,19 +6,42 @@ use super::{
 };
 use crate::{ErrorResponse, InstalledPluginInventory, RequestIdentity, write_json::WriteJson};
 use axum::{
-    Extension, Json, Router,
+    Extension, Json,
     extract::{DefaultBodyLimit, Path},
     http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
 };
 use codeagent_plugin_configuration_and_feature_flags::PublishedProfile;
 use codeagent_plugin_session_management::storage::SqliteStore;
 use serde::Deserialize;
 use std::{fs::File, sync::Arc};
 
-mod archive;
-pub(super) mod metrics;
+/// 宿主侧只适配 HTTP 状态码；计数、快照与序列化格式由 runtime-diagnostics 插件提供。
+pub(super) mod metrics {
+    use axum::http::StatusCode;
+    use codeagent_plugin_runtime_diagnostics::http_metrics;
+    use std::time::Duration;
+
+    pub use codeagent_plugin_runtime_diagnostics::http_metrics::Report;
+
+    #[derive(Clone)]
+    pub struct Metrics(http_metrics::Metrics);
+
+    impl Metrics {
+        pub fn new() -> Self {
+            Self(http_metrics::Metrics::new())
+        }
+
+        pub fn snapshot(&self) -> Report {
+            self.0.snapshot()
+        }
+
+        pub fn record(&self, status: StatusCode, elapsed: Duration) {
+            self.0.record(status.as_u16(), elapsed);
+        }
+    }
+}
+
 mod registry;
 mod snapshot;
 
@@ -53,10 +76,13 @@ impl From<&RequestIdentity> for Principal {
     }
 }
 
-pub(super) fn routes() -> Router {
-    Router::new()
-        .route(EXPORT_PATH, post(export).layer(DefaultBodyLimit::max(2048)))
-        .route(DOWNLOAD_PATH, get(download))
+pub(super) fn routes() -> agent_plugin_http::HostRoutes {
+    agent_plugin_http::HostRoutes::new()
+        .route(
+            EXPORT_PATH,
+            agent_plugin_http::HostMethod::post(export).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(DOWNLOAD_PATH, agent_plugin_http::HostMethod::get(download))
 }
 
 #[derive(Clone)]

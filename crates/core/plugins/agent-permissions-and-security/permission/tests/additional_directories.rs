@@ -11,17 +11,28 @@ use codeagent_plugin_permission::permission_evaluate::config::{
 };
 use codeagent_plugin_permission::permission_evaluate::read_permission_settings::permission_settings_from_effective;
 use codeagent_plugin_permission::{EvaluatePermission, PermissionConfig};
+use context_management_contracts::EventEnvelope;
 use context_management_contracts::session::service::session::events::{
     SessionClosedEvent, SessionCreatedEvent,
 };
 use context_management_contracts::session::session::events::{
-    SessionClosedPayload, SessionCreatedPayload,
+    SessionCloseReason, SessionClosedPayload, SessionCreatedPayload,
 };
 use cordis_plugin_sdk::{Context, DispatchMode, EventRouting, ServiceRef};
-use core_contracts::SessionId;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use support::permission_evaluate::{mount_permission_with, runtime, session, session_modes};
+
+/// 测试用统一外层：会话标识写在 `session_id`，业务属性不再带会话。
+fn session_envelope<P>(session_id: &str, properties: P) -> EventEnvelope<P> {
+    EventEnvelope::new(
+        "00000000-0000-7000-8000-000000000000",
+        "test",
+        "1970-01-01T00:00:00.000Z",
+        properties,
+    )
+    .with_session_id(session_id)
+}
 
 /// 一个位于临时目录下、不需要真实存在的绝对路径。
 fn absolute(name: &str) -> PathBuf {
@@ -65,11 +76,13 @@ async fn created(root: &Context, session_id: &str, params: Value) {
     let dispatch = root
         .dispatch::<SessionCreatedEvent>(
             EventRouting::Broadcast,
-            SessionCreatedPayload {
-                session_id: SessionId::from(session_id.to_owned()),
-                cwd: PathBuf::new(),
-                params: values,
-            },
+            session_envelope(
+                session_id,
+                SessionCreatedPayload {
+                    cwd: PathBuf::new(),
+                    params: values,
+                },
+            ),
             DispatchMode::Emit,
         )
         .unwrap();
@@ -81,9 +94,13 @@ async fn closed(root: &Context, session_id: &str) {
     let dispatch = root
         .dispatch::<SessionClosedEvent>(
             EventRouting::Broadcast,
-            SessionClosedPayload {
-                session_id: SessionId::from(session_id.to_owned()),
-            },
+            session_envelope(
+                session_id,
+                SessionClosedPayload {
+                    cwd: None,
+                    reason: SessionCloseReason::UserRequest,
+                },
+            ),
             DispatchMode::Emit,
         )
         .unwrap();

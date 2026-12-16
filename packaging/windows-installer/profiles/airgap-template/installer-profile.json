@@ -1,0 +1,55 @@
+{
+  "profile_id": "airgap-template",
+  "display_name_zh": "网络隔离环境定制模板",
+  "display_name_en": "Air-Gapped Enterprise Template",
+  "branding": {
+    "build_label_zh": "v2.4.0 内网隔离专版 · 64 位原生构建",
+    "build_label_en": "v2.4.0 air-gapped enterprise · 64-bit native build",
+    "tagline_zh": "面向隔离内网环境定制的智能编程助手：全离线运行、内置企业安全合规插件。",
+    "tagline_en": "Enterprise coding assistant for air-gapped networks: 100% offline with built-in compliance extensions.",
+    "ecosystem_badge_zh": "内网 MCP",
+    "ecosystem_badge_en": "Intranet MCP",
+    "env_check_subtitle_zh": "核验内网系统环境、磁盘配额、安全代理与企业运行时前置条件。",
+    "env_check_subtitle_en": "Verifies intranet OS compliance, disk quota, security prerequisites, and local runtime."
+  },
+  "env_checks": {
+    "disabled_keys": ["terminal"],
+    "overrides": {
+      "disk": { "required": true, "min_mb": 1024 },
+      "memory": { "required": false, "min_gb": 8 }
+    },
+    "custom_checks": [
+      {
+        "key": "airgap_payload_bundle",
+        "label_zh": "离线核心载荷校验",
+        "label_en": "Offline payload verification",
+        "required": true,
+        "kind": "file",
+        "path": "${PAYLOAD_DIR}\\core.zip",
+        "must_be_dir": false,
+        "pass_detail_zh": "离线核心包已在本地载荷目录就绪",
+        "pass_detail_en": "Offline core archive is staged locally",
+        "fail_detail_zh": "缺少本地离线核心包 core.zip",
+        "fail_detail_en": "Missing local offline core archive core.zip"
+      },
+      {
+        "key": "intranet_gateway_env",
+        "label_zh": "内网模型网关变量",
+        "label_en": "Intranet model gateway env",
+        "required": false,
+        "kind": "env_var",
+        "name": "CODEAGENT_MODEL_GATEWAY",
+        "pass_detail_zh": "已检测到预设内网网关地址",
+        "pass_detail_en": "Intranet model gateway env var configured",
+        "fail_detail_zh": "未预设 CODEAGENT_MODEL_GATEWAY（安装后可在配置中指定）",
+        "fail_detail_en": "CODEAGENT_MODEL_GATEWAY not preset (can be configured after install)"
+      }
+    ]
+  },
+  "plugins": {
+    "include_legacy_builtin_extensions": false,
+    "include_sandbox": false,
+    "disabled_plugin_ids": [],
+    "disabled_component_ids": []
+  }
+}

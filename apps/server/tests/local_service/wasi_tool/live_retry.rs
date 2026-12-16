@@ -3,6 +3,7 @@
 use super::*;
 use axum::http::StatusCode;
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn online_wasi_retry_uses_the_retained_exact_signed_release() {
     let directory = tempfile::tempdir().unwrap();

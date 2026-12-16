@@ -6,6 +6,7 @@
 
 mod events;
 mod output;
+mod public_events;
 mod record;
 mod registry;
 
@@ -14,4 +15,4 @@ pub use events::{
     TaskProgress, TaskProgressProperties, TaskStarted, TaskStartedProperties,
 };
 pub use record::TaskJobsService;
-pub use registry::TaskJobsRegistry;
+pub use registry::{JobActivity, TaskJobsRegistry};

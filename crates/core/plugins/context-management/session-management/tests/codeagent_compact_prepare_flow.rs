@@ -1,5 +1,5 @@
 //! 压缩主流程与两个插件的接续：`pre/compact` 交付预备摘要、`compact/manual-requested` 手动
-//! 压缩接管、`compact/completed` 完成通知。
+//! 压缩接管、`session-management/compact/completed` 完成通知。
 
 mod support;
 
@@ -18,7 +18,6 @@ use context_management_contracts::context::ContextApi;
 use context_management_contracts::context::ContextContextApi;
 use context_management_contracts::context::ContextData;
 use context_management_contracts::context::ContextTokenMeterApi;
-use context_management_contracts::context::RequestContext;
 use context_management_contracts::context::ViewError;
 use context_management_contracts::context::context_token_meter::{
     AttachmentEstimator, CategoryOpts, ContextWindowLimits, CountTokensError, MeterError,
@@ -26,6 +25,7 @@ use context_management_contracts::context::context_token_meter::{
 };
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::context::service::ContextTokenMeterService;
+use context_management_contracts::context::{RequestContext, RequestContextOption};
 use context_management_contracts::session::Message;
 use context_management_contracts::session::MessageId;
 use context_management_contracts::session::MessageRevision;
@@ -71,6 +71,7 @@ impl ContextContextApi for FakeContext {
         _revision: Option<MessageRevision>,
         model: ModelRef,
         query_source: QuerySource,
+        _option: Option<RequestContextOption>,
     ) -> BoxFuture<'a, Result<RequestContext, ViewError>> {
         Box::pin(async move {
             Ok(RequestContext {
@@ -279,7 +280,7 @@ async fn mount_event_listeners(root: &Context) -> Arc<Events> {
             async move {
                 run.on(
                     Listener::<CompactionStartedEvent>::observer(move |_, args| {
-                        started.started.lock().unwrap().push(args);
+                        started.started.lock().unwrap().push(args.properties);
                         async { Ok(()) }
                     })
                     .options(ListenerOptions::global()),
@@ -299,7 +300,7 @@ async fn mount_event_listeners(root: &Context) -> Arc<Events> {
                 let deltas = Arc::clone(&deltas);
                 async move {
                     run.on(Listener::<CompactionDeltaEvent>::observer(move |_, args| {
-                        deltas.deltas.lock().unwrap().push(args);
+                        deltas.deltas.lock().unwrap().push(args.properties);
                         async { Ok(()) }
                     })
                     .options(ListenerOptions::global()))?;
@@ -319,7 +320,7 @@ async fn mount_event_listeners(root: &Context) -> Arc<Events> {
                 let ended = Arc::clone(&ended);
                 async move {
                     run.on(Listener::<CompactionEndedEvent>::observer(move |_, args| {
-                        ended.ended.lock().unwrap().push(args);
+                        ended.ended.lock().unwrap().push(args.properties);
                         async { Ok(()) }
                     })
                     .options(ListenerOptions::global()))?;
@@ -339,7 +340,7 @@ async fn mount_event_listeners(root: &Context) -> Arc<Events> {
                 let completed = Arc::clone(&completed);
                 async move {
                     run.on(Listener::<CompactCompletedEvent>::observer(move |_, args| {
-                        completed.completed.lock().unwrap().push(args);
+                        completed.completed.lock().unwrap().push(args.properties);
                         async { Ok(()) }
                     })
                     .options(ListenerOptions::global()))?;
@@ -407,7 +408,7 @@ fn summary_texts(session: &support::FakeSession) -> Vec<String> {
 ///
 /// # Brief
 /// 以成功的引擎调用一次自动压缩，再以失败的引擎调用一次，断言每次都收到 1 条
-/// `compact/completed`，成功时原因为 `CompactCompleted`，失败时为 `ErrorRecovery`。
+/// `session-management/compact/completed`，成功时原因为 `CompactCompleted`，失败时为 `ErrorRecovery`。
 #[tokio::test]
 async fn compaction_completed_is_published_on_success_and_failure() {
     let success = harness(EngineResult::Success).await;

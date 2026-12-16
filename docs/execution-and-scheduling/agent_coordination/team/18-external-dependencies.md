@@ -6,10 +6,10 @@
 
 > **实现状态（2026-12-09）**：✅ 已落地。本模块消费的上游服务槽——`ToolRuntimeService`、`AgentRuntimeService`、
 > 任务注册表 `TaskJobsService`（`codeagent.execution.task-jobs`，槽在契约仓 `task-jobs-contracts::services`，
-> 插件内用 `TaskJobsRuntime` 适配）、`SessionService`（继承型 fork 走它的 `SessionApi::fork_session`）、
+> 插件内用 `TaskJobsRuntime` 适配；`inject` 里的**必需依赖**）、`SessionService`（继承型 fork 走它的 `SessionApi::fork_session`）、
 > `SessionMetaService`、`ContextAttachmentsService`、`SessionPermissionModeSwitchService`/`SessionPermissionModeQueryService`、
 > `ApprovalReplyPort`、`FeatureFlagSdk`、`SettingsProvider`、`ConfigSchemaRegistry`、`FileSystemService`、`StorageService`——
-> 均已落地。旧的 `SessionForkService` 与 `session-worktree` 是 ⛔ 桩/未实现，本插件**不依赖**它们。
+> 均已落地。`session-worktree` 已由 session-management 实现；团队派生成员时仍不建立工作副本，本插件**不依赖**它。旧的 `SessionForkService` 仍是 ⛔ 桩/未实现。
 > 团队能力由本仓单 crate `agent_coordination` 承载（catalog `delivery: "mvp"`、`package: "codeagent-plugin-agent-coordination"`、
 > 服务槽 `codeagent.agent.coordination`）；合并设计的两包形态（`agent-task` / `agent-collaboration`）是目标态，
 > 本轮不采用，因此**没有** `ReservedPortContract`。
@@ -51,6 +51,8 @@
 不能 `use codeagent_plugin_task_jobs::…`。团队经**本仓领域端口** `TaskRuntimePort`
 （`crates/core/contracts/agent-coordination-contracts/src/ports.rs`）消费任务能力，插件内的
 `src/ports/task_jobs.rs::TaskJobsRuntime` 负责逐字段映射；团队**不**实现任务运行时，也**不**持有任务状态机。
+`inject` 用 `.require::<TaskJobsService>()` 声明它与另外八个上游服务并列，属于**必需依赖**——服务缺席时
+代次停在 `Pending`、不进入 `apply`。
 
 **端口的真实形状（不是旧稿的 `TaskService` 方法集）**：
 
@@ -83,7 +85,7 @@ pub trait TaskRuntimePort: Send + Sync {
 
 | 团队动作用例 | 调用 | 说明 |
 |---|---|---|
-| 成员派生（每轮受理） | `register(TaskRegistration { kind: LocalAgent, description: "<成员名> round", root_session_id / owner_session_id = leader 会话, parent_session_id = Some(leader 会话), tool_call: None, counts_as_subagent: false })` | `LifecycleLayer::spawn_member` 在 `run_agent` 受理之后登记**本轮**任务，把 `task_id` 写回名册成员行；`MemberInfo::task_id` 与名册 `task_id` 因此是最近一轮的编号。任务运行时不可用时整套调用跳过（`task_id` 为 `None`） |
+| 成员派生（每轮受理） | `register(TaskRegistration { kind: LocalAgent, description: "<成员名> round", root_session_id / owner_session_id = leader 会话, parent_session_id = Some(leader 会话), tool_call: None, counts_as_subagent: false })` | `LifecycleLayer::spawn_member` 在 `run_agent` 受理之后登记**本轮**任务，把 `task_id` 写回名册成员行；`MemberInfo::task_id` 与名册 `task_id` 因此是最近一轮的编号。任务注册表是必需依赖，不存在“整套调用跳过”的装配形态 |
 | 每轮工作进度 | **不调用** | 团队成员一轮 = 一次 `run_agent`；进度上报的粒度（轮内 Turn）本轮不接入，任务判活按活动观测 |
 | 一轮工作终态 | `finish(handle, TaskTerminalResult { status, summary, usage })`（`status` 只有 `Completed` 与 `Failed`） | 在成员台账的结算 future 里执行（唯一结算方）：`Completed`/`Stopped` → `Completed`，`Failed`/`Interrupted`/未执行/等待出错 → `Failed`；完成摘要取回复正文、用量取运行报告 |
 | 强制终止成员 | 持有 `task_id` 时 `stop(&task_id, CancelOrigin::Parent)` | 编号现在来自名册（派生时写回），终止链路因此真的会请求一次 `stop`；取消先于结算时结算 future 被丢弃，不会又 `finish` 成完成 |
@@ -101,10 +103,11 @@ pub trait TaskRuntimePort: Send + Sync {
 0. **登记失败（端口可用但 `register` 被拒）**：只记一条 WARN 并继续——`task_id` 按 `None` 处理，本轮
    仍由成员台账推进与结算；不伪造编号、不回退任何执行形态。团队没有"同步形态"可退，放弃监控只会
    让这一轮永远无人结算。
-1. **服务槽缺席**：装配退回 `DisabledTaskRuntime`（`is_available() == false`，其余方法 `Unavailable`）；
-   成员的一轮仍按后台推进（`run_agent` 受理即返回），此时**不调用 `register`**、不产生成员的 `task.*`、
-   `MemberInfo::task_id` 与名册 `task_id` 保持 `None`；成员状态以 `AgentRuntimeService::status` 为唯一
-   事实源，输出以会话转录为唯一可查通道。这是同一个降级在"任务侧完全不可用"时的形态。
+1. **服务槽缺席**：任务注册表是**必需依赖**，缺席时协同插件的代次停在 `Pending`、不进入 `apply`——
+   不发布 `AgentCoordinationService` / `SubagentMetadataService`、不注册任何工具与 REST，成员轮次
+   与子代理派发都不会发生；`DisabledTaskRuntime` 桩已删除，因此**不存在**“不登记任务、只走成员台账”的
+   降级形态。服务在位时成员每一轮都登记真实任务，成员状态仍以 `AgentRuntimeService::status` 为唯一
+   事实源，输出以会话转录为唯一可查通道。
 2. **无 `task.*` 事件**：leader 侧任务面板与 `TaskOutput` 退化；`team.*` 事件不受影响（由团队自己发）。
 3. **无并发计数**：主会话"子代理全空闲"判定改为轮询 `status()` 或订阅 `session.idle`/`session.completed`，**不得**伪造 `task.subagent_idle`。
 4. **无恢复候选**：崩溃恢复退化为"会话恢复后按名册重建成员上下文"，不做任务级恢复。
@@ -255,7 +258,7 @@ flowchart LR
 3. **无人认领**：`AskResolution::Unavailable` → 按拒绝收敛（见 §3.1.6.11-2.5），不得视为放行。
 4. **不改 leader 自身模式**：`mode_grant` 只切被审批会话的模式；"始终允许"只写规则。
 5. **强制计划模式**：强制计划时只授予规划能力，批准与计划版本绑定，批准后按真实权限模式重新装配。
-6. **沙箱相关事件**（`team.sandbox.permission.request`/`team.sandbox.permission.response`）已在事件 crate 声明、映射与白名单都已就位，但**发射点待上游沙箱拦截能力**（当前无实现）。
+6. **沙箱相关事件**（`team.sandbox.permission.request`/`team.sandbox.permission.response`）已在事件契约 crate 声明，但**发射点与公开投影都不存在**：待上游沙箱拦截能力落地后，按"事实 → `TeamEventSink` → 插件公开投影"的同一两层接入（当前无实现，也未登记进事件目录）。
 
 #### 2.5 审批代理：`PermissionApprovalService`（`permission_approval`）✅
 
@@ -280,7 +283,10 @@ flowchart LR
 **降级/边界**：
 
 1. 审批链不可用（无订阅方、无 `EventMapping`）→ `Ask` 一律收敛为 `Unavailable` → 拒绝；**不得**降级为自动放行。后台无直接交互弹窗：走自动决策，无决定即拒绝。
-2. 团队自有事件（13 类 `team.*`）**本轮不发布**：事件契约 crate、`TeamEventSink` 与公开事件登记都已回退，团队协作只走端口与 REST；若后续恢复，需要重新引入事件定义、发射出口与总线登记。
+2. 团队自有事件（13 类 `team.*`）**声明齐全、5 类已发射**：事件声明在
+   `agent-coordination-contracts::team::events`，唯一发射出口是插件内的 `TeamEventSink`，公开投影在
+   插件自己的 `src/plugin/public_events.rs`（登记时自动写事件目录）。其余 8 类缺事实来源，未发射、
+   未登记，逐类条件见 [SSE 事件设计](13-events-and-sse.md#33-落地清单当前实现)。
 3. `binding_digest` 必须随 `AskCorrelation` 携带，避免"答复串到另一次调用"。
 4. 超时由 `timeout` 控制，最长 `max_timeout = 86400s`；超时等价于拒绝，界面必须能收到 `Expired`。
 5. 批准绑定会话、执行代次、工具、参数摘要、权限与有效期；历史批准只有成为显式持久规则时才影响之后的调用。
@@ -389,7 +395,7 @@ flowchart LR
 
 | 字段 | 类型/取值 | 默认值 | 说明 |
 |---|---|---|---|
-| `teammateMode` | `auto` / `tmux` / `in-process` | `auto` | 本期只有 `in-process` 可跑；`tmux`/`iTerm2` 分屏成员 ⛔ 后置（需要独立进程 + IPC 桥 + 跨进程租约） |
+| `teammateMode` | `auto` / `tmux` / `in-process` / `iterm2` | `auto` | 取值解析、探测与决策、显式拒绝已落地（S1，见[分屏成员后端](20-split-pane-backend.md)）；成员宿主与端到端执行 ⛔ 未落地（S2/S3），装配当前按 `host_configured = false` 把 `auto` 解析成进程内 |
 | `teammateDefaultModel` | 三态：具体模型 / `inherit`(null) / 未配置 | 未配置 | 未配置回落硬编码默认模型；`inherit` 跟随 leader 模型 |
 | `cleanupPeriodDays` | 非负整数 | 30 | `0` 表示禁用会话持久化 |
 
@@ -397,8 +403,8 @@ flowchart LR
 
 | 变量 | 语义 | 状态 |
 |---|---|---|
-| `CODEAGENT_CLEANUP_ORPHANED_TEAMS_DAYS` | 孤儿团队保留期（天，默认 7；仅接受正数） | 保留为兼容契约，**当前未读取**（无扫描器实现，待落地） |
-| `CODEAGENT_CLEANUP_ORPHANED_TEAMS_DISABLED` | 孤儿清理总开关（禁用值 `1`） | 保留为兼容契约，**当前未读取**（待落地） |
+| `CODEAGENT_CLEANUP_ORPHANED_TEAMS_DAYS` | 孤儿团队保留期（天，默认 7；仅接受正数） | 保留为兼容契约，**当前未读取**：扫描器已接线（装配期 `sweep_all`），保留期仍取装配常量 7 天 |
+| `CODEAGENT_CLEANUP_ORPHANED_TEAMS_DISABLED` | 孤儿清理总开关（禁用值 `1`） | 保留为兼容契约，**当前未读取**（禁用开关未实现；扫描随装配执行） |
 | `CODEAGENT_DISABLE_BYPASS_PERMISSIONS_MODE` | 禁用 `bypassPermissions` 模式 | 由 `permission` 插件读取，团队只透传模式选择，不自行判定 |
 | `CODEAGENT_MAX_NESTED_AGENT_DEPTH` | 派生深度上限（默认 5） | 由 Task/Subagent 侧读取，团队只透传配额 |
 | `CODEAGENT_MAX_RUNNING_SUBAGENTS_PER_SESSION` | 单会话派发上限（默认 10） | 同上；团队不得自建第二份计数 |
@@ -454,12 +460,12 @@ flowchart LR
 |---|---|---|---|
 | `SubagentStart` | `SubagentStartHook` | 成员 `run_agent` 受理后 | 只对"一轮工作开始"发一次；排队输入重放不重复发 |
 | `SubagentStop` | `SubagentStopHook` | 成员 Run 终态（`finish` 之前） | 与任务终态一一对应，保证外部看到"任务终结即成员停止" |
-| `TeammateIdle` | `TeammateIdleHook` | 一轮工作结束转 idle 时 | 当前无生产者，属待落地；补齐前外部只能靠 `team.member.status.changed`（该事件已由 `LifecycleLayer::finish` 发射） |
+| `TeammateIdle` | `TeammateIdleHook` | 一轮工作结束转 idle 时 | 当前无生产者，属待落地；补齐前外部只能靠 `team.member.status.changed`（`LifecycleLayer::finish` 已发 `idle`、`spawn_member` 发 `running`、`ShutdownCoordinator::request_shutdown` 发 `shutdown_requested`） |
 
 **降级/边界**：hook 处理器失败只记日志，不阻塞成员流程；hook 事件**不得**携带提示词、模型响应、工具参数与输出、本机绝对路径（§3.1.6.7 日志约束）；`TeammateIdle` 不得依赖 `task.subagent_idle` 作为替代（空闲语义归任务注册表，插件不自行发射 `task.*`）。
 
-#### 2.14 工作副本：`session-worktree` ⛔ 桩
+#### 2.14 工作副本：`session-worktree`（会话级已实现，团队派生未接入）
 
-**实现状态**：⛔ 桩（"not implemented"）。成员**没有**隔离工作副本，`CreateSessionParams.cwd` 与 leader 相同（或取 `additional_directories`）。
+**实现状态**：会话级的 `session-worktree` 已实现（`codeagent.context.session-worktree`）；但**团队派生成员时仍不建立**副本，成员 `CreateSessionParams.cwd` 与 leader 相同（或取 `additional_directories`），因此成员**没有**隔离工作副本。
 
-**边界**：并发写同一工作区的冲突由 leader 侧约定规避（同一文件不并行派发；需要隔离时改用普通子代理 + 手工目录）。`session-worktree` 的工作副本能力当前不可用，团队**不得**在文档或代码中假设"成员有独立工作副本"。成员工作副本属后置项。
+**边界**：并发写同一工作区的冲突由 leader 侧约定规避（同一文件不并行派发；需要隔离时改用普通子代理并请求 `isolation: worktree`，或在会话里 `EnterWorktree`）。团队**不得**在文档或代码中假设"成员有独立工作副本"；成员工作副本属后置项。

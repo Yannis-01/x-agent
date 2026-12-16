@@ -22,10 +22,25 @@ use std::{
 };
 
 mod access;
+pub mod agent_kernel;
+mod assemble;
+mod assembly_plan;
+pub use assemble::{
+    AssembleError, AssemblyRequest, LocalServiceProfile, RunningCore, ShutdownError,
+    ShutdownReason, assemble,
+};
+pub use assembly_plan::AssemblyPlanError;
 mod attachment_scheduler;
 mod audit_retention;
 mod backup_catalog;
 mod backup_recovery;
+
+pub(crate) fn migration_recovery_image(
+    data_dir: &std::path::Path,
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    let backups = data_dir.join("backups");
+    Ok(backup_recovery::pending_backup(&backups)?.map(|name| backups.join(name)))
+}
 mod backup_scheduler;
 mod builtin_persistence;
 mod builtin_reattachment;
@@ -40,18 +55,21 @@ pub use builtin_persistence::{
 };
 pub(crate) mod backup_status;
 mod backup_timing;
-mod context_events;
 mod credential_jobs;
 mod credential_revocation;
 pub(crate) mod critical_kernel;
 pub(crate) mod critical_policy;
 mod critical_services;
+mod default_plan;
 mod desktop_delivery;
 mod diagnostics;
 mod edge_plugin;
 pub(crate) mod event_scopes;
+
+pub(crate) mod execution_recovery;
 mod file_maintenance;
 mod hook_host;
+mod host_assembly;
 mod hot_profile;
 pub(crate) mod maintenance_credentials;
 pub(crate) mod maintenance_notice;
@@ -60,37 +78,47 @@ pub(crate) mod manual_health;
 pub(crate) mod model_credentials;
 mod online_provider;
 pub(crate) mod operator_maintenance;
+mod plan_executor;
 pub mod platform_login;
 mod plugin_admin_recovery;
 mod plugin_emergency;
 mod plugin_state_init;
 pub(crate) mod releases;
+#[cfg(test)]
+#[path = "../tests/unit/service/session_fixture.rs"]
+mod session_fixture;
+mod workspace_requirements;
 pub use plugin_state_init::initialize_local_worker_state;
 pub(crate) mod plugin_admin_runtime;
 mod plugin_supervision;
 mod rate_limit;
-mod runtime_events;
 mod runtime_maintenance;
 mod runtime_plugins;
-pub(crate) use runtime_plugins::SkillCommandAssembly;
-pub(crate) use runtime_plugins::ToolAssembly;
+pub(crate) use agent_kernel::AgentKernelActivation;
+pub use agent_kernel::AgentKernelStartup;
 pub(crate) use runtime_plugins::ToolRuntimeHandle;
 mod scoped_operator_token;
 mod session_recovery;
 pub use session_recovery::confirm_local_session_recovery;
 mod scheduler_plugin;
 mod serving;
-pub(crate) mod settings_model_credentials;
+#[cfg(test)]
 pub(crate) use serving::SETTINGS_MODEL_CONNECTIONS;
+pub(crate) mod settings_model_credentials;
 mod shutdown;
 mod snapshot_worker;
 mod startup;
+pub use host_assembly::{AssemblyContext, HostAssembly, HostMount};
 pub use startup::FeatureFlagStartup;
+pub(crate) use startup::FeatureFlagStartupFactory;
 pub use startup::mount_sse_event_bus;
-pub(crate) use startup::{FeatureFlagStartupFactory, TrustedStartupPlugins};
+pub(crate) mod host_activity;
+pub(crate) mod live_progress;
+mod media_content;
 mod startup_resources;
 mod status_file;
 pub(crate) mod stop_control;
+mod web_client;
 pub(crate) mod worker_health;
 mod worker_startup;
 pub use worker_startup::{InstalledWorkerRuntime, WorkerBinding};
@@ -108,6 +136,55 @@ pub(crate) use diagnostics::Available as DiagnosticsAvailable;
 pub(crate) use shutdown::{ShutdownSignal, wait_for_shutdown};
 pub use status_file::{ReasonCode, ServiceState, ServiceStatus, StatusFile};
 
+fn resolve_file_system(state: &ServerState) -> Option<fs_contracts::services::FileSystemService> {
+    state
+        .lifecycle_context()
+        .and_then(|context| {
+            context
+                .get::<fs_contracts::services::FileSystemService>()
+                .ok()
+        })
+        .and_then(|service| service.call(|service, _| service.clone()).ok())
+}
+
+fn resolve_storage_service(
+    state: &ServerState,
+) -> Option<std::sync::Arc<storage_contracts::services::StorageService>> {
+    let context = state.lifecycle_context()?;
+    let reference = context
+        .get::<storage_contracts::services::StorageService>()
+        .ok()?;
+    Some(reference.trace(context).original().clone())
+}
+
+fn resolve_context_attachments(
+    state: &ServerState,
+) -> Option<Arc<context_management_contracts::context::service::ContextAttachmentsService>> {
+    let context = state.lifecycle_context()?;
+    let reference = context
+        .get::<context_management_contracts::context::service::ContextAttachmentsService>()
+        .ok()?;
+    Some(reference.trace(context).original().clone())
+}
+
+fn resolve_artifact_gateway(state: &ServerState) -> Option<crate::ArtifactGateway> {
+    let context = state.lifecycle_context()?;
+    let reference = context.get::<crate::ArtifactGateway>().ok()?;
+    let service = reference.trace(context).original().clone();
+    Some(service.as_ref().clone())
+}
+
+fn resolve_manual_model_probe(
+    state: &ServerState,
+) -> Option<codeagent_plugin_model_providers::LoopbackModelProbe> {
+    let context = state.lifecycle_context()?;
+    let reference = context
+        .get::<codeagent_plugin_model_providers::LoopbackModelService>()
+        .ok()?;
+    let service = reference.trace(context).original().clone();
+    Some(service.probe_handle())
+}
+
 /// 持有监听端口和数据目录的实例锁。先恢复已提交状态，再处理请求。
 pub struct LocalService {
     // 路由、恢复和调度共享同一份状态；监听套接字在启动失败时随实例一起释放。
@@ -119,11 +196,8 @@ pub struct LocalService {
     instance_lock: Arc<File>,
     platform_login: Option<platform_login::PlatformLoginMount>,
     runtime: BuiltinRuntime,
-    // The subprocess host owns the native worker pool. Its executor view only
-    // holds a Weak reference, so the owner must outlive the tool plugins.
-    #[allow(dead_code)]
-    subprocess_host: Option<Arc<codeagent_plugin_local_subprocess_executor::LocalSubprocessHost>>,
-    sdk_ready: Option<crate::cli::sdk_serve::ReadyOutput>,
+    runtime_mounts: runtime_plugins::RuntimeMounts,
+    readiness: StartupReadiness,
     transport: Transport,
     bucket: rate_limit::TokenBucket,
     status_file: StatusFile,
@@ -144,7 +218,6 @@ pub struct LocalService {
     authenticated_user_profile: Option<Arc<AuthenticatedUserProfilePublisher>>,
     pre_ready_status: Option<ServiceStatus>,
     startup_reason: ReasonCode,
-    manual_model_probe: Option<codeagent_plugin_model_providers::LoopbackModelProbe>,
     startup_profile_publication:
         Option<codeagent_plugin_configuration_and_feature_flags::PublishedProfile>,
     plugin_inventory: Option<InstalledPluginInventory>,
@@ -152,16 +225,52 @@ pub struct LocalService {
     plugin_admin: Option<plugin_admin_runtime::PluginAdminRuntime>,
     wasi_memory: Option<Arc<crate::wasi_memory::WasiMemory>>,
     wasi_online: Option<wasi_online::WasiOnline>,
-    artifact_gateway: crate::ArtifactGateway,
     checkpoint_key: Option<CheckpointSealKey>,
     deletion_fence: SessionDeletionFence,
+}
+
+pub use core_runtime_services::http_server::RegisteredRoute;
+
+type RouteInventorySender = tokio::sync::oneshot::Sender<io::Result<Vec<RegisteredRoute>>>;
+
+#[derive(Default)]
+struct StartupReadiness {
+    sdk: Option<crate::cli::sdk_serve::ReadyOutput>,
+    assembly: Option<tokio::sync::oneshot::Sender<()>>,
+    routes: Option<RouteInventorySender>,
 }
 
 type PersistenceService = SqliteStore;
 
 impl LocalService {
-    pub(crate) fn bind_resident_sdk_device(&mut self, device_id: String) {
-        self.state.resident_device_id = Some(Arc::from(device_id));
+    /// Sample active plugin HTTP registrations at listener readiness.
+    /// The receiver closes if startup exits before reaching that point.
+    /// Host router literals and inactive 503 declarations are outside this inventory.
+    pub fn observe_route_inventory(
+        &mut self,
+    ) -> tokio::sync::oneshot::Receiver<io::Result<Vec<RegisteredRoute>>> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        self.readiness.routes = Some(send);
+        receive
+    }
+
+    pub(crate) fn boot_id(&self) -> &str {
+        &self.state.host.boot_id
+    }
+
+    pub(crate) fn bind_handoff(&mut self, path: PathBuf) {
+        self.state.host.handoff = Some(path);
+    }
+
+    pub(crate) fn bind_resident_sdk_device(
+        &mut self,
+        device_id: String,
+        logout: impl Fn(&str) -> io::Result<()> + Send + Sync + 'static,
+    ) {
+        self.state.host.resident = Some(host_activity::ResidentDevice {
+            device_id: Arc::from(device_id),
+            logout: Arc::new(logout),
+        });
     }
 
     pub fn with_release_query(
@@ -193,12 +302,12 @@ impl LocalService {
 
     /// Obtain the filesystem service for trusted, already authorized callers.
     pub fn file_system(&self) -> Option<fs_contracts::services::FileSystemService> {
-        self.state.file_system.clone()
+        resolve_file_system(&self.state)
     }
 
     /// Obtain the storage service for trusted, already authorized callers.
     pub fn storage(&self) -> Option<std::sync::Arc<storage_contracts::services::StorageService>> {
-        self.state.storage_service.clone()
+        resolve_storage_service(&self.state)
     }
 
     /// 已装配的工具运行时；可信调用方可在运行中的服务里注册工具和策略。
@@ -213,7 +322,7 @@ impl LocalService {
         &self,
     ) -> Option<Arc<context_management_contracts::context::service::ContextAttachmentsService>>
     {
-        self.state.context_attachments.clone()
+        resolve_context_attachments(&self.state)
     }
 
     /// 为已授权的宿主调用方提供模型推理句柄。
@@ -237,21 +346,19 @@ impl LocalService {
         {
             return None;
         }
-        let defaults = self
-            .runtime
-            .context()
+        let services = self.runtime.context();
+        let defaults = services
             .get::<model_providers_contracts::model_defaults::ModelCallDefaults>()
             .ok();
         Some(
             crate::model_inference::catalog_runtime(
                 self.state.model_catalog()?,
-                self.state
-                    .model_selector()
-                    .map(|selector| selector as &dyn model_access_contracts::ModelSelectionBackend),
+                self.state.model_selector(),
                 routes,
                 context,
             )
-            .with_call_defaults(defaults),
+            .with_call_defaults(defaults)
+            .with_request_log(services.get().ok()),
         )
     }
 
@@ -266,7 +373,7 @@ impl LocalService {
 
     /// 获取在服务发布就绪前装配的写入入口。维护模式保留默认拒绝网关。
     pub fn artifact_gateway(&self) -> crate::ArtifactGateway {
-        self.artifact_gateway.clone()
+        resolve_artifact_gateway(&self.state).unwrap_or_default()
     }
 
     /// 获取当前 Cordis 代次发布的对话 Runtime；业务入口由 `AgentRuntimeApi` 提供。
@@ -311,7 +418,11 @@ impl LocalService {
     }
 
     pub(crate) fn enable_sdk_ready(&mut self, output: crate::cli::sdk_serve::ReadyOutput) {
-        self.sdk_ready = Some(output);
+        self.readiness.sdk = Some(output);
+    }
+
+    pub(crate) fn in_maintenance(&self) -> bool {
+        self.maintenance
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {

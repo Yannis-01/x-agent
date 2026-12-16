@@ -4,7 +4,7 @@
 
 ### 4.2 核心时序图——成员通信（消息箱投递）
 
-> **实现状态**：✅ 邮箱读写已落地（`team/mailbox.rs` 的 `append`/`pending`/`mark_read` + 收件人游标）；承载能力 ✅ 已落地：`StorageService::append_jsonl` + `FileSystemService::list_dir` + `SessionMetaService` 游标。⛔ 未落地：`team.inbox.message` 事件本身（无发射方，SSE 白名单只登记 4 个 team 事件）。
+> **实现状态**：✅ 邮箱读写已落地（`team/mailbox.rs` 的 `append`/`pending`/`mark_read` + 收件人游标）；承载能力 ✅ 已落地：`StorageService::append_jsonl` + `FileSystemService::list_dir` + `SessionMetaService` 游标。✅ `team.inbox.message` 已由 `TeamCoordinator::send_message_as` 在邮箱写入确认后发射，并按进程级全局流登记进事件目录。
 
 每个收件人有一个**独立持久邮箱**目录，目录内按发送者分片为追加文件：`{config_home}/teams/<team>/mailbox/<recipient>/<sender>.jsonl`。**每个分片文件只有一个写者（该发送者）**，因此**不需要文件锁、不需要重试、不需要退避**；读方按目录扫描，每个分片只读尾部即可拿到新消息。消息记录字段：`seq`（该分片内的存储序号，单调递增）、`message_id`、`sender`、`received_at`、`body`、`summary`（5–10 词预览）、`color`，协议消息另含 `request_id`、`category`、`expires_at`。跨分片按 `(received_at, sender, seq)` 归并即得收件人视角的到达顺序。**已读状态不在消息记录里**——它属于收件人，另存游标（见 [数据模型：已读游标](11-data-model.md)）。
 
@@ -75,15 +75,15 @@ sequenceDiagram
 
    审批/退出答复按**请求 ID + 发送者 + 目标 + 有效期**匹配，首个有效答复生效；未知类别按非特权纯文本处理，字段缺失不猜测补全；对应请求已作废的答复丢弃并记录。
 
-7. **`team.inbox.message` 是唯一消息事件**：字段 `team_name` / `recipient_name` / `sender_name` / `message_text` / `timestamp`（全 `String`，`#[serde(deny_unknown_fields)]`）。该事件**没有 `sessionID` 字段**（13 类里多数有、它没有），界面只能按 `team_name` 归属，不能按会话过滤；当前**无发射方**、bootstrap 无 `EventMapping`、SSE 白名单未登记，三点都待补。事件按消息 ID 与档案版本去重，事件缺失时从邮箱重新读取；发布失败只记日志，不阻塞写入。
+7. **`team.inbox.message` 是唯一消息事件**：字段 `team_name` / `recipient_name` / `sender_name` / `message_text` / `timestamp`（全 `String`，`#[serde(deny_unknown_fields)]`）。该事件**没有 `sessionID` 字段**（13 类里多数有、它没有），界面只能按 `team_name` 归属，不能按会话过滤；✅ 已由 `TeamCoordinator::send_message_as` 在邮箱写入确认后发射，按进程级全局流登记进事件目录。事件按消息 ID 与档案版本去重，事件缺失时从邮箱重新读取；发布失败只记日志，不阻塞写入。
 
-8. **消息不触发成员启动（除规定的唤醒）**：v2 没有"任意投消息即唤醒成员"的机制。普通汇报在 leader 无运行中工作时才触发唤醒，摘要约 120 字符；发给其他成员的消息、协议类消息、以及 leader 正在执行时的来信都不唤醒，后者留待下一轮且不得丢失。向可恢复的异步代理发送时交给 Subagent 的续接入口校验归属（`Subagent::resume_stopped` → `Queued | Resumed`）。
+8. **消息不触发成员启动（除规定的唤醒）**：v2 没有"任意投消息即唤醒成员"的机制。普通汇报在 leader 无运行中工作时才触发唤醒，摘要约 120 字符；发给其他成员的消息、协议类消息、以及 leader 正在执行时的来信都不唤醒，后者留待下一轮且不得丢失。向可恢复的异步代理（子代理）发送时走 `Subagent::send_message` 的路由：运行中的记录排队到下一轮（`queued = true`），已收场的记录开新一轮（`SubagentRecovery::deliver`，受理即返回）；`Pending` 的记录固定拒绝。
 
 9. **通信不越团队边界**：单会话至多一支队伍（F-TC-02），路径中的 `<team>` 是硬边界；不存在跨团队通信，`sender` 必须是在册成员或 `"user"`（REST 的 `senderName` 缺省值）。共享工作清单按 team ID 独立存储，清单数字 ID 与运行时 Task ID 只能通过显式关联字段互查。
 
 ### 5. 核心时序图——成员空闲汇报与 leader 唤醒
 
-**实现状态**：✅ Team 侧已落地——成员 run settle 后由 `MemberLifecycle` 写档案 `Idle`、写邮箱 `idle_report`、按需唤醒 leader（后台轮次由 `MemberLedger` 记账；leader 的冻结选项由协调器在建队/恢复上下文时登记，因此唤醒是**生产装配里真的会发生的调用**，不是只在单元用例里可达）；Task 侧未落地（`TaskRuntimePort` + `DisabledTaskRuntime`）。`session.idle` 事件 ✅ 已落地。唤醒的断言落在 leader 会话上：`tests/plugin.rs` 的 `settling_a_member_round_wakes_the_idle_leader` 要求一条 `run_agent(leader_session, steer = Some(true))`。
+**实现状态**：✅ Team 侧已落地——成员 run settle 后由 `MemberLifecycle` 写档案 `Idle`、写邮箱 `idle_report`、按需唤醒 leader（后台轮次由 `MemberLedger` 记账；leader 的冻结选项由协调器在建队/恢复上下文时登记，因此唤醒是**生产装配里真的会发生的调用**，不是只在单元用例里可达）；Task 侧 ✅ 已落地（`TaskJobsService` 是必需依赖，插件内 `TaskRuntimePort` + `TaskJobsRuntime` 适配真实注册表）。`session.idle` 事件 ✅ 已落地。唤醒的断言落在 leader 会话上：`tests/plugin.rs` 的 `settling_a_member_round_wakes_the_idle_leader` 要求一条 `run_agent(leader_session, steer = Some(true))`。
 
 **团队与 leader 会话的来路（裁决 96）**：唤醒以团队名为入参，leader 会话由 `TeamArchive::load(team_name) → leader_session` 给出；档案没记录 leader 会话（旧档案/建队未完成）时跳过唤醒并记一条 WARN。`codeagent.team`/`membership` 指针**只服务成员身份**（成员会话反查团队、投递归属校验、审批绑定），**唤醒路径不读它**——leader 是主会话本身，把唤醒建在指针上等于要求宿主先写一条本不必要的身份事实。因此"宿主必须先写 leader 指针"这条前置条件**不存在**：集成用例只用档案，唤醒仍然可达。
 
@@ -143,7 +143,7 @@ sequenceDiagram
 3. **空闲汇报结构化**（F-TC-07）：档案状态只暴露 `running`/`idle`/`shutdown_requested`；轮次结束时原子写入空闲状态与待发汇报引用，汇报附完成状态、原因、工作项标识、摘要。邮箱按收件人独立持久，保存**存储序号 `seq`、消息 ID、发送者、时间、正文、摘要、颜色**（已读状态在收件人游标里，不在消息记录里）；协议消息另带**请求关联 ID、类别、失效时间**。读失败与"无新消息"必须分开；读取后把消息交给执行端，**处理成功后才推进收件人游标**，**已读项不重新出现**。
 4. **档案写入不再提文件锁**：临时文件与目标文件同目录、刷盘、校验版本后原子替换（`FileStore::write_text` + `FsWriteIntent::ReplaceIfVersion`）；**读失败或档案损坏时保留原件**，不得用默认值覆盖。
 5. **`TeammateIdle` hook**：`hook-management-contracts` 已注册 `TeammateIdleHook`（`"TeammateIdle"`），但**当前无生产者**；团队应在一轮结束转 idle 时 emit（启动/终止分别对应 `SubagentStartHook`/`SubagentStopHook`）。该项为 🟡 待接，不得写成"已具备"。
-6. **`team.member.status.changed`**：13 类团队事件在档案/邮箱落地后才有发射方；bootstrap 里目前没有对应 `EventMapping`，SSE 白名单只登记了四个成员/团队类事件。团队在成员 settle 与唤醒后各 emit 一次（`member_status` 取 `running`/`idle`/`shutdown_requested`），并以**档案版本或消息 ID** 关联去重。
+6. **`team.member.status.changed`**：✅ 已落地——`LifecycleLayer::spawn_member` 发 `running`、`finish` 发 `idle`、`ShutdownCoordinator::request_shutdown` 发 `shutdown_requested`，由插件内唯一出口 `TeamEventSink` 发射并经插件自己的公开投影登记为会话级事件。`member_status` 取 `running`/`idle`/`shutdown_requested`，事件以**档案版本或消息 ID** 关联去重。
 7. **唤醒动作 = 对 leader 会话 `run_agent`**：leader 已 `Idle`，理论上无活动 Run，插队与排队等价；仍显式给 `steer = Some(true)`，语义固定、不依赖缺省。本次请求的身份字段必须与 leader 实例当前身份一致（`agent_id`、`parent_agent_id`、`agent_name`、`agent_type`、`source`、`extras`），否则本插件的准入监听器返回 `AgentError::AgentOptionsConflict`，唤醒按「跳过 + WARN」降级。摘要约 **120 字符**，执行中的来信留到后续处理。
 8. **唤醒 prompt 只放一句摘要，消息体走附件**：插队输入只注入 `prompt.text`（`steer` 附件），消息体由同轮 `context/attachments` 的 `TeammateMailbox` 附件承载——避免同一内容注入两份、也避免撑爆 prompt 预算。
 9. **消息注入靠附件，且必须登记序列化服务**：`teammate_mailbox` 附件写进会话的只有渲染好的文本；它要进入模型请求，必须 `ContextAttachmentsService::register_attachment_serialize_service("teammate_mailbox", ...)`，没有登记的附件不发给模型（见 §6）。
@@ -237,7 +237,7 @@ sequenceDiagram
 | 主路径：写消息时直接判定 | `SendMessage` 工具执行、成员 run settle 写邮箱之后，**同一调用栈内** | `status(leader_session)`：`VisibilityStatus::Idle` → `run_agent(leader_session, steer = Some(true))` | 无窗口期（消息已落盘才判定），是唯一必须实现的路径 |
 | 补充路径：订阅 `session.idle` | agent-runtime emit 的 `session.idle`（**不是团队自己的事件**） | leader 转 `Idle` 后检查邮箱是否有未读；有则 `run_agent` | 覆盖"leader 从 Busy 转 Idle"的补唤醒，避免消息滞留到 leader 下一次被用户驱动 |
 
-- `team.inbox.message` 仍然要 emit（供 SSE 展示、供 UI 刷新），但它是**单向通知**，不参与唤醒判定；当前该事件还没有发射方与 `EventMapping`，不能把它当作唤醒的既有依赖。
+- `team.inbox.message` 仍然要 emit（供 SSE 展示、供 UI 刷新），但它是**单向通知**，不参与唤醒判定：✅ 该事件已由 `send_message_as` 发射并经公开投影进入全局流，但唤醒判定只读邮箱未读与运行时状态，不依赖事件。
 - 唤醒判定用 `AgentRuntimeService::status(&SessionId)` 的 `agent_state.status`（`VisibilityStatus`）加 `loop_status`；不要用 `wait_idle()`（不在契约里），也不要自己造"等下一次输入"的接口。
 - 唤醒后 leader 新轮的附件收集阶段排空邮箱，未读消息以 `TeammateMailbox` 附件进上下文；leader 运行中不唤醒（本轮已排空，下一轮还会排空）。
 - 成员侧同理：**成员空闲处理顺序由团队侧选择**（用户插话 → 整体终止 → 成员终止 → 退出请求 → 计划审批结论 → 未读来信 → 自主领任务 → 等待），Runtime 队列严格 FIFO、无优先级。

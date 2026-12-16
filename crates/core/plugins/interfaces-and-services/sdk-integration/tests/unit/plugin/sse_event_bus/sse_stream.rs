@@ -259,3 +259,40 @@ async fn sdk_replay_skips_invalid_properties_and_delivers_the_next_business_even
         json!({"id":valid.event.id, "type":"demo.updated", "properties":{"extra":[9], "sessionID":"child", "parentSessionID":"parent"}})
     );
 }
+
+#[test]
+fn ut_stream_limits_partition_bytes_and_bound_encoded_frames() {
+    let bus = bus();
+    let mut limits = bus.limits();
+    assert_eq!(limits.connection_limit * limits.page_bytes(), 16 << 20);
+    limits.connection_limit = 0;
+    limits.pending_frames = 0;
+    limits.max_frame_bytes = 0;
+    bus.set_stream_limits(limits);
+    let limits = bus.limits();
+    assert_eq!(limits.connection_limit, 1);
+    assert_eq!(limits.pending_frames, 1);
+    assert_eq!(limits.max_frame_bytes, 4096);
+    let record = SseWireFrame {
+        event: "event".into(),
+        data: json!({"text": "x".repeat(4096)}),
+    };
+    assert!(
+        matches!(encode::frame(record, Some("position"), limits.max_frame_bytes), Err(e) if e.kind() == io::ErrorKind::FileTooLarge)
+    );
+}
+
+#[test]
+fn ut_connection_admission_preserves_room_for_a_legal_frame() {
+    let bus = bus();
+    let mut limits = bus.limits();
+    limits.global_pending_bytes = 1 << 20;
+    limits.connection_limit = 4096;
+    bus.set_stream_limits(limits);
+    assert_eq!(bus.limits().connection_limit, 4);
+    assert!(bus.limits().page_bytes() >= limits.max_frame_bytes as u64);
+    let held: Vec<_> = (0..4).map(|_| bus.stream_registration().unwrap()).collect();
+    assert!(bus.stream_registration().is_err());
+    drop(held);
+    assert!(bus.stream_registration().is_ok());
+}

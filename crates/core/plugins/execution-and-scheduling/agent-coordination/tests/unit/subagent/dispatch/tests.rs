@@ -4,6 +4,7 @@
 //! `src/subagent/dispatch.rs` 里的 `#[cfg(test)]` + `#[path]` 入口挂进 lib 测试目标。
 //! 门控是真实的 `DispatchGate`：每个用例都用 `gate.running()` 断言槽位有没有被占用。
 
+use agent_runtime_contracts::execution_and_scheduling::AgentPresenter;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -25,11 +26,15 @@ fn named() -> ResolvedDefinition {
     ResolvedDefinition {
         definition_name: "reviewer".to_owned(),
         system_prompt: "you are reviewer".to_owned(),
-        tool_policy: None,
-        model: None,
-        permission_mode: None,
+        presenter: AgentPresenter {
+            tool_policy: None,
+            model: None,
+            permission_mode: None,
+            max_turns: None,
+
+            ..AgentPresenter::default()
+        },
         isolation: None,
-        max_turns: None,
         background: false,
     }
 }
@@ -245,6 +250,42 @@ fn background_degrades_to_sync_when_the_task_port_is_unavailable() {
     );
 }
 
+/// 表单决定的后台能力写进配置快照：后台与两种 fork 关闭 allow_background，同步不写。
+#[tokio::test]
+async fn the_form_writes_the_background_capability_into_the_snapshot() {
+    let layer = layer(true);
+    let caller = caller();
+
+    let background = layer
+        .route_and_gate(general(), &input_background(), &caller)
+        .await
+        .expect("background dispatch is available");
+    assert_eq!(
+        background
+            .plan
+            .presenter
+            .tool_policy
+            .as_ref()
+            .and_then(|policy| policy.allow_background),
+        Some(false)
+    );
+    background.slot.release();
+
+    let sync = layer
+        .route_and_gate(general(), &input_default(), &caller)
+        .await
+        .expect("sync dispatch is available");
+    assert_eq!(
+        sync.plan
+            .presenter
+            .tool_policy
+            .as_ref()
+            .and_then(|policy| policy.allow_background),
+        None
+    );
+    sync.slot.release();
+}
+
 #[tokio::test]
 async fn inherit_fork_is_refused_before_any_session_is_created() {
     let layer = layer(false);
@@ -319,7 +360,7 @@ async fn the_plan_depth_is_the_caller_depth_plus_one_and_the_slot_is_returned() 
     assert_eq!(planned.plan.parent_agent_id, Some(caller.agent_id.clone()));
     assert_eq!(planned.plan.input, input_default());
     // 本层总是给出显式工具策略：`None` 的定义得到默认空策略，运行时会用上游缺省。
-    assert!(planned.plan.tool_policy.is_some());
+    assert!(planned.plan.presenter.tool_policy.is_some());
     // 标识是新铸的 UUID，深度台账按它登记，供下一层算 `depth + 1`。
     assert!(uuid::Uuid::parse_str(planned.plan.agent_id.as_str()).is_ok());
     assert_eq!(
@@ -392,8 +433,8 @@ async fn explicit_input_overrides_win_over_the_definition() {
     };
     let mut resolved = named();
     resolved.system_prompt = "definition prompt".to_owned();
-    resolved.permission_mode = Some("plan".to_owned());
-    resolved.max_turns = Some(9);
+    resolved.presenter.permission_mode = Some("plan".to_owned());
+    resolved.presenter.max_turns = Some(9);
 
     let planned = layer
         .route_and_gate(resolved, &input, &caller)
@@ -401,12 +442,19 @@ async fn explicit_input_overrides_win_over_the_definition() {
         .expect("explicit overrides are dispatchable");
     let plan = &planned.plan;
     assert_eq!(plan.system_prompt, "caller prompt");
-    assert_eq!(plan.permission_mode.as_deref(), Some("accept_edits"));
-    assert_eq!(plan.max_turns, Some(3));
+    assert_eq!(
+        plan.presenter.permission_mode.as_deref(),
+        Some("acceptEdits")
+    );
+    assert_eq!(plan.presenter.max_turns, Some(3));
     assert_eq!(plan.isolation, Some(IsolationMode::Worktree));
     assert_eq!(plan.cwd, Some(PathBuf::from("C:/work")));
     // 工具策略来自调用方，并且仍然过 C-3 深度裁剪：白名单补上派发工具。
-    let policy = plan.tool_policy.as_ref().expect("the override is explicit");
+    let policy = plan
+        .presenter
+        .tool_policy
+        .as_ref()
+        .expect("the override is explicit");
     assert_eq!(
         policy.allow,
         Some(vec!["Agent".to_owned(), "read".to_owned()])

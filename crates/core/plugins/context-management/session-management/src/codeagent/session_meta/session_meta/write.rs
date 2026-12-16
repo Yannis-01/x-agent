@@ -319,25 +319,30 @@ impl SessionMeta {
     ) {
         self.inner
             .events
-            .change_post(MetaChangePayload {
-                session_id: session_id.clone(),
-                name: changed.name.clone(),
-                plugin_name: changed.plugin_name.clone(),
-                old_value,
-                value: changed.value.clone().unwrap_or(MetaValue::Null),
-                source: hook_source,
-            })
+            .change_post(
+                session_id,
+                MetaChangePayload {
+                    session_id: session_id.clone(),
+                    name: changed.name.clone(),
+                    plugin_name: changed.plugin_name.clone(),
+                    old_value,
+                    value: changed.value.clone().unwrap_or(MetaValue::Null),
+                    source: hook_source,
+                },
+            )
             .await;
         self.inner
             .events
-            .updated(SessionMetaUpdatedPayload {
-                session_id: session_id.clone(),
-                transcript_revision,
-                metadata_projection_revision,
-                projection_version: META_PROJECTION_VERSION,
-                changed_entries: vec![changed.clone()],
-                title: Self::display_title(projection),
-            })
+            .updated(
+                session_id,
+                SessionMetaUpdatedPayload {
+                    transcript_revision,
+                    metadata_projection_revision,
+                    projection_version: META_PROJECTION_VERSION,
+                    changed_entries: vec![changed.clone()],
+                    title: Self::display_title(projection),
+                },
+            )
             .await;
     }
 

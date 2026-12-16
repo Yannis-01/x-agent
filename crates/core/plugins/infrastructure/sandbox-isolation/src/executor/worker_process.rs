@@ -431,7 +431,13 @@ impl RunningWorker {
                     tokio::select! {
                         _ = &mut stop_rx => {}
                         _ = outbound_stopped => {}
-                        _ = process.wait() => faults.record_unattributed_disconnect(),
+                        _ = process.wait() => {
+                            tracing::warn!(
+                                target: crate::LOG_TARGET,
+                                "sandbox_worker_exited_before_stop"
+                            );
+                            faults.record_unattributed_disconnect()
+                        }
                     }
                 });
                 let invocation = async {
@@ -490,7 +496,13 @@ impl RunningWorker {
                             let _ = ready.send(());
                         }
                         tokio::select! {
-                            _ = disconnected => faults.record_unattributed_disconnect(),
+                            _ = disconnected => {
+                                tracing::warn!(
+                                    target: crate::LOG_TARGET,
+                                    "sandbox_worker_invocation_disconnected"
+                                );
+                                faults.record_unattributed_disconnect()
+                            }
                             () = peer.wait_until_unavailable() => {}
                             () = peer.supervise_health() => {}
                             () = peer.follow_health_profile(profile_updates, p95_baseline) => {}
@@ -544,6 +556,25 @@ impl RunningWorker {
         self.is_ready()
             .then(|| self.remote.get().cloned())
             .flatten()
+    }
+
+    /// Wait for the selected startup milestone and retire the process on failure.
+    pub async fn complete_startup(self, awaiting_restore: bool) -> std::io::Result<Self> {
+        if awaiting_restore {
+            if let Err(error) = self.wait_for_state_channel().await {
+                let _ = self.stop().await;
+                return Err(std::io::Error::other(error));
+            }
+        } else {
+            let readiness = self.candidate().wait_for_startup().await;
+            if readiness != core_runtime_services::worker_host::rpc::WorkerReadiness::Ready {
+                let outcome = self.stop().await.err().map(|error| error.kind());
+                return Err(std::io::Error::other(format!(
+                    "isolated Worker failed its startup handshake or probe ({readiness:?}, {outcome:?})"
+                )));
+            }
+        }
+        Ok(self)
     }
 
     /// 候选仅凭双向认证获得状态准备通道。普通 Invoke 在此阶段仍不可用。
@@ -609,6 +640,16 @@ impl RunningWorker {
         self.candidate.current_readiness()
             == core_runtime_services::worker_host::rpc::WorkerReadiness::Ready
             && !self.supervisor.is_finished()
+    }
+
+    /// 等待启动收束并记录最终状态；成功路径的日志同样适用于联调定位启动卡住。
+    pub async fn wait_for_startup_result(&self) {
+        let readiness = self.candidate.wait_for_startup().await;
+        if readiness == core_runtime_services::worker_host::rpc::WorkerReadiness::Ready {
+            tracing::info!(target: crate::LOG_TARGET, "sandbox_worker_startup_ready");
+        } else {
+            tracing::warn!(target: crate::LOG_TARGET, "sandbox_worker_startup_not_ready");
+        }
     }
 
     /// 可跨线程检查同一进程和连接，不延长进程生命周期。

@@ -22,9 +22,11 @@ use cordis_plugin_sdk::{
 };
 use core_runtime_services::http_server::HttpServerService;
 
+use crate::codeagent::event_envelope::unpack;
 use crate::codeagent::session::config::config_home as default_config_home;
 use crate::codeagent::session_media::SessionMedia;
 use crate::codeagent::session_media::space::{DEFAULT_ENFORCE_INTERVAL, run_periodic};
+use context_management_contracts::EventEnvelope;
 
 #[path = "session_media_http.rs"]
 mod session_media_http;
@@ -42,6 +44,7 @@ pub struct SessionMediaConfig {
     pub config_home: PathBuf,
     /// 空间策略的周期；`None` 使用默认值（10 分钟）。
     pub enforce_interval: Option<Duration>,
+    pub event_writer: crate::codeagent::session_media::SessionMediaWriter,
 }
 
 impl Default for SessionMediaConfig {
@@ -49,6 +52,7 @@ impl Default for SessionMediaConfig {
         Self {
             config_home: default_config_home(),
             enforce_interval: None,
+            event_writer: Default::default(),
         }
     }
 }
@@ -96,27 +100,30 @@ impl Plugin for SessionMediaPlugin {
     ) -> Result<(), SessionMediaPluginError> {
         let media = SessionMedia::new(input.config_home.clone())
             .map_err(|error| SessionMediaPluginError::Setup(error.to_string()))?;
+        input.event_writer.bind(&media);
         context.provide(Arc::new(SessionMediaService {
             api: Box::new(media.clone()),
         }))?;
         // 会话关闭后清空它的缓存；会话删除后清理媒体目录。两者都作用于当前运行代次。
         context.on(Listener::<SessionClosedEvent>::observer({
             let media = media.clone();
-            move |_, payload: SessionClosedPayload| {
-                media.clear_session_cache(&payload.session_id);
+            move |_, envelope: EventEnvelope<SessionClosedPayload>| {
+                let (session_id, _) = unpack(envelope);
+                media.clear_session_cache(&session_id);
                 async { Ok(()) }
             }
         })
         .options(ListenerOptions::global()))?;
         context.on(Listener::<SessionDeletedEvent>::observer({
             let media = media.clone();
-            move |_, payload: SessionDeletedPayload| {
+            move |_, envelope: EventEnvelope<SessionDeletedPayload>| {
+                let (session_id, _) = unpack(envelope);
                 let media = media.clone();
                 async move {
-                    if let Err(error) = media.purge_session_media(&payload.session_id).await {
+                    if let Err(error) = media.purge_session_media(&session_id).await {
                         tracing::warn!(
                             target: LOG_TARGET,
-                            session_id = payload.session_id.as_str(),
+                            session_id = session_id.as_str(),
                             error_kind = ?error,
                             "session_media_purge_failed"
                         );

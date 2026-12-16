@@ -4,6 +4,12 @@
 
 ## 3.1.6.7 可观测设计
 
+> **实现状态（2026-12-15）**：日志统一使用 target `codeagent_agent_coordination`
+> （由插件以常量 `LOG_TARGET` 导出），与 `codeagent_agent_runtime` 同写
+> `logs/agent-runtime.log`，并镜像到本机诊断输出。当前只覆盖失败诊断（WARN/ERROR，
+> 另有隔离工作副本收尾的两条 INFO）；下表中「派发记录 / 终态记录 / 恢复记录」的 INFO
+> 运行日志、审计 JSONL、span、指标与打点上报**均未落地**。
+
 | 类别 | 内容 | 说明 |
 |---|---|---|
 | 日志 | 运行日志：子代理派发记录 agentId+sessionId+description+agentType+nestedDepth+form+关联taskId | 由可观测模块提供 API，本模块直接调用写入，级别 INFO |
@@ -49,7 +55,7 @@
 | 安全 | 恢复候选不自动触发 | 无 CLI 自动触发点，必须显式调用；防止误恢复 |
 | 可靠性 | Rust panic 不传染 | panic 在 worker 边界收敛为 `WorkerFaulted`/`InstanceFaulted`，子代理按失败终态处理并清理实例，不传染调用方 |
 | 可靠性 | 续命与恢复隔离 | 单个候选续跑失败记录失败原因，不影响其余候选 |
-| 可靠性 | 会话结束批量清理 | Task 侧按会话清理任务与并发槽位（`TaskRuntimePort` 落地后生效；当前 provider 恒不可用） |
+| 可靠性 | 会话结束批量清理 | Task 侧按会话清理任务与并发槽位（`TaskRuntimePort` 映射到真实注册表，`is_available()` 恒 `true`） |
 | 可靠性 | 通知去重 | 同一任务只接受第一个终态，重复完成/失败不重复通知 |
 | 可靠性 | 回退放弃不投递通知 | 被回退标记的任务不投递完成通知，但仍需关闭状态 |
 | 可靠性 | 显式请求隔离时工作区创建失败不回退 | 失败则任务失败并说明原因，不使用主工作区兜底 |

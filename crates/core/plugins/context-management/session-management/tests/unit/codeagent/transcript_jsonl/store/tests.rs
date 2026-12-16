@@ -2,6 +2,9 @@
 //!
 //! 用真实 `JsonlStore` + 临时 `config_home`：迁移要打盘，替不掉。工作目录用固定路径
 //! （`/w/a`、`/w/b`），它只被净化成项目目录名，不需要真实存在。
+//!
+//! 删除事务（`store/delete.rs`）同样直接打盘，一并在本文件里覆盖：没有主转录文件时也要清掉
+//! 会话数据目录。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -58,7 +61,7 @@ fn project_dir(home: &Path, working_directory: &Path) -> PathBuf {
 }
 
 fn session_file(home: &Path, working_directory: &Path, session_id: &SessionId) -> PathBuf {
-    project_dir(home, working_directory).join(format!("{session_id}.jsonl"))
+    project_dir(home, working_directory).join(format!("{session_id}.v2.jsonl"))
 }
 
 fn session_dir(home: &Path, working_directory: &Path, session_id: &SessionId) -> PathBuf {
@@ -85,19 +88,10 @@ fn sidechain_entry(agent_id: &str, text: &str) -> EntryValue {
     })
 }
 
-/// 文件里的消息条目行数。
-///
-/// 转录格式 v2 的首行是格式头（`{"type":"format","version":2}`），不是消息条目，不计入。
+/// 文件里的条目行数：每一行都是一条条目，没有单独占行的格式头。
 fn file_lines(path: &Path) -> usize {
     let text = String::from_utf8(fs::read(path).unwrap()).unwrap();
-    text.lines().filter(|line| !is_format_header(line)).count()
-}
-
-/// 是否为格式头记录（`type` 为 `format`）。
-fn is_format_header(line: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(line)
-        .map(|value| value["type"] == "format")
-        .unwrap_or(false)
+    text.lines().count()
 }
 
 // ---- 用例 ----
@@ -125,10 +119,10 @@ async fn relocation_moves_the_transcript_and_following_writes_use_the_new_direct
     let new_file = session_file(home.path(), to_directory(), &session);
     let old_agent = session_dir(home.path(), from_directory(), &session)
         .join("subagents")
-        .join("agent-a1.jsonl");
+        .join("agent-a1.v2.jsonl");
     let new_agent = session_dir(home.path(), to_directory(), &session)
         .join("subagents")
-        .join("agent-a1.jsonl");
+        .join("agent-a1.v2.jsonl");
     assert!(old_file.is_file(), "迁移前主文件在旧项目目录");
     assert!(old_agent.is_file(), "迁移前子代理转录在旧会话目录");
 
@@ -144,7 +138,7 @@ async fn relocation_moves_the_transcript_and_following_writes_use_the_new_direct
     );
     assert!(new_file.is_file(), "主文件应落在新项目目录");
     assert!(new_agent.is_file(), "子代理转录应随会话目录一起搬走");
-    // 格式头随文件一起搬走：新位置的文件仍以格式头开头。
+    // 格式版本随第一条条目一起搬走：新位置的文件仍由它声明格式版本。
     let first_line = String::from_utf8(fs::read(&new_file).unwrap())
         .unwrap()
         .lines()
@@ -152,8 +146,8 @@ async fn relocation_moves_the_transcript_and_following_writes_use_the_new_direct
         .unwrap_or_default()
         .to_owned();
     assert!(
-        is_format_header(&first_line),
-        "迁移后新位置的文件应保留格式头"
+        first_line.contains("\"format\":2"),
+        "迁移后新位置的文件应保留格式版本：{first_line}"
     );
 
     // 读走新位置：主转录与子代理转录的历史条目都还在。
@@ -400,7 +394,7 @@ fn relocation_serializes_with_concurrent_appends() {
         let new_file = session_file(home.path(), to_directory(), &session);
         let new_agent = session_dir(home.path(), to_directory(), &session)
             .join("subagents")
-            .join("agent-a1.jsonl");
+            .join("agent-a1.v2.jsonl");
         assert!(
             !old_file.exists(),
             "第 {round} 轮：迁移后旧位置不得被并发追加重建"
@@ -560,4 +554,34 @@ async fn sub_session_lookup_checks_the_parent_even_when_the_session_is_registere
         wrong,
         Err(TranscriptError::BackendUnavailable { .. })
     ));
+}
+
+/// 没有主转录文件时删除同样清掉会话数据目录：禁用持久化的会话只有媒体与子代理内容。
+///
+/// 删除事务原先只在定位到主转录文件时给出待删计划，于是这种只有目录的会话删完之后
+/// `{projects}/<dir>/<sid>/` 仍留在盘上。
+#[test]
+fn deletion_removes_the_session_dir_without_a_transcript_file() {
+    let home = tempfile::tempdir().unwrap();
+    let store = store(home.path());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let session_id = session();
+    let dir = session_dir(home.path(), from_directory(), &session_id);
+    let media = dir.join("media").join("images");
+    fs::create_dir_all(&media).unwrap();
+    fs::write(media.join("a.bin"), b"payload").unwrap();
+    // 同项目目录下的另一个会话目录：删除只清自己的那一份。
+    let other = session();
+    let other_dir = session_dir(home.path(), from_directory(), &other);
+    fs::create_dir_all(&other_dir).unwrap();
+
+    let report = runtime
+        .block_on(store.delete_transcript(&session_id, true))
+        .unwrap();
+    assert_eq!(report.file_removed, Some(false));
+    assert!(!dir.exists(), "会话数据目录必须随删除一起清掉");
+    assert!(other_dir.exists(), "别的会话目录不能被连带删除");
 }

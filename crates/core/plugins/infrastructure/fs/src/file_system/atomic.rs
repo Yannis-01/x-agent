@@ -29,6 +29,9 @@ pub(super) fn publish(
         .map_err(|error| io_error("write", target.display_path(), error))?;
     let written = write_staged(staged.file(), target, content, permissions, signal)?;
     path::check_identity(target).map_err(path::stale_if_missing)?;
+    let _publication = (!create_if_absent)
+        .then(|| parent.lock_for_publish(target))
+        .transpose()?;
     validate(&parent)?;
     check_cancelled(signal)?;
 

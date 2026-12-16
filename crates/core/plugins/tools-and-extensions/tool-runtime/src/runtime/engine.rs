@@ -43,6 +43,7 @@ use tool_execution_contracts::{
     ToolRegistryChangedEvent, ToolRegistryChangedNotice, ToolResultEvent, ToolResultNotice,
     ToolRunningEvent, ToolRunningNotice,
 };
+mod approval;
 pub(crate) mod execution;
 
 pub(crate) struct RuntimeEngine {
@@ -294,6 +295,7 @@ impl RuntimeEngine {
             diagnostics,
             context_data: super::context::ContextCollector::new(&self.host.limits),
             progress: super::progress::ProgressCollector::new(&self.host.limits),
+            file_edits: super::file_edit::FileEditCollector::default(),
             invocation: ToolInvocationReference::new(),
             owner: Arc::new(()),
             call: Arc::new(call),
@@ -304,6 +306,8 @@ impl RuntimeEngine {
             observed_registration: OnceLock::new(),
             subject_path: OnceLock::new(),
             effective: OnceLock::new(),
+            permission_precheck: OnceLock::new(),
+            kernel_approved: AtomicBool::new(false),
             started: AtomicBool::new(false),
             execution_exception: AtomicBool::new(false),
             failure_notified: AtomicBool::new(false),
@@ -313,6 +317,7 @@ impl RuntimeEngine {
             result: OnceLock::new(),
             notified: AtomicBool::new(false),
             completed,
+            created: Instant::now(),
         }))
     }
     async fn work(
@@ -325,6 +330,7 @@ impl RuntimeEngine {
             self.registry
                 .bind_info(&call.call.name, call.context.access())
         })?;
+        approval::check_source(&info)?;
         let source = info.source.clone();
         let _ = call.info.set(Arc::new(info));
         let _ = call.observed_registration.set(Arc::new(
@@ -454,6 +460,74 @@ impl RuntimeEngine {
             )
             .with_rewrite_report(call.rewrite_report()),
         );
+        // 权限检查在交出准备结果之前完成，使调用方能在放行前得知结论。
+        // 纯检查结论保存到调用对象；Ask 在执行或内核审批域中处理。
+        if call.permission_precheck.get().is_none() {
+            let mut required = self.host.required_before.clone();
+            required.extend_from_slice(entry.definition.required_before());
+            let policies = Arc::new(
+                self.registry
+                    .before_snapshot(call.context.access(), &required)?,
+            );
+            let input = Arc::new(ToolPolicyInput::new(
+                call.call.clone(),
+                call.context.access().caller().reference(),
+                invocation_registration(call),
+                call.effective.get().expect("prepared input").clone(),
+                ToolCancellationView::new(call.signal.clone()),
+                ToolCallOrigin::from_context(call.context.request()),
+            ));
+            let mut decision = PreToolDecision::Allow;
+            let mut ask_reasons = Vec::new();
+            let failed;
+            let mut owners = Vec::new();
+            call.boundary(self)?;
+            let evaluated = call
+                .diagnostics
+                .decision(
+                    RuntimeOperationStage::Before,
+                    self.callback(
+                        call,
+                        super::before::evaluate(
+                            input,
+                            &self.context,
+                            self.host.limits.cancellation_poll,
+                            &required,
+                        ),
+                        ToolRuntimeError::Unavailable,
+                    ),
+                    super::diagnostics::before_decision,
+                )
+                .await;
+            call.boundary(self)?;
+            match evaluated {
+                Ok((next, missing, evaluated_owners)) => {
+                    owners = evaluated_owners;
+                    failed = !missing.is_empty();
+                    if let PreToolDecision::Ask { reason } = &next {
+                        ask_reasons.push(reason.clone());
+                    }
+                    decision = next;
+                }
+                Err(_) => failed = true,
+            }
+            call.diagnostics
+                .fact(OperationFact::Decision(match &decision {
+                    PreToolDecision::Allow | PreToolDecision::Ask { .. } if failed => {
+                        RecordedDecision::Unavailable
+                    }
+                    PreToolDecision::Allow => RecordedDecision::Allow,
+                    PreToolDecision::Deny { .. } => RecordedDecision::Deny,
+                    PreToolDecision::Ask { .. } => RecordedDecision::Ask,
+                }));
+            let _ = call.permission_precheck.set(PermissionPrecheck {
+                decision,
+                ask_reasons,
+                failed,
+                policies,
+                owners,
+            });
+        }
         let (dispatch, dispatched) = oneshot::channel();
         let prepared = ToolPreparedCall::new(
             data.clone(),
@@ -473,11 +547,20 @@ impl RuntimeEngine {
         }
         self.wait_dispatch(call, dispatched).await?;
         call.boundary(self)?;
-        let mut required = self.host.required_before.clone();
-        required.extend_from_slice(entry.definition.required_before());
-        let policies = self
-            .registry
-            .before_snapshot(call.context.access(), &required)?;
+        // 复用纯检查结论；旧路径此时询问，内核路径已由提交门确认审批。
+        let precheck = call
+            .permission_precheck
+            .get()
+            .cloned()
+            .ok_or(ToolRuntimeError::Unavailable)?;
+        let PermissionPrecheck {
+            decision,
+            ask_reasons,
+            failed,
+            policies,
+            owners,
+        } = precheck;
+        // 向用户发起询问所需的输入：与检查时使用的是同一份最终参数。
         let input = Arc::new(ToolPolicyInput::new(
             call.call.clone(),
             call.context.access().caller().reference(),
@@ -486,93 +569,56 @@ impl RuntimeEngine {
             ToolCancellationView::new(call.signal.clone()),
             ToolCallOrigin::from_context(call.context.request()),
         ));
-        let mut decision = PreToolDecision::Allow;
-        let mut ask_reasons = Vec::new();
-        let failed;
-        call.boundary(self)?;
-        let evaluated = call
-            .diagnostics
-            .decision(
-                RuntimeOperationStage::Before,
-                self.callback(
-                    call,
-                    super::before::evaluate(
-                        input.clone(),
-                        &self.context,
-                        self.host.limits.cancellation_poll,
-                        &required,
-                    ),
-                    ToolRuntimeError::Unavailable,
-                ),
-                super::diagnostics::before_decision,
-            )
-            .await;
-        call.boundary(self)?;
-        match evaluated {
-            Ok((next, missing)) => {
-                failed = !missing.is_empty();
-                if let PreToolDecision::Ask { reason } = &next {
-                    ask_reasons.push(reason.clone());
-                }
-                decision = next;
-            }
-            Err(_) => failed = true,
-        }
-        call.diagnostics
-            .fact(OperationFact::Decision(match &decision {
-                PreToolDecision::Allow | PreToolDecision::Ask { .. } if failed => {
-                    RecordedDecision::Unavailable
-                }
-                PreToolDecision::Allow => RecordedDecision::Allow,
-                PreToolDecision::Deny { .. } => RecordedDecision::Deny,
-                PreToolDecision::Ask { .. } => RecordedDecision::Ask,
-            }));
         match decision {
-            PreToolDecision::Deny { reason } => {
-                return Ok(denied(reason));
+            PreToolDecision::Deny { reason, code } => {
+                return Ok(denied(reason, code));
             }
             PreToolDecision::Ask { .. } if failed => return Err(ToolRuntimeError::Unavailable),
             PreToolDecision::Ask { .. } => {
-                let input = Arc::new(ToolAskInput::new(input.clone(), ask_reasons));
-                let resolution = call
-                    .diagnostics
-                    .decision(
-                        RuntimeOperationStage::Ask,
-                        self.callback(
-                            call,
-                            async {
-                                Ok(super::ask::evaluate(
-                                    input,
-                                    &self.context,
-                                    self.host.limits.cancellation_poll,
-                                )
-                                .await)
-                            },
-                            ToolRuntimeError::Unavailable,
-                        ),
-                        super::diagnostics::ask_decision,
-                    )
-                    .await?;
-                call.diagnostics
-                    .fact(OperationFact::Decision(match &resolution {
-                        AskResolution::Allow => RecordedDecision::Allow,
-                        AskResolution::Rejected { .. } => RecordedDecision::Rejected,
-                        AskResolution::Cancelled => RecordedDecision::Cancelled,
-                        AskResolution::Unavailable => RecordedDecision::Unavailable,
-                    }));
-                call.boundary(self)?;
-                match resolution {
-                    AskResolution::Allow => {}
-                    AskResolution::Rejected { reason } => {
-                        return Ok(denied(reason));
+                if !call.kernel_approved.load(Ordering::Acquire) {
+                    approval::bind(call, &input, &ask_reasons)?;
+                    let ask_input = Arc::new(ToolAskInput::new(input.clone(), ask_reasons));
+                    let resolution = call
+                        .diagnostics
+                        .decision(
+                            RuntimeOperationStage::Ask,
+                            self.callback(
+                                call,
+                                async {
+                                    Ok(super::ask::evaluate(
+                                        ask_input,
+                                        &self.context,
+                                        self.host.limits.cancellation_poll,
+                                    )
+                                    .await)
+                                },
+                                ToolRuntimeError::Unavailable,
+                            ),
+                            super::diagnostics::ask_decision,
+                        )
+                        .await?;
+                    call.diagnostics
+                        .fact(OperationFact::Decision(match &resolution {
+                            AskResolution::Allow => RecordedDecision::Allow,
+                            AskResolution::Rejected { .. } => RecordedDecision::Rejected,
+                            AskResolution::Cancelled => RecordedDecision::Cancelled,
+                            AskResolution::Unavailable => RecordedDecision::Unavailable,
+                        }));
+                    call.boundary(self)?;
+                    match resolution {
+                        AskResolution::Allow => {}
+                        AskResolution::Rejected { reason } => {
+                            return Ok(denied(reason, Some("user_denied".into())));
+                        }
+                        AskResolution::Cancelled => return Err(ToolRuntimeError::Cancelled),
+                        AskResolution::Unavailable => return Err(ToolRuntimeError::Unavailable),
                     }
-                    AskResolution::Cancelled => return Err(ToolRuntimeError::Cancelled),
-                    AskResolution::Unavailable => return Err(ToolRuntimeError::Unavailable),
                 }
             }
             PreToolDecision::Allow if failed => return Err(ToolRuntimeError::Unavailable),
             PreToolDecision::Allow => {}
         }
+        approval::require_fresh_permission()?;
         let guards = self.registry.guards_snapshot(&entry.registration)?;
         for guard in entry.definition.guards() {
             call.boundary(self)?;
@@ -598,7 +644,7 @@ impl RuntimeEngine {
             ));
             call.boundary(self)?;
             if let ToolGuardDecision::Deny { reason } = result {
-                return Ok(denied(reason));
+                return Ok(denied(reason, None));
             }
         }
         for guard in &guards.entries {
@@ -629,7 +675,7 @@ impl RuntimeEngine {
             ).await?;
             call.boundary(self)?;
             if let ToolGuardDecision::Deny { reason } = result {
-                return Ok(denied(reason));
+                return Ok(denied(reason, None));
             }
         }
         call.boundary(self)?;
@@ -644,6 +690,9 @@ impl RuntimeEngine {
             if !guard.upgrade().is_some_and(|guard| guard.is_ready()) {
                 return Err(ToolRuntimeError::Unavailable);
             }
+        }
+        if owners.iter().any(|owner| owner.is_cancelled()) {
+            return Err(ToolRuntimeError::Unavailable);
         }
         let lease = self.registry.admit(
             &entry,
@@ -683,6 +732,18 @@ impl RuntimeEngine {
                 .notice(RuntimeNotificationKind::Running, false),
         );
         call.boundary(self)?;
+        if let (Some(admit), Some(session)) = (
+            &self.host.dispatch_admission,
+            &call.context.request().session_id,
+        ) && !admit(
+            session.as_str(),
+            call.context.request().request_id.as_str(),
+            call.call.call_id.as_str(),
+            call.call.name.as_str(),
+            call.effective.get().expect("prepared arguments").as_ref(),
+        ) {
+            return Err(ToolRuntimeError::InvalidPreparation);
+        }
         let output = call
             .diagnostics
             .observe(
@@ -880,10 +941,24 @@ impl Drop for NotificationTail {
     }
 }
 
+/// 放行之前完成的权限检查结论。
+#[derive(Clone)]
+pub(super) struct PermissionPrecheck {
+    policies: Arc<super::registry::BeforeSnapshot>,
+    owners: Vec<cordis_plugin_sdk::GenerationCancellation>,
+    /// 各监听方合并后的最严格结论。
+    pub(super) decision: PreToolDecision,
+    /// 结论为「需要询问」时的原因列表。
+    pub(super) ask_reasons: Vec<String>,
+    /// 检查过程本身出错或有所需策略缺席：此时不得执行。
+    pub(super) failed: bool,
+}
+
 pub(super) struct Call {
     pub(super) diagnostics: super::diagnostics::Span,
     pub(super) context_data: Arc<super::context::ContextCollector>,
     progress: super::progress::ProgressCollector,
+    file_edits: super::file_edit::FileEditCollector,
     invocation: ToolInvocationReference,
     pub(super) owner: Arc<()>,
     call: Arc<ToolCall>,
@@ -894,6 +969,9 @@ pub(super) struct Call {
     observed_registration: OnceLock<Arc<ToolInvocationRegistration>>,
     subject_path: OnceLock<Option<String>>,
     effective: OnceLock<Arc<serde_json::Value>>,
+    /// 放行之前完成的权限检查结论；只设置一次，放行后复用而不重复征询。
+    pub(super) permission_precheck: OnceLock<PermissionPrecheck>,
+    kernel_approved: AtomicBool,
     started: AtomicBool,
     execution_exception: AtomicBool,
     failure_notified: AtomicBool,
@@ -903,6 +981,7 @@ pub(super) struct Call {
     result: OnceLock<Arc<ToolInvocationResult>>,
     notified: AtomicBool,
     completed: watch::Sender<Option<Arc<ToolInvocationResult>>>,
+    created: Instant,
 }
 impl Call {
     pub(super) fn feedback(self: &Arc<Self>, engine: &RuntimeEngine) -> ToolExecutionFeedback {
@@ -921,6 +1000,14 @@ impl Call {
                     }
                     Ok(())
                 }
+                ToolExecutionReport::FileEdit(edit) => match call.file_edits.accept(edit) {
+                    Some(true) => Ok(()),
+                    Some(false) => Err(ToolRuntimeError::InvalidInput {
+                        name: call.call.name.clone(),
+                        detail: "a reported file path must not be empty".into(),
+                    }),
+                    None => Err(ToolRuntimeError::Unavailable),
+                },
             }
         })
     }
@@ -937,7 +1024,6 @@ impl Call {
                 &engine.context,
                 self.context.request(),
                 self.call.call_id.as_str(),
-                self.context.request().request_id.as_str(),
                 &fields,
             );
         }
@@ -1024,6 +1110,9 @@ impl Call {
                 frozen_here = true;
                 let context = self.context_data.seal();
                 final_progress = self.progress.seal();
+                // Sealed with the result: a later report cannot claim a change
+                // this frozen result does not carry.
+                let file_edits = self.file_edits.seal();
                 let execution = if !self.started.load(Ordering::Acquire) {
                     ToolExecutionState::NotStarted
                 } else if outcome.is_ok() {
@@ -1031,6 +1120,12 @@ impl Call {
                 } else {
                     ToolExecutionState::Unknown
                 };
+                // Only a completed, non-error call keeps the file changes its
+                // body reported; a denied or failed call publishes none.
+                let outcome_is_completed = matches!(
+                    outcome,
+                    Ok(ToolOutcome::Completed(ref output)) if !output.is_error
+                );
                 Arc::new(
                     ToolInvocationResult::new(
                         self.call.clone(),
@@ -1043,7 +1138,12 @@ impl Call {
                         execution,
                     )
                     .with_rewrite_report(self.rewrite_report())
-                    .with_deferred_context(context),
+                    .with_deferred_context(context)
+                    .with_file_edits(if outcome_is_completed {
+                        file_edits
+                    } else {
+                        Vec::new()
+                    }),
                 )
             })
             .clone();
@@ -1056,8 +1156,36 @@ impl Call {
             });
             engine.host.snapshot_into(&self.diagnostics);
             self.diagnostics.invocation(&result);
+            // The result already reaches the model, so this is diagnostic detail
+            // only. The outcome is the same closed category the operation record
+            // uses; the error text itself is never logged because its Display
+            // form can carry tool arguments.
+            let outcome = match result.outcome() {
+                Ok(ToolOutcome::Completed(_)) => OperationOutcome::Success,
+                Ok(ToolOutcome::Denied { .. }) => OperationOutcome::Denied,
+                Err(error) => super::diagnostics::error_outcome(error),
+            };
+            tracing::debug!(
+                target: super::LOG_TARGET,
+                call_id = %self.call.call_id,
+                tool_name = %self.call.name,
+                outcome = ?outcome,
+                elapsed_ms = self.created.elapsed().as_millis() as u64,
+                rewrite_applied = self.rewrite_applied.load(Ordering::Acquire),
+                "tool_call_finished"
+            );
             for (sequence, data) in final_progress {
                 self.publish_progress(engine, sequence, data, true);
+            }
+            // 文件变更只在调用成功后发布，与结果同时冻结；失败的调用没有变更可报。
+            for edit in result.file_edits() {
+                super::file_edit_publication::publish_file_edit(
+                    &engine.context,
+                    self.context.request(),
+                    self.call.call_id.as_str(),
+                    self.call.name.as_str(),
+                    edit,
+                );
             }
         }
         if !self.notified.swap(true, Ordering::AcqRel) {
@@ -1333,10 +1461,10 @@ impl tool_execution_contracts::ToolRuntimeBackend for RuntimeEngine {
     }
 }
 
-fn denied(reason: String) -> ToolOutcome {
+fn denied(reason: String, code: Option<String>) -> ToolOutcome {
     ToolOutcome::Denied {
         reason,
-        code: Some("policy_denied".into()),
+        code: code.or(Some("policy_denied".into())),
     }
 }
 impl ToolGateway for RuntimeEngine {
@@ -1346,6 +1474,7 @@ impl ToolGateway for RuntimeEngine {
         context: ToolCallContext,
     ) -> ToolPreparationFuture<'a> {
         Box::pin(async move {
+            let transfer = approval::Transfer::capture();
             let call = self.new_call(call, context)?;
             let permit = match self.require_active().and_then(|_| {
                 self.host.reserve(
@@ -1370,7 +1499,9 @@ impl ToolGateway for RuntimeEngine {
                 call.owner.clone(),
                 async move {
                     let mut ready = Some(ready);
-                    let outcome = worker_owner.work(&running_call, &mut ready).await;
+                    let outcome = transfer
+                        .run(worker_owner.work(&running_call, &mut ready))
+                        .await;
                     running_call.finish(&worker_owner, outcome).await;
                     drop(ready);
                 },
@@ -1455,3 +1586,37 @@ impl ToolGateway for RuntimeEngine {
 #[cfg(test)]
 #[path = "../../tests/unit/runtime/engine.rs"]
 mod tests;
+
+/// Reads the verdict from the issuing runtime's opaque preparation token.
+pub(crate) fn prepared_verdict(
+    token: &ToolPreparedCall,
+) -> crate::kernel_tool_port::PermissionVerdict {
+    use crate::kernel_tool_port::PermissionVerdict;
+    let Some(binding) = token.binding::<PreparedBinding>() else {
+        return PermissionVerdict::Unavailable;
+    };
+    let Some(check) = binding.call.permission_precheck.get() else {
+        return PermissionVerdict::Unavailable;
+    };
+    if check.failed {
+        return PermissionVerdict::Unavailable;
+    }
+    match &check.decision {
+        PreToolDecision::Allow => PermissionVerdict::Allow,
+        PreToolDecision::Deny { reason, .. } => PermissionVerdict::Deny {
+            reason: reason.clone(),
+        },
+        PreToolDecision::Ask { .. } => PermissionVerdict::Ask {
+            reasons: check.ask_reasons.clone(),
+        },
+    }
+}
+
+/// Only the permit-verifying ToolPort may discharge an already approved Ask.
+pub(crate) fn approve_prepared(token: &ToolPreparedCall) -> Result<(), ToolRuntimeError> {
+    let binding = token
+        .binding::<PreparedBinding>()
+        .ok_or(ToolRuntimeError::InvalidPreparation)?;
+    binding.call.kernel_approved.store(true, Ordering::Release);
+    Ok(())
+}

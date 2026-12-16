@@ -26,6 +26,7 @@ use core_contracts::TurnId;
 use model_access_contracts::LlmRuntimeService;
 
 use crate::codeagent::compact_auto::{AutoCompactConfig, CompactAuto};
+use crate::codeagent::event_envelope::unpack;
 use crate::codeagent::session::pre_compact::register_fields;
 
 /// 挂载失败原因：服务发布或事件订阅被拒。
@@ -117,8 +118,9 @@ impl Plugin for CompactAutoPlugin {
         .options(ListenerOptions::global()))?;
         context.on(Listener::<SessionClosedEvent>::observer({
             let auto = auto.clone();
-            move |_, payload| {
-                auto.on_session_closed(&payload.session_id);
+            move |_, envelope| {
+                let (session_id, _) = unpack(envelope);
+                auto.on_session_closed(&session_id);
                 async { Ok(()) }
             }
         })

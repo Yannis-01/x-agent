@@ -80,20 +80,18 @@ impl fmt::Display for WorktreeError {
 
 impl std::error::Error for WorktreeError {}
 
-/// `session/worktree_enter` 事件的载荷：会话已进入（或崩溃恢复重新激活）隔离 Worktree。
+/// `session-management/session/worktree_enter` 事件的载荷：会话已进入（或崩溃恢复重新激活）隔离 Worktree。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionWorktreeEnterPayload {
     /// 激活的 Worktree 会话事实（含 `session_id`、`worktree_path`、`original_cwd`、分支等）。
     pub worktree: PersistedWorktreeSession,
-    /// `true` 表示会话恢复（`session/state-restored`）重新激活；`false` 表示新创建进入。
+    /// `true` 表示会话恢复（`session-management/session/state-restored`）重新激活；`false` 表示新创建进入。
     pub restored: bool,
 }
 
-/// `session/worktree_exit` 事件的载荷：会话已退出隔离 Worktree 并切回原工作目录。
+/// `session-management/session/worktree_exit` 事件的业务属性：会话已退出隔离 Worktree 并切回原工作目录；会话归属在外层。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionWorktreeExitPayload {
-    /// 目标会话 ID。
-    pub session_id: SessionId,
     /// 退出动作（`Keep` 保留目录 / `Remove` 删除目录与分支）。
     pub action: WorktreeExitAction,
     /// 切回的原始工作目录。

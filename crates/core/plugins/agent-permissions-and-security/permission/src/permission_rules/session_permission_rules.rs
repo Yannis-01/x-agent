@@ -122,6 +122,48 @@ impl EditSessionPermissionRules {
         }
         Err(PermissionError::RevisionConflict)
     }
+
+    /// 用一组规则整体替换该会话的规则：现有规则全部移除，再写入给定规则；一次提交完成。
+    pub async fn replace_permission_rules(
+        &self,
+        session_id: &str,
+        rules: &crate::contracts::permission_rules::RulesOfSource,
+    ) -> Result<bool, PermissionError> {
+        let mut next = Vec::new();
+        for (behavior, list) in [
+            (RuleBehavior::Allow, &rules.allow),
+            (RuleBehavior::Deny, &rules.deny),
+            (RuleBehavior::Ask, &rules.ask),
+        ] {
+            for raw in list {
+                next.push(parse_permission_rule(
+                    raw,
+                    behavior.into(),
+                    PermissionRuleSource::Session,
+                )?);
+            }
+        }
+        let scope = session_rule_scope(session_id);
+        for _ in 0..RETRIES {
+            let view = self.rules.get_permission_rules(scope.clone()).await?;
+            let mut changes: Vec<RuleChange> = view
+                .rules
+                .iter()
+                .map(|rule| RuleChange::Remove(rule.id.clone()))
+                .collect();
+            changes.extend(next.iter().cloned().map(RuleChange::Add));
+            match self
+                .rules
+                .update_permission_rules(scope.clone(), view.revision, changes)
+                .await
+            {
+                Ok(_) => return Ok(true),
+                Err(PermissionError::RevisionConflict) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(PermissionError::RevisionConflict)
+    }
 }
 
 /// 判断一条规则是否就是指定的行为和原始字符串。

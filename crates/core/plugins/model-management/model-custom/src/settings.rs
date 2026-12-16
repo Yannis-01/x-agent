@@ -1,4 +1,8 @@
 use crate::{ProviderRegistration, discovery::RemoteModelsFetcher, retry::RetryAdapter};
+use agent_model_inference_support::gateway_address::{
+    MODEL_GATEWAY_LOG_TARGET, allow_insecure_model_http, parse_gateway_uri,
+};
+use configuration_and_feature_flags_contracts::settings::Document;
 use core_contracts::{
     Modality, ModelAdapter, ModelCapabilities, ModelProviderInfo, ModelRef, ModelRole,
 };
@@ -22,7 +26,8 @@ mod tests;
 pub struct CustomSettings {
     pub providers: BTreeMap<String, CustomProviderSettings>,
     pub legacy_providers: BTreeMap<String, LegacyProviderSettings>,
-    selected: Option<ModelRef>,
+    pub(super) selected: Option<ModelRef>,
+    pub(super) active_provider: Option<String>,
     capabilities: BTreeMap<String, ModelSettingsCapabilities>,
 }
 
@@ -38,6 +43,8 @@ struct SettingsDocument {
 
 #[derive(Deserialize)]
 pub struct LegacyProviderSettings {
+    #[serde(skip)]
+    from_project: bool,
     #[serde(default)]
     pub models: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
@@ -66,6 +73,9 @@ impl LegacyProviderSettings {
 
 #[derive(Deserialize, Default)]
 struct EnterpriseSettings {
+    // Legacy hint only. A malformed hint must not invalidate a provider document.
+    #[serde(default, rename = "activeProvider")]
+    active_provider: serde_json::Value,
     #[serde(default)]
     providers: BTreeMap<String, CustomProviderSettings>,
     #[serde(default, rename = "modelCapabilities")]
@@ -75,6 +85,8 @@ struct EnterpriseSettings {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomProviderSettings {
+    #[serde(skip)]
+    from_project: bool,
     pub api_base_url: Option<String>,
     name: Option<String>,
     provider: Option<String>,
@@ -393,8 +405,31 @@ impl CustomProviderSettings {
 impl CustomSettings {
     /// 解析用户和项目 Settings。同名项目接入整条覆盖用户接入，其他接入仍可使用。
     pub fn parse(user: Option<&[u8]>, project: Option<&[u8]>) -> io::Result<Self> {
-        let user = parse_document(user)?;
-        let project = parse_document(project)?;
+        Self::merge(parse_document(user)?, parse_document(project)?)
+    }
+
+    /// Consume the trusted Settings projections without reparsing file contents.
+    pub fn from_documents(user: Option<&Document>, project: Option<&Document>) -> io::Result<Self> {
+        let decode = |input: Option<&Document>| {
+            input
+                .map(|document| {
+                    serde_json::to_value(document)
+                        .and_then(serde_json::from_value)
+                        .map_err(invalid_settings)
+                })
+                .transpose()
+                .map(Option::unwrap_or_default)
+        };
+        Self::merge(decode(user)?, decode(project)?)
+    }
+
+    fn merge(user: SettingsDocument, mut project: SettingsDocument) -> io::Result<Self> {
+        for provider in project.enterprise.providers.values_mut() {
+            provider.from_project = true;
+        }
+        for provider in project.providers.values_mut() {
+            provider.from_project = true;
+        }
         let mut providers = user.enterprise.providers;
         providers.extend(project.enterprise.providers);
         for defaults in providers
@@ -407,18 +442,32 @@ impl CustomSettings {
         capabilities.extend(project.enterprise.capabilities);
         let mut legacy_providers = user.providers;
         legacy_providers.extend(project.providers);
-        let selected = project
+        let nonblank = |value: &String| !value.trim().is_empty();
+        let provider_id = project
             .provider
-            .zip(project.model)
-            .or_else(|| user.provider.zip(user.model))
-            .map(|(provider_id, model_id)| ModelRef {
-                provider_id: Some(provider_id),
+            .filter(nonblank)
+            .or(user.provider.filter(nonblank));
+        let selected = project
+            .model
+            .filter(nonblank)
+            .or(user.model.filter(nonblank))
+            .map(|model_id| ModelRef {
+                provider_id,
                 model_id,
             });
+        let active_provider = [
+            project.enterprise.active_provider,
+            user.enterprise.active_provider,
+        ]
+        .iter()
+        .filter_map(|v| v.as_str())
+        .find(|v| !v.trim().is_empty())
+        .map(str::to_owned);
         Ok(Self {
             providers,
             legacy_providers,
             selected,
+            active_provider,
             capabilities,
         })
     }
@@ -439,9 +488,14 @@ impl CustomSettings {
         profile_available: impl Fn(&str) -> bool,
     ) -> io::Result<Option<(ModelRef, Vec<ProviderRegistration>)>> {
         let mut registrations = Vec::new();
+        let allow_http = allow_insecure_model_http();
         for (id, provider) in &self.providers {
             let protocol = provider.protocol();
-            if provider.disabled || !profile_available(protocol.profile()) {
+            if provider.disabled {
+                continue;
+            }
+            if !profile_available(protocol.profile()) {
+                warn_unavailable(id, "PROTOCOL_PROFILE_UNREGISTERED");
                 continue;
             }
             let (Some(url), Some(main)) = (
@@ -456,18 +510,17 @@ impl CustomSettings {
             ) else {
                 continue;
             };
+            if parse_gateway_uri(url, allow_http && !provider.from_project).is_none() {
+                warn_unavailable(id, "provider_invalid_address");
+                continue;
+            }
             let Some(key) = provider.bearer(&decrypt, allow_environment)? else {
                 continue;
             };
-            let gateway = match connect(protocol, url, &key, provider.request_options()) {
-                Ok(gateway) => gateway,
-                Err(error)
-                    if error.kind() == io::ErrorKind::Unsupported
-                        && matches!(protocol, ModelProtocol::Named(_)) =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
+            let Some(gateway) =
+                opened_gateway(id, connect(protocol, url, &key, provider.request_options()))?
+            else {
+                continue;
             };
             let mut capabilities = self.capabilities.clone();
             for (model, configured) in &provider.capabilities {
@@ -567,16 +620,26 @@ impl CustomSettings {
                 ) else {
                     continue;
                 };
+                if parse_gateway_uri(url, allow_http && !provider.from_project).is_none() {
+                    warn_unavailable(id, "provider_invalid_address");
+                    continue;
+                }
                 let Ok(key) = decrypt(ciphertext) else {
                     // A machine-bound legacy credential may belong to another installation.
                     continue;
                 };
-                let gateway = connect(
-                    ModelProtocol::OpenAiChat,
-                    url,
-                    &key,
-                    GatewayRequestOptions::default(),
-                )?;
+                let Some(gateway) = opened_gateway(
+                    id,
+                    connect(
+                        ModelProtocol::OpenAiChat,
+                        url,
+                        &key,
+                        GatewayRequestOptions::default(),
+                    ),
+                )?
+                else {
+                    continue;
+                };
                 let adapters = provider
                     .models
                     .keys()
@@ -605,13 +668,21 @@ impl CustomSettings {
         let default = self
             .selected
             .as_ref()
-            .filter(|selected| {
-                registrations.iter().any(|registration| {
-                    selected.provider_id.as_deref() == Some(registration.info.id.as_str())
-                        && registration.adapters.contains_key(&selected.model_id)
-                })
+            .and_then(|selected| {
+                resolve_choice(
+                    selected,
+                    self.active_provider.as_deref(),
+                    registrations
+                        .iter()
+                        .filter(|registration| {
+                            registration.listed || selected.provider_id.is_some()
+                        })
+                        .filter(|registration| {
+                            registration.adapters.contains_key(&selected.model_id)
+                        })
+                        .map(|registration| registration.info.id.as_str()),
+                )
             })
-            .cloned()
             .unwrap_or_else(|| ModelRef {
                 provider_id: Some(first.info.id.clone()),
                 model_id: first.info.default_model.clone(),
@@ -620,16 +691,116 @@ impl CustomSettings {
     }
 }
 
+// Do not infer a protocol or split the model ID at a slash. A legacy hint
+// breaks a tie only among providers that can actually serve this exact ID.
+fn resolve_choice<'a>(
+    selected: &ModelRef,
+    hint: Option<&str>,
+    mut candidates: impl Iterator<Item = &'a str>,
+) -> Option<ModelRef> {
+    let provider = if let Some(explicit) = selected.provider_id.as_deref() {
+        candidates.find(|id| *id == explicit)?
+    } else {
+        let first = candidates.next()?;
+        match candidates.next() {
+            None => first,
+            Some(second) => [first, second]
+                .into_iter()
+                .chain(candidates)
+                .find(|id| Some(*id) == hint)?,
+        }
+    };
+    Some(ModelRef {
+        provider_id: Some(provider.to_owned()),
+        model_id: selected.model_id.clone(),
+    })
+}
+
+pub(super) fn resolve_published_choice(
+    catalog: &model_access_contracts::services::LlmRuntime,
+    scope: Option<&core_contracts::ModelRouteScope>,
+    selected: ModelRef,
+    hint: Option<&str>,
+) -> Option<ModelRef> {
+    let available = |model: &ModelRef| {
+        scope
+            .map_or_else(
+                || catalog.resolve(model),
+                |scope| catalog.resolve_for(scope, model),
+            )
+            .is_some()
+    };
+    if selected.provider_id.is_some() {
+        return available(&selected).then_some(selected);
+    }
+    let providers = scope.map_or_else(|| catalog.providers(), |scope| catalog.providers_for(scope));
+    let result = resolve_choice(
+        &selected,
+        hint,
+        providers
+            .iter()
+            .filter(|provider| provider.models.contains(&selected.model_id))
+            .filter(|provider| {
+                available(&ModelRef {
+                    provider_id: Some(provider.id.clone()),
+                    model_id: selected.model_id.clone(),
+                })
+            })
+            .map(|provider| provider.id.as_str()),
+    );
+    if result.is_none() {
+        tracing::debug!("Configured model has no unambiguous available provider");
+    }
+    result
+}
+
+// Isolate provider-local failures only at the gateway boundary. Credential
+// decryption, model defaults and unrelated I/O still propagate to the caller.
+fn opened_gateway(
+    id: &str,
+    result: io::Result<Arc<dyn SettingsModelGateway>>,
+) -> io::Result<Option<Arc<dyn SettingsModelGateway>>> {
+    use io::ErrorKind;
+    let error = match result {
+        Ok(gateway) => return Ok(Some(gateway)),
+        Err(error) => error,
+    };
+    let reason = match error.kind() {
+        ErrorKind::Unsupported => "PROTOCOL_PROFILE_UNREGISTERED",
+        ErrorKind::InvalidInput => "provider_invalid_gateway",
+        ErrorKind::ConnectionRefused
+        | ErrorKind::ConnectionReset
+        | ErrorKind::TimedOut
+        | ErrorKind::NotConnected
+        | ErrorKind::HostUnreachable
+        | ErrorKind::NetworkUnreachable => "provider_unavailable",
+        _ => return Err(error),
+    };
+    warn_unavailable(id, reason);
+    Ok(None)
+}
+
+fn warn_unavailable(provider_id: &str, reason: &'static str) {
+    tracing::warn!(
+        target: MODEL_GATEWAY_LOG_TARGET,
+        provider_id,
+        reason,
+        "Skipping an unavailable custom model provider"
+    );
+}
+
 fn parse_document(input: Option<&[u8]>) -> io::Result<SettingsDocument> {
     let Some(input) = input else {
         return Ok(SettingsDocument::default());
     };
-    serde_json::from_slice(input).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid custom provider settings",
-        )
-    })
+    serde_json::from_slice(input).map_err(invalid_settings)
+}
+
+fn invalid_settings(_: serde_json::Error) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid custom provider settings",
+    )
 }
 
 fn deserialize_secret<'de, D>(deserializer: D) -> Result<Option<Zeroizing<String>>, D::Error>

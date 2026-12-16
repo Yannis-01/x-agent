@@ -5,7 +5,11 @@ use agent_runtime_contracts::execution_and_scheduling::{LoopError, LoopErrorReas
 /// 续推询问携带的错误是否为上下文超限。
 ///
 /// 模型请求因超限失败时，agent-runtime 已把它映射为 `LoopErrorReason::ContextLimitExceeded`
-/// （`llm_request_invoke.rs` 的 `finish_error`），这里只判断这一种错误原因。
+/// （`llm_request_invoke.rs` 的 `finish_reason`），这里只判断这一种错误原因。
+///
+/// 上游 413 目前要带 `context_length_exceeded` / `context_window_exceeded` 错误码才会被归到
+/// 这一类的上游失败；设计要求识别的其余超限变体（含不带错误码的 413）由模型侧补齐归类，
+/// 补齐后不需要改动这里。
 pub(crate) fn is_context_limit_error(error: Option<&LoopError>) -> bool {
     match error {
         Some(error) => matches!(error.reason, LoopErrorReason::ContextLimitExceeded),

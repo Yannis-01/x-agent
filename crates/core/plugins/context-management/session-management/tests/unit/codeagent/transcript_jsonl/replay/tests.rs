@@ -26,7 +26,7 @@ fn message(uuid: &str, id: &str, role: &str) -> EntryValue {
         "type": role,
         "uuid": uuid,
         "timestamp": "2026-01-01T00:00:01Z",
-        "message": {"id": id, "content": [{"part_type": "text", "text": id}]},
+        "message": {"id": id, "content": [{"type": "text", "text": id}]},
     })
 }
 
@@ -114,33 +114,15 @@ fn plain() -> Vec<EntryRecord> {
 
 #[test]
 fn empty_transcript_replays_to_nothing() {
-    let replayed = replay(&[], &ReplayOptions::default()).expect("empty is valid");
+    let replayed = replay(&[], &ReplayOptions::default());
     assert!(replayed.records.is_empty());
-}
-
-#[test]
-fn missing_header_is_unsupported() {
-    let records = vec![content(1, "u1", "msg-1", "user")];
-    assert!(matches!(
-        replay(&records, &ReplayOptions::default()),
-        Err(ReplayError::UnsupportedFormat { found: None })
-    ));
-}
-
-#[test]
-fn wrong_version_is_unsupported() {
-    let records = vec![record(0, json!({"type": "format", "version": 1}))];
-    assert!(matches!(
-        replay(&records, &ReplayOptions::default()),
-        Err(ReplayError::UnsupportedFormat { found: Some(1) })
-    ));
 }
 
 // ---------- 追加 ----------
 
 #[test]
 fn content_entries_append_in_file_order() {
-    let replayed = replay(&plain(), &ReplayOptions::default()).unwrap();
+    let replayed = replay(&plain(), &ReplayOptions::default());
     assert_eq!(ids(&replayed), ["msg-1", "msg-2", "msg-3"]);
 }
 
@@ -153,7 +135,7 @@ fn metadata_is_kept_out_of_the_view_but_returned_after_messages() {
         content(3, "a1", "msg-2", "assistant"),
         record(4, json!({"type": "mode", "mode": "normal"})),
     ];
-    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let replayed = replay(&records, &ReplayOptions::default());
     let kinds: Vec<&str> = replayed
         .records
         .iter()
@@ -169,7 +151,7 @@ fn duplicate_uuid_on_content_is_diagnosed_and_dropped() {
         content(1, "u1", "msg-1", "user"),
         content(2, "u1", "msg-2", "assistant"),
     ];
-    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let replayed = replay(&records, &ReplayOptions::default());
     assert_eq!(ids(&replayed), ["msg-1"]);
     assert_eq!(replayed.diagnostics.len(), 1);
 }
@@ -188,7 +170,7 @@ fn insert_before_anchor_places_message_at_that_position() {
             json!({"anchor": "a1", "with": [message("x1", "msg-x", "user")]}),
         ),
     ];
-    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let replayed = replay(&records, &ReplayOptions::default());
     assert_eq!(ids(&replayed), ["msg-1", "msg-x", "msg-2"]);
 }
 
@@ -203,7 +185,7 @@ fn insert_without_anchor_appends_at_the_end() {
             json!({"with": [message("x1", "msg-x", "user")]}),
         ),
     ];
-    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let replayed = replay(&records, &ReplayOptions::default());
     assert_eq!(ids(&replayed), ["msg-1", "msg-x"]);
 }
 
@@ -218,7 +200,7 @@ fn insert_with_missing_anchor_is_skipped() {
             json!({"anchor": "nope", "with": [message("x1", "msg-x", "user")]}),
         ),
     ];
-    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let replayed = replay(&records, &ReplayOptions::default());
     assert_eq!(ids(&replayed), ["msg-1"]);
     assert_eq!(replayed.diagnostics.len(), 1);
 }
@@ -234,7 +216,7 @@ fn delete_single_message() {
         content(3, "u2", "msg-3", "user"),
         op(4, "delete", json!({"from": "a1", "to": "a1"})),
     ];
-    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let replayed = replay(&records, &ReplayOptions::default());
     assert_eq!(ids(&replayed), ["msg-1", "msg-3"]);
 }
 
@@ -248,7 +230,7 @@ fn delete_range_removes_everything_between() {
         content(4, "a2", "msg-4", "assistant"),
         op(5, "delete", json!({"from": "a1", "to": "u2"})),
     ];
-    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let replayed = replay(&records, &ReplayOptions::default());
     assert_eq!(ids(&replayed), ["msg-1", "msg-4"]);
 }
 
@@ -263,7 +245,7 @@ fn operation_entries_apply_their_persisted_range() {
         content(4, "a2", "msg-4", "assistant"),
         operation(5, "delete", json!({"from": "a1", "to": "u2"})),
     ];
-    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let replayed = replay(&records, &ReplayOptions::default());
     assert_eq!(ids(&replayed), ["msg-1", "msg-4"]);
     assert!(replayed.diagnostics.is_empty());
 }
@@ -280,7 +262,7 @@ fn delete_first_of_many_keeps_the_rest_untouched() {
         ));
     }
     records.push(op(11, "delete", json!({"from": "m1", "to": "m1"})));
-    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let replayed = replay(&records, &ReplayOptions::default());
     let expected: Vec<String> = (2..=10).map(|index| format!("msg-{index}")).collect();
     assert_eq!(ids(&replayed), expected);
     // 被删除消息的 uuid 全部重新对齐：视图里不应出现 m1
@@ -300,7 +282,7 @@ fn delete_with_unknown_endpoint_is_skipped() {
         content(2, "a1", "msg-2", "assistant"),
         op(3, "delete", json!({"from": "u1", "to": "gone"})),
     ];
-    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let replayed = replay(&records, &ReplayOptions::default());
     assert_eq!(ids(&replayed), ["msg-1", "msg-2"]);
     assert_eq!(replayed.diagnostics.len(), 1);
 }
@@ -320,7 +302,7 @@ fn replace_swaps_the_range_for_inline_entries() {
             json!({"from": "a1", "to": "a1", "with": [message("n1", "msg-new", "assistant")]}),
         ),
     ];
-    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let replayed = replay(&records, &ReplayOptions::default());
     assert_eq!(ids(&replayed), ["msg-1", "msg-new", "msg-3"]);
 }
 
@@ -332,7 +314,7 @@ fn replace_with_empty_payload_deletes_the_range() {
         content(2, "a1", "msg-2", "assistant"),
         op(3, "replace", json!({"from": "a1", "to": "a1", "with": []})),
     ];
-    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let replayed = replay(&records, &ReplayOptions::default());
     assert_eq!(ids(&replayed), ["msg-1"]);
 }
 
@@ -347,7 +329,7 @@ fn rewind_removes_anchor_and_everything_after() {
         content(3, "u2", "msg-3", "user"),
         op(4, "rewind", json!({"anchor": "a1"})),
     ];
-    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let replayed = replay(&records, &ReplayOptions::default());
     assert_eq!(ids(&replayed), ["msg-1"]);
 }
 
@@ -358,7 +340,7 @@ fn rewind_without_anchor_clears_the_view() {
         content(1, "u1", "msg-1", "user"),
         op(2, "rewind", json!({})),
     ];
-    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let replayed = replay(&records, &ReplayOptions::default());
     assert!(ids(&replayed).is_empty());
 }
 
@@ -381,7 +363,7 @@ fn init_entry_is_pinned_ahead_of_the_view_and_survives_rewind() {
         content(2, "u1", "msg-1", "user"),
         op(3, "rewind", json!({})),
     ];
-    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let replayed = replay(&records, &ReplayOptions::default());
     let ids: Vec<Option<&str>> = replayed
         .records
         .iter()
@@ -401,7 +383,7 @@ fn init_entry_comes_first_even_when_the_view_has_messages() {
     );
     let records = vec![header(), init, content(2, "u1", "msg-1", "user")];
 
-    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let replayed = replay(&records, &ReplayOptions::default());
 
     assert_eq!(uuids(&replayed), ["init", "u1"]);
 }
@@ -423,7 +405,7 @@ fn compact_fixture() -> Vec<EntryRecord> {
                 {"type": "user", "uuid": "s1", "timestamp": "2026-01-01T00:00:03Z",
                  "isCompactSummary": true,
                  "message": {"id": "compact-summary-op-3",
-                             "content": [{"part_type": "text", "text": "summary"}]}},
+                             "content": [{"type": "text", "text": "summary"}]}},
             ],
         }),
     ));
@@ -432,7 +414,7 @@ fn compact_fixture() -> Vec<EntryRecord> {
 
 #[test]
 fn compact_replaces_the_whole_range_with_boundary_and_summary() {
-    let replayed = replay(&compact_fixture(), &ReplayOptions::default()).unwrap();
+    let replayed = replay(&compact_fixture(), &ReplayOptions::default());
     assert_eq!(uuids(&replayed), ["b1", "s1"]);
     assert_eq!(
         replayed.records[1].entry["message"]["id"],
@@ -448,7 +430,7 @@ fn compact_replaces_the_whole_range_with_boundary_and_summary() {
 fn compact_keeps_the_tail_outside_the_range() {
     let mut records = compact_fixture();
     records.push(content(4, "u2", "msg-3", "user"));
-    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let replayed = replay(&records, &ReplayOptions::default());
     assert_eq!(uuids(&replayed), ["b1", "s1", "u2"]);
 }
 
@@ -462,8 +444,7 @@ fn post_compact_only_starts_at_the_last_compact_op() {
             post_compact_only: true,
             ..Default::default()
         },
-    )
-    .unwrap();
+    );
     assert_eq!(uuids(&replayed), ["b1", "s1", "u2"]);
 }
 
@@ -475,9 +456,71 @@ fn keep_pre_compact_keeps_old_messages_and_appends_the_summary() {
             keep_pre_compact: true,
             ..Default::default()
         },
-    )
-    .unwrap();
+    );
     assert_eq!(uuids(&replayed), ["u1", "a1", "b1", "s1"]);
+}
+
+/// 第二次压缩：`[b1 s1 u2]` 被换成 `[b2 s2]`，再追加一条消息。
+fn twice_compacted_fixture() -> Vec<EntryRecord> {
+    let mut records = compact_fixture();
+    records.push(content(4, "u2", "msg-3", "user"));
+    records.push(op(
+        5,
+        "compact",
+        json!({
+            "from": "b1",
+            "to": "u2",
+            "with": [boundary("b2"), message("s2", "compact-summary-op-5", "user")],
+        }),
+    ));
+    records.push(content(6, "u3", "msg-4", "user"));
+    records
+}
+
+#[test]
+fn keep_pre_compact_keeps_every_compacted_range() {
+    // 每次压缩都不执行替换：压缩前的消息全在，边界与摘要插在各自压缩区间之后。
+    let replayed = replay(
+        &twice_compacted_fixture(),
+        &ReplayOptions {
+            keep_pre_compact: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        uuids(&replayed),
+        ["u1", "a1", "b1", "s1", "u2", "b2", "s2", "u3"]
+    );
+    assert!(replayed.diagnostics.is_empty());
+}
+
+#[test]
+fn keep_pre_compact_keeps_the_tail_outside_the_compacted_range() {
+    // 定向压缩只覆盖前半段：边界与摘要插在区间之后，区间外的尾段顺序不变。
+    let mut records = vec![
+        header(),
+        content(1, "u1", "msg-1", "user"),
+        content(2, "a1", "msg-2", "assistant"),
+        content(3, "u2", "msg-3", "user"),
+        op(
+            4,
+            "compact",
+            json!({
+                "from": "u1",
+                "to": "a1",
+                "with": [boundary("b1"), message("s1", "compact-summary-op-4", "user")],
+            }),
+        ),
+    ];
+    records.push(content(5, "u3", "msg-4", "user"));
+    let replayed = replay(
+        &records,
+        &ReplayOptions {
+            keep_pre_compact: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(uuids(&replayed), ["u1", "a1", "b1", "s1", "u2", "u3"]);
 }
 
 #[test]
@@ -493,9 +536,31 @@ fn second_compact_applies_to_the_current_view() {
             "with": [message("s2", "compact-summary-op-5", "user")],
         }),
     ));
-    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let replayed = replay(&records, &ReplayOptions::default());
     assert_eq!(uuids(&replayed), ["b1", "s2"]);
     assert_eq!(last_compact_index(&records), Some(5));
+}
+
+#[test]
+fn compact_without_range_endpoints_appends_the_boundary_and_summary() {
+    // 分叉转录以一条去掉区间端点的 compact op 开头：没有区间可替换，按追加处理。
+    let records = vec![
+        header(),
+        op(
+            3,
+            "compact",
+            json!({"with": [
+                boundary("b1"),
+                message("s1", "compact-summary-op-3", "user"),
+            ]}),
+        ),
+        content(4, "u3", "msg-3", "user"),
+    ];
+
+    let replayed = replay(&records, &ReplayOptions::default());
+
+    assert_eq!(uuids(&replayed), ["b1", "s1", "u3"]);
+    assert!(replayed.diagnostics.is_empty());
 }
 
 // ---------- 历史视图 ----------
@@ -518,8 +583,7 @@ fn history_view_returns_all_content_and_inline_entries() {
             keep_dead_branches: true,
             ..Default::default()
         },
-    )
-    .unwrap();
+    );
     assert_eq!(ids(&replayed), ["msg-1", "msg-x"]);
 }
 
@@ -531,8 +595,7 @@ fn keep_all_leaves_behaves_like_history_view() {
             keep_all_leaves: true,
             ..Default::default()
         },
-    )
-    .unwrap();
+    );
     assert_eq!(ids(&replayed), ["msg-1", "msg-2", "msg-3"]);
 }
 
@@ -552,21 +615,21 @@ fn invalid_inline_entry_is_dropped_and_op_still_applies() {
             ]}),
         ),
     ];
-    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let replayed = replay(&records, &ReplayOptions::default());
     assert_eq!(ids(&replayed), ["msg-1", "msg-ok"]);
     assert_eq!(replayed.diagnostics.len(), 1);
 }
 
 #[test]
 fn inline_entries_share_the_op_revision() {
-    let replayed = replay(&compact_fixture(), &ReplayOptions::default()).unwrap();
+    let replayed = replay(&compact_fixture(), &ReplayOptions::default());
     assert!(replayed.records.iter().all(|record| record.revision == 3));
 }
 
 #[test]
-fn inline_attachment_entry_is_materialized_from_its_top_level_payload() {
-    // 写入形态的附件条目：提供方类型在顶层 `subtype`，载荷在顶层 `content`；内联条目未经 null
-    // 剥离，残留的 `message: null` 不能干扰「带载荷」的判定。
+fn inline_attachment_entry_is_materialized_from_its_message_payload() {
+    // 写入形态的附件条目：提供方类型与载荷都在内层 `message` 里；内联条目未经 null 剥离，
+    // 残留的 `message: null` 不能干扰「带载荷」的判定。
     let records = vec![
         header(),
         content(1, "u1", "msg-1", "user"),
@@ -575,12 +638,11 @@ fn inline_attachment_entry_is_materialized_from_its_top_level_payload() {
             "insert",
             json!({"with": [
                 {"type": "attachment", "uuid": "a1", "timestamp": "2026-01-01T00:00:03Z",
-                 "subtype": "date_change", "content": "2026-12-08",
-                 "message": null}
+                 "message": {"type": "date_change", "content": "2026-12-08"}}
             ]}),
         ),
     ];
-    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let replayed = replay(&records, &ReplayOptions::default());
     assert!(
         replayed.diagnostics.is_empty(),
         "{:?}",
@@ -589,8 +651,11 @@ fn inline_attachment_entry_is_materialized_from_its_top_level_payload() {
     assert_eq!(replayed.records.len(), 2);
     assert_eq!(replayed.records[1].entry["type"], "attachment");
     assert_eq!(replayed.records[1].entry["uuid"], "a1");
-    assert_eq!(replayed.records[1].entry["subtype"], "date_change");
-    assert_eq!(replayed.records[1].entry["content"], "2026-12-08");
+    assert_eq!(replayed.records[1].entry["message"]["type"], "date_change");
+    assert_eq!(
+        replayed.records[1].entry["message"]["content"],
+        "2026-12-08"
+    );
 }
 
 #[test]
@@ -615,7 +680,7 @@ fn inline_attachment_entry_without_payload_is_dropped() {
             ]}),
         ),
     ];
-    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let replayed = replay(&records, &ReplayOptions::default());
     assert!(replayed.records.is_empty());
     // 没有载荷、没有提供方类型各记一条诊断。
     assert_eq!(replayed.diagnostics.len(), 2);
@@ -632,7 +697,7 @@ fn unparsable_op_is_skipped_with_a_diagnostic() {
                    "op": {"kind": "unknown"}}),
         ),
     ];
-    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let replayed = replay(&records, &ReplayOptions::default());
     assert_eq!(ids(&replayed), ["msg-1"]);
     assert_eq!(replayed.diagnostics.len(), 1);
 }
@@ -687,8 +752,8 @@ fn fork_tail_starts_at_the_compact_boundary_and_keeps_the_summary() {
         "边界 op 与边界之后的记录沿用源会话修订号"
     );
 
-    // 复制出来的片段自洽：文件首条 op 按「只追加」重放，得到「边界 + 摘要 + 之后的消息」。
-    // 生产读取路径默认 `keep_pre_compact = true`（`showPreCompactMessages` 默认打开）。
+    // 复制出来的片段自洽：文件首条 op 没有区间端点，按「只追加」重放，得到
+    // 「边界 + 摘要 + 之后的消息」。这里再用 `keep_pre_compact` 走一遍，结果相同。
     let mut spliced = vec![header()];
     spliced.extend(tail);
     let replayed = replay(
@@ -697,8 +762,7 @@ fn fork_tail_starts_at_the_compact_boundary_and_keeps_the_summary() {
             keep_pre_compact: true,
             ..ReplayOptions::default()
         },
-    )
-    .unwrap();
+    );
     assert_eq!(uuids(&replayed), ["b1", "s1", "u3"]);
     assert!(
         replayed.diagnostics.is_empty(),

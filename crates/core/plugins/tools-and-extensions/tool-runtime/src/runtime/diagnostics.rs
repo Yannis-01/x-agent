@@ -247,7 +247,11 @@ pub(super) fn error_outcome(error: &ToolRuntimeError) -> OperationOutcome {
     })
 }
 pub(super) fn before_decision(
-    value: &(PreToolDecision, Vec<ToolPolicyId>),
+    value: &(
+        PreToolDecision,
+        Vec<ToolPolicyId>,
+        Vec<cordis_plugin_sdk::GenerationCancellation>,
+    ),
 ) -> (RecordedDecision, OperationOutcome) {
     before_decision_only(&value.0)
 }

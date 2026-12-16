@@ -9,11 +9,10 @@ use core_contracts::DurableTurnTransition;
 
 use authorization_and_approval_contracts::services::RuntimeApprovalService;
 
-use cordis_plugin_sdk::{
-    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
-};
+use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
+use core_runtime_services::http_server::HttpServerService;
 
-use std::{convert::Infallible, sync::Arc};
+use std::{convert::Infallible, io, sync::Arc};
 
 struct ManagedRuntimeApproval {
     backend: Arc<dyn RuntimeApprovalStore>,
@@ -189,7 +188,7 @@ impl Plugin for RuntimeApprovalPlugin {
     type Config = Arc<dyn RuntimeApprovalStore>;
     type Input = Self::Config;
     type PrepareError = Infallible;
-    type ApplyError = ResourceError;
+    type ApplyError = io::Error;
 
     fn name(&self) -> &str {
         RuntimeApprovalService::NAME
@@ -200,7 +199,12 @@ impl Plugin for RuntimeApprovalPlugin {
     }
 
     fn inject(&self, _: &Self::Input) -> InjectSpec {
+        // 策略服务在宿主关键服务阶段发布，HTTP 服务在组合根装配前发布；二者都只在
+        // apply 时解析一次。把它们声明为可选依赖，晚于本插件发布时会触发重启并重新
+        // 登记路由，缺席时只发布审批服务。
         InjectSpec::none()
+            .optional::<authorization_and_approval_contracts::PolicyService>()
+            .optional::<HttpServerService>()
     }
 
     async fn apply(
@@ -208,12 +212,22 @@ impl Plugin for RuntimeApprovalPlugin {
         context: PluginRunContext,
         backend: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        context.provide(Arc::new(RuntimeApprovalService::new(Arc::new(
+        let service = Arc::new(RuntimeApprovalService::new(Arc::new(
             ManagedRuntimeApproval {
                 backend: backend.clone(),
                 cancellation: context.cancellation(),
             },
-        ))))?;
+        )));
+        context.provide(service.clone()).map_err(io::Error::other)?;
+        // 路由随当前代次登记；HTTP 服务缺席时只发布服务，登记失败则阻止激活。
+        if let Ok(http) = context.service_snapshot::<HttpServerService>() {
+            let registrar = http.registrar_for(&context).map_err(io::Error::other)?;
+            crate::http::register(
+                &context,
+                &registrar,
+                crate::http::plugin_backend(context.context().clone(), service),
+            )?;
+        }
         Ok(())
     }
 }

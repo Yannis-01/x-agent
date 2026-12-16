@@ -21,6 +21,35 @@ pub struct EvaluatePermission {
     config: PermissionConfig,
 }
 
+/// 一次判断最终由哪一层给出结论。只用于诊断日志，不参与判断。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DecisionSource {
+    SystemWhitelist,
+    Rules,
+    Mode,
+    PathSafety,
+}
+
+impl DecisionSource {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::SystemWhitelist => "system_whitelist",
+            Self::Rules => "rules",
+            Self::Mode => "mode",
+            Self::PathSafety => "path_safety",
+        }
+    }
+}
+
+/// 一次判断的结论和它的来源，供事件入口写诊断日志。
+#[derive(Clone, Debug)]
+pub(crate) struct DecisionSummary {
+    pub(crate) decision: PermissionDecision,
+    pub(crate) source: DecisionSource,
+    pub(crate) rule_vote: DecisionVote,
+    pub(crate) mode_id: String,
+}
+
 impl EvaluatePermission {
     /// 创建编排器。
     pub fn new(
@@ -40,14 +69,25 @@ impl EvaluatePermission {
     /// 根据本次调用资料和插件自己管理的会话权限状态，返回允许、拒绝或需要确认。
     pub async fn evaluate_permission(
         &self,
-        mut request: FrozenToolCall,
+        request: FrozenToolCall,
     ) -> Result<PermissionDecision, PermissionError> {
+        self.evaluate_permission_with_source(request)
+            .await
+            .map(|summary| summary.decision)
+    }
+
+    /// 与 [Self::evaluate_permission] 相同，另外给出结论由哪一层做出。
+    pub(crate) async fn evaluate_permission_with_source(
+        &self,
+        mut request: FrozenToolCall,
+    ) -> Result<DecisionSummary, PermissionError> {
         // TODO(权限事件生命周期)：上游超时/取消如何传入并影响评估，待真实事件契约确认。
         // 1. 按 sessionId 从本插件的状态表取得会话权限状态（当前模式、工作目录等）。
         let session = self
             .sessions
             .get_session_permission_mode(request.scope.session.clone())
             .await?;
+        let mode_id = session.binding.mode_id.clone();
         // 2. 找到当前模式，并检查状态格式和可用性。
         let mode = self
             .modes
@@ -93,8 +133,13 @@ impl EvaluatePermission {
                 &self.config.whitelist_directories,
             )
         {
-            return Ok(PermissionDecision::Allow {
-                reasons: vec![format!("system whitelist matched: {}", entry.label())],
+            return Ok(DecisionSummary {
+                decision: PermissionDecision::Allow {
+                    reasons: vec![format!("system whitelist matched: {}", entry.label())],
+                },
+                source: DecisionSource::SystemWhitelist,
+                rule_vote: DecisionVote::Abstain,
+                mode_id,
             });
         }
         // 5. 取得本次使用的检查项。
@@ -121,7 +166,15 @@ impl EvaluatePermission {
         reasons.push(format!("rules: {}", rule_result.reason));
         // 规则已经拒绝时立即返回，不执行模式判断和路径安全检查。
         if eval.rule_outcome == DecisionVote::Deny {
-            return Ok(PermissionDecision::Deny { reasons });
+            return Ok(DecisionSummary {
+                decision: PermissionDecision::Deny {
+                    reasons,
+                    code: Some(permission_contracts::denial_code::RULE.to_owned()),
+                },
+                source: DecisionSource::Rules,
+                rule_vote: DecisionVote::Deny,
+                mode_id,
+            });
         }
         // 8. 第 2 步：当前权限模式根据结果 A 做出决策，得到结果 B。
         let mode_result = mode.evaluate_permission_mode(&eval).await?;
@@ -141,21 +194,54 @@ impl EvaluatePermission {
         }
         // 10. 返回三态结果；询问时的展示内容在事件接入后按真实资料补齐。
         // TODO(权限返回映射)：Ask 的展示内容需结合真实事件资料补齐，当前为通用文案。
-        Ok(match final_result.vote {
+        let source = if final_result.vote != mode_result.vote {
+            DecisionSource::PathSafety
+        } else {
+            DecisionSource::Mode
+        };
+        let decision = match final_result.vote {
             DecisionVote::Allow => PermissionDecision::Allow { reasons },
-            DecisionVote::Deny => PermissionDecision::Deny { reasons },
+            DecisionVote::Deny => {
+                let code = denial_code(source, &reasons).to_owned();
+                PermissionDecision::Deny { reasons, code: Some(code) }
+            }
+            // 非交互式启动没有可以实时答复的调用方，需要确认的操作直接拒绝，不发起询问。
+            DecisionVote::Ask | DecisionVote::Abstain if !self.config.interactive => {
+                reasons.push("non-interactive launch denies asks".into());
+                PermissionDecision::Deny {
+                    reasons,
+                    code: Some(permission_contracts::denial_code::NON_INTERACTIVE.to_owned()),
+                }
+            }
             DecisionVote::Ask | DecisionVote::Abstain => PermissionDecision::Ask(AskDetails {
                 title: "Confirm tool execution".into(),
                 message: "This operation requires your approval.".into(),
                 details: Value::Null,
                 reasons,
             }),
+        };
+        Ok(DecisionSummary {
+            decision,
+            source,
+            rule_vote: eval.rule_outcome,
+            mode_id,
         })
     }
 
     // 组装当前会话的允许目录：工作目录、原始工作目录，以及配置里该工作目录的额外目录。
     // 插件配置里的 additional_directories 是备用值，测试或未挂载配置模块时使用。
-    async fn working_directories(&self, session: &SessionSnapshot) -> WorkingDirectories {
+    /// 会话当前的权限状态快照。
+    pub async fn session_snapshot(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionSnapshot, PermissionError> {
+        self.sessions
+            .get_session_permission_mode(session_id.to_owned())
+            .await
+    }
+
+    /// 会话允许操作的目录：工作目录、原始工作目录和额外目录。
+    pub async fn working_directories(&self, session: &SessionSnapshot) -> WorkingDirectories {
         let mut directories = Vec::new();
         if let Some(directory) = &session.session_paths.working_directory {
             directories.push(directory.clone());
@@ -189,5 +275,27 @@ impl EvaluatePermission {
             directories.extend(sessions.get(&session.session_id));
         }
         WorkingDirectories::new(directories)
+    }
+}
+
+/// 按拒绝来源映射稳定分类码。auto 模式分类器的两种拒绝在来源上仍属于模式层，
+/// 通过模式给出的原因文本区分；文本与 `auto_mode.rs` 中的投票原因保持一致。
+fn denial_code(source: DecisionSource, reasons: &[String]) -> &'static str {
+    use permission_contracts::denial_code;
+    match source {
+        DecisionSource::SystemWhitelist | DecisionSource::Rules => denial_code::RULE,
+        DecisionSource::PathSafety => denial_code::PATH_SAFETY,
+        DecisionSource::Mode => {
+            let mode_text = reasons
+                .iter()
+                .find_map(|reason| reason.strip_prefix("mode: "));
+            match mode_text {
+                Some("auto mode classifier denied the operation") => denial_code::AUTO_CLASSIFIER,
+                Some("auto mode classifier unavailable: write operation denied") => {
+                    denial_code::AUTO_CLASSIFIER_UNAVAILABLE
+                }
+                _ => denial_code::MODE,
+            }
+        }
     }
 }

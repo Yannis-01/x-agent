@@ -39,8 +39,8 @@ impl SettingsEngine {
             self.sync_watches();
             return Ok(file);
         }
-        let root = &self.inner.paths.user_dir;
-        let target = FileTarget::resolve(root, &root.join("settings.json"))?;
+        let layer = self.user_settings_layer()?;
+        let target = &layer.target;
         if self
             .inner
             .global_target
@@ -63,17 +63,7 @@ impl SettingsEngine {
         if !state.references(target.path()) {
             state.retire_layer(target.path());
         }
-        let user = state
-            .global_user
-            .get_or_insert(FileLayer {
-                source: ConfigSource::User,
-                family: StorageFamily::Settings,
-                writable: Some(WritableSource::User),
-                target,
-                project_root: None,
-                gitignore_rule: None,
-            })
-            .clone();
+        let user = state.global_user.get_or_insert(layer).clone();
         drop(state);
         self.sync_watches();
         Ok(user)
@@ -157,6 +147,11 @@ impl SettingsEngine {
     }
 
     pub(crate) async fn read_user_global(&self) -> Result<Document, SettingsError> {
+        let startup = &self.inner.startup;
+        if !startup.allows(ConfigSource::User) {
+            let catalog = self.state().catalog.clone();
+            return Ok(startup.desktop_view(&catalog, Document::new()));
+        }
         let global = self.global_cac_layer()?;
         let user = self.global_user()?;
         self.ensure_loaded(&user).await?;
@@ -184,7 +179,7 @@ impl SettingsEngine {
             &global_doc,
             None,
         )?;
-        Ok(layer.values.unwrap_or_default())
+        Ok(startup.desktop_view(&catalog, layer.values.unwrap_or_default()))
     }
 
     pub async fn read_user(

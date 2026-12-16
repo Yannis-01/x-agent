@@ -149,10 +149,7 @@ impl LocalShellExecutor {
             let offered = self.spawn_description(request, program);
             return self
                 .spawn_offered(request, offered, cancellation)
-                .map(|handle| sandbox::Started {
-                    handle,
-                    execution: None,
-                });
+                .map(sandbox::Started::Local);
         };
         let mut offered = self.spawn_description(request, program);
         offered.cancellation = cancellation.clone();
@@ -262,7 +259,21 @@ impl LocalShellExecutor {
         });
         let _stop_on_drop = StopOnDrop(stop.clone());
         let started = self.launch(&request, program, stop.clone()).await?;
-        let process = started.handle;
+        let process = match started {
+            sandbox::Started::Local(process) => process,
+            // A listener settled the call. The Shell layer applies its own
+            // output limit to what the sandbox captured.
+            sandbox::Started::Finished(mut outcome) => {
+                let (stdout, stdout_cut) =
+                    decode_tail(outcome.stdout.as_bytes(), request.output_limit_bytes);
+                let (stderr, stderr_cut) =
+                    decode_tail(outcome.stderr.as_bytes(), request.output_limit_bytes);
+                outcome.stdout = stdout;
+                outcome.stderr = stderr;
+                outcome.truncated = outcome.truncated || stdout_cut || stderr_cut;
+                return Ok(outcome);
+            }
+        };
         if let Some(control) = control {
             *control
                 .process
@@ -299,7 +310,7 @@ impl LocalShellExecutor {
                 || stderr_cut,
             timed_out,
             cancelled: was_cancelled,
-            execution: started.execution.unwrap_or_default(),
+            execution: ShellExecution::Local,
         })
     }
 }
@@ -319,13 +330,33 @@ impl ShellExecutor for LocalShellExecutor {
             // its caller. A detached process has no foreground deadline, so the
             // request timeout is deliberately not armed.
             let started = self.spawn(&request, request.cancellation.clone()).await?;
-            let process = started.handle;
+            let (process, execution) = match started {
+                sandbox::Started::Local(process) => (process, ShellExecution::Local),
+                sandbox::Started::Finished(outcome) => {
+                    return Ok(Box::new(FinishedShell { outcome }) as Box<dyn ShellProcess>);
+                }
+            };
             Ok(Box::new(StartedShell {
                 process,
                 output_limit_bytes: request.output_limit_bytes,
-                execution: started.execution.unwrap_or_default(),
+                execution,
             }) as Box<dyn ShellProcess>)
         })
+    }
+}
+
+/// The settled result of a command a sandbox already ran to its end.
+struct FinishedShell {
+    outcome: ShellOutcome,
+}
+
+impl ShellProcess for FinishedShell {
+    fn wait(&self) -> ShellFuture<'_> {
+        Box::pin(async move { Ok(self.outcome.clone()) })
+    }
+
+    fn terminate(&self) -> ShellTerminateFuture<'_> {
+        Box::pin(async move { Ok(()) })
     }
 }
 

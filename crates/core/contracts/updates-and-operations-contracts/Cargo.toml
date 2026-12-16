@@ -6,6 +6,7 @@ license = "MIT"
 description = "Contracts of the updates-and-operations plugin: domain port, Service slot and transport DTOs"
 
 [dependencies]
+agent-runtime-contracts = { workspace = true }
 cordis-rs = { workspace = true }
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }

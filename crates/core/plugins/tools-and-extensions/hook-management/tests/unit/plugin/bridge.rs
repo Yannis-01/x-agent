@@ -1,7 +1,30 @@
 //! Stop hook 出参到续推决定的方言转换。
-use hook_management_contracts::{HookBatchResult, HookDecision, HookOutcome};
+use agent_runtime_contracts::execution_and_scheduling::LoopErrorReason;
+use context_management_contracts::session_management::compact::CompactTrigger;
+use hook_management_contracts::{
+    ExecuteCodeAgentHookRequest, HookBatchResult, HookDecision, HookOutcome,
+};
+use mcp_contracts::hooks::ElicitationMode;
 
-use super::stop_continuation;
+use super::{
+    compact_trigger_name, elicitation_mode_name, sanitize_policy_config_change, stop_continuation,
+    stop_failure_error,
+};
+
+fn request(source: &str) -> ExecuteCodeAgentHookRequest {
+    ExecuteCodeAgentHookRequest {
+        invocation_id: None,
+        recheck: None,
+        hook_name: "ConfigChange".into(),
+        cwd: std::env::current_dir().unwrap_or_default(),
+        session_id: String::new(),
+        input: serde_json::json!({ "source": source }),
+        managed: false,
+        decision_only: false,
+        budget: std::time::Duration::from_secs(1),
+        non_interactive: true,
+    }
+}
 
 fn batch(decision: Option<HookDecision>) -> HookBatchResult {
     HookBatchResult {
@@ -46,4 +69,61 @@ fn blocking_error_forces_continuation() {
 fn allow_permits_stopping() {
     let c = stop_continuation(&batch(Some(HookDecision::Allow))).unwrap();
     assert!(!c.is_continue);
+}
+
+#[test]
+fn policy_config_change_is_always_audit_only() {
+    let mut result = batch(Some(HookDecision::Deny));
+    result.outcome = HookOutcome::Blocked;
+    result.blocking_errors.push("policy veto".into());
+    sanitize_policy_config_change(&mut result, &request("policy_settings"));
+
+    assert_eq!(result.outcome, HookOutcome::Success);
+    assert!(result.decision.is_none());
+    assert!(result.blocking_errors.is_empty());
+}
+
+#[test]
+fn non_policy_config_change_can_still_block() {
+    let mut result = batch(Some(HookDecision::Deny));
+    result.outcome = HookOutcome::Blocked;
+    result.blocking_errors.push("project veto".into());
+    sanitize_policy_config_change(&mut result, &request("project_settings"));
+
+    assert_eq!(result.outcome, HookOutcome::Blocked);
+    assert_eq!(result.decision, Some(HookDecision::Deny));
+    assert!(!result.blocking_errors.is_empty());
+}
+
+#[test]
+fn compact_matchers_use_claude_lowercase_vocabulary() {
+    assert_eq!(compact_trigger_name(CompactTrigger::Manual), "manual");
+    assert_eq!(compact_trigger_name(CompactTrigger::Auto), "auto");
+    assert_eq!(compact_trigger_name(CompactTrigger::Reactive), "auto");
+}
+
+#[test]
+fn stop_failure_errors_use_stable_claude_types() {
+    assert_eq!(
+        stop_failure_error(LoopErrorReason::InvalidRequest),
+        "invalid_request"
+    );
+    assert_eq!(
+        stop_failure_error(LoopErrorReason::Transient),
+        "server_error"
+    );
+    assert_eq!(stop_failure_error(LoopErrorReason::AfterHook), "unknown");
+}
+
+#[test]
+fn elicitation_mode_uses_the_claude_vocabulary() {
+    assert_eq!(
+        elicitation_mode_name(Some(&ElicitationMode::Form)),
+        serde_json::json!("form")
+    );
+    assert_eq!(
+        elicitation_mode_name(Some(&ElicitationMode::Url)),
+        serde_json::json!("url")
+    );
+    assert_eq!(elicitation_mode_name(None), serde_json::Value::Null);
 }

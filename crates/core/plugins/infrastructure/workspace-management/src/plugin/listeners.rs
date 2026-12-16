@@ -1,7 +1,7 @@
 //! 订阅会话事件，自动维护 Workspace 与会话的关联。
 //!
-//! - `session/created`：按创建时的工作目录建立关联。
-//! - `session/next/deleted`：会话永久删除后移除关联。
+//! - `session-management/session/created`：按创建时的工作目录建立关联。
+//! - `session-management/session/next/deleted`：会话永久删除后移除关联。
 //!
 //! 会话恢复不改变关联，因此不订阅恢复事件；缺失的关联由启动对账补齐。
 //!
@@ -13,18 +13,20 @@ use context_management_contracts::session::service::{SessionCreatedEvent, Sessio
 use context_management_contracts::session::session::{
     SessionCreatedPayload, SessionDeletedPayload,
 };
+use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext};
 use std::{io, sync::Arc};
 
-const LOG_TARGET: &str = "codeagent_workspace_management";
+use crate::LOG_TARGET;
 
 /// 为当前代次登记两个会话事件监听。
 pub(super) fn mount(ctx: &PluginRunContext, state: Arc<WorkspaceState>) -> io::Result<()> {
     let created = state.clone();
-    ctx.on(
-        Listener::<SessionCreatedEvent>::new(move |_ctx, payload: SessionCreatedPayload| {
+    ctx.on(Listener::<SessionCreatedEvent>::new(
+        move |_ctx, envelope: EventEnvelope<SessionCreatedPayload>| {
             let state = created.clone();
-            let (session_id, cwd) = (payload.session_id, payload.cwd);
+            let session_id = envelope.session_id();
+            let cwd = envelope.properties.cwd;
             async move {
                 record(
                     state.attach(&session_id, &cwd).await,
@@ -32,16 +34,16 @@ pub(super) fn mount(ctx: &PluginRunContext, state: Arc<WorkspaceState>) -> io::R
                 );
                 Ok(())
             }
-        })
-        .options(ListenerOptions::global()),
+        },
     )
-    .map_err(io::Error::other)?;
+    .options(ListenerOptions::global()))
+        .map_err(io::Error::other)?;
 
     let deleted = state;
-    ctx.on(
-        Listener::<SessionDeletedEvent>::new(move |_ctx, payload: SessionDeletedPayload| {
+    ctx.on(Listener::<SessionDeletedEvent>::new(
+        move |_ctx, envelope: EventEnvelope<SessionDeletedPayload>| {
             let state = deleted.clone();
-            let session_id = payload.session_id;
+            let session_id = envelope.session_id();
             async move {
                 record(
                     state.detach(&session_id).await,
@@ -49,10 +51,10 @@ pub(super) fn mount(ctx: &PluginRunContext, state: Arc<WorkspaceState>) -> io::R
                 );
                 Ok(())
             }
-        })
-        .options(ListenerOptions::global()),
+        },
     )
-    .map_err(io::Error::other)?;
+    .options(ListenerOptions::global()))
+        .map_err(io::Error::other)?;
     Ok(())
 }
 
@@ -60,7 +62,11 @@ fn record(result: Result<(), crate::workspace::WorkspaceError>, event: &'static 
     if let Err(error) = result
         && error != crate::workspace::WorkspaceError::Unavailable
     {
-        // 错误文案是固定句子，不含路径。
-        tracing::warn!(target: LOG_TARGET, error = %error, event);
+        tracing::warn!(
+            target: LOG_TARGET,
+            error_type = crate::error_type(&error),
+            event_name = event,
+            "workspace_session_event_failed"
+        );
     }
 }

@@ -1,7 +1,11 @@
 //! compact-prepare 的 Cordis 适配：轮次开始后后台预生成摘要、压缩触发时交付、压缩完成后失效。
+//!
+//! 本文件是共享夹具与预备插件基本行为的入口；进程级配置项、作用域生命周期、挂载条件、
+//! 与自动压缩的接续、`pre/compact` 校验链的补充用例分别在同名目录的子模块里。
 
 mod support;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,6 +14,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::events::LoopSta
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
 };
+use codeagent_plugin_session_management::codeagent::event_envelope::envelope_for;
 use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_prepare::CompactPreparePlugin;
 use context_management_contracts::BoxFuture;
@@ -18,13 +23,13 @@ use context_management_contracts::context::ContextApi;
 use context_management_contracts::context::ContextContextApi;
 use context_management_contracts::context::ContextData;
 use context_management_contracts::context::ContextTokenMeterApi;
-use context_management_contracts::context::RequestContext;
 use context_management_contracts::context::ViewError;
 use context_management_contracts::context::context_token_meter::{
     AttachmentEstimator, CategoryOpts, ContextWindowLimits, CountTokensError, MeterError,
     NormalizedTokenUsage, TokenCategory, TokenDetails, TokenEstimate,
 };
 use context_management_contracts::context::service::{ContextService, ContextTokenMeterService};
+use context_management_contracts::context::{RequestContext, RequestContextOption};
 use context_management_contracts::session::Message;
 use context_management_contracts::session::service::SessionClosedEvent;
 use context_management_contracts::session::{MessageBlock, MessageExt};
@@ -64,6 +69,7 @@ impl ContextContextApi for FakeContext {
         _revision: Option<MessageRevision>,
         model: ModelRef,
         query_source: QuerySource,
+        _option: Option<RequestContextOption>,
     ) -> BoxFuture<'a, Result<RequestContext, ViewError>> {
         Box::pin(async move {
             Ok(RequestContext {
@@ -155,9 +161,32 @@ impl ContextApi for FakeContext {
     }
 }
 
+/// 收益性校验的「压缩后」消息列表里摘要消息的标识：预备插件以占位操作标识构造。
+const PREPARED_PLACEHOLDER_SUMMARY_ID: &str = "compact-summary-prepared-placeholder";
+
 #[derive(Clone)]
 struct FakeMeter {
     tokens: Arc<Mutex<u64>>,
+    failing: Arc<AtomicBool>,
+}
+
+/// 计量服务替身的句柄：用例运行中改写当前上下文的 token 数，或让计量失败。
+#[derive(Clone)]
+struct MeterHandle {
+    tokens: Arc<Mutex<u64>>,
+    failing: Arc<AtomicBool>,
+}
+
+impl MeterHandle {
+    /// 改写计量服务对「当前上下文」报告的 token 数。
+    fn set_tokens(&self, tokens: u64) {
+        *self.tokens.lock().unwrap() = tokens;
+    }
+
+    /// 让之后的计量失败。
+    fn fail(&self) {
+        self.failing.store(true, Ordering::SeqCst);
+    }
 }
 
 impl ContextTokenMeterApi for FakeMeter {
@@ -169,13 +198,16 @@ impl ContextTokenMeterApi for FakeMeter {
         _model: &ModelRef,
         _input_only: bool,
     ) -> Result<u64, MeterError> {
-        // 不含压缩边界的列表（轮次开始时的完整会话消息、收益性校验的「当前上下文」）报告
-        // 配置的固定 token 数；含压缩边界的列表是收益性校验的「压缩后」消息列表，按正文字符数
-        // 估算，使它的 token 数小于当前上下文。
-        if !messages
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(MeterError::EstimateFailed("test".to_owned()));
+        }
+        // 带占位摘要消息的列表是收益性校验的「压缩后」消息列表，按正文字符数估算，使它的
+        // token 数小于当前上下文；其余列表（轮次开始时的会话消息、收益性校验的「当前上下文」，
+        // 压缩之后可能带有真实的压缩边界）报告配置的固定 token 数。
+        let after_compaction = messages
             .iter()
-            .any(|message| matches!(message, Message::CompactBoundary(_)))
-        {
+            .any(|message| message.head().id.0 == PREPARED_PLACEHOLDER_SUMMARY_ID);
+        if !after_compaction {
             return Ok(*self.tokens.lock().unwrap());
         }
         let chars: usize = messages
@@ -281,7 +313,7 @@ struct GenerationRecord {
 struct FakeEngine {
     generations: Arc<Mutex<Vec<GenerationRecord>>>,
     gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
-    result: Arc<Mutex<Result<(), String>>>,
+    result: Arc<Mutex<Result<(), CompactError>>>,
 }
 
 impl FakeEngine {
@@ -303,7 +335,12 @@ impl FakeEngine {
     }
 
     fn fail_generations(&self) {
-        *self.result.lock().unwrap() = Err("engine unavailable".to_owned());
+        *self.result.lock().unwrap() = Err(CompactError::Engine("engine unavailable".to_owned()));
+    }
+
+    /// 让接下来与之后的摘要生成返回中止。
+    fn abort_generations(&self) {
+        *self.result.lock().unwrap() = Err(CompactError::Aborted);
     }
 
     /// 让之后的摘要生成恢复成功。
@@ -337,7 +374,7 @@ impl CompactEngine for FakeEngine {
             }
             match result {
                 Ok(()) => Ok(format!("{SUMMARY_MARKER} generation={label}")),
-                Err(error) => Err(CompactError::Engine(error)),
+                Err(error) => Err(error),
             }
         })
     }
@@ -349,6 +386,8 @@ struct Harness {
     session: support::FakeSession,
     engine: FakeEngine,
     completed: Arc<Mutex<Vec<CompactCompletedArgs>>>,
+    /// token 计量服务替身的句柄；未挂载计量服务时为空。
+    meter: Option<MeterHandle>,
     /// 用户设置插件所在的临时目录；须存活到断言结束，未挂载设置时为空。
     _settings_dir: Option<tempfile::TempDir>,
 }
@@ -378,7 +417,7 @@ async fn harness(tokens: u64) -> Harness {
     root.plugin(support::FakeSessionPlugin, Arc::new(session.clone()))
         .await
         .unwrap();
-    mount_meter(&root, tokens).await;
+    let meter = Some(mount_meter(&root, tokens).await);
     mount_window_model(&root, WINDOW).await;
     let engine = mount_compact(&root).await;
     let completed = mount_completed_counter(&root).await;
@@ -389,6 +428,7 @@ async fn harness(tokens: u64) -> Harness {
         session,
         engine,
         completed,
+        meter,
         _settings_dir: None,
     }
 }
@@ -407,7 +447,7 @@ async fn harness_with_user_settings(tokens: u64, settings: &str) -> Harness {
         .await
         .unwrap();
     let settings_dir = mount_user_settings(&root, settings).await;
-    mount_meter(&root, tokens).await;
+    let meter = Some(mount_meter(&root, tokens).await);
     mount_window_model(&root, WINDOW).await;
     let engine = mount_compact(&root).await;
     let completed = mount_completed_counter(&root).await;
@@ -418,6 +458,7 @@ async fn harness_with_user_settings(tokens: u64, settings: &str) -> Harness {
         session,
         engine,
         completed,
+        meter,
         _settings_dir: Some(settings_dir),
     }
 }
@@ -445,13 +486,19 @@ async fn harness_without_meter() -> Harness {
         session,
         engine,
         completed,
+        meter: None,
         _settings_dir: None,
     }
 }
 
-async fn mount_meter(root: &Context, tokens: u64) {
-    let captured = FakeMeter {
+async fn mount_meter(root: &Context, tokens: u64) -> MeterHandle {
+    let handle = MeterHandle {
         tokens: Arc::new(Mutex::new(tokens)),
+        failing: Arc::new(AtomicBool::new(false)),
+    };
+    let captured = FakeMeter {
+        tokens: Arc::clone(&handle.tokens),
+        failing: Arc::clone(&handle.failing),
     };
     root.plugin(
         FunctionPlugin::new("test.meter", move |run: PluginRunContext, _: Arc<()>| {
@@ -467,6 +514,7 @@ async fn mount_meter(root: &Context, tokens: u64) {
     )
     .await
     .unwrap();
+    handle
 }
 
 /// 挂载真实的用户设置插件：设置文件写在临时目录下的 `settings/user/settings.json`，与自动
@@ -533,7 +581,7 @@ async fn mount_completed_counter(root: &Context) -> Arc<Mutex<Vec<CompactComplet
                 let captured = Arc::clone(&captured);
                 async move {
                     run.on(Listener::<CompactCompletedEvent>::observer(move |_, args| {
-                        captured.lock().unwrap().push(args);
+                        captured.lock().unwrap().push(args.properties);
                         async { Ok(()) }
                     })
                     .options(ListenerOptions::global()))?;
@@ -550,11 +598,21 @@ async fn mount_completed_counter(root: &Context) -> Arc<Mutex<Vec<CompactComplet
 
 /// 发布一次轮次开始阶段事件；`turn` 为空时表示通知里没有轮次标识。
 fn turn_start(root: &Context, turn: &str) {
+    turn_stage(root, turn, LoopStage::TurnStart);
+}
+
+/// 为主会话发布一次任意阶段的轮次通知；`turn` 为空时表示通知里没有轮次标识。
+fn turn_stage(root: &Context, turn: &str, stage: LoopStage) {
+    emit_stage(root, SESSION, turn, stage);
+}
+
+/// 为指定会话发布一次轮次阶段通知；`turn` 为空时表示通知里没有轮次标识。
+fn emit_stage(root: &Context, session: &str, turn: &str, stage: LoopStage) {
     let notification = LoopStageNotification {
-        session_id: SessionId::from(SESSION),
+        session_id: SessionId::from(session),
         run_id: RunId::new("r"),
         turn_id: (!turn.is_empty()).then(|| TurnId::new(turn)),
-        stage: LoopStage::TurnStart,
+        stage,
     };
     root.emit::<LoopStageEvent>(support::agent_runtime_events::stage_event(notification))
         .unwrap();
@@ -564,18 +622,45 @@ async fn settle() {
     tokio::time::sleep(Duration::from_millis(60)).await;
 }
 
+/// 等到压缩引擎被调用 `count` 次；超过 5 秒返回 `false`。
+async fn wait_for_generations(engine: &FakeEngine, count: usize) -> bool {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while engine.generations().len() < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
 /// 以触发来源为自动调用一次压缩主流程，返回会话里提交的摘要正文。
 ///
 /// 命中预备摘要时不再调用引擎；未命中时主流程回退到默认路径，由引擎再生成一次。
 async fn request_auto(root: &Context) -> Result<String, CompactionFailure> {
-    let session_id = SessionId::from(SESSION);
+    request_as(
+        root,
+        SESSION,
+        CompactTrigger::Auto,
+        support::model_ref("model-a"),
+    )
+    .await
+}
+
+/// 以指定的会话、触发来源与模型调用一次压缩主流程，返回会话里提交的摘要正文。
+async fn request_as(
+    root: &Context,
+    session: &str,
+    trigger: CompactTrigger,
+    model: ModelRef,
+) -> Result<String, CompactionFailure> {
+    let session_id = SessionId::from(session);
     let request = CompactRequest {
         operation_id: "op".to_owned(),
-        trigger: CompactTrigger::Auto,
+        trigger,
         custom_instructions: None,
         message_id: None,
         direction: None,
-        model: support::model_ref("model-a"),
+        model,
         deadline: Instant::now() + Duration::from_secs(30),
         cancellation: CancellationToken::new(),
     };
@@ -767,7 +852,7 @@ async fn user_disabled_auto_compact_skips_prepare() {
 /// SDV for 摘要失效：压缩完成后该会话的预备摘要不再交付。
 ///
 /// # Brief
-/// 预备摘要已就绪且尚未交付，直接发布该会话的 `compact/completed`；再以触发来源为自动调用
+/// 预备摘要已就绪且尚未交付，直接发布该会话的 `session-management/compact/completed`；再以触发来源为自动调用
 /// 压缩，断言压缩引擎只被主流程调用 1 次（回退到默认路径），提交的摘要不是预备摘要。
 #[tokio::test]
 async fn compaction_completed_invalidates_prepared_scope() {
@@ -781,16 +866,18 @@ async fn compaction_completed_invalidates_prepared_scope() {
 
     harness
         .root
-        .emit::<CompactCompletedEvent>(CompactCompletedArgs {
-            session_id: SessionId::from(SESSION),
-            operation_id: "other".to_owned(),
-            reason: CleanupReason::CompactCompleted,
-            trigger: CompactTrigger::Auto,
-            query_source: QuerySource("compact".to_owned()),
-            revision: MessageRevision {
-                revision_id: "2".to_owned(),
+        .emit::<CompactCompletedEvent>(envelope_for::<CompactCompletedEvent, _>(
+            &SessionId::from(SESSION),
+            CompactCompletedArgs {
+                operation_id: "other".to_owned(),
+                reason: CleanupReason::CompactCompleted,
+                trigger: CompactTrigger::Auto,
+                query_source: QuerySource("compact".to_owned()),
+                revision: MessageRevision {
+                    revision_id: "2".to_owned(),
+                },
             },
-        })
+        ))
         .unwrap();
     assert_eq!(harness.completed.lock().unwrap().len(), 1);
 
@@ -808,7 +895,7 @@ async fn compaction_completed_invalidates_prepared_scope() {
 /// SDV for 摘要失效：会话关闭后该会话的预备摘要不再交付。
 ///
 /// # Brief
-/// 预备摘要已就绪且尚未交付，直接发布 `session/next/closed`；再以触发来源为自动调用压缩，
+/// 预备摘要已就绪且尚未交付，直接发布 `session-management/session/next/closed`；再以触发来源为自动调用压缩，
 /// 断言压缩引擎只被主流程调用 1 次（回退到默认路径），提交的摘要不是预备摘要。
 #[tokio::test]
 async fn session_closed_clears_prepared_scope() {
@@ -821,11 +908,13 @@ async fn session_closed_clears_prepared_scope() {
 
     harness
         .root
-        .emit::<SessionClosedEvent>(SessionClosedPayload {
-            session_id: SessionId::from(SESSION),
-            cwd: None,
-            reason: SessionCloseReason::Other,
-        })
+        .emit::<SessionClosedEvent>(envelope_for::<SessionClosedEvent, _>(
+            &SessionId::from(SESSION),
+            SessionClosedPayload {
+                cwd: None,
+                reason: SessionCloseReason::Other,
+            },
+        ))
         .unwrap();
 
     let committed = request_auto(&harness.root)
@@ -1005,3 +1094,14 @@ async fn stale_generation_result_is_discarded() {
     // 命中新任务的预备摘要：压缩没有再调用引擎。
     assert_eq!(harness.engine.generations().len(), 2);
 }
+
+#[path = "codeagent_compact_prepare/knobs.rs"]
+mod knobs;
+#[path = "codeagent_compact_prepare/lifecycle.rs"]
+mod lifecycle;
+#[path = "codeagent_compact_prepare/mount.rs"]
+mod mount;
+#[path = "codeagent_compact_prepare/pipeline.rs"]
+mod pipeline;
+#[path = "codeagent_compact_prepare/validation.rs"]
+mod validation;

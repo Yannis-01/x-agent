@@ -4,7 +4,7 @@
 mod support;
 
 use codeagent_plugin_workspace_management::{WorkspaceError, WorkspaceService};
-use context_management_contracts::SessionId;
+use context_management_contracts::EventEnvelope;
 use context_management_contracts::session::service::{
     SessionCreatedEvent, SessionDeletedEvent, SessionStateRestoredEvent,
 };
@@ -15,21 +15,36 @@ use core_wire::requests::workspace::{WorkspaceCreateRequest, WorkspacesCreateBod
 use std::{collections::BTreeMap, sync::Arc};
 use support::{FakeSessions, wait_for};
 
-fn created(session: &str, cwd: &std::path::Path) -> SessionCreatedPayload {
-    SessionCreatedPayload {
-        session_id: SessionId::from(session),
-        cwd: cwd.to_path_buf(),
-        params: BTreeMap::new(),
-    }
+/// 测试用统一外层：会话标识写在 `session_id`，业务属性不再带会话。
+fn session_envelope<P>(session: &str, properties: P) -> EventEnvelope<P> {
+    EventEnvelope::new(
+        "00000000-0000-7000-8000-000000000000",
+        "test",
+        "1970-01-01T00:00:00.000Z",
+        properties,
+    )
+    .with_session_id(session)
 }
 
-fn restored(session: &str, cwd: &std::path::Path) -> SessionStateRestoredPayload {
-    SessionStateRestoredPayload {
-        session_id: SessionId::from(session),
-        source: SessionRestoreSource::Open,
-        cwd: cwd.to_path_buf(),
-        created_at: None,
-    }
+fn created(session: &str, cwd: &std::path::Path) -> EventEnvelope<SessionCreatedPayload> {
+    session_envelope(
+        session,
+        SessionCreatedPayload {
+            cwd: cwd.to_path_buf(),
+            params: BTreeMap::new(),
+        },
+    )
+}
+
+fn restored(session: &str, cwd: &std::path::Path) -> EventEnvelope<SessionStateRestoredPayload> {
+    session_envelope(
+        session,
+        SessionStateRestoredPayload {
+            source: SessionRestoreSource::Open,
+            cwd: cwd.to_path_buf(),
+            created_at: None,
+        },
+    )
 }
 
 fn harness_missing() -> std::path::PathBuf {
@@ -329,9 +344,7 @@ async fn session_events_maintain_associations() {
 
     // 永久删除只移除关联，Workspace 登记保留。
     context
-        .parallel::<SessionDeletedEvent>(SessionDeletedPayload {
-            session_id: SessionId::from("session-3"),
-        })
+        .parallel::<SessionDeletedEvent>(session_envelope("session-3", SessionDeletedPayload {}))
         .await
         .expect("event dispatched");
     assert!(ids("ws_2").await.is_empty());
@@ -573,4 +586,54 @@ fn trust_key(directory: &std::path::Path) -> String {
         .strip_prefix(r"\\?\")
         .unwrap_or(&canonical)
         .replace('\\', "/")
+}
+
+/// SDV for trust persistence through the settings plugin.
+/// # Brief
+/// Set trust through the service and confirm the settings plugin wrote `.cac.json`, preserving the
+/// fields that other modules own.
+#[tokio::test]
+async fn trust_is_persisted_by_the_settings_plugin() {
+    let harness = support::start_with_global_state(Some(serde_json::json!({
+        "theme": "dark",
+        "projects": {"other": {"providers": {"x": {}}}}
+    })))
+    .await;
+    let _activation = harness.mount(Arc::new(FakeSessions::default())).await;
+    let service = support::service(&harness).await;
+    let project = support::directory(&harness, "trusted");
+    let key = trust_key(&project);
+
+    let set = service
+        .call_async({
+            let project = project.clone();
+            move |service, _| async move { service.set_trust(&project, true).await }
+        })
+        .await
+        .expect("service reachable")
+        .expect("set trust");
+    assert!(set.trusted);
+
+    let state_file = harness.data.path().join(".cac.json");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state_file).expect("read global state")).unwrap();
+    assert_eq!(saved["projects"][&key]["hasTrustDialogAccepted"], true);
+    // 其他模块写入的字段保持不变。
+    assert_eq!(saved["theme"], "dark");
+    assert_eq!(
+        saved["projects"]["other"]["providers"]["x"],
+        serde_json::json!({})
+    );
+
+    // 重复设置同一状态不改动文件。
+    let before = std::fs::read(&state_file).expect("read global state");
+    service
+        .call_async(move |service, _| async move { service.set_trust(&project, true).await })
+        .await
+        .expect("service reachable")
+        .expect("set trust");
+    assert_eq!(
+        std::fs::read(&state_file).expect("read global state"),
+        before
+    );
 }

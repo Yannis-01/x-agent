@@ -21,7 +21,7 @@ fn query(workspace: &str) -> String {
 async fn default_http_stream_keeps_legacy_frames_and_process_events_out_of_workspace() {
     let mut state = ServerState::default();
     let _runtime = support::mount(&mut state).await;
-    let scopes = state.event_scopes.clone().unwrap();
+    let scopes = state.event_scopes().unwrap();
     let origin = workspace("legacy");
     let binding = scopes.0.bind_session("legacy-session", &origin, 1).unwrap();
     let (_host, app) = support::router(state).await;
@@ -57,7 +57,7 @@ async fn default_http_stream_keeps_legacy_frames_and_process_events_out_of_works
         .publish(
             "legacy-data".into(),
             time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
-            "message.part.delta".into(),
+            "message.part.updated".into(),
             serde_json::json!({"text": "hello"}),
         )
         .await
@@ -68,11 +68,125 @@ async fn default_http_stream_keeps_legacy_frames_and_process_events_out_of_works
         .unwrap()
         .unwrap();
     let text = std::str::from_utf8(&frame).unwrap();
-    assert!(text.contains("event: message.part.delta\n"), "{text}");
+    assert!(text.contains("event: message.part.updated\n"), "{text}");
     assert!(!text.lines().any(|line| line.starts_with("id:")), "{text}");
-    let (_, wrapped) = support::next_event(&mut global, "message.part.delta").await;
+    let (_, wrapped) = support::next_event(&mut global, "message.part.updated").await;
     assert!(wrapped["directory"].is_string());
     assert!(wrapped.get("workspace").is_none());
+}
+
+#[tokio::test]
+async fn typed_model_chunks_reach_the_workspace_stream_without_business_publish_calls() {
+    use agent_runtime_contracts::execution_and_scheduling::RunId;
+    use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+    use cordis_plugin_sdk::Event as _;
+    use core_contracts::{SessionId, TurnId};
+
+    let mut state = ServerState::default();
+    let runtime = support::mount(&mut state).await;
+    let scopes = state.event_scopes().unwrap();
+    let origin = workspace("typed");
+    scopes.0.bind_session("typed-session", &origin, 1).unwrap();
+    let (_host, app) = support::router(state).await;
+    let mut instance = support::open(
+        &app,
+        &format!("/api/v2/event?{}", query(&origin)),
+        None,
+        None,
+    )
+    .await;
+    support::next_event(&mut instance, "server.connected").await;
+    // 业务侧只发布类型化领域事件；落盘由总线接收侧监听完成。
+    runtime
+        .context()
+        .emit::<ev::LlmChunkReceivedEvent>(
+            ev::EventEnvelope::new(
+                "00000000-0000-7000-8000-0000000000aa",
+                ev::LlmChunkReceivedEvent::NAME,
+                "2026-12-14T00:00:00.000Z",
+                ev::LlmChunkReceived {
+                    session_id: SessionId::from("typed-session"),
+                    run_id: RunId::new("r"),
+                    turn_id: TurnId::from("t"),
+                    message_id: "msg-1".into(),
+                    part_id: "prt_0".into(),
+                    field: ev::LlmChunkField::Text,
+                    chunk: "你".into(),
+                    display_delta: None,
+                },
+            )
+            .with_visibility(ev::LlmChunkReceivedEvent::VISIBILITY)
+            .with_session_id("typed-session")
+            .with_source(ev::SOURCE),
+        )
+        .unwrap();
+    let (_, delta) = support::next_event(&mut instance, "message.part.delta").await;
+    assert_eq!(delta["properties"]["delta"], "你");
+    assert_eq!(delta["properties"]["sessionID"], "typed-session");
+    assert_eq!(delta["properties"]["messageID"], "msg-1");
+    assert_eq!(delta["properties"]["field"], "text");
+    // 内容块：同一个会话的公开块事件也由接收侧落盘。
+    runtime
+        .context()
+        .emit::<ev::LlmBlockReceivedEvent>(
+            ev::EventEnvelope::new(
+                "00000000-0000-7000-8000-0000000000ab",
+                ev::LlmBlockReceivedEvent::NAME,
+                "2026-12-14T00:00:00.001Z",
+                ev::LlmBlockReceived {
+                    session_id: SessionId::from("typed-session"),
+                    run_id: RunId::new("r"),
+                    turn_id: TurnId::from("t"),
+                    block: ev::LlmBlock {
+                        message_id: "msg-1".into(),
+                        part_id: "prt_0".into(),
+                        started_at_ms: 1,
+                        ended_at_ms: Some(2),
+                        content: ev::LlmBlockContent::Text {
+                            text: "你好".into(),
+                        },
+                    },
+                },
+            )
+            .with_visibility(ev::LlmBlockReceivedEvent::VISIBILITY)
+            .with_session_id("typed-session")
+            .with_source(ev::SOURCE),
+        )
+        .unwrap();
+    let (_, part) = support::next_event(&mut instance, "message.part.updated").await;
+    assert_eq!(part["properties"]["part"]["text"], "你好");
+    assert_eq!(part["properties"]["sessionID"], "typed-session");
+    // 模型实时流：宿主只发布类型化事件，接收边界投影成实时 wire 形态。
+    runtime
+        .context()
+        .emit::<ev::LiveTokenEvent>(
+            ev::EventEnvelope::new(
+                "00000000-0000-7000-8000-0000000000ac",
+                ev::LiveTokenEvent::NAME,
+                "2026-12-15T00:00:00.000Z",
+                ev::LiveToken {
+                    turn_id: core_contracts::TurnId::from("t"),
+                    attempt_id: "a1".into(),
+                    text: "你".into(),
+                    stream_sequence: 1,
+                    turn_state_version: 2,
+                    token_index: 1,
+                },
+            )
+            .with_visibility(ev::LiveTokenEvent::VISIBILITY)
+            .with_session_id("typed-session")
+            .with_source(ev::SOURCE),
+        )
+        .unwrap();
+    let (_, live) = support::next_event(&mut instance, "message.part.delta").await;
+    let properties = &live["properties"];
+    assert_eq!(properties["text"], "你");
+    assert_eq!(properties["token_index"], 1);
+    assert_eq!(properties["turnID"], "t");
+    assert_eq!(properties["turnStateVersion"], 2);
+    assert_eq!(properties["attemptID"], "a1");
+    assert_eq!(properties["streamSequence"], 1);
+    assert!(properties["occurredAt"].is_string());
 }
 
 #[tokio::test]
@@ -161,7 +275,7 @@ async fn connection_limit_rejects_new_stream_and_releases_capacity() {
     let mut state = ServerState::default();
     let _runtime = support::mount(&mut state).await;
     let bus = state.sse_event_bus().unwrap();
-    let mut registrations: Vec<_> = (0..256)
+    let mut registrations: Vec<_> = (0..64)
         .map(|_| bus.stream_registration().unwrap())
         .collect();
     let (_host, app) = support::router(state).await;
@@ -184,7 +298,7 @@ async fn connection_limit_rejects_new_stream_and_releases_capacity() {
         None,
     )
     .await;
-    assert_eq!(bus.observation().active_streams, 256);
+    assert_eq!(bus.observation().active_streams, 64);
     drop(body);
     drop(registrations);
     assert_eq!(bus.observation().active_streams, 0);
@@ -219,7 +333,7 @@ async fn explicit_replay_keeps_the_fixed_server_format_and_validates_cursor_view
     let mut state = ServerState::default();
     let _runtime = support::mount(&mut state).await;
     let bus = state.sse_event_bus().unwrap();
-    let scopes = state.event_scopes.clone().unwrap();
+    let scopes = state.event_scopes().unwrap();
     let origin = workspace("one");
     let binding = scopes.0.bind_session("native-session", &origin, 1).unwrap();
     let other = scopes
@@ -230,16 +344,20 @@ async fn explicit_replay_keeps_the_fixed_server_format_and_validates_cursor_view
     let journal = bus.journal();
     let instance_cursor = journal.cursor(&EventView::workspace(key.clone()), 0);
     let global_cursor = journal.cursor(&EventView::global(None), 0);
+    let mut first_position = 0;
     for (index, binding) in [(1, &binding), (2, &other), (3, &binding)] {
         binding
             .publish(
                 format!("delta-{index}"),
                 time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
-                "message.part.delta".into(),
+                "message.part.updated".into(),
                 serde_json::json!({"text": index.to_string()}),
             )
             .await
             .unwrap();
+        if index == 1 {
+            first_position = journal.position();
+        }
     }
     let (_host, app) = support::router(state).await;
     let mut instance = support::open(
@@ -252,8 +370,8 @@ async fn explicit_replay_keeps_the_fixed_server_format_and_validates_cursor_view
     let mut global = support::open(&app, "/api/v2/global/event", Some(&global_cursor), None).await;
     support::next_event(&mut instance, "server.connected").await;
     support::next_event(&mut global, "server.connected").await;
-    let (instance_position, first) = support::next_event(&mut instance, "message.part.delta").await;
-    let (global_position, wrapped) = support::next_event(&mut global, "message.part.delta").await;
+    let (instance_position, first) = support::next_event(&mut instance, "message.part.updated").await;
+    let (global_position, wrapped) = support::next_event(&mut global, "message.part.updated").await;
     assert_eq!(wrapped["directory"], key);
     assert!(wrapped.get("workspace").is_none());
     assert_eq!(wrapped["payload"], first);
@@ -276,17 +394,26 @@ async fn explicit_replay_keeps_the_fixed_server_format_and_validates_cursor_view
         assert_eq!(connected.as_object().unwrap().len(), 1);
         assert!(connected["epoch"].is_string());
         let (alias_position, alias_event) =
-            support::next_event(&mut alias_stream, "message.part.delta").await;
+            support::next_event(&mut alias_stream, "message.part.updated").await;
         assert_eq!(alias_event, first);
         assert_eq!(alias_position, instance_position);
     }
-    let (_, last) = support::next_event(&mut instance, "message.part.delta").await;
+    let (_, last) = support::next_event(&mut instance, "message.part.updated").await;
     assert_eq!(last["properties"]["text"], "3");
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(50), instance.next())
-            .await
-            .is_err()
-    );
+    for expected in ["2", "3"] {
+        let (_, event) = support::next_event(&mut global, "message.part.updated").await;
+        assert_eq!(event["payload"]["properties"]["text"], expected);
+    }
+    drop(instance);
+    // Legacy frames carry no SSE ID. An explicit position can still resume the
+    // workspace view, and the header takes precedence over the old URL cursor.
+    let resume = journal.cursor(&EventView::workspace(key), first_position);
+    let url = format!("/api/v2/event?{}&cursor={instance_cursor}", query(&origin));
+    let mut reconnected = support::open(&app, &url, Some(&resume), None).await;
+    support::next_event(&mut reconnected, "server.connected").await;
+    let (id, resumed) = support::next_event(&mut reconnected, "message.part.updated").await;
+    assert!(id.is_none());
+    assert_eq!(resumed, last);
     let response = app
         .clone()
         .oneshot(

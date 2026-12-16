@@ -5,7 +5,8 @@ mod loop_services;
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
-    LlmBlockReceivedEvent, LoopContinuationWaterfall,
+    LlmBlockReceivedEvent, LoopContinuationWaterfall, LoopPromptArgs, LoopPromptOutput,
+    LoopPromptWaterfall,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopContinuationInput, LoopFactory, LoopHandle,
@@ -140,12 +141,12 @@ fn outline(message: &Message) -> String {
         .map(|block| match block {
             MessageBlock::Text { text: _ } => "text".to_owned(),
             MessageBlock::Thinking { thinking: _ } => "thinking".to_owned(),
-            MessageBlock::ToolUse { id, .. } => format!("use:{}", id.0),
+            MessageBlock::ToolUse { id, .. } => format!("use:{}", id.as_str()),
             MessageBlock::ToolResult {
                 tool_use_id,
                 is_error,
                 ..
-            } => format!("result:{}:{is_error}", tool_use_id.0),
+            } => format!("result:{}:{is_error}", tool_use_id.as_str()),
             other => format!("{other:?}"),
         })
         .collect::<Vec<_>>()
@@ -229,6 +230,60 @@ async fn tool_results_are_written_to_the_session_after_their_tool_calls() {
         .await;
 
     // 这里没有 Tool Runtime，工具调用被拒绝；被拒绝的结果同样要写入会话。
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    let outline: Vec<String> = sessions.appended().iter().map(outline).collect();
+    assert_eq!(
+        outline,
+        [
+            "User:text",
+            "Assistant:use:a",
+            "Tool:result:a:true",
+            "Assistant:text",
+        ]
+    );
+}
+
+/// 真实的流式分片把工具块编在正文之后：工具块索引从 2 开始，而终态回复的内容是 0 基位置。
+/// 两套编号不一致时，同一个工具调用也只能写一条助手消息；否则下一轮请求会带上两个同 ID 的
+/// `tool_use`，却只有一个 `tool_result`，结构化请求会被拒绝。
+fn offset_tool_call_chunks() -> Vec<Chunk> {
+    vec![
+        Chunk::BlockCompleted {
+            block_index: 2,
+            block: tool_block("a", "first"),
+        },
+        reply(vec![tool_block("a", "first")], 1),
+    ]
+}
+
+/// 第 1 次请求返回一个索引带偏移的工具调用，之后给出最终答复。
+fn offset_tool_then_answer() -> impl LlmRuntimeApi + 'static {
+    let first = Arc::new(AtomicBool::new(true));
+    TestModel(move |_| {
+        let first = first.clone();
+        Ok(prepared(move |_| {
+            let chunks = if first.swap(false, Ordering::SeqCst) {
+                offset_tool_call_chunks()
+            } else {
+                text_chunks()
+            };
+            futures_util::stream::iter(chunks).boxed()
+        }))
+    })
+}
+
+/// 分片索引与终态位置编号不同时，工具调用依旧只写一条助手消息。
+#[tokio::test]
+async fn a_streamed_tool_block_is_written_once_whatever_its_block_index() {
+    let (plugin_ctx, sessions) = loop_with_sessions(offset_tool_then_answer()).await;
+
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+
     assert_eq!(report.outcome, LoopOutcome::Completed);
     let outline: Vec<String> = sessions.appended().iter().map(outline).collect();
     assert_eq!(
@@ -499,7 +554,7 @@ async fn every_completed_block_of_a_reply_carries_the_message_id_of_the_model_re
     );
 }
 
-/// 写入会话的每个模型回复块都带上内容块事件里的消息 ID；用户输入的消息 ID 仍由会话服务分配。
+/// 写入会话的每个模型回复块都带上内容块事件里的消息 ID；用户输入的消息 ID 是受理编号。
 #[tokio::test]
 async fn model_reply_blocks_are_written_with_the_message_id_of_their_events() {
     let (plugin_ctx, sessions) = loop_with_sessions(reasoning_and_text_model()).await;
@@ -540,10 +595,10 @@ async fn model_reply_blocks_are_written_with_the_message_id_of_their_events() {
         .iter()
         .filter(|message| matches!(message, Message::User(_)))
     {
-        assert!(
-            message.head().id.0.is_empty(),
-            "用户输入的消息 ID 仍由会话服务分配，实际为 {:?}",
-            message.head().id.0
+        assert_eq!(
+            message.head().id.0,
+            "sub",
+            "用户输入的消息 ID 是受理编号，与回执和事件里的标识一致"
         );
     }
 }
@@ -950,8 +1005,6 @@ async fn a_refused_interruption_notice_is_one_finalize_error() {
         ..Default::default()
     });
     let (plugin_ctx, sessions) = loop_with_sessions(final_answer_model()).await;
-    // 用户输入已经写入；之后的追加全部被拒绝，被拒绝的只会是终止说明。
-    sessions.refuse_appends_after(1);
     let handle = Arc::new(
         LoopEngine::new()
             .with_plugin_ctx(plugin_ctx)
@@ -964,6 +1017,18 @@ async fn a_refused_interruption_notice_is_one_finalize_error() {
     tokio::time::timeout(std::time::Duration::from_secs(5), gate.started.notified())
         .await
         .expect("finalize was not reached");
+    // 等终态答复写入后再拒绝追加，确保失败的是中止说明。
+    let written = sessions.appended();
+    assert_eq!(
+        written.iter().map(outline).collect::<Vec<_>>(),
+        ["User:text", "Assistant:text"]
+    );
+    assert!(matches!(
+        written[1].blocks(),
+        [MessageBlock::Text { text }] if text == "done"
+    ));
+    let attempts = sessions.expected_revisions().len();
+    sessions.refuse_appends();
     assert_eq!(handle.abort(), AbortResult::Accepted);
     let report = tokio::time::timeout(std::time::Duration::from_secs(5), task)
         .await
@@ -990,11 +1055,8 @@ async fn a_refused_interruption_notice_is_one_finalize_error() {
         "{}",
         error.message
     );
-    assert_eq!(
-        sessions.appended().len(),
-        1,
-        "only the user input was written"
-    );
+    assert_eq!(sessions.expected_revisions().len(), attempts + 1);
+    assert_eq!(sessions.appended().len(), written.len());
     assert_eq!(notices(&sessions), 0);
 }
 
@@ -1053,14 +1115,12 @@ async fn an_interruption_notice_that_exceeds_the_time_limit_is_reported() {
 
 /// Waterfall 监听器改写的 prompt 取代本 Run 的用户输入：会话里写入的是改写后的文本。
 #[tokio::test]
-async fn a_waterfall_listener_can_override_the_prompt() {
+async fn a_prompt_waterfall_listener_can_override_the_prompt() {
     let (plugin_ctx, sessions) = loop_with_sessions(reasoning_and_text_model()).await;
     plugin_ctx
-        .on::<LoopLifecycleWaterfall>(Listener::around(|_, mut args: LoopLifecycleHook, next| {
+        .on::<LoopPromptWaterfall>(Listener::around(|_, mut args: LoopPromptArgs, next| {
             Box::pin(async move {
-                if args.stage == LoopLifecycleStage::BeforeLoopStart {
-                    args.payload.prompt = Some(Prompt::text("rewritten by the listener"));
-                }
+                args.prompt = Prompt::text("rewritten by the listener");
                 next.run(args).await
             })
         }))
@@ -1086,6 +1146,41 @@ async fn a_waterfall_listener_can_override_the_prompt() {
         "the session must keep the rewritten prompt, got {:?}",
         user_input.blocks()
     );
+}
+
+/// 监听器在输入落库前拒绝本次用户输入：不写会话、不开启轮次，报告记录拒绝原因。
+#[tokio::test]
+async fn a_prompt_waterfall_listener_can_abort_the_run_before_session_append() {
+    let (plugin_ctx, sessions) = loop_with_sessions(reasoning_and_text_model()).await;
+    plugin_ctx
+        .on::<LoopPromptWaterfall>(Listener::around(|_, _args: LoopPromptArgs, _next| {
+            Box::pin(async move {
+                Ok(LoopPromptOutput::Abort {
+                    reason: Some("prompt rejected".to_owned()),
+                })
+            })
+        }))
+        .unwrap();
+
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+
+    assert_eq!(report.outcome, LoopOutcome::Stopped);
+    assert_eq!(report.turns, Vec::new());
+    assert_eq!(report.usage.model_requests, 0);
+    assert_eq!(report.first_message_id, None);
+    assert!(
+        sessions.appended().is_empty(),
+        "the rejected prompt is not persisted"
+    );
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].phase, ErrorPhase::LoopStart);
+    assert_eq!(report.errors[0].reason, LoopErrorReason::BeforeHook);
+    assert_eq!(report.errors[0].message, "prompt rejected");
 }
 
 /// 装配宿主：上下文、模型和会话服务的替身；请求从会话已写入的消息装配。

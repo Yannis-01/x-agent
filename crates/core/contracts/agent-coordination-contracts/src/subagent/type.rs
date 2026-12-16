@@ -40,7 +40,8 @@ pub struct DispatchInput {
     /// 这是唯一的形态请求入口：[`RunMode::Fork`] 请求可跟踪的继承型 fork，
     /// [`RunMode::SilentFork`] 请求静默 fork。两者都不再看 [`Self::agent_type`]。
     pub run_mode: Option<RunMode>,
-    /// 注册名：运行中继续给该子代理发消息时使用的地址。
+    /// 注册名：派发时登记的展示名，只用于列表与诊断，**不参与投递路由**——投递按
+    /// [`Self::agent_id`] 定位（同一父会话内唯一）。
     pub register_name: Option<String>,
     /// 请求的隔离方式；当前只支持临时 git worktree。
     pub isolation: Option<IsolationMode>,
@@ -401,6 +402,24 @@ pub struct ResumeResult {
     pub submission_id: String,
     /// 续命后的状态。
     pub status: SubagentStatus,
+}
+
+/// 向既有子代理投递一条输入的结果。
+///
+/// 投递不是“新建一次派发”：子代理标识、子会话与运行时实例都沿用原来的，这里只说明这条输入
+/// 是怎么被受理的——排队到当前 Run 的下一轮，还是作为新一轮提交。
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SubagentMessageResult {
+    /// 被投递的子代理标识。
+    pub agent_id: AgentId,
+    /// 投递后的状态：无论排队还是新开一轮，记录都回到 `Running`。
+    pub status: SubagentStatus,
+    /// `true` 表示当前 Run 还没结束、输入排在其后的轮次；`false` 表示已经开新一轮。
+    ///
+    /// 排队**不**新建任务、也不占新的并发额度：两者都是同一个子代理身份上的输入。
+    pub queued: bool,
+    /// 本次受理的 submission 标识。
+    pub submission_id: String,
 }
 
 /// 一个可以恢复的子代理候选。

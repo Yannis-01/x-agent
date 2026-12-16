@@ -110,8 +110,24 @@ impl PermissionApproval {
         let _commit = self.committing();
         self.project(self.store.collect().await?)?;
         for id in self.store.pending_effects().await? {
-            if let Ok(start) = (self.prepare_effect)(id) {
-                let _ = start();
+            let request_id = id.clone();
+            match (self.prepare_effect)(id) {
+                Ok(start) => {
+                    if let Err(error) = start() {
+                        tracing::error!(
+                            target: crate::LOG_TARGET,
+                            request_id = %request_id,
+                            error.type = approval_error_type(&error),
+                            "approval_maintenance_effect_start_failed"
+                        );
+                    }
+                }
+                Err(error) => tracing::error!(
+                    target: crate::LOG_TARGET,
+                            request_id = %request_id,
+                    error.type = approval_error_type(&error),
+                    "approval_maintenance_effect_prepare_failed"
+                ),
             }
         }
         Ok(())
@@ -248,23 +264,58 @@ impl PermissionApproval {
             .await
         {
             Ok(handler) if check_permission_approval_plan(handler.as_ref(), plan) => {
+                let handler_id = plan.handler_id.clone();
                 match (self.prepare_effect)(record.view.id.clone()) {
                     Ok(prepared) => (EffectPreparation::Queue, Some(prepared)),
-                    Err(_) => (
-                        EffectPreparation::NotApplied(
-                            "effect processing unavailable before starting".into(),
-                        ),
-                        None,
-                    ),
+                    Err(error) => {
+                        tracing::error!(
+                            target: crate::LOG_TARGET,
+                            request_id = %record.view.id,
+                            error.type = approval_error_type(&error),
+                            handler_id,
+                            "approval_reply_effect_prepare_failed"
+                        );
+                        (
+                            EffectPreparation::NotApplied(
+                                "effect processing unavailable before starting".into(),
+                            ),
+                            None,
+                        )
+                    }
                 }
             }
-            _ => (
-                EffectPreparation::NotApplied(
-                    "handler unavailable or plan schema unsupported".into(),
-                ),
-                None,
-            ),
+            _ => {
+                tracing::error!(
+                    target: crate::LOG_TARGET,
+                    request_id = %record.view.id,
+                    handler_id = plan.handler_id.as_str(),
+                    error.type = "effect_handler_unavailable",
+                    "approval_reply_effect_prepare_failed"
+                );
+                (
+                    EffectPreparation::NotApplied(
+                        "handler unavailable or plan schema unsupported".into(),
+                    ),
+                    None,
+                )
+            }
         }
+    }
+}
+
+fn approval_error_type(error: &ApprovalError) -> &'static str {
+    match error {
+        ApprovalError::InvalidRequest(_) => "invalid_request",
+        ApprovalError::InvalidChoice => "invalid_choice",
+        ApprovalError::UnsupportedChoice => "unsupported_choice",
+        ApprovalError::NotFound => "not_found",
+        ApprovalError::IdempotencyConflict => "idempotency_conflict",
+        ApprovalError::AlreadyFinalized(_) => "already_finalized",
+        ApprovalError::Gone(_) => "gone",
+        ApprovalError::CapacityExceeded => "capacity_exceeded",
+        ApprovalError::RandomnessUnavailable => "randomness_unavailable",
+        ApprovalError::Unavailable => "unavailable",
+        ApprovalError::StoreFailure(_) => "store_failure",
     }
 }
 fn value_size(value: &Value, depth: usize, remaining: &mut usize) -> Result<(), ApprovalError> {
@@ -383,7 +434,14 @@ impl ManagePermissionApproval for PermissionApproval {
                 && result.request.effect_state == AlwaysEffectState::Pending
                 && let Some(start) = start
             {
-                let _ = start();
+                if let Err(error) = start() {
+                    tracing::error!(
+                        target: crate::LOG_TARGET,
+                        request_id = %result.request.id,
+                        error.type = approval_error_type(&error),
+                        "approval_reply_effect_start_failed"
+                    );
+                }
             }
             // 5. 用户拒绝一个请求后，级联取消同一会话作用域内其他等待中的请求，并记录引起取消的请求；
             //    批准只影响当前请求。用户正常回复后重置该会话的连续超时计数。

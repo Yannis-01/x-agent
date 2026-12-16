@@ -5,7 +5,7 @@
 //!   `full=false` 从最后一个压缩边界开始复制：边界的边界消息与摘要作为头部内容条目落盘
 //!   （见 [`fork_tail_from_compact`]），边界之后的记录（含 op）原样保留，压缩前的历史不进入
 //!   精简拷贝。
-//! - **branch**：目标文件只有版本头与一行基线指针
+//! - **branch**：目标文件只有一行基线指针（它同时声明格式版本）
 //!   `{"type":"branch","parentSessionId":…,"parentRevision":N}`，读取时由
 //!   [`super::branch`] 先回放父会话基线。
 //!
@@ -30,7 +30,10 @@ use core_contracts::SessionId;
 use serde_json::Value;
 use tokio::task::spawn_blocking;
 
-use super::super::format::{FORMAT_VERSION, RecordKind, branch_entry, encode_line, record_kind};
+use super::super::format::{
+    FORMAT, FORMAT_VERSION, RecordKind, branch_entry, encode_line, record_kind,
+};
+use super::super::layout::TRANSCRIPT_SUFFIX;
 use super::super::layout::{validate_agent_id, validate_session_id};
 use super::super::replay::fork_tail_from_compact;
 use super::super::write_engine::create_private_dir_all;
@@ -146,12 +149,12 @@ impl JsonlStore {
         let dir = project_dir.join(target_session_id.as_str());
         let path = match location {
             TranscriptForkLocation::SessionFile => {
-                project_dir.join(format!("{}.jsonl", target_session_id.as_str()))
+                project_dir.join(format!("{}{TRANSCRIPT_SUFFIX}", target_session_id.as_str()))
             }
             TranscriptForkLocation::AgentFile { agent_id } => project_dir
                 .join(source_session_id.as_str())
                 .join(SUBAGENTS_DIR)
-                .join(format!("agent-{agent_id}.jsonl")),
+                .join(format!("agent-{agent_id}{TRANSCRIPT_SUFFIX}")),
         };
         (path, dir)
     }
@@ -186,7 +189,7 @@ fn build_content(
     target_session_id: &SessionId,
     source_next: Revision,
 ) -> Result<(Vec<u8>, u64, Revision), TranscriptError> {
-    let mut bytes = super::repair::version_header();
+    let mut bytes: Vec<u8> = Vec::new();
     match content {
         TranscriptForkContent::Branch { cut } => {
             // 基线边界不能超过源会话当前修订，否则父会话后续新增的记录会被误当成基线。
@@ -195,7 +198,11 @@ fn build_content(
             Ok((bytes, 0, cut))
         }
         TranscriptForkContent::Clone { full, cut } => {
-            let entries = clone_entries(records, *full, *cut, target_session_id)?;
+            let mut entries = clone_entries(records, *full, *cut, target_session_id)?;
+            // 目标文件的第一条条目声明格式版本（克隆文件不复制源文件的 init 条目）。
+            if let Some(first) = entries.first_mut().and_then(Value::as_object_mut) {
+                first.insert(FORMAT.to_owned(), Value::from(FORMAT_VERSION));
+            }
             let copied = u64::try_from(entries.len()).unwrap_or(u64::MAX);
             for entry in entries {
                 bytes.extend(encode_line(&entry));
@@ -220,7 +227,7 @@ fn clone_entries(
     };
     Ok(source
         .into_iter()
-        // 版本头与基线指针不复制：版本头由目标文件自己写，基线指针只属于源文件。
+        // 基线指针不复制：它只属于源文件，目标文件自己写。
         .filter(|record| {
             matches!(
                 record_kind(&record.entry),
@@ -266,16 +273,11 @@ fn rewrite_session_id(entry: &mut EntryValue, target_session_id: &SessionId) {
     }
 }
 
-/// 源会话的下一条待分配修订号（版本头与分支指针不占号）。
+/// 源会话的下一条待分配修订号（分支指针不占号）。
 fn next_revision(records: &[EntryRecord]) -> Revision {
     records
         .iter()
-        .filter(|record| {
-            !matches!(
-                record_kind(&record.entry),
-                Some(RecordKind::Format | RecordKind::Branch)
-            )
-        })
+        .filter(|record| record_kind(&record.entry) != Some(RecordKind::Branch))
         .map(|record| record.revision)
         .max()
         .map_or(0, |revision| revision.saturating_add(1))

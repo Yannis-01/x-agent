@@ -2,6 +2,9 @@
 
 use super::*;
 use axum::Router;
+use codeagent_plugin_authorization_and_approval::gateway::{
+    CapabilityRequest, PolicyDecision, RiskLevel,
+};
 use serde_json::{Value, json};
 use std::time::UNIX_EPOCH;
 

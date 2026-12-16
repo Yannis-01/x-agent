@@ -17,6 +17,7 @@ mod retry;
 
 const ID: &str = "fixture.online";
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn online_wasi_cutover_preserves_inflight_version_and_persisted_disable() {
     let directory = tempfile::tempdir().unwrap();

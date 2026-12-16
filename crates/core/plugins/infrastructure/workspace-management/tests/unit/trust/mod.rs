@@ -1,4 +1,4 @@
-use super::{config_key, repository_root, scope, set_accepted};
+use super::{config_key, repository_root, scope};
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -58,24 +58,6 @@ fn repository_root_accepts_a_worktree_marker_file() {
             std::fs::canonicalize(root.path()).unwrap()
         ))
     );
-}
-
-#[test]
-fn setting_trust_only_touches_the_target_entry() {
-    let mut projects = json!({
-        "D:/other": { "providers": {"a": {}}, "hasTrustDialogAccepted": true }
-    });
-    let before = projects.clone();
-    // 已经是目标状态时不报告变化。
-    assert!(!set_accepted(&mut projects, "D:/other", true));
-    assert_eq!(projects, before);
-    // 取消信任只改目标字段。
-    assert!(set_accepted(&mut projects, "D:/other", false));
-    assert_eq!(projects["D:/other"]["hasTrustDialogAccepted"], json!(false));
-    assert_eq!(projects["D:/other"]["providers"], json!({"a": {}}));
-    // 新目录会建立自己的条目。
-    assert!(set_accepted(&mut projects, "D:/new", true));
-    assert_eq!(projects["D:/new"]["hasTrustDialogAccepted"], json!(true));
 }
 
 #[test]

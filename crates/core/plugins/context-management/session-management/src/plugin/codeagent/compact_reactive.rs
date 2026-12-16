@@ -10,7 +10,9 @@ use std::sync::Arc;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
     LoopContinuationWaterfall, LoopStageEvent,
 };
-use context_management_contracts::session::service::{SessionClosedEvent, SessionService};
+use context_management_contracts::session::service::{
+    SessionClosedEvent, SessionMediaService, SessionService,
+};
 use context_management_contracts::session_management::compact::CompactManualRequestedDecision;
 use context_management_contracts::session_management::service::compact::{
     CompactManualRequestedEvent, CompactReactiveService, CompactService,
@@ -21,6 +23,8 @@ use cordis_plugin_sdk::{
 use model_access_contracts::LlmRuntimeService;
 
 use crate::codeagent::compact_reactive::CompactReactive;
+use crate::codeagent::context_persist::ContextPersist;
+use crate::codeagent::event_envelope::unpack;
 
 /// 挂载响应式压缩触发插件的 Cordis 插件。
 pub struct CompactReactivePlugin;
@@ -40,11 +44,12 @@ impl Plugin for CompactReactivePlugin {
     }
 
     fn inject(&self, (): &Self::Input) -> InjectSpec {
-        // 压缩入口在 compact 服务上；会话服务与模型运行时在询问到达时按需解析，
+        // 压缩入口在 compact 服务上；会话服务、会话媒体与模型运行时在询问到达时按需解析，
         // 任一晚于本插件发布都会让框架重启本插件，因此声明为可选依赖。
         InjectSpec::none()
             .require::<CompactService>()
             .optional::<SessionService>()
+            .optional::<SessionMediaService>()
             .optional::<LlmRuntimeService>()
     }
 
@@ -53,7 +58,15 @@ impl Plugin for CompactReactivePlugin {
         context: PluginRunContext,
         (): &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        let reactive = CompactReactive::new(context.clone());
+        // 超限恢复时把工具结果落盘为会话媒体；媒体服务缺席时只靠 LLM 压缩恢复。
+        let persist = context
+            .service_snapshot::<SessionService>()
+            .ok()
+            .map(|session| {
+                ContextPersist::new(context.service_snapshot::<SessionMediaService>().ok())
+                    .with_session(session)
+            });
+        let reactive = CompactReactive::new(context.clone(), persist);
         context.on(Listener::<LoopContinuationWaterfall>::around({
             let reactive = reactive.clone();
             move |_, input, next| {
@@ -95,8 +108,9 @@ impl Plugin for CompactReactivePlugin {
         .options(ListenerOptions::global()))?;
         context.on(Listener::<SessionClosedEvent>::observer({
             let reactive = reactive.clone();
-            move |_, payload| {
-                reactive.on_session_closed(&payload.session_id);
+            move |_, envelope| {
+                let (session_id, _) = unpack(envelope);
+                reactive.on_session_closed(&session_id);
                 async { Ok(()) }
             }
         })

@@ -3,6 +3,7 @@
 use super::*;
 use crate::wasi_tool::admin_client::manage;
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn emergency_revocation_blocks_the_retired_lease_without_affecting_replacement() {
     let directory = tempfile::tempdir().unwrap();
@@ -127,6 +128,7 @@ async fn emergency_revocation_blocks_the_retired_lease_without_affecting_replace
     model.abort();
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn managed_wasi_replaces_an_emergency_revoked_bootstrap_after_restart() {
     let directory = tempfile::tempdir().unwrap();

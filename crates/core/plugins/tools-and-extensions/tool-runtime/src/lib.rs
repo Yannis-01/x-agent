@@ -15,9 +15,16 @@ pub use plugin::{
 };
 mod runtime;
 pub use runtime::{
-    DiscoveryError, DiscoveryReceipt, LocalToolRegistry, ToolPresentation, ToolRuntimeHost,
-    ToolRuntimeLimits,
+    AgentPolicyRegistry, DiscoveryError, DiscoveryReceipt, LOG_TARGET, LocalToolRegistry,
+    ToolPresentation, ToolRuntimeHost, ToolRuntimeLimits,
 };
+
+pub mod kernel_tool_port;
+pub use kernel_tool_port::{
+    ExecutionOwnerRegistry, FrozenCatalog, HookDisposition, KernelToolPort, PermissionVerdict,
+    SqliteReceiptStore, ToolContextFactory, ToolHookAudit, ToolHookClassification,
+};
+pub use plugin::{KernelToolPortConfig, KernelToolPortPlugin};
 
 use std::{collections::BTreeMap, sync::Arc};
 use thiserror::Error;

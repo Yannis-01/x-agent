@@ -10,7 +10,7 @@
 | `SessionService` | 会话创建与查询 | 普通子代理 `create_session(session_id=agent_id, parent_session_id)`；恢复 `open_session`；收尾 `close_session/delete_session` | session_management |
 | `SessionForkService` | 会话分叉 | 继承型 fork `fork_session(父 agent_id)` 得到子会话；`list_children` 列子会话 | session-fork |
 | `AgentRuntimeService` | 运行调度 | `run_agent` 提交输入；同步 `wait_submission`；终止 `abort`；收尾 `dispose`；查询 `status/list` | agent_runtime |
-| `TaskRuntimePort`（本仓契约 crate，provider 待接） | 任务登记/通知 | `is_available/register/mark_running/output_ref/progress/finish/stop`；当前 provider 是 `DisabledTaskRuntime` | Task 插件（`agent-task`，未落地） |
+| `TaskRuntimePort`（本仓契约 crate，唯一实现 `TaskJobsRuntime`） | 任务登记/通知 | `is_available/register/mark_running/output_ref/progress/finish/stop`；适配器映射到任务注册表（`codeagent.execution.task-jobs`），`is_available` 恒 `true` | Task 插件（`task-jobs`，服务槽在契约仓 `task-jobs-contracts::services`，必需依赖） |
 | `SubagentCatalogService` | 代理定义目录 | `get/list` 取定义；按 mode 过滤并映射工具/模型/权限（§2.7） | subagent_management（已实现） |
 | 权限与审批（permission + authorization_and_approval） | 权限决策 | 子代理不直接调用；工具调用由 Tool Runtime guard/审批链裁决，后台 ask 无应答即拒绝 | 权限模块 |
 | `SettingsProvider` | 配置管理 | 代理定义文件路径解析、门控阈值读取 | 配置管理 |
@@ -65,14 +65,14 @@
   `subagents/agent-<id>.meta.json`（fs 服务 + 会话服务；目录由 `SessionApi::get_session_data_dir` 回答，见 §3.1.6.12）。
   结果层在首次写入台账终态时读回同一份文件、补 `status`/`endTime`；同一份存储同时经
   `SubagentMetadataService` 发布，供 `session.children` 等只读消费方使用。
-- **同步/后台**：同步形态 `wait_submission` 等待终态；后台形态（任务运行时可用时）立即返回，终态由任务侧结算。
+- **同步/后台**：同步形态 `wait_submission` 等待终态；后台形态立即返回（任务经 `TaskRuntimePort::register` 真实登记），终态由任务侧结算。
 - **查询类**：`get_subagent_result/wait_subagents/list_subagents` 不再经工具管线，由 agent-loop 或其他插件经
   `Subagent` trait 直接调用（结果来自进程内台账 + Runtime 报告 + 子会话转录）。
 
 **依赖方向约束**：
 
 - 子代理 → ToolRuntimeService（工具注册/执行）、SessionService/SessionForkService（子会话）、
-  AgentRuntimeService（运行）、TaskRuntimePort（Task 落地前恒不可用）；
+  AgentRuntimeService（运行）、TaskRuntimePort（映射到任务注册表，必需依赖）；
   这些服务不反向依赖子代理。
 - 子代理不反向依赖 agent/server/tui；Agent Team 与 Workflow 复用子代理作为执行底座（通过 `Subagent` trait 调用）。
 

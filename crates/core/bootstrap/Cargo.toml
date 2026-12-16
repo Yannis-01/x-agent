@@ -5,6 +5,12 @@
 "edition" = "2024"
 
 [ "features" ]
+default = ["default-tool-lsp"]
+"default-tool-lsp" = [
+    "dep:codeagent-plugin-tool-lsp",
+    "dep:codeagent-plugin-language-service",
+    "dep:language-service-contracts",
+]
 "container-tests" = ["dep:testcontainers"]
 
 [ "dependencies" ]
@@ -39,6 +45,27 @@ path = "../../common/event-journal"
 [ "dependencies"."codeagent-plugin-cli-headless-commands" ]
 "path" = "../plugins/interfaces-and-services/cli-headless-commands"
 
+[ "dependencies"."codeagent-plugin-cli-skill-commands" ]
+path = "../plugins/interfaces-and-services/cli-skill-commands"
+
+[ "dependencies"."codeagent-plugin-cli-session-commands" ]
+path = "../plugins/interfaces-and-services/cli-session-commands"
+
+[ "dependencies"."codeagent-plugin-cli-model-commands" ]
+path = "../plugins/interfaces-and-services/cli-model-commands"
+
+[ "dependencies"."codeagent-plugin-cli-update-commands" ]
+path = "../plugins/interfaces-and-services/cli-update-commands"
+
+[ "dependencies"."codeagent-plugin-cli-command-commands" ]
+path = "../plugins/interfaces-and-services/cli-command-commands"
+
+[ "dependencies"."codeagent-plugin-cli-agent-commands" ]
+path = "../plugins/interfaces-and-services/cli-agent-commands"
+
+[ "dependencies"."codeagent-plugin-cli-mcp-commands" ]
+path = "../plugins/interfaces-and-services/cli-mcp-commands"
+
 [ "dependencies"."codeagent-plugin-cli-plugin-commands" ]
 "path" = "../plugins/interfaces-and-services/cli-plugin-commands"
 
@@ -47,6 +74,9 @@ path = "../../common/event-journal"
 
 [ "dependencies"."codeagent-plugin-cli-tui-commands" ]
 "path" = "../plugins/interfaces-and-services/cli-tui-commands"
+
+[ "dependencies"."codeagent-plugin-cli-system-commands" ]
+"path" = "../plugins/interfaces-and-services/cli-system-commands"
 
 [ "dependencies"."core-wire" ]
 "workspace" = true
@@ -82,6 +112,9 @@ path = "../../common/event-journal"
 "path" = "../plugins/interfaces-and-services/sdk-integration"
 
 
+[ "dependencies"."codeagent-plugin-agent-kernel" ]
+"path" = "../plugins/execution-and-scheduling/agent-kernel"
+
 [ "dependencies"."codeagent-plugin-agent-runtime" ]
 "path" = "../plugins/execution-and-scheduling/agent-runtime"
 
@@ -97,6 +130,9 @@ path = "../../common/event-journal"
 [ "dependencies"."codeagent-plugin-configuration-and-feature-flags" ]
 "path" = "../plugins/infrastructure/configuration-and-feature-flags"
 
+[ "dependencies"."codeagent-plugin-environment-management" ]
+"path" = "../plugins/infrastructure/environment-management"
+
 [ "dependencies"."cordis-loader" ]
 "workspace" = true
 
@@ -105,6 +141,9 @@ path = "../../common/event-journal"
 
 [ "dependencies"."core-contracts" ]
 "workspace" = true
+
+[dependencies.core-assembly]
+path = "../contracts/core-assembly"
 
 [ "dependencies"."codeagent-plugin-sandbox-isolation" ]
 "path" = "../plugins/infrastructure/sandbox-isolation"
@@ -126,6 +165,12 @@ path = "../../common/event-journal"
 
 [ "dependencies"."codeagent-plugin-tool-runtime" ]
 "path" = "../plugins/tools-and-extensions/tool-runtime"
+
+[ "dependencies"."codeagent-compatibility-plugin-host-manager" ]
+"path" = "../../compatibility/plugin-host-manager"
+
+[ "dependencies"."codeagent-plugin-ecosystem-compatibility" ]
+"path" = "../plugins/tools-and-extensions/ecosystem-compatibility"
 
 [ "dependencies"."codeagent-plugin-tool-ask-user" ]
 "path" = "../plugins/tools-and-extensions/tool-ask-user"
@@ -160,6 +205,9 @@ path = "../../common/event-journal"
 [ "dependencies"."codeagent-plugin-web-fetch-http" ]
 "path" = "../plugins/tools-and-extensions/web-fetch-http"
 
+[ "dependencies"."codeagent-plugin-web-search-tencent-cloud" ]
+"path" = "../plugins/tools-and-extensions/web-search-tencent-cloud"
+
 [ "dependencies"."codeagent-plugin-tool-task-list" ]
 "path" = "../plugins/tools-and-extensions/tool-task-list"
 
@@ -168,9 +216,24 @@ path = "../../common/event-journal"
 
 [ "dependencies"."codeagent-plugin-tool-lsp" ]
 "path" = "../plugins/tools-and-extensions/tool-lsp"
+"optional" = true
+
+[ "dependencies"."codeagent-plugin-language-service" ]
+"path" = "../plugins/tools-and-extensions/language-service"
+"optional" = true
+
+[ "dependencies"."language-service-contracts" ]
+"workspace" = true
+"optional" = true
 
 [ "dependencies"."codeagent-plugin-local-subprocess-executor" ]
 "path" = "../plugins/infrastructure/local-subprocess-executor"
+
+[ "dependencies"."sandbox-execution-contracts" ]
+"workspace" = true
+
+[ "dependencies"."codeagent-plugin-sandbox-orchestration" ]
+"path" = "../plugins/agent-permissions-and-security/sandbox-orchestration"
 
 [ "dependencies"."codeagent-plugin-hypershell" ]
 "path" = "../plugins/infrastructure/hypershell"
@@ -292,6 +355,9 @@ version = "0.17"
 [ "dependencies"."codeagent-plugin-cac-llm" ]
 "path" = "../plugins/model-management/cac-llm"
 
+[dependencies.cac-llm-contracts]
+workspace = true
+
 [ "dependencies"."codeagent-plugin-model-access" ]
 "path" = "../plugins/model-management/model-access"
 
@@ -350,6 +416,9 @@ version = "0.17"
 "version" = "0.61"
 "features" = ["Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus"]
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
 [ "target"."cfg(unix)" ]
 
 [ "target"."cfg(unix)"."dependencies" ]
@@ -359,6 +428,10 @@ version = "0.17"
 "features" = ["fs", "process"]
 
 [ "dev-dependencies" ]
+flate2 = "1"
+
+[ "dev-dependencies"."chrono" ]
+"version" = "0.4"
 
 [ "dev-dependencies"."ed25519-dalek" ]
 "version" = "2.2"
@@ -377,7 +450,7 @@ path = "../../../clients/agent-client-sdk/rust"
 [ "dev-dependencies"."http" ]
 "version" = "1"
 
-[ "dev-dependencies"."rusqlite" ]
+[ "dependencies"."rusqlite" ]
 "version" = "0.32"
 
 [ "dev-dependencies"."tokio" ]
@@ -499,8 +572,22 @@ path = "../plugins/execution-and-scheduling/agent-coordination"
 [ "dependencies"."agent-coordination-contracts" ]
 workspace = true
 
+[dependencies.hyper]
+version = "1"
+features = ["client", "http1"]
+
+[dependencies.hyper-util]
+version = "0.1"
+features = ["client-legacy", "http1", "tokio"]
+
+[dependencies.http-body-util]
+version = "0.1"
+
 [ "dependencies"."codeagent-plugin-execution-plans" ]
 path = "../plugins/execution-and-scheduling/execution-plans"
 
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
+
+[dependencies.base64]
+version = "0.22"

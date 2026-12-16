@@ -230,16 +230,28 @@ pub fn recursion_guard(query_source: &QuerySource) -> bool {
 }
 
 fn env_flag(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| !value.is_empty() && value != "0" && value != "false")
+    crate::env_access::ENVIRONMENT
+        .var(name)
+        .is_ok_and(|value| !value.is_empty() && value != "0" && value != "false")
 }
 
 fn env_u64(name: &str) -> Option<u64> {
-    std::env::var(name).ok()?.trim().parse().ok()
+    crate::env_access::ENVIRONMENT
+        .var(name)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// 百分比环境变量按浮点读取（`"65"`、`"65.0"` 都可），四舍五入后夹到 (0, 100]。
 fn env_percent(name: &str) -> Option<u32> {
-    let value = std::env::var(name).ok()?.trim().parse::<f64>().ok()?;
+    let value = crate::env_access::ENVIRONMENT
+        .var(name)
+        .ok()?
+        .trim()
+        .parse::<f64>()
+        .ok()?;
     if !value.is_finite() || value <= 0.0 {
         return None;
     }

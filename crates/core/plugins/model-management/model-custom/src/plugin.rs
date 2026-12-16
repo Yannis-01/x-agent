@@ -2,13 +2,19 @@ use crate::{
     CatalogDatabase, ProviderManagement, ProviderSnapshot,
     config::{CustomModelConfig, ProviderRegistration},
     discovery::{ActiveModelDiscovery, RemoteModelsFetcher},
+    http::HttpConfig,
     provider_store::DeclaredCandidate,
     replace_provider_snapshots, retire_replaced_discoveries,
+};
+use configuration_and_feature_flags_contracts::{
+    services::{ConfigSchemaRegistry, SettingsProvider, SettingsWriter},
+    settings::Document,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use core_contracts::{
     CustomModelGateway, ErrorCategory, ModelAdapterIdentity, ModelRef, ModelRouteScope,
 };
+use core_runtime_services::http_server::HttpServerService;
 use model_access_contracts::services::{AdapterHandle, AdapterRegistration, LlmRuntime};
 use model_providers_contracts::model_defaults::{
     ModelCallDefaults, ModelCallDefaultsFuture, ModelCallDefaultsReader,
@@ -23,11 +29,17 @@ use std::{
 mod factory;
 pub use factory::Factory;
 
+type ProjectSettingsLoader =
+    dyn Fn(&CustomModels, &ModelRouteScope, &str) -> io::Result<()> + Send + Sync;
+
 pub struct CustomModels {
     published: Mutex<PublishedModels>,
     probe: tokio::sync::Mutex<()>,
     catalog_database: Option<Arc<CatalogDatabase>>,
+    provider_settings: Option<Arc<ProviderManagement>>,
+    pub(crate) selection_settings: Option<crate::selection_settings::SelectionSettings>,
     project_snapshots: OnceLock<Arc<crate::ProjectModelSnapshots>>,
+    project_settings_loader: OnceLock<Box<ProjectSettingsLoader>>,
 }
 
 struct PublishedModels {
@@ -38,6 +50,11 @@ struct PublishedModels {
 }
 
 impl CustomModels {
+    /// Settings publication shared by management, admission and catalog readers.
+    pub fn provider_settings(&self) -> Option<Arc<ProviderManagement>> {
+        self.provider_settings.clone()
+    }
+
     pub fn try_probe(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
         self.probe.try_lock().ok()
     }
@@ -51,11 +68,55 @@ impl CustomModels {
         let _ = self.project_snapshots.set(snapshots);
     }
 
-    fn output_provider(
+    pub fn bind_project_settings_loader(
+        &self,
+        load: impl Fn(&Self, &ModelRouteScope, &str) -> io::Result<()> + Send + Sync + 'static,
+    ) -> io::Result<()> {
+        self.project_settings_loader
+            .set(Box::new(load))
+            .map_err(|_| io::Error::other("project Settings loader already configured"))
+    }
+
+    pub fn has_project_settings_loader(&self) -> bool {
+        self.project_settings_loader.get().is_some()
+    }
+
+    pub fn ensure_project_settings(&self, scope: &ModelRouteScope, root: &str) -> io::Result<()> {
+        match self.project_settings_loader.get() {
+            Some(load) => load(self, scope, root),
+            None => Ok(()),
+        }
+    }
+
+    /// Explicit default from the same published snapshot as the workspace routes.
+    pub fn project_default(
+        &self,
+        scope: &ModelRouteScope,
+    ) -> Result<Option<ModelRef>, ErrorCategory> {
+        match self.project_snapshots.get() {
+            Some(projects) => Ok(projects.selected_model(scope)?.map(|(model, _)| model)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn resolved_project_default(
+        &self,
+        catalog: &LlmRuntime,
+        scope: &ModelRouteScope,
+    ) -> Result<Option<ModelRef>, ErrorCategory> {
+        let Some(projects) = self.project_snapshots.get() else {
+            return Ok(None);
+        };
+        Ok(projects.selected_model(scope)?.and_then(|(model, hint)| {
+            crate::settings::resolve_published_choice(catalog, Some(scope), model, hint.as_deref())
+        }))
+    }
+
+    fn output_provider<'a>(
         &self,
         model: &ModelRef,
-        scope: Option<&ModelRouteScope>,
-    ) -> Result<Option<ProviderSnapshot>, ErrorCategory> {
+        scope: Option<&'a ModelRouteScope>,
+    ) -> Result<Option<(ProviderSnapshot, Option<&'a ModelRouteScope>)>, ErrorCategory> {
         // 省略接入标识的引用尚未绑定到具体接入，这里没有可查询的键。
         let Some(provider_id) = model.provider_id.as_deref() else {
             return Ok(None);
@@ -63,13 +124,17 @@ impl CustomModels {
         if let (Some(projects), Some(scope)) = (self.project_snapshots.get(), scope)
             && let Some(provider) = projects.output_provider(scope, provider_id)?
         {
-            return Ok(Some(provider));
+            return Ok(Some((provider, Some(scope))));
         }
         let published = self
             .published
             .lock()
             .map_err(|_| ErrorCategory::Unavailable)?;
-        Ok(published.providers.get(provider_id).cloned())
+        Ok(published
+            .providers
+            .get(provider_id)
+            .cloned()
+            .map(|provider| (provider, None)))
     }
 
     pub async fn restore_catalogs(&self) {
@@ -92,14 +157,14 @@ impl CustomModels {
         }
     }
 
-    /// Loads Settings for a trusted project root. The reader supplies canonical JSON.
+    /// Loads the Settings projection for a trusted project root.
     pub fn load_project_settings(
         &self,
         catalog: &LlmRuntime,
         management: &ProviderManagement,
         scope: &ModelRouteScope,
         stored_root: &str,
-        read: impl FnOnce(&std::path::Path) -> io::Result<Option<zeroize::Zeroizing<Vec<u8>>>>,
+        read: impl FnOnce(&std::path::Path) -> io::Result<Option<Document>>,
     ) -> io::Result<()> {
         // Legacy sessions live in a synthetic deployment workspace.
         if stored_root == "." && scope.workspace_id.as_deref() == Some("workspace-local") {
@@ -125,10 +190,7 @@ impl CustomModels {
             catalog,
             scope,
             || read(&root),
-            |bytes, publish| {
-                let document = bytes.map(serde_json::from_slice).transpose()?;
-                management.publish_project(scope, document.as_ref(), publish)
-            },
+            |document, publish| management.publish_project(scope, document, publish),
         )
     }
 
@@ -295,7 +357,7 @@ impl ModelCallDefaultsReader for CustomModels {
         identity: &'a ModelAdapterIdentity,
     ) -> ModelCallDefaultsFuture<'a> {
         Box::pin(async move {
-            let Some(provider) = self.output_provider(model, scope)? else {
+            let Some((provider, binding)) = self.output_provider(model, scope)? else {
                 return Ok(Default::default());
             };
             let Some(discovery) = provider.discovery else {
@@ -303,15 +365,25 @@ impl ModelCallDefaultsReader for CustomModels {
             };
             // The route may have been rebound since the lookup started. Never pair its
             // controls with the configuration of a different adapter.
-            let same_adapter = provider
+            let original = provider
                 .registration
                 .adapters
                 .get(&model.model_id)
-                .is_some_and(|adapter| adapter.identity() == *identity);
-            if !same_adapter {
+                .ok_or(ErrorCategory::Unavailable)?
+                .identity();
+            let mut expected = original.clone();
+            if let Some(binding) = binding {
+                agent_model_inference_support::scope_adapter_identity(
+                    &mut expected,
+                    binding,
+                    provider.registration.provider_id(),
+                );
+            }
+            if expected != *identity {
                 return Err(ErrorCategory::Unavailable);
             }
-            discovery.call_defaults(model, identity).await
+            // The discovery cache already partitions by scope and stores the original digest.
+            discovery.call_defaults(model, &original).await
         })
     }
 }
@@ -346,6 +418,7 @@ pub struct CustomModelPlugin;
 pub struct CustomModelPluginConfig {
     source: RegistrationSource,
     catalog_database: Option<Arc<CatalogDatabase>>,
+    http: Option<HttpConfig>,
 }
 
 enum RegistrationSource {
@@ -364,7 +437,14 @@ impl CustomModelPluginConfig {
         Self {
             source: RegistrationSource::Static(registrations),
             catalog_database: None,
+            http: None,
         }
+    }
+
+    /// Adds the host-owned state used by the provider management and probe routes.
+    pub fn with_http(mut self, http: HttpConfig) -> Self {
+        self.http = Some(http);
+        self
     }
 
     pub fn with_catalog_storage(
@@ -384,6 +464,7 @@ impl CustomModelPluginConfig {
         Ok(Self {
             source: RegistrationSource::Gateway(Arc::new(fetcher)),
             catalog_database: None,
+            http: None,
         })
     }
 }
@@ -403,11 +484,25 @@ impl Plugin for CustomModelPlugin {
     }
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
-        InjectSpec::none().require::<LlmRuntime>()
+        InjectSpec::none()
+            .require::<LlmRuntime>()
+            .optional::<ConfigSchemaRegistry>()
+            .optional::<SettingsProvider>()
+            .optional::<SettingsWriter>()
+            .optional::<HttpServerService>()
     }
 
     async fn apply(&self, context: PluginRunContext, input: &Self::Input) -> io::Result<()> {
         let runtime = context.get::<LlmRuntime>().map_err(io::Error::other)?;
+        let selection_settings = if input
+            .http
+            .as_ref()
+            .is_some_and(|http| http.management.is_some())
+        {
+            crate::selection_settings::SelectionSettings::bind(&context)?
+        } else {
+            None
+        };
         let catalog_database = input.catalog_database.clone();
         if let Some(database) = &catalog_database {
             let to_close = database.clone();
@@ -493,7 +588,10 @@ impl Plugin for CustomModelPlugin {
             }),
             probe: tokio::sync::Mutex::new(()),
             catalog_database,
+            selection_settings,
+            provider_settings: input.http.as_ref().and_then(|http| http.management.clone()),
             project_snapshots: OnceLock::new(),
+            project_settings_loader: OnceLock::new(),
         });
         let retired = service.clone();
         context
@@ -511,8 +609,28 @@ impl Plugin for CustomModelPlugin {
             .map_err(io::Error::other)?;
         context.provide(service.clone()).map_err(io::Error::other)?;
         context
-            .provide(Arc::new(ModelCallDefaults(service)))
+            .provide(Arc::new(ModelCallDefaults(service.clone())))
             .map_err(io::Error::other)?;
+        if let Some(http) = input.http.clone()
+            && let Ok(server) = context.service_snapshot::<HttpServerService>()
+        {
+            let registrar = server.registrar_for(&context).map_err(io::Error::other)?;
+            crate::http::register(
+                &context,
+                &registrar,
+                Arc::new(crate::http::HttpState {
+                    custom: service.clone(),
+                    catalog: runtime.clone(),
+                    context: context.context().clone(),
+                    management: http.management,
+                    connections: http.connections,
+                    workspace: http.workspace,
+                    lock_settings: http.lock_settings,
+                    project_settings: http.project_settings,
+                }),
+            )
+            .map_err(io::Error::other)?;
+        }
         Ok(())
     }
 }

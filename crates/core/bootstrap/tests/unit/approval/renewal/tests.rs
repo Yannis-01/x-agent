@@ -28,3 +28,51 @@ async fn disconnected_renewal_worker_reports_unknown_outcome_after_accepting_com
     let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(problem["retryable"], false);
 }
+
+#[tokio::test]
+async fn renewal_routes_preserve_native_operator_and_version_checks() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let mut state = ServerState::default();
+    state.auth_token = Some("launcher-test".into());
+    let router = crate::router(state);
+    for (method, path, browser, expected) in [
+        ("GET", CANDIDATES_PATH, true, StatusCode::FORBIDDEN),
+        (
+            "GET",
+            CANDIDATES_PATH,
+            false,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "POST",
+            "/api/v1/approvals/approval-turn-00000000000000000000000000000001/renew",
+            true,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "POST",
+            "/api/v1/approvals/approval-turn-00000000000000000000000000000001/renew",
+            false,
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", "Bearer launcher-test")
+            .header("content-type", "application/json");
+        if browser {
+            request = request.header("sec-fetch-mode", "same-origin");
+        }
+        let response = router.clone().oneshot(request.body(Body::from(
+            r#"{"request_id":"request","idempotency_key":"key","turn_state_version":-1}"#,
+        )).unwrap()).await.unwrap();
+        assert_eq!(
+            response.status(),
+            expected,
+            "{method} {path}, browser={browser}"
+        );
+    }
+}

@@ -14,7 +14,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use core_runtime_services::http_server::RequestPrincipal;
+use core_runtime_services::http_server::{DeviceIdentity, NativeResidentClient, RequestPrincipal};
 use std::{
     fs::File,
     net::SocketAddr,
@@ -76,15 +76,14 @@ fn profile_operator_route(method: &Method, path: &str) -> bool {
 
 #[derive(Clone)]
 pub(crate) struct LocalAccess {
+    pub(crate) gate: super::host_activity::Gate,
     authority: String,
     origin: String,
     standard_authority: Option<String>,
-    state: ServerState,
+    state: Arc<ServerState>,
     writes: Arc<Mutex<TokenBucket>>,
     browser_exchanges: Arc<Mutex<TokenBucket>>,
     rate_audit_inflight: Arc<Semaphore>,
-    browser_issuer: browser_auth::LauncherIssuer,
-    pub(crate) browser_tickets: crate::browser_socket::BrowserTickets,
     detached_writes: DetachedWrites,
     business_writes: DetachedWrites,
     maintenance: bool,
@@ -94,13 +93,46 @@ pub(crate) struct LocalAccess {
     shutdown: watch::Receiver<bool>,
 }
 
+fn session_visible(state: &ServerState, session_id: &str) -> bool {
+    state
+        .lifecycle_context()
+        .and_then(|context| {
+            context
+                .get::<context_management_contracts::session::service::SessionService>()
+                .ok()
+        })
+        .and_then(|sessions| {
+            sessions
+                .call(|service, _| {
+                    service
+                        .api
+                        .get_cwd(&core_contracts::SessionId::from(session_id.to_owned()))
+                        .is_ok()
+                })
+                .ok()
+        })
+        .unwrap_or(false)
+}
+
 impl LocalAccess {
+    pub(super) fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    pub(super) fn resident_device(&self) -> Option<&super::host_activity::ResidentDevice> {
+        self.state.host.resident.as_ref()
+    }
+
     pub(crate) fn instance_lease(&self) -> Arc<File> {
         self._instance_lock.clone()
     }
 
     pub(crate) fn is_maintenance(&self) -> bool {
         self.maintenance || self.has_primary_fault() || self.business_writes.is_paused()
+    }
+
+    pub(super) fn pending_writes(&self) -> usize {
+        self.detached_writes.in_flight() + self.business_writes.in_flight()
     }
 
     pub(super) fn business_writes(&self) -> DetachedWrites {
@@ -112,10 +144,6 @@ impl LocalAccess {
             .storage
             .as_ref()
             .is_some_and(|store| store.runtime_fault().is_some())
-    }
-
-    pub(crate) fn browser_issuance(&self) -> (&str, &browser_auth::LauncherIssuer) {
-        (&self.origin, &self.browser_issuer)
     }
 
     pub(super) fn new(
@@ -142,14 +170,13 @@ impl LocalAccess {
             bucket.freeze_profile();
         }
         Self {
+            gate: Default::default(),
             authority,
             origin,
             standard_authority,
-            state,
+            state: Arc::new(state),
             browser_exchanges: Arc::new(Mutex::new(bucket.clone())),
             rate_audit_inflight: Arc::new(Semaphore::new(1)),
-            browser_issuer: browser_auth::LauncherIssuer::default(),
-            browser_tickets: crate::browser_socket::BrowserTickets::default(),
             writes: Arc::new(Mutex::new(bucket)),
             detached_writes: DetachedWrites::default(),
             business_writes: DetachedWrites::default(),
@@ -193,6 +220,24 @@ impl LocalAccess {
             return Err(primary_fault_rejection());
         }
         let actor = self.authorize_live_session(headers, session_id, TokenScope::Write)?;
+        if let Some(journal) = &self.state.host.execution_recovery
+            && journal
+                .requires_activation(session_id)
+                .map_err(|_| writes_paused())?
+        {
+            let status = StatusCode::FORBIDDEN;
+            return Err((
+                status,
+                Box::new(
+                    ErrorResponse::new(
+                        "permission_denied",
+                        "work item commands require an HTTP activation",
+                        false,
+                    )
+                    .with_status(status),
+                ),
+            ));
+        }
         self.authorize_mutation(&self.writes, false, |sample| {
             rate_audit::log(&sample, "websocket");
             let scope = rate_audit::ResourceScope::for_session(session_id);
@@ -273,13 +318,7 @@ impl LocalAccess {
         }
         let identity_allowed =
             matches!(identity, RequestIdentity::Launcher) || identity.session_owner().is_some();
-        let visible = identity_allowed
-            && self.state.session_service().is_some_and(|sessions| {
-                sessions
-                    .api
-                    .get_cwd(&core_contracts::SessionId::from(session_id.to_owned()))
-                    .is_ok()
-            });
+        let visible = identity_allowed && session_visible(&self.state, session_id);
         if !visible {
             return Err((
                 StatusCode::NOT_FOUND,
@@ -415,6 +454,22 @@ fn matched_route(parts: &axum::http::request::Parts, route: &str) -> bool {
         .is_some_and(|pattern| pattern.as_str() == route)
 }
 
+fn path_matches_template(actual: &str, template: &str) -> bool {
+    let mut actual = actual.trim_matches('/').split('/');
+    let mut template = template.trim_matches('/').split('/');
+    loop {
+        match (actual.next(), template.next()) {
+            (None, None) => return true,
+            (Some(actual), Some(template))
+                if template.starts_with('{') && template.ends_with('}') || actual == template =>
+            {
+                continue;
+            }
+            _ => return false,
+        }
+    }
+}
+
 pub(super) async fn check(access: LocalAccess, request: Request, next: Next) -> Response {
     // 使用实际监听地址验证 Host 和浏览器 Origin，避免其他站点借用回环服务。
     let (mut parts, body) = request.into_parts();
@@ -425,8 +480,23 @@ pub(super) async fn check(access: LocalAccess, request: Request, next: Next) -> 
     };
     let path = parts.uri.path();
     // 这个精确入口仅允许票据鉴权，由升级处理器核对会话及原设备。
-    if parts.method == Method::GET && matched_route(&parts, crate::browser_socket::SOCKET_PATH) {
+    if parts.method == Method::GET
+        && (matched_route(&parts, crate::browser_socket::SOCKET_PATH)
+            // 浏览器套接字由插件代次登记，请求没有 MatchedPath；按路径模板识别。
+            || path_matches_template(path, crate::browser_socket::SOCKET_PATH))
+    {
         parts.extensions.insert(access);
+        return next.run(Request::from_parts(parts, body)).await;
+    }
+    // These two immutable assets carry no user or workspace data. Matching
+    // the registered route avoids authorizing a fallback handler by prefix.
+    if parts.method == Method::GET
+        && (matched_route(&parts, super::web_client::PAGE)
+            || matched_route(&parts, super::web_client::SCRIPT))
+    {
+        parts
+            .extensions
+            .insert(codeagent_plugin_http_server::middleware::SkipRequestDirectory);
         return next.run(Request::from_parts(parts, body)).await;
     }
     let public_health = path == "/health"
@@ -501,6 +571,23 @@ pub(super) async fn check(access: LocalAccess, request: Request, next: Next) -> 
         }
         return write_rejection(rejection);
     }
+    let lease = if public_health {
+        None
+    } else {
+        use super::host_activity::AdmissionKind;
+        let kind = if route.is_write && !route.is_stop {
+            AdmissionKind::mutation(&parts.method, parts.uri.path())
+        } else {
+            AdmissionKind::Read
+        };
+        let Some(lease) = access
+            .gate
+            .enter_request(kind, access.state.host.handoff.as_deref())
+        else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        Some(lease)
+    };
     parts.extensions.insert(if access.is_maintenance() {
         super::ServiceState::Maintenance
     } else {
@@ -513,7 +600,11 @@ pub(super) async fn check(access: LocalAccess, request: Request, next: Next) -> 
         && route.maintenance_write.is_none()
         && !route.is_maintenance_ack
     {
-        return business::run(access, Request::from_parts(parts, body), next).await;
+        let response = business::run(access, Request::from_parts(parts, body), next).await;
+        return match lease {
+            Some(lease) => lease.hold(response),
+            None => response,
+        };
     }
     if public_health {
         parts
@@ -522,11 +613,15 @@ pub(super) async fn check(access: LocalAccess, request: Request, next: Next) -> 
     }
     let principal = parts.extensions.get::<RequestPrincipal>().cloned();
     parts.extensions.insert(access);
-    core_runtime_services::llm::with_model_route_principal(
+    let response = core_runtime_services::llm::with_model_route_principal(
         principal,
         next.run(Request::from_parts(parts, body)),
     )
-    .await
+    .await;
+    match lease {
+        Some(lease) => lease.hold(response),
+        None => response,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -573,16 +668,23 @@ impl BearerRoute {
             Method::POST | Method::PUT | Method::PATCH | Method::DELETE
         );
         let is_ws_ticket = parts.method == Method::POST
-            && matched_route(parts, crate::browser_socket::TICKET_PATH);
+            && (matched_route(parts, crate::browser_socket::TICKET_PATH)
+                // 票据路由由插件代次登记，请求没有 MatchedPath；按路径模板识别。
+                || path_matches_template(path, crate::browser_socket::TICKET_PATH));
         let is_browser_issue = parts.method == Method::POST && path == browser_auth::ISSUE_PATH;
         let sdk_stop = parts.method == Method::POST && matched_route(parts, stop_control::SDK_PATH);
-        let is_stop = (parts.method == Method::POST && path == stop_control::PATH) || sdk_stop;
+        let host_stop =
+            parts.method == Method::POST && matched_route(parts, stop_control::HOST_STOP);
+        let is_stop =
+            (parts.method == Method::POST && path == stop_control::PATH) || sdk_stop || host_stop;
         let is_maintenance_control = super::operator_maintenance::is_route(&parts.method, path);
         let maintenance_write = maintenance_write(access, parts);
         let native_operator = native_request
             && !headers.contains_key(header::COOKIE)
             && !headers.contains_key("x-codeagent-csrf");
-        if (sdk_stop || is_maintenance_control || maintenance_write.is_some()) && !native_operator {
+        if (sdk_stop || host_stop || is_maintenance_control || maintenance_write.is_some())
+            && !native_operator
+        {
             return Err(stop_control::launcher_required().into());
         }
         let is_plugin_emergency =
@@ -627,6 +729,30 @@ impl BearerRoute {
     }
 }
 
+// 插件由宿主的 fallback 派发。鉴权先于派发，尚无 Axum 路由模板，按同一份声明匹配。
+fn model_management_path(parts: &axum::http::request::Parts) -> &str {
+    use codeagent_plugin_http_server::DeclaredRoutes;
+    static ROUTES: std::sync::LazyLock<DeclaredRoutes> = std::sync::LazyLock::new(|| {
+        DeclaredRoutes::new(
+            codeagent_plugin_model_custom::HTTP_ROUTES
+                .iter()
+                .chain(codeagent_plugin_model_selection::HTTP_ROUTES),
+        )
+        .expect("model route declarations must be unique")
+    });
+    if let Some(path) = parts.extensions.get::<axum::extract::MatchedPath>() {
+        return path.as_str();
+    }
+    let method = if parts.method == Method::HEAD {
+        &Method::GET
+    } else {
+        &parts.method
+    };
+    ROUTES
+        .get(method, parts.uri.path())
+        .map_or("", |route| route.path)
+}
+
 async fn authorize_bearer(
     access: &LocalAccess,
     parts: &mut axum::http::request::Parts,
@@ -648,20 +774,18 @@ async fn authorize_bearer(
         has_origin,
         maintenance_write,
     } = route;
-    let model_management_path = parts
-        .extensions
-        .get::<axum::extract::MatchedPath>()
-        .map(axum::extract::MatchedPath::as_str)
-        .unwrap_or("");
+    let model_management_path = model_management_path(parts);
     let needs_providers_read =
-        crate::model_provider_http::is_provider_read(&parts.method, model_management_path)
+        codeagent_plugin_model_custom::is_provider_read(&parts.method, model_management_path)
             || matches!(parts.method, Method::GET | Method::HEAD)
-                && (matched_route(parts, crate::model_http::CATALOG_PATH)
-                    || matched_route(parts, crate::model_probe::MODELS_PATH)
-                    || matched_route(parts, crate::model_http::DEFAULT_MODEL_PATH));
+                && matches!(
+                    model_management_path,
+                    crate::model_http::CATALOG_PATH
+                        | crate::model_http::MODELS_PATH
+                        | crate::model_http::DEFAULT_MODEL_PATH
+                );
     let needs_providers_write =
-        crate::model_provider_http::is_provider_write(&parts.method, model_management_path)
-            || parts.method == Method::POST && matched_route(parts, crate::model_probe::PROBE_PATH);
+        codeagent_plugin_model_custom::is_provider_write(&parts.method, model_management_path);
     let scope = if is_browser_issue {
         TokenScope::Bootstrap
     } else if needs_providers_read {
@@ -724,7 +848,7 @@ async fn authorize_bearer(
     if needs_providers_read
         && authenticated_scope != scope
         && !(native_request
-            && matched_route(parts, crate::model_http::CATALOG_PATH)
+            && model_management_path == crate::model_http::CATALOG_PATH
             && access
                 .state
                 .is_native_resident_client(&identity, &parts.headers))
@@ -852,11 +976,28 @@ async fn authorize_bearer(
     }
     // 令牌与 CSRF 检查到此已全部通过，把鉴别结果交给需要按调用者限制范围的插件路由。
     parts.extensions.insert(RequestPrincipal::from(&identity));
+    if let RequestIdentity::Device {
+        owner_id,
+        device_id,
+    } = &identity
+        && authenticated_scope == TokenScope::Write
+    {
+        parts.extensions.insert(DeviceIdentity {
+            owner_id: owner_id.clone(),
+            device_id: device_id.clone(),
+        });
+    }
+    if access
+        .state
+        .is_native_resident_client(&identity, &parts.headers)
+    {
+        parts.extensions.insert(NativeResidentClient);
+    }
     Ok(identity)
 }
 
 async fn identify_bearer(
-    state: ServerState,
+    state: Arc<ServerState>,
     headers: HeaderMap,
     scope: TokenScope,
     is_credential_revocation: bool,

@@ -160,3 +160,35 @@ fn assert_rejected(launcher: &Path, configured: Option<&Path>) {
         "TUI executable points to the CodeAgent launcher"
     );
 }
+
+#[test]
+fn named_worktree_owns_local_directory_and_requires_fresh_session() {
+    use super::launcher_args;
+    for argv in [
+        ["--standalone", "-w", "red"],
+        ["--worktree", "red", "--standalone"],
+    ] {
+        let (mode, name, rest) = launcher_args(&argv.map(std::ffi::OsString::from)).unwrap();
+        assert_eq!(mode, LocalCoreMode::Standalone);
+        assert_eq!(name.as_deref(), Some("red"));
+        assert!(rest.is_empty());
+    }
+    for option in [
+        "-Cother",
+        "--directory",
+        "--server-dir=other",
+        "--resume-session-id",
+        "-rabc",
+        "--session-id",
+        "--fork-session",
+        "--worktree",
+        "-w",
+    ] {
+        let argv = ["-w", "blue", option].map(std::ffi::OsString::from);
+        assert!(launcher_args(&argv).is_err(), "{option}");
+    }
+    let argv = ["--worktree=red", "--", "-w", "--directory"].map(std::ffi::OsString::from);
+    let (_, name, rest) = launcher_args(&argv).unwrap();
+    assert_eq!(name.as_deref(), Some("red"));
+    assert_eq!(rest, argv[1..]);
+}

@@ -1,16 +1,27 @@
 //! File tool preflight. The canonical FS owns I/O; this domain owns path
 //! normalization and KIA interception. Directory authorization belongs to the
-//! permission module. Read/Write/Edit create no model knowledge or OCC proof.
+//! permission module. Bound calls share observations inside the file suite.
+mod baselines;
+pub(crate) use baselines::FileAccess;
 mod control;
 mod path;
 pub(crate) use control::FileControl;
 pub(crate) use path::{expand, normalize, unc};
-use std::{path::PathBuf, time::Duration};
-use tool_execution_contracts::ToolRuntimeError;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tool_execution_contracts::{ToolCallOrigin, ToolRuntimeError};
+
+/// Only a host-supplied absolute session workspace overrides the registration default.
+/// Resolve it once per call, before the subject path and approval inputs are frozen.
+pub(crate) fn session_cwd(origin: &ToolCallOrigin) -> Option<&Path> {
+    let path = Path::new(origin.workspace_id()?.as_str());
+    path.is_absolute().then_some(path)
+}
 
 /// Trusted bounds for the create/overwrite branches of the Write and Edit tools.
-/// Overwrite re-reads the target version within the same call; no model
-/// read-state, backup/history or full encoding is implied.
+/// Publication checks the current version and any retained session observation.
 #[derive(Clone, Debug)]
 pub struct WriteOptions {
     pub main_cwd: PathBuf,

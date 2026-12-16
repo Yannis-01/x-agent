@@ -486,7 +486,9 @@ fn fixed_text_projection_keeps_legacy_attachment_text_and_skips_metadata() {
         },
     ];
     let messages = validate_call(&input, &ModelCapabilities::default(), None, true).unwrap();
-    assert!(matches!(messages.as_slice(), [KernelMessage::User(text)] if text == "prompt: attachment body"));
+    assert!(
+        matches!(messages.as_slice(), [KernelMessage::User(text)] if text == "prompt: attachment body")
+    );
 }
 
 #[tokio::test]
@@ -892,4 +894,46 @@ async fn initial_session_without_defaults_dispatches_to_available_text_model() {
             .await,
         Err(MODEL_UNAVAILABLE)
     ));
+}
+
+#[tokio::test]
+async fn only_a_matching_initial_session_call_can_use_the_hosts_fixed_model() {
+    let (catalog, model, sends) = fixture(vec![Modality::Text]);
+    let mut context = runtime(&catalog).context;
+    context.session_id = Some("paired-session".into());
+    let bound = ScopedModelRuntime::for_catalog_with_session_models(
+        &catalog,
+        None,
+        None,
+        context.clone(),
+        CODECS,
+        None,
+        SessionDefault::FixedCatalog,
+    );
+    assert!(matches!(
+        bound.prepare_call(None, None).await,
+        Err(MODEL_UNAVAILABLE)
+    ));
+    let mut other = context.clone();
+    other.session_id = Some("different".into());
+    assert!(matches!(
+        SessionModelFallback::Initial
+            .scope(&other, bound.prepare_call(None, None))
+            .await,
+        Err(MODEL_UNAVAILABLE)
+    ));
+    let dynamic = ScopedModelRuntime::for_catalog(&catalog, None, None, context.clone(), CODECS);
+    assert!(matches!(
+        SessionModelFallback::Initial
+            .scope(&context, dynamic.prepare_call(None, None))
+            .await,
+        Err(MODEL_UNAVAILABLE)
+    ));
+    let prepared = SessionModelFallback::Initial
+        .scope(&context, bound.prepare_call(None, None))
+        .await
+        .unwrap();
+    assert_eq!(prepared.model_info.model, model);
+    assert!(prepared.complete(call(1)).await.is_ok());
+    assert_eq!(sends.load(Ordering::Relaxed), 1);
 }

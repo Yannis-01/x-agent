@@ -3,12 +3,17 @@ use crate::model::{
     GitWatchGuard, RemoveWorktreeOutcome, RemoveWorktreeRequest, RepoInfo, WorktreeDirtyCheck,
     WorktreeInfo,
 };
+use crate::{GitDiffRequest, GitDiffResult};
 use std::{future::Future, path::Path, pin::Pin, sync::Arc};
 use tokio::sync::mpsc;
 
 pub type GitFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, GitError>> + Send + 'a>>;
 
 pub trait GitProvider: Send + Sync {
+    /// Read the net changes in the checkout containing the requested directory.
+    fn get_working_tree_diff<'a>(&'a self, request: GitDiffRequest)
+    -> GitFuture<'a, GitDiffResult>;
+
     fn resolve_repo<'a>(&'a self, cwd: &'a Path) -> GitFuture<'a, Option<RepoInfo>>;
 
     fn get_status<'a>(
@@ -60,6 +65,13 @@ impl cordis_rs::Service for GitService {
 }
 
 impl GitProvider for GitService {
+    fn get_working_tree_diff<'a>(
+        &'a self,
+        request: GitDiffRequest,
+    ) -> GitFuture<'a, GitDiffResult> {
+        self.0.get_working_tree_diff(request)
+    }
+
     fn resolve_repo<'a>(&'a self, cwd: &'a Path) -> GitFuture<'a, Option<RepoInfo>> {
         self.0.resolve_repo(cwd)
     }

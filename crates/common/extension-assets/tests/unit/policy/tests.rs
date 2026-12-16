@@ -44,7 +44,7 @@ fn policy_reads_every_field() {
          effort: high\n\
          context: fork\n\
          agent: code-reviewer\n\
-         hooks:\n  - on_activate: some-hook\n\
+         hooks:\n          PreToolUse:\n            - matcher: Bash\n              hooks:\n                - type: command\n                  command: echo hi\n\
          shell: bash\n",
     ));
     assert!(report.is_valid(), "{report:?}");
@@ -59,7 +59,7 @@ fn policy_reads_every_field() {
     assert_eq!(policy.effort.as_deref(), Some("high"));
     assert_eq!(policy.context, RunContext::Fork);
     assert_eq!(policy.agent.as_deref(), Some("code-reviewer"));
-    assert_eq!(policy.hooks.len(), 1);
+    assert_eq!(policy.hooks["PreToolUse"].len(), 1);
     assert_eq!(policy.shell, Some(Shell::Bash));
 }
 

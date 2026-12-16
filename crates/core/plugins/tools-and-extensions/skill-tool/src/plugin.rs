@@ -98,7 +98,20 @@ impl cordis_plugin_sdk::Plugin for SkillToolPlugin {
                 .map(|arc| (*arc).clone()),
         };
 
-        let registrations = register(&runtime, config, sources)?;
+        // The inline commands of a loaded asset run before its body reaches the
+        // model. The shell service may be mounted after this plugin, so the tool
+        // only keeps a way to find it.
+        let inline = skill_command_contracts::InlineShell::new(
+            skill_command_contracts::lookup_shell_service(&context.context().clone()),
+        );
+        // 运行级规则服务在工具执行时按代次读取，发布它无需重挂工具。
+        let registrations = register_with_inline(
+            &runtime,
+            config,
+            sources,
+            Some(inline),
+            Some(context.context().clone()),
+        )?;
 
         // 句柄归与 fiber 同寿命的任务所有；取消时 drop 即注销。
         let cancellation = context.cancellation();
@@ -118,8 +131,23 @@ pub fn register(
     config: &SkillToolConfig,
     sources: Sources,
 ) -> Result<Vec<tool_execution_contracts::ToolRegistration>, io::Error> {
+    register_with_inline(runtime, config, sources, None, None)
+}
+
+/// [`register`] with a way to run the inline commands of a loaded asset.
+pub fn register_with_inline(
+    runtime: &ToolRuntimeService,
+    config: &SkillToolConfig,
+    sources: Sources,
+    inline: Option<skill_command_contracts::InlineShell>,
+    context: Option<cordis_plugin_sdk::Context>,
+) -> Result<Vec<tool_execution_contracts::ToolRegistration>, io::Error> {
     let mut registrations = Vec::new();
-    let tool = Arc::new(SkillTool::new(sources.clone()));
+    let mut tool = SkillTool::new(sources.clone()).with_run_rules(context);
+    if let Some(inline) = inline {
+        tool = tool.with_inline(inline);
+    }
+    let tool = Arc::new(tool);
     let (name, description, schema) = tool.schema();
     let definition = build_definition(name, description, schema, tool).map_err(io::Error::other)?;
     registrations.push(register_definition(
@@ -190,8 +218,26 @@ pub fn build_definition(
         Arc::new(move |execution: ToolExecution| {
             let tool = tool.clone();
             Box::pin(async move {
-                let arguments = execution.prepared().effective_arguments();
-                match tool.execute(arguments) {
+                let prepared = execution.prepared();
+                // The hooks in the frontmatter of the loaded asset are registered
+                // on the session that made this call.
+                let session_id = prepared
+                    .context()
+                    .request()
+                    .session_id
+                    .as_ref()
+                    .map(|id| id.to_string());
+                let loaded = tool.load(prepared.effective_arguments(), session_id.as_deref());
+                let run_id = prepared.context().request().run_id.clone();
+                if let Ok(loaded) = &loaded {
+                    tool.register_run_rules(loaded, session_id.as_deref(), run_id.as_deref())
+                        .await;
+                }
+                let expanded = match loaded {
+                    Ok(loaded) => tool.expand(loaded, session_id.as_deref()).await,
+                    Err(error) => Err(error),
+                };
+                match expanded {
                     Ok(body) => Ok(ToolBodyOutput::Produced(ToolRawOutput::new(
                         serde_json::json!({ "content": body }),
                     ))),

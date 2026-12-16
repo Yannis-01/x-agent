@@ -7,22 +7,36 @@
 //!
 //! [`apply`](Plugin::apply) 固定按下列顺序执行，任何一步失败都不留下"半个装配"：
 //!
-//! 1. **取上游 `Arc`**：八个必需服务全部解析成功才开始（缺席即失败），可选服务缺席按能力降级。
-//! 2. **造一次代次取消令牌**：团队档案层、消息箱层、成员台账、后台监控台账与关闭协调器共用它；
+//! 1. **取上游 `Arc`**：九个必需服务全部解析成功才开始（缺席即失败），可选服务缺席按能力降级。
+//! 2. **造一次代次取消令牌**：团队档案层、消息箱层、成员台账、在途 activation 表与关闭协调器共用它；
 //!    代次退出时 `cancel` 它，在途成员轮次与后台监控随之收场。
-//! 3. **发布服务槽**：`context.provide(AgentCoordinationService { subagent, team })`。
-//! 4. **注册四个工具**：`Agent` 恒注册；`TeamCreate`/`TeamDelete`/`SendMessage` 只在团队特性
-//!    开关打开时注册。开关的取值口径是"只有显式关闭才算关闭"：未配置（含开关服务缺席）按打开处理，
-//!    开关服务缺席时另记一条 WARN。团队特性关闭时 `Agent` 的团队分支固定拒绝
-//!    （`feature_disabled`），不会走到建队/派生。四个回执留着给清理用。
-//! 5. **注册静态段与序列化器**：上下文附件服务在位时登记团队名册静态段与三个序列化器（名册、
+//! 2.1 **装配进度上报表**：`SubagentProgress` 持有"子会话 → 任务句柄"的表，并在本代次挂两个全局
+//!    监听器（工具调用完成、轮次结束），按轮把进度写进任务登记簿。监听器登记失败只记 WARN：
+//!    进度是旁路能力，缺了它后台与继承型照样可派发。
+//! 3. **子代理各层 + 执行形态 + 任务运行时端口**：定义、门控、派发、三种执行形态、派发台账与
+//!    后台监控台账；任务注册表是必需依赖，端口直接映射到真实登记簿。
+//! 4. **团队六层 + 协调器**：档案、邮箱、身份、位置、生命周期、关闭协调器与孤儿回收器按端口
+//!    组装；同一代次的静态段求值与协调器共享一份名册缓存。
+//! 4.1 **订阅会话销毁**：`SessionClosedEvent` / `SessionDeletedEvent` 到达时收尾该会话登记的团队
+//!    （终止成员、删团队目录、清缓存）。监听器注册失败只记 WARN：会话销毁本身不能因为团队收尾
+//!    装不上而失败。
+//! 5. **发布服务槽**：`context.provide(AgentCoordinationService { subagent, team })`。
+//! 6. **注册四个工具**：`Agent` 恒注册；`TeamCreate`/`TeamDelete`/`SendMessage` 只在团队特性
+//!    开关打开时注册。`SendMessage` 同时服务团队邮箱与既有子代理：给了团队名走邮箱，省略团队名
+//!    按子代理的标识或注册名投递（运行中排队、已收场开新一轮）。开关的取值口径是"只有显式关闭
+//!    才算关闭"：未配置（含开关服务缺席）按打开处理，开关服务缺席时另记一条 WARN。团队特性关闭时
+//!    `Agent` 的团队分支固定拒绝（`feature_disabled`），不会走到建队/派生。四个回执留着给清理用。
+//! 7. **注册静态段与序列化器**：上下文附件服务在位时登记团队名册静态段与三个序列化器（名册、
 //!    邮箱、存活状态）。序列化器重复登记按幂等处理，第二代的 `apply` 不会因此失败。
-//! 6. **注册两个动态 Mapper**：附件服务在位时把邮箱（`TurnStart`）与存活状态（`ContextAssembly`）
+//! 8. **注册两个动态 Mapper**：附件服务在位时把邮箱（`TurnStart`）与存活状态（`ContextAssembly`）
 //!    挂到 `context/attachments` waterfall 上；失败只降级。
-//! 7. **注册七条 REST**：五条团队 + 两条子代理恢复（见 [`crate::http`]）；路由按代次生效，代次
+//! 9. **注册七条 REST**：五条团队 + 两条子代理恢复（见 [`crate::http`]）；路由按代次生效，代次
 //!    退役即不可达，因此不需要额外的注销回执。
-//! 8. **登记一个有序 defer**：注销工具 → 排空注册 → 取消并 join 成员轮次与后台监控 → 注销静态段 →
+//! 10. **登记一个有序 defer**：注销工具 → 排空注册 → 取消并 join 成员轮次与后台监控 → 注销静态段 →
 //!    清缓存。
+//! 11. **装配期全量回收孤儿团队**：`apply` 时本进程还没有会话，因此用 `sweep_all`（不排除任何
+//!    会话）扫一次团队根目录，删除"可解析 + 无活跃成员 + 超过保留期"的团队。回收放在代次拥有的
+//!    任务里执行，代次退役会取消它，不阻塞装配；失败只记 WARN。
 //!
 //! # 为什么取 `Arc` 而不是 `ServiceRef`
 //!
@@ -33,9 +47,6 @@
 //!
 //! # 不做的事
 //!
-//! - **不启动孤儿团队回收**：`apply` 里没有"当前会话"，`OrphanSweeper` 的判据（可解析、不属
-//!   当前会话、无活跃成员、超过保留期）只能由宿主在确认没有别的活跃会话时调用
-//!   `cleanup_orphan_teams`。装配只把回收器交给团队协调器。
 //! - **不接审批桥接与成员模式切换**：`PendingPermissionAsksService`、
 //!   `SessionPermissionModeSwitchService`、`SessionPermissionModeQueryService` 仍在
 //!   [`inject`](Plugin::inject) 里声明（装配期解析一次以暴露缺席事实），但本代次没有消费者；
@@ -47,17 +58,28 @@ use std::sync::{Arc, Mutex};
 use agent_coordination_contracts::ports::TaskRuntimePort;
 use agent_coordination_contracts::subagent::{Subagent, SubagentMetadataStore};
 use agent_coordination_contracts::team::AgentTeam;
-use agent_coordination_contracts::{AgentCoordinationService, SubagentMetadataService};
+use agent_coordination_contracts::{
+    AgentCoordinationService, DisabledWorkspace, SubagentMetadataService, SubagentWorkspacePort,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use configuration_and_feature_flags_contracts::FeatureFlagSdk;
 use context_management_contracts::context::service::context_attachments::ContextAttachmentsService;
-use context_management_contracts::session::service::{SessionMetaService, SessionService};
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
+use context_management_contracts::session::service::{
+    SessionClosedEvent, SessionDeletedEvent, SessionMetaService, SessionService,
+    SessionWorktreeService,
+};
+use context_management_contracts::session::session::{SessionClosedPayload, SessionDeletedPayload};
+use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
+use cordis_plugin_sdk::{
+    CallbackError, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service,
+};
 use core_runtime_services::http_server::HttpServerService;
+use core_runtime_services::lifecycle::LaunchContextService;
+use core_runtime_services::public_events::PublicEventMappingService;
 use fs_contracts::FileSystemService;
 use model_selection_contracts::services::ModelSelector;
 use permission_contracts::{
-    PendingPermissionAsksService, SessionPermissionModeQueryService,
+    PendingPermissionAsksService, QuerySessionPermissionMode, SessionPermissionModeQueryService,
     SessionPermissionModeSwitchService,
 };
 use storage_contracts::StorageService;
@@ -69,18 +91,21 @@ use tool_execution_contracts::{
 };
 
 use crate::http::{self, HttpServices};
-use crate::ports::{DisabledTaskRuntime, TaskJobsRuntime};
+use crate::ports::TaskJobsRuntime;
+use crate::ports::session_worktree::SessionWorktreeWorkspace;
 use crate::subagent::definition::DefinitionLayer;
-use crate::subagent::gating::DispatchGate;
-use crate::subagent::ledger_store::LedgerStoreLayer;
+use crate::subagent::dispatch::gate::DispatchGate;
+use crate::subagent::result::ledger::LedgerStoreLayer;
 use crate::subagent::{
-    BackgroundExecution, BackgroundLedger, DispatchLayer, ForkExecution, MetadataStoreLayer,
-    RecoveryLayer, ResultLayer, SubagentCoordinator, SubagentPorts, SubagentResults, SyncExecution,
+    Activations, BackgroundExecution, DispatchLayer, ForkExecution, MetadataStoreLayer,
+    RecoveryLayer, ResultLayer, SubagentCoordinator, SubagentPorts, SubagentProgress,
+    SubagentResults, SyncExecution,
 };
 use crate::team::{
-    ArchiveLayer, CoordinatorTeamContext, IdentityLayer, InProcessLocation, LifecycleLayer,
-    Mailbox, MailboxLayer, MapperServices, MemberLedger, OrphanSweeper, ShutdownCoordinator,
-    TeamArchive, TeamContextCache, TeamContextSource, TeamCoordinator, TeamPaths, TeamPorts,
+    ArchiveLayer, CoordinatorTeamContext, HostEnvironment, IdentityLayer, LifecycleLayer, Mailbox,
+    MailboxLayer, MapperServices, MemberLedger, OrphanSweeper, ProbingLocation,
+    ShutdownCoordinator, StaticProbe, TeamArchive, TeamContextCache, TeamContextSource,
+    TeamCoordinator, TeamEventSink, TeamPaths, TeamPorts, current_os,
 };
 use crate::tools::{agent_tool, message_tool, team_tools, tool_source_id};
 
@@ -118,13 +143,18 @@ impl Plugin for AgentCoordinationPlugin {
 
     /// 上游依赖声明。
     ///
-    /// 八个必需服务构成协同层的工作面：工具注册与执行、代理运行、会话与元数据、代理定义
-    /// 目录、文件与存储承载，以及 HTTP 服务器（七条 REST 的挂载点）。会话服务同时是继承型
-    /// fork 的分叉入口（`fork_session`）。其余是可选能力：附件（leader 注入与邮箱排空）、
-    /// 会话权限模式（成员模式切换与查询）、审批（高危操作）、特性开关（团队开关）、任务注册表
-    /// （后台任务的登记与结算）、选模服务（定义里的角色别名解析）。可选服务缺席时对应能力降级
-    /// 或关闭，不阻塞装配：选模服务缺席时只有声明了角色别名的派发被拒绝
-    /// （[`agent_coordination_contracts::AgentCoordinationError::ModelAliasUnresolved`]）。
+    /// 九个必需服务构成协同层的工作面：工具注册与执行、代理运行、会话与元数据、代理定义
+    /// 目录、文件与存储承载、HTTP 服务器（七条 REST 的挂载点），以及任务注册表（后台任务的
+    /// 登记与结算）。会话服务同时是继承型 fork 的分叉入口（`fork_session`）。其余是可选能力：
+    /// 附件（leader 注入与邮箱排空）、会话权限模式（成员模式切换与查询）、审批（高危操作）、
+    /// 特性开关（团队开关）、选模服务（定义里的角色别名解析）、会话 worktree（请求隔离时的
+    /// 副本建立与收尾）。可选服务缺席时对应能力降级或关闭，不阻塞装配：选模服务缺席时只有
+    /// 声明了角色别名的派发被拒绝
+    /// （[`agent_coordination_contracts::AgentCoordinationError::ModelAliasUnresolved`]）；
+    /// worktree 服务缺席时只有请求隔离的派发被拒绝。
+    ///
+    /// 任务注册表没有降级形态：宿主没有发布 `TaskJobsService` 时本代次停在 `Pending`、不进入
+    /// `apply`，而不是装出一个"看起来能派发、其实不登记"的半成品。
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
         InjectSpec::none()
             .require::<ToolRuntimeService>()
@@ -135,19 +165,26 @@ impl Plugin for AgentCoordinationPlugin {
             .require::<FileSystemService>()
             .require::<StorageService>()
             .require::<HttpServerService>()
+            .require::<TaskJobsService>()
             .optional::<ContextAttachmentsService>()
             .optional::<SessionPermissionModeSwitchService>()
             .optional::<SessionPermissionModeQueryService>()
             .optional::<PendingPermissionAsksService>()
             .optional::<FeatureFlagSdk>()
-            .optional::<TaskJobsService>()
+            // 传输适配器在场时登记 5 条团队事件的公开投影；缺席时团队能力照常可用。
+            .optional::<PublicEventMappingService>()
             .optional::<ModelSelector>()
+            .optional::<SessionWorktreeService>()
+            .optional::<LaunchContextService>()
     }
 
     /// 装配：发布服务槽、注册四个工具、团队名册静态段与七条 REST，并登记一个有序 defer。
     ///
-    /// 顺序与失败语义见模块文档。必需的八个服务缺席时返回 [`io::Error`] 且**不**发布任何东西；
+    /// 顺序与失败语义见模块文档。必需的九个服务缺席时返回 [`io::Error`] 且**不**发布任何东西；
     /// 已经注册到工具运行时上的回执会在返回错误之前注销，避免外部注册表留下无主的工具。
+    ///
+    /// 缺失的必需依赖通常到不了这里：依赖门禁会把代次停在 `Pending`，只有"槽已预留、读取失败"
+    /// 这类装配期才暴露的缺口才会让本函数返回错误。
     async fn apply(
         &self,
         context: PluginRunContext,
@@ -161,21 +198,32 @@ impl Plugin for AgentCoordinationPlugin {
         let catalog = required::<SubagentCatalogService>(&context)?;
         let fs = required::<FileSystemService>(&context)?;
         let storage = required::<StorageService>(&context)?;
+        // 任务注册表：没有降级形态——后台任务必须真的被登记，缺它就不装配。
+        let task_jobs = required::<TaskJobsService>(&context)?;
         // 可选服务：缺席即降级（附件静态段、团队工具开关）。
         let attachments = optional::<ContextAttachmentsService>(&context);
-        // 这三个服务本代次没有读取点（见模块文档"不做的事"），但仍然解析一次：装配期就能看出
-        // 宿主有没有提供它们，而不是等到第一次审批/模式切换才发现。
+        // 模式查询已接入子代理派发：定义未声明权限模式时继承调用方会话当前模式。
+        // 其余两个服务仍只做装配期探测（见模块文档"不做的事"）。
         let _permission_switch = optional::<SessionPermissionModeSwitchService>(&context);
-        let _permission_query = optional::<SessionPermissionModeQueryService>(&context);
+        let permission_query: Option<Arc<SessionPermissionModeQueryService>> =
+            optional::<SessionPermissionModeQueryService>(&context);
         let _pending_asks = optional::<PendingPermissionAsksService>(&context);
         let feature_flags = optional::<FeatureFlagSdk>(&context);
         // 选模服务只在定义里出现角色别名时消费；缺席时别名按不可解析失败。
         let model_selection = optional::<ModelSelector>(&context);
-        // 任务注册表：在位时后台任务走真实登记，缺席时任务运行时退回禁用桩。
-        let task_jobs = optional::<TaskJobsService>(&context);
+        // 会话的 worktree 服务：在位时请求隔离的子代理真的在临时工作副本里运行；缺席时派发在
+        // 任何会话动作之前按不可用拒绝，而不是静默退回共享工作目录。
+        let session_worktree = optional::<SessionWorktreeService>(&context);
 
-        // 2. 一次代次的取消令牌：团队三层、成员台账、后台监控台账与关闭协调器共用。
+        // 2. 一次代次的取消令牌：团队三层、成员台账、在途 activation 表与关闭协调器共用。
         let signal = core_contracts::CancellationToken::new();
+        // 2.1 团队事件的唯一发射出口：三条路径共用同一个事件序号计数器（见 `team::events`）。
+        let events = TeamEventSink::new(&context);
+        // 2.2 公开投影：传输适配器在场时先登记 5 条团队事件映射，再进入任何可能发事件的路径。
+        //     适配器缺席时跳过——协调能力本身不依赖事件，与运行时、会话控制器的口径一致。
+        if let Ok(registry) = context.service_snapshot::<PublicEventMappingService>() {
+            public_events::register(&context, &registry)?;
+        }
 
         // 准入监听：本层实例的身份由本插件守护，Runtime 只做默认合并。
         //
@@ -184,12 +232,24 @@ impl Plugin for AgentCoordinationPlugin {
 
         // 3. 子代理各层实现 + 执行形态 + 任务运行时端口。
         //
-        // 注册表服务在位时用适配器把端口映射到真实登记簿（后台能力打开）：后台子代理、继承型
-        // fork 与团队成员轮次都登记真实任务；缺席时退回恒不可用的桩，后台请求按同步执行、团队
-        // 成员不登记任务，成员推进只由成员台账承担——降级语义不变。
-        let task_runtime: Arc<dyn TaskRuntimePort> = match task_jobs {
-            Some(service) => Arc::new(TaskJobsRuntime::new(service.registry().clone())),
-            None => Arc::new(DisabledTaskRuntime::new()),
+        // 注册表是必需依赖，端口直接映射到真实登记簿（后台能力恒打开）：后台子代理、继承型
+        // fork 与团队成员轮次都登记真实任务。
+        let task_runtime: Arc<dyn TaskRuntimePort> =
+            Arc::new(TaskJobsRuntime::new(task_jobs.registry().clone()));
+        // 子代理进度上报：观察子会话的轮次与工具调用事件，按轮把这些事实翻译成任务登记簿的进度。
+        // 监听器登记失败只记一条 WARN：进度是旁路能力，不能因此让整代装配失败。
+        let progress = Arc::new(SubagentProgress::new(task_runtime.clone()));
+        if crate::subagent::execution::task::progress::register(&context, Arc::clone(&progress))
+            .is_err()
+        {
+            tracing::warn!(
+                target: crate::LOG_TARGET,"the subagent progress listeners could not be registered");
+        }
+        // 隔离工作副本端口：有会话 worktree 服务就真的建副本，否则用不可用桩——请求隔离的派发
+        // 因此在任何会话动作之前被拒绝，未请求隔离的派发不受影响。
+        let workspace: Arc<dyn SubagentWorkspacePort> = match session_worktree {
+            Some(service) => Arc::new(SessionWorktreeWorkspace::new(service)),
+            None => Arc::new(DisabledWorkspace),
         };
         let gates = config.gates;
         let gate = Arc::new(DispatchGate::new(gates));
@@ -218,10 +278,10 @@ impl Plugin for AgentCoordinationPlugin {
             ledger_store.clone(),
             metadata_store.clone(),
         ));
-        // 后台监控台账一份：受理后的后台/继承型运行由它等终态并结算；代次退出时在 defer 里
-        // 取消并 join 它的监控任务。
-        let background_ledger =
-            Arc::new(BackgroundLedger::new(signal.clone(), task_runtime.clone()));
+        // 在途 activation 表一份：受理后的后台/继承型运行由它等终态并结算；代次退出时在 defer 里
+        // 取消并 join 它的监控任务。进度上报表与隔离工作副本端口也交给它：监控任务收场时删除
+        // 这次运行的表项，并按有无未提交变更收尾工作副本。
+        let activations = Arc::new(Activations::new(signal.clone()));
         let subagent: Arc<dyn Subagent> = Arc::new(SubagentCoordinator::new(SubagentPorts {
             definition: Arc::new(DefinitionLayer::new(
                 catalog.as_ref().clone(),
@@ -231,16 +291,21 @@ impl Plugin for AgentCoordinationPlugin {
             sync: Arc::new(SyncExecution::new(
                 agent_runtime.clone(),
                 session.clone(),
+                task_runtime.clone(),
                 results.clone(),
+                Arc::clone(&progress),
                 metadata_store.clone(),
+                Arc::clone(&workspace),
             )),
             background: Arc::new(BackgroundExecution::new(
                 agent_runtime.clone(),
                 session.clone(),
                 task_runtime.clone(),
                 results.clone(),
-                background_ledger.clone(),
+                activations.clone(),
+                Arc::clone(&progress),
                 metadata_store.clone(),
+                Arc::clone(&workspace),
             )),
             // 继承型 fork：分叉父会话、写台账与元数据、登记任务。
             inherited: Arc::new(ForkExecution::tracked(
@@ -248,15 +313,18 @@ impl Plugin for AgentCoordinationPlugin {
                 session.clone(),
                 task_runtime.clone(),
                 results.clone(),
-                background_ledger.clone(),
+                activations.clone(),
+                Arc::clone(&progress),
                 metadata_store.clone(),
+                Arc::clone(&workspace),
             )),
             // 静默 fork：同一个分叉骨架，但不写 meta、不登记任务、不写派发台账。
             silent_fork: Arc::new(ForkExecution::silent(
                 agent_runtime.clone(),
                 session.clone(),
                 results.clone(),
-                background_ledger.clone(),
+                activations.clone(),
+                Arc::clone(&workspace),
             )),
             results,
             recovery: Arc::new(RecoveryLayer::with_ledger(
@@ -268,10 +336,29 @@ impl Plugin for AgentCoordinationPlugin {
             )),
             task_runtime: task_runtime.clone(),
             runtime: agent_runtime.clone(),
+            parent_permission_mode: permission_query
+                .map(|service| service as Arc<dyn QuerySessionPermissionMode>),
         }));
 
         // 4. 团队六层 + 协调器。台账只有一份：生命周期层派生轮次，关闭协调器取消轮次。
         let paths = TeamPaths::new(config.teams_root.clone());
+        // 运行位置探测快照：启动期取一次，运行期不再重读，同一会话的两次派生因此不会落到不同
+        // 后端。成员宿主尚未接通（见 `20-split-pane-backend.md` S2），`host_configured` 固定
+        // `false`：`auto` 落进程内并记下降级原因，显式分屏按“这一版只支持进程内”拒绝。
+        let environment = HostEnvironment {
+            interactive: core_runtime_services::launch_mode(&context).is_interactive(),
+            inside_tmux: crate::env_access::ENVIRONMENT.var("TMUX").is_ok(),
+            // tmux 可执行文件探测要等成员宿主接通后与启动器一并接线；现在探测它没有消费方。
+            tmux_available: false,
+            inside_iterm2: crate::env_access::ENVIRONMENT
+                .var("TERM_PROGRAM")
+                .map(|program| program.eq_ignore_ascii_case("iTerm.app"))
+                .unwrap_or(false),
+            os: current_os(),
+        };
+        let location: Arc<dyn crate::team::LocationAdapter> = Arc::new(ProbingLocation::hostless(
+            Arc::new(StaticProbe(environment)),
+        ));
         let archive: Arc<dyn TeamArchive> =
             Arc::new(ArchiveLayer::new(fs.clone(), paths.clone(), signal.clone()));
         let mailbox: Arc<dyn Mailbox> = Arc::new(MailboxLayer::new(
@@ -296,6 +383,7 @@ impl Plugin for AgentCoordinationPlugin {
             identity.clone(),
             ledger.clone(),
             task_runtime.clone(),
+            events.clone(),
         );
         let shutdown = Arc::new(ShutdownCoordinator::new(
             agent_runtime.clone(),
@@ -306,6 +394,7 @@ impl Plugin for AgentCoordinationPlugin {
             ledger.clone(),
             task_runtime,
             signal.clone(),
+            events.clone(),
         ));
         let sweeper = Arc::new(OrphanSweeper::new(
             archive.clone(),
@@ -327,10 +416,11 @@ impl Plugin for AgentCoordinationPlugin {
                 archive,
                 mailbox,
                 identity,
-                location: Arc::new(InProcessLocation),
+                location,
                 lifecycle: Arc::new(lifecycle.clone()),
                 shutdown,
                 sweeper,
+                events,
                 attachments: attachments.clone(),
                 team_context: team_context.clone(),
                 runtime: agent_runtime,
@@ -338,11 +428,17 @@ impl Plugin for AgentCoordinationPlugin {
             },
             cache.clone(),
         ));
-        let team_port: Arc<dyn AgentTeam> = team;
+        let team_port: Arc<dyn AgentTeam> = Arc::<TeamCoordinator>::clone(&team);
         // 存活状态 Mapper 要看的是同一份团队端口（同一个协调器实例）。
         let mapper_team: Arc<dyn AgentTeam> = Arc::clone(&team_port);
         // HTTP 层还要一份团队端口：工具定义会拿走 `team_port` 的最后一份，路由需要自己的克隆。
         let http_team = Arc::clone(&team_port);
+
+        // 4.1 会话销毁清理：本会话登记的团队由这两个事件收尾（三时机里的第一时机）。注册失败只
+        //     记 WARN：团队收尾是旁路能力，不能让会话关闭本身失败。
+        if register_session_cleanup(&context, Arc::clone(&team)).is_err() {
+            tracing::warn!("the team session cleanup listeners could not be registered");
+        }
 
         // 5. 发布服务槽：此后本代次对外可见。
         context
@@ -376,7 +472,8 @@ impl Plugin for AgentCoordinationPlugin {
             let team_tools = [
                 team_tools::create_definition(team_port.clone()),
                 team_tools::delete_definition(team_port.clone()),
-                message_tool::send_message_definition(team_port),
+                // 投递工具同时服务团队邮箱与既有子代理：两条路径都在定义内分流。
+                message_tool::send_message_definition(team_port, subagent.clone()),
             ];
             for definition in team_tools {
                 let definition = match definition {
@@ -408,6 +505,7 @@ impl Plugin for AgentCoordinationPlugin {
                     Ok(handle) => Some(handle),
                     Err(error) => {
                         tracing::warn!(
+                            target: crate::LOG_TARGET,
                             code = error.code(),
                             "the team context attachment section could not be registered"
                         );
@@ -418,6 +516,7 @@ impl Plugin for AgentCoordinationPlugin {
             None => {
                 // 设计 §7.5：服务缺席时整块跳过，只留一条 WARN。
                 tracing::warn!(
+                    target: crate::LOG_TARGET,
                     "the context attachments service is absent; the team attachments are skipped"
                 );
                 None
@@ -432,7 +531,8 @@ impl Plugin for AgentCoordinationPlugin {
                 team: mapper_team,
             };
             if crate::team::attachments::register_mappers(&context, services).is_err() {
-                tracing::warn!("the team attachment mappers could not be registered");
+                tracing::warn!(
+                    target: crate::LOG_TARGET,"the team attachment mappers could not be registered");
             }
         }
 
@@ -460,7 +560,7 @@ impl Plugin for AgentCoordinationPlugin {
         let cleanup_section = section.clone();
         let cleanup_lifecycle = lifecycle;
         let cleanup_ledger = ledger;
-        let cleanup_background = background_ledger;
+        let cleanup_background = activations;
         let cleanup_signal = signal;
         let cleanup_cache = cache;
         let deferred = context.defer(DEFER_LABEL, move || async move {
@@ -468,6 +568,7 @@ impl Plugin for AgentCoordinationPlugin {
             for registration in &cleanup_registrations {
                 if cleanup_runtime.unregister(registration).is_err() {
                     tracing::warn!(
+                        target: crate::LOG_TARGET,
                         "a coordination tool registration could not be withdrawn on dispose"
                     );
                 }
@@ -480,11 +581,12 @@ impl Plugin for AgentCoordinationPlugin {
                     .is_err()
                 {
                     tracing::warn!(
+                        target: crate::LOG_TARGET,
                         "a coordination tool registration could not be drained on dispose"
                     );
                 }
             }
-            // (c) 代次令牌 → 成员台账 / 后台监控台账 → 各自 drain：取消在途成员轮次与后台监控，
+            // (c) 代次令牌 → 成员台账 / 在途 activation 表 → 各自 drain：取消在途成员轮次与后台监控，
             //     并 join 它们。
             //
             // 这里的 `drain_rounds` 是代次退出的唯一调用点（它关闭共享台账）；成员终止走的是
@@ -496,7 +598,7 @@ impl Plugin for AgentCoordinationPlugin {
                 ledger.cancel_all();
             }
             cleanup_lifecycle.drain_rounds().await;
-            // 后台监控台账与成员台账同一位置、同一套写法：先取消（在途等待各自丢弃），再 join
+            // 在途 activation 表与成员台账同一位置、同一套写法：先取消（在途等待各自丢弃），再 join
             // 全部监控任务。它不取消代次令牌——那是上面这一步的职责。
             cleanup_background.cancel_all();
             cleanup_background.drain().await;
@@ -518,6 +620,27 @@ impl Plugin for AgentCoordinationPlugin {
             return Err(io::Error::other(
                 "the agent coordination cleanup could not be registered",
             ));
+        }
+
+        // 11. 启动期孤儿回收（三时机里的"下次启动"）：本进程还没有会话，因此不排除任何会话。
+        //     回收跑在代次拥有的任务里：代次退役会取消它，装配本身不等一次目录扫描。
+        let sweep_team = Arc::clone(&team);
+        let sweep = context.spawn_task(async move {
+            match sweep_team.sweep_orphans_as().await {
+                Ok(deleted) if !deleted.is_empty() => {
+                    tracing::info!(
+                        teams = deleted.len(),
+                        "orphan teams were reclaimed at startup"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(code = error.code(), "the startup orphan team sweep failed");
+                }
+            }
+        });
+        if sweep.is_err() {
+            tracing::warn!("the startup orphan team sweep could not be scheduled");
         }
         Ok(())
     }
@@ -559,11 +682,73 @@ fn team_enabled(flags: Option<&FeatureFlagSdk>) -> bool {
         Some(flags) => flags.get_feature_value::<bool>(TEAM_FEATURE, true),
         None => {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 feature = TEAM_FEATURE,
                 "the feature flag service is absent; the team tools are registered as if the feature were on"
             );
             true
         }
+    }
+}
+
+/// 订阅两个会话销毁事件：在该会话关闭或删除后收尾它登记的团队。
+///
+/// 两个事件都可能到达（删除通常伴随一次关闭），收尾本身幂等（见
+/// [`TeamCoordinator::reclaim_session_teams_as`]）。监听器是全局的：团队属于哪个会话由档案里的
+/// `leader_session` 决定，不能按注册代次的会话过滤。
+fn register_session_cleanup(
+    context: &PluginRunContext,
+    team: Arc<TeamCoordinator>,
+) -> Result<(), io::Error> {
+    let closed = Arc::clone(&team);
+    context
+        .on::<SessionClosedEvent>(
+            Listener::observer(move |_, envelope: EventEnvelope<SessionClosedPayload>| {
+                let team = Arc::clone(&closed);
+                async move {
+                    reclaim_session_teams(&team, &envelope.session_id()).await;
+                    Ok::<(), CallbackError>(())
+                }
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map_err(|_| {
+            io::Error::other("the team session closed listener could not be registered")
+        })?;
+    context
+        .on::<SessionDeletedEvent>(
+            Listener::observer(move |_, envelope: EventEnvelope<SessionDeletedPayload>| {
+                let team = Arc::clone(&team);
+                async move {
+                    reclaim_session_teams(&team, &envelope.session_id()).await;
+                    Ok::<(), CallbackError>(())
+                }
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map_err(|_| {
+            io::Error::other("the team session deleted listener could not be registered")
+        })?;
+    Ok(())
+}
+
+/// 收尾一个会话登记的团队；失败只记一条 WARN。
+///
+/// 事件是通知型的：收尾失败不能让会话关闭/删除的调用方失败，也不重试——下一次启动的扫描会继续
+/// 处理残留目录。
+async fn reclaim_session_teams(team: &TeamCoordinator, session_id: &core_contracts::SessionId) {
+    match team.reclaim_session_teams_as(session_id).await {
+        Ok(reclaimed) if !reclaimed.is_empty() => tracing::info!(
+            session_id = session_id.as_str(),
+            teams = reclaimed.len(),
+            "the teams of a closed session were reclaimed"
+        ),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(
+            session_id = session_id.as_str(),
+            code = error.code(),
+            "the teams of a closed session could not be reclaimed"
+        ),
     }
 }
 
@@ -592,6 +777,7 @@ async fn retire_tools(runtime: &ToolRuntimeService, registrations: &[ToolRegistr
     for registration in registrations {
         if runtime.unregister(registration).is_err() {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 "a coordination tool registration could not be withdrawn after a failed assembly"
             );
         }
@@ -599,6 +785,7 @@ async fn retire_tools(runtime: &ToolRuntimeService, registrations: &[ToolRegistr
     for registration in registrations {
         if runtime.drain_registration(registration).await.is_err() {
             tracing::warn!(
+                target: crate::LOG_TARGET,
                 "a coordination tool registration could not be drained after a failed assembly"
             );
         }
@@ -606,4 +793,5 @@ async fn retire_tools(runtime: &ToolRuntimeService, registrations: &[ToolRegistr
 }
 
 mod factory;
+mod public_events;
 pub use factory::{Activation, Factory};

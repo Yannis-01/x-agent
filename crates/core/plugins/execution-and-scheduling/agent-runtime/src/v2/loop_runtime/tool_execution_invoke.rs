@@ -5,7 +5,7 @@ use super::{
 };
 use crate::v2::envelope::envelope;
 use agent_runtime_contracts::execution_and_scheduling::{
-    LoopErrorReason, ToolFailureKind, ToolResult,
+    LoopErrorReason, ToolEvidence, ToolFailureKind, ToolResult,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::Event as _;
@@ -24,6 +24,9 @@ impl LoopEngine {
         &self,
         ctx: &mut LoopContext,
     ) -> Result<(), (LoopErrorReason, String)> {
+        if ctx.internal.approval.is_none() {
+            ctx.internal.approval = self.stage_approval(ctx);
+        }
         let results = BatchRunner {
             runtime: self,
             ctx,
@@ -31,12 +34,22 @@ impl LoopEngine {
         }
         .run_batch()
         .await;
+        if !self.settle_approval(ctx) {
+            return Ok(());
+        }
+        // 结果写回批次：每个调用按它在批次里的位置得到一个结果。
+        let results: Vec<ToolResult> = results.into_iter().collect();
+        debug_assert_eq!(results.len(), ctx.turn().tools.calls.len());
+        for (index, result) in results.into_iter().enumerate() {
+            ctx.turn_mut().tools.set_result(index, result);
+        }
+        debug_assert!(ctx.turn().tools.is_settled());
         // 工具调用计数按模型给出的调用数量累计，与执行方式和单个调用的结果无关。
-        let count = u32::try_from(ctx.current_turn.tool_calls.len()).unwrap_or(u32::MAX);
-        ctx.payload.turn.tool_results = results;
-        ctx.current_turn.summary.usage.tool_calls = count;
-        ctx.current_turn.summary.tools_submitted = count;
-        ctx.report.usage.tool_calls = ctx.report.usage.tool_calls.saturating_add(count);
+        let count = u32::try_from(ctx.turn().tools.calls.len()).unwrap_or(u32::MAX);
+        let turn = ctx.turn_mut();
+        turn.summary.usage.tool_calls = count;
+        turn.summary.tools_submitted = count;
+        ctx.progress.record_tool_calls(count);
 
         // 会话服务是必需依赖：工具结果必须写入会话，下一轮的请求上下文才能读到。
         let Some(plugin_ctx) = self.plugin_ctx.as_ref() else {
@@ -46,11 +59,32 @@ impl LoopEngine {
             ));
         };
         let sessions = session_service(plugin_ctx)?;
-        let calls = ctx.current_turn.tool_calls.clone();
-        let results = ctx.payload.turn.tool_results.clone();
-        append_tool_results(ctx, &sessions, &calls, &results)
-            .await
-            .map_err(|error| (LoopErrorReason::HandlerFailed, error))
+        let calls = ctx
+            .turn()
+            .tools
+            .calls
+            .iter()
+            .map(|call| ContentBlock::ToolUse {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                input: call.arguments.clone(),
+                caller: None,
+                cache_control: None,
+            })
+            .collect::<Vec<_>>();
+        let results = ctx
+            .turn()
+            .tools
+            .results()
+            .expect("every tool call writes a result");
+        append_tool_results(
+            ctx,
+            &sessions,
+            &calls,
+            &results.into_iter().cloned().collect::<Vec<_>>(),
+        )
+        .await
+        .map_err(|error| (LoopErrorReason::HandlerFailed, error))
     }
 
     /// 这次调用和它在模型回复里对应的内容块的位置；模型输出这次调用时记录。
@@ -62,7 +96,7 @@ impl LoopEngine {
         index: usize,
     ) -> Option<(ToolCallRef<'a>, ev::BlockLocation)> {
         let call = tool_call_at(ctx, index)?;
-        let block = ctx.current_turn.tool_blocks.get(call.id).cloned()?;
+        let block = ctx.turn().tools.calls[index].location.clone()?;
         Some((call, block))
     }
 
@@ -80,7 +114,7 @@ impl LoopEngine {
             ev::ToolCallStarted {
                 session_id: ctx.input.session_id.clone(),
                 run_id: ctx.input.run_id.clone(),
-                turn_id: ctx.current_turn.summary.turn_id.clone(),
+                turn_id: ctx.turn().summary.turn_id.clone(),
                 call_id: call.id.to_owned(),
                 tool: call.name.to_owned(),
                 input: call.input.clone(),
@@ -110,7 +144,7 @@ impl LoopEngine {
         let payload = ev::ToolCallCompleted {
             session_id: ctx.input.session_id.clone(),
             run_id: ctx.input.run_id.clone(),
-            turn_id: ctx.current_turn.summary.turn_id.clone(),
+            turn_id: ctx.turn().summary.turn_id.clone(),
             call_id: call.id.to_owned(),
             tool: call.name.to_owned(),
             input: input.clone(),
@@ -118,27 +152,14 @@ impl LoopEngine {
             result: result.clone(),
             ended_at_ms: super::reply_events_invoke::now_ms(),
         };
-        let emitted = plugin_ctx.emit::<ev::ToolCallCompletedEvent>(envelope(
+        // 工具完成事件由总线在接收侧监听同一事件并落盘，发布方不等待持久化结果。
+        let event = envelope(
             ev::ToolCallCompletedEvent::NAME,
             ctx.input.session_id.to_string(),
-            payload.clone(),
-        ));
-        // 工具完成事件使用本轮派生的工具 Scope，关闭子 Scope 不影响父执行。
-        let scope = ctx
-            .public_event_scope
-            .as_ref()
-            .map(|scope| scope.tool(call.id.to_owned()));
-        super::public_events::publish(
-            scope.as_ref(),
-            &ctx.input.cancellation,
-            plugin_ctx,
-            core_runtime_services::runtime_public_events::RuntimePublicEvent::ToolCompleted(
-                payload,
-            ),
-        );
-        if let Some(scope) = scope {
-            scope.close();
-        }
+            payload,
+        )
+        .with_visibility(ev::ToolCallCompletedEvent::VISIBILITY);
+        let emitted = plugin_ctx.emit::<ev::ToolCallCompletedEvent>(event);
         Self::report_emit_failure("loop.tool_call_completed", emitted);
     }
 }
@@ -321,10 +342,18 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
             return;
         };
         // 运行已经取消时不再调用工具运行时，这个调用没有开始，也就没有开始事件。
-        if !self.ctx.is_cancelled() {
+        let started = !self.ctx.is_cancelled();
+        if started {
+            if !self.runtime.authorize_start(self.ctx, index) {
+                self.record(slots, index, unavailable_result(), None);
+                return;
+            }
             self.runtime.started(self.ctx, index);
         }
         let (result, effective) = self.invoke_or_cancel(call.clone()).await;
+        if started {
+            self.runtime.reconcile(self.ctx, index, &result);
+        }
         self.record(slots, index, result, effective);
     }
 
@@ -373,10 +402,17 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
         let executed: Vec<(usize, ToolResult, Option<serde_json::Value>)> =
             futures_util::future::join_all(running.into_iter().map(|(index, call)| async move {
                 // 运行已经取消时不再调用工具运行时，这个调用没有开始，也就没有开始事件。
-                if !self.ctx.is_cancelled() {
+                let started = !self.ctx.is_cancelled();
+                if started {
+                    if !self.runtime.authorize_start(self.ctx, index) {
+                        return (index, unavailable_result(), None);
+                    }
                     self.runtime.started(self.ctx, index);
                 }
                 let (result, effective) = self.invoke_or_cancel(call).await;
+                if started {
+                    self.runtime.reconcile(self.ctx, index, &result);
+                }
                 // 同时执行的调用互不等待：结果一返回就发布结束事件。
                 self.notify_completed(index, &result, effective.as_ref());
                 (index, result, effective)
@@ -396,6 +432,8 @@ struct ToolCallRef<'a> {
     name: &'a str,
     /// 模型给出的调用参数。
     input: &'a serde_json::Value,
+    /// 调用所在内容块的消息标识；回复没有正常结束时为空。
+    message_id: Option<&'a str>,
 }
 
 /// 准备一个调用的结局。
@@ -431,6 +469,10 @@ trait BatchRuntime {
 
     /// 一个调用即将执行。默认什么都不做；真实的工具运行时在这里发布开始事件。
     fn started(&self, _ctx: &LoopContext, _index: usize) {}
+    fn reconcile(&self, _ctx: &LoopContext, _index: usize, _result: &ToolResult) {}
+    fn authorize_start(&self, _ctx: &LoopContext, _index: usize) -> bool {
+        true
+    }
 
     /// 一个调用得到了结果。默认什么都不做；真实的工具运行时在这里发布结束事件。
     /// 同时执行的调用在各自返回时调用，所以每个调用的结束事件紧跟它自己的结果。
@@ -450,18 +492,7 @@ impl BatchRuntime for LoopEngine {
         ctx: &'a LoopContext,
         call: &'a ToolCallRef<'a>,
     ) -> Pin<Box<dyn Future<Output = Option<PreparedSlot<ToolPreparedCall>>> + Send + 'a>> {
-        Box::pin(
-            self.prepare_tool(
-                ctx,
-                call.id,
-                call.name,
-                call.input,
-                ctx.current_turn
-                    .tool_blocks
-                    .get(call.id)
-                    .map(|block| block.message_id.as_str()),
-            ),
-        )
+        Box::pin(self.prepare_tool(ctx, call.id, call.name, call.input, call.message_id))
     }
 
     fn invoke<'a>(
@@ -471,6 +502,33 @@ impl BatchRuntime for LoopEngine {
         Box::pin(self.invoke_tool(call))
     }
 
+    fn reconcile(&self, ctx: &LoopContext, index: usize, result: &ToolResult) {
+        if let (Some(plugin), Some(call)) = (self.plugin_ctx.as_ref(), tool_call_at(ctx, index)) {
+            let evidence = if super::approval::cancelled_before_grant(ctx) {
+                ToolEvidence::NotExecuted
+            } else if super::approval::skip_completion(ctx) {
+                return;
+            } else {
+                tool_evidence(result)
+            };
+            let _ = crate::v2::runtime::recovery::tool(plugin, &ctx.input, call.id, evidence);
+        }
+    }
+    fn authorize_start(&self, ctx: &LoopContext, index: usize) -> bool {
+        let Some(plugin) = self.plugin_ctx.as_ref() else {
+            return true;
+        };
+        let Some(call) = tool_call_at(ctx, index) else {
+            return false;
+        };
+        crate::v2::runtime::recovery::tool(
+            plugin,
+            &ctx.input,
+            call.id,
+            agent_runtime_contracts::execution_and_scheduling::ToolEvidence::Started,
+        )
+        .is_ok()
+    }
     fn started(&self, ctx: &LoopContext, index: usize) {
         self.notify_tool_started(ctx, index);
     }
@@ -482,34 +540,64 @@ impl BatchRuntime for LoopEngine {
         result: &ToolResult,
         effective: Option<&serde_json::Value>,
     ) {
-        self.notify_tool_completed(ctx, index, effective, result);
+        if !super::approval::skip_completion(ctx) {
+            self.notify_tool_completed(ctx, index, effective, result);
+        }
+    }
+}
+
+fn tool_evidence(result: &ToolResult) -> ToolEvidence {
+    match result {
+        ToolResult::Skipped
+        | ToolResult::Rejected { .. }
+        | ToolResult::Failed {
+            kind: ToolFailureKind::Rejected,
+            ..
+        } => ToolEvidence::NotExecuted,
+        ToolResult::Completed(_)
+        | ToolResult::Failed {
+            kind: ToolFailureKind::Execution,
+            ..
+        } => ToolEvidence::Completed,
+        // Timeouts, unavailable runtimes and future unrecognized failure
+        // kinds cannot establish whether an invocation took effect.
+        ToolResult::OutcomeUnknown | ToolResult::Cancelled | ToolResult::Failed { .. } => {
+            ToolEvidence::Unknown
+        }
     }
 }
 
 /// 取出本轮里下标为 `index` 的工具调用；下标超出本轮的调用数量时返回 `None`。
 fn tool_call_at(ctx: &LoopContext, index: usize) -> Option<ToolCallRef<'_>> {
-    match ctx.current_turn.tool_calls.get(index)? {
-        ContentBlock::ToolUse {
-            id, name, input, ..
-        } => Some(ToolCallRef { id, name, input }),
-        _ => unreachable!("tool calls only contain ToolUse blocks"),
-    }
+    let call = ctx.turn().tools.calls.get(index)?;
+    Some(ToolCallRef {
+        id: &call.id,
+        name: &call.name,
+        input: &call.arguments,
+        message_id: call
+            .location
+            .as_ref()
+            .map(|block| block.message_id.as_str()),
+    })
 }
 
 /// 按调用顺序取出本轮的工具调用。
 fn tool_calls(ctx: &LoopContext) -> Vec<ToolCallRef<'_>> {
-    ctx.current_turn
-        .tool_calls
+    ctx.turn()
+        .tools
+        .calls
         .iter()
-        .map(|block| match block {
-            ContentBlock::ToolUse {
-                id, name, input, ..
-            } => ToolCallRef { id, name, input },
-            _ => unreachable!("tool calls only contain ToolUse blocks"),
+        .map(|call| ToolCallRef {
+            id: &call.id,
+            name: &call.name,
+            input: &call.arguments,
+            message_id: call
+                .location
+                .as_ref()
+                .map(|block| block.message_id.as_str()),
         })
         .collect()
 }
-
 /// 服务调用出错时一个调用的结果；宿主上下文已失效或服务已撤下，这个调用没有办法再
 /// 取得结果。
 fn unavailable_result() -> ToolResult {

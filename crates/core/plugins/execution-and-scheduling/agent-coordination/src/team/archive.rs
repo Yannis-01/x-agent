@@ -176,6 +176,76 @@ impl ArchiveLayer {
         Self { fs, paths, signal }
     }
 
+    /// 宿主在独占实例锁下、向外发布协作服务前核对上一代的进程内成员。
+    /// 已知实例仍在或状态不确定时保留原状态。只回收执行占位，任务记录与邮箱继续保留。
+    pub async fn reconcile_in_process_members(
+        &self,
+        runtime: &agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService,
+        protected: impl Fn(&core_contracts::SessionId) -> bool,
+    ) -> Result<usize, AgentCoordinationError> {
+        use agent_coordination_contracts::team::{MemberStatus, TeamBackend};
+        use agent_runtime_contracts::execution_and_scheduling::AgentError;
+        use core_contracts::SessionId;
+
+        let mut released = 0;
+        for entry in self.scan_all().await? {
+            let Some(mut manifest) = entry.manifest else {
+                continue;
+            };
+            if manifest.name != entry.team_name || manifest.revision == u64::MAX {
+                continue;
+            }
+            let original = manifest.clone();
+            let mut changed = 0;
+            for member in &mut manifest.members {
+                if member.backend != TeamBackend::InProcess || member.status == MemberStatus::Idle {
+                    continue;
+                }
+                let sid = SessionId::from(member.member_agent_id.as_str());
+                if !protected(&sid)
+                    && matches!(
+                        runtime.api.status(&sid),
+                        Err(AgentError::NotFound | AgentError::Disposed)
+                    )
+                {
+                    member.status = MemberStatus::Idle;
+                    member.updated_at = Utc::now();
+                    changed += 1;
+                }
+            }
+            if changed == 0 {
+                continue;
+            }
+            // 只替换扫描时的那一版。并发更新、移除和同名重建都不能被旧扫描结果覆盖。
+            let target = self
+                .resolve(self.paths.manifest_path(&entry.team_name))
+                .await?;
+            let Some((current, version)) = self.read_current(&entry.team_name, &target).await?
+            else {
+                continue;
+            };
+            if current != original {
+                continue;
+            }
+            let text = serialise(&stamped(advance(manifest, current.revision)))?;
+            match self
+                .fs
+                .write_text(
+                    &target,
+                    &text,
+                    FsWriteIntent::ReplaceIfVersion { version },
+                    &self.signal,
+                )
+                .await
+            {
+                Ok(_) => released += changed,
+                Err(e) if e.code == FsErrorCode::StaleVersion => continue,
+                Err(e) => return Err(archive_error(&e)),
+            }
+        }
+        Ok(released)
+    }
+
     /// 解析一个绝对路径；失败按 [`AgentCoordinationError::Archive`] 报出。
     async fn resolve(&self, path: PathBuf) -> Result<FsTarget, AgentCoordinationError> {
         self.fs
@@ -259,13 +329,15 @@ impl ArchiveLayer {
                 continue;
             }
             let Some(team_name) = entry.name.to_str() else {
-                tracing::warn!("a team directory whose name is not UTF-8 was skipped");
+                tracing::warn!(
+                    target: crate::LOG_TARGET,"a team directory whose name is not UTF-8 was skipped");
                 continue;
             };
             // 目录名是磁盘上的既有数据，可能是任何东西；`manifest_path` 的断言只覆盖本进程自己
             // 拼的名字，所以这里先按同一条规则跳过怪名字，读路径不会因为别人写的目录名而 panic。
             if !is_single_segment(team_name) {
                 tracing::warn!(
+                    target: crate::LOG_TARGET,
                     team_name,
                     "a team directory whose name is not one path segment was skipped"
                 );
@@ -501,6 +573,7 @@ fn directory_error(error: &std::io::Error) -> AgentCoordinationError {
 /// 记录一次"单份档案被跳过"的诊断：只带团队名与稳定错误码，不带路径。
 fn warn_skipped(team_name: &str, error: &AgentCoordinationError) {
     tracing::warn!(
+        target: crate::LOG_TARGET,
         team_name,
         code = error.code(),
         "a team archive was skipped while listing the teams root"

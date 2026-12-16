@@ -16,7 +16,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::service::session_meta::SessionMetaService;
 use context_management_contracts::session::session::SessionApi;
@@ -40,6 +39,7 @@ use super::ids;
 use super::message_api::is_locked;
 use super::registry::{Registry, SessionEntry};
 use super::search::SearchRanker;
+use crate::codeagent::transcript::PendingInits;
 
 /// 日志 target。
 pub(super) const LOG_TARGET: &str = "codeagent_session";
@@ -57,19 +57,20 @@ pub type Random = Arc<dyn Fn() -> u128 + Send + Sync>;
 pub(crate) struct SessionInner {
     /// 转录端口。
     pub(crate) transcript: Arc<TranscriptService>,
+    /// 待落盘的会话初始化登记表：新建会话只登记 init，磁盘上的转录等第一次真实写入才建。
+    pub(crate) pending: PendingInits,
     /// 会话元数据端口：会话列表、详情与导出经它读取标题、标签等元数据。
     pub(crate) meta: Arc<SessionMetaService>,
     /// 生命周期事件出口。
     pub(crate) events: Arc<dyn SessionEventSink>,
     /// 运行配置。
     pub(crate) config: SessionConfig,
-    /// 设置服务：缺席时 compact 前消息一律按默认值（展示）处理。
-    pub(crate) settings: Option<SettingsProvider>,
     /// 时钟。
     pub(crate) clock: Clock,
     /// 随机源。
     pub(crate) random: Random,
     /// 进程级会话注册表。
+    pub(crate) archive_gate: crate::codeagent::session_gate::ArchiveGate,
     pub(crate) registry: RwLock<Registry>,
     /// 代理式检索的排序器，经 [`Session::with_ranker`] 注入；全部克隆共享，未注入时为空。
     pub(crate) ranker: Arc<OnceLock<Arc<dyn SearchRanker>>>,
@@ -91,33 +92,31 @@ pub(crate) struct DisposeTicket {
 
 impl Session {
     /// 以给定的端口与配置创建核心；默认时钟取系统时间，默认随机源为 [`ids::new_random`]。
+    ///
+    /// `pending` 必须与发表 `TranscriptService` 的 [`Transcript`](crate::codeagent::transcript::Transcript)
+    /// 把握同一份登记表（`Transcript::pending_inits()`）：会话在创建时把 init 登记进去，转录侧在
+    /// 第一次写入时物化它。两者不共享时新会话永远不会落盘。
     pub fn new(
         transcript: Arc<TranscriptService>,
         meta: Arc<SessionMetaService>,
         events: Arc<dyn SessionEventSink>,
         config: SessionConfig,
+        pending: PendingInits,
     ) -> Self {
         Self {
             inner: Arc::new(SessionInner {
                 transcript,
+                pending,
                 meta,
                 events,
                 config,
-                settings: None,
                 clock: Arc::new(|| (ids::now_epoch_ms(), ids::now_iso8601())),
                 random: Arc::new(ids::new_random),
+                archive_gate: Default::default(),
                 registry: RwLock::new(Registry::default()),
                 ranker: Arc::new(OnceLock::new()),
             }),
         }
-    }
-
-    /// 注入设置服务（适配器接线 / 测试接缝）；须在 `Session` 被克隆共享之前调用。
-    pub fn with_settings(mut self, settings: SettingsProvider) -> Self {
-        Arc::get_mut(&mut self.inner)
-            .expect("session seams are set before the session is shared")
-            .settings = Some(settings);
-        self
     }
 
     /// 替换时钟（测试接缝）；须在 `Session` 被克隆共享之前调用。
@@ -220,15 +219,62 @@ impl Session {
         if !self.remove_disposed_entry(session_id, &write_lock) {
             return false;
         }
+        // 从未落盘的会话关闭后不留登记：磁盘上没有它的转录，保留登记只会让它在之后的写入里
+        // 突然复活成一份文件。
+        self.inner.pending.forget(session_id);
         // ⑤ 会话写锁已在排空前释放；事件订阅方对同一会话的任何操作都不会撞上这把锁。
         // 工作区只有标识、尚未按 ID 补全 `cwd` 时按 `None` 发出（契约 `SessionClosedPayload.cwd`）。
-        let cwd = self.get_workspace(session_id).ok().and_then(|workspace| workspace.cwd);
-        self.inner.events.closed(SessionClosedPayload {
-            session_id: session_id.clone(),
-            cwd,
-            reason,
-        });
+        let cwd = self
+            .get_workspace(session_id)
+            .ok()
+            .and_then(|workspace| workspace.cwd);
+        self.inner
+            .events
+            .closed(session_id, SessionClosedPayload { cwd, reason });
         true
+    }
+
+    /// 销毁一个会话并连带销毁它下面全部已登记的会话：先更深的下级、再直接下级，最后是会话本身。
+    ///
+    /// 返回会话本身是否被本次调用销毁；会话未登记时返回 `false`。下级的收尾不阻断：并发关闭先把
+    /// 某个下级撤掉时它的 `dispose` 返回 `false`，这正是期望的结果。
+    pub(super) async fn dispose_tree(
+        &self,
+        session_id: &SessionId,
+        reason: SessionCloseReason,
+    ) -> bool {
+        match self.close_order(session_id) {
+            Ok(descendants) => self.dispose_in_order(descendants, session_id, reason).await,
+            Err(_) => false,
+        }
+    }
+
+    /// 关闭顺序：先全部已登记下级（深层在前），由调用方最后销毁会话本身。
+    ///
+    /// 只在关闭之前取一次：关闭之后注册表里已经查不到这些下级。会话未登记时返回
+    /// `Err(NotFound)`，与关闭本身对未登记会话的答复一致。
+    pub(super) fn close_order(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Vec<SessionId>, SessionError> {
+        let registry = self.read_registry()?;
+        if registry.get(session_id).is_none() {
+            return Err(SessionError::NotFound);
+        }
+        Ok(registry.descendants(session_id))
+    }
+
+    /// 按 `close_order` 给出的顺序销毁：先逐个销毁下级，再销毁会话本身。
+    pub(super) async fn dispose_in_order(
+        &self,
+        descendants: Vec<SessionId>,
+        session_id: &SessionId,
+        reason: SessionCloseReason,
+    ) -> bool {
+        for descendant in descendants {
+            self.dispose(&descendant, reason).await;
+        }
+        self.dispose(session_id, reason).await
     }
 
     /// 关闭前尽力 flush；禁用持久化的会话跳过，失败只告警、不阻断销毁。
@@ -421,7 +467,8 @@ impl SessionApi for Session {
         reason: Option<SessionCloseReason>,
     ) -> BoxFuture<'a, Result<CloseReport, SessionError>> {
         Box::pin(async move {
-            self.close_with_reason(session_id, reason.unwrap_or_default()).await
+            self.close_with_reason(session_id, reason.unwrap_or_default())
+                .await
         })
     }
 

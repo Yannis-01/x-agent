@@ -2,7 +2,9 @@
 
 use crate::{CommandCatalog, CommandConfig};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
+use core_runtime_services::http_server::HttpServerService;
 use skill_command_contracts::ExtensionError;
+use skill_command_contracts::lookup_hook_service;
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
 /// 斜杠命令同步器重新读取目录的间隔。
@@ -26,8 +28,10 @@ impl Plugin for CommandPlugin {
     }
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
-        // 可选：注册表挂载时贡献 `/<commandname>`。
-        InjectSpec::none().optional::<skill_command_contracts::SlashCommandRegistryService>()
+        // 可选：注册表挂载时贡献 `/<commandname>`；HTTP 服务挂载时登记命令接口。
+        InjectSpec::none()
+            .optional::<HttpServerService>()
+            .optional::<skill_command_contracts::SlashCommandRegistryService>()
     }
 
     async fn apply(
@@ -35,15 +39,30 @@ impl Plugin for CommandPlugin {
         context: PluginRunContext,
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        let catalog = Arc::new(skill_command_contracts::CommandCatalogService::new(
-            CommandCatalog::load(config)?,
+        let catalogue = Arc::new(CommandCatalog::load(config)?);
+        // 文件头里的钩子在命令被加载时登记。钩子插件晚于本插件挂载，所以这里
+        // 只留下查找钩子服务的方式，登记时再查找。
+        catalogue
+            .frontmatter_hooks()
+            .set_hook_lookup(lookup_hook_service(&context.context().clone()));
+        let catalog = Arc::new(skill_command_contracts::CommandCatalogService::from_shared(
+            catalogue.clone(),
         ));
         context
             .provide(catalog.clone())
             .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
-        // 先为“退役目录”的任务留一份目录句柄：下面的同步任务会取得 `catalog`
+        // 命令的 HTTP 边界随本代次登记：目录与路由由同一个插件拥有，
+        // 登记失败即激活失败。
+        if let Ok(http) = context.service_snapshot::<HttpServerService>() {
+            let registrar = http
+                .registrar_for(&context)
+                .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+            crate::http::register(&context, &registrar, catalog.clone())
+                .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+        }
+        // 先为“退役目录”的任务留一份服务句柄：下面的同步任务会取得 `catalog`
         // 的所有权，之后就不能再从这里复制了。
-        let catalogue = catalog.clone();
+        let retiring = catalog.clone();
         // 退役目录：撤销它删除文件的资格。目录的句柄可能仍被调用方持有，而
         // 新一代的目录正在使用同一个目录下的资产，旧句柄如果还能删除文件，
         // 就会把新一代正在使用的资产删掉。这一步不依赖斜杠注册表是否存在。
@@ -51,7 +70,7 @@ impl Plugin for CommandPlugin {
         context
             .spawn_task(async move {
                 cancellation.cancelled().await;
-                catalogue.retire();
+                retiring.retire();
             })
             .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
 
@@ -59,7 +78,13 @@ impl Plugin for CommandPlugin {
         if let Ok(registry) =
             context.service_snapshot::<skill_command_contracts::SlashCommandRegistryService>()
         {
-            let sync = Arc::new(crate::slash::CommandSlashSync::new());
+            let sync = Arc::new(
+                crate::slash::CommandSlashSync::new()
+                    .with_inline(Arc::new(inline_shell(&context)))
+                    .with_subtasks(Arc::new(skill_command_contracts::BackgroundSubtasks::new(
+                        context.context().clone(),
+                    ))),
+            );
             // 目录扫描在阻塞线程池上完成，不占 Tokio 的执行线程。
             if let Some(commands) = crate::slash::CommandSlashSync::snapshot(catalog.clone()).await
             {
@@ -89,6 +114,13 @@ impl Plugin for CommandPlugin {
                 .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
             slash = Some((registry, sync));
         }
+        // 命令定义的钩子：启动后收集一次，配置变化后重新收集。重载命令时的
+        // 收集在 `reload` 模块里，与斜杠命令的对齐放在同一次重载中。
+        let hooks = Arc::new(crate::hook_definitions::HookSource::new(
+            &context,
+            Arc::clone(&catalogue),
+        ));
+        crate::hook_definitions::mount(&context, Arc::clone(&hooks))?;
         // `server.reload`：让斜杠命令立即与目录对齐，并报告重新扫描的结果，
         // 见 `reload` 模块。
         crate::reload::mount(
@@ -96,10 +128,19 @@ impl Plugin for CommandPlugin {
             crate::reload::ReloadSources {
                 catalog: catalog.clone(),
                 slash,
+                hooks,
             },
         )?;
         Ok(())
     }
+}
+
+/// 执行正文里的内联命令的组件。命令执行服务可能晚于本插件挂载，所以只在
+/// 这里留下查找它的方式，执行时再查找。
+fn inline_shell(context: &PluginRunContext) -> skill_command_contracts::InlineShell {
+    skill_command_contracts::InlineShell::new(skill_command_contracts::lookup_shell_service(
+        &context.context().clone(),
+    ))
 }
 
 mod factory;
