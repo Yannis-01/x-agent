@@ -29,7 +29,7 @@ pub use model::{
 pub use store::{PendingQuestionStore, QuestionDecision, QuestionStoreError};
 pub use tool::{
     AskRequest, AskUserQuestionOutcome, AskUserQuestionTool, CANCELLED_REASON, DECLINED_REASON,
-    NoopQuestionEvents, QuestionEvents, QuestionOrigin, QuestionToolError,
-    SessionDirectoryResolver, TIMEOUT_REASON, finish, option_labels, project_wire_answers,
+    NoopQuestionEvents, QuestionEvents, QuestionOrigin, QuestionToolError, TIMEOUT_REASON, finish,
+    option_labels, project_wire_answers,
 };
 pub use validate::{PreviewViolation, QuestionValidationError, validate};

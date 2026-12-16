@@ -26,6 +26,6 @@ pub use question::{
     QuestionAskedProperties, QuestionDecision, QuestionEvents, QuestionOption, QuestionOrigin,
     QuestionRejected, QuestionRejectedProperties, QuestionReplied, QuestionRepliedProperties,
     QuestionResultMetadata, QuestionStoreError, QuestionTool, QuestionToolError,
-    QuestionToolResult, QuestionValidationError, SessionDirectoryResolver, TIMEOUT_REASON, finish,
-    option_labels, project_wire_answers, validate,
+    QuestionToolResult, QuestionValidationError, TIMEOUT_REASON, finish, option_labels,
+    project_wire_answers, validate,
 };

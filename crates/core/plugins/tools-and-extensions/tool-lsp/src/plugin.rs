@@ -18,9 +18,20 @@ use tool_execution_contracts::{ToolInputRewriteInput, ToolInputRewriter};
 /// installs this through the shared Runtime's input rewriter.
 pub fn lsp_rewriter(options: LspOptions) -> ToolInputRewriter {
     Arc::new(move |input: Arc<ToolInputRewriteInput>| {
-        let options = options.clone();
+        let mut options = options.clone();
         Box::pin(async move {
             if input.is_required() {
+                // The runtime freezes the session's working directory into the
+                // call before rewrite. A relative path belongs to that session,
+                // not to the directory the process was started from.
+                if let Some(cwd) = input
+                    .origin()
+                    .workspace_id()
+                    .map(|id| std::path::Path::new(id.as_str()))
+                    .filter(|path| path.is_absolute())
+                {
+                    options.main_cwd = cwd.to_owned();
+                }
                 crate::lsp::rewrite(input.arguments().clone(), &options)
             } else {
                 Ok(input.arguments().clone())

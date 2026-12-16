@@ -297,8 +297,8 @@ async fn reply_settles_the_waiting_tool() {
 
 /// 客户端答复时带上自己看到的会话目录；提问登记的目录必须与它相同才能通过归属校验。
 ///
-/// 这是 TUI 实际发出的请求形态。服务进程的工作目录可以和会话目录不同，因此
-/// 插件登记提问时必须用会话目录，否则这条请求会被当作别的目录下的提问而返回 404。
+/// 这是 TUI 实际发出的请求形态。工具登记提问时用的是运行时冻结进调用的会话目录，
+/// 与这里登记的值相同；按别的目录提交则被当作别的目录下的提问而返回 404。
 #[tokio::test]
 async fn a_reply_scoped_to_the_session_directory_settles_its_question() {
     let (_runtime, router, store) = start().await;

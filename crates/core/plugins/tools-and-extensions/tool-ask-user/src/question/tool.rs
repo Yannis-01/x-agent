@@ -120,16 +120,7 @@ pub struct AskUserQuestionTool {
     store: PendingQuestionStore,
     events: Arc<dyn QuestionEvents>,
     origin: QuestionOrigin,
-    /// 按会话解析提问所属目录；为 `None` 时一律取 `origin.directory`。
-    session_directory: Option<SessionDirectoryResolver>,
 }
-
-/// 按会话解析提问所属目录的端口。
-///
-/// 客户端答复时带的是会话目录，因此提问归属必须与它是同一个值，否则归属校验会把
-/// 这次答复当作别的目录下的提问而拒绝。目录只来自宿主，模型无法通过参数把提问记到
-/// 别的目录。
-pub type SessionDirectoryResolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 impl AskUserQuestionTool {
     /// 用挂起表、事件出口与提问归属装配一个执行体。
@@ -138,34 +129,13 @@ impl AskUserQuestionTool {
         events: Arc<dyn QuestionEvents>,
         origin: QuestionOrigin,
     ) -> Self {
-        Self::with_session_directories(store, events, origin, None)
-    }
-
-    /// 同 [`Self::new`]，并按会话解析提问所属目录。
-    pub fn with_session_directories(
-        store: PendingQuestionStore,
-        events: Arc<dyn QuestionEvents>,
-        origin: QuestionOrigin,
-        session_directory: Option<SessionDirectoryResolver>,
-    ) -> Self {
         Self {
             store,
             events,
             origin,
-            session_directory,
         }
     }
 
-    /// 本次提问所属的工作目录。
-    ///
-    /// 优先取会话的当前工作目录：客户端答复与列表对账都用这个值。会话服务缺席、
-    /// 会话已结束或目录不可用时回退到装配方给出的目录，提问不会因此失败。
-    fn directory_for(&self, session_id: &str) -> String {
-        self.session_directory
-            .as_ref()
-            .and_then(|resolve| resolve(session_id))
-            .unwrap_or_else(|| self.origin.directory.clone())
-    }
     /// 登记到工具运行时的定义。
     ///
     /// 上游运行时的 `ToolDefinition` 就是模型可见的全部声明：名称、描述与参数 schema。
@@ -234,10 +204,9 @@ impl AskUserQuestionTool {
         execution: ToolExecution,
     ) -> Result<ToolBodyOutput, ToolRuntimeError> {
         let context = execution.prepared().context();
-        let Some(mut request) = ask_request(context, &self.origin) else {
+        let Some(request) = ask_request(context, &self.origin) else {
             return Err(ToolRuntimeError::Unavailable);
         };
-        request.directory = self.directory_for(&request.session_id);
         let arguments = execution.prepared().effective_arguments();
         let input: AskUserQuestionInput =
             serde_json::from_value(arguments.clone()).map_err(|error| {
@@ -373,8 +342,6 @@ impl AskUserQuestionTool {
             serde_json::from_str(arguments).map_err(QuestionToolError::Malformed)?;
         validate::validate(&input).map_err(QuestionToolError::Invalid)?;
 
-        let mut request = request;
-        request.directory = self.directory_for(&request.session_id);
         let pending = PendingQuestion {
             id: new_request_id(),
             session_id: request.session_id,
@@ -593,14 +560,21 @@ pub fn option_labels(question: &super::model::Question) -> impl Iterator<Item = 
 /// 从工具运行时的调用上下文推导发起提问所需的身份信息。
 ///
 /// 会话取自运行时验证过的上下文，绝不取自模型参数：模型无法伪造别人的会话来
-/// 提问。工作目录先取会话的当前目录（客户端答复时带的就是它），会话服务缺席时
-/// 回退到装配方给定的 [`QuestionOrigin::directory`]。调用上下文里的 `subject_id`
-/// 是发起调用的插件，`workspace_id` 是工作区标识，都不是资源所有者或工作目录。
-/// 没有会话的调用无处展示问答卡片，按不可用处理。
+/// 提问。工作目录同样取自运行时冻结进这次调用的会话目录：客户端答复时带的就是
+/// 它，两者必须相同。调用上下文未携带目录时回退到装配方给定的
+/// [`QuestionOrigin::directory`]。调用上下文里的 `subject_id` 是发起调用的插件，
+/// 不是资源所有者。没有会话的调用无处展示问答卡片，按不可用处理。
 fn ask_request(context: &ToolCallContext, origin: &QuestionOrigin) -> Option<AskRequest> {
     let request = context.request();
     let caller = context.access().caller();
     let session_id = request.session_id.as_ref()?.as_str().to_owned();
+    // 运行时把会话的当前工作目录冻结在 `workspace_id` 里，与文件、Shell 工具同源。
+    let directory = request
+        .workspace_id
+        .as_ref()
+        .map(|id| id.as_str())
+        .filter(|path| std::path::Path::new(path).is_absolute())
+        .unwrap_or(origin.directory.as_str());
     // 子代理提问时带上来源，客户端据此走非模态的横幅而不是主对话框。主代理没有
     // 来源：v2 Loop 用会话 ID 作为调用方 agent_id，与子代理 ID 无法区分，所以只有
     // 调用方 agent_id 与会话 ID 不同时才视为子代理。
@@ -613,7 +587,7 @@ fn ask_request(context: &ToolCallContext, origin: &QuestionOrigin) -> Option<Ask
         });
     Some(AskRequest {
         session_id,
-        directory: origin.directory.clone(),
+        directory: directory.to_owned(),
         owner_id: origin.owner_id.clone(),
         turn_id: request.turn_id.as_ref().map(|id| id.as_str().to_owned()),
         tool: None,

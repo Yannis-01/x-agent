@@ -1,7 +1,7 @@
 use crate::{
     ASK_USER_QUESTION_TOOL_NAME, AskRequest, AskUserQuestionOutcome, AskUserQuestionTool,
     NoopQuestionEvents, PendingQuestionStore, QuestionAnswer, QuestionDecision, QuestionOrigin,
-    QuestionStoreError, QuestionToolError, SessionDirectoryResolver,
+    QuestionStoreError, QuestionToolError,
 };
 use std::sync::{Arc, Mutex};
 
@@ -146,54 +146,6 @@ fn invalid_form_reports_the_design_message_and_registers_nothing() {
         _ => panic!("expected a validation error"),
     }
     assert!(tool.store().is_empty());
-}
-
-fn tool_with_session_directories(
-    directories: Option<SessionDirectoryResolver>,
-) -> AskUserQuestionTool {
-    AskUserQuestionTool::with_session_directories(
-        PendingQuestionStore::new(),
-        Arc::new(NoopQuestionEvents),
-        origin(),
-        directories,
-    )
-}
-
-#[test]
-fn the_session_directory_wins_over_the_assembled_origin() {
-    let resolver: SessionDirectoryResolver =
-        Arc::new(|session| (session == "session-1").then(|| "C:\\Users\\me\\project".to_owned()));
-    let tool = tool_with_session_directories(Some(resolver));
-    let outcome = tool.ask(VALID, request("turn-1")).unwrap();
-    let AskUserQuestionOutcome::Waiting { request_id, .. } = outcome else {
-        panic!("expected the tool to wait for an answer");
-    };
-    let pending = tool.store().pending(&request_id).unwrap();
-    assert_eq!(pending.directory, "C:\\Users\\me\\project");
-}
-
-#[test]
-fn an_unresolvable_session_falls_back_to_the_assembled_origin() {
-    // 会话已结束或目录不可读：解析器返回 `None`，提问仍然记到装配目录下。
-    let resolver: SessionDirectoryResolver = Arc::new(|_session| None);
-    let tool = tool_with_session_directories(Some(resolver));
-    let outcome = tool.ask(VALID, request("turn-3")).unwrap();
-    let AskUserQuestionOutcome::Waiting { request_id, .. } = outcome else {
-        panic!("expected the tool to wait for an answer");
-    };
-    let pending = tool.store().pending(&request_id).unwrap();
-    assert_eq!(pending.directory, "/work");
-}
-
-#[test]
-fn without_a_resolver_the_assembled_origin_is_used() {
-    let tool = tool_with_session_directories(None);
-    let outcome = tool.ask(VALID, request("turn-4")).unwrap();
-    let AskUserQuestionOutcome::Waiting { request_id, .. } = outcome else {
-        panic!("expected the tool to wait for an answer");
-    };
-    let pending = tool.store().pending(&request_id).unwrap();
-    assert_eq!(pending.directory, "/work");
 }
 
 #[test]

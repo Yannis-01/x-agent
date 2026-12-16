@@ -13,7 +13,6 @@
 "source_components" = ["tool-execution"]
 
 [ "dependencies" ]
-"context-management-contracts" = { workspace = true }
 "core-contracts" = { workspace = true }
 "cordis-plugin-sdk" = { workspace = true }
 "core-plugin-catalog" = { path = "../../../../../crates/core/contracts/core-plugin-catalog" }

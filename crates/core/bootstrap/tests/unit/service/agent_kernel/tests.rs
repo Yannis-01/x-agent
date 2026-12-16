@@ -358,7 +358,12 @@ async fn real_assembly_freezes_every_registered_tool_on_the_legacy_permission_pa
     }
 }
 
-/// 工具调用上下文按 run_id 取回：会话、Agent 与实例级 allow/deny 与 v2 一致；
+/// 一个与本机平台无关的绝对目录，代表会话的工作目录。
+fn session_project_directory() -> std::path::PathBuf {
+    std::env::temp_dir().join("session-project")
+}
+
+/// 工具调用上下文按 run_id 取回：会话、工作目录、Agent 与实例级 allow/deny 与 v2 一致；
 /// 未登记的 Run 不构造任何工具调用。
 #[tokio::test]
 async fn call_context_is_bound_to_the_run_and_honours_the_agent_tool_policy() {
@@ -404,6 +409,7 @@ async fn call_context_is_bound_to_the_run_and_honours_the_agent_tool_policy() {
                         allow_background: Some(false),
                     },
                 ),
+                directory: Some(session_project_directory()),
             },
         )
         .unwrap();
@@ -424,6 +430,15 @@ async fn call_context_is_bound_to_the_run_and_honours_the_agent_tool_policy() {
     // 已登记的 Run：会话、后台开关与工具策略都来自登记的调用背景。
     let context = (assembly.tool.context)(&request("run-1")).unwrap();
     assert_eq!(context.request().session_id.as_ref(), Some(&session));
+    assert_eq!(
+        context
+            .request()
+            .workspace_id
+            .as_ref()
+            .map(|id| std::path::PathBuf::from(id.as_str())),
+        Some(session_project_directory()),
+        "the call carries the session directory, as the v2 loop does"
+    );
     assert!(!context.request().allow_background);
     let access = context.access();
     let allowed = tool_execution_contracts::ToolName::new("count.a").unwrap();
@@ -881,6 +896,7 @@ async fn real_assembly_executes_a_legacy_tool_through_the_original_runtime() {
                 session_id: core_contracts::SessionId::from("session-real-legacy"),
                 agent_id: "agent-real-legacy".into(),
                 tool_policy: None,
+                directory: None,
             },
         )
         .unwrap();
