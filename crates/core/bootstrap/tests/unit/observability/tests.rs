@@ -40,6 +40,7 @@ fn local_logging_accepts_security_and_plugin_dependency_diagnostics() {
             std::io::sink,
             std::io::sink,
             std::io::sink,
+            std::io::sink,
         ),
         || {
             tracing::error!(target: "codeagent_security", severity = "P0", "fixture security event");
@@ -95,6 +96,7 @@ fn local_logging_accepts_permission_approval_workspace_and_sandbox_diagnostics()
             std::io::sink,
             std::io::sink,
             std::io::sink,
+            std::io::sink,
         ),
         || {
             tracing::info!(
@@ -131,18 +133,21 @@ fn local_logging_accepts_permission_approval_workspace_and_sandbox_diagnostics()
     );
 }
 
-/// SDV for `subscriber` 中 Agent Runtime 一族与两个输出层的关系
+/// SDV for `subscriber` 中 Agent Runtime 一族与三个输出层的关系
 ///
 /// # Brief
-/// 1. 用两个内存 writer 分别作为本机日志层和 Agent Runtime 文件层的输出。
+/// 1. 用三个内存 writer 分别作为本机日志层、Agent Runtime 文件层和 tool-runtime 文件层的输出。
 /// 2. 以协调插件（团队与装配）、Agent Runtime、工具运行时、后台任务的 target，以及宿主自己的 target 和无关 target 各发一条事件。
-/// 3. 断言前四个 target 的事件同时进入文件层与本机层，宿主事件只进入本机层，无关 target 两处都不进入。
+/// 3. 断言前四个 target 的事件同时进入运行时文件层与本机层，工具运行时事件另进 tool-runtime 文件层，
+///    宿主事件只进入本机层，无关 target 三处都不进入。
 #[test]
 fn sdv_observability_routes_agent_runtime_family_to_the_runtime_log_and_local_diagnostics() {
     let local = Captured::default();
     let runtime_log = Captured::default();
+    let tool_runtime_log = Captured::default();
     let local_writer = local.clone();
     let runtime_writer = runtime_log.clone();
+    let tool_runtime_writer = tool_runtime_log.clone();
     tracing::subscriber::with_default(
         super::subscriber(
             None,
@@ -150,6 +155,7 @@ fn sdv_observability_routes_agent_runtime_family_to_the_runtime_log_and_local_di
             move || runtime_writer.clone(),
             std::io::sink,
             std::io::sink,
+            move || tool_runtime_writer.clone(),
             std::io::sink,
         ),
         || {
@@ -199,6 +205,11 @@ fn sdv_observability_routes_agent_runtime_family_to_the_runtime_log_and_local_di
     assert_eq!(runtime_lines[3]["target"], "codeagent_background_jobs");
     assert_eq!(runtime_lines[3]["fields"]["task_id"], "task-1");
 
+    let tool_runtime_lines = tool_runtime_log.lines();
+    assert_eq!(tool_runtime_lines.len(), 1);
+    assert_eq!(tool_runtime_lines[0]["target"], "codeagent_tool_runtime");
+    assert_eq!(tool_runtime_lines[0]["fields"]["call_id"], "call-1");
+
     let local_lines = local.lines();
     assert_eq!(local_lines.len(), 5);
     let local_targets: Vec<&str> = local_lines
@@ -237,6 +248,7 @@ fn sdv_observability_routes_context_management_events_only_to_its_own_file() {
             move || local_writer.clone(),
             move || runtime_writer.clone(),
             move || context_management_writer.clone(),
+            std::io::sink,
             std::io::sink,
             std::io::sink,
         ),
@@ -300,6 +312,7 @@ fn sdv_observability_routes_subagent_events_only_to_its_own_file() {
             move || local_writer.clone(),
             move || runtime_writer.clone(),
             move || context_management_writer.clone(),
+            std::io::sink,
             std::io::sink,
             move || subagent_writer.clone(),
         ),
