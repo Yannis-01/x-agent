@@ -1363,11 +1363,24 @@ fn task_notification(session: &str) -> TaskNotificationProperties {
         usage: None,
         foreground: None,
         cancelled: None,
+        settled_at_ms: None,
         attributes: [(String::from("agent_type"), serde_json::json!("subagent"))]
             .into_iter()
             .collect(),
         routing: Default::default(),
     }
+}
+
+/// 一条带结算标识的终态通知：同一任务的不同结算用各自的时刻与摘要。
+fn settled_notification(
+    session: &str,
+    summary: &str,
+    settled_at: i64,
+) -> TaskNotificationProperties {
+    let mut properties = task_notification(session);
+    properties.summary = summary.to_owned();
+    properties.settled_at_ms = Some(settled_at);
+    properties
 }
 
 /// `task.notification` 在 Run 进行中到达：通知按会话投进插队队列，下一轮请求以它为最新的
@@ -1463,6 +1476,99 @@ async fn task_notification_is_steered_into_the_next_turn() {
     assert!(
         persisted.head().is_mute,
         "the notification must be a bypass message"
+    );
+    runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 同一任务被反复唤醒时每次结算各自送达：重复投递同一次结算幂等，后一次结算不能被丢掉。
+///
+/// 后台子代理每被唤醒一轮都会重新登记并结算一次，`task_id` 始终不变。投递键若只取任务编号，
+/// 第二条起就会被实例当成重复输入丢掉，调用方再也收不到后续完成。
+#[tokio::test]
+async fn each_settlement_of_a_task_reaches_the_next_turn() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    let context_api = TestContext::default();
+    publish_context(&host, context_api.clone()).await;
+    let sessions = publish_sessions(&host).await;
+    context_api.attach_sessions(&sessions);
+    publish_model(
+        &host,
+        gated_tool_model(
+            Arc::clone(&entered),
+            Arc::clone(&release),
+            Arc::clone(&requests),
+        ),
+    )
+    .await;
+    publish_turn_attachment_collection(&host).await;
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeService>().unwrap();
+    let session = SessionId::from("repeat-notification-session");
+
+    let first = runtime
+        .api
+        .run_agent(request("repeat-notification-session", "hello"))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the first model request must start");
+    let first_turn = settled_notification(
+        "repeat-notification-session",
+        "第1轮完成",
+        1_700_000_000_000,
+    );
+    let second_turn = settled_notification(
+        "repeat-notification-session",
+        "第2轮完成",
+        1_700_000_000_001,
+    );
+    context
+        .emit::<TaskNotification>(first_turn.clone())
+        .expect("the notification must dispatch");
+    context
+        .emit::<TaskNotification>(first_turn)
+        .expect("redelivery must be idempotent");
+    context
+        .emit::<TaskNotification>(second_turn)
+        .expect("a later settlement of the same task must dispatch");
+    release.notify_one();
+
+    let report = runtime
+        .api
+        .wait_submission(&session, &first.submission_id)
+        .await
+        .unwrap();
+    let SubmissionOutcome::Executed(run) = &report.outcome else {
+        panic!("expected an executed run: {report:?}");
+    };
+    assert_eq!(run.outcome, LoopOutcome::Completed);
+
+    let requests = requests.lock().unwrap().clone();
+    let injected = requests[1]
+        .iter()
+        .filter_map(|message| match &message.content {
+            model_access_contracts::inference::MessageContent::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        injected.contains("第1轮完成"),
+        "the first settlement must be injected: {injected}"
+    );
+    assert!(
+        injected.contains("第2轮完成"),
+        "a later settlement is a new input, not a duplicate: {injected}"
+    );
+    assert_eq!(
+        injected.matches("第1轮完成").count(),
+        1,
+        "the redelivered settlement must stay deduplicated: {injected}"
     );
     runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
 }

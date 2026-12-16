@@ -156,6 +156,7 @@ async fn registers_task_mappings_and_publishes_public_events() {
         usage: None,
         foreground: Some(false),
         cancelled: None,
+        settled_at_ms: None,
         attributes: [
             (
                 String::from("agent_type"),
