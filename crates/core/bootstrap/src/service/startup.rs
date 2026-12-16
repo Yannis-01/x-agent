@@ -77,6 +77,8 @@ pub(crate) type FeatureFlagStartupFactory = Box<dyn FnOnce() -> FeatureFlagStart
 pub(crate) struct TrustedStartupPlugins {
     pub(super) settings: StartupSettings,
     pub(super) flag_settings_path: Option<PathBuf>,
+    /// Shared ACP transcript root when window-specific runtime databases are in use.
+    pub(super) session_root: Option<std::path::PathBuf>,
     /// 可信启动器的插件包信任根，生命周期跟随本次 Cordis 挂载。
     pub(super) package_trust: Option<TrustedKeyRing>,
     pub(super) feature_flags: Option<FeatureFlagStartupFactory>,
@@ -99,6 +101,7 @@ impl Default for TrustedStartupPlugins {
         Self {
             settings: StartupSettings::default(),
             flag_settings_path: None,
+            session_root: None,
             package_trust: None,
             feature_flags: None,
             policy_rules: Vec::new(),
@@ -122,6 +125,7 @@ impl From<HostAssembly> for TrustedStartupPlugins {
         let HostAssemblyParts {
             settings,
             flag_settings_path,
+            session_root,
             package_trust,
             feature_flags,
             policy_rules,
@@ -133,6 +137,7 @@ impl From<HostAssembly> for TrustedStartupPlugins {
         Self {
             settings,
             flag_settings_path,
+            session_root,
             package_trust,
             feature_flags,
             policy_rules,
@@ -371,6 +376,7 @@ impl LocalService {
         prepare_credentials: impl FnOnce(&Self) -> io::Result<()>,
     ) -> io::Result<Self> {
         let TrustedStartupPlugins {
+            session_root,
             settings,
             flag_settings_path,
             package_trust,
@@ -673,6 +679,7 @@ impl LocalService {
                                 .map(hot_profile::StartupProfile::publication),
                             &service_data_dir,
                             deletion_fence.clone(),
+                            session_root.as_deref(),
                             flag_settings_path.as_deref(),
                             feature_flags.take(),
                             flag_replacement.take(),

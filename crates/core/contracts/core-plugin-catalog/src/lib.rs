@@ -181,8 +181,8 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         plugin_id: "acp_integration",
         domain: "interfaces-and-services",
         directory: "crates/core/plugins/interfaces-and-services/acp-integration",
-        crate_name: None,
-        delivered: false,
+        crate_name: Some("codeagent_plugin_acp_integration"),
+        delivered: true,
     },
     LogicalPluginDescriptor {
         plugin_id: "cli_integration",
@@ -587,11 +587,6 @@ pub const RESERVED_PORTS: &[ReservedPortContract] = &[
     ReservedPortContract {
         plugin_id: "task_management",
         service_name: "codeagent.task.management.v0",
-        draft_version: 0,
-    },
-    ReservedPortContract {
-        plugin_id: "acp_integration",
-        service_name: "codeagent.acp.integration.v0",
         draft_version: 0,
     },
     ReservedPortContract {
