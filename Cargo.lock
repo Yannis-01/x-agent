@@ -2279,6 +2279,7 @@ dependencies = [
  "core-runtime-services",
  "core-wire",
  "environment-management-contracts",
+ "fancy-regex",
  "flate2",
  "futures-core",
  "futures-executor",
