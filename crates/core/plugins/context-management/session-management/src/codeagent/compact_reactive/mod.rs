@@ -6,5 +6,7 @@ mod footprint;
 #[allow(clippy::module_inception, reason = "插件模块与所属子域同名")]
 mod reactive;
 pub(crate) mod state;
+pub(crate) mod trim;
 
 pub use reactive::CompactReactive;
+pub use trim::TRIMMED_RESULT_PLACEHOLDER;

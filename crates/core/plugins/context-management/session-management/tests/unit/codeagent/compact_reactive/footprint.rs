@@ -1,6 +1,7 @@
-//! 会话规模与当前轮定位的单元测试：真实消息与压缩产物的计数、当前轮取最后一条用户消息。
+//! 会话规模与最后一轮定位的单元测试：真实消息与压缩产物的计数、最后一轮取最后一条助手户消息。
 
 use super::*;
+use context_management_contracts::ToolCallId;
 use context_management_contracts::session::{
     BoundaryMessage, ConversationMessage, ConversationMessageExt, MessageBlock, MessageHead,
     MessageHeadExt,
@@ -59,6 +60,16 @@ fn footprint_counts_real_messages_and_artifacts() {
 
 /// UT for 压缩必须让规模变小：真实消息减少才算有进展，只多出摘要不算。
 #[test]
+/// UT for 消息总数：真实消息与压缩产物都计入，与流程日志里的消息数同一口径。
+#[test]
+fn total_counts_real_messages_and_artifacts() {
+    let messages = vec![summary("s0"), user("u1"), boundary(), assistant("a2")];
+
+    let total = footprint(&messages).total();
+
+    assert_eq!(total, 4_usize);
+}
+
 fn footprint_orders_real_messages_before_artifacts() {
     assert!(
         Footprint {
@@ -80,27 +91,48 @@ fn footprint_orders_real_messages_before_artifacts() {
     );
 }
 
-/// UT for 当前轮定位：取最后一条用户消息，摘要虽然也是 user 角色但不算。
+/// 一条工具结果消息：角色为工具，内容是一个工具结果块，与运行时写会话的形态一致。
+fn tool(id: &str) -> Message {
+    let mut body = ConversationMessage::new(vec![MessageBlock::ToolResult {
+        tool_use_id: ToolCallId::new(id.to_owned()),
+        content: serde_json::Value::String("result".to_owned()),
+        is_error: false,
+    }]);
+    body.head.id = MessageId(id.to_owned());
+    Message::Tool(body)
+}
+
+/// UT for 最后一轮定位：最后一条助手消息和它后面的工具结果是最后一轮，起点是这条助手消息。
 #[test]
-fn current_turn_is_the_last_real_user_message() {
+fn current_round_starts_at_the_last_assistant_message() {
     let messages = vec![
         boundary(),
         summary("s1"),
         user("u1"),
         assistant("a1"),
+        tool("t1"),
         user("u2"),
         assistant("a2"),
-        summary("s2"),
+        tool("t2"),
+        tool("t3"),
     ];
 
-    assert_eq!(current_turn(&messages), Some(MessageId("u2".to_owned())));
+    assert_eq!(current_round(&messages), Some(MessageId("a2".to_owned())));
 }
 
-/// UT for 没有用户消息：只剩压缩产物的会话没有可保护的当前轮。
+/// UT for 第一次请求就超限：用户提问之后还没有助手消息时，最后一轮就是这条提问。
 #[test]
-fn current_turn_is_none_without_a_user_message() {
-    assert_eq!(current_turn(&[]), None);
-    assert_eq!(current_turn(&[boundary(), summary("s1")]), None);
+fn the_prompt_is_the_round_while_no_assistant_message_follows_it() {
+    let messages = vec![user("u1"), assistant("a1"), tool("t1"), user("u2")];
+
+    assert_eq!(current_round(&messages), Some(MessageId("u2".to_owned())));
+}
+
+/// UT for 只剩压缩产物：没有需要保护的最后一轮。
+#[test]
+fn current_round_is_none_without_user_or_assistant_messages() {
+    assert_eq!(current_round(&[]), None);
+    assert_eq!(current_round(&[boundary(), summary("s1")]), None);
 }
 
 /// UT for 压缩产物识别：边界与带摘要标记的消息是压缩产物，普通用户消息不是。
