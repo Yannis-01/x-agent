@@ -110,8 +110,8 @@ impl Plugin for ExtensionSidecarPlugin {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar model response setup failed");
             return Err(error);
         }
-        if let Err(error) = hooks::install_system_transform(&context, &config.bridge) {
-            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar system transform setup failed");
+        if let Err(error) = hooks::install_loop_llm_request(&context, &config.bridge) {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar loop llm request setup failed");
             return Err(error);
         }
         if let Err(error) = hooks::install_session_compacting(&context, &config.bridge) {

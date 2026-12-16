@@ -147,6 +147,20 @@ fn ut_message_transform_round_trips_text_messages() {
 }
 
 #[test]
+fn ut_chat_message_text_reads_legacy_content_message_content() {
+    let view = serde_json::json!({
+        "content": {
+            "type": "user",
+            "message": {"role": "user", "content": "rewritten"},
+        },
+        "message": {"role": "user", "content": "rewritten"},
+        "parts": [],
+    });
+
+    assert_eq!(chat_message_text(&view).as_deref(), Some("rewritten"));
+}
+
+#[test]
 fn ut_request_params_map_and_protect_user_id() {
     let mut body = serde_json::json!({
         "temperature": 0.1,
