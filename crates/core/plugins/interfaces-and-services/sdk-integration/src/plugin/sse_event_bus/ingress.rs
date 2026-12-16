@@ -1,18 +1,18 @@
 //! 公开领域事件的接收侧入口。
 //!
-//! 业务插件只发布带统一外层的领域事件，不接触总线。分片、内容块和工具调用
-//! 结束由这里监听并接纳：校验外层可见性、按会话目录解析归属、把领域载荷投影
-//! 成总线事件后请求落盘。落盘结果不回传发布方（fire-and-forget），失败只记
-//! 日志；重开后的去重由发布键（事件标识）兜底。
+//! 业务插件只发布带统一外层的领域事件，不接触总线。分片、内容块、工具调用、
+//! 文件变更和实时流由这里监听并接纳：校验外层可见性、按会话目录解析归属，
+//! 然后把信封原样排队落盘——账本只记业务事实（领域事件名＋业务载荷），不做
+//! 任何对外格式转换；SDK 帧的翻译在读侧完成。落盘结果不回传发布方
+//! （fire-and-forget），失败只记日志；重开后的去重由发布键（事件标识）兜底。
 
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use agent_runtime_contracts::services::execution_and_scheduling::events::EventEnvelope;
-use core_contracts::sse_event::EventAppendInput;
+use core_contracts::sse_event::{EventAppendInput, PublicEventEnvelope};
 use core_runtime_services::event_scopes::EventScopesService;
 use std::sync::Arc;
 
 use super::service::SseEventBusService;
-use crate::plugin::sdk_event_adapter::{part_delta, part_updated, tool_call_part_updated};
 
 const LOG_TARGET: &str = "sdk_integration::sse_event_bus::ingress";
 
@@ -22,6 +22,7 @@ pub enum AcceptedProgress<'a> {
     Chunk(&'a ev::LlmChunkReceived),
     Block(&'a ev::LlmBlockReceived),
     ToolCompleted(&'a ev::ToolCallCompleted),
+    ToolProgress(&'a ev::ToolCallProgress),
 }
 
 impl<'a> AcceptedProgress<'a> {
@@ -30,85 +31,117 @@ impl<'a> AcceptedProgress<'a> {
             Self::Chunk(chunk) => chunk.session_id.as_str(),
             Self::Block(block) => block.session_id.as_str(),
             Self::ToolCompleted(tool) => tool.session_id.as_str(),
+            Self::ToolProgress(progress) => progress.session_id.as_str(),
         }
     }
 }
 
-/// 接收一个公开的模型分片：投影后落盘。
+/// 接收一个公开的模型分片：信封原样落盘。
 pub(super) fn chunk(
     scopes: &Arc<EventScopesService>,
     service: &SseEventBusService,
     event: &EventEnvelope<ev::LlmChunkReceived>,
 ) {
-    let Ok(properties) = serde_json::to_value(part_delta(&event.properties)) else {
-        reject("chunk_payload_not_serializable");
-        return;
-    };
     append(
         scopes,
         service,
         event,
-        "message.part.delta",
-        properties,
-        AcceptedProgress::Chunk(&event.properties),
+        Some(AcceptedProgress::Chunk(&event.properties)),
     );
 }
 
-/// 接收一个公开的内容块状态：不可渲染的内容不发。
+/// 接收一个公开的内容块状态：信封原样落盘。
 pub(super) fn block(
     scopes: &Arc<EventScopesService>,
     service: &SseEventBusService,
     event: &EventEnvelope<ev::LlmBlockReceived>,
 ) {
-    let Some(properties) = part_updated(&event.properties) else {
-        return;
-    };
-    let Ok(properties) = serde_json::to_value(properties) else {
-        reject("block_payload_not_serializable");
-        return;
-    };
     append(
         scopes,
         service,
         event,
-        "message.part.updated",
-        properties,
-        AcceptedProgress::Block(&event.properties),
+        Some(AcceptedProgress::Block(&event.properties)),
     );
 }
 
-/// 接收一个公开的工具调用结束状态：被跳过和结果未知时不发。
+/// 接收一个公开的工具调用结束状态：信封原样落盘。被跳过和结果未知的事实
+/// 也入账，读侧翻译时决定不发。
 pub(super) fn tool_completed(
     scopes: &Arc<EventScopesService>,
     service: &SseEventBusService,
     event: &EventEnvelope<ev::ToolCallCompleted>,
 ) {
-    let Some(properties) = tool_call_part_updated(&event.properties) else {
-        return;
-    };
-    let Ok(properties) = serde_json::to_value(properties) else {
-        reject("tool_payload_not_serializable");
-        return;
-    };
     append(
         scopes,
         service,
         event,
-        "message.part.updated",
-        properties,
-        AcceptedProgress::ToolCompleted(&event.properties),
+        Some(AcceptedProgress::ToolCompleted(&event.properties)),
     );
 }
 
-/// 共用落盘路径：可见性门禁、会话目录解析归属、追加并接受失败报警。
+/// 接收一个公开的工具进度快照：信封原样落盘。
+pub(super) fn tool_progress(
+    scopes: &Arc<EventScopesService>,
+    service: &SseEventBusService,
+    event: &EventEnvelope<ev::ToolCallProgress>,
+) {
+    append(
+        scopes,
+        service,
+        event,
+        Some(AcceptedProgress::ToolProgress(&event.properties)),
+    );
+}
+
+/// 接收一次公开的文件变更（工具视角）。
+pub(super) fn file_edited(
+    scopes: &Arc<EventScopesService>,
+    service: &SseEventBusService,
+    event: &EventEnvelope<ev::ToolCallFileEdit>,
+) {
+    append(scopes, service, event, None);
+}
+
+/// 接收一次公开的文件变更（文件系统视角）。
+pub(super) fn file_watcher_updated(
+    scopes: &Arc<EventScopesService>,
+    service: &SseEventBusService,
+    event: &EventEnvelope<ev::ToolCallFileEdit>,
+) {
+    append(scopes, service, event, None);
+}
+
+/// 接收一个实时文本分片：信封原样落盘，读侧转成实时形态的 `message.part.delta`。
+pub(super) fn live_token(
+    scopes: &Arc<EventScopesService>,
+    service: &SseEventBusService,
+    event: &EventEnvelope<ev::LiveToken>,
+) {
+    append(scopes, service, event, None);
+}
+
+/// 接收一个工具执行阶段实时信号：信封原样落盘，读侧转成实时形态的
+/// `message.part.updated`。
+pub(super) fn live_tool_phase(
+    scopes: &Arc<EventScopesService>,
+    service: &SseEventBusService,
+    event: &EventEnvelope<ev::LiveToolPhase>,
+) {
+    append(scopes, service, event, None);
+}
+
+/// 共用落盘路径：可见性门禁、会话目录解析归属、信封原样追加并接受失败报警。
+///
+/// 存进 journal 的记录就是信封本身：事件名是领域事件名（`agent-runtime/...`），
+/// 载荷是业务载荷；对外 wire 格式由读侧的 SDK 转换插件生成，账本不固化它。
 fn append<P>(
     scopes: &Arc<EventScopesService>,
     service: &SseEventBusService,
     event: &EventEnvelope<P>,
-    event_type: &str,
-    properties: serde_json::Value,
-    progress: AcceptedProgress<'_>,
-) {
+    progress: Option<AcceptedProgress<'_>>,
+) where
+    P: serde::Serialize,
+{
     if event.visibility != ev::EventVisibility::Public {
         return;
     }
@@ -116,7 +149,9 @@ fn append<P>(
         reject("event_without_session");
         return;
     };
-    if session_id != progress.session_id() {
+    if let Some(progress) = progress
+        && session_id != progress.session_id()
+    {
         reject("event_session_mismatch");
         return;
     }
@@ -129,19 +164,52 @@ fn append<P>(
         reject("event_session_unbound");
         return;
     };
-    let input = EventAppendInput::new(event_type, Some(session_id), properties);
+    let envelope = match envelope_of(event, session_id, workspace.clone()) {
+        Some(envelope) => envelope,
+        None => {
+            reject("envelope_payload_not_serializable");
+            return;
+        }
+    };
+    let input = EventAppendInput::from_envelope(envelope);
     if service
         .accept(
             Some(workspace),
             event.uuid.clone(),
             issued_at(),
             input,
-            Some(progress),
+            progress,
         )
         .is_err()
     {
         tracing::warn!(target: LOG_TARGET, "public_event_append_rejected");
     }
+}
+
+/// 把类型化业务载荷的信封转换成载荷为 JSON 的信封：外层字段逐项保留，
+/// 归属填写解析出的目录。业务载荷序列化失败时返回 `None`。
+fn envelope_of<P>(
+    event: &EventEnvelope<P>,
+    session_id: String,
+    workspace: String,
+) -> Option<PublicEventEnvelope>
+where
+    P: serde::Serialize,
+{
+    let properties = serde_json::to_value(&event.properties).ok()?;
+    let mut envelope = PublicEventEnvelope::new(
+        event.uuid.clone(),
+        event.r#type.clone(),
+        event.timestamp.clone(),
+        properties,
+    );
+    envelope.visibility = event.visibility;
+    envelope.source = event.source.clone();
+    envelope.meta = event.meta.clone();
+    envelope.version = event.version.clone();
+    envelope.session_id = Some(session_id);
+    envelope.workspace = Some(workspace);
+    Some(envelope)
 }
 
 fn reject(reason: &'static str) {

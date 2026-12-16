@@ -1258,10 +1258,9 @@ async fn mount_sse_event_bus_with_journal(
                 mappings,
                 runtime: Some(
                     core_runtime_services::runtime_public_events::RuntimePublicEvents {
-                        project: Arc::new(move |event| {
-                            let output = codeagent_plugin_sdk_integration::plugin::sdk_event_adapter::project_public_event(event)?;
-                            live_progress.record(event);
-                            Ok(output)
+                        // 实时预览从总线接收侧的进度回调取数，投影只负责落盘投影。
+                        project: Arc::new(|event| {
+                            codeagent_plugin_sdk_integration::plugin::sdk_event_adapter::project_public_event(event)
                         }),
                     },
                 ),

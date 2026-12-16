@@ -61,6 +61,10 @@
 [ "dependencies"."agent-runtime-contracts" ]
 "workspace" = true
 
+[ "dependencies"."time" ]
+"version" = "0.3"
+"features" = [ "formatting" ]
+
 [ "dependencies"."futures-util" ]
 "version" = "0.3"
 

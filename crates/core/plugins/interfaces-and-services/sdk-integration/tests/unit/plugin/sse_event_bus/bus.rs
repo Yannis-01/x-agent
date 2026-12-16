@@ -353,7 +353,6 @@ fn batched_retries_share_receipts_and_publish_progress_once_before_broadcast() {
                     recorded.lock().unwrap().push(("progress", index as u64));
                 })),
                 approx_bytes: 64,
-                queued_at: std::time::Instant::now(),
             }
         })
         .collect();

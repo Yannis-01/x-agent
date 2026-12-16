@@ -1,6 +1,8 @@
 //! 实时信号共享有界环形缓冲区。发布只复制有限数据，持久事件始终独立读取。
 
-use core_contracts::{CallContext, TransientUpdate};
+use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+use cordis_plugin_sdk::Event as _;
+use core_contracts::{CallContext, TransientUpdate, TurnId};
 use serde::Serialize;
 use std::sync::{
     Arc,
@@ -58,11 +60,10 @@ impl TransientHub {
         &self,
         call: &mut CallContext,
         turn_version: i64,
-        scopes: Option<Arc<core_runtime_services::event_scopes::EventScopesService>>,
+        context: Option<cordis_rs::Context>,
     ) -> Option<TurnSignals> {
-        // 复用执行所属会话的既有绑定，SSE 的安装与订阅都不负责创建业务关系。
-        let route = scopes.and_then(|scopes| scopes.0.session(call.session_id.as_ref()?.as_str()));
-        self.bind_inner(call, turn_version, route)
+        // 实时流的落盘走 Cordis：总线接收侧按会话目录解析归属并投影。
+        self.bind_inner(call, turn_version, context)
     }
 
     /// 调用方必须先取得匹配的持久执行租约，随后才能绑定固定的主体、会话与 Turn。
@@ -75,7 +76,7 @@ impl TransientHub {
         &self,
         call: &mut CallContext,
         turn_version: i64,
-        route: Option<core_runtime_services::event_scopes::EventScopeBinding>,
+        route: Option<cordis_rs::Context>,
     ) -> Option<TurnSignals> {
         let turn: Arc<str> = call.turn_id.as_ref()?.as_str().into();
         let scope = Arc::new(Scope {
@@ -86,12 +87,6 @@ impl TransientHub {
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).ok()?;
         let attempt_id = hex::encode(nonce);
-        let route = route.map(|session| {
-            session
-                .turn(turn.to_string(), attempt_id.clone())
-                .agent(format!("main:{attempt_id}"))
-        });
-        let cancellation = call.cancellation_token.clone();
         let live = Arc::new(AtomicBool::new(true));
         let observing = live.clone();
         let tokens = AtomicU64::new(0);
@@ -107,41 +102,64 @@ impl TransientHub {
                     return;
                 };
                 // 标识仅依赖本次尝试，不能通过跨会话的全局计数推断其他活动。
-                if let Some(binding) = &route {
-                    let mut properties = serde_json::to_value(&payload).unwrap_or_default();
-                    properties["turnID"] = serde_json::json!(&*turn);
-                    properties["turnStateVersion"] = serde_json::json!(turn_version);
-                    properties["attemptID"] = serde_json::json!(attempt_id);
-                    properties["streamSequence"] = serde_json::json!(id + 1);
-                    properties["occurredAt"] = serde_json::json!(
-                        OffsetDateTime::now_utc()
-                            .format(&Rfc3339)
-                            .unwrap_or_default()
-                    );
-                    let event_type = match payload {
-                        Payload::Token { .. } => "message.part.delta",
-                        Payload::Tool { .. } => "message.part.updated",
+                // 实时分片作为类型化事件经 Cordis 发布；总线接收侧投影成
+                // message.part.delta 的实时形态。发布失败只记日志，不中断执行。
+                if let Some(context) = &route {
+                    let published = match &payload {
+                        Payload::Token {
+                            text,
+                            token_index,
+                            turn_state_version,
+                        } => context
+                            .emit::<ev::LiveTokenEvent>(
+                                ev::EventEnvelope::new(
+                                    format!("{attempt_id}:{id}"),
+                                    ev::LiveTokenEvent::NAME,
+                                    OffsetDateTime::now_utc()
+                                        .format(&Rfc3339)
+                                        .unwrap_or_default(),
+                                    ev::LiveToken {
+                                        turn_id: TurnId::new(turn.to_string()),
+                                        attempt_id: attempt_id.clone(),
+                                        text: text.clone(),
+                                        stream_sequence: id + 1,
+                                        turn_state_version: *turn_state_version,
+                                        token_index: *token_index,
+                                    },
+                                )
+                                .with_source(ev::SOURCE)
+                                .with_session_id(scope.session.clone())
+                                .with_visibility(ev::EventVisibility::Public),
+                            )
+                            .is_ok(),
+                        Payload::Tool {
+                            operation,
+                            phase,
+                        } => context
+                            .emit::<ev::LiveToolPhaseEvent>(
+                                ev::EventEnvelope::new(
+                                    format!("{attempt_id}:{id}"),
+                                    ev::LiveToolPhaseEvent::NAME,
+                                    OffsetDateTime::now_utc()
+                                        .format(&Rfc3339)
+                                        .unwrap_or_default(),
+                                    ev::LiveToolPhase {
+                                        turn_id: TurnId::new(turn.to_string()),
+                                        attempt_id: attempt_id.clone(),
+                                        operation: (*operation).to_owned(),
+                                        phase: (*phase).to_owned(),
+                                        stream_sequence: id + 1,
+                                        turn_state_version: turn_version,
+                                    },
+                                )
+                                .with_source(ev::SOURCE)
+                                .with_session_id(scope.session.clone())
+                                .with_visibility(ev::EventVisibility::Public),
+                            )
+                            .is_ok(),
                     };
-                    let publish = || {
-                        binding.publish_sync(
-                            format!("{attempt_id}:{id}"),
-                            OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
-                            event_type.into(),
-                            properties,
-                        )
-                    };
-                    let receipt = if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
-                        handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-                    }) {
-                        tokio::task::block_in_place(publish)
-                    } else {
-                        publish()
-                    };
-                    if receipt.is_err() {
-                        cancellation.cancel();
-                        observing.store(false, Ordering::Release);
-                        tracing::warn!("public_event_publication_failed");
-                        return;
+                    if !published {
+                        tracing::warn!("live_stream_publication_failed");
                     }
                 }
                 let _ = channel.send(Arc::new(Signal {
