@@ -6,7 +6,7 @@
 #![allow(dead_code)]
 #![allow(unused_imports)]
 
-#[path = "../unit/service/agent_kernel/support.rs"]
+#[path = "../../../bootstrap-runtime/tests/unit/service/agent_kernel/support.rs"]
 pub mod fixtures;
 
 use std::collections::VecDeque;

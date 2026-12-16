@@ -1,0 +1,61 @@
+[package]
+name = "core-bootstrap-plan"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["default-tool-lsp"]
+default-tool-lsp = []
+
+[dependencies]
+core-assembly = { path = "../contracts/core-assembly" }
+core-contracts = { workspace = true }
+cordis-rs = { workspace = true }
+codeagent-plugin-plugin-framework = { path = "../plugins/infrastructure/plugin-framework" }
+thiserror = "2"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+agent-coordination-contracts = { workspace = true }
+agent-runtime-contracts = { workspace = true }
+authorization-and-approval-contracts = { workspace = true }
+background-jobs-contracts = { workspace = true }
+configuration-and-feature-flags-contracts = { workspace = true }
+context-management-contracts = { workspace = true }
+fs-contracts = { workspace = true }
+git-contracts = { workspace = true }
+hook-management-contracts = { workspace = true }
+identity-and-credentials-contracts = { workspace = true }
+mcp-contracts = { workspace = true }
+permission-contracts = { workspace = true }
+plugin-management-contracts = { workspace = true }
+sandbox-execution-contracts = { workspace = true }
+sdk-integration-contracts = { workspace = true }
+skill-command-contracts = { workspace = true }
+storage-contracts = { workspace = true }
+subagent-management-contracts = { workspace = true }
+task-jobs-contracts = { workspace = true }
+tool-execution-contracts = { workspace = true }
+
+codeagent-plugin-environment-management = { path = "../plugins/infrastructure/environment-management" }
+codeagent-plugin-execution-plans = { path = "../plugins/execution-and-scheduling/execution-plans" }
+codeagent-plugin-extension-management = { path = "../plugins/tools-and-extensions/extension-management" }
+codeagent-plugin-memory-management = { path = "../plugins/context-management/memory-management" }
+codeagent-plugin-permission = { path = "../plugins/agent-permissions-and-security/permission" }
+codeagent-plugin-permission-approval = { path = "../plugins/agent-permissions-and-security/permission-approval" }
+codeagent-plugin-sandbox-isolation = { path = "../plugins/infrastructure/sandbox-isolation" }
+codeagent-plugin-session-management = { path = "../plugins/context-management/session-management" }
+codeagent-plugin-tool-ask-user = { path = "../plugins/tools-and-extensions/tool-ask-user" }
+codeagent-plugin-tool-runtime = { path = "../plugins/tools-and-extensions/tool-runtime" }
+codeagent-plugin-tool-task = { path = "../plugins/tools-and-extensions/tool-task" }
+codeagent-plugin-tool-worktree = { path = "../plugins/tools-and-extensions/tool-worktree" }
+codeagent-plugin-workspace-management = { path = "../plugins/infrastructure/workspace-management" }
+codeagent-plugin-skill-tool = { path = "../plugins/tools-and-extensions/skill-tool" }
+codeagent-plugin-extension-context = { path = "../plugins/tools-and-extensions/extension-context" }
+codeagent-plugin-session-controller = { path = "../plugins/session-controller" }
+
+debug-sessions-contracts = { path = "../contracts/debug-sessions-contracts" }
+shell-contracts = { path = "../contracts/shell-contracts" }
+subprocess-contracts = { path = "../contracts/subprocess-contracts" }
+core-runtime-services = { path = "../contracts/core-runtime-services" }
+
+tokio = { version = "1", features = ["fs", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }

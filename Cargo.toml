@@ -132,6 +132,13 @@ members = [
     "crates/core/plugins/tools-and-extensions/plugin-management",
     "crates/core/plugins/session-controller",
     "crates/core/bootstrap",
+    "crates/core/bootstrap-cli",
+    "crates/core/bootstrap-plan",
+    "crates/core/bootstrap-runtime",
+    "crates/core/bootstrap-transport",
+    "crates/core/bootstrap-backup",
+    "crates/core/bootstrap-recovery",
+    "crates/core/bootstrap-agent-kernel",
 ]
 
 # The Cordis framework and the Agent contracts live in their own repositories.
