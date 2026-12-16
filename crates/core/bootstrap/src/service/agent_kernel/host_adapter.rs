@@ -31,7 +31,6 @@
 //! 候选默认 `digest::CANDIDATE_SCHEMA_VERSION`（=1，文档标注，待冻结）。
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use agent_runtime_contracts::agent_kernel::{
@@ -52,12 +51,6 @@ use serde::Serialize;
 
 /// 会话→工作区解析器：按会话标识取宿主事件作用域绑定的 workspace。
 pub type WorkspaceResolver = Arc<dyn Fn(&SessionId) -> Option<String> + Send + Sync>;
-
-/// 会话→工作目录解析器：按会话标识取会话当前的工作目录。
-///
-/// 与 v2 Loop 一样，工具调用的 `workspace_id` 取会话目录。一个常驻进程可以同时
-/// 服务多个目录下的会话，因此不能使用进程启动时的工作目录。
-pub type SessionDirectoryResolver = Arc<dyn Fn(&SessionId) -> Option<PathBuf> + Send + Sync>;
 
 /// 宿主 Turn 身份派生域（候选，待契约冻结）。
 pub const HOST_TURN_DOMAIN: &str = "agent_kernel.host.turn.v1";
@@ -257,8 +250,6 @@ pub struct RunCallContext {
     pub agent_id: String,
     /// 该 Agent 的工具策略（允许／禁止名单、是否允许转后台）。
     pub tool_policy: Option<agent_runtime_contracts::execution_and_scheduling::ToolPolicy>,
-    /// 会话登记时的工作目录，作为该 Run 每次工具调用的 `workspace_id`。
-    pub directory: Option<PathBuf>,
 }
 
 /// run ↔ 工具调用背景登记簿。Run 结束或会话释放时移除；内部数据，不进入公开载荷。
@@ -760,8 +751,6 @@ pub struct KernelHostAdapter {
     host_contexts: Option<Arc<codeagent_plugin_agent_kernel::HostContextRegistry>>,
     /// 会话→工作区解析器（宿主事件作用域登记簿）；缺席时不绑定 workspace。
     workspace_resolver: Option<WorkspaceResolver>,
-    /// 会话→工作目录解析器；缺席时工具调用不携带会话目录。
-    session_directory: Option<SessionDirectoryResolver>,
     pending_agent: Mutex<Option<PendingAgentContext>>,
 }
 
@@ -808,15 +797,8 @@ impl KernelHostAdapter {
             call_contexts,
             host_contexts: None,
             workspace_resolver: None,
-            session_directory: None,
             pending_agent: Mutex::new(None),
         }
-    }
-
-    /// 注入会话→工作目录解析器，使该 Run 的工具调用携带会话目录。
-    pub fn with_session_directory(mut self, resolver: SessionDirectoryResolver) -> Self {
-        self.session_directory = Some(resolver);
-        self
     }
 
     /// 注入会话→工作区解析器，使内核业务事件按会话归属进入对应 workspace 流。
@@ -832,13 +814,6 @@ impl KernelHostAdapter {
     ) -> Self {
         self.host_contexts = Some(contexts);
         self
-    }
-
-    /// 会话当前的工作目录；未注入解析器或会话不可用时为 `None`。
-    fn session_directory(&self, session_id: &SessionId) -> Option<PathBuf> {
-        self.session_directory
-            .as_ref()
-            .and_then(|resolve| resolve(session_id))
     }
 
     /// Supplies the admitted Agent instance for the next prompt. The host adapter
@@ -994,7 +969,6 @@ impl KernelHostAdapter {
                             session_id: session_id.clone(),
                             agent_id: request.agent_options.agent_id.as_str().to_owned(),
                             tool_policy: request.agent_options.presenter.tool_policy.clone(),
-                            directory: self.session_directory(&session_id),
                         },
                     )?;
                     self.identity.register_prompt(
@@ -1063,7 +1037,6 @@ impl KernelHostAdapter {
                 session_id: session_id.clone(),
                 agent_id: request.agent_options.agent_id.as_str().to_owned(),
                 tool_policy: request.agent_options.presenter.tool_policy.clone(),
-                directory: self.session_directory(&session_id),
             },
         )?;
         self.identity.register_prompt(

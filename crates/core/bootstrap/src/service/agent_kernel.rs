@@ -360,24 +360,6 @@ pub(crate) async fn mount_runtime_facade(
             .and_then(|service| service.0.session(session_id.as_str()))
             .and_then(|binding| binding.origin().workspace.clone())
     });
-    // 会话→工作目录：与 v2 Loop 同源，使该 Run 的每次工具调用都携带会话目录。
-    // 一个常驻进程可以同时服务多个目录下的会话，进程启动目录不能代替它。
-    // 业务调用走 `ServiceRef::call`，服务退役后解析自动失败而不是读到旧代次。
-    let sessions = runtime
-        .context()
-        .get::<context_management_contracts::session::service::SessionService>()
-        .ok();
-    let session_directory: host_adapter::SessionDirectoryResolver = Arc::new(move |session_id| {
-        sessions
-            .as_ref()
-            .and_then(|service| {
-                service
-                    .call(|service, _| service.api.get_cwd(session_id))
-                    .ok()
-            })
-            .and_then(Result::ok)
-            .filter(|path| path.is_absolute())
-    });
     let adapter = Arc::new(
         host_adapter::KernelHostAdapter::with_call_contexts(
             factory,
@@ -387,8 +369,7 @@ pub(crate) async fn mount_runtime_facade(
             call_contexts,
         )
         .with_host_contexts(host_contexts.contexts.clone())
-        .with_workspace_resolver(workspace_resolver)
-        .with_session_directory(session_directory),
+        .with_workspace_resolver(workspace_resolver),
     );
     // 交互式语义来自进程启动方式（与 v2 Runtime 同源）：启动上下文服务缺席时
     // 按交互式处理，与 core_runtime_services::launch_mode 的缺省口径一致。
@@ -538,14 +519,6 @@ pub(crate) fn real_assembly(
                 call_context.session_id = Some(background.session_id.clone());
                 call_context.turn_id = Some(request.turn_id.clone());
                 call_context.allow_background = policy.allow_background.unwrap_or(true);
-                // 与 v2 相同：会话目录冻结进这次调用，工具据此解析相对路径
-                // 与会话级资源的归属，而不是使用进程启动时的工作目录。
-                call_context.workspace_id = background
-                    .directory
-                    .as_deref()
-                    .filter(|path| path.is_absolute())
-                    .and_then(|path| path.to_str())
-                    .map(|path| core_contracts::WorkspaceId::new(path.to_owned()));
                 ToolCallContext::new(call_context, access).map_err(|_| {
                     KernelError::new(
                         KernelErrorCode::InvalidInput,
