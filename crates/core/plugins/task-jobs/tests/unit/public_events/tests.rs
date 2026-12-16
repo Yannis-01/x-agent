@@ -19,6 +19,7 @@ fn sdv_task_payload_keeps_sdk_fields_and_drops_internal_routing() {
         usage: None,
         foreground: Some(false),
         cancelled: None,
+        settled_at_ms: None,
         // `agent_type` 是 SDK 类型里的已知字段；其他工具自定义字段不在本次断言范围内。
         attributes: [(
             String::from("agent_type"),
@@ -99,6 +100,7 @@ fn sdv_started_only_attributes_survive_only_the_started_projection() {
         usage: None,
         foreground: Some(false),
         cancelled: None,
+        settled_at_ms: Some(1_700_000_000_000),
         attributes: attributes(),
         routing: TaskEventRouting {
             parent_session_id: Some("parent-1".into()),
@@ -109,6 +111,10 @@ fn sdv_started_only_attributes_survive_only_the_started_projection() {
     assert!(
         payload.get("parent_agent_id").is_none(),
         "the terminal event does not declare it: {payload}"
+    );
+    assert!(
+        payload.get(crate::plugin::jobs::SETTLED_AT_FIELD).is_none(),
+        "the settlement mark is stripped from the public projection: {payload}"
     );
     assert_eq!(payload["agent_type"], "general-purpose", "{payload}");
     let sdk: core_wire::events::task::EventTaskNotificationProperties =
