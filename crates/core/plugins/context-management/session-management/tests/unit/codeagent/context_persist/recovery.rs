@@ -314,6 +314,35 @@ fn reference_carries_size_and_path_but_no_preview() {
     });
 }
 
+/// UT for 引用里的路径用正斜杠：反斜杠进模型请求的 JSON 后会被转义，模型照抄回工具参数时
+/// 多转义或少转义都会读不到文件（落盘目录固定含 `\tool_result-…`，少转义时 `\t` 成了制表符）。
+#[test]
+fn reference_path_uses_forward_slashes_and_points_to_the_file() {
+    run(async {
+        let fixture = fixture();
+        fixture.session.set_messages(vec![tool_message("t0", LONG)]);
+
+        fixture
+            .persist
+            .persist_for_recovery(&sid(), None, 0_usize, UNLIMITED)
+            .await;
+
+        let path = reference_path(&first_result_text(&fixture.session));
+        assert!(!path.contains('\\'), "reference path: {path}");
+        assert!(Path::new(&path).is_file(), "reference path: {path}");
+    });
+}
+
+/// 引用块里 `saved to:` 之后、换行之前的路径。
+fn reference_path(block: &str) -> String {
+    block
+        .split("saved to: ")
+        .nth(1)
+        .and_then(|rest| rest.split('\n').next())
+        .expect("reference path")
+        .to_owned()
+}
+
 /// UT for 过短的结果不落盘：落盘后不会让上下文变小，原文保留。
 #[test]
 fn short_results_are_left_alone() {

@@ -1,7 +1,7 @@
 //! `session-fork` 的集成测试：真实 JSONL 后端（提供 fork 能力）+ 真实 `session` 插件 + 假元数据存储。
 //!
 //! 覆盖 clone（完整 / 从压缩边界开始）、branch（基线指针 + 读时回放）、子代理形态落盘与重启恢复、
-//! 锚点截断、`session/created` 补发、下级会话查询与错误分支。全部断言经公开接口完成；时间与随机源
+//! 锚点截断、`session-management/session/created` 补发、下级会话查询与错误分支。全部断言经公开接口完成；时间与随机源
 //! 与 `codeagent_session` 一致（递增计数器），因此新会话 ID 是固定序列。
 
 use crate::support;
@@ -54,12 +54,12 @@ struct Harness {
     service: Arc<TranscriptService>,
     session: Session,
     meta: FakeMetaApi,
-    /// 会话生命周期事件出口的记录：fork 经由 `Session` 自己的 sink 发布 `session/created`。
+    /// 会话生命周期事件出口的记录：fork 经由 `Session` 自己的 sink 发布 `session-management/session/created`。
     sink_events: Arc<Mutex<Vec<RecordedEvent>>>,
 }
 
 impl Harness {
-    /// 该会话的 `session/created` 附带参数；没发过则为 `None`。
+    /// 该会话的 `session-management/session/created` 附带参数；没发过则为 `None`。
     fn created_params(
         &self,
         session_id: &SessionId,
@@ -69,21 +69,21 @@ impl Harness {
             .unwrap()
             .iter()
             .find_map(|event| match event {
-                RecordedEvent::Created(payload) if &payload.session_id == session_id => {
+                RecordedEvent::Created(event_session, payload) if event_session == session_id => {
                     Some(payload.params.clone())
                 }
                 _ => None,
             })
     }
 
-    /// 该会话发布了几次 `session/created`；正常是 1 次（源会话由 create_session 各发一次）。
+    /// 该会话发布了几次 `session-management/session/created`；正常是 1 次（源会话由 create_session 各发一次）。
     fn created_count(&self, session_id: &SessionId) -> usize {
         self.sink_events
             .lock()
             .unwrap()
             .iter()
             .filter(|event| {
-                matches!(event, RecordedEvent::Created(payload) if &payload.session_id == session_id)
+                matches!(event, RecordedEvent::Created(event_session, payload) if event_session == session_id)
             })
             .count()
     }
@@ -291,7 +291,7 @@ async fn clone_copies_the_whole_context_and_keeps_the_source_intact() {
         ["msg-1", "msg-2"],
         "源会话不受影响"
     );
-    // 分叉出来的会话对订阅方是一次新建：补发一次 `session/created`，并带上来源信息。
+    // 分叉出来的会话对订阅方是一次新建：补发一次 `session-management/session/created`，并带上来源信息。
     let created = h
         .created_params(&outcome.session_id)
         .expect("session/created 已补发");
@@ -632,19 +632,35 @@ impl MetaEventPort for SilentMetaEvents {
         Box::pin(async { MetaChangeDecision::Allow })
     }
 
-    fn change_post<'a>(&'a self, _payload: MetaChangePayload) -> BoxFuture<'a, ()> {
+    fn change_post<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _payload: MetaChangePayload,
+    ) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
 
-    fn create<'a>(&'a self, _payload: MetaCreatePayload) -> BoxFuture<'a, ()> {
+    fn create<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _payload: MetaCreatePayload,
+    ) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
 
-    fn resume<'a>(&'a self, _payload: MetaResumePayload) -> BoxFuture<'a, ()> {
+    fn resume<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _payload: MetaResumePayload,
+    ) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
 
-    fn updated<'a>(&'a self, _payload: SessionMetaUpdatedPayload) -> BoxFuture<'a, ()> {
+    fn updated<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _payload: SessionMetaUpdatedPayload,
+    ) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
 }
@@ -699,10 +715,10 @@ async fn deliver_lifecycle_events(
 ) {
     for event in events {
         match event {
-            RecordedEvent::StateRestored(payload) if &payload.session_id == session_id => {
+            RecordedEvent::StateRestored(event_session, payload) if event_session == session_id => {
                 meta.on_state_restored(session_id).await
             }
-            RecordedEvent::Created(payload) if &payload.session_id == session_id => {
+            RecordedEvent::Created(event_session, payload) if event_session == session_id => {
                 meta.on_session_created(session_id, payload.params.clone())
                     .await
             }

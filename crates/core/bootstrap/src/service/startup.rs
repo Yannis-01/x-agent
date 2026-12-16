@@ -77,6 +77,8 @@ pub(crate) type FeatureFlagStartupFactory = Box<dyn FnOnce() -> FeatureFlagStart
 pub(crate) struct TrustedStartupPlugins {
     pub(super) settings: StartupSettings,
     pub(super) flag_settings_path: Option<PathBuf>,
+    /// Shared ACP transcript root when window-specific runtime databases are in use.
+    pub(super) session_root: Option<std::path::PathBuf>,
     /// 可信启动器的插件包信任根，生命周期跟随本次 Cordis 挂载。
     pub(super) package_trust: Option<TrustedKeyRing>,
     pub(super) feature_flags: Option<FeatureFlagStartupFactory>,
@@ -87,6 +89,8 @@ pub(crate) struct TrustedStartupPlugins {
     pub(super) declarative_hooks: Option<CodeAgentHooksConfig>,
     /// 本次进程的启动方式，在任何业务插件挂载之前发布；只有一次性的 CLI 运行是非交互式。
     pub(super) launch: core_runtime_services::LaunchMode,
+    /// AgentKernel 并行装配开关（默认关闭）。开启后内核代次并行 active，不切流。
+    pub(super) agent_kernel: super::AgentKernelStartup,
     pub(super) mounts: Vec<HostMountEntry>,
     /// 本进程显式选择的 inspector 端口；`None` 表示不启动 inspector。
     pub(super) inspector_port: Option<u16>,
@@ -97,6 +101,7 @@ impl Default for TrustedStartupPlugins {
         Self {
             settings: StartupSettings::default(),
             flag_settings_path: None,
+            session_root: None,
             package_trust: None,
             feature_flags: None,
             policy_rules: Vec::new(),
@@ -108,6 +113,7 @@ impl Default for TrustedStartupPlugins {
                 Vec::new(),
             )),
             launch: core_runtime_services::LaunchMode::Interactive,
+            agent_kernel: super::AgentKernelStartup::default(),
             mounts: Vec::new(),
             inspector_port: None,
         }
@@ -119,6 +125,7 @@ impl From<HostAssembly> for TrustedStartupPlugins {
         let HostAssemblyParts {
             settings,
             flag_settings_path,
+            session_root,
             package_trust,
             feature_flags,
             policy_rules,
@@ -130,6 +137,7 @@ impl From<HostAssembly> for TrustedStartupPlugins {
         Self {
             settings,
             flag_settings_path,
+            session_root,
             package_trust,
             feature_flags,
             policy_rules,
@@ -137,6 +145,7 @@ impl From<HostAssembly> for TrustedStartupPlugins {
             tool_telemetry: None,
             declarative_hooks,
             launch,
+            agent_kernel: super::AgentKernelStartup::default(),
             mounts,
             inspector_port,
         }
@@ -262,6 +271,30 @@ impl LocalService {
         Self::open_with_assembly(data_dir, addr, bearer, profile, HostAssembly::default()).await
     }
 
+    /// 受信任启动器开启 AgentKernel 并行装配（默认关闭）。开启后内核代次
+    /// 并行 active，但 v2 仍是唯一权威：不切流、不驱动公开执行、不改公开协议。
+    pub async fn open_with_agent_kernel(
+        data_dir: &Path,
+        addr: SocketAddr,
+        bearer: &str,
+        profile: &Profile,
+        agent_kernel: super::AgentKernelStartup,
+    ) -> io::Result<Self> {
+        Self::open_configured(
+            data_dir,
+            addr,
+            bearer,
+            profile,
+            TrustedStartupPlugins {
+                agent_kernel,
+                ..Default::default()
+            },
+            async |_: &mut Self| Ok(()),
+            |_| Ok(()),
+        )
+        .await
+    }
+
     /// 受信任启动器可为此服务实例显式启用附加能力规则。
     pub async fn open_with_policy_rules(
         data_dir: &Path,
@@ -343,6 +376,7 @@ impl LocalService {
         prepare_credentials: impl FnOnce(&Self) -> io::Result<()>,
     ) -> io::Result<Self> {
         let TrustedStartupPlugins {
+            session_root,
             settings,
             flag_settings_path,
             package_trust,
@@ -352,6 +386,7 @@ impl LocalService {
             tool_telemetry,
             declarative_hooks,
             launch,
+            agent_kernel,
             mounts,
             inspector_port,
         } = plugins.into();
@@ -382,6 +417,7 @@ impl LocalService {
         let bucket = rate_limit::TokenBucket::new(&profile.rate_limit)?;
         let storage = profile.storage.clone();
         let queue_limit = usize::from(profile.session.queue_limit);
+        let agent_kernel_startup = agent_kernel;
         let StartupStorage {
             store,
             verified_backup_recovery_started,
@@ -521,6 +557,7 @@ impl LocalService {
             let mut state = ServerState::with_storage(store.clone());
             state.host.boot_id = hex::encode(boot_nonce);
             state.host.live_progress = live_progress;
+            state.execution_host.agent_kernel_startup = agent_kernel_startup;
             let mut runtime_mounts = runtime_plugins::RuntimeMounts::default();
             state.bind_lifecycle_context(runtime.context());
             if launch.is_interactive() {
@@ -533,11 +570,13 @@ impl LocalService {
                 )
                 .await?;
                 use agent_runtime_contracts::services::execution_and_scheduling::AgentRecoveryService;
+                use core_runtime_services::recovery::WorkspaceReviewService;
                 let service = Arc::new(AgentRecoveryService { api: Box::new(journal.clone()) });
+                let review = Arc::new(WorkspaceReviewService(Arc::new(journal.clone())));
                 runtime
                     .mount_service::<_, AgentRecoveryService>(
-                        codeagent_plugin_core_primitives::RecoveryPlugin,
-                        service,
+                        codeagent_plugin_agent_runtime::RecoveryPlugin,
+                        (service, review),
                     )
                     .await?;
                 state.host.execution_recovery = Some(journal);
@@ -642,6 +681,7 @@ impl LocalService {
                                 .map(hot_profile::StartupProfile::publication),
                             &service_data_dir,
                             deletion_fence.clone(),
+                            session_root.as_deref(),
                             flag_settings_path.as_deref(),
                             feature_flags.take(),
                             flag_replacement.take(),
@@ -1258,10 +1298,9 @@ async fn mount_sse_event_bus_with_journal(
                 mappings,
                 runtime: Some(
                     core_runtime_services::runtime_public_events::RuntimePublicEvents {
-                        project: Arc::new(move |event| {
-                            let output = codeagent_plugin_sdk_integration::plugin::sdk_event_adapter::project_public_event(event)?;
-                            live_progress.record(event);
-                            Ok(output)
+                        // 实时预览从总线接收侧的进度回调取数，投影只负责落盘投影。
+                        project: Arc::new(|event| {
+                            codeagent_plugin_sdk_integration::plugin::sdk_event_adapter::project_public_event(event)
                         }),
                     },
                 ),

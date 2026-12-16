@@ -75,7 +75,8 @@ fn model_ref(provider_id: &str, model_id: &str) -> ModelRef {
 }
 
 #[tokio::test]
-async fn project_default_is_scoped_and_respects_explicit_choices() {
+async fn available_project_selection_precedes_personal_and_deployment_defaults() {
+    let personal = model_ref("user", "personal");
     let user = model_ref("user", "main");
     let project = model_ref("project", "alternate");
     let scope = ModelRouteScope::new("local-user", Some("workspace-local".into()));
@@ -83,7 +84,7 @@ async fn project_default_is_scoped_and_respects_explicit_choices() {
         Arc::new(Preferences::default()),
         Arc::new(TestCatalog {
             default: user.clone(),
-            alternatives: vec![project.clone()],
+            alternatives: vec![project.clone(), personal.clone()],
             small_models: vec![],
         }),
     )
@@ -111,8 +112,9 @@ async fn project_default_is_scoped_and_respects_explicit_choices() {
             assert_eq!(selector.initial_model_for(OWNER, &scope).unwrap(), project);
             let sibling = ModelRouteScope::new("local-user", Some("other".into()));
             assert_eq!(selector.initial_model_for(OWNER, &sibling).unwrap(), user);
-            selector.set_default(OWNER, Some(&user)).unwrap();
-            assert_eq!(selector.initial_model_for(OWNER, &scope).unwrap(), user);
+            selector.set_default(OWNER, Some(&personal)).unwrap();
+            assert_eq!(selector.initial_model_for(OWNER, &scope).unwrap(), project);
+            assert_eq!(selector.initial_model_for(OWNER, &sibling).unwrap(), personal);
         })
         .unwrap();
 }

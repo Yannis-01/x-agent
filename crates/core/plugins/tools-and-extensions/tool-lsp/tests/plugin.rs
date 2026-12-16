@@ -4,8 +4,8 @@
 mod fixture;
 
 use codeagent_plugin_tool_lsp::{
-    CallEdge, CallHierarchyItem, Hover, LSP_TOOL_NAME, LanguageService, LspConfig, LspOptions,
-    LspPlugin, LspPosition, NoGitignore, Symbol, SymbolLocation,
+    CallEdge, CallHierarchyItem, Hover, LSP_TOOL_NAME, LanguageFuture, LanguageService, LspConfig,
+    LspOptions, LspPlugin, LspPosition, LspResult, NoGitignore, Symbol, SymbolLocation,
 };
 use fixture::*;
 use serde_json::json;
@@ -30,44 +30,107 @@ struct StubLanguage {
 }
 
 impl LanguageService for StubLanguage {
-    fn is_connected(&self) -> bool {
-        *self.connected.lock().unwrap()
+    fn is_connected<'a>(&'a self, _path: &'a Path) -> LanguageFuture<'a, bool> {
+        Box::pin(std::future::ready(*self.connected.lock().unwrap()))
     }
-    fn definition(&self, _path: &Path, _position: LspPosition) -> Option<Vec<SymbolLocation>> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Some(self.definitions.lock().unwrap().clone())
-    }
-    fn references(&self, _path: &Path, _position: LspPosition) -> Option<Vec<SymbolLocation>> {
-        Some(self.definitions.lock().unwrap().clone())
-    }
-    fn hover(&self, _path: &Path, _position: LspPosition) -> Option<Hover> {
-        Some(Hover {
-            contents: "fn stub() -> u32".into(),
-        })
-    }
-    fn document_symbols(&self, _path: &Path) -> Option<Vec<Symbol>> {
-        Some(self.symbols.lock().unwrap().clone())
-    }
-    fn workspace_symbols(&self, _query: &str) -> Option<Vec<Symbol>> {
-        Some(self.symbols.lock().unwrap().clone())
-    }
-    fn implementation(&self, _path: &Path, _position: LspPosition) -> Option<Vec<SymbolLocation>> {
-        Some(self.definitions.lock().unwrap().clone())
-    }
-    fn call_hierarchy_prepare(
-        &self,
-        _path: &Path,
+    fn definition<'a>(
+        &'a self,
+        _path: &'a Path,
         _position: LspPosition,
-    ) -> Option<Vec<CallHierarchyItem>> {
-        Some(self.items.lock().unwrap().clone())
+    ) -> LanguageFuture<'a, LspResult<Vec<SymbolLocation>>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::ready(Some(Ok(self
+            .definitions
+            .lock()
+            .unwrap()
+            .clone()))))
     }
-    fn incoming_calls(&self, _item: &CallHierarchyItem) -> Option<Vec<CallEdge>> {
-        Some(self.edges.lock().unwrap().clone())
+    fn references<'a>(
+        &'a self,
+        _path: &'a Path,
+        _position: LspPosition,
+    ) -> LanguageFuture<'a, LspResult<Vec<SymbolLocation>>> {
+        Box::pin(std::future::ready(Some(Ok(self
+            .definitions
+            .lock()
+            .unwrap()
+            .clone()))))
     }
-    fn outgoing_calls(&self, _item: &CallHierarchyItem) -> Option<Vec<CallEdge>> {
-        Some(self.edges.lock().unwrap().clone())
+    fn hover<'a>(
+        &'a self,
+        _path: &'a Path,
+        _position: LspPosition,
+    ) -> LanguageFuture<'a, LspResult<Hover>> {
+        Box::pin(std::future::ready(Some(Ok(Hover {
+            contents: "fn stub() -> u32".into(),
+        }))))
     }
-    fn did_change(&self, _path: &Path) {}
+    fn document_symbols<'a>(
+        &'a self,
+        _path: &'a Path,
+    ) -> LanguageFuture<'a, LspResult<Vec<Symbol>>> {
+        Box::pin(std::future::ready(Some(Ok(self
+            .symbols
+            .lock()
+            .unwrap()
+            .clone()))))
+    }
+    fn workspace_symbols<'a>(
+        &'a self,
+        _directory: &'a Path,
+        _query: &'a str,
+    ) -> LanguageFuture<'a, LspResult<Vec<Symbol>>> {
+        Box::pin(std::future::ready(Some(Ok(self
+            .symbols
+            .lock()
+            .unwrap()
+            .clone()))))
+    }
+    fn implementation<'a>(
+        &'a self,
+        _path: &'a Path,
+        _position: LspPosition,
+    ) -> LanguageFuture<'a, LspResult<Vec<SymbolLocation>>> {
+        Box::pin(std::future::ready(Some(Ok(self
+            .definitions
+            .lock()
+            .unwrap()
+            .clone()))))
+    }
+    fn call_hierarchy_prepare<'a>(
+        &'a self,
+        _path: &'a Path,
+        _position: LspPosition,
+    ) -> LanguageFuture<'a, LspResult<Vec<CallHierarchyItem>>> {
+        Box::pin(std::future::ready(Some(Ok(self
+            .items
+            .lock()
+            .unwrap()
+            .clone()))))
+    }
+    fn incoming_calls<'a>(
+        &'a self,
+        _item: &'a CallHierarchyItem,
+    ) -> LanguageFuture<'a, LspResult<Vec<CallEdge>>> {
+        Box::pin(std::future::ready(Some(Ok(self
+            .edges
+            .lock()
+            .unwrap()
+            .clone()))))
+    }
+    fn outgoing_calls<'a>(
+        &'a self,
+        _item: &'a CallHierarchyItem,
+    ) -> LanguageFuture<'a, LspResult<Vec<CallEdge>>> {
+        Box::pin(std::future::ready(Some(Ok(self
+            .edges
+            .lock()
+            .unwrap()
+            .clone()))))
+    }
+    fn did_change<'a>(&'a self, _path: &'a Path) -> LanguageFuture<'a, ()> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
 fn location(path: &str, line: u32) -> SymbolLocation {

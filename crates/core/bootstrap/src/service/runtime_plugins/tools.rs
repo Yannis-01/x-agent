@@ -18,10 +18,6 @@ use codeagent_plugin_tool_fs_search::{
     GlobOptions, GrepEngineOptions, ToolFsSearchConfig, ToolFsSearchPlugin,
 };
 #[cfg(feature = "default-tool-lsp")]
-use codeagent_plugin_tool_lsp::{
-    CallEdge, CallHierarchyItem, Hover, LanguageService, LspPosition, Symbol, SymbolLocation,
-};
-#[cfg(feature = "default-tool-lsp")]
 use codeagent_plugin_tool_lsp::{LspConfig, LspOptions, LspPlugin, NoGitignore};
 use codeagent_plugin_tool_mcp_resources::{McpResourcesConfig, McpResourcesPlugin};
 use codeagent_plugin_tool_notebook::{NotebookEditConfig, NotebookEditOptions, NotebookEditPlugin};
@@ -269,10 +265,36 @@ pub(super) async fn mount(
         )
         .await?;
     }
-    // LSP 注册门控：语言服务宿主尚未落地时使用未连接的占位实现，工具登记后
-    // 每次调用都返回"未连接"的引导文本，而不是让工具从模型面消失。
+    // 语言服务宿主：按目录管理语言服务器并向 LSP 工具发布服务。它不注册工具，
+    // 激活时也不启动任何进程；服务器在第一次被需要时才启动。挂载在 LSP 工具
+    // 之前，工具在装配时取用这里发布的服务。
     #[cfg(feature = "default-tool-lsp")]
     if std::env::var_os("ENABLE_LSP_TOOL").is_none_or(|value| value != "0") {
+        let language = if let Ok(subprocess) =
+            runtime.service::<subprocess_contracts::SubprocessExecutorService>()
+        {
+            runtime
+                .mount_service::<_, language_service_contracts::LanguageServiceSlot>(
+                    codeagent_plugin_language_service::LanguageServicePlugin,
+                    codeagent_plugin_language_service::LanguageServiceConfig {
+                        directory: Arc::from(cwd),
+                        launcher: Arc::new(
+                            codeagent_plugin_language_service::StreamingServerLauncher::new(
+                                subprocess,
+                            ),
+                        ),
+                    },
+                )
+                .await?;
+            let service = runtime
+                .service::<language_service_contracts::LanguageServiceSlot>()
+                .map_err(io::Error::other)?;
+            Arc::clone(&service.0)
+        } else {
+            return Err(io::Error::other(
+                "the language service host requires the subprocess executor",
+            ));
+        };
         mount_one(
             runtime,
             &mut mounted,
@@ -282,7 +304,7 @@ pub(super) async fn mount(
                 scope: scope.clone(),
                 registration: registration("codeagent/tool/lsp"),
                 options: LspOptions::new(cwd.to_path_buf()),
-                language: Arc::new(NoLanguageService),
+                language,
                 ignore: Arc::new(NoGitignore),
                 enabled: true,
             },
@@ -530,49 +552,6 @@ fn registration(source: &str) -> ToolRegistrationOptions {
 
 fn nonzero(value: usize) -> NonZeroUsize {
     NonZeroUsize::new(value).expect("nonzero limit")
-}
-
-/// 未连接的语言服务占位实现：语言服务宿主尚未接入 Core 时使用。工具仍登记，
-/// 模型调用它时得到明确的"未连接"引导文本，而不是错误或静默失败。
-#[cfg(feature = "default-tool-lsp")]
-struct NoLanguageService;
-#[cfg(feature = "default-tool-lsp")]
-impl LanguageService for NoLanguageService {
-    fn is_connected(&self) -> bool {
-        false
-    }
-    fn definition(&self, _path: &Path, _position: LspPosition) -> Option<Vec<SymbolLocation>> {
-        None
-    }
-    fn references(&self, _path: &Path, _position: LspPosition) -> Option<Vec<SymbolLocation>> {
-        None
-    }
-    fn hover(&self, _path: &Path, _position: LspPosition) -> Option<Hover> {
-        None
-    }
-    fn document_symbols(&self, _path: &Path) -> Option<Vec<Symbol>> {
-        None
-    }
-    fn workspace_symbols(&self, _query: &str) -> Option<Vec<Symbol>> {
-        None
-    }
-    fn implementation(&self, _path: &Path, _position: LspPosition) -> Option<Vec<SymbolLocation>> {
-        None
-    }
-    fn call_hierarchy_prepare(
-        &self,
-        _path: &Path,
-        _position: LspPosition,
-    ) -> Option<Vec<CallHierarchyItem>> {
-        None
-    }
-    fn incoming_calls(&self, _item: &CallHierarchyItem) -> Option<Vec<CallEdge>> {
-        None
-    }
-    fn outgoing_calls(&self, _item: &CallHierarchyItem) -> Option<Vec<CallEdge>> {
-        None
-    }
-    fn did_change(&self, _path: &Path) {}
 }
 
 fn find_bash() -> Option<std::ffi::OsString> {

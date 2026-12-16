@@ -19,8 +19,8 @@
 //! - `deleted`：删除栅栏，只增不减（不可逆终态）。创建、读 / 写两条定位、采纳登记与入队前的同步段
 //!   各查一次：已删会话既不能被重建，也不能被扫描到的旧文件"采纳"回来；子代理转录的读取（不带显式
 //!   路径）同样被拦。入队前同步段的复查命中时，本次调用刚建出来的子代理文件一并移除，不留幽灵。
-//! - `receipts`：`(session_id, operation_id) → 回执` 的进程内幂等表；主转录还从自己的
-//!   JSONL 行恢复重启前的回执。
+//! - `receipts`：`(session_id, operation_id) → 回执` 的进程内幂等表（JSONL 行没有 operation_id，
+//!   跨重启幂等仅 SQLite 成立）。
 //! - 记录本身不缓存在这里：统一经 `LoadCache` 读取，每次成功写入后失效对应文件。
 //!
 //! # 校验顺序与 persistence 开关
@@ -70,7 +70,7 @@ use context_management_contracts::transcript::transcript::{
 };
 use core_contracts::SessionId;
 
-use super::format::{FORMAT_VERSION, UUID, entry_type};
+use super::format::{FORMAT_VERSION, entry_type};
 use super::identity::{IdentityState, identity_state_from_records};
 use super::layout::{
     Layout, SUBAGENTS_DIR, TRANSCRIPT_SUFFIX, validate_agent_id, validate_session_id,
@@ -87,6 +87,7 @@ mod branch;
 mod config;
 mod delete;
 mod fork;
+mod path;
 mod relocate;
 mod repair;
 mod shared;
@@ -103,8 +104,6 @@ struct ChainRuntime {
     /// 下一条待分配的修订号（= 已占号条数；首次访问时由盘上记录数重建）。
     revision: Revision,
     identity: IdentityState,
-    /// 主转录已写入的操作键，从本文件的原始记录重建，不继承父会话。
-    operations: HashMap<OperationId, (Revision, String)>,
     /// 是否已从盘上重建过。
     initialized: bool,
     /// 文件还没有任何条目：下一条写出的条目要带上格式版本。
@@ -129,15 +128,6 @@ impl ChainRuntime {
             self.revision = self.revision.max(branch.parent_revision);
         }
         self.identity = identity_state_from_records(&loaded.records);
-        for record in &loaded.records {
-            if let Some(key) = &record.operation_id
-                && let Some(uuid) = record.entry.get(UUID).and_then(serde_json::Value::as_str)
-            {
-                self.operations
-                    .entry(key.clone())
-                    .or_insert_with(|| (record.revision, uuid.to_owned()));
-            }
-        }
         self.initialized = true;
         true
     }
@@ -242,7 +232,7 @@ pub struct JsonlStore {
     /// 包在 `Arc` 里：fire-and-forget 删除的后台任务需要在 `'static` 任务中失效缓存。
     cache: Arc<LoadCache>,
     sessions: Mutex<HashMap<SessionId, Arc<SessionState>>>,
-    deleted: Arc<RwLock<HashSet<SessionId>>>,
+    deleted: RwLock<HashSet<SessionId>>,
     /// 按 config_home 共享：插件代次重启后仍能返回同一进程内的原回执。
     receipts: Arc<Mutex<HashMap<(SessionId, OperationId), AppendReceipt>>>,
     /// 同一 operation_id 的并发追加串行化：后来者等待首个结果，而不是重复入队。
@@ -271,7 +261,7 @@ impl JsonlStore {
             engine,
             cache: Arc::default(),
             sessions: Mutex::new(HashMap::new()),
-            deleted: Arc::default(),
+            deleted: RwLock::new(HashSet::new()),
             receipts,
             operation_locks: Mutex::new(HashMap::new()),
             relocate_locks: Mutex::new(HashMap::new()),
@@ -355,37 +345,53 @@ impl JsonlStore {
         adopt_found_session(self, session_id, file, repair).await
     }
 
-    /// 读路径的会话定位：已删 → `None`；登记项 → 正面结果缓存 → 全局扫描到既有文件则采纳
-    /// （`persistence_enabled` 时修复末尾半行，否则只登记）。采纳时的修复失败只告警：照常只读该
-    /// 文件、不登记，留给之后的 append / flush 重试；采纳期间被删除则按已删除处理（`None`）。
-    /// 文件不存在时返回登记项的路径，由加载器按空结果处理。
+    /// 只读定位会话的既有转录：登记项 → 正面结果缓存 → 全局扫描同 ID 的既有文件（主转录或
+    /// 子代理形态）。不采纳、不修复、不建文件：`Unregistered` 表示文件只在盘上、尚未登记，由调用方
+    /// 决定是否采纳。已删除的会话由调用方先行处理。
+    fn locate_existing_transcript(&self, session_id: &SessionId) -> Option<ExistingTranscript> {
+        if let Some(state) = self.registered(session_id) {
+            return Some(ExistingTranscript::Known(state.file.clone()));
+        }
+        if let Some(cached) = self.path_cache.lock().unwrap().get(session_id).cloned() {
+            return Some(ExistingTranscript::Known(cached));
+        }
+        self.layout
+            .find_session_file(session_id.as_str())
+            .or_else(|| self.layout.find_session_agent_file(session_id.as_str()))
+            .map(ExistingTranscript::Unregistered)
+    }
+
+    /// 读路径的会话定位：已删 → `None`；登记项或缓存里的落点直接返回；全局扫描到尚未登记的既有
+    /// 文件则采纳（`persistence_enabled` 时修复末尾半行，否则只登记）。采纳时的修复失败只告警：
+    /// 照常只读该文件、不登记，留给之后的 append / flush 重试；采纳期间被删除则按已删除处理
+    /// （`None`）。文件不存在时返回登记项的路径，由加载器按空结果处理。
     async fn locate_session_for_read(&self, session_id: &SessionId) -> Option<PathBuf> {
         if self.is_deleted(session_id) {
             return None;
         }
-        if let Some(state) = self.registered(session_id) {
-            return Some(state.file.clone());
-        }
-        if let Some(cached) = self.path_cache.lock().unwrap().get(session_id).cloned() {
-            return Some(cached);
-        }
-        let file = self
-            .layout
-            .find_session_file(session_id.as_str())
-            .or_else(|| self.layout.find_session_agent_file(session_id.as_str()))?;
-        match adopt_found_session(self, session_id, file.clone(), self.cfg.persistence_enabled)
-            .await
-        {
-            Ok(state) => Some(state.file.clone()),
-            Err(TranscriptError::DeleteFenced { .. }) => None,
-            Err(error) => {
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    path = %file.display(),
-                    ?error,
-                    "repairing adopted transcript failed; reading it without registering"
-                );
-                Some(file)
+        match self.locate_existing_transcript(session_id)? {
+            ExistingTranscript::Known(file) => Some(file),
+            ExistingTranscript::Unregistered(file) => {
+                match adopt_found_session(
+                    self,
+                    session_id,
+                    file.clone(),
+                    self.cfg.persistence_enabled,
+                )
+                .await
+                {
+                    Ok(state) => Some(state.file.clone()),
+                    Err(TranscriptError::DeleteFenced { .. }) => None,
+                    Err(error) => {
+                        tracing::warn!(
+                            target: LOG_TARGET,
+                            path = %file.display(),
+                            ?error,
+                            "repairing adopted transcript failed; reading it without registering"
+                        );
+                        Some(file)
+                    }
+                }
             }
         }
     }
@@ -565,10 +571,6 @@ fn shared_receipts(config_home: &Path) -> ReceiptTable {
 }
 
 impl TranscriptStoreBackend for JsonlStore {
-    fn supports_confirmed_reads(&self) -> bool {
-        true
-    }
-
     fn kind(&self) -> &'static str {
         JSONL_BACKEND_KIND
     }
@@ -687,9 +689,6 @@ impl TranscriptStoreBackend for JsonlStore {
                 TranscriptTarget::Session(session_id) => {
                     validate_session_id(session_id)?;
                     let Some(file) = self.locate_session_for_read(session_id).await else {
-                        if params.opts.confirmed.is_some() {
-                            return Err(unavailable(session_id));
-                        }
                         return Ok(Vec::new());
                     };
                     file
@@ -729,46 +728,32 @@ impl TranscriptStoreBackend for JsonlStore {
                     file
                 }
             };
+            if params.opts.keep_all_leaves {
+                self.cache.invalidate(&file);
+            }
+            let loaded = self.cache.load(&file).await;
             let session_id = match target {
                 TranscriptTarget::Session(session_id) => session_id,
                 TranscriptTarget::SubSession { session_id, .. } => session_id,
                 TranscriptTarget::Agent { session_id, .. } => session_id,
             };
+            // 非空文件的第一条条目必须声明当前格式版本；空文件没有历史，按空视图返回。
+            if !loaded.records.is_empty() && loaded.format != Some(FORMAT_VERSION) {
+                return Err(unsupported_format(session_id, loaded.format));
+            }
             let options = ReplayOptions {
                 keep_dead_branches: params.opts.keep_dead_branches,
                 keep_all_leaves: params.opts.keep_all_leaves,
                 post_compact_only: params.opts.post_compact_only,
                 keep_pre_compact: params.opts.keep_pre_compact,
             };
-            let loaded;
-            let records = if let Some(confirmed) = &params.opts.confirmed {
-                if !matches!(target, TranscriptTarget::Session(_)) {
-                    return Err(unavailable(session_id));
-                }
-                let prefix = self
-                    .read_confirmed_history(session_id, file, confirmed)
-                    .await
-                    .ok_or_else(|| unavailable(session_id))?;
-                std::borrow::Cow::Owned(prefix)
+            // branch 形态只存自身增量：先把父会话基线拼到自身记录之前，再按同一套规则重放。
+            let records: std::borrow::Cow<'_, [EntryRecord]> = if loaded.branch().is_some() {
+                std::borrow::Cow::Owned(self.resolve_branch_baseline(session_id, &loaded).await)
             } else {
-                if params.opts.keep_all_leaves {
-                    self.cache.invalidate(&file);
-                }
-                loaded = self.cache.load(&file).await;
-                // Nonempty transcripts require a valid format header.
-                if !loaded.records.is_empty() && loaded.format != Some(FORMAT_VERSION) {
-                    return Err(unsupported_format(session_id, loaded.format));
-                }
-                if loaded.branch().is_some() {
-                    std::borrow::Cow::Owned(self.resolve_branch_baseline(session_id, &loaded).await)
-                } else {
-                    std::borrow::Cow::Borrowed(&loaded.records)
-                }
+                std::borrow::Cow::Borrowed(&loaded.records)
             };
             let replayed = replay(records.as_ref(), &options);
-            if params.opts.confirmed.is_some() && !replayed.diagnostics.is_empty() {
-                return Err(unavailable(session_id));
-            }
             for diagnostic in &replayed.diagnostics {
                 tracing::debug!(
                     target: LOG_TARGET,
@@ -836,6 +821,16 @@ impl TranscriptStoreBackend for JsonlStore {
     ) -> BoxFuture<'_, Result<Vec<SubSessionSummary>, TranscriptError>> {
         Box::pin(lite::scan_sub_summaries(&self.layout, limit))
     }
+
+    /// 只读定位会话主转录文件（语义见 trait 文档）：登记项 → 缓存 → 全局扫描 → 按工作目录推导。
+    fn transcript_path<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        working_directory: Option<&'a Path>,
+        parent_session_id: Option<&'a SessionId>,
+    ) -> BoxFuture<'a, Result<Option<PathBuf>, TranscriptError>> {
+        Box::pin(self.transcript_path_inner(session_id, working_directory, parent_session_id))
+    }
 }
 
 // ---- 私有辅助 ----
@@ -883,6 +878,13 @@ async fn adopt_found_session(
 /// 子代理会话的主转录在 `{project_dir}/{parent_session_id}/subagents/agent-{sid}.jsonl`，旧形态在
 /// `{session_id}/subagents/agent-*.jsonl`——两种形态的会话目录都是 `{project_dir}/{sid}`（它用来放
 /// 该会话自己派生的子代理），因此统一回退两级取项目目录。
+/// 只读定位到的既有转录：`Known` 是登记项或正面结果缓存里的落点，`Unregistered` 是只在盘上
+/// 找到、尚未采纳的文件。
+enum ExistingTranscript {
+    Known(PathBuf),
+    Unregistered(PathBuf),
+}
+
 fn session_dir_of(file: &Path, session_id: &SessionId) -> PathBuf {
     let parent = file.parent().unwrap_or_else(|| Path::new(""));
     if is_agent_file_name(file) && parent.file_name().is_some_and(|name| name == SUBAGENTS_DIR) {

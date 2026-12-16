@@ -50,9 +50,9 @@ pub fn tool_call_from_policy(input: &ToolPolicyInput) -> FrozenToolCall {
 pub fn pre_tool_decision(decision: &PermissionDecision) -> PreToolDecision {
     match decision {
         PermissionDecision::Allow { .. } => PreToolDecision::Allow,
-        PermissionDecision::Deny { reasons } => PreToolDecision::Deny {
-            code: None,
+        PermissionDecision::Deny { reasons, code } => PreToolDecision::Deny {
             reason: reasons.join("；"),
+            code: code.clone(),
         },
         PermissionDecision::Ask(details) => PreToolDecision::Ask {
             reason: if details.reasons.is_empty() {

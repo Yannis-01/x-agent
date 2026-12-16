@@ -400,8 +400,8 @@ async fn open_restores_a_workspace_id_without_a_recorded_cwd() {
     assert!(handle.context.session_project_dir.as_os_str().is_empty());
     assert!(h.sink.events.lock().unwrap().iter().any(|event| matches!(
         event,
-        crate::support::RecordedEvent::StateRestored(payload)
-            if payload.session_id == sid && payload.cwd.as_os_str().is_empty()
+        crate::support::RecordedEvent::StateRestored(session_id, payload)
+            if session_id == &sid && payload.cwd.as_os_str().is_empty()
     )));
     assert!(matches!(
         h.session.get_cwd(&sid),

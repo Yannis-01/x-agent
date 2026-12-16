@@ -45,7 +45,7 @@ async fn context_stack_starts_with_the_settings_plugin_mounted() {
         .await
         .unwrap();
 
-    mount_context(&mut runtime, &mut state, data_dir.path())
+    mount_context(&mut runtime, &mut state, data_dir.path(), data_dir.path())
         .await
         .unwrap();
 }
@@ -64,7 +64,7 @@ async fn context_attachments_handle_is_resolved_through_the_lifecycle_context() 
     let mut runtime = BuiltinRuntime::new();
     let mut state = ServerState::default();
 
-    mount_context(&mut runtime, &mut state, data_dir.path())
+    mount_context(&mut runtime, &mut state, data_dir.path(), data_dir.path())
         .await
         .unwrap();
     state.bind_lifecycle_context(runtime.context());
@@ -94,7 +94,7 @@ async fn mount_context_publishes_the_reactive_and_prepare_compaction_services() 
     let mut runtime = BuiltinRuntime::new();
     let mut state = ServerState::default();
 
-    mount_context(&mut runtime, &mut state, data_dir.path())
+    mount_context(&mut runtime, &mut state, data_dir.path(), data_dir.path())
         .await
         .unwrap();
 
@@ -121,7 +121,7 @@ async fn mount_context_publishes_the_range_compaction_service() {
     let mut runtime = BuiltinRuntime::new();
     let mut state = ServerState::default();
 
-    mount_context(&mut runtime, &mut state, data_dir.path())
+    mount_context(&mut runtime, &mut state, data_dir.path(), data_dir.path())
         .await
         .unwrap();
 
@@ -181,7 +181,7 @@ fn mounted_context_stack_resolves_the_token_meter_for_injection_decisions() {
                 let data_dir = tempfile::tempdir().unwrap();
                 let mut runtime = BuiltinRuntime::new();
                 let mut state = ServerState::default();
-                mount_context(&mut runtime, &mut state, data_dir.path())
+                mount_context(&mut runtime, &mut state, data_dir.path(), data_dir.path())
                     .await
                     .unwrap();
 

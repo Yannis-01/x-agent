@@ -17,6 +17,28 @@ pub use pending_asks::{
     CountPendingPermissionAsks, PendingAsksError, PendingPermissionAsksService,
 };
 
+/// 拒绝分类码：由权限插件按拒绝来源写入 `PreToolDecision::Deny.code`，并贯通到
+/// `ToolOutcome::Denied.code`，供事件消费方区分拒绝类别。分类码是稳定标识，不是展示文案。
+pub mod denial_code {
+    /// 命中显式拒绝规则。
+    pub const RULE: &str = "rule_denied";
+    /// 路径安全检查拒绝（目标路径在允许目录之外或命中显式路径拒绝规则）。
+    pub const PATH_SAFETY: &str = "path_safety_denied";
+    /// 当前权限模式直接拒绝（非 auto 分类器）。
+    pub const MODE: &str = "mode_denied";
+    /// 非交互式启动没有可以答复的调用方，需要确认的操作直接拒绝。
+    pub const NON_INTERACTIVE: &str = "non_interactive_denied";
+    /// auto 模式分类器判定拒绝。
+    pub const AUTO_CLASSIFIER: &str = "auto_classifier_denied";
+    /// auto 模式分类器不可用，写操作按拒绝处理。
+    pub const AUTO_CLASSIFIER_UNAVAILABLE: &str = "auto_classifier_no_verdict";
+
+    /// 拒绝是否来自 auto 模式分类器（含分类器不可用）。只有这类拒绝触发 `PermissionDenied`。
+    pub fn is_auto_classifier(code: Option<&str>) -> bool {
+        matches!(code, Some(AUTO_CLASSIFIER | AUTO_CLASSIFIER_UNAVAILABLE))
+    }
+}
+
 use cordis_plugin_sdk::{Context, Service};
 use std::{future::Future, pin::Pin, sync::Arc};
 

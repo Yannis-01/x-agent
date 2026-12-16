@@ -95,6 +95,7 @@ mod rate_limit;
 mod runtime_maintenance;
 mod runtime_plugins;
 pub(crate) use agent_kernel::AgentKernelActivation;
+pub use agent_kernel::AgentKernelStartup;
 pub(crate) use runtime_plugins::ToolRuntimeHandle;
 mod scoped_operator_token;
 mod session_recovery;
@@ -380,8 +381,8 @@ impl LocalService {
         self.runtime.service().map_err(io::Error::other)
     }
 
-    /// 当前 Cordis 上下文；无头模式在运行前按名字现取尚未挂载的服务。
-    pub(crate) fn cordis_context(&self) -> cordis_rs::Context {
+    /// 返回可信宿主装配插件所用的当前 Cordis 上下文。
+    pub fn cordis_context(&self) -> cordis_rs::Context {
         self.runtime.context()
     }
 

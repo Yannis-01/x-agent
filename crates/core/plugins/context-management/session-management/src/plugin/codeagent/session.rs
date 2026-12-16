@@ -4,16 +4,18 @@
 //! `prepare` 生成运行输入 → `inject` 声明服务依赖 → `apply` 提供服务实例；
 //! 调用方只依赖 `core-services` 即可按 `SessionService::NAME` 解析，不需要依赖本插件。
 //!
-//! 事件接线：`session/created` / `session/state-restored` / `session/next/closed` /
-//! `message/created` / `message/removed` 由 `CordisEventSink` 经 `ctx.emit` 发布，`session-meta`
-//! 等订阅方按需回填；`session/created` 与 `session/next/deleted` 是通知型事件，改用
-//! `ctx.parallel` 分发并在返回前等待订阅方完成——创建要等订阅方跑完 SessionStart hook 与
-//! 创建期写入（例如日期附件），否则首轮"读修订再追加"会与它们并发抢修订。
+//! 事件接线：`session-management/session/next/closed` / `session-management/message/created` /
+//! `session-management/message/removed` 由 `CordisEventSink` 经 `ctx.emit` 发布，`session-meta` 等订阅方按需回填；
+//! `session-management/session/created` / `session-management/session/state-restored` /
+//! `session-management/session/next/deleted` 是通知型事件，改用 `ctx.parallel` 分发并在
+//! 返回前等待订阅方完成——创建与恢复要等订阅方跑完 SessionStart hook 与创建期写入（例如日期
+//! 附件），否则首轮"读修订再追加"会与它们并发抢修订。
 
 use std::convert::Infallible;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::codeagent::event_envelope::envelope_for;
 use crate::codeagent::session::Session;
 use crate::codeagent::session::config::SessionConfig;
 use crate::codeagent::session::events::SessionEventSink;
@@ -324,12 +326,22 @@ impl SessionEventSink for CordisEventSink {
             scopes.release_session(session, generation);
         }
     }
-    fn created<'a>(&'a self, payload: SessionCreatedPayload) -> BoxFuture<'a, ()> {
+    fn created<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        payload: SessionCreatedPayload,
+    ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             // 创建通知要等全部订阅方完成：它们可能在创建返回前跑 rollout hook、写会话消息
             // （例如日期附件）；不等会让首轮"读修订再追加"与这些写入并发抢修订。
             // 订阅方失败只记 warn，不外溢到创建结果。
-            if let Err(error) = self.ctx.parallel::<SessionCreatedEvent>(payload).await {
+            if let Err(error) = self
+                .ctx
+                .parallel::<SessionCreatedEvent>(envelope_for::<SessionCreatedEvent, _>(
+                    session_id, payload,
+                ))
+                .await
+            {
                 tracing::warn!(
                     target: LOG_TARGET,
                     event = SessionCreatedEvent::NAME,
@@ -340,26 +352,61 @@ impl SessionEventSink for CordisEventSink {
         })
     }
 
-    fn state_restored(&self, payload: SessionStateRestoredPayload) {
-        self.emit::<SessionStateRestoredEvent>(payload);
+    fn state_restored<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        payload: SessionStateRestoredPayload,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            // 恢复通知同样要等全部订阅方完成：它们在恢复返回前重放状态、跑 SessionStart hook。
+            // 订阅方失败只记 warn，不外溢到恢复结果。
+            if let Err(error) = self
+                .ctx
+                .parallel::<SessionStateRestoredEvent>(
+                    envelope_for::<SessionStateRestoredEvent, _>(session_id, payload),
+                )
+                .await
+            {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    event = SessionStateRestoredEvent::NAME,
+                    error = %error,
+                    "session_event_emit_failed"
+                );
+            }
+        })
     }
 
-    fn closed(&self, payload: SessionClosedPayload) {
-        self.emit::<SessionClosedEvent>(payload);
+    fn closed(&self, session_id: &SessionId, payload: SessionClosedPayload) {
+        self.emit::<SessionClosedEvent>(envelope_for::<SessionClosedEvent, _>(session_id, payload));
     }
 
-    fn message_created(&self, payload: MessageCreatedPayload) {
-        self.emit::<MessageCreatedEvent>(payload);
+    fn message_created(&self, session_id: &SessionId, payload: MessageCreatedPayload) {
+        self.emit::<MessageCreatedEvent>(envelope_for::<MessageCreatedEvent, _>(
+            session_id, payload,
+        ));
     }
 
-    fn message_removed(&self, payload: MessageRemovedPayload) {
-        self.emit::<MessageRemovedEvent>(payload);
+    fn message_removed(&self, session_id: &SessionId, payload: MessageRemovedPayload) {
+        self.emit::<MessageRemovedEvent>(envelope_for::<MessageRemovedEvent, _>(
+            session_id, payload,
+        ));
     }
 
-    fn deleted<'a>(&'a self, payload: SessionDeletedPayload) -> BoxFuture<'a, ()> {
+    fn deleted<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        payload: SessionDeletedPayload,
+    ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             // 通知型事件没有决策：等全部订阅方执行完成再返回删除结果；失败只记 warn。
-            if let Err(error) = self.ctx.parallel::<SessionDeletedEvent>(payload).await {
+            if let Err(error) = self
+                .ctx
+                .parallel::<SessionDeletedEvent>(envelope_for::<SessionDeletedEvent, _>(
+                    session_id, payload,
+                ))
+                .await
+            {
                 tracing::warn!(
                     target: LOG_TARGET,
                     event = SessionDeletedEvent::NAME,

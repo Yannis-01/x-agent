@@ -139,13 +139,7 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $coreStage "bin\tui") | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $coreStage "config") | Out-Null
     Copy-Item $CoreBin (Join-Path $coreStage "bin\codeagent.exe") -Force
-    $tuiBridge = Join-Path $root "target\release\codeagent-tui-bridge.exe"
-    if ((Test-Path $tuiBridge) -and ($TuiBin -ne $stubBin)) {
-        Copy-Item $tuiBridge (Join-Path $coreStage "bin\tui\codeagent-tui.exe") -Force
-        Copy-Item $TuiBin (Join-Path $coreStage "bin\tui\codeagent-tui-bin.exe") -Force
-    } else {
-        Copy-Item $TuiBin (Join-Path $coreStage "bin\tui\codeagent-tui.exe") -Force
-    }
+    Copy-Item $TuiBin (Join-Path $coreStage "bin\tui\codeagent-tui.exe") -Force
     Set-Content -Path (Join-Path $coreStage "config\default.yaml") -Value "mode: local`nversion: `"$Version`"`nprofile: `"$Profile`"`n" -Encoding UTF8
 
     $iconIco = Join-Path $root "crates\installer-app\icons\icon.ico"

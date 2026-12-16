@@ -21,7 +21,7 @@
 //!
 //! # 会话关闭事件订阅
 //!
-//! 订阅 `session/next/closed`（[`SessionClosedEvent`]）触发自动离场摘要，形状：
+//! 订阅 `session-management/session/next/closed`（[`SessionClosedEvent`]）触发自动离场摘要，形状：
 //!
 //! ```text
 //! Listener::<SessionClosedEvent>::observer(|_, payload: SessionClosedPayload| {
@@ -73,6 +73,8 @@ use model_selection_contracts::services::ModelSelector;
 
 use crate::codeagent::context_recap::config::{self, FixedAutoRecap, WorkspaceAutoRecap};
 use crate::codeagent::context_recap::{ContextRecap, PLUGIN_NAME};
+use crate::codeagent::event_envelope::unpack;
+use context_management_contracts::EventEnvelope;
 
 #[path = "context_recap_http.rs"]
 mod context_recap_http;
@@ -194,22 +196,23 @@ fn register_config_fields(registry: Option<&ConfigSchemaRegistry>) {
     }
 }
 
-/// 订阅 `session/next/closed`：后台为关闭的会话生成离场摘要。
+/// 订阅 `session-management/session/next/closed`：后台为关闭的会话生成离场摘要。
 ///
 /// 生成放进本插件代次拥有的任务：事件发布方（关闭流程）不等模型；插件退役时任务随代次取消。
 fn mount_session_closed(ctx: &PluginRunContext, recap: ContextRecap) -> Result<(), ResourceError> {
     let owner = ctx.clone();
-    ctx.on(
-        Listener::<SessionClosedEvent>::observer(move |_, payload: SessionClosedPayload| {
+    ctx.on(Listener::<SessionClosedEvent>::observer(
+        move |_, envelope: EventEnvelope<SessionClosedPayload>| {
+            let (session_id, _) = unpack(envelope);
             let owner = owner.clone();
             let recap = recap.clone();
             async move {
-                start_auto_recap(&owner, recap, payload.session_id);
+                start_auto_recap(&owner, recap, session_id);
                 Ok(())
             }
-        })
-        .options(ListenerOptions::global()),
-    )?;
+        },
+    )
+    .options(ListenerOptions::global()))?;
     Ok(())
 }
 

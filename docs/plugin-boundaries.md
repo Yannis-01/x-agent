@@ -91,7 +91,7 @@ Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plu
 | `task-jobs`（根级） | `task_jobs` | `codeagent-plugin-task-jobs` | MVP，模型侧后台任务的注册表；不占业务域 |
 | `interfaces-and-services` | `http_server` | `codeagent-plugin-http-server` | MVP |
 | `interfaces-and-services` | `sdk_integration` | `codeagent-plugin-sdk-integration` | MVP |
-| `interfaces-and-services` | `acp_integration` | `—` | 仅预留契约 |
+| `interfaces-and-services` | `acp_integration` | `codeagent-plugin-acp-integration` | ACP 协议接入 |
 | `interfaces-and-services` | `cli_integration` | `codeagent-plugin-cli-integration` | MVP |
 | `interfaces-and-services` | `cli_flag_commands` | `codeagent-plugin-cli-flag-commands` | MVP |
 | `interfaces-and-services` | `cli_serve_commands` | `codeagent-plugin-cli-serve-commands` | MVP |
@@ -128,7 +128,7 @@ Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plu
 | `infrastructure` | `kia_checks` | `—` | 仅预留契约 |
 | `observability` | `observability_service` | `codeagent-plugin-observability-service` | MVP |
 | `infrastructure` | `local_subprocess_executor` | `codeagent-plugin-local-subprocess-executor` | MVP |
-| —（根层） | `session_controller` | `codeagent-plugin-session-controller` | MVP，`prompt_async`、`abort` 与只读 `status`、`history`、`children` 五条会话控制路由；`children` 按会话服务枚举下级会话，经 `SubagentMetadataService`（agent-coordination 发布，按请求解析）判定子代理并取 `parentID`，经 `SessionMetaService` 取 `firstPrompt`，响应保持 `SessionArray` 契约；同一 crate 另有独立代次的 `session-prompt-history` 组件承载输入历史（`history.jsonl`），以及仅在 `--inspector <port>` 时启动的回环 inspector 页面宿主和内部 network 页面（订阅模型请求前置 Waterfall 与 LLM 事件） |
+| —（根层） | `session_controller` | `codeagent-plugin-session-controller` | MVP，`prompt_async`、`abort` 与只读 `status`、`history`、`children` 五条会话控制路由；`children` 按会话服务枚举下级会话，经 `SubagentMetadataService`（agent-coordination 发布，按请求解析）判定子代理并取 `parentID`，经 `SessionMetaService` 取 `firstPrompt`，响应保持 `SessionArray` 契约；同一 crate 另有独立代次的 `session-prompt-history` 组件承载输入历史（`history.jsonl`），以及仅在 `--inspector <port>` 时启动的回环 inspector 页面宿主和内部 network 页面（订阅模型请求前置 Waterfall、LLM 事件与模型服务请求事件） |
 
 合并到同一 L2 的组件保留职责模块：会话包含 `sessions/turn_storage/storage`；Agent Runtime 包含 `agent_loop/application/effects/recovery`；后台任务包含 `background/scheduler`；SDK 接入包含 `edge/events/notifications/sse_event_bus`（SSE 事件总线：汇聚、per-session 积压、回放与两条事件流端点的流适配）；授权包含 `gateway/approval`；隔离包含 `executor/worker_host/wasm_host`。组件 Cordis 类型仍用于兼容现有装配，描述符和工厂统一归属父 L2，不再用多个 crate 冒充一个 L2。
 
@@ -173,6 +173,12 @@ flowchart TD
 业务实现按职责分模块；`src/plugin.rs` 与 `src/plugin/` 集中依赖声明、Service 发布、代次接纳和清理。隔离中的遗留版本可以把该版本的适配器放在 `src/<版本>/plugin/`，业务模块通过同一路径引用。`tests/plugin.rs` 验证真实生命周期，`tests/contract.rs` 验证工厂归属。单元测试位于 `tests/unit/`，通过 cfg/path 访问私有接口。
 
 旧 Service 停止接纳后不会因重挂载而复活；已接纳事务返回实际提交结果。在途任务和 I/O 的许可保留至真实资源释放。维护许可必须来自当前控制器，不能用其他接纳器的许可替换。Edge 的 WebSocket 通过 `ManagedWebSocketUpgrade` 交付 handler 所有权；退役先关闭接纳并等待在途操作，再撤回空闲 handler、释放原始 I/O，不能只关闭 socket 副本后宣称排空。
+
+### ACP 接入
+
+IDE 宿主依赖 `AcpIntegrationService`，为每个连接调用一次 `AcpEndpoint::serve(AcpTransport)`。宿主提供输入和输出流。插件在同一连接上处理 IDE 请求、发送流式更新，也能向 IDE 请求审批并接收答复。替换插件只需实现这个端口，在同一个 Cordis 服务槽发布，并遵守连接取消和退役排空的约定。
+
+默认实现要求宿主提供 `AcpKernelService`，通过它执行会话、模型、MCP、权限和提问操作，并读取 Core 事件。宿主还可以提供斜杠命令执行和子代理消息流。插件退役时会取消连接并请求中止它持有的会话。可运行 `cargo run --locked -p codeagent-core --example acp_stdio -- <数据目录>`，让 IDE 通过标准输入输出连接本地 Core。
 
 ### Tool L0 本地 provider
 

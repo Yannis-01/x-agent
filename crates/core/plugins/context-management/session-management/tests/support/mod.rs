@@ -47,29 +47,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Handle;
 
-pub fn transcript_user_entry(
-    chain: context_management_contracts::transcript::ChainEntryInput,
-    text: &str,
-) -> context_management_contracts::transcript::TranscriptMessageInput {
-    use context_management_contracts::transcript::{
-        TranscriptMessageInput, UserContent, UserEntryInput, UserMessage,
-    };
-
-    TranscriptMessageInput::User(UserEntryInput {
-        chain,
-        flags: Default::default(),
-        meta: Default::default(),
-        is_user_prompt: false,
-        message: UserMessage {
-            id: Default::default(),
-            role: "user".to_owned(),
-            content: UserContent::Text(text.to_owned()),
-            synthesized: false,
-            metadata: None,
-        },
-    })
-}
-
 /// 测试用模型引用：只关心模型名，接入方固定为 `test`。
 pub fn model_ref(model_id: &str) -> ModelRef {
     ModelRef {

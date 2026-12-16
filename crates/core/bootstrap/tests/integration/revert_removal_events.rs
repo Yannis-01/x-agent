@@ -11,12 +11,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use context_management_contracts::SessionId;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
-    ConversationMessage, ConversationMessageExt, Message, MessageBlock, MessageHead, MessageHeadExt,
-    MessageId,
+    ConversationMessage, ConversationMessageExt, Message, MessageBlock, MessageHead,
+    MessageHeadExt, MessageId,
 };
-use context_management_contracts::SessionId;
 use cordis_rs::{FiberState, InjectSpec, Plugin, PluginRunContext};
 use core_bootstrap::LocalService;
 use core_contracts::PluginId;
@@ -116,7 +116,12 @@ fn query_value(directory: &Path) -> String {
 }
 
 /// 一次 HTTP 请求：返回状态码与 JSON 正文。
-async fn request(address: SocketAddr, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+async fn request(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
     timeout(DEADLINE, async {
         let mut stream = TcpStream::connect(address).await.unwrap();
         let body = body.map_or_else(String::new, |value| value.to_string());
@@ -259,7 +264,10 @@ async fn sdv_revert_removals_reach_the_event_stream_and_decode() {
     let (status, created) = request(
         address,
         "POST",
-        &format!("/api/v2/session?directory={}", query_value(directory.path())),
+        &format!(
+            "/api/v2/session?directory={}",
+            query_value(directory.path())
+        ),
         Some(json!({ "sessionId": SESSION })),
     )
     .await;
@@ -310,7 +318,11 @@ async fn sdv_revert_removals_reach_the_event_stream_and_decode() {
     };
     assert_eq!(reverted_event["properties"]["messageID"], "u2");
 
-    assert_eq!(removed.len(), 2_usize, "每条被移除的消息各一条通知: {removed:?}");
+    assert_eq!(
+        removed.len(),
+        2_usize,
+        "每条被移除的消息各一条通知: {removed:?}"
+    );
     let ids: Vec<&str> = removed
         .iter()
         .map(|(properties, _)| properties["messageID"].as_str().unwrap_or_default())

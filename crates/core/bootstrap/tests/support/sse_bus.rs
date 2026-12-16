@@ -47,9 +47,10 @@ async fn identify_principal(
     mut request: Request,
     next: Next,
 ) -> Response {
-    if let Some(identity) =
-        state.identify(request.headers(), crate::device_credentials::TokenScope::Read)
-    {
+    if let Some(identity) = state.identify(
+        request.headers(),
+        crate::device_credentials::TokenScope::Read,
+    ) {
         request
             .extensions_mut()
             .insert(RequestPrincipal::from(&identity));
@@ -159,10 +160,7 @@ pub(crate) async fn router(state: ServerState) -> (MountedEvents, Router) {
         .unwrap();
     host.ready().await.unwrap();
     let reader = ctx
-        .plugin(
-            crate::events::EventReadPlugin,
-            reader,
-        )
+        .plugin(crate::events::EventReadPlugin, reader)
         .await
         .unwrap();
     reader.ready().await.unwrap();

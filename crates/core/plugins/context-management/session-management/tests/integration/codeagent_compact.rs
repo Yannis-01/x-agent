@@ -18,8 +18,9 @@ use context_management_contracts::context::{
 };
 use context_management_contracts::session::{Message, MessageBlock, MessageId, MessageRevision};
 use context_management_contracts::session_management::compact::{
-    CompactDirection, CompactEngine, CompactError, CompactRequest, CompactTrigger, CompactionDelta,
-    CompactionEnded, CompactionResult, PostCompactDecision, PreCompactDecision,
+    CompactDirection, CompactEngine, CompactError, CompactRequest, CompactTrigger,
+    CompactionCommitted, CompactionDelta, CompactionEnded, CompactionResult, PostCompactDecision,
+    PreCompactDecision,
 };
 use context_management_contracts::session_management::service::compact::{
     CompactPostCompactEvent, CompactPreCompactEvent, CompactService, CompactionDeltaEvent,
@@ -390,7 +391,7 @@ fn provided_result(boundary: &str, summary: &str, text: &str) -> CompactionResul
         )],
         attachments: Vec::new(),
         hook_results: Vec::new(),
-        messages_to_keep: None,
+        replace_until: None,
         pre_compact_token_count: 0,
         post_compact_token_count: 0,
         true_post_compact_token_count: 0,
@@ -481,6 +482,97 @@ async fn pre_compact_provided_result_skips_the_engine() {
         panic!("summary message must be text");
     };
     assert_eq!(text, "Compact summary\nprovided summary");
+}
+
+/// 三条消息（`m1`、`m2`、`m3`）的会话挂上主流程与记录调用的引擎，`pre/compact` 直接给出替换终点
+/// 为 `replace_until` 的结果；返回会话、引擎看到的调用与提交回执。
+async fn commit_provided(
+    replace_until: Option<&str>,
+) -> (support::FakeSession, Vec<usize>, CompactionCommitted) {
+    let (_runtime, root) = support::runtime();
+    let session = support::FakeSession::new();
+    let session_id = SessionId::from("session");
+    session.register(&session_id);
+    session.set_messages(
+        ["m1", "m2", "m3"]
+            .map(|id| support::user_message(id, id))
+            .to_vec(),
+    );
+    root.plugin(support::FakeSessionPlugin, Arc::new(session.clone()))
+        .await
+        .unwrap();
+    mount_context(&root).await;
+    root.plugin(CompactPlugin, ()).await.unwrap();
+    let seen_message_counts = Arc::new(Mutex::new(Vec::new()));
+    let engine = Arc::clone(&seen_message_counts);
+    root.get::<CompactService>()
+        .unwrap()
+        .call(move |service, _| {
+            service.api.register_engine(Box::new(FakeEngine {
+                seen_message_counts: engine,
+            }))
+        })
+        .unwrap()
+        .unwrap();
+    let mut result = provided_result("provided-boundary", "provided-summary", "provided summary");
+    result.replace_until = replace_until.map(|id| MessageId(id.to_owned()));
+    mount_pre_decision(
+        &root,
+        PreCompactDecision {
+            action: DecisionAction::Final,
+            custom_instructions_override: None,
+            provided_result: Some(result),
+        },
+    )
+    .await;
+
+    let committed = root
+        .get::<CompactService>()
+        .unwrap()
+        .call_async(move |service, _| async move {
+            service
+                .api
+                .request_compaction(&session_id, compact_request())
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let seen = seen_message_counts.lock().unwrap().clone();
+    (session, seen, committed)
+}
+
+/// 直接给出的结果带替换终点时，只替换到它为止的消息，其后的消息原样保留。
+#[tokio::test]
+async fn pre_compact_provided_result_replaces_only_up_to_replace_until() {
+    let (session, seen_message_counts, committed) = commit_provided(Some("m2")).await;
+
+    assert!(
+        seen_message_counts.is_empty(),
+        "pre/compact 直接给出结果时不应再调用压缩引擎"
+    );
+    let messages = session.messages_snapshot();
+    let ids: Vec<&str> = messages
+        .iter()
+        .map(|message| message.head().id.0.as_str())
+        .collect();
+    assert_eq!(ids, ["compact-boundary-op", "compact-summary-op", "m3"]);
+    assert_eq!(committed.messages_summarized, 2);
+}
+
+/// 替换终点不在请求区间内时，不采用直接给出的结果，由压缩引擎生成摘要并替换整个区间。
+#[tokio::test]
+async fn pre_compact_provided_result_with_replace_until_outside_the_range_uses_the_engine() {
+    let (session, seen_message_counts, committed) = commit_provided(Some("missing")).await;
+
+    assert_eq!(
+        seen_message_counts.len(),
+        1,
+        "替换终点不在请求区间内时应回退到压缩引擎"
+    );
+    assert_eq!(session.messages_snapshot().len(), 2);
+    assert_eq!(committed.summary_text, "summary text");
+    assert_eq!(committed.messages_summarized, 3);
 }
 
 #[tokio::test]
@@ -840,7 +932,7 @@ async fn mount_compaction_event_recorder(
                 let deltas = Arc::clone(&deltas);
                 async move {
                     run.on(Listener::<CompactionDeltaEvent>::observer(move |_, args| {
-                        deltas.lock().unwrap().push(args);
+                        deltas.lock().unwrap().push(args.properties);
                         async { Ok(()) }
                     })
                     .options(ListenerOptions::global()))?;
@@ -859,7 +951,7 @@ async fn mount_compaction_event_recorder(
                 let ended = Arc::clone(&ended);
                 async move {
                     run.on(Listener::<CompactionEndedEvent>::observer(move |_, args| {
-                        ended.lock().unwrap().push(args);
+                        ended.lock().unwrap().push(args.properties);
                         async { Ok(()) }
                     })
                     .options(ListenerOptions::global()))?;

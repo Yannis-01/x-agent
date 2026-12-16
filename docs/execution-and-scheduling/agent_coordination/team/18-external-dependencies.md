@@ -403,8 +403,8 @@ flowchart LR
 
 | 变量 | 语义 | 状态 |
 |---|---|---|
-| `CODEAGENT_CLEANUP_ORPHANED_TEAMS_DAYS` | 孤儿团队保留期（天，默认 7；仅接受正数） | 保留为兼容契约，**当前未读取**（无扫描器实现，待落地） |
-| `CODEAGENT_CLEANUP_ORPHANED_TEAMS_DISABLED` | 孤儿清理总开关（禁用值 `1`） | 保留为兼容契约，**当前未读取**（待落地） |
+| `CODEAGENT_CLEANUP_ORPHANED_TEAMS_DAYS` | 孤儿团队保留期（天，默认 7；仅接受正数） | 保留为兼容契约，**当前未读取**：扫描器已接线（装配期 `sweep_all`），保留期仍取装配常量 7 天 |
+| `CODEAGENT_CLEANUP_ORPHANED_TEAMS_DISABLED` | 孤儿清理总开关（禁用值 `1`） | 保留为兼容契约，**当前未读取**（禁用开关未实现；扫描随装配执行） |
 | `CODEAGENT_DISABLE_BYPASS_PERMISSIONS_MODE` | 禁用 `bypassPermissions` 模式 | 由 `permission` 插件读取，团队只透传模式选择，不自行判定 |
 | `CODEAGENT_MAX_NESTED_AGENT_DEPTH` | 派生深度上限（默认 5） | 由 Task/Subagent 侧读取，团队只透传配额 |
 | `CODEAGENT_MAX_RUNNING_SUBAGENTS_PER_SESSION` | 单会话派发上限（默认 10） | 同上；团队不得自建第二份计数 |

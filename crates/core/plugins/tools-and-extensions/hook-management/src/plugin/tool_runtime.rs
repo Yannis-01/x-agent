@@ -393,7 +393,9 @@ async fn handle_result(
         // outside the failure lifecycle.
         Err(ToolRuntimeError::Cancelled) => return,
         Err(error) => ("PostToolUseFailure", "error", json!(error.to_string())),
-        Ok(ToolOutcome::Denied { reason, .. }) if auto_mode_permission_denied(reason) => {
+        Ok(ToolOutcome::Denied { reason, code })
+            if auto_mode_permission_denied(reason, code.as_deref()) =>
+        {
             ("PermissionDenied", "reason", json!(reason))
         }
         // Tool-specific and policy denials do not run PermissionDenied.
@@ -403,6 +405,10 @@ async fn handle_result(
         .effective_arguments()
         .unwrap_or(&result.call().arguments);
     let interrupted = matches!(result.outcome(), Err(ToolRuntimeError::Cancelled));
+    let denial_code = match result.outcome() {
+        Ok(ToolOutcome::Denied { code, .. }) => code.as_deref(),
+        _ => None,
+    };
     let Some(mut request) = hook_request(
         engine,
         sessions,
@@ -424,7 +430,10 @@ async fn handle_result(
         if let Err(_error) = engine.0.deliver_notification(&request, batch.clone()).await {
             tracing::warn!("hook.notification_delivery_failed");
         }
-        if permission_denial_allows_retry(request.input["reason"].as_str().unwrap_or_default()) {
+        if permission_denial_allows_retry(
+            request.input["reason"].as_str().unwrap_or_default(),
+            denial_code,
+        ) {
             engine
                 .0
                 .hook_contexts
@@ -463,17 +472,22 @@ async fn handle_result(
 
 /// Claude only treats auto-mode classifier denials as PermissionDenied. Rule
 /// denials, user refusals, and tool-specific denials have their own lifecycles.
-/// The permission crate currently exposes those branches as stable reasons, so
-/// this is a conservative compatibility filter.
-fn auto_mode_permission_denied(reason: &str) -> bool {
-    reason == "auto mode classifier denied the operation"
-        || reason == "auto mode classifier unavailable: write operation denied"
+/// 按稳定分类码判定；旧结果没有分类码时退回原因文本，避免升级期间漏掉事件。
+fn auto_mode_permission_denied(reason: &str, code: Option<&str>) -> bool {
+    match code {
+        Some(code) => permission_contracts::denial_code::is_auto_classifier(Some(code)),
+        None => reason == "auto mode classifier denied the operation"
+            || reason == "auto mode classifier unavailable: write operation denied",
+    }
 }
 
 /// Claude suppresses the retry hint when the classifier could not produce a
 /// verdict; only an explicit classifier denial may invite a retry.
-fn permission_denial_allows_retry(reason: &str) -> bool {
-    reason == "auto mode classifier denied the operation"
+fn permission_denial_allows_retry(reason: &str, code: Option<&str>) -> bool {
+    match code {
+        Some(code) => code == permission_contracts::denial_code::AUTO_CLASSIFIER,
+        None => reason == "auto mode classifier denied the operation",
+    }
 }
 
 async fn run_tool_hook(
@@ -544,14 +558,13 @@ fn before_decision(batch: &HookBatchResult) -> PreToolDecision {
     };
     match batch.decision {
         Some(HookDecision::Deny) => PreToolDecision::Deny {
-            code: None,
             reason: reason(HookDecision::Deny, "Hook denied the tool call."),
+            code: None,
         },
         Some(decision @ (HookDecision::Ask | HookDecision::Defer)) => PreToolDecision::Ask {
             reason: reason(decision, "Hook requires tool approval."),
         },
         _ if batch.stop_loop => PreToolDecision::Deny {
-            code: None,
             reason: batch
                 .results
                 .iter()
@@ -563,6 +576,7 @@ fn before_decision(batch: &HookBatchResult) -> PreToolDecision {
                         .find_map(|result| result.reason.clone())
                 })
                 .unwrap_or_else(|| "Execution stopped by PreToolUse hook.".into()),
+            code: None,
         },
         _ => PreToolDecision::Allow,
     }

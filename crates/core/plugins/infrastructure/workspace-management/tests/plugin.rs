@@ -4,7 +4,7 @@
 mod support;
 
 use codeagent_plugin_workspace_management::{WorkspaceError, WorkspaceService};
-use context_management_contracts::SessionId;
+use context_management_contracts::EventEnvelope;
 use context_management_contracts::session::service::{
     SessionCreatedEvent, SessionDeletedEvent, SessionStateRestoredEvent,
 };
@@ -15,21 +15,36 @@ use core_wire::requests::workspace::{WorkspaceCreateRequest, WorkspacesCreateBod
 use std::{collections::BTreeMap, sync::Arc};
 use support::{FakeSessions, wait_for};
 
-fn created(session: &str, cwd: &std::path::Path) -> SessionCreatedPayload {
-    SessionCreatedPayload {
-        session_id: SessionId::from(session),
-        cwd: cwd.to_path_buf(),
-        params: BTreeMap::new(),
-    }
+/// 测试用统一外层：会话标识写在 `session_id`，业务属性不再带会话。
+fn session_envelope<P>(session: &str, properties: P) -> EventEnvelope<P> {
+    EventEnvelope::new(
+        "00000000-0000-7000-8000-000000000000",
+        "test",
+        "1970-01-01T00:00:00.000Z",
+        properties,
+    )
+    .with_session_id(session)
 }
 
-fn restored(session: &str, cwd: &std::path::Path) -> SessionStateRestoredPayload {
-    SessionStateRestoredPayload {
-        session_id: SessionId::from(session),
-        source: SessionRestoreSource::Open,
-        cwd: cwd.to_path_buf(),
-        created_at: None,
-    }
+fn created(session: &str, cwd: &std::path::Path) -> EventEnvelope<SessionCreatedPayload> {
+    session_envelope(
+        session,
+        SessionCreatedPayload {
+            cwd: cwd.to_path_buf(),
+            params: BTreeMap::new(),
+        },
+    )
+}
+
+fn restored(session: &str, cwd: &std::path::Path) -> EventEnvelope<SessionStateRestoredPayload> {
+    session_envelope(
+        session,
+        SessionStateRestoredPayload {
+            source: SessionRestoreSource::Open,
+            cwd: cwd.to_path_buf(),
+            created_at: None,
+        },
+    )
 }
 
 fn harness_missing() -> std::path::PathBuf {
@@ -329,9 +344,7 @@ async fn session_events_maintain_associations() {
 
     // 永久删除只移除关联，Workspace 登记保留。
     context
-        .parallel::<SessionDeletedEvent>(SessionDeletedPayload {
-            session_id: SessionId::from("session-3"),
-        })
+        .parallel::<SessionDeletedEvent>(session_envelope("session-3", SessionDeletedPayload {}))
         .await
         .expect("event dispatched");
     assert!(ids("ws_2").await.is_empty());

@@ -38,7 +38,7 @@ use codeagent_plugin_agent_coordination::subagent::{
 use codeagent_plugin_agent_coordination::team::archive::TeamArchive;
 use codeagent_plugin_agent_coordination::team::identity::IdentityResolver;
 use codeagent_plugin_agent_coordination::team::mailbox::{Mailbox, NewMailboxEntry};
-use codeagent_plugin_agent_coordination::team::{LifecycleLayer, MemberLedger};
+use codeagent_plugin_agent_coordination::team::{LifecycleLayer, MemberLedger, TeamEventSink};
 use context_management_contracts::CancellationToken;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
@@ -963,6 +963,7 @@ impl CoordHarness {
             Arc::new(identity.clone()),
             Arc::clone(&ledger),
             Arc::new(self.tasks.clone()),
+            TeamEventSink::disabled(),
         );
         (lifecycle, ledger, identity)
     }

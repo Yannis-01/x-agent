@@ -113,6 +113,13 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "language_service",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/language-service",
+      "package": "codeagent-plugin-language-service",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "extension_management",
       "domain": "tools-and-extensions",
       "directory": "crates/core/plugins/tools-and-extensions/extension-management",
@@ -148,6 +155,13 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "agent_runtime",
+      "domain": "execution-and-scheduling",
+      "directory": "crates/core/plugins/execution-and-scheduling/agent-runtime",
+      "package": "codeagent-plugin-agent-runtime",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "agent_kernel",
       "domain": "execution-and-scheduling",
       "directory": "crates/core/plugins/execution-and-scheduling/agent-kernel",
@@ -172,8 +186,8 @@
       "plugin_id": "acp_integration",
       "domain": "interfaces-and-services",
       "directory": "crates/core/plugins/interfaces-and-services/acp-integration",
-      "package": null,
-      "delivery": "reserved"
+      "package": "codeagent-plugin-acp-integration",
+      "delivery": "mvp"
     },
     {
       "plugin_id": "cli_integration",

@@ -23,7 +23,7 @@ use super::persist::{
     PERSISTED_OUTPUT_PREFIX, build_persisted_image_reference, build_persisted_reference,
 };
 use super::preview::utf16_len;
-use super::turn::{ToolResultCandidate, store_result, tool_names, write_back};
+use super::turn::{ToolResultCandidate, display_location, store_result, tool_names, write_back};
 use crate::codeagent::context_token_meter::estimation::{
     OPAQUE_MEDIA_TOKENS, estimate_token_count_local,
 };
@@ -353,10 +353,7 @@ async fn replace_images(
             continue;
         };
         let path = media::store_image(media, session_id, &bytes).await?;
-        let display = media::absolute_path(media, session_id, path.0.as_str())
-            .await
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| path.0.as_str().to_owned());
+        let display = display_location(media, session_id, &path).await;
         *block = json!({
             "type": "text",
             "text": build_persisted_image_reference(mime, bytes.len(), &display),

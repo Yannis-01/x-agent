@@ -11,18 +11,11 @@ use crate::digest;
 use agent_core_spec::agent_kernel::{KernelError, KernelErrorCode};
 
 /// Ordered embedded migrations: (version, description, SQL).
-const MIGRATIONS: &[(i64, &str, &str)] = &[
-    (
-        1,
-        "run_store",
-        include_str!("../../migrations/0001_run_store.sql"),
-    ),
-    (
-        2,
-        "transcript_export",
-        include_str!("../../migrations/0002_transcript_export.sql"),
-    ),
-];
+const MIGRATIONS: &[(i64, &str, &str)] = &[(
+    1,
+    "run_store",
+    include_str!("../../migrations/0001_run_store.sql"),
+)];
 
 /// Creates the ledger and applies every pending migration exactly once.
 pub(super) fn initialize(connection: &mut Connection) -> Result<(), KernelError> {

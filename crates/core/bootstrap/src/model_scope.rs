@@ -463,6 +463,45 @@ pub(crate) fn admission_scope(owner: Option<&str>) -> TurnAdmissionScope<'_> {
     owner.map_or(TurnAdmissionScope::Launcher, TurnAdmissionScope::Owner)
 }
 
+/// Resolve only a workspace identity already obtained from the session binding.
+/// An ambiguous durable registration must never fall back to a local path.
+pub(crate) async fn selection_workspace(
+    inputs: Option<std::sync::Arc<ModelScopeInputs>>,
+    scope: Option<ModelRouteScope>,
+) -> Option<(ModelRouteScope, String)> {
+    let inputs = inputs?;
+    let scope = scope?;
+    let id = scope.workspace_id.clone()?;
+    let storage = inputs.storage.clone();
+    let lookup = scope.clone();
+    let durable = tokio::task::spawn_blocking(move || {
+        resolve_workspace(
+            storage.as_ref(),
+            Some(&lookup.owner_id),
+            lookup.workspace_id.as_deref(),
+            None,
+            None,
+        )
+    })
+    .await
+    .ok()?
+    .ok()?;
+    if let Some((registered, root)) = durable {
+        return (registered == scope).then_some((registered, root));
+    }
+    if scope.owner_id != "local-user" {
+        return None;
+    }
+    let projects = LauncherProjects::from_inputs(&inputs)?;
+    let record = projects
+        .workspaces
+        .call_async(move |service, _| async move { service.get_workspace(&id).await })
+        .await
+        .ok()?
+        .ok()?;
+    (Some(&record.id) == scope.workspace_id.as_ref()).then_some((scope, record.cwd))
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/model_scope/tests.rs"]
 mod tests;

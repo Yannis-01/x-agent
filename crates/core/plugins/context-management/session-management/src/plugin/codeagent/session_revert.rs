@@ -1,5 +1,5 @@
 //! `session-revert` 的 Cordis 适配入口：把 SessionRevert 绑定进 `SessionRevertService`，把
-//! `RevertEventPort` 映射到 `message/removed` 与 `session/reverted` 事件总线，并接线三处触发方：
+//! `RevertEventPort` 映射到 `session-management/message/removed` 与 `session-management/session/reverted` 事件总线，并接线三处触发方：
 //! engine Stop hook（`agent-runtime/loop-stage` 的 `TurnEnd`）、compact 开始/结束事件（切换
 //! 压缩期门控）与 HTTP `POST /api/v1|v2/session/{session_id}/revert`。
 //!
@@ -50,6 +50,7 @@ use core_runtime_services::http_server::HttpServerService;
 use core_wire::requests::session::{SessionRevertBody, SessionRevertRequestOperation};
 use model_selection_contracts::services::ModelSelector;
 
+use crate::codeagent::event_envelope::envelope_for;
 use crate::codeagent::session_revert::{RevertEventPort, SessionRevert};
 
 /// 日志 target。
@@ -330,15 +331,27 @@ impl CordisRevertEvents {
 }
 
 impl RevertEventPort for CordisRevertEvents {
-    fn message_removed<'a>(&'a self, payload: MessageRemovedPayload) -> BoxFuture<'a, ()> {
+    fn message_removed<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        payload: MessageRemovedPayload,
+    ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            self.emit::<MessageRemovedEvent>(payload);
+            self.emit::<MessageRemovedEvent>(envelope_for::<MessageRemovedEvent, _>(
+                session_id, payload,
+            ));
         })
     }
 
-    fn session_reverted<'a>(&'a self, payload: SessionRevertedPayload) -> BoxFuture<'a, ()> {
+    fn session_reverted<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        payload: SessionRevertedPayload,
+    ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            self.emit::<SessionRevertedEvent>(payload);
+            self.emit::<SessionRevertedEvent>(envelope_for::<SessionRevertedEvent, _>(
+                session_id, payload,
+            ));
         })
     }
 }

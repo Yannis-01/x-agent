@@ -270,6 +270,47 @@ async fn ensure_session_ready(generation: &Generation, request: &RunAgentRequest
     Ok(())
 }
 
+/// 工作区只取宿主已经绑定的会话作用域，不能由请求中的 directory 或 workspace 指定。
+fn check_workspace(generation: &Generation, session: &str) -> ApiResult<()> {
+    use cordis_plugin_sdk::ServiceLookupError;
+    use core_runtime_services::{
+        event_scopes::EventScopesService, recovery::WorkspaceReviewService,
+    };
+
+    let review = match generation.root.get::<WorkspaceReviewService>() {
+        Ok(review) => review,
+        Err(ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. }) => {
+            return Ok(());
+        }
+        Err(_) => return Err(Box::new(runtime_unavailable())),
+    };
+    let binding = generation
+        .root
+        .get::<EventScopesService>()
+        .map_err(|_| Box::new(runtime_unavailable()))?
+        .call(|scopes, _| scopes.0.session(session))
+        .map_err(|_| Box::new(runtime_unavailable()))?;
+    let Some(workspace) = binding
+        .as_ref()
+        .and_then(|b| b.origin().workspace.as_deref())
+    else {
+        // 首次加载会话时可能还没有绑定。执行器完成会话准备后再核验。
+        return Ok(());
+    };
+    if review
+        .call(|review, _| review.0.quarantined(workspace))
+        .map_err(|_| Box::new(runtime_unavailable()))?
+        .map_err(|_| Box::new(runtime_unavailable()))?
+    {
+        return Err(Box::new(problem(
+            "workspace_quarantined",
+            "Unconfirmed tool effects. Inspect codeagent workspace quarantine status --workspace <path> and verify outstanding writes before clearing quarantine.",
+            false,
+        ).with_status(StatusCode::CONFLICT.as_u16())));
+    }
+    Ok(())
+}
+
 /// 校验输入与实例配置，把 v2 parts 交给 Runtime 受理；会话由 Runtime 获取，不存在时创建。
 async fn submit_prompt(
     generation: &Generation,
@@ -309,7 +350,6 @@ async fn submit_prompt(
     apply_definition(generation, session_id, &mut options)?;
     write_system_prompt_request(&mut options, system, append_system_prompt);
     let mut request = RunAgentRequest::new(SessionId::from(session_id.to_owned()), prompt, options);
-    request.input_id = prompt_request.message_id.clone();
     request.steer = prompt_request.queued.map(|queued| !queued);
     // 钩子使用会话绑定后的模型。拒绝启动时保留原有权限模式和系统提示词。
     use cordis_plugin_sdk::ServiceLookupError;
@@ -322,14 +362,22 @@ async fn submit_prompt(
         Err(ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. }) => {}
         Err(_) => return Err(Box::new(runtime_unavailable())),
     }
+    check_workspace(generation, session_id)?;
     ensure_session_ready(generation, &request).await?;
     apply_permission_mode(generation, session_id, permission_mode).await?;
-    let receipt = generation
-        .runtime
-        .api
-        .run_agent(request)
-        .await
-        .map_err(agent_error)?;
+    let receipt = match generation.runtime.api.run_agent(request).await {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            // 预检后并发写入可能触发隔离。仅在运行时拒绝接纳时复核，不重试输入。
+            if matches!(
+                error,
+                agent_runtime_contracts::execution_and_scheduling::AgentError::SessionUnavailable
+            ) {
+                check_workspace(generation, session_id)?;
+            }
+            return Err(agent_error(error));
+        }
+    };
     Ok(accepted_prompt_response(
         session_id,
         request_query.workspace.as_deref(),

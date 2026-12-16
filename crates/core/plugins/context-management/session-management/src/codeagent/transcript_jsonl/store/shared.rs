@@ -4,7 +4,7 @@
 //! 新类型 [`SharedJsonlStore`] 承接：它只持有一个 `Arc<JsonlStore>` 并把每个方法委托给内部实例，
 //! 写队列、加载缓存与会话登记表因此在各句柄之间共享，两个入口看到的是同一份状态。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use context_management_contracts::BoxFuture;
@@ -32,10 +32,6 @@ impl SharedJsonlStore {
 }
 
 impl TranscriptStoreBackend for SharedJsonlStore {
-    fn supports_confirmed_reads(&self) -> bool {
-        true
-    }
-
     fn kind(&self) -> &'static str {
         <JsonlStore as TranscriptStoreBackend>::kind(&self.store)
     }
@@ -136,5 +132,19 @@ impl TranscriptStoreBackend for SharedJsonlStore {
 
     fn list_session_ids(&self) -> BoxFuture<'_, Result<Vec<SessionId>, TranscriptError>> {
         <JsonlStore as TranscriptStoreBackend>::list_session_ids(&self.store)
+    }
+
+    fn transcript_path<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        working_directory: Option<&'a Path>,
+        parent_session_id: Option<&'a SessionId>,
+    ) -> BoxFuture<'a, Result<Option<PathBuf>, TranscriptError>> {
+        <JsonlStore as TranscriptStoreBackend>::transcript_path(
+            &self.store,
+            session_id,
+            working_directory,
+            parent_session_id,
+        )
     }
 }

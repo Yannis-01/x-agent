@@ -186,7 +186,8 @@ impl TaskRuntimePort for TaskJobsRuntime {
             line.push_str(summary);
             line.push('\n');
             if self.jobs.append(&id, line.as_bytes()).is_err() {
-                tracing::warn!("the task summary could not be appended to the task output");
+                tracing::warn!(
+                    target: crate::LOG_TARGET,"the task summary could not be appended to the task output");
             }
         }
         let terminal = match result.status {

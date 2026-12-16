@@ -8,6 +8,7 @@ mod tools;
 pub use factory::{Activation, Factory};
 
 use codeagent_compatibility_plugin_host_manager::SidecarBridge;
+use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
 use std::{convert::Infallible, io, sync::Arc};
 use tool_execution_contracts::{ScopeKey, ToolRuntimeService};
@@ -41,7 +42,9 @@ impl Plugin for ExtensionSidecarPlugin {
     }
 
     fn inject(&self, _: &Self::Input) -> InjectSpec {
-        InjectSpec::none().require::<ToolRuntimeService>()
+        InjectSpec::none()
+            .require::<ToolRuntimeService>()
+            .require::<SseEventBusService>()
     }
 
     async fn apply(
@@ -88,8 +91,23 @@ impl Plugin for ExtensionSidecarPlugin {
                 return Err(error);
             }
         }
-        if let Err(error) = hooks::install_event_notify(&context, &config.bridge) {
-            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar event setup failed");
+        let event_task = match hooks::install_event_notify(&context, &config.bridge) {
+            Ok(task) => Some(task),
+            Err(error) => {
+                tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar event setup failed");
+                return Err(error);
+            }
+        };
+        if let Err(error) = hooks::install_model_request(&context, &config.bridge) {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar model request setup failed");
+            return Err(error);
+        }
+        if let Err(error) = hooks::install_subagent_lifecycle(&context, &config.bridge) {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar subagent lifecycle setup failed");
+            return Err(error);
+        }
+        if let Err(error) = hooks::install_model_response(&context, &config.bridge) {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar model response setup failed");
             return Err(error);
         }
         if let Err(error) = hooks::install_system_transform(&context, &config.bridge) {
@@ -100,12 +118,20 @@ impl Plugin for ExtensionSidecarPlugin {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar compact setup failed");
             return Err(error);
         }
+        if let Err(error) = hooks::install_compaction_autocontinue(&context, &config.bridge) {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar compact autocontinue setup failed");
+            return Err(error);
+        }
         if let Err(error) = hooks::install_session_info(&context, &config.bridge) {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar session info setup failed");
             return Err(error);
         }
         if let Err(error) = hooks::install_command_execute(&context, &config.bridge) {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar command execute setup failed");
+            return Err(error);
+        }
+        if let Err(error) = hooks::install_command_definitions(&context, &config.bridge) {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar command definitions setup failed");
             return Err(error);
         }
         if let Err(error) = hooks::install_shell_env(&context, &config.bridge) {
@@ -116,6 +142,9 @@ impl Plugin for ExtensionSidecarPlugin {
         let bridge = config.bridge.clone();
         context
             .defer("extension-sidecar-shutdown", move || async move {
+                if let Some(event_task) = event_task {
+                    event_task.abort();
+                }
                 activation.shutdown().await;
                 if let Err(error) = bridge.shutdown().await {
                     activation::warn_sidecar_failure(

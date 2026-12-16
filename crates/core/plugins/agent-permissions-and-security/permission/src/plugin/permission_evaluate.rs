@@ -45,6 +45,7 @@ use context_management_contracts::session::service::session::events::SessionClos
 use context_management_contracts::session::service::session::events::SessionCreatedEvent;
 use context_management_contracts::session::session::events::SessionClosedPayload;
 use context_management_contracts::session::session::events::SessionCreatedPayload;
+use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::{
     CallbackError, DispatchMode, EventRouting, InjectSpec, Listener, ListenerOptions, Plugin,
     PluginRunContext,
@@ -349,7 +350,7 @@ impl Plugin for PermissionEvaluatePlugin {
         }
         // 规则查询、新增和删除接口：配置模块可读写时提供。
         // 配置来源的规则写入配置文件；会话来源的规则只写内存，使用同一个规则存储，判断时直接取用。
-        if let (Some(writer), Some(rule_sync)) = (rule_writer, rule_sync.clone()) {
+        if let (Some(writer), Some(rule_sync)) = (rule_writer.clone(), rule_sync.clone()) {
             let configured = Arc::new(EditConfiguredPermissionRules::new(
                 writer,
                 rule_sync,
@@ -366,6 +367,8 @@ impl Plugin for PermissionEvaluatePlugin {
                     crate::permission_updates::PermissionUpdatesApplier::new(
                         edit_all,
                         shared_sessions.clone(),
+                        directory_writer.clone(),
+                        rule_writer.clone(),
                     ),
                 )),
             ))
@@ -398,11 +401,13 @@ impl Plugin for PermissionEvaluatePlugin {
             )
             .map_err(std::io::Error::other)?;
         }
-        // 创建会话时指定的权限模式随 session/created 的请求参数转交；记为该会话的初始模式，
+        // 创建会话时指定的权限模式随 session-management/session/created 的请求参数转交；记为该会话的初始模式，
         // 权限模块建立该会话的记录时使用它。
         let creation_records = session_records.clone();
         ctx.on::<SessionCreatedEvent>(Listener::observer_sync(
-            move |_, payload: SessionCreatedPayload| {
+            move |_, envelope: EventEnvelope<SessionCreatedPayload>| {
+                let session_id = envelope.session_id();
+                let payload = envelope.properties;
                 if let Some(mode) = payload
                     .params
                     // 键名与接口契约一致，是 `permission_mode`；`permissionMode` 是早期接口和命令行
@@ -411,7 +416,7 @@ impl Plugin for PermissionEvaluatePlugin {
                     .or_else(|| payload.params.get("permissionMode"))
                     .and_then(serde_json::Value::as_str)
                 {
-                    creation_records.set_initial_mode(&payload.session_id.to_string(), mode);
+                    creation_records.set_initial_mode(&session_id.to_string(), mode);
                 }
                 Ok(())
             },
@@ -425,11 +430,12 @@ impl Plugin for PermissionEvaluatePlugin {
             .ok()
             .map(|service| Arc::clone(service.trace(ctx.context().clone()).original()));
         ctx.on::<SessionCreatedEvent>(Listener::observer(
-            move |_, payload: SessionCreatedPayload| {
+            move |_, envelope: EventEnvelope<SessionCreatedPayload>| {
                 let created_directories = created_directories.clone();
                 let directory_sessions = directory_sessions.clone();
                 async move {
-                    let session_id = payload.session_id.to_string();
+                    let session_id = envelope.session_id().to_string();
+                    let payload = envelope.properties;
                     let directories: Vec<std::path::PathBuf> = payload
                         .params
                         .get("additionalDirectories")
@@ -499,12 +505,12 @@ impl Plugin for PermissionEvaluatePlugin {
         let session_rules = rules.clone();
         let closed_directories = Arc::clone(&session_directories);
         ctx.on::<SessionClosedEvent>(
-            Listener::observer(move |_, payload: SessionClosedPayload| {
+            Listener::observer(move |_, envelope: EventEnvelope<SessionClosedPayload>| {
                 let session_records = session_records.clone();
                 let session_rules = session_rules.clone();
                 let closed_directories = closed_directories.clone();
                 async move {
-                    let session_id = payload.session_id.to_string();
+                    let session_id = envelope.session_id().to_string();
                     closed_directories.remove_session(&session_id);
                     if let Err(_) = session_records
                         .remove_session_permission_modes(session_id.clone())

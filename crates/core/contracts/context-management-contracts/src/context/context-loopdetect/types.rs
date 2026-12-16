@@ -6,8 +6,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::SessionId;
-
 /// 复读检测类型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -295,14 +293,12 @@ pub struct SessionLoopState {
     pub non_tool_loop_turns: u32,
 }
 
-/// `loop.detected` 信号的载荷。
+/// `session-management/loop/detected` 的业务属性；会话归属在外层。
 ///
 /// 设计把它定义为对外 SSE 事件，由 session 服务层把本插件产出的检测结果映射发射；
 /// 本插件只负责构造这份载荷，不直接写 SSE 通道。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoopDetectedSignal {
-    /// 会话标识。
-    pub session_id: SessionId,
     /// 展示层文案（`"[Output detected loop, regenerating...]"` 或升级版）。
     pub message: String,
     /// 级别：首次 warning，再次 error。

@@ -36,7 +36,7 @@
 | Runtime Follow-up | 新建 RunId 和新的 Loop |
 | Steering 输入 | 由 Runtime 的插队队列与上下文插件的附件收集处理，Loop 只发布通用的 `LoopStageEvent` 阶段通知，不出现 Steering API |
 | 阶段诊断日志 | 每个普通 Phase 在开始和结束各记录一条 `debug` 事件，携带阶段名、轮次标识和阶段结果；模型未请求工具时，Tool Execution 仍然记录这两条事件，结果为未执行 |
-| Loop 诊断输出 | 模型分片、模型服务查找失败和 Run 结束以 target `codeagent_agent_runtime` 通过 `tracing` 发出，级别分别为 `debug`、`warn`、`debug`；标准输出和标准错误没有 Loop 输出 |
+| Loop 诊断输出 | 模型分片、模型服务查找失败和 Run 结束以 target `codeagent_agent_runtime` 通过 `tracing` 发出，级别分别为 `debug`、`warn`、`debug`；事件写入 `logs/agent-runtime.log`，其中 WARN 及以上同时出现在本机诊断输出（标准错误，SDK 终端模式写 `core-stderr.log`） |
 
 ## 18. 最终结论
 

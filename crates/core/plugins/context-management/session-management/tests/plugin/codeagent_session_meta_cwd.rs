@@ -1,7 +1,7 @@
 //! `session-meta-cwd` 的 Cordis 适配器接线测试：真实运行时里发布 `SessionService` / `TranscriptService`，
 //! 挂载 [`SessionMetaCwdPlugin`]，经 `SessionMetaCwdService` 调用 `cd`，断言：
 //! - `inject` 声明的依赖被解析、`apply` 把服务发布到当前代次；
-//! - `cd` 完成后经 `ctx.emit` 发布 `session/cwd_change`；
+//! - `cd` 完成后经 `ctx.emit` 发布 `session-management/session/cwd_change`；
 //! - `workspace_management` 提供的信任判定在这里生效：未受信任且没有声明 `trust=true` 时返回
 //!   `NotTrusted`；
 //! - 缺少依赖时插件不激活。
@@ -15,9 +15,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use codeagent_plugin_session_management::ContextServiceSnapshot;
+use codeagent_plugin_session_management::codeagent::event_envelope::envelope_for;
+use codeagent_plugin_session_management::codeagent::event_envelope::unpack;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_cwd::SessionMetaCwdPlugin;
 use codeagent_plugin_storage::{StorageConfig, StoragePlugin};
 use codeagent_plugin_workspace_management::{WorkspaceConfig, WorkspacePlugin, WorkspaceService};
+use context_management_contracts::EventEnvelope;
 use context_management_contracts::session::service::SessionMetaCwdService;
 use context_management_contracts::session::service::session_meta::SessionMetaCreateEvent;
 use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
@@ -44,32 +47,32 @@ fn directory(root: &std::path::Path, name: &str) -> std::path::PathBuf {
     path
 }
 
-/// 挂一个订阅 `session/cwd_change` 的插件，把载荷收进共享列表。
+/// 订阅到的目录变更：外层会话标识在前，业务属性在后。
+type RecordedChanges = Arc<Mutex<Vec<(SessionId, SessionCwdChangePayload)>>>;
+
+/// 挂一个订阅 `session-management/session/cwd_change` 的插件，把载荷收进共享列表。
 async fn record_changes(
     runtime: &Runtime,
-    payloads: Arc<Mutex<Vec<SessionCwdChangePayload>>>,
+    payloads: Arc<RecordedChanges>,
 ) -> cordis_plugin_sdk::FiberHandle {
     runtime
         .context()
         .plugin(
             FunctionPlugin::new(
                 "test.session-cwd-changes",
-                |ctx: PluginRunContext,
-                 payloads: Arc<Arc<Mutex<Vec<SessionCwdChangePayload>>>>|
-                 async move {
-                    ctx.on(
-                        Listener::<SessionCwdChangeEvent>::observer(
-                            move |_ctx, payload: SessionCwdChangePayload| {
-                                let payloads = Arc::clone(&payloads);
-                                async move {
-                                    payloads.lock().unwrap().push(payload);
-                                    Ok(())
-                                }
-                            },
-                        )
-                        .options(ListenerOptions::global()),
+                |ctx: PluginRunContext, payloads: Arc<RecordedChanges>| async move {
+                    ctx.on(Listener::<SessionCwdChangeEvent>::observer(
+                        move |_ctx, envelope: EventEnvelope<SessionCwdChangePayload>| {
+                            let (session_id, payload) = unpack(envelope);
+                            let payloads = Arc::clone(&payloads);
+                            async move {
+                                payloads.lock().unwrap().push((session_id, payload));
+                                Ok(())
+                            }
+                        },
                     )
-                    .map_err(std::io::Error::other)?;
+                    .options(ListenerOptions::global()))
+                        .map_err(std::io::Error::other)?;
                     Ok::<_, std::io::Error>(())
                 },
             )
@@ -82,9 +85,9 @@ async fn record_changes(
 
 /// 等到收到至少一条目录变更事件；超时返回已收到的内容。
 async fn changes_within(
-    payloads: &Arc<Mutex<Vec<SessionCwdChangePayload>>>,
+    payloads: &Arc<RecordedChanges>,
     expected: usize,
-) -> Vec<SessionCwdChangePayload> {
+) -> Vec<(SessionId, SessionCwdChangePayload)> {
     let _ = timeout(Duration::from_secs(5), async {
         while payloads.lock().unwrap().len() < expected {
             tokio::task::yield_now().await;
@@ -117,7 +120,7 @@ async fn cd_through_the_published_service_emits_a_directory_change_event() {
     session.register(&session_id, from.clone());
     let transcript = Arc::new(CwdFakeTranscript::new());
     let meta = Arc::new(CwdFakeMeta::new());
-    let payloads: Arc<Mutex<Vec<SessionCwdChangePayload>>> = Default::default();
+    let payloads: Arc<RecordedChanges> = Default::default();
     let mut fibers = Vec::new();
     fibers.push(
         ctx.spawn(PreparedPlugin::prepare(FakeSessionServicePlugin, Arc::clone(&session)).unwrap())
@@ -230,13 +233,13 @@ async fn cd_through_the_published_service_emits_a_directory_change_event() {
     );
     let changes = changes_within(&payloads, 1).await;
     assert_eq!(changes.len(), 1, "cd 完成后应发布一次 session/cwd_change");
-    assert_eq!(changes[0].session_id, session_id);
-    assert_eq!(changes[0].directory, to);
+    assert_eq!(changes[0].0, session_id);
+    assert_eq!(changes[0].1.directory, to);
     assert_eq!(
-        changes[0].previous_directory, change.previous_directory,
+        changes[0].1.previous_directory, change.previous_directory,
         "事件应带上变更前的工作目录"
     );
-    assert!(changes[0].trusted);
+    assert!(changes[0].1.trusted);
 
     for fiber in fibers {
         let _ = fiber.dispose().await;
@@ -301,7 +304,7 @@ async fn the_plugin_waits_for_the_required_services() {
     }
 }
 
-/// 插件订阅 `session-meta/create`：收到创建钩子后把会话当前的工作目录写入 session-meta。
+/// 插件订阅 `session-management/session-meta/create`：收到创建钩子后把会话当前的工作目录写入 session-meta。
 #[tokio::test]
 async fn session_meta_create_records_the_current_directory() {
     let root = tempfile::tempdir().unwrap();
@@ -342,10 +345,12 @@ async fn session_meta_create_records_the_current_directory() {
             .unwrap(),
     );
 
-    ctx.emit::<SessionMetaCreateEvent>(MetaCreatePayload {
-        session_id: session_id.clone(),
-        params: Default::default(),
-    })
+    ctx.emit::<SessionMetaCreateEvent>(envelope_for::<SessionMetaCreateEvent, _>(
+        &session_id.clone(),
+        MetaCreatePayload {
+            params: Default::default(),
+        },
+    ))
     .unwrap();
     let writes = meta_writes_within(&meta, 1).await;
 

@@ -40,3 +40,15 @@ fn shell_page_only_references_existing_ids() {
     let missing = missing(SHELL, values(SHELL, "getElementById('", "')"));
     assert!(missing.is_empty(), "missing shell ids: {missing:?}");
 }
+
+/// UT for the network page describing attempt capture.
+///
+/// # Brief
+/// The page carries the `sent` / `finished` badge styles and names the model
+/// service `model-request` events as a capture source.
+#[test]
+fn ut_network_page_documents_attempt_capture() {
+    for fragment in [".state.sent", ".state.finished", "model-request"] {
+        assert!(NETWORK.contains(fragment), "missing {fragment:?}");
+    }
+}

@@ -14,6 +14,7 @@ use codeagent_plugin_permission::permission_rules::{
     EditSessionPermissionRules, EvaluatePermissionRules, GetPermissionRuleMatcherWithDefaults,
     ManagePermissionRules, MemoryRuleStore, session_rule_scope,
 };
+use context_management_contracts::EventEnvelope;
 use context_management_contracts::session::service::SessionClosedEvent;
 use context_management_contracts::session::session::{SessionCloseReason, SessionClosedPayload};
 use cordis_plugin_sdk::Runtime;
@@ -176,11 +177,18 @@ async fn sdv_session_rules_cleared_on_session_closed() {
     deny_read_in_session(&root, "other").await;
     assert_eq!(session_revision(&root, "s").await, 1);
 
-    root.emit::<SessionClosedEvent>(SessionClosedPayload {
-        session_id: "s".into(),
-        cwd: None,
-        reason: SessionCloseReason::UserRequest,
-    })
+    root.emit::<SessionClosedEvent>(
+        EventEnvelope::new(
+            "00000000-0000-7000-8000-000000000000",
+            "test",
+            "1970-01-01T00:00:00.000Z",
+            SessionClosedPayload {
+                cwd: None,
+                reason: SessionCloseReason::UserRequest,
+            },
+        )
+        .with_session_id("s"),
+    )
     .unwrap();
     // 监听器异步执行：等到该会话的规则被清除为止。
     for _ in 0..100 {

@@ -8,6 +8,8 @@
 
 #[path = "clock.rs"]
 mod clock;
+#[path = "end_to_end.rs"]
+mod end_to_end;
 #[path = "entries.rs"]
 mod entries;
 #[path = "evaluator.rs"]
@@ -27,6 +29,7 @@ mod session;
 #[path = "tool_runtime.rs"]
 mod tool_runtime;
 pub use clock::*;
+pub use end_to_end::*;
 pub use entries::*;
 pub use evaluator::*;
 pub use fakes::*;

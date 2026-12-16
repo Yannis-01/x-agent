@@ -269,8 +269,7 @@ impl RuntimeEngine {
         let diagnostics = self.host.diagnostics.call();
         let signal = CancellationToken::new();
         let fused = (|| {
-            let access = context.resolved().ok_or(ToolRuntimeError::Unavailable)?;
-            self.host.authority.validate_policy(access)?;
+            self.host.authority.validate_policy(context.access())?;
             if call.call_id.is_empty() {
                 return Err(ToolRuntimeError::InvalidInput {
                     name: call.name.clone(),
@@ -279,7 +278,7 @@ impl RuntimeEngine {
             }
             let mut request = context.request().clone();
             request.cancellation_token = signal.clone();
-            ToolCallContext::new(request, access.clone())
+            ToolCallContext::new(request, context.access().clone())
         })();
         let fused = match fused {
             Ok(value) => value,
@@ -608,7 +607,9 @@ impl RuntimeEngine {
                     call.boundary(self)?;
                     match resolution {
                         AskResolution::Allow => {}
-                        AskResolution::Rejected { reason } => return Ok(denied(reason, None)),
+                        AskResolution::Rejected { reason } => {
+                            return Ok(denied(reason, Some("user_denied".into())));
+                        }
                         AskResolution::Cancelled => return Err(ToolRuntimeError::Cancelled),
                         AskResolution::Unavailable => return Err(ToolRuntimeError::Unavailable),
                     }
@@ -1023,7 +1024,6 @@ impl Call {
                 &engine.context,
                 self.context.request(),
                 self.call.call_id.as_str(),
-                self.context.request().request_id.as_str(),
                 &fields,
             );
         }
@@ -1183,7 +1183,6 @@ impl Call {
                     &engine.context,
                     self.context.request(),
                     self.call.call_id.as_str(),
-                    self.context.request().request_id.as_str(),
                     self.call.name.as_str(),
                     edit,
                 );

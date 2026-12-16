@@ -1,0 +1,32 @@
+[package]
+name = "codeagent-plugin-language-service"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[package.metadata.codeagent]
+domain = "tools-and-extensions"
+plugin_id = "language_service"
+logical_plugins = ["language_service"]
+
+[dependencies]
+configuration-and-feature-flags-contracts = { workspace = true }
+core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
+cordis-plugin-sdk = { workspace = true }
+core-contracts = { workspace = true }
+core-runtime-services = { path = "../../../contracts/core-runtime-services" }
+language-service-contracts = { workspace = true }
+plugin-management-contracts = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subprocess-contracts = { workspace = true }
+tool-execution-contracts = { workspace = true }
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "sync", "time"] }
+tracing = "0.1"
+url = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
+tempfile = "3"
+url = "2"

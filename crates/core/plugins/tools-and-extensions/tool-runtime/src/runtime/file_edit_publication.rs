@@ -1,86 +1,60 @@
-//! 文件变更的公开发布：把一次调用提交的文件变更写入会话事件流。
+//! 文件变更的公开发布：把一次调用提交的文件变更作为公开领域事件发布。
 //!
-//! 工具运行时是 `file.edited` 与 `file.watcher.updated` 的发布方。两者描述同一次
-//! 变更：前者说明是哪个工具改了哪个文件，后者说明文件系统层面的操作类型。调用
-//! 位置（会话、轮次、代理实例、消息）由调用方在提交调用时经 `CallContext` 给出；
-//! 事件的名称与线格式由宿主投影给出，运行时不持有。缺少任一项，或会话尚未绑定
-//! 事件作用域时跳过发布，不影响调用本身。
+//! 工具运行时是 `file.edited` 与 `file.watcher.updated` 的发布方。两者描述同一
+//! 次变更：前者说明是哪个工具改了哪个文件，后者说明文件系统层面的操作类型。
+//! 调用位置由调用方在提交调用时经 `CallContext` 给出；归属解析和落盘由总线在
+//! 接收侧按会话目录完成。缺少会话时跳过发布，不影响调用本身。
 
-use cordis_plugin_sdk::Context;
+use super::event_envelope::public_envelope;
+use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+use cordis_plugin_sdk::{Context, Event as _};
 use core_contracts::CallContext;
-use core_runtime_services::{
-    event_scopes::EventScopesService,
-    runtime_public_events::{
-        FileEditOperation, RuntimePublicEvent, RuntimePublicEvents, ToolCallFileEdit,
-    },
-};
-use std::time::{SystemTime, UNIX_EPOCH};
 use tool_execution_contracts::ToolFileEdit;
 
-/// 发布一条文件变更的两个事件。返回发布成功的事件数；缺少发布条件时为 0。
+/// 发布一条文件变更的两个事件（工具视角与文件系统视角）。
+/// 返回发布成功的事件数；缺少发布条件时为 0。
 pub(super) fn publish_file_edit(
     context: &Context,
     request: &CallContext,
     call_id: &str,
-    execution: &str,
     tool_name: &str,
     edit: &ToolFileEdit,
 ) -> usize {
     let Some(session_id) = request.session_id.as_ref() else {
         return 0;
     };
-    let Some(turn_id) = request.turn_id.as_ref() else {
-        return 0;
-    };
-    let Some(agent_instance_id) = request.agent_instance_id.as_deref() else {
-        return 0;
-    };
-    let Ok(scopes) = context.get::<EventScopesService>() else {
-        return 0;
-    };
-    let session_scope = match scopes.call(|service, _| service.0.session(session_id.as_str())) {
-        Ok(Some(scope)) => scope,
-        _ => return 0,
-    };
-    let Ok(projection) = context.get::<RuntimePublicEvents>() else {
-        return 0;
-    };
-    let operation = match edit {
-        ToolFileEdit::Created { .. } => FileEditOperation::Add,
-        ToolFileEdit::Changed { .. } => FileEditOperation::Change,
-    };
-    let event = ToolCallFileEdit {
-        session_id: session_id.clone(),
+    let payload = ev::ToolCallFileEdit {
+        session_id: session_id.clone().into(),
         call_id: call_id.to_owned(),
         tool_name: tool_name.to_owned(),
         path: edit.path().to_owned(),
-        operation,
+        operation: match edit {
+            ToolFileEdit::Created { .. } => ev::FileEditOperation::Add,
+            ToolFileEdit::Changed { .. } => ev::FileEditOperation::Change,
+        },
     };
-    [
-        RuntimePublicEvent::FileEdited(event.clone()),
-        RuntimePublicEvent::FileWatcherUpdated(event),
-    ]
-    .into_iter()
-    .filter(|event| {
-        let projected = projection.call(|service, _| (service.project)(event));
-        let Ok(Ok(Some(input))) = projected else {
-            return false;
-        };
-        let issued = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos().min(i64::MAX as u128) as i64)
-            .unwrap_or_default();
-        let key = format!("{execution}:{issued}:{}", input.event_type);
-        // 每个事件用自己的工具级作用域，关闭一个不影响另一个。
-        let tool_scope = session_scope
-            .turn(turn_id.to_string(), execution.to_owned())
-            .agent(agent_instance_id.to_owned())
-            .tool(call_id.to_owned());
-        let written = tool_scope.publish_sync(key, issued, input.event_type, input.payload);
-        tool_scope.close();
-        written.is_ok()
-    })
-    .count()
+    // 两个事件各用一份载荷：同一次变更的两个视角，各自有独立标识。
+    let edited = public_envelope(
+        ev::ToolCallFileEditedEvent::NAME,
+        session_id.as_str(),
+        payload.clone(),
+    );
+    let watcher = public_envelope(
+        ev::ToolCallFileWatcherUpdatedEvent::NAME,
+        session_id.as_str(),
+        payload,
+    );
+    let mut published = 0;
+    if context.emit::<ev::ToolCallFileEditedEvent>(edited).is_ok() {
+        published += 1;
+    }
+    if context
+        .emit::<ev::ToolCallFileWatcherUpdatedEvent>(watcher)
+        .is_ok()
+    {
+        published += 1;
+    }
+    published
 }
 
 #[cfg(test)]

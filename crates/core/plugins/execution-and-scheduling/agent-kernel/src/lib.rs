@@ -27,7 +27,7 @@ pub use r#loop::{
 pub use plugin::host_context::{AgentKernelHostContextService, HostContextRegistry};
 pub use plugin::{
     Activation, AgentKernelEventSinkConfig, AgentKernelEventSinkPlugin, AgentKernelPlugin,
-    AgentRuntimeProviderPlugin, CommittedFactProjection, ContextBinder, SqliteRunStorePlugin,
+    AgentRuntimeProviderPlugin, SqliteRunStorePlugin,
 };
 pub use publish::{
     AgentKernelEventSinkService, FactProjector, GapResetRecorded, JournalPublicationBus,

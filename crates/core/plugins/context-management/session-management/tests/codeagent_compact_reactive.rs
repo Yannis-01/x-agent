@@ -13,6 +13,7 @@ use agent_runtime_contracts::execution_and_scheduling::{
 };
 use agent_runtime_contracts::execution_and_scheduling::{Phase, PhaseResult};
 use codeagent_plugin_session_management::codeagent::context_persist::PERSISTED_OUTPUT_PREFIX;
+use codeagent_plugin_session_management::codeagent::event_envelope::envelope_for;
 use codeagent_plugin_session_management::codeagent::session_media::session_media::SessionMedia;
 use codeagent_plugin_session_management::plugin::codeagent::compact_reactive::CompactReactivePlugin;
 use context_management_contracts::BoxFuture;
@@ -496,7 +497,7 @@ async fn mount_started_listener(root: &Context) -> Arc<Mutex<Vec<CompactionStart
                 async move {
                     run.on(
                         Listener::<CompactionStartedEvent>::observer(move |_, args| {
-                            captured.lock().unwrap().push(args);
+                            captured.lock().unwrap().push(args.properties);
                             async { Ok(()) }
                         })
                         .options(ListenerOptions::global()),
@@ -522,7 +523,7 @@ async fn mount_delta_listener(root: &Context) -> Arc<Mutex<Vec<CompactionDelta>>
                 let captured = Arc::clone(&captured);
                 async move {
                     run.on(Listener::<CompactionDeltaEvent>::observer(move |_, args| {
-                        captured.lock().unwrap().push(args);
+                        captured.lock().unwrap().push(args.properties);
                         async { Ok(()) }
                     })
                     .options(ListenerOptions::global()))?;
@@ -547,7 +548,7 @@ async fn mount_ended_listener(root: &Context) -> Arc<Mutex<Vec<CompactionEnded>>
                 let captured = Arc::clone(&captured);
                 async move {
                     run.on(Listener::<CompactionEndedEvent>::observer(move |_, args| {
-                        captured.lock().unwrap().push(args);
+                        captured.lock().unwrap().push(args.properties);
                         async { Ok(()) }
                     })
                     .options(ListenerOptions::global()))?;
@@ -732,11 +733,13 @@ async fn session_closed_clears_the_turn_so_the_same_turn_can_compact_again() {
     let first = run_ask(&harness.root, downstream()).await;
     harness
         .root
-        .emit::<SessionClosedEvent>(SessionClosedPayload {
-            session_id: SessionId::from(SESSION),
-            cwd: None,
-            reason: SessionCloseReason::Other,
-        })
+        .emit::<SessionClosedEvent>(envelope_for::<SessionClosedEvent, _>(
+            &SessionId::from(SESSION),
+            SessionClosedPayload {
+                cwd: None,
+                reason: SessionCloseReason::Other,
+            },
+        ))
         .unwrap();
     harness.session.set_messages(messages(2));
     let second = run_ask(&harness.root, downstream()).await;

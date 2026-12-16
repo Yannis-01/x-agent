@@ -27,7 +27,6 @@ use support::{binding, facts};
 
 fn start_request(turn: &str, op: &str, input: &str) -> StartRunRequest {
     StartRunRequest {
-        confirmed_input: None,
         schema_version: 1,
         operation_id: OperationId::new(op),
         turn_id: TurnId::new(turn),

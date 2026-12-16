@@ -63,10 +63,11 @@ async fn model_calls_write_json_lines_only_to_the_model_management_file() {
             move || context.clone()
         },
         model_writer,
+        std::io::sink,
     );
 
     async {
-        tracing::debug!(target: crate::observability::AGENT_RUNTIME_LOG_TARGET, "runtime fixture");
+        tracing::debug!(target: codeagent_plugin_agent_runtime::LOG_TARGET, "runtime fixture");
         tracing::debug!(target: "codeagent_context_fixture", "context fixture");
 
         let model = ModelRef {

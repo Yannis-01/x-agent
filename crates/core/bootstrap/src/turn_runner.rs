@@ -231,7 +231,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
                     .bind_routed(
                         &mut context.call,
                         machine.state_version,
-                        state.event_scopes(),
+                        state.lifecycle_context(),
                     )
                     .await;
                 if let Some(budget) = budget {
@@ -289,7 +289,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
             .bind_routed(
                 &mut context.call,
                 machine.state_version,
-                state.event_scopes(),
+                state.lifecycle_context(),
             )
             .await;
         let outcome = self
@@ -409,7 +409,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
             .bind_routed(
                 &mut context.call,
                 machine.state_version,
-                state.event_scopes(),
+                state.lifecycle_context(),
             )
             .await;
         let outcome = self
@@ -623,9 +623,9 @@ async fn transition(
 /// Project runner and storage errors into the supervisor's execution vocabulary.
 pub(crate) fn dispatch_result(
     result: Result<Option<TurnRunOutcome>, TurnRunnerError>,
-) -> crate::dispatch_supervisor::DispatchResult<PendingApproval> {
+) -> codeagent_plugin_agent_runtime::dispatch_supervisor::DispatchResult<PendingApproval> {
     use crate::TurnPersistenceError;
-    use crate::dispatch_supervisor::{DispatchFailure, DispatchResult};
+    use codeagent_plugin_agent_runtime::dispatch_supervisor::{DispatchFailure, DispatchResult};
     use codeagent_plugin_authorization_and_approval::approval::is_dispatch_checkpoint_failure;
 
     let error = match result {

@@ -878,3 +878,46 @@ fn sdv_named_worktree_isolates_two_cli_clients_and_never_falls_back() {
     assert!(!repo.join(".codeagent/worktrees/left_r2").exists());
     resident.stop();
 }
+
+#[cfg(feature = "acp")]
+#[test]
+fn acp_artifact_profile_accepts_model_catalog_and_requires_checkpoint_key() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let profile = root.join("profile.yaml");
+    let config = root.join("models.json");
+    fs::write(&profile, "runtime:\n  artifact_tool_enabled: true\n").unwrap();
+    fs::write(&config, r#"{"default":{"provider_id":"volcano","model_id":"test"},"providers":[{"kind":"volcano","base_url":"https://127.0.0.1:1/v1","models":["test"]}]}"#).unwrap();
+    for has_key in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_codeagent"));
+        command
+            .current_dir(&root)
+            .args(["--disable-update", "--profile"])
+            .arg(&profile)
+            .arg("--model-config")
+            .arg(&config)
+            .arg("--data-dir")
+            .arg(root.join(if has_key { "valid" } else { "missing-key" }))
+            .arg("--acp")
+            .env("VOLCANO_API_KEY", "local-test")
+            .env_remove("CODEAGENT_CHECKPOINT_SEAL_KEY");
+        if has_key {
+            command.env("CODEAGENT_CHECKPOINT_SEAL_KEY", "42".repeat(32));
+        }
+        // Closed stdin ends the ACP connection as soon as the host has started.
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), has_key, "{stderr}");
+        if !has_key {
+            assert!(stderr.contains("approval checkpoint key"), "{stderr}");
+        }
+    }
+}
+
+#[cfg(feature = "acp")]
+#[path = "product_cli/acp_windows.rs"]
+mod acp_windows;
+
+#[cfg(feature = "acp")]
+#[path = "product_cli/acp_startup.rs"]
+mod acp_startup;

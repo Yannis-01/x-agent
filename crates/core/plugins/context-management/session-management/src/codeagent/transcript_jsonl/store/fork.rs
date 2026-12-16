@@ -194,9 +194,7 @@ fn build_content(
         TranscriptForkContent::Branch { cut } => {
             // 基线边界不能超过源会话当前修订，否则父会话后续新增的记录会被误当成基线。
             let cut = (*cut).min(source_next);
-            let mut pointer = branch_entry(source_session_id.as_str(), cut);
-            pointer["localRevisionBase"] = Value::from(cut);
-            bytes.extend(encode_line(&pointer));
+            bytes.extend(encode_line(&branch_entry(source_session_id.as_str(), cut)));
             Ok((bytes, 0, cut))
         }
         TranscriptForkContent::Clone { full, cut } => {
