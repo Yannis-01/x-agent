@@ -444,6 +444,16 @@ impl LocalService {
             })
         }));
         if let Ok(custom) = context.get::<CustomModels>() {
+            let sync_inputs = Arc::downgrade(&transcript_inputs);
+            let models = custom.clone();
+            selection_config = selection_config.with_settings_sync(move |scope, model| {
+                let inputs = sync_inputs.upgrade();
+                let models = models.clone();
+                async move {
+                    let project = crate::model_scope::selection_workspace(inputs, scope).await;
+                    codeagent_plugin_model_custom::sync_selection(models, project, model).await
+                }
+            });
             let project_catalog = catalog.clone();
             selection_config = selection_config.with_project_default(move |scope| {
                 custom

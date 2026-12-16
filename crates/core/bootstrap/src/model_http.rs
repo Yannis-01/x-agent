@@ -48,7 +48,7 @@ fn is_session_creation(path: &str) -> bool {
 
 /// Resolve the authorized workspace before model selection. This supplies a
 /// scope only. An explicit model is validated within it. Otherwise the selector
-/// considers the personal preference before workspace and deployment settings.
+/// uses the workspace selection before personal and deployment defaults.
 /// An empty catalog still permits session creation without a stored model.
 pub(crate) async fn launcher_project(
     State(projects): State<Option<crate::model_scope::LauncherProjects>>,
