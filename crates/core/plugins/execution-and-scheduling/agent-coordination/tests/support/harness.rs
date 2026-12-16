@@ -43,7 +43,7 @@ use codeagent_plugin_agent_coordination::subagent::definition::{
 use codeagent_plugin_agent_coordination::subagent::dispatch::gate::DispatchGate;
 use codeagent_plugin_agent_coordination::subagent::dispatch::{DispatchLayer, SubagentDispatch};
 use codeagent_plugin_agent_coordination::subagent::execution::{SubagentExecution, SyncExecution};
-use codeagent_plugin_agent_coordination::subagent::recovery::RecoveryLayer;
+use codeagent_plugin_agent_coordination::subagent::recovery::{DeliverTracking, RecoveryLayer};
 use codeagent_plugin_agent_coordination::subagent::result::{
     BackgroundSettlement, ResultLayer, SubagentResults, TerminationClaim,
 };
@@ -308,12 +308,22 @@ impl Harness {
     }
 
     /// 恢复层：共用同一份台账、同一组上游服务与同一份元数据存储。
+    ///
+    /// 唤醒跟踪端口包同样接线（与本装配的后台执行共用同一份在途 activation 表、任务端口、
+    /// 进度上报表与工作副本端口）：投递与续命因此走和首轮派发同一条登记、跟踪、结算链路。
     pub fn recovery(&self) -> RecoveryLayer {
+        let task_runtime: Arc<dyn TaskRuntimePort> = Arc::new(self.tasks.clone());
         RecoveryLayer::new(
             self.gate(),
             self.runtime_service.clone(),
             self.session_service.clone(),
             Arc::clone(&self.metadata),
+            Some(DeliverTracking {
+                activations: Arc::clone(&self.activations),
+                task_runtime,
+                progress: Arc::clone(&self.progress),
+                workspace: Arc::new(self.workspace.clone()),
+            }),
         )
     }
 

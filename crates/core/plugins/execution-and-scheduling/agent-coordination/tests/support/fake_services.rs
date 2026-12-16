@@ -1199,6 +1199,9 @@ struct TaskRuntimeState {
     /// 置位后 `register` 返回 `Unavailable`，而 `is_available` 仍为真：模拟端口先报可用、
     /// 登记时才反悔。
     register_refuses: AtomicBool,
+    /// 置位后**下一次** `register` 返回 `InvalidInput`（同 id 在册未终态），随后自动撤销：
+    /// 模拟任务登记簿在“上一轮结算在途”窗口里的拒绝。
+    register_conflicts: AtomicBool,
     /// 置位后登记回执不带输出位置，而 `is_available` 与 `register` 都正常：模拟“任务登记成功、
     /// 但没有输出文件”。
     receipt_without_output: AtomicBool,
@@ -1238,6 +1241,7 @@ impl FakeTaskRuntime {
             state: Arc::new(TaskRuntimeState {
                 available: AtomicBool::new(true),
                 register_refuses: AtomicBool::new(false),
+                register_conflicts: AtomicBool::new(false),
                 receipt_without_output: AtomicBool::new(false),
                 register_attempts: AtomicUsize::new(0),
                 registrations: Mutex::new(Vec::new()),
@@ -1269,6 +1273,13 @@ impl FakeTaskRuntime {
         self.state
             .receipt_without_output
             .store(true, Ordering::SeqCst);
+    }
+
+    /// 脚本化：下一次 `register` 按“同 id 在册未终态”拒绝一次（`InvalidInput`），之后照常。
+    ///
+    /// 用来复现“台账已终态、任务结算在途”的微窗口：恢复层的唤醒登记会撞上一次拒绝并重试。
+    pub fn script_register_conflict_next(&self) {
+        self.state.register_conflicts.store(true, Ordering::SeqCst);
     }
 
     /// 把一份跨替身调用记录挂到本替身上：之后的 `stop` 各记一条事件。
@@ -1341,6 +1352,14 @@ impl TaskRuntimePort for FakeTaskRuntime {
         if !self.is_available() || self.state.register_refuses.load(Ordering::SeqCst) {
             return Err(TaskError::Unavailable);
         }
+        // 一次性冲突脚本：按“同 id 在册未终态”拒绝一次，随后自动撤销。
+        if self.state.register_conflicts.swap(false, Ordering::SeqCst) {
+            return Err(TaskError::InvalidInput {
+                detail: "the explicit task id is still registered as running".to_owned(),
+            });
+        }
+        // 生产方指定的编号要沿用：真实登记簿按它登记（同 id 重开也是这一语义），替身必须一致。
+        let requested = registration.task_id.clone();
         self.state.registrations.lock().unwrap().push(registration);
         self.state
             .cancellable
@@ -1355,8 +1374,9 @@ impl TaskRuntimePort for FakeTaskRuntime {
             })
         };
         Ok(TaskRegistrationReceipt {
+            // 生产方指定的编号沿用该编号（与真实登记簿一致）；自动分配时才用替身的固定编号。
             handle: TaskHandle {
-                task_id: TaskId::new(FAKE_TASK_ID),
+                task_id: requested.unwrap_or_else(|| TaskId::new(FAKE_TASK_ID)),
             },
             output,
         })

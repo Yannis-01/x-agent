@@ -499,7 +499,9 @@ async fn background_registers_a_task_and_returns_without_waiting() {
         panic!("an available task runtime returns the background variant");
     };
     assert_eq!(background.agent_id, plan.agent_id);
-    assert_eq!(background.task_id.as_str(), "task-1");
+    // 任务编号沿用子代理标识（= 子会话标识）：登记簿只换标识类型、不改值，界面因此不需要
+    // “任务 → 子代理”对照表。
+    assert_eq!(background.task_id.as_str(), plan.agent_id.as_str());
     assert_eq!(background.output_path, PathBuf::from("task-1.out"));
     assert_eq!(background.description, "review");
     assert_eq!(background.task_prompt, "say hi");
@@ -583,9 +585,10 @@ async fn a_background_run_that_fails_to_start_settles_the_task_as_failed() {
     );
 
     // 已登记的任务不能悬着：起步失败按 `Failed` 结算一次，摘要固定。
+    let plan = harness.last_plan().expect("a dispatch produces a plan");
     let finishes = harness.tasks.finishes();
     assert_eq!(finishes.len(), 1, "the registered task is settled once");
-    assert_eq!(finishes[0].0.task_id.as_str(), "task-1");
+    assert_eq!(finishes[0].0.task_id.as_str(), plan.agent_id.as_str());
     assert_eq!(finishes[0].1.status, TaskTerminalStatus::Failed);
     assert_eq!(finishes[0].1.summary.as_deref(), Some("start failed"));
     assert!(finishes[0].1.usage.is_none());
@@ -790,7 +793,8 @@ async fn an_inherited_dispatch_runs_on_the_forked_session_in_the_background() {
         panic!("an inherited dispatch returns the inherited variant");
     };
     assert_eq!(inherited.agent_id, AgentId::from("forked-session"));
-    assert_eq!(inherited.task_id.as_str(), "task-1");
+    // 任务编号沿用分叉出来的子代理标识：与后台形态同一口径。
+    assert_eq!(inherited.task_id.as_str(), "forked-session");
     assert_eq!(
         inherited.workspace_path, None,
         "worktree isolation is out of scope for this form"
