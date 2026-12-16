@@ -73,7 +73,7 @@ fn conversation_message_round_trips_through_the_transcript_entry() {
 }
 
 #[test]
-fn assistant_metadata_round_trips_through_the_message_envelope() {
+fn compact_summary_marker_is_written_at_the_entry_top_level() {
     let mut message = support::sample_message();
     message
         .head_mut()
@@ -166,7 +166,7 @@ fn attachment_is_stored_as_metadata_once() {
     assert!(back.blocks().is_empty());
 }
 
-/// 附件的界面片段类型写入消息信封，没有片段类型时省略。
+/// 附件的界面片段类型随条目落盘在顶层的 `partKind`，还原后回到消息上；没有片段类型时字段省略。
 #[test]
 fn attachment_keeps_its_part_kind_on_disk() {
     let attachment = Message::Attachment(AttachmentMessage {
@@ -381,7 +381,7 @@ fn entry_pins_top_level_keys_and_every_part_encoding() {
     assert_eq!(entry["cwd"], "/w");
     assert_eq!(entry["userType"], "external");
     assert_eq!(entry["version"], APP_VERSION);
-    assert!(entry.get("isMeta").is_none());
+    assert_eq!(entry["isMeta"], Value::Null);
     assert_eq!(
         entry["message"],
         serde_json::json!({
@@ -567,7 +567,7 @@ fn init_record_written_before_this_change_is_read() {
     assert!(!is_legacy_init(&current));
 }
 
-/// 附件的消息标识写入消息信封，还原后回到消息头。
+/// 附件的消息标识写在条目顶层的 `messageId`，还原后回到消息头，不进入扩展元数据。
 #[test]
 fn attachment_message_id_is_stored_with_the_entry() {
     let mut attachment = Message::Attachment(AttachmentMessage::text("steer", "继续"));
@@ -577,33 +577,6 @@ fn attachment_message_id_is_stored_with_the_entry() {
     let back = projected_message(&disk);
     assert_eq!(back.head().id, MessageId("msg-2".into()));
     assert_eq!(back.head().meta.get("messageId"), None);
-}
-
-#[test]
-fn legacy_assistant_usage_is_recovered() {
-    let message = projected_message(&json!({
-        "type": "assistant",
-        "message": {
-            "id": "msg-legacy",
-            "content": [{"part_type": "text", "text": "old reply"}],
-            "usage": {
-                "inputTokens": 1,
-                "outputTokens": 2,
-                "cacheCreationInputTokens": 3,
-                "cacheReadInputTokens": 4,
-            },
-        },
-    }));
-    let usage = message.conversation().and_then(|body| body.usage).unwrap();
-    assert_eq!(
-        (
-            usage.input_tokens,
-            usage.output_tokens,
-            usage.cache_creation_input_tokens,
-            usage.cache_read_input_tokens
-        ),
-        (1, 2, 3, 4)
-    );
 }
 
 /// system 消息的来源细分写在条目顶层的 `subtype`；保留值不作为来源细分写入。

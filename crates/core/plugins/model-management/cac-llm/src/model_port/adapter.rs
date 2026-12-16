@@ -557,126 +557,17 @@ fn project_blocks(blocks: &[ModelBlock]) -> Result<Vec<ContentBlock>, KernelErro
                 thinking: text.clone(),
                 signature: None,
             }),
-            ModelBlock::Content(content) => content_block_from_value(content),
         })
         .collect()
 }
 
-fn message_content_from_value(value: &serde_json::Value) -> Option<MessageContent> {
-    if let Some(text) = value.as_str() {
-        return Some(MessageContent::Text(text.to_owned()));
-    }
-    let blocks = value
-        .as_array()?
-        .iter()
-        .map(|block| {
-            content_block_from_value(&core_contracts::agent_kernel::ModelContent {
-                kind: String::new(),
-                payload: block.clone(),
-                text: None,
-            })
-            .ok()
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(MessageContent::Blocks(blocks))
-}
-
-/// 宿主内容块 → provider 内容块。`payload` 是 [`ContentBlock`] 的 JSON 形态，
-/// 由宿主上下文组装方生成；本函数是唯一的还原点。
-fn content_block_from_value(
-    content: &core_contracts::agent_kernel::ModelContent,
-) -> Result<ContentBlock, KernelError> {
-    let invalid = || {
-        KernelError::new(
-            KernelErrorCode::ContextContractViolation,
-            "host content block is not a provider block",
-        )
-    };
-    let object = content.payload.as_object().ok_or_else(invalid)?;
-    let Some(kind) = object.get("type").and_then(|value| value.as_str()) else {
-        return Err(invalid());
-    };
-    let field = |name: &str| object.get(name).cloned().unwrap_or(serde_json::Value::Null);
-    match kind {
-        "text" => Ok(ContentBlock::Text {
-            text: field("text").as_str().unwrap_or_default().to_owned(),
-            citations: object.get("citations").cloned(),
-            cache_control: None,
-        }),
-        "image" => {
-            let source = field("source");
-            let source = if let Some(url) = source.get("url").and_then(|value| value.as_str()) {
-                core_contracts::structured_model::ImageSource::Url {
-                    url: url.to_owned(),
-                }
-            } else {
-                let (Some(data), Some(media_type)) = (
-                    source.get("data").and_then(|value| value.as_str()),
-                    source.get("media_type").and_then(|value| value.as_str()),
-                ) else {
-                    return Err(invalid());
-                };
-                let media_type = match media_type {
-                    "jpeg" => core_contracts::MediaType::Jpeg,
-                    "png" => core_contracts::MediaType::Png,
-                    other => core_contracts::MediaType::Other(other.to_owned()),
-                };
-                core_contracts::structured_model::ImageSource::Base64 {
-                    data: data.to_owned(),
-                    media_type,
-                }
-            };
-            Ok(ContentBlock::Image {
-                source,
-                cache_control: None,
-            })
-        }
-        "thinking" => Ok(ContentBlock::Thinking {
-            thinking: field("thinking").as_str().unwrap_or_default().to_owned(),
-            signature: object
-                .get("signature")
-                .and_then(|value| value.as_str())
-                .map(str::to_owned),
-        }),
-        "redacted_thinking" => Ok(ContentBlock::RedactedThinking {
-            data: field("data").as_str().unwrap_or_default().to_owned(),
-        }),
-        "tool_use" => Ok(ContentBlock::ToolUse {
-            id: field("id").as_str().unwrap_or_default().to_owned(),
-            name: field("name").as_str().unwrap_or_default().to_owned(),
-            input: field("input"),
-            caller: object.get("caller").cloned(),
-            cache_control: None,
-        }),
-        "tool_result" => Ok(ContentBlock::ToolResult {
-            tool_use_id: field("tool_use_id").as_str().unwrap_or_default().to_owned(),
-            content: object
-                .get("content")
-                .and_then(|value| message_content_from_value(value)),
-            is_error: object.get("is_error").and_then(|value| value.as_bool()),
-            cache_control: None,
-        }),
-        "extension" => Ok(ContentBlock::Extension {
-            block_type: field("block_type").as_str().unwrap_or_default().to_owned(),
-            payload: field("payload"),
-        }),
-        _ => Err(invalid()),
-    }
-}
-
-/// 绑定有序内容块，包括结构化内容的实际载荷。
+/// 语义投影（摘要覆盖）：只含文本与思考正文，不含传输类型。
 fn project_blocks_json(blocks: &[ModelBlock]) -> Vec<serde_json::Value> {
     blocks
         .iter()
         .map(|block| match block {
             ModelBlock::Text(text) => serde_json::json!({ "kind": "text", "text": text }),
             ModelBlock::Reasoning(text) => serde_json::json!({ "kind": "reasoning", "text": text }),
-            ModelBlock::Content(content) => serde_json::json!({
-                "kind": "content",
-                "content_kind": content.kind,
-                "text": content.text.clone().unwrap_or_default(),
-                "payload": content.payload,
-            }),
         })
         .collect()
 }
@@ -686,14 +577,14 @@ fn project_blocks_json(blocks: &[ModelBlock]) -> Vec<serde_json::Value> {
 /// 使用 ScopedModelRuntime::for_catalog 直接绑定目录路由；内核 Run 的
 /// 接纳授权由 RunStore 屏障证明，不经过目录服务的调用方授权检查。
 pub struct CatalogModelBinder {
-    catalog: Option<Arc<model_access_contracts::services::LlmRuntime>>,
+    catalog: Arc<model_access_contracts::services::LlmRuntime>,
     generation: cordis_plugin_sdk::GenerationCancellation,
 }
 
 impl CatalogModelBinder {
-    /// 以可选目录服务快照和代次取消创建绑定。没有目录时拒绝调用。
+    /// 以目录服务快照和代次取消创建绑定。
     pub fn new(
-        catalog: Option<Arc<model_access_contracts::services::LlmRuntime>>,
+        catalog: Arc<model_access_contracts::services::LlmRuntime>,
         generation: cordis_plugin_sdk::GenerationCancellation,
     ) -> Self {
         Self {
@@ -714,11 +605,8 @@ impl ModelRuntimeBinder for CatalogModelBinder {
                 code: "MODEL_UNAVAILABLE",
             });
         }
-        let catalog = self.catalog.as_deref().ok_or(CoreError::Unavailable {
-            code: "MODEL_UNAVAILABLE",
-        })?;
         Ok(Box::new(crate::ScopedModelRuntime::for_catalog(
-            catalog,
+            &self.catalog,
             None,
             None,
             context,

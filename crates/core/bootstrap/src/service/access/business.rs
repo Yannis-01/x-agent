@@ -58,7 +58,7 @@ pub(super) async fn run(access: LocalAccess, request: Request, next: Next) -> Re
             .get("authorization")
             .and_then(|h| h.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "))
-            .map(|token| super::super::execution_recovery::DeviceAdmission {
+            .map(|token| codeagent_plugin_agent_runtime::DeviceAdmission {
                 owner: owner_id.clone(),
                 digest: crate::device_credentials::token_digest(token),
             }),
@@ -70,7 +70,7 @@ pub(super) async fn run(access: LocalAccess, request: Request, next: Next) -> Re
         let _permit = (permit, managed_write);
         let serve =
             core_runtime_services::llm::with_model_route_principal(principal, next.run(request));
-        let serve = super::super::execution_recovery::with_device_admission(device, serve);
+        let serve = codeagent_plugin_agent_runtime::with_device_admission(device, serve);
         core_runtime_services::recovery::with_work_item_turn(turn, serve).await
     })
     .await

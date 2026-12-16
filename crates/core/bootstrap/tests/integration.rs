@@ -4,6 +4,8 @@
 // （它重新执行自身的 fixture 用例时栈溢出会 abort 整个进程，合并进来会拖垮其它用例）。
 #[path = "integration/agent_coordination_startup.rs"]
 mod agent_coordination_startup;
+#[path = "integration/agent_runtime_plugin.rs"]
+mod agent_runtime_plugin;
 #[path = "integration/bootstrap_route_inventory.rs"]
 mod bootstrap_route_inventory;
 #[path = "integration/cross_host_inventory.rs"]

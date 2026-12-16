@@ -22,15 +22,14 @@ use context_management_contracts::session::session::SessionApi;
 use context_management_contracts::session::session::SessionCloseReason;
 use context_management_contracts::session::session::SessionClosedPayload;
 use context_management_contracts::session::{
-    AppendMessageError, CloseReport, ConfirmedMessageError, CreateSessionParams,
-    CrossProjectResumeResult, DeleteMessageError, ExportResponse, ForkError, ForkOptions,
-    ForkOutcome, InsertMessageError, ListSessionsParams, Message, MessageId, MessageRange,
-    MessageRevision, MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError,
-    RewindMessageError, SessionDirectory, SessionError, SessionHandle, SessionInfo,
-    SessionLogEntry, SessionResponse,
+    AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
+    DeleteMessageError, ExportResponse, ForkError, ForkOptions, ForkOutcome, InsertMessageError,
+    ListSessionsParams, Message, MessageId, MessageRange, MessageRevision, MessageView,
+    MessageWriteError, ReplaceMessageError, ResetMessagesError, RewindMessageError,
+    SessionDirectory, SessionError, SessionHandle, SessionInfo, SessionLogEntry, SessionResponse,
 };
 use context_management_contracts::transcript::service::TranscriptService;
-use context_management_contracts::transcript::{AppendReceipt, OperationId, TranscriptError};
+use context_management_contracts::transcript::{AppendReceipt, TranscriptError};
 use core_contracts::{CancellationToken, SessionId, WorkspaceId};
 use tokio::sync::Mutex;
 
@@ -568,35 +567,6 @@ impl SessionApi for Session {
         Box::pin(async move {
             self.append_message(session_id, message, expected_revision)
                 .await
-        })
-    }
-
-    fn confirmed_messages<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        confirmed: context_management_contracts::transcript::ConfirmedRead,
-    ) -> BoxFuture<'a, Result<Vec<Message>, ConfirmedMessageError>> {
-        Box::pin(async move { self.confirmed_messages(session_id, confirmed).await })
-    }
-
-    fn append_confirmed_message<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        message: Message,
-        operation_id: OperationId,
-        request_digest: String,
-    ) -> BoxFuture<'a, Result<AppendReceipt, ConfirmedMessageError>> {
-        Box::pin(async move {
-            let session = self.clone();
-            let session_id = session_id.clone();
-            // Once queued, projection must finish even if the request disconnects.
-            tokio::spawn(async move {
-                session
-                    .append_confirmed_message(session_id, message, operation_id, request_digest)
-                    .await
-            })
-            .await
-            .map_err(|_| ConfirmedMessageError::NotReady)?
         })
     }
 

@@ -3,12 +3,9 @@
 //! 适配器约定把工厂放在 `src/plugin/factory.rs`：类型定义和代次控制在这里，
 //! `src/plugin.rs` 只保留 `Plugin` 实现和对外导出。
 
-use agent_runtime_contracts::agent_kernel::ContextAssembler;
 use cordis_plugin_sdk::{Context, DisposeReport, FiberHandle};
 use core_contracts::plugin_descriptor::LogicalPluginDescriptor;
-use std::{io, sync::Arc};
-
-use super::CommittedFactProjection;
+use std::io;
 
 /// 把 AgentKernel 安装到调用方指定的 Cordis 上下文；p4 代次只发布 RunStore。
 #[derive(Default)]
@@ -16,8 +13,6 @@ pub struct AgentKernelPlugin {
     /// 宿主注入的共享上下文登记簿；None 时本代次自建（独立装配／测试）。
     pub(crate) host_contexts:
         Option<std::sync::Arc<crate::plugin::host_context::HostContextRegistry>>,
-    pub(crate) assembler: Option<Arc<dyn ContextAssembler>>,
-    pub(crate) projection: Option<Arc<dyn CommittedFactProjection>>,
 }
 
 /// 保存当前代次的 Fiber 句柄，供宿主观测和退役。
@@ -28,8 +23,6 @@ impl AgentKernelPlugin {
     pub const fn new() -> Self {
         Self {
             host_contexts: None,
-            assembler: None,
-            projection: None,
         }
     }
 
@@ -40,21 +33,6 @@ impl AgentKernelPlugin {
         contexts: std::sync::Arc<crate::plugin::host_context::HostContextRegistry>,
     ) -> Self {
         self.host_contexts = Some(contexts);
-        self
-    }
-
-    /// Attach the conversation history assembler for this host generation.
-    pub fn with_context_assembler(mut self, assembler: Arc<dyn ContextAssembler>) -> Self {
-        self.assembler = Some(assembler);
-        self
-    }
-
-    /// Attach the host's durable fact projection to this kernel generation.
-    pub fn with_committed_projection(
-        mut self,
-        projection: Arc<dyn CommittedFactProjection>,
-    ) -> Self {
-        self.projection = Some(projection);
         self
     }
 
