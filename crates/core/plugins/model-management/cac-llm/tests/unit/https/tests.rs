@@ -333,7 +333,7 @@ async fn explicit_http_discovery_never_downgrades_an_https_address() {
 #[test]
 fn model_directory_preserves_id_spelling_and_ignores_duplicates() {
     assert_eq!(
-        decode_model_list(br#"{"object":"list","data":[{"id":"test/GLM","object":"model"},{"id":"test/glm"},{"id":"test/GLM"}]}"#, true)
+        decode_model_list(br#"{"object":"list","data":[{"id":"test/GLM","object":"model"},{"id":"test/glm"},{"id":"test/GLM"}]}"#, Some(HttpsModelProtocol::OpenAiChat), &[])
             .unwrap().into_iter().map(|model| model.id).collect::<Vec<_>>(),
         ["test/GLM", "test/glm"],
     );
@@ -344,8 +344,56 @@ fn model_directory_preserves_id_spelling_and_ignores_duplicates() {
         br#"{"error":{"message":"unavailable"}}"#,
     ] {
         assert_eq!(
-            decode_model_list(body, true).unwrap_err().kind(),
+            decode_model_list(body, Some(HttpsModelProtocol::OpenAiChat), &[])
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::InvalidData
+        );
+    }
+}
+
+#[test]
+fn discovery_only_filters_unambiguous_protocol_mismatches() {
+    use HttpsModelProtocol::{OpenAiChat, OpenAiResponses};
+    let body = br#"{"data":[
+        {"id":"chat","supported_protocols":["chat"]},
+        {"id":"resp","supported_protocols":["response"]},
+        {"id":"alias","supported_protocols":["RESPONSES"]},
+        {"id":"both","supported_protocols":["chat","response"]},
+        {"id":"all","supported_protocols":["chat","response","anthropic"]},
+        {"id":"two","supported_protocols":["chat","anthropic"]},
+        {"id":"other","supported_protocols":["anthropic"]},
+        {"id":"both","supported_protocols":["chat"]}
+    ]}"#;
+    let ids = |protocol| {
+        decode_model_list(body, protocol, &[])
+            .unwrap()
+            .into_iter()
+            .map(|model| model.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(Some(OpenAiChat)), ["chat", "both", "all", "two"]);
+    assert_eq!(ids(Some(OpenAiResponses)), ["resp", "alias", "both", "all"]);
+    assert_eq!(ids(None).len(), 7);
+}
+
+#[test]
+fn missing_or_unrecognized_protocol_metadata_preserves_discovery() {
+    let body = br#"{"data":[
+        {"id":"missing"}, {"id":"null","supported_protocols":null},
+        {"id":"empty","supported_protocols":[]},
+        {"id":"future","supported_protocols":["unknown"]},
+        {"id":"mixed","supported_protocols":["chat", "future"]},
+        {"id":"bad","supported_protocols":["response",42]},
+        {"id":"wrong","supported_protocols":"chat"}
+    ]}"#;
+    for protocol in [
+        HttpsModelProtocol::OpenAiChat,
+        HttpsModelProtocol::OpenAiResponses,
+    ] {
+        assert_eq!(
+            decode_model_list(body, Some(protocol), &[]).unwrap().len(),
+            7
         );
     }
 }
@@ -360,15 +408,15 @@ fn model_directory_only_uses_unambiguous_chat_parameter_metadata() {
         {"id":"plain"},
         {"id":"unrecognized","supported_parameters":"reasoning_effort"}
     ]}"#;
-    let formats = |chat| {
-        decode_model_list(body, chat)
+    let formats = |protocol| {
+        decode_model_list(body, Some(protocol), &[])
             .unwrap()
             .into_iter()
             .map(|entry| entry.thinking_format)
             .collect::<Vec<_>>()
     };
     assert_eq!(
-        formats(true),
+        formats(HttpsModelProtocol::OpenAiChat),
         [
             Some(ThinkingFormat::OpenAi),
             Some(ThinkingFormat::Qwen),
@@ -378,7 +426,7 @@ fn model_directory_only_uses_unambiguous_chat_parameter_metadata() {
             None,
         ]
     );
-    assert_eq!(formats(false), [None; 6]);
+    assert_eq!(formats(HttpsModelProtocol::OpenAiResponses), [None; 6]);
 }
 
 #[tokio::test]
