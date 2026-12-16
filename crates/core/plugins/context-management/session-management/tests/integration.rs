@@ -42,6 +42,8 @@ mod codeagent_session_worktree;
 mod codeagent_support;
 #[path = "integration/codeagent_transcript.rs"]
 mod codeagent_transcript;
+#[path = "integration/codeagent_transcript_compat.rs"]
+mod codeagent_transcript_compat;
 #[path = "integration/codeagent_transcript_jsonl.rs"]
 mod codeagent_transcript_jsonl;
 #[path = "integration/context_llm_http_blackbox.rs"]
