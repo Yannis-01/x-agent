@@ -26,9 +26,9 @@ generally recommended\n\
 numbers start at 1\n\
 - Only UTF-8 text is supported. Images, PDFs and Jupyter notebooks are not \
 supported by this tool\n\
-- A single response holds at most 256 KiB of text. A longer range is cut short \
-and the result reports that more lines remain; continue from the reported offset. \
-The pages parameter is unavailable in this text-only assembly\n\
+- A single response holds at most 256 KiB of text. A larger file is refused \
+with an error; use offset and limit to read specific portions of it\n\
+- The pages parameter is unavailable in this text-only assembly\n\
 - Do NOT re-read a file you just edited to verify the change\n\
 - Only files can be read, not directories. Use the Bash tool (`ls`) to inspect \
 directories\n\
@@ -161,9 +161,6 @@ struct Output {
     offset: u32,
     lines_read: u32,
     next_offset: u64,
-    has_more: bool,
-    byte_truncated: bool,
-    oversized_line: bool,
     error: Option<String>,
 }
 fn raw(output: Output) -> Result<ToolBodyOutput, ToolRuntimeError> {
@@ -179,9 +176,6 @@ fn known(message: &str, offset: u32) -> Result<ToolBodyOutput, ToolRuntimeError>
         offset,
         lines_read: 0,
         next_offset: u64::from(offset),
-        has_more: false,
-        byte_truncated: false,
-        oversized_line: false,
         error: Some(message.into()),
     })
 }
@@ -189,6 +183,29 @@ fn denied() -> ToolBodyOutput {
     ToolBodyOutput::Denied {
         reason: "Read target is denied by file preflight".into(),
         code: Some("file_access_denied".into()),
+    }
+}
+/// The wording matches the reference implementation, so the model learns both
+/// why the read was refused and how to proceed.
+fn too_large_message(size: u64) -> String {
+    format!(
+        "File content ({} bytes, {}) exceeds maximum allowed size ({} bytes, {}). Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file.",
+        size,
+        human_size(size),
+        READ_BYTE_LIMIT,
+        human_size(READ_BYTE_LIMIT as u64)
+    )
+}
+fn human_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * KB;
+    let bytes = bytes as f64;
+    if bytes >= MB {
+        format!("{:.2}MB", bytes / MB)
+    } else if bytes >= KB {
+        format!("{:.2}KB", bytes / KB)
+    } else {
+        format!("{bytes}B")
     }
 }
 async fn execute(
@@ -244,6 +261,15 @@ async fn execute(
             .stat(&target, control.signal())
             .await?
             .ok_or_else(|| FsError::new(FsErrorCode::NotFound, "file does not exist"))?;
+        // The size cap applies to the whole file, so it is known before any
+        // content is read. Refusing early keeps the model from spending context
+        // on a prefix it can never complete.
+        if before.size > READ_BYTE_LIMIT as u64 {
+            return Err(FsError::new(
+                FsErrorCode::TooLarge,
+                too_large_message(before.size),
+            ));
+        }
         let stream = fs.stream_text(&target, control.signal()).await?;
         // Keep a bounded fingerprint only for complete reads. Partial reads retain
         // the file version without consuming the rest of an arbitrarily large stream.
@@ -258,9 +284,6 @@ async fn execute(
             }
         });
         let output = line_view(stream, offset, limit).await?;
-        if output.has_more || output.byte_truncated {
-            text = None;
-        }
         let after = fs.stat(&target, control.signal()).await?;
         if after.is_none_or(|stat| stat.version != before.version) {
             return Err(FsError::new(
@@ -306,7 +329,7 @@ fn fs_error(error: fs_contracts::FsError, offset: u32) -> Result<ToolBodyOutput,
                 FsErrorCode::NotText => "File is not supported UTF-8 text",
                 FsErrorCode::NotRegularFile => "Read requires a regular file",
                 FsErrorCode::PermissionDenied => "Host permissions denied the read",
-                FsErrorCode::TooLarge => "File exceeds the supported size for this read",
+                FsErrorCode::TooLarge => return known(&error.message, offset),
                 FsErrorCode::StaleVersion => "File changed while being read; retry Read",
                 _ => "Filesystem rejected the read",
             },
@@ -324,45 +347,43 @@ async fn line_view(
         offset,
         lines_read: 0,
         next_offset: u64::from(offset),
-        has_more: false,
-        byte_truncated: false,
-        oversized_line: false,
         error: None,
     };
+    let start = u64::from(offset);
+    let end = start.saturating_add(u64::from(limit));
+    let mut bytes = 0usize;
     let mut line_number = 1u64;
+    let mut total_lines = 0u64;
     let mut pending = String::new();
     while let Some(chunk) = stream.next().await {
         for piece in chunk?.split_inclusive('\n') {
-            let complete = piece.ends_with('\n');
-            if line_number >= u64::from(offset) {
-                if output.lines_read == limit {
-                    output.has_more = true;
-                    return Ok(output);
-                }
+            // The byte cap applies to the whole file, as in the reference
+            // implementation: an oversized file is refused, never cut short.
+            bytes = bytes.saturating_add(piece.len());
+            if bytes > READ_BYTE_LIMIT {
+                return Err(FsError::new(
+                    FsErrorCode::TooLarge,
+                    too_large_message(bytes as u64),
+                ));
+            }
+            total_lines += 1;
+            // Once the requested page is full, stop without draining the rest.
+            if line_number >= end {
+                return Ok(output);
+            }
+            if line_number >= start && line_number < end {
                 if pending.is_empty() {
                     pending = format!("{line_number}\t");
                 }
-                if output
-                    .content
-                    .len()
-                    .saturating_add(pending.len())
-                    .saturating_add(piece.len())
-                    > READ_BYTE_LIMIT
-                {
-                    output.has_more = true;
-                    output.byte_truncated = true;
-                    output.oversized_line = output.lines_read == 0;
-                    return Ok(output);
-                }
                 pending.push_str(piece);
-                if complete {
+                if piece.ends_with('\n') {
                     output.content.push_str(&pending);
                     pending.clear();
                     output.lines_read += 1;
-                    output.next_offset += 1;
+                    output.next_offset = line_number + 1;
                 }
             }
-            if complete {
+            if piece.ends_with('\n') {
                 line_number += 1;
             }
         }
@@ -370,7 +391,18 @@ async fn line_view(
     if !pending.is_empty() {
         output.content.push_str(&pending);
         output.lines_read += 1;
-        output.next_offset += 1;
+        // The last line has no trailing newline, so line_number still names it.
+        output.next_offset = line_number + 1;
+    }
+    if output.content.is_empty() {
+        output.content = if total_lines == 0 {
+            "<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>"
+                .into()
+        } else {
+            format!(
+                "<system-reminder>Warning: the file exists but is shorter than the provided offset ({offset}). The file has {total_lines} lines.</system-reminder>"
+            )
+        };
     }
     Ok(output)
 }
@@ -388,10 +420,9 @@ fn describe(raw: &ToolRawOutput) -> Result<ToolResult, ToolRuntimeError> {
         content: output.content,
         structured: Some(
             json!({"kind":"text","offset":output.offset,"lines_read":output.lines_read,
-            "next_offset":output.next_offset,"has_more":output.has_more,"byte_truncated":output.byte_truncated,
-            "oversized_line":output.oversized_line,"error":output.error}),
+            "next_offset":output.next_offset,"error":output.error}),
         ),
-        truncated: output.byte_truncated,
+        truncated: false,
         is_error: output.error.is_some(),
     })
 }
