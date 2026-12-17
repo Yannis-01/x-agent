@@ -296,7 +296,7 @@ async fn messages(
         Err(error) => return Err(session_error(error)),
     };
     // 展示视角与模型视图不是同一份数据：压缩过且要求展示压缩前消息时，按展示视角重读转录。
-    let messages = display_messages(
+    let mut messages = display_messages(
         sessions,
         transcripts,
         settings,
@@ -305,6 +305,27 @@ async fn messages(
         std::mem::take(&mut view.messages),
     )
     .await;
+    // Kernel commits its own public events. Its transcript copy is muted to
+    // avoid a second publication, but the already published answer belongs in
+    // history. Rebuild only the public text, never private reasoning or tool input.
+    for message in &mut messages {
+        if let Message::Assistant(body) = message
+            && body.head.id.0.starts_with("kernel-fact-")
+            && body.head.meta.contains_key("source_fact_id")
+            && body.head.meta.contains_key("source_turn_id")
+        {
+            let text = body
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    MessageBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>();
+            body.head.is_mute = text.is_empty();
+            body.content = vec![MessageBlock::Text { text }];
+        }
+    }
     // 工具结果在后续消息里，先按调用 ID 建索引，供工具 part 合并成完成或失败状态。
     let mut results: std::collections::HashMap<&str, (&Message, &MessageBlock)> =
         std::collections::HashMap::new();
