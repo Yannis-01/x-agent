@@ -139,7 +139,7 @@ routed_skills: [rust-async]
 
 | 模式 | 结果 A 为 Deny | 结果 A 为 Allow | 结果 A 为 Ask |
 |---|---|---|---|
-| default | Deny | Allow | Ask |
+| default | Deny | Allow | 只读且路径在允许目录内 → Allow；其余 → Ask |
 | plan | Deny | Allow | 只读 → Allow；写 → Deny |
 | acceptEdits | Deny | Allow | 写且路径在允许目录内 → Allow；其余 → Ask |
 | bypassPermissions | Deny | Allow | Allow |

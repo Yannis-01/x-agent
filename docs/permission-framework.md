@@ -65,7 +65,7 @@ evaluate_permission(request)
 
 | 模式 | 结果 A 为 Ask 时 |
 |---|---|
-| default | Ask |
+| default | 只读且路径在允许目录内 → Allow；其余 Ask |
 | plan | 只读 → Allow；写 → Deny |
 | acceptEdits | 写且路径在允许目录内 → Allow；其余 Ask |
 | bypassPermissions | Allow |
