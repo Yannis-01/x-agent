@@ -193,7 +193,7 @@ async fn invalid_envelope_is_rejected() {
     assert_eq!(journal.position(), 0);
 }
 
-/// 进程级信封：进全局流，一条记录（实例流的可见性属后续读侧视图项）。
+/// 进程级信封（全局发）：全局流一条记录，每个工作区视图也各见一条（目标 8）。
 #[tokio::test]
 async fn process_envelope_reaches_global_stream() {
     let (_runtime, journal, scopes, _bus) = mount().await;
@@ -210,14 +210,12 @@ async fn process_envelope_reaches_global_stream() {
         .records;
     assert_eq!(global.len(), 1);
     assert_eq!(global[0].event.event_type, GLOBAL_TYPE);
-    assert_eq!(
-        journal
-            .read(&EventView::workspace(process_workspace), 0, 64)
-            .unwrap()
-            .records
-            .len(),
-        0
-    );
+    let workspace_records = journal
+        .read(&EventView::workspace(process_workspace), 0, 64)
+        .unwrap()
+        .records;
+    assert_eq!(workspace_records.len(), 1);
+    assert_eq!(workspace_records[0].event.event_type, GLOBAL_TYPE);
 }
 
 /// 工作区级信封：一条工作区记录；没有任何会话的工作区静默丢弃。
