@@ -234,3 +234,7 @@ impl Plugin for SseEventBusPlugin {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/plugin/sse_event_bus/mixed_replay.rs"]
+mod mixed_replay_tests;

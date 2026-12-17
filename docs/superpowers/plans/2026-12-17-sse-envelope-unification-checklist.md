@@ -40,7 +40,7 @@
   - 不做：不动真实发布器（M2 做）、不动任何业务插件、不动账本、**不给 Notification 加字段**（新旧两条发布口并存，旧路一字不改）。
   - 完成：新单测过（登记即声明：公开信封原样进发布口并带声明的范围；非公开信封静默跳过）+ `cargo check --workspace --all-targets --locked`。
 
-- [ ] **M2〔Feature〕新门的落账方式（发布器）**
+- [x] **M2〔Feature〕新门的落账方式（发布器）**
   - 做：真实 `Publisher` 实现 `publish_envelope`：路由完全从信封推导（有 session_id → 该会话；只有 workspace → 工作区广播；都没有 → 进程）；发布键 `{编号}:{接收者}`，`EventAppendInput` 带信封落账，不消耗旧序号。`Global`（目标 8）：一条全局记录 + 每个已绑定工作区各一条（同一编号，防重码带接收者互不冲突）；`Instance`：只按信封路由。旧 `publish(Notification)` 路径原样不动。
   - D1 在此落定：未绑定会话静默丢弃 + 警告计数。
   - 不做：不动写队列、不动账本、不加日志字段。
