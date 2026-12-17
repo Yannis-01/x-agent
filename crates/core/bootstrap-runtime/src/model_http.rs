@@ -80,7 +80,7 @@ pub(crate) async fn launcher_project(
             {
                 match query.directory {
                     Some(path) if FsPath::new(&path).is_absolute() => {
-                        crate::model_scope::resident_project(&inputs, path).await
+                        crate::model_scope::resident_model_scope(&inputs, Some(path)).await
                     }
                     _ => Ok(None),
                 }
@@ -246,9 +246,11 @@ pub(crate) async fn resolve_catalog_scope(
             && caller.native_resident
             && owner.as_deref() == Some("local-user")
             && query.workspace.is_none()
-            && let Some(directory) = query.directory
         {
-            return Ok((CatalogScopeResolution::ResidentDirectory(directory), true));
+            return Ok((
+                CatalogScopeResolution::ResidentDirectory(query.directory),
+                true,
+            ));
         }
         let launcher = is_v2 && resolution_inputs.has_launcher_token && caller.launcher;
         let scope = if launcher
@@ -453,21 +455,18 @@ pub(crate) fn transcript_model_routes(
     };
     let handle =
         tokio::runtime::Handle::try_current().map_err(|_| ModelSelectionError::Unavailable)?;
-    if native_resident
-        && owner == Some("local-user")
-        && workspace.is_none()
-        && let Some(path) = root
+    if native_resident && owner == Some("local-user") && workspace.is_none() {
+        // Never fall through to a durable directory binding after trust was revoked.
+        let directory = root
             .as_deref()
             .filter(|path| path.is_absolute())
-            .and_then(FsPath::to_str)
-        && let Some(scope) = handle
-            .block_on(crate::model_scope::resident_project(
+            .and_then(FsPath::to_str);
+        return handle
+            .block_on(crate::model_scope::resident_model_scope(
                 inputs,
-                path.to_owned(),
+                directory.map(str::to_owned),
             ))
-            .map_err(|_| ModelSelectionError::Unavailable)?
-    {
-        return Ok(Some(scope));
+            .map_err(|_| ModelSelectionError::Unavailable);
     }
     let routes = crate::model_scope::transcript_routes(
         inputs,

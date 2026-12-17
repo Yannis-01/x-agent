@@ -215,6 +215,7 @@ async fn concurrent_apps_start_share_detach_and_restart() {
 
 #[tokio::test]
 async fn resident_catalog_and_session_selection_share_only_the_trusted_project() {
+    use codeagent_sdk::types::responses::config::ProviderConfigProvidersResult;
     use serde_json::{from_value, json};
 
     let temp = tempfile::tempdir().unwrap();
@@ -256,14 +257,27 @@ async fn resident_catalog_and_session_selection_share_only_the_trusted_project()
     let client = connect_or_start_resident_with_options(options(&data))
         .await
         .unwrap();
+    let query = from_value(json!({"directory":directory,"refresh":true})).unwrap();
+    let catalog = || client.config_providers(Some(&query));
+    let assert_user_only = |result: ProviderConfigProvidersResult| {
+        assert!(
+            result
+                .providers
+                .iter()
+                .any(|p| p.id == "first" && p.models.contains_key("model-a"))
+        );
+        assert!(!result.providers.iter().any(|p| p.id == "second"));
+        assert!(!result.default.contains_key("second"));
+    };
+    // No selector, then an existing directory with no workspace registration.
+    assert_user_only(client.config_providers(None).await.unwrap().data.unwrap());
+    assert_user_only(catalog().await.unwrap().data.unwrap());
     let registered = client
         .workspaces_create(&from_value(json!({"cwd":directory})).unwrap())
         .await
         .unwrap();
     assert!(registered.data.is_some());
-    let query = from_value(json!({"directory":directory,"refresh":true})).unwrap();
-    let catalog = || client.config_providers(Some(&query));
-    assert_eq!(catalog().await.unwrap().response.status().as_u16(), 404);
+    assert_user_only(catalog().await.unwrap().data.unwrap());
     let trust =
         |trusted: bool| from_value(json!({"directory":directory,"trusted":trusted})).unwrap();
     client
@@ -272,16 +286,6 @@ async fn resident_catalog_and_session_selection_share_only_the_trusted_project()
         .unwrap()
         .data
         .unwrap();
-    assert_eq!(
-        client
-            .config_providers(None)
-            .await
-            .unwrap()
-            .response
-            .status()
-            .as_u16(),
-        403
-    );
     let rows = catalog().await.unwrap().data.unwrap().providers;
     for (provider, model) in [("first", "model-a"), ("second", "model-b")] {
         assert!(
@@ -298,6 +302,16 @@ async fn resident_catalog_and_session_selection_share_only_the_trusted_project()
             Ok(req)
         }));
     assert!(!catalog().await.unwrap().response.status().is_success());
+    assert_eq!(
+        client
+            .config_providers(None)
+            .await
+            .unwrap()
+            .response
+            .status()
+            .as_u16(),
+        403
+    );
     client.interceptors().request.eject(browser);
 
     let create = from_value(json!({"directory":directory})).unwrap();
@@ -341,15 +355,15 @@ async fn resident_catalog_and_session_selection_share_only_the_trusted_project()
         .data
         .unwrap();
     let other_query = from_value(json!({"directory":other})).unwrap();
-    let other_rows = client
-        .config_providers(Some(&other_query))
-        .await
-        .unwrap()
-        .data
-        .unwrap()
-        .providers;
-    assert!(other_rows.iter().any(|p| p.id == "first"));
-    assert!(!other_rows.iter().any(|p| p.id == "second"));
+    assert_user_only(
+        client
+            .config_providers(Some(&other_query))
+            .await
+            .unwrap()
+            .data
+            .unwrap(),
+    );
+    assert_user_only(client.config_providers(None).await.unwrap().data.unwrap());
     drop(client);
     assert!(stop(&data));
     start();
@@ -369,15 +383,23 @@ async fn resident_catalog_and_session_selection_share_only_the_trusted_project()
         .unwrap()
         .data
         .unwrap();
-    assert!(
-        !client
+    assert_user_only(
+        client
             .config_providers(Some(&query))
             .await
             .unwrap()
-            .response
-            .status()
-            .is_success()
+            .data
+            .unwrap(),
     );
+    let user_choice = from_value(json!({"model":{"providerID":"first","id":"model-a"}})).unwrap();
+    let changed = client
+        .session_update(&session.id, None, &user_choice)
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    assert_eq!(changed.model.unwrap().id, "model-a");
+    assert_eq!(provider(project.join(".cac/settings.local.json")), "second");
     // Persisted metadata cannot authorize a new selection after revocation.
     let update = from_value(choice).unwrap();
     assert!(

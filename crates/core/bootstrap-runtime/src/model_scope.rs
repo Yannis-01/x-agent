@@ -180,7 +180,7 @@ impl LauncherProjects {
 }
 
 pub(crate) enum CatalogScopeResolution {
-    ResidentDirectory(String),
+    ResidentDirectory(Option<String>),
     LauncherProject {
         projects: LauncherProjects,
         workspace: Option<String>,
@@ -198,10 +198,7 @@ impl CatalogScopeResolution {
     ) -> Result<Option<ModelRouteScope>, ModelScopeError> {
         match self {
             Self::Resolved(scope) => Ok(scope),
-            Self::ResidentDirectory(directory) => {
-                let project = resident_project(inputs, directory).await?;
-                project.ok_or(ModelScopeError::WorkspaceNotFound).map(Some)
-            }
+            Self::ResidentDirectory(directory) => resident_model_scope(inputs, directory).await,
             Self::LauncherProject {
                 projects,
                 workspace,
@@ -235,12 +232,16 @@ impl CatalogScopeResolution {
     }
 }
 
-/// Only the native local resident may use a trusted registration before the
-/// first session. Never bind a client-supplied path directly to Settings.
-pub(crate) async fn resident_project(
+/// For the authenticated local resident, a trusted registration adds project
+/// models to the owner's catalog. Absence of a project never means unscoped access.
+pub(crate) async fn resident_model_scope(
     inputs: &ModelScopeInputs,
-    directory: String,
+    directory: Option<String>,
 ) -> Result<Option<ModelRouteScope>, ModelScopeError> {
+    let user = ModelRouteScope::new("local-user", None);
+    let Some(directory) = directory else {
+        return Ok(Some(user));
+    };
     if !valid_selector(&directory)
         || !Path::new(&directory).is_absolute()
         || directory.split(['/', '\\']).any(|part| part == "..")
@@ -254,22 +255,35 @@ pub(crate) async fn resident_project(
         .get::<WorkspaceService>()
         .map_err(|_| ModelScopeError::Unavailable)?;
     let requested = directory.clone();
-    let Some(record) = workspaces
+    let record = workspaces
         .call_async(|service, _| async move {
             let Some(record) = service.get_workspace_by_path(&directory).await? else {
                 return Ok(None);
             };
-            Ok::<_, WorkspaceError>(service.is_trusted(&record.cwd).await?.then_some(record))
+            let trusted = service.is_trusted(&record.cwd).await?;
+            Ok::<_, WorkspaceError>(Some((record, trusted)))
         })
         .await
         .map_err(|_| ModelScopeError::Unavailable)?
-        .map_err(|_| ModelScopeError::Unavailable)?
-    else {
-        return Ok(None);
-    };
+        .map_err(|_| ModelScopeError::Unavailable)?;
     let inputs = inputs.clone();
     tokio::task::spawn_blocking(move || {
         let store = inputs.storage.as_ref();
+        let Some((record, trusted)) = record else {
+            // An unregistered directory may still belong to another owner.
+            let canonical = canonical_launcher_directory(&requested)?;
+            for path in [Some(requested.as_str()), canonical.to_str()]
+                .into_iter()
+                .flatten()
+            {
+                if let Some((stored, _)) = resolve_workspace(store, None, None, Some(path), None)?
+                    && stored.owner_id != user.owner_id
+                {
+                    return Err(ModelScopeError::WorkspaceNotFound);
+                }
+            }
+            return Ok(Some(user));
+        };
         // The two registries allocate IDs independently. Reject a conflicting
         // durable binding by either ID or directory, including foreign owners.
         let scope = ModelRouteScope::new("local-user", Some(record.id.clone()));
@@ -285,6 +299,9 @@ pub(crate) async fn resident_project(
             {
                 return Err(ModelScopeError::WorkspaceNotFound);
             }
+        }
+        if !trusted {
+            return Ok(Some(user));
         }
         load_catalog_workspace(inputs.context, scope, &record.cwd)
     })

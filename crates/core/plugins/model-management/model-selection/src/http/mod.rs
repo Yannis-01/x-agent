@@ -93,7 +93,7 @@ pub struct CatalogAuthorization {
     pub scope: Option<ModelRouteScope>,
     /// Whether the desktop "default" pointer may be projected.
     pub desktop_default: bool,
-    /// Host verified a desktop catalog read for this specific directory.
+    /// Host verified a desktop catalog read for the resolved user or project scope.
     /// This never authorizes provider management or writes.
     pub desktop_read: bool,
 }

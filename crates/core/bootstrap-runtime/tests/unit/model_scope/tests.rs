@@ -239,7 +239,7 @@ async fn register_workspace(runtime: &mut BuiltinRuntime, data: &Path, directory
 }
 
 #[tokio::test]
-async fn resident_catalog_requires_a_trusted_registered_local_directory() {
+async fn resident_catalog_only_adds_models_from_a_trusted_registered_directory() {
     use crate::model_http::{ModelCatalogQuery, ModelHttpError, resolve_catalog_scope};
     use codeagent_plugin_model_selection::CatalogCaller;
 
@@ -261,10 +261,32 @@ async fn resident_catalog_requires_a_trusted_registered_local_directory() {
         native_resident: true,
     };
     let resolve = |caller, v2| resolve_catalog_scope((&state).into(), caller, &query, v2);
-    assert!(matches!(
-        resolve(resident, true).await,
-        Err(ModelHttpError::WorkspaceNotFound)
-    ));
+    let user = Some(ModelRouteScope::new("local-user", None));
+    assert_eq!(resolve(resident, true).await.unwrap().scope, user);
+    let mut no_dir = query.clone();
+    no_dir.directory = None;
+    let read = resolve_catalog_scope((&state).into(), resident, &no_dir, true)
+        .await
+        .unwrap();
+    assert!(read.desktop_read);
+    assert_eq!(read.scope, user);
+    for ordinary in [
+        CatalogCaller {
+            native_resident: false,
+            ..resident
+        },
+        CatalogCaller {
+            owner: Some("other"),
+            ..resident
+        },
+    ] {
+        assert!(
+            !resolve_catalog_scope((&state).into(), ordinary, &no_dir, true)
+                .await
+                .unwrap()
+                .desktop_read
+        );
+    }
     let workspaces = runtime.context().get::<WorkspaceService>().unwrap();
     let trusted_id = id.clone();
     workspaces
@@ -311,11 +333,26 @@ async fn resident_catalog_requires_a_trusted_registered_local_directory() {
     let child = directory.join("unregistered");
     std::fs::create_dir(&child).unwrap();
     unknown.directory = Some(child.to_string_lossy().into_owned());
-    assert!(
+    assert_eq!(
         resolve_catalog_scope((&state).into(), resident, &unknown, true)
             .await
-            .is_err()
+            .unwrap()
+            .scope,
+        user
     );
+    store
+        .create_workspace(
+            "other-child",
+            "other",
+            child.to_str().unwrap(),
+            "policy",
+            "now",
+        )
+        .unwrap();
+    assert!(matches!(
+        resolve_catalog_scope((&state).into(), resident, &unknown, true).await,
+        Err(ModelHttpError::WorkspaceNotFound)
+    ));
     store
         .create_workspace(
             "foreign",
