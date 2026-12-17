@@ -298,6 +298,7 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
                 management.http_config(
                     Arc::new(ModelWorkspaceAccess((&state).into())),
                     crate::service::SETTINGS_MODEL_CONNECTIONS,
+                    Arc::new(|| None),
                 ),
             ),
         )

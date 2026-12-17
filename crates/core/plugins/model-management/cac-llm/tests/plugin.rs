@@ -231,7 +231,7 @@ async fn model_port_service_publishes_prepares_and_retires() {
         .await
         .unwrap();
     let port_fiber = context
-        .spawn(PreparedPlugin::prepare(ModelPortPlugin, ()).unwrap())
+        .spawn(PreparedPlugin::prepare(ModelPortPlugin, None).unwrap())
         .await
         .unwrap();
     let service = context.get::<AgentKernelModelPortService>().unwrap();

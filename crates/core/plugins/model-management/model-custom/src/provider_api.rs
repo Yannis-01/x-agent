@@ -109,7 +109,7 @@ fn template_matches(template: &str, actual: &str) -> bool {
             (Some(template), Some(actual))
                 if template.starts_with('{') && template.ends_with('}') || template == actual =>
             {
-                continue
+                continue;
             }
             _ => return false,
         }

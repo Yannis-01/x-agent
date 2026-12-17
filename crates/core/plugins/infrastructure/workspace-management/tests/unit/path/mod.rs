@@ -64,4 +64,5 @@ fn symlinks_resolve_to_their_target() {
         canonical_root(&root.path().join("link")).unwrap(),
         canonical_root(&root.path().join("target")).unwrap()
     );
+    let _: PathBuf = root.path().to_path_buf();
 }

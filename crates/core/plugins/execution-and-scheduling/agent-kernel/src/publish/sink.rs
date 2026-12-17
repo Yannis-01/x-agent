@@ -93,48 +93,147 @@ impl SseEventSink {
         self
     }
 
-    /// 解析一条持久事件的工作区：优先按 turn_id／run_id 取宿主绑定的 workspace，
-    /// 未登记或登记簿缺席时回退构造期 workspace。
-    fn resolve_workspace(&self, event: &DurableEvent) -> Option<String> {
-        if let Some(contexts) = &self.contexts
-            && let Some(context) = contexts.context_for(&event.turn_id, &event.run_id)
-            && context.workspace.is_some()
-        {
-            return context.workspace;
-        }
-        self.workspace.clone()
+    /// Resolve workspace, session scope and message parent from the same host binding.
+    fn preview_delta(&self, delta: &EphemeralDelta) -> Option<()> {
+        use agent_runtime_contracts::agent_kernel::DeltaKind;
+        let (name, text) = match delta.kind {
+            DeltaKind::Reasoning if delta.segment_seq == 1 => ("message.part.updated", "Thinking…"),
+            DeltaKind::ToolPreview if delta.segment_seq == 1 => {
+                ("message.part.updated", "Preparing tool calls…")
+            }
+            DeltaKind::Text => (
+                "message.part.delta",
+                delta
+                    .payload
+                    .content
+                    .get("text")?
+                    .as_str()
+                    .filter(|s| !s.is_empty())?,
+            ),
+            _ => return None,
+        };
+        let turn = self
+            .lock_audit()
+            .ok()?
+            .iter()
+            .rev()
+            .find(|record| record.run_id == delta.run_id && record.attempt_id == delta.attempt_id)?
+            .turn_id
+            .clone();
+        self.preview_part(
+            &turn,
+            &delta.run_id,
+            &delta.attempt_id,
+            delta.segment_id.as_str(),
+            delta.segment_seq,
+            name,
+            text,
+        )
     }
 
-    /// 为「权限询问」等审批类事件补上会话归属。
-    ///
-    /// 审批事实只带审批、调用与轮次标识；宿主按会话展示审批、路由答复，因此发布前
-    /// 按事件的轮次与运行查出宿主上下文，把会话编号补进公开内容。查不到时不补：
-    /// 宿主收不到会话归属就不会展示审批，而不是把它归到错误的会话上。
-    fn with_session_binding(
+    fn preview_part(
         &self,
-        event_type: &str,
-        event: &DurableEvent,
-        mut payload: serde_json::Value,
-    ) -> serde_json::Value {
-        // 只有对象形式的内容可以补充字段。
-        let serde_json::Value::Object(map) = &mut payload else {
-            return payload;
+        turn: &core_contracts::TurnId,
+        run: &core_contracts::agent_kernel::RunId,
+        attempt: &core_contracts::agent_kernel::AttemptId,
+        segment: &str,
+        seq: u64,
+        kind: &str,
+        text: &str,
+    ) -> Option<()> {
+        use core_contracts::sse_event::{EnvelopeVisibility, PublicEventEnvelope};
+        use serde_json::json;
+        let ctx = self.contexts.as_ref()?.context_for(turn, run)?;
+        if &ctx.run_id != run {
+            return None;
+        }
+        let workspace = ctx.workspace.filter(|s| !s.is_empty())?;
+        let session = ctx.session_id.as_str();
+        let parent = ctx.input_message_id.filter(|s| !s.is_empty())?;
+        let fact = agent_core_kernel::r#loop::model_response_id(attempt);
+        let id = super::projector::message_id(turn, &fact).ok()?;
+        let now = chrono::Utc::now();
+        let send = |name: &str, properties| {
+            let key = format!("preview:{id}:{segment}:{seq}:{name}");
+            self.bus.preview(
+                PublicEventEnvelope::new(key, name, now.to_rfc3339(), properties)
+                    .with_visibility(EnvelopeVisibility::Public)
+                    .with_workspace(&workspace)
+                    .with_session_id(session),
+            );
         };
-        const SESSION_SCOPED: [&str; 4] = [
-            "permission.asked",
-            "permission.replied",
-            "permission.timeout",
-            "session.completed",
-        ];
-        if SESSION_SCOPED.contains(&event_type)
-            && let Some(session_id) = self.contexts.as_ref().and_then(|contexts| {
-                contexts
-                    .context_for(&event.turn_id, &event.run_id)
-                    .map(|context| context.session_id.as_str().to_owned())
+        if seq == 1 {
+            send(
+                "message.updated",
+                json!({"info":{"id":id,"sessionID":session,"parentID":parent,
+                "role":"assistant","time":{"created":now.timestamp_millis()}}}),
+            );
+        }
+        if kind == "message.part.updated" {
+            let time = now.timestamp_millis();
+            send(
+                "message.part.updated",
+                json!({
+                    "time":time, "part":{
+                        "id":format!("{id}-progress"), "sessionID":session, "messageID":id,
+                        "type":"reasoning", "text":text, "time":{"start":time,"end":time}
+                    }
+                }),
+            );
+            return Some(());
+        }
+        send(
+            "message.part.delta",
+            json!({"sessionID":session,"messageID":id,"partID":format!("{id}-0"),"field":"text","delta":text}),
+        );
+        Some(())
+    }
+
+    fn bind_event(
+        &self,
+        event: &DurableEvent,
+    ) -> Result<(Option<String>, EventAppendInput), KernelError> {
+        let context = self
+            .contexts
+            .as_ref()
+            .and_then(|contexts| contexts.context_for(&event.turn_id, &event.run_id));
+        let workspace = context
+            .as_ref()
+            .and_then(|ctx| ctx.workspace.clone())
+            .or_else(|| self.workspace.clone());
+        let session = context
+            .as_ref()
+            .map(|ctx| ctx.session_id.as_str().to_owned());
+        let event_type = event.payload.event_type.as_str();
+        let mut payload = event.payload.wire_payload.clone();
+        let map = payload.as_object_mut().ok_or_else(|| {
+            KernelError::new(KernelErrorCode::InvalidInput, "expected an event object")
+        })?;
+        if let Some(id) = &session {
+            map.insert("sessionID".into(), serde_json::json!(id));
+        }
+        // Do not send conversation text to an unscoped stream after context loss.
+        if matches!(event_type, "message.updated" | "message.part.updated")
+            && let Some(nested) = map.get_mut(if event_type == "message.updated" {
+                "info"
+            } else {
+                "part"
             })
         {
-            map.entry("sessionID".to_owned())
-                .or_insert_with(|| serde_json::Value::String(session_id));
+            let ctx = context.as_ref().ok_or_else(|| {
+                KernelError::new(KernelErrorCode::NotReady, "message session unavailable")
+            })?;
+            nested["sessionID"] = serde_json::json!(ctx.session_id.as_str());
+            if event_type == "message.updated"
+                && ctx.run_id == event.run_id
+                && let Some(parent) = &ctx.input_message_id
+            {
+                nested["parentID"] = serde_json::json!(parent);
+            }
+        }
+        if event_type == "session.completed" {
+            // The prompt admission response uses the run ID as prompt_id.
+            map.insert("promptID".into(), serde_json::json!(event.run_id.as_str()));
         }
         // 审批请求要告诉用户是哪个工具在请求执行；按调用编号向权限服务查询。
         // 查不到时不补：宿主看到缺失的字段，而不是一个错误的工具名称。
@@ -148,7 +247,10 @@ impl SseEventSink {
             map.entry("permission".to_owned())
                 .or_insert_with(|| serde_json::Value::String(tool_name));
         }
-        payload
+        Ok((
+            workspace,
+            EventAppendInput::new(event_type, session, payload),
+        ))
     }
 
     /// 订阅瞬态预览通道（在线增量，不占持久游标）。
@@ -234,7 +336,9 @@ impl EventSink for SseEventSink {
                     "preview channel lock is poisoned",
                 )
             })?;
-            let _ = guard.send(delta);
+            let _ = guard.send(delta.clone());
+            drop(guard);
+            self.preview_delta(&delta);
             Ok(())
         })
     }
@@ -256,17 +360,8 @@ impl EventSink for SseEventSink {
                     cursor: None,
                 });
             }
-            let input = EventAppendInput::new(
-                event.payload.event_type.clone(),
-                None,
-                self.with_session_binding(
-                    &event.payload.event_type,
-                    &event,
-                    event.payload.wire_payload.clone(),
-                ),
-            );
+            let (workspace, input) = self.bind_event(&event)?;
             let issued_at = (self.clock)();
-            let workspace = self.resolve_workspace(&event);
             let receipt = self
                 .bus
                 .publish(
@@ -300,7 +395,18 @@ impl EventSink for SseEventSink {
                 attempt_id: record.attempt_id.clone(),
                 request_digest: record.request_digest.clone(),
             };
+            let turn = record.turn_id.clone();
+            let run = record.run_id.clone();
             self.lock_audit()?.push(record);
+            self.preview_part(
+                &turn,
+                &run,
+                &accepted.attempt_id,
+                "dispatch",
+                1,
+                "message.part.updated",
+                "Waiting for model…",
+            );
             Ok(accepted)
         })
     }

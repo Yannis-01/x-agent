@@ -48,7 +48,6 @@ codeagent-plugin-skill-management = { path = "../plugins/tools-and-extensions/sk
 codeagent-plugin-subagent-management = { path = "../plugins/tools-and-extensions/subagent-management" }
 codeagent-plugin-tool-runtime = { path = "../plugins/tools-and-extensions/tool-runtime" }
 codeagent-plugin-updates-and-operations = { path = "../plugins/infrastructure/updates-and-operations" }
-codeagent-plugin-agent-runtime = { path = "../plugins/execution-and-scheduling/agent-runtime" }
 
 agent-local-credentials = { path = "../../common/local-credentials" }
 core-runtime-services = { path = "../contracts/core-runtime-services" }

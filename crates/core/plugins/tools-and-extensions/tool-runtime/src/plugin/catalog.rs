@@ -105,6 +105,13 @@ impl ToolCatalogApi for RuntimeCatalog {
         // 契约要求异步返回（工具定义变换要在派发定义事件后读取清单）；本实现仍是同步取数，
         // 变换事件接入时在这里改为真正等待，调用方的异步边界已经就位。
         Box::pin(async move {
+            // Current consumers apply instance policies using the options bound to their run.
+            // An explicitly scoped lookup must never return the unfiltered session list.
+            if agent.is_some() {
+                return Err(ToolCatalogError::Unavailable(
+                    "agent-scoped tool catalog is unavailable".into(),
+                ));
+            }
             let caller = self.caller(session_id)?;
             let access = match agent {
                 Some(identity) => self.policies().resolve_identity(identity).ok_or_else(|| {

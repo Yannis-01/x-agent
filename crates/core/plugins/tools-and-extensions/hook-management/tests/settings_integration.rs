@@ -21,8 +21,8 @@ use hook_management_contracts::*;
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
-    time::Duration,
     sync::{Arc, atomic::Ordering},
+    time::Duration,
 };
 use support::*;
 
@@ -326,6 +326,8 @@ async fn session_end_runs_before_the_session_snapshot_is_removed() {
             SessionClosedPayload {
                 cwd: Some(fixture.root.clone()),
                 reason: SessionCloseReason::UserRequest,
+                parent_session_id: None,
+                parent_type: None,
             },
         ))
         .unwrap();
@@ -423,6 +425,8 @@ async fn file_changed_watcher_receives_manual_file_edits() {
                 SessionCreatedPayload {
                     cwd: root.clone(),
                     params: Default::default(),
+                    parent_session_id: None,
+                    parent_type: Default::default(),
                 },
             ),
         )

@@ -11,7 +11,8 @@
 use context_management_contracts::session::AttachmentMessageExt;
 use context_management_contracts::session::MessageExt;
 use context_management_contracts::transcript::{
-    AssistantEntryInputExt, SystemEntryInputExt, SystemMessageExt, UserEntryInputExt,
+    AssistantEntryInputExt, ConfirmedRead, SystemEntryInputExt, SystemMessageExt,
+    TranscriptForkContent, TranscriptForkLocation, TranscriptForkRequest, UserEntryInputExt,
     UserMessageExt,
 };
 use std::fs::{self, OpenOptions};
@@ -899,6 +900,62 @@ async fn append_is_idempotent_per_operation_id_within_process() {
 }
 
 #[tokio::test]
+async fn cold_store_replays_main_transcript_operation_from_complete_line() {
+    let original = tempdir();
+    let reopened = tempdir();
+    let session = sid();
+    let entry = input_value(&user_input(&entry_cwd(original.path()), None, "one"));
+    let first = store(original.path());
+    first
+        .create_transcripts(&session, working_dir(), None)
+        .await
+        .unwrap();
+    let committed = first
+        .append_entry(&session, entry.clone(), Some(0), Some("accepted".into()))
+        .await
+        .unwrap();
+    drop(first);
+
+    // A different config home keeps the in-process receipt table cold.
+    let source = session_file(original.path(), working_dir(), session.as_str());
+    let restored = session_file(reopened.path(), working_dir(), session.as_str());
+    fs::create_dir_all(restored.parent().unwrap()).unwrap();
+    fs::copy(source, &restored).unwrap();
+    OpenOptions::new()
+        .append(true)
+        .open(&restored)
+        .unwrap()
+        .write_all(br#"{"type":"user","uuid":"partial","_codeagentOperationId":"retry"}"#)
+        .unwrap();
+
+    let second = store(reopened.path());
+    let replayed = second
+        .append_entry(&session, entry.clone(), Some(0), Some("accepted".into()))
+        .await
+        .unwrap();
+    assert_eq!(replayed.revision, committed.revision);
+    assert_eq!(replayed.uuid, committed.uuid);
+    assert_eq!(replayed.receipt_id, committed.receipt_id);
+    assert_eq!(lines(&restored).len(), 1);
+
+    let new = second
+        .append_entry(&session, entry, Some(1), Some("retry".into()))
+        .await
+        .unwrap();
+    assert_eq!(new.revision, 1);
+    assert_ne!(new.uuid, "partial");
+    let records = read(&second, &session_target(&session), &ReadParams::default()).await;
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].operation_id.as_deref(), Some("accepted"));
+    assert_eq!(records[1].operation_id.as_deref(), Some("retry"));
+    assert!(
+        records
+            .iter()
+            .all(|record| record.entry.get("_codeagentOperationId").is_none())
+    );
+}
+
+#[tokio::test]
 async fn concurrent_retries_with_one_operation_id_share_a_single_write() {
     let home = tempdir();
     let store = store(home.path());
@@ -1271,8 +1328,9 @@ async fn read_events_returns_reachable_view_and_skips_reverted() {
         ),
     ];
     for (input, expected) in inputs {
+        let confirmed = (expected == 1).then(|| "confirmed-assistant".to_owned());
         let receipt = store
-            .append_entry(&session, input_value(&input), None, None)
+            .append_entry(&session, input_value(&input), None, confirmed)
             .await
             .unwrap();
         assert_eq!(receipt.revision, expected);
@@ -1290,6 +1348,19 @@ async fn read_events_returns_reachable_view_and_skips_reverted() {
     assert_eq!(reachable[1].created_at, epoch_ms(3));
     assert!(reachable.iter().all(|record| record.operation_id.is_none()));
 
+    let mut confirmed = ReadParams::default();
+    confirmed.opts.confirmed = Some(context_management_contracts::transcript::ConfirmedRead {
+        revision: 1,
+        operation_id: "confirmed-assistant".to_owned(),
+    });
+    let snapshot = read(&store, &target, &confirmed).await;
+    assert_eq!(uuids(&snapshot), ["u-1", "u-2"]);
+    confirmed.opts.confirmed.as_mut().unwrap().operation_id = "other-append".to_owned();
+    assert!(matches!(
+        store.read_events(&target, &confirmed).await,
+        Err(TranscriptError::BackendUnavailable { .. })
+    ));
+
     let all = read(
         &store,
         &target,
@@ -1303,8 +1374,112 @@ async fn read_events_returns_reachable_view_and_skips_reverted() {
     )
     .await;
     assert_eq!(uuids(&all), ["u-1", "u-2", "u-3", "u-4"]);
+
+    // A tolerant read ignores a damaged line. A confirmed prefix must fail
+    // because it can no longer prove that the earlier message was present.
+    let path = session_file(home.path(), working_dir(), session.as_str());
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let mut rewritten: Vec<_> = raw.lines().collect();
+    rewritten[1] = "{damaged";
+    std::fs::write(&path, rewritten.join("\n") + "\n").unwrap();
+    confirmed.opts.confirmed.as_mut().unwrap().operation_id = "confirmed-assistant".to_owned();
+    assert!(matches!(
+        store.read_events(&target, &confirmed).await,
+        Err(TranscriptError::BackendUnavailable { .. })
+    ));
 }
 
+#[tokio::test]
+async fn confirmed_branch_freezes_each_ancestor_at_its_fork_cut() {
+    let home = tempdir();
+    let live = store(home.path());
+    let cwd = entry_cwd(home.path());
+    let root = sid();
+    let child = sid();
+    let leaf = sid();
+    live.create_transcripts(&root, working_dir(), None)
+        .await
+        .unwrap();
+
+    let mut revision = 0;
+    for (session, uuid, next_branch) in [
+        (&root, "root-input", Some(&child)),
+        (&child, "child-input", Some(&leaf)),
+        (&leaf, "leaf-input", None),
+    ] {
+        let input = message_input(&cwd, MessageType::User, Some(uuid), 0, uuid);
+        let receipt = live
+            .append_entry(
+                session,
+                input_value(&input),
+                Some(revision),
+                Some(uuid.to_owned()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt.revision, revision);
+        revision += 1;
+        if let Some(target) = next_branch {
+            live.fork_transcript(TranscriptForkRequest {
+                source_session_id: session.clone(),
+                target_session_id: target.clone(),
+                location: TranscriptForkLocation::SessionFile,
+                content: TranscriptForkContent::Branch { cut: revision },
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    for (session, uuid) in [
+        (&root, "late-root"),
+        (&child, "late-child"),
+        (&leaf, "late-leaf"),
+    ] {
+        let input = message_input(&cwd, MessageType::User, Some(uuid), 0, uuid);
+        live.append_entry(session, input_value(&input), None, None)
+            .await
+            .unwrap();
+    }
+
+    let target = session_target(&leaf);
+    let params = ReadParams {
+        opts: ReadOptions {
+            confirmed: Some(ConfirmedRead {
+                revision: 2,
+                operation_id: "leaf-input".to_owned(),
+            }),
+            ..ReadOptions::default()
+        },
+        ..ReadParams::default()
+    };
+    let reopened = store(home.path());
+    let ordinary = read(&reopened, &target, &ReadParams::default()).await;
+    assert_eq!(
+        uuids(&ordinary),
+        ["root-input", "child-input", "leaf-input", "late-leaf"]
+    );
+    assert_eq!(revisions(&ordinary), [0, 1, 2, 3]);
+    let exact = read(&reopened, &target, &params).await;
+    assert_eq!(uuids(&exact), ["root-input", "child-input", "leaf-input"]);
+
+    let source = session_file(home.path(), working_dir(), root.as_str());
+    let original = fs::read_to_string(&source).unwrap();
+    let mut source_lines: Vec<_> = original.lines().collect();
+    source_lines[1] = "damaged outside the cut";
+    fs::write(&source, source_lines.join("\n") + "\n").unwrap();
+    let reopened = store(home.path());
+    assert_eq!(
+        uuids(&read(&reopened, &target, &params).await),
+        ["root-input", "child-input", "leaf-input"]
+    );
+    source_lines[0] = "damaged inside the cut";
+    fs::write(&source, source_lines.join("\n") + "\n").unwrap();
+    assert!(matches!(
+        reopened.read_events(&target, &params).await,
+        Err(TranscriptError::BackendUnavailable { .. })
+    ));
+}
 /// 旧文件里的回退边界带 `parentUuid` 锚点：读取时按锚点回退并保留锚点消息。
 #[tokio::test]
 async fn legacy_revert_boundary_with_parent_uuid_rewinds() {

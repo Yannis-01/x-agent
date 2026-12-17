@@ -914,6 +914,32 @@ fn provider_policy() -> codeagent_plugin_model_custom::ProviderManagementPolicy 
     }
 }
 
+fn configured_default_model() -> io::Result<Option<(String, String)>> {
+    let Some(document) = configured_user_settings()? else {
+        return Ok(None);
+    };
+    let provider = document.get("provider").and_then(|value| value.as_str());
+    let model = document.get("model").and_then(|value| value.as_str());
+    if let (Some(provider), Some(model)) = (provider, model)
+        && !provider.trim().is_empty()
+        && !model.trim().is_empty()
+    {
+        return Ok(Some((provider.to_owned(), model.to_owned())));
+    }
+    let providers = document
+        .get("enterprise")
+        .and_then(|value| value.get("providers"))
+        .and_then(|value| value.as_object());
+    let Some((provider, value)) = providers.and_then(|providers| providers.iter().next()) else {
+        return Ok(None);
+    };
+    let model = value
+        .get("mainModel")
+        .and_then(|value| value.as_str())
+        .filter(|model| !model.trim().is_empty());
+    Ok(model.map(|model| (provider.clone(), model.to_owned())))
+}
+
 fn configured_user_settings()
 -> io::Result<Option<configuration_and_feature_flags_contracts::settings::Document>> {
     let paths =
@@ -1489,6 +1515,9 @@ impl HeadlessBackend for HeadlessRunner {
                     io::ErrorKind::InvalidInput,
                     "per-invocation settings require a private Core",
                 ));
+            }
+            if request.model.is_none() {
+                request.model = configured_default_model()?;
             }
             if let Some(name) = request.worktree.take() {
                 if request.sdk_url.is_some() {

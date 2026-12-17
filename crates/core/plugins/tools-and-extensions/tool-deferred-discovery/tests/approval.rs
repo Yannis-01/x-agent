@@ -306,6 +306,7 @@ impl Chain {
             .unwrap();
         match result.outcome() {
             Ok(ToolOutcome::Completed(output)) => output.clone(),
+            Ok(ToolOutcome::Deferred { reason }) => panic!("{tool} was deferred: {reason}"),
             Ok(ToolOutcome::Denied { reason, .. }) => {
                 panic!("{tool} was denied: {reason}")
             }

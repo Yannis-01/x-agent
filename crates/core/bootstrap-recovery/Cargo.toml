@@ -6,7 +6,6 @@ edition = "2024"
 [dependencies]
 core-runtime-services = { path = "../contracts/core-runtime-services" }
 agent-runtime-contracts = { workspace = true }
-codeagent-plugin-agent-runtime = { path = "../plugins/execution-and-scheduling/agent-runtime" }
 codeagent-plugin-session-management = { path = "../plugins/context-management/session-management" }
 codeagent-plugin-mcp = { path = "../plugins/tools-and-extensions/mcp" }
 context-management-contracts = { workspace = true }

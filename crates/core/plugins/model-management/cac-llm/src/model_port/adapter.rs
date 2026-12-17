@@ -18,6 +18,7 @@ use agent_runtime_contracts::agent_kernel::{
 use core_contracts::agent_kernel::{
     KernelError, KernelErrorCode, ModelBinding, ModelBlock, RunId, SegmentId,
 };
+use core_contracts::structured_model::ToolSchema;
 use core_contracts::{CallContext, CancellationToken, SubjectId};
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
@@ -76,16 +77,47 @@ impl Default for AdapterOptions {
     }
 }
 
+/// Host data frozen at model preparation, outside the product-neutral kernel.
+#[derive(Default)]
+pub struct ModelInputs {
+    /// Tool definitions visible to the selected agent.
+    pub tools: Vec<ToolSchema>,
+    /// Product and agent instructions for this run.
+    pub system: Vec<String>,
+    /// Host identity for model hooks.
+    pub metadata: CallMetadata,
+    /// Explicit output limit selected by the host.
+    pub max_output_tokens: Option<u32>,
+}
+
+/// Resolve immutable product inputs before creating the provider request.
+pub type ModelInputsResolver = Arc<
+    dyn for<'a> Fn(&'a PrepareModelCall) -> BoxFuture<'a, Result<ModelInputs, KernelError>>
+        + Send
+        + Sync,
+>;
+
 /// ModelPort 适配实现；发布为 agent_kernel.model_port.v1。
 pub struct ModelPortAdapter {
     binder: Arc<dyn ModelRuntimeBinder>,
     options: AdapterOptions,
+    inputs: Option<ModelInputsResolver>,
 }
 
 impl ModelPortAdapter {
     /// 以宿主绑定接缝和配置创建适配。
     pub fn new(binder: Arc<dyn ModelRuntimeBinder>, options: AdapterOptions) -> Self {
-        Self { binder, options }
+        Self {
+            binder,
+            options,
+            inputs: None,
+        }
+    }
+
+    /// Attach the host-owned catalog without coupling model providers to Tool Runtime.
+    pub fn with_inputs(mut self, inputs: ModelInputsResolver) -> Self {
+        self.inputs = Some(inputs);
+        self
     }
 
     /// 与 trait prepare 相同的准备路径，返回具体类型以读取证据。
@@ -96,6 +128,12 @@ impl ModelPortAdapter {
     ) -> BoxFuture<'_, Result<Arc<KernelPreparedCall>, KernelError>> {
         Box::pin(async move {
             validate_prepare(&request)?;
+            let inputs = match &self.inputs {
+                Some(resolve) => resolve(&request).await?,
+                None => ModelInputs::default(),
+            };
+            let mut controls = CallControls::default();
+            controls.max_output_tokens_override = inputs.max_output_tokens;
             let target = target_for(&request.binding);
             let context = self.call_context(&request);
             let api = self
@@ -107,7 +145,7 @@ impl ModelPortAdapter {
                 .prepare_call(
                     Some(PrepareCallOptions {
                         target: Some(target),
-                        controls: None,
+                        controls: inputs.max_output_tokens.map(|_| controls.clone()),
                     }),
                     None,
                 )
@@ -119,7 +157,7 @@ impl ModelPortAdapter {
                     "resolved model route drifted from the frozen binding",
                 ));
             }
-            let (call, projection) = freeze_call(&request)?;
+            let (call, projection) = freeze_call(&request, inputs, &controls)?;
             // 信封 schema_version 用 PrepareModelCall DTO 自带的 schema_version。
             let request_digest =
                 domain_digest(MODEL_REQUEST_DOMAIN, request.schema_version, &projection)?;
@@ -289,7 +327,18 @@ impl PreparedModelCall for KernelPreparedCall {
             let mut inner = inner;
             let mut segments: BTreeMap<u32, u64> = BTreeMap::new();
             // 每次轮询都在收口作用域内：传输发送入口据此同步受理 before_send。
-            while let Some(chunk) = gate.scope(inner.next()).await {
+            loop {
+                // Time out a stalled stream, not a long response that is still progressing.
+                let next = tokio::time::timeout(Duration::from_secs(90), gate.scope(inner.next())).await;
+                let chunk = match next {
+                    Ok(Some(chunk)) => chunk,
+                    Ok(None) => break,
+                    Err(_) => {
+                        tracing::warn!("Model stream stalled while waiting for the next chunk.");
+                        yield Err(KernelError::new(KernelErrorCode::DeadlineExceeded, "model stream idle timeout"));
+                        return;
+                    }
+                };
                 match chunk {
                     Chunk::TextDelta { block_index, text } => {
                         if !text.is_empty() {
@@ -343,7 +392,9 @@ impl PreparedModelCall for KernelPreparedCall {
                         return;
                     }
                     Chunk::Finish(Err(failure)) => {
-                        yield Err(map_call_failure(failure, Some(&run_id)));
+                        let error = map_call_failure(failure, Some(&run_id));
+                        tracing::warn!(code = ?error.code, "Model stream ended with a provider error.");
+                        yield Err(error);
                         return;
                     }
                     _ => {}
@@ -468,13 +519,19 @@ fn validate_prepare(request: &PrepareModelCall) -> Result<(), KernelError> {
 }
 
 /// 把已装配上下文冻结为 AdapterCall 与语义投影（prepare 零出站）。
-///
-/// 候选边界：PrepareModelCall 未携带工具定义与生成控制项；本适配
-/// 冻结空工具目录与默认控制项，工具目录投影待契约冻结后由内核提供。
 fn freeze_call(
     request: &PrepareModelCall,
+    inputs: ModelInputs,
+    controls: &CallControls,
 ) -> Result<(AdapterCall, serde_json::Value), KernelError> {
-    let mut system = Vec::new();
+    let mut system: Vec<_> = inputs
+        .system
+        .into_iter()
+        .map(|text| SystemBlock {
+            text,
+            cache_control: None,
+        })
+        .collect();
     let mut messages = Vec::new();
     let mut projected_messages = Vec::new();
     for message in &request.context.messages {
@@ -506,7 +563,7 @@ fn freeze_call(
                     "blocks": project_blocks_json(&message.content),
                 }));
             }
-            // "tool" 结果投影为文本上下文；完整工具链投影待契约冻结。
+            // Tool results are user-side blocks correlated with the assistant call.
             _ => {
                 messages.push(AdapterMessage {
                     role: Role::User,
@@ -519,12 +576,12 @@ fn freeze_call(
             }
         }
     }
-    let mut metadata = CallMetadata::default();
+    let mut metadata = inputs.metadata;
     metadata.trace_id = Some(request.run_id.as_str().to_owned());
     let call = AdapterCall {
         messages,
         system,
-        tools: Vec::new(),
+        tools: inputs.tools,
         metadata,
         purpose: CallPurpose::Primary,
         budget: None,
@@ -536,8 +593,10 @@ fn freeze_call(
         "model": request.binding.resolved,
         "system": call.system.iter().map(|block| block.text.clone()).collect::<Vec<_>>(),
         "messages": projected_messages,
-        "tools": [],
-        "controls": serde_json::to_value(CallControls::default()).map_err(|_| {
+        "tools": call.tools.iter().map(|tool| serde_json::json!({
+            "name": tool.name, "description": tool.description, "input_schema": tool.input_schema,
+        })).collect::<Vec<_>>(),
+        "controls": serde_json::to_value(controls).map_err(|_| {
             KernelError::new(KernelErrorCode::Internal, "control projection failed")
         })?,
     });
@@ -557,17 +616,130 @@ fn project_blocks(blocks: &[ModelBlock]) -> Result<Vec<ContentBlock>, KernelErro
                 thinking: text.clone(),
                 signature: None,
             }),
+            ModelBlock::Content(content) => content_block_from_value(content),
         })
         .collect()
 }
 
-/// 语义投影（摘要覆盖）：只含文本与思考正文，不含传输类型。
+fn message_content_from_value(value: &serde_json::Value) -> Option<MessageContent> {
+    if let Some(text) = value.as_str() {
+        return Some(MessageContent::Text(text.to_owned()));
+    }
+    let blocks = value
+        .as_array()?
+        .iter()
+        .map(|block| {
+            content_block_from_value(&core_contracts::agent_kernel::ModelContent {
+                kind: String::new(),
+                payload: block.clone(),
+                text: None,
+            })
+            .ok()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(MessageContent::Blocks(blocks))
+}
+
+/// 宿主内容块 → provider 内容块。`payload` 是 [`ContentBlock`] 的 JSON 形态，
+/// 由宿主上下文组装方生成；本函数是唯一的还原点。
+fn content_block_from_value(
+    content: &core_contracts::agent_kernel::ModelContent,
+) -> Result<ContentBlock, KernelError> {
+    let invalid = || {
+        KernelError::new(
+            KernelErrorCode::ContextContractViolation,
+            "host content block is not a provider block",
+        )
+    };
+    let object = content.payload.as_object().ok_or_else(invalid)?;
+    let Some(kind) = object.get("type").and_then(|value| value.as_str()) else {
+        return Err(invalid());
+    };
+    let field = |name: &str| object.get(name).cloned().unwrap_or(serde_json::Value::Null);
+    match kind {
+        "text" => Ok(ContentBlock::Text {
+            text: field("text").as_str().unwrap_or_default().to_owned(),
+            citations: object.get("citations").cloned(),
+            cache_control: None,
+        }),
+        "image" => {
+            let source = field("source");
+            let source = if let Some(url) = source.get("url").and_then(|value| value.as_str()) {
+                core_contracts::structured_model::ImageSource::Url {
+                    url: url.to_owned(),
+                }
+            } else {
+                let (Some(data), Some(media_type)) = (
+                    source.get("data").and_then(|value| value.as_str()),
+                    source.get("media_type").and_then(|value| value.as_str()),
+                ) else {
+                    return Err(invalid());
+                };
+                let media_type = match media_type {
+                    "jpeg" => core_contracts::MediaType::Jpeg,
+                    "png" => core_contracts::MediaType::Png,
+                    other => core_contracts::MediaType::Other(other.to_owned()),
+                };
+                core_contracts::structured_model::ImageSource::Base64 {
+                    data: data.to_owned(),
+                    media_type,
+                }
+            };
+            Ok(ContentBlock::Image {
+                source,
+                cache_control: None,
+            })
+        }
+        "thinking" => Ok(ContentBlock::Thinking {
+            thinking: field("thinking").as_str().unwrap_or_default().to_owned(),
+            signature: object
+                .get("signature")
+                .and_then(|value| value.as_str())
+                .map(str::to_owned),
+        }),
+        "redacted_thinking" => Ok(ContentBlock::RedactedThinking {
+            data: field("data").as_str().unwrap_or_default().to_owned(),
+        }),
+        "tool_use" => Ok(ContentBlock::ToolUse {
+            id: field("id").as_str().unwrap_or_default().to_owned(),
+            name: field("name").as_str().unwrap_or_default().to_owned(),
+            input: field("input"),
+            caller: object.get("caller").cloned(),
+            cache_control: None,
+        }),
+        "tool_result" => Ok(ContentBlock::ToolResult {
+            tool_use_id: field("tool_use_id").as_str().unwrap_or_default().to_owned(),
+            content: object
+                .get("content")
+                .filter(|value| !value.is_null())
+                .map(|value| {
+                    message_content_from_value(value)
+                        .unwrap_or_else(|| MessageContent::Text(value.to_string()))
+                }),
+            is_error: object.get("is_error").and_then(|value| value.as_bool()),
+            cache_control: None,
+        }),
+        "extension" => Ok(ContentBlock::Extension {
+            block_type: field("block_type").as_str().unwrap_or_default().to_owned(),
+            payload: field("payload"),
+        }),
+        _ => Err(invalid()),
+    }
+}
+
+/// 绑定有序内容块，包括结构化内容的实际载荷。
 fn project_blocks_json(blocks: &[ModelBlock]) -> Vec<serde_json::Value> {
     blocks
         .iter()
         .map(|block| match block {
             ModelBlock::Text(text) => serde_json::json!({ "kind": "text", "text": text }),
             ModelBlock::Reasoning(text) => serde_json::json!({ "kind": "reasoning", "text": text }),
+            ModelBlock::Content(content) => serde_json::json!({
+                "kind": "content",
+                "content_kind": content.kind,
+                "text": content.text.clone().unwrap_or_default(),
+                "payload": content.payload,
+            }),
         })
         .collect()
 }
@@ -577,14 +749,14 @@ fn project_blocks_json(blocks: &[ModelBlock]) -> Vec<serde_json::Value> {
 /// 使用 ScopedModelRuntime::for_catalog 直接绑定目录路由；内核 Run 的
 /// 接纳授权由 RunStore 屏障证明，不经过目录服务的调用方授权检查。
 pub struct CatalogModelBinder {
-    catalog: Arc<model_access_contracts::services::LlmRuntime>,
+    catalog: Option<Arc<model_access_contracts::services::LlmRuntime>>,
     generation: cordis_plugin_sdk::GenerationCancellation,
 }
 
 impl CatalogModelBinder {
-    /// 以目录服务快照和代次取消创建绑定。
+    /// 以可选目录服务快照和代次取消创建绑定。没有目录时拒绝调用。
     pub fn new(
-        catalog: Arc<model_access_contracts::services::LlmRuntime>,
+        catalog: Option<Arc<model_access_contracts::services::LlmRuntime>>,
         generation: cordis_plugin_sdk::GenerationCancellation,
     ) -> Self {
         Self {
@@ -598,19 +770,36 @@ impl ModelRuntimeBinder for CatalogModelBinder {
     fn bind<'a>(
         &'a self,
         context: CallContext,
-        _target: ModelTargetOptions,
+        target: ModelTargetOptions,
     ) -> Result<Box<dyn LlmRuntimeApi + 'a>, CoreError> {
         if self.generation.is_cancelled() {
             return Err(CoreError::Unavailable {
                 code: "MODEL_UNAVAILABLE",
             });
         }
-        Ok(Box::new(crate::ScopedModelRuntime::for_catalog(
-            &self.catalog,
-            None,
-            None,
-            context,
-            crate::CodecRegistry::https_builtins(),
-        )))
+        let catalog = self.catalog.as_deref().ok_or(CoreError::Unavailable {
+            code: "MODEL_UNAVAILABLE",
+        })?;
+        let target = if target.model_id.as_deref() == Some("default") {
+            let model = catalog.effective_default().ok_or(CoreError::Unavailable {
+                code: "MODEL_UNAVAILABLE",
+            })?;
+            ModelTargetOptions {
+                route: model.provider_id,
+                model_id: Some(model.model_id),
+            }
+        } else {
+            target
+        };
+        Ok(Box::new(
+            crate::ScopedModelRuntime::for_catalog(
+                catalog,
+                None,
+                None,
+                context,
+                crate::CodecRegistry::https_builtins(),
+            )
+            .with_fixed_target(target),
+        ))
     }
 }

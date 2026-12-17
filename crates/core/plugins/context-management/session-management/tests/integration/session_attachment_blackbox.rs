@@ -136,6 +136,7 @@ async fn an_attachment_message_is_persisted_as_a_type_attachment_entry_and_survi
         attachment_entry.get("subtype").is_none(),
         "attachment entries carry no top-level provider type: {attachment_entry}"
     );
+    assert_eq!(attachment_entry["message"]["content"], content);
 
     // ③ 第二个进程：只凭磁盘重启，附件消息按附件消息读回，提供方类型与内容原样保留。
     let session = open_session_stack(home.path());

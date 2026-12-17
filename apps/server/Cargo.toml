@@ -75,9 +75,6 @@
 "path" = "../../crates/core/plugins/interfaces-and-services/sdk-integration"
 
 
-[ "dev-dependencies"."codeagent-plugin-agent-runtime" ]
-"path" = "../../crates/core/plugins/execution-and-scheduling/agent-runtime"
-
 [ "dev-dependencies"."codeagent-plugin-session-management" ]
 "path" = "../../crates/core/plugins/context-management/session-management"
 

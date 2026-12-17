@@ -5,6 +5,7 @@ use axum::{
     Json, Router,
     extract::State,
     http::{HeaderMap, header},
+    response::{IntoResponse, Response},
     routing::post,
 };
 use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
@@ -51,7 +52,7 @@ async fn complete(
     State(upstream): State<Upstream>,
     headers: HeaderMap,
     Json(request): Json<Value>,
-) -> Json<Value> {
+) -> Response {
     let input = request["messages"].as_array().unwrap().last().unwrap()["content"]
         .as_str()
         .unwrap();
@@ -64,10 +65,27 @@ async fn complete(
     if input == "hold-first" {
         upstream.resume.notified().await;
     }
+    if request["stream"] == true {
+        let chunk = json!({
+            "id": "probe", "object": "chat.completion.chunk", "created": 0, "model": model,
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "ack"}, "finish_reason": null}],
+        });
+        let end = json!({
+            "id": "probe", "object": "chat.completion.chunk", "created": 0, "model": model,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        });
+        return (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n"),
+        )
+            .into_response();
+    }
     Json(json!({
         "choices": [{"message": {"role": "assistant", "content": "ack"}, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
     }))
+    .into_response()
 }
 
 struct ModelProbe;
@@ -1022,6 +1040,10 @@ async fn new_session_persists_structured_model_selection() {
 // Settings reads process-wide paths. Use the full libtest name, including the
 // integration suite's module path, and check that the child ran a test.
 fn isolated_settings_root() -> Option<std::path::PathBuf> {
+    isolated_settings_root_with_http(false)
+}
+
+fn isolated_settings_root_with_http(allow_http: bool) -> Option<std::path::PathBuf> {
     const ROOT: &str = "CODEAGENT_TEST_MODEL_SETTINGS_ROOT";
     if let Some(root) = std::env::var_os(ROOT) {
         return Some(root.into());
@@ -1037,6 +1059,10 @@ fn isolated_settings_root() -> Option<std::path::PathBuf> {
             temp.path().join("additional"),
         )
         .env("CODEAGENT3_CONFIG_DIR", temp.path())
+        .env(
+            "CODEAGENT_ALLOW_INSECURE_MODEL_HTTP",
+            if allow_http { "1" } else { "0" },
+        )
         .env_remove("CODEAGENT3_SETTINGS_DIR")
         .current_dir(temp.path())
         .status()
@@ -1047,6 +1073,56 @@ fn isolated_settings_root() -> Option<std::path::PathBuf> {
         "child skipped {case}"
     );
     None
+}
+
+#[tokio::test]
+async fn saved_provider_can_be_tested_through_the_v2_settings_api() {
+    let Some(data) = isolated_settings_root_with_http(true) else {
+        return;
+    };
+    let (upstream_address, upstream, mut received, _) = inference_upstream().await;
+    let service = LocalService::open(&data, "127.0.0.1:0".parse().unwrap(), AUTH)
+        .await
+        .unwrap();
+    let address = service.local_addr().unwrap();
+    let gateway = service.artifact_gateway();
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(service.serve_with_settings_models(gateway, async {
+        let _ = stopped.await;
+    }));
+    let (status, body) = request(
+        address,
+        "POST",
+        "/api/v2/provider/add",
+        Some(json!({
+            "providerID": "lab",
+            "options": { "baseURL": format!("http://{upstream_address}/v1"), "apiKey": "fixture" }
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = request(
+        address,
+        "POST",
+        "/api/v2/provider/model/add",
+        Some(json!({ "providerID": "lab", "modelID": "model-a", "name": "Model A" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = request(
+        address,
+        "POST",
+        "/api/v2/provider/test",
+        Some(json!({ "provider": "lab", "model": "model-a", "prompt": "test saved model" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["success"], true, "{body}");
+    assert_eq!(body["response"], "ack");
+    expect_request(&mut received, "test saved model", "model-a", "fixture").await;
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+    upstream.abort();
 }
 
 #[tokio::test]

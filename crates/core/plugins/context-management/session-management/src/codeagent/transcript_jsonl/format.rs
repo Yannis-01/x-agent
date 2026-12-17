@@ -40,6 +40,8 @@ pub const PARENT_UUID: &str = "parentUuid";
 pub const LOGICAL_PARENT_UUID: &str = "logicalParentUuid";
 /// 内部修订号：保证写入失败留下的修订空洞在重读时不被重新编号；读取时剥离，不暴露给调用方。
 pub const INTERNAL_REVISION: &str = "_codeagentRevision";
+/// 幂等键与条目一起写入。读取时放进回执元数据，克隆会话时不会复制该键。
+pub(super) const INTERNAL_OPERATION_ID: &str = "_codeagentOperationId";
 /// ISO 8601 写入戳。
 pub const TIMESTAMP: &str = "timestamp";
 /// 是否为旁链条目。
@@ -109,6 +111,8 @@ pub struct BranchHead {
     pub parent_session_id: String,
     /// 父会话的基线边界：只取修订小于该值的父记录。
     pub parent_revision: u64,
+    /// Start of the local revision range. Older branches start at zero.
+    pub local_revision_base: u64,
 }
 
 /// 读取分支基线指针；记录不是分支指针行或字段缺失时返回 `None`。
@@ -119,6 +123,13 @@ pub fn branch_head(value: &EntryValue) -> Option<BranchHead> {
     Some(BranchHead {
         parent_session_id: value.get(PARENT_SESSION_ID)?.as_str()?.to_owned(),
         parent_revision: value.get(PARENT_REVISION)?.as_u64()?,
+        local_revision_base: match value.get("localRevisionBase") {
+            Some(base) if base.as_u64()? == value.get(PARENT_REVISION)?.as_u64()? => {
+                base.as_u64()?
+            }
+            Some(_) => return None,
+            None => 0,
+        },
     })
 }
 
@@ -176,8 +187,7 @@ fn strip_cr(line: &[u8]) -> &[u8] {
 
 /// 解析一行 JSON 为记录；空行、JSON 解析失败、非对象或类别未知的行返回 `None`。
 ///
-/// `revision` 原样透传；`created_at` 取自 `timestamp` 字段，缺失或无法解析时为 0；
-/// `operation_id` 恒为 `None`。
+/// 有持久化修订时优先使用行内字段；没有幂等键的旧行读作 `None`。
 pub fn parse_record(line: &[u8], revision: Revision) -> Option<EntryRecord> {
     if line.iter().all(u8::is_ascii_whitespace) {
         return None;
@@ -190,10 +200,14 @@ pub fn parse_record(line: &[u8], revision: Revision) -> Option<EntryRecord> {
         .and_then(|fields| fields.remove(INTERNAL_REVISION))
         .and_then(|revision| revision.as_u64())
         .unwrap_or(revision);
+    let operation_id = value
+        .as_object_mut()
+        .and_then(|fields| fields.remove(INTERNAL_OPERATION_ID))
+        .and_then(|key| key.as_str().map(str::to_owned));
     Some(EntryRecord {
         revision,
         entry: value,
-        operation_id: None,
+        operation_id,
         created_at,
     })
 }

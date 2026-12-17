@@ -65,7 +65,7 @@ fn user_input(cwd: &str, text: &str) -> EntryInput {
     ))))
 }
 
-/// 单个文本块的消息内容在磁盘上的形态（内容块以 `part_type` 判别）。
+/// 单个用户文本块在转录里写成字符串。
 fn text_content(text: &str) -> EntryValue {
     // 单文本块的消息把内容写成字符串。
     serde_json::json!(text)

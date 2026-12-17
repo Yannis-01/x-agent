@@ -65,9 +65,13 @@ impl AgentRuntimeApi for SharedApi {
 /// AbortActive 收敛，与 v2 Runtime 的退役口径一致。
 pub struct AgentRuntimeProviderPlugin;
 
+/// 服务发布时可选的上下文绑定回调：宿主用它把本代次的运行上下文交给 API 实现
+/// （例如发布领域事件）。回调在 provide 之前调用，不得失败。
+pub type ContextBinder = Arc<dyn Fn(&PluginRunContext) + Send + Sync>;
+
 impl Plugin for AgentRuntimeProviderPlugin {
-    type Config = Arc<dyn AgentRuntimeApi>;
-    type Input = Arc<dyn AgentRuntimeApi>;
+    type Config = (Arc<dyn AgentRuntimeApi>, Option<ContextBinder>);
+    type Input = (Arc<dyn AgentRuntimeApi>, Option<ContextBinder>);
     type PrepareError = std::convert::Infallible;
     type ApplyError = std::io::Error;
 
@@ -83,7 +87,14 @@ impl Plugin for AgentRuntimeProviderPlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: PluginRunContext, api: &Self::Input) -> std::io::Result<()> {
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        (api, binder): &Self::Input,
+    ) -> std::io::Result<()> {
+        if let Some(binder) = binder {
+            binder(&ctx);
+        }
         let retiring = SharedApi(Arc::clone(api));
         ctx.defer(
             "close alternate agent runtime provider",

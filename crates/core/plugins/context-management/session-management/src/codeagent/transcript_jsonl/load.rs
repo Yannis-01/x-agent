@@ -32,17 +32,18 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::fmt;
 use std::fs::{self, File, Metadata};
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use context_management_contracts::transcript::transcript::{EntryRecord, Revision};
+use context_management_contracts::transcript::transcript::{ConfirmedRead, EntryRecord, Revision};
 use tokio::sync::OnceCell;
 use tokio::task::spawn_blocking;
 
 use super::format::{
-    BranchHead, RecordKind, branch_head, format_version, parse_record, record_kind, split_lines,
+    BranchHead, FORMAT_VERSION, RecordKind, branch_head, format_version, parse_record, record_kind,
+    split_lines,
 };
 
 const LOG_TARGET: &str = "codeagent_transcript_jsonl";
@@ -83,7 +84,14 @@ impl LoadedTranscript {
             .filter(|record| record_kind(&record.entry) != Some(RecordKind::Branch))
             .map(|record| record.revision)
             .max()
-            .map_or(0, |revision| revision.saturating_add(1))
+            .map_or_else(
+                || {
+                    self.branch
+                        .as_ref()
+                        .map_or(0, |branch| branch.local_revision_base)
+                },
+                |revision| revision.saturating_add(1),
+            )
     }
 
     /// 分支基线边界：文件头部指向父会话时给出，`None` 表示自包含转录。
@@ -316,6 +324,60 @@ fn log_stat_failure(path: &Path, error: &io::Error) {
     }
 }
 
+/// Read physical records up to an exclusive revision. A branch pointer
+/// contributes no records and makes the local revision range start at its cut.
+pub(super) fn load_exact_prefix(
+    path: &Path,
+    end: Revision,
+    confirmed: Option<&ConfirmedRead>,
+) -> Option<(Vec<EntryRecord>, Option<BranchHead>)> {
+    let mut reader = BufReader::new(File::open(path).ok()?);
+    let mut line = Vec::new();
+    let mut read_record = || {
+        line.clear();
+        reader.read_until(b'\n', &mut line).ok()?;
+        let bytes = line.strip_suffix(b"\n")?;
+        parse_record(bytes, Revision::MAX)
+    };
+
+    let first = read_record()?;
+    if format_version(&first.entry) != Some(FORMAT_VERSION) {
+        return None;
+    }
+    let branch = if record_kind(&first.entry) == Some(RecordKind::Branch) {
+        Some(branch_head(&first.entry)?)
+    } else {
+        None
+    };
+    let start = branch.as_ref().map_or(0, |head| head.local_revision_base);
+    if confirmed.is_some() && start >= end {
+        return None;
+    }
+    let mut first = branch.is_none().then_some(first);
+    let mut prefix = Vec::new();
+    for expected in start..end {
+        let mut record = first.take().or_else(&mut read_record)?;
+        if record_kind(&record.entry) == Some(RecordKind::Branch) {
+            return None;
+        }
+        if let Some(confirmed) = confirmed
+            && expected == confirmed.revision
+            && (record.revision != expected
+                || record.operation_id.as_deref() != Some(&confirmed.operation_id))
+        {
+            return None;
+        }
+        if record.revision == Revision::MAX {
+            // Complete legacy lines predate the embedded revision field.
+            record.revision = expected;
+        } else if record.revision != expected {
+            return None;
+        }
+        prefix.push(record);
+    }
+    Some((prefix, branch))
+}
+
 /// 阻塞线程上的完整加载：按大小选择整读或分块流式路径；永不失败。
 fn load_from_disk(path: &Path) -> Arc<LoadedTranscript> {
     let size = match fs::metadata(path) {
@@ -341,8 +403,6 @@ fn load_from_disk(path: &Path) -> Arc<LoadedTranscript> {
     } else {
         read_whole_checked(path)
     };
-    let mut records = records;
-    normalize_branch_pointer(&mut records);
     // 格式版本写在文件第一条条目上（普通会话是 init 条目，分支会话是基线指针）。
     let format = records
         .first()
@@ -354,21 +414,6 @@ fn load_from_disk(path: &Path) -> Arc<LoadedTranscript> {
         read_failed,
         format,
     })
-}
-
-/// 分支基线指针不占修订号：按物理位置编号时把首条内容条目整体前移一位，与无指针的文件一致。
-///
-/// 本后端写出的条目带行内修订号，不受影响；只有手写夹具等没有行内修订号的文件需要这一步。
-fn normalize_branch_pointer(records: &mut [EntryRecord]) {
-    if records.first().map(|record| record_kind(&record.entry)) != Some(Some(RecordKind::Branch)) {
-        return;
-    }
-    records[0].revision = 0;
-    for record in records.iter_mut().skip(1) {
-        if record.entry.get(super::format::INTERNAL_REVISION).is_none() {
-            record.revision = record.revision.saturating_sub(1);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -479,7 +524,14 @@ fn parse_complete_lines(
 /// 解析一行并以"当前记录数"为 revision 追加；空行 / 损坏行 / 类别未知的行跳过并记 debug
 /// （含行号与字节数，不含行内容）。
 fn parse_line(records: &mut Vec<EntryRecord>, path: &Path, line: &[u8], line_no: usize) {
-    match parse_record(line, records.len() as Revision) {
+    let fallback = records
+        .first()
+        .and_then(|record| branch_head(&record.entry))
+        .map_or(records.len() as Revision, |head| {
+            head.local_revision_base
+                .saturating_add((records.len() - 1) as Revision)
+        });
+    match parse_record(line, fallback) {
         Some(record) => records.push(record),
         None => tracing::debug!(
             target: LOG_TARGET,

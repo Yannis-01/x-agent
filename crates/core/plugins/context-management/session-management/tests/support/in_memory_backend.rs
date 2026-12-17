@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use codeagent_plugin_session_management::codeagent::session::codec::{Projected, project};
 use codeagent_plugin_session_management::codeagent::transcript_jsonl::{ReplayOptions, replay};
 use context_management_contracts::BoxFuture;
+use context_management_contracts::session::{Message, MessageBlock};
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, DeleteReport, EntryRecord, EntryType, EntryValue, OperationId, ReadDirection,
     ReadParams, Revision, SubSessionSummary, TranscriptError, TranscriptStoreBackend,
@@ -831,17 +832,16 @@ fn summarize(session_id: &SessionId, transcript: &SessionTranscript) -> Transcri
         .count() as u64;
     let first_prompt = live
         .iter()
-        .filter(|entry| entry["type"] == "user")
-        .find_map(|entry| match &entry["message"]["content"] {
-            // 纯文本用户消息把内容写成字符串；多块消息才写成内容块数组。
-            serde_json::Value::String(text) => Some(text.as_str()),
-            serde_json::Value::Array(blocks) => blocks
-                .iter()
-                .find(|block| block["type"] == "text")
-                .and_then(|block| block["text"].as_str()),
+        .filter(|entry| entry["isMeta"] != true && entry["is_meta"] != true)
+        .find_map(|entry| match project(entry) {
+            Projected::Message(Message::User(body)) => {
+                body.content.into_iter().find_map(|block| match block {
+                    MessageBlock::Text { text } if !text.is_empty() => Some(text),
+                    _ => None,
+                })
+            }
             _ => None,
-        })
-        .map(str::to_owned);
+        });
     TranscriptSummary {
         session_id: session_id.clone(),
         file_size,

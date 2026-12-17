@@ -82,9 +82,6 @@ path = "../../common/event-journal"
 [ "dependencies"."codeagent-plugin-agent-kernel" ]
 "path" = "../plugins/execution-and-scheduling/agent-kernel"
 
-[ "dependencies"."codeagent-plugin-agent-runtime" ]
-"path" = "../plugins/execution-and-scheduling/agent-runtime"
-
 [ "dependencies"."codeagent-plugin-session-controller" ]
 "path" = "../plugins/session-controller"
 

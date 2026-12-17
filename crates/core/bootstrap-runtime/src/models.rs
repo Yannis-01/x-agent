@@ -107,7 +107,9 @@ fn model_provider_settings(
     context: Option<cordis_rs::Context>,
 ) -> io::Result<Option<Arc<codeagent_plugin_model_custom::ProviderManagement>>> {
     let Some(service) = context.and_then(|context| {
-        context.get::<codeagent_plugin_model_custom::CustomModels>().ok()
+        context
+            .get::<codeagent_plugin_model_custom::CustomModels>()
+            .ok()
     }) else {
         return Ok(None);
     };
@@ -136,7 +138,8 @@ impl ModelCatalogReader {
         >,
     )> {
         let catalog = self
-            .catalog.clone()
+            .catalog
+            .clone()
             .ok_or_else(|| io::Error::other("model catalog unavailable"))?;
         codeagent_plugin_model_custom::read_catalog(
             self.custom_models(),
@@ -215,7 +218,6 @@ impl ModelCatalogReader {
                 .collect(),
         }
     }
-
 }
 
 impl ServerState {

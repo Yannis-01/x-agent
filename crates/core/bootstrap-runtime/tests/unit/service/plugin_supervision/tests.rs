@@ -206,7 +206,14 @@ async fn dropping_runtime_joins_scheduler_before_stopping_worker() {
         .unwrap();
     let (_primary, primary_signal) = watch::channel(false);
     scheduler
-        .start(crate::service::scheduler_plugin::SchedulerInput { state: ServerState::default(), maintenance_dispatch: None }, primary_signal, lease)
+        .start(
+            crate::service::scheduler_plugin::SchedulerInput {
+                state: ServerState::default(),
+                maintenance_dispatch: None,
+            },
+            primary_signal,
+            lease,
+        )
         .unwrap();
     drop(runtime);
 

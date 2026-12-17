@@ -51,7 +51,6 @@ thiserror = "2"
 "codeagent-plugin-http-server" = { path = "../plugins/interfaces-and-services/http-server" }
 "codeagent-plugin-sdk-integration" = { path = "../plugins/interfaces-and-services/sdk-integration" }
 "codeagent-plugin-agent-kernel" = { path = "../plugins/execution-and-scheduling/agent-kernel" }
-"codeagent-plugin-agent-runtime" = { path = "../plugins/execution-and-scheduling/agent-runtime" }
 "codeagent-plugin-session-controller" = { path = "../plugins/session-controller" }
 "codeagent-plugin-session-management" = { path = "../plugins/context-management/session-management" }
 "codeagent-plugin-authorization-and-approval" = { path = "../plugins/agent-permissions-and-security/authorization-and-approval" }
