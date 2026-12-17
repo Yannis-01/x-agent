@@ -1017,45 +1017,7 @@ impl SessionWorktreeApi for SessionWorktreeHandle {
     }
 }
 
-/// Unit marker type kept compatible with `ctx.plugin(SessionWorktree, ())`.
+/// 仅作 `ctx.plugin(SessionWorktree, ())` 的插件标记；业务一律通过
+/// `SessionWorktreeService` 获取，标记类型不实现 `SessionWorktreeApi`。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SessionWorktree;
-
-impl SessionWorktreeApi for SessionWorktree {
-    fn create_worktree_session<'a>(
-        &'a self,
-        _session_id: &'a SessionId,
-        _name: Option<String>,
-    ) -> BoxFuture<'a, Result<WorktreeSession, WorktreeError>> {
-        Box::pin(async move {
-            Err(WorktreeError::Git(
-                "SessionWorktree must be accessed via SessionWorktreeService".to_owned(),
-            ))
-        })
-    }
-
-    fn exit_worktree<'a>(
-        &'a self,
-        _session_id: &'a SessionId,
-        _action: WorktreeExitAction,
-        _discard_changes: bool,
-    ) -> BoxFuture<'a, Result<WorktreeExitResponse, WorktreeError>> {
-        Box::pin(async move {
-            Err(WorktreeError::Git(
-                "SessionWorktree must be accessed via SessionWorktreeService".to_owned(),
-            ))
-        })
-    }
-
-    fn cleanup_stale_worktrees(&self) -> BoxFuture<'_, Result<(), WorktreeError>> {
-        Box::pin(async move { Ok(()) })
-    }
-
-    fn parse_pr_reference(&self, input: &str) -> Result<Option<u32>, WorktreeError> {
-        let trimmed = input.trim();
-        if let Some(digits) = trimmed.strip_prefix('#') {
-            return Ok(digits.parse::<u32>().ok().filter(|n| *n > 0));
-        }
-        Ok(None)
-    }
-}
