@@ -8,41 +8,58 @@
 //!
 //! 监听句柄在这里注册并由 `apply` 的代次持有；插件代次退役时随上下文一并撤销。
 
+use crate::plugin::event_envelope;
 use agent_runtime_contracts::execution_and_scheduling::VisibilityStatus;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::{Event, Listener, PluginRunContext};
+use core_domain_events::{EventEnvelope, EventVisibility};
 use core_wire::events::session::{
-    EventSessionStatus, EventSessionStatusProperties, EventSessionStatusType, SessionStatus,
-    SessionStatusBusy, SessionStatusBusyType, SessionStatusIdle, SessionStatusIdleType,
-    SessionStatusRequiresAction, SessionStatusRequiresActionDetails,
-    SessionStatusRequiresActionType,
+    EventSessionStatusProperties, SessionStatus, SessionStatusBusy, SessionStatusBusyType,
+    SessionStatusIdle, SessionStatusIdleType, SessionStatusRequiresAction,
+    SessionStatusRequiresActionDetails, SessionStatusRequiresActionType,
 };
-use std::{
-    io,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use std::io;
 
 /// `session.status`：会话状态通知，由 session-controller 发布；载荷是对外的会话状态结构。
 pub struct SessionStatusEvent;
 
 impl Event for SessionStatusEvent {
     const NAME: &'static str = "session.status";
-    type Args = EventSessionStatus;
+    type Args = EventEnvelope<EventSessionStatusProperties>;
     type Output = ();
 }
 
-/// 注册会话状态监听：状态迁移与实例创建各一条，事件 ID 共用一个递增序列。
+/// 事件来源：登记进信封的发布方标识。
+const EVENT_SOURCE: &str = "session-controller";
+
+/// 把会话状态事实装进统一信封：编号与时间由本插件生成，路由交给外层 `session_id`。
+pub(crate) fn status_envelope(
+    session_id: String,
+    status: SessionStatus,
+) -> EventEnvelope<EventSessionStatusProperties> {
+    EventEnvelope::new(
+        event_envelope::now_event_id(),
+        SessionStatusEvent::NAME,
+        event_envelope::now_rfc3339(),
+        EventSessionStatusProperties {
+            session_id: session_id.clone(),
+            status,
+            permission_mode: None,
+            stash_status: None,
+        },
+    )
+    .with_visibility(EventVisibility::Public)
+    .with_source(EVENT_SOURCE)
+    .with_session_id(session_id)
+}
+
+/// 注册会话状态监听：状态迁移与实例创建各一条，信封编号由本进程序列生成。
 pub(crate) fn mount(ctx: &PluginRunContext) -> io::Result<()> {
-    let status_seq = Arc::new(AtomicU64::new(0));
     let emitter = ctx.clone();
 
     let _status_changed = ctx
         .on(Listener::<ev::AgentStatusChangedEvent>::sync({
             let emitter = emitter.clone();
-            let status_seq = Arc::clone(&status_seq);
             move |_, payload| {
                 let status = match payload.properties.status {
                     VisibilityStatus::Idle => SessionStatus::Idle(SessionStatusIdle {
@@ -65,7 +82,6 @@ pub(crate) fn mount(ctx: &PluginRunContext) -> io::Result<()> {
                 };
                 emit_status(
                     &emitter,
-                    &status_seq,
                     payload.properties.identity.session_id.to_string(),
                     status,
                 );
@@ -77,11 +93,9 @@ pub(crate) fn mount(ctx: &PluginRunContext) -> io::Result<()> {
     let _created = ctx
         .on(Listener::<ev::AgentCreatedEvent>::sync({
             let emitter = emitter.clone();
-            let status_seq = Arc::clone(&status_seq);
             move |_, payload| {
                 emit_status(
                     &emitter,
-                    &status_seq,
                     payload.properties.identity.session_id.to_string(),
                     busy_status(),
                 );
@@ -99,26 +113,7 @@ fn busy_status() -> SessionStatus {
     })
 }
 
-/// 以会话标识递增拼出事件 ID 后发布 `session.status`。
-fn emit_status(
-    emitter: &PluginRunContext,
-    status_seq: &AtomicU64,
-    session_id: String,
-    status: SessionStatus,
-) {
-    let id = format!(
-        "evt_{}_{}",
-        session_id,
-        status_seq.fetch_add(1, Ordering::Relaxed)
-    );
-    let _ = emitter.emit::<SessionStatusEvent>(EventSessionStatus {
-        id,
-        field_type: EventSessionStatusType::SessionStatus,
-        properties: EventSessionStatusProperties {
-            session_id,
-            status,
-            permission_mode: None,
-            stash_status: None,
-        },
-    });
+/// 发布 `session.status`：事实装进统一信封，路由由外层会话归属推导。
+fn emit_status(emitter: &PluginRunContext, session_id: String, status: SessionStatus) {
+    let _ = emitter.emit::<SessionStatusEvent>(status_envelope(session_id, status));
 }

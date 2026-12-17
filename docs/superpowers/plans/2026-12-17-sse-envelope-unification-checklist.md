@@ -88,7 +88,7 @@
     - [ ] session-management（约 20 条）
     - [ ] agent-runtime（1 条）
     - [ ] execution-plans（1 条）
-    - [ ] session-controller（1 条）
+    - [x] session-controller（1 条）
     - [ ] language-service（1 条）
     - [ ] mcp（2 条）
     - [ ] tool-ask-user（3 条）
