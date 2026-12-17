@@ -599,7 +599,9 @@ async fn submit_to_runtime(
     agent: Option<String>,
     message_id: Option<&str>,
 ) -> Result<RuntimeReceipt, Response> {
-    let receipt = run_agent(context, session_id, prompt, agent)
+    let message_id = submission_id(message_id.map(|id| id.trim().to_owned()))
+        .map_err(|_| unavailable("unable to allocate message id"))?;
+    let receipt = run_agent(context, session_id, prompt, agent, Some(message_id.clone()))
         .await
         .map_err(|error| match error {
             AgentError::RuntimeClosed => unavailable("agent runtime is unavailable"),
@@ -610,7 +612,7 @@ async fn submit_to_runtime(
         RunDisposition::Started { run_id } => RuntimeReceipt {
             status: AcceptedPromptResponseStatus::Started,
             prompt_id: run_id.to_string(),
-            message_id: message_id.map(str::to_owned).unwrap_or(submission_id),
+            message_id,
             command_uuid: None,
         },
         RunDisposition::Queued { .. } => RuntimeReceipt {
@@ -628,6 +630,7 @@ async fn run_agent(
     session_id: &str,
     prompt: Prompt,
     agent: Option<String>,
+    input_id: Option<String>,
 ) -> Result<RunAgentReceipt, AgentError> {
     let runtime = context
         .get::<AgentRuntimeService>()
@@ -636,7 +639,8 @@ async fn run_agent(
     options.agent_type = agent
         .map(|agent| agent.trim().to_owned())
         .unwrap_or_default();
-    let submission = RunAgentRequest::new(SessionId::from(session_id), prompt, options);
+    let mut submission = RunAgentRequest::new(SessionId::from(session_id), prompt, options);
+    submission.input_id = input_id;
     runtime
         .call_async(|service, _| async move { service.api.run_agent(submission).await })
         .await
@@ -649,7 +653,7 @@ async fn submit_prompt_to_runtime(
     session_id: &str,
     prompt: Prompt,
 ) -> Result<String, AgentError> {
-    let receipt = run_agent(context, session_id, prompt, None).await?;
+    let receipt = run_agent(context, session_id, prompt, None, None).await?;
     Ok(match receipt.disposition {
         RunDisposition::Started { run_id } => run_id.to_string(),
         RunDisposition::Queued { .. } => String::new(),

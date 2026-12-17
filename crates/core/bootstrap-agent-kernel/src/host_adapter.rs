@@ -816,13 +816,20 @@ impl KernelHostAdapter {
         session_id: &SessionId,
         operation_id: &OperationId,
         prompt: &agent_runtime_contracts::execution_and_scheduling::Prompt,
+        message_id: Option<&str>,
         fingerprint: &str,
         binding: &RunBinding,
     ) -> Result<Option<ConfirmedInputRef>, HostAdapterError> {
         let Some(sessions) = &self.sessions else {
             return Ok(None);
         };
-        let input_id = format!("input-{operation_id}");
+        // The HTTP receipt, transcript, live user events and assistant parent
+        // must all name the same message. Internal callers may omit the ID.
+        let input_id = message_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("input-{operation_id}"));
         let request_digest = digest::domain_digest(
             "agent_kernel.host.confirmed_input.v1",
             digest::CANDIDATE_SCHEMA_VERSION,
@@ -1050,6 +1057,7 @@ impl KernelHostAdapter {
                         &session_id,
                         &steer_operation,
                         &request.prompt,
+                        request.input_id.as_deref(),
                         &fingerprint,
                         &snapshot.binding,
                     )
@@ -1104,6 +1112,7 @@ impl KernelHostAdapter {
                 &session_id,
                 &operation_id,
                 &request.prompt,
+                request.input_id.as_deref(),
                 &fingerprint,
                 &binding,
             )
@@ -1219,6 +1228,7 @@ impl KernelHostAdapter {
                 session_id,
                 &operation_id,
                 &agent_runtime_contracts::execution_and_scheduling::Prompt::text(&input),
+                None,
                 &fingerprint,
                 &snapshot.binding,
             )

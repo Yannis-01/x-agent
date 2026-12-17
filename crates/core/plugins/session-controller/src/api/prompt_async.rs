@@ -206,7 +206,7 @@ fn definition_error(error: DefinitionError) -> Box<ErrorResponse> {
 fn accepted_prompt_response(
     session_id: &str,
     workspace: Option<&str>,
-    requested_message_id: Option<&str>,
+    message_id: String,
     receipt: RunAgentReceipt,
 ) -> AcceptedPromptResponse {
     let submission_id = receipt.submission_id.to_string();
@@ -214,9 +214,7 @@ fn accepted_prompt_response(
         RunDisposition::Started { run_id } => (
             AcceptedPromptResponseStatus::Started,
             run_id.to_string(),
-            requested_message_id
-                .map(str::to_owned)
-                .unwrap_or_else(|| submission_id.clone()),
+            message_id,
             None,
         ),
         RunDisposition::Queued { .. } => (
@@ -383,7 +381,17 @@ async fn submit_prompt(
     }
     write_system_prompt_request(&mut options, system, append_system_prompt);
     let mut request = RunAgentRequest::new(SessionId::from(session_id.to_owned()), prompt, options);
-    request.input_id = prompt_request.message_id.clone();
+    // Give each submission its own identity before admission. Repeated text is
+    // a new turn unless the caller explicitly reuses a message ID.
+    let message_id = match prompt_request.message_id {
+        Some(id) if !id.trim().is_empty() => id.trim().to_owned(),
+        _ => {
+            let mut bytes = [0; 16];
+            getrandom::fill(&mut bytes).map_err(|_| Box::new(runtime_unavailable()))?;
+            format!("msg-{:032x}", u128::from_be_bytes(bytes))
+        }
+    };
+    request.input_id = Some(message_id.clone());
     request.steer = prompt_request.queued.map(|queued| !queued);
     // 钩子使用会话绑定后的模型。拒绝启动时保留原有权限模式和系统提示词。
     use cordis_plugin_sdk::ServiceLookupError;
@@ -418,7 +426,7 @@ async fn submit_prompt(
     Ok(accepted_prompt_response(
         session_id,
         request_query.workspace.as_deref(),
-        prompt_request.message_id.as_deref(),
+        message_id,
         receipt,
     ))
 }

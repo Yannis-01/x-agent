@@ -495,6 +495,27 @@ async fn sdv_e2e_plain_text() {
         1,
         "exactly one model send"
     );
+    // TUI acknowledges the prompt before reconciling live events and history.
+    let input_id = receipt["message_id"].as_str().expect("message id");
+    assert!(!input_id.is_empty());
+    for kind in ["message.created", "message.updated"] {
+        let ids: Vec<_> = events
+            .iter()
+            .filter(|(name, event)| name == kind && event["properties"]["info"]["role"] == "user")
+            .map(|(_, event)| event["properties"]["info"]["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            [input_id],
+            "{kind} must reconcile the acknowledged row"
+        );
+    }
+    assert!(events.iter().any(|(name, event)| {
+        name == "message.part.updated" && event["properties"]["part"]["messageID"] == input_id
+    }));
+    assert!(events.iter().any(|(name, event)| {
+        name == "message.updated" && event["properties"]["info"]["parentID"] == input_id
+    }));
     // 缺口①修复后：内核 session.completed 必须到达本会话工作区流（workspace 绑定），
     // 且 runID 与受理回执的内核 Run 一致（会话经 workspace 作用域归属）。
     let completed = events
@@ -1180,7 +1201,7 @@ async fn sdv_e2e_restart_completed_facts_survive() {
         core_contracts::agent_kernel::DurableFact::RunAdmitted {
             confirmed_input: Some(input),
             ..
-        } if input.conversation_id.as_str() == session && input.revision.0 > 0
+        } if input.conversation_id.as_str() == session && input.input_id.as_str() == message_id && input.revision.0 > 0
     ));
     assert!(
         kinds.contains(&core_contracts::agent_kernel::FactKind::ModelResponseCommitted),
