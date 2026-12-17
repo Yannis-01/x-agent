@@ -493,13 +493,18 @@ impl Plugin for PermissionEvaluatePlugin {
                 config.session_directory_reader.clone(),
                 directory_writer,
             )
-            .with_notifications(Arc::new(move |payload| {
+            .with_notifications(Arc::new(move |session_id, properties| {
+                let event = crate::event_envelope::envelope::<WorkingDirectoriesUpdated>(
+                    Some(session_id),
+                    None,
+                    properties,
+                );
                 tracing::info!(
                     target: crate::LOG_TARGET,
-                    session_id = payload.session_id.as_str(),
+                    session_id,
                     "working_directories_updated"
                 );
-                publish_event::<WorkingDirectoriesUpdated>(&directories_context, payload);
+                publish_event::<WorkingDirectoriesUpdated>(&directories_context, event);
             })),
         ))))
         .map_err(std::io::Error::other)?;

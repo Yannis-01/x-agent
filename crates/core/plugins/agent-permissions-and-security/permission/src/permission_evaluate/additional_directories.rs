@@ -10,7 +10,7 @@ use crate::contracts::permission::{
     ManageAdditionalDirectories, PermissionError, PermissionFuture, RemoveAdditionalDirectory,
 };
 use crate::contracts::services::permission::events::{
-    WorkingDirectoriesUpdatedProperties, WorkingDirectoryEntry, event_timestamp,
+    WorkingDirectoriesUpdatedProperties, WorkingDirectoryEntry,
 };
 use std::{
     collections::HashMap,
@@ -143,9 +143,9 @@ pub struct AdditionalDirectories {
     /// 目录变化后的通知入口；没有它时只返回结果，不发布事件。
     notifications: Option<DirectoryChangeNotification>,
 }
-/// 目录变化后的通知回调，参数是 `working_directories.updated` 事件的内容。
+/// 目录变化后的通知回调：参数是发生变化的会话和 `working_directories.updated` 的属性。
 pub type DirectoryChangeNotification =
-    Arc<dyn Fn(WorkingDirectoriesUpdatedProperties) + Send + Sync>;
+    Arc<dyn Fn(&str, WorkingDirectoriesUpdatedProperties) + Send + Sync>;
 
 impl AdditionalDirectories {
     /// 创建管理入口。
@@ -173,18 +173,19 @@ impl AdditionalDirectories {
         let Some(notify) = &self.notifications else {
             return;
         };
-        notify(WorkingDirectoriesUpdatedProperties {
-            timestamp: event_timestamp(),
-            session_id: session_id.to_owned(),
-            directories: directories
-                .iter()
-                .map(|directory| WorkingDirectoryEntry {
-                    path: directory.path.to_string_lossy().into_owned(),
-                    source: directory.source.name().to_owned(),
-                })
-                .collect(),
-            persist,
-        });
+        notify(
+            session_id,
+            WorkingDirectoriesUpdatedProperties {
+                directories: directories
+                    .iter()
+                    .map(|directory| WorkingDirectoryEntry {
+                        path: directory.path.to_string_lossy().into_owned(),
+                        source: directory.source.name().to_owned(),
+                    })
+                    .collect(),
+                persist,
+            },
+        )
     }
 
     /// 读取配置时使用的工作目录：请求指定了就用请求里的，否则用会话的工作目录。
