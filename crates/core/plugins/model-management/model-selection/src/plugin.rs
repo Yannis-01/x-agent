@@ -315,13 +315,18 @@ impl Selection {
         &self,
         id: &SessionId,
         routes: Option<ModelRouteScope>,
+        native_resident: bool,
     ) -> Result<Option<ModelRouteScope>, ModelSelectionError> {
         if let Some(resolve) = &self.config.transcript_scope
             && routes
                 .as_ref()
                 .is_none_or(|scope| scope.workspace_id.is_none())
         {
-            return resolve(id, routes.as_ref().map(|scope| scope.owner_id.as_str()));
+            return resolve(
+                id,
+                routes.as_ref().map(|scope| scope.owner_id.as_str()),
+                native_resident,
+            );
         }
         Ok(routes)
     }
@@ -392,7 +397,27 @@ impl TranscriptModelSelect for Selection {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 selection.require_active()?;
-                selection.session_routes(&id, None)
+                selection.session_routes(&id, None, false)
+            })
+            .await
+            .map_err(|_| ModelSelectionError::Unavailable)?
+        })
+    }
+
+    fn resident_session_routes<'a>(
+        &'a self,
+        id: &'a SessionId,
+    ) -> model_selection_contracts::LauncherRouteFuture<'a> {
+        if !core_runtime_services::llm::native_model_client() {
+            return Box::pin(async { Ok(None) });
+        }
+        let selection = self.clone();
+        let id = id.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                selection.require_active()?;
+                let local = ModelRouteScope::new("local-user", None);
+                selection.session_routes(&id, Some(local), true)
             })
             .await
             .map_err(|_| ModelSelectionError::Unavailable)?
@@ -449,9 +474,11 @@ impl Selection {
         let routes = caller.clone();
         let selection = self.clone();
         let id = session_id.clone();
-        let routes = tokio::task::spawn_blocking(move || selection.session_routes(&id, routes))
-            .await
-            .map_err(|_| ModelSelectionError::Unavailable)??;
+        let native = core_runtime_services::llm::native_model_client();
+        let routes =
+            tokio::task::spawn_blocking(move || selection.session_routes(&id, routes, native))
+                .await
+                .map_err(|_| ModelSelectionError::Unavailable)??;
         let model = match request {
             SessionModelRequest::Read => {
                 let model = self.resolve_initial_model(routes, true).await?;
@@ -497,13 +524,24 @@ fn transcript_error(error: TranscriptModelError) -> ModelSelectionError {
 }
 
 tokio::task_local! {
-    static LAUNCHER_PROJECT: ModelRouteScope;
+    static CREATION_PROJECT: ModelRouteScope;
 }
 
-/// Carry only the trusted model scope through the creation request. The launcher
-/// itself remains unscoped for all other services and permissions.
+/// Carry only the trusted model scope through the creation request.
 pub async fn with_launcher_project<F: Future>(scope: ModelRouteScope, request: F) -> F::Output {
-    LAUNCHER_PROJECT.scope(scope, request).await
+    CREATION_PROJECT.scope(scope, request).await
+}
+
+fn creation_routes(routes: Option<ModelRouteScope>) -> Option<ModelRouteScope> {
+    let project = CREATION_PROJECT.try_with(Clone::clone).ok();
+    match (routes, project) {
+        (Some(route), Some(project))
+            if route.workspace_id.is_none() && route.owner_id == project.owner_id =>
+        {
+            Some(project)
+        }
+        (route, project) => route.or(project),
+    }
 }
 
 impl TranscriptModelWrite for Selection {
@@ -511,7 +549,7 @@ impl TranscriptModelWrite for Selection {
         &self,
         routes: Option<ModelRouteScope>,
     ) -> Pin<Box<dyn Future<Output = Result<ModelRef, ModelSelectionError>> + Send + '_>> {
-        let routes = routes.or_else(|| LAUNCHER_PROJECT.try_with(Clone::clone).ok());
+        let routes = creation_routes(routes);
         Box::pin(self.resolve_initial_model(routes, true))
     }
 
@@ -523,8 +561,8 @@ impl TranscriptModelWrite for Selection {
         if self.generation.is_cancelled() {
             return Err(ModelSelectionError::Unavailable);
         }
-        let project = LAUNCHER_PROJECT.try_with(Clone::clone).ok();
-        let available = match routes.or(project.as_ref()) {
+        let project = creation_routes(routes.cloned());
+        let available = match project.as_ref() {
             Some(routes) => self.config.catalog.is_available_for(routes, model),
             None => self.config.catalog.is_available(model),
         };
@@ -679,7 +717,7 @@ impl Selection {
         if let Some(model) = saved {
             return Ok(model);
         }
-        let routes = self.session_routes(id, None)?;
+        let routes = self.session_routes(id, None, false)?;
         let scope = routes
             .as_ref()
             .map_or(TurnAdmissionScope::Launcher, |scope| {

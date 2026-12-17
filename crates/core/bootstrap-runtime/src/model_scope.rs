@@ -68,8 +68,8 @@ pub(crate) fn authorize_model_scope(
     load_catalog_workspace(inputs.context.clone(), scope, &root)
 }
 
-/// The local workspace service has no device owner. Only the authenticated
-/// launcher may use its records, and only after the owner-aware store missed.
+/// Launcher resolution is separate from native resident reads, which must
+/// additionally check trust and ownership before using local registrations.
 #[derive(Clone)]
 pub(crate) struct LauncherProjects {
     store: SqliteStore,
@@ -78,11 +78,7 @@ pub(crate) struct LauncherProjects {
 }
 
 impl LauncherProjects {
-    pub(crate) fn from_state(state: &ServerState) -> Option<Self> {
-        Self::from_inputs(&state.into())
-    }
-
-    fn from_inputs(inputs: &ModelScopeInputs) -> Option<Self> {
+    pub(crate) fn from_inputs(inputs: &ModelScopeInputs) -> Option<Self> {
         let context = inputs.context.as_ref()?;
         let custom = context.get::<CustomModels>().ok()?;
         if !custom
@@ -184,6 +180,7 @@ impl LauncherProjects {
 }
 
 pub(crate) enum CatalogScopeResolution {
+    ResidentDirectory(String),
     LauncherProject {
         projects: LauncherProjects,
         workspace: Option<String>,
@@ -201,6 +198,10 @@ impl CatalogScopeResolution {
     ) -> Result<Option<ModelRouteScope>, ModelScopeError> {
         match self {
             Self::Resolved(scope) => Ok(scope),
+            Self::ResidentDirectory(directory) => {
+                let project = resident_project(inputs, directory).await?;
+                project.ok_or(ModelScopeError::WorkspaceNotFound).map(Some)
+            }
             Self::LauncherProject {
                 projects,
                 workspace,
@@ -232,6 +233,63 @@ impl CatalogScopeResolution {
             }
         }
     }
+}
+
+/// Only the native local resident may use a trusted registration before the
+/// first session. Never bind a client-supplied path directly to Settings.
+pub(crate) async fn resident_project(
+    inputs: &ModelScopeInputs,
+    directory: String,
+) -> Result<Option<ModelRouteScope>, ModelScopeError> {
+    if !valid_selector(&directory)
+        || !Path::new(&directory).is_absolute()
+        || directory.split(['/', '\\']).any(|part| part == "..")
+    {
+        return Err(ModelScopeError::InvalidSelector);
+    }
+    let workspaces = inputs
+        .context
+        .as_ref()
+        .ok_or(ModelScopeError::Unavailable)?
+        .get::<WorkspaceService>()
+        .map_err(|_| ModelScopeError::Unavailable)?;
+    let requested = directory.clone();
+    let Some(record) = workspaces
+        .call_async(|service, _| async move {
+            let Some(record) = service.get_workspace_by_path(&directory).await? else {
+                return Ok(None);
+            };
+            Ok::<_, WorkspaceError>(service.is_trusted(&record.cwd).await?.then_some(record))
+        })
+        .await
+        .map_err(|_| ModelScopeError::Unavailable)?
+        .map_err(|_| ModelScopeError::Unavailable)?
+    else {
+        return Ok(None);
+    };
+    let inputs = inputs.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = inputs.storage.as_ref();
+        // The two registries allocate IDs independently. Reject a conflicting
+        // durable binding by either ID or directory, including foreign owners.
+        let scope = ModelRouteScope::new("local-user", Some(record.id.clone()));
+        for (id, path) in [
+            (Some(record.id.as_str()), None),
+            (None, Some(record.cwd.as_str())),
+        ]
+        .into_iter()
+        .chain((requested != record.cwd).then_some((None, Some(requested.as_str()))))
+        {
+            if let Some((stored, root)) = resolve_workspace(store, None, id, path, None)?
+                && (stored != scope || root != record.cwd)
+            {
+                return Err(ModelScopeError::WorkspaceNotFound);
+            }
+        }
+        load_catalog_workspace(inputs.context, scope, &record.cwd)
+    })
+    .await
+    .map_err(|_| ModelScopeError::Unavailable)?
 }
 
 pub(crate) fn launcher_catalog_scope(

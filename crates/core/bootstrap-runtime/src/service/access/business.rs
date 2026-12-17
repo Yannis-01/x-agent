@@ -64,12 +64,14 @@ pub(super) async fn run(access: LocalAccess, request: Request, next: Next) -> Re
             }),
         _ => None,
     };
+    let identity =
+        core_runtime_services::llm::ModelRouteIdentity::from_extensions(&parts.extensions);
     let request = Request::from_parts(parts, Body::from(bytes));
     // 客户端断开后，已接纳的持久写入仍计入排空。
     tokio::spawn(async move {
         let _permit = (permit, managed_write);
         let serve =
-            core_runtime_services::llm::with_model_route_principal(principal, next.run(request));
+            core_runtime_services::llm::with_model_route_identity(identity, next.run(request));
         let serve = codeagent_plugin_agent_runtime::with_device_admission(device, serve);
         core_runtime_services::recovery::with_work_item_turn(turn, serve).await
     })

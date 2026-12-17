@@ -93,8 +93,9 @@ pub struct CatalogAuthorization {
     pub scope: Option<ModelRouteScope>,
     /// Whether the desktop "default" pointer may be projected.
     pub desktop_default: bool,
-    /// Whether the request was authorized through the desktop install directory.
-    pub desktop_bin: bool,
+    /// Host verified a desktop catalog read for this specific directory.
+    /// This never authorizes provider management or writes.
+    pub desktop_read: bool,
 }
 
 /// Failure to resolve a catalog scope.
@@ -157,7 +158,7 @@ pub type CatalogReader = Arc<dyn Fn(Option<ModelRouteScope>) -> CatalogReadFutur
 
 /// Resolves the model scope of a transcript-backed session.
 pub type TranscriptScopeResolver = Arc<
-    dyn Fn(&SessionId, Option<&str>) -> Result<Option<ModelRouteScope>, ModelSelectionError>
+    dyn Fn(&SessionId, Option<&str>, bool) -> Result<Option<ModelRouteScope>, ModelSelectionError>
         + Send
         + Sync,
 >;
@@ -339,10 +340,10 @@ async fn catalog_response(
         None => CatalogAuthorization {
             scope: owner.map(|owner| ModelRouteScope::new(owner, None)),
             desktop_default: false,
-            desktop_bin: false,
+            desktop_read: false,
         },
     };
-    if !providers_read && !authorization.desktop_bin {
+    if !providers_read && !authorization.desktop_read {
         return missing_catalog_scope();
     }
 

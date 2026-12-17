@@ -7,6 +7,9 @@ use std::{
 };
 
 fn main() -> io::Result<()> {
+    if let Some(resident) = env::var_os("CODEAGENT_RESIDENT_DATA_DIR") {
+        assert_eq!(env::var_os("CODEAGENT3_CONFIG_DIR"), Some(resident));
+    }
     if let Some(report) = env::var_os("CODEAGENT_TEST_TUI_LISTENER") {
         let url = env::var("CODEAGENT_SERVER_URL").expect("product SDK endpoint");
         let token = env::var("CODEAGENT_AUTH_TOKEN").expect("product SDK bearer");

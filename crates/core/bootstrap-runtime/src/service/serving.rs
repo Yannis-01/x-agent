@@ -395,11 +395,11 @@ impl LocalService {
         let transcript_inputs = Arc::new(crate::model_scope::ModelScopeInputs::from(&self.state));
         let transcript_scope = Arc::downgrade(&transcript_inputs);
         selection_config =
-            selection_config.with_transcript_scope(Arc::new(move |session_id, owner| {
+            selection_config.with_transcript_scope(Arc::new(move |session_id, owner, native| {
                 let inputs = transcript_scope
                     .upgrade()
                     .ok_or(ModelSelectionError::Unavailable)?;
-                crate::model_http::transcript_model_routes(&inputs, session_id, owner)
+                crate::model_http::transcript_model_routes(&inputs, session_id, owner, native)
             }));
         let catalog_reader = Arc::new(self.state.model_catalog_reader());
         let reader = Arc::downgrade(&catalog_reader);
@@ -500,14 +500,26 @@ impl LocalService {
                 })
         }));
         if let Ok(custom) = context.get::<CustomModels>() {
+            use model_access_contracts::ModelSelectionCatalog;
+
             let sync_inputs = Arc::downgrade(&transcript_inputs);
+            let user_catalog = catalog.clone();
             let models = custom.clone();
             selection_config = selection_config.with_settings_sync(move |scope, model| {
                 let inputs = sync_inputs.upgrade();
+                // Project-only routes must not become the default in other projects.
+                let sync_user = scope.as_ref().is_none_or(|route| {
+                    route.workspace_id.is_none()
+                        || user_catalog.is_available_for(
+                            &core_contracts::ModelRouteScope::new(&route.owner_id, None),
+                            &model,
+                        )
+                });
                 let models = models.clone();
                 async move {
                     let project = crate::model_scope::selection_workspace(inputs, scope).await;
-                    codeagent_plugin_model_custom::sync_selection(models, project, model).await
+                    codeagent_plugin_model_custom::sync_selection(models, project, model, sync_user)
+                        .await
                 }
             });
             let project_catalog = catalog.clone();
@@ -1755,7 +1767,7 @@ fn build_router(
         sdk_host_routes(sdk_ready, resident, access.origin())?.with_state(state.clone());
     let maintenance_routes =
         maintenance.then(|| crate::notifications::maintenance_routes(state.clone()));
-    let model_projects = crate::model_scope::LauncherProjects::from_state(&state);
+    let model_projects = crate::model_scope::ModelScopeInputs::from(&state);
     let app = router_with_transport(state, transport, false)
         .merge(release_routes)
         .merge(sdk_routes)

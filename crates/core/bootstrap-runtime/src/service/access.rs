@@ -622,10 +622,11 @@ pub(super) async fn check(access: LocalAccess, request: Request, next: Next) -> 
             .extensions
             .insert(codeagent_plugin_http_server::middleware::SkipRequestDirectory);
     }
-    let principal = parts.extensions.get::<RequestPrincipal>().cloned();
+    let identity =
+        core_runtime_services::llm::ModelRouteIdentity::from_extensions(&parts.extensions);
     parts.extensions.insert(access);
-    let response = core_runtime_services::llm::with_model_route_principal(
-        principal,
+    let response = core_runtime_services::llm::with_model_route_identity(
+        identity,
         next.run(Request::from_parts(parts, body)),
     )
     .await;

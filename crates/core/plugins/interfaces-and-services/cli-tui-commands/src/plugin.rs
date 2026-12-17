@@ -320,6 +320,9 @@ impl TerminalClient {
             .env_remove("CODEAGENT_DEV_SERVER_TOKEN")
             .env_remove("CODEAGENT_DEV_SERVER_DIR")
             .env("CODEAGENT_BINARY_PATH", binary)
+            // Older bundled SDKs discover the resident via CONFIG_DIR and
+            // otherwise start a second host in the platform data directory.
+            .env("CODEAGENT3_CONFIG_DIR", data_dir)
             .env("CODEAGENT_RESIDENT_DATA_DIR", data_dir)
             .env("CODEAGENT_RESIDENT_BINARY_PATH", binary);
         Ok(())

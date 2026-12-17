@@ -113,6 +113,12 @@ pub trait TranscriptModelSelect: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// Resolve a project from a native resident session without a durable workspace.
+    /// Implementations that cannot authenticate the native client keep the owner scope.
+    fn resident_session_routes<'a>(&'a self, _id: &'a SessionId) -> LauncherRouteFuture<'a> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn select<'a>(
         &'a self,
         session_id: &'a SessionId,

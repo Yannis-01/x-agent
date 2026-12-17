@@ -239,6 +239,99 @@ async fn register_workspace(runtime: &mut BuiltinRuntime, data: &Path, directory
 }
 
 #[tokio::test]
+async fn resident_catalog_requires_a_trusted_registered_local_directory() {
+    use crate::model_http::{ModelCatalogQuery, ModelHttpError, resolve_catalog_scope};
+    use codeagent_plugin_model_selection::CatalogCaller;
+
+    let data = tempfile::tempdir().unwrap();
+    let directory = data.path().join("project");
+    let mut runtime = BuiltinRuntime::new();
+    let id = register_workspace(&mut runtime, data.path(), &directory).await;
+    let store = SqliteStore::open_in_memory().unwrap();
+    let mut state = ServerState::with_storage(store.clone());
+    state.bind_lifecycle_context(runtime.context());
+    let query = ModelCatalogQuery {
+        directory: Some(directory.to_string_lossy().into_owned()),
+        workspace: None,
+        refresh: true,
+    };
+    let resident = CatalogCaller {
+        owner: Some("local-user"),
+        launcher: false,
+        native_resident: true,
+    };
+    let resolve = |caller, v2| resolve_catalog_scope((&state).into(), caller, &query, v2);
+    assert!(matches!(
+        resolve(resident, true).await,
+        Err(ModelHttpError::WorkspaceNotFound)
+    ));
+    let workspaces = runtime.context().get::<WorkspaceService>().unwrap();
+    let trusted_id = id.clone();
+    workspaces
+        .call_async(move |service, _| async move {
+            service.set_workspace_trust(&trusted_id, true).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let read = resolve(resident, true).await.unwrap();
+    assert!(read.desktop_read);
+    assert_eq!(
+        read.scope,
+        Some(ModelRouteScope::new("local-user", Some(id.clone())))
+    );
+    assert!(resolve(resident, false).await.is_err());
+    for caller in [
+        CatalogCaller {
+            native_resident: false,
+            ..resident
+        },
+        CatalogCaller {
+            owner: Some("other"),
+            ..resident
+        },
+    ] {
+        assert!(resolve(caller, true).await.is_err());
+    }
+    let mut mismatch = query.clone();
+    mismatch.workspace = Some("ws_999".to_string());
+    assert!(
+        resolve_catalog_scope((&state).into(), resident, &mismatch, true)
+            .await
+            .is_err()
+    );
+    let mut traversal = query.clone();
+    traversal.directory = Some(directory.join("../project").to_string_lossy().into_owned());
+    assert!(
+        resolve_catalog_scope((&state).into(), resident, &traversal, true)
+            .await
+            .is_err()
+    );
+    let mut unknown = query.clone();
+    let child = directory.join("unregistered");
+    std::fs::create_dir(&child).unwrap();
+    unknown.directory = Some(child.to_string_lossy().into_owned());
+    assert!(
+        resolve_catalog_scope((&state).into(), resident, &unknown, true)
+            .await
+            .is_err()
+    );
+    store
+        .create_workspace(
+            "foreign",
+            "other",
+            directory.to_str().unwrap(),
+            "policy",
+            "now",
+        )
+        .unwrap();
+    assert!(matches!(
+        resolve(resident, true).await,
+        Err(ModelHttpError::WorkspaceNotFound)
+    ));
+}
+
+#[tokio::test]
 async fn registered_launcher_directory_resolves_to_global_scope_with_workspace_service() {
     let data = tempfile::tempdir().unwrap();
     let directory = data.path().join("project");

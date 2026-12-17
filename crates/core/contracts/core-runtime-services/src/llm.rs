@@ -19,20 +19,62 @@ type SessionRouteLookup = dyn Fn(&SessionId, TurnAdmissionScope<'_>) -> Result<O
     + Send
     + Sync;
 
+/// Carry the authenticated identity across queued inputs without treating
+/// other devices of the same owner as the native resident client.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelRouteIdentity {
+    principal: RequestPrincipal,
+    native: bool,
+}
+
+impl ModelRouteIdentity {
+    /// Capture only host-verified request extensions, never client headers.
+    pub fn from_extensions(extensions: &axum::http::Extensions) -> Option<Self> {
+        Some(Self {
+            principal: extensions.get::<RequestPrincipal>()?.clone(),
+            native: extensions
+                .get::<crate::http_server::NativeResidentClient>()
+                .is_some(),
+        })
+    }
+}
+
 tokio::task_local! {
-    static MODEL_ROUTE_PRINCIPAL: Option<RequestPrincipal>;
+    static MODEL_ROUTE_IDENTITY: Option<ModelRouteIdentity>;
+}
+
+pub fn model_route_identity() -> Option<ModelRouteIdentity> {
+    MODEL_ROUTE_IDENTITY.try_with(Clone::clone).ok().flatten()
+}
+
+pub fn native_model_client() -> bool {
+    MODEL_ROUTE_IDENTITY.try_with(|identity| matches!(identity,
+        Some(ModelRouteIdentity { principal: RequestPrincipal::Device { owner_id }, native: true })
+            if owner_id == "local-user"
+    )).unwrap_or(false)
+}
+
+pub async fn with_model_route_identity<F: Future>(
+    identity: Option<ModelRouteIdentity>,
+    future: F,
+) -> F::Output {
+    MODEL_ROUTE_IDENTITY.scope(identity, future).await
 }
 
 /// The host-authenticated principal, propagated separately from client input.
 pub fn model_route_principal() -> Option<RequestPrincipal> {
-    MODEL_ROUTE_PRINCIPAL.try_with(Clone::clone).ok().flatten()
+    model_route_identity().map(|identity| identity.principal)
 }
 
 pub async fn with_model_route_principal<F: Future>(
     principal: Option<RequestPrincipal>,
     future: F,
 ) -> F::Output {
-    MODEL_ROUTE_PRINCIPAL.scope(principal, future).await
+    let identity = principal.map(|principal| ModelRouteIdentity {
+        principal,
+        native: false,
+    });
+    with_model_route_identity(identity, future).await
 }
 
 /// Trusted lookup for background calls that already own a session.

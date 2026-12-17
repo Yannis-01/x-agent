@@ -213,6 +213,184 @@ async fn concurrent_apps_start_share_detach_and_restart() {
     );
 }
 
+#[tokio::test]
+async fn resident_catalog_and_session_selection_share_only_the_trusted_project() {
+    use serde_json::{from_value, json};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let data = home.join(".cac");
+    let project = temp.path().join("project");
+    let directory = project.to_str().unwrap();
+    let _cleanup = Cleanup(data.clone());
+    let settings = |dir: &Path, file: &str, provider: &str, model: &str| {
+        std::fs::create_dir_all(dir).unwrap();
+        let doc = json!({"enterprise":{"providers":{(provider):{
+            "apiBaseUrl":"https://127.0.0.1:1/v1", "apiKey":"test-only",
+            "protocol":"openai", "mainModel":model
+        }}}});
+        std::fs::write(dir.join(file), doc.to_string()).unwrap();
+    };
+    settings(&data, "settings.json", "first", "model-a");
+    settings(
+        &project.join(".cac"),
+        "settings.local.json",
+        "second",
+        "model-b",
+    );
+    let start = || {
+        let result = Command::new(HOST)
+            .args(["host", "start", "--data-dir"])
+            .arg(&data)
+            .current_dir(temp.path())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("CODEAGENT3_CONFIG_DIR", &data)
+            .env_remove("CODEAGENT3_SETTINGS_DIR")
+            .env_remove("CODEAGENT3_FLAG_SETTINGS_PATH")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "resident startup failed");
+    };
+    start();
+    let client = connect_or_start_resident_with_options(options(&data))
+        .await
+        .unwrap();
+    let registered = client
+        .workspaces_create(&from_value(json!({"cwd":directory})).unwrap())
+        .await
+        .unwrap();
+    assert!(registered.data.is_some());
+    let query = from_value(json!({"directory":directory,"refresh":true})).unwrap();
+    let catalog = || client.config_providers(Some(&query));
+    assert_eq!(catalog().await.unwrap().response.status().as_u16(), 404);
+    let trust =
+        |trusted: bool| from_value(json!({"directory":directory,"trusted":trusted})).unwrap();
+    client
+        .workspaces_trust_update(&trust(true))
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    assert_eq!(
+        client
+            .config_providers(None)
+            .await
+            .unwrap()
+            .response
+            .status()
+            .as_u16(),
+        403
+    );
+    let rows = catalog().await.unwrap().data.unwrap().providers;
+    for (provider, model) in [("first", "model-a"), ("second", "model-b")] {
+        assert!(
+            rows.iter()
+                .any(|p| p.id == provider && p.models.contains_key(model))
+        );
+    }
+    let browser = client
+        .interceptors()
+        .request
+        .r#use(std::sync::Arc::new(|mut req| {
+            req.headers_mut()
+                .insert("sec-fetch-mode", "cors".parse().unwrap());
+            Ok(req)
+        }));
+    assert!(!catalog().await.unwrap().response.status().is_success());
+    client.interceptors().request.eject(browser);
+
+    let create = from_value(json!({"directory":directory})).unwrap();
+    let choice = json!({"model":{"providerID":"second","id":"model-b"}});
+    let session = client
+        .session_create(Some(&create), &from_value(choice.clone()).unwrap())
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    assert_eq!(session.model.unwrap().id, "model-b");
+    for (provider, model) in [("first", "model-a"), ("second", "model-b")] {
+        let update = from_value(json!({"model":{"providerID":provider,"id":model}})).unwrap();
+        let changed = client
+            .session_update(&session.id, None, &update)
+            .await
+            .unwrap()
+            .data
+            .unwrap();
+        assert_eq!(changed.model.unwrap().id, model);
+    }
+    let provider = |path| {
+        let settings: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        settings["provider"].clone()
+    };
+    assert_eq!(provider(data.join("settings.json")), "first");
+    assert_eq!(provider(project.join(".cac/settings.local.json")), "second");
+    let other = temp.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    client
+        .workspaces_create(&from_value(json!({"cwd":other})).unwrap())
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    client
+        .workspaces_trust_update(&from_value(json!({"directory":other,"trusted":true})).unwrap())
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    let other_query = from_value(json!({"directory":other})).unwrap();
+    let other_rows = client
+        .config_providers(Some(&other_query))
+        .await
+        .unwrap()
+        .data
+        .unwrap()
+        .providers;
+    assert!(other_rows.iter().any(|p| p.id == "first"));
+    assert!(!other_rows.iter().any(|p| p.id == "second"));
+    drop(client);
+    assert!(stop(&data));
+    start();
+    let client = connect_or_start_resident_with_options(options(&data))
+        .await
+        .unwrap();
+    let restored = client
+        .session_get(&session.id, None)
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    assert_eq!(restored.model.unwrap().id, "model-b");
+    client
+        .workspaces_trust_update(&trust(false))
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    assert!(
+        !client
+            .config_providers(Some(&query))
+            .await
+            .unwrap()
+            .response
+            .status()
+            .is_success()
+    );
+    // Persisted metadata cannot authorize a new selection after revocation.
+    let update = from_value(choice).unwrap();
+    assert!(
+        client
+            .session_update(&session.id, None, &update)
+            .await
+            .unwrap()
+            .response
+            .status()
+            .is_client_error()
+    );
+}
+
 #[test]
 fn helper_rejects_a_credential_dump_to_disk() {
     let tmp = tempfile::tempdir().unwrap();
