@@ -56,6 +56,7 @@ pub fn request(key: &str) -> CreateAskRequest {
         timeout: None,
         always_plan: None,
         identity: None,
+        extras: Default::default(),
     }
 }
 

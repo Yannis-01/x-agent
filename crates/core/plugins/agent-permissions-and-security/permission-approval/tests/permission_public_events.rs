@@ -350,6 +350,7 @@ fn asked(
         None,
         PermissionRequestAskedProperties {
             request_id: id.into(),
+            extras: Default::default(),
             tool: "Bash".into(),
             input: Default::default(),
             patterns: Vec::new(),
@@ -389,6 +390,7 @@ async fn approval_events_reach_the_bus_with_the_public_shape() {
 
     let asked_properties = PermissionRequestAskedProperties {
         request_id: "perm-1".into(),
+        extras: Default::default(),
         tool: "Bash".into(),
         input: Default::default(),
         patterns: Vec::new(),
@@ -421,6 +423,7 @@ async fn approval_events_reach_the_bus_with_the_public_shape() {
 
     let timeout = PermissionRequestTimedOutProperties {
         request_id: "perm-1".into(),
+        extras: Default::default(),
         reason: "permission wait timed out".into(),
         identity: None,
     };
@@ -440,6 +443,7 @@ async fn approval_events_reach_the_bus_with_the_public_shape() {
 
     let resolved = PermissionRequestResolvedProperties {
         request_id: "perm-1".into(),
+        extras: Default::default(),
         outcome: PermissionRequestOutcome::Approved,
         reply: Some(PermissionReply::Once),
         revision: 1,
@@ -460,6 +464,7 @@ async fn approval_events_reach_the_bus_with_the_public_shape() {
 
     let effect = PermissionRequestEffectResolvedProperties {
         request_id: "perm-1".into(),
+        extras: Default::default(),
         outcome: PermissionEffectOutcome::Applied,
         effective_reply: Some(PermissionReply::Always),
         reason: None,
@@ -548,6 +553,7 @@ async fn subagent_terminal_events_reach_the_root_session_without_the_tree() {
 
     let timeout = PermissionRequestTimedOutProperties {
         request_id: "perm-1".into(),
+        extras: Default::default(),
         reason: "permission wait timed out".into(),
         identity: Some(child_identity()),
     };
@@ -575,6 +581,7 @@ async fn subagent_terminal_events_reach_the_root_session_without_the_tree() {
 
     let resolved = PermissionRequestResolvedProperties {
         request_id: "perm-1".into(),
+        extras: Default::default(),
         outcome: PermissionRequestOutcome::Expired,
         reply: None,
         revision: 1,

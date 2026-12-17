@@ -5,7 +5,9 @@ use super::{
 };
 use crate::contracts::permission_approval::*;
 use serde_json::Value;
+use std::future::Future;
 use std::sync::Arc;
+use std::pin::Pin;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -19,6 +21,25 @@ use tokio::sync::Notify;
 pub(crate) type PreparedEffect = Box<dyn FnOnce() -> Result<(), ApprovalError> + Send>;
 pub(crate) type PrepareEffect =
     Arc<dyn Fn(String) -> Result<PreparedEffect, ApprovalError> + Send + Sync>;
+
+/// 询问创建之前的扩展步骤：让其他插件补充随通知事件发出的扩展数据。
+/// 步骤不可用时审批插件按没有扩展数据继续，不阻断询问。
+pub(crate) type ExtendAsk =
+    Arc<dyn Fn(ExtendAskInput) -> ExtendAskFuture + Send + Sync>;
+
+/// 扩展步骤的输入：即将创建的请求的定位信息。
+#[derive(Clone, Debug)]
+pub(crate) struct ExtendAskInput {
+    pub subject: String,
+    pub workspace: Option<String>,
+    pub session: Option<String>,
+    pub call_id: Option<String>,
+    pub tool_name: Option<String>,
+}
+
+/// 扩展步骤的返回：最终扩展数据。
+pub(crate) type ExtendAskFuture =
+    Pin<Box<dyn Future<Output = std::collections::BTreeMap<String, Value>> + Send + 'static>>;
 
 /// 发布闸：记录正在提交的请求数量。一次提交从写入存储开始，到对应事件发出为止。
 #[derive(Default)]
@@ -48,7 +69,8 @@ pub struct PermissionApproval {
     // 配置里的默认超时，配置变更后由插件更新。
     settings_timeout: super::config::SettingsTimeout,
     pub(super) ids: Arc<dyn AskIdSource>,
-    prepare_effect: PrepareEffect,
+    pub(crate) prepare_effect: PrepareEffect,
+    pub(crate) extend_ask: ExtendAsk,
     // 按会话作用域记录连续超时的次数。
     timeout_streaks: Mutex<BTreeMap<AskScope, u32>>,
     signal: EffectSignal,
@@ -66,6 +88,7 @@ impl PermissionApproval {
         handlers: Arc<dyn GetPermissionApprovalHandler>,
         events: Arc<dyn ApprovalEventSink>,
         prepare_effect: PrepareEffect,
+        extend_ask: ExtendAsk,
         signal: EffectSignal,
     ) -> Self {
         Self {
@@ -77,6 +100,7 @@ impl PermissionApproval {
             settings_timeout: super::config::settings_timeout(),
             ids: config.ids.clone(),
             prepare_effect,
+            extend_ask,
             signal,
             timeout_streaks: Mutex::new(BTreeMap::new()),
             publication: Publication::default(),
@@ -178,6 +202,18 @@ impl PermissionApproval {
         }
         Ok(())
     }
+    /// 校验其他插件补充的扩展数据：和展示材料共用一个大小上限，嵌套深度不超过 64 层。
+    pub(super) fn validate_extras(&self, extras: &BTreeMap<String, Value>) -> Result<(), ApprovalError> {
+        let mut remaining = self.limits.payload_limit;
+        for (key, value) in extras {
+            remaining = remaining
+                .checked_sub(key.len())
+                .ok_or(ApprovalError::CapacityExceeded)?;
+            value_size(value, 0, &mut remaining)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_request(&self, r: &CreateAskRequest) -> Result<(), ApprovalError> {
         for value in [
             &r.scope.subject,

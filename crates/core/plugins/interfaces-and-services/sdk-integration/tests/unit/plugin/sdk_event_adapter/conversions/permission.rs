@@ -101,6 +101,67 @@ fn sdv_asked_omits_tool_without_both_ids() {
     );
 }
 
+/// SDV for the extras of the asked event.
+/// # Brief
+/// The internal `extras` object is carried into the SDK event unchanged and decodes as the SDK type.
+#[test]
+fn sdv_asked_carries_extras_unchanged() {
+    let properties = adapted(
+        "permission.asked",
+        json!({
+            "request_id": "perm-1",
+            "tool": "Bash",
+            "input": { "command": "git status" },
+            "patterns": [],
+            "always": [],
+            "extras": { "subagent": { "team": "blue" }, "attempt": 2 }
+        }),
+    );
+    assert_eq!(
+        properties["extras"],
+        json!({ "subagent": { "team": "blue" }, "attempt": 2 })
+    );
+    let sdk: EventPermissionAskedProperties = serde_json::from_value(properties).unwrap();
+    assert_eq!(sdk.extras.as_ref().and_then(|e| e.get("attempt")), Some(&json!(2)));
+}
+
+/// SDV for the absence of extras.
+/// # Brief
+/// An internal event without `extras` produces an SDK event without the field.
+#[test]
+fn sdv_asked_omits_extras_when_absent() {
+    let properties = adapted(
+        "permission.asked",
+        json!({
+            "request_id": "perm-1",
+            "tool": "Bash",
+            "input": {},
+            "patterns": [],
+            "always": []
+        }),
+    );
+    assert!(properties.get("extras").is_none(), "{properties}");
+}
+
+/// SDV for a malformed extras object.
+/// # Brief
+/// `extras` that is not an object fails conversion instead of being dropped silently.
+#[test]
+fn sdv_asked_rejects_non_object_extras() {
+    let result = asked(&event(
+        "permission.asked",
+        json!({
+            "request_id": "perm-1",
+            "tool": "Bash",
+            "input": {},
+            "patterns": [],
+            "always": [],
+            "extras": "not-an-object"
+        }),
+    ));
+    assert!(matches!(result, Err(SseOutputError::ConversionFailed)));
+}
+
 /// SDV for the resolved event.
 /// # Brief
 /// Once replies carry an effective reply of once, always replies wait for the effect, and rejects,

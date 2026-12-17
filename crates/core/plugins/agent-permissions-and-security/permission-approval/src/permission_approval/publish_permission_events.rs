@@ -70,6 +70,7 @@ fn asked(view: &AskRequestView) -> EventEnvelope<PermissionRequestAskedPropertie
                 .and_then(serde_json::Value::as_object)
                 .cloned()
                 .unwrap_or_default(),
+            extras: view.extras.clone(),
             patterns: strings(details.get("patterns")),
             always: strings(details.get("always")),
             call_id: text(tool_call, "callID")
@@ -95,6 +96,7 @@ fn resolved(
             request_id: view.id.clone(),
             outcome,
             reply,
+            extras: view.extras.clone(),
             revision: view.revision,
             identity: view.identity.clone(),
         },
@@ -120,6 +122,7 @@ pub fn permission_events_for(event: &ApprovalEvent) -> Vec<PermissionEvent> {
                             request_id: view.id.clone(),
                             reason: "permission wait timed out (no reply, no abort)".into(),
                             identity: view.identity.clone(),
+                            extras: view.extras.clone(),
                         },
                     ),
                 ));
@@ -169,6 +172,7 @@ pub fn permission_events_for(event: &ApprovalEvent) -> Vec<PermissionEvent> {
                         outcome,
                         effective_reply: reply(view.effective_reply),
                         reason,
+                        extras: view.extras.clone(),
                         revision: view.revision,
                         identity: view.identity.clone(),
                     },
