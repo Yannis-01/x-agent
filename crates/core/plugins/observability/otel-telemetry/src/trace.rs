@@ -1,4 +1,5 @@
 //! One writer owns all in-flight state. Concurrent agent runs can interleave.
+mod content;
 mod facts;
 use crate::queue::Output;
 use crate::{
@@ -20,11 +21,15 @@ const APPROVAL_IDLE: Duration = Duration::from_secs(25 * 60 * 60);
 struct Pending {
     span: OpenSpan,
     phase: Option<(Instant, PhaseStats)>,
+    content: content::OperationBody,
 }
 
 impl Pending {
     fn finish(self, details: Details, outcome: Outcome, at: SystemTime) -> Span {
         let mut span = self.span.details(details);
+        if let Some(input) = self.content.input {
+            span.body(true, &input, true);
+        }
         if let Some((_, stats)) = self.phase {
             span = span.phase(&stats);
         }
@@ -39,6 +44,7 @@ struct Active {
     last: Instant,
     children: HashMap<Operation, Pending>,
     stats: RunStats,
+    capture: content::Capture,
 }
 
 impl Active {
@@ -89,7 +95,17 @@ impl Active {
         }
         let span = OpenSpan::start(Some(parent), run, kind, at).turn(turn);
         let phase = matches!(op, Operation::ModelPhase(_)).then(|| (tick, PhaseStats::default()));
-        self.children.insert(op, Pending { span, phase });
+        if matches!(op, Operation::ModelPhase(_) | Operation::Model { .. }) {
+            self.capture.turn(turn);
+        }
+        self.children.insert(
+            op,
+            Pending {
+                span,
+                phase,
+                content: Default::default(),
+            },
+        );
         true
     }
 
@@ -129,6 +145,7 @@ impl Active {
     }
 
     fn emit(&mut self, span: Span, output: &Output, counts: &Diagnostics) -> bool {
+        let span = output.observe(span, &output.children, counts);
         if output.children.try_send(span).is_err() {
             counts.dropped_children.inc();
             self.stats.dropped_children += 1;
@@ -146,19 +163,13 @@ impl Active {
         at: SystemTime,
     ) -> usize {
         let count = self.children.len();
-        let Ok(slot) = output.roots.try_reserve() else {
-            counts.dropped_roots.inc();
-            counts.dropped_children.add(count);
-            return 1 + count;
-        };
+        let slot = output.roots.try_reserve().ok();
         self.stats.unfinished = count as u64;
         let mut lost = 0;
         for pending in self.children.into_values() {
-            if output
-                .children
-                .try_send(pending.finish(Details::None, Outcome::Unknown, at))
-                .is_err()
-            {
+            let span = pending.finish(Details::None, Outcome::Unknown, at);
+            let span = output.observe(span, &output.children, counts);
+            if slot.is_none() || output.children.try_send(span).is_err() {
                 lost += 1;
             }
         }
@@ -166,13 +177,25 @@ impl Active {
         counts.dropped_children.add(lost);
         let mut root = self.root.stats(&self.stats);
         let outcome = if let Some((outcome, summary)) = settlement {
+            if summary.origin == "system" {
+                self.capture.clear_prompt();
+            }
             root = root.summary(&summary, outcome);
             outcome
         } else {
             Outcome::Unknown
         };
-        slot.send(root.finish(outcome, at));
-        lost
+        self.capture
+            .write(&mut root, outcome == Outcome::Completed && count == 0);
+        let span = root.finish(outcome, at);
+        let span = output.observe(span, &output.roots, counts);
+        if let Some(slot) = slot {
+            slot.send(span);
+            lost
+        } else {
+            counts.dropped_roots.inc();
+            1 + lost
+        }
     }
 }
 
@@ -180,6 +203,7 @@ impl Active {
 pub(crate) struct Traces {
     runs: HashMap<Run, Active>,
     created: HashMap<String, Instant>,
+    inputs: HashMap<String, (Instant, content::Waiting)>,
     counts: Arc<Diagnostics>,
 }
 
@@ -206,6 +230,8 @@ impl Traces {
     pub fn expire(&mut self, now: Instant, at: SystemTime, output: &Output) -> usize {
         self.created
             .retain(|_, tick| now.saturating_duration_since(*tick) < IDLE);
+        self.inputs
+            .retain(|_, (tick, _)| now.saturating_duration_since(*tick) < content::WINDOW);
         let mut n = 0;
         for (_, active) in self.runs.extract_if(|_, a| a.expired(now)) {
             active.settle(None, output, &self.counts, at);
@@ -239,6 +265,11 @@ impl Traces {
                 .map(|p| &p.root)
         });
         let root = OpenSpan::start(parent_span, &run, Kind::Agent, at);
+        let waiting = self
+            .inputs
+            .remove(&run.session)
+            .filter(|(t, _)| tick.saturating_duration_since(*t) < content::WINDOW)
+            .map(|(_, w)| w);
         self.runs.insert(
             run,
             Active {
@@ -248,6 +279,7 @@ impl Traces {
                 last: tick,
                 children: HashMap::new(),
                 stats: RunStats::default(),
+                capture: content::Capture::new(waiting),
             },
         );
         true
@@ -262,6 +294,7 @@ impl Traces {
         let Event { fact, at, tick } = event;
         let counts = &self.counts;
         match fact {
+            Fact::Content(data) => self.notice(*data, at, tick, output),
             Fact::Created(session) => {
                 if self.created.len() >= MAX_RUNS && !self.created.contains_key(&session) {
                     counts.state_limits.inc();
@@ -302,9 +335,10 @@ impl Traces {
                 if matches!(op, Operation::ModelPhase(_)) && outcome == Outcome::Skipped {
                     active.stats.skipped_phases += 1;
                 }
-                let Some(child) = active.children.remove(&op) else {
+                let Some(mut child) = active.children.remove(&op) else {
                     return active.finish_without_start(op, outcome, counts);
                 };
+                active.capture.reply(&op, &mut child, outcome);
                 if outcome == Outcome::Abandoned
                     && let Operation::Model { turn, .. } = op
                     && let Some(parent) = active.children.get_mut(&Operation::ModelPhase(turn))
@@ -345,7 +379,14 @@ impl Traces {
                     return active.unmatched(counts);
                 };
                 let span = OpenSpan::start(Some(tool), run, Kind::Permission, at).turn(turn);
-                active.children.insert(key, Pending { span, phase: None });
+                active.children.insert(
+                    key,
+                    Pending {
+                        span,
+                        phase: None,
+                        content: Default::default(),
+                    },
+                );
                 active.last = tick;
                 true
             }

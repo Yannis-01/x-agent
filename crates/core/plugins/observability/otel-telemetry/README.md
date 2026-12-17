@@ -1,8 +1,8 @@
 # Agent OTel 遥测
 
-`otel_telemetry` 默认关闭。开启后，Core 通过 OTLP/HTTP 将 Agent 执行链路以 Protobuf 格式发送到指定接收端。插件的端点和请求头独立于宿主日志、指标及其他 OTLP 配置。
+`otel_telemetry` 默认关闭。开启后，Core 通过 OTLP/HTTP 将 Agent 执行链路、可选的指标和结构化日志以 Protobuf 格式发送到指定接收端。插件的端点和请求头独立于宿主日志、指标及其他 OTLP 配置。
 
-正常装配时，宿主在环境服务就绪后、Agent 运行时启动前调用 `mount_optional(runtime, codeagent_plugin_otel_telemetry::Factory.registration()).await`。插件工厂通过[环境服务](../../infrastructure/environment-management/README.md)读取本插件声明的六项配置并校验。关闭、读取失败或配置无效时返回 `None`，不创建遥测 Fiber、监听器、队列、客户端或后台任务。启用且配置有效时，宿主通过 `BuiltinRuntime.mount` 和 Cordis Loader 挂载插件。只读维护模式不挂载此插件。
+正常装配时，宿主在环境服务就绪后、Agent 运行时启动前调用 `mount_optional(runtime, codeagent_plugin_otel_telemetry::Factory.registration()).await`。插件工厂通过[环境服务](../../infrastructure/environment-management/README.md)读取本插件声明的八项配置并校验。关闭、读取失败或配置无效时返回 `None`，不创建遥测 Fiber、监听器、队列、客户端或后台任务。启用且配置有效时，宿主通过 `BuiltinRuntime.mount` 和 Cordis Loader 挂载插件。只读维护模式不挂载此插件。
 
 ## 连接接收端
 
@@ -11,13 +11,24 @@
 ```powershell
 $env:CODEAGENT_OTEL_ENABLED = 'true'
 $env:CODEAGENT_OTEL_TRACES_ENDPOINT = 'https://collector.example.org/v1/traces'
+$env:CODEAGENT_OTEL_METRICS_ENDPOINT = 'https://collector.example.org/v1/metrics'
+$env:CODEAGENT_OTEL_LOGS_ENDPOINT = 'https://collector.example.org/v1/logs'
 $env:CODEAGENT_OTEL_HEADERS_FILE = 'D:\secrets\otel-headers.json'
 ```
 
 - `CODEAGENT_OTEL_TRACES_ENDPOINT` 必须是接收 Trace 的完整 URL，包含反向代理前缀和目标路径。插件直接向该地址发送 POST 请求，不追加路径。URL 中不得含用户信息、查询参数或片段。请求不走系统代理，不跟随重定向。
+- `CODEAGENT_OTEL_METRICS_ENDPOINT` 和 `CODEAGENT_OTEL_LOGS_ENDPOINT` 分别可选。未设置时保持原有行为。三个完整地址必须同源且路径不同，因为共用认证请求头和 CA。若有跨域接收需求，在受控网关按路径转发。只支持 Trace 的后端不能直接用作指标或日志接收端。
 - 使用私有 CA 时，将 `CODEAGENT_OTEL_CA_FILE` 设为本机 PEM 文件的绝对路径，最大 1 MiB，仅用于 HTTPS。
 - 默认仅允许回环地址使用明文 HTTP，例如 `http://127.0.0.1:4318/v1/traces`。远程 HTTP 会暴露凭据和遥测数据，仅在受控环境中显式设置 `CODEAGENT_OTEL_ALLOW_INSECURE_HTTP=true` 才可使用。
 - 将 `CODEAGENT_OTEL_ENABLED` 设为 `false` 可关闭插件。更改配置后重启实际运行 Agent 的 Core 进程。
+
+### 指标与日志
+
+同一组事件只订阅一次。运行、上下文、模型阶段、回复、工具及审批的终态在进入 Trace 出口前投影为新记录，不更改业务事件。每批最多 64 个操作，最长聚合一秒。新增投影队列上限 512 个操作，指标和日志各有 16 批独立缓冲及异步 HTTP 请求。拥塞时计入本地诊断，不阻塞执行、不从宿主读取日志，也不回放已有会话。
+
+- `codeagent.operation.duration` 使用秒为单位的 Delta Histogram，按固定操作类型和终态分组。count 为本批实际观测到的操作次数，每组最长耗时样本的 exemplar 带 Trace ID 和 Span ID。不要叠加嵌套阶段。模型回复耗时不代表服务商网络延时。
+- 运行汇总按批次提供轮次、模型请求、工具调用、已确认的输入输出 Token、错误、未匹配、未闭合及丢弃的子操作等 Delta Counter。只对已有字段求和，不填补缺失用量。Token 仅在运行总量状态为 reported 时计入，维度不包含会话和操作标识。
+- 日志包括运行诊断摘要和失败、超时、放弃、拒绝、取消及未确认终态。每条记录按原操作引用 Trace ID、Span ID，并使用受限的诊断属性。诊断日志不是每条事件的副本。出口自身的告警只写本机，防止递归。三个出口独立成功或失败，关联标识不保证三个后端同时存在记录。
 
 ### 认证和自定义请求头
 
@@ -101,7 +112,11 @@ try {
 
 ## 采集边界与投递诊断
 
-- 插件只订阅运行时和权限的通知契约。消息、调用和审批请求标识仅用于内存匹配，不导出。不发送提示词、回复内容、工具入参和结果正文、审批规则、错误详情或整条业务事件。发布方应保证会话、运行、轮次标识和名称不含敏感内容。
+- **启用后，新 Trace 会携带用户输入、模型可见文本、工具入参和返回正文**，可能包括业务数据、路径和文件内容。仅连接有权接收这些数据的端点。插件对常见凭证做尽力遮盖，无法识别任意文本中的所有秘密。Metrics、Logs 和本机诊断不复制正文。插件仅观察 Cordis 通知，不读历史、SSE 或业务服务，不导出整条事件、隐藏推理、审批规则和私有匹配键。
+- `langfuse.observation.input` 和 `langfuse.observation.output` 映射到对应节点。运行输入优先匹配提交标识和用户消息标识。仅有提前确认的用户消息时，在同会话无并发、10 秒内仅有一个候选的情况下匹配，并标记 `confirmed_prompt_inferred`。合成消息和静默消息不参与。
+- 模型节点按运行、轮次、消息和已结束的 `prt_N` 文本块重组可见回复。只将成功运行末轮唯一成功且未发现截断的回复作为运行输出，标记 `last_turn_reconstructed`。通知丢失可能导致缺字。没有回复事件时不从工具结果推测答案。部分 AgentKernel 版本仅发布阶段事件，因而只有 `model.phase`。
+- 工具优先按运行、轮次和调用标识配对。缺少上层通知时，执行层开始事件只能关联到同会话唯一有轮次的运行，并标记 `execution_session_inferred`。返回事件还须匹配同一调用引用。结果采用已发布的文本，文本为空时使用结构化结果。缺少执行起点时不伪造工具耗时。
+- 单字段上限 128 KiB，超长文本按 UTF-8 边界截取，超大结构体省略，分别标记 `codeagent.input.truncated` 或 `codeagent.output.truncated`。待关联正文共享 16 MiB 预算。单个 Trace 出口队列积压达到 32 条时优先保留链路并标记 `codeagent.body.omitted=backpressure`。
 - 当前运行时未在 `LoopStart` 提供父子代理身份，子代理独立建链。跨代理关联目前仅用模拟通知验证。运行时、模型、工具和权限维护方可查阅[事件适配指南](ADAPTATION.md)，了解可选标签、已有事件及验证方法。
 - 事件入队不等待网络。入口容量 4096 条，其中为运行开始和结算预留 256 条。出口独立缓冲 1024 条运行摘要和 2048 条子操作。两类均有积压时优先取摘要，连续最多取 32 条后处理等待中的子操作。
 - 插件每分钟扫描一次，普通 Run 闲置 30 分钟、含待决审批的 Run 闲置 25 小时后回收。回收或卸载时先为运行摘要申请队列位置，将未结束的 Run 和操作尽力按 `unknown` 收尾，时长截至回收时刻，不补造用量。摘要队列已满时会同时丢弃该 Run 的未结操作。接收端持续不可用、退出排空超过 3 秒或进程崩溃都可能丢失数据。没有磁盘补发，不应用于审计或计费。

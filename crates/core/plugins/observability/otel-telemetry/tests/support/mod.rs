@@ -171,7 +171,7 @@ impl<'a> Run<'a> {
             turn_id: "turn/1".into(),
             call_id: call.into(),
             tool: "shell".into(),
-            input: PRIVATE.into(),
+            input: serde_json::json!({"password": PRIVATE}),
             block: block(),
         });
         self.emit::<PermissionRequestAsked, _>(PermissionRequestAskedProperties {
@@ -197,7 +197,7 @@ impl<'a> Run<'a> {
             turn_id: "turn/1".into(),
             call_id: call.into(),
             tool: "shell".into(),
-            input: PRIVATE.into(),
+            input: serde_json::json!({"password": PRIVATE}),
             block: block(),
             result: ToolResult::Rejected {
                 reason: PRIVATE.into(),

@@ -11,14 +11,17 @@ source_components = ["otel-telemetry"]
 
 [dependencies]
 agent-runtime-contracts.workspace = true
+context-management-contracts.workspace = true
 core-contracts.workspace = true
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
 cordis-plugin-sdk.workspace = true
 environment-management-contracts.workspace = true
 permission-contracts.workspace = true
 httpdate = "1"
-opentelemetry-proto = { version = "0.31", default-features = false, features = ["gen-tonic-messages", "trace"] }
+opentelemetry-proto = { version = "0.31", default-features = false, features = ["gen-tonic-messages", "trace", "metrics", "logs"] }
 prost = "0.14"
+regex = "1"
+tool-execution-contracts.workspace = true
 rand = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 serde = "1"

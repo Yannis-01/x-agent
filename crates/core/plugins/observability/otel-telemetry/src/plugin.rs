@@ -58,7 +58,7 @@ impl Plugin for OtelTelemetryPlugin {
             shutdown,
             ReportOnDrop(diagnostics),
         )));
-        ctx.defer("drain agent traces", move || async move {
+        ctx.defer("drain agent telemetry", move || async move {
             let _ = stop.send(());
             task.drain().await;
             Ok::<_, Infallible>(())
@@ -103,7 +103,10 @@ async fn run(
     mut shutdown: oneshot::Receiver<()>,
     diagnostics: ReportOnDrop,
 ) {
-    let (output, spans) = crate::queue::channels(crate::trace::MAX_RUNS, 2048);
+    let (mut output, spans) = crate::queue::channels(crate::trace::MAX_RUNS, 2048);
+    let (tx, rx) = mpsc::channel(512);
+    output.signals = (config.metrics.is_some() || config.logs.is_some()).then_some(tx);
+    let signals = crate::signals::run(client.clone(), config.clone(), rx, &diagnostics.0);
     let counts = diagnostics.0.clone();
     let project = async move {
         let mut traces = Traces::new(counts.clone());
@@ -129,7 +132,11 @@ async fn run(
         }
         traces.close(&output, std::time::SystemTime::now());
     };
-    tokio::join!(project, export::send(client, config, spans, &diagnostics.0));
+    tokio::join!(
+        project,
+        export::send(client, config, spans, &diagnostics.0),
+        signals
+    );
 }
 
 #[cfg(test)]
