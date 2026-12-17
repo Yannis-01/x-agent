@@ -14,6 +14,8 @@ const MAX_HEADERS: usize = 32;
 #[derive(Clone)]
 pub struct Config {
     pub(crate) endpoint: Url,
+    pub(crate) metrics: Option<Url>,
+    pub(crate) logs: Option<Url>,
     pub(crate) headers: HeaderMap,
     pub(crate) roots: Vec<reqwest::Certificate>,
 }
@@ -58,10 +60,26 @@ impl Config {
         if !flag(env_access::ENABLED)? {
             return Ok(None);
         }
-        let endpoint = traces_endpoint(
-            &get(env_access::ENDPOINT)?.ok_or(ConfigError)?,
-            flag(env_access::ALLOW_HTTP)?,
-        )?;
+        let allow_http = flag(env_access::ALLOW_HTTP)?;
+        let endpoint =
+            traces_endpoint(&get(env_access::ENDPOINT)?.ok_or(ConfigError)?, allow_http)?;
+        // All three requests reuse the same credentials. Never forward them to another origin.
+        let extra = |key| -> Result<Option<Url>, ConfigError> {
+            get(key)?
+                .map(|raw| {
+                    let url = traces_endpoint(&raw, allow_http)?;
+                    if url.origin() != endpoint.origin() || url == endpoint {
+                        return Err(ConfigError);
+                    }
+                    Ok(url)
+                })
+                .transpose()
+        };
+        let metrics = extra(env_access::METRICS)?;
+        let logs = extra(env_access::LOGS)?;
+        if logs.is_some() && logs == metrics {
+            return Err(ConfigError);
+        }
         let roots = match get(env_access::CA_FILE)? {
             Some(path) if endpoint.scheme() == "https" => {
                 let pem = read_local(&path, 1024 * 1024)?;
@@ -82,6 +100,8 @@ impl Config {
         };
         Ok(Some(Self {
             endpoint,
+            metrics,
+            logs,
             headers,
             roots,
         }))

@@ -23,10 +23,12 @@ fn environment_declaration_is_read_only_and_scoped_to_telemetry() {
         .unwrap();
     assert_eq!(declaration.owner(), crate::PLUGIN_ID);
     let fields = declaration.fields();
-    assert_eq!(fields.len(), 6);
+    assert_eq!(fields.len(), 8);
     for (name, sensitive) in [
         ("CODEAGENT_OTEL_ENABLED", false),
         ("CODEAGENT_OTEL_TRACES_ENDPOINT", false),
+        ("CODEAGENT_OTEL_METRICS_ENDPOINT", false),
+        ("CODEAGENT_OTEL_LOGS_ENDPOINT", false),
         ("CODEAGENT_OTEL_ALLOW_INSECURE_HTTP", false),
         ("CODEAGENT_OTEL_CA_FILE", false),
         ("CODEAGENT_OTEL_HEADERS", true),
@@ -39,6 +41,35 @@ fn environment_declaration_is_read_only_and_scoped_to_telemetry() {
         }
     }
     assert!(!env_access::ENVIRONMENT.declared("CODEAGENT_OTLP_ENDPOINT"));
+}
+
+#[test]
+fn signal_endpoints_are_opt_in_and_share_one_credential_origin() {
+    let c = config(ENDPOINT, &[]).unwrap();
+    assert!(c.metrics.is_none() && c.logs.is_none());
+    let metrics = "https://collector.example.org/v1/metrics";
+    let logs = "https://collector.example.org/v1/logs";
+    assert!(
+        config(
+            ENDPOINT,
+            &[(env_access::METRICS, metrics), (env_access::LOGS, logs)]
+        )
+        .is_ok()
+    );
+    for other in [
+        ENDPOINT,
+        "https://other.example.org/v1/logs",
+        "https://collector.example.org:8443/v1/logs",
+        metrics,
+    ] {
+        assert!(
+            config(
+                ENDPOINT,
+                &[(env_access::METRICS, metrics), (env_access::LOGS, other)]
+            )
+            .is_err()
+        );
+    }
 }
 
 #[test]

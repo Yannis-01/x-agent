@@ -20,7 +20,7 @@ fn attr(key: &str, value: Value) -> KeyValue {
     }
 }
 
-fn text(key: &str, value: &str) -> KeyValue {
+pub(crate) fn text(key: &str, value: &str) -> KeyValue {
     attr(key, Value::StringValue(value.into()))
 }
 
@@ -101,6 +101,32 @@ impl OpenSpan {
             ..Default::default()
         };
         Self { span, root_session }
+    }
+
+    pub(crate) fn body(&mut self, input: bool, body: &crate::content::Body, json: bool) {
+        let (key, trunc) = if input {
+            ("langfuse.observation.input", "codeagent.input.truncated")
+        } else {
+            ("langfuse.observation.output", "codeagent.output.truncated")
+        };
+        let value = body
+            .render(json)
+            .filter(|s| s.len() <= crate::content::LIMIT);
+        let omitted = value.is_none();
+        if let Some(value) = value {
+            self.span
+                .attributes
+                .push(attr(key, Value::StringValue(value)));
+        }
+        if omitted || body.truncated {
+            self.span
+                .attributes
+                .push(attr(trunc, Value::BoolValue(true)));
+        }
+    }
+
+    pub(crate) fn source(&mut self, key: &str, source: &str) {
+        self.span.attributes.push(text(key, source));
     }
 
     pub fn turn(mut self, id: &str) -> Self {
@@ -205,7 +231,7 @@ fn resource(version: Option<&str>, commit: Option<&str>) -> Resource {
     }
 }
 
-pub(crate) fn encode(spans: Vec<Span>) -> Vec<u8> {
+pub(crate) fn identity() -> (Resource, InstrumentationScope) {
     let scope = InstrumentationScope {
         name: env!("CARGO_PKG_NAME").into(),
         version: env!("CARGO_PKG_VERSION").into(),
@@ -215,6 +241,11 @@ pub(crate) fn encode(spans: Vec<Span>) -> Vec<u8> {
         option_env!("CODEAGENT3_VERSION"),
         option_env!("CODEAGENT_BUILD_COMMIT"),
     );
+    (resource, scope)
+}
+
+pub(crate) fn encode(spans: Vec<Span>) -> Vec<u8> {
+    let (resource, scope) = identity();
     ExportTraceServiceRequest {
         resource_spans: vec![ResourceSpans {
             resource: Some(resource),
