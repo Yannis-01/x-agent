@@ -984,3 +984,5 @@ fn compact_request() -> CompactRequest {
 
 #[path = "codeagent_compact/cancellation.rs"]
 mod cancellation;
+#[path = "codeagent_compact/post_failure.rs"]
+mod post_failure;
