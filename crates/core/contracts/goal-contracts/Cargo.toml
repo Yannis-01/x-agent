@@ -7,5 +7,9 @@ description = "Event payload and Service slot of the goal contracts owned by the
 
 [dependencies]
 cordis-plugin-sdk = { workspace = true }
+core-domain-events = { workspace = true }
 core-wire = { workspace = true }
 serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

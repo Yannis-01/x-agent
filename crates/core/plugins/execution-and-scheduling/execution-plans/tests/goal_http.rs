@@ -106,15 +106,23 @@ async fn an_event_carries_the_goal_and_names_its_session() {
     let created = serde_json::to_value(&published[0]).expect("the event serializes");
     let cleared = serde_json::to_value(&published[1]).expect("the event serializes");
     assert_eq!(created["type"], "session.goal.updated");
+    // 事件编号是统一信封的 UUID：36 位、按时间有序（版本位 7）；同一会话的两次事件编号不同。
     assert!(
-        created["id"]
-            .as_str()
-            .is_some_and(|id| id.starts_with("evt_s_")),
-        "the event id names the session: {}",
-        created["id"]
+        created["uuid"].as_str().is_some_and(|uuid| {
+            let lengths: Vec<usize> = uuid.split('-').map(str::len).collect();
+            lengths == [8, 4, 4, 4, 12]
+                && uuid.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+                && uuid.chars().nth(14) == Some('7')
+        }),
+        "the event id is a time-ordered UUID: {}",
+        created["uuid"]
     );
+    assert_ne!(created["uuid"], cleared["uuid"]);
+    // 会话由信封外层命名：这是公开投影的路由事实。
+    assert_eq!(created["session_id"], "s");
     assert_eq!(created["properties"]["sessionID"], "s");
     assert_eq!(created["properties"]["goal"]["objective"], "迁移到 Y");
+    assert_eq!(cleared["session_id"], "s");
     assert_eq!(cleared["properties"]["sessionID"], "s");
     // 目标被清除时 `goal` 是 JSON 的 null，不是缺失的字段。
     assert!(cleared["properties"].get("goal").is_some());

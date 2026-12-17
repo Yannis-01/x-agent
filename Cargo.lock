@@ -2253,6 +2253,7 @@ dependencies = [
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
+ "core-domain-events",
  "core-plugin-catalog",
  "core-runtime-services",
  "core-wire",
@@ -4846,8 +4847,10 @@ name = "goal-contracts"
 version = "0.1.0"
 dependencies = [
  "cordis-plugin-sdk",
+ "core-domain-events",
  "core-wire",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
