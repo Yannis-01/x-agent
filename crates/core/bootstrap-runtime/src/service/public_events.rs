@@ -23,6 +23,7 @@ pub(super) fn catalog_for(
     // 经统一信封路径落盘；事件名就是领域事件名，对外 wire 名称在读侧转换时生成。
     // 此处预登记保持启动期目录完整。
     // `message.part.updated` 仍有 wire 写入方（内核投影与 session 映射）。
+    // 第二批（状态、结算、回复认定与排队区）与第一批同口径：领域名落账，wire 名读侧生成。
     for event_type in [
         "agent-runtime/loop.llm_chunk_received",
         "agent-runtime/loop.llm_block_received",
@@ -32,6 +33,14 @@ pub(super) fn catalog_for(
         "agent-runtime/loop.tool_file_watcher_updated",
         "agent-runtime/loop.live_token",
         "agent-runtime/loop.live_tool_phase",
+        "agent-runtime/loop.llm_reply_started",
+        "agent-runtime/loop.llm_reply_completed",
+        "agent-runtime/agent.status_changed",
+        "agent-runtime/agent.idle",
+        "agent-runtime/agent.completed",
+        "agent-runtime/agent.failed",
+        "agent-runtime/queue.snapshot",
+        "agent-runtime/queue.consumed",
         "message.part.updated",
         "session.hook_execution",
         "session.hook_output",

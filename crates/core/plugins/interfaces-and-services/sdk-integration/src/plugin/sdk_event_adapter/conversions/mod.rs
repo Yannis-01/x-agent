@@ -94,6 +94,50 @@ static EVENT_ADAPTERS: LazyLock<HashMap<&str, EventAdapter>> = LazyLock::new(|| 
             "agent-runtime/loop.live_tool_phase",
             runtime::live_tool_phase as EventAdapter,
         ),
+        // agent-runtime 第二批（旧闭包投影迁来）：状态、结算、回复认定与排队区事件。
+        // 领域名键承接信封路径的新记录，wire 名键承接旧闭包时代的记录；旧记录不带信封
+        // 来源、载荷已是整形后的形状，由翻译函数交回直通。状态迁移到空闲与运行失败是
+        // 独立的领域事件（agent.idle / agent.failed），各自翻成 session.idle / session.error。
+        (
+            "agent-runtime/agent.status_changed",
+            runtime::status_changed as EventAdapter,
+        ),
+        ("session.state_changed", runtime::status_changed as EventAdapter),
+        ("agent-runtime/agent.idle", runtime::agent_idle as EventAdapter),
+        ("session.idle", runtime::agent_idle as EventAdapter),
+        (
+            "agent-runtime/agent.completed",
+            runtime::session_completed as EventAdapter,
+        ),
+        ("session.completed", runtime::session_completed as EventAdapter),
+        ("agent-runtime/agent.failed", runtime::session_error as EventAdapter),
+        ("session.error", runtime::session_error as EventAdapter),
+        (
+            "agent-runtime/loop.llm_reply_started",
+            runtime::reply_started as EventAdapter,
+        ),
+        ("message.created", runtime::reply_started as EventAdapter),
+        (
+            "agent-runtime/loop.llm_reply_completed",
+            runtime::reply_completed as EventAdapter,
+        ),
+        ("message.updated", runtime::reply_completed as EventAdapter),
+        (
+            "agent-runtime/queue.snapshot",
+            runtime::queue_snapshot as EventAdapter,
+        ),
+        (
+            "session.queued_command_snapshot",
+            runtime::queue_snapshot as EventAdapter,
+        ),
+        (
+            "agent-runtime/queue.consumed",
+            runtime::queue_consumed as EventAdapter,
+        ),
+        (
+            "session.queued_command_consumed",
+            runtime::queue_consumed as EventAdapter,
+        ),
         // MCP 问询与工具目录：键是领域事件名，读侧改出对外名与形状。
         (
             "mcp/elicitation.requested",
