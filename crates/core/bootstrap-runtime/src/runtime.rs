@@ -169,7 +169,9 @@ pub fn release_startup_memory() {
     }
 }
 
-pub fn run<T>(work: impl std::future::Future<Output = std::io::Result<T>>) -> std::io::Result<T> {
+pub fn run<T>(
+    work: impl std::future::Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
     configure_process_allocator();
     let threads = RuntimeThreads::from_env();
     let mut builder = tokio::runtime::Builder::new_multi_thread();

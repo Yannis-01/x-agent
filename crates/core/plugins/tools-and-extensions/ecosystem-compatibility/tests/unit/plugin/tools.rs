@@ -1,4 +1,5 @@
 use super::*;
+use codeagent_compatibility_plugin_host_manager::PluginLoadRequest;
 use codeagent_plugin_observability_service::{OperationRecordLimits, OperationRecordsHost};
 use codeagent_plugin_tool_runtime::{
     ToolRuntimeHost, ToolRuntimeLimits, ToolRuntimeProviderPlugin,
@@ -180,4 +181,68 @@ async fn same_tool_name_in_two_plugins_does_not_collide() {
     assert!(names.contains("plugin.other.lookup"), "{names:?}");
     assert!(names.contains("lookup"), "{names:?}");
     installed.shutdown().await;
+}
+
+#[tokio::test]
+async fn user_tool_falls_back_to_plugin_root() {
+    let mut policy = codeagent_compatibility_plugin_host_manager::SidecarPolicy::new(
+        "node",
+        "unit",
+        "workspace",
+    );
+    policy.idle_exit = None;
+    let bridge = SidecarBridge::new(
+        policy,
+        Arc::new(
+            codeagent_compatibility_plugin_host_manager::UnitProcessTransport::new("node", "unit"),
+        ),
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("demo");
+    std::fs::create_dir_all(root.join("extensions")).unwrap();
+    let entry = root.join("extensions/a.ts");
+    std::fs::write(&entry, "export {}\n").unwrap();
+    let plugin_id = "plugin-extension:demo@team:1.0.0:user:abc:extensions/a.ts";
+    bridge
+        .register_plugin_extension(
+            PluginLoadRequest {
+                plugin_id: plugin_id.to_owned(),
+                ecosystem: "codeagent".to_owned(),
+                entry: entry.to_string_lossy().into_owned(),
+                directory: root.to_string_lossy().into_owned(),
+                worktree: root.to_string_lossy().into_owned(),
+                scope: "user".to_owned(),
+                source_digest: None,
+                init: Default::default(),
+                grants: Vec::new(),
+            },
+            codeagent_compatibility_plugin_host_manager::ExtensionPolicy {
+                project: None,
+                root: root.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // 会话 cwd 未知：用户级扩展回退到插件安装根目录。
+    assert_eq!(
+        tool_directory(&bridge, plugin_id, "unknown", "workspace"),
+        root.to_string_lossy()
+    );
+    // 会话 cwd 已知：使用会话目录。
+    let session = directory.path().join("session");
+    std::fs::create_dir_all(&session).unwrap();
+    bridge.record_session_cwd("s-1", &session);
+    assert_eq!(
+        tool_directory(&bridge, plugin_id, "s-1", "workspace"),
+        std::fs::canonicalize(&session)
+            .unwrap()
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+    );
+    // 旧扩展保持固定 workspace。
+    assert_eq!(
+        tool_directory(&bridge, "legacy", "s-1", "workspace"),
+        "workspace"
+    );
 }

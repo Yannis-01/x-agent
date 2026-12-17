@@ -293,6 +293,9 @@ impl plugin_management_contracts::PluginExtensionBackend for FailingBackend {
                 report
                     .failures
                     .push(plugin_management_contracts::PluginExtensionFailure {
+                        plugin_id:
+                            "plugin-extension:toolkit@team:1.0.0:user:abc:extensions/broken.ts"
+                                .to_owned(),
                         plugin: "toolkit".to_owned(),
                         version: "1.0.0".to_owned(),
                         marketplace: "team".to_owned(),
@@ -355,6 +358,11 @@ async fn reload_reports_extension_failures() {
         "{:?}",
         result.extension_errors
     );
+    // 报告保留 stage、version 与 scope，便于定位多项目安装。
+    let error = &result.extension_errors[0];
+    assert!(error.contains("[load]"), "{error}");
+    assert!(error.contains(":1.0.0:"), "{error}");
+    assert!(error.contains(":user "), "{error}");
 }
 
 #[tokio::test]

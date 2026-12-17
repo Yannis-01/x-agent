@@ -168,7 +168,9 @@ async fn dispatch_tool_hook(
     }
     let mut batch = bridge.snapshot().await.plugins;
     batch.retain(|id| {
-        bridge.allows_plugin_for_session(id, session_id) && !bridge.is_plugin_disabled(id)
+        bridge.plugin_in_audience(id, audience)
+            && bridge.allows_plugin_for_session(id, session_id)
+            && !bridge.is_plugin_disabled(id)
     });
     if listeners
         .iter()
@@ -1844,6 +1846,19 @@ pub(crate) async fn install_tool_before(
     .await
     .map_err(io::Error::other)?;
     Ok(())
+}
+
+/// 安装 tool-before、tool-after 与 `permission.ask`。session-scoped 桥接使用
+/// `HookAudience::PluginExtensions`：只有带会话策略的插件扩展参与，旧扩展保持此前
+/// 不参与这些 hook 的行为。无条件安装，避免"挂载时还没有插件扩展、之后也不补装"。
+pub(crate) async fn install_tool_hooks(
+    context: &PluginRunContext,
+    bridge: &SidecarBridge,
+    scope: ScopeKey,
+) -> io::Result<()> {
+    install_tool_before(context, bridge, scope.clone()).await?;
+    install_tool_after(context, bridge, scope.clone()).await?;
+    install_permission_ask(context, bridge, scope).await
 }
 
 #[derive(Clone)]

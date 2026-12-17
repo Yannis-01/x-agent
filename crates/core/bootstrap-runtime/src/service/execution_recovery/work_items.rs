@@ -187,7 +187,8 @@ pub(in crate::service) fn routes(state: ServerState) -> agent_plugin_http::HostR
         let Ok(Some(principal)) = devices.browser_read_principal(digest) else {
             return false;
         };
-        if principal.owner_id != "local-user" || !principal.scopes.contains(&TokenScope::Write) {
+        if principal.owner_id != "local-user" || !principal.scopes.contains(&TokenScope::Write)
+        {
             return false;
         }
         sid.is_empty()

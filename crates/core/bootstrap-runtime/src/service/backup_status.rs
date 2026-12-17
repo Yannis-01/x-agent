@@ -53,11 +53,11 @@ pub(crate) async fn get_session_backup(
         }
         _ => return storage_unavailable(),
     };
-    Json(
-        status.session_status(&session_id, (primary.head, primary.uncovered), || {
-            primary_mode && store.runtime_fault().is_none()
-        }),
-    )
+    Json(status.session_status(
+        &session_id,
+        (primary.head, primary.uncovered),
+        || primary_mode && store.runtime_fault().is_none(),
+    ))
     .into_response()
 }
 

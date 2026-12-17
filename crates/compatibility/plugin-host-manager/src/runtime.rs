@@ -329,6 +329,13 @@ impl RuntimeShared {
             .is_ok_and(|policies| policies.contains_key(plugin))
     }
 
+    /// 是否登记过任何带会话策略的插件扩展。
+    fn has_extension_policies(&self) -> bool {
+        self.extension_policies
+            .read()
+            .is_ok_and(|policies| !policies.is_empty())
+    }
+
     /// 插件扩展的入口白名单。
     fn extension_entry(&self, plugin: &str) -> Option<(String, PathBuf)> {
         self.extension_entries
@@ -348,6 +355,11 @@ impl RuntimeShared {
 
     fn allows(&self, plugin: &str, session: &str) -> bool {
         if let Some(policy) = self.extension_policy(plugin) {
+            // 用户级与内置插件扩展对全部具体会话可见：会话 cwd 未知时也放行，
+            // 工具执行回退到插件安装根目录。项目级扩展必须已知 cwd 且位于项目内。
+            let Some(project) = policy.project.as_ref() else {
+                return !session.is_empty() && session != "*";
+            };
             let cwd = self
                 .session_cwd
                 .read()
@@ -356,10 +368,7 @@ impl RuntimeShared {
             let Some(cwd) = cwd else {
                 return false;
             };
-            return policy
-                .project
-                .as_ref()
-                .is_none_or(|project| path_within(project, &cwd));
+            return path_within(project, &cwd);
         }
         self.sessions
             .as_ref()
@@ -765,7 +774,15 @@ impl SidecarBridge {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(request.plugin_id.clone());
         }
+        let was_disabled = self.shared.plugin_disabled(&request.plugin_id);
         if let Err(error) = self.register_plugin(request.clone()).await {
+            if was_disabled {
+                self.shared
+                    .disabled_plugins
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(request.plugin_id.clone());
+            }
             self.clear_extension_state(&request.plugin_id);
             return Err(error);
         }
@@ -1518,6 +1535,11 @@ impl SidecarBridge {
         }
     }
 
+    /// 插件是否属于当前 hook 受众。派发 batch 与 listener 发现都必须用它过滤。
+    pub fn plugin_in_audience(&self, plugin_id: &str, audience: HookAudience) -> bool {
+        self.in_audience(plugin_id, audience)
+    }
+
     pub fn is_security_plugin(&self, id: &str) -> bool {
         self.shared.security_ids().contains(id)
     }
@@ -1589,8 +1611,8 @@ impl SidecarBridge {
         audience: HookAudience,
     ) -> Result<(), SidecarError> {
         if let Err(error) = self.ensure_ready().await {
-            for id in &self.shared.policy.security_plugin_ids {
-                if !self.in_audience(id, audience) || !self.shared.allows(id, session_id) {
+            for id in self.shared.security_ids() {
+                if !self.in_audience(&id, audience) || !self.shared.allows(&id, session_id) {
                     continue;
                 }
                 self.shared.report_security_unavailable(id.clone()).await;
@@ -1761,8 +1783,10 @@ impl SidecarBridge {
         // 与补投共用缓冲锁：判在线、写出与入缓冲之间，单元不会从补投切到在线。
         let mut buffer = self.shared.event_buffer.lock().await;
         let online = self.shared.is_ready().await;
-        if self.is_session_scoped() {
-            // 离线时尚无清单，只缓冲此刻已登记且获授权的目标。补投时再次核验。
+        if self.is_session_scoped() || self.shared.has_extension_policies() {
+            // 无论有没有旧版 session requirement，都按会话策略计算目标：项目级插件
+            // 扩展不得收到项目外会话的事件。离线时尚无清单，只缓冲此刻已登记且获
+            // 授权的目标，补投时再次核验；没有目标时不投递、不缓冲。
             let mut targets = if online {
                 self.shared.registry.lock().await.plugin_ids()
             } else {
@@ -1905,6 +1929,11 @@ impl SidecarBridge {
         }
         buffer.push_back(event);
         sent
+    }
+
+    /// 缓冲中的事件数。空登记不会缓冲事件，这个值用于诊断与回归测试。
+    pub async fn pending_event_count(&self) -> usize {
+        self.shared.event_buffer.lock().await.len()
     }
 
     pub async fn notify_truncated(&self, notification: EventTruncated) -> Result<(), SidecarError> {
@@ -2472,12 +2501,13 @@ impl SidecarBridge {
             }
         }
         if !callback_plugins.is_empty()
-            && (method == METHOD_TOOL_EXECUTE || !self.shared.policy.security_plugin_ids.is_empty())
+            && (method == METHOD_TOOL_EXECUTE || !self.shared.security_ids().is_empty())
         {
             let registry = self.shared.registry.lock().await;
-            if callback_plugins.iter().any(|id| {
-                self.shared.policy.security_plugin_ids.contains(id) && !registry.contains(id)
-            }) {
+            if callback_plugins
+                .iter()
+                .any(|id| self.shared.security_ids().contains(id) && !registry.contains(id))
+            {
                 return Err(SidecarError::kind(SidecarErrorKind::WorkerGone)
                     .with_detail("安全类插件不可用"));
             }
@@ -2951,7 +2981,7 @@ async fn decode_inbound(
             if report.reason == wire::CAPABILITY_REASON_PLUGIN_DISABLED
                 && let Some(plugin_id) = &report.plugin_id
             {
-                if shared.policy.security_plugin_ids.contains(plugin_id) {
+                if shared.security_ids().contains(plugin_id) {
                     shared.report_security_unavailable(plugin_id.clone()).await;
                     degrade_connection(shared, generation).await;
                     return Ok(());
@@ -2979,7 +3009,7 @@ async fn decode_inbound(
             let count_restart = rebuilt
                 .plugin_id
                 .as_ref()
-                .is_none_or(|plugin_id| shared.policy.security_plugin_ids.contains(plugin_id));
+                .is_none_or(|plugin_id| shared.security_ids().contains(plugin_id));
             reconcile_worker(shared, &rebuilt, generation).await;
             shared
                 .report(CapabilityReport {
@@ -3065,7 +3095,7 @@ async fn reconcile_worker(shared: &RuntimeShared, rebuilt: &wire::WorkerRebuilt,
                 continue;
             }
             let _ = registry.unload(&plugin_id);
-            if !shared.policy.security_plugin_ids.contains(&plugin_id)
+            if !shared.security_ids().contains(&plugin_id)
                 && declared.get_mut(&plugin_id).is_some_and(|hooks| {
                     hooks.retain(|(event, phase)| {
                         event == PERMISSION_EVENT && *phase == HookPhase::Decide
@@ -3090,7 +3120,7 @@ async fn reconcile_worker(shared: &RuntimeShared, rebuilt: &wire::WorkerRebuilt,
                 })
                 .await;
         }
-        if shared.policy.security_plugin_ids.contains(&plugin_id) {
+        if shared.security_ids().contains(&plugin_id) {
             shared.report_security_unavailable(plugin_id).await;
         }
     }

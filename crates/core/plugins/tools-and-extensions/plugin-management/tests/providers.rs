@@ -2,10 +2,11 @@
 
 use codeagent_plugin_command_management::CommandCatalog;
 use codeagent_plugin_plugin_management::{
-    ComponentCatalogs, PluginCatalog, PluginConfig, SharedPluginCatalog,
+    ComponentCatalogs, PluginCatalog, PluginConfig, PluginManagementPlugin, SharedPluginCatalog,
 };
 use codeagent_plugin_skill_management::SkillCatalog;
 use codeagent_plugin_subagent_management::{AgentCatalog, SubagentConfig};
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, PreparedPlugin, Runtime};
 use plugin_management_contracts::{
     AddMarketplaceRequest, InstallRequest, PluginExtensionBackend, PluginExtensionFailure,
     PluginExtensionFuture, PluginExtensionReport, PluginExtensionSource, PluginExtensionStage,
@@ -587,6 +588,7 @@ async fn retire_continues_after_failed_extension_unload() {
     install_extension_plugin(&fixture.service, PluginScope::User, None).await;
     fixture.catalog.reconcile().await;
     fixture.backend.fail(PluginExtensionFailure {
+        plugin_id: "plugin-extension:toolkit@team:1.0.0:user:abc:extensions/broken.ts".to_owned(),
         plugin: "toolkit".to_owned(),
         version: "1.0.0".to_owned(),
         marketplace: "team".to_owned(),
@@ -602,4 +604,170 @@ async fn retire_continues_after_failed_extension_unload() {
     let report = fixture.catalog.last_extension_report().expect("a report");
     assert_eq!(report.failures.len(), 1);
     assert_eq!(report.failures[0].stage, PluginExtensionStage::Unload);
+}
+
+// ---------------------------------------------------------------------------
+// 服务发现轮询
+// ---------------------------------------------------------------------------
+
+/// 环境变量是进程级的，轮询相关用例串行执行。
+static POLLER_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 挂载插件管理。扩展服务由调用方稍后发布到同一个运行时。
+async fn mount_plugin_management(directory: &Path) -> (Runtime, cordis_plugin_sdk::FiberHandle) {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let context = runtime.context();
+    let project = directory.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let config = PluginConfig::new(directory.join("root"), &project);
+    let fiber = context
+        .spawn(PreparedPlugin::prepare(PluginManagementPlugin, config).unwrap())
+        .await
+        .unwrap();
+    (runtime, fiber)
+}
+
+/// 把扩展服务发布到运行时的测试插件。
+struct PublishExtensionService;
+
+impl Plugin for PublishExtensionService {
+    type Config = Arc<plugin_management_contracts::PluginExtensionService>;
+    type Input = Arc<plugin_management_contracts::PluginExtensionService>;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = std::io::Error;
+
+    fn name(&self) -> &str {
+        "test-publish-extension-service"
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        config: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        context
+            .provide(Arc::clone(config))
+            .map(|_| ())
+            .map_err(std::io::Error::other)
+    }
+}
+
+async fn publish_extension_service(runtime: &Runtime, backend: &Arc<RecordingBackend>) {
+    let service = Arc::new(plugin_management_contracts::PluginExtensionService::new(
+        backend.as_ref().clone(),
+    ));
+    runtime
+        .context()
+        .spawn(PreparedPlugin::prepare(PublishExtensionService, service).unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn poller_discovers_a_late_service() {
+    let _guard = POLLER_ENV.lock().unwrap();
+    unsafe {
+        std::env::remove_var("CODEAGENT_PLUGIN_EXTENSIONS");
+        std::env::remove_var("CODEAGENT_PLUGIN_EXTENSIONS_DISCOVERY_TIMEOUT_MS");
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let (runtime, fiber) = mount_plugin_management(directory.path()).await;
+    let backend = RecordingBackend::new();
+
+    // 服务晚于插件管理挂载：轮询发现后只对齐扩展，不重复登记其他组件。
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    publish_extension_service(&runtime, &backend).await;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while backend.sources().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the poller must discover the service"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(backend.sources().len(), 1);
+    fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn disabled_flag_skips_poller() {
+    let _guard = POLLER_ENV.lock().unwrap();
+    unsafe {
+        std::env::set_var("CODEAGENT_PLUGIN_EXTENSIONS", "0");
+        std::env::remove_var("CODEAGENT_PLUGIN_EXTENSIONS_DISCOVERY_TIMEOUT_MS");
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let (runtime, fiber) = mount_plugin_management(directory.path()).await;
+    let backend = RecordingBackend::new();
+    publish_extension_service(&runtime, &backend).await;
+
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    assert!(
+        backend.sources().is_empty(),
+        "the poller must not start when the flag is off"
+    );
+    fiber.dispose().await.unwrap();
+    unsafe { std::env::remove_var("CODEAGENT_PLUGIN_EXTENSIONS") };
+}
+
+#[tokio::test]
+async fn version_is_normalized() {
+    for (recorded, expected) in [("1.0", "1.0.0"), ("1", "1.0.0"), ("1.2", "1.2.0")] {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let team = directory.path().join("team");
+        write(
+            &team,
+            ".cac-plugin/marketplace.json",
+            r#"{"name":"team","owner":{"name":"Platform"},"plugins":[{"name":"toolkit","version":"1.0.0"}]}"#,
+        );
+        write(
+            &team,
+            "plugins/toolkit/.cac-plugin/plugin.json",
+            r#"{"name":"toolkit","version":"1.0.0"}"#,
+        );
+        let backend = RecordingBackend::new();
+        let catalogs = ComponentCatalogs {
+            extensions: Arc::new(tokio::sync::RwLock::new(Some(Arc::new(
+                plugin_management_contracts::PluginExtensionService::new(backend.as_ref().clone()),
+            )))),
+            ..Default::default()
+        };
+        let config = PluginConfig::new(directory.path().join("root"), &project);
+        let catalog = Arc::new(PluginCatalog::new(config, None, catalogs));
+        let service = PluginManagementService::new(SharedPluginCatalog(Arc::clone(&catalog)));
+        service
+            .add_marketplace(&AddMarketplaceRequest {
+                source: team.to_string_lossy().into_owned(),
+                directory: None,
+            })
+            .await
+            .unwrap();
+        install_extension_plugin(&service, PluginScope::User, None).await;
+
+        // 模拟旧安装记录里的简写版本。
+        let records_path = directory.path().join("root").join("installed_plugins.json");
+        let mut records: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&records_path).unwrap()).unwrap();
+        records["plugins"]["toolkit@team"][0]["version"] = serde_json::json!(recorded);
+        fs::write(&records_path, records.to_string()).unwrap();
+
+        catalog.reconcile().await;
+        let sources = backend.sources();
+        assert_eq!(
+            sources.last().unwrap()[0].version,
+            expected,
+            "recorded {recorded}"
+        );
+    }
 }

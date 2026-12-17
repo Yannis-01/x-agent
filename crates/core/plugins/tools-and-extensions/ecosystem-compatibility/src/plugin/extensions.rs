@@ -85,6 +85,16 @@ impl ExtensionKey {
             self.file
         )
     }
+
+    /// 这个条目是否属于 `source` 这份安装。
+    fn belongs_to(&self, source: &PluginExtensionSource) -> bool {
+        self.plugin_name == source.plugin
+            && self.version == source.version
+            && self.marketplace == source.marketplace
+            && self.scope == source.scope.as_str()
+            && self.project == source.project.as_deref().map(normalize)
+            && self.root == normalize(&source.root)
+    }
 }
 
 /// 安装根目录与项目目录的 SHA-256 摘要，取前 32 位十六进制。
@@ -146,6 +156,8 @@ struct Discovered {
     scripts: Vec<Script>,
     skipped: u64,
     failures: Vec<PluginExtensionFailure>,
+    /// 扫描本身失败；调用方必须保留这个来源的现有条目。
+    scan_failed: bool,
 }
 
 /// 插件扩展的后端：维护索引，把 diff 应用到桥接层。
@@ -192,6 +204,16 @@ impl ExtensionRegistry {
             let discovered = discover(source);
             report.skipped = report.skipped.saturating_add(discovered.skipped);
             report.failures.extend(discovered.failures);
+            if discovered.scan_failed {
+                // 扫描本身失败（瞬时 IO 错误、根目录是符号链接）：保留这个来源的现有
+                // 条目，下一次 reconcile 再试，避免把整份安装误判为 stale。
+                for key in self.entries.lock().await.keys() {
+                    if key.belongs_to(source) {
+                        wanted_keys.insert(key.clone());
+                    }
+                }
+                continue;
+            }
             for script in discovered.scripts {
                 let key = ExtensionKey::new(source, &script.file);
                 if wanted_keys.insert(key.clone()) {
@@ -203,6 +225,12 @@ impl ExtensionRegistry {
         wanted.sort_by(|left, right| left.0.cmp(&right.0));
 
         let mut entries = self.entries.lock().await;
+        let ready = self.unit_ready().await;
+        let loaded: std::collections::HashSet<String> = if ready {
+            self.bridge.snapshot().await.plugins.into_iter().collect()
+        } else {
+            std::collections::HashSet::new()
+        };
         let stale: Vec<ExtensionKey> = entries
             .keys()
             .filter(|key| !wanted_keys.contains(*key))
@@ -220,9 +248,13 @@ impl ExtensionRegistry {
                 .await
             {
                 Ok(()) => {
+                    // 只有已登记过的条目才算清理；待注册条目被删除时不虚增 removed。
+                    let registered = !matches!(entry.state, EntryState::PendingRegister);
                     entries.remove(&key);
-                    report.removed = report.removed.saturating_add(1);
-                    self.refresh_tools().await;
+                    if registered {
+                        report.removed = report.removed.saturating_add(1);
+                        self.refresh_tools().await;
+                    }
                 }
                 Err(error) => {
                     if let Some(entry) = entries.get_mut(&key) {
@@ -241,24 +273,43 @@ impl ExtensionRegistry {
             let plugin_id = key.plugin_id();
             let request = load_request(&key, &source, &entry_path);
             match entries.get(&key).map(|entry| entry.state) {
-                Some(EntryState::Registered) => {}
+                Some(EntryState::Registered) => {
+                    // 单元已就绪但插件不在 registry：冷启动阶段装载失败，回到待注册
+                    // 并在下一次 reconcile 重试，失败进入报告。
+                    if ready && !loaded.contains(&plugin_id) {
+                        match self.bridge.load_plugin(request).await {
+                            Ok(_) => {}
+                            Err(error) => {
+                                if let Some(entry) = entries.get_mut(&key) {
+                                    entry.state = EntryState::PendingRegister;
+                                }
+                                report.failures.push(failure(
+                                    &key,
+                                    PluginExtensionStage::Load,
+                                    &error_reason(&error),
+                                ));
+                            }
+                        }
+                    }
+                }
                 Some(EntryState::PendingRemove) => {
-                    // 来源重新启用：取消移除，单元未装载时转回待注册。
-                    if let Some(entry) = entries.get_mut(&key) {
-                        entry.state = EntryState::Registered;
-                    }
-                    if !self.unit_ready().await {
-                        continue;
-                    }
-                    if let Err(error) = self.bridge.load_plugin(request).await {
+                    // 来源重新启用：取消移除。已装载的只回到 Registered，未装载的才
+                    // 重发 plugin/load，避免模块顶层重复执行。
+                    if ready && !loaded.contains(&plugin_id) {
                         if let Some(entry) = entries.get_mut(&key) {
                             entry.state = EntryState::PendingRegister;
                         }
-                        report.failures.push(failure(
-                            &key,
-                            PluginExtensionStage::Load,
-                            &error_reason(&error),
-                        ));
+                        if let Err(error) = self.bridge.load_plugin(request).await {
+                            report.failures.push(failure(
+                                &key,
+                                PluginExtensionStage::Load,
+                                &error_reason(&error),
+                            ));
+                            continue;
+                        }
+                    }
+                    if let Some(entry) = entries.get_mut(&key) {
+                        entry.state = EntryState::Registered;
                     }
                 }
                 _ => {
@@ -282,10 +333,9 @@ impl ExtensionRegistry {
                                 },
                             );
                             report.registered = report.registered.saturating_add(1);
-                            self.refresh_tools().await;
                         }
                         Err(error) => {
-                            let stage = if self.unit_ready().await {
+                            let stage = if ready {
                                 PluginExtensionStage::Load
                             } else {
                                 PluginExtensionStage::Register
@@ -305,6 +355,10 @@ impl ExtensionRegistry {
                 }
             }
         }
+        // 一次 reconcile 结束后统一刷新一次工具目录，避免逐条重装。
+        if report.registered > 0 || report.removed > 0 {
+            self.refresh_tools().await;
+        }
         report
     }
 
@@ -321,12 +375,39 @@ fn discover(source: &PluginExtensionSource) -> Discovered {
     let mut discovered = Discovered::default();
     let root = normalize(&source.root);
     let directory = root.join(EXTENSION_DIR);
-    if !directory.is_dir() {
+    // `extensions` 自身是符号链接时不跟随：扫描根必须在插件安装目录内。
+    let Ok(metadata) = directory.symlink_metadata() else {
+        discovered.failures.push(failure(
+            &ExtensionKey::new(source, ""),
+            PluginExtensionStage::Scan,
+            "extensions directory cannot be inspected",
+        ));
+        discovered.scan_failed = true;
+        return discovered;
+    };
+    if metadata.file_type().is_symlink() {
+        discovered.failures.push(failure(
+            &ExtensionKey::new(source, ""),
+            PluginExtensionStage::Scan,
+            "extensions directory is a symbolic link",
+        ));
+        discovered.scan_failed = true;
+        return discovered;
+    }
+    if !metadata.is_dir() {
         return discovered;
     }
     let mut files = Vec::new();
     let mut skipped = 0_u64;
-    collect_scripts(&directory, &root, 0, &mut files, &mut skipped);
+    if !collect_scripts(&directory, &root, 0, &mut files, &mut skipped) {
+        discovered.failures.push(failure(
+            &ExtensionKey::new(source, ""),
+            PluginExtensionStage::Scan,
+            "extensions directory cannot be read",
+        ));
+        discovered.scan_failed = true;
+        return discovered;
+    }
     discovered.skipped = discovered.skipped.saturating_add(skipped);
     files.sort();
     for file in files {
@@ -358,9 +439,9 @@ fn collect_scripts(
     depth: usize,
     out: &mut Vec<String>,
     skipped: &mut u64,
-) {
+) -> bool {
     let Ok(entries) = std::fs::read_dir(directory) else {
-        return;
+        return false;
     };
     let mut children: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
     children.sort();
@@ -381,12 +462,14 @@ fn collect_scripts(
             if name.starts_with('.') || name == "node_modules" || name == ".git" {
                 continue;
             }
-            if depth + 1 >= MAX_DEPTH {
+            if depth + 1 > MAX_DEPTH {
                 // 超过深度限制的目录里的脚本都计入 skipped。
                 count_scripts(&child, skipped);
                 continue;
             }
-            collect_scripts(&child, root, depth + 1, out, skipped);
+            if !collect_scripts(&child, root, depth + 1, out, skipped) {
+                return false;
+            }
             continue;
         } else if !file_type.is_file() {
             continue;
@@ -399,6 +482,7 @@ fn collect_scripts(
             None => continue,
         }
     }
+    true
 }
 
 /// 统计一个目录里被深度限制挡下的脚本数。
@@ -516,6 +600,7 @@ fn failure(
     reason: &str,
 ) -> PluginExtensionFailure {
     PluginExtensionFailure {
+        plugin_id: key.plugin_id(),
         plugin: key.plugin_name.clone(),
         version: key.version.clone(),
         marketplace: key.marketplace.clone(),

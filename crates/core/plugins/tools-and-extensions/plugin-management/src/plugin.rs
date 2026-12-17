@@ -28,8 +28,9 @@ fn unavailable(error: impl std::fmt::Display) -> PluginError {
 const EXTENSIONS_ENV: &str = "CODEAGENT_PLUGIN_EXTENSIONS";
 /// 服务发现轮询间隔。
 const DISCOVERY_INTERVAL: Duration = Duration::from_millis(250);
-/// 发现扩展服务的最长等待时间。
-const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(60);
+/// 发现扩展服务的最长等待时间（毫秒），可用环境变量覆盖以便测试。
+const DISCOVERY_TIMEOUT_ENV: &str = "CODEAGENT_PLUGIN_EXTENSIONS_DISCOVERY_TIMEOUT_MS";
+const DEFAULT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 插件扩展开关是否启用。
 fn plugin_extensions_enabled() -> bool {
@@ -41,6 +42,15 @@ fn plugin_extensions_enabled() -> bool {
     })
 }
 
+/// 发现超时：默认 60 秒，可用环境变量覆盖（测试用短超时）。
+fn discovery_timeout() -> Duration {
+    std::env::var(DISCOVERY_TIMEOUT_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_DISCOVERY_TIMEOUT)
+}
+
 /// 启动可取消的服务发现轮询：扩展 sidecar 晚于插件管理挂载，`apply` 时服务
 /// 还不存在。发现服务后只对齐插件扩展，不重复登记其他组件。
 fn spawn_extension_discovery(
@@ -50,6 +60,7 @@ fn spawn_extension_discovery(
 ) {
     let context = context.clone();
     let cancellation = context.cancellation();
+    let timeout = discovery_timeout();
     tokio::spawn(async move {
         let started = Instant::now();
         loop {
@@ -60,13 +71,22 @@ fn spawn_extension_discovery(
                 context.service_snapshot::<plugin_management_contracts::PluginExtensionService>()
             {
                 *handle.write().await = Some(service);
-                catalog.reconcile_extensions_from_cache().await;
+                if let Some(report) = catalog.reconcile_extensions_from_cache().await {
+                    tracing::info!(
+                        target: "codeagent_extension_sidecar",
+                        registered = report.registered,
+                        removed = report.removed,
+                        skipped = report.skipped,
+                        failures = report.failures.len(),
+                        "plugin extensions reconciled after the sidecar mounted"
+                    );
+                }
                 return;
             }
-            if started.elapsed() >= DISCOVERY_TIMEOUT {
+            if started.elapsed() >= timeout {
                 tracing::warn!(
-                    target: "codeagent_plugin_management",
-                    timeout_secs = DISCOVERY_TIMEOUT.as_secs(),
+                    target: "codeagent_extension_sidecar",
+                    timeout_ms = timeout.as_millis() as u64,
                     enabled_plugins = catalog.enabled_plugin_count(),
                     "plugin extension service was not published; plugin extensions stay disabled until the next settings change or reload"
                 );
@@ -117,6 +137,8 @@ impl Plugin for PluginManagementPlugin {
             .optional::<SubagentCatalogService>()
             .optional::<McpService>()
             .optional::<HttpServerService>()
+            // 扩展服务晚于本插件挂载：先声明依赖，服务发现轮询才能看到它。
+            .optional::<plugin_management_contracts::PluginExtensionService>()
     }
 
     async fn apply(
@@ -215,3 +237,19 @@ impl Plugin for PluginManagementPlugin {
 
 mod factory;
 pub use factory::{Activation, Factory};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_timeout_reads_the_environment() {
+        // 环境变量是进程级的，两个断言放在同一个用例里。
+        unsafe { std::env::set_var(DISCOVERY_TIMEOUT_ENV, "250") };
+        assert_eq!(discovery_timeout(), Duration::from_millis(250));
+        unsafe { std::env::set_var(DISCOVERY_TIMEOUT_ENV, "not-a-number") };
+        assert_eq!(discovery_timeout(), DEFAULT_DISCOVERY_TIMEOUT);
+        unsafe { std::env::remove_var(DISCOVERY_TIMEOUT_ENV) };
+        assert_eq!(discovery_timeout(), DEFAULT_DISCOVERY_TIMEOUT);
+    }
+}

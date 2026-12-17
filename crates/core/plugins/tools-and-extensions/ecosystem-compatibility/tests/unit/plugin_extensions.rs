@@ -7,7 +7,7 @@ use codeagent_compatibility_plugin_host_manager::{
 use external_wire::boundary as wire;
 use plugin_management_contracts::PluginScope;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -17,6 +17,8 @@ struct RecordingTransport {
     sent: Arc<StdMutex<Vec<String>>>,
     online: bool,
     starts: AtomicUsize,
+    fail_load: Arc<AtomicBool>,
+    fail_unload: Arc<AtomicBool>,
 }
 
 impl RecordingTransport {
@@ -26,6 +28,8 @@ impl RecordingTransport {
             sent: Arc::new(StdMutex::new(Vec::new())),
             online: false,
             starts: AtomicUsize::new(0),
+            fail_load: Arc::new(AtomicBool::new(false)),
+            fail_unload: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -35,6 +39,8 @@ impl RecordingTransport {
             sent: Arc::new(StdMutex::new(Vec::new())),
             online: true,
             starts: AtomicUsize::new(0),
+            fail_load: Arc::new(AtomicBool::new(false)),
+            fail_unload: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -57,6 +63,8 @@ impl SidecarTransport for RecordingTransport {
                 sender,
                 sent: Arc::clone(&self.sent),
                 online: self.online,
+                fail_load: Arc::clone(&self.fail_load),
+                fail_unload: Arc::clone(&self.fail_unload),
             }),
         ))
     }
@@ -86,6 +94,8 @@ struct RecordingWriter {
     sender: UnboundedSender<String>,
     sent: Arc<StdMutex<Vec<String>>>,
     online: bool,
+    fail_load: Arc<AtomicBool>,
+    fail_unload: Arc<AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -111,6 +121,15 @@ impl RecordingWriter {
         let Some(id) = value["id"].as_u64() else {
             return Vec::new();
         };
+        let reject = |message: &str| {
+            vec![
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "error": {"code": -32000, "message": message}
+                })
+                .to_string(),
+            ]
+        };
         match value["method"].as_str() {
             Some("unit/initialize") => {
                 vec![serde_json::json!({
@@ -123,6 +142,12 @@ impl RecordingWriter {
                 }
             })
             .to_string()]
+            }
+            Some("plugin/load") if self.fail_load.load(Ordering::SeqCst) => {
+                reject("plugin/load rejected")
+            }
+            Some("plugin/unload") if self.fail_unload.load(Ordering::SeqCst) => {
+                reject("plugin/unload rejected")
             }
             Some("plugin/load") => {
                 let plugin_id = &value["params"]["pluginId"];
@@ -291,6 +316,13 @@ async fn per_plugin_limit_is_reported() {
 #[tokio::test]
 async fn depth_limit_is_reported() {
     let (_directory, root) = plugin_root();
+    // 第 8 层允许，第 9 层跳过。
+    let mut allowed = String::from("extensions");
+    for _ in 0..7 {
+        allowed.push_str("/d");
+    }
+    allowed.push_str("/ok.ts");
+    write(&root, &allowed, "export {}\n");
     let mut relative = String::from("extensions");
     for _ in 0..9 {
         relative.push_str("/d");
@@ -301,7 +333,7 @@ async fn depth_limit_is_reported() {
     let report = registry
         .reconcile(&[source(&root, PluginScope::User, None)])
         .await;
-    assert_eq!(report.registered, 0);
+    assert_eq!(report.registered, 1);
     assert_eq!(report.skipped, 1);
 }
 
@@ -347,13 +379,12 @@ async fn version_change_replaces_entries() {
 }
 
 #[tokio::test]
-async fn version_is_normalized() {
+async fn plugin_id_uses_the_normalized_version() {
     let (_directory, root) = plugin_root();
     write(&root, "extensions/a.ts", "export {}\n");
     let registry = registry(RecordingTransport::offline());
-    let mut short = source(&root, PluginScope::User, None);
-    short.version = "1.0.0".to_owned();
-    registry.reconcile(&[short]).await;
+    let normalized = source(&root, PluginScope::User, None);
+    registry.reconcile(&[normalized]).await;
     let entries = registry.entries.lock().await;
     assert!(
         entries
@@ -396,6 +427,27 @@ async fn same_plugin_in_two_projects_coexists() {
         .await;
     assert_eq!(report.registered, 2);
     assert_eq!(registry.entries.lock().await.len(), 2);
+
+    // 两个条目各自只对自己的项目会话可见。
+    let ids: Vec<String> = registry
+        .entries
+        .lock()
+        .await
+        .values()
+        .map(|entry| entry.plugin_id.clone())
+        .collect();
+    registry.bridge.record_session_cwd("in-first", first.path());
+    registry
+        .bridge
+        .record_session_cwd("in-second", second.path());
+    for id in &ids {
+        let allowed_first = registry.bridge.allows_plugin_for_session(id, "in-first");
+        let allowed_second = registry.bridge.allows_plugin_for_session(id, "in-second");
+        assert_ne!(
+            allowed_first, allowed_second,
+            "{id} must be visible to exactly one project"
+        );
+    }
 }
 
 #[tokio::test]
@@ -509,7 +561,8 @@ async fn disable_deletes_pending_register() {
     registry.entries.lock().await.get_mut(&key).unwrap().state = EntryState::PendingRegister;
 
     let report = registry.reconcile(&[]).await;
-    assert_eq!(report.removed, 1);
+    // 从未注册成功，删除不算一次清理。
+    assert_eq!(report.removed, 0);
     assert!(registry.entries.lock().await.is_empty());
     assert!(transport.frames().is_empty());
 }
@@ -545,4 +598,166 @@ async fn plugin_load_and_unload_frames_are_ordered() {
     assert_eq!(unloads.len(), 2);
     assert!(unloads[0].contains("extensions/a.ts"));
     assert!(unloads[1].contains("extensions/b.ts"));
+}
+
+#[tokio::test]
+async fn reconcile_retries_pending_register() {
+    let (_directory, root) = plugin_root();
+    write(&root, "extensions/a.ts", "export {}\n");
+    let transport = RecordingTransport::online();
+    transport.fail_load.store(true, Ordering::SeqCst);
+    let registry = registry(Arc::clone(&transport));
+    registry.bridge.ensure_ready().await.unwrap();
+    let sources = [source(&root, PluginScope::User, None)];
+
+    let report = registry.reconcile(&sources).await;
+    assert_eq!(report.registered, 0);
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(report.failures[0].stage, PluginExtensionStage::Load);
+    let key = registry.entries.lock().await.keys().next().unwrap().clone();
+    assert_eq!(
+        registry.entries.lock().await.get(&key).unwrap().state,
+        EntryState::PendingRegister
+    );
+
+    transport.fail_load.store(false, Ordering::SeqCst);
+    let report = registry.reconcile(&sources).await;
+    assert_eq!(report.registered, 1);
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_eq!(
+        registry.entries.lock().await.get(&key).unwrap().state,
+        EntryState::Registered
+    );
+}
+
+#[tokio::test]
+async fn cold_start_load_failure_is_retried() {
+    let (_directory, root) = plugin_root();
+    write(&root, "extensions/a.ts", "export {}\n");
+    let transport = RecordingTransport::online();
+    let registry = registry(Arc::clone(&transport));
+    let sources = [source(&root, PluginScope::User, None)];
+    registry.reconcile(&sources).await;
+    let key = registry.entries.lock().await.keys().next().unwrap().clone();
+    let plugin_id = registry
+        .entries
+        .lock()
+        .await
+        .get(&key)
+        .unwrap()
+        .plugin_id
+        .clone();
+
+    // 单元冷启动时 plugin/load 失败：桥接层不会回传逐插件结果，registry 必须自己
+    // 发现插件未装载并回到待注册。
+    transport.fail_load.store(true, Ordering::SeqCst);
+    registry.bridge.ensure_ready().await.unwrap();
+    assert!(registry.bridge.snapshot().await.plugins.is_empty());
+
+    let report = registry.reconcile(&sources).await;
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(report.failures[0].plugin_id, plugin_id);
+    assert_eq!(
+        registry.entries.lock().await.get(&key).unwrap().state,
+        EntryState::PendingRegister
+    );
+
+    transport.fail_load.store(false, Ordering::SeqCst);
+    let report = registry.reconcile(&sources).await;
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_eq!(
+        registry.entries.lock().await.get(&key).unwrap().state,
+        EntryState::Registered
+    );
+    assert!(
+        registry
+            .bridge
+            .snapshot()
+            .await
+            .plugins
+            .contains(&plugin_id)
+    );
+}
+
+#[tokio::test]
+async fn reconcile_retries_pending_remove() {
+    let (_directory, root) = plugin_root();
+    write(&root, "extensions/a.ts", "export {}\n");
+    let transport = RecordingTransport::online();
+    let registry = registry(Arc::clone(&transport));
+    registry
+        .reconcile(&[source(&root, PluginScope::User, None)])
+        .await;
+    registry.bridge.ensure_ready().await.unwrap();
+    let key = registry.entries.lock().await.keys().next().unwrap().clone();
+
+    transport.fail_unload.store(true, Ordering::SeqCst);
+    let report = registry.reconcile(&[]).await;
+    assert_eq!(report.removed, 0);
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(report.failures[0].stage, PluginExtensionStage::Unload);
+    assert_eq!(
+        registry.entries.lock().await.get(&key).unwrap().state,
+        EntryState::PendingRemove
+    );
+
+    transport.fail_unload.store(false, Ordering::SeqCst);
+    let report = registry.reconcile(&[]).await;
+    assert_eq!(report.removed, 1);
+    assert!(registry.entries.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn pending_register_delete_is_not_counted_as_removed() {
+    let (_directory, root) = plugin_root();
+    write(&root, "extensions/a.ts", "export {}\n");
+    let transport = RecordingTransport::offline();
+    let registry = registry(Arc::clone(&transport));
+    registry
+        .reconcile(&[source(&root, PluginScope::User, None)])
+        .await;
+    let key = registry.entries.lock().await.keys().next().unwrap().clone();
+    registry.entries.lock().await.get_mut(&key).unwrap().state = EntryState::PendingRegister;
+
+    let report = registry.reconcile(&[]).await;
+    assert_eq!(report.removed, 0);
+    assert!(registry.entries.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn scan_failure_keeps_existing_entries() {
+    let (_directory, root) = plugin_root();
+    write(&root, "extensions/a.ts", "export {}\n");
+    let registry = registry(RecordingTransport::offline());
+    registry
+        .reconcile(&[source(&root, PluginScope::User, None)])
+        .await;
+    assert_eq!(registry.entries.lock().await.len(), 1);
+
+    // 扫描根消失：保留现有条目，不把整份安装误判为 stale。
+    std::fs::remove_dir_all(root.join("extensions")).unwrap();
+    let report = registry
+        .reconcile(&[source(&root, PluginScope::User, None)])
+        .await;
+    assert_eq!(report.removed, 0);
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(report.failures[0].stage, PluginExtensionStage::Scan);
+    assert_eq!(registry.entries.lock().await.len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn extensions_root_symlink_is_skipped() {
+    let (_directory, root) = plugin_root();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("a.ts"), "export {}\n").unwrap();
+    std::fs::remove_dir(root.join("extensions")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join("extensions")).unwrap();
+    let registry = registry(RecordingTransport::offline());
+    let report = registry
+        .reconcile(&[source(&root, PluginScope::User, None)])
+        .await;
+    assert_eq!(report.registered, 0);
+    assert_eq!(report.failures.len(), 1);
+    assert!(registry.entries.lock().await.is_empty());
 }

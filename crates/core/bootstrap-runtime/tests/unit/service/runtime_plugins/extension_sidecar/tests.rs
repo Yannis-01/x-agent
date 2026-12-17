@@ -186,7 +186,7 @@ fn ut_idle_exit_accepts_only_the_configured_range() {
 }
 
 #[test]
-fn ut_legacy_prefixed_id_is_skipped() {
+fn legacy_prefixed_id_is_skipped() {
     let directory = TempDir::new().unwrap();
     let colliding = directory.path().join("plugin-extension:x.ts");
     let ordinary = directory.path().join("demo.ts");
@@ -200,31 +200,47 @@ fn ut_legacy_prefixed_id_is_skipped() {
 }
 
 #[test]
-fn ut_disabled_flag_without_legacy_does_not_mount() {
+fn disabled_flag_without_legacy_does_not_mount() {
     assert!(!sidecar_required(false, false, false, true));
     assert!(!sidecar_required(false, false, false, false));
 }
 
 #[test]
-fn ut_disabled_flag_keeps_legacy_extensions() {
+fn disabled_flag_keeps_legacy_extensions() {
     assert!(sidecar_required(false, true, false, false));
     assert!(sidecar_required(false, false, true, false));
 }
 
 #[test]
-fn ut_plugin_only_extensions_mount_sidecar() {
+fn plugin_only_extensions_mount_sidecar() {
     assert!(sidecar_required(true, false, false, true));
     assert!(!sidecar_required(true, false, false, false));
 }
 
 #[test]
-fn ut_missing_tool_runtime_fails_mount() {
+fn missing_tool_runtime_fails_mount() {
     assert!(missing_tool_runtime_is_fatal(true));
     assert!(!missing_tool_runtime_is_fatal(false));
 }
 
 #[test]
-fn ut_feature_is_enabled_by_default_and_disabled_by_flag() {
+fn flag_off_without_tool_runtime_keeps_legacy_behavior() {
+    // 开关关闭 + 缺少 ToolRuntimeService：旧扩展按原逻辑处理，不算错误。
+    assert!(sidecar_required(false, true, false, false));
+    assert!(!missing_tool_runtime_is_fatal(false));
+}
+
+#[test]
+fn profile_without_legacy_targets_does_not_skip_plugin_extensions() {
+    // session profile 存在但没有绑定任何旧扩展文件（空 entries 的 all() 为真）：
+    // 插件扩展开启时仍要挂载，关闭时才提前返回。
+    assert!(!profile_skips_mount(true, true));
+    assert!(profile_skips_mount(true, false));
+    assert!(!profile_skips_mount(false, false));
+}
+
+#[test]
+fn feature_is_enabled_by_default() {
     unsafe { std::env::remove_var("CODEAGENT_PLUGIN_EXTENSIONS") };
     assert!(plugin_extensions_enabled());
     for value in ["0", "false", "off", "no", "FALSE"] {
@@ -237,7 +253,7 @@ fn ut_feature_is_enabled_by_default_and_disabled_by_flag() {
 }
 
 #[test]
-fn ut_runtime_entry_availability_follows_the_override() {
+fn runtime_entry_availability_follows_the_override() {
     let directory = TempDir::new().unwrap();
     let entry = directory.path().join("main.ts");
     fs::write(&entry, "").unwrap();

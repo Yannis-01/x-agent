@@ -5,7 +5,8 @@ use std::{
     net::SocketAddr,
 };
 
-pub type TerminalReady = tokio::sync::oneshot::Sender<(SocketAddr, zeroize::Zeroizing<String>)>;
+pub type TerminalReady =
+    tokio::sync::oneshot::Sender<(SocketAddr, zeroize::Zeroizing<String>)>;
 
 pub enum ReadyOutput {
     Stdout,

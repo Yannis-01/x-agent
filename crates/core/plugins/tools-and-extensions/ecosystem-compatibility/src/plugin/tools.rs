@@ -4,7 +4,11 @@ use codeagent_compatibility_plugin_host_manager::{
     PluginTool, SidecarBridge, SidecarError, SidecarErrorKind, ToolContext, ToolExecuteRequest,
     ToolExecuteResponse,
 };
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
 use tool_execution_contracts::{
     ScopeKey, ToolBodyOutput, ToolCatalog, ToolDefinition, ToolExecution, ToolExecutor, ToolName,
     ToolOutputDescriptor, ToolRawOutput, ToolRegistration, ToolRegistrationOptions,
@@ -36,12 +40,21 @@ impl ExtensionTools {
     ) -> Self {
         let mut owners = HashMap::<String, ToolRegistrationOwner>::new();
         let mut registrations = Vec::new();
+        let mut used = HashSet::new();
         for declaration in declarations {
             let owner = owners
                 .entry(declaration.plugin_id.clone())
                 .or_default()
                 .clone();
-            match register_tool(bridge, runtime, scope, declaration, owner, workspace) {
+            match register_tool(
+                bridge,
+                runtime,
+                scope,
+                declaration,
+                owner,
+                workspace,
+                &mut used,
+            ) {
                 Ok(registration) => registrations.push(registration),
                 Err(error) => tracing::warn!(
                     target: LOG_TARGET,
@@ -68,16 +81,23 @@ fn register_tool(
     declaration: PluginTool,
     owner: ToolRegistrationOwner,
     workspace: &str,
+    used: &mut HashSet<String>,
 ) -> Result<ToolRegistration, ToolRuntimeError> {
     let PluginTool { plugin_id, tool } = declaration;
     let plugin_name = extension_plugin_name(&plugin_id);
-    let (registered, wire) = match &plugin_name {
+    let (mut registered, wire) = match &plugin_name {
         Some(name) => (
             format!("{TOOL_NAMESPACE}{name}.{}", tool.name),
             tool.name.clone(),
         ),
         None => (tool.name.clone(), tool.name.clone()),
     };
+    // 同一插件的两个脚本声明同名工具时，用脚本文件名词干区分，两个都能进目录。
+    if !used.insert(registered.clone()) {
+        let stem = extension_file_stem(&plugin_id).unwrap_or_default();
+        registered = format!("{registered}.{stem}");
+        used.insert(registered.clone());
+    }
     let source = ToolSourceId::new(format!("codeagent/extension/{plugin_id}/{}", tool.name))?;
     let definition = build_definition(
         registered,
@@ -90,6 +110,13 @@ fn register_tool(
     )?;
     let options = ToolRegistrationOptions::new(owner, source);
     runtime.register(scope, definition, options)
+}
+
+/// 扩展脚本的文件名词干，用来区分同一插件里同名的工具。
+fn extension_file_stem(plugin_id: &str) -> Option<&str> {
+    let file = plugin_id.rsplit(':').next()?;
+    let name = file.rsplit('/').next()?;
+    Some(name.split('.').next().unwrap_or(name))
 }
 
 /// 插件扩展 ID 里的插件名；旧扩展返回 `None`。
@@ -151,13 +178,7 @@ async fn execute_extension_tool(
         .session_id()
         .as_str()
         .to_owned();
-    // 会话工作目录优先；未知时用户级扩展回退到插件安装根目录，项目级扩展已经被
-    // 会话策略拒绝，不会执行到这里。
-    let directory = bridge
-        .session_cwd(&session_id)
-        .or_else(|| bridge.plugin_root(&plugin_id))
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|| workspace.to_string());
+    let directory = tool_directory(&bridge, &plugin_id, &session_id, &workspace);
     let context = ToolContext {
         session_id,
         call_id: prepared.call().call_id.as_str().to_owned(),
@@ -186,6 +207,24 @@ async fn execute_extension_tool(
         Err(error) if error.json_rpc.is_some() => Ok(produced(remote_error(error))),
         Err(error) => Err(map_error(error)),
     }
+}
+
+/// 工具执行的目录：插件扩展使用会话 cwd，未知时用户级扩展回退到插件安装根目录；
+/// 旧扩展保持固定 workspace，行为不变。
+fn tool_directory(
+    bridge: &SidecarBridge,
+    plugin_id: &str,
+    session_id: &str,
+    workspace: &str,
+) -> String {
+    if !plugin_id.starts_with(EXTENSION_PREFIX) {
+        return workspace.to_owned();
+    }
+    bridge
+        .session_cwd(session_id)
+        .or_else(|| bridge.plugin_root(plugin_id))
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| workspace.to_owned())
 }
 
 fn produced(response: ToolExecuteResponse) -> ToolBodyOutput {

@@ -3121,8 +3121,9 @@ async fn user_extensions_are_visible_to_all_sessions() {
         .unwrap();
     bridge.record_session_cwd("s-1", &root);
     assert!(bridge.allows_plugin_for_session(plugin_id, "s-1"));
-    // 用户级扩展要求会话 cwd 已知；未知时拒绝。
-    assert!(!bridge.allows_plugin_for_session(plugin_id, "unknown"));
+    // 用户级扩展对全部具体会话可见；cwd 未知时放行，工具执行回退插件根目录。
+    assert!(bridge.allows_plugin_for_session(plugin_id, "unknown"));
+    assert!(!bridge.allows_plugin_for_session(plugin_id, ""));
 }
 
 #[tokio::test]
@@ -3311,7 +3312,9 @@ async fn policy_gates_events_and_sdk_without_session_filter() {
     let transport = MockTransport::new(acking(unload_error_handler(Arc::new(AtomicBool::new(
         false,
     )))));
-    let bridge = scoped(transport.clone(), true);
+    // 没有旧版 session requirement：桥接以 `sessions = None` 建立，项目级插件扩展
+    // 仍必须按会话策略过滤事件与 SDK 回调。
+    let bridge = SidecarBridge::new(ext_policy(), transport.clone());
     let plugin_id = "plugin-extension:demo@team:1.0.0:project:abc:extensions/a.ts";
     bridge
         .register_plugin_extension(
@@ -3378,6 +3381,7 @@ async fn empty_registry_drops_events() {
     bridge.notify_event(created_event()).await.unwrap();
     assert!(transport.sent().await.is_empty());
     assert_eq!(transport.starts.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.pending_event_count().await, 0);
 }
 
 #[tokio::test]
@@ -3548,14 +3552,120 @@ async fn cold_start_reloads_plugin_extensions_in_order() {
 
 #[tokio::test]
 async fn legacy_extensions_are_unchanged() {
+    let (directory, root, entry) = plugin_root();
     let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
     let bridge = SidecarBridge::start(policy(), transport.clone())
         .await
         .unwrap();
     bridge.load_plugin(load_request()).await.unwrap();
-    let tools = bridge.tools().await;
-    assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0].plugin_id, "demo");
-    assert_eq!(tools[0].tool.name, "lookup");
+    // 同名文件的插件扩展与旧扩展共存：旧 ID、grant 与装载顺序都不变。
+    let plugin_id = "plugin-extension:demo@team:1.0.0:user:abc:extensions/a.ts";
+    bridge
+        .register_plugin_extension(
+            ext_request(plugin_id, &entry, &root),
+            ExtensionPolicy {
+                project: None,
+                root: root.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let sent = transport.sent().await;
+    let loads = sent_with(&sent, "plugin/load");
+    assert_eq!(loads.len(), 2);
+    assert_eq!(loads[0]["params"]["pluginId"], "demo");
+    assert_eq!(loads[0]["params"]["grants"][0]["grantId"], "g-1");
+    assert_eq!(loads[0]["params"]["grants"][0]["sessionIds"][0], "s-1");
+    assert_eq!(loads[1]["params"]["pluginId"], plugin_id);
+    assert_eq!(
+        loads[1]["params"]["grants"][0]["grantId"],
+        "plugin-extension-sdk"
+    );
+    assert_eq!(
+        bridge.snapshot().await.plugins,
+        vec!["demo".to_owned(), plugin_id.to_owned()]
+    );
     assert!(!bridge.is_security_plugin("demo"));
+    let _ = directory;
+}
+
+#[tokio::test]
+async fn replaced_entry_is_rejected_on_load() {
+    let (_directory, root, entry) = plugin_root();
+    let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
+    let bridge = SidecarBridge::new(ext_policy(), transport.clone());
+    let plugin_id = "plugin-extension:demo@team:1.0.0:user:abc:extensions/a.ts";
+    let request = ext_request(plugin_id, &entry, &root);
+    bridge
+        .register_plugin_extension(
+            request.clone(),
+            ExtensionPolicy {
+                project: None,
+                root: root.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // 注册后入口被替换成目录：下一次装载在 check_entry 阶段拒绝。
+    std::fs::remove_file(&entry).unwrap();
+    std::fs::create_dir(&entry).unwrap();
+
+    let error = bridge.load_plugin(request).await.unwrap_err();
+    assert!(
+        error
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("entry")),
+        "{error:?}"
+    );
+    assert!(transport.sent().await.is_empty());
+}
+
+#[tokio::test]
+async fn tool_catalog_is_process_global() {
+    let (directory, root, entry) = plugin_root();
+    let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
+    let bridge = scoped(transport.clone(), false);
+    let plugin_id = "plugin-extension:demo@team:1.0.0:project:abc:extensions/a.ts";
+    bridge
+        .register_plugin_extension(
+            ext_request(plugin_id, &entry, &root),
+            ExtensionPolicy {
+                project: Some(root.clone()),
+                root: root.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    bridge.ensure_ready().await.unwrap();
+
+    // 工具目录进程级可见，即使当前没有任何项目内会话。
+    let tools = bridge.registered_tools().await;
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].plugin_id, plugin_id);
+
+    let outside = directory.path().join("other");
+    std::fs::create_dir_all(&outside).unwrap();
+    bridge.record_session_cwd("outside", &outside);
+    let error = bridge
+        .execute_tool(ToolExecuteRequest {
+            plugin_id: plugin_id.to_owned(),
+            tool: "lookup".to_owned(),
+            args: serde_json::Map::new(),
+            context: ToolContext {
+                session_id: "outside".to_owned(),
+                call_id: "c-1".to_owned(),
+                directory: outside.to_string_lossy().into_owned(),
+                worktree: outside.to_string_lossy().into_owned(),
+            },
+            budget_ms: 100,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.detail.as_deref(),
+        Some("extension outside session scope")
+    );
 }

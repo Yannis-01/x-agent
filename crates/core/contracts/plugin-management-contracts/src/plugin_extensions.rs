@@ -62,6 +62,8 @@ pub struct PluginExtensionSource {
 /// 一个扩展脚本的失败：身份、阶段与原因。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PluginExtensionFailure {
+    /// 扩展脚本的完整插件 ID（`plugin-extension:...`）。
+    pub plugin_id: String,
     /// 插件名称。
     pub plugin: String,
     /// 插件的版本。

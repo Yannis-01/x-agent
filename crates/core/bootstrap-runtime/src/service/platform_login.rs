@@ -91,7 +91,10 @@ pub async fn with_extension<T>(
 }
 
 /// Scope a synchronous command entry with a trusted login extension.
-pub fn with_extension_sync<T>(extension: PlatformLoginExtension, scope: impl FnOnce() -> T) -> T {
+pub fn with_extension_sync<T>(
+    extension: PlatformLoginExtension,
+    scope: impl FnOnce() -> T,
+) -> T {
     DISTRIBUTION_EXTENSION.sync_scope(std::cell::Cell::new(extension), scope)
 }
 

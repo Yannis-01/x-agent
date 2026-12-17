@@ -43,8 +43,6 @@ struct Reconciled {
     refreshed: Vec<PluginScope>,
     /// 加载失败的安装：插件标识、范围和原因。
     failures: Vec<(String, PluginScope, String)>,
-    /// 本次扩展处理失败的脚本。
-    extension_failures: Vec<PluginExtensionFailure>,
 }
 
 /// 一次重载的结果，对应 `server.reload` 里 `plugins` 类型的那一项。
@@ -62,9 +60,18 @@ pub struct PluginReloaded {
     pub extension_errors: Vec<String>,
 }
 
-/// 扩展失败在重载报告里的写法：插件名、相对路径与原因。
+/// 扩展失败在重载报告里的写法：插件身份、文件、阶段与原因。
 fn extension_error(failure: &PluginExtensionFailure) -> String {
-    format!("{} {}: {}", failure.plugin, failure.file, failure.reason)
+    format!(
+        "{}@{}:{}:{} {} [{}]: {}",
+        failure.plugin,
+        failure.marketplace,
+        failure.version,
+        failure.scope,
+        failure.file,
+        failure.stage.as_str(),
+        failure.reason
+    )
 }
 
 /// 一台已经登记到 MCP 模块的服务器。
@@ -724,7 +731,7 @@ impl PluginCatalog {
             .instance_cache
             .write()
             .unwrap_or_else(|error| error.into_inner()) = instances.clone();
-        reconciled.extension_failures = self.reconcile_extensions_locked(&instances).await;
+        let _ = self.reconcile_extensions_locked(&instances).await;
         reconciled
     }
 
@@ -732,23 +739,25 @@ impl PluginCatalog {
     async fn reconcile_extensions_locked(
         &self,
         instances: &[Arc<PluginInstance>],
-    ) -> Vec<PluginExtensionFailure> {
+    ) -> Option<PluginExtensionReport> {
         let Some(report) = self.catalogs.reconcile_extensions(instances).await else {
             // 扩展服务还没有发布，或者已经随 sidecar 退役；下一次设置变化或重载
             // 会再试一次。
-            return Vec::new();
+            return None;
         };
-        let failures = report.failures.clone();
-        for failure in &failures {
+        for failure in &report.failures {
             tracing::warn!(
-                target: "codeagent_plugin_management",
-                plugin = %failure.plugin,
-                version = %failure.version,
-                marketplace = %failure.marketplace,
-                scope = %failure.scope,
-                file = %failure.file,
-                stage = failure.stage.as_str(),
-                reason = %failure.reason,
+                target: "codeagent_extension_sidecar",
+                {
+                    "plugin.id" = %failure.plugin_id,
+                    "plugin.name" = %failure.plugin,
+                    "plugin.version" = %failure.version,
+                    "plugin.marketplace" = %failure.marketplace,
+                    "plugin.scope" = %failure.scope,
+                    "extension.file" = %failure.file,
+                    stage = failure.stage.as_str(),
+                    reason = %failure.reason,
+                },
                 "plugin extension reconcile failed"
             );
         }
@@ -768,19 +777,21 @@ impl PluginCatalog {
             .last_extension_report
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(report);
-        failures
+        self.last_extension_report()
     }
 
     /// 用缓存的已启用实例重新对齐扩展。扩展服务晚于插件管理发布时，服务发现
     /// 轮询调用这条路径，不重复登记技能、命令、子代理和 MCP 服务器。
-    pub async fn reconcile_extensions_from_cache(&self) {
+    pub async fn reconcile_extensions_from_cache(&self) -> Option<PluginExtensionReport> {
+        // 先取 reconciling 锁再读缓存：并发的完整 reconcile 可能正在更新缓存，先读
+        // 会用旧实例列表把新状态改回去。
+        let _serial = self.reconciling.lock().await;
         let instances = self
             .instance_cache
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        let _serial = self.reconciling.lock().await;
-        let _ = self.reconcile_extensions_locked(&instances).await;
+        self.reconcile_extensions_locked(&instances).await
     }
 
     /// 让扩展集合与 `instances` 一致。`retire` 用空列表清理全部插件扩展。

@@ -83,12 +83,15 @@ pub(crate) async fn mount_extension_sidecar(
             "CodeAgent extension metadata updated"
         );
     }
-    if let Some(scopes) = &scopes
-        && entries_by_id
+    if let Some(scopes) = &scopes {
+        // session profile 存在但没有绑定任何旧扩展文件：插件扩展开启时仍要挂载，
+        // 否则插件扩展会静默失效。
+        let no_legacy_target = entries_by_id
             .iter()
-            .all(|(id, _)| scopes.sessions_for(id).is_empty())
-    {
-        return Ok(());
+            .all(|(id, _)| scopes.sessions_for(id).is_empty());
+        if profile_skips_mount(no_legacy_target, plugin_extensions) {
+            return Ok(());
+        }
     }
     let workspace: Arc<str> = Arc::from(std::env::current_dir()?.to_string_lossy().as_ref());
     let current = runtime
@@ -228,6 +231,12 @@ pub(crate) async fn mount_extension_sidecar(
     }
     tracing::info!(target: LOG_TARGET, "CodeAgent extension sidecar mounted");
     Ok(())
+}
+
+/// session profile 是否让挂载直接返回。插件扩展开启时不能提前返回：profile 只约束
+/// 旧扩展的会话授权，插件扩展按自己的安装范围与项目目录判断可见性。
+fn profile_skips_mount(no_legacy_target: bool, plugin_extensions: bool) -> bool {
+    no_legacy_target && !plugin_extensions
 }
 
 /// 是否需要挂载 sidecar：插件扩展开启时只要有运行时入口就挂载；关闭时沿用旧规则，

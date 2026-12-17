@@ -176,13 +176,11 @@ fn root_token_required() -> Response {
 }
 
 /// 读端点接受任何已鉴别的调用者：启动器，或者带 read 作用域的设备令牌。
-#[allow(clippy::result_large_err)]
 fn require_read(principal: Option<RequestPrincipal>) -> Result<(), Response> {
     principal.map(|_| ()).ok_or_else(unauthorized)
 }
 
 /// 契约要求根令牌的操作：只有本机启动器的身份可以调用，设备令牌返回 403。
-#[allow(clippy::result_large_err)]
 fn require_root(principal: Option<RequestPrincipal>) -> Result<(), Response> {
     match principal {
         Some(RequestPrincipal::Launcher) => Ok(()),
