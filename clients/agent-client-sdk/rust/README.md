@@ -49,13 +49,9 @@ println!("{}", serde_json::json!({
 }));
 ```
 
-部署时将支持常驻协议的 `codeagent`（Windows 为 `codeagent.exe`）放在应用可执行文件旁边。SDK 也识别旧版 `codeagent-core` 和运行时包 `codeagentcli`，并支持已配置的 `CODEAGENT_BINARY_PATH` 或 SDK 运行时目录。默认服务数据目录按当前用户选择：
+部署时将支持常驻协议的 `codeagent`（Windows 为 `codeagent.exe`）放在应用可执行文件旁边。SDK 也识别旧版 `codeagent-core` 和运行时包 `codeagentcli`，并支持已配置的 `CODEAGENT_BINARY_PATH` 或 SDK 运行时目录。默认服务数据目录是用户主目录下的 `.cac`。
 
-- macOS：`~/Library/Application Support/codeagent/resident`
-- Linux：`$XDG_DATA_HOME/codeagent/resident`，未设置时使用 `~/.local/share/codeagent/resident`
-- Windows：`%LOCALAPPDATA%\codeagent\resident`
-
-多个项目默认共享服务。`codeagent` 产品入口采用同一规则。显式 `ResidentOptions.data_dir` 优先于绝对路径 `CODEAGENT3_CONFIG_DIR`，未设置时使用上述平台目录；相对覆盖路径会被拒绝。项目工作目录通过 `ResidentOptions.directory` 传递，不改变宿主身份。需要隔离数据或自定义宿主时，从 `ResidentOptions::default()` 开始只设置需要覆盖的字段。Unix 下已有的按需数据目录须属于当前用户，权限为 `0700`。Windows 下首次拉起需要调用进程所在的 Job 允许创建独立子进程。
+多个项目默认共享服务。`codeagent` 产品入口采用同一规则。显式 `ResidentOptions.data_dir` 优先于绝对路径 `CODEAGENT3_CONFIG_DIR`，未设置时使用 `~/.cac`；相对覆盖路径会被拒绝。项目工作目录通过 `ResidentOptions.directory` 传递，不改变宿主身份。需要隔离数据或自定义宿主时，从 `ResidentOptions::default()` 开始只设置需要覆盖的字段。Unix 下已有的按需数据目录须属于当前用户，权限为 `0700`。Windows 下首次拉起需要调用进程所在的 Job 允许创建独立子进程。
 
 TUI、Desktop、ACP 适配器等需要选择 Data/Fetch 工厂或添加转换器时，使用 `resident_client_options` 获取带自动续签的 transport，再构造所需客户端。关闭客户端不会停止宿主。浏览器经一次性连接码获得浏览器凭据；Mobile 使用网关或显式远程接入，不读取本机发现文件。
 

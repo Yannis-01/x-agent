@@ -113,9 +113,12 @@ async fn sdv_mode_decision_matrix() {
         );
     }
     let inside_write = json!({ "isReadOnly": false, "resolvedFilePath": "/work/project/a.txt" });
+    let inside_read = json!({ "isReadOnly": true, "resolvedFilePath": "/work/project/a.txt" });
     let read_only = json!({ "isReadOnly": true });
-    let cases: [(&str, Value, &str); 7] = [
+    let cases: [(&str, Value, &str); 9] = [
+        ("default", inside_read, "allow"),
         ("default", read_only.clone(), "ask"),
+        ("default", inside_write.clone(), "ask"),
         ("plan", read_only.clone(), "allow"),
         ("plan", json!({ "isReadOnly": false }), "deny"),
         ("acceptEdits", inside_write, "allow"),
@@ -123,6 +126,9 @@ async fn sdv_mode_decision_matrix() {
         ("dontAsk", read_only.clone(), "deny"),
         ("auto", json!({ "isReadOnly": false }), "deny"),
     ];
+    let outside_read = json!({ "isReadOnly": true, "resolvedFilePath": "/outside/a.txt" });
+    set_mode(&root, "default").await;
+    assert_eq!(code(&decide(&root, "ask-tool", outside_read).await), "ask");
     for (mode, input, expected) in cases {
         set_mode(&root, mode).await;
         assert_eq!(

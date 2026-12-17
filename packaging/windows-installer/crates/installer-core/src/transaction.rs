@@ -576,8 +576,7 @@ impl InstallerEngine {
 
         // Persist install_dir env var (`CLI_INSTALL_DIR`) based on scope.
         // Only persist `CODEAGENT3_CONFIG_DIR` when the user chose a non-default config directory;
-        // when keeping `%USERPROFILE%\.cac`, Core and TUI natively separate user config (`~/.cac`)
-        // from resident runtime state (`%LOCALAPPDATA%\codeagent\resident`) without `.cac\.cac` nesting.
+        // when keeping `%USERPROFILE%\.cac`, Core and TUI resolve it natively as the user home.
         let mut configured_env_vars = Vec::new();
         let install_env_var = self.branding.install_dir_env_var.trim();
         let uses_default_config_dir = is_default_config_dir(data_dir, &self.branding);

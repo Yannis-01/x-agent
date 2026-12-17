@@ -125,6 +125,9 @@ impl super::State {
             };
             self.listeners
                 .retain(|listener| listener.send(change.clone()).is_ok());
+            if origin == ChangeOrigin::ExternalChange && file.source == ConfigSource::User {
+                self.global_committed();
+            }
         }
     }
 }
@@ -207,7 +210,13 @@ impl SettingsEngine {
         };
         blocking(move || {
             let _gates = (settings_gate, cac_gate);
-            write.commit(settings_mut.as_ref(), cac_mut.as_ref())
+            let result = write.commit(settings_mut.as_ref(), cac_mut.as_ref());
+            // A single edit can change both files. Publish once while both gates
+            // are still held, including a confirmed first write on PartialGlobal.
+            if source == WritableSource::User {
+                write.engine.state().global_committed();
+            }
+            result
         })
         .await
     }

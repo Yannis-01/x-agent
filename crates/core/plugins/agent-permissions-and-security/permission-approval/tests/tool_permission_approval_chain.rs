@@ -71,35 +71,44 @@ async fn run_without_approval(chain: &Chain, call: ToolCall, what: &str) -> Verd
     verdict(&result)
 }
 
-/// SDV for the default mode ask flow on the real Read tool.
+/// SDV for the default mode ask flow on the real Write tool.
 /// # Brief
-/// A Read without an allow rule stops in the approval plugin, shows the session and call to the user,
-/// and returns the file only after a Once reply; the reply is not kept for later calls.
+/// A Write without an allow rule stops in the approval plugin, shows the session and call to the
+/// user, and writes the file only after a Once reply; the reply is not kept for later calls.
 #[tokio::test]
-async fn default_mode_runs_a_read_only_tool_after_each_approval() {
-    let chain = Chain::mount_tool("read").await;
-    std::fs::write(chain.workspace.join("notes.txt"), "hello chain\n").unwrap();
+async fn default_mode_writes_a_file_only_after_each_approval() {
+    let chain = Chain::mount_tool("write").await;
 
-    let invoking = chain.start(read_call(&chain, "notes.txt"));
+    let invoking = chain.start(chain.call(
+        "Write",
+        "call-default-write",
+        json!({"file_path": "notes.txt", "content": "hello chain\n"}),
+    ));
     let pending = chain.wait_pending().await;
     assert_eq!(pending.session_id.as_deref(), Some("s"));
-    assert_eq!(pending.call_id.as_deref(), Some("call-read"));
+    assert_eq!(pending.call_id.as_deref(), Some("call-default-write"));
     assert!(
         !invoking.is_finished(),
-        "Read reached the filesystem before the reply"
+        "Write reached the filesystem before the reply"
     );
     chain.reply(&pending.id, ReplyChoice::Once).await;
-    let result = completed(verdict(&invoking.await.unwrap()), "Read after Once");
-    assert!(result.content.contains("hello chain"), "{}", result.content);
+    completed(verdict(&invoking.await.unwrap()), "Write after Once");
+    assert_eq!(
+        std::fs::read_to_string(chain.workspace.join("notes.txt")).unwrap(),
+        "hello chain\n"
+    );
     assert_no_pending(&chain).await;
 
-    // “允许一次”只对这一次调用有效：同一个文件再读一次仍然要询问。
-    let again =
-        chain.start(chain.call("Read", "call-read-again", json!({"file_path": "notes.txt"})));
+    // “允许一次”只对这一次调用有效：同一个文件再写一次仍然要询问。
+    let again = chain.start(chain.call(
+        "Write",
+        "call-default-write-again",
+        json!({"file_path": "notes.txt", "content": "second\n"}),
+    ));
     let pending = chain.wait_pending().await;
     assert!(!again.is_finished());
     chain.reply(&pending.id, ReplyChoice::Once).await;
-    completed(verdict(&again.await.unwrap()), "second Read after Once");
+    completed(verdict(&again.await.unwrap()), "second Write after Once");
 }
 
 /// SDV for a rejected Write on the real Write tool.
@@ -146,24 +155,33 @@ async fn rejected_edit_keeps_the_file_content() {
 /// SDV for the Always reply on a real tool call.
 /// # Brief
 /// An Always reply lets the current call run and adds an allow rule for the tool through the settings
-/// plugin, so the next call of the same tool finishes without an approval request.
+/// plugin, so the next call of the same tool finishes without an approval request. The tool is Write:
+/// default mode already runs a Read inside the working directory without asking.
 #[tokio::test]
 async fn always_allow_keeps_the_tool_allowed_for_later_calls() {
-    let chain = Chain::mount_tool("read").await;
-    std::fs::write(chain.workspace.join("notes.txt"), "always\n").unwrap();
+    let chain = Chain::mount_tool("write").await;
+    std::fs::write(chain.workspace.join("notes.txt"), "kept\n").unwrap();
 
-    let invoking = chain.start(read_call(&chain, "notes.txt"));
+    let invoking = chain.start(write_call(&chain, "fresh.txt", "always\n"));
     let pending = chain.wait_pending().await;
     chain.reply(&pending.id, ReplyChoice::Always).await;
-    completed(verdict(&invoking.await.unwrap()), "Read after Always");
+    completed(verdict(&invoking.await.unwrap()), "Write after Always");
+    assert_eq!(
+        std::fs::read_to_string(chain.workspace.join("fresh.txt")).unwrap(),
+        "always\n"
+    );
 
     let later = run_without_approval(
         &chain,
-        chain.call("Read", "call-second", json!({"file_path": "notes.txt"})),
-        "the second Read after Always",
+        write_call(&chain, "later.txt", "later\n"),
+        "the second Write after Always",
     )
     .await;
-    completed(later, "second Read after Always");
+    completed(later, "second Write after Always");
+    assert_eq!(
+        std::fs::read_to_string(chain.workspace.join("later.txt")).unwrap(),
+        "later\n"
+    );
     assert_no_pending(&chain).await;
 }
 

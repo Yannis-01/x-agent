@@ -10,8 +10,8 @@ use axum::{
 use codeagent_plugin_http_server::HttpServerPlugin;
 use codeagent_plugin_model_selection::{
     CatalogAuthorization, CatalogCaller, CatalogProviderRead, CatalogRead, CatalogReader,
-    CatalogScopeResolver, DeclaredProviderRead, DeclaredUnavailable, ModelSelectionPlugin,
-    ProvidersReadCheck, RefreshPublisher, SelectionConfig,
+    CatalogScopeResolver, DeclaredProviderRead, DeclaredUnavailable, DefaultModelUpdater,
+    ModelSelectionPlugin, ProvidersReadCheck, RefreshPublisher, SelectionConfig,
 };
 mod support;
 use cordis_plugin_sdk::{
@@ -175,6 +175,10 @@ struct Fixture {
 }
 
 async fn start(providers_read: bool) -> Fixture {
+    start_with_updater(providers_read, None).await
+}
+
+async fn start_with_updater(providers_read: bool, updater: Option<DefaultModelUpdater>) -> Fixture {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let context = runtime.context();
     let http = context
@@ -227,11 +231,14 @@ async fn start(providers_read: bool) -> Fixture {
         })
     };
     let providers: ProvidersReadCheck = Arc::new(move |_| providers_read);
-    let config = SelectionConfig::new(Arc::new(Preferences::default()), catalog)
+    let mut config = SelectionConfig::new(Arc::new(Preferences::default()), catalog)
         .with_catalog_reader(reader)
         .with_catalog_scope_resolver(scope)
         .with_refresh_publisher(refresh)
         .with_providers_read_check(providers);
+    if let Some(updater) = updater {
+        config = config.with_default_model_updater(updater);
+    }
     let selection = context.plugin(ModelSelectionPlugin, config).await;
     selection
         .expect("model selection plugin")
@@ -437,6 +444,35 @@ async fn default_model_reports_the_deployment_default() {
         body["deployment_default"],
         json!({"provider_id": "first", "model_id": "model-a"})
     );
+}
+
+#[tokio::test]
+async fn unavailable_default_model_updater_does_not_fall_back_to_a_direct_write() {
+    let updater: DefaultModelUpdater = Arc::new(|_, _, _| Err(ModelSelectionError::Unavailable));
+    let fixture = start_with_updater(true, Some(updater)).await;
+    let path = "/api/v1/preferences/default-model";
+    let (status, body, _) = request(
+        &fixture.router,
+        Method::PUT,
+        path,
+        Some(RequestPrincipal::Launcher),
+        false,
+        Some(json!({"model": {"provider_id": "second", "model_id": "model-b"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+
+    let (status, body, _) = request(
+        &fixture.router,
+        Method::GET,
+        path,
+        Some(RequestPrincipal::Launcher),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["model"], Value::Null);
 }
 
 #[tokio::test]

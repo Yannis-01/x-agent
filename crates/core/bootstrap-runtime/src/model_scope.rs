@@ -2,10 +2,13 @@
 
 use crate::ServerState;
 use agent_runtime_contracts::TurnAdmissionScope;
+use codeagent_plugin_configuration_and_feature_flags::{
+    WorkspaceConfigResolver, WorkspaceConfigScopeError,
+};
 use codeagent_plugin_model_custom::CustomModels;
 use codeagent_plugin_session_management::plugin::codeagent::session::SessionDirectoryLookup;
 use codeagent_plugin_session_management::storage::{ModelWorkspaceMatch, SqliteStore};
-use codeagent_plugin_workspace_management::{WorkspaceError, WorkspaceService};
+use codeagent_plugin_workspace_management::{WorkspaceError, WorkspaceId, WorkspaceService};
 use cordis_rs::{Context, ServiceLookupError, ServiceRef};
 use core_contracts::ModelRouteScope;
 use model_access_contracts::ModelSelectionError;
@@ -325,6 +328,80 @@ pub(crate) fn resolve_model_workspace(
         return Err(ModelScopeError::WorkspaceNotFound);
     }
     Ok(resolved)
+}
+
+/// Devices use the owner-scoped session inventory. A launcher can also use an
+/// explicit directory or a workspace registered via /workspaces before any session.
+pub(crate) fn settings_workspace_resolver(
+    store: codeagent_plugin_session_management::storage::SqliteStore,
+    context: cordis_rs::Context,
+) -> WorkspaceConfigResolver {
+    use WorkspaceConfigScopeError as Error;
+    use core_runtime_services::http_server::RequestPrincipal;
+    WorkspaceConfigResolver(std::sync::Arc::new(
+        move |principal, workspace, directory| {
+            let scope = match principal {
+                RequestPrincipal::Launcher if workspace.is_none() => {
+                    return directory.map(PathBuf::from).ok_or(Error::InvalidSelector);
+                }
+                RequestPrincipal::Launcher => TurnAdmissionScope::Launcher,
+                RequestPrincipal::Device { owner_id } => TurnAdmissionScope::Owner(owner_id),
+            };
+            // Resolve ids separately. The caller checks the canonical root against any
+            // accompanying directory before binding it to the settings service.
+            let path = directory.filter(|_| workspace.is_none());
+            let canonical = path.and_then(|p| Path::new(p).canonicalize().ok());
+            let stored = match store
+                .model_workspace_scope(
+                    scope,
+                    workspace,
+                    path,
+                    canonical.as_deref().and_then(Path::to_str),
+                )
+                .map_err(|_| Error::Unavailable)?
+            {
+                ModelWorkspaceMatch::Unique(_, root) => Some(PathBuf::from(root)),
+                ModelWorkspaceMatch::Missing => None,
+                ModelWorkspaceMatch::Ambiguous => return Err(Error::NotFound),
+            };
+            if let (RequestPrincipal::Launcher, Some(id)) = (principal, workspace)
+                && WorkspaceId::parse(id).is_some()
+                && let Some(registered) = registered_settings_root(&context, id)?
+            {
+                // Both inventories allocate IDs independently. Never pick one of
+                // two different projects based on lookup order.
+                if let Some(root) = stored.as_ref()
+                    && root.canonicalize().map_err(|_| Error::NotFound)?
+                        != registered.canonicalize().map_err(|_| Error::NotFound)?
+                {
+                    return Err(Error::NotFound);
+                }
+                return Ok(registered);
+            }
+            stored.ok_or(Error::NotFound)
+        },
+    ))
+}
+
+fn registered_settings_root(
+    context: &cordis_rs::Context,
+    id: &str,
+) -> Result<Option<PathBuf>, WorkspaceConfigScopeError> {
+    use WorkspaceConfigScopeError::Unavailable;
+    // Settings starts before the optional Workspace plugin. Resolve its current
+    // generation per request, on the settings handler's spawn_blocking thread.
+    let workspaces = match context.get::<WorkspaceService>() {
+        Ok(workspaces) => workspaces,
+        Err(cordis_rs::ServiceLookupError::Missing { .. }) => return Ok(None),
+        Err(_) => return Err(Unavailable),
+    };
+    tokio::runtime::Handle::try_current()
+        .map_err(|_| Unavailable)?
+        .block_on(
+            workspaces.call_async(|service, _| async move { service.get_workspace_path(id).await }),
+        )
+        .map_err(|_| Unavailable)?
+        .map_err(|_| Unavailable)
 }
 
 fn canonical_launcher_directory(directory: &str) -> Result<PathBuf, ModelScopeError> {

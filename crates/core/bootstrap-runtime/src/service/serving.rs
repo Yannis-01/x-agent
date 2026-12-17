@@ -29,7 +29,7 @@ use codeagent_plugin_cac_llm::{
 };
 use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway};
 use codeagent_plugin_configuration_and_feature_flags::{
-    ModelProviderSettings, settings::ProjectModelSettings,
+    ModelProviderSettings, UserGlobalSettings, settings::ProjectModelSettings,
 };
 use codeagent_plugin_model_custom::{
     CustomModelConfig, CustomModelPlugin, CustomModelPluginConfig, CustomModels,
@@ -471,6 +471,24 @@ impl LocalService {
                 }
             })
         }));
+        // 两个 HTTP 写入口共用 Settings 的写锁和通知判定。按请求查找当前代次。
+        let preference_inputs = Arc::downgrade(&transcript_inputs);
+        selection_config = selection_config.with_default_model_updater(Arc::new(
+            move |selector, scope, requested| {
+                let inputs = preference_inputs
+                    .upgrade()
+                    .ok_or(ModelSelectionError::Unavailable)?;
+                // Settings 暂不可用时拒绝写入，避免绕过写锁和全局通知。
+                let settings = inputs
+                    .context
+                    .as_ref()
+                    .and_then(|ctx| ctx.get::<UserGlobalSettings>().ok())
+                    .ok_or(ModelSelectionError::Unavailable)?;
+                settings
+                    .call(|settings, _| settings.update_default_model(selector, scope, requested))
+                    .map_err(|_| ModelSelectionError::Unavailable)?
+            },
+        ));
         let provider_credentials =
             Arc::new((self.state.auth_token.clone(), self.state.devices.clone()));
         let providers_read_credentials = Arc::downgrade(&provider_credentials);

@@ -17,7 +17,8 @@ use std::{convert::Infallible, future::Future, io, pin::Pin, sync::Arc};
 
 use crate::TranscriptModelStore;
 use crate::http::{
-    CatalogReader, CatalogScopeResolver, HttpState, ProvidersReadCheck, RefreshPublisher,
+    CatalogReader, CatalogScopeResolver, DefaultModelUpdater, HttpState, ProvidersReadCheck,
+    RefreshPublisher,
 };
 
 mod factory;
@@ -62,6 +63,7 @@ pub struct SelectionConfig {
     scope_resolver: Option<CatalogScopeResolver>,
     refresh_publisher: Option<RefreshPublisher>,
     providers_read: Option<ProvidersReadCheck>,
+    default_model_updater: Option<DefaultModelUpdater>,
 }
 
 impl SelectionConfig {
@@ -94,6 +96,7 @@ impl SelectionConfig {
             scope_resolver: None,
             refresh_publisher: None,
             providers_read: None,
+            default_model_updater: None,
         }
     }
 
@@ -187,6 +190,12 @@ impl SelectionConfig {
         self.providers_read = Some(check);
         self
     }
+
+    /// 仅用于 HTTP 写入口。宿主可协调配置通知，并通过传入的选择器提交一次写入。
+    pub fn with_default_model_updater(mut self, update: DefaultModelUpdater) -> Self {
+        self.default_model_updater = Some(update);
+        self
+    }
 }
 
 pub struct ModelSelectionPlugin;
@@ -261,6 +270,7 @@ impl Plugin for ModelSelectionPlugin {
                     scope_resolver: config.scope_resolver.clone(),
                     refresh: config.refresh_publisher.clone(),
                     providers_read: config.providers_read.clone(),
+                    default_model_updater: config.default_model_updater.clone(),
                 }),
             )
             .map_err(io::Error::other)?;

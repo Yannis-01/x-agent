@@ -1,5 +1,6 @@
 //! 权限事件转换：新格式转换为 SDK 字段，历史格式交回调用方原样输出，结果能按 SDK 类型解码。
 use super::*;
+use serde_json::json;
 use core_contracts::sse_event::EnvelopeVisibility;
 use core_wire::events::permission::{
     EventPermissionAskedProperties, EventPermissionModeChangedProperties,
@@ -29,8 +30,9 @@ fn adapted(kind: &str, properties: Value) -> Value {
     }
     .unwrap()
     .expect("new-format properties are converted");
-    assert_eq!(converted.sdk_type, kind);
-    converted.properties
+    let (kind_out, properties) = converted.into_parts();
+    assert_eq!(kind_out, kind);
+    properties
 }
 
 /// SDV for the asked event.

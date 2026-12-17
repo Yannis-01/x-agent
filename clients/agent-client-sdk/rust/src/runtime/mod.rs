@@ -482,7 +482,7 @@ impl Client {
         let path = path.map(serde_json::to_value).transpose()?;
         let path = render_path(template, path.as_ref())?;
         let query = query.map(serde_json::to_value).transpose()?;
-        let query = self.render_query(template, query.as_ref())?;
+        let query = self.render_query(&method, template, query.as_ref())?;
         let mut url = format!("{}{path}", self.base_url.as_str().trim_end_matches('/'));
         if !query.is_empty() {
             url.push('?');
@@ -511,7 +511,12 @@ impl Client {
         })
     }
 
-    fn render_query(&self, template: &str, query: Option<&Value>) -> Result<String, SdkError> {
+    fn render_query(
+        &self,
+        method: &Method,
+        template: &str,
+        query: Option<&Value>,
+    ) -> Result<String, SdkError> {
         let fields = query
             .map(|value| {
                 value
@@ -519,11 +524,13 @@ impl Client {
                     .ok_or(SdkError::InvalidInput("query parameters"))
             })
             .transpose()?;
-        let explicit_directory = fields
-            .and_then(|fields| fields.get("directory"))
-            .is_some_and(|directory| !directory.is_null());
+        let explicit_location = fields.is_some_and(|fields| {
+            let present = |key: &str| fields.get(key).is_some_and(|value| !value.is_null());
+            present("directory")
+                || (method == Method::PATCH && template == "/config" && present("workspace"))
+        });
         let mut encoded = serialize_query_pairs(fields)?;
-        if !explicit_directory
+        if !explicit_location
             && directory_route(self.version, template)
             && let Some(directory) = &self.directory
         {

@@ -65,7 +65,7 @@ evaluate_permission(request)
 
 | 模式 | 结果 A 为 Ask 时 |
 |---|---|
-| default | Ask |
+| default | 只读且路径在允许目录内 → Allow；其余 Ask |
 | plan | 只读 → Allow；写 → Deny |
 | acceptEdits | 写且路径在允许目录内 → Allow；其余 Ask |
 | bypassPermissions | Allow |
@@ -197,6 +197,14 @@ Agent Runtime 不读取审批记录，只监听通知事件：`permission.asked`
 判断为“询问”时，权限插件只告诉工具运行时需要询问；随后工具运行时发出 `tool.execute.ask`，由审批插件等待用户。两个插件之间不直接调用。
 
 工具调用里的调用 ID、会话 ID、调用主体、工具名和工具入参来自工具运行时的事件。工具版本在事件里没有，暂记为未知。测试见 [permission_tool_events.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/tests/permission_tool_events.rs)。
+
+### 改写权限结论
+
+其他插件可以基于权限插件的原始结论生成新结论：监听 permission.evaluate.decision 事件，参数是本次调用资料和当前结论，返回改写后的结论。权限插件在得出原始结论后、把它返回给工具运行时之前派发这个事件；	ool.execute.before 和 	ool.execute.ask 审批复核两条路径使用同一套改写。
+
+事件类型是 [PermissionDecisionRewriteEvent](../crates/core/contracts/permission-contracts/src/decision_rewrite.rs)，参数里的结论是三态的 DecisionRewriteValue，字段与权限插件内部的 PermissionDecision 一致。它是 waterfall：多个监听器按顺序处理，每个监听器看到的是上游给出的结论；没有监听器或监听器原样返回时，结论不变。
+
+这个事件不限制改写方向，可以把允许改成拒绝，也可以把拒绝改成允许。只应让受信插件监听它。改写失败时本次权限判断按失败处理，不会退回原始结论。测试见 [permission_decision_rewrite.rs](../crates/core/plugins/agent-permissions-and-security/permission/tests/permission_decision_rewrite.rs)。
 
 ## 配置模块怎么接入
 

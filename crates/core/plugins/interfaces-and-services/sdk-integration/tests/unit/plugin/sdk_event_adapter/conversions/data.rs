@@ -25,3 +25,20 @@ fn renamed_event_uses_the_sdk_type_in_the_sse_name_and_payload() {
         );
     }
 }
+
+#[test]
+fn catalog_properties_supply_the_sdk_discriminator() {
+    use crate::plugin::sdk_event_adapter::adapted::AdaptedEvent;
+    use core_wire::events::catalog::EventCatalogModelUpdatedProperties;
+
+    let event = AdaptedEvent::new(EventCatalogModelUpdatedProperties {
+        revision: Some(3.0),
+        model: None,
+    })
+    .unwrap();
+
+    assert_eq!(
+        event.into_parts(),
+        ("catalog.model.updated".to_owned(), json!({"revision": 3.0}))
+    );
+}

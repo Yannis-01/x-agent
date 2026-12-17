@@ -86,9 +86,11 @@ fn sample_call(chain: &Chain, tool: &str) -> ToolCall {
 /// SDV for the six permission modes against every real tool.
 /// # Brief
 /// Each cell mounts one real tool in one permission mode and sends one call without any user rule.
-/// Read is read-only, so plan mode runs it; the other tools write or run commands, so plan mode and
-/// dontAsk mode deny them. acceptEdits mode allows Write and Edit because both tools declare their
-/// target path inside the working directory; shell commands have no file path and still ask.
+/// default mode runs Read because it is a read-only call on a path inside the working directory;
+/// Write, Edit and the shells still ask. Read is read-only, so plan mode runs it; the other tools
+/// write or run commands, so plan mode and dontAsk mode deny them. acceptEdits mode allows Write and
+/// Edit because both tools declare their target path inside the working directory; shell commands
+/// have no file path and still ask.
 #[tokio::test]
 async fn every_permission_mode_routes_every_tool_as_designed() {
     #[derive(Clone, Copy, PartialEq, Debug)]
@@ -99,7 +101,7 @@ async fn every_permission_mode_routes_every_tool_as_designed() {
     }
     let asked = Expect::Asked;
     let cells: [(&str, &str, Expect); 25] = [
-        ("read", "default", asked),
+        ("read", "default", Expect::Allowed),
         ("read", "plan", Expect::Allowed),
         ("read", "acceptEdits", asked),
         ("read", "dontAsk", Expect::Denied),
