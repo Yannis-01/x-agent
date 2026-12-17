@@ -161,9 +161,10 @@ pub(super) fn subscribe(
     ctx: &PluginRunContext,
     tx: mpsc::Sender<Event>,
     stats: Arc<Diagnostics>,
+    capture: bool,
 ) -> Result<(), ResourceError> {
     let sink = Sink { ctx, tx, stats };
-    content::subscribe(&sink)?;
+    content::subscribe(&sink, capture)?;
     sink.listen::<ev::AgentCreatedEvent>(|e, _| {
         Ok(Fact::Created(id(e
             .properties
@@ -237,7 +238,7 @@ pub(super) fn subscribe(
             Details::None,
         ))
     })?;
-    sink.listen::<ev::ToolCallStartedEvent>(|e, stats| {
+    sink.listen::<ev::ToolCallStartedEvent>(move |e, stats| {
         let p = e.properties;
         Ok(Fact::Content(Box::new(crate::content::Notice::StartTool {
             run: run(p.session_id.as_str(), p.run_id.as_str())?,
@@ -246,7 +247,7 @@ pub(super) fn subscribe(
                 call: key(&p.call_id)?,
             },
             name: optional_name(&p.tool, stats),
-            input: crate::content::Body::json(&p.input),
+            input: content::tool_input(capture, &p.input),
         })))
     })?;
     sink.listen::<PermissionRequestAsked>(|e, _| {

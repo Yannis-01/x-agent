@@ -1,4 +1,6 @@
 //! Exercise Cordis delivery, deactivation, and the actual OTLP/HTTP payload.
+#[path = "plugin/settings.rs"]
+mod settings;
 mod support;
 
 use agent_runtime_contracts::{
@@ -21,6 +23,14 @@ use tokio::{
 };
 
 async fn receive_body(stream: TcpStream) -> (String, Vec<u8>) {
+    read_request(stream, Some("Basic cGs6c2s="), None).await
+}
+
+async fn read_request(
+    stream: TcpStream,
+    authorization: Option<&str>,
+    api_key: Option<&str>,
+) -> (String, Vec<u8>) {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).await.unwrap();
@@ -40,7 +50,11 @@ async fn receive_body(stream: TcpStream) -> (String, Vec<u8>) {
         let (key, value) = line.split_once(':').unwrap();
         headers.insert(key.to_ascii_lowercase(), value.trim().to_owned());
     }
-    assert_eq!(headers["authorization"], "Basic cGs6c2s=");
+    assert_eq!(
+        headers.get("authorization").map(String::as_str),
+        authorization
+    );
+    assert_eq!(headers.get("x-api-key").map(String::as_str), api_key);
     assert_eq!(headers["content-type"], "application/x-protobuf");
     let mut body = vec![0; headers["content-length"].parse().unwrap()];
     reader.read_exact(&mut body).await.unwrap();

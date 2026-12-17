@@ -19,4 +19,32 @@ environment_management_contracts::declare!(
     Field::new(CA_FILE),
     Field::new(HEADERS).sensitive(),
     Field::new(HEADERS_FILE).sensitive(),
+    Field::new("CODEAGENT_OTEL_TOKEN").sensitive(),
+    Field::new("CODEAGENT_OTEL_PASSWORD").sensitive(),
+    Field::new("CODEAGENT_OTEL_API_KEY").sensitive(),
+    Field::new("CODEAGENT_OTEL_TRACES_SECRET").sensitive(),
+    Field::new("CODEAGENT_OTEL_METRICS_SECRET").sensitive(),
+    Field::new("CODEAGENT_OTEL_LOGS_SECRET").sensitive(),
 );
+
+// A user settings reference may only name a declared credential slot. In
+// particular, never forward a model key or the legacy JSON headers as a token.
+pub(crate) fn credential(name: &str) -> Result<String, crate::ConfigError> {
+    if !matches!(
+        name,
+        "CODEAGENT_OTEL_TOKEN"
+            | "CODEAGENT_OTEL_PASSWORD"
+            | "CODEAGENT_OTEL_API_KEY"
+            | "CODEAGENT_OTEL_TRACES_SECRET"
+            | "CODEAGENT_OTEL_METRICS_SECRET"
+            | "CODEAGENT_OTEL_LOGS_SECRET"
+    ) {
+        return Err(crate::ConfigError);
+    }
+    ENVIRONMENT
+        .read(name)
+        .ok()
+        .flatten()
+        .and_then(|s| s.into_string().ok())
+        .ok_or(crate::ConfigError)
+}

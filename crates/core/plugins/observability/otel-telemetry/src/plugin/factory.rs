@@ -1,6 +1,6 @@
 //! The logical owner is stable while its Cordis components retain their service names.
 use super::OtelTelemetryPlugin;
-use crate::{Config, LOG_TARGET};
+use crate::{Config, config::Source, env_access};
 use cordis_plugin_sdk::{Context, DisposeReport, FiberHandle, Plugin};
 use std::io;
 
@@ -18,16 +18,11 @@ impl Factory {
         crate::DESCRIPTOR
     }
 
-    /// Resolve the optional built-in before Cordis allocates a Fiber.
-    /// A disabled or invalid destination must not create an idle collector.
+    /// The host calls this after installing the environment adapter. Its
+    /// availability is the lifecycle guard, not the value of the legacy switch.
     pub fn registration(&self) -> Option<(OtelTelemetryPlugin, Config)> {
-        match Config::from_env() {
-            Ok(config) => config.map(|config| (OtelTelemetryPlugin, config)),
-            Err(_) => {
-                tracing::warn!(target: LOG_TARGET, "OTel telemetry configuration rejected");
-                None
-            }
-        }
+        env_access::ENVIRONMENT.read(env_access::ENABLED).ok()?;
+        Some((OtelTelemetryPlugin, Config(Source::Hosted)))
     }
 
     /// Reject accidental cross-L2 assembly. This is a wiring check, not an authorization credential.

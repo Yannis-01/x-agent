@@ -146,7 +146,7 @@ impl Active {
 
     fn emit(&mut self, span: Span, output: &Output, counts: &Diagnostics) -> bool {
         let span = output.observe(span, &output.children, counts);
-        if output.children.try_send(span).is_err() {
+        if output.traces && output.children.try_send(span).is_err() {
             counts.dropped_children.inc();
             self.stats.dropped_children += 1;
             return false;
@@ -163,13 +163,16 @@ impl Active {
         at: SystemTime,
     ) -> usize {
         let count = self.children.len();
-        let slot = output.roots.try_reserve().ok();
+        let slot = output
+            .traces
+            .then(|| output.roots.try_reserve().ok())
+            .flatten();
         self.stats.unfinished = count as u64;
         let mut lost = 0;
         for pending in self.children.into_values() {
             let span = pending.finish(Details::None, Outcome::Unknown, at);
             let span = output.observe(span, &output.children, counts);
-            if slot.is_none() || output.children.try_send(span).is_err() {
+            if output.traces && (slot.is_none() || output.children.try_send(span).is_err()) {
                 lost += 1;
             }
         }
@@ -189,6 +192,9 @@ impl Active {
             .write(&mut root, outcome == Outcome::Completed && count == 0);
         let span = root.finish(outcome, at);
         let span = output.observe(span, &output.roots, counts);
+        if !output.traces {
+            return lost;
+        }
         if let Some(slot) = slot {
             slot.send(span);
             lost

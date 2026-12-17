@@ -22,7 +22,7 @@ impl Drop for Text {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct Body {
     data: Option<Arc<Text>>,
     pub truncated: bool,

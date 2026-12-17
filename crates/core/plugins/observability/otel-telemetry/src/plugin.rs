@@ -1,6 +1,7 @@
 //! Cordis lifetime and notification-only registration.
 mod events;
 mod factory;
+mod settings;
 pub use factory::{Activation, Factory};
 
 use crate::{
@@ -21,7 +22,7 @@ use tokio::{
     time,
 };
 
-/// Observes notifications, with no service dependencies or decision callbacks.
+/// Only activation reads configuration. Runtime telemetry observes notifications.
 pub struct OtelTelemetryPlugin;
 
 impl Plugin for OtelTelemetryPlugin {
@@ -38,22 +39,30 @@ impl Plugin for OtelTelemetryPlugin {
         Ok(config)
     }
 
-    fn inject(&self, _: &Config) -> InjectSpec {
-        InjectSpec::none()
+    fn inject(&self, config: &Config) -> InjectSpec {
+        settings::inject(config)
     }
 
     async fn apply(&self, ctx: PluginRunContext, config: &Config) -> Result<(), Self::ApplyError> {
-        let client = export::client(config)
-            .map_err(|_| std::io::Error::other("OTel HTTP client unavailable"))?;
+        let targets = settings::load(&ctx, config)
+            .await
+            .map_err(std::io::Error::other)?;
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let routes = export::Routes::build(targets);
+        if routes.is_empty() {
+            return Err(std::io::Error::other("OTel HTTP clients unavailable"));
+        }
         let (tx, rx) = mpsc::channel(4096);
         let diagnostics = Arc::new(Diagnostics::default());
-        events::subscribe(&ctx, tx, diagnostics.clone()).map_err(std::io::Error::other)?;
+        events::subscribe(&ctx, tx, diagnostics.clone(), routes.traces.is_some())
+            .map_err(std::io::Error::other)?;
         let (stop, shutdown) = oneshot::channel();
         // A Cordis task is cancelled on retirement, before it can flush. Instead, own the
         // task with a bounded deferred cleanup and abort even if cleanup itself is cancelled.
         let task = Worker(tokio::spawn(run(
-            client,
-            config.clone(),
+            routes,
             rx,
             shutdown,
             ReportOnDrop(diagnostics),
@@ -97,16 +106,16 @@ impl Drop for Worker {
 }
 
 async fn run(
-    client: reqwest::Client,
-    config: Config,
+    routes: export::Routes,
     mut events: mpsc::Receiver<Event>,
     mut shutdown: oneshot::Receiver<()>,
     diagnostics: ReportOnDrop,
 ) {
     let (mut output, spans) = crate::queue::channels(crate::trace::MAX_RUNS, 2048);
     let (tx, rx) = mpsc::channel(512);
-    output.signals = (config.metrics.is_some() || config.logs.is_some()).then_some(tx);
-    let signals = crate::signals::run(client.clone(), config.clone(), rx, &diagnostics.0);
+    output.traces = routes.traces.is_some();
+    output.signals = (routes.metrics.is_some() || routes.logs.is_some()).then_some(tx);
+    let signals = crate::signals::run(routes.metrics, routes.logs, rx, &diagnostics.0);
     let counts = diagnostics.0.clone();
     let project = async move {
         let mut traces = Traces::new(counts.clone());
@@ -134,7 +143,11 @@ async fn run(
     };
     tokio::join!(
         project,
-        export::send(client, config, spans, &diagnostics.0),
+        async {
+            if let Some(trace) = routes.traces {
+                export::send(trace, spans, &diagnostics.0).await;
+            }
+        },
         signals
     );
 }
