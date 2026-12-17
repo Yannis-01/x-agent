@@ -29,7 +29,7 @@ codeagent
 
 默认 `codeagent` 先确保常驻宿主就绪，再启动 TUI。后续窗口复用同一宿主；TUI 正常退出、异常退出或关闭最后一个窗口都不停止 Core。`codeagent resident-stop` 显式停止默认宿主；已注册的系统服务使用 `service-stop --data-dir <目录>`。管理操作与普通客户端连接分开。
 
-默认交互入口、resident 管理命令和 Rust SDK 使用同一数据目录规则：显式 SDK `ResidentOptions.data_dir` 优先，其次是绝对路径 `CODEAGENT3_CONFIG_DIR`，未配置时 Windows 使用 `%LOCALAPPDATA%/codeagent/resident`，macOS 使用 `~/Library/Application Support/codeagent/resident`，Linux 使用 `$XDG_DATA_HOME/codeagent/resident` 或 `~/.local/share/codeagent/resident`。当前项目目录随客户端请求传递，不作为宿主身份。
+默认交互入口、resident 管理命令和 Rust SDK 使用同一数据目录规则：显式 SDK `ResidentOptions.data_dir` 优先，其次是绝对路径 `CODEAGENT3_CONFIG_DIR`，未配置时使用用户主目录下的 `~/.cac`。当前项目目录随客户端请求传递，不作为宿主身份。
 
 原交互入口的 `~/.cac` 数据不自动迁移或删除。要继续使用该目录，可将 `CODEAGENT3_CONFIG_DIR` 设为其绝对路径；CLI 与 SDK 须选择同一个目录。
 

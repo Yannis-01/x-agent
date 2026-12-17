@@ -6,7 +6,6 @@ import json
 import os
 import re
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -25,15 +24,7 @@ def _root(path: str | os.PathLike[str] | None) -> Path:
     if path is None:
         path = os.environ.get("CODEAGENT3_CONFIG_DIR")
     if path is None:
-        if sys.platform == "win32":
-            parent = Path(os.environ["LOCALAPPDATA"])
-        elif sys.platform == "darwin":
-            parent = Path.home() / "Library/Application Support"
-        else:
-            parent = Path(
-                os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share"
-            )
-        path = parent / "codeagent/resident"
+        path = Path.home() / ".cac"
     root = Path(path)
     if not root.is_absolute():
         raise ValueError("config_dir must be absolute")

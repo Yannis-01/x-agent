@@ -20,12 +20,7 @@ export type ConnectionOptions = {
 
 function dataRoot(dir = process.env.CODEAGENT3_CONFIG_DIR) {
   if (dir === undefined) {
-    const base =
-      process.platform === "win32" ? process.env.LOCALAPPDATA :
-      process.platform === "darwin" ? join(homedir(), "Library/Application Support") :
-      process.env.XDG_DATA_HOME || join(homedir(), ".local/share");
-    if (!base) throw Error("Missing local data directory");
-    dir = join(base, "codeagent", "resident");
+    dir = join(homedir(), ".cac");
   }
   if (!isAbsolute(dir)) throw Error("configDir must be absolute");
   return dir;

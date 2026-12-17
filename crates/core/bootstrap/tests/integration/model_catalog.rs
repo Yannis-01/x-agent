@@ -110,7 +110,7 @@ async fn sdv_model_request_file_survives_service_shutdown() {
     };
     use std::io::Read;
     let home = tempfile::tempdir().unwrap();
-    let data = home.path().join("codeagent/resident");
+    let data = home.path().join(".cac");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_address = listener.local_addr().unwrap();
     let (requests, mut received) = mpsc::unbounded_channel();

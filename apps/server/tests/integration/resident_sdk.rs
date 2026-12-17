@@ -76,16 +76,8 @@ async fn concurrent_apps_start_share_detach_and_restart() {
     let user_dirs = [
         ("HOME", tmp.path().join("home")),
         ("USERPROFILE", tmp.path().join("home")),
-        ("LOCALAPPDATA", tmp.path().join("local")),
-        ("XDG_DATA_HOME", tmp.path().join("xdg")),
     ];
-    #[cfg(target_os = "macos")]
-    let base = tmp.path().join("home/Library/Application Support");
-    #[cfg(windows)]
-    let base = tmp.path().join("local");
-    #[cfg(not(any(target_os = "macos", windows)))]
-    let base = tmp.path().join("xdg");
-    let dir = base.join("codeagent/resident");
+    let dir = tmp.path().join("home/.cac");
     let _cleanup = Cleanup(dir.clone());
     let app = |name: &str| {
         let workspace = tmp.path().join(format!("project-{name}"));
