@@ -158,8 +158,17 @@ impl ApprovalEventSink for CordisSink {
             PermissionRequestAsked, PermissionRequestEffectResolved, PermissionRequestResolved,
             PermissionRequestTimedOut,
         };
+        // 消息归属查询按发布可见性做一次性查找；会话服务缺席时保持缺失。
+        let context = &self.0;
+        let message_for_call =
+            |session_id: &str, call_id: &str| {
+                super::message_attribution::message_for_tool_call(context, session_id, call_id)
+            };
         for permission_event in
-            crate::permission_approval::publish_permission_events::permission_events_for(&event)
+            crate::permission_approval::publish_permission_events::permission_events_for(
+                &event,
+                &message_for_call,
+            )
         {
             match permission_event {
                 PermissionEvent::Asked(event) => emit::<PermissionRequestAsked, _>(&self.0, event),

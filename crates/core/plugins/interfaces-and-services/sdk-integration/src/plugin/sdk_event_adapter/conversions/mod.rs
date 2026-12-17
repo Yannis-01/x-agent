@@ -42,6 +42,24 @@ static EVENT_ADAPTERS: LazyLock<HashMap<&str, EventAdapter>> = LazyLock::new(|| 
             "permission/rules.updated",
             permission::rules_updated as EventAdapter,
         ),
+        // 审批四事件同样双键：领域名键承接信封路径的新记录，wire 名键承接旧闭包
+        // 时代的记录；两条长期授权结果与终态共用 permission.replied 的翻译。
+        (
+            "permission-approval/request.asked",
+            permission::asked as EventAdapter,
+        ),
+        (
+            "permission-approval/request.timed_out",
+            permission::timeout as EventAdapter,
+        ),
+        (
+            "permission-approval/request.resolved",
+            permission::replied as EventAdapter,
+        ),
+        (
+            "permission-approval/request.effect_resolved",
+            permission::replied as EventAdapter,
+        ),
         // 账本里的领域信封记录：读到这里才翻译成 SDK 帧；写入侧不做投影。
         (
             "agent-runtime/loop.llm_chunk_received",
