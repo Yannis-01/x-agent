@@ -208,8 +208,10 @@ impl LoopEngine {
             SubjectId::from(crate::PLUGIN_ID),
         );
         context.session_id = Some(ctx.input.session_id.clone());
-        // 继承树属于这次调用：工具运行时据此把权限询问路由回根节点会话。
-        context.inheritance_tree = ctx.inheritance_tree().cloned();
+        // 发起调用的代理身份随调用传递：工具与审批据此把权限询问路由回主会话，也据此分辨
+        // 自己是不是子代理。继承树字段保留给旧消费方，运行时不再构造它。
+        context.identity = Some(ctx.agent_context().identity.clone());
+        context.inheritance_tree = None;
         context.turn_id = ctx
             .open_turn_context()
             .map(|turn| turn.summary.turn_id.clone());

@@ -47,7 +47,7 @@ fn asked(session: &str, id: &str) -> EventEnvelope<PermissionRequestAskedPropert
             always: Vec::new(),
             call_id: None,
             message_id: None,
-            inheritance_tree: None,
+            identity: None,
         },
     )
 }
@@ -64,7 +64,7 @@ fn replied(session: &str, id: &str) -> EventEnvelope<PermissionRequestResolvedPr
             outcome: PermissionRequestOutcome::Approved,
             reply: Some(PermissionReply::Once),
             revision: 1,
-            inheritance_tree: None,
+            identity: None,
         },
     )
 }

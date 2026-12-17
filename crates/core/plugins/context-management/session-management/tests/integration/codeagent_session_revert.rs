@@ -314,6 +314,7 @@ impl FakeRuntime {
                 runtime_id: "runtime-test".into(),
                 session_id: session_id.clone(),
                 agent_instance_id: "instance-test".into(),
+                ..AgentIdentity::default()
             },
             agent_state: AgentState {
                 status: self.status,

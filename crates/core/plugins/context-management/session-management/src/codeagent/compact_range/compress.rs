@@ -208,7 +208,7 @@ impl CompactRange {
         let prepared = execution.prepared();
         let request = prepared.context().request();
         // 子 agent 不管理上下文、不分配 msg-N：直接拒绝。
-        if is_subagent(request.inheritance_tree.as_ref()) {
+        if is_subagent(request.identity.as_ref()) {
             return Ok(produced(rejected(
                 "subagent_unsupported",
                 "range compression is only available to the main agent",
@@ -672,8 +672,8 @@ fn produced(value: Value) -> ToolBodyOutput {
 }
 
 /// 子 agent 判定：继承树存在且根节点不是当前节点时，调用方是某个 agent 的后代。
-fn is_subagent(tree: Option<&core_contracts::InheritanceTree>) -> bool {
-    tree.is_some_and(|tree| !tree.is_current)
+fn is_subagent(identity: Option<&core_contracts::AgentIdentity>) -> bool {
+    identity.is_some_and(core_contracts::AgentIdentity::is_descendant)
 }
 
 #[cfg(test)]

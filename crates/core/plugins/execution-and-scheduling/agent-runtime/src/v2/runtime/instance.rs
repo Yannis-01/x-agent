@@ -113,8 +113,6 @@ pub(super) struct AgentInstance<H: LoopHandle> {
     /// 进程启动方式决定的交互式语义；实例沿用，不随单次输入变化。
     pub interactive: bool,
     pub runtime_config: Arc<RuntimeConfig>,
-    /// 与控制器共享的继承索引；受理时登记父链接，构造 Run 上下文时建树。
-    pub inheritance: InheritanceIndexHandle,
     pub state: Mutex<InstanceState<H>>,
     /// 状态机持久化状态的订阅通道；快照只在查询时组装，不由通道承载。
     pub state_updates: watch::Sender<AgentState>,
@@ -136,8 +134,6 @@ pub(super) struct AgentInstanceAssembly<F: LoopFactory + 'static> {
     pub interactive: bool,
     pub runtime_config: Arc<RuntimeConfig>,
     pub loop_factory: Arc<F>,
-    /// 与控制器共享的继承索引；实例受理输入时在这里登记父链接。
-    pub inheritance: InheritanceIndexHandle,
 }
 
 impl<H: LoopHandle + 'static> AgentInstance<H> {
@@ -154,7 +150,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             interactive,
             runtime_config,
             loop_factory,
-            inheritance,
         } = assembly;
         let worker_wakeup = Arc::new(Notify::new());
         // create 事件在实例装配完成后发布；形态先从配置里取出来，随生命周期载荷一起发出。
@@ -183,7 +178,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 session_id,
                 interactive,
                 runtime_config,
-                inheritance,
                 state: Mutex::new(InstanceState {
                     agent_state,
                     lifecycle: InstanceLifecycle::Active,
@@ -234,9 +228,8 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             // 发起来源与受理时保持一致，供装配与适配阶段识别 compact 等实例。
             source: (!options.source.is_empty()).then(|| options.source.clone()),
             interactive: self.interactive,
-            // 索引在受理时登记过本代理：自根向下建树，并把本次 Run 的节点标成当前。
-            // 未登记（理论上的旧实例/空标识）时保持未知，不合成根节点。
-            inheritance_tree: self.inheritance.lock().unwrap().tree_for(&options.agent_id),
+            // 继承结构已扁平化进 identity：树字段保留给旧消费方，运行时不再构造它。
+            inheritance_tree: None,
             // 配置快照随选项冻结：工具策略、模型与展示字段都在这里，同一实例的 Run 共享。
             presenter: options.presenter.clone(),
         }
@@ -446,13 +439,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         if state.active_run.is_some() && queued >= self.runtime_config.max_pending_inputs {
             return Err(AgentError::QueueFull);
         }
-        // 在唤醒 worker 之前登记父链接：worker 组装 Run 上下文时就能读到本次受理。
-        // 准入合并保证同一实例的父链接不会被后续输入改写；这里登记的是当前生效配置。
-        self.inheritance.lock().unwrap().record(
-            state.options.agent_id.clone(),
-            state.options.parent_agent_id.clone(),
-            state.options.agent_name.clone(),
-        );
+        // 继承位置在实例创建时按会话树冻结进身份，受理不再登记任何进程内结构。
         state.next_submission_seq += 1;
         let instance_id = self.identity.agent_instance_id.clone();
         let claim = core_runtime_services::recovery::current_claim();

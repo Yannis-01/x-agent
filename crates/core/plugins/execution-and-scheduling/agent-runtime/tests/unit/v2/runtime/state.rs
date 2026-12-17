@@ -14,6 +14,7 @@ fn identity() -> AgentIdentity {
         runtime_id: "runtime-1".into(),
         session_id: "session-1".into(),
         agent_instance_id: "instance-1".into(),
+        ..AgentIdentity::default()
     }
 }
 

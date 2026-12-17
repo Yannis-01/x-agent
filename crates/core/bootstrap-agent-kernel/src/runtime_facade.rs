@@ -44,10 +44,10 @@ use agent_runtime_contracts::agent_kernel::{
 };
 use agent_runtime_contracts::execution_and_scheduling::{
     AbortDisposition, AbortReceipt, AgentError, AgentIdentity, AgentInstanceId, AgentOptions,
-    AgentSnapshot, AgentState, AgentStatus, ErrorPhase, LoopError, LoopErrorReason, LoopOutcome,
-    LoopStatus, NotProcessedReason, RunAgentReceipt, RunAgentRequest, RunDisposition, RunReport,
-    RuntimeId, RuntimeLifecycle, ShutdownMode, StopReason, SubmissionId, SubmissionOutcome,
-    SubmissionReport, UsageSummary, VisibilityStatus,
+    AgentSnapshot, AgentState, AgentStatus, ErrorPhase, InstanceLineage, LoopError,
+    LoopErrorReason, LoopOutcome, LoopStatus, NotProcessedReason, RunAgentReceipt, RunAgentRequest,
+    RunDisposition, RunReport, RuntimeId, RuntimeLifecycle, ShutdownMode, StopReason, SubmissionId,
+    SubmissionOutcome, SubmissionReport, UsageSummary, VisibilityStatus, identity_for_instance,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeApi;
 use core_contracts::agent_kernel::{DurableFact, KernelError, KernelErrorCode, RunId};
@@ -152,6 +152,31 @@ fn loop_status_for_state(state: RunState) -> LoopStatus {
         RunState::Terminated(_) => LoopStatus::Stopped,
         RunState::WaitingExternal => LoopStatus::Running,
         _ => LoopStatus::Running,
+    }
+}
+
+/// 由在册父实例推导继承位置。
+///
+/// 父代理标识在本进程里同时也是父实例的会话标识（派发层让子会话标识等于子代理标识），因此直接
+/// 按它查注册表即可。父实例不在本代次时返回缺省值：内核门面不查询会话树，按"该实例自己就是根"
+/// 降级，与 v2 Runtime 在查不到父实例时的处理一致。
+fn lineage_for(
+    sessions: &BTreeMap<String, SessionEntry>,
+    options: &AgentOptions,
+) -> InstanceLineage {
+    let Some(parent_agent_id) = options.parent_agent_id.as_ref() else {
+        return InstanceLineage::default();
+    };
+    let Some(parent) = sessions
+        .values()
+        .find(|entry| entry.identity.agent_id.as_str() == parent_agent_id.as_str())
+    else {
+        return InstanceLineage::default();
+    };
+    InstanceLineage {
+        parent_session_id: Some(parent.identity.session_id.clone()),
+        main_session_id: Some(parent.identity.main_session_id.clone()),
+        main_agent_id: Some(parent.identity.main_agent_id.clone()),
     }
 }
 
@@ -505,11 +530,13 @@ impl KernelAgentRuntimeFacade {
             state.sessions.insert(
                 session_id.as_str().to_owned(),
                 SessionEntry {
-                    identity: AgentIdentity {
-                        runtime_id: self.runtime_id.clone(),
-                        session_id: session_id.clone(),
-                        agent_instance_id: instance_id,
-                    },
+                    identity: identity_for_instance(
+                        self.runtime_id.clone(),
+                        instance_id,
+                        session_id,
+                        lineage_for(&state.sessions, options),
+                        options,
+                    ),
                     generation,
                     options: options.clone(),
                     visibility: VisibilityStatus::Idle,
@@ -960,14 +987,18 @@ impl AgentRuntimeApi for KernelAgentRuntimeFacade {
                     let generation = *generation;
                     let instance_id =
                         AgentInstanceId::new(format!("{}-i{generation}", self.runtime_id.as_str()));
+                    // 先算继承位置，再借用可变引用写注册表：两次借用不能同时存在。
+                    let lineage = lineage_for(&state.sessions, &options);
                     state.sessions.insert(
                         session_id.as_str().to_owned(),
                         SessionEntry {
-                            identity: AgentIdentity {
-                                runtime_id: self.runtime_id.clone(),
-                                session_id: session_id.clone(),
-                                agent_instance_id: instance_id,
-                            },
+                            identity: identity_for_instance(
+                                self.runtime_id.clone(),
+                                instance_id,
+                                &session_id,
+                                lineage,
+                                &options,
+                            ),
                             generation,
                             options: options.clone(),
                             visibility: VisibilityStatus::Idle,

@@ -281,10 +281,10 @@ async fn sdv_permission_timeout_events() {
 
 /// SDV for subagent terminal permission events.
 /// # Brief
-/// Timeout and resolved events preserve the ask's inheritance tree for host routing while keeping
+/// Timeout and resolved events preserve the ask's identity for host routing while keeping
 /// it out of the serialized public payload.
 #[tokio::test]
-async fn sdv_subagent_terminal_permission_events_carry_the_routing_tree() {
+async fn sdv_subagent_terminal_permission_events_carry_the_routing_identity() {
     let rt = support::permission_evaluate::runtime();
     let root = rt.context();
     let (timeout_log, timeout_sink) = log::<EventEnvelope<PermissionRequestTimedOutProperties>>();
@@ -312,19 +312,20 @@ async fn sdv_subagent_terminal_permission_events_carry_the_routing_tree() {
     assert_eq!(timeouts[0].properties.request_id, id);
     assert_eq!(resolved[0].properties.request_id, id);
     for event in [
-        timeouts[0].properties.inheritance_tree.clone(),
-        resolved[0].properties.inheritance_tree.clone(),
+        timeouts[0].properties.identity.clone(),
+        resolved[0].properties.identity.clone(),
     ] {
-        let tree = event.expect("the routing tree is preserved");
-        assert_eq!(tree.agent_id, core_contracts::AgentId::from("root"));
+        let identity = event.expect("the routing identity is preserved");
+        assert_eq!(identity.main_agent_id.as_str(), "root");
+        assert_eq!(identity.main_session_id.as_str(), "s");
     }
     for payload in [
         serde_json::to_value(&timeouts[0].properties).unwrap(),
         serde_json::to_value(&resolved[0].properties).unwrap(),
     ] {
         assert!(
-            payload.get("inheritance_tree").is_none(),
-            "the tree stays internal: {payload}"
+            payload.get("identity").is_none(),
+            "the identity stays internal: {payload}"
         );
     }
     owner.dispose().await.unwrap();
@@ -393,44 +394,45 @@ async fn sdv_permission_rules_updated_event() {
     permission.dispose().await.unwrap();
 }
 
-/// SDV for the inheritance-tree routing fact.
+/// SDV for the routing identity fact.
 /// # Brief
-/// An ask created for a subagent keeps the tree on the internal event so the host can route the
-/// public event to the root session, while the serialized properties do not expose the tree.
+/// An ask created for a subagent keeps the identity on the internal event so the host can route the
+/// public event to the main session, while the serialized properties do not expose the identity.
 #[tokio::test]
-async fn sdv_permission_asked_keeps_the_inheritance_tree_internal() {
-    use core_contracts::{AgentId, InheritanceTree};
+async fn sdv_permission_asked_keeps_the_identity_internal() {
+    use core_contracts::AgentIdentity;
 
     let rt = support::permission_evaluate::runtime();
     let root = rt.context();
     let (asked_log, asked_sink) = log::<EventEnvelope<PermissionRequestAskedProperties>>();
     listen::<_, PermissionRequestAsked>(&root, "log-asked-tree", asked_sink).await;
     let (_owner, m) = mount(&root, ApprovalLimits::default()).await;
-    let mut r = request("tree");
-    r.inheritance_tree = Some(InheritanceTree {
-        agent_id: AgentId::from("root"),
-        children: vec![InheritanceTree {
-            agent_id: AgentId::from("worker"),
-            children: Vec::new(),
-            is_current: true,
-        }],
-        is_current: false,
+    let mut r = request("identity");
+    r.identity = Some(AgentIdentity {
+        agent_id: "worker".into(),
+        main_agent_id: "root".into(),
+        main_session_id: "s".into(),
+        session_id: "worker".into(),
+        parent_agent_id: Some("root".into()),
+        parent_session_id: Some("s".into()),
+        ..AgentIdentity::default()
     });
 
     m.create_permission_ask(r).await.unwrap();
     let asked = take(&asked_log);
     assert_eq!(asked.len(), 1);
-    let tree = asked[0]
+    let identity = asked[0]
         .properties
-        .inheritance_tree
+        .identity
         .as_ref()
-        .expect("the tree is kept");
-    assert_eq!(tree.agent_id.as_str(), "root");
+        .expect("the identity is kept");
+    assert_eq!(identity.main_session_id.as_str(), "s");
+    assert_eq!(identity.session_id.as_str(), "worker");
     let payload = serde_json::to_value(&asked[0].properties).unwrap();
-    for key in ["inheritance_tree", "inheritanceTree"] {
+    for key in ["identity", "inheritance_tree", "inheritanceTree"] {
         assert!(
             payload.get(key).is_none(),
-            "the tree stays internal: {payload}"
+            "the identity stays internal: {payload}"
         );
     }
 }

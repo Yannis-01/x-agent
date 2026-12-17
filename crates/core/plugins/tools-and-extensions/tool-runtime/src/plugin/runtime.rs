@@ -80,12 +80,8 @@ fn mount_loop_start(
             let host = host.clone();
             Box::pin(async move {
                 let payload = envelope.properties;
-                let identity =
-                    agent_runtime_contracts::execution_and_scheduling::runtime::AgentIdentity {
-                        runtime_id: payload.agent_context.identity.runtime_id.clone(),
-                        session_id: payload.session_id.clone(),
-                        agent_instance_id: payload.agent_context.identity.agent_instance_id.clone(),
-                    };
+                // 身份由运行时按受理时的配置与会话位置冻结，这里原样使用。
+                let identity = payload.agent_context.identity.clone();
                 let _ = policies.register(
                     &identity,
                     &payload.agent_context,

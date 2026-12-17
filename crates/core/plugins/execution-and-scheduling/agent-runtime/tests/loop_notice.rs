@@ -299,7 +299,12 @@ async fn a_notice_set_on_the_last_turn_is_not_written() {
         "最后一轮设置的通知没有下一轮可以写入：{:?}",
         h.sessions.appended()
     );
-    assert_eq!(h.sessions.appended().len(), 1, "会话里只有本次运行的输入");
+    // 会话里只有本次运行的输入与回复；漏到最后一条的内容块写入，所以写进去的就是这两条。
+    assert_eq!(
+        h.sessions.appended().len(),
+        2,
+        "会话里只有本次运行的输入与回复"
+    );
 }
 
 /// 通知写入失败：记一条轮次结算阶段的错误，通知丢弃，运行照常完成，模型的两轮请求都发出。
@@ -308,8 +313,9 @@ async fn a_notice_that_cannot_be_written_is_dropped_without_failing_the_run() {
     // 通知是本次运行写入的第 4 条消息：输入、工具调用、工具结果之后。第二轮的最终答复不带内容块
     // 完成分片，不写入会话，所以被拒绝的只有通知这一条。
     let h = harness(tool_then_final_model()).await;
-    // 本次运行的输入、工具调用和工具结果各写入一条之后，会话服务拒绝后续写入：通知写不进去。
-    h.sessions.refuse_appends_after(3);
+    // 本次运行依次写入输入、工具调用与工具结果；第 4 条是轮间通知，只让这一条写入失败，
+    // 之后的最终回复照常写入。
+    h.sessions.refuse_append_at(4);
 
     let report = run(&h.engine).await;
 
@@ -339,8 +345,8 @@ async fn a_notice_that_cannot_be_written_is_dropped_without_failing_the_run() {
     );
     assert_eq!(
         h.sessions.appended().len(),
-        3,
-        "只有输入、工具调用和工具结果写入"
+        4,
+        "写入输入、工具调用、工具结果与最终回复，通知被丢弃"
     );
 }
 

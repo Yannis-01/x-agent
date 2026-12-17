@@ -88,44 +88,40 @@ fn adopting_a_payload_without_an_override_keeps_the_original_prompt() {
     assert_eq!(ctx.prompt().text, "test");
 }
 
-/// 继承树是 Run 输入的一部分：没有结构事实时为空，登记后原样读出。
+/// 身份是 Run 输入的一部分：创建实例时装配的身份在 Run 上下文里原样读出。
 #[test]
-fn inheritance_tree_is_exposed_from_the_run_context() {
+fn identity_is_exposed_from_the_run_context() {
     let cancellation = CancellationToken::new();
+    let identity = AgentIdentity {
+        agent_id: "child".into(),
+        main_agent_id: "root".into(),
+        main_session_id: "root".into(),
+        session_id: "child".into(),
+        parent_agent_id: Some("root".into()),
+        parent_session_id: Some("root".into()),
+        ..AgentIdentity::default()
+    };
     let input = LoopInput {
         is_mute: None,
         runtime_id: "runtime".into(),
-        session_id: "session".into(),
+        session_id: "child".into(),
         agent_instance_id: "instance".into(),
         submission_id: "submission".into(),
         run_id: "run".into(),
         prompt: Prompt::text("test"),
-        agent_context: Default::default(),
+        agent_context: Arc::new(AgentContext {
+            identity: identity.clone(),
+            ..AgentContext::default()
+        }),
         cancellation: cancellation.clone(),
         origin: InputOrigin::User,
         limits: LoopLimits::default(),
     };
-    assert_eq!(
-        LoopContext::for_test(input.clone()).inheritance_tree(),
-        None
-    );
 
-    let tree = InheritanceTree {
-        agent_id: "child".into(),
-        children: Vec::new(),
-        is_current: true,
-    };
-    let input = LoopInput {
-        is_mute: None,
-        agent_context: Arc::new(AgentContext {
-            inheritance_tree: Some(tree.clone()),
-            ..AgentContext::default()
-        }),
-        ..input
-    };
     let ctx = LoopContext::for_test(input);
 
-    assert_eq!(ctx.inheritance_tree(), Some(&tree));
+    assert_eq!(ctx.agent_context().identity, identity);
+    assert!(ctx.agent_context().identity.is_descendant());
 }
 
 /// 结算时小结归档，最近回复取自本轮模型结局的正文；工作区随后释放。

@@ -1,4 +1,4 @@
-use core_contracts::InheritanceTree;
+use core_contracts::AgentIdentity;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
@@ -59,7 +59,7 @@ pub struct CreateAskRequest {
     ///
     /// 只承担对外事件的路由事实，不参与审批判定。同一代理的继承树在 Run 内不变，因此它不影响
     /// 幂等比较的语义。
-    pub inheritance_tree: Option<InheritanceTree>,
+    pub identity: Option<AgentIdentity>,
 }
 
 /// Request decision lifecycle.
@@ -148,7 +148,7 @@ pub struct AskRequestView {
     /// 附带的提示，例如连续超时后提示可能无人值守。
     pub notes: Vec<String>,
     /// 创建时冻结的发起代理继承树；公开事件据此把子代理询问路由到根节点。
-    pub inheritance_tree: Option<InheritanceTree>,
+    pub identity: Option<AgentIdentity>,
 }
 
 /// Create response includes existing records on equivalent retries.

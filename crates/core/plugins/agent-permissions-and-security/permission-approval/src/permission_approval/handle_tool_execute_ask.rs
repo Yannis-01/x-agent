@@ -3,7 +3,7 @@
 //! 插件装配监听 tool.execute.ask，把事件里的调用资料转换成这里使用的请求，再交给本处理器。
 use crate::contracts::permission_approval::*;
 use codeagent_plugin_permission::contracts::permission::{DecisionVote, EvaluationScope};
-use core_contracts::InheritanceTree;
+use core_contracts::AgentIdentity;
 use serde_json::{Value, json};
 use std::{
     future::Future,
@@ -34,7 +34,7 @@ pub struct ToolExecuteAskRequest {
     /// 发起请求的 Agent，子代理或团队成员发起时提供。
     pub agent: Option<ToolExecuteAskAgent>,
     /// 发起请求的代理继承树；由工具运行时随询问带入（Agent Runtime 在准备调用时写入 `CallContext`）。
-    pub inheritance_tree: Option<InheritanceTree>,
+    pub identity: Option<AgentIdentity>,
     /// 发起请求时会话的工作目录；由处理器在接管询问前查询并填入。
     pub directory: Option<std::path::PathBuf>,
 }
@@ -86,7 +86,9 @@ impl std::fmt::Debug for ToolExecuteAskRoute {
 /// 工具运行时询问的处理方：把询问转成审批插件的权限请求。
 pub struct HandleToolExecuteAsk {
     approval: Arc<dyn ManagePermissionApproval>,
-    directories: Option<Arc<dyn codeagent_plugin_permission::permission_evaluate::config::ReadSessionDirectory>>,
+    directories: Option<
+        Arc<dyn codeagent_plugin_permission::permission_evaluate::config::ReadSessionDirectory>,
+    >,
 }
 impl HandleToolExecuteAsk {
     /// 使用审批插件的业务接口创建处理器；目录读取器缺席时请求不记录目录。
@@ -299,7 +301,7 @@ impl ResolveToolExecuteAsk for Arc<dyn ManagePermissionApproval> {
             presentation: presentation(&request),
             timeout: None,
             always_plan: Some(always_allow_plan(&request)),
-            inheritance_tree: request.inheritance_tree.clone(),
+            identity: request.identity.clone(),
         };
         let Ok(receipt) = self.create_permission_ask(create).await else {
             tracing::error!(
@@ -361,7 +363,7 @@ pub(crate) fn tool_request(
         call_id: call.call_id.as_str().to_owned(),
         reasons: input.reasons().to_vec(),
         agent: None,
-        inheritance_tree: execution.origin().inheritance_tree().cloned(),
+        identity: execution.origin().identity().cloned(),
         directory: None,
     }
 }
