@@ -12,10 +12,10 @@ use context_management_contracts::context::context_dtb::{
 use super::tracker::current_budget;
 
 /// SessionStart 注入模板（新会话声明预算；resume 分支不注入）。
-pub const SESSION_START_GUIDANCE_TEMPLATE: &str = "<system-reminder>\nDynamic tool budget is enabled for this conversation: {initial} tool-call turns per user message, extendable by {additional} reserve turns (total {budget}). Prefer batching independent calls and avoid redundant retries; budget reminders arrive before the budget runs out.\n</system-reminder>";
+pub const SESSION_START_GUIDANCE_TEMPLATE: &str = "<system-reminder>\nDynamic tool budget is enabled for this conversation: {initial} tool-call turns per user message, extendable by {additional} reserve turns (current total {budget}). The reserve may grow for complex task. Prefer batching independent calls and avoid redundant retries; budget reminders arrive before the budget runs out.\n</system-reminder>";
 
 /// UserPromptSubmit 注入模板（完整初始策略；阶段提醒在 PostToolUse）。
-pub const INITIAL_GUIDANCE_TEMPLATE: &str = "<system-reminder>\nBudget policy for this user message: first window {initial} tool-call turns, reserve {additional} turns, total budget {budget}. Plan multi-step work so independent tool calls share one wave (a wave is counted once), and keep each call purposeful.\n</system-reminder>";
+pub const INITIAL_GUIDANCE_TEMPLATE: &str = "<system-reminder>\nBudget policy for this user message: first window {initial} tool-call turns, reserve {additional} turns, current total budget {budget}. The reserve may grow for complex task. Plan multi-step work so independent tool calls share one wave (a wave is counted once), and keep each call purposeful.\n</system-reminder>";
 
 /// `reserve_start`：首窗口耗尽、储备已激活。
 pub const RESERVE_START_TEMPLATE: &str = "<system-reminder>\nTool budget: the first window is used up ({turns} of {budget} tool-call turns). The {additional}-turn reserve is now active; {remaining} turns remain. Keep tool calls focused.\n</system-reminder>";

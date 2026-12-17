@@ -16,6 +16,7 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
+use agent_runtime_contracts::execution_and_scheduling::ToolResult;
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopLifecycleHook, LoopLifecycleStage,
@@ -185,12 +186,37 @@ fn mount_loop_lifecycle(
             let dtb = Arc::clone(&dtb);
             let injector = Arc::clone(&injector);
             Box::pin(async move {
+                if !dtb.enabled() {
+                    return next.run(hook).await;
+                }
+                let run = hook.run_id.as_str();
                 let guidance = match hook.stage {
-                    LoopLifecycleStage::BeforeLoopStart => dtb.on_user_input(&hook.session_id),
+                    LoopLifecycleStage::BeforeLoopStart => dtb.start_run(
+                        &hook.session_id,
+                        run,
+                        hook.payload.agent_context.parent_agent_id.is_some(),
+                    ),
                     LoopLifecycleStage::AfterTurnEnd => {
-                        dtb.on_turn_end(&hook.session_id, hook.payload.turn.tool_calls.as_slice())
+                        let turn = &hook.payload.turn;
+                        // 运行时按调用顺序返回整批结果。列表不齐时只统计波次，避免误配任务。
+                        let paired = turn.tool_calls.len() == turn.tool_results.len();
+                        let results = turn.tool_calls.iter().zip(&turn.tool_results).filter_map(
+                            |(name, result)| match result {
+                                ToolResult::Completed(data)
+                                    if paired && !data.is_error && !data.truncated =>
+                                {
+                                    Some((name.as_str(), data.structured.as_ref()?))
+                                }
+                                _ => None,
+                            },
+                        );
+                        dtb.on_run_turn(&hook.session_id, run, &turn.tool_calls, results)
                     }
-                    LoopLifecycleStage::BeforeTurnStart | LoopLifecycleStage::BeforeLoopEnd => None,
+                    LoopLifecycleStage::BeforeLoopEnd => {
+                        dtb.end_run(&hook.session_id, run);
+                        None
+                    }
+                    LoopLifecycleStage::BeforeTurnStart => None,
                 };
                 if let Some(guidance) = guidance {
                     injector.inject(&hook.session_id, &guidance).await;

@@ -6,7 +6,9 @@
 
 use std::sync::Arc;
 
-use agent_runtime_contracts::execution_and_scheduling::LoopPayload;
+use agent_runtime_contracts::execution_and_scheduling::{
+    AgentContext, AgentId, LoopPayload, ToolResult, ToolResultData,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopLifecycleHook, LoopLifecycleStage,
@@ -32,24 +34,51 @@ use super::support;
 /// guidance 附件消息的子类型（与插件约定一致）。
 const DTB_GUIDANCE_SUBTYPE: &str = "dtb_guidance";
 
-/// 用例级主目录隔离：持有环境变量锁，并把 `USERPROFILE` 指向空临时目录。
+const HOME_KEY: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+
+/// 用例级主目录隔离：持有环境变量锁，并把主目录指向空临时目录。
 ///
 /// 配置链会读 `~/.cac.json`；不隔离时同一进程内并行用例会互相污染。
 struct TestHome {
     _guard: support::env_lock::EnvCase,
     dir: tempfile::TempDir,
+    original: Option<std::ffi::OsString>,
+}
+
+impl Drop for TestHome {
+    fn drop(&mut self) {
+        // SAFETY：恢复原值时仍持有环境变量锁。
+        unsafe {
+            match &self.original {
+                Some(value) => std::env::set_var(HOME_KEY, value),
+                None => std::env::remove_var(HOME_KEY),
+            }
+        }
+    }
 }
 
 fn test_home() -> TestHome {
     let guard = support::env_lock::env_lock();
     let dir = tempfile::tempdir().expect("home");
+    let original = std::env::var_os(HOME_KEY);
     // SAFETY：用例持有环境变量锁，期间没有其它用例读写这些变量。
-    unsafe { std::env::set_var("USERPROFILE", dir.path()) };
-    TestHome { _guard: guard, dir }
+    unsafe { std::env::set_var(HOME_KEY, dir.path()) };
+    TestHome {
+        _guard: guard,
+        dir,
+        original,
+    }
 }
 
 /// 挂载假会话服务与 `context-dtb`，返回（运行时, 根上下文, 会话服务, 会话 ID）。
 async fn mount() -> (Runtime, Context, Arc<support::FakeSession>, SessionId) {
+    mount_with_budget(4, 100).await
+}
+
+async fn mount_with_budget(
+    initial_budget: u32,
+    additional_budget: u32,
+) -> (Runtime, Context, Arc<support::FakeSession>, SessionId) {
     let runtime = Runtime::new(Handle::current());
     let context = runtime.context();
     let session = Arc::new(support::FakeSession::new());
@@ -63,8 +92,8 @@ async fn mount() -> (Runtime, Context, Arc<support::FakeSession>, SessionId) {
                 ContextDtbPlugin,
                 DynamicTurnConfig {
                     enabled: true,
-                    initial_budget: 4_u32,
-                    additional_budget: 100_u32,
+                    initial_budget,
+                    additional_budget,
                 },
             )
             .expect("prepare"),
@@ -143,6 +172,15 @@ async fn emit_lifecycle(
         .iter()
         .map(|call_id| (*call_id).to_owned())
         .collect();
+    dispatch_lifecycle(context, session_id, stage, payload).await;
+}
+
+async fn dispatch_lifecycle(
+    context: &Context,
+    session_id: &SessionId,
+    stage: LoopLifecycleStage,
+    payload: LoopPayload,
+) {
     let hook = LoopLifecycleHook {
         session_id: session_id.clone(),
         run_id: "run-1".into(),
@@ -158,6 +196,90 @@ async fn emit_lifecycle(
         })
         .await
         .expect("loop-lifecycle dispatch");
+}
+
+/// 同一批次创建一组任务并完成第一项，工具结果与 TaskCreate / TaskUpdate 的返回结构一致。
+fn first_completion(tasks: u32) -> LoopPayload {
+    let mut payload = LoopPayload::default();
+    let mut push = |name: &str, value| {
+        payload.turn.tool_calls.push(name.to_owned());
+        payload
+            .turn
+            .tool_results
+            .push(ToolResult::Completed(ToolResultData {
+                content: String::new(),
+                structured: Some(value),
+                truncated: false,
+                is_error: false,
+            }));
+    };
+    for id in 1..=tasks {
+        push(
+            "TaskCreate",
+            serde_json::json!({"task": {"id": id.to_string(), "subject": format!("task {id}")}}),
+        );
+    }
+    push(
+        "TaskUpdate",
+        serde_json::json!({
+            "success": true, "taskId": "1", "updatedFields": ["status"],
+            "statusChange": {"from": "pending", "to": "completed"}
+        }),
+    );
+    payload
+}
+
+#[tokio::test]
+async fn reserve_start_uses_current_plan_and_ignores_subagent_progress() {
+    let _home = test_home();
+    let (_runtime, context, session, main) = mount_with_budget(1, 1).await;
+    let child = SessionId::from("session-dtb-child");
+    session.register(&child);
+    emit_session_created(&context, &main, None);
+    // 实际子代理的创建事件可能没有 agentId，父代理标识随生命周期载荷提供。
+    emit_session_created(&context, &child, None);
+    settle().await;
+    emit_lifecycle(&context, &main, LoopLifecycleStage::BeforeLoopStart, &[]).await;
+    let mut child_turn = first_completion(8);
+    child_turn.agent_context = Arc::new(AgentContext {
+        agent_id: AgentId::new("worker"),
+        parent_agent_id: Some(AgentId::new("parent")),
+        ..Default::default()
+    });
+    dispatch_lifecycle(
+        &context,
+        &child,
+        LoopLifecycleStage::BeforeLoopStart,
+        LoopPayload {
+            agent_context: Arc::clone(&child_turn.agent_context),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // FakeSession 共用消息列表，用追加次数区分两个会话的轮末行为。
+    let before = session.append_attempts();
+    dispatch_lifecycle(
+        &context,
+        &child,
+        LoopLifecycleStage::AfterTurnEnd,
+        child_turn,
+    )
+    .await;
+    assert_eq!(session.append_attempts(), before, "子代理不写阶段提醒");
+    dispatch_lifecycle(
+        &context,
+        &main,
+        LoopLifecycleStage::AfterTurnEnd,
+        first_completion(4),
+    )
+    .await;
+    assert_eq!(session.append_attempts(), before + 1);
+    let messages = session.get_session_messages(&main, None).expect("view");
+    let texts = guidance_texts(&messages);
+    let reminder = texts.last().expect("reserve start");
+    assert!(reminder.contains("1 of 4"), "{reminder}");
+    assert!(reminder.contains("3 turns remain"), "{reminder}");
 }
 
 /// 让 observer 的异步写入跑完。
@@ -242,7 +364,13 @@ async fn state_restored_clears_state_without_injecting() {
     // 先创建（写一条启动指引），再派发状态恢复（不应再写消息）。
     emit_session_created(&context, &session_id, None);
     settle().await;
-    // 恢复前先累计两轮工具计数，验证恢复会清空它。
+    emit_lifecycle(
+        &context,
+        &session_id,
+        LoopLifecycleStage::BeforeLoopStart,
+        &[],
+    )
+    .await;
     emit_lifecycle(
         &context,
         &session_id,
@@ -252,10 +380,18 @@ async fn state_restored_clears_state_without_injecting() {
     .await;
     emit_state_restored(&context, &session_id);
     settle().await;
+    // 恢复后旧 Run 的迟到事件不应写入任何提醒。
+    emit_lifecycle(
+        &context,
+        &session_id,
+        LoopLifecycleStage::AfterTurnEnd,
+        &["late"],
+    )
+    .await;
     let view = session
         .get_session_messages(&session_id, None)
         .expect("view");
-    assert_eq!(guidance_texts(&view).len(), 1_usize, "恢复不注入指引");
+    assert_eq!(guidance_texts(&view).len(), 2, "只保留启动和输入指引");
 }
 
 #[tokio::test]

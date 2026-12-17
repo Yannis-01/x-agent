@@ -1,6 +1,6 @@
 //! 轮次计数与预算阈值状态机（TurnTracker）。
 //!
-//! 状态按会话 ID 隔离（子代理各有独立会话，天然互不干扰）；每次用户输入重置工具窗口，
+//! 每个会话只保留当前 Run 的波次和计划。每次用户输入重置工具窗口，
 //! 因此不需要从 transcript 恢复计数。预算窗口不额外落状态字段——「首窗口是否已激活储备」由
 //! `tool_turns > initial_budget` 直接判定，因此 [`ConversationTurnState`] 只需要累计计数。
 //!
@@ -14,11 +14,44 @@ use context_management_contracts::context::context_dtb::{
     CheckpointPhase, ConversationTurnState, DynamicTurnConfig,
 };
 
+use super::{progress::PlanProgress, wave::WaveBatch};
+
+/// 同一会话的 Run 串行执行，轮末和结束事件只处理当前窗口。
+#[derive(Debug, Default)]
+pub(super) struct RunWindow {
+    pub run_id: String,
+    pub wave: WaveBatch,
+    pub wave_reminded: bool,
+    pub plan: PlanProgress,
+    pub reserve: Option<u32>,
+    subagent: bool,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct SessionBudget {
+    pub turns: ConversationTurnState,
+    pub subagent: bool,
+    pub window: RunWindow,
+}
+
+impl SessionBudget {
+    pub(super) fn reset(&mut self, run: &str, subagent: bool) {
+        self.turns = ConversationTurnState {
+            conversation_turns: self.turns.conversation_turns.saturating_add(1),
+            ..Default::default()
+        };
+        self.window = RunWindow {
+            run_id: run.to_owned(),
+            subagent,
+            ..Default::default()
+        };
+    }
+}
+
 /// 按 conversationId 隔离的轮次状态表。
 #[derive(Debug, Default)]
 pub struct TurnTracker {
-    /// 每个对话一份轮次状态；只增不删（对话结束时随进程代次一同回收）。
-    states: Mutex<HashMap<String, ConversationTurnState>>,
+    states: Mutex<HashMap<String, SessionBudget>>,
 }
 
 impl TurnTracker {
@@ -36,14 +69,50 @@ impl TurnTracker {
         conversation_id: &str,
         update: impl FnOnce(&mut ConversationTurnState) -> R,
     ) -> R {
+        self.with_session(conversation_id, |session| update(&mut session.turns))
+    }
+
+    pub(super) fn with_session<R>(
+        &self,
+        id: &str,
+        update: impl FnOnce(&mut SessionBudget) -> R,
+    ) -> R {
+        update(self.lock().entry(id.to_owned()).or_default())
+    }
+
+    pub(super) fn end_run(&self, id: &str, run: &str) {
+        if let Some(session) = self.lock().get_mut(id)
+            && session.window.run_id == run
+        {
+            session.window = RunWindow::default();
+        }
+    }
+
+    pub(super) fn update_run<R>(
+        &self,
+        id: &str,
+        run: &str,
+        update: impl FnOnce(&mut ConversationTurnState, &mut RunWindow, bool) -> Option<R>,
+    ) -> Option<R> {
         let mut states = self.lock();
-        let state = states.entry(conversation_id.to_owned()).or_default();
-        update(state)
+        // 无 Run 标识的公共入口支持直接从轮末起算。
+        let session = if run.is_empty() {
+            states.entry(id.to_owned()).or_default()
+        } else {
+            states.get_mut(id)?
+        };
+        if session.window.run_id != run {
+            return None;
+        }
+        let subagent = session.subagent || session.window.subagent;
+        update(&mut session.turns, &mut session.window, subagent)
     }
 
     /// 读一个对话的轮次状态快照（诊断与测试用）。
     pub fn snapshot(&self, conversation_id: &str) -> Option<ConversationTurnState> {
-        self.lock().get(conversation_id).copied()
+        self.lock()
+            .get(conversation_id)
+            .map(|session| session.turns)
     }
 
     /// 会话结束：丢弃该会话的轮次状态。
@@ -51,7 +120,7 @@ impl TurnTracker {
         self.lock().remove(conversation_id);
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, ConversationTurnState>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, SessionBudget>> {
         self.states
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -100,6 +169,14 @@ pub fn record_response_turn(
     config: &DynamicTurnConfig,
 ) -> Option<CheckpointPhase> {
     state.tool_turns = state.tool_turns.saturating_add(1);
+    record_checkpoint(state, config)
+}
+
+/// 预算在同一波次内发生变化时，复用阈值判定而不再计数。
+pub(super) fn record_checkpoint(
+    state: &mut ConversationTurnState,
+    config: &DynamicTurnConfig,
+) -> Option<CheckpointPhase> {
     let phase = evaluate(state, config);
     if let Some(phase) = phase {
         state.last_reminder_phase = phase.code();
