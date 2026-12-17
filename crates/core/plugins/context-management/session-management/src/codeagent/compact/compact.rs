@@ -1,6 +1,5 @@
 use context_management_contracts::session::MessageExt;
 use std::collections::BTreeMap;
-use std::error::Error as _;
 use std::future::Future;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -19,10 +18,10 @@ use context_management_contracts::session::{ConversationMessageExt, MessageHeadE
 use context_management_contracts::session_management::compact::compact_prepare::PrefixFingerprint;
 use context_management_contracts::session_management::compact::{
     CleanupReason, CompactApi, CompactCompletedArgs, CompactDirection, CompactEngine, CompactError,
-    CompactManualRequestedArgs, CompactManualRequestedDecision, CompactRequest, CompactTrigger,
-    CompactionCommitted, CompactionDelta, CompactionEndReason, CompactionEnded, CompactionFailure,
-    CompactionResult, CompactionStarted, PostCompactDecision, PostCompactPayload,
-    PreCompactDecision, PreCompactPayload,
+    CompactManualRequestedArgs, CompactManualRequestedDecision, CompactRequest,
+    CompactResultOrigin, CompactTrigger, CompactionCommitted, CompactionDelta, CompactionEndReason,
+    CompactionEnded, CompactionFailure, CompactionResult, CompactionStarted, PostCompactDecision,
+    PostCompactPayload, PreCompactDecision, PreCompactPayload,
 };
 use context_management_contracts::session_management::service::compact::{
     CompactCompletedEvent, CompactManualRequestedEvent, CompactPostCompactEvent,
@@ -34,6 +33,7 @@ use sha2::{Digest, Sha256};
 use tracing::Instrument;
 use uuid::Uuid;
 
+use crate::codeagent::compact::commit_ticket;
 use crate::codeagent::compact_llm::prompt::full_compact_prompt;
 use crate::codeagent::context::adapter_messages;
 use crate::codeagent::event_envelope::envelope_for;
@@ -137,12 +137,8 @@ impl Compact {
         let (start, end) = compaction_range(&view.messages, direction, message_id.as_ref())?;
         let candidate = match taken_over {
             // 手动压缩被响应式路径接管：提交区间按默认规则选取，被压缩条数取实际值。
-            // TODO(compact): 设计文档规定了提交票据（操作标识与目标修订号）随预备摘要租约
-            // 传递、提交时核对修订号；但 `pre/compact` 的决策只能携带 `CompactionResult`，
-            // 该类型没有提交票据字段，手动接管返回的也是同一类型。本次不核对修订号：生成
-            // 摘要与提交之间会话若有新消息写入，被替换的内容与摘要所依据的内容可能不一致。
-            // 待契约仓为 `CompactionResult` 或 `PreCompactDecision` 补充提交票据字段后，在此处
-            // 改为核对修订号，修订号不一致则以修订冲突失败。
+            // 接管结果的提交票据（操作标识与生成摘要时的会话修订）由接管方填写，提交步骤在
+            // 每次写入前核对目标修订号（见 `commit_ticket::verify_commit_ticket`）。
             Some(mut result) => {
                 result.messages_summarized = range_size(start, end);
                 *result
@@ -224,6 +220,18 @@ impl Compact {
         for attempt in 0..=COMMIT_RETRIES {
             // 正常回合可能在摘要生成期间继续追加消息；用最新修订重试替换已选定的区间。
             let current = self.session_messages(session_id).await?;
+            // 带票据的结果每次写入前都核对目标修订号：接管方的摘要依据的是生成时的会话内容，
+            // 期间有写入时不能改用最新修订静默提交，也不能靠重试「等」到一致。
+            if let Err(error) = commit_ticket::verify_commit_ticket(&result, &current.revision) {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = %session_id,
+                    operation_id,
+                    kind = compact_error_kind(&error),
+                    "compaction_commit_ticket_mismatch"
+                );
+                return Err(error);
+            }
             let expected = current.revision.clone();
             let sid = session_id.clone();
             let range = range.clone();
@@ -316,23 +324,36 @@ impl Compact {
                 |_| async move { Ok::<_, CallbackError>(CompactManualRequestedDecision::Continue) },
             )
             .await;
-        // TODO(compact): 契约的 `CompactManualRequestedDecision` 没有「已接管但未成功」的取值，
-        // 这里以瀑布事件的错误通道表达过渡：错误来源能还原为 `CompactError` 时按它结束，
-        // 还原不出时以固定错误正文结束。契约补充失败取值后改为直接返回。
         match decision {
             Ok(CompactManualRequestedDecision::UseCompactionResult(result)) => {
                 ManualTakeover::Taken(result)
             }
             Ok(CompactManualRequestedDecision::Continue) => ManualTakeover::NotTaken,
-            Err(error) => {
-                // 日志只记错误种类，不记错误正文。
+            Ok(CompactManualRequestedDecision::TakeoverFailed { error_code, reason }) => {
+                // 日志只记错误种类，不记原因正文。
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error_code = manual_takeover_error_code(error.source()),
+                    error_code,
                     "compact_manual_takeover_failed"
                 );
-                ManualTakeover::Failed(takeover_error(error.source()))
+                ManualTakeover::Failed(takeover_error_from_decision(&error_code, &reason))
+            }
+            Err(hook_error) => {
+                // 事件链本身失败（其它订阅方返回错误）：这次手动压缩按失败结束，错误正文不带入。
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = %session_id,
+                    error_code = "hook_failed",
+                    "compact_manual_takeover_failed"
+                );
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    session_id = %session_id,
+                    error = ?hook_error,
+                    "compact_manual_requested_hook_failed"
+                );
+                ManualTakeover::Failed(CompactError::Engine(TAKEOVER_UNSUCCESSFUL.to_owned()))
             }
         }
     }
@@ -563,59 +584,19 @@ enum ManualTakeover {
 const TAKEOVER_UNSUCCESSFUL: &str =
     "manual compaction was taken over by the reactive path but did not succeed";
 
-/// 包装了 [`CompactError`] 的错误类型：作为瀑布事件错误通道的来源，在订阅方与主流程之间传递。
+/// 把「已接管但未成功」的决策还原为压缩错误。
 ///
-/// `CompactError` 自身只实现 `Clone` 与 `Debug`，不能直接放进错误来源链，因此以本类型包装。
-/// 订阅方以 [`Self::new`] 构造并用 `CallbackError::with_source` 返回；主流程沿来源链下转型到
-/// 本类型取回其中的压缩错误。
-#[derive(Debug)]
-pub(crate) struct CompactHookError(CompactError);
-
-impl CompactHookError {
-    pub(crate) fn new(error: CompactError) -> Self {
-        Self(error)
-    }
-
-    pub(crate) fn compact_error(&self) -> CompactError {
-        self.0.clone()
+/// `error_code` 为 `aborted` 时是中止，其余按失败处理，错误正文取错误种类名（不带正文）。
+fn takeover_error_from_decision(error_code: &str, reason: &str) -> CompactError {
+    if error_code == ABORTED_CODE {
+        CompactError::Aborted
+    } else {
+        CompactError::Engine(reason.to_owned())
     }
 }
 
-impl std::fmt::Display for CompactHookError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // 错误正文不进显示文本：只给出错误种类，避免被框架或日志原样输出。
-        f.write_str(compact_error_code(&self.0))
-    }
-}
-
-impl std::error::Error for CompactHookError {}
-
-/// 压缩错误的种类标识：中止为 `aborted`，其余为 `failed`。
-fn compact_error_code(error: &CompactError) -> &'static str {
-    match error {
-        CompactError::Aborted => "aborted",
-        _ => "failed",
-    }
-}
-
-/// 从瀑布错误的来源链还原接管未成功的原因。
-///
-/// 能找到 [`CompactHookError`] 时沿用它包装的压缩错误（中止为 `Aborted`）；找不到时归为失败，
-/// 错误正文为固定的一句话，不带入订阅方错误里的任何正文。
-fn takeover_error(mut source: Option<&(dyn std::error::Error + 'static)>) -> CompactError {
-    while let Some(error) = source {
-        if let Some(hook) = error.downcast_ref::<CompactHookError>() {
-            return hook.compact_error();
-        }
-        source = error.source();
-    }
-    CompactError::Engine(TAKEOVER_UNSUCCESSFUL.to_owned())
-}
-
-/// 日志里的错误种类：中止为 `aborted`，其余为 `failed`。
-fn manual_takeover_error_code(source: Option<&(dyn std::error::Error + 'static)>) -> &'static str {
-    compact_error_code(&takeover_error(source))
-}
+/// 中止的错误码：决策里用它表示「已接管但被中止」。
+const ABORTED_CODE: &str = "aborted";
 
 /// 一次压缩候选结果的生成参数：由请求与消息快照推导，供候选生成各步骤共用。
 struct CompactionScope<'a> {
@@ -680,6 +661,15 @@ impl Compact {
             provided.boundary_marker = boundary_message(scope.operation_id);
             provided.summary_messages =
                 vec![summary_message(scope.operation_id, &provided.raw_summary)];
+            // 结果的来源决定下游订阅方是否还有撤销机会：预备摘要在事件链中途给出决策即结束
+            // 事件链，排在它后面的订阅方不会运行，主流程只能按「结果已锁定」处理。
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = %session_id,
+                result_origin = ?provided.origin,
+                downstream_can_revoke = commit_ticket::downstream_can_revoke(provided.origin),
+                "compact_provided_result_selected"
+            );
             return Ok(provided);
         }
         let custom_instructions = pre_decision
@@ -711,6 +701,9 @@ impl Compact {
             messages_summarized: range_size(start, end),
             direction: scope.direction,
             raw_summary,
+            // 引擎路径没有生成时的会话快照，票据留空即不核对修订号。
+            commit_ticket: None,
+            origin: CompactResultOrigin::Engine,
         })
     }
 }
@@ -1262,6 +1255,7 @@ pub(crate) fn compact_error_kind(error: &CompactError) -> &'static str {
         CompactError::Engine(_) => "engine",
         CompactError::EngineAlreadyRegistered => "engine_already_registered",
         CompactError::RevisionConflict => "revision_conflict",
+        CompactError::CommitTicketMismatch => "commit_ticket_mismatch",
         CompactError::ValidationFailed(_) => "validation_failed",
     }
 }

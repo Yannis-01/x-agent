@@ -9,7 +9,9 @@
 //! `RuntimeSummaryClient`，保留同一 `SummaryClient` 边界，使引擎主体与测试不受影响。
 //! TODO(design): 压缩后关键内容恢复、附件重声明与会话 start hooks 依赖 fs / 附件服务，
 //! 当前只保证摘要正文生成；compact 主流程提交边界后由后续插件补齐恢复链。
-//! TODO(design): 预备摘要租约命中时跳过 pass 2（租约尚未落地，命中分支待补）。
+//! 引擎不感知预备摘要：预备摘要由 `compact-prepare` 在 `pre/compact` 上拦截交付，命中后
+//! 主流程直接提交该结果、不再调用本引擎。因此交付时不存在 pass 2 开销，引擎内也不需要
+//! 租约查询或「命中跳 pass 2」的分支；引擎每次运行就是一次完整生成（pass 1 + pass 2）。
 
 use std::num::NonZeroU32;
 use std::sync::Arc;

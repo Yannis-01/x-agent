@@ -18,9 +18,9 @@ use context_management_contracts::context::{
 };
 use context_management_contracts::session::{Message, MessageBlock, MessageId, MessageRevision};
 use context_management_contracts::session_management::compact::{
-    CompactDirection, CompactEngine, CompactError, CompactRequest, CompactTrigger,
-    CompactionCommitted, CompactionDelta, CompactionEnded, CompactionResult, PostCompactDecision,
-    PreCompactDecision,
+    CompactDirection, CompactEngine, CompactError, CompactRequest, CompactResultOrigin,
+    CompactTrigger, CompactionCommitted, CompactionDelta, CompactionEnded, CompactionResult,
+    PostCompactDecision, PreCompactDecision,
 };
 use context_management_contracts::session_management::service::compact::{
     CompactPostCompactEvent, CompactPreCompactEvent, CompactService, CompactionDeltaEvent,
@@ -399,6 +399,8 @@ fn provided_result(boundary: &str, summary: &str, text: &str) -> CompactionResul
         messages_summarized: 2,
         direction: None,
         raw_summary: text.to_owned(),
+        commit_ticket: None,
+        origin: CompactResultOrigin::Engine,
     }
 }
 
