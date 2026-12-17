@@ -560,13 +560,21 @@ pub fn option_labels(question: &super::model::Question) -> impl Iterator<Item = 
 /// 从工具运行时的调用上下文推导发起提问所需的身份信息。
 ///
 /// 会话取自运行时验证过的上下文，绝不取自模型参数：模型无法伪造别人的会话来
-/// 提问。工作目录与所有者来自装配方给定的 [`QuestionOrigin`]：调用上下文里的
-/// `subject_id` 是发起调用的插件，`workspace_id` 是工作区标识，都不是资源所有者
-/// 或工作目录。没有会话的调用无处展示问答卡片，按不可用处理。
+/// 提问。工作目录同样取自运行时冻结进这次调用的会话目录：客户端答复时带的就是
+/// 它，两者必须相同。调用上下文未携带目录时回退到装配方给定的
+/// [`QuestionOrigin::directory`]。调用上下文里的 `subject_id` 是发起调用的插件，
+/// 不是资源所有者。没有会话的调用无处展示问答卡片，按不可用处理。
 fn ask_request(context: &ToolCallContext, origin: &QuestionOrigin) -> Option<AskRequest> {
     let request = context.request();
     let caller = context.access().caller();
     let session_id = request.session_id.as_ref()?.as_str().to_owned();
+    // 运行时把会话的当前工作目录冻结在 `workspace_id` 里，与文件、Shell 工具同源。
+    let directory = request
+        .workspace_id
+        .as_ref()
+        .map(|id| id.as_str())
+        .filter(|path| std::path::Path::new(path).is_absolute())
+        .unwrap_or(origin.directory.as_str());
     // 子代理提问时带上来源，客户端据此走非模态的横幅而不是主对话框。主代理没有
     // 来源：v2 Loop 用会话 ID 作为调用方 agent_id，与子代理 ID 无法区分，所以只有
     // 调用方 agent_id 与会话 ID 不同时才视为子代理。
@@ -579,7 +587,7 @@ fn ask_request(context: &ToolCallContext, origin: &QuestionOrigin) -> Option<Ask
         });
     Some(AskRequest {
         session_id,
-        directory: origin.directory.clone(),
+        directory: directory.to_owned(),
         owner_id: origin.owner_id.clone(),
         turn_id: request.turn_id.as_ref().map(|id| id.as_str().to_owned()),
         tool: None,

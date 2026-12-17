@@ -28,7 +28,7 @@ use context_management_contracts::session::Message;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session::CreateSessionParams;
 use context_management_contracts::transcript::service::TranscriptService;
-use cordis_plugin_sdk::{Context, FiberHandle, Plugin, Runtime};
+use cordis_plugin_sdk::{Context, FiberHandle, FiberState, Plugin, Runtime};
 use core_contracts::SessionId;
 use model_access_contracts::inference::{AdapterMessage, ContentBlock, MessageContent, Role};
 
@@ -52,6 +52,21 @@ impl Process {
         self.root
             .service_snapshot::<SessionService>()
             .expect("the session plugin publishes its service")
+    }
+
+    /// 断言已挂载的插件都已启动：缺依赖的插件会一直停在 `Pending`，只检查「没有失败」
+    /// 会把从未启动的插件静默放过。
+    pub fn assert_started(&self) {
+        for fiber in &self.fibers {
+            let snapshot = fiber.state();
+            assert!(
+                !matches!(snapshot.state, FiberState::Pending),
+                "plugin {} is still pending, missing {:?}: {:?}",
+                snapshot.plugin_name,
+                snapshot.missing_dependencies,
+                snapshot.failure
+            );
+        }
     }
 
     /// 逆序卸载全部插件，再释放运行时：模拟进程退出。

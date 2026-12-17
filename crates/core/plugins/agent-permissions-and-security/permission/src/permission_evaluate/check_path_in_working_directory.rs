@@ -63,9 +63,11 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     } else {
         std::env::current_dir().unwrap_or_default().join(path)
     };
-    // Windows 下 canonicalize 会带上 `\\?\` 前缀，而无法解析的路径没有这个前缀，比较时会不相等，
-    // 所以统一去掉前缀（UNC 路径还原成 `\\host\share`）。
-    let resolved = strip_verbatim_prefix(std::fs::canonicalize(&absolute).unwrap_or(absolute));
+    let (resolved, suffix) = nearest_existing_ancestor(&absolute);
+    let mut resolved = resolved;
+    for segment in &suffix {
+        resolved.push(segment);
+    }
     let mut normalized = PathBuf::new();
     for component in resolved.components() {
         match component {
@@ -84,6 +86,32 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     } else {
         normalized
     }
+}
+
+/// Resolve the closest existing ancestor, then keep the still-missing tail.
+///
+/// Windows may hand out an 8.3 short name for an existing directory while the
+/// target file does not exist yet. Canonicalizing only the full path would
+/// leave that alias in the file path while the configured directory has already
+/// been canonicalized, making equal paths compare unequal.
+fn nearest_existing_ancestor(path: &Path) -> (PathBuf, Vec<std::ffi::OsString>) {
+    let components: Vec<Component> = path.components().collect();
+    for index in (0..components.len()).rev() {
+        let mut prefix = PathBuf::new();
+        for component in &components[..=index] {
+            prefix.push(component.as_os_str());
+        }
+        if let Ok(resolved) = std::fs::canonicalize(&prefix) {
+            // Windows canonicalize returns a verbatim path; strip it so it can
+            // compare with a path that could not be resolved at all.
+            let suffix = components[index + 1..]
+                .iter()
+                .map(|component| std::ffi::OsString::from(component.as_os_str()))
+                .collect();
+            return (strip_verbatim_prefix(resolved), suffix);
+        }
+    }
+    (path.to_path_buf(), Vec::new())
 }
 
 /// 去掉 Windows 路径的 `\\?\` 前缀；其他平台的路径原样返回。

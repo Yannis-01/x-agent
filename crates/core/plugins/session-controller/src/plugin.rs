@@ -6,7 +6,6 @@
 //! `session-prompt-history`（见 [`prompt_history`]），它独立成代次、不依赖 Agent Runtime。
 
 use crate::api::{self, ABORT_PATH, PROMPT_ASYNC_PATH, SESSION_STATUS_PATH};
-use agent_coordination_contracts::SubagentMetadataService;
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::service::SessionMetaTagService;
@@ -22,6 +21,7 @@ use model_selection_contracts::services::ModelSelector;
 use model_selection_contracts::{TranscriptModelSelector, TranscriptModelWriter};
 use permission_contracts::{SessionPermissionModeQueryService, SessionPermissionModeSwitchService};
 use std::{convert::Infallible, io, sync::Arc};
+use subagent_contracts::SubagentMetadataService;
 use subagent_management_contracts::SubagentCatalogService;
 
 mod factory;
@@ -95,6 +95,8 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             // 定义里的角色别名由选模服务按会话解析；缺席时别名按不可用拒绝。
             .optional::<ModelSelector>()
             .optional::<core_runtime_services::llm::profiles::SessionProfiles>()
+            .optional::<core_runtime_services::event_scopes::EventScopesService>()
+            .optional::<core_runtime_services::recovery::WorkspaceReviewService>()
             .optional::<TranscriptModelWriter>()
             .optional::<TranscriptModelSelector>()
             // 更新会话里的权限模式由权限插件切换；没有挂载时该字段按服务不可用处理。

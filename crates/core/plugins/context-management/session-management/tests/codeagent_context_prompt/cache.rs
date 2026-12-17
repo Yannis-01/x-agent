@@ -1,5 +1,6 @@
 use super::*;
 use codeagent_plugin_session_management::ContextServiceSnapshot;
+use codeagent_plugin_session_management::codeagent::event_envelope::envelope_for;
 
 #[tokio::test]
 async fn sections_are_cached_per_session_until_opts_change() {
@@ -177,12 +178,14 @@ async fn session_closed_event_drops_the_prompt_cache() {
     // 同一轮内命中会话缓存：只求值一次。
     assert_eq!(counter.load(Ordering::SeqCst), 1);
 
-    // `session/next/closed` 丢弃该会话的分段缓存：下一次组装重新求值。
-    root.emit::<SessionClosedEvent>(SessionClosedPayload {
-        session_id: session.clone(),
-        cwd: None,
-        reason: SessionCloseReason::Other,
-    })
+    // `session-management/session/next/closed` 丢弃该会话的分段缓存：下一次组装重新求值。
+    root.emit::<SessionClosedEvent>(envelope_for::<SessionClosedEvent, _>(
+        &session,
+        SessionClosedPayload {
+            cwd: None,
+            reason: SessionCloseReason::Other,
+        },
+    ))
     .unwrap();
     service
         .api

@@ -12,7 +12,10 @@ impl ContextAttachments {
     /// 自留项（设计 §1597 的主流程成分）：按会话状态和收集时机产出。
     ///
     /// 已落地的两项——日期提醒（`date_change`）、当前上下文用量（`token_usage`）；
-    /// 其余项的提供方未实现，只经统一漏斗留痕。
+    /// 其余项的提供方未实现，暂不产出：
+    /// - TODO(design): budget_usd——计价表与成本累计服务未落地；
+    /// - TODO(design): changed_files——文件变更追踪（session-worktree / file-backup）未接入本编排层；
+    /// - TODO(design): critical_system_reminder——关键系统提醒的规则源未落地。
     ///
     /// 日期提醒对主线程与子代理都产出；用量类附件只在主线程产出（`main_thread`）。
     /// 用量类附件（`token_usage`）每轮只产出一次：只在轮次开始时产出，用户输入提交与轮次
@@ -38,7 +41,6 @@ impl ContextAttachments {
                 attachments.extend(self.token_usage(session_id, messages, model, meter.as_deref()));
             }
         }
-        self.log_unimplemented_self_retained(session_id, model);
         attachments
     }
 
@@ -123,21 +125,6 @@ impl ContextAttachments {
                 None
             }
         }
-    }
-
-    /// 未落地的自留项统一漏斗：每次收集记一条 debug（列出缺失的提供方），不伪造任何数据。
-    // TODO(design): budget_usd provider not implemented——计价表与成本累计服务未落地。
-    // TODO(design): changed_files provider not implemented——文件变更追踪（session-worktree /
-    // file-backup）未接入本编排层。
-    // TODO(design): critical_system_reminder provider not implemented——关键系统提醒的规则源未落地。
-    fn log_unimplemented_self_retained(&self, session_id: &SessionId, model: &ModelRef) {
-        tracing::debug!(
-            target: LOG_TARGET,
-            session_id = %session_id,
-            model = ?model,
-            items = "budget_usd, changed_files, critical_system_reminder",
-            "attachment_self_retained_unavailable"
-        );
     }
 }
 

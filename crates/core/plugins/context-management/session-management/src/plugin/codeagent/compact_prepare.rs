@@ -1,5 +1,5 @@
 //! `compact-prepare` 的 Cordis 适配入口：订阅 `agent-runtime/loop.stage` 的 `TurnStart`，
-//! 并订阅 `pre/compact`、`compact/completed` 与 `session.closed`；发布 `CompactPrepareService`。
+//! 并订阅 `pre/compact`、`session-management/compact/completed` 与 `session.closed`；发布 `CompactPrepareService`。
 //!
 //! 预备插件只经 compact 的 `generate_summary` 预生成摘要，并在 `pre/compact` 上把通过校验的
 //! 预备摘要直接作为压缩结果交付；压缩边界的提交由压缩主流程完成。
@@ -22,6 +22,7 @@ use cordis_plugin_sdk::{
 use model_access_contracts::LlmRuntimeService;
 
 use crate::codeagent::compact_prepare::CompactPrepare;
+use crate::codeagent::event_envelope::unpack;
 use crate::codeagent::session::pre_compact::register_fields;
 
 /// 挂载失败原因：服务发布或事件订阅被拒、设置项登记失败，或设置服务不完整。
@@ -127,15 +128,17 @@ impl Plugin for CompactPreparePlugin {
         context.on(Listener::<CompactCompletedEvent>::observer({
             let prepare = prepare.clone();
             move |_, args| {
-                prepare.on_compaction_completed(&args);
+                let (session_id, _) = unpack(args);
+                prepare.on_compaction_completed(&session_id);
                 async { Ok(()) }
             }
         })
         .options(ListenerOptions::global()))?;
         context.on(Listener::<SessionClosedEvent>::observer({
             let prepare = prepare.clone();
-            move |_, payload| {
-                prepare.on_session_closed(&payload.session_id);
+            move |_, envelope| {
+                let (session_id, _) = unpack(envelope);
+                prepare.on_session_closed(&session_id);
                 async { Ok(()) }
             }
         })

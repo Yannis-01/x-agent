@@ -25,6 +25,7 @@ use context_management_contracts::session::session_history::{
     ReversibleEffect, SessionHistoryApi,
 };
 use context_management_contracts::session::{Message, MessageBlock, MessageId};
+use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, PreparedPlugin, ResourceError,
@@ -862,7 +863,7 @@ fn write_tool_result_notice(
     }
 }
 
-/// 轮次内有 `Edit` / `Write` 必须发布 `file-history/updated`；没有文件变化的轮内检查点不发。
+/// 轮次内有 `Edit` / `Write` 必须发布 `session-management/file-history/updated`；没有文件变化的轮内检查点不发。
 ///
 /// 走真实事件总线：`ToolResultEvent` 是被订阅的编辑来源，`checkpoint` 是每个 `TurnEnd` 的收口回调。
 #[tokio::test]
@@ -932,7 +933,7 @@ async fn edits_publish_history_updated_and_empty_checkpoints_do_not() {
     );
 }
 
-/// 订阅 `file-history/updated`，返回已发布会话 ID 的收集器。
+/// 订阅 `session-management/file-history/updated`，返回已发布会话 ID 的收集器。
 async fn capture_history_updates(mounted: &Mounted) -> Arc<Mutex<Vec<SessionId>>> {
     let published: Arc<Mutex<Vec<SessionId>>> = Arc::default();
     let captured = Arc::clone(&published);
@@ -946,11 +947,11 @@ async fn capture_history_updates(mounted: &Mounted) -> Arc<Mutex<Vec<SessionId>>
                     let captured = Arc::clone(&captured);
                     async move {
                         run.on(Listener::<FileHistoryUpdatedEvent>::observer(
-                            move |_, payload: FileHistoryUpdatedPayload| {
+                            move |_, envelope: EventEnvelope<FileHistoryUpdatedPayload>| {
                                 captured
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                    .push(payload.session_id.clone());
+                                    .push(envelope.session_id());
                                 async { Ok(()) }
                             },
                         )
@@ -974,7 +975,7 @@ fn published_sessions(published: &Arc<Mutex<Vec<SessionId>>>) -> Vec<SessionId> 
         .clone()
 }
 
-/// 等到至少 `expected` 条 `file-history/updated`（事件订阅是异步派发）。
+/// 等到至少 `expected` 条 `session-management/file-history/updated`（事件订阅是异步派发）。
 async fn wait_for_updates(published: &Arc<Mutex<Vec<SessionId>>>, expected: usize) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while published_sessions(published).len() < expected {

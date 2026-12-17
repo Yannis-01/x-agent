@@ -400,3 +400,15 @@ fn only_v2_session_update_supports_nullable_model_without_changing_other_fields(
     assert_eq!(target["required"], serde_json::json!(["providerID", "id"]));
     assert_eq!(target["additionalProperties"], false);
 }
+
+#[test]
+fn v2_session_model_selection_preserves_shared_query_contracts() {
+    let v1 = export_openapi(Version::V1).unwrap();
+    let v2 = export_openapi(Version::V2).unwrap();
+    for (path, method) in [("/session", "post"), ("/session/{sessionID}", "patch")] {
+        assert_eq!(
+            v2["paths"][path][method]["parameters"],
+            v1["paths"][path][method]["parameters"]
+        );
+    }
+}

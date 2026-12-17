@@ -24,6 +24,7 @@ use tool_execution_contracts::services::tool_runtime::{ToolResultEvent, ToolResu
 use crate::host::{Host, KnownServer, Status, StatusSink};
 use crate::{LanguageServiceConfig, PLUGIN_ID};
 
+mod event_envelope;
 mod factory;
 pub use factory::{Activation, Factory};
 
@@ -188,19 +189,24 @@ struct CordisStatusSink {
 
 impl StatusSink for CordisStatusSink {
     fn status(&self, workspace: &Path, status: Status, error: Option<&str>) {
-        let event = LspUpdatedEvent {
-            properties: LspUpdatedProperties {
-                workspace: workspace.to_string_lossy().into_owned(),
-                status: match status {
-                    Status::Initialized => LspStatus::Initialized,
-                    Status::Reinitializing => LspStatus::Reinitializing,
-                    Status::Shutdown => LspStatus::Shutdown,
-                    Status::Failed => LspStatus::Failed,
-                },
-                error: error.map(str::to_owned),
+        let workspace = workspace.to_string_lossy().into_owned();
+        let properties = LspUpdatedProperties {
+            workspace: workspace.clone(),
+            status: match status {
+                Status::Initialized => LspStatus::Initialized,
+                Status::Reinitializing => LspStatus::Reinitializing,
+                Status::Shutdown => LspStatus::Shutdown,
+                Status::Failed => LspStatus::Failed,
             },
+            error: error.map(str::to_owned),
         };
-        if let Err(error) = self.context.emit::<LspUpdatedEvent>(event.properties) {
+        let event = LspUpdatedEvent::envelope(
+            event_envelope::now_event_id(),
+            event_envelope::now_rfc3339(),
+            &workspace,
+            properties,
+        );
+        if let Err(error) = self.context.emit::<LspUpdatedEvent>(event) {
             tracing::debug!(%error, "the language service status could not be reported");
         }
     }
@@ -213,7 +219,8 @@ fn public_events() -> Vec<ErasedMapping> {
             "language_service_updated",
             &["lsp.updated"],
             EventVisibility::Workspace,
-            |properties: &LspUpdatedProperties| {
+            |event: &core_domain_events::EventEnvelope<LspUpdatedProperties>| {
+                let properties = &event.properties;
                 Some(Notification {
                     event_type: "lsp.updated",
                     scope: NotificationScope::Workspace {

@@ -3,6 +3,7 @@ mod conversions;
 mod runtime_projection;
 
 pub use runtime_projection::project_public_event;
+pub use conversions::adapt_public_event;
 pub(crate) use runtime_projection::{
     file_edited_properties, file_watcher_updated_properties, live_token_properties,
     live_tool_phase_properties, part_delta, part_updated, tool_call_part_updated,

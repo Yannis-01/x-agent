@@ -162,7 +162,7 @@ async fn cd_switches_the_working_directory_and_announces_the_directory_change() 
     );
     let events = fixture.events.payloads();
     assert_eq!(events.len(), 1, "cd 完成后应发布一次目录变更事件");
-    assert_eq!(events[0].session_id, fixture.session_id);
+    assert_eq!(fixture.events.sessions()[0], fixture.session_id);
     assert_eq!(events[0].directory, to);
     assert_eq!(
         events[0].previous_directory, change.previous_directory,
@@ -745,7 +745,7 @@ async fn session_created_writes_nothing_for_a_session_without_a_directory() {
     assert!(fixture.meta.writes().is_empty(), "读不到工作目录时不应写入");
 }
 
-/// 创建钩子写入失败只记日志：会话创建不受影响，发布 `session/created` 的一方不会看到错误。
+/// 创建钩子写入失败只记日志：会话创建不受影响，发布 `session-management/session/created` 的一方不会看到错误。
 #[tokio::test]
 async fn a_failed_session_meta_write_on_create_is_not_propagated() {
     let fixture = Fixture::start();

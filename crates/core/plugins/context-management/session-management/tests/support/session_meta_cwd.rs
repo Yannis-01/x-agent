@@ -630,6 +630,8 @@ fn unavailable(session_id: &SessionId) -> TranscriptError {
 #[derive(Clone, Default)]
 pub struct RecordingEvents {
     payloads: Arc<Mutex<Vec<SessionCwdChangePayload>>>,
+    /// 每条事件外层的会话标识，与 `payloads` 一一对应。
+    sessions: Arc<Mutex<Vec<SessionId>>>,
 }
 
 impl RecordingEvents {
@@ -644,10 +646,22 @@ impl RecordingEvents {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
+
+    /// 已收到事件的外层会话标识，按发布顺序。
+    pub fn sessions(&self) -> Vec<SessionId> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
 }
 
 impl CwdEventSink for RecordingEvents {
-    fn directory_changed(&self, payload: SessionCwdChangePayload) {
+    fn directory_changed(&self, session_id: &SessionId, payload: SessionCwdChangePayload) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(session_id.clone());
         self.payloads
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

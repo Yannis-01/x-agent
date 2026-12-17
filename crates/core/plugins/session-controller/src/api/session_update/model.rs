@@ -8,7 +8,7 @@ use cordis_plugin_sdk::Context;
 use core_contracts::{ModelRef, ModelRouteScope, SessionId};
 use core_runtime_services::http_server::RequestPrincipal;
 use model_access_contracts::ModelSelectionError;
-use model_selection_contracts::{SessionModelRequest, SessionModelTarget, TranscriptModelSelector};
+use model_selection_contracts::{SessionModelTarget, SessionModelUpdate, TranscriptModelSelector};
 use serde_json::{Value, json};
 
 pub(super) async fn apply(
@@ -34,22 +34,22 @@ pub(super) async fn apply(
             .expect("unauthorized supports HTTP 401"));
         }
     };
-    let request = match target {
-        None => SessionModelRequest::RestoreDefault,
-        Some(target) => SessionModelRequest::Set(ModelRef {
-            // 空接入标识由模型目录按模型 ID 解析，沿用已有选模语义。
-            provider_id: (!target.provider_id.is_empty()).then_some(target.provider_id),
-            model_id: target.id,
-        }),
-    };
+    let target = target.map(|target| ModelRef {
+        // 空接入标识由模型目录按模型 ID 解析，沿用已有选模语义。
+        provider_id: (!target.provider_id.is_empty()).then_some(target.provider_id),
+        model_id: target.id,
+    });
     let selector = context
         .get::<TranscriptModelSelector>()
         .map_err(|_| model_selection_unavailable())?;
     let lookup = id.clone();
-    let selected = selector
-        .call_async(
-            move |service, _| async move { service.0.select(&lookup, routes, request).await },
-        )
+    let SessionModelUpdate {
+        model: selected,
+        sync,
+    } = selector
+        .call_async(move |service, _| async move {
+            service.0.update_session(&lookup, routes, target).await
+        })
         .await
         .map_err(|_| model_selection_unavailable())?
         .map_err(selection_error)?;
@@ -59,6 +59,9 @@ pub(super) async fn apply(
     let session = sessions.api.get_session(&id).await.map_err(session_error)?;
     let mut response = session_json(&session);
     response["model"] = json!({"providerID": provider, "id": selected.model_id});
+    if let Some(sync) = sync {
+        response["metadata"]["model_sync"] = json!(sync);
+    }
     Ok(response)
 }
 

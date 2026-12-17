@@ -2,14 +2,14 @@
 //!
 //! `cd` 的流程按 AR-CW-01..05：同一会话串行排队 → 目标目录校验（纯盘符规范化、消解 `.`/`..`、
 //! 同目录幂等）→ 信任判断 → 转录 `flush` 与迁移 → `session.change_cwd` → 把新目录写入 session-meta → 发
-//! `session/cwd_change`。迁移失败时会话保持原目录、**不调** `change_cwd`，因此不存在"目录已改、
+//! `session-management/session/cwd_change`。迁移失败时会话保持原目录、**不调** `change_cwd`，因此不存在"目录已改、
 //! 转录没搬"的中间状态；session-meta 写入失败时把目录与转录一起回滚到原处。
 //!
 //! 发布的事件只陈述"会话的工作目录已切换"，不针对任何消费方：需要响应的插件自行订阅
-//! `session/cwd_change`，并发布各自领域的事件。
+//! `session-management/session/cwd_change`，并发布各自领域的事件。
 //!
 //! 工作目录的元数据记录（写入方 `session-meta-cwd`，字段 `cwd`，值为路径字符串）有两个写入时机：
-//! - 会话创建：`session-meta/create` 钩子（由 `session/created` 触发）里把会话当前的工作目录写入；
+//! - 会话创建：`session-management/session-meta/create` 钩子（由 `session-management/session/created` 触发）里把会话当前的工作目录写入；
 //! - `cd`：目录切换成功后写入新目录。
 //!
 //! 关闭持久化的会话没有可落盘的元数据事实，两个时机都跳过。
@@ -19,7 +19,7 @@
 //! （`flush` → `relocate_transcript`），元数据记录经 `SessionMetaService`。
 //!
 //! 三个端口可注入，装配见 `plugin/codeagent/session_meta_cwd.rs`：
-//! - [`CwdEventSink`]：`cd` 完成后的事件出口（`ctx.emit` 发布 `session/cwd_change`，测试用记录型假件）；
+//! - [`CwdEventSink`]：`cd` 完成后的事件出口（`ctx.emit` 发布 `session-management/session/cwd_change`，测试用记录型假件）；
 //! - [`CwdClock`]：`cd` 的耗时日志使用的时钟（默认 [`SystemClock`]）；
 //! - [`DirectoryTrust`]：目标目录是否已受用户信任（生产实现是 `workspace_management` 的
 //!   `WorkspaceService`；缺席或查询失败按未受信任处理）。
@@ -64,12 +64,13 @@ pub const PLUGIN_NAME: &str = "session-meta-cwd";
 /// 工作目录在 session-meta 里的字段名。
 pub const CWD_FIELD: &str = "cwd";
 
-/// `cd` 完成后的事件出口：生产实现经 Cordis `ctx.emit` 发布 `session/cwd_change`，测试用记录型假件。
+/// `cd` 完成后的事件出口：生产实现经 Cordis `ctx.emit` 发布 `session-management/session/cwd_change`，
+/// 测试用记录型假件。事件以 `EventEnvelope` 包裹，会话标识单独传入，业务属性不带 `session_id`。
 ///
 /// 发布失败只记日志、不影响 `cd` 结果：目录已经切换完成，订阅方的失败不应让调用方重试迁移。
 pub trait CwdEventSink: Send + Sync {
-    /// 发布 `session/cwd_change`：会话的工作目录已从 `previous_directory` 切到 `directory`。
-    fn directory_changed(&self, payload: SessionCwdChangePayload);
+    /// 发布 `session-management/session/cwd_change`：会话的工作目录已从 `previous_directory` 切到 `directory`。
+    fn directory_changed(&self, session_id: &SessionId, payload: SessionCwdChangePayload);
 }
 
 /// `cd` 的耗时日志使用的时钟；测试可注入固定时刻。
@@ -219,12 +220,14 @@ impl SessionMetaCwd {
             return Err(self.roll_back_switch(session_id, &current, error).await);
         }
         // 目录已切换（含 session-meta 记录）：对外发布工作目录变更事件，由各订阅方按需响应。
-        self.events.directory_changed(SessionCwdChangePayload {
-            session_id: session_id.clone(),
-            previous_directory: previous_directory.clone(),
-            directory: directory.clone(),
-            trusted,
-        });
+        self.events.directory_changed(
+            session_id,
+            SessionCwdChangePayload {
+                previous_directory: previous_directory.clone(),
+                directory: directory.clone(),
+                trusted,
+            },
+        );
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         tracing::info!(
             target: LOG_TARGET,
@@ -383,11 +386,11 @@ impl SessionMetaCwd {
             .map(|_| ())
     }
 
-    /// `session-meta/create` 钩子：把会话当前的工作目录写入 session-meta。
+    /// `session-management/session-meta/create` 钩子：把会话当前的工作目录写入 session-meta。
     ///
     /// 与 `cd` 共用会话串行锁：这里读到的一定是写入时刻的当前目录，不会用一个过期的创建目录
     /// 覆盖 `cd` 刚写入的新目录。读不到工作目录（会话只带工作区标识，或已经不存在）、关闭持久化、
-    /// 写入失败都只记日志：写入在监听器里完成，发布 `session/created` 的一方不等它，也不因它失败。
+    /// 写入失败都只记日志：写入在监听器里完成，发布 `session-management/session/created` 的一方不等它，也不因它失败。
     pub async fn on_session_created(&self, session_id: &SessionId) {
         if self.defer_if_unmaterialized(session_id) {
             return;
@@ -395,7 +398,7 @@ impl SessionMetaCwd {
         self.record_current_cwd(session_id).await;
     }
 
-    /// 会话落盘后的第一条消息（`message/created`）：补写被跳过的 cwd 记录。
+    /// 会话落盘后的第一条消息（`session-management/message/created`）：补写被跳过的 cwd 记录。
     ///
     /// 与创建钩子同样按值比对，已有相同记录时什么都不写，因此每轮只会多一次内存投影读。
     pub async fn on_session_message(&self, session_id: &SessionId) {
@@ -433,11 +436,6 @@ impl SessionMetaCwd {
         if !self.pending.is_pending(session_id) {
             return false;
         }
-        tracing::debug!(
-            target: LOG_TARGET,
-            session_id = session_id.as_str(),
-            "session_cwd_meta_deferred_until_materialized"
-        );
         true
     }
 

@@ -25,13 +25,13 @@ fn mappings() -> Vec<ErasedMapping> {
             "todo_updated",
             &["todo.updated"],
             EventVisibility::Workspace,
-            |properties| {
-                let session_id = properties.session_id.clone();
+            |event| {
+                let session_id = event.session_id.clone()?;
                 Some(Notification {
                     event_type: "todo.updated",
                     scope: NotificationScope::Session { session_id },
                     parent_session_id: None,
-                    payload: serde_json::to_value(properties).ok()?,
+                    payload: serde_json::to_value(&event.properties).ok()?,
                 })
             },
         )

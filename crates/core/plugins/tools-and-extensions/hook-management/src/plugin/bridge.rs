@@ -3,7 +3,7 @@
 use crate::hooks::HooksHandle;
 use agent_runtime_contracts::execution_and_scheduling::r#loop::LoopOutcome;
 use agent_runtime_contracts::execution_and_scheduling::{
-    Continuation, InputOrigin, LoopErrorReason, StopReason, StopSignal,
+    Continuation, InputOrigin, LoopErrorReason, Prompt, StopReason, StopSignal,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::events::AgentCompletedEvent;
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopContinuationWaterfall;
@@ -19,13 +19,16 @@ use configuration_and_feature_flags_contracts::services::settings_events::{
     ReviewSettingsChange, SettingsChange,
 };
 use context_management_contracts::DecisionAction;
-use context_management_contracts::session::service::SessionMetaTitleService;
+use context_management_contracts::session::service::{SessionMetaTitleService, SessionService};
+use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
+use context_management_contracts::session::{Message, MessageBlock, MessageExt};
 use context_management_contracts::session::session_meta_title::TitleSource;
 use context_management_contracts::session_management::compact::CompactTrigger;
 use context_management_contracts::session_management::compact::PreCompactDecision;
 use context_management_contracts::session_management::service::compact::{
     CompactPostCompactEvent, CompactPreCompactEvent,
 };
+use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext};
 use hook_management_contracts::{ExecuteCodeAgentHookRequest, HookDecision, HookOutcome};
 use mcp_contracts::hooks::{
@@ -153,14 +156,148 @@ fn spawn_notification(engine: &HooksHandle, session_id: String, kind: &str, mess
     });
 }
 
+/// UserPromptSubmit 的处理结果。
+enum UserPromptOutcome {
+    /// 放行，输入不变。
+    Continue,
+    /// Hook 阻断本次输入：输入留着，但本轮不再发起模型请求。
+    Abort(String),
+    /// Hook 改写了输入：本次 Run 用改写后的 Prompt 落库并请求模型。
+    Rewrite(Prompt),
+}
+
+/// UserPromptSubmit 的公共处理：触发 Hook、记录追加上下文、写会话标题。
+async fn run_user_prompt_submit(
+    engine: &HooksHandle,
+    gate: &super::session::SessionStartGate,
+    titles: Option<&cordis_plugin_sdk::ServiceRef<SessionMetaTitleService>>,
+    session_id: &str,
+    prompt: String,
+) -> UserPromptOutcome {
+    // 首轮屏障：等待本会话 SessionStart/Setup 完成，再走 UserPromptSubmit。
+    gate.wait(session_id, Duration::from_secs(10)).await;
+    // 兜底：不经过 session-controller 的入口（-p/sidecar）在此跑 Setup(init)。
+    if !gate.setup_done(session_id) {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let _batch = super::session::run_setup_hook(
+            engine,
+            session_id,
+            &cwd,
+            json!({ "workspace": cwd, "trigger": "init" }),
+        )
+        .await;
+        gate.mark_setup_done(session_id);
+    }
+    let req = session_request(
+        engine,
+        "UserPromptSubmit",
+        session_id.to_owned(),
+        json!({ "prompt": prompt }),
+    );
+    let batch = super::event_result(engine, req).await;
+    if batch.decision == Some(HookDecision::Deny) || !batch.blocking_errors.is_empty() {
+        let reason = batch
+            .blocking_errors
+            .first()
+            .cloned()
+            .or_else(|| batch.results.iter().find_map(|r| r.reason.clone()))
+            .unwrap_or_else(|| "UserPromptSubmit hook blocked the prompt.".into());
+        return UserPromptOutcome::Abort(reason);
+    }
+    // 改写输入：hook 返回替换后的 Prompt。解析失败按不改写处理并记诊断，不阻断输入。
+    if let Some(updated) = batch.results.iter().find_map(|r| r.updated_input.clone()) {
+        match serde_json::from_value::<Prompt>(updated) {
+            Ok(prompt) => return UserPromptOutcome::Rewrite(prompt),
+            Err(error) => {
+                tracing::warn!("hook.prompt_update_invalid");
+                let _ = error;
+            }
+        }
+    }
+    engine
+        .0
+        .hook_contexts
+        .record(session_id, "UserPromptSubmit", &batch.additional_contexts);
+    if let Some(title) = batch
+        .results
+        .iter()
+        .find_map(|result| result.effects.session_title.clone())
+        && let Some(titles) = titles
+    {
+        let title = title.clone();
+        let session_id = context_management_contracts::SessionId::from(session_id.to_owned());
+        let titles = titles.clone();
+        let outcome = titles
+            .call_async(move |titles, _| async move {
+                titles
+                    .api
+                    .save_custom_title(&session_id, &title, TitleSource::User, None)
+                    .await
+            })
+            .await;
+        if !matches!(outcome, Ok(Ok(()))) {
+            tracing::warn!("hook.session_title_save_failed");
+        }
+    }
+    UserPromptOutcome::Continue
+}
+
+/// 读会话里最后一条用户消息的正文。
+///
+/// 内核受理 Run 时已把这次输入作为用户消息确认进会话，所以这里读得到输入正文；
+/// 读不到时返回空串，Hook 收到的 `prompt` 字段为空而不是缺失。
+async fn last_user_prompt(
+    sessions: Option<&cordis_plugin_sdk::ServiceRef<SessionService>>,
+    session_id: &str,
+) -> String {
+    let Some(sessions) = sessions else {
+        return String::new();
+    };
+    let sid = context_management_contracts::SessionId::from(session_id.to_owned());
+    let Ok(Ok(view)) = sessions
+        .call_async(move |sessions, _| async move {
+            sessions.api.get_session_messages(&sid, None)
+        })
+        .await
+    else {
+        return String::new();
+    };
+    view.messages
+        .iter()
+        .rev()
+        .find(|message| matches!(message, Message::User(_)))
+        .and_then(|message| {
+            message.blocks().iter().find_map(|block| match block {
+                MessageBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+        })
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// 同一个 Run 只触发一次 UserPromptSubmit。
+///
+/// 两个入口（`loop.prompt` 与 `loop.lifecycle` 的 BeforeLoopStart）可能同时收到同一次
+/// 提交，按 Run 去重，避免 Hook 执行两遍。
+fn claim_user_prompt_run(
+    seen: &std::sync::Mutex<std::collections::HashSet<String>>,
+    run_id: &str,
+) -> bool {
+    let Ok(mut seen) = seen.lock() else {
+        return true;
+    };
+    // Run 数量随会话增长；超过上限就整体清空，代价只是极小概率重跑一次 Hook。
+    if seen.len() > 1024 {
+        seen.clear();
+    }
+    seen.insert(format!("prompt:{run_id}"))
+}
+
 pub(super) fn register(
     ctx: &PluginRunContext,
     engine: &HooksHandle,
-    _sessions: Option<
-        cordis_plugin_sdk::ServiceRef<
-            context_management_contracts::session::service::SessionService,
-        >,
-    >,
+    sessions: Option<cordis_plugin_sdk::ServiceRef<SessionService>>,
     registry: std::sync::Arc<super::watch::WatchRegistry>,
     gate: std::sync::Arc<super::session::SessionStartGate>,
     titles: Option<cordis_plugin_sdk::ServiceRef<SessionMetaTitleService>>,
@@ -253,11 +390,12 @@ pub(super) fn register(
     let cwd_registry = registry;
     ctx.on(Listener::<
         context_management_contracts::session::service::session_meta_cwd::SessionCwdChangeEvent,
-    >::observer(move |_, payload| {
+    >::observer(move |_, envelope: EventEnvelope<SessionCwdChangePayload>| {
         let engine = cwd_engine.clone();
         let registry = cwd_registry.clone();
         async move {
-            let session = payload.session_id.to_string();
+            let session = envelope.session_id().to_string();
+            let payload = envelope.properties;
             let mut req = request(
                 "CwdChanged",
                 session.clone(),
@@ -325,6 +463,15 @@ pub(super) fn register(
                     {
                         for (k, v) in extra_obj {
                             obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                    // 子代理的会话 ID 就是其 agent_id 的值（`SessionId::from(agent_id)`，
+                    // 见 agent-coordination 的子代理派发），据此拿子代理自己的 transcript。
+                    if name == "SubagentStop" {
+                        let sub_session =
+                            context_management_contracts::SessionId::from(agent.agent_id.as_str());
+                        if let Some(path) = engine.0.transcript_path(sub_session.as_str()).await {
+                            input["agent_transcript_path"] = json!(path);
                         }
                     }
                     let session = hook.session_id.to_string();
@@ -516,8 +663,11 @@ pub(super) fn register(
     )
     .map_err(io::Error::other)?;
 
-    // Stop：续推 waterfall 在模型无工具调用（正常停止）与出错重试时都会派发，
-    // 用 error 区分；只在正常停止（error 为空）执行 Stop hook，出错轮次交给重试决策。
+    // Stop：续推 waterfall 派发即表示「模型给出最终答复、准备收工」，所以 Stop hook
+    // 在这里执行，hook 说继续就由续推机制再开一轮。
+    //
+    // 内核只在正常停止时派发续推（出错直接进终态），`error` 恒为空；保留这个判断是
+    // 防御性的：万一内核以后在出错轮次也派发，这里仍按旧语义把出错轮次交给重试决策。
     let stop = engine.clone();
     ctx.on(Listener::<LoopContinuationWaterfall>::around(
         move |_, input: LoopContinuationInput, next| {
@@ -547,82 +697,103 @@ pub(super) fn register(
     .options(ListenerOptions::global()))
         .map_err(io::Error::other)?;
 
-    // UserPromptSubmit：Agent Runtime 在输入落库前派发 loop.prompt，按 origin=User 闸门。
-    // 已知偏差：Runtime 目前把子代理/团队派发与静默通知的 origin 也置为 User，
-    // 故它们暂会一并触发；区分来源属 agent-runtime 待修缺陷，不在本插件契约内处理。
+    // UserPromptSubmit 有两个入口，按 Run 去重，只执行一次：
+    //
+    // 1. `loop.prompt`（LoopPromptWaterfall）：契约上的正确位置——「用户输入写入会话前的
+    //    明确改写入口」，输入落库前完成改写或拒绝。
+    // 2. `loop.lifecycle` 的 BeforeLoopStart：兜底入口，覆盖没有经过 `loop.prompt` 的
+    //    恢复场景；此时输入已落库，只能阻断本轮，不能改写。
+    //
+    // 输入正文：内核受理 Run 时已把这次输入作为用户消息确认进会话，所以从会话消息读。
+    let ups_seen: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::Arc::default();
     let ups_engine = engine.clone();
     let ups_gate = gate.clone();
-    let ups_titles = titles;
+    let ups_titles = titles.clone();
+    let ups_seen_prompt = ups_seen.clone();
     ctx.on(
         Listener::<LoopPromptWaterfall>::around(move |_, input: LoopPromptArgs, next| {
             let engine = ups_engine.clone();
             let gate = ups_gate.clone();
             let titles = ups_titles.clone();
+            let seen = ups_seen_prompt.clone();
             Box::pin(async move {
-                let session = input.session_id.to_string();
-                // 首轮屏障：等待本会话 SessionStart/Setup 完成，再走 UserPromptSubmit。
-                gate.wait(&session, Duration::from_secs(10)).await;
-                // 兜底：不经过 session-controller 的入口（-p/sidecar）在此跑 Setup(init)。
-                if !gate.setup_done(&session) {
-                    let cwd = std::env::current_dir().unwrap_or_default();
-                    let _batch = super::session::run_setup_hook(
-                        &engine,
-                        &session,
-                        &cwd,
-                        json!({ "workspace": cwd, "trigger": "init" }),
-                    )
-                    .await;
-                    gate.mark_setup_done(&session);
-                }
                 if !matches!(input.origin, InputOrigin::User) {
                     return next.run(input).await;
                 }
-                let prompt = input.prompt.text.clone();
-                let req = session_request(
+                if !claim_user_prompt_run(&seen, input.run_id.as_str()) {
+                    return next.run(input).await;
+                }
+                let reason = run_user_prompt_submit(
                     &engine,
-                    "UserPromptSubmit",
-                    session.clone(),
-                    json!({ "prompt": prompt }),
-                );
-                let batch = super::event_result(&engine, req).await;
-                if batch.decision == Some(HookDecision::Deny) || !batch.blocking_errors.is_empty() {
-                    let reason = batch
-                        .blocking_errors
-                        .first()
-                        .cloned()
-                        .or_else(|| batch.results.iter().find_map(|r| r.reason.clone()))
-                        .unwrap_or_else(|| "UserPromptSubmit hook blocked the prompt.".into());
-                    return Ok(LoopPromptOutput::Abort {
+                    &gate,
+                    titles.as_ref(),
+                    input.session_id.as_str(),
+                    input.prompt.text.clone(),
+                )
+                .await;
+                match reason {
+                    UserPromptOutcome::Abort(reason) => Ok(LoopPromptOutput::Abort {
                         reason: Some(reason),
-                    });
+                    }),
+                    // 改写后的 Prompt 由内核写进会话并作为本次 Run 的最终输入。
+                    UserPromptOutcome::Rewrite(prompt) => Ok(LoopPromptOutput::Continue { prompt }),
+                    UserPromptOutcome::Continue => next.run(input).await,
                 }
-                engine.0.hook_contexts.record(
-                    &session,
-                    "UserPromptSubmit",
-                    &batch.additional_contexts,
-                );
-                if let Some(title) = batch
-                    .results
-                    .iter()
-                    .find_map(|result| result.effects.session_title.clone())
-                    && let Some(titles) = titles.as_ref()
+            })
+        })
+        .options(ListenerOptions::global()),
+    )
+    .map_err(io::Error::other)?;
+
+    // `loop.lifecycle` 的 BeforeLoopStart：主线程 Run 的 UserPromptSubmit 入口。
+    // 子代理的 Run 不触发（旧 CodeAgent 的 UserPromptSubmit 只面向主线程的用户输入）。
+    let ups_lifecycle_engine = engine.clone();
+    let ups_lifecycle_gate = gate.clone();
+    let ups_lifecycle_titles = titles;
+    let ups_lifecycle_sessions = sessions;
+    let ups_lifecycle_seen = ups_seen;
+    ctx.on(
+        Listener::<LoopLifecycleWaterfall>::around(move |_, mut hook, next| {
+            let engine = ups_lifecycle_engine.clone();
+            let gate = ups_lifecycle_gate.clone();
+            let titles = ups_lifecycle_titles.clone();
+            let sessions = ups_lifecycle_sessions.clone();
+            let seen = ups_lifecycle_seen.clone();
+            Box::pin(async move {
+                if hook.stage != LoopLifecycleStage::BeforeLoopStart
+                    || hook.payload.agent_context.parent_agent_id.is_some()
                 {
-                    let title = title.clone();
-                    let session_id = context_management_contracts::SessionId::from(session.clone());
-                    let titles = titles.clone();
-                    let outcome = titles
-                        .call_async(move |titles, _| async move {
-                            titles
-                                .api
-                                .save_custom_title(&session_id, &title, TitleSource::User, None)
-                                .await
-                        })
-                        .await;
-                    if !matches!(outcome, Ok(Ok(()))) {
-                        tracing::warn!("hook.session_title_save_failed");
-                    }
+                    return next.run(hook).await;
                 }
-                next.run(input).await
+                if !claim_user_prompt_run(&seen, hook.run_id.as_str()) {
+                    return next.run(hook).await;
+                }
+                let session = hook.session_id.as_str().to_owned();
+                let prompt = last_user_prompt(sessions.as_ref(), &session).await;
+                let reason = run_user_prompt_submit(
+                    &engine,
+                    &gate,
+                    titles.as_ref(),
+                    &session,
+                    prompt,
+                )
+                .await;
+                match reason {
+                    UserPromptOutcome::Abort(reason) => {
+                        // 阻断：输入已落会话，但本轮不再发起模型请求。
+                        hook.payload.stop_signal = Some(StopSignal {
+                            stop_reason: StopReason::Requested(reason),
+                            source: "UserPromptSubmit hook".to_owned(),
+                        });
+                    }
+                    // 改写只能在输入准入阶段生效；本路径已过该阶段，无法换输入。
+                    UserPromptOutcome::Rewrite(_) => {
+                        tracing::warn!("hook.prompt_update_too_late");
+                    }
+                    UserPromptOutcome::Continue => {}
+                }
+                next.run(hook).await
             })
         })
         .options(ListenerOptions::global()),

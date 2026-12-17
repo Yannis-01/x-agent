@@ -7,7 +7,9 @@
 use agent_runtime_contracts::execution_and_scheduling::{LoopOutcome, VisibilityStatus};
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use context_management_contracts::session::service::MessageCreatedEvent;
+use context_management_contracts::session::session::events::MessageCreatedPayload;
 use context_management_contracts::session::{Message, MessageExt};
+use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::PluginRunContext;
 use core_runtime_services::public_events::{
     ErasedMapping, EventMapping, EventVisibility, Notification, NotificationScope,
@@ -67,10 +69,11 @@ pub fn mappings() -> Vec<ErasedMapping> {
             "agent_reply_parent",
             &[],
             EventVisibility::Workspace,
-            move |payload| {
+            move |envelope: &EventEnvelope<MessageCreatedPayload>| {
+                let payload = &envelope.properties;
                 // 工具结果是模型下一轮回复的输入：与用户消息一样作为助手回复的父消息。
                 if matches!(payload.message, Message::User(_) | Message::Tool(_)) {
-                    parents.note(payload.session_id.as_str(), &payload.message.head().id.0);
+                    parents.note(envelope.session_id().as_str(), &payload.message.head().id.0);
                 }
                 None
             },

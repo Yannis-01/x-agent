@@ -3,24 +3,39 @@ use codeagent_plugin_configuration_and_feature_flags::{
     SettingsPlugin,
     settings::{SettingsEngine, SettingsPaths},
 };
+use codeagent_plugin_fs::{Factory as FsFactory, FileSystemConfig, FileSystemPlugin};
 use configuration_and_feature_flags_contracts::{
     services::SettingsProvider,
     services::settings_events::{ChangeOrigin, ChangeTarget, ConfigChanged, SettingsChange},
     settings::{ConfigRead, ConfigSource, Document, WorkspaceBinding},
 };
+use context_management_contracts::EventEnvelope;
 use context_management_contracts::session::{
     service::{SessionClosedEvent, SessionCreatedEvent},
     session::{SessionCloseReason, SessionClosedPayload, SessionCreatedPayload},
 };
-use cordis_plugin_sdk::{FiberHandle, Runtime};
 use hook_management_contracts::services::SessionReload;
+
+use cordis_plugin_sdk::{EventRouting, FiberHandle, Runtime};
 use hook_management_contracts::*;
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
+    time::Duration,
     sync::{Arc, atomic::Ordering},
 };
 use support::*;
+
+/// 测试用统一外层：会话标识写在 `session_id`，业务属性不再带会话。
+fn session_envelope<P>(session_id: &str, properties: P) -> EventEnvelope<P> {
+    EventEnvelope::new(
+        "00000000-0000-7000-8000-000000000000",
+        "test",
+        "1970-01-01T00:00:00.000Z",
+        properties,
+    )
+    .with_session_id(session_id)
+}
 
 struct Fixture {
     _temp: tempfile::TempDir,
@@ -35,8 +50,22 @@ fn hooks(id: &str) -> Value {
         json!({"id":id,"type":"callback","callback":{"mode":"Full","callbackId":id}}),
     )
 }
+fn listed_hooks(id: &str) -> Value {
+    definition(
+        "PreToolUse",
+        json!({"id":id,"type":"command","command":"echo fixture"}),
+    )
+}
 impl Fixture {
     async fn new() -> Self {
+        Self::build(false).await
+    }
+
+    async fn new_visible() -> Self {
+        Self::build(true).await
+    }
+
+    async fn build(visible: bool) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("workspace");
         std::fs::create_dir_all(root.join(".cac")).unwrap();
@@ -50,7 +79,8 @@ impl Fixture {
             (root.join(".cac/settings.json"), "project"),
             (root.join(".cac/settings.local.json"), "local"),
         ] {
-            std::fs::write(file, hooks(id).to_string()).unwrap();
+            let hook = if visible { listed_hooks(id) } else { hooks(id) };
+            std::fs::write(file, hook.to_string()).unwrap();
         }
         let paths = SettingsPaths {
             home_dir: temp.path().into(),
@@ -93,10 +123,10 @@ impl Fixture {
 }
 #[tokio::test]
 async fn real_settings_service_loads_five_sources_and_freezes_existing_sessions() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::new_visible().await;
     let host = Arc::new(Host::default());
     let (fiber, service) = mount(&fixture.runtime, host.clone(), vec![]).await;
-    let mut early = registration(hooks("runtime"));
+    let mut early = registration(listed_hooks("runtime"));
     early.origin.kind = HookSourceKind::Session;
     let disposer = service
         .0
@@ -107,7 +137,7 @@ async fn real_settings_service_loads_five_sources_and_freezes_existing_sessions(
             vec![early],
         )
         .unwrap();
-    let mut flag = hooks("flag");
+    let mut flag = listed_hooks("flag");
     flag["hook"] = json!({"sessionFrozenSnapshot":true});
     service
         .0
@@ -127,7 +157,7 @@ async fn real_settings_service_loads_five_sources_and_freezes_existing_sessions(
     );
     std::fs::write(
         fixture.user.join("settings.json"),
-        hooks("new-user").to_string(),
+        listed_hooks("new-user").to_string(),
     )
     .unwrap();
     wait_for_settings_hook(&service, &fixture.root, "new-user").await;
@@ -147,6 +177,8 @@ async fn real_settings_service_loads_five_sources_and_freezes_existing_sessions(
     let new = service.0.list(&fixture.root, "new").unwrap();
     assert_eq!(new.len(), 5);
     assert!(new.iter().any(|entry| entry.id == "new-user"));
+    // "old" 是被冻结的会话：自动同步（config/store.rs:75-81）会跳过它，
+    // 只有显式的 SessionReload 才能强制刷新它的快照。
     fixture
         .runtime
         .context()
@@ -162,7 +194,7 @@ async fn real_settings_service_loads_five_sources_and_freezes_existing_sessions(
 
 #[tokio::test]
 async fn http_listing_prepares_cwd_settings_without_a_session() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::new_visible().await;
     let (fiber, service) = mount(&fixture.runtime, Arc::new(Host::default()), vec![]).await;
     service.0.prepare_settings(&fixture.root, "").await.unwrap();
     let rows = service.0.list(&fixture.root, "").unwrap();
@@ -176,16 +208,18 @@ async fn http_listing_prepares_cwd_settings_without_a_session() {
 
 #[tokio::test]
 async fn lifecycle_selects_settings_by_session_or_cwd_and_closes_only_the_session() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::new_visible().await;
     let (fiber, service) = mount(&fixture.runtime, Arc::new(Host::default()), vec![]).await;
     let ctx = fixture.runtime.context();
     ctx.notify_serial::<SessionCreatedEvent>(
         cordis_plugin_sdk::EventRouting::GlobalOnly,
-        SessionCreatedPayload {
-            session_id: "live".into(),
-            cwd: fixture.root.clone(),
-            params: Default::default(),
-        },
+        session_envelope(
+            "live",
+            SessionCreatedPayload {
+                cwd: fixture.root.clone(),
+                params: Default::default(),
+            },
+        ),
     )
     .await
     .unwrap();
@@ -216,16 +250,18 @@ async fn lifecycle_selects_settings_by_session_or_cwd_and_closes_only_the_sessio
     );
     std::fs::write(
         fixture.user.join("settings.json"),
-        hooks("updated").to_string(),
+        listed_hooks("updated").to_string(),
     )
     .unwrap();
     wait_for_settings_hook(&service, &fixture.root, "updated").await;
     assert_eq!(ids("live"), ids(""));
-    ctx.emit::<SessionClosedEvent>(SessionClosedPayload {
-        session_id: "live".into(),
-        cwd: None,
-        reason: SessionCloseReason::UserRequest,
-    })
+    ctx.emit::<SessionClosedEvent>(session_envelope(
+        "live",
+        SessionClosedPayload {
+            cwd: None,
+            reason: SessionCloseReason::UserRequest,
+        },
+    ))
     .unwrap();
     assert!(ids("live").is_empty());
     assert!(ids("").iter().any(|id| id == "updated"));
@@ -255,18 +291,191 @@ async fn wait_for_settings_hook(
     .await
     .expect("the configuration watcher should refresh the public CWD snapshot");
 }
+
+#[tokio::test]
+async fn session_end_runs_before_the_session_snapshot_is_removed() {
+    let fixture = Fixture::new().await;
+    let host = Arc::new(Host {
+        delay: Duration::from_millis(100),
+        ..Host::default()
+    });
+    let (fiber, service) = mount(&fixture.runtime, host.clone(), vec![]).await;
+    let mut hook = registration(definition(
+        "SessionEnd",
+        json!({"id":"end","type":"command","command":"echo end"}),
+    ));
+    hook.origin.cwd = fixture.root.clone();
+    let disposer = service
+        .0
+        .register(
+            HookScope::Session {
+                session_id: "live".into(),
+            },
+            vec![hook],
+        )
+        .unwrap();
+    fixture
+        .runtime
+        .context()
+        .emit::<SessionClosedEvent>(session_envelope(
+            "live",
+            SessionClosedPayload {
+                cwd: Some(fixture.root.clone()),
+                reason: SessionCloseReason::UserRequest,
+            },
+        ))
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if host.calls.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("SessionEnd hook should execute before cleanup");
+    assert!(
+        service
+            .0
+            .list(&fixture.root, "live")
+            .unwrap()
+            .iter()
+            .any(|entry| entry.id == "end"),
+        "the snapshot must remain while the SessionEnd command is still running"
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if service
+                .0
+                .list(&fixture.root, "live")
+                .unwrap()
+                .iter()
+                .all(|entry| entry.id != "end")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("cleanup should follow SessionEnd completion");
+    assert!(
+        service
+            .0
+            .list(&fixture.root, "live")
+            .unwrap()
+            .iter()
+            .all(|entry| entry.id != "end")
+    );
+    disposer.dispose().unwrap();
+    fiber.dispose().await.unwrap();
+    fixture.settings.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn file_changed_watcher_receives_manual_file_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let watched = root.join("watched.txt");
+    std::fs::write(&watched, "initial").unwrap();
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let fs_activation = FsFactory
+        .activate(
+            &runtime.context(),
+            FileSystemPlugin,
+            FileSystemConfig::new(root.clone()),
+        )
+        .await
+        .unwrap();
+    let host = Arc::new(Host::default());
+    let mut hook = registration(json!({
+        "hooks": {
+            "SessionStart": [
+                {
+                    "hooks": [
+                        {"id":"start","type":"command","command":"echo start"}
+                    ]
+                }
+            ],
+            "FileChanged": [
+                {
+                    "matcher": "watched.txt",
+                    "hooks": [
+                        {"id":"watcher","type":"command","command":"echo watched"}
+                    ]
+                }
+            ]
+        }
+    }));
+    hook.origin.cwd = root.clone();
+    let (fiber, _service) = mount(&runtime, host.clone(), vec![hook]).await;
+    runtime
+        .context()
+        .notify_serial::<SessionCreatedEvent>(
+            EventRouting::GlobalOnly,
+            session_envelope(
+                "live",
+                SessionCreatedPayload {
+                    cwd: root.clone(),
+                    params: Default::default(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if host.inputs.lock().unwrap().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("SessionStart should install the FileChanged watcher");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    std::fs::write(&watched, "changed").unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if host
+                .inputs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|input| input["hook_event_name"] == "FileChanged")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a manual file edit should trigger FileChanged");
+    let inputs = host.inputs.lock().unwrap();
+    assert!(inputs.iter().any(|input| {
+        input["file_path"]
+            .as_str()
+            .map(std::path::Path::new)
+            .is_some_and(|path| path == watched.as_path())
+            && input["event"].as_str() == Some("change")
+    }));
+    drop(inputs);
+    fiber.dispose().await.unwrap();
+    fs_activation.deactivate().await.unwrap();
+}
 #[tokio::test]
 async fn disabled_settings_do_not_disable_runtime_registrations() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::new_visible().await;
     let host = Arc::new(Host::default());
     let (fiber, service) = mount(&fixture.runtime, host.clone(), vec![]).await;
-    let mut builtin = registration(hooks("builtin"));
+    let mut builtin = registration(listed_hooks("builtin"));
     builtin.origin.kind = HookSourceKind::Builtin;
     let disposer = service
         .0
         .register(HookScope::Global, vec![builtin])
         .unwrap();
-    let mut flag = hooks("flag");
+    let mut flag = listed_hooks("flag");
     flag["disableAllHooks"] = true.into();
     service
         .0
@@ -332,9 +541,9 @@ async fn configuration_field_declarations_are_published_by_the_hooks_plugin() {
 
 #[tokio::test]
 async fn invalid_settings_candidate_keeps_runtime_hooks_and_can_be_retried() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::new_visible().await;
     let (fiber, service) = mount(&fixture.runtime, Arc::new(Host::default()), vec![]).await;
-    let mut early = registration(hooks("runtime"));
+    let mut early = registration(listed_hooks("runtime"));
     early.origin.kind = HookSourceKind::Session;
     let disposer = service
         .0
@@ -358,7 +567,7 @@ async fn invalid_settings_candidate_keeps_runtime_hooks_and_can_be_retried() {
     assert_eq!(rows[0].id, "runtime");
     service
         .0
-        .initialize_workspace_session("session".into(), fixture.binding(hooks("flag")))
+        .initialize_workspace_session("session".into(), fixture.binding(listed_hooks("flag")))
         .await
         .unwrap();
     assert_eq!(service.0.list(&fixture.root, "session").unwrap().len(), 6);
@@ -388,17 +597,19 @@ async fn configuration_service_rejects_a_directory_outside_the_trusted_workspace
 
 #[tokio::test]
 async fn a_session_that_changed_directory_reads_the_new_directory_settings() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::new_visible().await;
     let host = Arc::new(Host::default());
     let (fiber, service) = mount(&fixture.runtime, host.clone(), vec![]).await;
     let ctx = fixture.runtime.context();
     ctx.notify_serial::<SessionCreatedEvent>(
         cordis_plugin_sdk::EventRouting::GlobalOnly,
-        SessionCreatedPayload {
-            session_id: "live".into(),
-            cwd: fixture.root.clone(),
-            params: Default::default(),
-        },
+        session_envelope(
+            "live",
+            SessionCreatedPayload {
+                cwd: fixture.root.clone(),
+                params: Default::default(),
+            },
+        ),
     )
     .await
     .unwrap();
@@ -406,7 +617,7 @@ async fn a_session_that_changed_directory_reads_the_new_directory_settings() {
     std::fs::create_dir_all(nested.join(".cac")).unwrap();
     std::fs::write(
         nested.join(".cac/settings.json"),
-        hooks("nested").to_string(),
+        listed_hooks("nested").to_string(),
     )
     .unwrap();
     let mut changed = request("CwdChanged");
@@ -436,7 +647,7 @@ async fn a_session_that_changed_directory_reads_the_new_directory_settings() {
 
 #[tokio::test]
 async fn a_project_settings_change_binds_its_root_before_first_use() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::new_visible().await;
     let (fiber, service) = mount(&fixture.runtime, Arc::new(Host::default()), vec![]).await;
     assert!(service.0.list(&fixture.root, "").unwrap().is_empty());
     fixture
@@ -468,7 +679,7 @@ async fn a_project_settings_change_binds_its_root_before_first_use() {
 fn project_change_hook() -> Value {
     let mut settings = definition(
         "ConfigChange",
-        json!({"id":"config","type":"callback","callback":{"mode":"Full","callbackId":"config"}}),
+        json!({"id":"config","type":"command","command":"echo config"}),
     );
     settings["hooks"]["ConfigChange"][0]["matcher"] = json!("project_settings");
     settings
@@ -512,7 +723,7 @@ async fn external_change_runs_the_accepted_policy_once_before_refreshing_hooks()
             .unwrap();
         let mut changes = engine.subscribe();
         // The candidate removes the very policy that must review it.
-        std::fs::write(&file, hooks("replacement").to_string()).unwrap();
+        std::fs::write(&file, listed_hooks("replacement").to_string()).unwrap();
         engine.refresh_external().await.unwrap();
         let ConfigRead::Layer(view) = engine
             .read_config(&workspace, Some(ConfigSource::Project))
@@ -529,6 +740,16 @@ async fn external_change_runs_the_accepted_policy_once_before_refreshing_hooks()
             let event = changes.try_recv().unwrap();
             assert_eq!(event.origin, ChangeOrigin::ExternalChange);
             wait_for_settings_hook(&service, &fixture.root, "replacement").await;
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    if host.inputs.lock().unwrap().len() == 1 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the ConfigChange hook should finish");
         }
         let inputs = host.inputs.lock().unwrap().clone();
         assert_eq!(inputs.len(), 1);

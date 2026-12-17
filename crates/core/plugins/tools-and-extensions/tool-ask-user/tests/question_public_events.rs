@@ -11,8 +11,8 @@ use codeagent_plugin_sdk_integration::sse_event_bus::{
     EventBusOptions, PublicEventCatalog, SseEventBusConfig, SseEventBusPlugin, SseEventBusService,
 };
 use codeagent_plugin_tool_ask_user::{
-    AskUserQuestionConfig, AskUserQuestionToolPlugin, QuestionAsked, QuestionRejected,
-    QuestionReplied,
+    AskUserQuestionConfig, AskUserQuestionToolPlugin, QuestionAsked, QuestionEvent,
+    QuestionRejected, QuestionReplied,
 };
 use cordis_plugin_sdk::Runtime;
 use core_contracts::sse_event::ServerEvent;
@@ -114,7 +114,14 @@ async fn registers_question_mappings_and_publishes_public_events() {
         agent_name: None,
         agent_color: None,
     };
-    context.emit::<QuestionAsked>(asked).unwrap();
+    context
+        .emit::<QuestionAsked>(QuestionAsked::envelope(
+            "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e01".into(),
+            "2026-12-08T02:08:00.401Z".into(),
+            "session",
+            asked.clone(),
+        ))
+        .unwrap();
     let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
         .await
         .unwrap()
@@ -142,7 +149,14 @@ async fn registers_question_mappings_and_publishes_public_events() {
         request_id: "q-1".into(),
         answers: vec![vec!["A".into()]],
     };
-    context.emit::<QuestionReplied>(replied).unwrap();
+    context
+        .emit::<QuestionReplied>(QuestionReplied::envelope(
+            "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e02".into(),
+            "2026-12-08T02:08:00.402Z".into(),
+            "session",
+            replied.clone(),
+        ))
+        .unwrap();
     let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
         .await
         .unwrap()
@@ -162,7 +176,14 @@ async fn registers_question_mappings_and_publishes_public_events() {
         request_id: "q-1".into(),
         reason: Some("declined".into()),
     };
-    context.emit::<QuestionRejected>(rejected).unwrap();
+    context
+        .emit::<QuestionRejected>(QuestionRejected::envelope(
+            "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e03".into(),
+            "2026-12-08T02:08:00.403Z".into(),
+            "session",
+            rejected.clone(),
+        ))
+        .unwrap();
     let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
         .await
         .unwrap()

@@ -7,6 +7,8 @@
 use crate::support;
 
 use context_management_contracts::session::MessageExt;
+use context_management_contracts::session::service::SessionInfoGetEvent;
+use std::convert::Infallible;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,9 +28,12 @@ use codeagent_plugin_session_management::plugin::codeagent::session_meta::Sessio
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session::CreateSessionParams;
 use context_management_contracts::transcript::service::TranscriptService;
-use cordis_plugin_sdk::{Context, FiberHandle, Runtime};
+use cordis_plugin_sdk::{
+    Context, FiberHandle, Listener, ListenerOptions, Plugin, PluginRunContext, Runtime,
+};
 use core_contracts::SessionId;
 use http_body_util::BodyExt;
+use serde_json::Value;
 use tower::ServiceExt;
 
 /// 已挂载的插件栈；运行时与插件 fiber 必须活到测试结束，否则插件会被卸载。
@@ -96,6 +101,50 @@ async fn mount(root_dir: &Path) -> (Stack, support::http::RecordedRoutes) {
     )
 }
 
+/// 在已挂载的插件栈上补一个 `post/session/get` 探针订阅方：它往会话对象里写一个只有订阅方
+/// 才知道的字段，用来证明响应确实经过了 waterfall。
+async fn mount_waterfall_probe(mut stack: Stack) -> Stack {
+    let fiber = stack.root.plugin(SessionInfoGetRecorder, ()).await.unwrap();
+    stack._fibers.push(fiber);
+    stack
+}
+
+/// 订阅 `post/session/get` 的探针插件。
+struct SessionInfoGetRecorder;
+
+impl Plugin for SessionInfoGetRecorder {
+    type Config = ();
+    type Input = ();
+    type PrepareError = Infallible;
+    type ApplyError = std::io::Error;
+
+    fn name(&self) -> &str {
+        "test.session-info-get-recorder"
+    }
+
+    fn prepare(&self, (): Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(())
+    }
+
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        _input: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        ctx.on(
+            Listener::<SessionInfoGetEvent>::around(|_, mut body: Value, next| {
+                Box::pin(async move {
+                    body["waterfallProbe"] = Value::Bool(true);
+                    next.run(body).await
+                })
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map_err(std::io::Error::other)?;
+        Ok(())
+    }
+}
+
 /// 创建源会话并追加一条 user 消息（消息 ID 与文本相同）。
 async fn seed_session(stack: &Stack, session_id: &str, message_ids: &[&str]) -> SessionId {
     let sessions = stack.root.service_snapshot::<SessionService>().unwrap();
@@ -144,6 +193,27 @@ async fn post_fork(
     (status, value)
 }
 
+/// 读一次会话详情，返回状态码与 JSON 响应体。
+async fn get_session(
+    routes: &support::http::RecordedRoutes,
+    version: &str,
+    session_id: &str,
+) -> (StatusCode, serde_json::Value) {
+    let router = routes
+        .router(Method::GET, &format!("/{version}/session/{{session_id}}"))
+        .expect("会话详情路由必须注册");
+    let request = Request::builder()
+        .method(axum::http::Method::GET)
+        .uri(format!("/{version}/session/{session_id}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = router.oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, value)
+}
+
 /// 读取会话的消息 ID 序列，用于核对分叉实际拷过去的上下文。
 fn message_ids(stack: &Stack, session_id: &str) -> Vec<String> {
     let sessions = stack.root.service_snapshot::<SessionService>().unwrap();
@@ -180,8 +250,37 @@ async fn fork_route_copies_the_source_session_and_returns_it() {
     assert_ne!(body["id"], source, "分叉出来的会话必须是新会话");
     assert_eq!(body["parentID"], source, "新会话以源会话为父会话");
     assert!(body["title"].is_string(), "{body}");
+    assert!(
+        body.get("waterfallProbe").is_none(),
+        "没有 post/session/get 订阅方时不新增补齐字段: {body}"
+    );
     let child = body["id"].as_str().expect("新会话 ID");
     assert_eq!(message_ids(&stack, child), ["msg-1"], "{body}");
+}
+
+#[tokio::test]
+async fn fork_route_projects_domain_fields_like_the_session_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let (stack, routes) = mount(dir.path()).await;
+    let stack = mount_waterfall_probe(stack).await;
+    let source = "55555555-5555-4555-8555-555555555555";
+    seed_session(&stack, source, &["msg-1"]).await;
+    for version in ["api/v1", "api/v2"] {
+        let (status, body) = post_fork(&routes, version, source, "{}").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["waterfallProbe"],
+            serde_json::Value::Bool(true),
+            "{version} 的分叉响应必须派发 post/session/get waterfall: {body}"
+        );
+        let child = body["id"].as_str().expect("新会话 ID");
+        let (status, fetched) = get_session(&routes, version, child).await;
+        assert_eq!(status, StatusCode::OK, "{fetched}");
+        assert_eq!(
+            fetched["waterfallProbe"], body["waterfallProbe"],
+            "分叉响应与会话详情的投影一致: {body} / {fetched}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -249,6 +249,15 @@ async fn execute_target(
                     "errorCode": code,
                 }))
             }
+            Ok(tool_execution_contracts::ToolOutcome::Deferred { reason }) => {
+                raw_output(serde_json::json!({
+                    "result": null,
+                    "tool_name": input.tool_name,
+                    "deferred": true,
+                    "errorText": reason,
+                    "errorCode": "tool_deferred",
+                }))
+            }
             Err(error) => raw_output(serde_json::json!({
                 "result": null,
                 "tool_name": input.tool_name,

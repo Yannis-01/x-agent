@@ -7,8 +7,9 @@ use context_management_contracts::session::{
         session_meta::{SessionMetaChangePostEvent, SessionMetaCreateEvent},
     },
     session::{MessageCreatedPayload, SessionClosedPayload, SessionDeletedPayload},
-    session_meta::{MetaChangePayload, MetaCreatePayload},
+    session_meta::{MetaChangeAppliedPayload, MetaCreatePayload},
 };
+use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::{
     CallbackError, Listener, ListenerOptions, PluginRunContext, ResourceError,
 };
@@ -24,33 +25,36 @@ pub(super) fn mount(
     models: &crate::TranscriptModelStore,
 ) -> Result<(), ResourceError> {
     let creator = selection.clone();
-    context.on(
-        Listener::<SessionMetaCreateEvent>::new(move |_, payload: MetaCreatePayload| {
+    context.on(Listener::<SessionMetaCreateEvent>::new(
+        move |_, envelope: EventEnvelope<MetaCreatePayload>| {
             let creator = creator.clone();
             async move {
                 // HTTP 入口已按调用方权限校验结构化 model。无显式选模时由入口按身份选默认值。
+                let session_id = envelope.session_id();
+                let payload = envelope.properties;
                 if let Some(model) = payload.params.get("model").and_then(request_model) {
                     creator
-                        .initialize(&payload.session_id, &model)
+                        .initialize(&session_id, &model)
                         .await
                         .map_err(|_| CallbackError::new("failed to initialize session model"))?;
                 }
                 Ok(())
             }
-        })
-        .options(ListenerOptions::global()),
-    )?;
+        },
+    )
+    .options(ListenerOptions::global()))?;
 
     // A title or another durable metadata change can materialize the transcript
     // before the first message. Never cause another write for our own update.
     let store = models.clone();
     context.on(Listener::<SessionMetaChangePostEvent>::new(
-        move |_, payload: MetaChangePayload| {
+        move |_, envelope: EventEnvelope<MetaChangeAppliedPayload>| {
             let store = store.clone();
             async move {
-                if payload.plugin_name != crate::PLUGIN_ID {
+                let session_id = envelope.session_id();
+                if envelope.properties.plugin_name != crate::PLUGIN_ID {
                     store
-                        .materialized(&payload.session_id)
+                        .materialized(&session_id)
                         .await
                         .map_err(|_| CallbackError::new("failed to persist initial model"))?;
                 }
@@ -61,11 +65,11 @@ pub(super) fn mount(
     .options(ListenerOptions::global()))?;
     let store = models.clone();
     context.on(Listener::<MessageCreatedEvent>::new(
-        move |_, payload: MessageCreatedPayload| {
+        move |_, envelope: EventEnvelope<MessageCreatedPayload>| {
             let store = store.clone();
             async move {
                 store
-                    .materialized(&payload.session_id)
+                    .materialized(&envelope.session_id())
                     .await
                     .map_err(|_| CallbackError::new("failed to persist initial model"))
             }
@@ -74,16 +78,16 @@ pub(super) fn mount(
     .options(ListenerOptions::global()))?;
     let store = models.clone();
     context.on(Listener::<SessionClosedEvent>::observer(
-        move |_, payload: SessionClosedPayload| {
-            store.forget(&payload.session_id);
+        move |_, envelope: EventEnvelope<SessionClosedPayload>| {
+            store.forget(&envelope.session_id());
             async { Ok(()) }
         },
     )
     .options(ListenerOptions::global()))?;
     let store = models.clone();
     context.on(Listener::<SessionDeletedEvent>::observer(
-        move |_, payload: SessionDeletedPayload| {
-            store.forget(&payload.session_id);
+        move |_, envelope: EventEnvelope<SessionDeletedPayload>| {
+            store.forget(&envelope.session_id());
             async { Ok(()) }
         },
     )

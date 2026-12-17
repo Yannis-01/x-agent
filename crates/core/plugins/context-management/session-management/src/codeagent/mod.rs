@@ -22,6 +22,7 @@ pub mod context_prompt_optimize;
 pub mod context_prompt_suggestion;
 pub mod context_recap;
 pub mod context_token_meter;
+pub mod event_envelope;
 pub mod file_backup;
 pub mod model_service;
 pub mod session;

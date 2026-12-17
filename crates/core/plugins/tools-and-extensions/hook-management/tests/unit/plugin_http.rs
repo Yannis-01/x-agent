@@ -4,7 +4,7 @@ use serde_json::json;
 
 fn info() -> HookInfo {
     HookInfo {
-        config: json!({"type": "command"}),
+        config: json!({"type": "command", "command": "echo fixture"}),
         plugin_name: None,
         unavailable_reason: None,
         matcher: None,
@@ -17,6 +17,20 @@ fn info() -> HookInfo {
         trigger_available: true,
         enabled: true,
     }
+}
+
+#[test]
+fn ut_source_name_distinguishes_settings_layers() {
+    let mut entry = info();
+    entry.source = HookSourceKind::Settings;
+    entry.origin_id = "settings:Additional:fixture".into();
+    assert_eq!(entry_json(&entry)["source"], "additionalSettings");
+    entry.origin_id = "settings:Project:fixture".into();
+    assert_eq!(entry_json(&entry)["source"], "projectSettings");
+    entry.origin_id = "settings:Local:fixture".into();
+    assert_eq!(entry_json(&entry)["source"], "localSettings");
+    entry.origin_id = "settings:User:fixture".into();
+    assert_eq!(entry_json(&entry)["source"], "userSettings");
 }
 
 /// UT for the hooks.list entry projection.
@@ -33,6 +47,7 @@ fn ut_entry_json_omits_null_optionals() {
     assert!(!object.contains_key("unavailableReason"));
     assert_eq!(object["event"], "PreToolUse");
     assert_eq!(object["source"], "userSettings");
+    assert_eq!(object["config"]["command"], "echo fixture");
 }
 
 /// UT for the hooks.list entry projection with present optionals.

@@ -10,7 +10,9 @@ use core_runtime_services::public_events::{
 };
 use task_jobs_contracts::TaskEventRouting;
 
-use super::{TaskNotification, TaskNotificationProperties, TaskProgress, TaskStarted};
+use super::{
+    SETTLED_AT_FIELD, TaskNotification, TaskNotificationProperties, TaskProgress, TaskStarted,
+};
 
 /// 在插件激活时登记任务三事件；传输适配器缺席时由调用方跳过。
 pub(super) fn register(
@@ -20,12 +22,21 @@ pub(super) fn register(
     registry.register(context, mappings())
 }
 
-/// `task.*` 事件对外的属性：去掉只在进程内传递的 `_jobs_*` 路由与投递提示字段。
+/// 只在进程内传递、SDK 类型不认识的属性：公开投影时一律剥掉。
+///
+/// 它们是终态载荷上的宿主侧事实（例如结算时刻），消费方（运行时）需要，但对外的
+/// `EventTask*Properties` 开着 `deny_unknown_fields` 且没有这些字段。契约补齐后应当删除。
+const INTERNAL_ATTRIBUTES: &[&str] = &[SETTLED_AT_FIELD];
+
+/// `task.*` 事件对外的属性：去掉只在进程内传递的 `_jobs_*` 路由、投递提示与内部属性。
 fn task_event_public_payload<E: serde::Serialize>(properties: &E) -> Option<serde_json::Value> {
     let mut value = serde_json::to_value(properties).ok()?;
     let map = value.as_object_mut()?;
     map.remove(TaskEventRouting::PARENT_FIELD);
     map.remove(TaskEventRouting::ACKNOWLEDGED_FIELD);
+    for field in INTERNAL_ATTRIBUTES {
+        map.remove(*field);
+    }
     Some(value)
 }
 
@@ -78,12 +89,12 @@ fn mappings() -> Vec<ErasedMapping> {
         "task_started",
         &["task.started"],
         EventVisibility::Workspace,
-        move |properties| {
+        move |event| {
             notification(
                 "task.started",
-                properties.session_id.clone(),
-                properties.routing.parent_session_id.clone(),
-                task_event_public_payload(properties)?,
+                event.properties.session_id.clone(),
+                event.properties.routing.parent_session_id.clone(),
+                task_event_public_payload(&event.properties)?,
             )
         },
     )
@@ -92,12 +103,12 @@ fn mappings() -> Vec<ErasedMapping> {
         "task_progress",
         &["task.progress"],
         EventVisibility::Workspace,
-        move |properties| {
+        move |event| {
             notification(
                 "task.progress",
-                properties.session_id.clone(),
-                properties.routing.parent_session_id.clone(),
-                task_event_public_payload(properties)?,
+                event.properties.session_id.clone(),
+                event.properties.routing.parent_session_id.clone(),
+                task_event_public_payload(&event.properties)?,
             )
         },
     )
@@ -106,13 +117,13 @@ fn mappings() -> Vec<ErasedMapping> {
         "task_notification",
         &["task.notification"],
         EventVisibility::Workspace,
-        move |properties| {
+        move |event| {
             notification(
                 "task.notification",
-                properties.session_id.clone(),
-                properties.routing.parent_session_id.clone(),
+                event.properties.session_id.clone(),
+                event.properties.routing.parent_session_id.clone(),
                 // 终态事件不声明 started-only 属性，带出去会让严格消费方解析失败。
-                task_notification_payload(properties)?,
+                task_notification_payload(&event.properties)?,
             )
         },
     )

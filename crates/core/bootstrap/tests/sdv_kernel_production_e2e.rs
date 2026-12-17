@@ -8,7 +8,7 @@
 //! 仅在 serving 前经 `mount_plugin` 预发布脚本化 ModelPort 服务槽（内核 mount 检测到
 //! 已发布即不重复挂载目录提供方）。v2 不删除、不启用生产切流（facade 仅测试内 opt-in）。
 
-#[path = "unit/service/agent_kernel/support.rs"]
+#[path = "../../bootstrap-runtime/tests/unit/service/agent_kernel/support.rs"]
 mod fixtures;
 
 use std::net::SocketAddr;

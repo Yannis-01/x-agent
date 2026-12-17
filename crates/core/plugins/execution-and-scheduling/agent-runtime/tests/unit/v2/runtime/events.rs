@@ -235,3 +235,31 @@ fn completed_with_errors_keeps_outcome_and_errors() {
     assert_eq!(completed.outcome, LoopOutcome::Completed);
     assert_eq!(completed.errors, vec![error]);
 }
+
+/// 只有非用户中止的执行失败才进入失败诊断日志。
+///
+/// 用户中止按取消报告、中断按外部停止报告、自然完成与预算停止都不是失败；
+/// 与 `session.error` 事件的口径一致。
+#[test]
+fn only_unaborted_failures_are_logged_as_run_failures() {
+    assert!(is_run_failure(&completed(&project_settlement(
+        &settlement(LoopOutcome::Failed, false, Vec::new())
+    ))));
+
+    for (outcome, aborted) in [
+        (LoopOutcome::Failed, true),
+        (LoopOutcome::Interrupted, false),
+        (LoopOutcome::Interrupted, true),
+        (LoopOutcome::Completed, false),
+        (LoopOutcome::Stopped, false),
+    ] {
+        assert!(
+            !is_run_failure(&completed(&project_settlement(&settlement(
+                outcome.clone(),
+                aborted,
+                Vec::new()
+            )))),
+            "{outcome:?} aborted={aborted} is not a run failure"
+        );
+    }
+}

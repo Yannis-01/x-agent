@@ -39,6 +39,7 @@ use model_access_contracts::LlmRuntimeService;
 use model_selection_contracts::services::ModelSelector;
 
 use crate::codeagent::context::{Context, MessageAdapters, ToolPhaseTracker};
+use crate::codeagent::event_envelope::unpack;
 
 /// 日志 target。
 const LOG_TARGET: &str = "codeagent_context";
@@ -144,7 +145,7 @@ impl Plugin for ContextPlugin {
     }
 }
 
-/// 订阅轮次阶段，在轮次结束补发 `context/usage`：此时本轮模型回复已落库，可以读到最新的
+/// 订阅轮次阶段，在轮次结束补发 `session-management/context/usage`：此时本轮模型回复已落库，可以读到最新的
 /// API usage。轮次开始时记下当时的用量锚点，轮尾只发布本轮新出现的锚点：本轮没有模型回复
 /// 或回复失败时不把上一轮的用量再发一次。
 fn register_usage(context: &PluginRunContext, api: &Arc<Context>) -> Result<(), ResourceError> {
@@ -339,24 +340,27 @@ fn fill_session_usage(sessions: &SessionService, body: &mut serde_json::Value) {
 fn register_recovery(context: &PluginRunContext, api: &Arc<Context>) -> Result<(), ResourceError> {
     context.on(Listener::<SessionCreatedEvent>::observer({
         let api = Arc::clone(api);
-        move |_, payload| {
-            api.register_session(&payload.session_id);
+        move |_, envelope| {
+            let (session_id, _) = unpack(envelope);
+            api.register_session(&session_id);
             async { Ok(()) }
         }
     })
     .options(ListenerOptions::global()))?;
     context.on(Listener::<SessionStateRestoredEvent>::observer({
         let api = Arc::clone(api);
-        move |_, payload| {
-            api.register_session(&payload.session_id);
+        move |_, envelope| {
+            let (session_id, _) = unpack(envelope);
+            api.register_session(&session_id);
             async { Ok(()) }
         }
     })
     .options(ListenerOptions::global()))?;
     context.on(Listener::<SessionClosedEvent>::observer({
         let api = Arc::clone(api);
-        move |_, payload| {
-            api.unregister_session(&payload.session_id);
+        move |_, envelope| {
+            let (session_id, _) = unpack(envelope);
+            api.unregister_session(&session_id);
             async { Ok(()) }
         }
     })
