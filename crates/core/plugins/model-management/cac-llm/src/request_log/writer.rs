@@ -61,37 +61,103 @@ impl Entry {
     }
 }
 
+type SessionLookup = Box<dyn Fn(&str) -> Option<PathBuf> + Send + Sync + 'static>;
+
+enum QueueState {
+    Pending(SessionLookup),
+    Running {
+        sender: SyncSender<Entry>,
+        thread: Option<JoinHandle<()>>,
+    },
+    Closed,
+}
+
+fn spawn_worker(
+    lookup: impl Fn(&str) -> Option<PathBuf> + Send + 'static,
+) -> io::Result<(SyncSender<Entry>, JoinHandle<()>)> {
+    let (tx, rx) = sync_channel::<Entry>(32);
+    let thread = thread::Builder::new()
+        .name("llm-request".into())
+        .spawn(move || {
+            let mut writer = Writer::default();
+            for entry in rx {
+                if prepare_session(&entry, &lookup) {
+                    writer.record(entry);
+                }
+            }
+        })?;
+    Ok((tx, thread))
+}
+
 /// Only shutdown takes a blocking lock. The consumer never holds this lock.
 #[derive(Clone)]
-pub(crate) struct Queue(Arc<RwLock<Option<SyncSender<Entry>>>>);
+pub(crate) struct Queue(Arc<RwLock<QueueState>>);
 impl Queue {
     fn new(sender: SyncSender<Entry>) -> Self {
-        Self(Arc::new(RwLock::new(Some(sender))))
+        Self(Arc::new(RwLock::new(QueueState::Running {
+            sender,
+            thread: None,
+        })))
     }
+    pub fn lazy(lookup: impl Fn(&str) -> Option<PathBuf> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(RwLock::new(QueueState::Pending(Box::new(lookup)))))
+    }
+    #[allow(dead_code)]
     pub fn start(
         lookup: impl Fn(&str) -> Option<PathBuf> + Send + 'static,
     ) -> io::Result<(Self, JoinHandle<()>)> {
-        let (tx, rx) = sync_channel::<Entry>(32);
-        let thread = thread::Builder::new()
-            .name("llm-request".into())
-            .spawn(move || {
-                let mut writer = Writer::default();
-                for entry in rx {
-                    if prepare_session(&entry, &lookup) {
-                        writer.record(entry);
-                    }
-                }
-            })?;
+        let (tx, thread) = spawn_worker(lookup)?;
         Ok((Self::new(tx), thread))
     }
     pub fn submit(&self, entry: Entry) -> bool {
-        self.0
-            .try_read()
-            .is_ok_and(|tx| tx.as_ref().is_some_and(|tx| tx.try_send(entry).is_ok()))
+        match self.0.try_read() {
+            Ok(guard) => match &*guard {
+                QueueState::Running { sender, .. } => return sender.try_send(entry).is_ok(),
+                QueueState::Closed => return false,
+                QueueState::Pending(_) => {}
+            },
+            Err(_) => return false,
+        }
+        let Ok(mut guard) = self.0.try_write() else {
+            return false;
+        };
+        match std::mem::replace(&mut *guard, QueueState::Closed) {
+            QueueState::Pending(lookup) => match spawn_worker(lookup) {
+                Ok((sender, thread)) => {
+                    let sent = sender.try_send(entry).is_ok();
+                    *guard = QueueState::Running {
+                        sender,
+                        thread: Some(thread),
+                    };
+                    sent
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error.type = ?error.kind(),
+                        "model request recorder could not start"
+                    );
+                    false
+                }
+            },
+            state @ QueueState::Running { .. } => {
+                let sent = if let QueueState::Running { sender, .. } = &state {
+                    sender.try_send(entry).is_ok()
+                } else {
+                    false
+                };
+                *guard = state;
+                sent
+            }
+            QueueState::Closed => false,
+        }
     }
-    pub fn close(&self) {
-        if let Ok(mut tx) = self.0.write() {
-            tx.take();
+    pub fn close(&self) -> Option<JoinHandle<()>> {
+        let Ok(mut state) = self.0.write() else {
+            return None;
+        };
+        match std::mem::replace(&mut *state, QueueState::Closed) {
+            QueueState::Running { thread, .. } => thread,
+            QueueState::Pending(_) | QueueState::Closed => None,
         }
     }
 }
