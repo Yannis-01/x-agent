@@ -10,10 +10,7 @@ use cordis_plugin_sdk::{
     CallbackError, Context, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext,
     ResourceError,
 };
-use core_runtime_services::public_events::{
-    ErasedMapping, EventMapping, EventVisibility, Notification, NotificationScope,
-    PublicEventMappingService,
-};
+use core_runtime_services::public_events::PublicEventMappingService;
 use language_service_contracts::{
     LanguageService, LanguageServiceSlot, LspStatus, LspUpdatedEvent, LspUpdatedProperties,
     ServerDefinition, ServerId,
@@ -26,6 +23,7 @@ use crate::{LanguageServiceConfig, PLUGIN_ID};
 
 mod event_envelope;
 mod factory;
+mod public_events;
 pub use factory::{Activation, Factory};
 
 /// 内置语言服务器的定义表，从 CLI 的 `lsp-plugin-cac.json` 移植。
@@ -104,10 +102,10 @@ impl Plugin for LanguageServicePlugin {
                 .options(ListenerOptions::global()),
             )
             .map_err(|error| LanguageServicePluginError::Assembly(error.to_string()))?;
-        // 传输适配器在场时登记状态事件的公开投影。
+        // 传输适配器在场时登记状态事件的公开声明。
         if let Ok(registry) = context.service_snapshot::<PublicEventMappingService>() {
             registry
-                .register(&context, public_events())
+                .register(&context, public_events::mappings())
                 .map_err(|error| LanguageServicePluginError::Assembly(error.to_string()))?;
         }
         // 宿主退役时关闭全部服务器。
@@ -210,35 +208,4 @@ impl StatusSink for CordisStatusSink {
             tracing::debug!(%error, "the language service status could not be reported");
         }
     }
-}
-
-/// `lsp.updated` 的公开投影：按工作区路由，属性沿用契约给出的对外字段名。
-fn public_events() -> Vec<ErasedMapping> {
-    vec![
-        EventMapping::<LspUpdatedEvent>::new(
-            "language_service_updated",
-            &["lsp.updated"],
-            EventVisibility::Workspace,
-            |event: &core_domain_events::EventEnvelope<LspUpdatedProperties>| {
-                let properties = &event.properties;
-                Some(Notification {
-                    event_type: "lsp.updated",
-                    scope: NotificationScope::Workspace {
-                        workspace: properties.workspace.clone(),
-                    },
-                    parent_session_id: None,
-                    payload: serde_json::json!({
-                        "status": match properties.status {
-                            LspStatus::Initialized => "initialized",
-                            LspStatus::Reinitializing => "reinitializing",
-                            LspStatus::Shutdown => "shutdown",
-                            LspStatus::Failed => "failed",
-                        },
-                        "error": properties.error,
-                    }),
-                })
-            },
-        )
-        .into(),
-    ]
 }
