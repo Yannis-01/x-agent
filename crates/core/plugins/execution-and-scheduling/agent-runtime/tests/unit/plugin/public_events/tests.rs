@@ -270,9 +270,8 @@ fn queued_consumed_projects_aligned_arrays() {
     );
 }
 
-/// 双轨验证：总线自挂监听（ingress）与注册器映射并存，同一事件只落一条账。
-/// 载荷与会话不一致的事件被 ingress 拒收，只有注册器路径按信封外层路由落账——
-/// 由此证明新路径在双轨期确实在跑。
+/// 拆旧轨后的验证：总线不再自挂监听，注册器映射是唯一落账路径。
+/// 同一事件只落一条账；载荷与会话不一致的事件也按信封外层路由落账。
 #[tokio::test]
 async fn envelope_events_publish_through_the_mapping_path_in_dual_track() {
     use agent_event_journal::{EventJournal, EventView};

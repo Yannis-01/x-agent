@@ -251,10 +251,10 @@ async fn workspace_envelope_writes_one_workspace_record() {
     assert_eq!(journal.position(), 1);
 }
 
-/// 同一事实经两条路落账：总线自挂监听（ingress）与注册器发布。
-/// 键格式统一后（ingress 也用 `{编号}:{接收者}`），同一编号只落一条——双轨的前提。
+/// 拆旧轨后总线不再自挂监听：typed 事件没人登记映射就谁也不落账；
+/// 注册器形态的发布器仍是唯一落账路径。
 #[tokio::test]
-async fn ingress_and_publisher_dedupe_the_same_envelope() {
+async fn bus_no_longer_self_listens_typed_events() {
     use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
     use agent_runtime_contracts::services::execution_and_scheduling::events::EventEnvelope as RuntimeEnvelope;
     use agent_runtime_contracts::execution_and_scheduling::RunId;
@@ -276,7 +276,7 @@ async fn ingress_and_publisher_dedupe_the_same_envelope() {
         chunk: "你".into(),
         display_delta: None,
     };
-    // 路一：总线自挂监听（ingress）接纳 typed 信封。
+    // 没有登记映射的 typed 事件：总线不自挂监听，不落账。
     let typed = RuntimeEnvelope::new(UUID, ev::LlmChunkReceivedEvent::NAME, TIMESTAMP, properties.clone())
         .with_session_id("bound")
         .with_visibility(ev::EventVisibility::Public);
@@ -284,7 +284,8 @@ async fn ingress_and_publisher_dedupe_the_same_envelope() {
         .parallel::<ev::LlmChunkReceivedEvent>(typed)
         .await
         .unwrap();
-    // 路二：注册器形态的发布器以统一信封发布同一事实。
+    assert_eq!(journal.position(), 0);
+    // 注册器形态的发布器仍是唯一落账路径。
     let publisher = Publisher::new(scopes.0.clone()).unwrap();
     publisher
         .publish_envelope(
