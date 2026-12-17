@@ -33,13 +33,7 @@ use tool_execution_contracts::{
 
 use crate::tools::{AGENT_TOOL, denial_reason, parse_arguments, tool_caller, tool_name};
 
-const DESCRIPTION: &str = concat!(
-    "Launch one subagent in its own session. Omit subagent_type for general-purpose work. ",
-    "Only use a named type if it is known to be registered. When asked for multiple independent ",
-    "agents, briefly tell the user the plan, then issue one Agent call per agent together in the ",
-    "same response. Keep each prompt focused and concise. Use synchronous calls when you need ",
-    "their answers in this turn. Set run_in_background for work that may outlive the turn."
-);
+const DESCRIPTION: &str = "Launch a subagent to work on a task in its own session. The subagent reports back when it finishes; set run_in_background for work that may outlive the current turn.";
 
 /// 入参解析失败时的字段集合说明：只引用字段名，不引用取值。
 const EXPECTED_FIELDS: &str = "description, prompt and the optional routing fields";
