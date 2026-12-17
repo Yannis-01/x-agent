@@ -302,3 +302,96 @@ async fn ingress_and_publisher_dedupe_the_same_envelope() {
         .unwrap();
     assert_eq!(journal.position(), 1);
 }
+
+/// 逐 token 热路径吞吐守护：完整链路（映射 → 发布器 → 绑定 → 桥接 → 账本）串行发布
+/// 两千条分片，带进度重建，全部落账且不超宽裕时限。M7 拆旧轨前后都要绿。
+#[tokio::test]
+async fn chunk_envelope_throughput_stays_within_budget() {
+    use agent_runtime_contracts::execution_and_scheduling::RunId;
+    use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+    use agent_runtime_contracts::services::execution_and_scheduling::events::EventEnvelope as RuntimeEnvelope;
+    use core_contracts::{SessionId, TurnId};
+    use cordis_plugin_sdk::Event as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    let (runtime, journal, scopes, bus) = mount().await;
+    let context = runtime.context();
+    let registrar = context
+        .get::<PublicEventMappingService>()
+        .unwrap()
+        .call(|service, _| service.0.clone())
+        .unwrap();
+    context
+        .inject(
+            "test.envelope-throughput",
+            InjectSpec::none(),
+            move |plugin_context| {
+                let registrar = registrar.clone();
+                async move {
+                    registrar.register(
+                        &plugin_context,
+                        vec![EventMapping::<ev::LlmChunkReceivedEvent>::envelope_typed(
+                            EventDelivery::Instance,
+                        )
+                        .into()],
+                    )?;
+                    Ok::<(), std::io::Error>(())
+                }
+            },
+        )
+        .await
+        .unwrap()
+        .ready()
+        .await
+        .unwrap();
+    let throughput_workspace = workspace("throughput");
+    let _session = scopes
+        .0
+        .bind_session("bound", &throughput_workspace, 1)
+        .unwrap();
+    // 生产形态：预览处理器在位，逐条触发进度重建。
+    let counter = Arc::new(AtomicUsize::new(0));
+    let seen = counter.clone();
+    assert!(bus.bind_progress(move |_| {
+        seen.fetch_add(1, Ordering::Relaxed);
+    }));
+    let total = 2000;
+    let started = Instant::now();
+    for index in 0..total {
+        let chunk = ev::LlmChunkReceived {
+            session_id: SessionId::from("bound"),
+            run_id: RunId::from("r"),
+            turn_id: TurnId::from("t"),
+            message_id: "msg-1".into(),
+            part_id: "prt_0".into(),
+            field: ev::LlmChunkField::Text,
+            chunk: "你".into(),
+            display_delta: None,
+        };
+        let envelope = RuntimeEnvelope::new(
+            format!("0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c{:04x}", index),
+            ev::LlmChunkReceivedEvent::NAME,
+            "2026-12-17T00:00:00.005Z",
+            chunk,
+        )
+        .with_session_id("bound")
+        .with_visibility(ev::EventVisibility::Public);
+        context
+            .parallel::<ev::LlmChunkReceivedEvent>(envelope)
+            .await
+            .unwrap();
+    }
+    let elapsed = started.elapsed();
+    assert_eq!(
+        counter.load(Ordering::Relaxed),
+        total,
+        "progress reconstruction ran for every chunk"
+    );
+    assert_eq!(journal.position(), total as u64);
+    // 宽裕时限：拦数量级回退，不做毫秒级断言。
+    assert!(
+        elapsed.as_secs() < 30,
+        "published {total} chunks in {elapsed:?}"
+    );
+}
