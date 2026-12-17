@@ -133,6 +133,8 @@ impl Plugin for McpPlugin {
         // `server.reload`：重新读取配置，让作用域内的连接与之一致，见 `reload`
         // 模块。
         crate::reload::mount(&context, Arc::clone(&registry))?;
+        // 会话切换工作目录后，项目级的配置改从新的目录读取，见 `cwd` 模块。
+        crate::cwd::mount(&context, Arc::clone(&registry))?;
         // mcp_tool 型 Hook 通过这个服务在已有的连接上调用工具。
         context
             .provide(Arc::new(McpToolHookExecutorService(
