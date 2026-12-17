@@ -367,6 +367,12 @@ async fn real_before_policies_observe_the_same_frozen_input_and_ask_never_starts
             PreToolDecision::Ask { .. } => {
                 assert_eq!(outcome.outcome(), &Err(ToolRuntimeError::Unavailable))
             }
+            PreToolDecision::Deferred { .. } => {
+                assert!(matches!(
+                    outcome.outcome(),
+                    Ok(ToolOutcome::Deferred { .. })
+                ))
+            }
         }
         assert_eq!(
             f.native.snapshot().released_total,

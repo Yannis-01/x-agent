@@ -92,6 +92,7 @@ impl CodeAgentHooks for BlockingHooks {
                 decision: None,
                 updated_input: None,
                 updated_tool_output: None,
+                updated_mcp_tool_output: None,
                 stop_loop: false,
                 results: Vec::new(),
                 diagnostics: Vec::new(),
@@ -404,6 +405,12 @@ impl Mounted {
         };
         match result.outcome() {
             Ok(ToolOutcome::Completed(result)) => Ok(result.clone()),
+            Ok(ToolOutcome::Deferred { reason }) => Ok(ToolResult {
+                content: reason.clone(),
+                structured: None,
+                truncated: false,
+                is_error: false,
+            }),
             Ok(ToolOutcome::Denied { reason, .. }) => Err(ToolRuntimeError::Execution {
                 detail: reason.clone(),
             }),

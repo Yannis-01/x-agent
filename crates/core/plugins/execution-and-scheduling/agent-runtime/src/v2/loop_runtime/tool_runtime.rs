@@ -284,6 +284,7 @@ fn tool_result(result: &ToolInvocationResult) -> ToolResult {
             reason: reason.clone(),
             code: code.clone(),
         },
+        Ok(ToolOutcome::Deferred { .. }) => ToolResult::Skipped,
         Err(error) => match (result.execution(), error) {
             (_, ToolRuntimeError::Cancelled) => ToolResult::Cancelled,
             (ToolExecutionState::NotStarted, error) => rejected(&error.to_string(), None),

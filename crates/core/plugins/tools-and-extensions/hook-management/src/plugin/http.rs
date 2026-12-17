@@ -77,7 +77,10 @@ fn entry_json(entry: &HookInfo) -> Value {
     let mut value = Map::new();
     value.insert("event".into(), json!(entry.event));
     value.insert("config".into(), entry.config.clone());
-    value.insert("source".into(), json!(source_name(entry.source)));
+    value.insert(
+        "source".into(),
+        json!(source_name(entry.source, &entry.origin_id)),
+    );
     value.insert("id".into(), json!(entry.id));
     value.insert("handlerType".into(), json!(entry.handler_type));
     value.insert("originId".into(), json!(entry.origin_id));
@@ -115,9 +118,19 @@ fn event_metadata_json(catalog: &[HookEventMetadata]) -> Vec<Value> {
         .collect()
 }
 
-fn source_name(source: HookSourceKind) -> &'static str {
+fn source_name(source: HookSourceKind, origin_id: &str) -> &'static str {
     match source {
-        HookSourceKind::Settings => "userSettings",
+        HookSourceKind::Settings => {
+            if origin_id.starts_with("settings:Additional:") {
+                "additionalSettings"
+            } else if origin_id.starts_with("settings:Project:") {
+                "projectSettings"
+            } else if origin_id.starts_with("settings:Local:") {
+                "localSettings"
+            } else {
+                "userSettings"
+            }
+        }
         HookSourceKind::Plugin => "pluginHook",
         HookSourceKind::Frontmatter => "sessionHook",
         HookSourceKind::Builtin => "builtinHook",

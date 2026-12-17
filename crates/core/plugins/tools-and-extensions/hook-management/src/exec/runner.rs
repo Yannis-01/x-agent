@@ -137,7 +137,8 @@ pub struct HooksEngine {
     host: Arc<dyn HookHost>,
     settings: Option<Arc<configuration_and_feature_flags_contracts::services::SettingsProvider>>,
     session_meta: Option<ServiceRef<SessionMetaService>>,
-    transcript: Option<ServiceRef<context_management_contracts::transcript::service::TranscriptService>>,
+    transcript:
+        Option<ServiceRef<context_management_contracts::transcript::service::TranscriptService>>,
     settings_workspaces: tokio::sync::Mutex<SettingsWorkspaces>,
     reports: Arc<dyn HookReportSink>,
     cancellation: GenerationCancellation,
@@ -778,7 +779,8 @@ impl HooksEngine {
             if !grants.rewrite {
                 let input = result.updated_input.take().is_some();
                 let output = result.updated_tool_output.take().is_some();
-                if input || output {
+                let mcp_output = result.updated_mcp_tool_output.take().is_some();
+                if input || output || mcp_output {
                     result.diagnostics.push("grant.missing:rewrite".into());
                 }
             }
@@ -805,6 +807,7 @@ impl HooksEngine {
             result.context_artifact = None;
             result.updated_input = None;
             result.updated_tool_output = None;
+            result.updated_mcp_tool_output = None;
             result.additional_context = None;
             result.environment_script = None;
             result.env_delta = None;
@@ -1417,6 +1420,7 @@ impl HooksEngine {
                         result.decision = None;
                         result.updated_input = None;
                         result.updated_tool_output = None;
+                        result.updated_mcp_tool_output = None;
                         result.stop_loop = false;
                         result.env_delta = None;
                         result.environment_script = None;
@@ -1629,7 +1633,9 @@ impl CodeAgentHooks for HooksHandle {
                 .settings_disabled)
     }
     fn event_catalog(&self) -> Vec<HookEventMetadata> {
-        registry::EVENTS
+        // `/hooks` uses the legacy SDK catalog order. MessageDisplay and
+        // extension-only events stay executable but are not advertised.
+        hook_management_contracts::LEGACY_EVENTS
             .iter()
             .map(|event| HookEventMetadata {
                 event: (*event).into(),
@@ -1671,6 +1677,8 @@ impl CodeAgentHooks for HooksHandle {
                         .as_ref()
                         .is_none_or(|id| id == session_id)
             })
+            .filter(|entry| legacy_event_listed(&entry.event))
+            .filter(|entry| !matches!(entry.definition.handler, HookHandler::Callback { .. }))
             .map(|entry| HookInfo {
                 config: hook_list_metadata(
                     &serde_json::to_value(&entry.definition).expect("serializable hook definition"),
@@ -1727,6 +1735,10 @@ impl CodeAgentHooks for HooksHandle {
                 }),
         )
     }
+}
+
+fn legacy_event_listed(event: &str) -> bool {
+    hook_management_contracts::LEGACY_EVENTS.contains(&event)
 }
 
 struct TraceReports;

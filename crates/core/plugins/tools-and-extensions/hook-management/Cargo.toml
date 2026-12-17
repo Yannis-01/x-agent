@@ -50,6 +50,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 
 [dev-dependencies]
 codeagent-plugin-configuration-and-feature-flags = { path = "../../infrastructure/configuration-and-feature-flags" }
+codeagent-plugin-fs = { path = "../../infrastructure/fs" }
 codeagent-plugin-local-subprocess-executor = { path = "../../infrastructure/local-subprocess-executor" }
 tempfile = "3"
 [dependencies.reqwest]
