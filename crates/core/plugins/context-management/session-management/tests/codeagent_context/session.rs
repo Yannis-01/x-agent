@@ -175,6 +175,8 @@ async fn session_closed_event_unregisters_the_context() {
         SessionCreatedPayload {
             cwd: fake.cwd(),
             params: Default::default(),
+            parent_session_id: None,
+            parent_type: Default::default(),
         },
     ))
     .unwrap();
@@ -187,6 +189,8 @@ async fn session_closed_event_unregisters_the_context() {
         SessionClosedPayload {
             cwd: None,
             reason: SessionCloseReason::Other,
+            parent_session_id: None,
+            parent_type: None,
         },
     ))
     .unwrap();
@@ -235,6 +239,8 @@ async fn session_events_register_sessions_for_recovery() {
         SessionCreatedPayload {
             cwd: fake.cwd(),
             params: Default::default(),
+            parent_session_id: None,
+            parent_type: Default::default(),
         },
     ))
     .unwrap();
@@ -247,6 +253,8 @@ async fn session_events_register_sessions_for_recovery() {
             source: SessionRestoreSource::Open,
             cwd: Default::default(),
             created_at: None,
+            parent_session_id: None,
+            parent_type: None,
         },
     ))
     .unwrap();

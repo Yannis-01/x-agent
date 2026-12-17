@@ -81,6 +81,8 @@ async fn created(root: &Context, session_id: &str, params: Value) {
                 SessionCreatedPayload {
                     cwd: PathBuf::new(),
                     params: values,
+                    parent_session_id: None,
+                    parent_type: Default::default(),
                 },
             ),
             DispatchMode::Emit,
@@ -99,6 +101,8 @@ async fn closed(root: &Context, session_id: &str) {
                 SessionClosedPayload {
                     cwd: None,
                     reason: SessionCloseReason::UserRequest,
+                    parent_session_id: None,
+                    parent_type: None,
                 },
             ),
             DispatchMode::Emit,

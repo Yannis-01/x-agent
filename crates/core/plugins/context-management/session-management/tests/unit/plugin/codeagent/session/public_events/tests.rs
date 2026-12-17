@@ -15,6 +15,17 @@ fn facts() -> SessionFacts {
         directory: "/proj".into(),
         created_at: 1000.0,
         updated_at: 2000.0,
+        parent_session_id: None,
+        parent_type: None,
+    }
+}
+
+/// 子代理会话的登记事实：父会话与形态都已确认。
+fn child_facts() -> SessionFacts {
+    SessionFacts {
+        parent_session_id: Some("parent".into()),
+        parent_type: Some(context_management_contracts::session::ParentType::Parent),
+        ..facts()
     }
 }
 
@@ -205,7 +216,7 @@ fn context_usage_carries_the_measured_tokens_and_the_current_window() {
     let payload = context_usage_payload(
         &context_management_contracts::SessionId::from("s1"),
         &usage(),
-        Some("/proj"),
+        Some(&facts()),
     );
     assert_eq!(payload["sessionID"], json!("s1"), "{payload}");
     assert_eq!(payload["info"]["id"], json!("s1"), "{payload}");
@@ -226,6 +237,20 @@ fn context_usage_carries_the_measured_tokens_and_the_current_window() {
         json!(200_000.0),
         "{payload}"
     );
+    assert!(payload["info"].get("parentID").is_none(), "{payload}");
+}
+
+/// 子代理会话的用量通知沿用登记的父子关系，客户端合并这条 `session.updated` 时不会把
+/// 父会话覆盖成未知。
+#[test]
+fn context_usage_carries_the_parent_of_a_child_session() {
+    let payload = context_usage_payload(
+        &context_management_contracts::SessionId::from("child"),
+        &usage(),
+        Some(&child_facts()),
+    );
+    assert_eq!(payload["info"]["parentID"], json!("parent"), "{payload}");
+    assert_eq!(payload["info"]["parentType"], json!("parent"), "{payload}");
 }
 
 /// 工作目录是客户端绑定样本的依据：会话没登记过目录时不写这个键，而不是写空串。
@@ -240,7 +265,7 @@ fn context_usage_omits_the_directory_when_the_session_was_never_registered() {
     let payload = context_usage_payload(
         &context_management_contracts::SessionId::from("s1"),
         &usage(),
-        Some("/proj"),
+        Some(&facts()),
     );
     assert_eq!(payload["info"]["directory"], json!("/proj"), "{payload}");
 }
@@ -249,7 +274,7 @@ fn context_usage_omits_the_directory_when_the_session_was_never_registered() {
 /// 删除就永远感知不到。
 #[test]
 fn session_deleted_carries_a_complete_session_info() {
-    let payload = session_deleted_payload("s1", Some(facts()), None, Some("Fix login"));
+    let payload = session_deleted_payload("s1", Some(facts()), None, Some("Fix login"), None, None);
     assert_eq!(payload["sessionID"], json!("s1"), "{payload}");
     let info = &payload["info"];
     assert_eq!(info["id"], json!("s1"), "{payload}");
@@ -265,11 +290,39 @@ fn session_deleted_carries_a_complete_session_info() {
 /// 会话不在本代次登记表里时用关闭载荷的 `cwd` 兜底，标题回退默认值而不是空串。
 #[test]
 fn session_deleted_falls_back_to_the_close_cwd_and_the_default_title() {
-    let payload = session_deleted_payload("s1", None, Some(Path::new("/closed")), None);
+    let payload = session_deleted_payload("s1", None, Some(Path::new("/closed")), None, None, None);
     assert_eq!(payload["info"]["directory"], json!("/closed"), "{payload}");
     assert_eq!(payload["info"]["title"], json!(DEFAULT_TITLE), "{payload}");
 
-    let payload = session_deleted_payload("s1", None, None, Some("   "));
+    let payload = session_deleted_payload("s1", None, None, Some("   "), None, None);
     assert_eq!(payload["info"]["directory"], json!(""), "{payload}");
     assert_eq!(payload["info"]["title"], json!(DEFAULT_TITLE), "{payload}");
+}
+
+/// 关闭载荷里的父子关系优先于缓存：重启后补登记的会话，缓存里未必还有父会话。
+#[test]
+fn session_deleted_prefers_the_close_payload_parent() {
+    let parent = context_management_contracts::SessionId::from("parent");
+    let payload = session_deleted_payload(
+        "child",
+        None,
+        Some(Path::new("/closed")),
+        None,
+        Some(&parent),
+        Some(context_management_contracts::session::ParentType::Parent),
+    );
+    assert_eq!(payload["info"]["parentID"], json!("parent"), "{payload}");
+    assert_eq!(payload["info"]["parentType"], json!("parent"), "{payload}");
+}
+
+/// `session.created` 的 `info` 从登记事实里带出父子关系；普通主会话不写这两个键。
+#[test]
+fn session_info_carries_the_parent_only_for_a_child_session() {
+    let child = session_info("child", &child_facts(), "t", &[]);
+    assert_eq!(child["parentID"], json!("parent"), "{child}");
+    assert_eq!(child["parentType"], json!("parent"), "{child}");
+
+    let root = session_info("root", &facts(), "t", &[]);
+    assert!(root.get("parentID").is_none(), "{root}");
+    assert!(root.get("parentType").is_none(), "{root}");
 }

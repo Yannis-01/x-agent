@@ -71,16 +71,18 @@ impl Context {
             .saturating_add(usage.output_tokens)
             .saturating_add(usage.cache_creation_input_tokens)
             .saturating_add(usage.cache_read_input_tokens);
-        let estimate_total_usage = model
-            .as_ref()
-            .and_then(|model| {
-                let tools = inner.tools(session_id, None, model);
+        // 目录读取是异步的：先解析出模型再取清单，闭包里不能等待。
+        let estimate_total_usage = match model.as_ref() {
+            Some(model) => {
+                let tools = inner.tools(session_id, None, model).await;
                 meter
                     .api
                     .get_token(session_id, &view.messages, &tools, model, false)
                     .ok()
-            })
-            .unwrap_or(total_usage);
+            }
+            None => None,
+        }
+        .unwrap_or(total_usage);
         // 窗口上限与会话当前模型绑定：模型没解析出来时交给窗口查询自己按会话解析。
         let window_model = model.clone().unwrap_or(ModelRef {
             provider_id: None,

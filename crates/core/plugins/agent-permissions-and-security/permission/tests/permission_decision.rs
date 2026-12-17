@@ -159,6 +159,8 @@ async fn sdv_mode_from_session_creation_decides() {
             SessionCreatedPayload {
                 cwd: WORKSPACE.into(),
                 params,
+                parent_session_id: None,
+                parent_type: Default::default(),
             },
         )
         .with_session_id("s"),

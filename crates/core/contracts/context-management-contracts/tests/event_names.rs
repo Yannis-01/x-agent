@@ -234,7 +234,10 @@ fn meta_change_applied_payload_drops_the_session_id() {
 #[test]
 fn session_less_payloads_construct_without_a_session_id() {
     let _file_history = FileHistoryUpdatedPayload {};
-    let _deleted = SessionDeletedPayload {};
+    let _deleted = SessionDeletedPayload {
+        parent_session_id: None,
+        parent_type: None,
+    };
     let _warning = TokenWarningStateChangedArgs {
         state: TokenWarningState {
             percent_left: 50_u32,

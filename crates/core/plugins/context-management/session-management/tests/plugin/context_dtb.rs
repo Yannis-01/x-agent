@@ -108,6 +108,8 @@ fn emit_session_created(context: &Context, session_id: &SessionId, agent_id: Opt
             SessionCreatedPayload {
                 cwd: std::env::current_dir().unwrap_or_default(),
                 params,
+                parent_session_id: None,
+                parent_type: Default::default(),
             },
         ))
         .expect("session/created dispatch");
@@ -122,6 +124,8 @@ fn emit_state_restored(context: &Context, session_id: &SessionId) {
                 source: context_management_contracts::session::SessionRestoreSource::Resume,
                 cwd: std::env::current_dir().unwrap_or_default(),
                 created_at: None,
+                parent_session_id: None,
+                parent_type: None,
             },
         ))
         .expect("session/state-restored dispatch");

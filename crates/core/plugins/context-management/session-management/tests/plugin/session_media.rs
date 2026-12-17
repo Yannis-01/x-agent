@@ -181,6 +181,8 @@ async fn closing_a_session_clears_its_cache() {
             SessionClosedPayload {
                 cwd: Some(std::path::PathBuf::from(".")),
                 reason: SessionCloseReason::Other,
+                parent_session_id: None,
+                parent_type: None,
             },
         ))
         .expect("emit closed");

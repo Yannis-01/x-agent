@@ -218,6 +218,8 @@ async fn lifecycle_selects_settings_by_session_or_cwd_and_closes_only_the_sessio
             SessionCreatedPayload {
                 cwd: fixture.root.clone(),
                 params: Default::default(),
+                parent_session_id: None,
+                parent_type: Default::default(),
             },
         ),
     )
@@ -260,6 +262,8 @@ async fn lifecycle_selects_settings_by_session_or_cwd_and_closes_only_the_sessio
         SessionClosedPayload {
             cwd: None,
             reason: SessionCloseReason::UserRequest,
+            parent_session_id: None,
+            parent_type: None,
         },
     ))
     .unwrap();
@@ -608,6 +612,8 @@ async fn a_session_that_changed_directory_reads_the_new_directory_settings() {
             SessionCreatedPayload {
                 cwd: fixture.root.clone(),
                 params: Default::default(),
+                parent_session_id: None,
+                parent_type: Default::default(),
             },
         ),
     )

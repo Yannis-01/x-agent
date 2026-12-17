@@ -835,6 +835,8 @@ fn recording_sink_records_events_in_order_and_drops_them_when_failing() {
         SessionCreatedPayload {
             cwd: PathBuf::from("/w"),
             params: Default::default(),
+            parent_session_id: None,
+            parent_type: Default::default(),
         },
     ));
     settle(sink.state_restored(
@@ -843,6 +845,8 @@ fn recording_sink_records_events_in_order_and_drops_them_when_failing() {
             source: SessionRestoreSource::Open,
             cwd: Default::default(),
             created_at: None,
+            parent_session_id: None,
+            parent_type: None,
         },
     ));
     sink.closed(
@@ -850,6 +854,8 @@ fn recording_sink_records_events_in_order_and_drops_them_when_failing() {
         SessionClosedPayload {
             cwd: None,
             reason: SessionCloseReason::Other,
+            parent_session_id: None,
+            parent_type: None,
         },
     );
     {
@@ -876,6 +882,8 @@ fn recording_sink_records_events_in_order_and_drops_them_when_failing() {
         SessionClosedPayload {
             cwd: None,
             reason: SessionCloseReason::Other,
+            parent_session_id: None,
+            parent_type: None,
         },
     );
     assert_eq!(sink.events.lock().unwrap().len(), 3);

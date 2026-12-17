@@ -1437,6 +1437,8 @@ async fn closing_a_session_reclaims_its_teams_and_leaves_other_sessions_alone() 
             SessionClosedPayload {
                 cwd: None,
                 reason: SessionCloseReason::UserRequest,
+                parent_session_id: None,
+                parent_type: None,
             },
         ))
         .expect("the closed event is dispatched");
@@ -1492,6 +1494,8 @@ async fn an_already_disposed_member_is_not_a_session_cleanup_failure() {
             SessionClosedPayload {
                 cwd: None,
                 reason: SessionCloseReason::UserRequest,
+                parent_session_id: None,
+                parent_type: None,
             },
         ))
         .expect("the closed event is dispatched");
@@ -1537,7 +1541,13 @@ async fn deleting_a_session_reclaims_its_teams() {
 
     harness
         .context()
-        .emit::<SessionDeletedEvent>(session_envelope(OTHER_SESSION, SessionDeletedPayload {}))
+        .emit::<SessionDeletedEvent>(session_envelope(
+            OTHER_SESSION,
+            SessionDeletedPayload {
+                parent_session_id: None,
+                parent_type: None,
+            },
+        ))
         .expect("the deleted event is dispatched");
 
     wait_until("the deleted session's team directory is removed", || {

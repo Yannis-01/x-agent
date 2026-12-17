@@ -151,6 +151,8 @@ impl Session {
                         title: options.custom_title.as_deref(),
                         disable_persistence: options.disable_persistence,
                     }),
+                    parent_session_id: Some(source_session_id.clone()),
+                    parent_type,
                 },
             )
             .await;

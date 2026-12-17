@@ -8,7 +8,7 @@
 use crate::{ToolSessionDiscoveryService, runtime::agent_policy::AgentPolicyRegistry};
 use agent_runtime_contracts::execution_and_scheduling::runtime::AgentIdentity;
 use context_management_contracts::{
-    ToolCatalogApi, ToolCatalogError, ToolCatalogService, ToolSchema,
+    BoxFuture, ToolCatalogApi, ToolCatalogError, ToolCatalogService, ToolSchema,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 use core_contracts::{AgentId, ModelRef, SessionId};
@@ -96,59 +96,63 @@ impl RuntimeCatalog {
 }
 
 impl ToolCatalogApi for RuntimeCatalog {
-    fn list_tools(
-        &self,
-        session_id: &SessionId,
-        agent: Option<&AgentIdentity>,
-        model: &ModelRef,
-    ) -> Result<Vec<ToolSchema>, ToolCatalogError> {
-        let caller = self.caller(session_id)?;
-        let access = match agent {
-            Some(identity) => self.policies().resolve_identity(identity).ok_or_else(|| {
-                ToolCatalogError::Unavailable("agent tool policy is not registered".into())
-            })?,
-            None => ToolAccessPolicy::new(
-                caller,
-                self.authority.root_scope(),
-                None,
-                Default::default(),
-            )
-            .map_err(|error| ToolCatalogError::Unavailable(error.to_string()))?,
-        };
-        let discovery = self
-            .run
-            .get::<ToolSessionDiscoveryService>()
-            .and_then(|service| service.call(|service, _| service.clone()))
-            .map_err(|_| {
-                ToolCatalogError::Unavailable("tool session discovery is unavailable".into())
-            })?;
-        let deferrable_chars = discovery
-            .deferrable_chars(&access)
-            .map_err(|error| ToolCatalogError::Unavailable(error.to_string()))?;
-        let defer_loading = self.policy.should_defer(DeferralContext {
-            session_id,
-            model,
-            deferrable_chars,
-        });
-        let mut query = ToolSchemaQuery::new(access);
-        query.defer_loading = defer_loading;
-        let snapshot = self
-            .runtime
-            .schemas(&query)
-            .map_err(|error| ToolCatalogError::Unavailable(error.to_string()))?;
-        Ok(snapshot
-            .into_infos()
-            .into_iter()
-            .map(|info| ToolSchema {
-                name: info.schema.name.to_string(),
-                description: Some(info.schema.description),
-                input_schema: info.schema.input_schema,
-                cache_control: None,
-                allowed_callers: None,
-                defer_loading: None,
-                eager_input_streaming: None,
-                strict: None,
-            })
-            .collect())
+    fn list_tools<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        agent: Option<&'a AgentIdentity>,
+        model: &'a ModelRef,
+    ) -> BoxFuture<'a, Result<Vec<ToolSchema>, ToolCatalogError>> {
+        // 契约要求异步返回（工具定义变换要在派发定义事件后读取清单）；本实现仍是同步取数，
+        // 变换事件接入时在这里改为真正等待，调用方的异步边界已经就位。
+        Box::pin(async move {
+            let caller = self.caller(session_id)?;
+            let access = match agent {
+                Some(identity) => self.policies().resolve_identity(identity).ok_or_else(|| {
+                    ToolCatalogError::Unavailable("agent tool policy is not registered".into())
+                })?,
+                None => ToolAccessPolicy::new(
+                    caller,
+                    self.authority.root_scope(),
+                    None,
+                    Default::default(),
+                )
+                .map_err(|error| ToolCatalogError::Unavailable(error.to_string()))?,
+            };
+            let discovery = self
+                .run
+                .get::<ToolSessionDiscoveryService>()
+                .and_then(|service| service.call(|service, _| service.clone()))
+                .map_err(|_| {
+                    ToolCatalogError::Unavailable("tool session discovery is unavailable".into())
+                })?;
+            let deferrable_chars = discovery
+                .deferrable_chars(&access)
+                .map_err(|error| ToolCatalogError::Unavailable(error.to_string()))?;
+            let defer_loading = self.policy.should_defer(DeferralContext {
+                session_id,
+                model,
+                deferrable_chars,
+            });
+            let mut query = ToolSchemaQuery::new(access);
+            query.defer_loading = defer_loading;
+            let snapshot = self
+                .runtime
+                .schemas(&query)
+                .map_err(|error| ToolCatalogError::Unavailable(error.to_string()))?;
+            Ok(snapshot
+                .into_infos()
+                .into_iter()
+                .map(|info| ToolSchema {
+                    name: info.schema.name.to_string(),
+                    description: Some(info.schema.description),
+                    input_schema: info.schema.input_schema,
+                    cache_control: None,
+                    allowed_callers: None,
+                    defer_loading: None,
+                    eager_input_streaming: None,
+                    strict: None,
+                })
+                .collect())
+        })
     }
 }
