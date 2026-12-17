@@ -9,6 +9,18 @@ use tool_execution_contracts::{PreToolDecision, ToolPolicyInput};
 
 use super::plan_mode_tools::is_plan_mode_tool;
 
+/// 交互式问答工具名。它本身就是向用户提问的通道：再套一层权限审批只会把提问登记
+/// 推迟到审批之后，用户还要连续确认两次。
+const ASK_USER_QUESTION: &str = "AskUserQuestion";
+
+/// 这个工具是否免于权限审批。
+///
+/// plan 模式的两个工具由权限插件自己提供，执行前不经过权限判断；交互式问答工具
+/// 本身就是用户作答的通道，也不需要再走权限判断。
+fn is_exempt_from_permission(name: &str) -> bool {
+    is_plan_mode_tool(name) || name == ASK_USER_QUESTION
+}
+
 /// 把工具运行时给出的调用资料转成权限判断使用的请求。
 pub fn tool_call_from_policy(input: &ToolPolicyInput) -> FrozenToolCall {
     let call = input.call();
@@ -102,8 +114,9 @@ pub async fn handle_tool_execute_before(
         tool_name = %call.name.as_str(),
         "permission_evaluation_triggered"
     );
-    // plan 模式的两个工具由权限插件自己提供，执行前不需要审批。
-    if is_plan_mode_tool(call.name.as_str()) {
+    // plan 模式的两个工具由权限插件自己提供，交互式问答工具本身就是用户作答的通道：
+    // 执行前都不经过权限判断，否则提问登记会被推迟到审批之后。
+    if is_exempt_from_permission(call.name.as_str()) {
         return Ok(PreToolDecision::Allow);
     }
     let summary = match evaluate

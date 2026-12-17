@@ -150,3 +150,31 @@ async fn sdv_plan_mode_tools_switch_mode_without_approval() {
     }
     plugin.dispose().await.unwrap();
 }
+
+/// 交互式问答工具本身就是向用户提问的通道：执行前不进入权限审批，
+/// 让提问在工具调用时立即登记（否则用户要先过一层权限弹窗）。
+#[tokio::test]
+async fn sdv_ask_user_question_is_not_gated_by_permission() {
+    let runtime = support::permission_evaluate::runtime();
+    let root = runtime.context();
+    let plugin = support::permission_evaluate::mount_permission(&root, vec![]).await;
+    support::permission_evaluate::open(&root, "default").await;
+    let evaluator = support::permission_evaluate::evaluator(&root);
+
+    let question = policy_input("AskUserQuestion", json!({}), ToolEffect::ReadOnly, None);
+    assert_eq!(
+        handle_tool_execute_before(&evaluator, &question)
+            .await
+            .unwrap(),
+        PreToolDecision::Allow
+    );
+
+    // 只读不免审批：没有允许规则的普通只读工具仍然进入询问。
+    let read = policy_input("Read", json!({}), ToolEffect::ReadOnly, None);
+    assert!(matches!(
+        handle_tool_execute_before(&evaluator, &read).await.unwrap(),
+        PreToolDecision::Ask { .. }
+    ));
+
+    plugin.dispose().await.unwrap();
+}
