@@ -185,6 +185,8 @@ async fn sdv_session_rules_cleared_on_session_closed() {
             SessionClosedPayload {
                 cwd: None,
                 reason: SessionCloseReason::UserRequest,
+                parent_session_id: None,
+                parent_type: None,
             },
         )
         .with_session_id("s"),

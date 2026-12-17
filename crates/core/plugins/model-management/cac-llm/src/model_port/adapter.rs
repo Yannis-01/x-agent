@@ -77,15 +77,31 @@ impl Default for AdapterOptions {
     }
 }
 
-/// Resolves the immutable tool definitions visible to this run at prepare time.
-pub type ModelTools =
-    Arc<dyn Fn(&PrepareModelCall) -> Result<Vec<ToolSchema>, KernelError> + Send + Sync>;
+/// Host data frozen at model preparation, outside the product-neutral kernel.
+#[derive(Default)]
+pub struct ModelInputs {
+    /// Tool definitions visible to the selected agent.
+    pub tools: Vec<ToolSchema>,
+    /// Product and agent instructions for this run.
+    pub system: Vec<String>,
+    /// Host identity for model hooks.
+    pub metadata: CallMetadata,
+    /// Explicit output limit selected by the host.
+    pub max_output_tokens: Option<u32>,
+}
+
+/// Resolve immutable product inputs before creating the provider request.
+pub type ModelInputsResolver = Arc<
+    dyn for<'a> Fn(&'a PrepareModelCall) -> BoxFuture<'a, Result<ModelInputs, KernelError>>
+        + Send
+        + Sync,
+>;
 
 /// ModelPort 适配实现；发布为 agent_kernel.model_port.v1。
 pub struct ModelPortAdapter {
     binder: Arc<dyn ModelRuntimeBinder>,
     options: AdapterOptions,
-    tools: Option<ModelTools>,
+    inputs: Option<ModelInputsResolver>,
 }
 
 impl ModelPortAdapter {
@@ -94,13 +110,13 @@ impl ModelPortAdapter {
         Self {
             binder,
             options,
-            tools: None,
+            inputs: None,
         }
     }
 
     /// Attach the host-owned catalog without coupling model providers to Tool Runtime.
-    pub fn with_tools(mut self, tools: ModelTools) -> Self {
-        self.tools = Some(tools);
+    pub fn with_inputs(mut self, inputs: ModelInputsResolver) -> Self {
+        self.inputs = Some(inputs);
         self
     }
 
@@ -112,6 +128,12 @@ impl ModelPortAdapter {
     ) -> BoxFuture<'_, Result<Arc<KernelPreparedCall>, KernelError>> {
         Box::pin(async move {
             validate_prepare(&request)?;
+            let inputs = match &self.inputs {
+                Some(resolve) => resolve(&request).await?,
+                None => ModelInputs::default(),
+            };
+            let mut controls = CallControls::default();
+            controls.max_output_tokens_override = inputs.max_output_tokens;
             let target = target_for(&request.binding);
             let context = self.call_context(&request);
             let api = self
@@ -123,7 +145,7 @@ impl ModelPortAdapter {
                 .prepare_call(
                     Some(PrepareCallOptions {
                         target: Some(target),
-                        controls: None,
+                        controls: inputs.max_output_tokens.map(|_| controls.clone()),
                     }),
                     None,
                 )
@@ -135,11 +157,7 @@ impl ModelPortAdapter {
                     "resolved model route drifted from the frozen binding",
                 ));
             }
-            let tools = match &self.tools {
-                Some(resolve) => resolve(&request)?,
-                None => Vec::new(),
-            };
-            let (call, projection) = freeze_call(&request, tools)?;
+            let (call, projection) = freeze_call(&request, inputs, &controls)?;
             // 信封 schema_version 用 PrepareModelCall DTO 自带的 schema_version。
             let request_digest =
                 domain_digest(MODEL_REQUEST_DOMAIN, request.schema_version, &projection)?;
@@ -309,7 +327,18 @@ impl PreparedModelCall for KernelPreparedCall {
             let mut inner = inner;
             let mut segments: BTreeMap<u32, u64> = BTreeMap::new();
             // 每次轮询都在收口作用域内：传输发送入口据此同步受理 before_send。
-            while let Some(chunk) = gate.scope(inner.next()).await {
+            loop {
+                // Time out a stalled stream, not a long response that is still progressing.
+                let next = tokio::time::timeout(Duration::from_secs(90), gate.scope(inner.next())).await;
+                let chunk = match next {
+                    Ok(Some(chunk)) => chunk,
+                    Ok(None) => break,
+                    Err(_) => {
+                        tracing::warn!("Model stream stalled while waiting for the next chunk.");
+                        yield Err(KernelError::new(KernelErrorCode::DeadlineExceeded, "model stream idle timeout"));
+                        return;
+                    }
+                };
                 match chunk {
                     Chunk::TextDelta { block_index, text } => {
                         if !text.is_empty() {
@@ -363,7 +392,9 @@ impl PreparedModelCall for KernelPreparedCall {
                         return;
                     }
                     Chunk::Finish(Err(failure)) => {
-                        yield Err(map_call_failure(failure, Some(&run_id)));
+                        let error = map_call_failure(failure, Some(&run_id));
+                        tracing::warn!(code = ?error.code, "Model stream ended with a provider error.");
+                        yield Err(error);
                         return;
                     }
                     _ => {}
@@ -490,9 +521,17 @@ fn validate_prepare(request: &PrepareModelCall) -> Result<(), KernelError> {
 /// 把已装配上下文冻结为 AdapterCall 与语义投影（prepare 零出站）。
 fn freeze_call(
     request: &PrepareModelCall,
-    tools: Vec<ToolSchema>,
+    inputs: ModelInputs,
+    controls: &CallControls,
 ) -> Result<(AdapterCall, serde_json::Value), KernelError> {
-    let mut system = Vec::new();
+    let mut system: Vec<_> = inputs
+        .system
+        .into_iter()
+        .map(|text| SystemBlock {
+            text,
+            cache_control: None,
+        })
+        .collect();
     let mut messages = Vec::new();
     let mut projected_messages = Vec::new();
     for message in &request.context.messages {
@@ -537,12 +576,12 @@ fn freeze_call(
             }
         }
     }
-    let mut metadata = CallMetadata::default();
+    let mut metadata = inputs.metadata;
     metadata.trace_id = Some(request.run_id.as_str().to_owned());
     let call = AdapterCall {
         messages,
         system,
-        tools,
+        tools: inputs.tools,
         metadata,
         purpose: CallPurpose::Primary,
         budget: None,
@@ -557,7 +596,7 @@ fn freeze_call(
         "tools": call.tools.iter().map(|tool| serde_json::json!({
             "name": tool.name, "description": tool.description, "input_schema": tool.input_schema,
         })).collect::<Vec<_>>(),
-        "controls": serde_json::to_value(CallControls::default()).map_err(|_| {
+        "controls": serde_json::to_value(controls).map_err(|_| {
             KernelError::new(KernelErrorCode::Internal, "control projection failed")
         })?,
     });

@@ -143,23 +143,28 @@ async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), std::io::
 进程共用的，服务器发起问询时不带会话，MCP 客户端取这台服务器上正在执行的工具调用所属
 的会话；同一时刻有多个会话在调用时取最近开始的那一个，没有调用在进行时为空。
 
-### 2.6 问询事件
+### 2.6 通知事件
 
-服务器向用户发起问询（elicitation）时，MCP 客户端发布两个对外通知事件。类型都在
-`mcp-contracts` 的 `events` 模块，带统一的事件外层，来源是 `mcp`。
+MCP 客户端发布三个对外通知事件：服务器向用户发起问询（elicitation）时的两个，以及一台
+服务器的工具列表发生变化时的一个。类型都在 `mcp-contracts` 的 `events` 模块，带统一的
+事件外层，来源是 `mcp`。
 
 | 事件 | 触发时机 | 属性 |
 |---|---|---|
 | `ElicitationRequestedEvent`（事件名 `mcp/elicitation.requested`） | 问询登记之后、等待用户答复之前。声明式 Hook 直接作出答复的问询不发布这个事件 | `server_name`、`elicitation_id`、`mode`（`form` 或 `url`）、`message`，以及表单模式的 `requested_schema` 或网址模式的 `url` |
 | `ElicitationCompletedEvent`（事件名 `mcp/elicitation.completed`） | 问询有了结果：用户答复、超时，或者服务器在得到答复之前断开 | `server_name`、`elicitation_id`、`outcome`（`accept`、`decline`、`cancel` 或 `timeout`），同意时带有 `content` |
+| `ToolsChangedEvent`（事件名 `mcp/tools.changed`） | 一台服务器提供的工具列表发生了变化：连接成功、工具可以调用之后（包括添加后的自动连接、显式连接和重新加载时的连接）；服务器通知工具列表有了变化，并且重新取得的清单与原来的不同；连接断开或者服务器被移除，工具随之注销 | `server_name`、`tool_count`（变化后的工具数量，工具被移除时为 0） |
 
 - **标识**：每条问询都有一个标识。网址模式下它是服务器给出的 `elicitationId`；表单
   模式的请求不带标识，由 MCP 客户端生成。客户端通过 `mcp.elicitation.reply` 答复时带上它。
-- **归属**：事件属于发起这次工具调用的会话，取法与 2.5 节的 `session_id` 相同；取不到
-  会话时归属服务的工作目录。
-- **对外事件**：宿主把这两个事件转换成 SSE 事件 `mcp.elicitation_request` 和
+- **归属**：问询事件属于发起这次工具调用的会话，取法与 2.5 节的 `session_id` 相同；取不到
+  会话时归属服务的工作目录。工具列表变化的事件不属于任何会话，总是归属服务的工作目录。
+- **对外事件**：宿主把问询的两个事件转换成 SSE 事件 `mcp.elicitation_request` 和
   `mcp.elicitation_complete`，属性名是 `serverName`、`elicitationId`、`mode`、`message`、
-  `requestedSchema`、`url`。
+  `requestedSchema`、`url`；把工具列表变化的事件转换成 `mcp.tools.changed`，属性只有
+  `server`（服务器名）。
+- **接收方**：问询事件按会话发送；没有会话的问询发给服务所在工作区里已经创建的各个会话。
+  工具列表变化的事件直接发给订阅了这个工作区事件流的客户端，不要求先创建会话。
 - **超时**：十分钟内没有人答复时问询结束，完成事件的结果是 `timeout`；送给服务器的
   答复按取消处理。
 - **表单校验**：用户同意表单问询时，填写的内容按服务器声明的格式校验，包括必填项；
@@ -189,6 +194,9 @@ token：GET 接受 read 作用域，POST 和 DELETE 要求 write 作用域。令
   服务器声明的格式时返回 400，问询继续等待。
 - **问询事件**：客户端从事件流接收 `mcp.elicitation_request`，用事件里的 `elicitationId`
   调用答复接口，再从 `mcp.elicitation_complete` 得知问询已经结束（见 2.6 节）。
+- **工具列表变化的事件**：`mcp.add` 连接成功、`mcp.connect` 连接成功、`mcp.disconnect`
+  断开之后，事件流里各有一条 `mcp.tools.changed`，属性 `server` 是这台服务器的名称。
+  客户端收到后重新获取状态或工具列表。
 - **目录参数**：服务器配置取自服务的工作目录，与请求里的 `directory` 无关。TUI 调用这些
   接口时会自动带上它自己的目录，所以 `directory` 可以是任何目录；`workspace` 无法解析
   成目录，带了就返回 400。

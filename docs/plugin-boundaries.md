@@ -128,6 +128,7 @@ Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plu
 | `infrastructure` | `identity_and_credentials` | `codeagent-plugin-identity-and-credentials` | MVP，企业仓库拆分待办 |
 | `infrastructure` | `kia_checks` | `—` | 仅预留契约 |
 | `observability` | `observability_service` | `codeagent-plugin-observability-service` | MVP |
+| `observability` | `otel_telemetry` | `codeagent-plugin-otel-telemetry` | 可选的 [Agent 链路遥测](../crates/core/plugins/observability/otel-telemetry/README.md)，负责生成 Trace、关联 Span 并通过 OTLP/HTTP 发往指定接收端。默认关闭，宿主只负责按配置挂载和卸载。 |
 | `infrastructure` | `local_subprocess_executor` | `codeagent-plugin-local-subprocess-executor` | MVP |
 
 | —（根层） | `session_controller` | `codeagent-plugin-session-controller` | MVP，`prompt_async`、`abort` 与只读 `status`、`history`、`children` 五条会话控制路由；`children` 按会话服务枚举下级会话，经 `SubagentMetadataService`（subagent 发布，按请求解析）判定子代理并取 `parentID`，经 `SessionMetaService` 取 `firstPrompt`，响应保持 `SessionArray` 契约；同一 crate 另有独立代次的 `session-prompt-history` 组件承载输入历史（`history.jsonl`），以及仅在 `--inspector <port>` 时启动的回环 inspector 页面宿主和内部 network 页面（订阅模型请求前置 Waterfall 与 LLM 事件） |

@@ -17,7 +17,7 @@ use context_management_contracts::session::service::{
 };
 use context_management_contracts::session::session_meta::MetaChangedEntry;
 use context_management_contracts::session::session_revert::events::MessageRemovedPayload;
-use context_management_contracts::session::{Message, MessageBlock, MessageExt};
+use context_management_contracts::session::{Message, MessageBlock, MessageExt, ParentType};
 use context_management_contracts::session_management::compact::{
     CompactBoundary, CompactTrigger, CompactionDelta, CompactionEnded, CompactionStarted,
     SessionCompacted,
@@ -71,11 +71,19 @@ struct SessionFacts {
     directory: String,
     created_at: f64,
     updated_at: f64,
+    /// 父会话；`None` 是普通主会话，或本代次内还没有拿到事实。
+    parent_session_id: Option<String>,
+    /// 父子关系形态；`Some(Root)` 表示确认没有父会话，缺省不写进 `info`。
+    parent_type: Option<ParentType>,
 }
 
 #[derive(Clone, Default)]
 struct SessionEntry {
     cwd: PathBuf,
+    /// 父会话；`None` 是普通主会话。
+    parent_session_id: Option<String>,
+    /// 父子关系形态：创建/恢复事件给出，之后的 `session.updated` 沿用这份事实。
+    parent_type: Option<ParentType>,
     /// 最近一次对外发布的显示标题；关闭/删除通知用它补齐 `info.title`。
     title: Option<String>,
     /// 创建时刻，Unix 毫秒。
@@ -143,6 +151,8 @@ impl SessionFactsCache {
             directory: session.cwd.to_string_lossy().into_owned(),
             created_at: session.created_at,
             updated_at: now_ms(),
+            parent_session_id: session.parent_session_id,
+            parent_type: session.parent_type,
         })
     }
 
@@ -185,6 +195,11 @@ fn mappings() -> Vec<ErasedMapping> {
                     session_id.as_str(),
                     SessionEntry {
                         cwd: payload.cwd.clone(),
+                        parent_session_id: payload
+                            .parent_session_id
+                            .as_ref()
+                            .map(|parent| parent.as_str().to_owned()),
+                        parent_type: Some(payload.parent_type),
                         created_at: now_ms(),
                         ..Default::default()
                     },
@@ -235,6 +250,11 @@ fn mappings() -> Vec<ErasedMapping> {
                     session_id.as_str(),
                     SessionEntry {
                         cwd: payload.cwd.clone(),
+                        parent_session_id: payload
+                            .parent_session_id
+                            .as_ref()
+                            .map(|parent| parent.as_str().to_owned()),
+                        parent_type: payload.parent_type,
                         created_at,
                         ..Default::default()
                     },
@@ -267,6 +287,8 @@ fn mappings() -> Vec<ErasedMapping> {
                         sessions.facts(session_id),
                         payload.cwd.as_deref(),
                         sessions.title(session_id).as_deref(),
+                        payload.parent_session_id.as_ref(),
+                        payload.parent_type,
                     ),
                 };
                 // 保留显示缓存供紧接着的 session/next/deleted 使用，不改变业务 Scope 绑定。
@@ -574,16 +596,14 @@ fn mappings() -> Vec<ErasedMapping> {
             move |envelope: &EventEnvelope<ContextUsage>| {
                 let session_id = envelope.session_id();
                 let payload = &envelope.properties;
-                let directory = sessions
-                    .facts(session_id.as_str())
-                    .map(|facts| facts.directory);
+                let facts = sessions.facts(session_id.as_str());
                 Some(Notification {
                     event_type: "session.updated",
                     scope: NotificationScope::Session {
                         session_id: session_id.as_str().to_owned(),
                     },
                     parent_session_id: None,
-                    payload: context_usage_payload(&session_id, payload, directory.as_deref()),
+                    payload: context_usage_payload(&session_id, payload, facts.as_ref()),
                 })
             },
         )
@@ -678,17 +698,28 @@ fn session_deleted_payload(
     facts: Option<SessionFacts>,
     cwd: Option<&Path>,
     title: Option<&str>,
+    parent_session_id: Option<&context_management_contracts::SessionId>,
+    parent_type: Option<ParentType>,
 ) -> serde_json::Value {
     let title = title
         .filter(|title| !title.trim().is_empty())
         .unwrap_or(DEFAULT_TITLE);
-    let facts = facts.unwrap_or_else(|| SessionFacts {
+    let mut facts = facts.unwrap_or_else(|| SessionFacts {
         directory: cwd
             .map(|cwd| cwd.to_string_lossy().into_owned())
             .unwrap_or_default(),
         created_at: now_ms(),
         updated_at: now_ms(),
+        parent_session_id: None,
+        parent_type: None,
     });
+    // 关闭事件自带的父子关系是发布方确认的事实：缓存可能是重启后补登记的，父会话未必还在。
+    if let Some(parent) = parent_session_id {
+        facts.parent_session_id = Some(parent.as_str().to_owned());
+    }
+    if parent_type.is_some() {
+        facts.parent_type = parent_type;
+    }
     serde_json::json!({
         "sessionID": session_id,
         "info": session_info(session_id, &facts, title, &[]),
@@ -702,11 +733,12 @@ fn session_deleted_payload(
 /// 两项都齐才换算占用比例，所以窗口解析不到（0）时仍照发，由客户端按未知处理。
 ///
 /// `directory` 只在会话登记过工作目录时带上：客户端用它把这次测量绑定到当前工作区，缺了就
-/// 丢弃整条测量——用量是会话级的，跨工作区的样本会让侧栏显示错误的占用。
+/// 丢弃整条测量——用量是会话级的，跨工作区的样本会让侧栏显示错误的占用。父会话与形态随
+/// 登记的会话事实一并带上，客户端合并这条 `session.updated` 时不会把父子关系覆盖成未知。
 fn context_usage_payload(
     session_id: &SessionId,
     payload: &ContextUsage,
-    directory: Option<&str>,
+    facts: Option<&SessionFacts>,
 ) -> serde_json::Value {
     let session_id = session_id.as_str();
     let mut info = serde_json::json!({
@@ -719,8 +751,16 @@ fn context_usage_payload(
             "contextWindow": payload.context_window as f64,
         },
     });
-    if let Some(directory) = directory {
-        info["directory"] = serde_json::Value::String(directory.to_owned());
+    if let Some(facts) = facts {
+        info["directory"] = serde_json::Value::String(facts.directory.clone());
+        if let Some(parent) = &facts.parent_session_id {
+            info["parentID"] = serde_json::json!(parent);
+            if let Some(parent_type) = facts.parent_type
+                && parent_type != ParentType::Root
+            {
+                info["parentType"] = serde_json::json!(parent_type);
+            }
+        }
     }
     serde_json::json!({
         "sessionID": session_id,
@@ -750,6 +790,16 @@ fn session_info(
             "updated": facts.updated_at,
         },
     });
+    // `core-wire` 的 `Session` 里父会话是声明的可选字段：有事实就写，没有就不写（不输出 null）。
+    // 形态只在有父会话时才有信息量：`Root` 已经由缺省的 `parentID` 表达。
+    if let Some(parent) = &facts.parent_session_id {
+        info["parentID"] = serde_json::json!(parent);
+        if let Some(parent_type) = facts.parent_type
+            && parent_type != ParentType::Root
+        {
+            info["parentType"] = serde_json::json!(parent_type);
+        }
+    }
     if changed.is_empty() {
         return info;
     }

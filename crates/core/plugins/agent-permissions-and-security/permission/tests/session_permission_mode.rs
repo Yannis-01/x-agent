@@ -1001,6 +1001,8 @@ async fn sdv_mode_from_session_creation() {
             SessionCreatedPayload {
                 cwd: Default::default(),
                 params,
+                parent_session_id: None,
+                parent_type: Default::default(),
             },
         ))
         .unwrap();
@@ -1038,6 +1040,8 @@ async fn sdv_mode_from_session_creation() {
         SessionCreatedPayload {
             cwd: Default::default(),
             params: legacy,
+            parent_session_id: None,
+            parent_type: Default::default(),
         },
     ))
     .unwrap();

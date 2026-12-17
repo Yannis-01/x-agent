@@ -79,11 +79,13 @@ async fn mount() -> Fixture {
     }
 }
 
+/// 磁盘上的技能的名称；随程序发布的内置技能不在这里。
 fn names(catalog: &SkillCatalogService) -> Vec<String> {
     catalog
         .list()
         .unwrap()
         .into_iter()
+        .filter(|skill| skill.scope != skill_command_contracts::ExtensionScope::Builtin)
         .map(|s| s.name)
         .collect()
 }
@@ -93,7 +95,17 @@ fn names(catalog: &SkillCatalogService) -> Vec<String> {
 #[tokio::test]
 async fn list_is_empty_when_no_files_exist() {
     let f = mount().await;
-    assert!(f.catalog.list().unwrap().is_empty());
+    // 磁盘上没有技能文件时，清单里只有随程序发布的内置技能。
+    assert!(names(&f.catalog).is_empty());
+    assert_eq!(
+        f.catalog
+            .list()
+            .unwrap()
+            .iter()
+            .filter(|skill| skill.scope == ExtensionScope::Builtin)
+            .count(),
+        codeagent_plugin_skill_management::BUNDLED_SKILL_NAMES.len()
+    );
 }
 
 #[tokio::test]
@@ -252,11 +264,13 @@ async fn disable_and_enable_round_trip_persists_to_disk() {
     );
 }
 
+/// 磁盘上的技能及其启用状态；随程序发布的内置技能不在这里。
 fn names_enabled(catalog: &SkillCatalogService) -> Vec<(String, bool)> {
     catalog
         .list()
         .unwrap()
         .into_iter()
+        .filter(|skill| skill.scope != skill_command_contracts::ExtensionScope::Builtin)
         .map(|s| {
             let enabled = s.enabled();
             (s.name, enabled)

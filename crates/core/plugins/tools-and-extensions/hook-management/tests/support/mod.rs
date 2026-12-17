@@ -1,6 +1,14 @@
 mod service_snapshot;
 use codeagent_plugin_hook_management::{CodeAgentHooksConfig, CodeAgentHooksPlugin};
+use context_management_contracts::transcript::service::TranscriptService;
+use context_management_contracts::transcript::transcript::{TranscriptApi, TranscriptStoreBackend};
+use context_management_contracts::transcript::{
+    AppendReceipt, DeleteReport, EntryInput, EntryRecord, OperationId, ReadParams, Revision,
+    StoreError, SubSessionSummary, TranscriptError, TranscriptForkReport, TranscriptForkRequest,
+    TranscriptSummary, TranscriptTarget,
+};
 use cordis_plugin_sdk::{FiberHandle, Runtime};
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use hook_management_contracts::services::CodeAgentHooksService;
 use hook_management_contracts::*;
 use serde_json::{Value, json};
@@ -162,6 +170,142 @@ pub async fn mount(
         fiber,
         ctx.service_snapshot::<CodeAgentHooksService>().unwrap(),
     )
+}
+
+/// Transcript 假实现：只回答 `get_transcript_path`，其余方法不应被调用。
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct FixedPathTranscriptApi {
+    pub path: std::path::PathBuf,
+}
+
+impl TranscriptApi for FixedPathTranscriptApi {
+    fn register_store(&self, _: Box<dyn TranscriptStoreBackend>) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    fn unregister_store(&self, _: &str) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    fn create_transcripts<'a>(
+        &'a self,
+        _: &'a context_management_contracts::SessionId,
+        _: &'a std::path::Path,
+        _: Option<context_management_contracts::SessionId>,
+    ) -> context_management_contracts::BoxFuture<'a, Result<(), TranscriptError>> {
+        unreachable!("this fixture only calls get_transcript_path")
+    }
+
+    fn append_entry<'a>(
+        &'a self,
+        _: &'a context_management_contracts::SessionId,
+        _: EntryInput,
+        _: Option<Revision>,
+        _: Option<OperationId>,
+    ) -> context_management_contracts::BoxFuture<'a, Result<AppendReceipt, TranscriptError>> {
+        unreachable!("this fixture only calls get_transcript_path")
+    }
+
+    fn read_events<'a>(
+        &'a self,
+        _: &'a TranscriptTarget,
+        _: &'a ReadParams,
+    ) -> context_management_contracts::BoxFuture<'a, Result<Vec<EntryRecord>, TranscriptError>>
+    {
+        unreachable!("this fixture only calls get_transcript_path")
+    }
+
+    fn flush<'a>(
+        &'a self,
+        _: &'a context_management_contracts::SessionId,
+    ) -> context_management_contracts::BoxFuture<'a, Result<(), TranscriptError>> {
+        unreachable!("this fixture only calls get_transcript_path")
+    }
+
+    fn relocate_transcript<'a>(
+        &'a self,
+        _: &'a context_management_contracts::SessionId,
+        _: &'a std::path::Path,
+    ) -> context_management_contracts::BoxFuture<'a, Result<(), TranscriptError>> {
+        unreachable!("this fixture only calls get_transcript_path")
+    }
+
+    fn delete_transcript<'a>(
+        &'a self,
+        _: &'a context_management_contracts::SessionId,
+        _: bool,
+    ) -> context_management_contracts::BoxFuture<'a, Result<DeleteReport, TranscriptError>> {
+        unreachable!("this fixture only calls get_transcript_path")
+    }
+
+    fn list_transcripts(
+        &self,
+        _: Option<u32>,
+    ) -> context_management_contracts::BoxFuture<'_, Result<Vec<TranscriptSummary>, TranscriptError>>
+    {
+        unreachable!("this fixture only calls get_transcript_path")
+    }
+
+    fn list_sub_transcripts(
+        &self,
+        _: Option<u32>,
+    ) -> context_management_contracts::BoxFuture<'_, Result<Vec<SubSessionSummary>, TranscriptError>>
+    {
+        unreachable!("this fixture only calls get_transcript_path")
+    }
+
+    fn fork_transcript<'a>(
+        &'a self,
+        _: TranscriptForkRequest,
+    ) -> context_management_contracts::BoxFuture<'a, Result<TranscriptForkReport, TranscriptError>>
+    {
+        unreachable!("this fixture only calls get_transcript_path")
+    }
+
+    fn get_transcript_path<'a>(
+        &'a self,
+        _: &'a context_management_contracts::SessionId,
+    ) -> context_management_contracts::BoxFuture<
+        'a,
+        Result<Option<std::path::PathBuf>, TranscriptError>,
+    > {
+        Box::pin(async move { Ok(Some(self.path.clone())) })
+    }
+}
+
+/// 发布固定路径的 Transcript 服务，供 hook-management 测试验证 SubagentStop 转录路径。
+#[allow(dead_code)]
+pub struct FixedPathTranscriptPlugin;
+
+impl Plugin for FixedPathTranscriptPlugin {
+    type Config = FixedPathTranscriptApi;
+    type Input = std::sync::Arc<FixedPathTranscriptApi>;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = cordis_plugin_sdk::ResourceError;
+
+    fn name(&self) -> &str {
+        TranscriptService::NAME
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(std::sync::Arc::new(config))
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        input: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        context.provide(std::sync::Arc::new(TranscriptService {
+            api: Box::new((**input).clone()),
+        }))?;
+        Ok(())
+    }
 }
 
 // Compiled per test binary; not every binary mounts a recording sink.

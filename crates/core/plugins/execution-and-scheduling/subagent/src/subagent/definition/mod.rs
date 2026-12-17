@@ -160,7 +160,13 @@ impl SubagentDefinition for DefinitionLayer {
             let Some(agent_type) = agent_type else {
                 return Ok(general_purpose());
             };
-            let definition = self.catalog.get(agent_type).map_err(|error| match error {
+            let definition = match self.catalog.get(agent_type) {
+                Err(AgentCatalogError::NotFound(_)) if agent_type == GENERAL_PURPOSE_NAME => {
+                    return Ok(general_purpose());
+                }
+                other => other,
+            }
+            .map_err(|error| match error {
                 AgentCatalogError::NotFound(_) => SubagentError::AgentTypeNotFound {
                     agent_type: agent_type.to_owned(),
                 },

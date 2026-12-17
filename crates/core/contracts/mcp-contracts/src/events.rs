@@ -1,14 +1,19 @@
 //! MCP 客户端发布的通知事件。
 //!
-//! 服务器向用户发起问询（elicitation）时，MCP 客户端发布两个对外事件：
-//! [`ElicitationRequestedEvent`] 表示问询已经登记、正在等待用户答复，
-//! [`ElicitationCompletedEvent`] 表示问询有了结果。客户端据此显示和关闭问询的界面，
-//! 再通过 `mcp.elicitation.reply` 接口提交答复，答复里带上事件给出的问询标识。
+//! 这里定义三个对外事件，都由 `core-domain-events` 定义的统一外层包装，业务数据只在
+//! `properties` 里。对内还是对外由事件定义决定，发布方不能修改。
 //!
-//! 两个事件都由 `core-domain-events` 定义的统一外层包装，业务数据只在 `properties` 里。
-//! 对内还是对外由事件定义决定，发布方不能修改。把属性转换成对外 SSE 事件
-//! `mcp.elicitation_request` 和 `mcp.elicitation_complete` 的方法也在这里：
-//! [`ElicitationRequested::public_payload`] 和 [`ElicitationCompleted::public_payload`]。
+//! - [`ElicitationRequestedEvent`] 表示服务器向用户发起的问询（elicitation）已经登记、
+//!   正在等待用户答复，[`ElicitationCompletedEvent`] 表示问询有了结果。客户端据此显示和
+//!   关闭问询的界面，再通过 `mcp.elicitation.reply` 接口提交答复，答复里带上事件给出的
+//!   问询标识。
+//! - [`ToolsChangedEvent`] 表示一台服务器提供的工具列表发生了变化，客户端据此刷新可用
+//!   的工具。
+//!
+//! 把属性转换成对外 SSE 事件的方法也在这里，事件名分别是 `mcp.elicitation_request`、
+//! `mcp.elicitation_complete` 和 `mcp.tools.changed`：
+//! [`ElicitationRequested::public_payload`]、[`ElicitationCompleted::public_payload`] 和
+//! [`ToolsChanged::public_payload`]。
 
 use cordis_rs::Event;
 use serde::{Deserialize, Serialize};
@@ -157,6 +162,22 @@ notification!(
     ElicitationCompleted
 );
 
+/// 一台服务器提供的工具列表发生了变化。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolsChanged {
+    /// 工具列表发生变化的服务器名。
+    pub server_name: String,
+    /// 变化后这台服务器提供的工具数量；连接断开、工具被移除时为 0。
+    pub tool_count: usize,
+}
+
+notification!(
+    /// 一台服务器提供的工具列表发生了变化：连接成功后工具可用，服务器通知列表有了
+    /// 变化，或者连接断开后工具被移除。客户端据此刷新可用的工具。
+    ToolsChangedEvent => "mcp/tools.changed",
+    ToolsChanged
+);
+
 /// 为一条属性组装带统一外层的事件：可见性为对外，来源为 MCP 客户端。
 /// 归属会话的事件不写目录；没有会话时写目录。
 fn envelope<P>(
@@ -210,6 +231,17 @@ impl ElicitationCompleted {
         serde_json::json!({
             "serverName": self.server_name,
             "elicitationId": self.elicitation_id,
+        })
+    }
+}
+
+impl ToolsChanged {
+    /// 转换成对外 SSE 事件 `mcp.tools.changed` 的属性。对外只有 `server` 一个字段，
+    /// 与重构前的约定一致；工具数量不对外输出。
+    #[must_use]
+    pub fn public_payload(&self) -> Value {
+        serde_json::json!({
+            "server": self.server_name,
         })
     }
 }

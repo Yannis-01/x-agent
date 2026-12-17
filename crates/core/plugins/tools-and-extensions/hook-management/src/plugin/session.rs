@@ -7,6 +7,7 @@ use context_management_contracts::session::service::{
     SessionClosedEvent, SessionCreatedEvent, SessionMetaTitleService, SessionService,
     SessionStateRestoredEvent,
 };
+use context_management_contracts::session::session::ParentType;
 use context_management_contracts::session::session_meta_title::TitleSource;
 use context_management_contracts::session::{
     ConversationMessage, ConversationMessageExt, Message, MessageBlock, SessionClosedPayload,
@@ -19,7 +20,7 @@ use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext};
 use hook_management_contracts::{
     CodeAgentHooks, ExecuteCodeAgentHookRequest, services::SessionReload,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use session_controller_contracts::{SessionReadyInput, SessionReadyWaterfall};
 use std::time::Duration;
 use std::{io, path::Path};
@@ -31,6 +32,34 @@ pub(super) struct SessionStartGate {
     pending:
         std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Receiver<bool>>>,
     setup_done: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+/// 3.x compatible sub-agent identity fields.
+///
+/// `session_type` only distinguishes the two shapes scripts care about:
+/// `task` for sub-agent sessions and `main` for ordinary sessions.
+pub(crate) fn inject_subagent_identity(input: &mut Value, is_subagent: bool) {
+    input["is_subagent"] = json!(is_subagent);
+    input["session_type"] = json!(if is_subagent { "task" } else { "main" });
+}
+
+/// Determine whether a session is a sub-agent session from the durable
+/// parent relationship rather than guessing from agent/session identifiers.
+pub(crate) async fn session_is_subagent(
+    sessions: Option<&cordis_plugin_sdk::ServiceRef<SessionService>>,
+    session_id: &str,
+) -> bool {
+    let Some(sessions) = sessions else {
+        return false;
+    };
+    let sid = context_management_contracts::SessionId::from(session_id.to_owned());
+    let Ok(Ok(response)) = sessions
+        .call_async(move |service, _| async move { service.api.get_session(&sid).await })
+        .await
+    else {
+        return false;
+    };
+    response.info.parent_type == Some(ParentType::Parent)
 }
 
 impl SessionStartGate {
@@ -86,6 +115,8 @@ pub(super) fn register(
     let cwd_cache: std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<String, std::path::PathBuf>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let subagent_cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, bool>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     // SessionStart 的 additionalContext 经会话消息端口注入（context reminder），
     // 供首轮请求组装消费；hook 在设置准备完成后触发一次。
     let sessions = ctx.get::<SessionService>().ok();
@@ -94,6 +125,7 @@ pub(super) fn register(
     let created_titles = titles.clone();
     let created_registry = registry.clone();
     let created_cwd_cache = cwd_cache.clone();
+    let created_subagent_cache = subagent_cache.clone();
     let created_gate = gate.clone();
     ctx.on(Listener::<SessionCreatedEvent>::observer(
         move |_, envelope: EventEnvelope<SessionCreatedPayload>| {
@@ -102,6 +134,7 @@ pub(super) fn register(
             let titles = created_titles.clone();
             let registry = created_registry.clone();
             let cwd_cache = created_cwd_cache.clone();
+            let subagent_cache = created_subagent_cache.clone();
             let gate = created_gate.clone();
             async move {
                 let session_id = envelope.session_id();
@@ -120,6 +153,7 @@ pub(super) fn register(
                     sessions.as_ref(),
                     titles.as_ref(),
                     &registry,
+                    &subagent_cache,
                 )
                 .await;
                 let _ = done.send(true);
@@ -135,6 +169,7 @@ pub(super) fn register(
         let restored_titles = titles.clone();
         let restored_registry = registry.clone();
         let restored_cwd_cache = cwd_cache.clone();
+        let restored_subagent_cache = subagent_cache.clone();
         let restored_gate = gate.clone();
         ctx.on(Listener::<SessionStateRestoredEvent>::observer(
             move |_, envelope: EventEnvelope<SessionStateRestoredPayload>| {
@@ -143,6 +178,7 @@ pub(super) fn register(
                 let titles = restored_titles.clone();
                 let registry = restored_registry.clone();
                 let cwd_cache = restored_cwd_cache.clone();
+                let subagent_cache = restored_subagent_cache.clone();
                 let gate = restored_gate.clone();
                 async move {
                     let session_id = envelope.session_id();
@@ -164,6 +200,7 @@ pub(super) fn register(
                             Some(&sessions),
                             titles.as_ref(),
                             &registry,
+                            &subagent_cache,
                         )
                         .await;
                         let _ = done.send(true);
@@ -183,6 +220,7 @@ pub(super) fn register(
     let compacted_registry = registry.clone();
     let compacted_gate = gate.clone();
     let compacted_cwd_cache = cwd_cache.clone();
+    let compacted_subagent_cache = subagent_cache.clone();
     ctx.on(Listener::<SessionCompactedEvent>::observer(
         move |_, envelope: EventEnvelope<SessionCompacted>| {
             let engine = compacted.clone();
@@ -191,6 +229,7 @@ pub(super) fn register(
             let registry = compacted_registry.clone();
             let gate = compacted_gate.clone();
             let cwd_cache = compacted_cwd_cache.clone();
+            let subagent_cache = compacted_subagent_cache.clone();
             async move {
                 let session_id = envelope.session_id();
                 let session = session_id.to_string();
@@ -219,6 +258,7 @@ pub(super) fn register(
                     sessions.as_ref(),
                     titles.as_ref(),
                     &registry,
+                    &subagent_cache,
                 )
                 .await;
                 let _ = done.send(true);
@@ -232,24 +272,34 @@ pub(super) fn register(
     // SessionEnd：关闭前通知型 hook；cwd/reason 优先取事件载荷（master 已补），缓存兜底。
     let end_engine = engine.clone();
     let end_cwd_cache = cwd_cache.clone();
+    let end_subagent_cache = subagent_cache.clone();
     let end_gate = gate.clone();
     ctx.on(Listener::<SessionClosedEvent>::observer(
         move |_, envelope: EventEnvelope<SessionClosedPayload>| {
             let engine = end_engine.clone();
             let cwd_cache = end_cwd_cache.clone();
+            let subagent_cache = end_subagent_cache.clone();
             let end_gate = end_gate.clone();
             async move {
                 let session_id = envelope.session_id();
                 let payload = envelope.properties;
                 let cached = cwd_cache.lock().unwrap().remove(session_id.as_str());
                 let cwd = payload.cwd.clone().or(cached).unwrap_or_default();
+                let is_subagent = subagent_cache
+                    .lock()
+                    .unwrap()
+                    .get(session_id.as_str())
+                    .copied()
+                    .unwrap_or(false);
+                let mut input = json!({ "reason": payload.reason.as_str() });
+                inject_subagent_identity(&mut input, is_subagent);
                 let request = ExecuteCodeAgentHookRequest {
                     invocation_id: None,
                     recheck: None,
                     hook_name: "SessionEnd".into(),
                     cwd,
                     session_id: session_id.to_string(),
-                    input: json!({ "reason": payload.reason.as_str() }),
+                    input,
                     managed: false,
                     decision_only: false,
                     budget: Duration::from_millis(1500),
@@ -415,14 +465,22 @@ async fn emit_session_start(
     sessions: Option<&cordis_plugin_sdk::ServiceRef<SessionService>>,
     titles: Option<&cordis_plugin_sdk::ServiceRef<SessionMetaTitleService>>,
     registry: &std::sync::Arc<super::watch::WatchRegistry>,
+    subagent_cache: &std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, bool>>>,
 ) {
+    let is_subagent = session_is_subagent(sessions, session_id).await;
+    subagent_cache
+        .lock()
+        .unwrap()
+        .insert(session_id.to_owned(), is_subagent);
+    let mut input = json!({"source": source});
+    inject_subagent_identity(&mut input, is_subagent);
     let request = ExecuteCodeAgentHookRequest {
         invocation_id: None,
         recheck: None,
         hook_name: "SessionStart".into(),
         cwd: cwd.to_path_buf(),
         session_id: session_id.to_owned(),
-        input: json!({"source": source}),
+        input,
         managed: false,
         decision_only: false,
         budget: Duration::from_secs(10),

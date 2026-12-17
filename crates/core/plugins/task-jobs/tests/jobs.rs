@@ -632,6 +632,8 @@ async fn session_closed_event_stops_and_removes_that_sessions_jobs() {
             SessionClosedPayload {
                 cwd: None,
                 reason: SessionCloseReason::UserRequest,
+                parent_session_id: None,
+                parent_type: None,
             },
         )
         .with_session_id("session-1"),

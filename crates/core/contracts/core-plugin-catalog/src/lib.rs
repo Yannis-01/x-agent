@@ -297,6 +297,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "otel_telemetry",
+        domain: "observability",
+        directory: "crates/core/plugins/observability/otel-telemetry",
+        crate_name: Some("codeagent_plugin_otel_telemetry"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "fs",
         domain: "infrastructure",
         directory: "crates/core/plugins/infrastructure/fs",

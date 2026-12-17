@@ -341,6 +341,16 @@ async fn create_session_uses_supplied_identity_cwd_and_parent() {
         ),
         "typed permission mode is also published to session/created listeners"
     );
+    // 父会话与形态是事件里的事实，不靠订阅方回读注册表：子代理会话据此归到父会话下。
+    assert!(
+        matches!(
+            h.sink.events.lock().unwrap().as_slice(),
+            [RecordedEvent::Created(_, payload)]
+                if payload.parent_session_id.as_ref().map(SessionId::as_str) == Some("p")
+                    && payload.parent_type == ParentType::Parent
+        ),
+        "session/created carries the parent session and the session form"
+    );
     // init 随第一条消息落盘。
     append(&h, &"abc".into(), "a").await;
     assert_eq!(
@@ -574,7 +584,10 @@ async fn open_session_restores_messages_cwd_and_emits_events() {
     assert!(matches!(
         &events[0],
         RecordedEvent::StateRestored(event_session, p)
-            if *event_session == sid && p.source == SessionRestoreSource::Open
+            if *event_session == sid
+                && p.source == SessionRestoreSource::Open
+                && p.parent_session_id.as_ref().map(SessionId::as_str) == Some("p")
+                && p.parent_type == Some(ParentType::Parent)
     ));
 }
 
@@ -2132,6 +2145,60 @@ async fn descendants_close_with_the_parents_reason() {
             (child, SessionCloseReason::Switch),
             (parent, SessionCloseReason::Switch)
         ]
+    );
+}
+
+/// 关闭通知带上父会话与形态：条目在发事件前已移除，订阅方只能从载荷拿到这条事实。
+#[tokio::test]
+async fn closing_a_child_reports_its_parent_in_the_closed_event() {
+    let h = harness();
+    let parent = create(&h, Some("parent")).await.context.session_id;
+    let child = create_child(&h, "child", &parent).await;
+
+    h.session.close_session(&parent, None).await.unwrap();
+    let closed = h
+        .sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|event| match event {
+            RecordedEvent::Closed(session_id, payload) if *session_id == child => {
+                Some((payload.parent_session_id.clone(), payload.parent_type))
+            }
+            _ => None,
+        });
+    assert_eq!(
+        closed,
+        Some((Some(parent.clone()), Some(ParentType::Parent))),
+        "closed 事件带父会话与形态"
+    );
+}
+
+/// 删除通知带删除前的父子关系：转录与元数据都已移除，订阅方清理下级记录只能看它。
+#[tokio::test]
+async fn deleting_a_child_reports_its_parent_in_the_deleted_event() {
+    let h = harness();
+    let parent = create(&h, Some("parent")).await.context.session_id;
+    let child = create_child(&h, "child", &parent).await;
+
+    h.session.delete_session(&child).await.unwrap();
+    let deleted = h
+        .sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|event| match event {
+            RecordedEvent::Deleted(session_id, payload) if *session_id == child => {
+                Some((payload.parent_session_id.clone(), payload.parent_type))
+            }
+            _ => None,
+        });
+    assert_eq!(
+        deleted,
+        Some((Some(parent.clone()), Some(ParentType::Parent))),
+        "deleted 事件带父会话与形态"
     );
 }
 
@@ -4266,6 +4333,24 @@ async fn open_session_with_the_parent_assertion_opens_the_child_under_its_parent
         .await
         .unwrap();
     assert_eq!(handle.context.parent_session_id.as_ref(), Some(&parent));
+    // 恢复通知把父子关系一并带出：订阅方（例如元数据与公共事件投影）不必再回读转录。
+    let restored = h
+        .sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|event| match event {
+            RecordedEvent::StateRestored(event_session, payload) if *event_session == child => {
+                Some((payload.parent_session_id.clone(), payload.parent_type))
+            }
+            _ => None,
+        });
+    assert_eq!(
+        restored,
+        Some((Some(parent.clone()), Some(ParentType::Parent))),
+        "按父会话断言打开时 state-restored 带父会话与形态"
+    );
     assert_eq!(
         ids_of(&h.session.get_session_messages(&child, None).unwrap()),
         ["msg-1"]

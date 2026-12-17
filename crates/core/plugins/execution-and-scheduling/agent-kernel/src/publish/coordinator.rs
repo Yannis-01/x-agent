@@ -93,7 +93,11 @@ impl PublishCoordinator {
             }
             for envelope in &batch.facts {
                 let seq = envelope.commit_seq.0;
-                match self.projector.project(envelope)? {
+                match self
+                    .projector
+                    .project_stored(envelope, self.store.as_ref())
+                    .await?
+                {
                     ProjectionOutcome::Suppress => {
                         state.record_suppressed(envelope.fact_id.clone(), seq);
                         self.state.save(&state)?;
@@ -231,6 +235,16 @@ pub(crate) fn durable_event(
     let mut publish_key = format!("agent_kernel:{}:{}", envelope.turn_id, envelope.fact_id);
     if projection.event_type == "message.updated" {
         publish_key.push_str(":assistant-message");
+    } else if projection.event_type == "session.error" {
+        publish_key.push_str(":error");
+    } else if projection
+        .wire_payload
+        .pointer("/part/type")
+        .and_then(|v| v.as_str())
+        == Some("tool")
+    {
+        publish_key.push_str(":tool:");
+        publish_key.push_str(&projection.object_key);
     }
     Ok(DurableEvent {
         fact_id: envelope.fact_id.clone(),

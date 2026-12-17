@@ -114,11 +114,14 @@ async fn reload(runtime: &Runtime, target: ReloadType) -> Vec<ReloadPartResult> 
 }
 
 fn command_names(registry: &SlashCommandRegistryService) -> Vec<String> {
-    // 注册表自带内置的 `/reload`，这里只关心命令文件贡献的命令。
+    // 注册表自带内置的 `/reload` 和 `/statusline`，这里只关心命令文件贡献的命令。
     let mut names: Vec<String> = registry
         .list()
         .into_iter()
-        .filter(|command| command.name != "reload")
+        .filter(|command| {
+            command.name != "reload"
+                && command.name != codeagent_plugin_slash_command::STATUSLINE_COMMAND_NAME
+        })
         .map(|command| command.name)
         .collect();
     names.sort();

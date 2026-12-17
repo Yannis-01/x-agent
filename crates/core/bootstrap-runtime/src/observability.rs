@@ -27,6 +27,7 @@ pub(crate) mod turn_metrics;
 use providers::Providers;
 
 const TARGET: &str = "codeagent_observability";
+pub(crate) const LOCAL_PLUGIN_TARGET: &str = "codeagent_builtin_plugins";
 pub(crate) const LOCAL_SECURITY_TARGET: &str = "codeagent_security";
 pub(crate) const LOCAL_EXTENSION_SIDECAR_TARGET: &str = "codeagent_extension_sidecar";
 pub(crate) use codeagent_plugin_runtime_diagnostics::worker_dependencies::LOCAL_WORKER_DEPENDENCY_TARGET;
@@ -235,10 +236,12 @@ fn is_local_diagnostic(metadata: &tracing::Metadata<'_>) -> bool {
     matches!(
         metadata.target(),
         TARGET
+            | LOCAL_PLUGIN_TARGET
             | LOCAL_SECURITY_TARGET
             | LOCAL_EXTENSION_SIDECAR_TARGET
             | LOCAL_WORKER_DEPENDENCY_TARGET
             | LOCAL_WASI_DEPENDENCY_TARGET
+            | codeagent_plugin_otel_telemetry::LOG_TARGET
             | codeagent_plugin_cac_llm::HTTPS_MODEL_REQUEST_TARGET
             | codeagent_plugin_permission::LOG_TARGET
             | codeagent_plugin_permission_approval::LOG_TARGET

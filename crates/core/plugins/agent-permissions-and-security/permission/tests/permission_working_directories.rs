@@ -1,24 +1,25 @@
 //! 额外工作目录的变化事件：通过已挂载的权限插件添加和删除目录，核对 `working_directories.updated` 的内容。
 //!
-//! 事件在目录列表确实发生变化后发出，内容是更新后的完整列表和这次变更是否持久化；
-//! 操作失败或只是查询时不发事件。
+//! 事件在目录列表确实发生变化后发出并带统一外层：会话归属在外层的 `session_id` 上，属性是
+//! 更新后的完整列表和这次变更是否持久化；操作失败或只是查询时不发事件。
 
 use codeagent_plugin_permission::contracts::permission::{
     AddAdditionalDirectory, ManageAdditionalDirectories, RemoveAdditionalDirectory,
 };
 use codeagent_plugin_permission::contracts::services::permission::AdditionalDirectoriesService;
+use codeagent_plugin_permission::contracts::services::permission::events::EventEnvelope;
 use codeagent_plugin_permission::contracts::services::permission::events::WorkingDirectoriesUpdated;
 use codeagent_plugin_permission::contracts::services::permission::events::WorkingDirectoriesUpdatedProperties;
 use cordis_plugin_sdk::Runtime;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 
-/// 把事件内容记录下来的监听器。
-type Log = Arc<Mutex<Vec<WorkingDirectoriesUpdatedProperties>>>;
+/// 把事件记录下来的监听器。
+type Log = Arc<Mutex<Vec<EventEnvelope<WorkingDirectoriesUpdatedProperties>>>>;
 
 fn log() -> (
     Log,
-    Arc<dyn Fn(WorkingDirectoriesUpdatedProperties) + Send + Sync>,
+    Arc<dyn Fn(EventEnvelope<WorkingDirectoriesUpdatedProperties>) + Send + Sync>,
 ) {
     let log: Log = Arc::new(Mutex::new(Vec::new()));
     let sink = log.clone();
@@ -34,14 +35,14 @@ fn absolute(name: &str) -> std::path::PathBuf {
 }
 
 /// 取出已记录的事件。
-fn take(log: &Log) -> Vec<WorkingDirectoriesUpdatedProperties> {
+fn take(log: &Log) -> Vec<EventEnvelope<WorkingDirectoriesUpdatedProperties>> {
     std::mem::take(&mut log.lock().unwrap())
 }
 
 /// 挂载一个把事件内容记录下来的监听插件。
 async fn listen(
     root: &cordis_plugin_sdk::Context,
-    sink: Arc<dyn Fn(WorkingDirectoriesUpdatedProperties) + Send + Sync>,
+    sink: Arc<dyn Fn(EventEnvelope<WorkingDirectoriesUpdatedProperties>) + Send + Sync>,
 ) {
     use cordis_plugin_sdk::{
         Listener, ListenerOptions, PluginRunContext, PreparedPlugin, sdk::FunctionPlugin,
@@ -119,10 +120,24 @@ fn directories(event: &WorkingDirectoriesUpdatedProperties) -> Vec<(String, Stri
         .collect()
 }
 
+/// 事件属性只包含业务字段：目录列表和持久化标记；会话归属只出现在外层。
+fn has_only_business_properties(
+    event: &EventEnvelope<WorkingDirectoriesUpdatedProperties>,
+) -> bool {
+    serde_json::to_value(&event.properties)
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+        .is_some_and(|properties| {
+            properties.len() == 2
+                && properties.contains_key("directories")
+                && properties.contains_key("persist")
+        })
+}
+
 /// SDV for the working_directories.updated event.
 /// # Brief
-/// Adding a session directory emits the session id, the full list and the persist flag; removing
-/// it emits the empty list; a failed removal and a plain listing emit nothing.
+/// Adding a session directory emits an envelope with the session id, the full list and the persist
+/// flag; removing it emits the empty list; a failed removal and a plain listing emit nothing.
 #[tokio::test]
 async fn sdv_working_directories_updated_event() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
@@ -144,11 +159,16 @@ async fn sdv_working_directories_updated_event() {
     let added = change(&root, true, &directory, false).await.unwrap();
     let events = take(&log);
     assert_eq!(events.len(), 1, "one event per successful change");
-    assert_eq!(events[0].session_id, "s");
-    assert_eq!(events[0].persist, false);
-    assert!(events[0].timestamp > 0, "the event carries a timestamp");
+    assert_eq!(events[0].session_id.as_deref(), Some("s"));
+    assert_eq!(events[0].r#type, "working_directories.updated");
+    assert_eq!(events[0].source.as_deref(), Some("permission"));
+    assert_eq!(events[0].properties.persist, false);
+    assert!(
+        has_only_business_properties(&events[0]),
+        "properties carry only business fields"
+    );
     assert_eq!(
-        directories(&events[0]),
+        directories(&events[0].properties),
         vec![(
             added[0].path.to_string_lossy().into_owned(),
             "session".to_owned()
@@ -175,17 +195,15 @@ async fn sdv_working_directories_updated_event() {
     change(&root, false, &directory, false).await.unwrap();
     let events = take(&log);
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].session_id, "s");
-    assert_eq!(events[0].persist, false);
+    assert_eq!(events[0].session_id.as_deref(), Some("s"));
+    assert_eq!(events[0].properties.persist, false);
     assert!(
-        events[0].directories.is_empty(),
+        events[0].properties.directories.is_empty(),
         "removal reports the empty list"
     );
     assert_eq!(
-        json!(events[0]),
+        json!(events[0].properties),
         json!({
-            "timestamp": events[0].timestamp,
-            "sessionID": "s",
             "directories": [],
             "persist": false,
         })
@@ -229,8 +247,8 @@ async fn sdv_working_directories_updated_reports_persist_and_skips_failed_change
     assert!(removed.is_empty());
     let events = take(&log);
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].session_id, "s");
-    assert_eq!(events[0].persist, true);
-    assert!(events[0].directories.is_empty());
+    assert_eq!(events[0].session_id.as_deref(), Some("s"));
+    assert_eq!(events[0].properties.persist, true);
+    assert!(events[0].properties.directories.is_empty());
     permission.dispose().await.unwrap();
 }

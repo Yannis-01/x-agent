@@ -349,7 +349,10 @@ fn slash_names(registry: &SlashCommandRegistryService) -> Vec<String> {
     let mut names: Vec<String> = registry
         .list()
         .into_iter()
-        .filter(|command| command.name != "reload")
+        .filter(|command| {
+            command.name != "reload"
+                && command.name != codeagent_plugin_slash_command::STATUSLINE_COMMAND_NAME
+        })
         .map(|command| command.name)
         .collect();
     names.sort();

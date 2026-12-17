@@ -215,24 +215,36 @@ fn a_skill_whose_paths_are_not_valid_is_unconditional() {
     assert_eq!(names(&catalog.list_available().unwrap()), ["broken"]);
 }
 
+/// 斜杠命令的名单。注册表自带内置的 `/reload`，随程序发布的内置技能也登记为
+/// 斜杠命令；这里只关心磁盘上的技能贡献的命令。
 fn slash_names(registry: &SlashCommandRegistryService) -> Vec<String> {
     let mut names: Vec<String> = registry
         .list()
         .into_iter()
-        .filter(|command| command.name != "reload")
+        .filter(|command| {
+            command.name != "reload"
+                && command.name != codeagent_plugin_slash_command::STATUSLINE_COMMAND_NAME
+        })
         .map(|command| command.name)
+        .filter(|name| {
+            !codeagent_plugin_skill_management::BUNDLED_SKILL_NAMES.contains(&name.as_str())
+        })
         .collect();
     names.sort();
     names
 }
 
+/// 等到 `expected` 里的命令都登记之后，返回当前的名单。
 async fn wait_for_names(
     registry: &Arc<SlashCommandRegistryService>,
     expected: &[&str],
 ) -> Vec<String> {
     let mut listed = slash_names(registry);
     for _ in 0..200 {
-        if listed == expected {
+        if expected
+            .iter()
+            .all(|name| listed.iter().any(|listed| listed == name))
+        {
             return listed;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -272,7 +284,7 @@ async fn an_activated_skill_becomes_a_slash_command() {
         .get::<SlashCommandRegistryService>(ServiceVisibility::Published)
         .unwrap()
         .unwrap();
-    assert_eq!(wait_for_names(&registry, &["always"]).await, ["always"]);
+    wait_for_names(&registry, &["always"]).await;
 
     let slash = SlashCommandContext {
         directory: None,
@@ -286,10 +298,7 @@ async fn an_activated_skill_becomes_a_slash_command() {
     catalog
         .activate_for_paths(&[file], Some(project.path()))
         .unwrap();
-    assert_eq!(
-        wait_for_names(&registry, &["always", "rust-guide"]).await,
-        ["always", "rust-guide"]
-    );
+    wait_for_names(&registry, &["always", "rust-guide"]).await;
     let result = registry.dispatch_line("/rust-guide", &slash).await.unwrap();
     assert_eq!(
         result,

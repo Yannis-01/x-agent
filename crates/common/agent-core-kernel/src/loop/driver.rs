@@ -754,7 +754,12 @@ impl LoopDriver {
             if reply.finish == ModelFinish::Cancelled || self.cancel.is_cancelled() {
                 return Ok(ModelOutcome::Cancelled);
             }
-            if reply.attempt_id != attempt_id || reply.model_request_id != model_request_id {
+            // Never execute truncated tool arguments or report a rejected generation as success.
+            if matches!(reply.finish, ModelFinish::Error | ModelFinish::Length)
+                || (reply.finish == ModelFinish::ToolCalls && reply.tool_calls.is_empty())
+                || reply.attempt_id != attempt_id
+                || reply.model_request_id != model_request_id
+            {
                 return Ok(ModelOutcome::Failed);
             }
             let calls: Vec<CallId> = reply
@@ -796,7 +801,7 @@ impl LoopDriver {
     // ---- 工具批次结算 ----
 
     async fn settle_batch(&mut self, view: &RunView) -> Result<BatchOutcome, KernelError> {
-        let mut executions: Vec<(PreparedToolCall, ExecutionPermit)> = Vec::new();
+        let mut ready = Vec::new();
         let mut immediate: Vec<(
             CallId,
             ToolOutcome,
@@ -856,11 +861,16 @@ impl LoopDriver {
                 }
                 DecisionFlow::Parked => return Ok(BatchOutcome::Parked),
             };
-            let prepared = preparation.prepared;
+            ready.push((preparation.prepared, grant));
+        }
+        // A later call can park the entire batch. Never consume a permit
+        // until every call has passed the preparation and approval phase.
+        let mut executions = Vec::with_capacity(ready.len());
+        for (prepared, grant) in ready {
             // 门前取消：裁决期间到达的取消使调用以 Cancelled 收尾，不开门、不执行。
             if self.cancel.is_cancelled() {
                 immediate.push((
-                    call.call_id.clone(),
+                    prepared.call_id.clone(),
                     ToolOutcome::Cancelled(CancellationData {
                         reason: "cancel-before-gate".to_string(),
                     }),
@@ -1194,7 +1204,28 @@ impl LoopDriver {
                 request_digest: request_digest.clone(),
             };
             match self.kernel.store.open_execution_gate(request).await {
-                Ok(permit) => return Ok(permit),
+                Ok(permit) => {
+                    // The store commits this fact inside the gate transaction,
+                    // outside the regular commit/publish path.
+                    if let Ok(page) = self
+                        .kernel
+                        .store
+                        .history(agent_core_spec::agent_kernel::HistoryQuery {
+                            turn_id: self.turn_id(),
+                            run_id: Some(self.run_id()),
+                            after_commit_seq: Some(CommitSeq(
+                                permit.gate_commit_seq.0.saturating_sub(1),
+                            )),
+                            limit: 1,
+                        })
+                        .await
+                        && let Some(fact) = page.facts.into_iter().next()
+                        && matches!(&fact.fact, DurableFact::ExecutionPermitted { permit: stored } if stored == &permit)
+                    {
+                        self.publish_fact(fact).await;
+                    }
+                    return Ok(permit);
+                }
                 Err(error) if error.code == KernelErrorCode::RevisionConflict => continue,
                 Err(error) => return Err(error),
             }
@@ -1434,17 +1465,22 @@ impl LoopDriver {
                 payload_digest: fact.payload_digest.clone(),
                 fact: fact.payload.clone(),
             };
-            if self.kernel.events.durable(envelope.clone()).await.is_err() {
-                self.kernel.record_gap(PublicationGap {
-                    publish_key: format!("agent_kernel:{}:{}", self.turn_id(), fact_id),
-                    source_fact_id: fact_id.clone(),
-                    turn_id: self.turn_id(),
-                    commit_seq: CommitSeq(seq),
-                    payload_digest: envelope.payload_digest,
-                    reason: PublicationGapReason::PublicationRejected,
-                    detected_at: now_timestamp(),
-                });
-            }
+            self.publish_fact(envelope).await;
+        }
+    }
+
+    async fn publish_fact(&self, envelope: FactEnvelope) {
+        if self.kernel.events.durable(envelope.clone()).await.is_err() {
+            let fact_id = &envelope.fact_id;
+            self.kernel.record_gap(PublicationGap {
+                publish_key: format!("agent_kernel:{}:{}", self.turn_id(), fact_id),
+                source_fact_id: fact_id.clone(),
+                turn_id: self.turn_id(),
+                commit_seq: envelope.commit_seq,
+                payload_digest: envelope.payload_digest,
+                reason: PublicationGapReason::PublicationRejected,
+                detected_at: now_timestamp(),
+            });
         }
     }
 

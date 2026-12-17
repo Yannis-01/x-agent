@@ -94,18 +94,18 @@ impl SseEventSink {
     }
 
     /// Resolve workspace, session scope and message parent from the same host binding.
-    fn preview_text(&self, delta: &EphemeralDelta) -> Option<()> {
+    fn preview_delta(&self, delta: &EphemeralDelta) -> Option<()> {
+        use agent_runtime_contracts::agent_kernel::DeltaKind;
         use core_contracts::sse_event::{EnvelopeVisibility, PublicEventEnvelope};
         use serde_json::json;
-        if delta.kind != agent_runtime_contracts::agent_kernel::DeltaKind::Text {
-            return None;
-        }
-        let text = delta
-            .payload
-            .content
-            .get("text")?
-            .as_str()
-            .filter(|s| !s.is_empty())?;
+        // Report the phase once per block. Never forward private reasoning or
+        // partial arguments, and never show a speculative call as running.
+        let progress = match delta.kind {
+            DeltaKind::Reasoning if delta.segment_seq == 1 => Some("Thinking…"),
+            DeltaKind::ToolPreview if delta.segment_seq == 1 => Some("Preparing tool calls…"),
+            DeltaKind::Text => None,
+            _ => return None,
+        };
         let turn = self
             .lock_audit()
             .ok()?
@@ -144,6 +144,25 @@ impl SseEventSink {
                 "role":"assistant","time":{"created":now.timestamp_millis()}}}),
             );
         }
+        if let Some(label) = progress {
+            let time = now.timestamp_millis();
+            send(
+                "message.part.updated",
+                json!({
+                    "time":time, "part":{
+                        "id":format!("{id}-progress"), "sessionID":session, "messageID":id,
+                        "type":"reasoning", "text":label, "time":{"start":time,"end":time}
+                    }
+                }),
+            );
+            return Some(());
+        }
+        let text = delta
+            .payload
+            .content
+            .get("text")?
+            .as_str()
+            .filter(|s| !s.is_empty())?;
         send(
             "message.part.delta",
             json!({"sessionID":session,"messageID":id,"partID":format!("{id}-0"),"field":"text","delta":text}),
@@ -300,7 +319,7 @@ impl EventSink for SseEventSink {
             })?;
             let _ = guard.send(delta.clone());
             drop(guard);
-            self.preview_text(&delta);
+            self.preview_delta(&delta);
             Ok(())
         })
     }

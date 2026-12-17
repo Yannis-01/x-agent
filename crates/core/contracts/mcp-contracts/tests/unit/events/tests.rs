@@ -171,3 +171,40 @@ fn a_finished_question_becomes_the_public_complete_event() {
     assert_eq!(payload["elicitationId"], "id-7");
     assert_eq!(payload.as_object().map(serde_json::Map::len), Some(2));
 }
+
+#[test]
+fn the_tools_changed_notification_is_public_and_belongs_to_the_directory() {
+    assert_eq!(ToolsChangedEvent::NAME, "mcp/tools.changed");
+    assert_eq!(ToolsChangedEvent::VISIBILITY, EventVisibility::Public);
+    takes_the_envelope::<ToolsChangedEvent, _>();
+    let event = ToolsChangedEvent::envelope(
+        "id-3".to_owned(),
+        "2026-12-12T08:00:00.000Z".to_owned(),
+        None,
+        Some("D:\\work"),
+        ToolsChanged {
+            server_name: "files".to_owned(),
+            tool_count: 0,
+        },
+    );
+    let json = serde_json::to_value(&event).unwrap();
+    assert_eq!(json["type"], "mcp/tools.changed");
+    assert_eq!(json["visibility"], "public");
+    assert_eq!(json["source"], "mcp");
+    // 工具列表的变化不属于某个会话，事件归属服务的工作目录。
+    assert!(json.get("session_id").is_none());
+    assert_eq!(json["workspace"], "D:\\work");
+    assert_eq!(json["properties"]["server_name"], "files");
+    assert_eq!(json["properties"]["tool_count"], 0);
+}
+
+#[test]
+fn a_changed_tool_list_becomes_the_public_tools_changed_event() {
+    let payload = ToolsChanged {
+        server_name: "files".to_owned(),
+        tool_count: 3,
+    }
+    .public_payload();
+    // 对外只有 `server` 一个字段，与重构前的约定一致。
+    assert_eq!(payload, serde_json::json!({ "server": "files" }));
+}

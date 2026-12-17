@@ -75,9 +75,9 @@ impl KernelPorts {
                 self.tools,
                 self.policy,
             )),
-            store: self.store,
+            store: self.store.clone(),
             events: Arc::new(crate::plugin::kernel_adapters::FactEvents::new(
-                events, projection,
+                events, self.store, projection,
             )),
             assembler: self.assembler,
             spawner: self.spawner,

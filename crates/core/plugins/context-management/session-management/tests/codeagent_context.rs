@@ -402,17 +402,19 @@ struct FakeCatalog {
 }
 
 impl ToolCatalogApi for FakeCatalog {
-    fn list_tools(
-        &self,
-        session_id: &SessionId,
-        agent: Option<&AgentIdentity>,
-        model: &ModelRef,
-    ) -> Result<Vec<ToolSchema>, ToolCatalogError> {
+    fn list_tools<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        _agent: Option<&'a AgentIdentity>,
+        model: &'a ModelRef,
+    ) -> context_management_contracts::BoxFuture<'a, Result<Vec<ToolSchema>, ToolCatalogError>>
+    {
         self.received
             .lock()
             .unwrap()
             .push((session_id.clone(), model.clone()));
-        return Ok(self.tools.clone());
+        let tools = self.tools.clone();
+        Box::pin(async move { Ok(tools) })
     }
 }
 
@@ -424,7 +426,7 @@ struct FakeCatalogConfig {
 
 impl FakeCatalogConfig {
     fn new(tools: Vec<ToolSchema>, received: Arc<Mutex<Vec<(SessionId, ModelRef)>>>) -> Self {
-        return Self { tools, received };
+        Self { tools, received }
     }
 }
 

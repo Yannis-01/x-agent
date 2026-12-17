@@ -536,6 +536,46 @@ async fn sdv_e2e_plain_text() {
         .expect("serve");
 }
 
+#[tokio::test]
+async fn sdv_e2e_truncated_tool_call_reports_error_without_execution() {
+    use model_access_contracts::inference::{Chunk, StopReason};
+    let dir = tempfile::tempdir().unwrap();
+    let session = "aaaaaaaa-1111-2222-3333-444444444445";
+    let counter = Arc::new(AtomicUsize::new(0));
+    let tool = fixtures::counting_tool(
+        "KernelProbe",
+        counter.clone(),
+        tool_execution_contracts::ToolExecutionMode::Exclusive,
+    );
+    let mut round = tool_round("partial", &[("call-1", "KernelProbe", json!({}))]);
+    let Some(Chunk::Finish(Ok(reply))) = round.last_mut() else {
+        panic!("fixture")
+    };
+    reply.finish = StopReason::MaxTokens;
+    let server = start(dir.path(), vec![round], vec![tool]).await;
+    let address = server.address;
+    readiness(address).await;
+    create_session(address, session, dir.path(), "bypassPermissions").await;
+    let mut stream = open_stream(address, dir.path()).await;
+    let (status, _) = prompt(address, session, "start").await;
+    assert_eq!(status, 202);
+    wait_idle(address, session).await;
+    let events = collect_events(&mut stream, Duration::from_millis(800)).await;
+    let mut terminal = events
+        .iter()
+        .filter(|(name, _)| matches!(name.as_str(), "session.error" | "session.completed"));
+    let (kind, event) = terminal.next().expect("visible failure");
+    assert_eq!(kind, "session.error");
+    assert_eq!(event["properties"]["sessionID"], session);
+    assert_eq!(event["properties"]["final"], true);
+    let (kind, event) = terminal.next().expect("terminal");
+    assert_eq!(kind, "session.completed");
+    assert_eq!(event["properties"]["reason"], "failed");
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+    assert_eq!(server.sends.load(Ordering::SeqCst), 1);
+    stop(server).await;
+}
+
 /// 场景 2：工具允许（bypassPermissions）。真实工具运行时执行计数工具，终态一致。
 #[tokio::test]
 async fn sdv_e2e_tool_allowed() {
@@ -589,14 +629,40 @@ async fn sdv_e2e_tool_allowed() {
         "tool executed exactly once"
     );
     assert_eq!(server.sends.load(Ordering::SeqCst), 2, "two model rounds");
-    // 缺口①修复后：内核 message.part.updated 与 session.completed 都到达工作区流。
-    assert!(
-        events
+    let parts: Vec<_> = events
+        .iter()
+        .filter_map(|(_, event)| event.pointer("/properties/part"))
+        .filter(|part| part["type"] == "tool" && part["callID"] == "call-1")
+        .collect();
+    assert_eq!(
+        parts
             .iter()
-            .any(|(name, ev)| name == "message.part.updated"
-                && ev["properties"]["callID"] == "call-1"),
-        "kernel message.part.updated must reach the workspace stream: {events:?}"
+            .map(|part| part["state"]["status"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["pending", "running", "completed"]
     );
+    assert!(parts.iter().all(|part| part["tool"] == "KernelProbe"
+        && part["sessionID"] == session
+        && part["id"] == parts[0]["id"]
+        && part["messageID"] == parts[0]["messageID"]));
+    let (status, body) = http_raw(
+        address,
+        get(address, &format!("/api/v2/session/{session}/message")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 200);
+    let history: Value = serde_json::from_slice(&body).unwrap();
+    let cards: Vec<_> = history["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["parts"].as_array().unwrap())
+        .filter(|part| part["type"] == "tool")
+        .collect();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["id"], parts[0]["id"]);
+    assert_eq!(cards[0]["state"]["status"], "completed");
     assert!(
         events.iter().any(|(name, _)| name == "session.completed"),
         "kernel session.completed must reach the workspace stream: {events:?}"
@@ -2161,6 +2227,107 @@ async fn sdv_e2e_team_create() {
         ),
         "TeamCreate must succeed after catalog refreeze: {outcome:?}"
     );
+    stop(server).await;
+}
+
+/// 第二个工具等待审批时，首个调用不得遗失已消费的许可。
+#[tokio::test]
+async fn sdv_e2e_mixed_batch_waits_before_consuming_permits() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = "88888888-aaaa-bbbb-cccc-444444444448";
+    let counter = Arc::new(AtomicUsize::new(0));
+    let rounds = vec![
+        tool_round(
+            "",
+            &[
+                (
+                    "read-first",
+                    "Read",
+                    json!({"file_path":dir.path().join("sample.txt")}),
+                ),
+                ("write-next", "KernelProbe", json!({"x":1})),
+            ],
+        ),
+        text_round("done"),
+    ];
+    std::fs::write(dir.path().join("sample.txt"), "file-value-324").unwrap();
+    let server = start(dir.path(), rounds, vec![mutating_probe(counter.clone())]).await;
+    let address = server.address;
+    readiness(address).await;
+    create_session(address, session, dir.path(), "default").await;
+    let mut stream = open_stream(address, dir.path()).await;
+    let (status, receipt) = prompt(address, session, "mixed batch").await;
+    assert_eq!(status, 202);
+    let id = receipt["prompt_id"].as_str().unwrap();
+    let asked = next_event(&mut stream, "permission.asked").await;
+    assert_eq!(asked["properties"]["permission"], "KernelProbe");
+    let (_, pending) = reopen_run(dir.path(), id).await;
+    use core_contracts::agent_kernel::{DurableFact, ToolOutcome};
+    assert!(
+        !pending
+            .iter()
+            .any(|f| matches!(f.fact, DurableFact::ExecutionPermitted { .. }))
+    );
+    assert_eq!(
+        reply_permission(
+            address,
+            dir.path(),
+            asked["properties"]["id"].as_str().unwrap(),
+            "once"
+        )
+        .await
+        .0,
+        200
+    );
+    wait_idle(address, session).await;
+    let (_, facts) = reopen_run(dir.path(), id).await;
+    assert!(facts.iter().any(|f| matches!(&f.fact, DurableFact::ToolOutcomeCommitted { call_id, outcome: ToolOutcome::Succeeded(data), .. } if call_id.as_str() == "read-first" && data.content.as_str().is_some_and(|s| s.contains("file-value-324")))));
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+    assert_eq!(server.sends.load(Ordering::SeqCst), 2);
+    stop(server).await;
+}
+
+/// A single model response may request ten independent child agents.
+#[tokio::test]
+async fn sdv_e2e_ten_agents_one_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = "88888888-aaaa-bbbb-cccc-444444444449";
+    let ids: Vec<_> = (0..10).map(|i| format!("player-{i}")).collect();
+    let calls: Vec<_> = ids.iter().map(|id| (id.as_str(), "Agent", json!({"description":id, "prompt":id, "run_in_background":false, "subagent_type":"general-purpose"}))).collect();
+    let mut rounds = vec![tool_round("", &calls)];
+    rounds.extend((0..10).map(|_| text_round("player done")));
+    rounds.push(text_round("game done"));
+    let server = start(dir.path(), rounds, vec![]).await;
+    let address = server.address;
+    readiness(address).await;
+    create_session(address, session, dir.path(), "default").await;
+    let mut stream = open_stream(address, dir.path()).await;
+    let (status, receipt) = prompt(address, session, "ten players").await;
+    assert_eq!(status, 202);
+    let mut approvals = std::collections::BTreeSet::new();
+    for _ in 0..10 {
+        let asked = next_event(&mut stream, "permission.asked").await;
+        assert_eq!(asked["properties"]["permission"], "Agent");
+        let id = asked["properties"]["id"].as_str().unwrap();
+        assert!(approvals.insert(id.to_owned()));
+        assert_eq!(
+            reply_permission(address, dir.path(), id, "once").await.0,
+            200
+        );
+    }
+    wait_idle(address, session).await;
+    let (_, facts) = reopen_run(dir.path(), receipt["prompt_id"].as_str().unwrap()).await;
+    use core_contracts::agent_kernel::{DurableFact, ToolOutcome};
+    let outcomes: Vec<_> = facts
+        .iter()
+        .filter_map(|f| match &f.fact {
+            DurableFact::ToolOutcomeCommitted { outcome, .. } => Some(outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(outcomes.len(), 10);
+    assert!(outcomes.iter().all(|result|matches!(result,ToolOutcome::Succeeded(data) if data.content.as_str().is_some_and(|s|s.contains("player done")))), "{outcomes:?}");
+    assert_eq!(server.sends.load(Ordering::SeqCst), 12);
     stop(server).await;
 }
 

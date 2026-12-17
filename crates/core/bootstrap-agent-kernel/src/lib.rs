@@ -239,49 +239,104 @@ fn verdict_lookup_from(
 
 // Use the same immutable generation as the execution port. A missing host
 // context must never expose an unrestricted catalog on recovery.
-fn model_tools(
+fn model_inputs(
+    prompts: Option<Arc<context_management_contracts::context::service::ContextPromptService>>,
     catalog: Vec<ToolDefinitionView>,
     contexts: Arc<HostContextRegistry>,
-) -> io::Result<codeagent_plugin_cac_llm::model_port::adapter::ModelTools> {
+) -> io::Result<codeagent_plugin_cac_llm::model_port::adapter::ModelInputsResolver> {
     use codeagent_plugin_agent_kernel::r#loop::LoopHostContexts;
+    use codeagent_plugin_cac_llm::model_port::adapter::ModelInputs;
     use core_contracts::agent_kernel::{KernelError, KernelErrorCode};
     use core_contracts::structured_model::ToolSchema;
-    let frozen =
-        codeagent_plugin_tool_runtime::FrozenCatalog::new(catalog).map_err(io::Error::other)?;
+    let frozen = Arc::new(
+        codeagent_plugin_tool_runtime::FrozenCatalog::new(catalog).map_err(io::Error::other)?,
+    );
     Ok(Arc::new(move |request| {
-        if request.context.tool_catalog_digest != frozen.digest {
-            return Err(KernelError::new(
-                KernelErrorCode::BindingChanged,
-                "tool catalog changed",
-            ));
-        }
-        let Some(host) = contexts.context_for(&request.turn_id, &request.run_id) else {
-            return Ok(Vec::new());
-        };
-        let policy = host.agent_context.presenter.tool_policy.as_ref();
-        Ok(frozen
-            .tools
-            .iter()
-            .filter(|tool| {
-                policy.is_none_or(|policy| {
-                    !policy.deny.contains(&tool.tool_name)
-                        && policy
-                            .allow
-                            .as_ref()
-                            .is_none_or(|allow| allow.contains(&tool.tool_name))
+        let prompts = prompts.clone();
+        let frozen = frozen.clone();
+        let host = contexts
+            .context_for(&request.turn_id, &request.run_id)
+            .filter(|h| h.run_id == request.run_id);
+        Box::pin(async move {
+            if request.context.tool_catalog_digest != frozen.digest {
+                return Err(KernelError::new(
+                    KernelErrorCode::BindingChanged,
+                    "tool catalog changed",
+                ));
+            }
+            let Some(host) = host else {
+                return Ok(ModelInputs::default());
+            };
+            let policy = host.agent_context.presenter.tool_policy.as_ref();
+            let tools: Vec<_> = frozen
+                .tools
+                .iter()
+                .filter(|tool| {
+                    policy.is_none_or(|policy| {
+                        !policy.deny.contains(&tool.tool_name)
+                            && policy
+                                .allow
+                                .as_ref()
+                                .is_none_or(|allow| allow.contains(&tool.tool_name))
+                    })
                 })
-            })
-            .map(|tool| ToolSchema {
-                name: tool.tool_name.clone(),
-                description: Some(tool.description.clone()),
-                input_schema: tool.input_schema.clone(),
-                cache_control: None,
-                allowed_callers: None,
-                defer_loading: None,
-                eager_input_streaming: None,
-                strict: None,
-            })
-            .collect())
+                .map(|tool| ToolSchema {
+                    name: tool.tool_name.clone(),
+                    description: Some(tool.description.clone()),
+                    input_schema: tool.input_schema.clone(),
+                    cache_control: None,
+                    allowed_callers: None,
+                    defer_loading: None,
+                    eager_input_streaming: None,
+                    strict: None,
+                })
+                .collect();
+            let agent = &host.agent_context;
+            let mut inputs = ModelInputs {
+                tools,
+                ..Default::default()
+            };
+            inputs.metadata.agent_id = Some(agent.agent_id.as_str().to_owned());
+            inputs.metadata.session_id = Some(host.session_id.as_str().to_owned());
+            inputs.metadata.query_source = Some(
+                if agent.parent_agent_id.is_some() {
+                    "subagent"
+                } else {
+                    "main"
+                }
+                .into(),
+            );
+            inputs.max_output_tokens = agent
+                .presenter
+                .model
+                .as_ref()
+                .and_then(|model| model.max_tokens)
+                .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX));
+            if let Some(prompts) = prompts {
+                inputs.system = prompts
+                    .api
+                    .get_system_prompt(
+                        &host.session_id,
+                        context_management_contracts::context::PromptOpts {
+                            tools: inputs.tools.clone(),
+                            model: request.binding.resolved.clone(),
+                            cwd: host.workspace,
+                            additional_working_directories: Vec::new(),
+                            mcp_clients: Vec::new(),
+                        },
+                    )
+                    .await
+                    .map_err(|_| {
+                        KernelError::new(KernelErrorCode::NotReady, "system prompt unavailable")
+                    })?;
+            }
+            if !agent.system_prompt.trim().is_empty()
+                && !inputs.system.contains(&agent.system_prompt)
+            {
+                inputs.system.push(agent.system_prompt.clone());
+            }
+            Ok(inputs)
+        })
     }))
 }
 
@@ -338,7 +393,12 @@ pub async fn mount<H: KernelHost>(
     //    发布脚本化 ModelPort 服务槽；此时不重复挂载目录提供方。
     if host.service::<AgentKernelModelPortService>().is_err() {
         let model_id = PluginId::from(AgentKernelModelPortService::NAME);
-        let tools = model_tools(assembly.tool.catalog.clone(), host_contexts.clone())?;
+        let tools = model_inputs(
+            host.service::<context_management_contracts::context::service::ContextPromptService>()
+                .ok(),
+            assembly.tool.catalog.clone(),
+            host_contexts.clone(),
+        )?;
         host.mount(model_id.clone(), ModelPortPlugin, Some(tools))
             .await?;
         mount_plugin(model_id, &mut activation);
@@ -530,9 +590,10 @@ pub fn real_assembly(
         provider_id: None,
         model_id: "catalog".to_owned(),
     };
-    let tools = catalog
-        .api
-        .list_tools(&probe_session, None, &model)
+    // 工具清单读取随契约改为异步（工具定义变换在派发后返回清单）；装配入口是同步函数，
+    // 目录实现当前同步取数，这里阻塞等待其立即就绪的 Future。
+    // TODO(contracts): 内核装配改成异步后去掉这个阻塞桥。
+    let tools = futures_executor::block_on(catalog.api.list_tools(&probe_session, None, &model))
         .map_err(|error| {
             io::Error::other(format!("kernel tool catalog is unavailable: {error:?}"))
         })?;
@@ -690,9 +751,11 @@ pub fn facade_binding_facts(
         permission_boundary_digest: label("boundary")?,
         config_snapshot: serde_json::json!({ "assembly": "pr9-runtime-facade" }),
         default_limits: RunLimits {
-            max_turns: Some(8),
-            max_total_tokens: Some(100_000),
-            total_time_ms: Some(60_000),
+            // Keep a finite loop bound. Waiting for a person or a child agent
+            // must not exhaust an unrelated one-minute sample budget.
+            max_turns: Some(64),
+            max_total_tokens: None,
+            total_time_ms: None,
         },
     })
 }

@@ -25,9 +25,9 @@ use context_management_contracts::session::{
     AppendMessageError, CloseReport, ConfirmedMessageError, CreateSessionParams,
     CrossProjectResumeResult, DeleteMessageError, ExportResponse, ForkError, ForkOptions,
     ForkOutcome, InsertMessageError, ListSessionsParams, Message, MessageId, MessageRange,
-    MessageRevision, MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError,
-    RewindMessageError, SessionDirectory, SessionError, SessionHandle, SessionInfo,
-    SessionLogEntry, SessionResponse,
+    MessageRevision, MessageView, MessageWriteError, ParentType, ReplaceMessageError,
+    ResetMessagesError, RewindMessageError, SessionDirectory, SessionError, SessionHandle,
+    SessionInfo, SessionLogEntry, SessionResponse,
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::{AppendReceipt, OperationId, TranscriptError};
@@ -89,6 +89,9 @@ pub(crate) struct DisposeTicket {
     pub(super) disable_persistence: bool,
     pub(super) newly_marked: bool,
     pub(super) generation: Option<u64>,
+    /// 会话的父会话与形态：条目在发 `closed` 前已从注册表移除，事实随标记一起带走。
+    pub(super) parent_session_id: Option<SessionId>,
+    pub(super) parent_type: Option<ParentType>,
 }
 
 impl Session {
@@ -186,6 +189,8 @@ impl Session {
             disable_persistence,
             newly_marked,
             generation,
+            parent_session_id,
+            parent_type,
         } = ticket;
         // ② 取会话写锁。首次销毁等待在途写入完成（之后到达的写入看到 `disposed` 或已移除的条目
         //    而被拒绝）；上一次销毁被取消后的重试只在锁空闲时继续收尾，不与进行中的销毁互相等待，
@@ -229,9 +234,15 @@ impl Session {
             .get_workspace(session_id)
             .ok()
             .and_then(|workspace| workspace.cwd);
-        self.inner
-            .events
-            .closed(session_id, SessionClosedPayload { cwd, reason });
+        self.inner.events.closed(
+            session_id,
+            SessionClosedPayload {
+                cwd,
+                reason,
+                parent_session_id,
+                parent_type,
+            },
+        );
         true
     }
 
@@ -333,6 +344,8 @@ impl Session {
             disable_persistence: entry.disable_persistence,
             newly_marked,
             generation,
+            parent_session_id: entry.context.parent_session_id.clone(),
+            parent_type: entry.parent_type,
         })
     }
 

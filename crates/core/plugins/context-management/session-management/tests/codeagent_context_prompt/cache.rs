@@ -184,6 +184,8 @@ async fn session_closed_event_drops_the_prompt_cache() {
         SessionClosedPayload {
             cwd: None,
             reason: SessionCloseReason::Other,
+            parent_session_id: None,
+            parent_type: None,
         },
     ))
     .unwrap();

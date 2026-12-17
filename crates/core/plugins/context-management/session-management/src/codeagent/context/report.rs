@@ -62,7 +62,7 @@ impl Inner {
         messages: &[Message],
         model: &ModelRef,
     ) -> ContextData {
-        let tools = self.tools(session_id, None, model);
+        let tools = self.tools(session_id, None, model).await;
         let meter = self.meter();
         let meter = meter.as_deref();
         let system_prompt = self.report_system_prompt(session_id, model, &tools).await;

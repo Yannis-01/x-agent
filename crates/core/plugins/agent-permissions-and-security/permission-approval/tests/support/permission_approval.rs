@@ -36,6 +36,7 @@ pub fn scope() -> AskScope {
         subject: "alice".into(),
         workspace: Some("w".into()),
         session: Some("s".into()),
+        directory: None,
     }
 }
 pub fn request(key: &str) -> CreateAskRequest {

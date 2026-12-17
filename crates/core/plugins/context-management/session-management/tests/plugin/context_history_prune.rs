@@ -384,6 +384,8 @@ async fn session_close_drops_the_cycle_state() {
         SessionClosedPayload {
             cwd: None,
             reason: context_management_contracts::session::SessionCloseReason::Other,
+            parent_session_id: None,
+            parent_type: None,
         },
     ))
     .expect("session closed emit must succeed");

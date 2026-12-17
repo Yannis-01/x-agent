@@ -19,13 +19,13 @@ fn emit_compaction_completed(root: &Context, session: &str) {
     root.emit::<CompactCompletedEvent>(envelope_for::<CompactCompletedEvent, _>(
         &SessionId::from(session),
         CompactCompletedArgs {
-        operation_id: "other-operation".to_owned(),
-        reason: CleanupReason::CompactCompleted,
-        trigger: CompactTrigger::Auto,
-        query_source: QuerySource("compact".to_owned()),
-        revision: MessageRevision {
-            revision_id: "2".to_owned(),
-        },
+            operation_id: "other-operation".to_owned(),
+            reason: CleanupReason::CompactCompleted,
+            trigger: CompactTrigger::Auto,
+            query_source: QuerySource("compact".to_owned()),
+            revision: MessageRevision {
+                revision_id: "2".to_owned(),
+            },
         },
     ))
     .unwrap();
@@ -36,8 +36,10 @@ fn emit_session_closed(root: &Context, session: &str) {
     root.emit::<SessionClosedEvent>(envelope_for::<SessionClosedEvent, _>(
         &SessionId::from(session),
         SessionClosedPayload {
-        cwd: None,
-        reason: SessionCloseReason::Other,
+            cwd: None,
+            reason: SessionCloseReason::Other,
+            parent_session_id: None,
+            parent_type: None,
         },
     ))
     .unwrap();

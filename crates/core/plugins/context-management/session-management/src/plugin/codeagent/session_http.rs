@@ -307,7 +307,7 @@ async fn messages(
     .await;
     // Kernel commits its own public events. Its transcript copy is muted to
     // avoid a second publication, but the already published answer belongs in
-    // history. Rebuild only the public text, never private reasoning or tool input.
+    // history. Mirror public text and tool status, never reasoning, inputs or output.
     for message in &mut messages {
         if let Message::Assistant(body) = message
             && body.head.id.0.starts_with("kernel-fact-")
@@ -322,8 +322,12 @@ async fn messages(
                     _ => None,
                 })
                 .collect::<String>();
-            body.head.is_mute = text.is_empty();
-            body.content = vec![MessageBlock::Text { text }];
+            body.content
+                .retain(|block| matches!(block, MessageBlock::ToolUse { .. }));
+            if !text.is_empty() {
+                body.content.insert(0, MessageBlock::Text { text });
+            }
+            body.head.is_mute = body.content.is_empty();
         }
     }
     // 工具结果在后续消息里，先按调用 ID 建索引，供工具 part 合并成完成或失败状态。
@@ -651,7 +655,12 @@ fn part_json(
             name,
             input,
         } => {
-            let input_map = input.as_object().cloned().unwrap_or_default();
+            let kernel = message.head().meta.contains_key("source_fact_id");
+            let input_map = if kernel {
+                Default::default()
+            } else {
+                input.as_object().cloned().unwrap_or_default()
+            };
             let start = created;
             // 工具结果为 `completed` 或 `error`；调用还没有结果时是 `pending`。
             let state = match results.get(call_id.as_str()) {
@@ -662,9 +671,17 @@ fn part_json(
                     },
                 )) => {
                     let end = created_millis(&result_message.head().timestamp);
-                    let text = content
-                        .as_str()
-                        .map_or_else(|| content.to_string(), str::to_owned);
+                    let text = if kernel {
+                        if *is_error {
+                            "Tool call did not complete".to_owned()
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        content
+                            .as_str()
+                            .map_or_else(|| content.to_string(), str::to_owned)
+                    };
                     if *is_error {
                         serde_json::json!({
                             "status": "error",
@@ -686,7 +703,7 @@ fn part_json(
                 _ => serde_json::json!({
                     "status": "pending",
                     "input": input_map,
-                    "raw": input.to_string(),
+                    "raw": if kernel { String::new() } else { input.to_string() },
                 }),
             };
             Some(serde_json::json!({

@@ -20,14 +20,20 @@ pub trait CommittedFactProjection: Send + Sync + 'static {
 
 pub(crate) struct FactEvents {
     events: Arc<dyn EventSink>,
+    store: Arc<dyn spec::RunStore>,
     projection: Option<Arc<dyn CommittedFactProjection>>,
 }
 impl FactEvents {
     pub(crate) fn new(
         events: Arc<dyn EventSink>,
+        store: Arc<dyn spec::RunStore>,
         projection: Option<Arc<dyn CommittedFactProjection>>,
     ) -> Self {
-        Self { events, projection }
+        Self {
+            events,
+            store,
+            projection,
+        }
     }
 }
 
@@ -42,7 +48,10 @@ impl spec::EventSink for FactEvents {
                     .before_publish(&fact.turn_id, fact.commit_seq)
                     .await?;
             }
-            if let ProjectionOutcome::Publish(projections) = FactProjector::new().project(&fact)? {
+            if let ProjectionOutcome::Publish(projections) = FactProjector::new()
+                .project_stored(&fact, self.store.as_ref())
+                .await?
+            {
                 for projection in projections {
                     self.events
                         .publish_durable(durable_event(&fact, projection)?)

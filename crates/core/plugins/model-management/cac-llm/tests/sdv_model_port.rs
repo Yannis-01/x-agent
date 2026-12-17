@@ -122,17 +122,23 @@ async fn sdv_visible_tools_are_bound_and_sent_to_the_model() {
         .await
         .unwrap();
     let (state, port, _) = adapter(vec![mock::success_chunks("ok")], ObserverMode::Accept);
-    let port = port.with_tools(Arc::new(|_| {
-        Ok(vec![ToolSchema {
-            name: "Agent".into(),
-            description: Some("Dispatch a child".into()),
-            input_schema: serde_json::json!({"type":"object"}),
-            cache_control: None,
-            allowed_callers: None,
-            defer_loading: None,
-            eager_input_streaming: None,
-            strict: None,
-        }])
+    use codeagent_plugin_cac_llm::model_port::adapter::ModelInputs;
+    let port = port.with_inputs(Arc::new(|_| {
+        Box::pin(async {
+            Ok(ModelInputs {
+                tools: vec![ToolSchema {
+                    name: "Agent".into(),
+                    description: Some("Dispatch a child".into()),
+                    input_schema: serde_json::json!({"type":"object"}),
+                    cache_control: None,
+                    allowed_callers: None,
+                    defer_loading: None,
+                    eager_input_streaming: None,
+                    strict: None,
+                }],
+                ..Default::default()
+            })
+        })
     }));
     let prepared = port.prepare_observed(request, observer).await.unwrap();
     assert_ne!(

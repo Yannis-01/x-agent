@@ -10,6 +10,9 @@ use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::Event as _;
 use core_contracts::sse_event::{EnvelopeVisibility, PublicEventEnvelope};
 use core_contracts::{SessionId, TurnId};
+use core_runtime_services::runtime_public_events::{
+    HookExecutionFact, HookOutputFact, RuntimePublicEvent,
+};
 use sdk_integration_contracts::services::sse_output::SseOutputError;
 
 use super::{
@@ -497,6 +500,47 @@ fn file_edit_projections_carry_both_perspectives() {
     )))
     .unwrap();
     assert_eq!(changed["event"], "change");
+}
+
+#[test]
+fn runtime_public_hook_facts_project_to_sdk_events() {
+    let projected =
+        runtime::project_public_event(&RuntimePublicEvent::HookExecution(HookExecutionFact {
+            session_id: Some(SessionId::from("s")),
+            hook_id: "hook-1".into(),
+            hook_name: "PreToolUse".into(),
+            hook_event: "PreToolUse".into(),
+            event_type: "command".into(),
+            output: Some(r#"{"decision":"block"}"#.into()),
+            stdout: Some("ok".into()),
+            stderr: None,
+            exit_code: Some(0),
+            outcome: Some("ok".into()),
+        }))
+        .unwrap()
+        .unwrap();
+    assert_eq!(projected.event_type, "session.hook_execution");
+    assert_eq!(projected.session_id.as_deref(), Some("s"));
+    assert_eq!(projected.payload["hookId"], "hook-1");
+    assert_eq!(projected.payload["hookEvent"], "PreToolUse");
+    assert_eq!(projected.payload["exitCode"], 0.0);
+
+    let projected =
+        runtime::project_public_event(&RuntimePublicEvent::HookOutput(HookOutputFact {
+            session_id: Some(SessionId::from("s")),
+            source: "PreToolUse".into(),
+            output: Some(r#"{"outcome":"success"}"#.into()),
+            succeeded: true,
+            command: Some("echo ok".into()),
+            blocked: Some(false),
+        }))
+        .unwrap()
+        .unwrap();
+    assert_eq!(projected.event_type, "session.hook_output");
+    assert_eq!(projected.session_id.as_deref(), Some("s"));
+    assert_eq!(projected.payload["source"], "PreToolUse");
+    assert_eq!(projected.payload["succeeded"], true);
+    assert_eq!(projected.payload["command"], "echo ok");
 }
 
 #[test]

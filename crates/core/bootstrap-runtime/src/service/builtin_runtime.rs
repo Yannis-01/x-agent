@@ -111,3 +111,55 @@ pub(crate) async fn execute_segment(
     *runtime = host.0;
     result
 }
+
+// 在正常业务装配时先注册环境声明，再启动观察者，确保能收到首个 Agent 事件。
+pub(super) async fn mount_environment_and_observers(
+    runtime: &mut BuiltinRuntime,
+) -> std::io::Result<()> {
+    use codeagent_plugin_environment_management::{
+        EnvironmentManagementPlugin, EnvironmentProvider,
+    };
+    runtime
+        .mount_service::<_, EnvironmentProvider>(
+            EnvironmentManagementPlugin,
+            EnvironmentManagementPlugin::process_config(),
+        )
+        .await?;
+    mount_optional(
+        runtime,
+        codeagent_plugin_otel_telemetry::Factory.registration(),
+    )
+    .await;
+    Ok(())
+}
+
+// Optional observers must be ready immediately. Only remove a Fiber installed
+// by this call: a rejected duplicate can have a healthy predecessor.
+async fn mount_optional<P: cordis_rs::Plugin>(
+    runtime: &mut BuiltinRuntime,
+    registration: Option<(P, P::Config)>,
+) {
+    let Some((plugin, config)) = registration else {
+        return;
+    };
+    let id = core_contracts::PluginId::from(plugin.name());
+    let reason = match runtime.mount(id.clone(), plugin, config).await {
+        Ok(cordis_rs::FiberState::Active) => return,
+        Err(_) => "mount_failed",
+        Ok(_) => match runtime.unmount(&id).await {
+            Ok(_) => "not_active",
+            Err(_) => "cleanup_failed",
+        },
+    };
+    // Loader errors may contain credentials or paths.
+    tracing::warn!(
+        target: crate::observability::LOCAL_PLUGIN_TARGET,
+        plugin_id = id.as_str(),
+        reason,
+        "optional built-in plugin unavailable"
+    );
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/service/builtin_runtime.rs"]
+mod tests;
