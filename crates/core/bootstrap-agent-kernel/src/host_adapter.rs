@@ -659,7 +659,8 @@ fn model_binding(request: &RunAgentRequest) -> ModelBinding {
 
 /// v2 LoopLimits → 内核 RunLimits：显式限额优先，缺省项用宿主冻结预算补齐。
 fn map_limits(limits: &LoopLimits, defaults: &RunLimits) -> Result<RunLimits, HostAdapterError> {
-    // 轮数上限只由显式 max_turns 决定，未声明时沿用宿主缺省。
+    // 轮数上限只由显式 max_turns 决定，未声明时沿用宿主缺省；默认不设墙钟，
+    // 人工审批等待不能触发超时。
     //
     // v2 的 max_continuations 是「本轮结束后扩展要求再来一轮」的次数上限，与工具循环
     // 是两个独立计数：工具调用之后的下一轮模型调用不算续推。因此不能把它折算成
