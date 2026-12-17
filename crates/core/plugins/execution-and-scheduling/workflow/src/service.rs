@@ -15,7 +15,9 @@ use crate::workflow::acceptance::{AcceptedRun, Rejection, RunEventSink, TaskRegi
 use crate::workflow::admission::Quota;
 use crate::workflow::control::{ControlAction, ControlOutcome};
 use crate::workflow::discovery::discover;
-use crate::workflow::execute::{AgentDispatcher, ExecutionConfig, SubWorkflowRunner};
+use crate::workflow::execute::{
+    AgentDispatcher, CallerIdentity, ExecutionConfig, SubWorkflowRunner,
+};
 use crate::workflow::journal;
 use crate::workflow::run::{RunState, RunStatus};
 use crate::workflow::runner::{CompletedRun, RunError, run_with_config};
@@ -113,6 +115,20 @@ impl WorkflowService {
         &self.directory
     }
 
+    /// `scriptPath` 是否落在允许的产物目录内。
+    ///
+    /// 只允许运行目录下的 `scripts/` 与 `subagents/workflows/`：项目里的源脚本必须走
+    /// `name`（发现）或 `script`（内联），不能直接当 `scriptPath` 传入。
+    pub fn allows_script_path(&self, path: &Path) -> bool {
+        let scripts = self.directory.join("scripts");
+        let subagents = self
+            .directory
+            .parent()
+            .map(|storage| storage.join("subagents").join("workflows"))
+            .unwrap_or_else(|| self.directory.join("subagents"));
+        path.starts_with(&scripts) || path.starts_with(&subagents)
+    }
+
     /// 可用模板。
     pub fn templates(&self) -> Vec<TemplateView> {
         views::templates(&discover(&self.roots))
@@ -146,11 +162,22 @@ impl WorkflowService {
         args_json: &str,
         now_ms: u64,
     ) -> Result<CompletedRun, ServiceError> {
+        self.run_named_with_caller(name, args_json, None, now_ms)
+    }
+
+    /// 按名称跑一个已发现的脚本，并带上调用方身份。
+    pub fn run_named_with_caller(
+        &self,
+        name: &str,
+        args_json: &str,
+        caller: Option<&CallerIdentity>,
+        now_ms: u64,
+    ) -> Result<CompletedRun, ServiceError> {
         let script = self
             .find(name)
             .ok_or_else(|| ServiceError::NotFound(format!("workflow {name}")))?;
         let source = std::fs::read_to_string(&script.path).map_err(io)?;
-        self.run_source_with_args(&script.meta.name, &source, args_json, now_ms)
+        self.run_source_with_caller(&script.meta.name, &source, args_json, caller, now_ms)
     }
 
     /// 跑一段内联脚本。
@@ -171,8 +198,20 @@ impl WorkflowService {
         args_json: &str,
         now_ms: u64,
     ) -> Result<CompletedRun, ServiceError> {
+        self.run_source_with_caller(name, source, args_json, None, now_ms)
+    }
+
+    /// 带调用方身份跑一段内联脚本。
+    pub fn run_source_with_caller(
+        &self,
+        name: &str,
+        source: &str,
+        args_json: &str,
+        caller: Option<&CallerIdentity>,
+        now_ms: u64,
+    ) -> Result<CompletedRun, ServiceError> {
         let run_id = uuid::Uuid::new_v4().to_string();
-        self.run_source_with_id(&run_id, name, source, args_json, now_ms)
+        self.run_source_full(&run_id, name, source, args_json, caller, now_ms)
     }
 
     /// 用已有运行标识跑一段脚本。
@@ -196,8 +235,8 @@ impl WorkflowService {
         session_id: Option<&str>,
         now_ms: u64,
     ) -> Result<CompletedRun, ServiceError> {
-        let run_id = uuid::Uuid::new_v4().to_string();
-        self.run_source_full(&run_id, name, source, args_json, session_id, now_ms)
+        let caller = session_id.map(|session| CallerIdentity::new(session, session));
+        self.run_source_with_caller(name, source, args_json, caller.as_ref(), now_ms)
     }
 
     /// 一次运行的完整入口：构造受理输入并交给运行器。
@@ -207,7 +246,7 @@ impl WorkflowService {
         name: &str,
         source: &str,
         args_json: &str,
-        session_id: Option<&str>,
+        caller: Option<&CallerIdentity>,
         now_ms: u64,
     ) -> Result<CompletedRun, ServiceError> {
         let input = crate::workflow::acceptance::AcceptanceInput {
@@ -217,7 +256,7 @@ impl WorkflowService {
             source,
             directory: &self.directory,
             now_ms,
-            session_id,
+            session_id: caller.map(|caller| caller.session_id.as_str()),
         };
         let config = ExecutionConfig {
             quota: self.quota,
@@ -225,6 +264,7 @@ impl WorkflowService {
             sub_workflows: self.sub_workflows.clone(),
             args_json: args_json.to_owned(),
             reuse: Vec::new(),
+            caller: caller.cloned(),
         };
         run_with_config(
             input,
@@ -274,6 +314,7 @@ impl WorkflowService {
             sub_workflows: self.sub_workflows.clone(),
             args_json,
             reuse,
+            caller: None,
         };
         run_with_config(
             input,
@@ -305,7 +346,7 @@ impl WorkflowService {
         &self,
         name: &str,
         args_json: &str,
-        session_id: Option<&str>,
+        caller: Option<&CallerIdentity>,
         now_ms: u64,
     ) -> Result<String, ServiceError> {
         let script = self
@@ -316,7 +357,7 @@ impl WorkflowService {
         let service = self.clone();
         let run_name = script.meta.name.clone();
         let args_json = args_json.to_owned();
-        let session_id = session_id.map(str::to_owned);
+        let caller = caller.cloned();
         let started_id = run_id.clone();
         std::thread::spawn(move || {
             let _ = service.run_source_full(
@@ -324,7 +365,7 @@ impl WorkflowService {
                 &run_name,
                 &source,
                 &args_json,
-                session_id.as_deref(),
+                caller.as_ref(),
                 now_ms,
             );
         });

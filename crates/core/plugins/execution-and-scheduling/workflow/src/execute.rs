@@ -78,6 +78,29 @@ pub struct ExecutionConfig {
     pub args_json: String,
     /// 续跑可复用的前缀；按代理调用顺序逐个比对。
     pub reuse: Vec<ReusableResult>,
+    /// 本次运行的调用方身份；子代理派发与任务登记都用它。
+    pub caller: Option<CallerIdentity>,
+}
+
+/// 发起这次运行的调用方身份。
+///
+/// 工具入口取宿主铸造的可信调用方，HTTP 入口退化为"会话即父身份"。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CallerIdentity {
+    /// 发起运行的会话。
+    pub session_id: String,
+    /// 发起运行的代理；HTTP 入口用会话标识代替。
+    pub agent_id: String,
+}
+
+impl CallerIdentity {
+    /// 用会话与代理标识构造调用方身份。
+    pub fn new(session_id: impl Into<String>, agent_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            agent_id: agent_id.into(),
+        }
+    }
 }
 
 /// 派发一次子代理的请求；选项是脚本传入的原始 JSON。
@@ -87,6 +110,8 @@ pub struct AgentRequest {
     pub prompt: String,
     /// 子代理选项的 JSON 值；未传时为 `Null`。
     pub options: Value,
+    /// 本次运行的调用方身份。
+    pub caller: Option<CallerIdentity>,
 }
 
 /// 子代理派发端口；由装配方接到真实子代理服务，测试用假实现。
@@ -158,6 +183,7 @@ struct Host {
     sub_workflows: Option<Arc<dyn SubWorkflowRunner>>,
     args_json: String,
     reuse: Vec<ReusableResult>,
+    caller: Option<CallerIdentity>,
     reuse_index: usize,
     reuse_exhausted: bool,
     next_id: u64,
@@ -267,6 +293,7 @@ pub fn execute_with_config(
             sub_workflows: config.sub_workflows,
             args_json: config.args_json,
             reuse: config.reuse,
+            caller: config.caller,
             reuse_index: 0,
             reuse_exhausted: false,
             next_id: 0,
@@ -389,7 +416,12 @@ fn agent_native(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
         )));
     }
     let (promise, resolvers) = JsPromise::new_pending(context);
-    let request = AgentRequest { prompt, options };
+    let caller = HOST.with(|host| host.borrow().as_ref().and_then(|host| host.caller.clone()));
+    let request = AgentRequest {
+        prompt,
+        options,
+        caller,
+    };
     let spawned = HOST.with(|host| {
         let mut host = host.borrow_mut();
         let Some(host) = host.as_mut() else {

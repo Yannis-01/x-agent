@@ -19,28 +19,14 @@ use crate::workflow::execute::{AgentDispatcher, AgentRequest};
 pub struct SubagentDispatcher {
     /// 子代理端口。
     subagent: Arc<dyn Subagent>,
-    /// 调用方会话；派发结果归属这个会话。
-    session_id: SessionId,
-    /// 调用方代理标识。
-    agent_id: AgentId,
     /// 异步运行时句柄；适配器在工作线程上调用 `block_on`。
     handle: tokio::runtime::Handle,
 }
 
 impl SubagentDispatcher {
-    /// 用子代理端口、调用方身份与运行时句柄构造适配器。
-    pub fn new(
-        subagent: Arc<dyn Subagent>,
-        session_id: SessionId,
-        agent_id: AgentId,
-        handle: tokio::runtime::Handle,
-    ) -> Self {
-        Self {
-            subagent,
-            session_id,
-            agent_id,
-            handle,
-        }
+    /// 用子代理端口与运行时句柄构造适配器。
+    pub fn new(subagent: Arc<dyn Subagent>, handle: tokio::runtime::Handle) -> Self {
+        Self { subagent, handle }
     }
 }
 
@@ -83,9 +69,13 @@ impl AgentDispatcher for SubagentDispatcher {
             tool_policy: None,
             tool_call: None,
         };
+        let caller = request
+            .caller
+            .as_ref()
+            .ok_or_else(|| "the workflow run has no caller identity".to_owned())?;
         let caller = CallerContext {
-            session_id: self.session_id.clone(),
-            agent_id: self.agent_id.clone(),
+            session_id: SessionId::new(&caller.session_id),
+            agent_id: AgentId::new(&caller.agent_id),
             agent_type: None,
         };
         let result = self

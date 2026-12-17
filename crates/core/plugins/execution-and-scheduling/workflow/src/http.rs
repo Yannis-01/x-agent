@@ -6,11 +6,17 @@
 
 use std::sync::Arc;
 
+use agent_plugin_http::{
+    ApiError, ApiErrorCode, HttpRegistrar, Json as ApiJson, Method, Path as ApiPath,
+    StatusCode as ApiStatus,
+};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use cordis_plugin_sdk::PluginRunContext;
+use core_wire::requests::workflow::WorkflowRunBody;
 use core_wire::responses::workflow::{
     WorkflowAbortResponse, WorkflowInfo, WorkflowPhase, WorkflowRetryAgentResponse,
     WorkflowRunArtifact, WorkflowRunDetail, WorkflowRunResponse, WorkflowRunResponseStatus,
@@ -19,6 +25,7 @@ use core_wire::responses::workflow::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::workflow::execute::CallerIdentity;
 use crate::workflow::progress::ProgressEntry;
 use crate::workflow::service::{ServiceError, WorkflowService};
 use crate::workflow::views;
@@ -139,11 +146,12 @@ async fn run(
             Json(json!({ "error": "invalid" })),
         ));
     }
+    let caller = CallerIdentity::new(&body.session_id, &body.session_id);
     service
         .start_named_with_options(
             &workflow_name,
             body.args.as_deref().unwrap_or("null"),
-            Some(&body.session_id),
+            Some(&caller),
             now_ms(),
         )
         .map_err(failure)?;
@@ -303,6 +311,258 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// 把 7 条路由登记到宿主 HTTP 服务上；路由随插件代次撤销。
+pub fn register(
+    ctx: &PluginRunContext,
+    http: &HttpRegistrar,
+    service: Arc<WorkflowService>,
+) -> std::io::Result<()> {
+    let templates = Arc::clone(&service);
+    http.register(ctx, Method::GET, "/workflow/templates", move || {
+        let service = Arc::clone(&templates);
+        async move { ApiJson(templates_response(&service)) }
+    })?;
+
+    let list = Arc::clone(&service);
+    http.register(ctx, Method::GET, "/workflow/list", move || {
+        let service = Arc::clone(&list);
+        async move { list_response(&service).map(ApiJson).map_err(api_error) }
+    })?;
+
+    let run = Arc::clone(&service);
+    http.register(
+        ctx,
+        Method::POST,
+        "/workflow/{workflowName}/run",
+        move |ApiPath(workflow_name): ApiPath<String>, ApiJson(body): ApiJson<WorkflowRunBody>| {
+            let service = Arc::clone(&run);
+            async move {
+                if body.session_id.is_empty() {
+                    return Err(ApiError::new(
+                        ApiStatus::BAD_REQUEST,
+                        ApiErrorCode::InvalidRequest,
+                        "session_id must not be empty",
+                    )
+                    .expect("bad request allows the invalid-request code"));
+                }
+                let caller = CallerIdentity::new(&body.session_id, &body.session_id);
+                service
+                    .start_named_with_options(
+                        &workflow_name,
+                        body.args.as_deref().unwrap_or("null"),
+                        Some(&caller),
+                        now_ms(),
+                    )
+                    .map_err(api_error)?;
+                Ok(ApiJson(WorkflowRunResponse {
+                    workflow_name: workflow_name.clone(),
+                    status: WorkflowRunResponseStatus::Running,
+                    input: workflow_name,
+                    session_id: body.session_id,
+                }))
+            }
+        },
+    )?;
+
+    let detail = Arc::clone(&service);
+    http.register(
+        ctx,
+        Method::GET,
+        "/workflow/{runId}",
+        move |ApiPath(run_id): ApiPath<String>| {
+            let service = Arc::clone(&detail);
+            async move {
+                detail_response(&service, &run_id)
+                    .map(ApiJson)
+                    .map_err(api_error)
+            }
+        },
+    )?;
+
+    let abort = Arc::clone(&service);
+    http.register(
+        ctx,
+        Method::POST,
+        "/workflow/{runId}/abort",
+        move |ApiPath(run_id): ApiPath<String>| {
+            let service = Arc::clone(&abort);
+            async move { abort_result(&service, run_id) }
+        },
+    )?;
+
+    let skip = Arc::clone(&service);
+    http.register(
+        ctx,
+        Method::POST,
+        "/workflow/{runId}/agents/{agentId}/skip",
+        move |ApiPath((run_id, agent_id)): ApiPath<(String, String)>| {
+            let service = Arc::clone(&skip);
+            async move { skip_result(&service, run_id, agent_id) }
+        },
+    )?;
+
+    http.register(
+        ctx,
+        Method::POST,
+        "/workflow/{runId}/agents/{agentId}/retry",
+        move |ApiPath((run_id, agent_id)): ApiPath<(String, String)>| {
+            let service = Arc::clone(&service);
+            async move { retry_result(&service, run_id, agent_id) }
+        },
+    )
+}
+
+/// 模板响应。
+fn templates_response(service: &WorkflowService) -> WorkflowTemplatesResponse {
+    WorkflowTemplatesResponse {
+        workflows: service
+            .templates()
+            .into_iter()
+            .map(|template| WorkflowInfo {
+                name: template.name,
+                description: template.description,
+                argument_hint: None,
+                source: Some(template.source.as_str().to_owned()),
+                version: None,
+                aliases: None,
+                allowed_tools: None,
+                disallowed_tools: None,
+                model: None,
+                is_hidden: Some(false),
+            })
+            .collect(),
+    }
+}
+
+/// 运行列表响应。
+fn list_response(service: &WorkflowService) -> Result<WorkflowRunsListResponse, ServiceError> {
+    let runs = service.runs()?;
+    Ok(WorkflowRunsListResponse {
+        runs: runs
+            .iter()
+            .map(|summary| artifact(service, summary))
+            .collect(),
+    })
+}
+
+/// 运行详情响应。
+fn detail_response(
+    service: &WorkflowService,
+    run_id: &str,
+) -> Result<WorkflowRunDetail, ServiceError> {
+    let detail = service.detail(run_id)?;
+    let (script_path, journal_path, transcript_subdir) = run_paths(service, run_id);
+    let output_path = service
+        .directory()
+        .join(run_id)
+        .join("output.json")
+        .display()
+        .to_string();
+    let duration_ms = detail
+        .ended_at_ms
+        .map(|end| end.saturating_sub(detail.started_at_ms) as f64)
+        .unwrap_or(0.0);
+    Ok(WorkflowRunDetail {
+        run_id: detail.run_id,
+        task_id: detail.task_id,
+        workflow_name: detail.name,
+        description: None,
+        status: detail.status.as_str().to_owned(),
+        script_path: script_path.clone(),
+        script_snapshot: Some(script_path),
+        journal_path,
+        output_path: Some(output_path),
+        transcript_subdir,
+        resume_from_run_id: None,
+        agent_count: detail.agents.len() as f64,
+        total_tokens: 0.0,
+        total_tool_calls: 0.0,
+        cache_hits: None,
+        child_workflow_count: None,
+        budget: None,
+        logs: detail.logs,
+        phases: detail
+            .phases
+            .into_iter()
+            .map(|title| WorkflowPhase {
+                title,
+                detail: None,
+            })
+            .collect(),
+        pattern_hints: None,
+        workflow_progress: detail.progress.iter().map(progress_json).collect(),
+        duration_ms,
+        start_time: detail.started_at_ms as f64,
+        end_time: detail.ended_at_ms.map(|end| end as f64),
+        timestamp: format_timestamp(detail.started_at_ms),
+        result: detail.result,
+        error: detail.error,
+    })
+}
+
+/// 中止结果的固定形状。
+fn abort_result(
+    service: &WorkflowService,
+    run_id: String,
+) -> Result<ApiJson<WorkflowAbortResponse>, ApiError> {
+    service.abort(&run_id, now_ms()).map_err(api_error)?;
+    Ok(ApiJson(WorkflowAbortResponse {
+        run_id,
+        aborted: true,
+    }))
+}
+
+/// 跳过结果的固定形状。
+fn skip_result(
+    service: &WorkflowService,
+    run_id: String,
+    agent_id: String,
+) -> Result<ApiJson<WorkflowSkipAgentResponse>, ApiError> {
+    service.skip(&run_id, &agent_id).map_err(api_error)?;
+    Ok(ApiJson(WorkflowSkipAgentResponse {
+        run_id,
+        agent_id,
+        skipped: true,
+    }))
+}
+
+/// 重试结果的固定形状。
+fn retry_result(
+    service: &WorkflowService,
+    run_id: String,
+    agent_id: String,
+) -> Result<ApiJson<WorkflowRetryAgentResponse>, ApiError> {
+    service.retry(&run_id, &agent_id).map_err(api_error)?;
+    Ok(ApiJson(WorkflowRetryAgentResponse {
+        run_id,
+        agent_id,
+        retried: true,
+    }))
+}
+
+/// 服务错误到宿主 HTTP 错误的固定映射。
+fn api_error(error: ServiceError) -> ApiError {
+    match error {
+        ServiceError::NotFound(_) => ApiError::new(
+            ApiStatus::NOT_FOUND,
+            ApiErrorCode::NotFound,
+            "the workflow run was not found",
+        )
+        .expect("not found allows the not-found code"),
+        ServiceError::Rejected(_) | ServiceError::Control(_) => ApiError::new(
+            ApiStatus::CONFLICT,
+            ApiErrorCode::Conflict,
+            "the workflow request was rejected",
+        )
+        .expect("conflict allows the conflict code"),
+        ServiceError::Run(_) | ServiceError::Io(_) => ApiError::new(
+            ApiStatus::INTERNAL_SERVER_ERROR,
+            ApiErrorCode::ServerError,
+            "the workflow failed",
+        )
+        .expect("server errors allow the server-error code"),
+    }
+}
 /// 把 Unix 毫秒格式化成 UTC 的 RFC 3339 秒级时间戳。
 pub fn format_timestamp(ms: u64) -> String {
     let seconds = ms / 1000;

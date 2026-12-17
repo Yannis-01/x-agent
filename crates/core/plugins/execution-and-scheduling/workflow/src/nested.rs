@@ -63,6 +63,7 @@ impl SubWorkflowRunner for FileSubWorkflowRunner {
             sub_workflows: None,
             args_json,
             reuse: Vec::new(),
+            caller: None,
         };
         execute_with_config(&source, Arc::clone(&self.dispatcher), config)
             .map(|outcome| outcome.result)

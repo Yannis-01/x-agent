@@ -15,6 +15,7 @@ pub mod execute;
 pub mod gate;
 pub mod http;
 pub mod journal;
+pub mod layout;
 pub mod nested;
 pub mod progress;
 pub mod resume;

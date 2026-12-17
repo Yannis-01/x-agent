@@ -2,7 +2,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use codeagent_plugin_execution_plans::workflow::execute::{AgentDispatcher, AgentRequest};
+use codeagent_plugin_execution_plans::workflow::execute::{
+    AgentDispatcher, AgentRequest, CallerIdentity,
+};
 use codeagent_plugin_execution_plans::workflow::subagent_dispatch::SubagentDispatcher;
 use core_contracts::{AgentId, SessionId};
 use serde_json::{Value, json};
@@ -131,12 +133,11 @@ fn unused<'a, T: Send + 'a>() -> BoxFuture<'a, Result<T, SubagentError>> {
 }
 
 fn adapter(fake: Arc<FakeSubagent>, runtime: &tokio::runtime::Runtime) -> SubagentDispatcher {
-    SubagentDispatcher::new(
-        fake,
-        SessionId::new("session-1"),
-        AgentId::new("workflow"),
-        runtime.handle().clone(),
-    )
+    SubagentDispatcher::new(fake, runtime.handle().clone())
+}
+
+fn caller() -> Option<CallerIdentity> {
+    Some(CallerIdentity::new("session-1", "main-1"))
 }
 
 #[test]
@@ -152,6 +153,7 @@ fn maps_options_and_returns_sync_content() {
                 "isolation": "worktree",
                 "maxTurns": 3,
             }),
+            caller: caller(),
         })
         .expect("dispatch");
     assert_eq!(value, Value::String("child result".to_owned()));
@@ -162,7 +164,7 @@ fn maps_options_and_returns_sync_content() {
     assert_eq!(seen[0].0.isolation, Some(IsolationMode::Worktree));
     assert_eq!(seen[0].0.max_turns, Some(3));
     assert_eq!(seen[0].1.session_id, SessionId::new("session-1"));
-    assert_eq!(seen[0].1.agent_id, AgentId::new("workflow"));
+    assert_eq!(seen[0].1.agent_id, AgentId::new("main-1"));
 }
 
 #[test]
@@ -174,6 +176,7 @@ fn rejects_non_synchronous_results() {
         .dispatch(AgentRequest {
             prompt: "do it".to_owned(),
             options: Value::Null,
+            caller: caller(),
         })
         .expect_err("non-sync form");
     assert!(error.contains("synchronously"));
@@ -188,6 +191,7 @@ fn empty_content_becomes_null() {
         .dispatch(AgentRequest {
             prompt: "do it".to_owned(),
             options: Value::Null,
+            caller: caller(),
         })
         .expect("dispatch");
     assert_eq!(value, Value::Null);

@@ -227,6 +227,7 @@ impl PluginHarness {
                 ExecutionPlansConfig {
                     tool_authority: Arc::clone(&self.authority),
                     evaluator: self.evaluator.clone(),
+                    workflow: None,
                 },
             )
             .await;

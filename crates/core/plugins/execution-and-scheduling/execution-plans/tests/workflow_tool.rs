@@ -3,15 +3,18 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use codeagent_plugin_execution_plans::workflow::acceptance::{
     RegistrationRequest, RunEventSink, TaskRegistrar,
 };
 use codeagent_plugin_execution_plans::workflow::admission::Quota;
-use codeagent_plugin_execution_plans::workflow::execute::{AgentDispatcher, AgentRequest};
+use codeagent_plugin_execution_plans::workflow::execute::{
+    AgentDispatcher, AgentRequest, CallerIdentity,
+};
 use codeagent_plugin_execution_plans::workflow::service::WorkflowService;
-use codeagent_plugin_execution_plans::workflow::tool::{WORKFLOW_TOOL, run};
+use codeagent_plugin_execution_plans::workflow::tool::{WORKFLOW_TOOL, run, run_with_caller};
 use serde_json::{Value, json};
 use workflow_contracts::{DiscoveryRoot, WorkflowSource};
 
@@ -36,12 +39,14 @@ impl RunEventSink for FakeSink {
 
 struct FakeDispatcher {
     calls: AtomicUsize,
+    callers: Mutex<Vec<Option<CallerIdentity>>>,
 }
 
 impl FakeDispatcher {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             calls: AtomicUsize::new(0),
+            callers: Mutex::new(Vec::new()),
         })
     }
 }
@@ -49,6 +54,7 @@ impl FakeDispatcher {
 impl AgentDispatcher for FakeDispatcher {
     fn dispatch(&self, request: AgentRequest) -> Result<Value, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.callers.lock().unwrap().push(request.caller.clone());
         Ok(Value::String(request.prompt))
     }
 }
@@ -114,12 +120,28 @@ fn missing_workflow_name_is_reported() {
 #[test]
 fn script_path_reads_the_file() {
     let dir = TempDir::new();
-    let script = dir.path().join("file.js");
+    let scripts = dir.path().join("scripts");
+    fs::create_dir_all(&scripts).expect("scripts dir");
+    let script = scripts.join("file.js");
     fs::write(&script, SCRIPT).expect("write script");
     let service = service(dir.path());
     let value =
         run(&service, &json!({ "scriptPath": script.to_string_lossy() })).expect("tool result");
     assert_eq!(value["status"], "completed");
+}
+
+#[test]
+fn script_path_outside_storage_is_rejected() {
+    let dir = TempDir::new();
+    let outer = std::env::temp_dir().join(format!("codeagent-wf-outside-{}", uuid::Uuid::new_v4()));
+    let script = outer.join("file.js");
+    fs::create_dir_all(&outer).expect("outer dir");
+    fs::write(&script, SCRIPT).expect("write script");
+    let service = service(dir.path());
+    let failure = run(&service, &json!({ "scriptPath": script.to_string_lossy() }))
+        .expect_err("outside scriptPath");
+    assert_eq!(failure.code, "workflow_invalid_input");
+    let _ = fs::remove_dir_all(&outer);
 }
 
 #[test]
@@ -157,6 +179,31 @@ fn inline_script_receives_args() {
 }
 
 #[test]
+fn tool_propagates_the_caller_to_subagent_dispatch() {
+    let dir = TempDir::new();
+    let dispatcher = FakeDispatcher::new();
+    let service = WorkflowService::new(
+        dir.path(),
+        vec![DiscoveryRoot::new(WorkflowSource::Project, dir.path())],
+        Arc::new(FakeRegistrar),
+        Arc::new(FakeSink),
+        dispatcher.clone(),
+        Quota::default(),
+        None,
+    );
+    let source = format!("{META}const value = await agent('a'); return value");
+    let caller = CallerIdentity::new("session-3", "main-3");
+    let value = run_with_caller(&service, &json!({ "script": source }), Some(&caller))
+        .expect("tool result");
+    assert_eq!(value["status"], "completed");
+    let callers = dispatcher.callers.lock().unwrap();
+    assert!(callers.iter().any(|seen| {
+        seen.as_ref()
+            .is_some_and(|seen| seen.session_id == "session-3" && seen.agent_id == "main-3")
+    }));
+}
+
+#[test]
 fn unknown_fields_are_rejected() {
     let dir = TempDir::new();
     let service = service(dir.path());
@@ -176,7 +223,9 @@ fn one_source_is_required() {
 #[test]
 fn script_path_wins_over_script() {
     let dir = TempDir::new();
-    let script = dir.path().join("named.js");
+    let scripts = dir.path().join("scripts");
+    fs::create_dir_all(&scripts).expect("scripts dir");
+    let script = scripts.join("named.js");
     fs::write(&script, SCRIPT).expect("write script");
     let service = service(dir.path());
     let value = run(

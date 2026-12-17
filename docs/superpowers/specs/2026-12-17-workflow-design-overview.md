@@ -1728,20 +1728,19 @@ flowchart LR
 
 ### G.2 测试证据
 
-二十个集成套件、132 个用例，均为 `cargo test --locked` 通过：合同 15、发现 9、运行状态 10、受理 4、进度/控制/续跑 8、Boa 执行 7、工具 9、运行器 4、视图 6、准入 5、结构化返回 8、阶段事件 4、嵌套执行 5、嵌套文件型 4、服务门面 5、HTTP 8、续跑 6、门控 6、任务登记 6、子代理派发 3。
+二十一个集成套件、138 个用例，均为 `cargo test --locked` 通过：合同 15、发现 9、运行状态 10、受理 4、进度/控制/续跑 8、Boa 执行 7、工具 11、运行器 4、视图 6、准入 5、结构化返回 8、阶段事件 4、嵌套执行 5、嵌套文件型 4、服务门面 5、HTTP 9、续跑 6、门控 6、任务登记 6、子代理派发 3、布局 3；同一命令下的插件生命周期套件另有 16 个用例通过。
 
 ### G.3 对外面状态
 
-7 条路由、工具定义、DTO 形状都已实现且与冻结契约对齐，但**尚未挂进插件运行时**：没有注册工具、没有登记路由、没有发布服务。因此对外行为仍是零变化（没有"半开"的入口）。
+7 条路由与 `Workflow` 工具已经**挂进插件运行时**：`ExecutionPlansConfig.workflow` 非空且任务槽/子代理槽在位时，插件在启动时构造 `WorkflowService`、注册工具、登记 7 条路由，代次退出时撤回工具；端口缺席时只记 WARN 并整体跳过，不出现"半开"入口。HTTP 与工具入口的调用方身份都已贯通到子代理派发。
 
-### G.4 剩余接线（唯一未完成项）
+### G.4 剩余工作（非阻塞）
 
-1. **装配入口**：`execution-plans` 的 `plugin.rs` 需要解析 `TaskJobsService` / `SubagentService` / `HttpServerService` / 工具运行时，构造 `WorkflowService` 并注册工具与路由。
-2. **工作目录来源**：`WorkflowService::new` 需要产物目录与发现根；`ExecutionPlansConfig` 目前没有这两个字段，装配前要先决定工作区/配置来源（这一步会影响宿主装配代码）。
-3. **会话贯通**：HTTP 的 `session_id` 需要从 `RunBody` 传到 `AcceptanceInput.session_id`（服务层当前提供 `None`），否则 `TaskJobsRegistrar` 会按"无会话"拒绝登记。
-4. **调用方身份约定**：`SubagentDispatcher` 的 `CallerContext.agent_id` 由装配方显式传入；工作流自身不是已受理父代理，需要确定以哪个身份派生子代理。
-5. **budget / 令牌统计**：`WorkflowBudgetSummary` 仍为空；需要模型用量来源。
-6. **续跑 HTTP 入口**：冻结请求体没有 `resumeFromRunId`，未擅自增加；续跑目前只在服务层可用。
+1. **bundled/插件三档脚本**：目前发现根是 user + project 两级；bundled 物化与插件目录尚未接入。
+2. **产物文件名**：运行产物当前是 `<storage>/workflows/<runId>/{script.js,run.json,journal.jsonl,output.json}`；参考实现是 `<runId>.json` + `scripts/<slug>-<runId>.js`，如需逐字对齐可再迁移。
+3. **budget / 令牌统计**：`WorkflowBudgetSummary` 仍为空；需要模型用量来源。
+4. **续跑 HTTP 入口**：冻结请求体没有 `resumeFromRunId`，未擅自增加；续跑目前只在服务层可用。
+5. **审批门控接线**：`gate` 模块已实现判定，但尚未把 `ApprovalPort` 接到权限/审批服务。
 
 ### G.5 维护提示
 

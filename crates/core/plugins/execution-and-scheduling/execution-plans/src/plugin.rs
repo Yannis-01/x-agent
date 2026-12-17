@@ -52,12 +52,12 @@ use cordis_plugin_sdk::{
 use core_contracts::ModelRole;
 use skill_command_contracts::SlashCommandRegistryService;
 
+use crate::goal::attachments::register_goal_context_serializer;
 use crate::goal::command::{COMMAND_DESCRIPTION, COMMAND_NAME, GoalCommand};
 use crate::goal::continuation::{
     GoalContinuationListener, GoalTurnAccounting, mount_continuation, mount_turn_accounting,
 };
 use crate::goal::evaluation::{GoalEvaluator, ModelGoalEvaluator};
-use crate::goal::attachments::register_goal_context_serializer;
 use crate::goal::events::goal_update_notifier;
 use crate::goal::http;
 use crate::goal::model_text::ModelServiceTextCompletion;
@@ -76,6 +76,16 @@ pub struct ExecutionPlansConfig {
     pub tool_authority: Arc<tool_execution_contracts::ToolAuthority>,
     /// 替换默认评估器的评估器。只在测试里使用；为 `None` 时用基于模型调用的默认评估器。
     pub evaluator: Option<Arc<dyn GoalEvaluator>>,
+    /// Workflow 装配参数；`None` 时不挂载 Workflow（工具与路由都不出现）。
+    pub workflow: Option<WorkflowAssembly>,
+}
+
+/// Workflow 子系统的装配参数。
+pub struct WorkflowAssembly {
+    /// 用户级配置根（脚本与运行产物都在它下面）。
+    pub config_home: std::path::PathBuf,
+    /// 当前项目根（项目级脚本与产物净化键）。
+    pub project_root: std::path::PathBuf,
 }
 
 /// `execution_plans` 插件的装配错误。
@@ -95,6 +105,8 @@ pub enum ExecutionPlansPluginError {
     ToolRegistration,
     /// 公开事件映射没能登记到传输适配器上。
     PublicEvents,
+    /// Workflow 子系统没能完成装配（端口缺失以外的失败）。
+    Workflow,
 }
 
 impl std::fmt::Display for ExecutionPlansPluginError {
@@ -106,6 +118,7 @@ impl std::fmt::Display for ExecutionPlansPluginError {
             Self::RouteRegistration => f.write_str("the goal HTTP route could not be registered"),
             Self::ToolRegistration => f.write_str("a goal tool could not be registered"),
             Self::PublicEvents => f.write_str("the public event mappings could not be registered"),
+            Self::Workflow => f.write_str("the workflow subsystem could not be assembled"),
         }
     }
 }
@@ -244,6 +257,13 @@ impl Plugin for ExecutionPlansPlugin {
             tools::retire_tools(&tool_runtime, &registrations).await;
             return Err(error);
         }
+        // 8b. Workflow：端口在位时注册工具与路由；失败撤回目标工具，整体装配失败。
+        if let Some(assembly) = &config.workflow
+            && let Err(error) = mount_workflow(&context, &tool_runtime, &scope, assembly).await
+        {
+            tools::retire_tools(&tool_runtime, &registrations).await;
+            return Err(error);
+        }
 
         // 9. 清理动作。代次已经关闭时登记不上：清理动作不会再被调用，这里直接撤回工具。
         if let Err(error) = tools::defer_cleanup(
@@ -331,4 +351,66 @@ fn register_route(
         .map_err(|_| ExecutionPlansPluginError::RouteRegistration)?;
     http::register(context, &registrar, service)
         .map_err(|_| ExecutionPlansPluginError::RouteRegistration)
+}
+
+/// 装配 Workflow：任务槽与子代理槽都在位时才注册工具与 7 条路由。
+async fn mount_workflow(
+    context: &PluginRunContext,
+    tool_runtime: &Arc<tool_execution_contracts::ToolRuntimeService>,
+    scope: &tool_execution_contracts::ScopeKey,
+    assembly: &WorkflowAssembly,
+) -> Result<(), ExecutionPlansPluginError> {
+    use task_jobs_contracts::services::TaskJobsService;
+
+    use crate::workflow::admission::Quota;
+    use crate::workflow::layout::WorkspaceLayout;
+    use crate::workflow::service::WorkflowService;
+    use crate::workflow::subagent_dispatch::SubagentDispatcher;
+    use crate::workflow::task_registry::TaskJobsRegistrar;
+
+    let Some(jobs) = optional::<TaskJobsService>(context) else {
+        tracing::warn!("the task jobs service is absent; the workflow tool and routes are skipped");
+        return Ok(());
+    };
+    let Some(subagent) = optional::<subagent_contracts::services::SubagentService>(context) else {
+        tracing::warn!("the subagent service is absent; the workflow tool and routes are skipped");
+        return Ok(());
+    };
+    let layout = WorkspaceLayout::new(&assembly.config_home, &assembly.project_root);
+    let registrar = Arc::new(TaskJobsRegistrar::new(Arc::clone(jobs.registry())));
+    let dispatcher = Arc::new(SubagentDispatcher::new(
+        Arc::clone(&subagent.subagent),
+        tokio::runtime::Handle::current(),
+    ));
+    let service = Arc::new(WorkflowService::new(
+        layout.runs_root(),
+        layout.discovery_roots(),
+        registrar.clone(),
+        registrar.clone(),
+        dispatcher,
+        Quota::default(),
+        None,
+    ));
+    let registration = tools::register_workflow_tool(tool_runtime, scope, Arc::clone(&service))
+        .map_err(|_| ExecutionPlansPluginError::ToolRegistration)?;
+    if let Ok(http_server) =
+        context.service_snapshot::<core_runtime_services::http_server::HttpServerService>()
+    {
+        let http_registrar = http_server
+            .registrar_for(context)
+            .map_err(|_| ExecutionPlansPluginError::RouteRegistration)?;
+        crate::workflow::http::register(context, &http_registrar, Arc::clone(&service))
+            .map_err(|_| ExecutionPlansPluginError::RouteRegistration)?;
+    } else {
+        tracing::warn!("the http server service is absent; the workflow routes are skipped");
+    }
+    let cancellation = context.cancellation();
+    let runtime = Arc::clone(tool_runtime);
+    context
+        .spawn_task(async move {
+            cancellation.cancelled().await;
+            tools::retire_tools(&runtime, &[registration]).await;
+        })
+        .map_err(|error| ExecutionPlansPluginError::Resource(ResourceError::from(error)))?;
+    Ok(())
 }

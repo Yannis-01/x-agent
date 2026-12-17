@@ -41,7 +41,7 @@ pub mod plugin;
 pub mod workflow;
 
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
-pub use plugin::{ExecutionPlansConfig, ExecutionPlansPlugin, Factory};
+pub use plugin::{ExecutionPlansConfig, ExecutionPlansPlugin, Factory, WorkflowAssembly};
 
 /// goal 相关日志的统一 target。
 ///

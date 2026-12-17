@@ -1,6 +1,6 @@
 # Workflow 合同校验 Implementation Plan
 
-> **状态（2026-12-17）**：合同 15、发现 9、运行状态 10、受理 4、进度/控制/续跑 8、Boa 执行 7、工具 9、运行器 4、视图 6、准入 5、结构化返回 8、阶段事件 4、嵌套执行 5、嵌套文件型 4、服务门面 5、HTTP 8、续跑 6、门控 6、任务登记 6、子代理派发 3——二十个套件共 132 个用例全部通过。后续里程碑见总览文档 §8。
+> **状态（2026-12-17）**：合同 15、发现 9、运行状态 10、受理 4、进度/控制/续跑 8、Boa 执行 7、工具 11、运行器 4、视图 6、准入 5、结构化返回 8、阶段事件 4、嵌套执行 5、嵌套文件型 4、服务门面 5、HTTP 9、续跑 6、门控 6、任务登记 6、子代理派发 3、布局 3——二十一个套件共 138 个用例全部通过；同一命令下插件生命周期套件 16 个用例通过。
 >
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -396,3 +396,15 @@ Expected: 全绿。
 - `workflow/src/service.rs`：新增 `run_source_with_session` / `start_named_with_options` 与内部 `run_source_full`；HTTP 的 `session_id` 现在会随 `AcceptanceInput` 进入受理，交给 `TaskJobsRegistrar` 登记任务。
 - `workflow/src/http.rs`：`run` 调用 `start_named_with_options(..., Some(&body.session_id), ...)`。
 - `tests/workflow_http.rs`：注册端口改为记录会话；新增"session_id 到达任务登记"用例（8 个用例）。
+
+## M27 已落地（插件装配 + 每次运行的调用方）
+
+- `workflow/src/execute.rs`：新增 `CallerIdentity`；`AgentRequest` 与 `ExecutionConfig` 携带 caller，执行器在每次 `agent()` 派发时附上。
+- `workflow/src/subagent_dispatch.rs`：`SubagentDispatcher` 改为只持有端口与运行时句柄，`CallerContext` 从 `AgentRequest.caller` 取——同一插件进程里的不同运行不再共享一个"父身份"。
+- `workflow/src/service.rs`：`run_*_with_caller` / `start_named_with_options(caller)`；`scriptPath` 白名单（只允许 `<runs_root>/scripts` 与 `<storage>/subagents/workflows`）。
+- `workflow/src/layout.rs`：`WorkspaceLayout` 从配置根与项目根推导用户/项目脚本根、净化后的项目产物根与 `workflows/` 运行根。
+- `workflow/src/tool.rs`：工具从 `ToolExecution` 的可信调用方取会话与 agent；`scriptPath` 越界在派发前拒绝。
+- `workflow/src/http.rs`：HTTP 入口以 `session_id` 同时作为会话与父身份（与参考实现的 `agentId ?? sessionId` 一致）；新增 `register`，把 7 条路由登记到宿主 HTTP 服务。
+- `execution-plans/src/plugin.rs`：`WorkflowAssembly` 配置 + `mount_workflow`：任务槽与子代理槽在位时构造 `WorkflowService`、注册 `Workflow` 工具与 7 条路由，代次退出时撤回工具；任一端口缺席时只记 WARN 并跳过。
+- `bootstrap-runtime`：挂载 execution-plans 时传入 `config_home`（与 session 配置一致）与当前项目根；插件测试显式传 `workflow: None`。
+- 黑盒测试：`workflow_http` 断言"HTTP 的 session 会变成子代理派发的 caller"；`workflow_tool` 断言"工具入口的 caller 会到达派发"；`workflow_layout` 覆盖目录净化与发现根顺序；`plugin` 套件在 `workflow: None` 下保持通过。

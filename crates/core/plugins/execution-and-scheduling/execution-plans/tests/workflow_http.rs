@@ -13,7 +13,9 @@ use codeagent_plugin_execution_plans::workflow::acceptance::{
     RegistrationRequest, RunEventSink, TaskRegistrar,
 };
 use codeagent_plugin_execution_plans::workflow::admission::Quota;
-use codeagent_plugin_execution_plans::workflow::execute::{AgentDispatcher, AgentRequest};
+use codeagent_plugin_execution_plans::workflow::execute::{
+    AgentDispatcher, AgentRequest, CallerIdentity,
+};
 use codeagent_plugin_execution_plans::workflow::http::router;
 use codeagent_plugin_execution_plans::workflow::service::WorkflowService;
 use serde_json::{Value, json};
@@ -50,10 +52,21 @@ impl RunEventSink for FakeSink {
     fn run_started(&self, _run_id: &str, _name: &str, _task_id: &str) {}
 }
 
-struct FakeDispatcher;
+struct FakeDispatcher {
+    callers: Arc<Mutex<Vec<Option<CallerIdentity>>>>,
+}
+
+impl FakeDispatcher {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            callers: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+}
 
 impl AgentDispatcher for FakeDispatcher {
     fn dispatch(&self, request: AgentRequest) -> Result<Value, String> {
+        self.callers.lock().unwrap().push(request.caller.clone());
         Ok(Value::String(request.prompt))
     }
 }
@@ -85,13 +98,21 @@ fn app(dir: &Path) -> Router {
 }
 
 fn app_with_sessions(dir: &Path, sessions: Arc<Mutex<Vec<Option<String>>>>) -> Router {
+    app_with_parts(dir, sessions, FakeDispatcher::new())
+}
+
+fn app_with_parts(
+    dir: &Path,
+    sessions: Arc<Mutex<Vec<Option<String>>>>,
+    dispatcher: Arc<FakeDispatcher>,
+) -> Router {
     let registrar = FakeRegistrar { sessions };
     let service = WorkflowService::new(
         dir,
         vec![DiscoveryRoot::new(WorkflowSource::Project, dir)],
         Arc::new(registrar),
         Arc::new(FakeSink),
-        Arc::new(FakeDispatcher),
+        dispatcher,
         Quota::default(),
         None,
     );
@@ -358,6 +379,45 @@ fn run_passes_the_session_to_task_registration() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("the session never reached task registration");
+    });
+}
+
+#[test]
+fn http_run_propagates_the_caller_to_subagent_dispatch() {
+    let dir = TempDir::new();
+    fs::write(dir.path().join("demo.js"), SCRIPT).expect("write script");
+    let dispatcher = FakeDispatcher::new();
+    let router = app_with_parts(
+        dir.path(),
+        Arc::new(Mutex::new(Vec::new())),
+        dispatcher.clone(),
+    );
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    runtime.block_on(async {
+        let (status, _) = post_json(
+            &router,
+            "/workflow/demo/run",
+            json!({ "session_id": "session-7" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let run_id = latest_run_id(&router).await;
+        for _ in 0..200 {
+            let (_, detail) = get(&router, &format!("/workflow/{run_id}")).await;
+            if detail["status"] == "completed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let callers = dispatcher.callers.lock().unwrap();
+        assert!(
+            callers.iter().any(|caller| {
+                caller.as_ref().is_some_and(|caller| {
+                    caller.session_id == "session-7" && caller.agent_id == "session-7"
+                })
+            }),
+            "the caller identity never reached subagent dispatch"
+        );
     });
 }
 

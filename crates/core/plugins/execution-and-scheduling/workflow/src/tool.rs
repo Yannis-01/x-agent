@@ -9,10 +9,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tool_execution_contracts::{
-    ToolBodyOutput, ToolDefinition, ToolEffect, ToolName, ToolRawOutput, ToolResult,
+    ToolBodyOutput, ToolDefinition, ToolEffect, ToolExecution, ToolName, ToolRawOutput, ToolResult,
     ToolRuntimeError,
 };
 
+use crate::workflow::execute::CallerIdentity;
 use crate::workflow::service::{ServiceError, WorkflowService};
 
 /// 工具名。
@@ -31,6 +32,15 @@ pub struct ToolFailure {
 
 /// 运行 `Workflow` 工具。
 pub fn run(service: &WorkflowService, arguments: &Value) -> Result<Value, ToolFailure> {
+    run_with_caller(service, arguments, None)
+}
+
+/// 带调用方身份运行 `Workflow` 工具。
+pub fn run_with_caller(
+    service: &WorkflowService,
+    arguments: &Value,
+    caller: Option<&CallerIdentity>,
+) -> Result<Value, ToolFailure> {
     let Some(object) = arguments.as_object() else {
         return Err(invalid(
             "expected an object with script, scriptPath or name",
@@ -53,13 +63,20 @@ pub fn run(service: &WorkflowService, arguments: &Value) -> Result<Value, ToolFa
         .get("args")
         .map(|args| serde_json::to_string(args).unwrap_or_else(|_| "null".to_owned()))
         .unwrap_or_else(|| "null".to_owned());
+    if let Some(path) = script_path
+        && !service.allows_script_path(std::path::Path::new(path))
+    {
+        return Err(invalid(
+            "scriptPath must be inside the workflow storage directory",
+        ));
+    }
     // 命名工作流后台启动：立即回执，随后用运行列表/详情查询进展。
     if script.is_none()
         && script_path.is_none()
         && let Some(name) = name
     {
         let run_id = service
-            .start_named_with_args(name, &args_json, now_ms)
+            .start_named_with_options(name, &args_json, caller, now_ms)
             .map_err(failure)?;
         return Ok(json!({
             "runId": run_id,
@@ -77,11 +94,11 @@ pub fn run(service: &WorkflowService, arguments: &Value) -> Result<Value, ToolFa
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or("workflow");
-        service.run_source_with_args(name, &source, &args_json, now_ms)
+        service.run_source_with_caller(name, &source, &args_json, caller, now_ms)
     } else if let Some(source) = script {
-        service.run_source_with_args("workflow", source, &args_json, now_ms)
+        service.run_source_with_caller("workflow", source, &args_json, caller, now_ms)
     } else {
-        service.run_named_with_args(name.unwrap_or_default(), &args_json, now_ms)
+        service.run_named_with_caller(name.unwrap_or_default(), &args_json, caller, now_ms)
     };
     let completed = completed.map_err(failure)?;
     Ok(json!({
@@ -105,14 +122,17 @@ pub fn definition(service: Arc<WorkflowService>) -> Result<ToolDefinition, ToolR
         Arc::new(move |execution| {
             let service = Arc::clone(&service);
             Box::pin(async move {
+                let caller = caller_of(&execution)?;
                 let arguments = execution.prepared().effective_arguments().clone();
-                Ok(match run(service.as_ref(), &arguments) {
-                    Ok(value) => ToolBodyOutput::Produced(ToolRawOutput::new(value)),
-                    Err(failure) => ToolBodyOutput::Denied {
-                        reason: failure.reason,
-                        code: Some(failure.code.to_owned()),
+                Ok(
+                    match run_with_caller(service.as_ref(), &arguments, Some(&caller)) {
+                        Ok(value) => ToolBodyOutput::Produced(ToolRawOutput::new(value)),
+                        Err(failure) => ToolBodyOutput::Denied {
+                            reason: failure.reason,
+                            code: Some(failure.code.to_owned()),
+                        },
                     },
-                })
+                )
             })
         }),
         Arc::new(describe_output),
@@ -169,6 +189,17 @@ fn failure(error: ServiceError) -> ToolFailure {
         ServiceError::Run(_) | ServiceError::Io(_) => "workflow_failed",
     };
     ToolFailure { code, reason }
+}
+
+/// 从工具执行上下文取可信调用方身份；空会话属于调用错误。
+fn caller_of(execution: &ToolExecution) -> Result<CallerIdentity, ToolRuntimeError> {
+    let caller = execution.prepared().context().access().caller();
+    let session = caller.session_id().clone();
+    let agent = caller.agent_id().clone();
+    if session.is_empty() {
+        return Err(invalid_input("the trusted caller identity has no session"));
+    }
+    Ok(CallerIdentity::new(session.as_str(), agent.as_str()))
 }
 
 /// 入参形状错误：只引用字段名。
