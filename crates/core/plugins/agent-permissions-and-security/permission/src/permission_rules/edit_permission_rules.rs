@@ -251,9 +251,15 @@ impl EditPermissionRules for EditAllPermissionRules {
                             "source session requires sessionId in directory".into(),
                         ));
                     };
-                    self.sessions.replace_permission_rules(&session_id, &rules).await
+                    self.sessions
+                        .replace_permission_rules(&session_id, &rules)
+                        .await
                 }
-                _ => self.configured.replace_permission_rules(rules, directory).await,
+                _ => {
+                    self.configured
+                        .replace_permission_rules(rules, directory)
+                        .await
+                }
             }
         })
     }

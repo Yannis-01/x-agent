@@ -8,6 +8,9 @@
 
 use crate::support;
 
+// 子代理范围的端口替身与业务单测共用一份（`tests/support/subagent_scope_ports.rs`）。
+use crate::support::subagent_scope_ports as scope_ports;
+
 use context_management_contracts::session::MessageExt;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
@@ -32,6 +35,7 @@ use codeagent_plugin_session_management::codeagent::session_revert::{
 };
 use codeagent_plugin_session_management::plugin::codeagent::session_revert::SessionRevertPlugin;
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
+use context_management_contracts::session::SessionApi;
 use context_management_contracts::session::file_backup::DiffStats;
 use context_management_contracts::session::service::session_revert::SessionRevertedEvent;
 use context_management_contracts::session::service::{
@@ -59,10 +63,15 @@ use context_management_contracts::{BoxFuture, SessionId, TurnId};
 use cordis_plugin_sdk::{
     Listener, ListenerOptions, Plugin, PluginRunContext, PreparedPlugin, ResourceError, Service,
 };
+use core_contracts::{AgentId, ToolCallId};
 use core_contracts::{ModelRef, ModelRole, ModelRouteScope};
 use model_access_contracts::{ModelSelectionBackend, ModelSelectionError, SessionModelChoice};
 use model_selection_contracts::services::ModelSelector;
 use support::*;
+use tool_execution_contracts::{
+    ToolAuthority, ToolCall, ToolExecutionState, ToolFileEdit, ToolInvocationResult, ToolName,
+    ToolOutcome, ToolResult,
+};
 
 // ---- 会话历史与事件口的假件 ----
 
@@ -84,6 +93,8 @@ struct HistoryState {
     checkpoint_calls: Vec<RecordedCheckpoint>,
     /// `enter:<id>` / `exit:<id>` 事件序列：串行化断言用。
     sequence: Vec<String>,
+    /// 每次 `revert_effects` 的目标会话，按调用顺序。
+    reverted_sessions: Vec<SessionId>,
     report: EffectRollbackReport,
     revert_error: Option<HistoryError>,
     checkpoint_error: Option<HistoryError>,
@@ -122,6 +133,10 @@ impl FakeHistory {
 
     fn revert_calls(&self) -> Vec<(MessageId, Option<MessageId>)> {
         self.locked().revert_calls.clone()
+    }
+
+    fn reverted_sessions(&self) -> Vec<SessionId> {
+        self.locked().reverted_sessions.clone()
     }
 
     fn checkpoint_calls(&self) -> Vec<RecordedCheckpoint> {
@@ -169,12 +184,13 @@ impl SessionHistoryApi for FakeHistory {
         to: Option<MessageId>,
     ) -> BoxFuture<'a, Result<EffectRollbackReport, HistoryError>> {
         self.push_sequence(format!("enter:{}", from.0));
-        let _ = session_id;
+        let session = session_id.clone();
         let history = self.clone();
         let call = (from.clone(), to);
         Box::pin(async move {
             let (report, error) = {
                 let mut state = history.locked();
+                state.reverted_sessions.push(session);
                 state.revert_calls.push(call);
                 (state.report.clone(), state.revert_error.clone())
             };
@@ -298,6 +314,7 @@ impl FakeRuntime {
                 runtime_id: "runtime-test".into(),
                 session_id: session_id.clone(),
                 agent_instance_id: "instance-test".into(),
+                ..AgentIdentity::default()
             },
             agent_state: AgentState {
                 status: self.status,
@@ -678,6 +695,23 @@ fn ids(values: &[&str]) -> Vec<MessageId> {
     values.iter().map(|id| MessageId((*id).into())).collect()
 }
 
+/// 把 RFC3339 文本解析成时刻，用来布置「锚点之前/之后派发」的子代理记录。
+fn instant(text: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .expect("the test literals are RFC3339")
+        .with_timezone(&chrono::Utc)
+}
+
+/// 夹具变体：额外装配子代理端口（判定「锚点之后派发的子会话」）。
+fn harness_with_subagent_scope(subagent: &Arc<scope_ports::FakeSubagent>) -> Harness {
+    let mut harness = harness();
+    harness.revert = harness
+        .revert
+        .clone()
+        .with_subagent_scope(scope_ports::coordination(subagent));
+    harness
+}
+
 // ---- 回退编排 ----
 
 #[test]
@@ -759,6 +793,72 @@ fn conversation_skips_file_rollback_but_truncates_and_emits() {
     assert!(result.revert.diff.is_none());
     assert_eq!(h.events.emitted().len(), 1, "只发一条回退完成通知");
     assert!(h.revert.pending_revert(&h.sid()).is_some());
+}
+
+#[test]
+fn a_both_revert_also_rolls_back_the_subagent_file_effects() {
+    let subagent = Arc::new(scope_ports::FakeSubagent::new());
+    let h = harness_with_subagent_scope(&subagent);
+    let mut before = user("m1");
+    before.head_mut().timestamp = "2026-12-14T09:00:00Z".to_owned();
+    let mut anchor = assistant("m2");
+    anchor.head_mut().timestamp = "2026-12-14T10:00:00Z".to_owned();
+    h.seed(vec![before, anchor]);
+    let child = SessionId::from("child-1");
+    h.session.register(&child);
+    subagent.with_task(&h.sid(), "child-1", instant("2026-12-14T10:30:00Z"));
+    subagent.with_task(&h.sid(), "child-0", instant("2026-12-14T08:00:00Z"));
+
+    h.revert("m2", Some(RevertOperation::Both))
+        .expect("both revert succeeds");
+
+    // 父会话先回退，紧随其后是锚点之后派发的子会话；更早派发的 child-0 不在范围内。
+    assert_eq!(
+        h.history.reverted_sessions(),
+        vec![h.sid(), child],
+        "父会话与锚点之后的子会话都要回退文件变更"
+    );
+}
+
+#[test]
+fn a_both_revert_skips_subagent_effects_dispatched_before_the_anchor() {
+    let subagent = Arc::new(scope_ports::FakeSubagent::new());
+    let h = harness_with_subagent_scope(&subagent);
+    let mut before = user("m1");
+    before.head_mut().timestamp = "2026-12-14T09:00:00Z".to_owned();
+    let mut anchor = assistant("m2");
+    anchor.head_mut().timestamp = "2026-12-14T10:00:00Z".to_owned();
+    h.seed(vec![before, anchor]);
+    subagent.with_task(&h.sid(), "child-0", instant("2026-12-14T08:00:00Z"));
+
+    h.revert("m2", Some(RevertOperation::Both))
+        .expect("both revert succeeds");
+
+    assert_eq!(
+        h.history.reverted_sessions(),
+        vec![h.sid()],
+        "锚点之前派发的子代理不受这次回退影响"
+    );
+}
+
+#[test]
+fn a_conversation_revert_does_not_touch_subagent_file_effects() {
+    let subagent = Arc::new(scope_ports::FakeSubagent::new());
+    let h = harness_with_subagent_scope(&subagent);
+    let mut before = user("m1");
+    before.head_mut().timestamp = "2026-12-14T09:00:00Z".to_owned();
+    let mut anchor = assistant("m2");
+    anchor.head_mut().timestamp = "2026-12-14T10:00:00Z".to_owned();
+    h.seed(vec![before, anchor]);
+    subagent.with_task(&h.sid(), "child-1", instant("2026-12-14T10:30:00Z"));
+
+    h.revert("m2", Some(RevertOperation::Conversation))
+        .expect("conversation revert succeeds");
+
+    assert!(
+        h.history.reverted_sessions().is_empty(),
+        "只回退会话时不动文件，也不碰子会话"
+    );
 }
 
 #[test]
@@ -1805,4 +1905,131 @@ async fn http_revert_endpoint_maps_busy_to_conflict() {
         fiber.dispose().await.unwrap();
     }
     drop(runtime);
+}
+
+/// 黑盒链路：真实 session-history + 真实 file-backup + 真实回退编排。
+///
+/// 子会话执行一次编辑（`tool.execute.result` 的契约形态，caller 是子会话），变更记在**子会话**
+/// 名下；父会话只回退自己的消息（`code`），子会话改过的文件也必须被写回编辑前内容。
+#[tokio::test]
+async fn a_parent_revert_restores_a_child_session_file_change() {
+    use codeagent_plugin_session_management::codeagent::file_backup::{
+        FileBackup, FileHistoryStore, NoopFileBackupEvents,
+    };
+    use codeagent_plugin_session_management::codeagent::session_history::SessionHistory;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let file = workspace.join("child.txt");
+    // 工具已完成写入：相当于子代理 Edit 之后的磁盘状态，编辑前内容是 `alpha`。
+    std::fs::write(&file, "beta\n").expect("edited file");
+
+    let parent = SessionId::from("parent");
+    let child = SessionId::from("child");
+    let session = Arc::new(FakeSession::new());
+    session.register(&parent);
+    session.register(&child);
+    let mut anchor_message = assistant("m2");
+    anchor_message.head_mut().timestamp = "2026-12-14T10:00:00Z".to_owned();
+    session.set_messages(vec![user("m1"), anchor_message]);
+    session
+        .change_cwd(&parent, workspace.clone())
+        .expect("parent cwd");
+    session
+        .change_cwd(&child, workspace.clone())
+        .expect("child cwd");
+    let session_service = Arc::new(SessionService {
+        api: Box::new((*session).clone()),
+    });
+
+    // 真实 session-history + 真实 file-backup：子会话的变更按工具运行所在会话落库。
+    let history = Arc::new(SessionHistoryService {
+        api: Box::new(SessionHistory::new()),
+    });
+    let store = FileHistoryStore::open_in_memory().expect("file history store");
+    let backup = FileBackup::new(
+        store,
+        Arc::clone(&session_service),
+        Arc::clone(&history),
+        Arc::new(NoopFileBackupEvents),
+    )
+    .with_backup_root(dir.path().join("file-history"));
+    history
+        .api
+        .register_backup_service(Box::new(backup.clone()))
+        .expect("register file backup service");
+    backup
+        .on_tool_result(&child_edit_result(&child, &file))
+        .await
+        .expect("record the child edit");
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("read edited file"),
+        "beta\n"
+    );
+
+    // 子代理端口报告「锚点之后派发」的子会话。
+    let subagent = Arc::new(scope_ports::FakeSubagent::new());
+    subagent.with_task(&parent, "child", instant("2026-12-14T10:30:00Z"));
+    let events = Arc::new(RecordingEvents::default());
+    let backend = InMemoryBackend::new();
+    let revert = SessionRevert::new(
+        Arc::clone(&session_service),
+        Arc::clone(&history),
+        events,
+        transcript_service(&backend),
+    )
+    .with_subagent_scope(scope_ports::coordination(&subagent));
+
+    let result = revert
+        .revert_session(SessionRevertParams {
+            session_id: parent.clone(),
+            message_id: MessageId("m2".into()),
+            part_id: None,
+            operation: Some(RevertOperation::Both),
+        })
+        .await
+        .expect("both revert succeeds");
+
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("read restored file"),
+        "alpha\n",
+        "父会话回退必须把子会话改过的文件写回编辑前内容"
+    );
+    let stats = result.revert.diff.expect("diff stats");
+    assert!(
+        stats
+            .files_changed
+            .iter()
+            .any(|path| path.ends_with("child.txt")),
+        "回退报告应包含子会话改过的文件：{:?}",
+        stats.files_changed
+    );
+}
+
+/// 子会话执行一次 `Edit` 后的工具结果：caller 指向执行它的会话（子会话）。
+fn child_edit_result(session: &SessionId, file: &std::path::Path) -> ToolInvocationResult {
+    let caller = ToolAuthority::default()
+        .caller(AgentId::new("agent-child"), session.clone(), Vec::new())
+        .expect("trusted caller");
+    let call = Arc::new(ToolCall {
+        call_id: ToolCallId::new("call-child-edit"),
+        name: ToolName::new("Edit").expect("tool name"),
+        arguments: serde_json::Value::Null,
+    });
+    let arguments = serde_json::json!({
+        "file_path": file.to_string_lossy(),
+        "old_string": "alpha",
+        "new_string": "beta",
+    });
+    ToolInvocationResult::new(
+        call,
+        caller.reference(),
+        Some(Arc::new(arguments)),
+        None,
+        Ok(ToolOutcome::Completed(ToolResult::text("edited child.txt"))),
+        ToolExecutionState::Returned,
+    )
+    .with_file_edits(vec![ToolFileEdit::Changed {
+        path: file.to_string_lossy().into_owned(),
+    }])
 }

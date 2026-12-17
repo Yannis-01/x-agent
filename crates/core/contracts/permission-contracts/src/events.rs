@@ -5,7 +5,7 @@
 //! 不使用对外格式。事件类型集中定义在这里：Cordis 按类型标识和事件名识别事件，监听方必须复用
 //! 这里的类型，不能各自定义同名事件。
 use cordis_plugin_sdk::Event;
-use core_contracts::InheritanceTree;
+use core_contracts::AgentIdentity;
 pub use core_domain_events::{EventEnvelope, EventVisibility};
 use serde::Serialize;
 use serde_json::Value;
@@ -35,7 +35,7 @@ pub struct PermissionRequestAskedProperties {
     /// 这是进程内事件的路由事实：宿主映射按根节点确定对外事件的会话。它不进入对外载荷，
     /// 客户端只从 `sessionID` 读取最终路由。
     #[serde(skip_serializing)]
-    pub inheritance_tree: Option<InheritanceTree>,
+    pub identity: Option<AgentIdentity>,
 }
 
 /// `permission-approval/request.timed_out` 的属性：请求等待回复已到期。
@@ -49,7 +49,7 @@ pub struct PermissionRequestTimedOutProperties {
     ///
     /// 这是进程内事件的路由事实，不进入对外载荷。
     #[serde(skip_serializing)]
-    pub inheritance_tree: Option<InheritanceTree>,
+    pub identity: Option<AgentIdentity>,
 }
 
 /// 审批请求的终态。
@@ -94,7 +94,7 @@ pub struct PermissionRequestResolvedProperties {
     ///
     /// 这是进程内事件的路由事实，不进入对外载荷。
     #[serde(skip_serializing)]
-    pub inheritance_tree: Option<InheritanceTree>,
+    pub identity: Option<AgentIdentity>,
 }
 
 /// 长期授权的处理结果。
@@ -129,12 +129,12 @@ pub struct PermissionRequestEffectResolvedProperties {
     ///
     /// 这是进程内事件的路由事实，不进入对外载荷。
     #[serde(skip_serializing)]
-    pub inheritance_tree: Option<InheritanceTree>,
+    pub identity: Option<AgentIdentity>,
 }
 
 /// 子代理事件的最终路由会话；根节点自己发起时返回 `None`，调用方保持原会话。
-pub fn permission_routing_session_id(tree: Option<&InheritanceTree>) -> Option<&str> {
-    crate::inheritance_tree::subagent_root_agent_id(tree?).map(core_contracts::AgentId::as_str)
+pub fn permission_routing_session_id(identity: Option<&AgentIdentity>) -> Option<&str> {
+    identity.map(|identity| identity.main_session_id.as_str())
 }
 
 /// `permission/session.mode_changed` 的属性：会话的权限模式已切换。

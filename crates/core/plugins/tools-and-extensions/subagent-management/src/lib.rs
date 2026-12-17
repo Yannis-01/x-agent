@@ -8,6 +8,7 @@
 //! 任务状态与恢复，都不在本插件内。这些由消费定义的 agent 循环侧负责；依赖
 //! 方向是单向的，本插件不依赖 agent 运行时，也不注册工具或触碰会话。
 
+mod analyze_details;
 mod builtin;
 mod catalog;
 mod definition;

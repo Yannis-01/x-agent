@@ -19,8 +19,9 @@ pub(super) fn catalog_for(
             catalog.register(*event_type, mapping.visibility())?;
         }
     }
-    // 模型分片、工具事件与实时流由总线在接收侧监听类型化领域事件，以信封落盘；
-    // 事件名就是领域事件名，对外 wire 名称在读侧转换时生成，需在此显式登记。
+    // 模型分片、工具事件与实时流由 agent-runtime 的注册器映射在激活时登记，
+    // 经统一信封路径落盘；事件名就是领域事件名，对外 wire 名称在读侧转换时生成。
+    // 此处预登记保持启动期目录完整。
     // `message.part.updated` 仍有 wire 写入方（内核投影与 session 映射）。
     for event_type in [
         "agent-runtime/loop.llm_chunk_received",

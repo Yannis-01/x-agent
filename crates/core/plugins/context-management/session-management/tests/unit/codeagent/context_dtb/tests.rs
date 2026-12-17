@@ -142,6 +142,25 @@ fn subagent_session_created_merges_guidances_and_isolates_state() {
 }
 
 #[test]
+fn subagent_start_resets_the_previous_window_and_wave() {
+    let (dtb, recorder) = component(enabled_config());
+    let agent = sid(AGENT);
+    drive_turns(&dtb, &agent, 13_u32, 1_000_u64);
+    assert!(dtb.on_session_created(&agent, Some("agent-1")).is_some());
+    let state = dtb.tracker_snapshot(AGENT).unwrap();
+    assert_eq!(state.conversation_turns, 1_u32);
+    assert_eq!(state.tool_turns, 0_u32);
+    assert_eq!(state.last_reminder_phase, 0_u32);
+    assert_eq!(recorder.take().last().unwrap().tool_turns, 0_u32);
+    // 与上次调用仅隔 1 毫秒，新窗口仍应从第一波开始。
+    assert!(
+        dtb.on_turn_end_at(&agent, &["Read".into()], 37_001_u64)
+            .is_none()
+    );
+    assert_eq!(dtb.tracker_snapshot(AGENT).unwrap().tool_turns, 1_u32);
+}
+
+#[test]
 fn user_input_resets_the_window_and_counts_the_turn() {
     let (dtb, _) = component(enabled_config());
     let session = sid(SESSION);

@@ -427,6 +427,7 @@ async fn deferred_context_resolves_from_the_agent_policy_table() {
         runtime_id: "runtime".into(),
         session_id: "session".into(),
         agent_instance_id: "agent".into(),
+        ..AgentIdentity::default()
     };
     let caller = authority
         .caller("agent".into(), "session".into(), vec![capability.clone()])

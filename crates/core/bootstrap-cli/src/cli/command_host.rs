@@ -579,7 +579,13 @@ impl LocalTuiHost for Launcher {
                     &std::env::current_exe()?,
                 )?;
                 core_bootstrap_runtime::host::release_startup_memory();
-                return terminal.run(std::future::pending()).await;
+                let trim_task = tokio::spawn(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                    core_bootstrap_runtime::host::release_startup_memory();
+                });
+                let result = terminal.run(std::future::pending()).await;
+                trim_task.abort();
+                return result;
             }
             // 显式设置已由带锁的独立槽位隔离，复用该槽位保留它自己的历史。
             let data_dir = if self.settings.startup.is_active() {

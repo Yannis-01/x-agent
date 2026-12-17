@@ -5,7 +5,7 @@ use std::time::Instant;
 use context_management_contracts::session::{Message, MessageExt, MessageId};
 use context_management_contracts::session_management::compact::compact::CompactionResult;
 use context_management_contracts::session_management::compact::{
-    CompactTrigger, PrefixFingerprint,
+    CompactResultOrigin, CompactTrigger, PrefixFingerprint,
 };
 use core_contracts::ModelRef;
 use sha2::{Digest, Sha256};
@@ -221,6 +221,8 @@ pub(crate) fn scope_prefix_fingerprint(messages: &[Message]) -> PrefixFingerprin
 /// 构造交付给压缩主流程的压缩结果：边界与摘要消息以新生成的操作标识构造，提交区间收窄到锚点。
 ///
 /// `messages_summarized` 固定为 0：提交时由压缩主流程按提交区间实际被压缩的消息条数填写。
+/// 来源固定为 `Prepared`：主流程据此知道这次结果是预备摘要在事件链中途交付的，下游订阅方
+/// 没有机会撤销。票据留空：预备摘要生成时没有登记会话修订，接线租约后由租约票据补齐。
 pub(crate) fn prepared_result(hit: PreparedHit, trigger: CompactTrigger) -> CompactionResult {
     CompactionResult {
         boundary_marker: hit.boundary_marker,
@@ -235,6 +237,8 @@ pub(crate) fn prepared_result(hit: PreparedHit, trigger: CompactTrigger) -> Comp
         messages_summarized: 0,
         direction: None,
         raw_summary: hit.summary_text,
+        commit_ticket: None,
+        origin: CompactResultOrigin::Prepared,
     }
 }
 

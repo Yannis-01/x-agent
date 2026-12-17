@@ -1,7 +1,7 @@
 //! compact 的数据结构与错误类型。
 
 use crate::CancellationToken;
-use crate::session_management::session::{Message, MessageId, MessageRevision};
+use crate::session_management::session::{CommitTicket, Message, MessageId, MessageRevision};
 use crate::session_management::transcript::OperationId;
 use core_contracts::ModelRef;
 use std::time::Instant;
@@ -17,6 +17,22 @@ pub enum CompactTrigger {
 pub enum CompactDirection {
     UpTo,
     From,
+}
+
+/// 压缩结果的来源。
+///
+/// 为何需要：预备摘要由预备插件在 `pre/compact` 事件链中途给出决策来交付，给出决策即结束
+/// 事件链，排在它后面的订阅方（会中止、改写自定义指令或自己给出结果的）不会运行。主流程
+/// 只有知道结果来自哪一侧，才能判断下游订阅方是否还有机会撤销这次压缩。
+///
+/// 迁移说明：本枚举随 [`CompactionResult`] 一起迁回 CodeAgentContracts，不得只搬字段不搬语义。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompactResultOrigin {
+    /// 由压缩引擎或下游订阅方生成的普通压缩结果。
+    #[default]
+    Engine,
+    /// 预备摘要：轮次开始时后台预生成、经校验链在 `pre/compact` 上交付。
+    Prepared,
 }
 
 #[derive(Clone, Debug)]
@@ -35,6 +51,20 @@ pub struct CompactionResult {
     pub messages_summarized: u32,
     pub direction: Option<CompactDirection>,
     pub raw_summary: String,
+    /// 提交票据：生成摘要时的操作标识与目标会话修订号。
+    ///
+    /// 为何需要：摘要生成与提交之间隔着模型调用，期间会话可能继续写入。带票据的结果在提交
+    /// 前核对目标修订号，不一致时以可诊断错误结束，而不是把「依据旧内容生成的摘要」写到已经
+    /// 变化的历史上。只有能读到生成时会话修订的生成方（手动接管、将来的预备摘要租约）填写；
+    /// 压缩引擎路径没有生成时快照，留空即不核对。
+    ///
+    /// 迁移说明：本字段与 `PreparedLease.ticket` 迁回 CodeAgentContracts 时必须一起搬，
+    /// 两处票据各说各话会导致租约交付与提交校验对不上。
+    pub commit_ticket: Option<CommitTicket>,
+    /// 结果来源；主流程据此判断下游订阅方是否还有机会撤销这次压缩。
+    ///
+    /// 迁移说明：随本结构与 [`CompactResultOrigin`] 一起迁回 CodeAgentContracts。
+    pub origin: CompactResultOrigin,
 }
 
 /// 压缩提交成功后的回执：新修订与本次压缩的操作 ID。
@@ -78,6 +108,12 @@ pub enum CompactError {
     /// 已有引擎注册，重复注册被拒绝。
     EngineAlreadyRegistered,
     RevisionConflict,
+    /// 提交票据的目标修订号与当前会话修订不一致。
+    ///
+    /// 为何需要：摘要生成之后会话已有新消息写入时，这份摘要依据的内容已不是提交要替换的
+    /// 内容。用独立变体与 `RevisionConflict` 区分：后者是写入仲裁的瞬时冲突、可以重试，前者
+    /// 只能由调用方重新生成摘要，不得静默改用最新修订提交。
+    CommitTicketMismatch,
     ValidationFailed(String),
 }
 

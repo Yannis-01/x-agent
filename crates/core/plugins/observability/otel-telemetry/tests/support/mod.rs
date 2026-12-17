@@ -79,6 +79,14 @@ impl<'a> Run<'a> {
             runtime_id: "runtime".into(),
             session_id: self.session.into(),
             agent_instance_id: format!("instance-{}", self.session).into(),
+            agent_id: format!("agent-{}", self.session).into(),
+            agent_name: "agent".into(),
+            agent_type: String::new(),
+            source: None,
+            main_session_id: self.session.into(),
+            parent_session_id: None,
+            main_agent_id: format!("agent-{}", self.session).into(),
+            parent_agent_id: None,
         }
     }
 
@@ -174,14 +182,14 @@ impl<'a> Run<'a> {
             always: vec![PRIVATE.into()],
             call_id: Some(call.into()),
             message_id: None,
-            inheritance_tree: None,
+            identity: None,
         });
         self.emit::<PermissionRequestResolved, _>(PermissionRequestResolvedProperties {
             request_id: request,
             outcome: PermissionRequestOutcome::Rejected,
             reply: Some(PermissionReply::Reject),
             revision: 1,
-            inheritance_tree: None,
+            identity: None,
         });
         self.emit::<ev::ToolCallCompletedEvent, _>(ev::ToolCallCompleted {
             session_id: self.session.into(),

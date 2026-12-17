@@ -659,3 +659,55 @@ fn batch_retry_hits_return_existing_receipts_without_new_records() {
     assert_eq!(results[1].as_ref().unwrap().event.sequence, 2);
     assert_eq!(journal.position(), 2);
 }
+
+/// 全局发的信封进程记录对每个工作区视图可见；旧式进程记录保持只进全局流。
+#[test]
+fn envelope_process_records_are_visible_to_workspace_views() {
+    let directory = TempDir::new().unwrap();
+    let journal = EventJournal::open(JournalOptions::new(directory.path().into())).unwrap();
+    journal
+        .append(
+            None,
+            "legacy:process".into(),
+            now(),
+            EventAppendInput::new("legacy.process.event", None, serde_json::json!({"n": 1})),
+        )
+        .unwrap();
+    let envelope = core_contracts::sse_event::PublicEventEnvelope::new(
+        "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e21",
+        "global.envelope.event",
+        "2026-12-17T00:00:00.000Z",
+        serde_json::json!({"n": 2}),
+    )
+    .with_visibility(core_contracts::sse_event::EnvelopeVisibility::Public);
+    journal
+        .append(
+            None,
+            "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e21".into(),
+            now(),
+            EventAppendInput::from_envelope(envelope),
+        )
+        .unwrap();
+    journal
+        .append(
+            Some("/w".into()),
+            "scoped:3".into(),
+            now(),
+            EventAppendInput::new("scoped.event", Some("s".into()), serde_json::json!({"n": 3})),
+        )
+        .unwrap();
+    let workspace_records = journal
+        .read(&EventView::workspace("/w".into()), 0, 64)
+        .unwrap()
+        .records;
+    let types: Vec<&str> = workspace_records
+        .iter()
+        .map(|record| record.event.event_type.as_str())
+        .collect();
+    assert_eq!(types, vec!["global.envelope.event", "scoped.event"]);
+    let global_records = journal
+        .read(&EventView::global(None), 0, 64)
+        .unwrap()
+        .records;
+    assert_eq!(global_records.len(), 3);
+}

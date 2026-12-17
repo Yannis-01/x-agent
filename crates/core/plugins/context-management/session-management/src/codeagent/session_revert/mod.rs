@@ -13,6 +13,10 @@
 //! - 轮内检查点经 `checkpoint::CheckpointManager` 串行化、压缩期门控与截断点解析后转发
 //!   session-history 的 `record_checkpoint` 分发各变更服务；engine Stop hook（Loop 的阶段事件）
 //!   与 compact 的开始/结束事件由 Cordis 适配器订阅后转入本模块；
+//! - `both` / `code` 会把锚点之后派发的子会话产出的文件变更一并回退（范围由
+//!   [`SubagentScope`] 按子代理任务的 `created_at` 判定）：子代理跑在独立会话里、自己不会
+//!   回退消息，父会话回退到锚点后它们改过的文件必须跟着撤销，否则会留下「上文已消失、
+//!   文件已改」的脏工作区；
 //! - 事件经 [`RevertEventPort`] 发布，生产侧映射到 Cordis 事件总线，测试可注入记录型实现。
 //!
 //! # 当前架构下的边界
@@ -23,14 +27,15 @@
 //!   `rewind_message` 完成。逐条 `message/removed` 也由该视图重建路径发布，本插件不重复发布。
 //! - TODO(session-revert): 首轮 `currentSessionTitle` / `FirstPrompt` / `LastPrompt` 的内存缓存清理属会话控制器侧
 //!   （AR-SR-12），本插件只提供回退结果。
-//! - TODO(session-revert): 被回退子代理的 `meta.json rewound=true` 递归标记需要 session-meta 提供写入口。
 //! - TODO(session-revert): engine 轮收口排空积压（`awaitQueue`）属 engine 侧语义，检查点侧只保证串行与门控。
 
 mod checkpoint;
 mod events;
 #[allow(clippy::module_inception, reason = "插件模块与所属子域同名")]
 mod session_revert;
+mod subagents;
 mod tokens;
 
 pub use events::RevertEventPort;
 pub use session_revert::SessionRevert;
+pub use subagents::{ChildSession, MAX_SCOPE_DEPTH, SubagentScope};

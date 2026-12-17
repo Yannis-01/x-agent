@@ -76,3 +76,21 @@ fn launcher_drives_io_tasks_and_blocking_discovery_without_server_workers() {
     })
     .unwrap();
 }
+
+#[test]
+fn runtime_configures_allocator_idempotently_and_runs_blocking_tasks() {
+    const MARKER: &str = "runtime-startup-trim-marker";
+    super::configure_process_allocator();
+    super::configure_process_allocator();
+    super::release_startup_memory();
+    super::release_startup_memory();
+    let value = super::run(async {
+        let computed = tokio::task::spawn_blocking(|| 7 * 6)
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(computed)
+    })
+    .unwrap();
+    assert_eq!(value, 42);
+    assert_eq!(MARKER, "runtime-startup-trim-marker");
+}

@@ -687,8 +687,8 @@ pub(crate) fn capturing_subscriber(lines: Arc<Mutex<Vec<String>>>) -> ReactiveLo
     ReactiveLogs::new(lines)
 }
 
-/// 发布一次手动压缩 hook，返回决策种类：`"continue"`、`"use_result"`，或以错误结束时的
-/// `"error"`。
+/// 发布一次手动压缩 hook，返回决策种类：`"continue"`、`"use_result"`、`"takeover_failed"`，
+/// 或以错误结束时的 `"error"`。
 pub(crate) async fn ask_manual(root: &Context, instructions: Option<&str>) -> &'static str {
     let decision = root
         .waterfall::<CompactManualRequestedEvent, _, _>(
@@ -704,6 +704,7 @@ pub(crate) async fn ask_manual(root: &Context, instructions: Option<&str>) -> &'
     match decision {
         Ok(CompactManualRequestedDecision::Continue) => "continue",
         Ok(CompactManualRequestedDecision::UseCompactionResult(_)) => "use_result",
+        Ok(CompactManualRequestedDecision::TakeoverFailed { .. }) => "takeover_failed",
         Err(_) => "error",
     }
 }

@@ -278,13 +278,14 @@ async fn token_usage_is_injected_once_per_turn_only_when_enabled() {
         output_tokens: 7,
         ..NormalizedTokenUsage::default()
     };
-    let harness = harness_with_meter(
+    let harness = harness_with_meter_and_catalog(
         true,
         FakeMeter {
             per_message_tokens: 10,
             window: Some(1_000),
             last_usage: Some(usage),
         },
+        vec![named_tool("Read")],
     )
     .await;
     let _switch = EnableTokenUsage;
@@ -316,6 +317,76 @@ async fn token_usage_is_injected_once_per_turn_only_when_enabled() {
         ),
         2
     );
+}
+
+#[tokio::test]
+async fn token_usage_counts_tool_definitions_when_the_catalog_is_present() {
+    let harness = harness_with_meter_and_catalog(
+        true,
+        FakeMeter {
+            per_message_tokens: 10,
+            window: Some(1_000),
+            last_usage: None,
+        },
+        vec![named_tool("Read"), named_tool("Bash")],
+    )
+    .await;
+    let _switch = EnableTokenUsage;
+    // SAFETY: harness 持有独占环境锁，开关守卫先于 harness 释放。
+    unsafe { std::env::set_var("CODEAGENT3_ENABLE_TOKEN_USAGE_ATTACHMENT", "1") };
+    let session = SessionId::from("token-usage-tools");
+    harness.fake.register(&session);
+
+    // 轮次开始此时会话里只有用户输入提交写入的跨日通知：1 条消息 + 2 个工具定义。
+    for request in [
+        user_prompt_request(&session),
+        turn_start_request(&session),
+        turn_end_request(&session),
+    ] {
+        harness
+            .attachments
+            .on_collect_request(request)
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(
+        token_usage_texts(&harness.fake.messages_snapshot()),
+        vec!["Current context usage: 30 tokens.".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn token_usage_is_skipped_without_the_tool_catalog() {
+    let harness = harness_with_meter(
+        true,
+        FakeMeter {
+            per_message_tokens: 10,
+            window: Some(1_000),
+            last_usage: None,
+        },
+    )
+    .await;
+    let _switch = EnableTokenUsage;
+    // SAFETY: harness 持有独占环境锁，开关守卫先于 harness 释放。
+    unsafe { std::env::set_var("CODEAGENT3_ENABLE_TOKEN_USAGE_ATTACHMENT", "1") };
+    let session = SessionId::from("token-usage-no-catalog");
+    harness.fake.register(&session);
+
+    for request in [
+        user_prompt_request(&session),
+        turn_start_request(&session),
+        turn_end_request(&session),
+    ] {
+        harness
+            .attachments
+            .on_collect_request(request)
+            .await
+            .unwrap();
+    }
+
+    // 工具目录缺席：只计消息会少报用量，本轮宁可不注入，只留 debug。
+    assert!(token_usage_texts(&harness.fake.messages_snapshot()).is_empty());
 }
 
 #[tokio::test]

@@ -175,6 +175,10 @@ pub trait EditPermissionRules: Send + Sync {
         directory: Option<String>,
     ) -> PermissionFuture<'_, bool> {
         let _ = (rules, directory);
-        Box::pin(async { Err(PermissionError::InvalidRequest("source is not writable".into())) })
+        Box::pin(async {
+            Err(PermissionError::InvalidRequest(
+                "source is not writable".into(),
+            ))
+        })
     }
 }

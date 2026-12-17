@@ -115,6 +115,8 @@ impl Plugin for PermissionEvaluatePlugin {
             // 工具运行时是可选依赖：挂载后登记 plan 模式的两个工具。
             .optional::<tool_execution_contracts::ToolRuntimeService>()
             .optional::<core_runtime_services::public_events::PublicEventMappingService>()
+            // 额外工作目录经系统提示词段告诉模型：提示词服务缺席时只是不注册该段。
+            .optional::<context_management_contracts::context::service::ContextPromptService>()
     }
     async fn apply(
         &self,
@@ -174,6 +176,8 @@ impl Plugin for PermissionEvaluatePlugin {
         // 会话级额外工作目录由权限插件自己保存；创建会话时带入的目录随 session/created 事件转交。
         let session_directories = Arc::new(SessionAdditionalDirectories::default());
         config.session_additional_directories = Some(Arc::clone(&session_directories));
+        // 额外工作目录由本领域注册系统提示词段注入内容：组装器不再接收目录清单。
+        crate::prompt_section::register(&ctx, Arc::clone(&session_directories))?;
         // 会话模块已挂载时，权限模式保存到会话元数据，工作目录向会话模块查询。
         if config.mode_store.is_none()
             && ctx.service_snapshot::<SessionMetaService>().is_ok()

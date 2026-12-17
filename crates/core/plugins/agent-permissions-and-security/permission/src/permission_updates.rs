@@ -3,11 +3,11 @@
 use crate::contracts::permission::{ManageSessionPermissionMode, ModeSelection};
 use crate::contracts::permission_rules::{
     AddPermissionRuleRequest, DeletePermissionRuleRequest, EditPermissionRules,
-    PermissionRuleSource, PermissionRuleValue, RulesOfSource, RuleBehavior,
+    PermissionRuleSource, PermissionRuleValue, RuleBehavior, RulesOfSource,
 };
+use crate::permission_evaluate::SessionPermissionMode;
 use crate::permission_evaluate::write_additional_directories::SettingsAdditionalDirectoryWriter;
 use crate::permission_evaluate::write_permission_settings::SettingsPermissionRuleWriter;
-use crate::permission_evaluate::SessionPermissionMode;
 use permission_contracts::{ApplyPermissionUpdates, PermissionUpdatesError};
 use serde_json::Value;
 use std::sync::Arc;
@@ -65,8 +65,8 @@ impl ApplyPermissionUpdates for PermissionUpdatesApplier {
                         )));
                     }
                 };
-                let session = matches!(source, PermissionRuleSource::Session)
-                    .then(|| session_id.to_owned());
+                let session =
+                    matches!(source, PermissionRuleSource::Session).then(|| session_id.to_owned());
                 let behavior = match update.get("behavior").and_then(Value::as_str) {
                     Some("deny") => RuleBehavior::Deny,
                     Some("ask") => RuleBehavior::Ask,
@@ -166,7 +166,9 @@ impl ApplyPermissionUpdates for PermissionUpdatesApplier {
                                 session.clone().or_else(|| Some(cwd.to_owned())),
                             )
                             .await
-                            .map_err(|error| PermissionUpdatesError::Failed(format!("{error:?}")))?;
+                            .map_err(|error| {
+                                PermissionUpdatesError::Failed(format!("{error:?}"))
+                            })?;
                     }
                     "addDirectories" | "removeDirectories" => {
                         let Some(writer) = &self.directories else {
@@ -210,9 +212,7 @@ fn rules_of(rules: Option<&Vec<Value>>, behavior: &str) -> Vec<String> {
     };
     rules
         .iter()
-        .filter(|rule| {
-            rule.get("behavior").and_then(Value::as_str) == Some(behavior)
-        })
+        .filter(|rule| rule.get("behavior").and_then(Value::as_str) == Some(behavior))
         .filter_map(|rule| rule.get("rules"))
         .filter_map(Value::as_array)
         .flatten()

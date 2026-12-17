@@ -21,7 +21,9 @@ use context_management_contracts::session::service::SessionClosedEvent;
 use context_management_contracts::session::{SessionCloseReason, SessionClosedPayload};
 use context_management_contracts::{SessionStartEvent, SessionStartPayload, SessionStartSource};
 use cordis_plugin_sdk::sdk::FunctionPlugin;
-use cordis_plugin_sdk::{CallbackError, Listener, ListenerOptions, PluginRunContext, Runtime};
+use cordis_plugin_sdk::{
+    CallbackError, Listener, ListenerOptions, PluginRunContext, Runtime, Service,
+};
 use core_contracts::{SessionId, TurnId};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -41,23 +43,18 @@ async fn env_lock() -> tokio::sync::MutexGuard<'static, ()> {
     ENV_LOCK.lock().await
 }
 
+/// 组装选项：提示词只接收会话与模型，内容由各段落自行取数。
 fn opts(model: &str) -> PromptOpts {
     PromptOpts {
-        tools: Vec::new(),
+        session_id: SessionId::from("session"),
         model: support::model_ref(model),
-        additional_working_directories: Vec::new(),
-        mcp_clients: Vec::new(),
-        cwd: None,
     }
 }
 
 fn named_section(name: &'static str, priority: u32, text: &'static str) -> PromptSection {
-    PromptSection {
-        name: name.to_string(),
-        priority,
-        cache_break: false,
-        get_prompt: Arc::new(move |_| text.to_string()),
-    }
+    PromptSection::from_fn(name, priority, false, move |_opts| {
+        Box::pin(async move { text.to_string() })
+    })
 }
 
 fn section(priority: u32, text: &'static str) -> PromptSection {
@@ -66,28 +63,18 @@ fn section(priority: u32, text: &'static str) -> PromptSection {
 
 /// 每次求值计数加一并输出 `"s"` 的段落，用于观察分段缓存是否生效。
 fn counting_section(priority: u32, counter: Arc<AtomicUsize>) -> PromptSection {
-    PromptSection {
-        name: "counting".to_string(),
-        priority,
-        cache_break: false,
-        get_prompt: Arc::new(move |_| {
-            counter.fetch_add(1, Ordering::SeqCst);
-            "s".to_string()
-        }),
-    }
+    PromptSection::from_fn("counting", priority, false, move |_opts| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { "s".to_string() })
+    })
 }
 
 /// 易失段：每次求值计数加一，用于观察按轮重算。
 fn volatile_section(priority: u32, counter: Arc<AtomicUsize>) -> PromptSection {
-    PromptSection {
-        name: "volatile".to_string(),
-        priority,
-        cache_break: true,
-        get_prompt: Arc::new(move |_| {
-            counter.fetch_add(1, Ordering::SeqCst);
-            "v".to_string()
-        }),
-    }
+    PromptSection::from_fn("volatile", priority, true, move |_opts| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { "v".to_string() })
+    })
 }
 
 /// 一次轮次开始通知：只关心会话 ID，其余字段取最小构造。

@@ -21,9 +21,12 @@ pub(crate) fn is_context_limit_error(error: Option<&LoopError>) -> bool {
 // 受保护尾部仍有图片时返回 `media_unstrippable`。本仓的运行时错误只带 `LoopErrorReason` 与
 // 公开错误码，媒体超限没有独立的错误原因，依赖 agent-runtime 与契约仓补充错误细分后实现。
 
-// TODO(compact-reactive): 请求来源守卫未实现。设计要求压缩自身的请求不再触发响应式压缩
-// （来源为 `compact` 时跳过）。本仓压缩引擎的摘要生成不经过 agent-runtime 的轮次循环，不会
-// 发布续推询问，因此没有需要判定的输入；若日后压缩请求也进入续推询问，需在入参里带上来源。
+// NOTE(compact-reactive): 请求来源守卫当前没有触发输入。设计要求压缩自身的请求不再触发响应式
+// 压缩（来源为 `compact` 时跳过），但本仓压缩引擎的摘要生成不经过 agent-runtime 的轮次循环，
+// 不会发布续推询问，因此没有需要判定的来源。若日后压缩请求也进入续推询问（例如压缩内部改走
+// 轮次循环），补点就在本文件的 `is_context_limit_error` 旁边：新增
+// `is_compact_originated(source)` 之类的判定，并在 `reactive.rs` 的 `on_loop_continuation`
+// 里与超限判定一起短路。
 
 #[cfg(test)]
 #[path = "../../../tests/unit/codeagent/compact_reactive/detect.rs"]

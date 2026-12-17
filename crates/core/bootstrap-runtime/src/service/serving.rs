@@ -1445,9 +1445,20 @@ impl LocalService {
             app = app.layer(Extension(super::releases::Available));
         }
         app = app.layer(Extension(self.backup_status));
-        if resident {
+        let post_startup_trim = if resident {
             crate::runtime::release_startup_memory();
-        }
+            let mut stop_rx = stop_primary.subscribe();
+            Some(tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(4)) => {
+                        crate::runtime::release_startup_memory();
+                    }
+                    _ = stop_rx.changed() => {}
+                }
+            }))
+        } else {
+            None
+        };
         let (served, launcher_credential_tasks) = listen(
             ListenerStartup {
                 agent_recovery,
@@ -1474,6 +1485,9 @@ impl LocalService {
         drop(primary_stop_on_drop);
         let _ = shutdown.send(true);
         stop_primary.send_replace(true);
+        if let Some(trim_task) = post_startup_trim {
+            let _ = trim_task.await;
+        }
         tracing::debug!(phase = ?LifecyclePhase::Drain, "Core lifecycle phase entered");
         drain_serving_tasks(
             launcher_credential_tasks,

@@ -4,6 +4,10 @@
 //! 预备插件只经 compact 的 `generate_summary` 生成摘要，并在 `pre/compact` 上把通过校验的预备
 //! 摘要直接作为压缩结果交付；压缩边界的提交仍由压缩主流程完成。本插件维护每会话的预备
 //! 作用域、生成代次与失败冷却。
+//!
+//! 交付即拦截：命中后主流程直接提交这份结果、不再调用压缩引擎，所以交付侧没有「再生成一次
+//! 摘要」的开销，也就不存在「命中后跳 pass 2」的分支；`compact-llm` 不感知预备摘要，每次运行
+//! 都是一次完整生成（pass 1 + 第 12 节轨迹）。
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -56,6 +60,25 @@ struct AutoCompaction {
     enabled: bool,
     threshold: u64,
 }
+/// 前缀 token 下限的判定结果。
+#[derive(Debug, PartialEq, Eq)]
+enum PrefixGate {
+    /// 前缀达到下限，可以预生成。
+    Enough,
+    /// 前缀未达下限：日志带实际值与下限。
+    BelowMinimum { tokens: u64, minimum: u64 },
+    /// 计量取不到结果：与校验链的 `TokensUnavailable` 同义，本轮不预生成。
+    Unavailable,
+}
+
+/// 前缀 token 下限判定：达到下限才预生成；计量失败走 `Unavailable` 而不是「视为通过」。
+fn prefix_gate(measured: Result<u64, &'static str>, minimum: u64) -> PrefixGate {
+    match measured {
+        Err(_) => PrefixGate::Unavailable,
+        Ok(tokens) if tokens >= minimum => PrefixGate::Enough,
+        Ok(tokens) => PrefixGate::BelowMinimum { tokens, minimum },
+    }
+}
 
 impl CompactPrepare {
     /// 以当前 Cordis 代次的运行上下文构造插件；`settings` 为用户设置服务，未发布时为空。
@@ -102,8 +125,6 @@ impl CompactPrepare {
         // TODO(compact-prepare): 请求来源资格未实现。轮次开始阶段通知不带请求来源，本插件无法
         // 区分主线程与子代理的轮次，子代理的轮次同样参与预生成；需要在 agent-runtime 的通知里
         // 补充来源字段后实现。
-        // TODO(compact-prepare): 前缀 token 数下限（`min_prefix_tokens`）未实现。本仓的 token 计量
-        // 接口只对完整消息列表计量，没有按前缀计量的入口。
         let auto = self.auto_compact_config(session_id).await?;
         // 自动压缩未启用（用户设置关闭，或进程级开关关闭）时不预生成：预备摘要只对自动触发的
         // 压缩交付，这时生成摘要不会被使用。
@@ -114,6 +135,36 @@ impl CompactPrepare {
         let prepare_level = (auto.threshold as f64 * config.ratio) as u64;
         if current_tokens < prepare_level {
             return Err("below_prepare_level");
+        }
+        // 前缀 token 下限：只对够大的前缀预生成，避免把很小的片段压成摘要。前缀是锚点之前的
+        // 消息切片（与校验链的指纹范围一致）；计量失败与校验链的 `TokensUnavailable` 同义，
+        // 本轮不预生成，不退化为「视为通过」。
+        let prefix_index = messages.len() - 1_usize;
+        match prefix_gate(
+            self.count_tokens(session_id, &messages[..prefix_index])
+                .await,
+            config.min_prefix_tokens,
+        ) {
+            PrefixGate::Enough => {}
+            PrefixGate::BelowMinimum { tokens, minimum } => {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    session_id = %session_id,
+                    prefix_tokens = tokens,
+                    minimum,
+                    "compact_prepare_prefix_below_minimum"
+                );
+                return Err("below_min_prefix_tokens");
+            }
+            PrefixGate::Unavailable => {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    session_id = %session_id,
+                    error.type = "tokens_unavailable",
+                    "compact_prepare_prefix_tokens_unavailable"
+                );
+                return Err("tokens_unavailable");
+            }
         }
         // TODO(compact-prepare): 策略兼容守卫未实现。设计要求已注册 `PreCompact` hook 时跳过预备；
         // hook 插件没有提供「是否为某事件配置了 hook」的查询能力，接通后在此处补充该检查。
@@ -231,10 +282,10 @@ impl CompactPrepare {
     ///
     /// 未命中时由订阅处把入参原样交给下游（继续事件链），本处理器不给出决策：给出决策即结束
     /// 事件链，后面的订阅方不会再运行。
-    // TODO(compact-prepare): `PreCompactDecision` 没有字段区分「预备摘要」与普通结果。预备摘要
-    // 命中时事件链在预备插件处结束，排在它后面的订阅方（会中止、改写自定义指令或自己给出
-    // 结果的）不会运行；主流程因此无法在下游要求中止时撤销已选中的预备摘要。依赖契约仓补充
-    // 区分字段后改为「只登记命中、由主流程在链尾决定是否采用」。
+    // NOTE(compact-prepare): 命中时这里直接给出决策，事件链在本插件处结束：排在后面的订阅方
+    // （会中止、改写自定义指令或自己给出结果的）不会运行。交付的结果带 `origin = Prepared`，
+    // 压缩主流程据此知道下游已无撤销机会并记录诊断日志；「只登记命中、由主流程在链尾决定是否
+    // 采用」仍未接线——它要求本处理器不返回决策，需要事件链提供「登记命中后继续」的中间态。
     pub async fn on_pre_compact(&self, payload: &PreCompactPayload) -> Option<CompactionResult> {
         let config = PrepareConfig::from_env();
         // 总开关在每次交付判定时重读：关闭（包括强制关闭）后不再交付已经就绪的预备摘要。
@@ -404,10 +455,12 @@ impl CompactPrepare {
     /// `session-management/compact/completed` 订阅处理器：删除该会话的预备作用域并取消在途生成。
     /// 会话标识来自事件外层。
     pub fn on_compaction_completed(&self, session_id: &SessionId) {
-        // TODO(compact-prepare): 设计要求的「压缩完成后抑制同一轮的过期预备请求」
-        // （`suppress_next_post_compact_prepare`）未实现。本仓的轮次开始阶段先于压缩发生，
-        // 同一轮内压缩完成后不会再收到轮次开始事件，因此没有需要抑制的请求；若日后轮次开始
-        // 事件可以在压缩之后到达，需要在这里补充抑制集合。
+        // NOTE(compact-prepare): 设计要求的「压缩完成后抑制同一轮的过期预备请求」
+        // （`suppress_next_post_compact_prepare`）当前没有触发输入：本仓的轮次开始阶段先于
+        // 压缩发生，同一轮内压缩完成后不会再收到轮次开始事件，因此不存在需要抑制的请求。
+        // 若日后轮次开始事件可以在压缩之后到达（例如续推或响应式路径在同一轮内触发第二次
+        // 轮次开始），补点就在本函数：在这里登记「抑制到本会话下一轮次」的集合，并在
+        // `on_turn_start` 的开关判定之后查询它。
         if let Some(scope) = self.store().remove(session_id) {
             scope.cancellation.cancel();
         }
@@ -603,3 +656,7 @@ fn model_call_context(session_id: &SessionId) -> core_contracts::CallContext {
     context.session_id = Some(session_id.clone());
     context
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/compact_prepare/prepare.rs"]
+mod tests;

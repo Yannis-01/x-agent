@@ -172,7 +172,7 @@ fn pending_request_conforms_to_sdk_schema() {
         effect_state: AlwaysEffectState::NotRequested,
         cancelled_by: None,
         notes: Vec::new(),
-        inheritance_tree: None,
+        identity: None,
     });
     let items = std::slice::from_ref(&pending);
     assert!(pending_requests(items, Some("other")).unwrap().is_empty());

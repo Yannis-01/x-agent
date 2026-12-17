@@ -270,7 +270,7 @@ impl ContextAttachments {
                     let attachments = Arc::clone(&attachments);
                     Box::pin(async move {
                         // 先按收集载荷算出自留项，再让其余订阅方累加，最后把自留项排在它们之后。
-                        let mut own = attachments.self_retained_for(&payload);
+                        let mut own = attachments.self_retained_for(&payload).await;
                         let mut collected = next.run(payload).await?;
                         collected.append(&mut own);
                         Ok(collected)
@@ -285,7 +285,7 @@ impl ContextAttachments {
     ///
     /// 日期提醒对主线程与子代理都产出：系统提示词不再注入日期，子代理会话同样需要知道"今天"。
     /// 用量类自留项仍只属于主线程附件组（设计 §1688），子代理轮次不产出。
-    pub(crate) fn self_retained_for(
+    pub(crate) async fn self_retained_for(
         &self,
         payload: &AttachmentCollectPayload,
     ) -> Vec<AttachmentMessage> {
@@ -302,6 +302,7 @@ impl ContextAttachments {
             &payload.phase,
             payload.query_source.0 == MAIN_QUERY_SOURCE,
         )
+        .await
     }
 
     fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

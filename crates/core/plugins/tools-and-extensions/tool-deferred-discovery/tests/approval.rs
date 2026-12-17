@@ -310,6 +310,10 @@ impl Chain {
             Ok(ToolOutcome::Denied { reason, .. }) => {
                 panic!("{tool} was denied: {reason}")
             }
+            // 延迟工具在审批链之外被拦下：调用点没走发现的工具时才会出现，属测试内的错误路径。
+            Ok(ToolOutcome::Deferred { .. }) => {
+                panic!("{tool} was deferred instead of executed")
+            }
             Err(error) => panic!("{tool} failed outside the permission chain: {error:?}"),
         }
     }

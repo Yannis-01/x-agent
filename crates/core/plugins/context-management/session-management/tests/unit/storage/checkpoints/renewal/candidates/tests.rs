@@ -1,7 +1,7 @@
 //! 候选分页按照实际扫描位置继续。过滤不会打开额外检查点。
 
-use super::*;
 use super::super::ApprovalRenewalCommand;
+use super::*;
 use crate::storage::StorageError;
 use crate::storage::{ApprovalBindingRecord, NewApprovalRequest, TurnVersion, TurnWrite};
 
@@ -107,7 +107,9 @@ fn renewed_checkpoint_and_receipt_survive_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("renewal.sqlite");
     let store = SqliteStore::open(&path).unwrap();
-    store.create_workspace("w", "local-user", ".", "policy", NOW).unwrap();
+    store
+        .create_workspace("w", "local-user", ".", "policy", NOW)
+        .unwrap();
     create_expired(&store, 0);
     let command = ApprovalRenewalCommand {
         previous_approval_id: "approval-00",
@@ -115,15 +117,24 @@ fn renewed_checkpoint_and_receipt_survive_reopen() {
         idempotency_key: "renewal-key",
         suspended_version: 4,
     };
-    let previous = store.load_renewable_approval_checkpoint(&command).unwrap().unwrap();
+    let previous = store
+        .load_renewable_approval_checkpoint(&command)
+        .unwrap()
+        .unwrap();
     let renew = |store: &SqliteStore| {
         store.replace_expired_approval_checkpoint(
             &command,
             TurnWrite {
                 session_id: "session-00",
                 turn_id: "turn-00",
-                before: TurnVersion { state: "Suspended", version: 4 },
-                after: TurnVersion { state: "WaitingApproval", version: 5 },
+                before: TurnVersion {
+                    state: "Suspended",
+                    version: 4,
+                },
+                after: TurnVersion {
+                    state: "WaitingApproval",
+                    version: 5,
+                },
             },
             &previous,
             "renewed-host-checkpoint",
@@ -144,11 +155,15 @@ fn renewed_checkpoint_and_receipt_survive_reopen() {
             },
         )
     };
-    store.with_connection(|db| {
-        db.execute_batch("CREATE TRIGGER fail_renewal_receipt BEFORE INSERT ON approval_renewal_receipts
-            BEGIN SELECT RAISE(ABORT, 'injected renewal receipt failure'); END;")?;
-        Ok(())
-    }).unwrap();
+    store
+        .with_connection(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER fail_renewal_receipt BEFORE INSERT ON approval_renewal_receipts
+            BEGIN SELECT RAISE(ABORT, 'injected renewal receipt failure'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
     assert!(
         store
             .replace_expired_approval_checkpoint(
@@ -156,8 +171,14 @@ fn renewed_checkpoint_and_receipt_survive_reopen() {
                 TurnWrite {
                     session_id: "session-00",
                     turn_id: "turn-00",
-                    before: TurnVersion { state: "Suspended", version: 4 },
-                    after: TurnVersion { state: "WaitingApproval", version: 5 },
+                    before: TurnVersion {
+                        state: "Suspended",
+                        version: 4
+                    },
+                    after: TurnVersion {
+                        state: "WaitingApproval",
+                        version: 5
+                    },
                 },
                 &previous,
                 "renewed-host-checkpoint",
@@ -190,10 +211,12 @@ fn renewed_checkpoint_and_receipt_survive_reopen() {
     assert_eq!(restored.sealed_json, previous.sealed_json);
     assert_eq!(restored.waiting_version, previous.waiting_version);
     assert!(store.replay_approval_renewal(&command).unwrap().is_none());
-    store.with_connection(|db| {
-        db.execute_batch("DROP TRIGGER fail_renewal_receipt")?;
-        Ok(())
-    }).unwrap();
+    store
+        .with_connection(|db| {
+            db.execute_batch("DROP TRIGGER fail_renewal_receipt")?;
+            Ok(())
+        })
+        .unwrap();
     renew(&store).unwrap();
     drop(store);
 
@@ -202,9 +225,23 @@ fn renewed_checkpoint_and_receipt_survive_reopen() {
     assert_eq!(receipt.approval_id, "renewed-approval");
     assert_eq!(receipt.turn_id, "turn-00");
     assert_eq!(receipt.turn_state_version, 5);
-    let checkpoint = reopened.load_approval_checkpoint("turn-00", 5).unwrap().unwrap();
+    let checkpoint = reopened
+        .load_approval_checkpoint("turn-00", 5)
+        .unwrap()
+        .unwrap();
     assert_eq!(checkpoint.sealed_json, "renewed-host-checkpoint");
-    assert!(reopened.load_renewable_approval_checkpoint(&command).unwrap().is_none());
-    let different = ApprovalRenewalCommand { idempotency_key: "different", ..command };
-    assert!(matches!(reopened.replay_approval_renewal(&different), Err(StorageError::DuplicateIdempotency)));
+    assert!(
+        reopened
+            .load_renewable_approval_checkpoint(&command)
+            .unwrap()
+            .is_none()
+    );
+    let different = ApprovalRenewalCommand {
+        idempotency_key: "different",
+        ..command
+    };
+    assert!(matches!(
+        reopened.replay_approval_renewal(&different),
+        Err(StorageError::DuplicateIdempotency)
+    ));
 }

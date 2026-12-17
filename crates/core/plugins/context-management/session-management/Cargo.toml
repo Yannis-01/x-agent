@@ -43,6 +43,9 @@
 [ "dependencies"."agent-runtime-contracts" ]
 "workspace" = true
 
+[ "dependencies"."subagent-contracts" ]
+"workspace" = true
+
 [ "dependencies"."identity-and-credentials-contracts" ]
 "workspace" = true
 
@@ -99,6 +102,10 @@
 [ "dependencies"."sha2" ]
 "version" = "0.10"
 
+[ "dependencies"."similar" ]
+"version" = "3"
+
+
 [ "dependencies"."sqlx-core" ]
 "version" = "=0.8.6"
 "default-features" = false
@@ -151,6 +158,10 @@
 
 [ "dev-dependencies"."http-body-util" ]
 "version" = "0.1"
+
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+"features" = ["net", "rt-multi-thread"]
 
 [ "dev-dependencies"."tower" ]
 "version" = "0.5"

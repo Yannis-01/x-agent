@@ -17,7 +17,6 @@ use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Ser
 
 pub struct PromptState {
     text: String,
-    include_cwd: bool,
     /// `true` 时失效请求回报失败：用于确认删除会话不被缓存清理失败拖累。
     fail_invalidate: bool,
     /// 每次组装收到的选项；断言在回调之外进行。
@@ -34,23 +33,17 @@ pub struct FakePrompt(Arc<PromptState>);
 
 impl FakePrompt {
     pub fn new(text: &str) -> Self {
-        Self::build(text, false, false)
-    }
-
-    /// 把会话 cwd 作为额外段落拼进提示词：用于确认 cwd 真的流到了提示词组装。
-    pub fn with_cwd(text: &str) -> Self {
-        Self::build(text, true, false)
+        Self::build(text, false)
     }
 
     /// 失效请求一律失败：用于确认 `delete_session_context` 仍成功返回。
     pub fn with_failing_invalidate(text: &str) -> Self {
-        Self::build(text, false, true)
+        Self::build(text, true)
     }
 
-    fn build(text: &str, include_cwd: bool, fail_invalidate: bool) -> Self {
+    fn build(text: &str, fail_invalidate: bool) -> Self {
         Self(Arc::new(PromptState {
             text: text.to_string(),
-            include_cwd,
             fail_invalidate,
             seen: Mutex::new(None),
             invalidated: Mutex::new(Vec::new()),
@@ -85,23 +78,20 @@ impl ContextPromptApi for FakePrompt {
         opts: PromptOpts,
     ) -> BoxFuture<'a, Result<Vec<String>, PromptError>> {
         *self.0.seen.lock().unwrap() = Some(opts.clone());
-        let mut sections = vec![self.0.text.clone()];
-        if self.0.include_cwd
-            && let Some(cwd) = &opts.cwd
-        {
-            sections.push(format!("CWD:{cwd}"));
-        }
-        // 已注册段落按注册顺序求值：真实实现按 priority 排序，测试替身只关心段落文本。
-        sections.extend(
-            self.0
-                .sections
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|section| (section.get_prompt)(&opts))
-                .filter(|text| !text.is_empty()),
-        );
-        Box::pin(async move { Ok(sections) })
+        let base = self.0.text.clone();
+        // 段落登记表快照：锁不跨越异步求值。
+        let registered = self.0.sections.lock().unwrap().clone();
+        Box::pin(async move {
+            let mut sections = vec![base];
+            // 已注册段落按注册顺序求值：真实实现按 priority 排序，测试替身只关心段落文本。
+            for section in registered {
+                let text = (section.get_prompt)(&opts).await;
+                if !text.is_empty() {
+                    sections.push(text);
+                }
+            }
+            Ok(sections)
+        })
     }
 
     fn register_post_system_prompt_hook(

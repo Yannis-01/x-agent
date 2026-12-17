@@ -318,11 +318,8 @@ fn model_inputs(
                     .get_system_prompt(
                         &host.session_id,
                         context_management_contracts::context::PromptOpts {
-                            tools: inputs.tools.clone(),
+                            session_id: host.session_id.clone(),
                             model: request.binding.resolved.clone(),
-                            cwd: host.workspace,
-                            additional_working_directories: Vec::new(),
-                            mcp_clients: Vec::new(),
                         },
                     )
                     .await

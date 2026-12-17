@@ -1,10 +1,5 @@
 //! 通过真实 HTTP 服务在进程内请求三条路由，检验路由注册、会话可见性与代次退役。
 
-use subagent_contracts::SubagentError;
-use subagent_contracts::SubagentMetadataService;
-use subagent_contracts::subagent::{
-    SubagentMetadata, SubagentMetadataLocation, SubagentMetadataStore, SubagentStatus,
-};
 use agent_runtime_contracts::execution_and_scheduling::{
     AbortDisposition, AbortReceipt, AgentError, AgentIdentity, AgentOptions, AgentSnapshot,
     AgentState, AgentStatus, LoopStatus, ModelRef, Prompt, PromptPart, RunAgentReceipt,
@@ -62,6 +57,11 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
+};
+use subagent_contracts::SubagentError;
+use subagent_contracts::SubagentMetadataService;
+use subagent_contracts::subagent::{
+    SubagentMetadata, SubagentMetadataLocation, SubagentMetadataStore, SubagentStatus,
 };
 use subagent_management_contracts::{
     AgentCatalogError, AgentConfig, AgentDefinition, AgentFields, AgentProvider, AgentProviderId,
@@ -1191,6 +1191,14 @@ fn snapshot(session: &str, status: VisibilityStatus) -> AgentSnapshot {
             runtime_id: "runtime-test".into(),
             session_id: SessionId::from(session),
             agent_instance_id: format!("{session}-instance").into(),
+            agent_id: format!("{session}-agent").into(),
+            agent_name: "agent".into(),
+            agent_type: String::new(),
+            source: None,
+            main_session_id: SessionId::from(session),
+            parent_session_id: None,
+            main_agent_id: format!("{session}-agent").into(),
+            parent_agent_id: None,
         },
         agent_state: AgentState {
             status,

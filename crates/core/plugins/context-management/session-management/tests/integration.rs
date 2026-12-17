@@ -10,6 +10,8 @@ mod codeagent_compact_llm;
 mod codeagent_compact_range;
 #[path = "integration/codeagent_compact_range_tool.rs"]
 mod codeagent_compact_range_tool;
+#[path = "integration/codeagent_compact_replace_anchor.rs"]
+mod codeagent_compact_replace_anchor;
 #[path = "integration/codeagent_context_prompt_optimize_http.rs"]
 mod codeagent_context_prompt_optimize_http;
 #[path = "integration/codeagent_context_prompt_suggestion_http.rs"]

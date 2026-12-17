@@ -81,8 +81,9 @@ impl Plugin for CompactReactivePlugin {
                     match reactive.on_manual_requested(&args).await {
                         // 未接管：把原始入参（含自定义指令）交给下游订阅方。
                         Ok(CompactManualRequestedDecision::Continue) => next.run(args).await,
-                        // 接管未成功（失败或中止）：以错误结束事件，由主流程直接结束这次手动压缩。
+                        // 事件链本身失败：原样上报，主流程按接管未成功结束这次手动压缩。
                         Err(error) => Err(error),
+                        // 接管结果（含「已接管但未成功」的失败变体）：作为决策交给主流程。
                         Ok(taken) => Ok(taken),
                     }
                 })

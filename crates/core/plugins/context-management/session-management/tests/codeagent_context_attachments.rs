@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
+use agent_runtime_contracts::execution_and_scheduling::runtime::AgentIdentity;
 use codeagent_plugin_session_management::codeagent::context_attachments::ContextAttachments;
 use codeagent_plugin_session_management::codeagent::context_attachments::SessionWriteError;
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
@@ -31,6 +32,7 @@ use context_management_contracts::session::{AttachmentMessage, AttachmentMessage
 use context_management_contracts::session::{
     ConversationMessage, Message, MessageBlock, MessageHead, MessageId, MessageWriteError,
 };
+use context_management_contracts::{ToolCatalogApi, ToolCatalogError, ToolCatalogService};
 use cordis_plugin_sdk::{
     CallbackError, Context, Event, FiberHandle, InjectSpec, Listener, ListenerOptions, Plugin,
     PluginRunContext, ResourceError, Runtime, Service, sdk::FunctionPlugin,
@@ -52,6 +54,7 @@ struct Harness {
     _run_fiber: FiberHandle,
     _subscribe_fiber: FiberHandle,
     _meter: Option<FiberHandle>,
+    _catalog: Option<FiberHandle>,
     root: Context,
     fake: Arc<FakeSession>,
     attachments: ContextAttachments,
@@ -93,6 +96,7 @@ async fn harness(exclusive_env: bool) -> Harness {
         _run_fiber: run_fiber,
         _subscribe_fiber: subscribe_fiber,
         _meter: None,
+        _catalog: None,
         root,
         fake,
         attachments,
@@ -105,26 +109,85 @@ async fn harness_with_meter(exclusive_env: bool, meter: FakeMeter) -> Harness {
     let env = env_lock(exclusive_env);
     let (runtime, root) = support::runtime();
     let meter = root.plugin(FakeMeterPlugin, Arc::new(meter)).await.unwrap();
+    harness_from_parts(env, runtime, root, None, Some(meter)).await
+}
+
+/// 先挂工具目录再建立附件服务：已建立的 run 上下文看不到之后挂载的服务，目录必须在构造之前挂上。
+async fn harness_with_meter_and_catalog(
+    exclusive_env: bool,
+    meter: FakeMeter,
+    tools: Vec<ToolSchema>,
+) -> Harness {
+    let env = env_lock(exclusive_env);
+    let (runtime, root) = support::runtime();
+    let meter = root.plugin(FakeMeterPlugin, Arc::new(meter)).await.unwrap();
+    let catalog = root.plugin(FakeToolCatalogPlugin, tools).await.unwrap();
+    harness_from_parts(env, runtime, root, Some(catalog), Some(meter)).await
+}
+
+async fn harness_from_parts(
+    env: EnvLock,
+    runtime: Runtime,
+    root: Context,
+    catalog: Option<FiberHandle>,
+    meter: Option<FiberHandle>,
+) -> Harness {
     let fake = Arc::new(FakeSession::new());
-    let (run, run_fiber) = support::plugin_run_context(&root).await;
+    let (run, run_fiber) = attachment_run_context(&root).await;
     let service = Arc::new(SessionService {
         api: Box::new((*fake).clone()),
     });
     let attachments = Arc::new(ContextAttachments::new(service, run));
     // 与插件装配一致：自留项经 context/attachments 收集事件产出。
-    let (subscribe_run, subscribe_fiber) = support::plugin_run_context(&root).await;
+    let (subscribe_run, subscribe_fiber) = attachment_run_context(&root).await;
     ContextAttachments::subscribe_self_retained(&attachments, &subscribe_run).unwrap();
     let attachments = (*attachments).clone();
     Harness {
         _run_fiber: run_fiber,
         _subscribe_fiber: subscribe_fiber,
-        _meter: Some(meter),
+        _meter: meter,
+        _catalog: catalog,
         root,
         fake,
         attachments,
         _runtime: runtime,
         _env: env,
     }
+}
+
+/// 附件服务的 run 上下文：与插件装配一致，声明可选的计量与工具目录依赖。
+///
+/// `support::plugin_run_context` 只声明计量服务；`token_usage` 现在还要取工具目录，声明缺一个
+/// 就取不到服务（表现为该自留项恒不产出）。
+async fn attachment_run_context(root: &Context) -> (PluginRunContext, FiberHandle) {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let send = Mutex::new(Some(send));
+    let fiber = root
+        .plugin(
+            FunctionPlugin::new(
+                "test.attachment-run-context",
+                move |run: PluginRunContext, _: Arc<()>| {
+                    if let Some(send) = send
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take()
+                    {
+                        let _ = send.send(run);
+                    }
+                    async { Ok::<_, Infallible>(()) }
+                },
+            )
+            .inject(
+                InjectSpec::none()
+                    .optional::<ContextTokenMeterService>()
+                    .optional::<ToolCatalogService>(),
+            ),
+            (),
+        )
+        .await
+        .unwrap();
+    let run = receive.await.unwrap();
+    (run, fiber)
 }
 
 /// 测试用附件的提供方类型：文件类附件。
@@ -328,11 +391,12 @@ impl ContextTokenMeterApi for FakeMeter {
         &self,
         _session_id: &SessionId,
         messages: &[Message],
-        _tools: &[ToolSchema],
+        tools: &[ToolSchema],
         _model: &ModelRef,
         _input_only: bool,
     ) -> Result<u64, MeterError> {
-        Ok(messages.len() as u64 * self.per_message_tokens)
+        // 消息与工具定义同等计价：工具清单被漏传时总数会直接少一截，便于断言。
+        Ok((messages.len() + tools.len()) as u64 * self.per_message_tokens)
     }
 
     fn estimate_text(&self, text: &str, _model: &ModelRef) -> Result<u64, MeterError> {
@@ -458,6 +522,87 @@ impl Plugin for FakeMeterPlugin {
 
 async fn mount_meter(root: &Context, meter: FakeMeter) -> FiberHandle {
     root.plugin(FakeMeterPlugin, Arc::new(meter)).await.unwrap()
+}
+
+/// 假工具目录：固定返回构造时给定的工具清单。
+struct FakeToolCatalog {
+    tools: Vec<ToolSchema>,
+}
+
+impl ToolCatalogApi for FakeToolCatalog {
+    fn list_tools<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _agent: Option<&'a AgentIdentity>,
+        _model: &'a ModelRef,
+    ) -> context_management_contracts::BoxFuture<'a, Result<Vec<ToolSchema>, ToolCatalogError>>
+    {
+        let tools = self.tools.clone();
+        Box::pin(async move { Ok(tools) })
+    }
+}
+
+/// 把固定的工具清单发布为当前代次的 `ToolCatalogService`。
+struct FakeToolCatalogPlugin;
+
+impl Plugin for FakeToolCatalogPlugin {
+    type Config = Vec<ToolSchema>;
+    type Input = Vec<ToolSchema>;
+    type PrepareError = Infallible;
+    type ApplyError = ResourceError;
+
+    fn name(&self) -> &str {
+        ToolCatalogService::NAME
+    }
+
+    fn prepare(&self, tools: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(tools)
+    }
+
+    fn inject(&self, _input: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        tools: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        context.provide(Arc::new(ToolCatalogService {
+            api: Box::new(FakeToolCatalog {
+                tools: tools.clone(),
+            }),
+        }))?;
+        Ok(())
+    }
+}
+
+/// 指定名称的模型侧工具定义。
+fn named_tool(name: &str) -> ToolSchema {
+    ToolSchema {
+        name: name.to_string(),
+        description: Some(String::new()),
+        input_schema: json!({}),
+        cache_control: None,
+        allowed_callers: None,
+        defer_loading: None,
+        eager_input_streaming: None,
+        strict: None,
+    }
+}
+
+/// 会话里的 `token_usage` 附件正文，按消息顺序。
+fn token_usage_texts(messages: &[Message]) -> Vec<String> {
+    messages
+        .iter()
+        .filter(|message| is_attachment_of(message, attachment_subtype::TOKEN_USAGE))
+        .filter_map(|message| {
+            message
+                .provider()
+                .and_then(|body| body.content.as_str())
+                .map(str::to_string)
+        })
+        .collect()
 }
 
 fn static_section(text: &'static str) -> Arc<StaticAttachmentProvider> {

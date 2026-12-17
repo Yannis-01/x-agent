@@ -78,6 +78,8 @@ pub(super) fn timeout(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent
     AdaptedEvent::new(EventPermissionTimeoutProperties {
         request_id: request_id.to_owned(),
         reason: reason.to_owned(),
+        // SDK 事件载荷没有扩展字段，透传时保持为空。
+        extras: None,
     })
     .map(Some)
 }
@@ -104,6 +106,8 @@ pub(super) fn asked(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>,
         always: strings(source, "always")?,
         metadata: object(source, "input")?,
         tool,
+        // SDK 事件载荷没有扩展字段，透传时保持为空。
+        extras: None,
     })
     .map(Some)
 }
@@ -146,6 +150,8 @@ pub(super) fn replied(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent
             .map(|s| serde_json::from_value(s.into()))
             .transpose()
             .map_err(|_| SseOutputError::ConversionFailed)?,
+        // SDK 事件载荷没有扩展字段，透传时保持为空。
+        extras: None,
     })
     .map(Some)
 }
@@ -163,6 +169,8 @@ pub(super) fn mode_changed(
         mode: text(source, "mode")?.to_owned(),
         available: Some(true),
         unavailable_reason: None,
+        // SDK 事件载荷没有扩展字段，透传时保持为空。
+        extras: None,
     })
     .map(Some)
 }
@@ -180,6 +188,8 @@ pub(super) fn rules_updated(
         allow_rules: object(source, "allow_rules")?,
         deny_rules: object(source, "deny_rules")?,
         ask_rules: Some(object(source, "ask_rules")?),
+        // SDK 事件载荷没有扩展字段，透传时保持为空。
+        extras: None,
     })
     .map(Some)
 }

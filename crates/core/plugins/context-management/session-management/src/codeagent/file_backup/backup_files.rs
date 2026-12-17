@@ -5,6 +5,10 @@
 //!
 //! `changes` 的 JSON 形态：`{insertions, deletions, hunks:[{oldStart, oldLines, newStart, newLines,
 //! lines}]}`，`lines` 是带 `" "` / `"-"` / `"+"` 前缀的逐行文本（unified diff 口径）。
+//!
+//! diff 算法用 `similar` 的 Myers（`Algorithm::Myers`）：它自带前后缀裁剪与 Git 风格的有界
+//! 中间蛇搜索，输入再极端也只会给出**稍多余但正确**的编辑脚本，不会退化成「整文件重写」，也不
+//! 需要本模块自己维护 V 数组与编辑距离上限。
 
 use std::path::{Path, PathBuf};
 
@@ -12,16 +16,17 @@ use context_management_contracts::session::file_backup::DiffStats;
 use core_contracts::SessionId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use similar::{Algorithm, DiffTag, TextDiff};
 
 /// 备份根目录的环境变量覆写。
 pub const FILE_HISTORY_DIR_ENV: &str = "CODEAGENT3_FILE_HISTORY_DIR";
-/// 备份根目录缺省名（挂在系统临时目录下）。
-const DEFAULT_ROOT_DIR: &str = "codeagent-file-history";
+/// 备份根目录缺省名（与文件历史数据库同目录）。
+const DEFAULT_ROOT_DIR: &str = "file-history";
 /// 备份名中 hash 保留的十六进制字符数。
 const HASH_HEX_LEN: usize = 16;
 /// 备份名的版本分隔符。
 const VERSION_SEPARATOR: char = '@';
-/// 逐行 LCS 的单元格上限：超出后退化为整文件 hunk，防止大文件把内存打爆。
+/// 预览逐行 diff 的单元格预算：超出后不产出预览（预览是可选视图，宁可缺也不拖慢主流程）。
 const DIFF_CELL_LIMIT: usize = 1_000_000;
 /// hunk 上下文行数（unified diff 默认值）。
 const HUNK_CONTEXT_LINES: usize = 3;
@@ -52,15 +57,43 @@ pub struct Hunk {
     pub lines: Vec<String>,
 }
 
-/// 解析备份根目录：`CODEAGENT3_FILE_HISTORY_DIR` 优先，否则系统临时目录下的固定子目录。
-///
-/// TODO(file-backup): 备份根目录应改为正式配置项（当前只支持环境变量覆写，缺省落在系统临时
-/// 目录，进程重启后可能被系统清理）。
-pub fn backup_root() -> PathBuf {
+/// 环境变量给出的备份根目录：未设置或只有空白时返回 `None`。
+pub fn env_backup_root() -> Option<PathBuf> {
     match std::env::var(FILE_HISTORY_DIR_ENV) {
-        Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
+        Ok(dir) if !dir.trim().is_empty() => Some(PathBuf::from(dir.trim())),
+        _ => None,
+    }
+}
+
+/// 缺省备份根目录：与文件历史数据库同目录下的 [`DEFAULT_ROOT_DIR`]。
+///
+/// 生产上数据库落在 `<data-dir>/file_history.db`，因此缺省备份根目录是
+/// **`<data-dir>/file-history`**（`<data-dir>` 缺省为 `~/.cac`）。备份与数据库同目录，进程重启
+/// 或系统清理临时目录都不会丢；不落到系统临时目录，也不会被同一台上不同 data-dir 互相混淆。
+pub fn default_backup_root(db_path: &Path) -> PathBuf {
+    match db_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(DEFAULT_ROOT_DIR),
         _ => std::env::temp_dir().join(DEFAULT_ROOT_DIR),
     }
+}
+
+/// 解析备份根目录：显式配置（插件输入或 Settings 键）> `CODEAGENT3_FILE_HISTORY_DIR` >
+/// `<文件历史数据库所在目录>/file-history`。
+///
+/// 「显式配置」只由调用方传入：插件装配时把 `FileBackupConfig::backup_root` 与 Settings 里读到
+/// 的 `fileHistoryDir` 合并后再调本函数，因此这里不需要知道配置来源。`db_path` 用来推导缺省
+/// 根目录。相对路径按原样返回（由调用方在启动早期把相对路径固化成绝对路径），本函数不做工作
+/// 目录解析。
+pub fn resolve_backup_root(explicit: Option<&Path>, db_path: &Path) -> PathBuf {
+    explicit
+        .map(Path::to_path_buf)
+        .or_else(env_backup_root)
+        .unwrap_or_else(|| default_backup_root(db_path))
+}
+
+/// 只按环境变量与缺省值解析备份根目录（没有显式配置时的口径）。
+pub fn backup_root(db_path: &Path) -> PathBuf {
+    resolve_backup_root(None, db_path)
 }
 
 /// 会话备份目录：`<root>/<session_id>`。
@@ -151,7 +184,7 @@ pub fn diff_stats(file_path: &Path, old: &[u8], new: &[u8]) -> DiffStats {
     }
 }
 
-/// 逐行 diff：LCS 求编辑脚本，再把相邻变更按上下文窗口合成 hunk。
+/// 逐行 diff：求编辑脚本，再把相邻变更按上下文窗口合成 hunk。
 pub fn changes_for(old: &str, new: &str) -> Changes {
     let old_lines: Vec<&str> = old.lines().collect();
     let new_lines: Vec<&str> = new.lines().collect();
@@ -159,12 +192,31 @@ pub fn changes_for(old: &str, new: &str) -> Changes {
         // 无变化：仍然写出结构（空 hunks），调用方不需要区分「没写」与「空」。
         return Changes::default();
     }
-    if old_lines.len().saturating_mul(new_lines.len()) > DIFF_CELL_LIMIT {
-        // TODO(file-backup): 大文件逐行 LCS 超出内存上限时退化为「整文件一个 hunk」；需要换成
-        // 流式（分块）或 Myers diff 之类的非 O(n*m) 算法补齐精确 hunk。
-        return whole_file_hunk(&old_lines, &new_lines);
+    build_hunks(&line_ops(&old_lines, &new_lines))
+}
+
+/// 生成编辑脚本：`similar` 的 Myers，把它的 `DiffOp` 摊平成逐行 `Op`。
+///
+/// `Replace` 段按「先删旧行、再插新行」摊平，与 unified diff 的输出顺序一致；后续
+/// [`build_hunks`] 只认 `Equal` / `Delete` / `Insert` 三种操作。
+fn line_ops<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<Op<'a>> {
+    let diff = TextDiff::configure()
+        .algorithm(Algorithm::Myers)
+        .diff_slices::<str>(old, new);
+    let mut ops = Vec::with_capacity(old.len().saturating_add(new.len()));
+    for op in diff.ops() {
+        let (tag, old_range, new_range) = op.as_tag_tuple();
+        match tag {
+            DiffTag::Equal => ops.extend(old_range.map(|index| Op::Equal(old[index]))),
+            DiffTag::Delete => ops.extend(old_range.map(|index| Op::Delete(old[index]))),
+            DiffTag::Insert => ops.extend(new_range.map(|index| Op::Insert(new[index]))),
+            DiffTag::Replace => {
+                ops.extend(old_range.map(|index| Op::Delete(old[index])));
+                ops.extend(new_range.map(|index| Op::Insert(new[index])));
+            }
+        }
     }
-    build_hunks(&lcs_ops(&old_lines, &new_lines))
+    ops
 }
 
 /// 快照预览保留每行的结束符（区分 CRLF、LF 和末行无换行）。先剔除两端不必展示
@@ -202,7 +254,7 @@ pub(super) fn preview_changes(old: &str, new: &str, cells: &mut usize) -> Option
         return None;
     }
     *cells -= cost;
-    let mut changes = build_hunks(&lcs_ops(left, right));
+    let mut changes = build_hunks(&line_ops(left, right));
     for hunk in &mut changes.hunks {
         hunk.old_start += to_u32(start);
         hunk.new_start += to_u32(start);
@@ -218,46 +270,6 @@ enum Op<'a> {
     Delete(&'a str),
     /// 只在编辑后内容里的行。
     Insert(&'a str),
-}
-
-/// 用 LCS 回溯生成编辑脚本；`old == new` 之外的差异都在 `Delete` / `Insert` 里。
-fn lcs_ops<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<Op<'a>> {
-    let (old_len, new_len) = (old.len(), new.len());
-    // `table[i][j]` 为 `old[i..]` 与 `new[j..]` 的 LCS 长度；单元格上限内最多 4MB。
-    let mut table = vec![vec![0u32; new_len + 1]; old_len + 1];
-    for i in (0..old_len).rev() {
-        for j in (0..new_len).rev() {
-            table[i][j] = if old[i] == new[j] {
-                table[i + 1][j + 1] + 1
-            } else {
-                table[i + 1][j].max(table[i][j + 1])
-            };
-        }
-    }
-    let mut ops = Vec::with_capacity(old_len + new_len);
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < old_len && j < new_len {
-        if old[i] == new[j] {
-            ops.push(Op::Equal(old[i]));
-            i += 1;
-            j += 1;
-        } else if table[i + 1][j] >= table[i][j + 1] {
-            ops.push(Op::Delete(old[i]));
-            i += 1;
-        } else {
-            ops.push(Op::Insert(new[j]));
-            j += 1;
-        }
-    }
-    while i < old_len {
-        ops.push(Op::Delete(old[i]));
-        i += 1;
-    }
-    while j < new_len {
-        ops.push(Op::Insert(new[j]));
-        j += 1;
-    }
-    ops
 }
 
 /// 把编辑脚本按上下文窗口合成 hunk。
@@ -335,25 +347,11 @@ fn build_hunks(ops: &[Op<'_>]) -> Changes {
     }
 }
 
-/// 超大文件的退化形态：整文件一个 hunk，旧行全删、新行全增。
-fn whole_file_hunk(old: &[&str], new: &[&str]) -> Changes {
-    let mut lines = Vec::with_capacity(old.len() + new.len());
-    lines.extend(old.iter().map(|line| format!("-{line}")));
-    lines.extend(new.iter().map(|line| format!("+{line}")));
-    Changes {
-        insertions: to_u32(new.len()),
-        deletions: to_u32(old.len()),
-        hunks: vec![Hunk {
-            old_start: 1,
-            old_lines: to_u32(old.len()),
-            new_start: 1,
-            new_lines: to_u32(new.len()),
-            lines,
-        }],
-    }
-}
-
 /// `usize` → `u32` 的饱和转换（统计字段为 u32）。
 fn to_u32(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/file_backup/backup_files.rs"]
+mod tests;

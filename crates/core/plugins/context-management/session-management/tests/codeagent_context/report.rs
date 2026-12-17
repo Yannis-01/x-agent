@@ -1,5 +1,4 @@
 use super::*;
-
 #[tokio::test]
 async fn analyze_context_on_unknown_session_returns_session_not_found() {
     let (_runtime, _root, context) = mounted(Arc::new(support::FakeSession::new())).await;
@@ -79,8 +78,9 @@ async fn analyze_context_reports_categories_and_total() {
     );
     let tokens: Vec<u64> = data.categories.iter().map(|item| item.tokens).collect();
     // 系统提示走 countTokens（1 条合成消息 × 7），工具分类只算工具（1 × 5），
-    // 消息分类只算消息（2 × 10000）；memory / skills 来自 meter 的分类提供方。
-    assert_eq!(tokens, [7, 5, 20_000, 1_200, 340]);
+    // 消息分类只算消息（2 × 10000）；memory / skills 由业务域回填的明细汇总而来
+    // （记忆文件 900、技能 frontmatter 340），分类不再向 meter 取跨域数值。
+    assert_eq!(tokens, [7, 5, 20_000, 900, 340]);
     // 四类明细同样由 meter 的明细提供方透出，不再是硬编码空表。
     assert_eq!(data.memory_files.len(), 1);
     assert_eq!(data.memory_files[0].path, "/repo/AGENTS.md");

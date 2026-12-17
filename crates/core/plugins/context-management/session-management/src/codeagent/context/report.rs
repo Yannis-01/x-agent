@@ -8,7 +8,8 @@ enum CategorySource {
     SystemPrompt,
     Tools,
     Messages,
-    Meter(TokenCategory),
+    /// 由 `post/context/analyze` 的订阅方回填明细后按明细 tokens 汇总；此处先给 0。
+    Details,
 }
 
 struct CategorySpec {
@@ -31,12 +32,25 @@ const CATEGORY_SPECS: [CategorySpec; 5] = [
     },
     CategorySpec {
         name: "memory",
-        source: CategorySource::Meter(TokenCategory::Memory),
+        source: CategorySource::Details,
     },
     CategorySpec {
         name: "skills",
-        source: CategorySource::Meter(TokenCategory::Skill),
+        source: CategorySource::Details,
     },
+];
+
+/// 明细 → 分类的汇总口径：订阅方回填明细后，分类值取对应明细条目的 tokens 之和。
+///
+/// 设计把 memory / skill 分类归各自业务域；在 Cordis 装配下，业务域经
+/// `post/context/analyze` 回填 `TokenDetails`，context 侧只做汇总，不反向依赖这些插件。
+const DETAIL_CATEGORY_SPECS: [(&str, fn(&TokenDetails) -> u64); 2] = [
+    ("memory", |details| {
+        details.memory_files.iter().map(|file| file.tokens).sum()
+    }),
+    ("skills", |details| {
+        details.skill_info.iter().map(|skill| skill.tokens).sum()
+    }),
 ];
 
 struct MeterTotals {
@@ -65,7 +79,7 @@ impl Inner {
         let tools = self.tools(session_id, None, model).await;
         let meter = self.meter();
         let meter = meter.as_deref();
-        let system_prompt = self.report_system_prompt(session_id, model, &tools).await;
+        let system_prompt = self.report_system_prompt(session_id, model).await;
         let categories =
             self.category_items(session_id, model, &tools, messages, &system_prompt, meter);
         let totals = self
@@ -77,7 +91,9 @@ impl Inner {
             total_tokens: totals.total,
             max_tokens: totals.max,
             percentage: percentage(totals.total, totals.max),
-            // TODO(design): 自动压缩阈值归属 compact-auto，context 不再计算。
+            // NOTE(boundary): 自动压缩阈值归 compact-auto——它在 `/context` 响应体里写
+            // `autoCompactThreshold`（compact_auto/compact_auto.rs），context 侧不再计算，
+            // 这里恒为 `None` 是职责边界而不是缺口。
             auto_compact_threshold: None,
             message_breakdown: self.message_breakdown(session_id, messages, model, meter),
             api_usage: totals.usage,
@@ -88,16 +104,11 @@ impl Inner {
         }
     }
 
-    async fn report_system_prompt(
-        &self,
-        session_id: &SessionId,
-        model: &ModelRef,
-        tools: &[ToolSchema],
-    ) -> Vec<String> {
+    async fn report_system_prompt(&self, session_id: &SessionId, model: &ModelRef) -> Vec<String> {
         let mut sections = match self
             .prompt
             .api
-            .get_system_prompt(session_id, self.prompt_opts(session_id, model, tools))
+            .get_system_prompt(session_id, self.prompt_opts(session_id, model))
             .await
         {
             Ok(sections) => sections,
@@ -157,13 +168,8 @@ impl Inner {
             CategorySource::Messages => {
                 self.message_tokens(query.session_id, query.messages, query.model, query.meter)
             }
-            CategorySource::Meter(category) => self.provider_category_tokens(
-                query.session_id,
-                category,
-                query.model,
-                query.tools,
-                query.meter,
-            ),
+            // 明细类分类在订阅方回填前没有取值。
+            CategorySource::Details => 0,
         }
     }
 
@@ -232,37 +238,26 @@ impl Inner {
             .context_window
     }
 
-    /// 分类计量：由 meter 的提供方汇总（设计 §2597-2607：`count_memory_tokens` / `count_skill_tokens`
-    /// 归属 context-token-meter）。meter 缺席或该分类的提供方报错时按 0 记录，并留下原因与
-    /// 未实现标记——不静默置零。
-    fn provider_category_tokens(
-        &self,
-        session_id: &SessionId,
-        category: TokenCategory,
-        model: &ModelRef,
-        tools: &[ToolSchema],
-        meter: Option<&ContextTokenMeterService>,
-    ) -> u64 {
-        let Some(meter) = meter else {
-            // TODO(design): meter provider not implemented——计量服务缺席时该分类无提供方。
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = %session_id,
-                category = ?category,
-                "context_category_meter_absent"
-            );
-            return 0;
+    /// 分类值按明细汇总：`post/context/analyze` 的订阅方回填明细后调用一次。
+    ///
+    /// `memory` / `skills` 两个分类属于「明细可汇总」的一类：技能目录、子代理目录、记忆文件与
+    /// MCP 工具各自在 `post/context/analyze` 上回填自己的条目，context 侧只按
+    /// [`DETAIL_CATEGORY_SPECS`] 求和，不直接查询这些业务域。
+    pub(super) fn apply_detail_categories(data: &mut ContextData) {
+        let details = TokenDetails {
+            memory_files: data.memory_files.clone(),
+            mcp_tools: data.mcp_tools.clone(),
+            agents: data.agents.clone(),
+            skill_info: data.skill_info.clone(),
         };
-        let opts = CategoryOpts {
-            model: model.clone(),
-            tools: tools.to_vec(),
-            cwd: self.cwd(session_id),
-        };
-        match meter.api.get_token_category(session_id, category, &opts) {
-            Ok(tokens) => tokens,
-            // TODO(design): meter provider not implemented——提供方未落地时该分类按 0 记录；
-            // 提供方缺席是持续状态，不逐次记日志。
-            Err(_) => 0,
+        for (name, tokens_of) in DETAIL_CATEGORY_SPECS {
+            if let Some(item) = data
+                .categories
+                .iter_mut()
+                .find(|item| item.name.as_str() == name)
+            {
+                item.tokens = tokens_of(&details);
+            }
         }
     }
 
@@ -275,7 +270,7 @@ impl Inner {
         meter: Option<&ContextTokenMeterService>,
     ) -> TokenDetails {
         let Some(meter) = meter else {
-            // TODO(design): meter provider not implemented——明细的提供方随 meter 缺席。
+            // NOTE(provider): 明细的提供方随计量服务缺席；提供方已发布，此分支是 fail-open。
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = %session_id,
@@ -285,8 +280,18 @@ impl Inner {
         };
         match meter.api.get_token_details(session_id, model) {
             Ok(details) => details,
-            // TODO(design): meter provider not implemented——明细数据源未落地时返回空明细。
-            Err(_) => TokenDetails::default(),
+            Err(error) => {
+                // 明细由 meter 逐项取：skill_info / agents 读已发布的目录服务（逐条 name+tokens）；
+                // memory_files 依赖记忆文件加载器、mcp_tools 依赖异步的 MCP 工具清单，两项当前为空。
+                // 取不到时按空明细返回并留痕，不伪造条目。
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    session_id = %session_id,
+                    error = ?error,
+                    "context_token_details_unavailable"
+                );
+                TokenDetails::default()
+            }
         }
     }
 
