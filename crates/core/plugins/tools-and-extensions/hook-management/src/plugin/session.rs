@@ -293,9 +293,6 @@ pub(super) fn register(
                     .unwrap_or(false);
                 let mut input = json!({ "reason": payload.reason.as_str() });
                 inject_subagent_identity(&mut input, is_subagent);
-                if let Some(path) = engine.0.transcript_path(session_id.as_str()).await {
-                    input["transcript_path"] = json!(path);
-                }
                 let request = ExecuteCodeAgentHookRequest {
                     invocation_id: None,
                     recheck: None,
@@ -477,9 +474,6 @@ async fn emit_session_start(
         .insert(session_id.to_owned(), is_subagent);
     let mut input = json!({"source": source});
     inject_subagent_identity(&mut input, is_subagent);
-    if let Some(path) = engine.0.transcript_path(session_id).await {
-        input["transcript_path"] = json!(path);
-    }
     let request = ExecuteCodeAgentHookRequest {
         invocation_id: None,
         recheck: None,

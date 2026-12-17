@@ -44,6 +44,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use agent_team_contracts::team::MemberStatus;
 use agent_team_contracts::team::events::{
@@ -126,6 +127,50 @@ impl TeamEventSink {
                 status,
             ),
         ));
+    }
+
+    /// 成员结算回空闲后派发 `TeammateIdle` Hook；失败只记固定 WARN。
+    pub async fn teammate_idle(
+        &self,
+        team_name: &str,
+        member_name: &str,
+        member_agent_id: Option<&str>,
+        session_id: Option<&str>,
+    ) {
+        let Some(context) = &self.context else {
+            return;
+        };
+        let request = hook_management_contracts::ExecuteCodeAgentHookRequest {
+            invocation_id: None,
+            recheck: None,
+            hook_name: "TeammateIdle".into(),
+            cwd: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/")),
+            session_id: session_id.unwrap_or_default().to_owned(),
+            input: serde_json::json!({
+                "team_name": team_name,
+                "member_name": member_name,
+                "agent_id": member_agent_id,
+                "agent_type": "teammate",
+            }),
+            managed: false,
+            decision_only: false,
+            budget: Duration::from_secs(10),
+            non_interactive: true,
+        };
+        if let Err(error) = context
+            .notify_serial::<hook_management_contracts::services::TeammateIdleHook>(
+                cordis_plugin_sdk::EventRouting::GlobalOnly,
+                request,
+            )
+            .await
+        {
+            tracing::warn!(
+                target: crate::LOG_TARGET,
+                event = hook_management_contracts::services::TeammateIdleHook::NAME,
+                error = %error,
+                "a teammate idle hook could not be dispatched"
+            );
+        }
     }
 
     /// 成员模式变化：`set_member_modes` 提交之后，每个实际变更的成员一条。

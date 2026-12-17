@@ -938,6 +938,14 @@ impl LifecycleInner {
             manifest.leader_session.as_ref().map(SessionId::as_str),
             MemberStatus::Idle,
         );
+        self.events
+            .teammate_idle(
+                team_name,
+                member_name,
+                Some(member.member_agent_id.as_str()),
+                manifest.leader_session.as_ref().map(SessionId::as_str),
+            )
+            .await;
         // 唤醒 prompt 只放一句摘要：消息体走 leader 下一轮的邮箱附件，不重复注入。
         let prompt = wake_prompt(member_name, last_turn_summary.as_deref());
         self.mailbox

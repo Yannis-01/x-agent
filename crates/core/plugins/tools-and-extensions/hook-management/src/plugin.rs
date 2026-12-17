@@ -208,6 +208,10 @@ impl CodeAgentHooksPlugin {
             ctx.get::<context_management_contracts::transcript::service::TranscriptService>()
                 .ok(),
             ctx.clone(),
+        )
+        .with_permission_mode(
+            ctx.get::<permission_contracts::SessionPermissionModeQueryService>()
+                .ok(),
         )));
         engine
             .set_disabled(input.disable_all_hooks)
@@ -358,11 +362,6 @@ where
                     request.input["session_id"] = request.session_id.clone().into();
                     request.input["process_id"] = request.session_id.clone().into();
                     request.input["cwd"] = request.cwd.to_string_lossy().to_string().into();
-                    if let Some(path) =
-                        engine.0.transcript_path(request.session_id.as_str()).await
-                    {
-                        request.input["transcript_path"] = serde_json::json!(path);
-                    }
                 }
                 let result = event_result(&engine, request.clone()).await;
                 if result.decision == Some(hook_management_contracts::HookDecision::Deny) {

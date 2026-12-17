@@ -1038,6 +1038,7 @@ dependencies = [
  "environment-management-contracts",
  "fs-contracts",
  "futures-util",
+ "hook-management-contracts",
  "model-access-contracts",
  "model-selection-contracts",
  "permission-contracts",

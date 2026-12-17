@@ -721,6 +721,44 @@ async fn a_real_cwd_change_event_binds_and_runs_the_new_directory_hooks() {
     fixture.settings.dispose().await.unwrap();
 }
 
+/// UT for the shared hook envelope defaults.
+///
+/// # Brief
+/// - Non-subagent tool events carry `agent_type: "main"`.
+/// - `transcript_path` is an empty string when no transcript is available.
+#[tokio::test]
+async fn common_envelope_defaults_agent_type_and_transcript_path() {
+    let fixture = Fixture::new().await;
+    let host = Arc::new(Host::default());
+    let (fiber, service) = mount(&fixture.runtime, host.clone(), vec![]).await;
+    fixture
+        .runtime
+        .context()
+        .notify_serial::<SessionCreatedEvent>(
+            EventRouting::GlobalOnly,
+            session_envelope(
+                "live",
+                SessionCreatedPayload {
+                    cwd: fixture.root.clone(),
+                    params: Default::default(),
+                    parent_session_id: None,
+                    parent_type: Default::default(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    service.0.invoke(fixture.req("live")).await.unwrap();
+    let inputs = host.inputs.lock().unwrap();
+    assert!(!inputs.is_empty(), "fixture callbacks must run");
+    for input in inputs.iter() {
+        assert_eq!(input["agent_type"], "main", "{input}");
+        assert_eq!(input["transcript_path"], "", "{input}");
+    }
+    fiber.dispose().await.unwrap();
+    fixture.settings.dispose().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_project_settings_change_binds_its_root_before_first_use() {
     let fixture = Fixture::new_visible().await;

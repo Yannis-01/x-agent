@@ -17,6 +17,7 @@ use cordis_plugin_sdk::{DispatchMode, EventRouting, GenerationCancellation, Serv
 use core_runtime_services::server_lifecycle::{ReloadRequested, ReloadScope, ReloadType};
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use hook_management_contracts::*;
+use permission_contracts::QuerySessionPermissionMode as _;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
@@ -161,6 +162,9 @@ pub struct HooksEngine {
     defaults: crate::exec::defaults::ExecutionDefaults,
     invocation_counter: AtomicU64,
     pub(crate) notifications: Arc<crate::lifecycle::notifications::Notifications>,
+    permission_mode: Option<
+        ServiceRef<permission_contracts::SessionPermissionModeQueryService>,
+    >,
     ctx: cordis_plugin_sdk::PluginRunContext,
 }
 impl HooksEngine {
@@ -204,8 +208,42 @@ impl HooksEngine {
             defaults: crate::exec::defaults::ExecutionDefaults::from_environment(),
             invocation_counter: AtomicU64::new(1),
             notifications: Arc::new(crate::lifecycle::notifications::Notifications::default()),
+            permission_mode: None,
             reports: reports.unwrap_or_else(|| Arc::new(TraceReports)),
         }
+    }
+    /// Inject the permission-mode query service discovered at plugin apply time.
+    pub(crate) fn with_permission_mode(
+        mut self,
+        service: Option<ServiceRef<permission_contracts::SessionPermissionModeQueryService>>,
+    ) -> Self {
+        self.permission_mode = service;
+        self
+    }
+
+    /// Fill the shared hook envelope fields the owning event does not provide:
+    /// the session's permission mode, the default `main` agent type, and the
+    /// transcript path (an empty string when no transcript is available).
+    pub(crate) async fn inject_common(&self, input: &mut serde_json::Value, session_id: &str) {
+        if let Some(service) = &self.permission_mode {
+            let mode = service
+                .call_async(|service, _| async move {
+                    service
+                        .get_session_permission_mode(session_id.to_owned())
+                        .await
+                })
+                .await
+                .ok()
+                .and_then(Result::ok);
+            if let Some(mode) = mode {
+                input["permission_mode"] = serde_json::json!(mode);
+            }
+        }
+        if input.get("agent_type").is_none() {
+            input["agent_type"] = serde_json::json!("main");
+        }
+        let transcript = self.transcript_path(session_id).await.unwrap_or_default();
+        input["transcript_path"] = serde_json::json!(transcript);
     }
     pub(crate) async fn deliver_notification(
         &self,
@@ -1221,6 +1259,8 @@ impl HooksEngine {
                 "absolute cwd and object input required".into(),
             ));
         }
+        self.inject_common(&mut request.input, &request.session_id)
+            .await;
         if !request.decision_only && request.recheck.is_none() && request.session_id.is_empty() {
             let _ = self.prepare_settings(None, &request.cwd, false).await;
         }
