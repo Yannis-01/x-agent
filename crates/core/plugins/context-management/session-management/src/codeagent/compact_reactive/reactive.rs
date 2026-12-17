@@ -723,16 +723,16 @@ impl CompactReactive {
     }
 
     fn publish_started(&self, session_id: &SessionId, operation_id: &str) {
-        if let Err(error) = self
-            .run
-            .context()
-            .emit::<CompactionStartedEvent>(public_envelope_for::<CompactionStartedEvent, _>(
-                session_id,
-                CompactionStarted {
-                    operation_id: operation_id.to_owned(),
-                    trigger: CompactTrigger::Reactive,
-                },
-            ))
+        if let Err(error) =
+            self.run
+                .context()
+                .emit::<CompactionStartedEvent>(public_envelope_for::<CompactionStartedEvent, _>(
+                    session_id,
+                    CompactionStarted {
+                        operation_id: operation_id.to_owned(),
+                        trigger: CompactTrigger::Reactive,
+                    },
+                ))
         {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -746,16 +746,16 @@ impl CompactReactive {
 
     /// 发布摘要增量：成功时把整段摘要作为一条 delta 发送。
     fn publish_delta(&self, session_id: &SessionId, operation_id: &str, text: &str) {
-        if let Err(publish) = self
-            .run
-            .context()
-            .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
-                session_id,
-                CompactionDelta {
-                    operation_id: operation_id.to_owned(),
-                    text: text.to_owned(),
-                },
-            ))
+        if let Err(publish) =
+            self.run
+                .context()
+                .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
+                    session_id,
+                    CompactionDelta {
+                        operation_id: operation_id.to_owned(),
+                        text: text.to_owned(),
+                    },
+                ))
         {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -781,23 +781,23 @@ impl CompactReactive {
         if let Some(text) = &summary_text {
             self.publish_delta(session_id, operation_id, text);
         }
-        if let Err(publish) = self
-            .run
-            .context()
-            .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
-                session_id,
-                CompactionEnded {
-                    operation_id: operation_id.to_owned(),
-                    message_id: None,
-                    reason,
-                    trigger: CompactTrigger::Reactive,
-                    recent: None,
-                    error,
-                    pre_tokens: None,
-                    post_tokens: None,
-                    summary_text,
-                },
-            ))
+        if let Err(publish) =
+            self.run
+                .context()
+                .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
+                    session_id,
+                    CompactionEnded {
+                        operation_id: operation_id.to_owned(),
+                        message_id: None,
+                        reason,
+                        trigger: CompactTrigger::Reactive,
+                        recent: None,
+                        error,
+                        pre_tokens: None,
+                        post_tokens: None,
+                        summary_text,
+                    },
+                ))
         {
             tracing::warn!(
                 target: LOG_TARGET,

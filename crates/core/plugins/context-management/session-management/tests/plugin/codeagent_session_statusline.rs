@@ -212,13 +212,13 @@ impl StatuslineUsage for FakeUsage {
         self.window
     }
 
-    fn current_usage(
-        &self,
-        _session_id: &SessionId,
-        _messages: &[Message],
-        _model: &ModelRef,
-    ) -> Option<u64> {
-        self.current
+    fn current_usage<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _messages: &'a [Message],
+        _model: &'a ModelRef,
+    ) -> BoxFuture<'a, Option<u64>> {
+        Box::pin(async move { self.current })
     }
 }
 

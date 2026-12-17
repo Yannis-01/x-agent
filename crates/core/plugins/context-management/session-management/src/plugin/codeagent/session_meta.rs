@@ -245,10 +245,12 @@ impl SessionFactsIndex {
     }
 
     fn with<R>(&self, read: impl FnOnce(&mut HashMap<SessionId, SessionFactsEntry>) -> R) -> R {
-        read(&mut *self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()))
+        read(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
     }
 }
 

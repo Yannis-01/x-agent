@@ -231,12 +231,12 @@ struct CordisFileBackupEvents {
 impl FileBackupEvents for CordisFileBackupEvents {
     fn history_updated(&self, session_id: &SessionId) {
         // 业务属性为空、会话 ID 写在外层：历史版本曾带全量状态副本导致事件膨胀（AR-FB-03）。
-        if let Err(error) =
-            self.ctx
-                .emit::<FileHistoryUpdatedEvent>(public_envelope_for::<FileHistoryUpdatedEvent, _>(
-                    session_id,
-                    FileHistoryUpdatedPayload {},
-                ))
+        if let Err(error) = self
+            .ctx
+            .emit::<FileHistoryUpdatedEvent>(public_envelope_for::<FileHistoryUpdatedEvent, _>(
+                session_id,
+                FileHistoryUpdatedPayload {},
+            ))
         {
             tracing::warn!(
                 target: LOG_TARGET,

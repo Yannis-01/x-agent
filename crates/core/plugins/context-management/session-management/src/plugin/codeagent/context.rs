@@ -345,14 +345,17 @@ fn register_recovery(context: &PluginRunContext, api: &Arc<Context>) -> Result<(
         move |_, envelope| {
             let (session_id, payload) = unpack(envelope);
             api.register_session(&session_id);
-            api.register_public_facts(&session_id, SessionPublicFacts {
-                directory: payload.cwd.to_string_lossy().into_owned(),
-                parent_session_id: payload
-                    .parent_session_id
-                    .as_ref()
-                    .map(|parent| parent.as_str().to_owned()),
-                parent_type: parent_type_text(Some(payload.parent_type)),
-            });
+            api.register_public_facts(
+                &session_id,
+                SessionPublicFacts {
+                    directory: payload.cwd.to_string_lossy().into_owned(),
+                    parent_session_id: payload
+                        .parent_session_id
+                        .as_ref()
+                        .map(|parent| parent.as_str().to_owned()),
+                    parent_type: parent_type_text(Some(payload.parent_type)),
+                },
+            );
             async { Ok(()) }
         }
     })
@@ -362,14 +365,17 @@ fn register_recovery(context: &PluginRunContext, api: &Arc<Context>) -> Result<(
         move |_, envelope| {
             let (session_id, payload) = unpack(envelope);
             api.register_session(&session_id);
-            api.register_public_facts(&session_id, SessionPublicFacts {
-                directory: payload.cwd.to_string_lossy().into_owned(),
-                parent_session_id: payload
-                    .parent_session_id
-                    .as_ref()
-                    .map(|parent| parent.as_str().to_owned()),
-                parent_type: parent_type_text(payload.parent_type),
-            });
+            api.register_public_facts(
+                &session_id,
+                SessionPublicFacts {
+                    directory: payload.cwd.to_string_lossy().into_owned(),
+                    parent_session_id: payload
+                        .parent_session_id
+                        .as_ref()
+                        .map(|parent| parent.as_str().to_owned()),
+                    parent_type: parent_type_text(payload.parent_type),
+                },
+            );
             async { Ok(()) }
         }
     })

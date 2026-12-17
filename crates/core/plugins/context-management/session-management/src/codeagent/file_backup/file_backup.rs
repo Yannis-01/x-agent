@@ -295,7 +295,9 @@ impl FileBackup {
             .api
             .session_exists(&session_id)
             .await
-            .map_err(|error| FileHistoryError::Io(format!("session existence check failed: {error:?}")))?
+            .map_err(|error| {
+                FileHistoryError::Io(format!("session existence check failed: {error:?}"))
+            })?
         {
             tracing::warn!(
                 target: LOG_TARGET,

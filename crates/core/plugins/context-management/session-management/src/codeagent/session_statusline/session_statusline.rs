@@ -11,27 +11,26 @@
 //! | `sessionName` | 会话查询的标题回退链 | 保留请求体的值 |
 //! | `contextWindow` | 计量服务：最近一次 API 用量、有效上下文窗口与当前占用 | 保留请求体的值 |
 //! | `exceeds200kTokens` | 最近一次 API 用量的输入与输出合计超过 200000 | 保留请求体的值 |
-//! | `vimMode`、`cost`、`addedDirs` | 没有服务端来源 | 保留请求体的值 |
+//! | `vimMode`、`cost`、`addedDirs` | 没有服务端来源：`vimMode` 只有 TUI 知道；`cost` 与
+//!   `addedDirs` 由客户端计算/采集后随请求体发送 | 保留请求体的值 |
 //!
 //! 当前占用取计量服务的统一入口 `get_token`：工具清单来自工具域的 `ToolCatalogService`，它
-//! 缺席时按空清单估算，当前占用不含工具定义。
+//! 缺席时按空清单估算，当前占用不含工具定义。工具清单读取随契约改为异步，本组件的用量端口
+//! 因此同样异步返回（[`StatuslineUsage::current_usage`]），装配路径上没有阻塞桥：过去用
+//! `futures_executor::block_on` 把异步清单压成同步，会在异步运行时的工作线程上硬等。
 //!
 //! 执行前先判定会话工作目录是否受信任：未受信任时命令不执行（响应按「未执行」返回），与 hooks
 //! 在执行用户配置命令之前先确认工作区受信任的做法一致。信任判定取自 `workspace_management` 的
 //! `WorkspaceService`（经 [`DirectoryTrust`](crate::codeagent::workspace_trust::DirectoryTrust)
 //! 端口使用），它缺席或查询失败时按未受信任处理。
 //!
-//! 尚未接入的部分（`TODO(session-statusline)`），每项都写明「缺什么」和「补上什么就能做」：
-//!
-//! | 缺的部分 | 现在的表现 | 没做的原因 | 解除条件 |
-//! |---|---|---|---|
-//! | `cost`（本会话花费） | 保留请求体的值 | 没有任何服务统计会话花费 | 有服务提供会话花费统计 |
-//! | `addedDirs`（额外工作目录） | 保留请求体的值 | 没有任何服务提供会话的额外工作目录 | 有服务提供会话的额外工作目录 |
-//!
-//! `vimMode` 不是缺口：它只有 TUI 知道，按设计取请求体的值。
+//! `cost` 与 `addedDirs` 不是本组件的缺口：按设计它们由客户端计算/采集后随请求体发送
+//! （`function_spec/tui/feature/design/tui_common/statusline/design.md` §4 的
+//! `StatusLineRequest` 字段表），内核只把它们原样转给状态栏命令的标准输入。
 
 use super::command::{CommandRequest, StatuslineRunner, response_for};
 use super::settings::StatuslineSettings;
+use context_management_contracts::BoxFuture;
 use context_management_contracts::ToolCatalogService;
 use context_management_contracts::context::context_token_meter::{
     ContextWindowLimits, NormalizedTokenUsage,
@@ -65,6 +64,9 @@ pub enum StatuslineError {
 }
 
 /// 状态简报需要的用量数据。计量服务是实现方，测试可以用替身。
+///
+/// 当前占用取异步返回：它要读工具清单，而清单契约（`ToolCatalogApi::list_tools`）本身就是异步
+/// 的。端口如实描述这两件事，装配链路就不需要把 Future 压成同步。
 pub trait StatuslineUsage: Send + Sync {
     /// 最近一次 API 响应记录的用量；没有有效记录时为 `None`。
     fn last_usage(
@@ -77,12 +79,12 @@ pub trait StatuslineUsage: Send + Sync {
     fn window(&self, session_id: &SessionId, model: &ModelRef) -> Option<ContextWindowLimits>;
 
     /// 当前上下文占用（输入侧 token）。
-    fn current_usage(
-        &self,
-        session_id: &SessionId,
-        messages: &[Message],
-        model: &ModelRef,
-    ) -> Option<u64>;
+    fn current_usage<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        messages: &'a [Message],
+        model: &'a ModelRef,
+    ) -> BoxFuture<'a, Option<u64>>;
 }
 
 /// 以计量服务为用量来源：任何读取失败都按取不到处理，由简报保留请求体的值。
@@ -122,28 +124,41 @@ impl StatuslineUsage for MeterUsage {
             .ok()
     }
 
-    fn current_usage(
-        &self,
-        session_id: &SessionId,
-        messages: &[Message],
-        model: &ModelRef,
-    ) -> Option<u64> {
-        // 状态简报的用量读取是同步接口（调用方在填充请求体），而工具清单读取随契约改为异步。
-        // 目录实现目前同步取数，这里阻塞等待其立即就绪的 Future；TODO(contracts): 状态简报
-        // 的用量装配改成异步后去掉这个阻塞桥。
-        let tools = self
-            .catalog
-            .as_ref()
-            .and_then(|catalog| {
-                futures_executor::block_on(catalog.api.list_tools(session_id, None, model)).ok()
-            })
-            .unwrap_or_default();
-        // 阈值检查与上下文占用都必须走这个统一入口：API 用量锚点加锚点后追加消息的本地估算。
-        self.meter
-            .api
-            .get_token(session_id, messages, &tools, model, true)
-            .ok()
+    fn current_usage<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        messages: &'a [Message],
+        model: &'a ModelRef,
+    ) -> BoxFuture<'a, Option<u64>> {
+        Box::pin(async move {
+            // 工具清单是异步契约：这里正常 await，不在运行时里阻塞线程。
+            let tools = tool_list(self.catalog.as_deref(), session_id, model).await;
+            // 阈值检查与上下文占用都必须走这个统一入口：API 用量锚点加锚点后追加消息的本地估算。
+            self.meter
+                .api
+                .get_token(session_id, messages, &tools, model, true)
+                .ok()
+        })
     }
+}
+
+/// 当前工具清单：服务在场时异步读取，缺席或读取失败都按空清单处理。
+///
+/// 单独成函数是为了让「等待清单」这段异步路径可以被直接验证：它必须 `await` 清单 Future，
+/// 不能在运行时里同步等待。
+async fn tool_list(
+    catalog: Option<&ToolCatalogService>,
+    session_id: &SessionId,
+    model: &ModelRef,
+) -> Vec<model_access_contracts::inference::ToolSchema> {
+    let Some(catalog) = catalog else {
+        return Vec::new();
+    };
+    catalog
+        .api
+        .list_tools(session_id, None, model)
+        .await
+        .unwrap_or_default()
 }
 
 /// 状态简报的组装与状态栏命令的执行。
@@ -259,7 +274,8 @@ impl SessionStatusline {
         {
             brief.model = Some(model.model_id.clone());
             if let Some(usage) = &self.usage {
-                fill_context_window(&mut brief, usage.as_ref(), session_id, &messages, &model);
+                fill_context_window(&mut brief, usage.as_ref(), session_id, &messages, &model)
+                    .await;
             }
         }
         if let Some(query) = &self.permission_mode
@@ -320,7 +336,7 @@ impl SessionStatusline {
 }
 
 /// 填充上下文窗口用量；窗口、最近一次用量与当前占用任一取不到时保持请求体的值。
-fn fill_context_window(
+async fn fill_context_window(
     brief: &mut StatusLineRequest,
     usage: &dyn StatuslineUsage,
     session_id: &SessionId,
@@ -333,7 +349,7 @@ fn fill_context_window(
     let Some(last) = usage.last_usage(session_id, messages) else {
         return;
     };
-    let Some(current) = usage.current_usage(session_id, messages, model) else {
+    let Some(current) = usage.current_usage(session_id, messages, model).await else {
         return;
     };
     // 提示词规模是模型实际读到的输入：含写入与命中的缓存部分。
@@ -354,3 +370,7 @@ fn fill_context_window(
         additional_properties: BTreeMap::new(),
     });
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/session_statusline/tool_list_tests.rs"]
+mod tool_list_tests;

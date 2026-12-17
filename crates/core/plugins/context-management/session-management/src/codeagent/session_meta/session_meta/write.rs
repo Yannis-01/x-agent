@@ -118,7 +118,11 @@ impl SessionMeta {
     /// 已登记且未在关闭的会话取得许可。已登记但正在关闭的会话一律拒绝：它的删除或关闭流程
     /// 正在排空在途写入，不能再接受新的写入。未登记的会话只有离线写入才继续，且必须先由
     /// 转录端口确认会话存在（见 [`Self::ensure_exists`]）。
-    async fn admission(&self, session_id: &SessionId, detached: bool) -> Result<Admission, MetaError> {
+    async fn admission(
+        &self,
+        session_id: &SessionId,
+        detached: bool,
+    ) -> Result<Admission, MetaError> {
         match self.inner.gate.try_permit(session_id) {
             Some(permit) => Ok(Admission::Registered(permit)),
             None if detached && !self.inner.gate.is_registered(session_id) => {

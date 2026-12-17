@@ -30,8 +30,8 @@ use cac_llm_contracts::{
     ModelRequestBeforeArgs, ModelRequestBeforeEvent,
 };
 use context_management_contracts::context::context_loopdetect::{
-    ContentDeltaKind, ContextLoopdetectApi, LoopDetectedEvent, LoopLevel,
-    LoopRecoveryAction, LoopType, ModelOutputSignal,
+    ContentDeltaKind, ContextLoopdetectApi, LoopDetectedEvent, LoopLevel, LoopRecoveryAction,
+    LoopType, ModelOutputSignal,
 };
 use context_management_contracts::context::service::ContextLoopdetectService;
 use context_management_contracts::session::service::{SessionClosedEvent, SessionService};
@@ -163,10 +163,12 @@ impl Plugin for ContextLoopdetectPlugin {
                         }
                         if let (Some(session_id), Some(signal)) = (session.as_ref(), outcome.signal)
                         {
-                            let _ =
-                                root.emit::<LoopDetectedEvent>(
-                                    public_envelope_for::<LoopDetectedEvent, _>(session_id, signal),
-                                );
+                            let _ = root.emit::<LoopDetectedEvent>(public_envelope_for::<
+                                LoopDetectedEvent,
+                                _,
+                            >(
+                                session_id, signal
+                            ));
                         }
                         return Ok(loop_detected_output(level, loop_type));
                     }
@@ -298,9 +300,7 @@ fn is_idle_conflict(reason: LoopErrorReason, message: &str) -> bool {
 /// `loop.detected` 的公开事件登记：注册器形态，实例级发送；载荷（命中摘要与重试次数）
 /// 原样落账，对外字段整形（驼峰键与会话注入）在读侧的 conversions 表完成。
 fn loop_detected_mappings() -> Vec<ErasedMapping> {
-    vec![
-        EventMapping::<LoopDetectedEvent>::envelope_typed(EventDelivery::Instance).into(),
-    ]
+    vec![EventMapping::<LoopDetectedEvent>::envelope_typed(EventDelivery::Instance).into()]
 }
 
 /// 把模型分片归一成本插件的输出信号；无关分片返回 `None`。

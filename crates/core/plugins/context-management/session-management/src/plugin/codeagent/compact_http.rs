@@ -251,16 +251,12 @@ fn compaction_failure(failure: CompactionFailure) -> Box<ErrorResponse> {
         CompactionFailure::Failed {
             kind: "session_not_found",
             ..
-        } => {
-            Box::new(problem("not_found", "session not found", false).with_status(404u16))
-        }
+        } => Box::new(problem("not_found", "session not found", false).with_status(404u16)),
         CompactionFailure::Failed {
             kind: "not_enough_messages" | "validation_failed",
             error,
             ..
-        } => {
-            Box::new(problem("validation", &error, false).with_status(400u16))
-        }
+        } => Box::new(problem("validation", &error, false).with_status(400u16)),
         CompactionFailure::Failed {
             kind: "revision_conflict",
             ..
