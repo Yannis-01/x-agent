@@ -9,7 +9,7 @@ use crate::{
     device_credentials::TokenScope,
     model_scope::{
         CatalogScopeResolution, ModelScopeError, authorize_desktop_catalog_scope,
-        authorize_model_scope, launcher_catalog_scope,
+        authorize_model_scope, launcher_catalog_scope, resident_selector,
     },
 };
 use axum::{
@@ -79,14 +79,15 @@ pub(crate) async fn launcher_project(
             Some(RequestPrincipal::Device { owner_id })
                 if owner_id == "local-user"
                     && request.extensions().get::<NativeResidentClient>().is_some()
-                    && query.workspace.is_none() =>
+                    && resident_selector(query.workspace.as_deref())
+                    && (query.workspace.is_some()
+                        || query
+                            .directory
+                            .as_deref()
+                            .is_some_and(|path| FsPath::new(path).is_absolute())) =>
             {
-                match query.directory {
-                    Some(path) if FsPath::new(&path).is_absolute() => {
-                        crate::model_scope::resident_model_scope(&inputs, Some(path)).await
-                    }
-                    _ => Ok(None),
-                }
+                crate::model_scope::resident_model_scope(&inputs, query.workspace, query.directory)
+                    .await
             }
             _ => Ok(None),
         };
@@ -248,10 +249,13 @@ pub(crate) async fn resolve_catalog_scope(
         if is_v2
             && caller.native_resident
             && owner.as_deref() == Some("local-user")
-            && query.workspace.is_none()
+            && resident_selector(query.workspace.as_deref())
         {
             return Ok((
-                CatalogScopeResolution::ResidentDirectory(query.directory),
+                CatalogScopeResolution::Resident {
+                    workspace: query.workspace,
+                    directory: query.directory,
+                },
                 true,
             ));
         }
@@ -443,7 +447,7 @@ pub(crate) fn transcript_model_routes(
     };
     let workspace = location.id;
     let root = location.cwd.filter(|_| workspace.is_none());
-    if workspace.is_none() && owner == Some("local-user") {
+    if owner == Some("local-user") && resident_selector(workspace.as_ref().map(|id| id.as_str())) {
         // Even a previously loaded project must still be trusted at dispatch.
         let directory = root
             .as_deref()
@@ -452,6 +456,7 @@ pub(crate) fn transcript_model_routes(
         return handle
             .block_on(crate::model_scope::resident_model_scope(
                 inputs,
+                workspace.map(|id| id.as_str().to_owned()),
                 directory.map(str::to_owned),
             ))
             .map_err(|_| ModelSelectionError::Unavailable);

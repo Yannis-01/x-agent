@@ -285,8 +285,15 @@ async fn resident_catalog_and_session_selection_share_only_the_trusted_project()
         .workspaces_create(&from_value(json!({"cwd":directory})).unwrap())
         .await
         .unwrap();
-    assert!(registered.data.is_some());
+    let id = registered.data.unwrap().id;
+    let by_id = from_value(json!({"workspace":id})).unwrap();
+    let by_both = from_value(json!({"workspace":id,"directory":directory})).unwrap();
+    let bound = from_value(json!({"workspace":id,"directory":directory})).unwrap();
+    let choice = json!({"model":{"providerID":"second","id":"model-b"}});
+    let create_project = from_value(choice.clone()).unwrap();
     assert_user_only(catalog().await.unwrap().data.unwrap());
+    let restricted = client.config_providers(Some(&by_id)).await.unwrap();
+    assert_user_only(restricted.data.unwrap());
     let trust =
         |trusted: bool| from_value(json!({"directory":directory,"trusted":trusted})).unwrap();
     client
@@ -295,12 +302,23 @@ async fn resident_catalog_and_session_selection_share_only_the_trusted_project()
         .unwrap()
         .data
         .unwrap();
-    let rows = catalog().await.unwrap().data.unwrap().providers;
-    for (provider, model) in [("first", "model-a"), ("second", "model-b")] {
-        assert!(
-            rows.iter()
-                .any(|p| p.id == provider && p.models.contains_key(model))
-        );
+    // Create before querying the trusted catalog: the ID must work without a warm snapshot.
+    let bound_session = client
+        .session_create(Some(&bound), &create_project)
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    assert_eq!(bound_session.model.unwrap().id, "model-b");
+    for selector in [&query, &by_id, &by_both] {
+        let result = client.config_providers(Some(selector)).await.unwrap();
+        let rows = result.data.unwrap().providers;
+        for (provider, model) in [("first", "model-a"), ("second", "model-b")] {
+            assert!(
+                rows.iter()
+                    .any(|p| p.id == provider && p.models.contains_key(model))
+            );
+        }
     }
     let browser = client
         .interceptors()
@@ -311,6 +329,8 @@ async fn resident_catalog_and_session_selection_share_only_the_trusted_project()
             Ok(req)
         }));
     assert!(!catalog().await.unwrap().response.status().is_success());
+    let denied = client.config_providers(Some(&by_id)).await.unwrap();
+    assert_eq!(denied.response.status().as_u16(), 403);
     assert_eq!(
         client
             .config_providers(None)
@@ -321,7 +341,6 @@ async fn resident_catalog_and_session_selection_share_only_the_trusted_project()
             .as_u16(),
         403
     );
-    let choice = json!({"model":{"providerID":"second","id":"model-b"}});
     let update = from_value(choice.clone()).unwrap();
     // An ordinary request with the very same credential cannot borrow native access.
     assert!(
@@ -357,13 +376,15 @@ async fn resident_catalog_and_session_selection_share_only_the_trusted_project()
     assert_eq!(session.model.unwrap().id, "model-b");
     for (provider, model) in [("first", "model-a"), ("second", "model-b")] {
         let update = from_value(json!({"model":{"providerID":provider,"id":model}})).unwrap();
-        let changed = client
-            .session_update(&session.id, None, &update)
-            .await
-            .unwrap()
-            .data
-            .unwrap();
-        assert_eq!(changed.model.unwrap().id, model);
+        for session_id in [&session.id, &bound_session.id] {
+            let changed = client
+                .session_update(session_id, None, &update)
+                .await
+                .unwrap()
+                .data
+                .unwrap();
+            assert_eq!(changed.model.unwrap().id, model);
+        }
     }
     let provider = |path| {
         let settings: serde_json::Value =
@@ -387,6 +408,9 @@ async fn resident_catalog_and_session_selection_share_only_the_trusted_project()
         .data
         .unwrap();
     let other_query = from_value(json!({"directory":other})).unwrap();
+    let mismatch = from_value(json!({"directory":other,"workspace":id})).unwrap();
+    let conflict = client.config_providers(Some(&mismatch)).await.unwrap();
+    assert_eq!(conflict.response.status().as_u16(), 404);
     assert_user_only(
         client
             .config_providers(Some(&other_query))
@@ -409,12 +433,28 @@ async fn resident_catalog_and_session_selection_share_only_the_trusted_project()
         .data
         .unwrap();
     assert_eq!(restored.model.unwrap().id, "model-b");
+    let restored_catalog = client.config_providers(Some(&by_id)).await.unwrap();
+    assert!(
+        restored_catalog
+            .data
+            .unwrap()
+            .providers
+            .iter()
+            .any(|p| p.models.contains_key("model-b"))
+    );
     client
         .workspaces_trust_update(&trust(false))
         .await
         .unwrap()
         .data
         .unwrap();
+    let restricted = client.config_providers(Some(&by_id)).await.unwrap();
+    assert_user_only(restricted.data.unwrap());
+    let rejected = client
+        .session_create(Some(&bound), &create_project)
+        .await
+        .unwrap();
+    assert_eq!(rejected.response.status().as_u16(), 400);
     assert_user_only(
         client
             .config_providers(Some(&query))

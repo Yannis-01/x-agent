@@ -518,8 +518,11 @@ pub async fn with_launcher_project<F: Future>(scope: ModelRouteScope, request: F
 fn creation_routes(routes: Option<ModelRouteScope>) -> Option<ModelRouteScope> {
     let project = CREATION_PROJECT.try_with(Clone::clone).ok();
     match (routes, project) {
+        // A user-only result must also override a supplied ID after trust is
+        // revoked. Otherwise a previously cached project can still be selected.
         (Some(route), Some(project))
-            if route.workspace_id.is_none() && route.owner_id == project.owner_id =>
+            if route.owner_id == project.owner_id
+                && (route.workspace_id.is_none() || project.workspace_id.is_none()) =>
         {
             Some(project)
         }
