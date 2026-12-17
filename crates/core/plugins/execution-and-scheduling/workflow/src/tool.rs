@@ -1,0 +1,225 @@
+//! `Workflow` 模型工具：脚本 / 脚本路径 / 命名工作流三个来源。
+//!
+//! 入参优先级与设计一致：`scriptPath` > `script` > `name`。工具同步跑完一次运行后
+//! 返回终态摘要（后台化与"已启动"回执留给接线阶段）；入参错误只引用字段名，不回显
+//! 脚本或提示词。
+
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+use tool_execution_contracts::{
+    ToolBodyOutput, ToolDefinition, ToolEffect, ToolName, ToolRawOutput, ToolResult,
+    ToolRuntimeError,
+};
+
+use crate::workflow::service::{ServiceError, WorkflowService};
+
+/// 工具名。
+pub const WORKFLOW_TOOL: &str = "Workflow";
+
+const DESCRIPTION: &str = "Run a workflow script that orchestrates many independent subagents. Provide one of script, scriptPath or name.";
+
+/// 一次工具调用的业务失败。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ToolFailure {
+    /// 稳定错误码。
+    pub code: &'static str,
+    /// 固定说明（不回显脚本内容）。
+    pub reason: String,
+}
+
+/// 运行 `Workflow` 工具。
+pub fn run(service: &WorkflowService, arguments: &Value) -> Result<Value, ToolFailure> {
+    let Some(object) = arguments.as_object() else {
+        return Err(invalid(
+            "expected an object with script, scriptPath or name",
+        ));
+    };
+    let allowed = ["script", "scriptPath", "name", "args"];
+    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(invalid(
+            "unknown field: expected script, scriptPath, name or args",
+        ));
+    }
+    let script = object.get("script").and_then(Value::as_str);
+    let script_path = object.get("scriptPath").and_then(Value::as_str);
+    let name = object.get("name").and_then(Value::as_str);
+    if script.is_none() && script_path.is_none() && name.is_none() {
+        return Err(invalid("one of script, scriptPath or name is required"));
+    }
+    let now_ms = now_ms();
+    let args_json = object
+        .get("args")
+        .map(|args| serde_json::to_string(args).unwrap_or_else(|_| "null".to_owned()))
+        .unwrap_or_else(|| "null".to_owned());
+    // 命名工作流后台启动：立即回执，随后用运行列表/详情查询进展。
+    if script.is_none()
+        && script_path.is_none()
+        && let Some(name) = name
+    {
+        let run_id = service
+            .start_named_with_args(name, &args_json, now_ms)
+            .map_err(failure)?;
+        return Ok(json!({
+            "runId": run_id,
+            "name": name,
+            "status": "running",
+            "agents": 0,
+        }));
+    }
+    let completed = if let Some(path) = script_path {
+        let source = std::fs::read_to_string(path).map_err(|_| ToolFailure {
+            code: "workflow_not_found",
+            reason: "the script path could not be read".to_owned(),
+        })?;
+        let name = std::path::Path::new(path)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("workflow");
+        service.run_source_with_args(name, &source, &args_json, now_ms)
+    } else if let Some(source) = script {
+        service.run_source_with_args("workflow", source, &args_json, now_ms)
+    } else {
+        service.run_named_with_args(name.unwrap_or_default(), &args_json, now_ms)
+    };
+    let completed = completed.map_err(failure)?;
+    Ok(json!({
+        "runId": completed.accepted.run_id,
+        "name": completed.state.name,
+        "status": completed.state.status.as_str(),
+        "result": completed.outcome.result,
+        "agents": completed.outcome.agent_calls,
+    }))
+}
+
+/// 构造 `Workflow` 的工具定义。
+pub fn definition(service: Arc<WorkflowService>) -> Result<ToolDefinition, ToolRuntimeError> {
+    let service = Arc::clone(&service);
+    Ok(ToolDefinition::new(
+        tool_name()?,
+        DESCRIPTION,
+        input_schema(),
+        Vec::new(),
+        None,
+        Arc::new(move |execution| {
+            let service = Arc::clone(&service);
+            Box::pin(async move {
+                let arguments = execution.prepared().effective_arguments().clone();
+                Ok(match run(service.as_ref(), &arguments) {
+                    Ok(value) => ToolBodyOutput::Produced(ToolRawOutput::new(value)),
+                    Err(failure) => ToolBodyOutput::Denied {
+                        reason: failure.reason,
+                        code: Some(failure.code.to_owned()),
+                    },
+                })
+            })
+        }),
+        Arc::new(describe_output),
+    )?
+    .with_effect(ToolEffect::Mutating)
+    .with_validate_input(Arc::new(|arguments| run_shape_check(arguments).map(|_| ()))))
+}
+
+/// `Workflow` 的输入 schema。
+fn input_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "script": {"type": "string", "minLength": 1},
+            "scriptPath": {"type": "string", "minLength": 1},
+            "name": {"type": "string", "minLength": 1},
+            "args": {"type": "object"}
+        }
+    })
+}
+
+/// 只校验形状，不读文件、不执行：供 schema 校验器复用。
+fn run_shape_check(arguments: &Value) -> Result<(), ToolRuntimeError> {
+    let Some(object) = arguments.as_object() else {
+        return Err(invalid_input(
+            "expected an object with script, scriptPath or name",
+        ));
+    };
+    let allowed = ["script", "scriptPath", "name", "args"];
+    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(invalid_input(
+            "unknown field: expected script, scriptPath, name or args",
+        ));
+    }
+    let present = ["script", "scriptPath", "name"]
+        .iter()
+        .any(|key| object.get(*key).and_then(Value::as_str).is_some());
+    if !present {
+        return Err(invalid_input(
+            "one of script, scriptPath or name is required",
+        ));
+    }
+    Ok(())
+}
+
+/// 把业务失败映射成固定文案与稳定错误码。
+fn failure(error: ServiceError) -> ToolFailure {
+    let reason = error.to_string();
+    let code = match error {
+        ServiceError::NotFound(_) => "workflow_not_found",
+        ServiceError::Rejected(_) => "workflow_rejected",
+        ServiceError::Control(_) => "workflow_control",
+        ServiceError::Run(_) | ServiceError::Io(_) => "workflow_failed",
+    };
+    ToolFailure { code, reason }
+}
+
+/// 入参形状错误：只引用字段名。
+fn invalid(detail: &'static str) -> ToolFailure {
+    ToolFailure {
+        code: "workflow_invalid_input",
+        reason: detail.to_owned(),
+    }
+}
+
+/// 入参形状错误（工具运行时侧）。
+fn invalid_input(detail: &'static str) -> ToolRuntimeError {
+    ToolRuntimeError::InvalidInput {
+        name: ToolName::new(WORKFLOW_TOOL).expect("the constant tool name is valid"),
+        detail: detail.to_owned(),
+    }
+}
+
+/// 工具名。
+fn tool_name() -> Result<ToolName, ToolRuntimeError> {
+    ToolName::new(WORKFLOW_TOOL)
+}
+
+/// 把载荷物化成模型可读的一段文本，同时保留结构化值。
+fn describe_output(raw: &ToolRawOutput) -> Result<ToolResult, ToolRuntimeError> {
+    let value = raw.value().clone();
+    let content = match value.get("status").and_then(Value::as_str) {
+        Some("running") => "workflow started".to_owned(),
+        Some("completed") => format!(
+            "workflow {} completed with {} agents",
+            value
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("workflow"),
+            value.get("agents").and_then(Value::as_u64).unwrap_or(0)
+        ),
+        Some(status) => format!("workflow finished with status {status}"),
+        None => "workflow finished".to_owned(),
+    };
+    Ok(ToolResult {
+        content,
+        structured: Some(value),
+        truncated: false,
+        is_error: false,
+    })
+}
+
+/// 当前 Unix 毫秒。
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
