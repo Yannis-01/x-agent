@@ -33,7 +33,6 @@ use sha2::{Digest, Sha256};
 use tracing::Instrument;
 use uuid::Uuid;
 
-use crate::codeagent::compact::commit_ticket;
 use crate::codeagent::compact_llm::prompt::full_compact_prompt;
 use crate::codeagent::context::adapter_messages;
 use crate::codeagent::event_envelope::envelope_for;
@@ -193,9 +192,10 @@ impl Compact {
             return Err(CompactError::Aborted);
         }
         let result = post_decision.result_override.unwrap_or(candidate);
-        // 提交区间是请求区间，或收窄到结果指定的替换终点：预备摘要只覆盖到锚点，锚点之后的消息
-        // 原样保留。被压缩条数与是否保留尾段都按提交区间计算。
-        let end = replace_end(&view.messages, start, end, &result);
+        // 提交区间是请求区间，或收窄到结果记录的替换终点：摘要只覆盖到生成时的最后一条消息，
+        // 生成期间追加的消息落在区间之外、原样保留。锚点已不在区间时按区间错误结束，不静默
+        // 扩大到最新终点。被压缩条数与是否保留尾段都按提交区间计算。
+        let end = replace_end(&view.messages, start, end, &result)?;
         let range = MessageRange {
             start: view.messages[start].head().id.clone(),
             end: view.messages[end].head().id.clone(),
@@ -218,20 +218,9 @@ impl Compact {
         // 修订冲突次数：每次压缩只汇总一条，不在每次 sleep 时逐次记录。
         let mut conflicts = 0_u64;
         for attempt in 0..=COMMIT_RETRIES {
-            // 正常回合可能在摘要生成期间继续追加消息；用最新修订重试替换已选定的区间。
+            // 正常回合可能在摘要生成期间继续追加消息：提交区间已由结果里的替换终点钉在生成
+            // 时的最后一条消息上，追加的消息不在区间内，重试只处理写入仲裁冲突。
             let current = self.session_messages(session_id).await?;
-            // 带票据的结果每次写入前都核对目标修订号：接管方的摘要依据的是生成时的会话内容，
-            // 期间有写入时不能改用最新修订静默提交，也不能靠重试「等」到一致。
-            if let Err(error) = commit_ticket::verify_commit_ticket(&result, &current.revision) {
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    session_id = %session_id,
-                    operation_id,
-                    kind = compact_error_kind(&error),
-                    "compaction_commit_ticket_mismatch"
-                );
-                return Err(error);
-            }
             let expected = current.revision.clone();
             let sid = session_id.clone();
             let range = range.clone();
@@ -654,7 +643,7 @@ impl Compact {
             // `pre/compact` 直接给出结果（如预备摘要）：被压缩条数取提交区间的实际值，其余由
             // 给出方构造。
             provided.messages_summarized =
-                range_size(start, replace_end(&view.messages, start, end, &provided));
+                range_size(start, replace_end(&view.messages, start, end, &provided)?);
             // 入参没有操作标识字段，给出方只能用自己的标识构造边界与摘要消息。这里以本次请求
             // 的操作标识重建这两条消息，摘要正文取 `raw_summary`：触发方用请求标识发布的过程事件、
             // 回执与写入会话的摘要消息因此使用同一个标识。
@@ -667,7 +656,7 @@ impl Compact {
                 target: LOG_TARGET,
                 session_id = %session_id,
                 result_origin = ?provided.origin,
-                downstream_can_revoke = commit_ticket::downstream_can_revoke(provided.origin),
+                downstream_can_revoke = downstream_can_revoke(provided.origin),
                 "compact_provided_result_selected"
             );
             return Ok(provided);
@@ -693,7 +682,8 @@ impl Compact {
             summary_messages: vec![summary_message(scope.operation_id, &raw_summary)],
             attachments: Vec::new(),
             hook_results: Vec::new(),
-            replace_until: None,
+            // 摘要只覆盖生成时的区间终点，之后追加的消息保留。
+            replace_until: Some(view.messages[end].head().id.clone()),
             pre_compact_token_count: 0,
             post_compact_token_count: 0,
             true_post_compact_token_count: 0,
@@ -727,17 +717,32 @@ fn replace_until_adoptable(
     })
 }
 
-/// 结果的提交区间终点：结果指定了落在请求区间内的替换终点时为它的下标，否则为请求区间的终点。
-fn replace_end(messages: &[Message], start: usize, end: usize, result: &CompactionResult) -> usize {
-    result
-        .replace_until
-        .as_ref()
-        .and_then(|until| {
-            messages[start..=end]
-                .iter()
-                .position(|message| &message.head().id == until)
-        })
-        .map_or(end, |index| start + index)
+/// 结果的提交区间终点：结果钉住了替换终点时为它在区间内的下标，否则为请求区间的终点。
+///
+/// 钉住的终点已不在区间里（会话被回退、重写或定向区间变化）时返回区间错误：静默退回最新
+/// 终点会把摘要没见过的消息一并替换掉。
+fn replace_end(
+    messages: &[Message],
+    start: usize,
+    end: usize,
+    result: &CompactionResult,
+) -> Result<usize, CompactError> {
+    let Some(until) = result.replace_until.as_ref() else {
+        return Ok(end);
+    };
+    messages[start..=end]
+        .iter()
+        .position(|message| &message.head().id == until)
+        .map(|index| start + index)
+        .ok_or_else(|| CompactError::ValidationFailed(REPLACE_ANCHOR_MISSING.to_owned()))
+}
+
+/// 结果钉住的替换终点已不在提交区间内时的错误正文（不含会话内容）。
+const REPLACE_ANCHOR_MISSING: &str = "compact replace anchor missing";
+
+/// 下游订阅方是否还有机会撤销这次压缩：预备摘要在事件链中途交付后，排在后面的订阅方不再运行。
+fn downstream_can_revoke(origin: CompactResultOrigin) -> bool {
+    matches!(origin, CompactResultOrigin::Engine)
 }
 
 /// 从摘要正文里切出第 12 节（近期交互轨迹），供 wire 的 `recent` 字段使用。
