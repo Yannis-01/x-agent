@@ -669,7 +669,9 @@ fn map_limits(limits: &LoopLimits, defaults: &RunLimits) -> Result<RunLimits, Ho
     let merged = RunLimits {
         max_turns,
         max_total_tokens: limits.max_tokens.or(defaults.max_total_tokens),
-        total_time_ms: defaults.total_time_ms,
+        // Time is not request-settable in the v2 protocol. The host must not
+        // impose a short wall-clock default that expires while a person waits.
+        total_time_ms: None,
     };
     merged.validate()?;
     Ok(merged)
