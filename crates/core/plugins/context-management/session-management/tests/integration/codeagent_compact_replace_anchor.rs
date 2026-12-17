@@ -1,4 +1,5 @@
-//! 压缩提交票据与手动接管失败取值：票据核对在提交循环内生效，接管失败不回退默认路径。
+//! 压缩提交区间：接管结果用 `replace_until` 钉住生成时的最后一条消息，期间追加的消息保留；
+//! 钉住的终点已不在区间时按区间错误结束，不静默扩大到最新终点。
 
 use crate::support;
 
@@ -7,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlugin;
 use context_management_contracts::session::MessageExt;
-use context_management_contracts::session::{CommitTicket, Message, MessageRevision};
+use context_management_contracts::session::{Message, MessageId};
 use context_management_contracts::session_management::compact::{
     CompactManualRequestedDecision, CompactRequest, CompactResultOrigin, CompactTrigger,
     CompactionFailure, CompactionResult,
@@ -26,8 +27,8 @@ const SESSION: &str = "session";
 /// 手动压缩接管的测试用例：监听按它构造每次的决策（决策类型没有 `Clone`）。
 #[derive(Clone)]
 enum ManualCase {
-    /// 已接管并生成摘要，票据目标修订号取给定值。
-    Taken { target_revision: String },
+    /// 已接管并生成摘要；`replace_until` 钉住给定消息（会话里可能不存在，用于覆盖区间错误）。
+    Taken { replace_until: String },
     /// 已接管但未成功。
     Failed { error_code: String, reason: String },
 }
@@ -35,11 +36,9 @@ enum ManualCase {
 impl ManualCase {
     fn decision(&self) -> CompactManualRequestedDecision {
         match self {
-            ManualCase::Taken { target_revision } => {
+            ManualCase::Taken { replace_until } => {
                 CompactManualRequestedDecision::UseCompactionResult(Box::new(takeover_result(
-                    MessageRevision {
-                        revision_id: target_revision.clone(),
-                    },
+                    MessageId(replace_until.clone()),
                 )))
             }
             ManualCase::Failed { error_code, reason } => {
@@ -77,21 +76,26 @@ async fn mount_manual_decision(root: &Context, case: ManualCase) {
     .unwrap();
 }
 
-/// 挂载会话桩与压缩插件，返回运行时、根上下文与会话桩。
-async fn harness() -> (Runtime, Context, Arc<support::FakeSession>) {
+/// 挂载会话桩与压缩插件，返回运行时、根上下文与会话桩；会话含 `messages` 指定的消息。
+async fn harness(messages: Vec<Message>) -> (Runtime, Context, Arc<support::FakeSession>) {
     let (runtime, root) = support::runtime();
     let session = Arc::new(support::FakeSession::new());
     let session_id = SessionId::from(SESSION);
     session.register(&session_id);
-    session.set_messages(vec![
-        support::user_message("m1", "hello"),
-        support::assistant_message("m2", "hi"),
-    ]);
+    session.set_messages(messages);
     root.plugin(support::FakeSessionPlugin, Arc::clone(&session))
         .await
         .unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
     (runtime, root, session)
+}
+
+/// 两轮对话：`m1`（用户）、`m2`（助手）。
+fn two_messages() -> Vec<Message> {
+    vec![
+        support::user_message("m1", "hello"),
+        support::assistant_message("m2", "hi"),
+    ]
 }
 
 /// 手动压缩请求：触发来源为手动、不带定向区间。
@@ -108,8 +112,8 @@ fn request() -> CompactRequest {
     }
 }
 
-/// 被接管的手动压缩结果：票据目标修订号由调用方给出。
-fn takeover_result(target: MessageRevision) -> CompactionResult {
+/// 被接管的手动压缩结果：`replace_until` 由调用方给出，票据字段按契约保持不填。
+fn takeover_result(replace_until: MessageId) -> CompactionResult {
     CompactionResult {
         boundary_marker: support::compact_boundary("compact-boundary-takeover"),
         summary_messages: vec![support::user_message(
@@ -118,7 +122,7 @@ fn takeover_result(target: MessageRevision) -> CompactionResult {
         )],
         attachments: Vec::new(),
         hook_results: Vec::new(),
-        replace_until: None,
+        replace_until: Some(replace_until),
         pre_compact_token_count: 0_u64,
         post_compact_token_count: 0_u64,
         true_post_compact_token_count: 0_u64,
@@ -126,17 +130,9 @@ fn takeover_result(target: MessageRevision) -> CompactionResult {
         messages_summarized: 0_u32,
         direction: None,
         raw_summary: "takeover summary".to_owned(),
-        commit_ticket: Some(CommitTicket {
-            operation_id: "takeover".to_owned(),
-            target_revision: target,
-        }),
+        commit_ticket: None,
         origin: CompactResultOrigin::Engine,
     }
-}
-
-/// 会话当前修订号：用于构造与之一致或过期的票据。
-fn current_revision(session: &support::FakeSession) -> String {
-    session.revision().to_string()
 }
 
 /// 以手动触发提交一次压缩，成功时返回回执的摘要正文。
@@ -152,63 +148,62 @@ async fn commit(root: &Context) -> Result<String, CompactionFailure> {
         .map(|committed| committed.summary_text)
 }
 
-/// 票据目标修订号与会话修订一致时提交成功。
+/// 钉住的终点在区间内：只替换到它为止，之后追加的消息原样保留。
 #[tokio::test]
-async fn takeover_result_with_matching_ticket_commits() {
-    let (_runtime, root, session) = harness().await;
-    let revision = current_revision(&session);
-    mount_manual_decision(
-        &root,
-        ManualCase::Taken {
-            target_revision: revision,
-        },
-    )
-    .await;
-
-    commit(&root).await.expect("票据一致时应提交成功");
-
-    let messages = session.messages_snapshot();
-    assert_eq!(messages.len(), 2);
-    assert!(matches!(messages[0], Message::CompactBoundary(_)));
-}
-
-/// 摘要生成之后会话有新消息写入：票据过期，提交以可诊断错误结束，会话消息不变。
-#[tokio::test]
-async fn takeover_result_with_stale_ticket_fails_without_writing() {
-    let (_runtime, root, session) = harness().await;
-    // 生成摘要时的修订；随后会话又写入，提交时读到的修订已不同。
-    let stale = current_revision(&session);
-    session.set_messages(vec![
+async fn takeover_result_pins_replace_end_and_preserves_later_messages() {
+    // 生成摘要时的快照只到 m2；m3 是摘要生成期间追加的消息。
+    let (_runtime, root, session) = harness(vec![
         support::user_message("m1", "hello"),
         support::assistant_message("m2", "hi"),
-        support::user_message("m3", "new message"),
-    ]);
+        support::user_message("m3", "appended while summarizing"),
+    ])
+    .await;
     mount_manual_decision(
         &root,
         ManualCase::Taken {
-            target_revision: stale,
+            replace_until: "m2".to_owned(),
         },
     )
     .await;
 
-    let failure = commit(&root).await.expect_err("票据过期时不应提交");
+    commit(&root).await.expect("锚点在区间内时应提交成功");
+
+    let messages = session.messages_snapshot();
+    assert_eq!(messages.len(), 3, "只替换 m1..m2，m3 保留");
+    assert!(matches!(messages[0], Message::CompactBoundary(_)));
+    assert_eq!(messages[2].head().id.0, "m3");
+}
+
+/// 钉住的终点已不在区间内：按区间错误结束，不改写会话消息，也不静默扩大到最新终点。
+#[tokio::test]
+async fn takeover_result_with_missing_anchor_fails_without_writing() {
+    let (_runtime, root, session) = harness(two_messages()).await;
+    mount_manual_decision(
+        &root,
+        ManualCase::Taken {
+            replace_until: "rewound-message".to_owned(),
+        },
+    )
+    .await;
+
+    let failure = commit(&root).await.expect_err("锚点缺失时不应提交");
 
     match failure {
         CompactionFailure::Failed { error, .. } => assert!(
-            error.contains("CommitTicketMismatch"),
-            "失败应带可诊断的票据不一致原因，实际为 {error}"
+            error.contains("compact replace anchor missing"),
+            "失败应带可诊断的锚点缺失原因，实际为 {error}"
         ),
-        CompactionFailure::Aborted { .. } => panic!("票据过期应记为失败而不是中止"),
+        CompactionFailure::Aborted { .. } => panic!("锚点缺失应记为失败而不是中止"),
     }
     let messages = session.messages_snapshot();
-    assert_eq!(messages.len(), 3, "提交失败不应改写会话消息");
-    assert_eq!(messages[2].head().id.0, "m3");
+    assert_eq!(messages.len(), 2, "提交失败不应改写会话消息");
+    assert_eq!(messages[0].head().id.0, "m1");
 }
 
 /// 接管失败（失败）：主流程直接结束，不回退默认路径调用压缩引擎。
 #[tokio::test]
 async fn takeover_failure_does_not_fall_back_to_the_engine() {
-    let (_runtime, root, session) = harness().await;
+    let (_runtime, root, session) = harness(two_messages()).await;
     mount_manual_decision(
         &root,
         ManualCase::Failed {
@@ -231,7 +226,7 @@ async fn takeover_failure_does_not_fall_back_to_the_engine() {
 /// 接管失败（中止）：错误码为 `aborted` 时以中止结束这次压缩。
 #[tokio::test]
 async fn takeover_abort_maps_to_aborted_failure() {
-    let (_runtime, root, session) = harness().await;
+    let (_runtime, root, session) = harness(two_messages()).await;
     mount_manual_decision(
         &root,
         ManualCase::Failed {

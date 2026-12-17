@@ -15,9 +15,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
 };
 use context_management_contracts::session::service::SessionService;
-use context_management_contracts::session::{
-    CommitTicket, MessageExt, MessageId, MessageRevision, MessageView,
-};
+use context_management_contracts::session::{MessageExt, MessageId, MessageView};
 use context_management_contracts::session_management::compact::compact::CompactManualRequestedArgs;
 use context_management_contracts::session_management::compact::{
     CompactDirection, CompactError, CompactManualRequestedDecision, CompactRequest,
@@ -177,7 +175,7 @@ impl CompactReactive {
         let step = begin_step(&self.sessions, session_id, &run_id)?;
         let attempt = step.attempt();
         let resolved = match self.prepare(session_id).await {
-            Ok((resolved, _revision)) => resolved,
+            Ok((resolved, _anchor)) => resolved,
             Err(reason) => return self.stopped(session_id, attempt, reason),
         };
         let round = self.locate_round(session_id).await;
@@ -326,8 +324,8 @@ impl CompactReactive {
             return Ok(CompactManualRequestedDecision::Continue);
         }
         let session_id = args.session_id.clone();
-        // 生成摘要前读到的会话修订号随提交票据交给主流程：提交时核对，期间有写入则失败。
-        let Ok((resolved, revision)) = self.prepare(&session_id).await else {
+        // 生成摘要时的最后一条消息随结果交给主流程：提交只替换到这条消息，之后追加的保留。
+        let Ok((resolved, anchor)) = self.prepare(&session_id).await else {
             return Ok(CompactManualRequestedDecision::Continue);
         };
         let operation_id = Uuid::new_v4().to_string();
@@ -342,7 +340,7 @@ impl CompactReactive {
             .await;
         match summary {
             Ok(raw_summary) => Ok(CompactManualRequestedDecision::UseCompactionResult(
-                Box::new(self.manual_result(operation_id, raw_summary, revision)),
+                Box::new(self.manual_result(operation_id, raw_summary, anchor)),
             )),
             Err(error) => {
                 let aborted = matches!(error, CompactError::Aborted);
@@ -569,12 +567,16 @@ impl CompactReactive {
 
     /// 读取会话消息并解析模型：消息少于 2 条或解析不到模型时不压缩。
     ///
-    /// 同时返回读到的会话修订号：接管手动压缩时它成为提交票据的目标修订，供主流程核对。
+    /// 同时返回生成快照的最后一条消息：接管手动压缩时它成为提交区间的替换终点，主流程据此
+    /// 只替换摘要覆盖到的范围，生成期间追加的消息原样保留。
     async fn prepare(
         &self,
         session_id: &SessionId,
-    ) -> Result<(ResolvedModel, MessageRevision), &'static str> {
+    ) -> Result<(ResolvedModel, MessageId), &'static str> {
         let view = self.view(session_id).await.ok_or(SERVICE_UNAVAILABLE)?;
+        let Some(anchor) = view.messages.last() else {
+            return Err(NOT_ENOUGH_MESSAGES);
+        };
         if view.messages.len() < 2_usize {
             return Err(NOT_ENOUGH_MESSAGES);
         }
@@ -582,7 +584,7 @@ impl CompactReactive {
             .query_resolved_model(session_id)
             .await
             .ok_or(SERVICE_UNAVAILABLE)?;
-        Ok((resolved, view.revision))
+        Ok((resolved, anchor.head().id.clone()))
     }
 
     /// 通过模型运行时的会话作用域解析本轮模型与它声明的上下文窗口；解析不到时返回 `None`。
@@ -655,20 +657,20 @@ impl CompactReactive {
 
     /// 被接管的手动压缩结果：边界与摘要消息以新生成的操作标识构造，提交由压缩主流程完成。
     ///
-    /// 提交票据带上操作标识与生成摘要前读到的会话修订：主流程在写入前核对，期间有写入时
-    /// 以票据不一致失败，不会把依据旧内容生成的摘要写到已经变化的历史上。
+    /// `replace_until` 钉住生成摘要时的最后一条消息：提交只替换到它为止，摘要生成期间追加的
+    /// 消息落在区间外、原样保留。契约里的 `commit_ticket` 字段本路径不再填写。
     fn manual_result(
         &self,
         operation_id: String,
         raw_summary: String,
-        target_revision: MessageRevision,
+        anchor: MessageId,
     ) -> CompactionResult {
         CompactionResult {
             boundary_marker: boundary_message(&operation_id),
             summary_messages: vec![summary_message(&operation_id, &raw_summary)],
             attachments: Vec::new(),
             hook_results: Vec::new(),
-            replace_until: None,
+            replace_until: Some(anchor),
             pre_compact_token_count: 0,
             post_compact_token_count: 0,
             true_post_compact_token_count: 0,
@@ -676,10 +678,7 @@ impl CompactReactive {
             messages_summarized: 0,
             direction: None,
             raw_summary,
-            commit_ticket: Some(CommitTicket {
-                operation_id,
-                target_revision,
-            }),
+            commit_ticket: None,
             origin: CompactResultOrigin::Engine,
         }
     }
