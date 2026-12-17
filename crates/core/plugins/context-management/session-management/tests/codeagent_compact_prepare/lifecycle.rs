@@ -4,6 +4,7 @@
 //! 主流程驱动预备插件，只从压缩引擎的调用记录与提交结果观察行为。
 
 use super::*;
+use codeagent_plugin_session_management::codeagent::event_envelope::envelope_for;
 
 /// 另一个会话的标识：与主会话登记在同一个会话替身上，消息相同。
 const OTHER_SESSION: &str = "other";
@@ -15,8 +16,9 @@ fn register_other_session(harness: &Harness) {
 
 /// 发布指定会话的 `compact/completed`，原因为压缩完成。
 fn emit_compaction_completed(root: &Context, session: &str) {
-    root.emit::<CompactCompletedEvent>(CompactCompletedArgs {
-        session_id: SessionId::from(session),
+    root.emit::<CompactCompletedEvent>(envelope_for::<CompactCompletedEvent, _>(
+        &SessionId::from(session),
+        CompactCompletedArgs {
         operation_id: "other-operation".to_owned(),
         reason: CleanupReason::CompactCompleted,
         trigger: CompactTrigger::Auto,
@@ -24,17 +26,20 @@ fn emit_compaction_completed(root: &Context, session: &str) {
         revision: MessageRevision {
             revision_id: "2".to_owned(),
         },
-    })
+        },
+    ))
     .unwrap();
 }
 
 /// 发布指定会话的 `session/next/closed`。
 fn emit_session_closed(root: &Context, session: &str) {
-    root.emit::<SessionClosedEvent>(SessionClosedPayload {
-        session_id: SessionId::from(session),
+    root.emit::<SessionClosedEvent>(envelope_for::<SessionClosedEvent, _>(
+        &SessionId::from(session),
+        SessionClosedPayload {
         cwd: None,
         reason: SessionCloseReason::Other,
-    })
+        },
+    ))
     .unwrap();
 }
 

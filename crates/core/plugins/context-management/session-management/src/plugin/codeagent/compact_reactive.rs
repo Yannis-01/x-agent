@@ -23,7 +23,6 @@ use cordis_plugin_sdk::{
 use model_access_contracts::LlmRuntimeService;
 
 use crate::codeagent::compact_reactive::CompactReactive;
-use crate::codeagent::context_persist::ContextPersist;
 use crate::codeagent::event_envelope::unpack;
 
 /// 挂载响应式压缩触发插件的 Cordis 插件。
@@ -44,7 +43,7 @@ impl Plugin for CompactReactivePlugin {
     }
 
     fn inject(&self, (): &Self::Input) -> InjectSpec {
-        // 压缩入口在 compact 服务上；会话服务、会话媒体与模型运行时在询问到达时按需解析，
+        // 压缩入口在 compact 服务上；会话服务与模型运行时在询问到达时按需解析，
         // 任一晚于本插件发布都会让框架重启本插件，因此声明为可选依赖。
         InjectSpec::none()
             .require::<CompactService>()
@@ -58,15 +57,7 @@ impl Plugin for CompactReactivePlugin {
         context: PluginRunContext,
         (): &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        // 超限恢复时把工具结果落盘为会话媒体；媒体服务缺席时只靠 LLM 压缩恢复。
-        let persist = context
-            .service_snapshot::<SessionService>()
-            .ok()
-            .map(|session| {
-                ContextPersist::new(context.service_snapshot::<SessionMediaService>().ok())
-                    .with_session(session)
-            });
-        let reactive = CompactReactive::new(context.clone(), persist);
+        let reactive = CompactReactive::new(context.clone());
         context.on(Listener::<LoopContinuationWaterfall>::around({
             let reactive = reactive.clone();
             move |_, input, next| {

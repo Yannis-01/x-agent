@@ -309,6 +309,7 @@ impl RuntimeEngine {
             permission_precheck: OnceLock::new(),
             kernel_approved: AtomicBool::new(false),
             started: AtomicBool::new(false),
+            body_started_at: Mutex::new(None),
             execution_exception: AtomicBool::new(false),
             failure_notified: AtomicBool::new(false),
             rewrite_attempted: AtomicUsize::new(0),
@@ -518,6 +519,8 @@ impl RuntimeEngine {
                     }
                     PreToolDecision::Allow => RecordedDecision::Allow,
                     PreToolDecision::Deny { .. } => RecordedDecision::Deny,
+                    PreToolDecision::Deferred { .. } if failed => RecordedDecision::Unavailable,
+                    PreToolDecision::Deferred { .. } => RecordedDecision::Deferred,
                     PreToolDecision::Ask { .. } => RecordedDecision::Ask,
                 }));
             let _ = call.permission_precheck.set(PermissionPrecheck {
@@ -572,6 +575,12 @@ impl RuntimeEngine {
         match decision {
             PreToolDecision::Deny { reason, code } => {
                 return Ok(denied(reason, code));
+            }
+            PreToolDecision::Deferred { .. } if failed => {
+                return Err(ToolRuntimeError::Unavailable);
+            }
+            PreToolDecision::Deferred { reason } => {
+                return Ok(ToolOutcome::Deferred { reason });
             }
             PreToolDecision::Ask { .. } if failed => return Err(ToolRuntimeError::Unavailable),
             PreToolDecision::Ask { .. } => {
@@ -879,6 +888,25 @@ impl RuntimeEngine {
     }
 }
 
+impl Call {
+    fn mark_started(&self) {
+        self.started.store(true, Ordering::Release);
+    }
+
+    pub(super) fn mark_body_started(&self) {
+        self.mark_started();
+        let _ = self
+            .body_started_at
+            .lock()
+            .map(|mut started| *started = Some(Instant::now()));
+    }
+
+    pub(super) fn execution_duration_ms(&self) -> Option<u64> {
+        let started_at = self.body_started_at.lock().ok()?.clone()?;
+        Some(started_at.elapsed().as_millis().min(u64::MAX as u128) as u64)
+    }
+}
+
 /// Drop the actual listener future and its callback claims before releasing
 /// notification owner, including timeout, generation close and executor exit.
 struct NotificationTail {
@@ -973,6 +1001,7 @@ pub(super) struct Call {
     pub(super) permission_precheck: OnceLock<PermissionPrecheck>,
     kernel_approved: AtomicBool,
     started: AtomicBool,
+    body_started_at: Mutex<Option<Instant>>,
     execution_exception: AtomicBool,
     failure_notified: AtomicBool,
     rewrite_attempted: AtomicUsize,
@@ -1163,6 +1192,7 @@ impl Call {
             let outcome = match result.outcome() {
                 Ok(ToolOutcome::Completed(_)) => OperationOutcome::Success,
                 Ok(ToolOutcome::Denied { .. }) => OperationOutcome::Denied,
+                Ok(ToolOutcome::Deferred { .. }) => OperationOutcome::Abandoned,
                 Err(error) => super::diagnostics::error_outcome(error),
             };
             tracing::debug!(
@@ -1604,6 +1634,9 @@ pub(crate) fn prepared_verdict(
     match &check.decision {
         PreToolDecision::Allow => PermissionVerdict::Allow,
         PreToolDecision::Deny { reason, .. } => PermissionVerdict::Deny {
+            reason: reason.clone(),
+        },
+        PreToolDecision::Deferred { reason } => PermissionVerdict::Deferred {
             reason: reason.clone(),
         },
         PreToolDecision::Ask { .. } => PermissionVerdict::Ask {

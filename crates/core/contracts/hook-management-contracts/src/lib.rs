@@ -178,8 +178,15 @@ pub struct HookResult {
     /// PreCompact 纯文本 stdout 映射的压缩提示词覆盖（追加在用户指令之后）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_instructions: Option<String>,
-    /// PostToolUse 钩子替换后的工具输出（`updatedToolOutput` / `updatedMCPToolOutput`）。
+    /// PostToolUse 钩子替换后的工具输出（`updatedToolOutput`）：对所有工具生效。
+    ///
+    /// 值按工具产物结构给出，替换后模型看到的是替换值本身。
     pub updated_tool_output: Option<Value>,
+    /// PostToolUse 钩子替换后的工具输出（`updatedMCPToolOutput`）：只对 MCP 工具生效。
+    ///
+    /// 与 `updated_tool_output` 分开保留：两个字段可以同时出现，作用域不同。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_mcp_tool_output: Option<Value>,
     pub additional_context: Option<String>,
     pub system_message: Option<String>,
     pub stop_reason: Option<String>,
@@ -233,9 +240,12 @@ pub struct HookBatchResult {
     pub decision: Option<HookDecision>,
     #[serde(rename = "updatedInput", alias = "updated_input")]
     pub updated_input: Option<Value>,
-    /// PostToolUse 聚合后的工具输出替换值（`updatedToolOutput` / `updatedMCPToolOutput`）。
+    /// PostToolUse 聚合后的工具输出替换值（`updatedToolOutput`）：对所有工具生效。
     #[serde(rename = "updatedToolOutput", alias = "updated_tool_output")]
     pub updated_tool_output: Option<Value>,
+    /// PostToolUse 聚合后的工具输出替换值（`updatedMCPToolOutput`）：只对 MCP 工具生效。
+    #[serde(rename = "updatedMcpToolOutput", alias = "updated_mcp_tool_output")]
+    pub updated_mcp_tool_output: Option<Value>,
     pub stop_loop: bool,
     pub results: Vec<HookResult>,
     pub diagnostics: Vec<String>,
@@ -794,6 +804,37 @@ pub const EVENTS: &[&str] = &[
     "PostShellExecute",
     "PostRewind",
 ];
+
+/// Legacy `/hooks` catalog order, matching the old SDK `HOOK_EVENTS` list.
+pub const LEGACY_EVENTS: &[&str] = &[
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "Notification",
+    "UserPromptSubmit",
+    "SessionStart",
+    "SessionEnd",
+    "Stop",
+    "StopFailure",
+    "SubagentStart",
+    "SubagentStop",
+    "PreCompact",
+    "PostCompact",
+    "PermissionRequest",
+    "PermissionDenied",
+    "Setup",
+    "TeammateIdle",
+    "TaskCreated",
+    "TaskCompleted",
+    "Elicitation",
+    "ElicitationResult",
+    "ConfigChange",
+    "WorktreeCreate",
+    "WorktreeRemove",
+    "InstructionsLoaded",
+    "CwdChanged",
+    "FileChanged",
+];
 /// 22 historical aliases normalized to canonical keys.
 pub const ALIASES: &[(&str, &str)] = &[
     ("BeforeToolUse", "PreToolUse"),
@@ -877,11 +918,19 @@ pub struct DecisionRecheck {
     pub request: ExecuteCodeAgentHookRequest,
 }
 
-/// Query metadata is an allowlist: never return handler bodies, URLs, headers or callback IDs.
+/// Query metadata is the read-only projection consumed by `/hooks`. Handler
+/// display fields are required by the typed wire contract; callback IDs and
+/// HTTP headers stay private and callback handlers are filtered before list.
 pub fn hook_list_metadata(definition: &Value) -> Value {
     const FIELDS: &[&str] = &[
         "id",
         "type",
+        "command",
+        "url",
+        "server",
+        "tool",
+        "prompt",
+        "statusMessage",
         "enabled",
         "timeout",
         "timeout_ms",

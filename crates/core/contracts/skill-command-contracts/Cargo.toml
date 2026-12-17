@@ -6,7 +6,7 @@ license = "MIT"
 description = "Ports, Service slots and transport DTOs of the skill, command and slash-command plugins"
 
 [dependencies]
-agent-coordination-contracts = { workspace = true }
+subagent-contracts = { workspace = true }
 agent-runtime-contracts = { workspace = true }
 cordis-rs = { workspace = true }
 codeagent-extension-assets = { path = "../../../common/extension-assets" }

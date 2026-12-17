@@ -1,0 +1,310 @@
+{
+  "initialize": {
+    "protocolVersion": 1,
+    "agentInfo": {
+      "name": "codeagentcli",
+      "title": "CodeAgentCLI",
+      "version": "0.0.0"
+    },
+    "agentCapabilities": {
+      "_meta": {
+        "codeAgentCLI": {
+          "promptQueueing": true
+        }
+      },
+      "promptCapabilities": {
+        "image": true,
+        "embeddedContext": true
+      },
+      "loadSession": true,
+      "sessionCapabilities": {
+        "additionalDirectories": {},
+        "fork": {},
+        "list": {},
+        "resume": {},
+        "close": {}
+      },
+      "mcpCapabilities": {
+        "http": true,
+        "sse": false
+      }
+    }
+  },
+  "created": {
+    "sessionId": "session1",
+    "modes": {
+      "currentModeId": "default",
+      "availableModes": [
+        {
+          "id": "default",
+          "name": "Default",
+          "description": "Standard behavior, prompts for dangerous operations"
+        },
+        {
+          "id": "acceptEdits",
+          "name": "Accept Edits",
+          "description": "Auto-accept file edit operations"
+        },
+        {
+          "id": "plan",
+          "name": "Plan Mode",
+          "description": "Planning mode, no actual tool execution"
+        },
+        {
+          "id": "auto",
+          "name": "Auto",
+          "description": "Use a model classifier to approve/deny permission prompts."
+        },
+        {
+          "id": "dontAsk",
+          "name": "Don't Ask",
+          "description": "Deny operations that require confirmation"
+        },
+        {
+          "id": "bypassPermissions",
+          "name": "Bypass Permissions",
+          "description": "Skip all permission checks"
+        }
+      ]
+    },
+    "models": {
+      "currentModelId": "",
+      "availableModels": []
+    },
+    "configOptions": [
+      {
+        "id": "mode",
+        "name": "Mode",
+        "description": "Session permission mode",
+        "category": "mode",
+        "type": "select",
+        "currentValue": "default",
+        "options": [
+          {
+            "value": "default",
+            "name": "Default",
+            "description": "Standard behavior, prompts for dangerous operations"
+          },
+          {
+            "value": "acceptEdits",
+            "name": "Accept Edits",
+            "description": "Auto-accept file edit operations"
+          },
+          {
+            "value": "plan",
+            "name": "Plan Mode",
+            "description": "Planning mode, no actual tool execution"
+          },
+          {
+            "value": "auto",
+            "name": "Auto",
+            "description": "Use a model classifier to approve/deny permission prompts."
+          },
+          {
+            "value": "dontAsk",
+            "name": "Don't Ask",
+            "description": "Deny operations that require confirmation"
+          },
+          {
+            "value": "bypassPermissions",
+            "name": "Bypass Permissions",
+            "description": "Skip all permission checks"
+          }
+        ]
+      },
+      {
+        "id": "model",
+        "name": "Model",
+        "description": "AI model to use",
+        "category": "model",
+        "type": "select",
+        "currentValue": "",
+        "options": []
+      }
+    ]
+  },
+  "commands": {
+    "sessionUpdate": "available_commands_update",
+    "availableCommands": [
+      {
+        "name": "init",
+        "description": "Initialize project AGENTS.md file"
+      },
+      {
+        "name": "review",
+        "description": "Run local code review"
+      },
+      {
+        "name": "commit",
+        "description": "Commit management"
+      },
+      {
+        "name": "insights",
+        "description": "Generate a report analyzing your CodeAgent sessions"
+      }
+    ]
+  },
+  "turn": {
+    "events": [
+      {
+        "type": "task.subagent_idle",
+        "properties": {
+          "sessionID": "session1"
+        }
+      },
+      {
+        "type": "message.part.delta",
+        "properties": {
+          "sessionID": "session1",
+          "field": "tool_input",
+          "delta": "hidden"
+        }
+      },
+      {
+        "type": "message.part.delta",
+        "properties": {
+          "sessionID": "session1",
+          "field": "thinking",
+          "delta": "thinking"
+        }
+      },
+      {
+        "type": "message.part.delta",
+        "properties": {
+          "sessionID": "session1",
+          "field": "text",
+          "delta": "hello"
+        }
+      },
+      {
+        "type": "message.part.updated",
+        "properties": {
+          "sessionID": "session1",
+          "part": {
+            "type": "tool",
+            "callID": "c",
+            "tool": "Read",
+            "state": {
+              "status": "running",
+              "input": {
+                "file_path": "/project/demo.rs",
+                "offset": 3,
+                "limit": 2
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "message.part.updated",
+        "properties": {
+          "sessionID": "session1",
+          "part": {
+            "type": "tool",
+            "callID": "c",
+            "tool": "Read",
+            "state": {
+              "status": "completed",
+              "output": "line one"
+            }
+          }
+        }
+      },
+      {
+        "type": "message.created",
+        "properties": {
+          "sessionID": "session1",
+          "info": {
+            "role": "result",
+            "subtype": "success",
+            "stop_reason": "max_tokens",
+            "usage": {
+              "input_tokens": 3,
+              "output_tokens": 5
+            },
+            "total_cost_usd": 0.01
+          }
+        }
+      },
+      {
+        "type": "session.idle",
+        "properties": {
+          "sessionID": "session1"
+        }
+      }
+    ],
+    "updates": [
+      {
+        "sessionUpdate": "agent_thought_chunk",
+        "content": {
+          "type": "text",
+          "text": "thinking"
+        }
+      },
+      {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {
+          "type": "text",
+          "text": "hello"
+        }
+      },
+      {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "c",
+        "title": "Read demo.rs (3 - 4)",
+        "kind": "read",
+        "status": "pending",
+        "rawInput": {
+          "file_path": "/project/demo.rs",
+          "offset": 3,
+          "limit": 2
+        },
+        "_meta": {
+          "codeAgentCLI": {
+            "toolName": "Read"
+          }
+        }
+      },
+      {
+        "toolCallId": "c",
+        "sessionUpdate": "tool_call_update",
+        "title": "Read demo.rs (3 - 4)",
+        "status": "completed",
+        "content": [
+          {
+            "type": "content",
+            "content": {
+              "type": "text",
+              "text": "```\nline one\n```"
+            }
+          }
+        ],
+        "_meta": {
+          "codeAgentCLI": {
+            "toolName": "Read"
+          }
+        }
+      },
+      {
+        "sessionUpdate": "usage_update",
+        "used": 8,
+        "size": 200000,
+        "cost": {
+          "amount": 0.01,
+          "currency": "USD"
+        }
+      }
+    ],
+    "response": {
+      "stopReason": "max_tokens",
+      "usage": {
+        "inputTokens": 3,
+        "outputTokens": 5,
+        "cachedReadTokens": 0,
+        "cachedWriteTokens": 0,
+        "totalTokens": 8
+      },
+      "_meta": {}
+    }
+  }
+}

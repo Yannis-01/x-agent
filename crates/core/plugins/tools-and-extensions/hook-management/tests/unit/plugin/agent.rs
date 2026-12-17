@@ -1,7 +1,7 @@
 //! agent 型 hook 的派发参数与结果映射。
-use agent_coordination_contracts::subagent::{DispatchResult, SubagentForm};
 use core_contracts::AgentId;
 use hook_management_contracts::ReadonlyAgentRequest;
+use subagent_contracts::subagent::{DispatchResult, SubagentForm};
 
 use super::super::super::plugin::agent::{dispatch_for, outcome};
 
@@ -21,7 +21,7 @@ fn dispatch_uses_the_read_only_explore_agent_in_sync_form() {
     assert_eq!(dispatch.agent_type.as_deref(), Some("Explore"));
     assert_eq!(
         dispatch.run_mode,
-        Some(agent_coordination_contracts::subagent::RunMode::Sync)
+        Some(subagent_contracts::subagent::RunMode::Sync)
     );
     assert_eq!(caller.session_id.to_string(), "s-1");
     assert_eq!(caller.agent_id, AgentId::new("hook-agent"));
@@ -37,7 +37,7 @@ fn dispatch_passes_through_the_requested_model() {
 
 #[test]
 fn sync_result_carries_content_and_tool_calls() {
-    let result = DispatchResult::Sync(agent_coordination_contracts::subagent::SyncResult {
+    let result = DispatchResult::Sync(subagent_contracts::subagent::SyncResult {
         content: Some("结果".into()),
         tool_calls: 2,
         duration_ms: 10,
@@ -53,7 +53,7 @@ fn sync_result_carries_content_and_tool_calls() {
 
 #[test]
 fn dispatch_failure_is_an_execution_error_not_a_block() {
-    let error = agent_coordination_contracts::AgentCoordinationError::AgentTypeNotFound {
+    let error = subagent_contracts::SubagentError::AgentTypeNotFound {
         agent_type: "Explore".into(),
     };
     let error = outcome(Err(error)).expect_err("dispatch failure surfaces as execution error");

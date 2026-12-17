@@ -8,6 +8,7 @@ import contextlib
 import http.client
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -32,6 +33,47 @@ def eventually(probe, label, timeout=25):
             return result
         time.sleep(0.06)
     raise AssertionError(label)
+
+
+@contextlib.contextmanager
+def temporary_project(parent):
+    parent = parent.resolve()
+    if os.name != "nt":
+        with tempfile.TemporaryDirectory(dir=parent) as directory:
+            yield Path(directory)
+        return
+
+    # Windows provisions a persistent launch key per data path. Reuse only
+    # the slot name. Never open or clean an existing directory.
+    index = 0
+    while True:
+        root = parent / f"host-test-{index}"
+        try:
+            root.mkdir(mode=0o700)
+            break
+        except FileExistsError:
+            index += 1
+    identity = root.lstat()
+    try:
+        yield root
+    finally:
+        # Private -p logs can exceed MAX_PATH. stop may acknowledge before
+        # the replacement process has released its SQLite handles.
+        prefix = "\\\\?\\"
+        storage = str(root)
+        if not storage.startswith(prefix):
+            storage = prefix + ("UNC\\" + storage[2:] if storage.startswith("\\\\") else storage)
+        deadline = time.monotonic() + 10
+        while True:
+            if not os.path.samestat(identity, root.lstat()) or root.resolve() != root:
+                raise RuntimeError("temporary project changed ownership")
+            try:
+                shutil.rmtree(storage)
+                break
+            except OSError as exc:
+                if getattr(exc, "winerror", None) not in (32, 145) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
 
 
 class Model(ThreadingHTTPServer):
@@ -382,6 +424,91 @@ def cross_client_control(session, model):
     print("PASS SP-08/34 targeted cancel, stale and malformed requests refused, history retained", flush=True)
 
 
+def recovery_scope(host, child, project, model, writers):
+    """A model crash pauses only the abandoned submission, even across two restarts."""
+    first = Session(host, project, "interrupted")
+    peer = Session(host, project, "existing")
+    other = project.parent / "other"
+    other.mkdir()
+    boot = host.connect()["instance_id"]
+    first.submit("input-interrupted")
+    marker, release = model.take()
+    require(marker == "input-interrupted", "no in-flight model request")
+    child.kill()
+    child.wait(timeout=12)
+    release.set()
+    model.finish.set()
+
+    def review(section, command="status", *args, ok=True):
+        return host.command("workspace", section, command, "--workspace", str(project),
+                            "--data-dir", str(host.root / "host"), *args, ok=ok)
+
+    def paused():
+        view = json.loads(review("recovery"))
+        require(not view["pending"] and view["revision"] is None and not view["pending_manual"],
+                "ordinary interruption quarantined the workspace")
+        require(len(view["paused"]) == 1 and view["paused"][0]["session"] == first.sid,
+                "lost the interrupted submission")
+        return view["paused"][0]
+
+    with subprocess.Popen(child.args, cwd=host.root, env=host.env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as replacement:
+        try:
+            def ready():
+                require(replacement.poll() is None, "replacement host exited")
+                status = json.loads(host.command("status"))
+                return status.get("boot_id") and status["boot_id"] != boot
+
+            eventually(ready, "replacement not published", 45)
+            client = host.connect()
+            host.address, host.token = client["address"], client["token"]
+            task = paused()
+            args = ("--expected-revision", str(task["revision"]))
+            review("recovery", "dismiss", *args, ok=False)
+            sessions = [first, peer, Session(host, other, "different workspace")]
+            sessions.extend(Session(host, project, f"new {i}") for i in range(writers))
+
+            def run(index):
+                session = sessions[index]
+                text = f"input-new-{index}"
+                session.submit(text)
+                eventually(lambda: "reply-" + text in session.history(), "new prompt did not finish: " + text)
+                require(model.seen.count(text) == 1, "new prompt replayed")
+
+            with ThreadPoolExecutor(max_workers=min(8, len(sessions))) as pool:
+                list(pool.map(run, range(len(sessions))))
+            private = subprocess.run([host.exe, "-p", "input-private", "--model-address",
+                                      f"127.0.0.1:{model.server_port}", "--model",
+                                      "codeagent.provider.loopback-text/fixture"], cwd=project,
+                                     env=host.env, timeout=60, capture_output=True)
+            require(private.returncode == 0 and b"reply-input-private" in private.stdout,
+                    "private execution affected by shared recovery")
+            require(task == paused() and model.seen.count(marker) == 1, "original input replayed or lost")
+        finally:
+            if replacement.poll() is None:
+                try:
+                    host.command("stop")
+                    replacement.wait(timeout=25)
+                finally:
+                    if replacement.poll() is None:
+                        replacement.kill()
+                        replacement.wait(timeout=12)
+
+    review("quarantine", "clear", *args, ok=False)
+    review("recovery", "resume", *args, ok=False)
+    host.command("start", "--data-dir", str(host.root / "host"))
+    client = host.connect()
+    host.address, host.token = client["address"], client["token"]
+    require(task == paused(), "second restart changed task scope")
+    Session(host, project, "after clean restart").submit("input-after-restart")
+    host.command("stop")
+    require(json.loads(review("recovery", "dismiss", *args))["dismissed"] == 1, "review not settled")
+    review("recovery", "dismiss", *args, ok=False)
+    require(not json.loads(review("recovery"))["paused"], "stale review after dismissal")
+    print(f"PASS model interruption, {len(sessions)} sessions completed, private -p, two restarts, "
+          "offline single-task dismissal, no replay", flush=True)
+
+
 def crash_and_reconnect(host, child, project, model):
     before = host.connect()
     require(not host.request("/api/v1/host/status")["execution_recovery"]["previous_shutdown_unconfirmed"],
@@ -727,10 +854,10 @@ def run():
     parser.add_argument("--stream", action="store_true")
     parser.add_argument("--tool-delay", type=int, choices=[9, 68])
     parser.add_argument("--standalone", action="store_true")
+    parser.add_argument("--recovery", action="store_true")
     parser.add_argument("--revoke", action="store_true")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(dir=args.scratch.resolve()) as scratch, Model() as model:
-        root = Path(scratch)
+    with temporary_project(args.scratch) as root, Model() as model:
         if args.upgraded:
             release_pair(args.exe.resolve(), args.upgraded.resolve(), root)
             return
@@ -760,6 +887,9 @@ def run():
         with fixture(args.exe.resolve(), root, model) as (host, child):
             if args.revoke:
                 revoke_while_waiting(Session(host, project, "authorization"), model)
+                return
+            if args.recovery:
+                recovery_scope(host, child, project, model, args.writers)
                 return
             if args.standalone:
                 standalone_proof(host, project, model)

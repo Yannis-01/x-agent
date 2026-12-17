@@ -80,7 +80,19 @@ impl Plugin for McpPlugin {
         let discovery = context
             .service_snapshot::<ToolSessionDiscoveryService>()
             .map_err(io::Error::other)?;
-        let store = Arc::new(LocalConfigStore::new(config.directory.as_ref(), settings));
+        let mut store = LocalConfigStore::new(config.directory.as_ref(), settings);
+        store.locked_servers = config.locked_servers.clone();
+        if let Some(raw) = crate::env_access::ENVIRONMENT.var_os("CODEAGENT3_LOCKED_MCP_SERVERS") {
+            let raw = raw
+                .into_string()
+                .map_err(|_| io::Error::other("invalid MCP server list encoding"))?;
+            let names = serde_json::from_str::<Vec<String>>(&raw)
+                .unwrap_or_else(|_| raw.split(',').map(|name| name.trim().to_owned()).collect());
+            store
+                .locked_servers
+                .extend(names.into_iter().filter(|name| !name.is_empty()));
+        }
+        let store = Arc::new(store);
         let (registry, run) = registry::launch(registry::RegistryOptions {
             receipts: config.receipts.clone(),
             store,

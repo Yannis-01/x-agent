@@ -19,7 +19,7 @@ tracing = "0.1"
 [dependencies.agent-plugin-http]
 path = "../../../common/plugin-http"
 
-[dependencies.agent-coordination-contracts]
+[dependencies.subagent-contracts]
 workspace = true
 
 [dependencies.agent-runtime-contracts]
@@ -43,6 +43,9 @@ workspace = true
 workspace = true
 
 [dependencies.model-access-contracts]
+workspace = true
+
+[dependencies.cac-llm-contracts]
 workspace = true
 
 [dependencies.subagent-management-contracts]

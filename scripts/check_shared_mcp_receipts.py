@@ -9,13 +9,12 @@ import json
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
-from check_shared_execution import Host, Model, Session, eventually, require
+from check_shared_execution import temporary_project, Host, Model, Session, eventually, require
 
 TOOL = "mcp__ledger__increment"
 PROMPT = "input-ledger"
@@ -324,7 +323,8 @@ def same_workspace(host, model, ledger, opaque):
         require(status["needs_review"] == 2 and status["unresolved_tools"] == 1, repr(status))
         require(journal(host, reserved.sid)[0][1] == "not_executed", "retried despite unresolved write")
         require(journal(host, waiting.sid)[0][1] == "started", "opaque effect falsely confirmed")
-        print("PASS SP-18 same-workspace, two sessions, one opaque effect, zero retries, both quarantined",
+        require(status["paused"] == 1 and status["quarantined_workspaces"] == 1, repr(status))
+        print("PASS SP-18 same-workspace, one paused input, one opaque effect, zero retries, workspace isolated",
               flush=True)
 
 
@@ -408,15 +408,20 @@ def inspect(session, ledger, model, call, identity, methods, expected, case):
             "incorrect recovery state " + repr(recovery))
     view = json.loads(host.command("workspace", "quarantine", "status", "--workspace", str(session.project),
                                    "--data-dir", str(host.root / "host")))
-    require(len(view["pending"]) == 1 and view["pending"][0]["session"] == session.sid,
-            "session left quarantine without confirmation")
+    unsafe = expected in ("started", "unknown")
+    records = view["pending"] if unsafe else view["paused"]
+    require(len(records) == 1 and records[0]["session"] == session.sid
+            and not (view["paused"] if unsafe else view["pending"])
+            and (view["revision"] is not None) == unsafe,
+            "recovery scope disagrees with tool evidence")
     if case in LEGACY:
         require(not external and not view.get("external_effects"), "unsupported receipt was accepted")
     else:
         output = "count=1" if expected == "completed" else None
         require(external == [(identity["key"], identity["digest"], call, expected, output)],
                 "incorrect external receipt disposition")
-        want = {**view["pending"][0], "call": call, "server": "ledger", "tool": "increment",
+        identity_fields = {k: records[0][k] for k in ("session", "submission", "attempt")}
+        want = {**identity_fields, "call": call, "server": "ledger", "tool": "increment",
                 "state": expected, "output": output}
         require(view["external_effects"] == [want], "quarantine CLI does not match the receipt")
         require(not any(identity[k] in json.dumps(view) for k in ("key", "digest")), "receipt key exposed")
@@ -435,8 +440,7 @@ def main():
     args = parser.parse_args()
 
     def run(case):
-        with tempfile.TemporaryDirectory(dir=args.scratch.resolve()) as scratch, Model() as model:
-            root = Path(scratch)
+        with temporary_project(args.scratch) as root, Model() as model:
             with contextlib.closing(sqlite3.connect(root / "ledger.db")) as ledger:
                 try:
                     exercise(args.exe.resolve(), root, model, ledger, case)

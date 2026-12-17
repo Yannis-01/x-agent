@@ -3,8 +3,7 @@
 use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use configuration_and_feature_flags_contracts::config::Profile;
 use core_bootstrap::{
-    LocalService,
-    platform_login::{self, PlatformLoginExtension},
+    LocalService, cli::platform_login::run, platform_login::PlatformLoginExtension,
 };
 use identity_and_credentials_contracts::{
     platform_login::{
@@ -1478,7 +1477,7 @@ async fn fixture_platform_login_cli() {
         } else {
             composition(Arc::new(provider))
         };
-        match platform_login::run(args, extension).await {
+        match run(args, extension).await {
             Ok(code) => std::process::exit(i32::from(code)),
             Err(error) => {
                 eprintln!("CodeAgent service error: {error}");
@@ -1501,7 +1500,7 @@ async fn fixture_platform_login_cli() {
     } else {
         composition(Arc::new(provider))
     };
-    let code = platform_login::run(args, composition).await.unwrap();
+    let code = run(args, composition).await.unwrap();
     std::process::exit(i32::from(code));
 }
 

@@ -276,7 +276,8 @@ async fn start_with_upstream_probe(
 async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
     const ID: &str = "00000000-0000-4000-8000-000000000012";
     let directory = tempfile::tempdir().unwrap();
-    let (address, stop, server, context) = start_with_probe(directory.path()).await;
+    let root = directory.path().canonicalize().unwrap();
+    let (address, stop, server, context) = start_with_probe(&root).await;
     let (status, created) = request(
         address,
         "POST",
@@ -293,6 +294,46 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
 
     let path = format!("/api/v2/session/{ID}");
     let target = json!({"provider_id":"second","model_id":"model-b"});
+    #[cfg(feature = "acp")]
+    {
+        use core_runtime_services::acp::AcpOperation;
+        let mut options = codeagent_sdk::ClientOptions::new(
+            format!("http://{address}"),
+            codeagent_sdk::sdk_app_id(),
+            codeagent_sdk::sdk_api_key(),
+        );
+        options.auth_token = Some(AUTH.into());
+        let kernel = codeagent_acp_sdk::acp_sdk_kernel(options).await.unwrap();
+        let (status, other) = request(
+            address,
+            "POST",
+            "/api/v1/session",
+            Some(json!({"sessionId":"00000000-0000-4000-8000-000000000013"})),
+        )
+        .await;
+        assert_eq!(status, 200, "{other}");
+        let other_id = other["id"].as_str().unwrap();
+        assert_session_model(address, other_id, "first", "model-a").await;
+        let result = kernel
+            .call(
+                AcpOperation::SessionSelectModel,
+                json!({"sessionID":other["id"],"selection":{"kind":"fixed","model":target}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["model_selection"], target);
+        let restored = kernel
+            .call(
+                AcpOperation::SessionGetModel,
+                json!({"sessionID":other["id"]}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(restored, result);
+        assert_session_model(address, other_id, "second", "model-b").await;
+        assert_session_model(address, ID, "first", "model-a").await;
+    }
+
     // 接入标识为空时由目录解析，响应返回完整的接入与模型。
     set_selection(
         address,
@@ -684,6 +725,19 @@ async fn fork_preserves_model_at_cut_and_isolates_subsequent_switches() {
     assert_ne!(earlier, PARENT);
     assert_ne!(earlier, child);
 
+    // 分叉响应与会话详情同一条投影链路：顶层 model 必须带上按锚点继承的选模，客户端不必
+    // 退回默认模型。最新点分叉取最新选模，历史锚点分叉取锚点处的选模。
+    assert_eq!(
+        fork["model"],
+        json!({"providerID": "first", "id": "model-a"}),
+        "最新点分叉的分叉响应要带最新选模: {fork}"
+    );
+    assert_eq!(
+        anchored["model"],
+        json!({"providerID": "second", "id": "model-b"}),
+        "历史锚点分叉的分叉响应要带锚点处的选模: {anchored}"
+    );
+
     // 先直接检查分叉转录，避免 GET 的缺省回填掩盖漏复制的模型。
     let metadata = context.get::<SessionMetaService>().unwrap();
     for (id, expected) in [(child, &first), (earlier, &second)] {
@@ -717,6 +771,147 @@ async fn fork_preserves_model_at_cut_and_isolates_subsequent_switches() {
     assert_model_views(address, earlier, &second).await;
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}
+
+/// 黑盒：分叉会话的真实推理请求使用**分叉处继承来的选模**，不是配置默认值。
+///
+/// 父会话先切到非默认模型 `second/model-b` 并记录消息，再切回默认的 `first/model-a`；按
+/// `on-b` 锚点分叉后，新会话的选模应该是 `model-b`。这里不看会话详情，而是在回环模型接入上
+/// 观察真实出站请求的 `model` 与凭据：父会话的对照请求拿 `model-a`/`key-a`，分叉会话必须拿
+/// `model-b`/`key-b`。
+#[tokio::test]
+async fn fork_request_uses_the_model_inherited_at_the_cut() {
+    const PARENT: &str = "00000000-0000-4000-8000-000000000017";
+    let directory = tempfile::tempdir().unwrap();
+    let (endpoint, upstream, mut received, _release) = inference_upstream().await;
+    let (address, stop, server, context) =
+        start_with_upstream_probe(directory.path(), endpoint).await;
+    let (status, created) = request(
+        address,
+        "POST",
+        "/api/v1/session",
+        Some(json!({"sessionId": PARENT})),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+    let second = json!({"provider_id": "second", "model_id": "model-b"});
+    let first = json!({"provider_id": "first", "model_id": "model-a"});
+    // 两个分叉点之间的选模切换：`on-b` 在 model-b 之后，`on-a` 在切回 model-a 之后。
+    switch_model(address, PARENT, &second).await;
+    append_user_message(&context, PARENT, "on-b").await;
+    switch_model(address, PARENT, &first).await;
+    append_user_message(&context, PARENT, "on-a").await;
+
+    let fork_path = format!("/api/v2/session/{PARENT}/fork");
+    let (status, anchored) = request(
+        address,
+        "POST",
+        &fork_path,
+        Some(json!({"messageID": "on-b"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{anchored}");
+    let child = anchored["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        anchored["model"],
+        json!({"providerID": "second", "id": "model-b"})
+    );
+
+    // 对照：普通新会话没有切模，推理用配置默认值。
+    let plain = create_v2_session(address, directory.path(), "first", "model-a").await;
+
+    assert_inference(
+        &context,
+        &child,
+        &mut received,
+        "inherited-at-cut",
+        None,
+        ("model-b", "key-b"),
+    )
+    .await;
+    assert_session_model(address, &child, "second", "model-b").await;
+    assert_inference(
+        &context,
+        &plain,
+        &mut received,
+        "plain-default",
+        None,
+        ("model-a", "key-a"),
+    )
+    .await;
+
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+    upstream.abort();
+}
+
+/// 追加一条用户消息：分叉需要会话里有对话，锚点用的是这条消息的 ID。
+async fn append_user_message(context: &PluginRunContext, session: &str, id: &'static str) {
+    use context_management_contracts::session::{
+        ConversationMessage, ConversationMessageExt, Message, MessageBlock, MessageExt, MessageId,
+    };
+    let sessions = context.get::<SessionService>().unwrap();
+    let session = session.to_owned();
+    sessions
+        .call_async(move |service, _| async move {
+            let mut message = Message::User(ConversationMessage::new(vec![MessageBlock::Text {
+                text: id.into(),
+            }]));
+            message.head_mut().id = MessageId(id.into());
+            service
+                .api
+                .append_message(&session.into(), message, None)
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// 黑盒：`prompt_async` 带模型时写回会话选模，分叉再继承它。
+///
+/// 只经 HTTP：带 `second/model-b` 发一次输入，受理后会话详情与分叉响应都必须读到 `model-b`
+/// （分叉的实际推理请求由 `fork_request_uses_the_model_inherited_at_the_cut` 在模型接入上观察）。
+#[tokio::test]
+async fn prompt_model_is_persisted_and_inherited_by_the_fork() {
+    let directory = tempfile::tempdir().unwrap();
+    let (endpoint, upstream, _received, _release) = inference_upstream().await;
+    let (address, stop, server, context) =
+        start_with_upstream_probe(directory.path(), endpoint).await;
+    let session = create_v2_session(address, directory.path(), "first", "model-a").await;
+    let (status, receipt) = request(
+        address,
+        "POST",
+        &format!("/api/v2/session/{session}/prompt_async"),
+        Some(json!({
+            "parts": [{"type": "text", "text": "choose-b"}],
+            "model": {"providerID": "second", "modelID": "model-b"},
+        })),
+    )
+    .await;
+    assert_eq!(status, 202, "{receipt}");
+    // 受理后写回会话选模；不依赖本轮 Turn 的落盘时机，受理响应已包含这条事实。
+    assert_session_model(address, &session, "second", "model-b").await;
+    // 分叉需要会话里有对话：本轮 Turn 的落盘时机由运行期决定，这里显式补一条用户消息。
+    append_user_message(&context, &session, "on-b").await;
+    let (status, fork) = request(
+        address,
+        "POST",
+        &format!("/api/v2/session/{session}/fork"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{fork}");
+    let child = fork["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        fork["model"],
+        json!({"providerID": "second", "id": "model-b"}),
+        "分叉响应带继承来的选模: {fork}"
+    );
+    assert_session_model(address, &child, "second", "model-b").await;
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+    upstream.abort();
 }
 
 async fn switch_model(address: SocketAddr, id: &str, model: &Value) {
@@ -1868,8 +2063,8 @@ fn background_default_model_does_not_block_parent_inference() {
 }
 
 async fn background_default_model_and_parent_inference() {
-    use agent_coordination_contracts::{
-        AgentCoordinationService,
+    use subagent_contracts::{
+        SubagentService,
         subagent::{CallerContext, DispatchInput, DispatchResult, RunMode},
     };
     let home = tempfile::tempdir().unwrap();
@@ -1884,7 +2079,7 @@ async fn background_default_model_and_parent_inference() {
     let dispatch = context
         .context()
         .root()
-        .get::<AgentCoordinationService>()
+        .get::<SubagentService>()
         .unwrap()
         .call_async(move |service, _| async move {
             service

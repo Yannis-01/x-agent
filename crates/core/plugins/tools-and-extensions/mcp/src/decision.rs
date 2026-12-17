@@ -15,6 +15,8 @@ pub(crate) struct Policy {
     pub allowed: BTreeSet<String>,
     /// 禁止连接的服务器，优先于允许名单。
     pub denied: BTreeSet<String>,
+    /// Launch-time server denylist, independent of editable settings.
+    pub(crate) locked: BTreeSet<String>,
     /// 默认停用的服务器。
     pub disabled: BTreeSet<String>,
     /// 显式启用的服务器，用于配置里声明 `enabled: false` 的条目。
@@ -30,6 +32,7 @@ pub(crate) struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
+            locked: BTreeSet::new(),
             allowed: BTreeSet::new(),
             denied: BTreeSet::new(),
             disabled: BTreeSet::new(),
@@ -92,6 +95,9 @@ pub(crate) enum Verdict {
 
 /// 对一台服务器运行决策链。
 pub(crate) fn decide(entry: &McpServerEntry, policy: &Policy) -> Verdict {
+    if policy.locked.contains(&entry.name) {
+        return Verdict::Denied("disabled at launch".into());
+    }
     if policy.denied.iter().any(|pattern| matches(pattern, entry)) {
         return Verdict::Denied("denied by the MCP server policy".to_owned());
     }

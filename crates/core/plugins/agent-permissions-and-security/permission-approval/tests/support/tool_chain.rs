@@ -773,6 +773,10 @@ pub fn verdict(result: &ToolInvocationResult) -> Verdict {
         Ok(ToolOutcome::Denied { reason, .. }) => Verdict::Denied {
             reason: reason.clone(),
         },
+        // 测试链路不产生 defer；仅保持枚举穷尽，避免把它误当成执行异常。
+        Ok(ToolOutcome::Deferred { reason }) => Verdict::Denied {
+            reason: reason.clone(),
+        },
         Err(error) => panic!("tool call failed outside the permission chain: {error:?}"),
     }
 }

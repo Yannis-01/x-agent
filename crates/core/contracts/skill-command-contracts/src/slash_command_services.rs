@@ -7,8 +7,36 @@ use crate::slash_command::{
     SlashCommandContext, SlashCommandError, SlashCommandHandler, SlashCommandResult,
     valid_command_name,
 };
-use cordis_rs::Service;
+use cordis_rs::{Event, Service};
 use std::{future::Future, pin::Pin, sync::Arc};
+
+/// 斜杠命令内容提交前的挂点，事件名是 `slash.before_submit`。
+///
+/// 处理程序已经把命令展开成最终内容，注册表在把内容交给调用方之前发出这个挂点。
+/// 监听方可以改写这段内容，返回值就是最终提交的内容。旧 CodeAgent 的
+/// `command.execute.before` 就是在这个时机触发，扩展因此能读到并改写展开结果。
+pub struct SlashCommandBeforeSubmitEvent;
+
+impl Event for SlashCommandBeforeSubmitEvent {
+    const NAME: &'static str = "slash.before_submit";
+    type Args = Arc<SlashCommandBeforeSubmitArgs>;
+    type Output = String;
+}
+
+/// 发起挂点时交给监听方的信息。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SlashCommandBeforeSubmitArgs {
+    /// 命令名，不带开头的 `/`。
+    pub name: String,
+    /// 原始参数串，没有参数时是空串。
+    pub raw_args: String,
+    /// 发起这次调用的会话；不是由会话发起时为空。
+    pub session_id: Option<String>,
+    /// 这次调用对应的工作目录；`None` 表示进程的当前工作目录。
+    pub directory: Option<String>,
+    /// 处理程序展开后的内容，也就是将要提交给模型的部分。
+    pub content: String,
+}
 
 /// 一条已注册命令的公开描述，用于帮助和补全。
 #[derive(Clone, Debug, Eq, PartialEq)]

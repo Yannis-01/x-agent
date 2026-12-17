@@ -6,7 +6,11 @@
 //! list, so a client replaces its view instead of applying a delta.
 
 use cordis_plugin_sdk::Event;
+pub use core_domain_events::{EventEnvelope, EventVisibility};
 use serde::Serialize;
+
+/// The source written to the envelope of the `todo.updated` event.
+pub const EVENT_SOURCE: &str = "tool-task-list";
 
 /// Public shape of one todo, shared by the two tracks.
 ///
@@ -46,13 +50,47 @@ pub struct TodoUpdatedProperties {
     pub todos: Vec<TodoUpdatedItem>,
 }
 
+/// A notification event carried in the unified envelope. Visibility and source
+/// are fixed by the event type; a publisher cannot change them.
+///
+/// The publisher generates the id and the timestamp and hands both to
+/// [`Self::envelope`]; the contract never generates ids or reads process state.
+pub trait TaskListEvent: Event<Output = ()> {
+    /// Business properties of the event.
+    type Properties;
+
+    /// Builds the envelope for an event owned by `session_id`.
+    fn envelope(
+        event_id: String,
+        timestamp: String,
+        session_id: &str,
+        properties: Self::Properties,
+    ) -> EventEnvelope<Self::Properties>;
+}
+
 /// A todo or task list changed.
 pub struct TodoUpdated;
 
 impl Event for TodoUpdated {
     const NAME: &'static str = "todo.updated";
-    type Args = TodoUpdatedProperties;
+    type Args = EventEnvelope<TodoUpdatedProperties>;
     type Output = ();
+}
+
+impl TaskListEvent for TodoUpdated {
+    type Properties = TodoUpdatedProperties;
+
+    fn envelope(
+        event_id: String,
+        timestamp: String,
+        session_id: &str,
+        properties: Self::Properties,
+    ) -> EventEnvelope<Self::Properties> {
+        EventEnvelope::new(event_id, <Self as Event>::NAME, timestamp, properties)
+            .with_visibility(EventVisibility::Public)
+            .with_source(EVENT_SOURCE)
+            .with_session_id(session_id)
+    }
 }
 
 /// The notification outlet of the task list tools.

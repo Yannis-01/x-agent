@@ -13,7 +13,8 @@ use codeagent_plugin_tool_runtime::{
     ToolRuntimeHost, ToolRuntimeLimits, ToolRuntimeProviderPlugin,
 };
 use codeagent_plugin_tool_task_list::{
-    TaskListConfig, TaskListPlugin, TodoUpdated, TodoUpdatedItem, TodoUpdatedProperties,
+    TaskListConfig, TaskListEvent, TaskListPlugin, TodoUpdated, TodoUpdatedItem,
+    TodoUpdatedProperties,
 };
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
@@ -156,10 +157,13 @@ async fn registers_todo_mappings_and_publishes_public_events() {
             owner: None,
         }],
     };
-    context
-        .parallel::<TodoUpdated>(properties("bound"))
-        .await
-        .unwrap();
+    let envelope = TodoUpdated::envelope(
+        "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e21".into(),
+        "2026-12-08T02:08:00.407Z".into(),
+        "bound",
+        properties("bound"),
+    );
+    context.parallel::<TodoUpdated>(envelope).await.unwrap();
     let records = journal
         .read(&EventView::workspace(workspace), 0, 64)
         .unwrap()
@@ -180,7 +184,13 @@ async fn registers_todo_mappings_and_publishes_public_events() {
         }),
         "the public payload is exactly the event schema"
     );
-    let _ = context.parallel::<TodoUpdated>(properties("unbound")).await;
+    let unbound = TodoUpdated::envelope(
+        "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e22".into(),
+        "2026-12-08T02:08:00.408Z".into(),
+        "unbound",
+        properties("unbound"),
+    );
+    let _ = context.parallel::<TodoUpdated>(unbound).await;
     assert_eq!(journal.position(), 1);
     assert_eq!(
         journal

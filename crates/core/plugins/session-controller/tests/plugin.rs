@@ -1,8 +1,8 @@
 //! 通过真实 HTTP 服务在进程内请求三条路由，检验路由注册、会话可见性与代次退役。
 
-use agent_coordination_contracts::AgentCoordinationError;
-use agent_coordination_contracts::SubagentMetadataService;
-use agent_coordination_contracts::subagent::{
+use subagent_contracts::SubagentError;
+use subagent_contracts::SubagentMetadataService;
+use subagent_contracts::subagent::{
     SubagentMetadata, SubagentMetadataLocation, SubagentMetadataStore, SubagentStatus,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
@@ -46,10 +46,23 @@ use cordis_plugin_sdk::{
     FiberState, InjectSpec, Plugin, PluginRunContext, Runtime, ServiceVisibility,
     sdk::PropertyContextExt,
 };
-use core_contracts::SessionId;
+use core_contracts::{ModelRef as SessionModelRef, ModelRouteScope, SessionId};
 use core_runtime_services::http_server::RequestPrincipal;
 use futures_util::future::BoxFuture;
-use std::{convert::Infallible, io, sync::Arc, time::Duration};
+use model_access_contracts::ModelSelectionError;
+use model_selection_contracts::{
+    TranscriptModelError, TranscriptModelWrite, TranscriptModelWriter,
+};
+use std::{
+    convert::Infallible,
+    io,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use subagent_management_contracts::{
     AgentCatalogError, AgentConfig, AgentDefinition, AgentFields, AgentProvider, AgentProviderId,
     AgentSource, SubagentCatalogBackend, SubagentCatalogService,
@@ -977,14 +990,14 @@ impl SubagentMetadataStore for FakeSubagentMetadata {
         &'a self,
         _location: &'a SubagentMetadataLocation,
         _metadata: SubagentMetadata,
-    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
+    ) -> BoxFuture<'a, Result<(), SubagentError>> {
         unreachable!("session.children only reads subagent metadata")
     }
 
     fn read_metadata<'a>(
         &'a self,
         location: &'a SubagentMetadataLocation,
-    ) -> BoxFuture<'a, Result<Option<SubagentMetadata>, AgentCoordinationError>> {
+    ) -> BoxFuture<'a, Result<Option<SubagentMetadata>, SubagentError>> {
         Box::pin(async move {
             let key = (
                 location.parent_session_id.to_string(),
@@ -1296,6 +1309,74 @@ async fn prompt_async_accepts_a_second_model_for_the_same_session() {
         Some(ModelRef::new("provider", "model-b")),
         "the runtime is the only place that decides how a changed model is applied"
     );
+}
+
+/// 请求显式给出的模型必须写成会话选模：后续不带模型的 Turn 与分叉都按它继承。
+#[tokio::test]
+async fn prompt_async_persists_the_requested_model_as_the_session_selection() {
+    let (host, writer) = start_with_model_writer().await;
+    host.mount().await;
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            PROMPT_PATH,
+            &prompt_body_with_model("hello", "provider", "model"),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        writer.writes(),
+        [(
+            SESSION.to_owned(),
+            SessionModelRef {
+                provider_id: Some("provider".to_owned()),
+                model_id: "model".to_owned(),
+            },
+        )],
+        "prompt_async must write the requested model back to the session selection"
+    );
+    // 本次 Run 仍按请求模型执行，不受写回影响。
+    let runs = host.runtime.runs.lock().expect("runs lock");
+    assert_eq!(
+        runs[0].2.presenter.model,
+        Some(ModelRef::new("provider", "model"))
+    );
+}
+
+/// 没有显式模型时不触碰会话选模：沿用会话已保存的选择。
+#[tokio::test]
+async fn prompt_async_without_a_model_keeps_the_session_selection() {
+    let (host, writer) = start_with_model_writer().await;
+    host.mount().await;
+    let response = host
+        .send(axum::http::Method::POST, PROMPT_PATH, &prompt_body("hello"))
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert!(
+        writer.writes().is_empty(),
+        "a request without a model must not rewrite the session selection"
+    );
+}
+
+/// 写回失败不回滚已经受理的输入：本次 Run 照常执行，下一次显式模型会重新写入。
+#[tokio::test]
+async fn prompt_async_keeps_the_accepted_input_when_the_selection_cannot_be_persisted() {
+    let (host, writer) = start_with_model_writer().await;
+    writer.fail();
+    host.mount().await;
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            PROMPT_PATH,
+            &prompt_body_with_model("hello", "provider", "model"),
+        )
+        .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::ACCEPTED,
+        "persisting the selection is a follow-up fact, not part of acceptance"
+    );
+    assert!(writer.writes().is_empty());
 }
 
 #[tokio::test]
@@ -2647,6 +2728,92 @@ async fn mount_fake_permission_switch(host: &Host, service: Arc<FakePermissionSw
         .ready()
         .await
         .expect("permission switch ready");
+}
+
+/// 会话选模写入替身：记录 `prompt_async` 把请求模型写回会话选模的调用。
+#[derive(Default)]
+struct FakeModelSelection {
+    writes: Mutex<Vec<(String, SessionModelRef)>>,
+    fail: AtomicBool,
+}
+
+impl FakeModelSelection {
+    fn writes(&self) -> Vec<(String, SessionModelRef)> {
+        self.writes.lock().expect("writes lock").clone()
+    }
+
+    fn fail(&self) {
+        self.fail.store(true, Ordering::SeqCst);
+    }
+}
+
+impl TranscriptModelWrite for FakeModelSelection {
+    fn validate(
+        &self,
+        _routes: Option<&ModelRouteScope>,
+        _model: &SessionModelRef,
+    ) -> Result<(), ModelSelectionError> {
+        Ok(())
+    }
+
+    fn set<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        model: &'a SessionModelRef,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), TranscriptModelError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(TranscriptModelError::Unavailable);
+            }
+            self.writes
+                .lock()
+                .expect("writes lock")
+                .push((session_id.to_string(), model.clone()));
+            Ok(())
+        })
+    }
+}
+
+/// 发布选模写入替身；必须在挂载会话路由之前调用，路由按请求从根上下文解析它。
+struct ModelWriterPlugin;
+
+impl Plugin for ModelWriterPlugin {
+    type Config = Arc<FakeModelSelection>;
+    type Input = Self::Config;
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        "test.session_controller.model_writer"
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Infallible> {
+        Ok(config)
+    }
+
+    async fn apply(&self, ctx: PluginRunContext, service: &Self::Input) -> io::Result<()> {
+        let concrete = Arc::clone(service);
+        let writer: Arc<dyn TranscriptModelWrite> = concrete;
+        ctx.provide(Arc::new(TranscriptModelWriter(writer)))
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+}
+
+/// 以默认替身启动宿主，并在挂载会话路由之前发布选模写入替身。
+async fn start_with_model_writer() -> (Host, Arc<FakeModelSelection>) {
+    let host = start().await;
+    let writer = Arc::new(FakeModelSelection::default());
+    host.host
+        .context()
+        .plugin(ModelWriterPlugin, Arc::clone(&writer))
+        .await
+        .expect("model writer plugin")
+        .ready()
+        .await
+        .expect("model writer ready");
+    (host, writer)
 }
 
 /// 带 `permission_mode` 的请求体；字段名取自 `core-wire` 的 `PromptAsyncRequest`。

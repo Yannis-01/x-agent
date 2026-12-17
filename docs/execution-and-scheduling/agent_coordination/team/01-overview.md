@@ -14,6 +14,14 @@
 
 ---
 
+> **2026-12-16 修订横幅**：`agent_coordination` 已拆分为 `subagent` + `agent_team` 两个 L2 插件
+> （拆分设计见 [docs/superpowers/specs/2026-12-16-agent-coordination-split-design.md](../../../superpowers/specs/2026-12-16-agent-coordination-split-design.md)）。
+> 本目录历史章节中的旧名（`agent-coordination` crate、`agent-coordination-contracts`、
+> `codeagent.agent.coordination`、「二者共用同一个 `Agent` 工具」的表述）按存档保留：现状以
+> 新契约为准——团队插件注册 `TeamCreate`/`Teammate`/`TeamMessage`/`TeamDelete` 四个工具，
+> 子代理插件持有 `Agent` 与 `SendMessage`；单 crate「不拆」的裁决被拆分设计取代
+> （拆分后 `team/` 不再需要反向调用 `subagent/`，原裁决的前提已消失）。
+
 ## 实现状态（2026-12-08）
 
 > **已交付**：契约 crate 在本仓 `crates/core/contracts/agent-coordination-contracts`（`team/{type,api}.rs`），

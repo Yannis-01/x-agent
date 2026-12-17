@@ -196,6 +196,10 @@ pub(crate) fn definition(
         Box::pin(async move {
             Ok(match preflight(&options, &kia, owner, input).await? {
                 PreToolDecision::Deny { reason, .. } => ToolGuardDecision::Deny { reason },
+                // Guard 不能表达推迟；此时按拒绝处理，避免审批后继续执行。
+                PreToolDecision::Deferred { reason } => ToolGuardDecision::Deny {
+                    reason: format!("tool deferred: {reason}"),
+                },
                 PreToolDecision::Allow | PreToolDecision::Ask { .. } => ToolGuardDecision::Allow,
             })
         })

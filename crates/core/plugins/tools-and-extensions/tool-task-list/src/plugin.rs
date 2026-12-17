@@ -3,6 +3,7 @@
 //! task list service, registers the five definitions and emits
 //! `todo.updated` through the host event bus.
 
+mod event_envelope;
 mod factory;
 mod hooks;
 mod public_events;
@@ -23,7 +24,10 @@ use tool_execution_contracts::{
 pub use factory::Factory;
 pub use hooks::CordisTaskHooks;
 
-use crate::{FileTaskList, TaskTools, TodoEvents, TodoStore, TodoUpdated, TodoUpdatedProperties};
+use crate::{
+    FileTaskList, TaskListEvent, TaskTools, TodoEvents, TodoStore, TodoUpdated,
+    TodoUpdatedProperties,
+};
 
 /// Feature flag that selects the track the model sees. The Task suite is the
 /// default; `TodoWrite` is selected by setting the flag to `false`.
@@ -46,6 +50,13 @@ struct CordisTodoEvents(Context);
 
 impl TodoEvents for CordisTodoEvents {
     fn updated(&self, event: TodoUpdatedProperties) {
+        let session_id = event.session_id.clone();
+        let event = TodoUpdated::envelope(
+            event_envelope::now_event_id(),
+            event_envelope::now_rfc3339(),
+            &session_id,
+            event,
+        );
         emit::<TodoUpdated, _>(&self.0, event);
     }
 }
@@ -129,14 +140,15 @@ impl Plugin for TaskListPlugin {
         if let Ok(registry) = context.service_snapshot::<PublicEventMappingService>() {
             public_events::register(&context, &registry)?;
         }
-        let hooks: Arc<dyn crate::tools::TaskHooks> =
-            if let Ok(published) = context.service_snapshot::<task_list_contracts::TaskHooksService>() {
-                published
-            } else if let Ok(hooks) = context.service_snapshot::<CodeAgentHooksService>() {
-                Arc::new(CordisTaskHooks::new(hooks))
-            } else {
-                Arc::new(crate::tools::NoTaskHooks)
-            };
+        let hooks: Arc<dyn crate::tools::TaskHooks> = if let Ok(published) =
+            context.service_snapshot::<task_list_contracts::TaskHooksService>()
+        {
+            published
+        } else if let Ok(hooks) = context.service_snapshot::<CodeAgentHooksService>() {
+            Arc::new(CordisTaskHooks::new(hooks))
+        } else {
+            Arc::new(crate::tools::NoTaskHooks)
+        };
         let events: Arc<dyn TodoEvents> = Arc::new(CordisTodoEvents(context.context().clone()));
         let tools = Arc::new(TaskTools::new(
             tasks,

@@ -60,6 +60,81 @@ fn ut_compacting_instructions_follow_legacy_join_semantics() {
 }
 
 #[test]
+fn ut_apply_tool_definition_writes_back_rewritten_fields() {
+    let mut tool = tool_schema();
+    apply_tool_definition(
+        &mut tool,
+        &json!({
+            "description": "new",
+            "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+        }),
+    );
+    assert_eq!(tool.description.as_deref(), Some("new"));
+    assert_eq!(tool.input_schema["properties"]["q"]["type"], "string");
+}
+
+#[test]
+fn ut_apply_tool_definition_clears_description_with_null() {
+    let mut tool = tool_schema();
+    apply_tool_definition(&mut tool, &json!({"description": null}));
+    assert_eq!(tool.description, None);
+}
+
+#[test]
+fn ut_apply_tool_definition_keeps_fields_when_absent() {
+    let mut tool = tool_schema();
+    apply_tool_definition(&mut tool, &json!({}));
+    assert_eq!(tool.description.as_deref(), Some("old"));
+    assert_eq!(tool.input_schema, json!({"type": "object"}));
+}
+
+fn tool_schema() -> ToolSchema {
+    ToolSchema {
+        name: "grep".to_owned(),
+        description: Some("old".to_owned()),
+        input_schema: json!({"type": "object"}),
+        cache_control: None,
+        allowed_callers: None,
+        defer_loading: None,
+        eager_input_streaming: None,
+        strict: None,
+    }
+}
+
+#[test]
+fn ut_parts_to_text_joins_text_parts_and_skips_others() {
+    let parts = json!([
+        { "type": "text", "text": "a" },
+        { "type": "file", "mime": "image/png", "url": "x" },
+        { "type": "text", "text": "b" },
+    ]);
+    assert_eq!(parts_to_text(Some(&parts)).as_deref(), Some("a\nb"));
+}
+
+#[test]
+fn ut_parts_to_text_returns_none_without_text_parts() {
+    let parts = json!([{ "type": "file", "mime": "image/png", "url": "x" }]);
+    assert_eq!(parts_to_text(Some(&parts)), None);
+    assert_eq!(parts_to_text(None), None);
+}
+
+#[test]
+fn ut_parts_to_text_clears_content_with_empty_array() {
+    let parts = json!([]);
+    assert_eq!(parts_to_text(Some(&parts)).as_deref(), Some(""));
+}
+
+#[test]
+fn ut_apply_tool_definition_rejects_non_object_schema() {
+    let mut tool = tool_schema();
+    apply_tool_definition(&mut tool, &json!({ "parameters": { "type": "string" } }));
+    assert_eq!(tool.input_schema, json!({"type": "object"}));
+
+    apply_tool_definition(&mut tool, &json!({ "parameters": true }));
+    assert_eq!(tool.input_schema, json!(true));
+}
+
+#[test]
 fn ut_subagent_start_data_maps_extension_fields() {
     use agent_runtime_contracts::execution_and_scheduling::{AgentContext, AgentId, ToolPolicy};
 
@@ -144,6 +219,56 @@ fn ut_message_transform_round_trips_text_messages() {
     assert_eq!(decoded.content, MessageContent::Text("changed".to_owned()));
     let unchanged = decode_message(&view, Some(&message));
     assert_eq!(unchanged, message);
+}
+
+#[test]
+fn ut_chat_message_text_reads_legacy_content_message_content() {
+    let view = serde_json::json!({
+        "content": {
+            "type": "user",
+            "message": {"role": "user", "content": "rewritten"},
+        },
+        "message": {"role": "user", "content": "rewritten"},
+        "parts": [],
+    });
+
+    assert_eq!(chat_message_text(&view).as_deref(), Some("rewritten"));
+}
+
+#[test]
+fn ut_agent_index_resolves_by_run_id_and_evicts_oldest() {
+    let index = shared_agent_index();
+    {
+        let mut agents = index.lock().unwrap();
+        agents.record(
+            "run-1".to_owned(),
+            AgentContextInfo {
+                agent_id: "agent-1".to_owned(),
+                agent_type: "reviewer".to_owned(),
+            },
+        );
+    }
+
+    let info = agent_context_info(&index, "run-1").unwrap();
+    assert_eq!(info.agent_id, "agent-1");
+    assert_eq!(info.agent_type, "reviewer");
+    assert!(agent_context_info(&index, "missing").is_none());
+
+    {
+        let mut agents = index.lock().unwrap();
+        for sequence in 0..AGENT_INDEX_LIMIT {
+            agents.record(
+                format!("run-bulk-{sequence}"),
+                AgentContextInfo {
+                    agent_id: "agent-bulk".to_owned(),
+                    agent_type: "worker".to_owned(),
+                },
+            );
+        }
+    }
+    assert!(agent_context_info(&index, "run-1").is_none());
+    assert!(agent_context_info(&index, "run-bulk-0").is_some());
+    assert!(agent_context_info(&index, "run-bulk-255").is_some());
 }
 
 #[test]
@@ -514,6 +639,7 @@ fn tool_inputs() -> ToolInputs {
         stop,
         deadline,
         ToolExecutionFeedback::new(|_| Ok(())),
+        None,
     ));
     ToolInputs {
         decision,

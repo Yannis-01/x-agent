@@ -17,7 +17,7 @@ def export_document(version):
         env["CARGO_PROFILE_DEV_DEBUG"] = "0"
     return subprocess.check_output(
         ["cargo", "run", "--quiet", "--locked", "-p", "codeagent-core",
-         "--bin", "export-openapi", "--features", "openapi-export", "--", version],
+         "--bin", "export-openapi", "--no-default-features", "--features", "openapi-export", "--", version],
         cwd=ROOT, env=env,
     )
 

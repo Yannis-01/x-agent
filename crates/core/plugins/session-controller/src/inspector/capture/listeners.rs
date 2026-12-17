@@ -1,4 +1,7 @@
 //! Agent Runtime event subscriptions for the network page.
+//!
+//! The model service's own request events are subscribed alongside them; see
+//! [`super::attempt_listeners`].
 
 use super::request;
 use super::store::{BlockRecord, NetworkStore, RequestSeed};
@@ -6,9 +9,10 @@ use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::{Listener, PluginRunContext};
 use std::{io, sync::Arc};
 
-/// Subscribe the inspector to the Agent Runtime's model lifecycle events.
+/// Subscribe the inspector to the Agent Runtime and model service events.
 pub(crate) fn mount(ctx: &PluginRunContext, store: Arc<NetworkStore>) -> io::Result<()> {
     register_request(ctx, Arc::clone(&store))?;
+    super::attempt_listeners::mount(ctx, Arc::clone(&store))?;
     register_reply_started(ctx, Arc::clone(&store))?;
     register_chunks(ctx, Arc::clone(&store))?;
     register_blocks(ctx, Arc::clone(&store))?;

@@ -6,7 +6,7 @@
 
 use crate::elicitation::InFlightSessions;
 use codeagent_plugin_tool_runtime::{ToolPresentation, ToolSessionDiscoveryService};
-use mcp_contracts::{McpService, McpToolInfo};
+use mcp_contracts::{McpScope, McpService, McpToolInfo};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -216,6 +216,20 @@ fn sanitize(segment: &str) -> String {
     }
 }
 
+/// Percent-encode a registration-source segment so `/` cannot split the segment.
+fn encode_source_segment(segment: &str) -> String {
+    let mut encoded = String::new();
+    for byte in segment.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                encoded.push(*byte as char)
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
 /// FNV-1a。只用来给名称加稳定的后缀，不作安全用途。
 fn stable_hash(text: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -236,6 +250,7 @@ pub(crate) fn register(
     runtime: Arc<ToolRuntimeService>,
     discovery: Arc<ToolSessionDiscoveryService>,
     scope: &ScopeKey,
+    config_scope: &McpScope,
     server: &str,
     tools: &[McpToolInfo],
     service: McpService,
@@ -246,7 +261,12 @@ pub(crate) fn register(
     let mut failed = None;
     for tool in tools {
         let definition = build_definition(server, tool, &service, &sessions)?;
-        let source = ToolSourceId::new(format!("mcp/{server}/{}", tool.name))?;
+        let source = ToolSourceId::new(format!(
+            "mcp/{}/{}/{}",
+            config_scope.as_str(),
+            encode_source_segment(server),
+            encode_source_segment(&tool.name)
+        ))?;
         // 登记选项随每次登记一起交给运行时，所以按需重新构造。
         let options = || ToolRegistrationOptions::new(owner.clone(), source.clone());
         match discovery.register(scope, definition, options(), deferrable()) {

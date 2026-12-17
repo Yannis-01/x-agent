@@ -139,10 +139,10 @@ impl CodeAgentHooksPlugin {
                     // 重新 apply 并退役旧引擎。lease_visible 按目录解析且保留代次 pin。
                     let coordination = ctx
                         .context()
-                        .lease_visible::<agent_coordination_contracts::AgentCoordinationService>()
+                        .lease_visible::<subagent_contracts::SubagentService>()
                         .map_err(|_| {
                             hook_management_contracts::HookError::Unavailable(
-                                "agent coordination".into(),
+                                "subagent dispatch".into(),
                             )
                         })?;
                     let (dispatch, caller) = agent::dispatch_for(&request);
@@ -203,6 +203,8 @@ impl CodeAgentHooksPlugin {
             input.report_sink.clone(),
             settings,
             ctx.get::<context_management_contracts::session::service::SessionMetaService>()
+                .ok(),
+            ctx.get::<context_management_contracts::transcript::service::TranscriptService>()
                 .ok(),
             ctx.clone(),
         )));
@@ -461,6 +463,13 @@ fn merge_batches(
     if let Some(upstream) = result.updated_input {
         // Each updatedInput replaces the whole object; a later downstream rewrite wins.
         downstream.updated_input.get_or_insert(upstream);
+    }
+    if let Some(upstream) = result.updated_tool_output {
+        // Output replacement is whole-artifact; a later downstream rewrite wins.
+        downstream.updated_tool_output.get_or_insert(upstream);
+    }
+    if let Some(upstream) = result.updated_mcp_tool_output {
+        downstream.updated_mcp_tool_output.get_or_insert(upstream);
     }
     if matches!(
         downstream.decision,

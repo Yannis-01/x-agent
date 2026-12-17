@@ -1,9 +1,10 @@
 //! compact-reactive：续推询问处理器、手动压缩接管处理器与响应式压缩过程事件的发布。
 //!
-//! 触发方只经 compact 的入口启动压缩：续推询问内先把工具结果落盘为预览，再调用
-//! `request_compaction(trigger=Reactive)`，压缩范围只到当前轮以前，提交由压缩主流程完成；
-//! 仅响应式模式下接管手动压缩时调用 `generate_summary`，提交同样由压缩主流程完成一次。
-//! 本插件只维护每会话的失败序列状态与进行中标记。
+//! 续推询问内的恢复固定为「裁剪一段工具结果，再调用 `request_compaction(trigger=Reactive)`
+//! 压缩最后一轮之前的内容」，压缩没有让会话变小就再裁一段、再压缩，最多三次；仍不行时
+//! 把最后一轮也纳入压缩。提交由压缩主流程完成。仅响应式模式下接管手动压缩时调用
+//! `generate_summary`，提交同样由压缩主流程完成一次。本插件只维护每会话的超限次数与
+//! 进行中标记。
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,7 +15,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
 };
 use context_management_contracts::session::service::SessionService;
-use context_management_contracts::session::{MessageId, MessageView};
+use context_management_contracts::session::{MessageExt, MessageId, MessageView};
 use context_management_contracts::session_management::compact::compact::CompactManualRequestedArgs;
 use context_management_contracts::session_management::compact::{
     CompactDirection, CompactError, CompactManualRequestedDecision, CompactRequest, CompactTrigger,
@@ -36,23 +37,38 @@ use super::config::reactive_only_mode;
 use super::detect::is_context_limit_error;
 use super::footprint::{self, Footprint, trim_budget};
 use super::state::{ReactiveSessions, begin_step};
+use super::trim::{TrimReport, apply_trim, select_trim};
 use crate::codeagent::compact::{CompactHookError, boundary_message, summary_message};
-use crate::codeagent::context_persist::ContextPersist;
 use crate::codeagent::event_envelope::envelope_for;
 
-const LOG_TARGET: &str = "codeagent_compact_reactive";
+pub(super) const LOG_TARGET: &str = "codeagent_compact_reactive";
 /// 单次响应式压缩的截止时间，与自动压缩插件的取值一致。
 const COMPACTION_DEADLINE: Duration = Duration::from_secs(10 * 60);
 /// 续推回答里的来源标识。
 const SOURCE: &str = "compact-reactive";
 /// 续推成功后回答里的原因。
 const RETRY_REASON: &str = "reactive_compact_retry";
-/// 只靠工具结果落盘让会话变小时续推的原因。
-const FALLBACK_REASON: &str = "reactive_compact_fallback";
+/// 每次超限最多裁剪的次数：每次裁剪一段后都重新压缩，哪一次压缩成功就结束。
+const MAX_TRIM_STEPS: usize = 3_usize;
 /// 超限恢复时始终保留原文的最近工具结果组数，与压缩引擎的两阶段恢复一致。
 const KEEP_RECENT_TOOL_RESULTS: usize = 2_usize;
 /// 失败时结束事件里的错误码：错误正文不进事件与日志。
 const FAILURE_CODE: &str = "compaction_failed";
+/// 没有可压缩的消息。
+const NOT_ENOUGH_MESSAGES: &str = "not_enough_messages";
+/// 压缩或模型服务不可用。
+const SERVICE_UNAVAILABLE: &str = "service_unavailable";
+
+/// 最后一轮的定位结果。
+#[derive(Clone, Default)]
+struct LocatedRound {
+    /// 最后一轮第一条消息的标识。
+    start: Option<MessageId>,
+    /// 会话的消息数。
+    messages: usize,
+    /// 最后一轮里的消息数。
+    count: Option<usize>,
+}
 
 /// 本轮解析到的模型与它声明的上下文窗口。
 struct ResolvedModel {
@@ -61,17 +77,58 @@ struct ResolvedModel {
     context_window: Option<u32>,
 }
 
-/// 一次响应式压缩调用的结局：决定是否需要兜底裁剪与能否重试。
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// 一次压缩调用的结局：决定能否重试，还是要再裁一段、或把最后一轮也纳入压缩。
+#[derive(Clone, PartialEq, Eq)]
 enum CompactOutcome {
-    /// 压缩已提交。
-    Committed,
-    /// 压缩失败（服务缺席、摘要失败等），改为继续落盘工具结果。
-    Failed,
+    /// 压缩已提交，会话确实变小。
+    Shrunk,
+    /// 压缩已提交，但会话没有变小。
+    Unchanged,
+    /// 压缩没有提交；`kind` 是日志里的错误种类，不含错误正文。
+    Failed { kind: &'static str },
     /// 用户取消或宿主中止，不写会话、不重试。
     Aborted,
-    /// 本失败序列内压缩已停滞，本次没有调用。
-    Skipped,
+}
+
+/// 压缩范围。
+#[derive(Clone, Copy)]
+enum CompactScope<'a> {
+    /// 会话开头到最后一轮第一条消息之前；没有最后一轮时无从压缩。
+    BeforeRound(Option<&'a MessageId>),
+    /// 整个会话，最后一轮也纳入。
+    WholeSession,
+}
+
+impl CompactScope<'_> {
+    /// 压缩请求里的定向：范围里没有消息可压缩时返回 `None`。
+    fn request(&self) -> Option<(Option<MessageId>, Option<CompactDirection>)> {
+        match self {
+            Self::BeforeRound(Some(round)) => {
+                Some((Some((*round).clone()), Some(CompactDirection::UpTo)))
+            }
+            Self::BeforeRound(None) => None,
+            Self::WholeSession => Some((None, None)),
+        }
+    }
+
+    /// 日志里的范围名称。
+    fn name(&self) -> &'static str {
+        match self {
+            Self::BeforeRound(_) => "before_last_round",
+            Self::WholeSession => "whole_session",
+        }
+    }
+}
+
+/// 分段恢复结束后下一步该做什么。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// 某次压缩让会话变小，以它重试。
+    Retry,
+    /// 用户取消或宿主中止，恢复到此为止。
+    Aborted,
+    /// 仍压缩不了，把最后一轮也纳入压缩。
+    WholeSession,
 }
 
 /// 响应式压缩插件：持有每会话的失败序列状态与当前 Cordis 代次。
@@ -79,32 +136,29 @@ enum CompactOutcome {
 pub struct CompactReactive {
     run: PluginRunContext,
     sessions: Arc<Mutex<ReactiveSessions>>,
-    /// 工具结果落盘能力；媒体服务缺席时为 `None`，恢复只靠 LLM 压缩。
-    persist: Option<ContextPersist>,
 }
 
 impl CompactReactive {
     /// 以当前 Cordis 代次的运行上下文构造插件。
-    pub fn new(run: PluginRunContext, persist: Option<ContextPersist>) -> Self {
+    pub fn new(run: PluginRunContext) -> Self {
         Self {
             run,
             sessions: Arc::default(),
-            persist,
         }
     }
 
     /// 续推询问处理器：错误原因为上下文超限时恢复会话，让本轮可以重试。
     ///
-    /// 恢复不设次数上限，当前轮（最后一条用户消息及其后的全部消息）始终保留：
+    /// 每次超限都走同一套流程，压缩是必要步骤，不存在只裁剪不压缩的重试：
     ///
-    /// 1. 先把当前轮以前的历史工具结果落盘为预览；
-    /// 2. 再做 LLM 压缩，范围只到当前轮以前；提交后以压缩原因重试，提交后没有让会话
-    ///    变小的压缩记为停滞；
-    /// 3. 压缩失败或已停滞时继续把当前轮里较早的工具结果落盘（最近两组保留），有结果落盘
-    ///    才以兜底原因重试。
+    /// 1. 裁剪一段最后一轮以前的工具结果，然后压缩最后一轮（最后一次模型交互产生的
+    ///    消息）之前的内容；压缩让会话变小就以它重试；
+    /// 2. 压缩没有让会话变小时回到第 1 步再裁一段、再压缩，最多裁
+    ///    `MAX_TRIM_STEPS` 次；某一步没有可裁的结果时直接进入第 3 步；
+    /// 3. 把最后一轮也纳入压缩（压缩整个会话），压缩让会话变小才重试。
     ///
-    /// 工具结果都已落盘、压缩又无法提交时返回 `None`，运行按原错误结束。其他错误原因，以及
-    /// 压缩被中止（用户取消或宿主 hook 拒绝）时原样返回下游决定。
+    /// 第 3 步仍没有让会话变小、解析不到模型、没有可压缩的消息，或压缩被中止（用户
+    /// 取消或宿主 hook 拒绝）时返回 `None`，运行按原错误结束。
     pub async fn on_loop_continuation(&self, input: LoopContinuationInput) -> Option<Continuation> {
         if !is_context_limit_error(input.error.as_ref()) {
             return None;
@@ -112,32 +166,140 @@ impl CompactReactive {
         let run_id = input.run_id.to_string();
         let session_id = &input.session_id;
         let step = begin_step(&self.sessions, session_id, &run_id)?;
-        let turn = self.current_turn(session_id).await;
-        let before = self.footprint(session_id).await;
-        let resolved = self.prepare(session_id).await;
-        let budget = trim_budget(
-            resolved
-                .as_ref()
-                .and_then(|resolved| resolved.context_window),
-        );
-        let history = self.offload(session_id, turn.as_ref(), budget).await;
-        let outcome = match (&turn, &resolved, step.compaction_allowed()) {
-            (Some(turn), Some(resolved), true) => self.compact(session_id, turn, resolved).await,
-            _ => CompactOutcome::Skipped,
+        let attempt = step.attempt();
+        let resolved = match self.prepare(session_id).await {
+            Ok(resolved) => resolved,
+            Err(reason) => return self.stopped(session_id, attempt, reason),
         };
-        match outcome {
-            CompactOutcome::Aborted => None,
-            CompactOutcome::Committed => {
-                if !self.shrank(session_id, before).await {
-                    step.mark_compaction_stalled();
-                }
-                Some(retry(RETRY_REASON))
+        let round = self.locate_round(session_id).await;
+        tracing::info!(
+            target: LOG_TARGET,
+            session_id = %session_id,
+            attempt,
+            messages = round.messages,
+            round_messages = round.count,
+            "compact_reactive_triggered"
+        );
+        let budget = trim_budget(resolved.context_window);
+        let next = self
+            .trim_then_compact(session_id, round.start.as_ref(), &resolved, budget)
+            .await;
+        let outcome = match next {
+            Next::Retry => CompactOutcome::Shrunk,
+            Next::Aborted => CompactOutcome::Aborted,
+            Next::WholeSession => {
+                self.compact(session_id, CompactScope::WholeSession, &resolved)
+                    .await
             }
-            CompactOutcome::Failed | CompactOutcome::Skipped => {
-                let offloaded = history + self.offload(session_id, None, budget).await;
-                (offloaded > 0).then(|| retry(FALLBACK_REASON))
+        };
+        self.settle(session_id, attempt, outcome)
+    }
+
+    /// 分段恢复：最多 `MAX_TRIM_STEPS` 次「裁剪一段，再压缩最后一轮之前的内容」。
+    async fn trim_then_compact(
+        &self,
+        session_id: &SessionId,
+        round: Option<&MessageId>,
+        resolved: &ResolvedModel,
+        budget: u64,
+    ) -> Next {
+        for trim_step in 1..=MAX_TRIM_STEPS {
+            let report = self.trim(session_id, round, budget, trim_step).await;
+            let scope = CompactScope::BeforeRound(round);
+            match self.compact(session_id, scope, resolved).await {
+                CompactOutcome::Shrunk => return Next::Retry,
+                CompactOutcome::Aborted => return Next::Aborted,
+                CompactOutcome::Unchanged | CompactOutcome::Failed { .. } => {}
+            }
+            // 这一步没有可裁的结果：再裁也没有，直接把最后一轮纳入压缩。
+            if report.results == 0_u32 {
+                break;
             }
         }
+        Next::WholeSession
+    }
+
+    /// 恢复的收尾：压缩让会话变小才重试，否则记下原因并交回下游决定。
+    fn settle(
+        &self,
+        session_id: &SessionId,
+        attempt: u32,
+        outcome: CompactOutcome,
+    ) -> Option<Continuation> {
+        match outcome {
+            CompactOutcome::Shrunk => {
+                tracing::info!(
+                    target: LOG_TARGET,
+                    session_id = %session_id,
+                    attempt,
+                    "compact_reactive_retry"
+                );
+                Some(retry())
+            }
+            CompactOutcome::Aborted => self.stopped(session_id, attempt, "aborted"),
+            CompactOutcome::Unchanged => self.stopped(session_id, attempt, "unchanged"),
+            CompactOutcome::Failed { kind } => self.stopped(session_id, attempt, kind),
+        }
+    }
+
+    /// 记录恢复到此为止的原因；这是唯一把超限错误交回运行的地方。
+    fn stopped(&self, session_id: &SessionId, attempt: u32, reason: &str) -> Option<Continuation> {
+        tracing::warn!(
+            target: LOG_TARGET,
+            session_id = %session_id,
+            attempt,
+            reason,
+            "compact_reactive_stopped"
+        );
+        None
+    }
+
+    /// 裁剪一段最后一轮以前的工具结果：内容换成占位文本，不落盘。每次最多释放 `budget`
+    /// 个预估 token；最近 `KEEP_RECENT_TOOL_RESULTS` 组结果与最后一轮保持原文。
+    async fn trim(
+        &self,
+        session_id: &SessionId,
+        before: Option<&MessageId>,
+        budget: u64,
+        trim_step: usize,
+    ) -> TrimReport {
+        let report = self.trim_session(session_id, before, budget).await;
+        tracing::info!(
+            target: LOG_TARGET,
+            session_id = %session_id,
+            trim_step,
+            trimmed_results = report.results,
+            trimmed_images = report.images,
+            freed_tokens = report.freed_tokens,
+            budget_tokens = budget,
+            "compact_reactive_trim_finished"
+        );
+        report
+    }
+
+    /// 选出并写回本次要裁的结果；读不到会话或没有可裁的结果时返回空统计。
+    async fn trim_session(
+        &self,
+        session_id: &SessionId,
+        before: Option<&MessageId>,
+        budget: u64,
+    ) -> TrimReport {
+        let (Ok(session), Some(view)) = (
+            self.run.get::<SessionService>(),
+            self.view(session_id).await,
+        ) else {
+            return TrimReport::default();
+        };
+        let Some(trimmed) = select_trim(&view.messages, before, KEEP_RECENT_TOOL_RESULTS, budget)
+        else {
+            return TrimReport::default();
+        };
+        session
+            .call_async(
+                |service, _| async move { apply_trim(&service, session_id, &trimmed).await },
+            )
+            .await
+            .unwrap_or_default()
     }
 
     /// 手动压缩 hook 处理器：仅响应式模式下接管非定向的手动压缩。
@@ -161,7 +323,7 @@ impl CompactReactive {
         // 不核对修订号，接受「生成摘要与会话提交之间有新消息写入」的不一致窗口。待契约仓为
         // `CompactionResult` 或 `PreCompactDecision` 补充提交票据字段后，在此处读取并记录生成
         // 摘要时的会话修订号，由主流程在提交时核对，修订号不一致则以修订冲突失败。
-        let Some(resolved) = self.prepare(&session_id).await else {
+        let Ok(resolved) = self.prepare(&session_id).await else {
             return Ok(CompactManualRequestedDecision::Continue);
         };
         let operation_id = Uuid::new_v4().to_string();
@@ -240,90 +402,148 @@ impl CompactReactive {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// 执行一次响应式压缩并发布过程事件，返回提交、失败或中止的结局。
-    ///
-    /// 压缩范围从会话开头到 `turn` 这条用户消息之前：摘要只替换当前轮以前的内容，当前轮
-    /// 里的用户输入、工具调用与结果全部保留。
+    /// 按范围执行一次压缩并发布过程事件，返回它是否让会话变小。
     async fn compact(
         &self,
         session_id: &SessionId,
-        turn: &MessageId,
+        scope: CompactScope<'_>,
         resolved: &ResolvedModel,
     ) -> CompactOutcome {
-        let ResolvedModel { model, .. } = resolved;
-        let compact = match self.run.get::<CompactService>() {
-            Ok(compact) => compact,
-            Err(error) => {
-                tracing::warn!(
+        let Some((message_id, direction)) = scope.request() else {
+            return CompactOutcome::Failed {
+                kind: NOT_ENOUGH_MESSAGES,
+            };
+        };
+        let before = self.footprint(session_id).await;
+        let started = Instant::now();
+        let outcome = self
+            .request_compaction(session_id, resolved, message_id, direction)
+            .await;
+        let after = self.footprint(session_id).await;
+        let outcome = match &outcome {
+            Ok(_) if matches!((before, after), (Some(before), Some(after)) if after < before) => {
+                CompactOutcome::Shrunk
+            }
+            Ok(_) => CompactOutcome::Unchanged,
+            Err(CompactionFailure::Aborted { .. }) => CompactOutcome::Aborted,
+            Err(CompactionFailure::Failed { error, .. }) => CompactOutcome::Failed {
+                kind: failure_kind(error),
+            },
+        };
+        self.log_compaction(
+            session_id,
+            scope,
+            &outcome,
+            before,
+            after,
+            started.elapsed(),
+        );
+        outcome
+    }
+
+    /// 记录一次压缩的范围、结果与会话消息数（含压缩产物）的变化；失败与中止用警告级别。
+    fn log_compaction(
+        &self,
+        session_id: &SessionId,
+        scope: CompactScope<'_>,
+        outcome: &CompactOutcome,
+        before: Option<Footprint>,
+        after: Option<Footprint>,
+        elapsed: Duration,
+    ) {
+        let (result, kind) = match outcome {
+            CompactOutcome::Shrunk => ("shrunk", ""),
+            CompactOutcome::Unchanged => ("unchanged", ""),
+            CompactOutcome::Aborted => ("aborted", ""),
+            CompactOutcome::Failed { kind } => ("failed", *kind),
+        };
+        macro_rules! finished {
+            ($log:ident) => {
+                tracing::$log!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
-                    "compact_reactive_compact_service_unavailable"
+                    scope = scope.name(),
+                    outcome = result,
+                    error_kind = kind,
+                    messages_before = before.map(|footprint| footprint.total()),
+                    messages_after = after.map(|footprint| footprint.total()),
+                    elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                    "compact_reactive_compaction_finished"
                 );
-                return CompactOutcome::Failed;
-            }
-        };
+            };
+        }
+        if matches!(
+            outcome,
+            CompactOutcome::Failed { .. } | CompactOutcome::Aborted
+        ) {
+            finished!(warn);
+        } else {
+            finished!(info);
+        }
+    }
+
+    /// 调用压缩主流程：范围由 `message_id` 与 `direction` 给出，不带范围时压缩整个会话。
+    async fn request_compaction(
+        &self,
+        session_id: &SessionId,
+        resolved: &ResolvedModel,
+        message_id: Option<MessageId>,
+        direction: Option<CompactDirection>,
+    ) -> Result<CompactionCommitted, CompactionFailure> {
         let operation_id = Uuid::new_v4().to_string();
-        self.publish_started(session_id, &operation_id);
         let request = CompactRequest {
             operation_id: operation_id.clone(),
             trigger: CompactTrigger::Reactive,
             custom_instructions: None,
-            message_id: Some(turn.clone()),
-            direction: Some(CompactDirection::UpTo),
-            model: model.clone(),
+            message_id,
+            direction,
+            model: resolved.model.clone(),
             deadline: Instant::now() + COMPACTION_DEADLINE,
             // TODO(compact-reactive): 续推询问的入参不带本轮的取消令牌，这里使用新建的独立令牌。
             // 接入运行时的取消信号后改为随轮次中止。
             cancellation: CancellationToken::new(),
         };
-        let outcome = compact
-            .call_async(|service, _| async move {
-                service.api.request_compaction(session_id, request).await
-            })
-            .await
-            .unwrap_or_else(|error| {
-                Err(CompactionFailure::Failed {
-                    error: error.to_string(),
-                    operation_id: operation_id.clone(),
+        self.publish_started(session_id, &operation_id);
+        let outcome = match self.run.get::<CompactService>() {
+            Ok(compact) => compact
+                .call_async(|service, _| async move {
+                    service.api.request_compaction(session_id, request).await
                 })
-            });
-        self.publish_outcome(session_id, &operation_id, &outcome);
-        match outcome {
-            Ok(_) => CompactOutcome::Committed,
-            Err(CompactionFailure::Aborted { .. }) => CompactOutcome::Aborted,
-            Err(_) => CompactOutcome::Failed,
-        }
-    }
-
-    /// 把尚未落盘的工具结果落盘为会话媒体，消息里只留预览与路径；返回落盘的结果条数。
-    ///
-    /// `before` 限定只处理这条消息之前的结果（把当前轮排除在外），`None` 表示直到视图末尾；
-    /// 最近的 [`KEEP_RECENT_TOOL_RESULTS`] 组工具结果始终保留原文。
-    async fn offload(
-        &self,
-        session_id: &SessionId,
-        before: Option<&MessageId>,
-        budget: u64,
-    ) -> usize {
-        let Some(persist) = &self.persist else {
-            return 0;
+                .await
+                .unwrap_or_else(|_| {
+                    Err(CompactionFailure::Failed {
+                        error: SERVICE_UNAVAILABLE.to_owned(),
+                        operation_id: operation_id.clone(),
+                    })
+                }),
+            Err(_) => Err(CompactionFailure::Failed {
+                error: SERVICE_UNAVAILABLE.to_owned(),
+                operation_id: operation_id.clone(),
+            }),
         };
-        let count = persist
-            .persist_for_recovery(session_id, before, KEEP_RECENT_TOOL_RESULTS, budget)
-            .await;
-        tracing::debug!(
-            target: LOG_TARGET,
-            session_id = %session_id,
-            persisted = count,
-            "compact_reactive_tool_results_persisted"
-        );
-        usize::try_from(count).unwrap_or(0)
+        self.publish_outcome(session_id, &operation_id, &outcome);
+        outcome
     }
 
-    /// 当前轮的起点（最后一条用户消息）的标识；读不到消息或没有用户消息时返回 `None`。
-    async fn current_turn(&self, session_id: &SessionId) -> Option<MessageId> {
-        footprint::current_turn(&self.view(session_id).await?.messages)
+    /// 最后一轮的定位：起点消息、会话消息数与最后一轮的消息数。
+    async fn locate_round(&self, session_id: &SessionId) -> LocatedRound {
+        let Some(view) = self.view(session_id).await else {
+            return LocatedRound::default();
+        };
+        let start = footprint::current_round(&view.messages);
+        let count = start
+            .as_ref()
+            .and_then(|id| {
+                view.messages
+                    .iter()
+                    .position(|message| &message.head().id == id)
+            })
+            .map(|index| view.messages.len() - index);
+        LocatedRound {
+            start,
+            messages: view.messages.len(),
+            count,
+        }
     }
 
     /// 读取会话消息视图；服务缺席或读取失败时返回 `None`。
@@ -340,39 +560,19 @@ impl CompactReactive {
         Some(footprint::footprint(&self.view(session_id).await?.messages))
     }
 
-    /// 压缩提交后会话是否确实变小；读不到消息时视为没有变小。
-    async fn shrank(&self, session_id: &SessionId, before: Option<Footprint>) -> bool {
-        let after = self.footprint(session_id).await;
-        tracing::debug!(
-            target: LOG_TARGET,
-            session_id = %session_id,
-            ?before,
-            ?after,
-            "compact_reactive_footprint"
-        );
-        match (before, after) {
-            (Some(before), Some(after)) => after < before,
-            _ => false,
+    /// 读取会话消息并解析模型：消息少于 2 条或解析不到模型时不压缩。
+    async fn prepare(&self, session_id: &SessionId) -> Result<ResolvedModel, &'static str> {
+        let messages = self
+            .view(session_id)
+            .await
+            .map(|view| view.messages.len())
+            .unwrap_or(0_usize);
+        if messages < 2_usize {
+            return Err(NOT_ENOUGH_MESSAGES);
         }
-    }
-
-    /// 读取会话消息并解析模型与上下文窗口：消息少于 2 条或任一步失败时不触发压缩。
-    async fn prepare(&self, session_id: &SessionId) -> Option<ResolvedModel> {
-        let session = self.run.get::<SessionService>().ok()?;
-        let messages = session
-            .call(|service, _| service.api.get_session_messages(session_id, None))
-            .ok()?
-            .ok()?;
-        if messages.messages.len() < 2 {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = %session_id,
-                messages = messages.messages.len(),
-                "compact_reactive_not_enough_messages"
-            );
-            return None;
-        }
-        self.query_resolved_model(session_id).await
+        self.query_resolved_model(session_id)
+            .await
+            .ok_or(SERVICE_UNAVAILABLE)
     }
 
     /// 通过模型运行时的会话作用域解析本轮模型与它声明的上下文窗口；解析不到时返回 `None`。
@@ -487,13 +687,6 @@ impl CompactReactive {
                 );
             }
             Err(CompactionFailure::Failed { .. }) => {
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    session_id = %session_id,
-                    operation_id,
-                    error_code = FAILURE_CODE,
-                    "compact_reactive_compaction_failed"
-                );
                 self.publish_ended(
                     session_id,
                     operation_id,
@@ -606,12 +799,31 @@ fn model_call_context(session_id: &SessionId) -> CallContext {
     context
 }
 
-/// 安排一次重试：继续本轮，来源为响应式压缩，原因说明是压缩提交还是工具结果落盘。
-fn retry(reason: &str) -> Continuation {
+/// 压缩失败在日志里的种类：只认 `CompactError` 的变体名，其余一律记为引擎错误；错误正文
+/// 不进日志。
+fn failure_kind(error: &str) -> &'static str {
+    const KINDS: [&str; 7] = [
+        "Aborted",
+        "DeadlineExceeded",
+        "NotEnoughMessages",
+        "PromptTooLong",
+        "Engine",
+        "RevisionConflict",
+        "ValidationFailed",
+    ];
+    KINDS
+        .iter()
+        .copied()
+        .find(|kind| error.starts_with(kind))
+        .unwrap_or("engine")
+}
+
+/// 安排一次重试：继续本轮，来源为响应式压缩，原因是压缩让会话变小了。
+fn retry() -> Continuation {
     Continuation {
         is_continue: true,
         source: SOURCE.to_owned(),
-        reason: reason.to_owned(),
+        reason: RETRY_REASON.to_owned(),
         input: None,
     }
 }

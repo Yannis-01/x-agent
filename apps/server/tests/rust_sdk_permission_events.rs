@@ -26,7 +26,7 @@ use codeagent_sdk::{
             prompt::PermissionModeInput,
             session::{
                 SessionCreateQuery, SessionCreateRequest, SessionUpdateQuery,
-                SessionUpdateRequestV2,
+                SessionUpdateRequest,
             },
         },
     },
@@ -659,14 +659,13 @@ async fn update(v2: &Client, workspace: &str, permission_mode: Option<Permission
             directory: Some(workspace.to_owned()),
             workspace: None,
         }),
-        &SessionUpdateRequestV2 {
+        &SessionUpdateRequest {
             title: None,
             tag: None,
             metadata: None,
             permission: None,
             permission_mode,
             time: None,
-            model: None,
         },
     )
     .await

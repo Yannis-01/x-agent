@@ -112,11 +112,6 @@ impl SessionMetaGitBranch {
         if !self.pending.is_pending(session_id) {
             return false;
         }
-        tracing::debug!(
-            target: LOG_TARGET,
-            session_id = session_id.as_str(),
-            "session_git_branch_deferred_until_materialized"
-        );
         true
     }
 

@@ -3,7 +3,7 @@
 //!
 //! 用户输入 `/名称` 调用文件头写了 `context: fork` 的技能或命令时，正文不作为
 //! 当前会话的输入提交，而是通过子代理派发模块发布的
-//! `AgentCoordinationService` 交给一个后台子代理执行；`agent` 字段指定子代理的
+//! `SubagentService` 交给一个后台子代理执行；`agent` 字段指定子代理的
 //! 类型，没有写时使用通用子代理。子代理结束后，由这里等它结束，再把结果作为
 //! 一条新的输入交给会话的对话运行时，主对话据此继续。
 //!
@@ -16,15 +16,15 @@
 //! 结果送回会话的做法与会话控制器提交用户输入时相同：直接交给对话运行时。
 //! 斜杠命令接口使用的提交入口只对斜杠命令插件可见，别的插件取不到。
 
-use agent_coordination_contracts::AgentCoordinationService;
-use agent_coordination_contracts::subagent::{
-    CallerContext, DispatchInput, DispatchResult, RunMode, SubagentStatus,
-};
 use agent_runtime_contracts::AgentRuntimeService;
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{Context, ServiceVisibility};
 use core_contracts::{AgentId, SessionId};
 use std::{future::Future, pin::Pin, sync::Arc};
+use subagent_contracts::SubagentService;
+use subagent_contracts::subagent::{
+    CallerContext, DispatchInput, DispatchResult, RunMode, SubagentStatus,
+};
 use tokio::runtime::Handle;
 
 /// 一段要在独立的子代理中执行的正文。
@@ -160,7 +160,7 @@ impl SubtaskRunner for BackgroundSubtasks {
     ) -> Pin<Box<dyn Future<Output = Result<Handover, SubtaskError>> + Send + 'a>> {
         Box::pin(async move {
             let service = coordination(&self.context).ok_or_else(|| {
-                SubtaskError::Unavailable("the agent coordination plugin is not mounted".to_owned())
+                SubtaskError::Unavailable("the subagent dispatch plugin is not mounted".to_owned())
             })?;
             if Handle::try_current().is_err() {
                 return Err(SubtaskError::Unavailable(
@@ -293,10 +293,10 @@ async fn deliver(context: &Context, session: &SessionId, name: &str, report: Opt
 }
 
 /// 子代理派发模块发布的服务；它没有挂载时为 `None`。
-fn coordination(context: &Context) -> Option<Arc<AgentCoordinationService>> {
+fn coordination(context: &Context) -> Option<Arc<SubagentService>> {
     context
         .reflect()
-        .get::<AgentCoordinationService>(ServiceVisibility::Published)
+        .get::<SubagentService>(ServiceVisibility::Published)
         .ok()
         .flatten()
 }

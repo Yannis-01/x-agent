@@ -93,3 +93,23 @@ pub(super) fn convert(frame: &SseOutputFrame) -> Result<SseWireFrame, SseOutputE
         SseOutputFrame::Checkpoint { .. } => Err(SseOutputError::ConversionFailed),
     }
 }
+
+/// 把一条公开事件记录翻译成对外事件名与对外载荷。
+///
+/// 账本保存的是领域事件名（例如 `agent-runtime/loop.live_token`）与业务载荷，
+/// 对外事件名与载荷形态由契约规定（例如 `message.part.delta`）。SDK 的 SSE 输出
+/// 已经在读侧做这层翻译；扩展事件通路原先直接转发账本原始记录，扩展收到的是
+/// 契约未登记的领域事件名，会被边界校验丢弃。
+///
+/// 返回 `None` 表示这条记录没有对应的翻译，调用方按原样处理。
+pub fn adapt_public_event(event: &PublicEventEnvelope) -> Option<(&'static str, Value)> {
+    let visibility = event.visibility;
+    if visibility != core_contracts::sse_event::EnvelopeVisibility::Public {
+        return None;
+    }
+    let adapter = EVENT_ADAPTERS.get(event.r#type.as_str()).copied()?;
+    match adapter(event) {
+        Ok(Some(adapted)) => Some((adapted.sdk_type, adapted.properties)),
+        _ => None,
+    }
+}

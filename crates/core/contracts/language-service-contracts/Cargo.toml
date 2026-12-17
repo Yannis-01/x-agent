@@ -7,6 +7,7 @@ description = "Ports and Service slot of the language service host"
 
 [dependencies]
 cordis-rs = { workspace = true }
+core-domain-events = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", default-features = false }

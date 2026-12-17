@@ -42,11 +42,12 @@ impl WatchRegistry {
 
     /// 同步某会话的订阅集合：新增路径订阅、移除路径关闭。
     pub(super) async fn sync(self: &Arc<Self>, session: &str, paths: &[String]) {
-        // fs 服务可能晚于本插件挂载，按次惰性解析，避免 apply 时快照为 None 导致永久 no-op。
-        let Some(fs) = self
+        // fs 服务可能晚于本插件挂载。lease_visible 按次解析且保留代次 pin，
+        // 避免 optional 注入触发本插件重新 apply 并退役旧引擎。
+        let Ok(fs) = self
             .ctx
-            .get::<fs_contracts::services::file_system::FileSystemService>()
-            .ok()
+            .context()
+            .lease_visible::<fs_contracts::services::file_system::FileSystemService>()
         else {
             return;
         };
@@ -82,14 +83,14 @@ impl WatchRegistry {
             });
             let target = FsTarget::new(FsTargetKey::new(path.clone()), path.clone());
             let handle = fs
-                .call_async(move |fs, _| {
+                .call_async(move |fs| {
                     let target = target.clone();
                     let token = watch_token.clone();
                     let changed = changed.clone();
                     async move { fs.watch(&target, changed, &token).await }
                 })
                 .await;
-            if let Ok(Ok(handle)) = handle {
+            if let Ok(handle) = handle {
                 self.entries.lock().unwrap().insert(
                     key,
                     Entry {

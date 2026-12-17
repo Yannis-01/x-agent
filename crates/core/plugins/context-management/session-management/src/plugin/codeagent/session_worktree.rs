@@ -372,8 +372,14 @@ fn stricter_decision(a: PreToolDecision, b: PreToolDecision) -> PreToolDecision 
     match (&a, &b) {
         (PreToolDecision::Deny { .. }, _) => a,
         (_, PreToolDecision::Deny { .. }) => b,
+        (PreToolDecision::Deferred { .. }, _) => a,
+        (_, PreToolDecision::Deferred { .. }) => b,
         (PreToolDecision::Ask { .. }, _) => a,
         (_, PreToolDecision::Ask { .. }) => b,
         _ => PreToolDecision::Allow,
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/plugin/codeagent/session_worktree.rs"]
+mod tests;
