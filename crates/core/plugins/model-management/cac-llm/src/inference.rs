@@ -1,5 +1,6 @@
 //! 请求作用域内的模型推理。认证后的调用上下文由宿主提供。
 
+use agent_model_inference_support::observation::Truncation;
 use agent_model_inference_support::{CONTEXT_ATTACHMENT_BLOCK, context_attachment_text};
 use agent_runtime_contracts::TurnAdmissionScope;
 use cac_llm_contracts::request_log::{AttemptEvent, RequestInfo, observe_attempt};
@@ -552,10 +553,11 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                     let call_signal = call.signal.clone();
                     // Share the pre-codec request with the writer, including large images.
                     let call = Arc::new(call);
+                    let request_id = uuid::Uuid::new_v4();
                     let recording = request_log.as_ref().and_then(|log| {
                         let session = context.session_id.as_ref()?;
                         let agent = core_runtime_services::llm::model_call_subagent();
-                        let request = uuid::Uuid::new_v4().to_string();
+                        let request = request_id.to_string();
                         log.call(|log, _| {
                             log.for_call(RequestInfo {
                                 session,
@@ -585,7 +587,14 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                         Some(wrap) => wrap(source),
                         None => source,
                     };
-                    crate::call_log::observe_stream(source, model, context, purpose, call_signal)
+                    crate::call_log::observe_stream(
+                        source,
+                        model,
+                        context,
+                        purpose,
+                        call_signal,
+                        request_id,
+                    )
                 },
             ))
         })
@@ -777,7 +786,7 @@ fn stream_route(
                         _ = input_signal.cancelled() => Chunk::Finish(Err(ErrorCategory::Cancelled.into())),
                         _ = &mut deadline => Chunk::Finish(Err(ErrorCategory::Timeout.into())),
                         item = overrides.scope(source.next()) => item.unwrap_or_else(|| {
-                            Chunk::Finish(Err(ModelFailure::from_detail(ModelFailureDetail::Truncated).into()))
+                            Chunk::Finish(Err(Truncation::InternalStream.failure().into()))
                         }),
                     };
                     match &mut chunk {
@@ -891,7 +900,7 @@ fn dispatch_bound(
                 _ = cancelled(input_signal.as_ref()) => ModelChunk::Finish(Err(ErrorCategory::Cancelled.into())),
                 _ = &mut deadline => ModelChunk::Finish(Err(ErrorCategory::Timeout.into())),
                 item = source.next() => item.unwrap_or_else(|| {
-                    ModelChunk::Finish(Err(ModelFailure::from_detail(ModelFailureDetail::Truncated)))
+                    ModelChunk::Finish(Err(Truncation::InternalStream.failure()))
                 }),
             };
             if emit_tokens && let ModelChunk::TextDelta { text, .. } = &chunk {

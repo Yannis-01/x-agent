@@ -1,7 +1,8 @@
 use crate::{
     ChatResponse, ChatThinking, PATH, Usage, parse_reply, reasoning_text,
-    streaming::{ReplyFragments, SseEvent, UsageMode, read_sse, truncated},
+    streaming::{ReplyFragments, SseEvent, UsageMode, read_sse},
 };
+use agent_model_inference_support::observation::Truncation;
 use agent_model_inference_support::{
     CONTEXT_ATTACHMENT_BLOCK, context_attachment_text, json_post, missing_body, protocol_failure,
     tools::WireCall, wire_frames,
@@ -284,7 +285,7 @@ fn finish_reply(
         _ => return Err(invalid()),
     };
     let usage = usage
-        .ok_or_else(truncated)?
+        .ok_or_else(|| Truncation::MissingUsage.failure())?
         .receipt()
         .map_err(protocol_failure)?;
     if let Some(text) = text {
@@ -390,7 +391,10 @@ fn finish_stream(fragments: ReplyFragments) -> Result<(ModelReply, Vec<u32>), Mo
         fragments.text,
         Some(fragments.reasoning).filter(|text| !text.is_empty()),
         calls,
-        fragments.finish_reason.as_deref().ok_or_else(truncated)?,
+        fragments
+            .finish_reason
+            .as_deref()
+            .ok_or_else(|| Truncation::MissingFinishReason.failure())?,
         fragments.usage,
     )?;
     // The shared assembler emits text before reasoning, then tools in provider order.

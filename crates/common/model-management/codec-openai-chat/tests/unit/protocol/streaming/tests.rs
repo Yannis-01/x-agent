@@ -1,9 +1,9 @@
 use super::*;
+use agent_model_inference_support::sse::{SseTimers, body_frames, check_active};
 use bytes::Bytes;
-use core_contracts::CallContext;
+use core_contracts::{CallContext, ModelFailureDetail};
 use core_contracts::{ModelAction, ModelContentBlock};
 use http_body_util::Full;
-use agent_model_inference_support::sse::{SseTimers, body_frames, check_active};
 use std::time::{Duration, Instant};
 
 fn chunks<'a>(
@@ -104,10 +104,7 @@ async fn releases_upstream_frames_before_completed_block_or_failed_finish() {
             let _ = &upstream;
         });
         let mut output = decode_frames(Box::pin(frames), &[], UsageMode::Strict, || Ok(()));
-        assert!(matches!(
-            output.next().await,
-            Some(ModelChunk::Start(_))
-        ));
+        assert!(matches!(output.next().await, Some(ModelChunk::Start(_))));
         assert!(matches!(
             output.next().await,
             Some(ModelChunk::TextDelta { .. })
@@ -125,10 +122,15 @@ async fn releases_upstream_frames_before_completed_block_or_failed_finish() {
                 Some(ModelChunk::Finish(Ok(_)))
             ));
         } else {
-            let Some(ModelChunk::Finish(Err(failure))) = output.next().await else {
+            let wire = observation::ObserveWire::default();
+            let Some(ModelChunk::Finish(Err(failure))) = wire.scope(output.next()).await else {
                 panic!("expected a failed terminal reply");
             };
             assert_eq!(failure.detail(), Some(ModelFailureDetail::Truncated));
+            assert_eq!(
+                wire.snapshot().diagnostics.failure_stage,
+                Some("missing_sse_terminal")
+            );
             assert!(lifetime.upgrade().is_none());
         }
     }
@@ -148,15 +150,14 @@ async fn cancellation_after_header_discards_pending_text() {
     let cancellation = context.cancellation_token.clone();
     let body = Full::new(Bytes::from_static(GATEWAY_REPLY.as_bytes()));
     let mut output = chunks(body, &[], context, UsageMode::Strict);
-    assert!(matches!(
-        output.next().await,
-        Some(ModelChunk::Start(_))
-    ));
+    assert!(matches!(output.next().await, Some(ModelChunk::Start(_))));
     cancellation.cancel();
-    let Some(ModelChunk::Finish(Err(failure))) = output.next().await else {
+    let wire = observation::ObserveWire::default();
+    let Some(ModelChunk::Finish(Err(failure))) = wire.scope(output.next()).await else {
         panic!("expected cancellation before the first text delta");
     };
     assert_eq!(failure.category, ErrorCategory::Cancelled);
+    assert_eq!(wire.snapshot().diagnostics.failure_stage, None);
     assert!(failure.usage.is_none());
     assert!(output.next().await.is_none());
 }
@@ -164,10 +165,7 @@ async fn cancellation_after_header_discards_pending_text() {
 #[tokio::test]
 async fn gateway_duplicate_terminal_usage_is_accounted_once() {
     let mut output = gateway_output(MATCHING_USAGE, UsageMode::GatewayFinal);
-    assert!(matches!(
-        output.next().await,
-        Some(ModelChunk::Start(_))
-    ));
+    assert!(matches!(output.next().await, Some(ModelChunk::Start(_))));
     assert!(
         matches!(output.next().await, Some(ModelChunk::TextDelta { block_index: 0, text }) if text == "hello")
     );
@@ -202,10 +200,7 @@ async fn duplicate_usage_remains_strict_and_gateway_rejects_conflicts() {
         ),
     ] {
         let mut output = gateway_output(usage, mode);
-        assert!(matches!(
-            output.next().await,
-            Some(ModelChunk::Start(_))
-        ));
+        assert!(matches!(output.next().await, Some(ModelChunk::Start(_))));
         assert!(matches!(
             output.next().await,
             Some(ModelChunk::TextDelta { .. })
@@ -237,10 +232,7 @@ async fn completed_tool_block_reuses_the_validated_terminal_action() {
         test_context(),
         UsageMode::Strict,
     );
-    assert!(matches!(
-        output.next().await,
-        Some(ModelChunk::Start(_))
-    ));
+    assert!(matches!(output.next().await, Some(ModelChunk::Start(_))));
     let Some(ModelChunk::BlockCompleted {
         block_index: 0,
         block,
@@ -281,15 +273,12 @@ async fn unauthorized_or_interrupted_tool_has_no_completed_block() {
             &[TextOperation::CountCharacters][..],
             "",
             ErrorCategory::Unavailable,
-            "truncated",
+            "missing_sse_terminal",
         ),
     ] {
         let body = Full::new(Bytes::from(format!("{TOOL_REPLY}{end}")));
         let mut output = chunks(body, tools, test_context(), UsageMode::Strict);
-        assert!(matches!(
-            output.next().await,
-            Some(ModelChunk::Start(_))
-        ));
+        assert!(matches!(output.next().await, Some(ModelChunk::Start(_))));
         let Some(ModelChunk::Finish(Err(failure))) = output.next().await else {
             panic!("expected failure without a complete block");
         };
@@ -343,4 +332,22 @@ async fn gateway_uses_final_usage_or_the_latest_early_snapshot() {
         strict.next().await,
         Some(ModelChunk::Finish(Err(failure))) if failure.category == ErrorCategory::Validation
     ));
+}
+
+#[tokio::test]
+async fn done_without_finish_reason_is_not_a_transport_error() {
+    let wire = observation::ObserveWire::default();
+    let body = Full::new(Bytes::from_static(
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\ndata: [DONE]\n\n",
+    ));
+    let output: Vec<_> = wire
+        .scope(chunks(body, &[], test_context(), UsageMode::Strict).collect())
+        .await;
+    assert!(
+        matches!(output.last(), Some(ModelChunk::Finish(Err(error))) if error.public_code() == "missing_finish_reason")
+    );
+    let diagnostics = wire.snapshot().diagnostics;
+    assert_eq!(diagnostics.terminal_received, Some(true));
+    assert_eq!(diagnostics.failure_stage, Some("missing_finish_reason"));
+    assert_eq!(diagnostics.io_error_kind, None);
 }

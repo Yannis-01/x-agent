@@ -18,9 +18,8 @@ use core_contracts::{
 use futures_util::{Stream, StreamExt};
 use model_access_contracts::inference::{
     AdapterCall, AdapterChunkStream, AttemptFailure, BlockHeader, Chunk, ContentBlock,
-    ContentBlockType,
-    EncodeContext, EncodedRequest, Endpoint, Frame, FrameStream, HttpMethod, MessageContent,
-    ModelReply, RawUpstreamError, RetryAdvice, Role, StopReason, ThinkingConfig,
+    ContentBlockType, EncodeContext, EncodedRequest, Endpoint, Frame, FrameStream, HttpMethod,
+    MessageContent, ModelReply, RawUpstreamError, RetryAdvice, Role, StopReason, ThinkingConfig,
     TransportPreference,
 };
 use std::collections::BTreeSet;
@@ -175,6 +174,11 @@ pub fn transport_failure(raw: RawUpstreamError) -> AttemptFailure {
                 |status| crate::normalize_http_failure(status, raw.body.as_deref()),
             ),
     };
+    let failure = if let Some(diagnostics) = raw.diagnostics {
+        failure.with_diagnostics(diagnostics)
+    } else {
+        failure
+    };
     let mut terminal = model_access_contracts::inference::CallFailure::from(failure);
     terminal.status_code = terminal.status_code.or(status);
     AttemptFailure {
@@ -293,7 +297,7 @@ fn typed_block(block: ModelContentBlock) -> ContentBlock {
 }
 
 pub fn missing_body() -> ModelFailure {
-    ModelFailure::from_detail(ModelFailureDetail::Truncated)
+    crate::observation::Truncation::MissingBody.failure()
 }
 
 pub fn completed_block(reply: &core_contracts::ModelReply) -> ModelChunk {

@@ -312,8 +312,16 @@ async fn a_failed_or_truncated_stream_has_one_failed_terminal() {
         let mut events = vec![
             json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"item_id":"msg_1","delta":"partial"}),
         ];
+        let missing_terminal = event.is_none();
         events.extend(event);
-        let output: Vec<_> = chunks(body(&events), &[], context()).collect().await;
+        let wire = agent_model_inference_support::observation::ObserveWire::default();
+        let output: Vec<_> = wire
+            .scope(chunks(body(&events), &[], context()).collect())
+            .await;
+        assert_eq!(
+            wire.snapshot().diagnostics.failure_stage,
+            missing_terminal.then_some("missing_sse_terminal")
+        );
         assert!(matches!(
             output.as_slice(),
             [

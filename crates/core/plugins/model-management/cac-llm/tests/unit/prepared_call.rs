@@ -115,7 +115,7 @@ async fn missing_terminal_chunk_is_truncated() {
             .unwrap_err()
             .to_public_error()
             .code,
-        "truncated"
+        "internal_stream_ended"
     );
 }
 
@@ -171,7 +171,10 @@ async fn first_content_has_a_header_and_success_reuses_its_message_id() {
     let chunks = call.stream(input()).collect::<Vec<_>>().await;
     let [
         Chunk::Start(header),
-        Chunk::BlockStart { block_index: 0, r#type: ContentBlockType::Text },
+        Chunk::BlockStart {
+            block_index: 0,
+            r#type: ContentBlockType::Text,
+        },
         Chunk::TextDelta { block_index: 0, .. },
         Chunk::Finish(Ok(reply)),
     ] = chunks.as_slice()
@@ -277,10 +280,16 @@ async fn visible_attempts_with_the_same_upstream_id_keep_distinct_local_ids() {
     let chunks = call.stream(input()).collect::<Vec<_>>().await;
     let [
         Chunk::Start(first),
-        Chunk::BlockStart { block_index: 0, r#type: ContentBlockType::Text },
+        Chunk::BlockStart {
+            block_index: 0,
+            r#type: ContentBlockType::Text,
+        },
         Chunk::TextDelta { block_index: 0, .. },
         Chunk::Start(second),
-        Chunk::BlockStart { block_index: 0, r#type: ContentBlockType::Text },
+        Chunk::BlockStart {
+            block_index: 0,
+            r#type: ContentBlockType::Text,
+        },
         Chunk::TextDelta { block_index: 0, .. },
         Chunk::Finish(Ok(reply)),
     ] = chunks.as_slice()

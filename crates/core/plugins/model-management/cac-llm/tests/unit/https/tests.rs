@@ -25,6 +25,7 @@ impl HttpsModelProvider {
         validate_model_id(&model)?;
         let bearer = parse_bearer(bearer)?;
         Ok(Self {
+            error_mapper: None,
             client: https_client(),
             endpoint,
             base: None,
@@ -1322,7 +1323,7 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
                 assert_eq!(failure.usage, Some(expected), "{model}");
                 assert_eq!(failure.upstream_status(), Some(200), "{model}");
                 if model == "truncated" {
-                    assert_eq!(failure.public_code(), "truncated");
+                    assert_eq!(failure.public_code(), "internal_stream_ended");
                 } else if matches!(model, "tool_block" | "tool_finish") {
                     assert_eq!(failure.category, ErrorCategory::Validation, "{model}");
                 }
@@ -2134,4 +2135,85 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
         ContentBlock::Thinking { thinking, .. },
     ] if text == "done" && thinking == "resolved"));
     server.abort();
+}
+
+#[tokio::test]
+async fn http_body_cut_and_clean_eof_without_done_have_distinct_diagnostics() {
+    use agent_model_inference_support::observation::ObserveWire;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for (missing_bytes, stage) in [(8, "response_body"), (0, "missing_sse_terminal")] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = HttpsModelGateway::with_profile_and_http_policy(
+            &format!("http://{}/v1", listener.local_addr().unwrap()),
+            "fixture",
+            HttpsModelProtocol::OpenAiChat.profile(),
+            HttpsCodecRegistry::builtins(),
+            true,
+        )
+        .unwrap();
+        let model = gateway.model("fixture-model".into()).unwrap();
+        let (sent, received) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert!(socket.read(&mut [0; 4096]).await.unwrap() > 0);
+            let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len() + missing_bytes,
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = received.await;
+            socket.shutdown().await.unwrap();
+        });
+        let wire = ObserveWire::default();
+        let messages = [KernelMessage::User("fixture".into())];
+        let request = KernelModelRequest {
+            messages: &messages,
+            remaining_tokens: 40,
+            remaining_cost_micros: 0,
+        };
+        let context = CallContext::new(
+            "request".into(),
+            "trace".into(),
+            Instant::now() + Duration::from_secs(5),
+            "owner".into(),
+        );
+        wire.scope(async {
+            let mut chunks = ModelAdapter::stream(&model, request, context);
+            assert!(matches!(chunks.next().await, Some(ModelChunk::Start(_))));
+            assert!(matches!(
+                chunks.next().await,
+                Some(ModelChunk::TextDelta { .. })
+            ));
+            let _ = sent.send(());
+            let Some(ModelChunk::Finish(Err(e))) = chunks.next().await else {
+                panic!("missing terminal failure")
+            };
+            assert_eq!(e.upstream_status(), Some(200));
+            assert_eq!(e.public_http_status(), 502);
+            assert_eq!(
+                e.detail(),
+                Some(core_contracts::ModelFailureDetail::Truncated)
+            );
+            let stage = e.diagnostics().unwrap().stage;
+            if missing_bytes == 0 {
+                assert_eq!(stage, Some(core_contracts::ModelFailureStage::Decode));
+                assert_eq!(e.public_code(), "missing_sse_terminal");
+            } else {
+                assert_eq!(stage, Some(core_contracts::ModelFailureStage::ResponseBody));
+                assert!(matches!(
+                    e.public_code(),
+                    "unexpected_eof" | "connection_reset" | "response_body_read_failed"
+                ));
+            }
+            assert!(chunks.next().await.is_none());
+        })
+        .await;
+        server.await.unwrap();
+        let d = wire.snapshot().diagnostics;
+        assert_eq!(d.http_status, Some(200));
+        assert_eq!(d.sse_frames, Some(1));
+        assert_eq!(d.terminal_received, Some(false));
+        assert_eq!(d.failure_stage, Some(stage));
+    }
 }
