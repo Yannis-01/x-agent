@@ -94,6 +94,63 @@ impl SseEventSink {
     }
 
     /// Resolve workspace, session scope and message parent from the same host binding.
+    fn preview_text(&self, delta: &EphemeralDelta) -> Option<()> {
+        use core_contracts::sse_event::{EnvelopeVisibility, PublicEventEnvelope};
+        use serde_json::json;
+        if delta.kind != agent_runtime_contracts::agent_kernel::DeltaKind::Text {
+            return None;
+        }
+        let text = delta
+            .payload
+            .content
+            .get("text")?
+            .as_str()
+            .filter(|s| !s.is_empty())?;
+        let turn = self
+            .lock_audit()
+            .ok()?
+            .iter()
+            .rev()
+            .find(|record| record.run_id == delta.run_id && record.attempt_id == delta.attempt_id)?
+            .turn_id
+            .clone();
+        let ctx = self.contexts.as_ref()?.context_for(&turn, &delta.run_id)?;
+        if ctx.run_id != delta.run_id {
+            return None;
+        }
+        let workspace = ctx.workspace.filter(|s| !s.is_empty())?;
+        let session = ctx.session_id.as_str();
+        let parent = ctx.input_message_id.filter(|s| !s.is_empty())?;
+        let fact = agent_core_kernel::r#loop::model_response_id(&delta.attempt_id);
+        let id = super::projector::message_id(&turn, &fact).ok()?;
+        let now = chrono::Utc::now();
+        let send = |name: &str, properties| {
+            let key = format!(
+                "preview:{id}:{}:{}:{name}",
+                delta.segment_id.as_str(),
+                delta.segment_seq
+            );
+            self.bus.preview(
+                PublicEventEnvelope::new(key, name, now.to_rfc3339(), properties)
+                    .with_visibility(EnvelopeVisibility::Public)
+                    .with_workspace(&workspace)
+                    .with_session_id(session),
+            );
+        };
+        if delta.segment_seq == 1 {
+            send(
+                "message.updated",
+                json!({"info":{"id":id,"sessionID":session,"parentID":parent,
+                "role":"assistant","time":{"created":now.timestamp_millis()}}}),
+            );
+        }
+        send(
+            "message.part.delta",
+            json!({"sessionID":session,"messageID":id,"partID":format!("{id}-0"),"field":"text","delta":text}),
+        );
+        Some(())
+    }
+
     fn bind_event(
         &self,
         event: &DurableEvent,
@@ -241,7 +298,9 @@ impl EventSink for SseEventSink {
                     "preview channel lock is poisoned",
                 )
             })?;
-            let _ = guard.send(delta);
+            let _ = guard.send(delta.clone());
+            drop(guard);
+            self.preview_text(&delta);
             Ok(())
         })
     }

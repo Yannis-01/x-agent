@@ -22,3 +22,6 @@ pub mod server_lifecycle;
 pub mod worker_host;
 
 pub mod shutdown;
+
+/// Bidirectional Agent Client Protocol transport and host operations.
+pub mod acp;

@@ -14,6 +14,7 @@ configuration-and-feature-flags-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
 cordis-plugin-sdk = { workspace = true }
 core-contracts = { workspace = true }
+core-domain-events = { workspace = true }
 core-runtime-services = { path = "../../../contracts/core-runtime-services" }
 language-service-contracts = { workspace = true }
 plugin-management-contracts = { workspace = true }

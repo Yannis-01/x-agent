@@ -44,6 +44,35 @@ class PluginBoundaries(unittest.TestCase):
         problems = CHECKER.bootstrap_scope_problems(root)
         self.assertTrue(any("client must not use clients/" in problem for problem in problems))
 
+    def test_bootstrap_rejects_glob_reexports(self):
+        root = self.fixture('', owner="crates/core/bootstrap")
+        source = root / CHECKER.BOOTSTRAP_SOURCE / "lib.rs"
+        source.write_text("pub use core_bootstrap_runtime::*;\n", encoding="utf-8")
+        problems = CHECKER.bootstrap_public_surface_problems(root)
+        self.assertTrue(any("glob re-export is forbidden" in problem for problem in problems), problems)
+
+    def test_bootstrap_public_surface_must_match_the_allowlist(self):
+        root = self.fixture('', owner="crates/core/bootstrap")
+        source = root / CHECKER.BOOTSTRAP_SOURCE / "lib.rs"
+        source.write_text(
+            "pub use core_bootstrap_runtime::{router, system_time};\n"
+            "pub struct Unexpected;\n",
+            encoding="utf-8",
+        )
+        problems = CHECKER.bootstrap_public_surface_problems(root)
+        self.assertTrue(any("root public name Unexpected" in problem for problem in problems), problems)
+        self.assertTrue(any("name AssembleError is missing" in problem for problem in problems), problems)
+
+    def test_bootstrap_accepts_the_allowlisted_public_surface(self):
+        root = self.fixture('', owner="crates/core/bootstrap")
+        source = root / CHECKER.BOOTSTRAP_SOURCE / "lib.rs"
+        source.write_text(
+            "pub use core_bootstrap_runtime::{"
+            + ", ".join(sorted(CHECKER.BOOTSTRAP_PUBLIC_NAMES)) + "};\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(CHECKER.bootstrap_public_surface_problems(root), [])
+
     def test_removed_cordis_service_calls_are_rejected_in_every_rust_target(self):
         root = self.fixture(
             'cordis-plugin-sdk = { git="ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }'
@@ -467,6 +496,7 @@ fn example(ctx: &Context) { ctx.get::<Tools>(); ctx.reflect().get::<Tools>(visib
             (crate / "src/lib.rs").write_text("", encoding="utf-8")
             if name == "crates/core/bootstrap":
                 for struct_name, (relative, _) in CHECKER.BOOTSTRAP_STATE_FIELD_BASELINES.items():
+                    (root / relative).parent.mkdir(parents=True, exist_ok=True)
                     (root / relative).write_text(f"pub struct {struct_name} {{}}\n", encoding="utf-8")
             (crate / "Cargo.toml").write_text('[package]\nname="' + ("codeagent-plugin-" + crate.name if name.startswith("crates/core/plugins/") else crate.name) + '"\nversion="0.1.0"\n', encoding="utf-8")
             if name.startswith("crates/core/plugins/"):

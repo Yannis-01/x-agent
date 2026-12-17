@@ -217,7 +217,7 @@ enum ResultBlock {
     /// 图片块。
     Image,
     /// 其余块类型（不可落盘）。
-    NonText { kind: String },
+    NonText,
 }
 
 /// 预处理：空内容替换、图片块跳过、非文本块拒绝、阈值判定。
@@ -239,16 +239,10 @@ pub fn preprocess_tool_result(
             {
                 return Preprocessed::ImageBlock;
             }
-            if let Some(ResultBlock::NonText { kind }) = blocks
+            if blocks
                 .iter()
-                .find(|block| matches!(block, ResultBlock::NonText { .. }))
+                .any(|block| matches!(block, ResultBlock::NonText))
             {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    tool_name,
-                    block_kind = kind.as_str(),
-                    "context_persist_non_text_block_is_not_persistable"
-                );
                 return Preprocessed::NotPersistable(PersistToolResultError {
                     failure_stage: "serialize",
                     errno: None,
@@ -259,7 +253,7 @@ pub fn preprocess_tool_result(
                 .iter()
                 .filter_map(|block| match block {
                     ResultBlock::Text(text) => Some(text.as_str()),
-                    ResultBlock::Image | ResultBlock::NonText { .. } => None,
+                    ResultBlock::Image | ResultBlock::NonText => None,
                 })
                 .collect();
             (texts.join("\n"), false)
@@ -295,25 +289,15 @@ fn parse_content(content: &Value) -> ParsedContent {
 /// 解析单个内容块。
 fn parse_block(value: &Value) -> ResultBlock {
     let Some(object) = value.as_object() else {
-        return ResultBlock::NonText {
-            kind: "unknown".to_owned(),
-        };
+        return ResultBlock::NonText;
     };
-    let kind = object
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    match kind {
-        "text" => match object.get("text").and_then(Value::as_str) {
+    match object.get("type").and_then(Value::as_str) {
+        Some("text") => match object.get("text").and_then(Value::as_str) {
             Some(text) => ResultBlock::Text(text.to_owned()),
-            None => ResultBlock::NonText {
-                kind: kind.to_owned(),
-            },
+            None => ResultBlock::NonText,
         },
-        "image" => ResultBlock::Image,
-        other => ResultBlock::NonText {
-            kind: other.to_owned(),
-        },
+        Some("image") => ResultBlock::Image,
+        _ => ResultBlock::NonText,
     }
 }
 
@@ -458,19 +442,9 @@ impl ContextPersist {
             Preprocessed::Persistable { text, is_json } => {
                 self.persist_text(operation, request, text, is_json).await
             }
-            Preprocessed::Exempted => {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    session_id = request.session_id.as_str(),
-                    operation_id = operation.as_str(),
-                    tool_name = request.tool_name.as_str(),
-                    tool_use_id_hash = hashed(request.tool_use_id.as_str()).as_str(),
-                    "context_persist_tool_result_exempted"
-                );
-                PersistenceOutcome::Skipped {
-                    reason: PersistSkipReason::Exempted,
-                }
-            }
+            Preprocessed::Exempted => PersistenceOutcome::Skipped {
+                reason: PersistSkipReason::Exempted,
+            },
             Preprocessed::EmptyReplaced { replacement } => {
                 tracing::debug!(
                     target: LOG_TARGET,

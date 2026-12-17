@@ -55,6 +55,8 @@ pub enum PublicationFailure {
 pub trait PublicationBus: Send + Sync {
     /// 发布所用的 journal（身份与 cursor 来源）。
     fn journal(&self) -> Arc<EventJournal>;
+    /// Live-only text. A transport without live consumers drops it.
+    fn preview(&self, _event: core_contracts::sse_event::PublicEventEnvelope) {}
     /// 以 publish_key＋payload_digest 在窗口内幂等发布，取得保存回执。
     fn publish(
         &self,

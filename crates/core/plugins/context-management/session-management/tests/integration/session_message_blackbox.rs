@@ -24,8 +24,10 @@ use std::time::Duration;
 use agent_plugin_http::Method;
 use axum::{body::Body, extract::Request};
 use codeagent_plugin_session_management::ContextServiceSnapshot;
+use codeagent_plugin_session_management::codeagent::event_envelope::unpack;
 use codeagent_plugin_session_management::codeagent::session::config::sanitize_path;
 use codeagent_plugin_session_management::plugin::codeagent::session_fork::SessionForkPlugin;
+use context_management_contracts::EventEnvelope;
 use context_management_contracts::context::RequestContext;
 use context_management_contracts::context::context_attachments::{
     AttachmentCollectPhase, AttachmentSerializeService,
@@ -412,7 +414,7 @@ async fn confirmed_append_replays_after_restart_and_rejects_conflicting_binding(
     second.shutdown().await;
 }
 
-/// 创建要等 `session/created` 的订阅方：订阅方在创建返回前写入的会话消息，调用方拿到会话时
+/// 创建要等 `session-management/session/created` 的订阅方：订阅方在创建返回前写入的会话消息，调用方拿到会话时
 /// 已经能看到；不等它们，首轮"读修订再追加"就会与这些创建期写入并发。
 #[tokio::test]
 async fn session_creation_waits_for_created_subscribers() {
@@ -431,14 +433,15 @@ async fn session_creation_waits_for_created_subscribers() {
                 let sessions = Arc::clone(&sessions);
                 run.on(Listener::<SessionCreatedEvent>::observer({
                     let sessions = Arc::clone(&sessions);
-                    move |_, payload: SessionCreatedPayload| {
+                    move |_, envelope: EventEnvelope<SessionCreatedPayload>| {
+                        let (session_id, _) = unpack(envelope);
                         let sessions = Arc::clone(&sessions);
                         async move {
                             tokio::time::sleep(Duration::from_millis(80)).await;
                             sessions
                                 .api
                                 .append_message(
-                                    &payload.session_id,
+                                    &session_id,
                                     support::user_message("late-created", "late"),
                                     None,
                                 )

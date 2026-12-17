@@ -6,8 +6,11 @@ use std::{convert::Infallible, sync::Arc};
 pub struct RecoveryPlugin;
 
 impl Plugin for RecoveryPlugin {
-    type Config = Arc<AgentRecoveryService>;
-    type Input = Arc<AgentRecoveryService>;
+    type Config = (
+        Arc<AgentRecoveryService>,
+        Arc<core_runtime_services::recovery::WorkspaceReviewService>,
+    );
+    type Input = Self::Config;
     type PrepareError = Infallible;
     type ApplyError = ResourceError;
 
@@ -28,7 +31,8 @@ impl Plugin for RecoveryPlugin {
         ctx: PluginRunContext,
         service: &Self::Input,
     ) -> Result<(), ResourceError> {
-        ctx.provide(Arc::clone(service))?;
+        ctx.provide(Arc::clone(&service.1))?;
+        ctx.provide(Arc::clone(&service.0))?;
         Ok(())
     }
 }

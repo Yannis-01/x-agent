@@ -148,10 +148,17 @@
       "delivery": "mvp"
     },
     {
-      "plugin_id": "agent_coordination",
+      "plugin_id": "subagent",
       "domain": "execution-and-scheduling",
-      "directory": "crates/core/plugins/execution-and-scheduling/agent-coordination",
-      "package": "codeagent-plugin-agent-coordination",
+      "directory": "crates/core/plugins/execution-and-scheduling/subagent",
+      "package": "codeagent-plugin-subagent",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "agent_team",
+      "domain": "execution-and-scheduling",
+      "directory": "crates/core/plugins/execution-and-scheduling/agent-team",
+      "package": "codeagent-plugin-agent-team",
       "delivery": "mvp"
     },
     {
@@ -179,8 +186,8 @@
       "plugin_id": "acp_integration",
       "domain": "interfaces-and-services",
       "directory": "crates/core/plugins/interfaces-and-services/acp-integration",
-      "package": null,
-      "delivery": "reserved"
+      "package": "codeagent-plugin-acp-integration",
+      "delivery": "mvp"
     },
     {
       "plugin_id": "cli_integration",

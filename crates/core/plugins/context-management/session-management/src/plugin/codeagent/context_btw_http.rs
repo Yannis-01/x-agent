@@ -82,15 +82,7 @@ async fn post(
     }
     let started = std::time::Instant::now();
     match btw.ask(&id, &body.question).await {
-        Ok(reply) => {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = id.as_str(),
-                elapsed_ms = started.elapsed().as_secs_f64() * 1000.0_f64,
-                "side_question_answered"
-            );
-            Ok(Json(ok_response(&id, reply)))
-        }
+        Ok(reply) => Ok(Json(ok_response(&id, reply))),
         Err(BtwFailure::SessionUnavailable) => Err(session_unavailable()),
         Err(BtwFailure::Btw(error)) => {
             tracing::debug!(

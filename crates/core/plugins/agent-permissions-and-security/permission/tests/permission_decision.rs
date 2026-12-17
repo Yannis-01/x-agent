@@ -14,7 +14,7 @@ use codeagent_plugin_permission::{
     permission_modes::{AutoClassifier, AutoClassify},
     permission_rules::workspace_rule_scope,
 };
-use context_management_contracts::SessionId;
+use context_management_contracts::EventEnvelope;
 use context_management_contracts::session::service::session::events::SessionCreatedEvent;
 use context_management_contracts::session::session::events::SessionCreatedPayload;
 use serde_json::{Value, json};
@@ -145,11 +145,18 @@ async fn sdv_mode_from_session_creation_decides() {
     let root = runtime.context();
     let mut params = std::collections::BTreeMap::new();
     params.insert("permission_mode".to_owned(), json!("plan"));
-    root.emit::<SessionCreatedEvent>(SessionCreatedPayload {
-        session_id: SessionId::from("s"),
-        cwd: WORKSPACE.into(),
-        params,
-    })
+    root.emit::<SessionCreatedEvent>(
+        EventEnvelope::new(
+            "00000000-0000-7000-8000-000000000000",
+            "test",
+            "1970-01-01T00:00:00.000Z",
+            SessionCreatedPayload {
+                cwd: WORKSPACE.into(),
+                params,
+            },
+        )
+        .with_session_id("s"),
+    )
     .unwrap();
 
     let read_only = json!({ "isReadOnly": true });
@@ -663,7 +670,9 @@ async fn sdv_non_interactive_launch_denies_asks() {
         panic!("an ask in a non-interactive launch must be denied: {denied:?}")
     };
     assert!(
-        reasons.iter().any(|reason| reason.contains("non-interactive")),
+        reasons
+            .iter()
+            .any(|reason| reason.contains("non-interactive")),
         "{reasons:?}"
     );
 

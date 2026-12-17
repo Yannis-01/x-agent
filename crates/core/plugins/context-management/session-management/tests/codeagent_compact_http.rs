@@ -28,6 +28,7 @@ use context_management_contracts::session_management::compact::{
     CompactDirection, CompactEngine, CompactError,
 };
 use context_management_contracts::session_management::service::compact::CompactService;
+use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{PluginRunContext, ResourceError};
 use core_contracts::{ModelRef, SessionId};
@@ -670,13 +671,14 @@ async fn manual_summarize_waits_for_session_compacted_subscribers() {
         ) -> Result<(), Self::ApplyError> {
             let seen = Arc::clone(&self.seen);
             ctx.on(Listener::<SessionCompactedEvent>::observer(
-                move |_ctx, payload: SessionCompacted| {
+                move |_ctx, envelope: EventEnvelope<SessionCompacted>| {
                     let seen = Arc::clone(&seen);
                     async move {
                         tokio::time::sleep(Duration::from_millis(30_u64)).await;
+                        let session_id = envelope.session_id();
                         seen.lock()
                             .unwrap()
-                            .push((payload.session_id, payload.trigger));
+                            .push((session_id, envelope.properties.trigger));
                         Ok(())
                     }
                 },

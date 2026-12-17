@@ -280,6 +280,7 @@ async fn evaluate(
         ToolCancellationView::new(stop.clone()),
         deadline,
         call.feedback(engine),
+        None,
     ));
     let effects = Arc::new(EffectOwner(Some(
         engine

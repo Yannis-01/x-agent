@@ -95,6 +95,10 @@ impl ScopedStore {
         Ok(snapshot.generation)
     }
 
+    /// 强制刷新单个会话的设置快照。
+    ///
+    /// 与自动同步不同，这里**不检查 `frozen`**：会话级 hook 配置在会话开始时冻结，后续
+    /// 全局设置变更不再影响它；只有显式 reload 才能让被冻结的会话重新读取配置。
     pub fn reload_session_settings(&self, session: &str) {
         let mut state = self.0.lock().unwrap();
         let Some(slot) = state.session_settings.get(session) else {

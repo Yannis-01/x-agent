@@ -26,6 +26,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     AgentRuntimeApi, AgentRuntimeService, LoopStage, LoopStageNotification,
 };
 use codeagent_plugin_session_management::ContextServiceSnapshot;
+use codeagent_plugin_session_management::codeagent::event_envelope::envelope_for;
 use codeagent_plugin_session_management::codeagent::session_revert::{
     RevertEventPort, SessionRevert,
 };
@@ -246,7 +247,8 @@ struct RecordingEvents {
 
 #[derive(Clone, Debug)]
 enum Emitted {
-    Reverted(SessionRevertedPayload),
+    /// 外层会话标识在前，业务属性在后。
+    Reverted(SessionId, SessionRevertedPayload),
 }
 
 impl RecordingEvents {
@@ -259,16 +261,24 @@ impl RecordingEvents {
 }
 
 impl RevertEventPort for RecordingEvents {
-    fn message_removed<'a>(&'a self, _payload: MessageRemovedPayload) -> BoxFuture<'a, ()> {
+    fn message_removed<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _payload: MessageRemovedPayload,
+    ) -> BoxFuture<'a, ()> {
         // message/removed 由会话视图回退路径发布；本插件不再重复发布。
         Box::pin(async {})
     }
 
-    fn session_reverted<'a>(&'a self, payload: SessionRevertedPayload) -> BoxFuture<'a, ()> {
+    fn session_reverted<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        payload: SessionRevertedPayload,
+    ) -> BoxFuture<'a, ()> {
         self.emitted
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(Emitted::Reverted(payload));
+            .push(Emitted::Reverted(session_id.clone(), payload));
         Box::pin(async {})
     }
 }
@@ -722,8 +732,8 @@ fn both_rolls_back_files_then_truncates_the_view() {
     let emitted = h.events.emitted();
     assert_eq!(emitted.len(), 1, "只发一条回退完成通知");
     match &emitted[0] {
-        Emitted::Reverted(payload) => {
-            assert_eq!(payload.session_id, h.sid());
+        Emitted::Reverted(session_id, payload) => {
+            assert_eq!(session_id, &h.sid());
             assert_eq!(payload.message_id, MessageId("m2".into()));
             assert_eq!(payload.part_id, None);
             assert!(payload.snapshot.is_none());
@@ -1395,17 +1405,22 @@ async fn cordis_adapter_publishes_the_service_and_emits_public_events() {
     let reverted = Arc::new(Mutex::new(Vec::new()));
     {
         let sink = reverted.clone();
-        run.on(Listener::<SessionRevertedEvent>::new(
-            move |_ctx, payload: SessionRevertedPayload| {
-                let sink = sink.clone();
-                async move {
-                    sink.lock().unwrap().push(payload);
-                    Ok(())
-                }
-            },
+        run.on(
+            Listener::<SessionRevertedEvent>::new(
+                move |_ctx,
+                      envelope: context_management_contracts::EventEnvelope<
+                    SessionRevertedPayload,
+                >| {
+                    let sink = sink.clone();
+                    async move {
+                        sink.lock().unwrap().push(envelope.properties);
+                        Ok(())
+                    }
+                },
+            )
+            .options(ListenerOptions::global()),
         )
-        .options(ListenerOptions::global()))
-            .unwrap();
+        .unwrap();
     }
 
     // 契约服务已发布，调用方只依赖契约即可解析。
@@ -1427,8 +1442,8 @@ async fn cordis_adapter_publishes_the_service_and_emits_public_events() {
     // 文件回退经发布出来的 session-history 服务编排。
     assert_eq!(history.revert_calls(), vec![(MessageId("m2".into()), None)]);
 
-    // `message/removed` 由会话视图回退路径发布（本用例的会话假件不发布），这里只验证
-    // session-revert 的公共 `session/reverted` 投递。
+    // `session-management/message/removed` 由会话视图回退路径发布（本用例的会话假件不发布），这里只验证
+    // session-revert 的公共 `session-management/session/reverted` 投递。
     wait_until(|| !reverted.lock().unwrap().is_empty()).await;
     assert_eq!(
         reverted.lock().unwrap()[0].message_id,
@@ -1568,11 +1583,13 @@ async fn compaction_events_toggle_the_checkpoint_gate() {
 
     // 压缩开始：非用户检查点被门控跳过。
     context
-        .emit::<CompactionStartedEvent>(CompactionStarted {
-            session_id: sid.clone(),
-            operation_id: "op-1".to_owned(),
-            trigger: CompactTrigger::Manual,
-        })
+        .emit::<CompactionStartedEvent>(envelope_for::<CompactionStartedEvent, _>(
+            &sid.clone(),
+            CompactionStarted {
+                operation_id: "op-1".to_owned(),
+                trigger: CompactTrigger::Manual,
+            },
+        ))
         .unwrap();
     settle().await;
     service
@@ -1587,18 +1604,20 @@ async fn compaction_events_toggle_the_checkpoint_gate() {
 
     // 压缩结束：恢复放行。
     context
-        .emit::<CompactionEndedEvent>(CompactionEnded {
-            session_id: sid.clone(),
-            operation_id: "op-1".to_owned(),
-            message_id: None,
-            reason: CompactionEndReason::Auto,
-            trigger: CompactTrigger::Auto,
-            recent: None,
-            error: None,
-            pre_tokens: None,
-            post_tokens: None,
-            summary_text: None,
-        })
+        .emit::<CompactionEndedEvent>(envelope_for::<CompactionEndedEvent, _>(
+            &sid.clone(),
+            CompactionEnded {
+                operation_id: "op-1".to_owned(),
+                message_id: None,
+                reason: CompactionEndReason::Auto,
+                trigger: CompactTrigger::Auto,
+                recent: None,
+                error: None,
+                pre_tokens: None,
+                post_tokens: None,
+                summary_text: None,
+            },
+        ))
         .unwrap();
     settle().await;
     service

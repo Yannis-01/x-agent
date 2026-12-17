@@ -1,12 +1,15 @@
 //! 会话端点的共用投影：会话 ID 校验、`SessionError` → `ApiError` 映射、会话对象 JSON 投影。
 //!
 //! `session` 与 `session-fork` 两个插件各注册自己的端点，但会话对象的线上形状只有一份，
-//! 因此投影放在这里共享，避免两处各写一套。
+//! 因此投影放在这里共享，避免两处各写一套。领域字段的补齐（`post/session/get` waterfall）
+//! 也在这里：会话查询与分叉响应返回的是同一个会话对象，必须走同一条投影链路。
 
 use agent_plugin_http::ApiError;
+use context_management_contracts::session::service::SessionInfoGetEvent;
 use context_management_contracts::session::{ParentType, SessionError, SessionResponse};
 use context_management_contracts::transcript::TranscriptError;
 use context_management_contracts::{session_slug, validate_session_id};
+use cordis_plugin_sdk::Context;
 use core_contracts::SessionId;
 use core_wire::requests::prompt::PermissionModeInput;
 use permission_contracts::PERMISSION_MODE_META_NAME;
@@ -112,6 +115,33 @@ pub(super) fn session_json(item: &SessionResponse) -> serde_json::Value {
         value["permission_mode"] = serde_json::json!(mode);
     }
     value
+}
+
+/// 派发 `post/session/get` waterfall：订阅方（会话元数据、用量、选模、生态兼容等领域）在会话对象上
+/// 就地补齐自己负责的字段。
+///
+/// 会话查询与分叉端点共用这一条链路：两者返回的都是同一个会话对象，只有经过 waterfall，客户端
+/// 才能读到顶层 `model` 等由领域补齐的字段。没有订阅方时原样返回；分发失败只留痕，不影响这次
+/// 只读查询的结果。
+pub(super) async fn dispatch_info_get_waterfall(
+    root: &Context,
+    body: serde_json::Value,
+) -> serde_json::Value {
+    let terminal_body = body.clone();
+    match root
+        .waterfall::<SessionInfoGetEvent, _, _>(body, move |body| async move { Ok(body) })
+        .await
+    {
+        Ok(body) => body,
+        Err(error) => {
+            tracing::warn!(
+                target: "codeagent_session",
+                error = ?error,
+                "session_info_get_waterfall_failed"
+            );
+            terminal_body
+        }
+    }
 }
 
 #[cfg(test)]

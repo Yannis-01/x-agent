@@ -300,6 +300,8 @@ fn validate_accepts_matching_scope() {
         hit.summary_messages[0].head().id.0,
         format!("compact-summary-{operation_id}")
     );
+    // 提交区间只替换到锚点为止：锚点之后的消息由压缩主流程原样保留。
+    assert_eq!(hit.replace_until, MessageId("b".to_owned()));
 }
 
 /// UT for 校验链：触发来源不是自动，或带自定义指令时不拦截，原样向下传递。

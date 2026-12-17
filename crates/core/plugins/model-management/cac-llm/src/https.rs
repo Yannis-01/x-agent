@@ -510,14 +510,14 @@ impl HttpsModelGateway {
 
     pub async fn list_models(&self) -> io::Result<Vec<String>> {
         Ok(self
-            .catalog()
+            .catalog(&[])
             .await?
             .into_iter()
             .map(|entry| entry.id)
             .collect())
     }
 
-    async fn catalog(&self) -> io::Result<Vec<DiscoveredModel>> {
+    async fn catalog(&self, configured: &[String]) -> io::Result<Vec<DiscoveredModel>> {
         let body = tokio::time::timeout(MODEL_LIST_TIMEOUT, async {
             let response = self
                 .client
@@ -529,10 +529,7 @@ impl HttpsModelGateway {
         .await
         .map_err(|_| catalog_error(ErrorCategory::Timeout))?
         .map_err(catalog_error)?;
-        decode_model_list(
-            &body,
-            self.codec.builtin == Some(HttpsModelProtocol::OpenAiChat),
-        )
+        decode_model_list(&body, self.codec.builtin, configured)
     }
 
     pub fn model(&self, model_id: String) -> io::Result<HttpsModelProvider> {
@@ -612,7 +609,11 @@ fn gateway_headers(headers: &BTreeMap<String, String>) -> io::Result<HeaderMap> 
 
 impl SettingsModelGateway for HttpsModelGateway {
     fn discover_models(&self) -> ModelDiscoveryFuture<'_> {
-        Box::pin(self.catalog())
+        self.discover_models_for(&[])
+    }
+
+    fn discover_models_for<'a>(&'a self, configured: &'a [String]) -> ModelDiscoveryFuture<'a> {
+        Box::pin(self.catalog(configured))
     }
 
     fn model_with_defaults(
@@ -648,9 +649,36 @@ struct ModelEntry {
     id: String,
     #[serde(default)]
     supported_parameters: serde_json::Value,
+    #[serde(default)]
+    supported_protocols: serde_json::Value,
 }
 
-fn decode_model_list(body: &[u8], chat: bool) -> io::Result<Vec<DiscoveredModel>> {
+impl ModelEntry {
+    // Optional gateway extension. Only a complete, understood list can rule out a protocol.
+    fn excludes(&self, protocol: HttpsModelProtocol) -> bool {
+        let Some(names) = self.supported_protocols.as_array() else {
+            return false;
+        };
+        !names.is_empty()
+            && names.iter().all(|name| {
+                let Some(name) = name.as_str() else {
+                    return false;
+                };
+                match name.trim().to_ascii_lowercase().as_str() {
+                    "chat" => protocol != HttpsModelProtocol::OpenAiChat,
+                    "response" | "responses" => protocol != HttpsModelProtocol::OpenAiResponses,
+                    "anthropic" => true,
+                    _ => false,
+                }
+            })
+    }
+}
+
+fn decode_model_list(
+    body: &[u8],
+    protocol: Option<HttpsModelProtocol>,
+    configured: &[String],
+) -> io::Result<Vec<DiscoveredModel>> {
     let listed: ModelList =
         serde_json::from_slice(body).map_err(|_| catalog_error(ErrorCategory::Validation))?;
     let mut seen = HashSet::new();
@@ -658,9 +686,21 @@ fn decode_model_list(body: &[u8], chat: bool) -> io::Result<Vec<DiscoveredModel>
     for entry in listed.data {
         validate_model_id(&entry.id).map_err(|_| catalog_error(ErrorCategory::Validation))?;
         if seen.insert(entry.id.clone()) {
+            if let Some(protocol) = protocol.filter(|protocol| entry.excludes(*protocol)) {
+                if configured.contains(&entry.id) {
+                    tracing::warn!(
+                        target: transport::HTTPS_MODEL_REQUEST_TARGET,
+                        model_id = %entry.id,
+                        protocol = protocol.profile(),
+                        reason = "configured_model_protocol_mismatch",
+                        "keeping a configured model that does not advertise the selected protocol"
+                    );
+                }
+                continue;
+            }
             models.push(DiscoveredModel {
                 id: entry.id,
-                thinking_format: if chat {
+                thinking_format: if protocol == Some(HttpsModelProtocol::OpenAiChat) {
                     thinking::advertised_format(&entry.supported_parameters)
                 } else {
                     None

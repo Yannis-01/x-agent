@@ -1,7 +1,9 @@
 //! Core 事件与标准 sidecar 事件之间的映射，以及 patch/decision 的消费。
 
-use agent_runtime_contracts::execution_and_scheduling::{AgentContext, LoopPayload};
-use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
+use agent_runtime_contracts::execution_and_scheduling::AgentContext;
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    LoopLifecycleWaterfall, LoopLlmRequestPreArgs, LoopLlmRequestPreWaterfall,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::loop_events::{
     LoopLifecycleHook, LoopLifecycleStage,
 };
@@ -25,9 +27,11 @@ use codeagent_plugin_tool_runtime::{
     ToolInputRewriterPlugin,
 };
 use context_management_contracts::DecisionAction;
-use context_management_contracts::context::context_prompt::TransformHookInput;
-use context_management_contracts::context::service::context_prompt::SystemPromptTransformEvent;
+use context_management_contracts::EventEnvelope;
+use context_management_contracts::SessionEventEnvelope;
 use context_management_contracts::session::service::SessionInfoGetEvent;
+use context_management_contracts::session::service::SessionStateRestoredEvent;
+use context_management_contracts::session::session::SessionStateRestoredPayload;
 use context_management_contracts::session_management::compact::{
     CompactTrigger, PostCompactPayload, PreCompactPayload,
 };
@@ -35,20 +39,19 @@ use context_management_contracts::session_management::service::compact::{
     CompactPostCompactEvent, CompactPreCompactEvent,
 };
 use cordis_plugin_sdk::{Listener, PluginRunContext};
-use core_contracts::KernelMessage;
 use core_contracts::sse_event::ServerEvent;
 use core_contracts::structured_model::{
-    AdapterCall, AdapterMessage, ContentBlock, MessageContent, Role,
+    AdapterCall, AdapterMessage, ContentBlock, MessageContent, Role, SystemBlock,
 };
 use serde_json::{Value, json};
 use shell_contracts::{ShellSpawnEvent, ShellSpawnRequest};
 use skill_command_contracts::{CommandDefinitionsArgs, CommandDefinitionsHook, HookCommand};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, VecDeque},
     ffi::OsString,
     io,
-    sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
+    sync::{Arc, Mutex},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tool_execution_contracts::{
@@ -264,90 +267,10 @@ fn next_call_id() -> String {
     format!("core-sidecar-{timestamp}-{sequence}")
 }
 
-pub(crate) fn install_chat_message(
-    context: &PluginRunContext,
-    bridge: &SidecarBridge,
-) -> io::Result<()> {
-    let bridge = bridge.clone();
-    context
-        .on(Listener::<LoopLifecycleWaterfall>::around(
-            move |_, mut input, next| {
-                let bridge = bridge.clone();
-                Box::pin(async move {
-                    if input.stage == LoopLifecycleStage::BeforeLoopStart {
-                        input.payload =
-                            chat_message(&bridge, input.session_id.as_str(), input.payload).await;
-                    }
-                    next.run(input).await
-                })
-            },
-        ))
-        .map_err(io::Error::other)?;
-    Ok(())
-}
-
-async fn chat_message(
-    bridge: &SidecarBridge,
-    session_id: &str,
-    mut payload: LoopPayload,
-) -> LoopPayload {
-    let content = current_user_prompt(&payload);
-    let model = payload
-        .agent_context
-        .presenter
-        .model
-        .clone()
-        .unwrap_or_default();
-    let data = json!({
-        "sessionID": session_id,
-        "role": "user",
-        "agent": payload.agent_context.agent_id.as_str(),
-        "model": {"providerID": model.provider, "modelID": model.model},
-        "messageID": "",
-        "content": {"type": "text", "text": content},
-        "message": {"role": "user", "content": content},
-        "parts": [{"type": "text", "text": content}],
-    });
-    let Some(response) = invoke_hook(
-        bridge,
-        "chat/message",
-        HookPhase::Before,
-        data,
-        session_id,
-        Some(payload.agent_context.agent_id.as_str()),
-        DEFAULT_BUDGET_MS,
-    )
-    .await
-    else {
-        return payload;
-    };
-    let mut view = json!({
-        "content": {"type": "text", "text": content},
-        "message": {"role": "user", "content": content},
-        "parts": [{"type": "text", "text": content}],
-    });
-    for outcome in &response.plugins {
-        // 只有执行成功的结果才消费 patch；失败、未执行与回退成 infrastructure 的未知结果都不改上下文。
-        let Some(patches) = outcome
-            .patch
-            .as_ref()
-            .filter(|_| outcome.outcome == OutcomeKind::Ok)
-        else {
-            continue;
-        };
-        if apply_patches(&mut view, "chat/message", HookPhase::Before, patches).is_err() {
-            return payload;
-        }
-    }
-    if let Some(prompt) = payload.prompt.as_mut()
-        && let Some(text) = chat_message_text(&view)
-    {
-        prompt.text = text;
-    }
-    payload
-}
-
 fn chat_message_text(view: &Value) -> Option<String> {
+    if let Some(Value::String(text)) = view.pointer("/content/message/content") {
+        return Some(text.clone());
+    }
     if let Some(Value::String(text)) = view.pointer("/content/text") {
         return Some(text.clone());
     }
@@ -369,25 +292,6 @@ fn chat_message_text(view: &Value) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
-fn current_user_prompt(payload: &LoopPayload) -> String {
-    payload
-        .prompt
-        .as_ref()
-        .map(|prompt| prompt.text.clone())
-        .or_else(|| {
-            payload
-                .turn
-                .messages
-                .iter()
-                .rev()
-                .find_map(|message| match message {
-                    KernelMessage::User(text) => Some(text.clone()),
-                    _ => None,
-                })
-        })
-        .unwrap_or_default()
-}
-
 pub(crate) fn install_model_request(
     context: &PluginRunContext,
     bridge: &SidecarBridge,
@@ -407,16 +311,324 @@ pub(crate) fn install_model_request(
     Ok(())
 }
 
+pub(crate) fn install_loop_llm_request(
+    context: &PluginRunContext,
+    bridge: &SidecarBridge,
+    agents: SharedAgentIndex,
+) -> io::Result<()> {
+    let bridge = bridge.clone();
+    let agents = agents.clone();
+    context
+        .on(Listener::<LoopLlmRequestPreWaterfall>::around(
+            move |_, mut args: LoopLlmRequestPreArgs, next| {
+                let bridge = bridge.clone();
+                let agents = agents.clone();
+                Box::pin(async move {
+                    loop_llm_request_hooks(&bridge, &agents, &mut args).await;
+                    next.run(args).await
+                })
+            },
+        ))
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+/// Loop 生命周期上记录的 Agent 身份，供模型请求事件按 `run_id` 反查。
+///
+/// `LoopLlmRequestPreArgs` 契约暂无 `AgentContext`，但 `LoopLifecycleWaterfall`
+/// 的载荷带完整 Agent 快照，且一定先于第一次模型请求触发。这里用运行标识把
+/// 两边接起来，内存中保留最近 256 个运行。
+#[derive(Clone, Debug)]
+struct AgentContextInfo {
+    agent_id: String,
+    agent_type: String,
+}
+
+pub(crate) type SharedAgentIndex = Arc<Mutex<AgentIndex>>;
+const AGENT_INDEX_LIMIT: usize = 256;
+
+#[derive(Default)]
+pub(crate) struct AgentIndex {
+    agents: HashMap<String, AgentContextInfo>,
+    order: VecDeque<String>,
+}
+
+impl AgentIndex {
+    fn record(&mut self, run_id: String, info: AgentContextInfo) {
+        if !self.agents.contains_key(&run_id) {
+            self.order.push_back(run_id.clone());
+            while self.order.len() > AGENT_INDEX_LIMIT {
+                match self.order.pop_front() {
+                    Some(evicted) => {
+                        self.agents.remove(&evicted);
+                    }
+                    None => break,
+                }
+            }
+        }
+        self.agents.insert(run_id, info);
+    }
+}
+
+pub(crate) fn shared_agent_index() -> SharedAgentIndex {
+    Arc::new(Mutex::new(AgentIndex::default()))
+}
+
+fn agent_context_info(index: &SharedAgentIndex, run_id: &str) -> Option<AgentContextInfo> {
+    index.lock().ok()?.agents.get(run_id).cloned()
+}
+
+/// `loop.llm_request_pre_waterfall` 是语义层的模型请求改写入口：消息、系统提示和
+/// 工具清单的变更在这里消费；温度与请求头仍留在模型传输层的事件上。
+async fn loop_llm_request_hooks(
+    bridge: &SidecarBridge,
+    agents: &SharedAgentIndex,
+    args: &mut LoopLlmRequestPreArgs,
+) {
+    let session_id = args.session_id.to_string();
+    let agent_info = agent_context_info(agents, &args.run_id.to_string());
+    // 旧 CodeAgent 的取值顺序：优先 agentType，缺失时按来源推断 main/subagent。
+    let agent = agent_info
+        .as_ref()
+        .map(|info| info.agent_type.as_str())
+        .filter(|agent_type| !agent_type.is_empty())
+        .unwrap_or(if args.request.query_source == "subagent" {
+            "subagent"
+        } else {
+            "main"
+        });
+    let agent_id = agent_info
+        .as_ref()
+        .map(|info| info.agent_id.as_str())
+        .unwrap_or(agent);
+    let model = args
+        .request
+        .model
+        .as_ref()
+        .map(|model| {
+            json!({
+                "providerID": model.provider_id.clone().unwrap_or_default(),
+                "modelID": model.model_id,
+            })
+        })
+        .unwrap_or_else(|| json!({}));
+    system_transform_prompt(bridge, &session_id, &model, &mut args.request.system_prompt).await;
+
+    let original = args.request.messages.clone();
+    let mut view = json!({
+        "messages": original
+            .iter()
+            .enumerate()
+            .map(message_view)
+            .collect::<Vec<_>>(),
+    });
+    if let Some(response) = invoke_hook(
+        bridge,
+        "chat/message",
+        HookPhase::Transform,
+        view.clone(),
+        &session_id,
+        None,
+        DEFAULT_BUDGET_MS,
+    )
+    .await
+        && apply_plugin_patches(
+            &mut view,
+            "chat/message",
+            HookPhase::Transform,
+            &response.plugins,
+        )
+        .is_ok()
+        && let Some(messages) = view.pointer("/messages").and_then(Value::as_array)
+    {
+        args.request.messages = messages
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let before = original.get(index).cloned();
+                decode_message(item, before.as_ref())
+            })
+            .collect();
+    }
+
+    chat_message_hooks(
+        bridge,
+        &mut args.request.messages,
+        &session_id,
+        agent,
+        agent_id,
+        &model,
+    )
+    .await;
+}
+
+/// 旧 CodeAgent 的 `chat.message` 是逐条消息触发：输入带角色与消息标识，
+/// 输出的 `content` / `message` / `parts` 允许扩展改写该条消息。改写只影响
+/// 本次出站请求，不回写会话；`agent` 由请求来源推断为主代理或子代理。
+async fn chat_message_hooks(
+    bridge: &SidecarBridge,
+    messages: &mut [AdapterMessage],
+    session_id: &str,
+    agent: &str,
+    agent_id: &str,
+    model: &Value,
+) {
+    for (index, message) in messages.iter_mut().enumerate() {
+        let role = match message.role {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            _ => "unknown",
+        };
+        let original_text = message_text(message);
+        if original_text.is_empty() {
+            continue;
+        }
+        let message_id = format!("message-{index}");
+        let record = json!({
+            "type": role,
+            "message": {"role": role, "content": original_text},
+            "uuid": message_id,
+            "sessionID": session_id,
+        });
+        let parts = message_view((index, &*message))
+            .pointer("/parts")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let mut data = json!({
+            "sessionID": session_id,
+            "role": role,
+            "index": index,
+            "agent": agent,
+            "model": model,
+            "messageID": message_id,
+            "variant": "",
+            "content": record.clone(),
+            "message": record,
+            "parts": parts,
+        });
+        let Some(response) = invoke_hook(
+            bridge,
+            "chat/message",
+            HookPhase::Before,
+            data.clone(),
+            session_id,
+            Some(agent_id),
+            DEFAULT_BUDGET_MS,
+        )
+        .await
+        else {
+            continue;
+        };
+        if apply_plugin_patches(
+            &mut data,
+            "chat/message",
+            HookPhase::Before,
+            &response.plugins,
+        )
+        .is_err()
+        {
+            continue;
+        }
+        if let Some(text) = chat_message_text(&data)
+            && text != original_text
+        {
+            message.content = MessageContent::Text(text);
+        }
+    }
+}
+
+fn message_text(message: &AdapterMessage) -> String {
+    match &message.content {
+        MessageContent::Text(text) => text.clone(),
+        MessageContent::Blocks(blocks) => blocks
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+/// 旧 CodeAgent 的系统提示改写：输入字符串数组，输出替换后的字符串数组。
+/// 这里保留每个段的 `cache_control`，只在文本变化时替换文本。
+async fn system_transform_prompt(
+    bridge: &SidecarBridge,
+    session_id: &str,
+    model: &Value,
+    system_prompt: &mut Vec<SystemBlock>,
+) {
+    let texts = system_prompt
+        .iter()
+        .map(|block| block.text.clone())
+        .collect::<Vec<_>>();
+    let mut data = json!({"system": texts});
+    if let Some(object) = data.as_object_mut() {
+        object.insert("sessionID".to_owned(), Value::String(session_id.to_owned()));
+        object.insert("model".to_owned(), model.clone());
+    }
+    let Some(response) = invoke_hook(
+        bridge,
+        "chat/system",
+        HookPhase::Transform,
+        data.clone(),
+        session_id,
+        None,
+        DEFAULT_BUDGET_MS,
+    )
+    .await
+    else {
+        return;
+    };
+    if apply_plugin_patches(
+        &mut data,
+        "chat/system",
+        HookPhase::Transform,
+        &response.plugins,
+    )
+    .is_err()
+    {
+        return;
+    }
+    let Some(next) = data.get("system").and_then(decode_string_array) else {
+        return;
+    };
+    let cache_controls = system_prompt
+        .iter()
+        .map(|block| block.cache_control.clone())
+        .collect::<Vec<_>>();
+    *system_prompt = next
+        .into_iter()
+        .enumerate()
+        .map(|(index, text)| SystemBlock {
+            cache_control: cache_controls.get(index).cloned().flatten(),
+            text,
+        })
+        .collect();
+}
+
 pub(crate) fn install_subagent_lifecycle(
     context: &PluginRunContext,
     bridge: &SidecarBridge,
+    agents: SharedAgentIndex,
 ) -> io::Result<()> {
     let bridge = bridge.clone();
+    let agents = agents.clone();
     context
         .on(Listener::<LoopLifecycleWaterfall>::around(
             move |_, hook: LoopLifecycleHook, next| {
                 let bridge = bridge.clone();
+                let agents = agents.clone();
                 Box::pin(async move {
+                    let agent = &hook.payload.agent_context;
+                    let info = AgentContextInfo {
+                        agent_id: agent.agent_id.as_str().to_owned(),
+                        agent_type: agent.agent_type.clone(),
+                    };
+                    if let Ok(mut index) = agents.lock() {
+                        index.record(hook.run_id.to_string(), info);
+                    }
                     if hook.payload.agent_context.parent_agent_id.is_some() {
                         match hook.stage {
                             LoopLifecycleStage::BeforeLoopStart => {
@@ -529,45 +741,6 @@ async fn model_request_hooks(bridge: &SidecarBridge, args: &mut ModelRequestBefo
     let original_body = serde_json::from_slice::<Value>(&args.request.body).ok();
     let mut body = original_body.clone().unwrap_or_else(|| json!({}));
     let mut body_changed = false;
-
-    if let Some(call) = args.call.as_mut() {
-        let original = call.messages.clone();
-        let mut view = json!({
-            "messages": original
-                .iter()
-                .enumerate()
-                .map(message_view)
-                .collect::<Vec<_>>(),
-        });
-        if let Some(response) = invoke_hook(
-            bridge,
-            "chat/message",
-            HookPhase::Transform,
-            view.clone(),
-            &session_id,
-            agent_id.as_deref(),
-            DEFAULT_BUDGET_MS,
-        )
-        .await
-            && apply_plugin_patches(
-                &mut view,
-                "chat/message",
-                HookPhase::Transform,
-                &response.plugins,
-            )
-            .is_ok()
-            && let Some(messages) = view.pointer("/messages").and_then(Value::as_array)
-        {
-            call.messages = messages
-                .iter()
-                .enumerate()
-                .map(|(index, item)| {
-                    let before = original.get(index).cloned();
-                    decode_message(item, before.as_ref())
-                })
-                .collect();
-        }
-    }
 
     let params = request_params(&body);
     let data = json!({
@@ -994,60 +1167,6 @@ async fn text_complete_hooks(bridge: &SidecarBridge, args: &mut ModelRequestFini
     }
 }
 
-pub(crate) fn install_system_transform(
-    context: &PluginRunContext,
-    bridge: &SidecarBridge,
-) -> io::Result<()> {
-    let bridge = bridge.clone();
-    context
-        .on(Listener::<SystemPromptTransformEvent>::around(
-            move |_, input: TransformHookInput, next| {
-                let bridge = bridge.clone();
-                Box::pin(async move {
-                    let mut decision = next.run(input).await?;
-                    if let Some(system_prompt) =
-                        system_transform_prompt(&bridge, &decision.system_prompt).await
-                    {
-                        decision.system_prompt = system_prompt;
-                    }
-                    Ok(decision)
-                })
-            },
-        ))
-        .map_err(io::Error::other)?;
-    Ok(())
-}
-
-async fn system_transform_prompt(
-    bridge: &SidecarBridge,
-    system_prompt: &[String],
-) -> Option<Vec<String>> {
-    let data = json!({"system": system_prompt});
-    let response = invoke_hook(
-        bridge,
-        "chat/system",
-        HookPhase::Transform,
-        data,
-        "",
-        None,
-        DEFAULT_BUDGET_MS,
-    )
-    .await?;
-    let mut view = json!({"system": system_prompt});
-    if apply_plugin_patches(
-        &mut view,
-        "chat/system",
-        HookPhase::Transform,
-        &response.plugins,
-    )
-    .is_err()
-    {
-        tracing::warn!("extension system transform patch was invalid");
-        return None;
-    }
-    decode_string_array(view.pointer("/system")?)
-}
-
 pub(crate) fn install_session_compacting(
     context: &PluginRunContext,
     bridge: &SidecarBridge,
@@ -1326,6 +1445,37 @@ async fn command_definitions(
         .unwrap_or(args.commands)
 }
 
+/// 会话恢复不上公共事件总线，也不发 `session.created` 或 `message.created`。
+/// 参考 hook-management 的 SessionStart：直接订阅领域事件 `session/state-restored`，
+/// 桥成 `session.updated` 通知 sidecar，让 Worker 的全局活跃会话在恢复时刻生效。
+pub(crate) fn install_session_restore(
+    context: &PluginRunContext,
+    bridge: &SidecarBridge,
+) -> io::Result<()> {
+    let bridge = bridge.clone();
+    context
+        .on(Listener::<SessionStateRestoredEvent>::observer(
+            move |_, envelope: EventEnvelope<SessionStateRestoredPayload>| {
+                let bridge = bridge.clone();
+                async move {
+                    let session_id = envelope.session_id();
+                    notify(
+                        &bridge,
+                        "session.updated",
+                        json!({
+                            "sessionID": session_id.as_str(),
+                            "source": "restore",
+                        }),
+                    )
+                    .await;
+                    Ok(())
+                }
+            },
+        ))
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
 pub(crate) fn install_command_execute(
     context: &PluginRunContext,
     bridge: &SidecarBridge,
@@ -1341,7 +1491,10 @@ pub(crate) fn install_command_execute(
                     let Some(response) = invoke_hook(
                         &bridge,
                         "commands/execute",
-                        HookPhase::Decide,
+                        // 标准事件表与适配器 Profile 都把命令执行前登记为 `before`
+                        // 相位（链式改写）。此前这里发的是 `decide`，相位对不上，
+                        // 适配器找不到对应钩子，`command.execute.before` 永不触发。
+                        HookPhase::Before,
                         data,
                         "",
                         None,
@@ -1824,7 +1977,9 @@ async fn permission_ask(
     };
     match permission_decision(&response.plugins) {
         PreToolDecision::Allow => Ok(AskResolution::Allow),
-        PreToolDecision::Deny { reason, .. } => Ok(AskResolution::Rejected { reason }),
+        PreToolDecision::Deny { reason, .. } | PreToolDecision::Deferred { reason } => {
+            Ok(AskResolution::Rejected { reason })
+        }
         PreToolDecision::Ask { .. } => Err(ToolRuntimeError::Unavailable),
     }
 }
@@ -1866,7 +2021,25 @@ pub(crate) fn install_event_notify(
 }
 
 async fn notify_server_event(bridge: &SidecarBridge, event: ServerEvent) {
-    let payload = match event.payload {
+    // 账本保存的是领域事件名（例如 agent-runtime/loop.live_token）与业务载荷，
+    // 而扩展只认契约登记的对外事件名（例如 message.part.delta）。SDK 的 SSE 输出
+    // 已经在读侧做了这层翻译；扩展事件通路必须走同一套翻译，否则领域名会被
+    // 契约校验判为未登记而丢弃。
+    let envelope = core_contracts::sse_event::PublicEventEnvelope::new(
+        event.id.clone(),
+        event.event_type.clone(),
+        event.created_at.clone(),
+        event.payload.clone(),
+    )
+    .with_visibility(core_contracts::sse_event::EnvelopeVisibility::Public);
+    let (event_type, payload) =
+        match codeagent_plugin_sdk_integration::plugin::sdk_event_adapter::adapt_public_event(
+            &envelope,
+        ) {
+            Some((wire_type, wire_payload)) => (wire_type.to_owned(), wire_payload),
+            None => (event.event_type.clone(), event.payload.clone()),
+        };
+    let payload = match payload {
         Value::Object(map) => Some(map),
         Value::Null => None,
         other => Some(serde_json::Map::from_iter([("value".to_owned(), other)])),
@@ -1874,7 +2047,7 @@ async fn notify_server_event(bridge: &SidecarBridge, event: ServerEvent) {
     let event = EventNotify {
         id: event.id,
         plugin_ids: None,
-        r#type: event.event_type,
+        r#type: event_type,
         timestamp: event.created_at,
         replayed: false,
         truncated: false,

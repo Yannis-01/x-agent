@@ -195,7 +195,7 @@ pub(crate) fn definition(
         let (options, kia, owner) = (guard_options.clone(), guard_kia.clone(), guard_owner.clone());
         Box::pin(async move {
             Ok(match preflight(&options, &kia, owner, input).await? {
-                PreToolDecision::Deny { reason, .. } => ToolGuardDecision::Deny { reason },
+                PreToolDecision::Deny { reason, .. } | PreToolDecision::Deferred { reason } => ToolGuardDecision::Deny { reason },
                 PreToolDecision::Allow | PreToolDecision::Ask { .. } => ToolGuardDecision::Allow,
             })
         })

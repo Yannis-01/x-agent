@@ -518,7 +518,9 @@ impl RuntimeEngine {
                         RecordedDecision::Unavailable
                     }
                     PreToolDecision::Allow => RecordedDecision::Allow,
-                    PreToolDecision::Deny { .. } => RecordedDecision::Deny,
+                    PreToolDecision::Deny { .. } | PreToolDecision::Deferred { .. } => {
+                        RecordedDecision::Deny
+                    }
                     PreToolDecision::Ask { .. } => RecordedDecision::Ask,
                 }));
             let _ = call.permission_precheck.set(PermissionPrecheck {
@@ -571,6 +573,7 @@ impl RuntimeEngine {
             ToolCallOrigin::from_context(call.context.request()),
         ));
         match decision {
+            PreToolDecision::Deferred { reason } => return Ok(ToolOutcome::Deferred { reason }),
             PreToolDecision::Deny { reason, code } => {
                 return Ok(denied(reason, code));
             }
@@ -1163,7 +1166,9 @@ impl Call {
             // form can carry tool arguments.
             let outcome = match result.outcome() {
                 Ok(ToolOutcome::Completed(_)) => OperationOutcome::Success,
-                Ok(ToolOutcome::Denied { .. }) => OperationOutcome::Denied,
+                Ok(ToolOutcome::Denied { .. } | ToolOutcome::Deferred { .. }) => {
+                    OperationOutcome::Denied
+                }
                 Err(error) => super::diagnostics::error_outcome(error),
             };
             tracing::debug!(
@@ -1604,9 +1609,11 @@ pub(crate) fn prepared_verdict(
     }
     match &check.decision {
         PreToolDecision::Allow => PermissionVerdict::Allow,
-        PreToolDecision::Deny { reason, .. } => PermissionVerdict::Deny {
-            reason: reason.clone(),
-        },
+        PreToolDecision::Deny { reason, .. } | PreToolDecision::Deferred { reason } => {
+            PermissionVerdict::Deny {
+                reason: reason.clone(),
+            }
+        }
         PreToolDecision::Ask { .. } => PermissionVerdict::Ask {
             reasons: check.ask_reasons.clone(),
         },

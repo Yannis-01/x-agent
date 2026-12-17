@@ -8,7 +8,7 @@
 //! 仅在 serving 前经 `mount_plugin` 预发布脚本化 ModelPort 服务槽（内核 mount 检测到
 //! 已发布即不重复挂载目录提供方）。
 
-#[path = "unit/service/agent_kernel/support.rs"]
+#[path = "../../bootstrap-runtime/tests/unit/service/agent_kernel/support.rs"]
 mod fixtures;
 
 #[path = "support/kernel_context_edits.rs"]

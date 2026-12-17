@@ -145,7 +145,7 @@ pub(crate) fn definition(
                 // The mandatory before already declared any network Ask. This
                 // post-approval guard can only restrict that same frozen call.
                 Ok(match preflight(&options, &kia, owner, input).await? {
-                    PreToolDecision::Deny { reason, .. } => ToolGuardDecision::Deny { reason },
+                    PreToolDecision::Deny { reason, .. } | PreToolDecision::Deferred { reason } => ToolGuardDecision::Deny { reason },
                     PreToolDecision::Allow | PreToolDecision::Ask { .. } => ToolGuardDecision::Allow,
                 })
             })

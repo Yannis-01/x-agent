@@ -69,6 +69,7 @@ pub(super) struct CatalogSnapshot {
     models: Vec<String>,
     thinking_formats: BTreeMap<String, ThinkingFormat>,
     fetched_at: Option<OffsetDateTime>,
+    discovery_profile: Option<String>,
 }
 
 impl CatalogSnapshot {
@@ -84,6 +85,8 @@ impl CatalogSnapshot {
 #[serde(deny_unknown_fields)]
 struct CatalogPayload {
     schema_version: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discovery_profile: Option<String>,
     profile_digest: String,
     #[serde(rename = "providerId", skip_serializing_if = "Option::is_none")]
     provider_id: Option<String>,
@@ -201,8 +204,13 @@ impl RemoteModelsFetcher {
         };
         match &self.source {
             ModelSource::Explicit(_) => snapshot.models = self.gateway.list_models().await?,
-            ModelSource::Settings { gateway, .. } => {
-                for entry in gateway.discover_models().await? {
+            ModelSource::Settings {
+                gateway,
+                manual,
+                policy,
+            } => {
+                snapshot.discovery_profile = Some(policy.profile.clone());
+                for entry in gateway.discover_models_for(&manual.info.models).await? {
                     if let Some(format) = entry.thinking_format {
                         snapshot.thinking_formats.insert(entry.id.clone(), format);
                     }
@@ -211,6 +219,28 @@ impl RemoteModelsFetcher {
             }
         }
         Ok(snapshot)
+    }
+
+    fn is_fresh(&self, snapshot: &CatalogSnapshot) -> bool {
+        // Legacy SQLite and CLI lists are useful offline, but were not checked
+        // against a protocol. Refresh them even when their timestamp is recent.
+        if matches!(&self.source, ModelSource::Settings { .. })
+            && snapshot.discovery_profile.is_none()
+        {
+            return false;
+        }
+        snapshot.is_fresh(OffsetDateTime::now_utc())
+    }
+
+    fn restore(&self, row: &CatalogRow) -> Option<CatalogSnapshot> {
+        let snapshot = decode_row(row)?;
+        if let Some(profile) = &snapshot.discovery_profile {
+            if !matches!(&self.source, ModelSource::Settings { policy, .. } if &policy.profile == profile)
+            {
+                return Some(CatalogSnapshot::default());
+            }
+        }
+        Some(snapshot)
     }
 
     fn registration(&self, snapshot: &CatalogSnapshot) -> io::Result<ProviderRegistration> {
@@ -320,6 +350,7 @@ impl RemoteModelsFetcher {
         }
         let payload = CatalogPayload {
             schema_version: SCHEMA_VERSION,
+            discovery_profile: snapshot.discovery_profile.clone(),
             profile_digest: hex::encode(digest.finalize()),
             provider_id: Some(registration.provider_id().to_owned()),
             models,
@@ -411,7 +442,10 @@ impl ActiveModelDiscovery {
         let snapshot = if current.initialized {
             &current.snapshot
         } else {
-            restored = row.as_ref().and_then(decode_row).unwrap_or_default();
+            restored = row
+                .as_ref()
+                .and_then(|row| self.fetcher.restore(row))
+                .unwrap_or_default();
             &restored
         };
         let registration = self
@@ -465,7 +499,7 @@ impl ActiveModelDiscovery {
         if let Some(cache) = &self.cache {
             match cache.read(&self.key).await {
                 Ok(Some(row)) => {
-                    if let Some(snapshot) = decode_row(&row) {
+                    if let Some(snapshot) = self.fetcher.restore(&row) {
                         return Some((snapshot, Some(row)));
                     }
                 }
@@ -502,7 +536,7 @@ impl ActiveModelDiscovery {
     pub(super) async fn prepare(&self) -> io::Result<ProviderRegistration> {
         let mut current = self.current.lock().await;
         let restored = self.initialize(&mut current).await?;
-        if current.snapshot.is_fresh(OffsetDateTime::now_utc()) {
+        if self.fetcher.is_fresh(&current.snapshot) {
             return Ok(restored);
         }
         match self.fetcher.fetch().await.and_then(|snapshot| {
@@ -575,7 +609,7 @@ impl ActiveModelDiscovery {
         } else {
             self.initialize(&mut current).await.ok()
         };
-        let refresh_due = !current.snapshot.is_fresh(OffsetDateTime::now_utc())
+        let refresh_due = !self.fetcher.is_fresh(&current.snapshot)
             && current
                 .retry_at
                 .is_none_or(|deadline| tokio::time::Instant::now() >= deadline);
@@ -693,6 +727,7 @@ fn decode_row(row: &CatalogRow) -> Option<CatalogSnapshot> {
     // this generation's authorized settings and adapters, and written only if the row differs.
     let mut snapshot = CatalogSnapshot {
         fetched_at,
+        discovery_profile: payload.discovery_profile,
         ..CatalogSnapshot::default()
     };
     for model in payload.models.into_iter().filter(|model| model.discovered) {

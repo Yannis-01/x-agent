@@ -1,0 +1,28 @@
+[package]
+name = "core-bootstrap-agent-kernel"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+agent-event-journal = { path = "../../common/event-journal" }
+agent-runtime-contracts = { workspace = true }
+authorization-and-approval-contracts = { workspace = true }
+codeagent-plugin-agent-kernel = { path = "../plugins/execution-and-scheduling/agent-kernel" }
+codeagent-plugin-subagent = { path = "../plugins/execution-and-scheduling/subagent" }
+codeagent-plugin-agent-team = { path = "../plugins/execution-and-scheduling/agent-team" }
+codeagent-plugin-authorization-and-approval = { path = "../plugins/agent-permissions-and-security/authorization-and-approval" }
+codeagent-plugin-cac-llm = { path = "../plugins/model-management/cac-llm" }
+codeagent-plugin-permission-approval = { path = "../plugins/agent-permissions-and-security/permission-approval" }
+codeagent-plugin-sdk-integration = { path = "../plugins/interfaces-and-services/sdk-integration" }
+codeagent-plugin-tool-runtime = { path = "../plugins/tools-and-extensions/tool-runtime" }
+context-management-contracts = { workspace = true }
+cordis-plugin-sdk = { workspace = true }
+cordis-rs = { workspace = true }
+core-contracts = { workspace = true }
+core-runtime-services = { path = "../contracts/core-runtime-services" }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tool-execution-contracts = { workspace = true }
+tracing = "0.1"

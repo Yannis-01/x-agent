@@ -229,11 +229,9 @@ impl Session {
             .get_workspace(session_id)
             .ok()
             .and_then(|workspace| workspace.cwd);
-        self.inner.events.closed(SessionClosedPayload {
-            session_id: session_id.clone(),
-            cwd,
-            reason,
-        });
+        self.inner
+            .events
+            .closed(session_id, SessionClosedPayload { cwd, reason });
         true
     }
 

@@ -22,10 +22,17 @@ pub const PUBLIC_EVENT_DOMAIN: &str = "agent_kernel.public_event.v1";
 
 /// Stable message identity shared by the live event stream and transcript export.
 pub fn transcript_message_id(fact: &FactEnvelope) -> Result<String, KernelError> {
+    message_id(&fact.turn_id, &fact.fact_id)
+}
+
+pub(super) fn message_id(
+    turn: &core_contracts::TurnId,
+    fact: &core_contracts::agent_kernel::FactId,
+) -> Result<String, KernelError> {
     let identity = crate::digest::domain_digest(
         "agent_kernel.host.transcript_source.v1",
         crate::digest::CANDIDATE_SCHEMA_VERSION,
-        &serde_json::json!({ "turn_id": fact.turn_id, "fact_id": fact.fact_id }),
+        &serde_json::json!({ "turn_id": turn, "fact_id": fact }),
     )?;
     Ok(format!("kernel-fact-{}", identity.value))
 }

@@ -24,14 +24,16 @@ use context_management_contracts::context::system_prompt_request::{
     SYSTEM_PROMPT_REQUEST_KEY, SystemPromptRequest,
 };
 use context_management_contracts::session::service::SessionService;
-use core_contracts::SessionId;
+use core_contracts::{ModelRef as SessionModelRef, SessionId};
 use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::ErrorResponse;
 use core_wire::requests::prompt::{
-    PermissionModeInput, PromptAsyncRequest, PromptAsyncRequestPartsItem, SessionPromptAsyncQuery,
+    PermissionModeInput, PromptAsyncRequest, PromptAsyncRequestModel, PromptAsyncRequestPartsItem,
+    SessionPromptAsyncQuery,
 };
 use core_wire::responses::prompt::{AcceptedPromptResponse, AcceptedPromptResponseStatus};
 use model_access_contracts::ModelSelectionBackend;
+use model_selection_contracts::TranscriptModelWriter;
 use permission_contracts::{
     SessionModeSwitch, SessionPermissionModeSwitchService, SwitchSessionPermissionMode,
 };
@@ -272,6 +274,47 @@ async fn ensure_session_ready(generation: &Generation, request: &RunAgentRequest
     Ok(())
 }
 
+/// 工作区只取宿主已经绑定的会话作用域，不能由请求中的 directory 或 workspace 指定。
+fn check_workspace(generation: &Generation, session: &str) -> ApiResult<()> {
+    use cordis_plugin_sdk::ServiceLookupError;
+    use core_runtime_services::{
+        event_scopes::EventScopesService, recovery::WorkspaceReviewService,
+    };
+
+    let review = match generation.root.get::<WorkspaceReviewService>() {
+        Ok(review) => review,
+        Err(ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. }) => {
+            return Ok(());
+        }
+        Err(_) => return Err(Box::new(runtime_unavailable())),
+    };
+    let binding = generation
+        .root
+        .get::<EventScopesService>()
+        .map_err(|_| Box::new(runtime_unavailable()))?
+        .call(|scopes, _| scopes.0.session(session))
+        .map_err(|_| Box::new(runtime_unavailable()))?;
+    let Some(workspace) = binding
+        .as_ref()
+        .and_then(|b| b.origin().workspace.as_deref())
+    else {
+        // 首次加载会话时可能还没有绑定。执行器完成会话准备后再核验。
+        return Ok(());
+    };
+    if review
+        .call(|review, _| review.0.quarantined(workspace))
+        .map_err(|_| Box::new(runtime_unavailable()))?
+        .map_err(|_| Box::new(runtime_unavailable()))?
+    {
+        return Err(Box::new(problem(
+            "workspace_quarantined",
+            "Unconfirmed tool effects. Inspect codeagent workspace quarantine status --workspace <path> and verify outstanding writes before clearing quarantine.",
+            false,
+        ).with_status(StatusCode::CONFLICT.as_u16())));
+    }
+    Ok(())
+}
+
 /// 校验输入与实例配置，把 v2 parts 交给 Runtime 受理；会话由 Runtime 获取，不存在时创建。
 async fn submit_prompt(
     generation: &Generation,
@@ -293,6 +336,8 @@ async fn submit_prompt(
         permission_mode,
         ..
     } = prompt_request;
+    // 请求显式给出的模型既用于本次 Run，也写回会话选模：后续不带模型的 Turn 与分叉继承都用它。
+    let requested_model = model.clone();
     let prompt = prompt_from_parts(parts).map_err(|error| {
         let detail = match error {
             PromptInputError::EmptyParts => "prompt parts must not be empty",
@@ -351,20 +396,70 @@ async fn submit_prompt(
         Err(ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. }) => {}
         Err(_) => return Err(Box::new(runtime_unavailable())),
     }
+    check_workspace(generation, session_id)?;
     ensure_session_ready(generation, &request).await?;
     apply_permission_mode(generation, session_id, permission_mode).await?;
-    let receipt = generation
-        .runtime
-        .api
-        .run_agent(request)
-        .await
-        .map_err(agent_error)?;
+    let receipt = match generation.runtime.api.run_agent(request).await {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            // 预检后并发写入可能触发隔离。仅在运行时拒绝接纳时复核，不重试输入。
+            if matches!(
+                error,
+                agent_runtime_contracts::execution_and_scheduling::AgentError::SessionUnavailable
+            ) {
+                check_workspace(generation, session_id)?;
+            }
+            return Err(agent_error(error));
+        }
+    };
+    // 受理之后会话已由 Runtime 建好，此时才写得出会话选模这条事实。写失败不回滚已受理的
+    // 输入：本次 Run 已经按显式模型执行，下一次显式模型会重新写入。
+    persist_requested_model(generation, session_id, requested_model).await;
     Ok(accepted_prompt_response(
         session_id,
         request_query.workspace.as_deref(),
         prompt_request.message_id.as_deref(),
         receipt,
     ))
+}
+
+/// 把请求显式指定的模型写成会话选模，供后续 Turn 与分叉继承。
+///
+/// 只在 Runtime 受理之后调用：会话由 Runtime 按需创建，受理前它可能还不存在，写会话元数据会
+/// 报 `SessionNotFound`。校验沿用选模服务自己的口径（模型不在目录里就失败），失败只记录告警：
+/// 输入已经受理，不能因为一条会话事实回滚这次 Run。
+async fn persist_requested_model(
+    generation: &Generation,
+    session_id: &str,
+    model: Option<PromptAsyncRequestModel>,
+) {
+    let Some(model) = model else {
+        return;
+    };
+    if model.model_id.trim().is_empty() {
+        return;
+    }
+    let Ok(writer) = generation.root.get::<TranscriptModelWriter>() else {
+        tracing::debug!(session_id, "prompt_model_selection_service_unavailable");
+        return;
+    };
+    let session = SessionId::from(session_id.to_owned());
+    let selection = SessionModelRef {
+        provider_id: Some(model.provider_id).filter(|provider| !provider.trim().is_empty()),
+        model_id: model.model_id,
+    };
+    let written = writer
+        .call_async(move |writer, _| async move { writer.0.set(&session, &selection).await })
+        .await;
+    match written {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(
+            session_id,
+            error = ?error,
+            "prompt_model_selection_not_persisted"
+        ),
+        Err(_) => tracing::warn!(session_id, "prompt_model_selection_service_unavailable"),
+    }
 }
 
 /// 把输入里的权限模式交给权限插件切换；没传时不触碰权限服务。

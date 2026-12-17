@@ -47,6 +47,8 @@ struct FakeEventPort {
     hooks: Arc<Mutex<Vec<String>>>,
     /// 对外公共通知；每次耐久提交只能出现一条。
     updated: Arc<Mutex<Vec<SessionMetaUpdatedPayload>>>,
+    /// 每条 `updated` 通知外层的会话标识，与 `updated` 一一对应。
+    updated_sessions: Arc<Mutex<Vec<SessionId>>>,
     policies: Mutex<HashMap<String, Policy>>,
 }
 
@@ -105,7 +107,11 @@ impl MetaEventPort for FakeEventPort {
         Box::pin(async move { decision })
     }
 
-    fn change_post<'a>(&'a self, payload: MetaChangePayload) -> BoxFuture<'a, ()> {
+    fn change_post<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        payload: MetaChangePayload,
+    ) -> BoxFuture<'a, ()> {
         self.record(format!(
             "post:{}:{}:{}",
             payload.name,
@@ -115,12 +121,20 @@ impl MetaEventPort for FakeEventPort {
         Box::pin(async {})
     }
 
-    fn create<'a>(&'a self, payload: MetaCreatePayload) -> BoxFuture<'a, ()> {
-        self.record(format!("create:{}", payload.session_id));
+    fn create<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        _payload: MetaCreatePayload,
+    ) -> BoxFuture<'a, ()> {
+        self.record(format!("create:{session_id}"));
         Box::pin(async {})
     }
 
-    fn resume<'a>(&'a self, payload: MetaResumePayload) -> BoxFuture<'a, ()> {
+    fn resume<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        payload: MetaResumePayload,
+    ) -> BoxFuture<'a, ()> {
         self.record(format!(
             "resume:rebuilt={}:{}",
             payload.rebuilt,
@@ -129,7 +143,15 @@ impl MetaEventPort for FakeEventPort {
         Box::pin(async {})
     }
 
-    fn updated<'a>(&'a self, payload: SessionMetaUpdatedPayload) -> BoxFuture<'a, ()> {
+    fn updated<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        payload: SessionMetaUpdatedPayload,
+    ) -> BoxFuture<'a, ()> {
+        self.updated_sessions
+            .lock()
+            .unwrap()
+            .push(session_id.clone());
         self.updated.lock().unwrap().push(payload);
         Box::pin(async {})
     }
@@ -664,7 +686,7 @@ async fn public_metadata_change_emits_one_session_updated() {
     h.set("k", json!(1)).await;
     let updated = h.port.updated.lock().unwrap().clone();
     assert_eq!(updated.len(), 1);
-    assert_eq!(updated[0].session_id, h.sid());
+    assert_eq!(h.port.updated_sessions.lock().unwrap()[0], h.sid());
     assert_eq!(updated[0].transcript_revision, 1);
     assert_eq!(updated[0].metadata_projection_revision, 1);
     assert_eq!(updated[0].projection_version, META_PROJECTION_VERSION);
@@ -988,7 +1010,7 @@ async fn an_older_projection_cannot_downgrade_the_rows() {
 
 // ---- 关闭语义与锁回收 ----
 
-/// 恢复不是新建：`session-meta/create` 只在新会话上运行一次，恢复只重建投影，不覆盖已有值。
+/// 恢复不是新建：`session-management/session-meta/create` 只在新会话上运行一次，恢复只重建投影，不覆盖已有值。
 #[tokio::test]
 async fn restoring_a_session_does_not_replay_the_create_hook() {
     let h = harness();

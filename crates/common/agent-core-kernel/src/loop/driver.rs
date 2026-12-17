@@ -1341,13 +1341,18 @@ impl LoopDriver {
             )
         })?;
         for (index, payload) in payloads.iter().enumerate() {
-            let fact_id = FactId::new(format!(
-                "f-{}-{}-{}-{}",
-                self.run_id().as_str(),
-                self.lease.fencing_token.0,
-                self.seq,
-                index
-            ));
+            let fact_id = match payload {
+                DurableFact::ModelResponseCommitted { attempt_id, .. } => {
+                    super::model_response_id(attempt_id)
+                }
+                _ => FactId::new(format!(
+                    "f-{}-{}-{}-{}",
+                    self.run_id().as_str(),
+                    self.lease.fencing_token.0,
+                    self.seq,
+                    index
+                )),
+            };
             facts.push(NewFact {
                 fact_id,
                 kind: payload.kind(),

@@ -11,7 +11,9 @@ mod project_snapshot;
 pub mod provider_api;
 pub mod provider_store;
 mod retry;
+mod selection_settings;
 mod settings;
+pub use selection_settings::sync_selection;
 mod snapshot;
 
 pub use catalog_storage::CatalogDatabase;

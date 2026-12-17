@@ -16,7 +16,6 @@ impl Event for ExecuteCodeAgentHook {
     type Args = ExecuteCodeAgentHookRequest;
     type Output = HookBatchResult;
 }
-
 /// Refresh the settings snapshot owned by the Hooks plugin.
 pub struct SessionReload;
 impl Event for SessionReload {
@@ -31,14 +30,12 @@ impl Event for PreToolUseHook {
     type Args = ExecuteCodeAgentHookRequest;
     type Output = HookBatchResult;
 }
-
 pub struct PostToolUseHook;
 impl Event for PostToolUseHook {
     const NAME: &'static str = "PostToolUse";
     type Args = ExecuteCodeAgentHookRequest;
     type Output = HookBatchResult;
 }
-
 pub struct PostToolUseFailureHook;
 impl Event for PostToolUseFailureHook {
     const NAME: &'static str = "PostToolUseFailure";

@@ -4,10 +4,11 @@
 //!
 //! 起真实的 `LocalService`（全部插件、真实转录落盘）。会话与子代理会话都经 `POST /session`
 //! （`parentId`）创建，分支经 `POST /session/{id}/fork` 创建，删除只走 `DELETE /session/{id}`。
-//! 关闭事件由测试插件订阅 `session/next/closed` 记录，磁盘状态直接读
+//! 关闭事件由测试插件订阅 `session-management/session/next/closed` 记录，磁盘状态直接读
 //! `{config_home}/projects/<sanitize(cwd)>`；测试不调用会话服务的内部路径。
 
 use codeagent_plugin_session_management::codeagent::session::config::sanitize_path;
+use context_management_contracts::SessionEventEnvelope;
 use context_management_contracts::session::service::SessionClosedEvent;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session::SessionCloseReason;
@@ -41,7 +42,7 @@ const CHILD: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e211";
 const GRANDCHILD: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e212";
 const KEPT: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e213";
 
-/// 记录型订阅方：把 `session/next/closed` 的会话与原因按发布顺序记下来。
+/// 记录型订阅方：把 `session-management/session/next/closed` 的会话与原因按发布顺序记下来。
 #[derive(Clone)]
 struct CloseRecorder {
     closed: Arc<Mutex<Vec<(String, SessionCloseReason)>>>,
@@ -78,11 +79,13 @@ impl Plugin for CloseRecorder {
             .on(Listener::<SessionClosedEvent>::observer(move |_, payload| {
                 let recorder = recorder.clone();
                 async move {
+                    let session_id = payload.session_id();
+                    let payload = payload.properties;
                     recorder
                         .closed
                         .lock()
                         .unwrap()
-                        .push((payload.session_id.as_str().to_owned(), payload.reason));
+                        .push((session_id.as_str().to_owned(), payload.reason));
                     Ok(())
                 }
             })

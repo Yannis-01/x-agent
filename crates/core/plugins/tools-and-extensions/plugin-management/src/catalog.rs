@@ -252,6 +252,7 @@ fn summary(name: &str, record: &MarketplaceRecord) -> MarketplaceSummary {
 /// 插件目录。
 pub struct PluginCatalog {
     config: PluginConfig,
+    pub(crate) inline_dirs: Vec<PathBuf>,
     settings: Option<SettingsAccess>,
     catalogs: ComponentCatalogs,
     /// 串行化会改动状态的操作。
@@ -276,6 +277,7 @@ impl PluginCatalog {
             config,
             settings,
             catalogs,
+            inline_dirs: Vec::new(),
             mutation: tokio::sync::Mutex::new(()),
             registrations: Mutex::new(Registrations::default()),
             registered_mcp: Mutex::new(BTreeMap::new()),
@@ -649,6 +651,21 @@ impl PluginCatalog {
                         .failures
                         .push((id.clone(), entry.scope, loaded.errors.join("; ")));
                 }
+            }
+        }
+        // Inline plugins belong to this process and never enter the installation records.
+        for root in &self.inline_dirs {
+            let root = self.config.working_dir.join(root);
+            match manifest::read_plugin_manifest(&root) {
+                Ok(manifest) => instances.push(Arc::new(PluginInstance {
+                    id: plugin_id(&manifest.name, "inline"),
+                    marketplace: "inline".into(),
+                    scope: PluginScope::User,
+                    root,
+                    project: None,
+                    manifest,
+                })),
+                Err(_) => tracing::warn!("an inline plugin manifest could not be loaded"),
             }
         }
         if let Ok(mut registrations) = self.registrations.lock() {

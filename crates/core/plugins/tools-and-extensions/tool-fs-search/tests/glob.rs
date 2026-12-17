@@ -315,6 +315,9 @@ async fn real_before_policies_observe_the_same_frozen_input_and_ask_never_starts
     use std::sync::{Arc, Mutex};
     for decision in [
         PreToolDecision::Allow,
+        PreToolDecision::Deferred {
+            reason: "later".into(),
+        },
         PreToolDecision::Deny {
             code: None,
             reason: "deny".into(),
@@ -361,6 +364,10 @@ async fn real_before_policies_observe_the_same_frozen_input_and_ask_never_starts
         );
         match decision {
             PreToolDecision::Allow => assert_eq!(paths(&outcome), ["file.txt"]),
+            PreToolDecision::Deferred { .. } => assert!(matches!(
+                outcome.outcome(),
+                Ok(ToolOutcome::Deferred { .. })
+            )),
             PreToolDecision::Deny { .. } => {
                 assert!(matches!(outcome.outcome(), Ok(ToolOutcome::Denied { .. })))
             }

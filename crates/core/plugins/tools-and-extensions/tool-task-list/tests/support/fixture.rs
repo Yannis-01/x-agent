@@ -342,7 +342,7 @@ impl Mounted {
                             .on(
                                 Listener::<codeagent_plugin_tool_task_list::TodoUpdated>::sync(
                                     move |_, payload| {
-                                        sink.lock().unwrap().push(payload.clone());
+                                        sink.lock().unwrap().push(payload.properties.clone());
                                         Ok(())
                                     },
                                 ),
@@ -404,9 +404,11 @@ impl Mounted {
         };
         match result.outcome() {
             Ok(ToolOutcome::Completed(result)) => Ok(result.clone()),
-            Ok(ToolOutcome::Denied { reason, .. }) => Err(ToolRuntimeError::Execution {
-                detail: reason.clone(),
-            }),
+            Ok(ToolOutcome::Denied { reason, .. } | ToolOutcome::Deferred { reason }) => {
+                Err(ToolRuntimeError::Execution {
+                    detail: reason.clone(),
+                })
+            }
             Err(error) => Err(error.clone()),
         }
     }

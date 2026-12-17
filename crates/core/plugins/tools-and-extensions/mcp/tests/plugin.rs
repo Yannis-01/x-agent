@@ -136,3 +136,57 @@ async fn the_plugin_stays_pending_until_the_tool_runtime_is_published() {
     }
     fiber.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn environment_denylist_survives_plugin_restart() {
+    const LISTS: [&str; 2] = ["other, denied", r#"["other","denied"]"#];
+    let configured = std::env::var("CODEAGENT3_LOCKED_MCP_SERVERS").unwrap_or_default();
+    if !LISTS.contains(&configured.as_str()) {
+        for list in LISTS {
+            assert!(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "environment_denylist_survives_plugin_restart"])
+                    .env("CODEAGENT3_LOCKED_MCP_SERVERS", list)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        return;
+    }
+    codeagent_plugin_environment_management::ensure_test_environment();
+    let directory = TempDir::new().unwrap();
+    std::fs::write(
+        directory.path().join(".mcp.json"),
+        r#"{"mcpServers":{"denied":{"type":"stdio","command":"example"}}}"#,
+    )
+    .unwrap();
+    let runtime = Runtime::new(Handle::current());
+    mount_tools(&runtime).await;
+    let context = runtime.context();
+    let config = McpConfig::new(
+        directory.path(),
+        Arc::new(support::stdio_server::TestLauncher),
+    );
+
+    let fiber = context
+        .spawn(PreparedPlugin::prepare(McpPlugin, config).unwrap())
+        .await
+        .unwrap();
+    let check = || async {
+        let servers = context
+            .get::<McpService>()
+            .unwrap()
+            .call_async(|service, _| async move { service.servers().await })
+            .await
+            .unwrap()
+            .unwrap();
+        let denied = servers.iter().find(|s| s.name == "denied").unwrap();
+        assert_eq!(denied.state, McpServerState::Disabled);
+        assert_eq!(denied.error.as_deref(), Some("disabled at launch"));
+    };
+    check().await;
+    fiber.restart().await.unwrap();
+    check().await;
+    fiber.dispose().await.unwrap();
+}

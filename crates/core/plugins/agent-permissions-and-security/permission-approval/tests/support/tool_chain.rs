@@ -770,6 +770,7 @@ impl Chain {
 pub fn verdict(result: &ToolInvocationResult) -> Verdict {
     match result.outcome() {
         Ok(ToolOutcome::Completed(output)) => Verdict::Completed(output.clone()),
+        Ok(ToolOutcome::Deferred { reason }) => panic!("unexpected deferred permission: {reason}"),
         Ok(ToolOutcome::Denied { reason, .. }) => Verdict::Denied {
             reason: reason.clone(),
         },

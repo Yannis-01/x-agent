@@ -184,7 +184,7 @@ impl TranscriptModelSession<'_> {
             .map_err(|_| TranscriptModelError::Unavailable)
     }
 
-    fn memory_only(&self) -> Result<bool, TranscriptModelError> {
+    pub(crate) fn memory_only(&self) -> Result<bool, TranscriptModelError> {
         match self
             .store
             .sessions
@@ -244,6 +244,13 @@ impl TranscriptModelSession<'_> {
         name: Option<String>,
     ) -> Result<(), TranscriptModelError> {
         let _serial = self.store.writes.lock().await;
+        // A pending creation may only have an in-memory choice. An explicit
+        // selection must still materialize it before the first prompt.
+        if !self.store.choices().contains_key(&self.id)
+            && matches!(self.get().await,Ok(Some(ref saved)) if saved==model)
+        {
+            return Ok(());
+        }
         self.commit(model, name, false).await
     }
 

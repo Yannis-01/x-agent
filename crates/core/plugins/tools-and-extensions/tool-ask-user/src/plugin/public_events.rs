@@ -3,11 +3,11 @@
 //! 问答状态只存在于进程内的挂起表，事件直接来自本插件，不经过会话存储；
 //! 这里只按事件的会话标识选择通知范围，载荷沿用契约的 snake_case 字段名。
 
+use cordis_plugin_sdk::PluginRunContext;
 use core_runtime_services::public_events::{
     ErasedMapping, EventMapping, EventVisibility, Notification, NotificationScope,
     PublicEventMappingService,
 };
-use cordis_plugin_sdk::PluginRunContext;
 
 use crate::question::{QuestionAsked, QuestionRejected, QuestionReplied};
 
@@ -40,11 +40,11 @@ fn mappings() -> Vec<ErasedMapping> {
         "question_asked",
         &["question.asked"],
         EventVisibility::Workspace,
-        move |properties| {
+        move |event| {
             notification::<QuestionAsked>(
                 "question.asked",
-                properties.session_id.clone(),
-                serde_json::to_value(properties).ok()?,
+                event.session_id.clone()?,
+                serde_json::to_value(&event.properties).ok()?,
             )
         },
     )
@@ -53,11 +53,11 @@ fn mappings() -> Vec<ErasedMapping> {
         "question_replied",
         &["question.replied"],
         EventVisibility::Workspace,
-        move |properties| {
+        move |event| {
             notification::<QuestionReplied>(
                 "question.replied",
-                properties.session_id.clone(),
-                serde_json::to_value(properties).ok()?,
+                event.session_id.clone()?,
+                serde_json::to_value(&event.properties).ok()?,
             )
         },
     )
@@ -66,11 +66,11 @@ fn mappings() -> Vec<ErasedMapping> {
         "question_rejected",
         &["question.rejected"],
         EventVisibility::Workspace,
-        move |properties| {
+        move |event| {
             notification::<QuestionRejected>(
                 "question.rejected",
-                properties.session_id.clone(),
-                serde_json::to_value(properties).ok()?,
+                event.session_id.clone()?,
+                serde_json::to_value(&event.properties).ok()?,
             )
         },
     )

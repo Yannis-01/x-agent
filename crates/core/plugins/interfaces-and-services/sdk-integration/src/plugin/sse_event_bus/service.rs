@@ -130,6 +130,7 @@ pub struct SseEventBusService {
     artifacts: Arc<std::sync::OnceLock<ArtifactHandler>>,
     progress: Arc<std::sync::OnceLock<ProgressHandler>>,
     counters: Arc<Counters>,
+    previews: broadcast::Sender<(u64, Arc<core_contracts::sse_event::PublicEventEnvelope>)>,
 }
 
 impl SseEventBusService {
@@ -141,7 +142,33 @@ impl SseEventBusService {
             artifacts: Arc::default(),
             progress: Arc::default(),
             counters: Arc::default(),
+            previews: broadcast::channel(256).0,
         }
+    }
+
+    /// Bounded live text only. Never append previews or advance the replay cursor.
+    pub fn preview_text(&self, event: core_contracts::sse_event::PublicEventEnvelope) {
+        if self.previews.receiver_count() == 0
+            || self.is_retired()
+            || !matches!(
+                event.r#type.as_str(),
+                "message.updated" | "message.part.delta"
+            )
+            || event.session_id.as_deref().is_none_or(str::is_empty)
+            || event.workspace.as_deref().is_none_or(str::is_empty)
+            || event.visibility != core_contracts::sse_event::EnvelopeVisibility::Public
+        {
+            return;
+        }
+        let _ = self
+            .previews
+            .send((self.journal().position(), Arc::new(event)));
+    }
+
+    pub(super) fn subscribe_previews(
+        &self,
+    ) -> broadcast::Receiver<(u64, Arc<core_contracts::sse_event::PublicEventEnvelope>)> {
+        self.previews.subscribe()
     }
 
     pub fn with_catalog(mut self, catalog: PublicEventCatalog) -> Self {

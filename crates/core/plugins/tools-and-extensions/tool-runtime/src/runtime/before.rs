@@ -246,6 +246,8 @@ pub(crate) fn restrict(current: PreToolDecision, next: PreToolDecision) -> PreTo
         }
         (decision @ PreToolDecision::Deny { .. }, _)
         | (_, decision @ PreToolDecision::Deny { .. }) => decision,
+        (decision @ PreToolDecision::Deferred { .. }, _)
+        | (_, decision @ PreToolDecision::Deferred { .. }) => decision,
         (decision @ PreToolDecision::Ask { .. }, _)
         | (_, decision @ PreToolDecision::Ask { .. }) => decision,
         _ => PreToolDecision::Allow,

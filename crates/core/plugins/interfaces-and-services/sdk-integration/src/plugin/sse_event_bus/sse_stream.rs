@@ -44,6 +44,10 @@ struct SseStreamState {
     initial_watermark: u64,
     pending: VecDeque<JournalRecord>,
     progress: tokio::sync::watch::Receiver<u64>,
+    previews: tokio::sync::broadcast::Receiver<(
+        u64,
+        Arc<core_contracts::sse_event::PublicEventEnvelope>,
+    )>,
     retirement: tokio::sync::watch::Receiver<bool>,
     heartbeat: tokio::time::Interval,
     heartbeat_interval: Duration,
@@ -79,6 +83,7 @@ fn open_stream(
     let state = SseStreamState {
         _observation: observation,
         retirement: bus.retirement(),
+        previews: bus.subscribe_previews(),
         bus,
         journal,
         view,
@@ -281,6 +286,15 @@ impl SseStreamState {
                 changed = self.progress.changed() => {
                     if changed.is_err() { return None; }
                     self.needs_read = true;
+                }
+                preview = self.previews.recv() => {
+                    // A newer durable snapshot always wins over queued previews.
+                    let Ok((watermark, event)) = preview else { continue; };
+                    if watermark < self.position || event.workspace != self.view.workspace { continue; }
+                    if let Ok(frame) = self.encode(SseOutputFrame::Data {
+                        fact_id: event.uuid.clone(), event: (*event).clone(),
+                        parent_session_id: None, global: self.view.global,
+                    }, None) { return Some(Ok(frame)); }
                 }
                 _ = self.heartbeat.tick() => {
                     self.needs_read = true;

@@ -387,7 +387,7 @@ async fn handle_result(
     let (event, field, value) = match result.outcome() {
         // PostToolUse / PostToolUseFailure 均在 tool.execute.after 出口同步执行
         // （见 tool_after_handler），observer 不再重复触发。
-        Ok(ToolOutcome::Completed(_)) => return,
+        Ok(ToolOutcome::Completed(_) | ToolOutcome::Deferred { .. }) => return,
         // Claude: cancellation is reported through the interrupted tool result,
         // not by PostToolUseFailure. A before-start cancellation is likewise
         // outside the failure lifecycle.
@@ -476,8 +476,10 @@ async fn handle_result(
 fn auto_mode_permission_denied(reason: &str, code: Option<&str>) -> bool {
     match code {
         Some(code) => permission_contracts::denial_code::is_auto_classifier(Some(code)),
-        None => reason == "auto mode classifier denied the operation"
-            || reason == "auto mode classifier unavailable: write operation denied",
+        None => {
+            reason == "auto mode classifier denied the operation"
+                || reason == "auto mode classifier unavailable: write operation denied"
+        }
     }
 }
 

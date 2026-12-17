@@ -198,7 +198,8 @@ async fn a_changed_file_never_returns_a_page_even_at_an_early_limit() {
     for (limit, second) in [
         (10_u32, "new tail".to_owned()),
         (1, "new line".to_owned()),
-        (10, "x".repeat(READ_BYTE_LIMIT)),
+        // A long second chunk still crosses the chunk boundary mid-read.
+        (10, "x".repeat(4096)),
     ] {
         f.fs.insert(&path, "old\nold tail");
         let writer = f.fs.clone();
@@ -224,5 +225,26 @@ async fn a_changed_file_never_returns_a_page_even_at_an_early_limit() {
         assert_eq!(output.content, "File changed while being read; retry Read");
         assert_eq!(output.structured.as_ref().unwrap()["lines_read"], 0_u32);
     }
+    f.close().await;
+}
+
+#[tokio::test]
+async fn an_oversized_file_is_refused_with_how_to_continue() {
+    let f = Fixture::new().await;
+    let path = f.main.join("large.txt");
+    let oversized = "x".repeat(READ_BYTE_LIMIT + 1);
+    f.fs.insert(&path, &oversized);
+    let config = mount_read(&f, ReadUtf8Options::new(f.main.clone())).await;
+    let _owner = f.context.plugin(ReadUtf8Plugin, config).await.unwrap();
+    let invocation = f
+        .invoke(call(READ_TOOL_NAME, json!({"file_path": path})))
+        .await;
+    let out = result(&invocation);
+    assert!(out.is_error);
+    assert_eq!(
+        out.content,
+        "File content (262145 bytes, 256.00KB) exceeds maximum allowed size (262144 bytes, 256.00KB). Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file."
+    );
+    assert_eq!(f.fs.reads.load(std::sync::atomic::Ordering::SeqCst), 0);
     f.close().await;
 }

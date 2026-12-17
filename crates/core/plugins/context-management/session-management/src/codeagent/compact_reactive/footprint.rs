@@ -1,18 +1,25 @@
-//! 恢复用的度量：会话规模、当前轮的定位与一次裁剪的预算。响应式压缩据此判断压缩是否让
-//! 会话变小，把压缩范围限定在当前轮以前，并限制每次裁剪的量。
+//! 恢复用的度量：会话规模、最后一轮的定位与一次裁剪的预算。响应式压缩据此判断压缩是否让
+//! 会话变小，并把默认的压缩范围限定在最后一轮之前。
 
 use context_management_contracts::session::{Message, MessageExt, MessageId};
 
 /// 会话规模的字典序度量：先比压缩产物之外的真实消息数，再比压缩写入的摘要与边界数。
 ///
-/// LLM 压缩提交后必须让它严格变小才算有进展；没有变小的压缩记为停滞，之后的恢复只靠
-/// 把工具结果落盘为预览。
+/// LLM 压缩提交后必须让它严格变小才算成功；没有变小的压缩视同没有成功，恢复继续
+/// 下一步：再裁一段工具结果，或者把最后一轮也纳入压缩。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Footprint {
     /// 压缩产物之外的消息数。
     pub(crate) real: usize,
     /// 压缩写入的摘要与边界数。
     pub(crate) artifacts: usize,
+}
+
+impl Footprint {
+    /// 会话的消息总数，含压缩产物。
+    pub(crate) fn total(&self) -> usize {
+        self.real + self.artifacts
+    }
 }
 
 /// 统计会话规模。
@@ -38,14 +45,22 @@ pub(crate) fn is_artifact(message: &Message) -> bool {
     is_summary || matches!(message, Message::CompactBoundary(_))
 }
 
-/// 当前轮的起点：最后一条用户消息（摘要不算）；没有用户消息时返回 `None`。
+/// 最后一轮的起点：默认不压缩的第一条消息的标识。
 ///
-/// 压缩摘要只替换这条消息之前的内容，当前轮里的消息全部保留。
-pub(crate) fn current_turn(messages: &[Message]) -> Option<MessageId> {
-    messages
-        .iter()
-        .rposition(|message| matches!(message, Message::User(_)) && !is_artifact(message))
-        .map(|index| messages[index].head().id.clone())
+/// 「最后一轮」是最后一次模型交互产生的消息，即最后一条助手消息和它后面的工具结果；
+/// 用户提问之后还没有助手消息时，就是这条提问本身。没有用户与助手消息（只剩压缩产物）
+/// 时返回 `None`。
+pub(crate) fn current_round(messages: &[Message]) -> Option<MessageId> {
+    match messages.last() {
+        Some(message @ Message::User(_)) if !is_artifact(message) => {
+            Some(message.head().id.clone())
+        }
+        _ => messages
+            .iter()
+            .rev()
+            .find(|message| matches!(message, Message::Assistant(_)))
+            .map(|message| message.head().id.clone()),
+    }
 }
 
 /// 一次裁剪释放的预估 token 至少有这么多：窗口的两成不足时按它算，窗口未知时也按它算。

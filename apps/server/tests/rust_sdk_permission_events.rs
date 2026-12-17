@@ -660,13 +660,13 @@ async fn update(v2: &Client, workspace: &str, permission_mode: Option<Permission
             workspace: None,
         }),
         &SessionUpdateRequestV2 {
+            model: None,
             title: None,
             tag: None,
             metadata: None,
             permission: None,
             permission_mode,
             time: None,
-            model: None,
         },
     )
     .await

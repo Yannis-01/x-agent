@@ -1,5 +1,5 @@
 //! `file-backup` 的 Cordis 适配入口：把 [`FileBackup`] 绑定进 `FileBackupService`、订阅工具完成
-//! 事件建立文件变更记录、把 `file-history/updated` 映射到事件总线，并注册文件视图查询的 HTTP
+//! 事件建立文件变更记录、把 `session-management/file-history/updated` 映射到事件总线，并注册文件视图查询的 HTTP
 //! 端点。
 //!
 //! 服务类型由共享契约层定义，本 crate 只负责生命周期：`prepare` 透传配置 → `inject` 声明
@@ -21,6 +21,7 @@ use std::convert::Infallible;
 use std::io;
 use std::sync::Arc;
 
+use crate::codeagent::event_envelope::envelope_for;
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path};
 use context_management_contracts::session::file_backup::{
     FileBackupApi, FileHistoryError, FileHistoryUpdatedPayload,
@@ -195,19 +196,20 @@ fn mount_tool_result(ctx: &PluginRunContext, backup: FileBackup) -> Result<(), R
     Ok(())
 }
 
-/// 把 `file-history/updated` 端口映射到 Cordis 事件总线。
+/// 把 `session-management/file-history/updated` 端口映射到 Cordis 事件总线。
 struct CordisFileBackupEvents {
     ctx: Context,
 }
 
 impl FileBackupEvents for CordisFileBackupEvents {
     fn history_updated(&self, session_id: &SessionId) {
-        // 只带会话 ID：历史版本曾带全量状态副本导致事件膨胀（AR-FB-03）。
-        if let Err(error) = self
-            .ctx
-            .emit::<FileHistoryUpdatedEvent>(FileHistoryUpdatedPayload {
-                session_id: session_id.clone(),
-            })
+        // 业务属性为空、会话 ID 写在外层：历史版本曾带全量状态副本导致事件膨胀（AR-FB-03）。
+        if let Err(error) =
+            self.ctx
+                .emit::<FileHistoryUpdatedEvent>(envelope_for::<FileHistoryUpdatedEvent, _>(
+                    session_id,
+                    FileHistoryUpdatedPayload {},
+                ))
         {
             tracing::warn!(
                 target: LOG_TARGET,

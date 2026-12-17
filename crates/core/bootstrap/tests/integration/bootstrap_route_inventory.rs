@@ -1,11 +1,11 @@
-//! Ratchet for literal routes in the Bootstrap entry point and its extracted
+//! Ratchet for literal routes in the runtime entry point and its extracted
 //! lifecycle and approval-renewal contributors. The listener inventory covers
 //! the full runtime composition, including paths declared as constants.
 
 use std::collections::BTreeSet;
 
 const ROUTER_SOURCES: &[&str] = &[
-    include_str!("../../src/lib.rs"),
+    include_str!("../../../bootstrap-runtime/src/lib.rs"),
     include_str!("../../../plugins/interfaces-and-services/http-server/src/server_lifecycle.rs"),
     include_str!(
         "../../../plugins/agent-permissions-and-security/authorization-and-approval/src/http/renewal.rs"

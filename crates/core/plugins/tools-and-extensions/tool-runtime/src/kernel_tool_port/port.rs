@@ -480,6 +480,9 @@ fn settle_from_invocation(
                 ToolOutcome::Succeeded(ToolResultData { content })
             }
         }
+        Ok(RuntimeOutcome::Deferred { reason }) => ToolOutcome::Cancelled(CancellationData {
+            reason: reason.clone(),
+        }),
         Ok(RuntimeOutcome::Denied { reason, .. }) => ToolOutcome::Denied(DenialData {
             reason: DenialReason::Rejected,
             message: reason.clone(),

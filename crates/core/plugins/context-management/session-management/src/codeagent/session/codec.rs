@@ -551,12 +551,33 @@ fn boundary_from_disk(entry: &EntryValue) -> Projected {
     Projected::Message(boundary)
 }
 
+// 转录的链信息与扩展字段都使用 serde(flatten)。重开后链字段也可能出现在 meta，
+// 不能把这些磁盘信封字段当作消息内容参与安全点校验。助手的内层 metadata 不经过这里。
+fn extension_metadata(mut meta: BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+    for field in [
+        "sessionId",
+        "uuid",
+        "parentUuid",
+        "logicalParentUuid",
+        "timestamp",
+        "isSidechain",
+        "cwd",
+        "userType",
+        "version",
+        "format",
+        "_codeagentRevision",
+    ] {
+        meta.remove(field);
+    }
+    meta
+}
+
 /// 契约里的转录消息 → 会话消息。
 fn project_message(message: TranscriptMessage) -> Option<Message> {
     Some(match message {
         TranscriptMessage::User(entry) => {
             let mut meta = message_meta_from_flags(&entry.flags);
-            meta.extend(entry.meta);
+            meta.extend(extension_metadata(entry.meta));
             if entry.is_user_prompt {
                 meta.insert(USER_PROMPT.to_owned(), Value::Bool(true));
             }
@@ -602,7 +623,7 @@ fn project_message(message: TranscriptMessage) -> Option<Message> {
         }
         TranscriptMessage::System(entry) => {
             let mut meta = message_meta_from_flags(&entry.flags);
-            meta.extend(entry.meta);
+            meta.extend(extension_metadata(entry.meta));
             // 没有消息体的 system 条目是元数据记录，不进会话视图。
             let payload = entry.message?;
             let head = chain_head(&entry.chain, payload.id.clone(), meta);
@@ -645,7 +666,7 @@ fn provider_message_from_disk(entry: ProviderEntry) -> AttachmentMessage {
             .clone()
             .map(MessageId)
             .unwrap_or_default(),
-        entry.meta,
+        extension_metadata(entry.meta),
     );
     AttachmentMessage {
         head,

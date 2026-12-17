@@ -27,6 +27,7 @@ use context_management_contracts::session_management::service::compact::{
     SessionCompactedEvent,
 };
 use context_management_contracts::session_slug;
+use context_management_contracts::{EventEnvelope, SessionEventEnvelope, SessionId};
 use cordis_plugin_sdk::PluginRunContext;
 use core_runtime_services::public_events::{
     ErasedMapping, EventMapping, EventVisibility, Notification, NotificationScope,
@@ -53,7 +54,7 @@ const PROJECT_ID: &str = "default";
 
 /// 关闭后保留会话显示信息的时长。
 ///
-/// 删除请求在同一个调用里先关闭会话、再移除数据、最后发布 `session/next/deleted`，所以关闭后不
+/// 删除请求在同一个调用里先关闭会话、再移除数据、最后发布 `session-management/session/next/deleted`，所以关闭后不
 /// 立即丢弃显示信息。超过窗口的关闭会话在下一次登记或关闭时清理，避免长时间运行后无限积累。
 const CLOSED_SESSION_RETENTION: Duration = Duration::from_secs(60);
 
@@ -177,9 +178,11 @@ fn mappings() -> Vec<ErasedMapping> {
             "session_created",
             &["session.created"],
             EventVisibility::Workspace,
-            move |payload| {
+            move |envelope| {
+                let session_id = envelope.session_id();
+                let payload = &envelope.properties;
                 sessions.insert(
-                    payload.session_id.as_str(),
+                    session_id.as_str(),
                     SessionEntry {
                         cwd: payload.cwd.clone(),
                         created_at: now_ms(),
@@ -188,20 +191,20 @@ fn mappings() -> Vec<ErasedMapping> {
                 );
                 // 标题取创建请求里的 `title`，没有给出时用默认标题；随后的标题变更由
                 // `session.updated` 通知。
-                let title = requested_title(&payload.params)
-                    .unwrap_or_else(|| DEFAULT_TITLE.to_owned());
-                sessions.set_title(payload.session_id.as_str(), &title);
-                let session_facts = sessions.facts(payload.session_id.as_str())?;
+                let title =
+                    requested_title(&payload.params).unwrap_or_else(|| DEFAULT_TITLE.to_owned());
+                sessions.set_title(session_id.as_str(), &title);
+                let session_facts = sessions.facts(session_id.as_str())?;
                 Some(Notification {
                     event_type: "session.created",
                     scope: NotificationScope::Session {
-                        session_id: payload.session_id.as_str().to_owned(),
+                        session_id: session_id.as_str().to_owned(),
                     },
                     parent_session_id: None,
                     payload: serde_json::json!({
-                        "sessionID": payload.session_id.as_str(),
+                        "sessionID": session_id.as_str(),
                         "info": session_info(
-                            payload.session_id.as_str(),
+                            session_id.as_str(),
                             &session_facts,
                             &title,
                             &[],
@@ -218,7 +221,9 @@ fn mappings() -> Vec<ErasedMapping> {
             "session_state_restored",
             &[],
             EventVisibility::Workspace,
-            move |payload| {
+            move |envelope| {
+                let session_id = envelope.session_id();
+                let payload = &envelope.properties;
                 // 恢复已有会话不是新建，不产生对外通知；记下它的工作目录和创建时刻。
                 // 新登记的时刻：转录没有可靠的创建时间时取当前时刻。
                 let created_at = payload
@@ -227,7 +232,7 @@ fn mappings() -> Vec<ErasedMapping> {
                     .map(|created_at| created_at as f64)
                     .unwrap_or_else(now_ms);
                 sessions.insert(
-                    payload.session_id.as_str(),
+                    session_id.as_str(),
                     SessionEntry {
                         cwd: payload.cwd.clone(),
                         created_at,
@@ -245,8 +250,10 @@ fn mappings() -> Vec<ErasedMapping> {
             "session_closed",
             &["session.deleted"],
             EventVisibility::Workspace,
-            move |payload| {
-                let session_id = payload.session_id.as_str();
+            move |envelope| {
+                let session_id = envelope.session_id();
+                let payload = &envelope.properties;
+                let session_id = session_id.as_str();
                 // 关闭后会话不再可用：对外沿用 `session.deleted`，兼容既有客户端。
                 // 载荷按契约带完整 `info`：客户端按类型解码，缺字段会整条丢弃这个事件。
                 let notification = Notification {
@@ -275,17 +282,18 @@ fn mappings() -> Vec<ErasedMapping> {
             "session_deleted",
             &["session.next.deleted"],
             EventVisibility::Workspace,
-            move |payload| {
+            move |envelope| {
+                let session_id = envelope.session_id();
                 // 删除通知构造完再丢弃显示缓存；真实 Scope 释放仍由业务负责。
                 let notification = Notification {
                     event_type: "session.next.deleted",
                     scope: NotificationScope::Session {
-                        session_id: payload.session_id.as_str().to_owned(),
+                        session_id: session_id.as_str().to_owned(),
                     },
                     parent_session_id: None,
-                    payload: serde_json::json!({ "sessionID": payload.session_id.as_str() }),
+                    payload: serde_json::json!({ "sessionID": session_id.as_str() }),
                 };
-                sessions.remove(payload.session_id.as_str());
+                sessions.remove(session_id.as_str());
                 Some(notification)
             },
         )
@@ -298,8 +306,10 @@ fn mappings() -> Vec<ErasedMapping> {
             "message_created",
             &["message.created", "message.part.updated"],
             EventVisibility::Workspace,
-            move |payload| {
-                created_notifications(&sessions, payload.session_id.as_str(), &payload.message)
+            move |envelope| {
+                let session_id = envelope.session_id();
+                let payload = &envelope.properties;
+                created_notifications(&sessions, session_id.as_str(), &payload.message)
             },
         )
         .into()
@@ -311,8 +321,10 @@ fn mappings() -> Vec<ErasedMapping> {
             "message_body_updated",
             &["message.updated"],
             EventVisibility::Workspace,
-            move |payload| {
-                let session_id = payload.session_id.as_str();
+            move |envelope| {
+                let session_id = envelope.session_id();
+                let payload = &envelope.properties;
+                let session_id = session_id.as_str();
                 let parent_id = matches!(payload.message, Message::Assistant(_))
                     .then(|| sessions.parent_for_assistant(session_id))
                     .flatten();
@@ -336,9 +348,11 @@ fn mappings() -> Vec<ErasedMapping> {
             "message_removed",
             &["message.removed"],
             EventVisibility::Workspace,
-            move |payload: &MessageRemovedPayload| {
+            move |envelope: &EventEnvelope<MessageRemovedPayload>| {
+                let session_id = envelope.session_id();
+                let payload = &envelope.properties;
                 let message = payload.info.as_ref().map(|info| &info.message);
-                let session_id = payload.session_id.as_str();
+                let session_id = session_id.as_str();
                 let mut notification_payload = serde_json::json!({ "sessionID": session_id });
                 if let Some(message) = message {
                     // system 角色没有可表达的消息头；删除通知仍应保留 sessionID/messageID，
@@ -367,17 +381,19 @@ fn mappings() -> Vec<ErasedMapping> {
             "session_reverted",
             &["session.reverted"],
             EventVisibility::Workspace,
-            move |payload| {
+            move |envelope| {
+                let session_id = envelope.session_id();
+                let payload = &envelope.properties;
                 let mut notification = Notification {
                     event_type: "session.reverted",
                     scope: NotificationScope::Session {
-                        session_id: payload.session_id.as_str().to_owned(),
+                        session_id: session_id.as_str().to_owned(),
                     },
                     parent_session_id: None,
-                    payload: serde_json::json!({ "sessionID": payload.session_id.as_str() }),
+                    payload: serde_json::json!({ "sessionID": session_id.as_str() }),
                 };
                 let properties = EventSessionRevertedProperties {
-                    session_id: payload.session_id.to_string(),
+                    session_id: session_id.to_string(),
                     message_id: Some(payload.message_id.0.clone()),
                     part_id: payload.part_id.as_ref().map(|part_id| part_id.to_string()),
                     snapshot: payload.snapshot.as_ref().map(|snapshot| {
@@ -398,17 +414,18 @@ fn mappings() -> Vec<ErasedMapping> {
         "file_history_updated",
         &["file_history.updated"],
         EventVisibility::Workspace,
-        move |payload: &FileHistoryUpdatedPayload| {
+        move |envelope: &EventEnvelope<FileHistoryUpdatedPayload>| {
+            let session_id = envelope.session_id();
             let mut notification = Notification {
                 event_type: "file_history.updated",
                 scope: NotificationScope::Session {
-                    session_id: payload.session_id.as_str().to_owned(),
+                    session_id: session_id.as_str().to_owned(),
                 },
                 parent_session_id: None,
-                payload: serde_json::json!({ "sessionID": payload.session_id.as_str() }),
+                payload: serde_json::json!({ "sessionID": session_id.as_str() }),
             };
             notification.payload = serde_json::to_value(EventFileHistoryUpdatedProperties {
-                session_id: payload.session_id.to_string(),
+                session_id: session_id.to_string(),
                 file_history: None,
             })
             .ok()?;
@@ -423,19 +440,21 @@ fn mappings() -> Vec<ErasedMapping> {
             &["session.updated"],
             EventVisibility::Workspace,
             // 每次写入各发一条：通知带的是本次变更，合并会丢掉中间那次写入的键。
-            move |payload| {
-                sessions.set_title(payload.session_id.as_str(), &payload.title);
-                let session_facts = sessions.facts(payload.session_id.as_str())?;
+            move |envelope| {
+                let session_id = envelope.session_id();
+                let payload = &envelope.properties;
+                sessions.set_title(session_id.as_str(), &payload.title);
+                let session_facts = sessions.facts(session_id.as_str())?;
                 Some(Notification {
                     event_type: "session.updated",
                     scope: NotificationScope::Session {
-                        session_id: payload.session_id.as_str().to_owned(),
+                        session_id: session_id.as_str().to_owned(),
                     },
                     parent_session_id: None,
                     payload: serde_json::json!({
-                        "sessionID": payload.session_id.as_str(),
+                        "sessionID": session_id.as_str(),
                         "info": session_info(
-                            payload.session_id.as_str(),
+                            session_id.as_str(),
                             &session_facts,
                             &payload.title,
                             &payload.changed_entries,
@@ -450,17 +469,19 @@ fn mappings() -> Vec<ErasedMapping> {
         "compact_boundary",
         &["compact_boundary"],
         EventVisibility::Workspace,
-        move |payload: &CompactBoundary| {
+        move |envelope: &EventEnvelope<CompactBoundary>| {
+            let session_id = envelope.session_id();
+            let payload = &envelope.properties;
             Some(Notification {
                 event_type: "compact_boundary",
                 scope: NotificationScope::Session {
-                    session_id: payload.session_id.as_str().to_owned(),
+                    session_id: session_id.as_str().to_owned(),
                 },
                 parent_session_id: None,
                 payload: serde_json::json!({
                     // `compact_boundary` 不在 core-wire 契约里，按固定格式发：
                     // {sessionID, trigger, preTokens, messageSummarized, preservedSegment}
-                    "sessionID": payload.session_id.as_str(),
+                    "sessionID": session_id.as_str(),
                     "trigger": match payload.trigger {
                         CompactTrigger::Manual => "manual",
                         CompactTrigger::Auto | CompactTrigger::Reactive => "auto",
@@ -477,10 +498,12 @@ fn mappings() -> Vec<ErasedMapping> {
         "compaction_ended",
         &["session.next.compaction.ended"],
         EventVisibility::Workspace,
-        move |payload: &CompactionEnded| {
+        move |envelope: &EventEnvelope<CompactionEnded>| {
+            let session_id = envelope.session_id();
+            let payload = &envelope.properties;
             let mut properties = serde_json::json!({
                 "timestamp": now_ms(),
-                "sessionID": payload.session_id.as_str(),
+                "sessionID": session_id.as_str(),
                 "messageID": format!("compact-summary-{}", payload.operation_id),
                 // wire 的 reason 只有 auto / manual，按触发来源区分；
                 // 失败与中止的明细走可选的 `error`。
@@ -506,7 +529,7 @@ fn mappings() -> Vec<ErasedMapping> {
             Some(Notification {
                 event_type: "session.next.compaction.ended",
                 scope: NotificationScope::Session {
-                    session_id: payload.session_id.as_str().to_owned(),
+                    session_id: session_id.as_str().to_owned(),
                 },
                 parent_session_id: None,
                 payload: properties,
@@ -518,17 +541,19 @@ fn mappings() -> Vec<ErasedMapping> {
         "session_compacted",
         &["session.compacted"],
         EventVisibility::Workspace,
-        move |payload: &SessionCompacted| {
+        move |envelope: &EventEnvelope<SessionCompacted>| {
+            let session_id = envelope.session_id();
+            let payload = &envelope.properties;
             Some(Notification {
                 event_type: "session.compacted",
                 scope: NotificationScope::Session {
-                    session_id: payload.session_id.as_str().to_owned(),
+                    session_id: session_id.as_str().to_owned(),
                 },
                 parent_session_id: None,
                 payload: serde_json::json!({
                     // core-wire 的 `session.compacted` 只认这些字段（deny_unknown_fields）；
                     // 其余统计项都是可选的，没有就不写。
-                    "sessionID": payload.session_id.as_str(),
+                    "sessionID": session_id.as_str(),
                     "trigger": match payload.trigger {
                         CompactTrigger::Manual => "manual",
                         CompactTrigger::Auto | CompactTrigger::Reactive => "auto",
@@ -538,7 +563,7 @@ fn mappings() -> Vec<ErasedMapping> {
         },
     )
     .into();
-    // 上下文用量：`context/usage` 只在轮次结束时发布，不设节流；按 core-wire 的
+    // 上下文用量：`session-management/context/usage` 只在轮次结束时发布，不设节流；按 core-wire 的
     // `session.updated` 通知发出，`info` 是给客户端做增量刷新的最小快照。
     let context_usage = {
         let sessions = Arc::clone(&sessions);
@@ -546,17 +571,19 @@ fn mappings() -> Vec<ErasedMapping> {
             "context_usage",
             &["session.updated"],
             EventVisibility::Workspace,
-            move |payload: &ContextUsage| {
+            move |envelope: &EventEnvelope<ContextUsage>| {
+                let session_id = envelope.session_id();
+                let payload = &envelope.properties;
                 let directory = sessions
-                    .facts(payload.session_id.as_str())
+                    .facts(session_id.as_str())
                     .map(|facts| facts.directory);
                 Some(Notification {
                     event_type: "session.updated",
                     scope: NotificationScope::Session {
-                        session_id: payload.session_id.as_str().to_owned(),
+                        session_id: session_id.as_str().to_owned(),
                     },
                     parent_session_id: None,
-                    payload: context_usage_payload(payload, directory.as_deref()),
+                    payload: context_usage_payload(&session_id, payload, directory.as_deref()),
                 })
             },
         )
@@ -566,16 +593,18 @@ fn mappings() -> Vec<ErasedMapping> {
         "compaction_started",
         &["session.next.compaction.started"],
         EventVisibility::Workspace,
-        move |payload: &CompactionStarted| {
+        move |envelope: &EventEnvelope<CompactionStarted>| {
+            let session_id = envelope.session_id();
+            let payload = &envelope.properties;
             Some(Notification {
                 event_type: "session.next.compaction.started",
                 scope: NotificationScope::Session {
-                    session_id: payload.session_id.as_str().to_owned(),
+                    session_id: session_id.as_str().to_owned(),
                 },
                 parent_session_id: None,
                 payload: serde_json::json!({
                     "timestamp": now_ms(),
-                    "sessionID": payload.session_id.as_str(),
+                    "sessionID": session_id.as_str(),
                     "messageID": format!("compact-summary-{}", payload.operation_id),
                     "reason": match payload.trigger {
                         CompactTrigger::Manual => "manual",
@@ -590,16 +619,18 @@ fn mappings() -> Vec<ErasedMapping> {
         "compaction_delta",
         &["session.next.compaction.delta"],
         EventVisibility::Workspace,
-        move |payload: &CompactionDelta| {
+        move |envelope: &EventEnvelope<CompactionDelta>| {
+            let session_id = envelope.session_id();
+            let payload = &envelope.properties;
             Some(Notification {
                 event_type: "session.next.compaction.delta",
                 scope: NotificationScope::Session {
-                    session_id: payload.session_id.as_str().to_owned(),
+                    session_id: session_id.as_str().to_owned(),
                 },
                 parent_session_id: None,
                 payload: serde_json::json!({
                     "timestamp": now_ms(),
-                    "sessionID": payload.session_id.as_str(),
+                    "sessionID": session_id.as_str(),
                     "messageID": format!("compact-summary-{}", payload.operation_id),
                     "text": payload.text,
                 }),
@@ -664,7 +695,7 @@ fn session_deleted_payload(
     })
 }
 
-/// `context/usage` → `session.updated` 的载荷。
+/// `session-management/context/usage` → `session.updated` 的载荷。
 ///
 /// `SessionTokens` 没有独立的估算字段：缓存写入与命中之和放在 `cache.read`，已用的上下文
 /// 总量放在 `contextTokens`，当前模型的窗口上限放在 `contextWindow`。客户端要「已用 + 窗口」
@@ -672,9 +703,14 @@ fn session_deleted_payload(
 ///
 /// `directory` 只在会话登记过工作目录时带上：客户端用它把这次测量绑定到当前工作区，缺了就
 /// 丢弃整条测量——用量是会话级的，跨工作区的样本会让侧栏显示错误的占用。
-fn context_usage_payload(payload: &ContextUsage, directory: Option<&str>) -> serde_json::Value {
+fn context_usage_payload(
+    session_id: &SessionId,
+    payload: &ContextUsage,
+    directory: Option<&str>,
+) -> serde_json::Value {
+    let session_id = session_id.as_str();
     let mut info = serde_json::json!({
-        "id": payload.session_id.as_str(),
+        "id": session_id,
         "tokens": {
             "input": payload.input_usage as f64,
             "output": payload.output_usage as f64,
@@ -687,7 +723,7 @@ fn context_usage_payload(payload: &ContextUsage, directory: Option<&str>) -> ser
         info["directory"] = serde_json::Value::String(directory.to_owned());
     }
     serde_json::json!({
-        "sessionID": payload.session_id.as_str(),
+        "sessionID": session_id,
         "info": info,
     })
 }
