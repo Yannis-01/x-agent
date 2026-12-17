@@ -197,3 +197,31 @@ fn delayed_append_cannot_recreate_a_deleted_session() {
     Writer::default().record(pending);
     assert!(!session.exists());
 }
+
+#[test]
+fn ut_lazy_queue_spawns_only_on_first_submit_and_closes_when_idle() {
+    let idle = Queue::lazy(|_| None);
+    assert!(idle.close().is_none());
+
+    let home = tempfile::tempdir().unwrap();
+    let session_dir = home.path().join("session");
+    fs::create_dir(&session_dir).unwrap();
+    let lookup_dir = session_dir.clone();
+    let active = Queue::lazy(move |id| (id == "session").then(|| lookup_dir.clone()));
+
+    let llm_dir = session_dir.join("llm");
+    let entry = Entry::new(llm_dir.clone(), identity(), 1, Payload::Error(429, None));
+    assert!(active.submit(entry));
+
+    let handle = active
+        .close()
+        .expect("lazy queue should spawn recorder thread after first submit");
+    handle.join().unwrap();
+    assert!(llm_dir.join(ACTIVE).is_file());
+    assert!(!active.submit(Entry::new(
+        llm_dir,
+        identity(),
+        1,
+        Payload::Error(503, None),
+    )));
+}

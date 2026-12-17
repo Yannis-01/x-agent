@@ -322,10 +322,10 @@ fn buffered_log_writer(
     tracing_appender::non_blocking::WorkerGuard,
 ) {
     let appender = tracing_appender::rolling::daily(directory, filename);
-    // 默认 128k 槽预分配环缓冲空闲即占 ~4MB；收紧到 8192（~256KB）。
+    // 默认 128k 槽预分配环缓冲空闲即占 ~4MB；收紧到 1024（每通道仅 ~32KB 槽元数据）。
     // 突发日志超出缓冲时按 non_blocking 文档化的有损语义丢行，可接受。
     tracing_appender::non_blocking::NonBlockingBuilder::default()
-        .buffered_lines_limit(8192)
+        .buffered_lines_limit(1024)
         .finish(appender)
 }
 
