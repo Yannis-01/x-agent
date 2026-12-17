@@ -71,8 +71,10 @@
 
 ### 第二步：搬家（M8 决定 + M9 按域搬，可并行）
 
-- [ ] **M8〔Doc〕一行决定：parent_session_id 放哪（D3）**
-  - 不是代码 commit；必须存在于 task-jobs 搬家之前。
+- [x] **M8〔Doc〕一行决定：parent_session_id 放哪（D3）**
+  - 决定：父会话身份放**业务载荷**（properties 携带，如 task-jobs 的 `routing.parent_session_id`），读侧 conversions 按需注入 `parentSessionID`；信封路径不使用账本记录层的 `parent_session_id` 字段（该字段留给旧记录）。
+  - 依据：远端 a85407403 先例——会话生命周期事件把 `parent_session_id`/`parent_type` 放载荷、wire 翻译带出 `parentID`/`parentType`，客户端字段已在 core-wire 声明。
+  - 迁 task-jobs / agent-coordination 时：载荷已带 parent（routing 字段），只需在 conversions 的 task.* 条目里补 `parentSessionID` 注入，wire 输出与迁移前一致。
 
 - [ ] **M9〔Feature ×12 域〕旧事件搬家（约 45 处调用）**
   - 一个业务域一个 commit。每条四件事：Args 改信封、emit 前装信封（编号 uuid v7 + 时间，照 `crates/core/plugins/tools-and-extensions/hook-management/src/plugin/hook_envelope.rs` 的写法）、注册改新形态、整形函数登记到 conversions 表。
