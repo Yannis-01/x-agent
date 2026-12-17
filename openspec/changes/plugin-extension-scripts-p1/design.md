@@ -103,10 +103,13 @@ routed_skills: []
 调用。插件脚本不调用宿主注册接口，因为脚本运行在单元内，装载前无法注册自己，
 且启用状态由宿主设置决定。
 
-### D1-2. 晚绑定句柄 + 实例缓存解决挂载顺序
+### D1-2. sidecar 主动注册服务 + 实例缓存解决挂载顺序
 
-插件管理先于 sidecar 挂载，`apply` 时 `service_snapshot::<PluginExtensionService>()`
-必然为空。设计用共享晚绑定句柄与实例缓存：
+插件管理先于 sidecar 挂载。不要把 `PluginExtensionService` 声明为插件管理的可选
+依赖：Cordis 会把“可选依赖从缺失变为可用”视为 target 变化，退休并重新 `apply`
+插件管理，导致技能、命令、子代理与 MCP 被重复注销/登记。
+
+设计改为 sidecar 主动注册：
 
 ```rust
 type ExtensionHandle = Arc<RwLock<Option<Arc<PluginExtensionService>>>>;
@@ -115,19 +118,16 @@ type ExtensionHandle = Arc<RwLock<Option<Arc<PluginExtensionService>>>>;
 - `PluginCatalog` 持有句柄和 `Arc<RwLock<Vec<Arc<PluginInstance>>>>` 最近实例缓存；
   `reconcile_reported` 在已持有 `reconciling` 锁时更新缓存并调用内部的
   `reconcile_extensions_locked(&instances)`，不再获取该锁。
-- 插件管理 `apply` 启动一个绑定 `PluginRunContext` 取消信号的后台任务，每 250ms
-  重新 `service_snapshot`，最长 60 秒；发现服务后写入句柄并只调用
-  `reconcile_extensions_from_cache()`（先获取 `reconciling` 锁，再调用内部方法），
-  不重复登记技能、命令、子代理与 MCP。超时
-  记录 `warn`，包含已启用插件数；`CODEAGENT_PLUGIN_EXTENSIONS` 关闭时不启动轮询，
-  避免误导性告警。
-- 完整 reconcile 把失败写入 `Reconciled.extension_failures`；轮询路径把报告写入
-  `PluginCatalog.last_extension_report` 并记录日志。轮询与设置变化不会用旧缓存
-  覆盖新状态。
-- `ConfigChanged` 与 `server.reload` 触发的完整 reconcile 会再次调用扩展 reconcile，
-  因此服务晚于 60 秒发布仍可在下一次设置变化时恢复。
-- `retire` 先执行扩展清理再设置 `retired`；轮询任务在上下文取消时退出，不会在
-  退役后重新注册。
+- `PluginManagementService` 增加 `register_extension_service(Arc<PluginExtensionService>)`：
+  写入句柄后调用 `reconcile_extensions_from_cache()`（先获取 `reconciling` 锁，再调用
+  内部方法），不重复登记技能、命令、子代理与 MCP。
+- `ExtensionSidecarPlugin::apply` 在发布 `PluginExtensionService` 后调用该方法；
+  插件管理不再启动服务发现轮询，也没有 60 秒超时告警。
+- 完整 reconcile 把失败写入 `Reconciled.extension_failures`；直接注册路径把报告写入
+  `PluginCatalog.last_extension_report` 并记录日志。注册与设置变化不会用旧缓存覆盖
+  新状态。
+- `retire` 先执行扩展清理再设置 `retired`；句柄随目录退役失效，不会在退役后重新
+  注册。
 
 ### D1-3. 索引键与插件 ID
 
@@ -165,7 +165,9 @@ plugin-extension:<name>@<marketplace>:<version>:<scope>:<install-hash>:<file>
 
 扫描 `<插件根目录>/extensions/`：
 
-- 递归最大深度 8；跳过 `node_modules`、`.git`、隐藏目录与目录符号链接。
+- 递归最大深度 8（`extensions/` 自身为第 0 层，第 8 层文件仍接受，第 9 层跳过）；
+  跳过 `node_modules`、`.git`、隐藏目录与目录符号链接；`extensions/` 自身是符号
+  链接时整个目录跳过。
 - 只接受 `.ts`、`.js`、`.mjs`、`.cjs` 文件；按规范化相对路径排序。
 - 单插件最多 256 个脚本；超出的部分计入 `skipped` 并记录警告。
 - 单个文件超过 `DEFAULT_MAX_FILE_BYTES` 时跳过并计入 `failed`。
@@ -182,7 +184,8 @@ plugin-extension:<name>@<marketplace>:<version>:<scope>:<install-hash>:<file>
 - `register_plugin_extension(request, policy)`：清除该插件 ID 的
   `disabled_plugins` 标记，保存 `ExtensionPolicy` 与入口白名单，调用
   `register_plugin`；若单元已 Ready 则立即 `load_plugin`，失败计入报告但保留
-  登记，等待下一次 reconcile 或单元重启。注册失败时回滚策略与白名单。
+  登记，等待下一次 reconcile 或单元重启。注册失败时回滚策略、白名单与
+  `disabled_plugins` 标记。
 - `unregister_plugin_extension(plugin_id)`：使用不嵌套 `start_lock` 的专用卸载
   路径：持有 `start_lock` 时只调用 `request_now`，不调用会再次获取
   `start_lock` 的 `begin_request`。单元 Ready 且插件已装载时先发送
@@ -199,9 +202,10 @@ plugin-extension:<name>@<marketplace>:<version>:<scope>:<install-hash>:<file>
 `ExtensionPolicy { project: Option<PathBuf> }` 按 `plugin_id` 保存。桥接层统一
 使用 `allows(plugin, session)`：
 
-- 策略存在且 `project = None` → 允许全部具体会话。
+- 策略存在且 `project = None` → 允许全部具体会话；cwd 未知时也允许，工具上下文
+  回退到插件安装根目录。
 - 策略存在且 `project = Some(root)` → 会话 cwd 已知且位于 `root` 内才允许。
-- 会话 ID 为空或 `*`、cwd 未知 → 拒绝。
+- 会话 ID 为空或 `*` → 拒绝。
 
 带策略的插件扩展完全跳过 grant 的会话匹配：
 
@@ -282,13 +286,17 @@ verbatim 前缀；Windows 比较使用规范化后的路径，失败按拒绝处
 
 ### D1-9. 工具命名空间与执行隔离
 
-插件扩展声明的工具注册为 `plugin:<插件名>:<工具名>`，执行时把原名回传给单元。
+插件扩展声明的工具注册为
+`plugin.<插件名>.<脚本文件名>.<工具名>`（`ToolName` 只接受字母、数字、`_`、
+`-` 与 `.`），执行时把原名回传给单元。脚本文件名用于区分同一插件内多个脚本
+声明的同名工具。
 工具注册是进程级的，模型侧工具清单不按会话裁剪；项目隔离在执行层强制：
 `execute_extension_tool` 调用 `bridge.execute_tool`，后者在执行前、拉起单元后、
 返回后三次检查 `allows(plugin_id, session_id)`，项目外会话得到
-`extension outside session scope`。`ToolContext.directory` 与 `worktree` 使用会话
-cwd（通过 `bridge.session_cwd(session_id)` 获取）；cwd 未知时，用户级扩展回退到
-插件安装根目录，项目级扩展已被 `allows` 拒绝，不会执行。
+`extension outside session scope`。插件扩展工具的 `ToolContext.directory` 与
+`worktree` 使用会话 cwd（通过 `bridge.session_cwd(session_id)` 获取）；cwd 未知时，
+用户级扩展回退到插件安装根目录，项目级扩展已被 `allows` 拒绝，不会执行。旧扩展
+工具继续使用进程 workspace，行为不变。
 
 该行为与现有旧扩展工具一致；按会话裁剪模型侧工具清单需要会话级 tool scope，
 不在本次范围内，记录为后续项。
@@ -345,7 +353,8 @@ struct PluginExtensionFailure {
 `0` / `false` / `off` / `no` 时关闭。关闭时：
 
 - `mount_extension_sidecar` 仍为旧扩展挂载 sidecar；
-- `ExtensionSidecarPlugin::apply` 不发布 `PluginExtensionService`；
+- `ExtensionSidecarPlugin::apply` 不发布 `PluginExtensionService`，也不调用
+  `register_extension_service`；
 - 已运行的单元在下一次空闲退出或进程重启后不再装载插件扩展；
 - 旧扩展来源不受影响。
 
@@ -396,7 +405,7 @@ session-scoped 桥接使用 `HookAudience::PluginExtensions`，`dispatch_tool_ho
 | 新条目 | 首次发现 | `PendingRegister` | 尝试注册/装载 |
 | `PendingRegister` | 注册或装载成功 | `Registered` | 记录成功 |
 | `PendingRegister` | 注册或装载失败 | `PendingRegister` | 记录失败，下一次 reconcile 重试 |
-| `PendingRegister` | 来源被禁用/移除 | 删除 | 不再注册 |
+| `PendingRegister` | 来源被禁用/移除 | 删除 | 不再注册；不计入 `removed` |
 | `Registered` | 来源被禁用/移除 | `PendingRemove` | 尝试卸载 |
 | `PendingRemove` | 卸载成功或单元未就绪 | 删除 | 清理本地状态 |
 | `PendingRemove` | 卸载失败 | `PendingRemove` | 记录失败，下一次 reconcile 重试 |
@@ -445,7 +454,7 @@ retire 的扩展清理是 best-effort：个别卸载失败不阻止技能、命�
   reload 重试；测试覆盖晚于 5 秒挂载。
 - [动态安全插件无法进入单元归因列表] → 内核侧统一安全视图与 fail-closed 仍
   生效；记录限制，后续可扩展 `security/update` 通知。
-- [插件扩展工具与旧工具同名] → 工具名加 `plugin:<插件名>:` 前缀；测试覆盖同名
+- [插件扩展工具与旧工具同名] → 工具名加 `plugin.<插件名>.` 前缀；测试覆盖同名
   工具并存。
 - [没有 ToolRuntimeService 时 sidecar 插件无法挂载] → ToolRuntimeService 是
   `ExtensionSidecarPlugin` 的硬依赖；缺失时插件不激活，`mount_extension_sidecar`
@@ -510,10 +519,10 @@ retire 的扩展清理是 best-effort：个别卸载失败不阻止技能、命�
 | 运行时开关关闭且存在旧扩展 | `CODEAGENT_PLUGIN_EXTENSIONS=0`，旧扩展存在 | `fn disabled_flag_keeps_legacy_extensions()` | sdv | 旧扩展加载，插件扩展不注册 `[design.md:D1-11]` |
 | 运行时开关关闭且无旧扩展 | `CODEAGENT_PLUGIN_EXTENSIONS=0`，无旧扩展 | `fn disabled_flag_without_legacy_does_not_mount()` | sdv | 不挂载、不发布服务、不注册插件扩展 `[design.md:D1-11]` |
 | 默认启用 | 未设置开关 | `fn feature_is_enabled_by_default()` | sdv | 插件扩展注册 `[design.md:D1-11]` |
-| 晚于 5 秒挂载 | 服务在第 6 秒发布 | `fn late_mount_is_reconciled()` | sdv | 扩展被注册，且不重复登记其他组件 `[design.md:D1-2]` |
+| sidecar 主动注册 | sidecar 发布服务并调用 register_extension_service | `fn service_registration_reconciles_extensions()` | sdv | 扩展被注册，且不重复登记其他组件 `[design.md:D1-2]` |
 | retire 清理 | 先注册再调用 retire | `fn retire_unregisters_plugin_extensions()` | sdv | 扩展被注销 `[design.md:D1-13]` |
 | retire 部分卸载失败 | 一个扩展拒绝 unload 后 retire | `fn retire_continues_after_failed_extension_unload()` | sdv | 记录失败，其他组件继续退役 `[design.md:D1-16]` |
-| 轮询失败进入 reload 报告 | 仅轮询发现扩展失败后 reload | `fn reload_reports_poller_extension_failure()` | sdv | reload 结果含失败 `[design.md:D1-10]` |
+| 注册路径失败进入 reload 报告 | 仅直接注册发现扩展失败后 reload | `fn reload_reports_registration_extension_failure()` | sdv | reload 结果含失败 `[design.md:D1-10]` |
 | 安全插件基础 ID 映射 | 基础 ID 在安全集合 | `fn security_plugin_base_id_marks_extensions()` | sdv | 扩展 ID 进入统一安全视图，权限预检 fail-closed `[design.md:D1-12]` |
 | session-scoped 下安装插件 hook | 旧版 session requirement + 插件扩展 | `fn hooks_are_installed_with_plugin_extensions()` | sdv | tool-before/after/permission.ask 安装 `[design.md:D1-14]` |
 | session-scoped hook 不影响旧扩展 | 旧版 session requirement，无插件扩展 | `fn session_scoped_hooks_ignore_legacy_extensions()` | sdv | 旧扩展不参与这些 hook `[design.md:D1-14]` |
@@ -528,7 +537,7 @@ retire 的扩展清理是 best-effort：个别卸载失败不阻止技能、命�
 | reload 报告扩展失败 | reload 时扩展扫描失败 | `fn reload_reports_extension_failures()` | sdv | `ReloadPartResult` 含插件与文件 `[design.md:D1-10]` |
 | set_active(None) 保留 cwd | 先记录 cwd 再清空活跃会话 | `fn set_active_none_keeps_session_cwd()` | sdv | cwd 映射保留 `[design.md:D1-7]` |
 | 完整 reconcile 不死锁 | 启动时完整 reconcile 与轮询并发 | `fn full_reconcile_does_not_deadlock()` | sdv | 两条路径都完成，报告不丢 `[design.md:D1-2]` |
-| 关闭开关不轮询 | `CODEAGENT_PLUGIN_EXTENSIONS=0` | `fn disabled_flag_skips_poller()` | sdv | 不启动轮询、无超时告警 `[design.md:D1-2]` |
+| 关闭开关不注册 | `CODEAGENT_PLUGIN_EXTENSIONS=0` | `fn disabled_flag_skips_service_registration()` | sdv | 不发布服务、不调用注册 `[design.md:D1-2]` |
 | 缺少 ToolRuntimeService | 无工具运行时 | `fn missing_tool_runtime_fails_mount()` | sdv | 返回错误且不发布服务 `[design.md:D1-17]` |
 | 关闭开关且缺少 ToolRuntimeService | 开关关闭，无工具运行时 | `fn flag_off_without_tool_runtime_keeps_legacy_behavior()` | sdv | 不返回错误、不发布服务、旧扩展按原逻辑处理 `[design.md:D1-17]` |
 
