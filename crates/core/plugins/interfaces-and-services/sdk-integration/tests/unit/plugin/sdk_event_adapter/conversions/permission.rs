@@ -1,5 +1,6 @@
 //! 权限事件转换：新格式转换为 SDK 字段，历史格式交回调用方原样输出，结果能按 SDK 类型解码。
 use super::*;
+use crate::plugin::sdk_event_adapter::adapt_public_event;
 use core_contracts::sse_event::EnvelopeVisibility;
 use core_wire::events::permission::{
     EventPermissionAskedProperties, EventPermissionModeChangedProperties,
@@ -376,4 +377,47 @@ fn sdv_invalid_new_format_fails() {
         };
         assert!(failed.is_err(), "{kind}: {source}");
     }
+}
+
+/// SDV for the table keys of the envelope-path permission events.
+/// # Brief
+/// Records written through the envelope path carry the process event names; the table maps both
+/// generations to the same adapters, so a domain-name record and a legacy wire-name record
+/// produce the same SDK event.
+#[test]
+fn sdv_domain_name_keys_translate_envelope_records() {
+    let mode_properties = json!({ "mode": "plan", "revision": 2 });
+    let mode_wire = json!({ "sessionID": "s", "mode": "plan", "available": true });
+    let domain_mode = adapt_public_event(&event(
+        "permission/session.mode_changed",
+        mode_properties.clone(),
+    ))
+    .expect("a domain-name mode record adapts");
+    let legacy_mode = adapt_public_event(&event("permission.mode_changed", mode_properties))
+        .expect("a legacy mode record adapts");
+    assert_eq!(domain_mode, ("permission.mode_changed".to_owned(), mode_wire));
+    assert_eq!(domain_mode, legacy_mode);
+
+    let rules_source = json!({
+        "allow_rules": { "localSettings": ["Bash(git status)"] },
+        "deny_rules": {},
+        "ask_rules": { "session": ["Bash(git push)"] },
+        "revision": 5
+    });
+    let rules_wire = json!({
+        "sessionID": "s",
+        "allowRules": { "localSettings": ["Bash(git status)"] },
+        "denyRules": {},
+        "askRules": { "session": ["Bash(git push)"] }
+    });
+    let domain_rules =
+        adapt_public_event(&event("permission/rules.updated", rules_source.clone()))
+            .expect("a domain-name rules record adapts");
+    let legacy_rules = adapt_public_event(&event("permission.rules_updated", rules_source))
+        .expect("a legacy rules record adapts");
+    assert_eq!(
+        domain_rules,
+        ("permission.rules_updated".to_owned(), rules_wire)
+    );
+    assert_eq!(domain_rules, legacy_rules);
 }

@@ -31,6 +31,16 @@ static EVENT_ADAPTERS: LazyLock<HashMap<&str, EventAdapter>> = LazyLock::new(|| 
             "permission.rules_updated",
             permission::rules_updated as EventAdapter,
         ),
+        // 信封路径的权限事件按进程事件名落账，读侧同样翻译成 SDK 帧；
+        // 上面的 wire 名键服务迁移前写入的旧记录。
+        (
+            "permission/session.mode_changed",
+            permission::mode_changed as EventAdapter,
+        ),
+        (
+            "permission/rules.updated",
+            permission::rules_updated as EventAdapter,
+        ),
         // 账本里的领域信封记录：读到这里才翻译成 SDK 帧；写入侧不做投影。
         (
             "agent-runtime/loop.llm_chunk_received",
