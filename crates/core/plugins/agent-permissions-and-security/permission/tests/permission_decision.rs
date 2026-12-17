@@ -419,9 +419,10 @@ async fn sdv_path_safety_external_allow() {
 
 /// SDV for bypassPermissions not being confined to the allowed directories.
 /// # Brief
-/// In bypassPermissions mode a path outside the allowed directories and a cd outside followed by
-/// git are allowed like any other ask; the other four confined modes keep their results, and an
-/// explicitly configured external directory deny rule still denies in bypassPermissions mode.
+/// In bypassPermissions mode a path outside the allowed directories is allowed like any other ask:
+/// only an explicitly configured external directory deny rule denies it. The cd outside followed
+/// by git combination is a built-in deny and still denies in bypassPermissions mode. The other
+/// four confined modes keep their results.
 #[tokio::test]
 async fn sdv_path_safety_bypass_skips_directory_check() {
     let (runtime, plugin) = mounted(config()).await;
@@ -435,7 +436,7 @@ async fn sdv_path_safety_bypass_skips_directory_check() {
         code(&decide(&root, "ask-tool", outside_write.clone()).await),
         "allow"
     );
-    assert_eq!(code(&decide(&root, "Bash", cd_git.clone()).await), "allow");
+    assert_eq!(code(&decide(&root, "Bash", cd_git.clone()).await), "deny");
     for (mode, expected) in [
         ("default", "ask"),
         ("plan", "deny"),
@@ -481,7 +482,8 @@ async fn sdv_path_safety_bypass_skips_directory_check() {
 /// # Brief
 /// In auto mode a path outside the allowed directories no longer overrides the classifier: its
 /// Allow, Ask and Deny are returned as given. Without a classifier the existing fallback applies,
-/// so an outside read is allowed and an outside write is denied.
+/// so an outside read is allowed and an outside write is denied. The built-in cd+git deny runs
+/// before the classifier and denies regardless of the classifier outcome.
 #[tokio::test]
 async fn sdv_path_safety_auto_keeps_classifier_result() {
     let outside_write = json!({ "isReadOnly": false, "resolvedFilePath": "/outside/a.txt" });
@@ -501,11 +503,8 @@ async fn sdv_path_safety_auto_keeps_classifier_result() {
             expected,
             "{classify:?} outside write"
         );
-        assert_eq!(
-            code(&decide(&root, "Bash", cd_git.clone()).await),
-            expected,
-            "{classify:?} cd+git"
-        );
+        // cd+git 是内置拒绝：分类器仍被调用，但它的结论被路径安全层改写为拒绝。
+        assert_eq!(code(&decide(&root, "Bash", cd_git.clone()).await), "deny");
         assert_eq!(*scripted.1.lock().unwrap(), 2);
         plugin.dispose().await.unwrap();
     }
@@ -537,7 +536,7 @@ async fn sdv_path_safety_dotfile_cdgit() {
     )
     .await;
     let dotfile = json!({ "isReadOnly": false, "resolvedFilePath": "/work/project/.git/config" });
-    assert_eq!(code(&decide(&root, "ask-tool", dotfile).await), "deny");
+    assert_eq!(code(&decide(&root, "ask-tool", dotfile.clone()).await), "deny");
     let plain = json!({ "isReadOnly": false, "resolvedFilePath": "/work/project/src/main.rs" });
     assert_eq!(code(&decide(&root, "ask-tool", plain).await), "ask");
     let git = json!({ "command": "cd /outside && git status", "isReadOnly": true });
@@ -545,6 +544,43 @@ async fn sdv_path_safety_dotfile_cdgit() {
     let local_git = json!({ "command": "cd /work/project && git status", "isReadOnly": true });
     assert_eq!(code(&decide(&root, "Bash", local_git).await), "ask");
     plugin.dispose().await.unwrap();
+}
+
+/// SDV for the dotfile check following the configured Dotfile rule and the mode.
+/// # Brief
+/// Without a Dotfile rule, writing a dotfile inside the working directories keeps the mode result:
+/// default asks and bypassPermissions allows. A configured Dotfile ask rule asks in default mode
+/// and is skipped in bypassPermissions mode, like every other ask. A configured Dotfile deny rule
+/// denies in both modes.
+#[tokio::test]
+async fn sdv_path_safety_dotfile_follows_mode_unless_configured() {
+    let (runtime, plugin) = mounted(config()).await;
+    let root = runtime.context();
+    let environment = mount_environment(&root).await;
+    let dotfile = json!({ "isReadOnly": false, "resolvedFilePath": "/work/project/.env" });
+    set_mode(&root, "default").await;
+    assert_eq!(code(&decide(&root, "ask-tool", dotfile.clone()).await), "ask");
+    set_mode(&root, "bypassPermissions").await;
+    assert_eq!(code(&decide(&root, "ask-tool", dotfile.clone()).await), "allow");
+    add_rules(
+        &root,
+        WORKSPACE,
+        vec![tool_rule("dot-ask", "Dotfile", DecisionVote::Ask)],
+    )
+    .await;
+    assert_eq!(code(&decide(&root, "ask-tool", dotfile.clone()).await), "allow");
+    set_mode(&root, "default").await;
+    assert_eq!(code(&decide(&root, "ask-tool", dotfile.clone()).await), "ask");
+    add_rules(
+        &root,
+        WORKSPACE,
+        vec![tool_rule("dot-deny", "Dotfile", DecisionVote::Deny)],
+    )
+    .await;
+    set_mode(&root, "bypassPermissions").await;
+    assert_eq!(code(&decide(&root, "ask-tool", dotfile).await), "deny");
+    plugin.dispose().await.unwrap();
+    environment.dispose().await.unwrap();
 }
 
 /// SDV for the whitelist running before rules.

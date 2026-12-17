@@ -51,7 +51,12 @@ evaluate_permission(request)
   → 路径安全检查（目录范围 → 点文件 → cd+git）→ 最终结果
 ```
 
-路径安全检查在 bypassPermissions 和 auto 模式下不限定目录：路径在允许目录之外时，只有显式配置的 `External_directory_read` / `External_directory_write` 拒绝规则生效，未配置或配置为询问都不改写模式的结论，cd+git 组合检查也不执行。bypassPermissions 因此放行，auto 模式保留分类器的结论。其余四种模式的结果不变。
+路径安全检查分两类，与权限模式的关系不同：
+
+- **拒绝类**在所有模式下生效：显式配置的 `External_directory_read` / `External_directory_write` / `Dotfile` 拒绝规则，以及内置的 cd+git 组合检查（先 cd 到允许目录之外、再执行 git）。
+- **询问类**在 bypassPermissions 和 auto 模式下跳过：路径在允许目录之外、且未配置或配置为询问时，不改写模式的结论；`Dotfile` 配置为询问时同理。bypassPermissions 因此放行，auto 模式保留分类器的结论。其余四种模式按原结果询问。
+
+cd+git 组合检查位于路径安全层，在模式判断之后执行：auto 模式下分类器仍会被调用，结论随后被改写为拒绝。
 
 规则是接入编排的一个可选检查项，编排不直接引用规则模块。一期只有规则这一个检查项，它的结果就是结果 A，不做合并；一个检查项都没有时结果 A 为 Ask。以后接入多个检查项时，多个结果如何处理需要另行设计。`merge_permission_results.rs` 已删除。
 
