@@ -6,6 +6,7 @@ mod message;
 mod permission;
 mod runtime;
 mod server;
+mod task_jobs;
 
 use super::adapted::AdaptedEvent;
 use core_contracts::sse_event::PublicEventEnvelope;
@@ -108,6 +109,15 @@ static EVENT_ADAPTERS: LazyLock<HashMap<&str, EventAdapter>> = LazyLock::new(|| 
         (
             "lsp.updated",
             language_service::updated as EventAdapter,
+        ),
+        // `task.*`：领域事件名与对外名相同，新信封记录与迁移前的旧记录共用一个键；
+        // 旧记录不带信封来源且载荷已是剥好的形状，由适配器交回直通，直通口径注入
+        // `sessionID` 与记录层的 `parentSessionID`。
+        ("task.started", task_jobs::started as EventAdapter),
+        ("task.progress", task_jobs::progress as EventAdapter),
+        (
+            "task.notification",
+            task_jobs::notification as EventAdapter,
         ),
     ])
 });

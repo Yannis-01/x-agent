@@ -93,7 +93,7 @@
     - [ ] mcp（2 条）
     - [ ] tool-ask-user（3 条）
     - [ ] tool-task-list（1 条，todo.updated）
-    - [ ] task-jobs（3 条，需 D3）
+    - [x] task-jobs（3 条，需 D3）
     - [ ] agent-coordination（5 条，需 D3）
 
 ### 第三步：封旧门 + 上锁（M10–M11）
