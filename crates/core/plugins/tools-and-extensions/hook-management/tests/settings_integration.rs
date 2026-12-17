@@ -14,6 +14,10 @@ use context_management_contracts::session::{
     service::{SessionClosedEvent, SessionCreatedEvent},
     session::{SessionCloseReason, SessionClosedPayload, SessionCreatedPayload},
 };
+use context_management_contracts::session::{
+    service::session_meta_cwd::SessionCwdChangeEvent,
+    session_meta_cwd::SessionCwdChangePayload,
+};
 use hook_management_contracts::services::SessionReload;
 
 use cordis_plugin_sdk::{EventRouting, FiberHandle, Runtime};
@@ -651,6 +655,68 @@ async fn a_session_that_changed_directory_reads_the_new_directory_settings() {
     let mut req = fixture.req("live");
     req.cwd = nested;
     assert!(!service.0.invoke(req).await.unwrap().results.is_empty());
+    fiber.dispose().await.unwrap();
+    fixture.settings.dispose().await.unwrap();
+}
+
+/// Regression: the real cd path (session-meta-cwd `SessionCwdChangeEvent`) must
+/// bind the new directory and run its CwdChanged hooks, not only the external
+/// `CwdChangedHook` waterfall path.
+#[tokio::test]
+async fn a_real_cwd_change_event_binds_and_runs_the_new_directory_hooks() {
+    let fixture = Fixture::new_visible().await;
+    let host = Arc::new(Host::default());
+    let (fiber, _service) = mount(&fixture.runtime, host.clone(), vec![]).await;
+    let ctx = fixture.runtime.context();
+    ctx.notify_serial::<SessionCreatedEvent>(
+        EventRouting::GlobalOnly,
+        session_envelope(
+            "live",
+            SessionCreatedPayload {
+                cwd: fixture.root.clone(),
+                params: Default::default(),
+                parent_session_id: None,
+                parent_type: Default::default(),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let nested = fixture.root.join("nested");
+    std::fs::create_dir_all(nested.join(".cac")).unwrap();
+    std::fs::write(
+        nested.join(".cac/settings.json"),
+        definition(
+            "CwdChanged",
+            json!({"id":"nested-cwd","type":"callback","callback":{"mode":"Full","callbackId":"nested-cwd"}}),
+        )
+        .to_string(),
+    )
+    .unwrap();
+    ctx.notify_serial::<SessionCwdChangeEvent>(
+        EventRouting::GlobalOnly,
+        session_envelope(
+            "live",
+            SessionCwdChangePayload {
+                previous_directory: fixture.root.clone(),
+                directory: nested.clone(),
+                trusted: true,
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        host.calls.load(Ordering::SeqCst) >= 1,
+        "the new directory's CwdChanged hook must actually run"
+    );
+    assert!(
+        host.inputs.lock().unwrap().iter().any(|input| {
+            input["hook_event_name"] == "CwdChanged"
+                && input["new_cwd"] == nested.to_string_lossy().as_ref()
+        }),
+        "CwdChanged input must carry the new cwd"
+    );
     fiber.dispose().await.unwrap();
     fixture.settings.dispose().await.unwrap();
 }

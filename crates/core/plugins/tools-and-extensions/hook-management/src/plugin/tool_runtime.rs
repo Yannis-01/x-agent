@@ -558,6 +558,9 @@ async fn hook_request(
     if let Some(server) = mcp_server(registration) {
         input["mcp_server"] = server;
     }
+    if let Some(path) = engine.0.transcript_path(session.as_str()).await {
+        input["transcript_path"] = json!(path);
+    }
     Some(ExecuteCodeAgentHookRequest {
         invocation_id: None,
         recheck: None,

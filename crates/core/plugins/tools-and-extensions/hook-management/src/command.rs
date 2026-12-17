@@ -262,6 +262,21 @@ pub(crate) fn select_windows_shell(
     }
 }
 
+/// PowerShell parses a leading quoted string as a string expression, not a
+/// command invocation. 3.x/sddp installers emit `"node.exe" "hook.js"`; prefix
+/// the call operator so the quoted program actually runs when PowerShell is
+/// the chosen shell. Scripts that already start with `&` or are unquoted
+/// statements are left untouched.
+#[cfg(windows)]
+fn powershell_command_script(script: String) -> String {
+    let trimmed = script.trim_start();
+    if (trimmed.starts_with('"') || trimmed.starts_with('\'')) && !trimmed.starts_with('&') {
+        format!("& {trimmed}")
+    } else {
+        script
+    }
+}
+
 fn command_line(
     call: &HookInvocation,
     environment: &BTreeMap<String, String>,
@@ -355,7 +370,7 @@ fn command_line(
                 ]
             };
             args.push(OsString::from(if use_powershell {
-                powershell.unwrap_or(script)
+                powershell_command_script(powershell.unwrap_or(script))
             } else {
                 script
             }));

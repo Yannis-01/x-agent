@@ -41,20 +41,7 @@ pub(crate) async fn matches(
             || (entry.origin.dialect == HookDialect::Claude && matches!(ch, '-' | ' ' | ','))
     });
     if literal {
-        let names = if entry.origin.dialect == HookDialect::Codex {
-            match value {
-                "Write" | "Edit" => vec![value, "apply_patch"],
-                "Agent" => vec![value, "spawn_agent"],
-                "apply_patch" => vec![value, "Write", "Edit"],
-                "spawn_agent" => vec![value, "Agent"],
-                _ => vec![value],
-            }
-        } else {
-            vec![value]
-        };
-        return Ok(pattern
-            .split(['|', ','])
-            .any(|candidate| names.contains(&candidate)));
+        return Ok(literal_match(pattern, value, entry.origin.dialect));
     }
     if entry.origin.dialect == HookDialect::Claude {
         guard_external_effects(&entry.event)?;
@@ -84,3 +71,38 @@ pub(crate) async fn matches(
         .as_ref()
         .is_some_and(|regex| regex.is_match(value)))
 }
+
+/// Literal matcher semantics shared across dialects. `Write|Edit` splits on
+/// `|`/`,`; Codex maps patch/agent aliases; CodeAgent and Claude accept the
+/// legacy `Task` name for the `Agent` dispatch tool; a server-level
+/// `mcp__server` pattern matches every `mcp__server__tool` (old CodeAgent and
+/// Claude treat matchers as unanchored regexes, so a server prefix matched).
+fn literal_match(pattern: &str, value: &str, dialect: HookDialect) -> bool {
+    let names: Vec<&str> = if dialect == HookDialect::Codex {
+        match value {
+            "Write" | "Edit" => vec![value, "apply_patch"],
+            "Agent" => vec![value, "spawn_agent"],
+            "apply_patch" => vec![value, "Write", "Edit"],
+            "spawn_agent" => vec![value, "Agent"],
+            _ => vec![value],
+        }
+    } else {
+        match value {
+            "Agent" => vec![value, "Task"],
+            "Task" => vec![value, "Agent"],
+            _ => vec![value],
+        }
+    };
+    pattern.split(['|', ',']).any(|candidate| {
+        if names.contains(&candidate) {
+            return true;
+        }
+        candidate.starts_with("mcp__")
+            && !candidate["mcp__".len()..].contains("__")
+            && (value == candidate || value.starts_with(&format!("{candidate}__")))
+    })
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/config/matcher.rs"]
+mod tests;
