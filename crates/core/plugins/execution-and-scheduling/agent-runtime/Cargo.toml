@@ -28,6 +28,8 @@ cordis = []
 
 [dev-dependencies]
 agent-event-journal = { path = "../../../../common/event-journal" }
+codeagent-plugin-plugin-framework = { path = "../../infrastructure/plugin-framework" }
+codeagent-plugin-sdk-integration = { path = "../../interfaces-and-services/sdk-integration" }
 task-jobs-contracts = { workspace = true }
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "test-util"] }
 

@@ -269,3 +269,137 @@ fn queued_consumed_projects_aligned_arrays() {
         [1_700_000_000_003.0, 1_700_000_000_007.0]
     );
 }
+
+/// 双轨验证：总线自挂监听（ingress）与注册器映射并存，同一事件只落一条账。
+/// 载荷与会话不一致的事件被 ingress 拒收，只有注册器路径按信封外层路由落账——
+/// 由此证明新路径在双轨期确实在跑。
+#[tokio::test]
+async fn envelope_events_publish_through_the_mapping_path_in_dual_track() {
+    use agent_event_journal::{EventJournal, EventView};
+    use agent_runtime_contracts::services::execution_and_scheduling::events::EventEnvelope as RuntimeEnvelope;
+    use codeagent_plugin_plugin_framework::EventScopesPlugin;
+    use codeagent_plugin_sdk_integration::plugin::public_events::{
+        PublicEventAdapterConfig, PublicEventAdaptersPlugin, PublicEventMappingService,
+    };
+    use codeagent_plugin_sdk_integration::sse_event_bus::{
+        EventBusOptions, PublicEventCatalog, SseEventBusConfig, SseEventBusPlugin,
+    };
+    use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
+    use cordis_plugin_sdk::{Event as _, InjectSpec, Runtime};
+    use std::sync::Arc;
+
+    fn chunk(session: &str) -> ev::LlmChunkReceived {
+        ev::LlmChunkReceived {
+            session_id: SessionId::from(session),
+            run_id: RunId::from("r"),
+            turn_id: TurnId::from("t"),
+            message_id: "msg-1".into(),
+            part_id: "prt_0".into(),
+            field: ev::LlmChunkField::Text,
+            chunk: "你".into(),
+            display_delta: None,
+        }
+    }
+
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let context = runtime.context();
+    let scopes_plugin = context.plugin(EventScopesPlugin, ()).await.unwrap();
+    scopes_plugin.ready().await.unwrap();
+    let scopes = context
+        .get::<EventScopesService>()
+        .unwrap()
+        .call(|service, _| service.clone())
+        .unwrap();
+    let journal = Arc::new(EventJournal::temporary().unwrap());
+    let bridge = context
+        .plugin(
+            SseEventBusPlugin,
+            SseEventBusConfig {
+                catalog: PublicEventCatalog::default(),
+                output: None,
+                scopes: Some(Arc::new(scopes.clone())),
+                options: EventBusOptions {
+                    journal: Some(journal.clone()),
+                    ..Default::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+    bridge.ready().await.unwrap();
+    let adapters = context
+        .plugin(PublicEventAdaptersPlugin, PublicEventAdapterConfig::default())
+        .await
+        .unwrap();
+    adapters.ready().await.unwrap();
+    let registrar = context
+        .get::<PublicEventMappingService>()
+        .unwrap()
+        .call(|service, _| service.0.clone())
+        .unwrap();
+    context
+        .inject(
+            "test.agent-runtime-mappings",
+            InjectSpec::none(),
+            move |plugin_context| {
+                let registrar = registrar.clone();
+                async move {
+                    registrar.register(&plugin_context, mappings())?;
+                    Ok::<(), std::io::Error>(())
+                }
+            },
+        )
+        .await
+        .unwrap()
+        .ready()
+        .await
+        .unwrap();
+    let workspace = normalize_workspace(
+        &std::env::temp_dir()
+            .join("agent-runtime-envelope-dual")
+            .to_string_lossy(),
+    )
+    .unwrap();
+    let _session = scopes.0.bind_session("bound", &workspace, 1).unwrap();
+    // 双轨：同一事件两条路都接，同一编号只落一条。
+    let matched = RuntimeEnvelope::new(
+        "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e24",
+        ev::LlmChunkReceivedEvent::NAME,
+        "2026-12-17T00:00:00.003Z",
+        chunk("bound"),
+    )
+    .with_session_id("bound")
+    .with_visibility(ev::EventVisibility::Public);
+    context
+        .parallel::<ev::LlmChunkReceivedEvent>(matched)
+        .await
+        .unwrap();
+    let records = journal
+        .read(&EventView::workspace(workspace.clone()), 0, 64)
+        .unwrap()
+        .records;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].event.event_type, ev::LlmChunkReceivedEvent::NAME);
+    assert_eq!(records[0].event.session_id.as_deref(), Some("bound"));
+    assert!(records[0].envelope.is_some());
+    // 载荷与会话不一致：ingress 拒收，注册器路径按信封外层路由，仍落一条。
+    let mismatched = RuntimeEnvelope::new(
+        "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e25",
+        ev::LlmChunkReceivedEvent::NAME,
+        "2026-12-17T00:00:00.004Z",
+        chunk("other"),
+    )
+    .with_session_id("bound")
+    .with_visibility(ev::EventVisibility::Public);
+    context
+        .parallel::<ev::LlmChunkReceivedEvent>(mismatched)
+        .await
+        .unwrap();
+    assert_eq!(journal.position(), 2);
+    let records = journal
+        .read(&EventView::workspace(workspace), 0, 64)
+        .unwrap()
+        .records;
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1].event.session_id.as_deref(), Some("bound"));
+}

@@ -12,7 +12,7 @@ use context_management_contracts::session::{Message, MessageExt};
 use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::PluginRunContext;
 use core_runtime_services::public_events::{
-    ErasedMapping, EventMapping, EventVisibility, Notification, NotificationScope,
+    ErasedMapping, EventDelivery, EventMapping, EventVisibility, Notification, NotificationScope,
     PublicEventMappingService,
 };
 use core_wire::events::session::{
@@ -242,7 +242,7 @@ pub fn mappings() -> Vec<ErasedMapping> {
         },
     )
     .into();
-    vec![
+    let mut mappings = vec![
         reply_parent,
         reply_started,
         reply_completed,
@@ -252,7 +252,34 @@ pub fn mappings() -> Vec<ErasedMapping> {
         failed,
         queue_snapshot,
         queue_consumed,
-    ]
+    ];
+    // 8 条信封事件走注册器形态（双轨期与总线自挂监听并存，同编号自动去重）。
+    mappings.push(
+        EventMapping::<ev::LlmChunkReceivedEvent>::envelope_typed(EventDelivery::Instance).into(),
+    );
+    mappings.push(
+        EventMapping::<ev::LlmBlockReceivedEvent>::envelope_typed(EventDelivery::Instance).into(),
+    );
+    mappings.push(
+        EventMapping::<ev::ToolCallCompletedEvent>::envelope_typed(EventDelivery::Instance).into(),
+    );
+    mappings.push(
+        EventMapping::<ev::ToolCallProgressEvent>::envelope_typed(EventDelivery::Instance).into(),
+    );
+    mappings.push(
+        EventMapping::<ev::ToolCallFileEditedEvent>::envelope_typed(EventDelivery::Instance).into(),
+    );
+    mappings.push(
+        EventMapping::<ev::ToolCallFileWatcherUpdatedEvent>::envelope_typed(EventDelivery::Instance)
+            .into(),
+    );
+    mappings.push(
+        EventMapping::<ev::LiveTokenEvent>::envelope_typed(EventDelivery::Instance).into(),
+    );
+    mappings.push(
+        EventMapping::<ev::LiveToolPhaseEvent>::envelope_typed(EventDelivery::Instance).into(),
+    );
+    mappings
 }
 
 /// 对外状态：忙碌对应 wire 里的 `running`。

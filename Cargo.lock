@@ -1021,6 +1021,8 @@ version = "0.1.0"
 dependencies = [
  "agent-event-journal",
  "agent-runtime-contracts",
+ "codeagent-plugin-plugin-framework",
+ "codeagent-plugin-sdk-integration",
  "codeagent-plugin-task-jobs",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",

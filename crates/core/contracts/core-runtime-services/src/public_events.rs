@@ -273,6 +273,78 @@ impl<E: Event<Args = EventEnvelope<serde_json::Value>, Output = ()>> EventMappin
     }
 }
 
+impl<E, P> EventMapping<E>
+where
+    E: Event<Args = EventEnvelope<P>, Output = ()>,
+    P: serde::Serialize + Send + Sync + 'static,
+{
+    /// 注册器形态（typed 信封）：映射内把载荷擦除为 JSON，外层原样透传。
+    ///
+    /// 与 [`EventMapping::envelope`] 语义一致：登记即声明，路由由信封外层推导，
+    /// 插件不再提供投影或路由闭包。
+    pub fn envelope_typed(delivery: EventDelivery) -> Self {
+        let subscribe: Subscribe = Arc::new(move |context: &PluginRunContext,
+                                                  publisher: &Arc<dyn PublicEventPublisher>|
+              -> std::io::Result<()> {
+            let publisher = publisher.clone();
+            let name = E::NAME;
+            context
+                .on(
+                    Listener::<E>::observer(move |_, args| {
+                        let publisher = publisher.clone();
+                        async move {
+                            // 对内可见的信封不是公开事件：静默跳过，不报错。
+                            if args.visibility != EnvelopeVisibility::Public {
+                                return Ok(());
+                            }
+                            // 载荷擦除为 JSON：序列化失败按不可发布处理，静默跳过。
+                            let Some(envelope) = erase_envelope(&args) else {
+                                tracing::warn!(adapter = name, "envelope_payload_not_serializable");
+                                return Ok(());
+                            };
+                            if let Err(error) = publisher.publish_envelope(envelope, delivery).await
+                            {
+                                tracing::warn!(adapter = name, "public_event_adapter_failed");
+                                return Err(CallbackError::with_source(error));
+                            }
+                            Ok(())
+                        }
+                    })
+                    .options(ListenerOptions::global()),
+                )
+                .map_err(std::io::Error::other)?;
+            Ok(())
+        });
+        Self {
+            name: E::NAME,
+            outputs: &[E::NAME],
+            visibility: delivery.catalog_visibility(),
+            form: MappingForm::Envelope(subscribe),
+            event: PhantomData,
+        }
+    }
+}
+
+/// typed 信封擦除为通用信封：外层逐项复制，载荷序列化为 JSON。
+fn erase_envelope<P: serde::Serialize>(
+    envelope: &EventEnvelope<P>,
+) -> Option<EventEnvelope<serde_json::Value>> {
+    let properties = serde_json::to_value(&envelope.properties).ok()?;
+    let mut erased = EventEnvelope::new(
+        envelope.uuid.clone(),
+        envelope.r#type.clone(),
+        envelope.timestamp.clone(),
+        properties,
+    );
+    erased.visibility = envelope.visibility;
+    erased.source = envelope.source.clone();
+    erased.session_id = envelope.session_id.clone();
+    erased.workspace = envelope.workspace.clone();
+    erased.meta = envelope.meta.clone();
+    erased.version = envelope.version.clone();
+    Some(erased)
+}
+
 impl<E: Event<Output = ()>> From<EventMapping<E>> for ErasedMapping {
     fn from(mapping: EventMapping<E>) -> Self {
         Self {

@@ -129,3 +129,64 @@ fn envelope_mapping_declares_outputs_and_visibility() {
         .into();
     assert_eq!(global.visibility(), EventVisibility::WorkspaceOrProcess);
 }
+
+/// typed 信封事件：注册器形态在映射内把载荷擦除为 JSON，外层原样透传。
+#[tokio::test]
+async fn typed_envelope_mapping_erases_properties_and_publishes() {
+    #[derive(Clone, serde::Serialize)]
+    struct TypedProps {
+        text: String,
+    }
+    struct TypedEvent;
+    impl Event for TypedEvent {
+        const NAME: &'static str = "test.typed.envelope";
+        type Args = EventEnvelope<TypedProps>;
+        type Output = ();
+    }
+    let runtime = cordis_rs::Runtime::new(tokio::runtime::Handle::current());
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let publisher: Arc<dyn PublicEventPublisher> = Arc::new(RecordingPublisher(recorded.clone()));
+    let mapping: Arc<ErasedMapping> =
+        Arc::new(EventMapping::<TypedEvent>::envelope_typed(EventDelivery::Instance).into());
+    runtime
+        .context()
+        .inject(
+            "test.typed-envelope-mapping",
+            InjectSpec::none(),
+            move |context| {
+                let publisher = publisher.clone();
+                let mapping = mapping.clone();
+                async move {
+                    mapping.subscribe(&context, &publisher)?;
+                    Ok::<(), std::io::Error>(())
+                }
+            },
+        )
+        .await
+        .unwrap()
+        .ready()
+        .await
+        .unwrap();
+    let typed = EventEnvelope::new(
+        "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e23",
+        TypedEvent::NAME,
+        "2026-12-17T00:00:00.002Z",
+        TypedProps {
+            text: "你好".into(),
+        },
+    )
+    .with_visibility(EnvelopeVisibility::Public)
+    .with_session_id("s1");
+    runtime
+        .context()
+        .parallel::<TypedEvent>(typed)
+        .await
+        .unwrap();
+    let recorded = recorded.lock().unwrap_or_else(|error| error.into_inner());
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].1, EventDelivery::Instance);
+    assert_eq!(recorded[0].0.r#type, "test.typed.envelope");
+    assert_eq!(recorded[0].0.properties, json!({"text": "你好"}));
+    assert_eq!(recorded[0].0.session_id.as_deref(), Some("s1"));
+    assert_eq!(recorded[0].0.uuid, "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e23");
+}
