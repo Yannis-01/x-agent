@@ -1,4 +1,4 @@
-//! 响应式压缩的每会话状态：一次失败序列内的压缩停滞标记与进行中标记。
+//! 响应式压缩的每会话状态：一次失败序列内的超限次数与进行中标记。
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
@@ -7,16 +7,14 @@ use core_contracts::SessionId;
 
 /// 每个会话的响应式压缩状态。
 ///
-/// 「失败序列」是两次成功模型请求之间连续超限的一段。序列内不设次数上限：每次重试之前
-/// 会话都必须确实变小——有工具结果落盘为预览，或者 LLM 压缩提交后会话变小（见
-/// `footprint::Footprint`）；无法再变小才按原错误结束。LLM 压缩提交后没有让会话变小
-/// （例如只是改写了摘要）时记为停滞，本序列内不再调用，只继续落盘工具结果。
+/// 「失败序列」是两次成功模型请求之间连续超限的一段。序列内记录超限被处理的次数，
+/// 日志据此标注「第几次超限」。
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReactiveState {
     /// 当前失败序列所属的运行；运行变化即开始新的序列。
     streak_run: Option<String>,
-    /// 本序列内 LLM 压缩已停滞。
-    compaction_stalled: bool,
+    /// 本序列内已经处理过的超限次数。
+    attempts: u32,
     /// 该会话有一次续推处理尚未返回。
     busy: bool,
 }
@@ -25,7 +23,7 @@ impl ReactiveState {
     /// 结束当前失败序列并开始新的一个：记录它所属的运行，`None` 表示等待下一次运行。
     fn restart(&mut self, run_id: Option<&str>) {
         self.streak_run = run_id.map(str::to_owned);
-        self.compaction_stalled = false;
+        self.attempts = 0_u32;
     }
 }
 
@@ -48,30 +46,14 @@ fn lock(sessions: &Mutex<ReactiveSessions>) -> MutexGuard<'_, ReactiveSessions> 
 }
 
 impl Step<'_> {
-    /// 本失败序列内是否还可以调用 LLM 压缩。
-    pub(crate) fn compaction_allowed(&self) -> bool {
-        self.read(true, |state| !state.compaction_stalled)
-    }
-
-    /// 记录 LLM 压缩提交后没有让会话变小：本失败序列内不再调用。
-    pub(crate) fn mark_compaction_stalled(&self) {
-        self.update(|state| state.compaction_stalled = true);
-    }
-
-    fn update(&self, change: impl FnOnce(&mut ReactiveState)) {
-        let mut sessions = lock(self.sessions);
-        if let Some(state) = sessions.sessions.get_mut(&self.session_id) {
-            change(state);
-        }
-    }
-
-    fn read<T>(&self, default: T, get: impl FnOnce(&ReactiveState) -> T) -> T {
+    /// 本次处理是本失败序列里的第几次超限，从 1 开始。
+    pub(crate) fn attempt(&self) -> u32 {
         let sessions = lock(self.sessions);
         sessions
             .sessions
             .get(&self.session_id)
-            .map(get)
-            .unwrap_or(default)
+            .map(|state| state.attempts)
+            .unwrap_or(0_u32)
     }
 }
 
@@ -85,7 +67,7 @@ impl Drop for Step<'_> {
 }
 
 impl ReactiveSessions {
-    /// 模型请求成功完成：结束该会话的失败序列，之后的超限重新获得完整的恢复机会。
+    /// 模型请求成功完成：结束该会话的失败序列，之后的超限重新开始计数。
     pub(crate) fn record_progress(&mut self, session_id: &SessionId) {
         if let Some(state) = self.sessions.get_mut(session_id) {
             state.restart(None);
@@ -116,6 +98,7 @@ pub(crate) fn begin_step<'a>(
         state.restart(Some(run_id));
     }
     state.busy = true;
+    state.attempts = state.attempts.saturating_add(1_u32);
     Some(Step {
         sessions,
         session_id: session_id.clone(),
