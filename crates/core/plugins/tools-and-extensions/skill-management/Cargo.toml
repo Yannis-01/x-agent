@@ -11,6 +11,8 @@ logical_plugins = ["skill_management"]
 
 [dependencies]
 environment-management-contracts = { workspace = true }
+# A built-in skill can require MCP servers; the registry asks the MCP service which ones are connected.
+mcp-contracts = { workspace = true }
 agent-plugin-http = { path = "../../../../common/plugin-http" }
 axum = "0.8"
 codeagent-extension-assets = { path = "../../../../common/extension-assets" }

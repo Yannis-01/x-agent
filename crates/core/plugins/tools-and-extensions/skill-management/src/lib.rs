@@ -4,6 +4,7 @@
 //! 和斜杠命令的注册，以及 `server.reload` 的重载。技能搜索工具见
 //! `skill-search` 插件。文件监控、市场安装留作后续独立工作。
 
+mod builtin;
 mod catalog;
 mod conditional;
 mod http;
@@ -14,6 +15,11 @@ mod slash;
 mod tool_policy;
 mod usage_store;
 
+pub use builtin::{
+    BUILTIN_SKILLS_SERVICE, BUNDLED_SKILL_NAMES, BuiltinField, BuiltinRegistry, BuiltinSkill,
+    BuiltinSkillProvider, BuiltinSkills, Condition, CronReader, ExtractError, McpReader,
+    POLICY_REMOTE_SESSIONS, PolicyReader, Probes, ReferenceFile, register_all,
+};
 pub use catalog::{FileSystemSkillProvider, SkillCatalog, SkillConfig};
 pub use http::HTTP_ROUTES;
 pub use plugin::SkillPlugin;

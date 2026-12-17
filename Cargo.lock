@@ -2374,6 +2374,7 @@ dependencies = [
  "environment-management-contracts",
  "extension-management-contracts",
  "ignore",
+ "mcp-contracts",
  "model-access-contracts",
  "permission-contracts",
  "serde",
