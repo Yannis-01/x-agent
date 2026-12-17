@@ -14,9 +14,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use core_runtime_services::http_server::{
-    DeviceIdentity, NativeResidentClient, RequestContext, RequestPrincipal,
-};
+use core_runtime_services::http_server::{DeviceIdentity, NativeResidentClient, RequestPrincipal};
 use std::{
     fs::File,
     net::SocketAddr,
@@ -624,9 +622,13 @@ pub(super) async fn check(access: LocalAccess, request: Request, next: Next) -> 
             .extensions
             .insert(codeagent_plugin_http_server::middleware::SkipRequestDirectory);
     }
-    let context = RequestContext::from_extensions(&parts.extensions);
+    let principal = parts.extensions.get::<RequestPrincipal>().cloned();
     parts.extensions.insert(access);
-    let response = RequestContext::scope(context, next.run(Request::from_parts(parts, body))).await;
+    let response = core_runtime_services::llm::with_model_route_principal(
+        principal,
+        next.run(Request::from_parts(parts, body)),
+    )
+    .await;
     match lease {
         Some(lease) => lease.hold(response),
         None => response,

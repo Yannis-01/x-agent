@@ -350,7 +350,7 @@ where
         let recovery_claim = core_runtime_services::recovery::current_claim();
         let device = super::recovery::device_admission();
         let managed = core_runtime_services::recovery::work_item_turn();
-        let request_principal = core_runtime_services::http_server::RequestContext::current();
+        let request_principal = core_runtime_services::llm::model_route_principal();
         let future: BoxFuture<'static, Result<registry::CreatedInstance<F::Handle>, AgentError>> =
             Box::pin(async move {
                 let fail = |error: AgentError| {
@@ -406,7 +406,7 @@ where
                 };
                 let accept = super::recovery::with_device_admission(device, accept);
                 let accept = core_runtime_services::recovery::with_work_item_turn(managed, accept);
-                let accepted = core_runtime_services::http_server::RequestContext::scope(
+                let accepted = core_runtime_services::llm::with_model_route_principal(
                     request_principal,
                     async {
                         match recovery_claim {

@@ -7,7 +7,7 @@
 //! 由调度器直接提供经核验的本轮运行时。
 
 pub mod profiles;
-use crate::http_server::{RequestContext, RequestPrincipal};
+use crate::http_server::RequestPrincipal;
 use agent_runtime_contracts::TurnAdmissionScope;
 use cordis_rs::{Context, Service, ServiceLookupError};
 use core_contracts::ModelRouteScope;
@@ -19,32 +19,20 @@ type SessionRouteLookup = dyn Fn(&SessionId, TurnAdmissionScope<'_>) -> Result<O
     + Send
     + Sync;
 
-/// Only a verified local caller can supplement a missing project binding.
-/// An unscoped background task must never inherit launcher authority.
-pub fn can_resolve_local_project(owner: Option<&str>) -> bool {
-    let Some(context) = RequestContext::current() else {
-        return false;
-    };
-    match context.principal() {
-        RequestPrincipal::Launcher => owner.is_none(),
-        RequestPrincipal::Device { owner_id } => {
-            context.is_native_resident()
-                && owner_id == "local-user"
-                && owner == Some(owner_id.as_str())
-        }
-    }
+tokio::task_local! {
+    static MODEL_ROUTE_PRINCIPAL: Option<RequestPrincipal>;
 }
 
 /// The host-authenticated principal, propagated separately from client input.
 pub fn model_route_principal() -> Option<RequestPrincipal> {
-    RequestContext::current().map(|context| context.principal)
+    MODEL_ROUTE_PRINCIPAL.try_with(Clone::clone).ok().flatten()
 }
 
 pub async fn with_model_route_principal<F: Future>(
     principal: Option<RequestPrincipal>,
     future: F,
 ) -> F::Output {
-    RequestContext::scope(principal.map(RequestContext::from), future).await
+    MODEL_ROUTE_PRINCIPAL.scope(principal, future).await
 }
 
 /// Trusted lookup for background calls that already own a session.

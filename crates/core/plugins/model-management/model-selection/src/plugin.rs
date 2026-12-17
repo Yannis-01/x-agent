@@ -2,7 +2,7 @@ use agent_runtime_activity::{DetachedWritePermit, DetachedWrites};
 use agent_runtime_contracts::TurnAdmissionScope;
 use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
 use core_contracts::{ModelRef, ModelRole, ModelRouteScope, SessionId};
-use core_runtime_services::http_server::{HttpServerService, RequestContext};
+use core_runtime_services::http_server::HttpServerService;
 use model_access_contracts::{
     ModelSelectionBackend, ModelSelectionCatalog, ModelSelectionError, ModelSelectionStore,
     SessionModelChoice,
@@ -322,12 +322,11 @@ impl Selection {
         id: &SessionId,
         routes: Option<ModelRouteScope>,
     ) -> Result<Option<ModelRouteScope>, ModelSelectionError> {
-        let context = RequestContext::current();
         let selection = self.clone();
         let id = id.clone();
         tokio::task::spawn_blocking(move || {
             selection.require_active()?;
-            RequestContext::sync_scope(context, || selection.session_routes(&id, routes))
+            selection.session_routes(&id, routes)
         })
         .await
         .map_err(|_| ModelSelectionError::Unavailable)?

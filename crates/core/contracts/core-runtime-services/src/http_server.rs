@@ -43,58 +43,6 @@ pub struct DeviceIdentity {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NativeResidentClient;
 
-/// 跨任务传递宿主鉴别的调用者和来源。相同用户的不同来源不能合并执行。
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RequestContext {
-    pub(crate) principal: RequestPrincipal,
-    native_resident: Option<NativeResidentClient>,
-}
-
-tokio::task_local! {
-    static REQUEST_CONTEXT: Option<RequestContext>;
-}
-
-impl From<RequestPrincipal> for RequestContext {
-    fn from(principal: RequestPrincipal) -> Self {
-        Self {
-            principal,
-            native_resident: None,
-        }
-    }
-}
-
-impl RequestContext {
-    /// 只读取鉴权中间件写入的扩展，不携带凭据或原始请求。
-    pub fn from_extensions(extensions: &axum::http::Extensions) -> Option<Self> {
-        Some(Self {
-            principal: extensions.get::<RequestPrincipal>()?.clone(),
-            native_resident: extensions.get::<NativeResidentClient>().copied(),
-        })
-    }
-
-    pub fn principal(&self) -> &RequestPrincipal {
-        &self.principal
-    }
-
-    pub fn is_native_resident(&self) -> bool {
-        self.native_resident.is_some()
-    }
-
-    pub fn current() -> Option<Self> {
-        REQUEST_CONTEXT.try_with(Clone::clone).ok().flatten()
-    }
-
-    /// 在接收任务中恢复捕获的上下文。显式传入 None 时屏蔽外层身份。
-    pub async fn scope<F: Future>(context: Option<Self>, future: F) -> F::Output {
-        REQUEST_CONTEXT.scope(context, future).await
-    }
-
-    /// 用于 spawn_blocking 等同步执行边界。
-    pub fn sync_scope<T>(context: Option<Self>, run: impl FnOnce() -> T) -> T {
-        REQUEST_CONTEXT.sync_scope(context, run)
-    }
-}
-
 /// Active plugin registration observed in one HTTP server generation.
 #[derive(Clone, Debug)]
 pub struct RegisteredRoute {

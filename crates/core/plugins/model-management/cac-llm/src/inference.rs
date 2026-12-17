@@ -253,12 +253,15 @@ impl CatalogScope<'_> {
         &self,
         context: &CallContext,
     ) -> Result<Option<ModelRouteScope>, CoreError> {
-        if self.routes.is_some_and(|r| r.workspace_id.is_some())
-            || !core_runtime_services::llm::can_resolve_local_project(
-                self.routes.map(|r| r.owner_id.as_str()),
-            )
-        {
-            return Ok(None);
+        use core_runtime_services::http_server::RequestPrincipal;
+        match (
+            core_runtime_services::llm::model_route_principal(),
+            self.routes,
+        ) {
+            (Some(RequestPrincipal::Launcher), None) => {}
+            (Some(RequestPrincipal::Device { owner_id }), Some(route))
+                if route.workspace_id.is_none() && route.owner_id == owner_id => {}
+            _ => return Ok(None),
         }
         let (Some(store), Some(id)) = (self.session_models, context.session_id.clone()) else {
             return Ok(None);

@@ -443,10 +443,7 @@ pub(crate) fn transcript_model_routes(
     };
     let workspace = location.id;
     let root = location.cwd.filter(|_| workspace.is_none());
-    if workspace.is_none()
-        && owner.is_some()
-        && core_runtime_services::llm::can_resolve_local_project(owner)
-    {
+    if workspace.is_none() && owner == Some("local-user") {
         // Even a previously loaded project must still be trusted at dispatch.
         let directory = root
             .as_deref()
