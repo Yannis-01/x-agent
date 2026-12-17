@@ -2214,6 +2214,7 @@ dependencies = [
  "axum",
  "codeagent-plugin-http-server",
  "codeagent-plugin-identity-and-credentials",
+ "codeagent-plugin-plugin-framework",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",

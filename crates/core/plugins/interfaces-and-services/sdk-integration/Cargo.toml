@@ -93,6 +93,9 @@ path = "../../../../common/plugin-http"
 [dev-dependencies.codeagent-plugin-http-server]
 path = "../http-server"
 
+[dev-dependencies.codeagent-plugin-plugin-framework]
+path = "../../infrastructure/plugin-framework"
+
 [dev-dependencies.codeagent-plugin-identity-and-credentials]
 path = "../../infrastructure/identity-and-credentials"
 

@@ -35,7 +35,7 @@
 
 ### 第一步：修通第五个门（M1–M7，必须按顺序，不并行）
 
-- [ ] **M1〔Feature〕登记处升级（注册器形态）**
+- [x] **M1〔Feature〕登记处升级（注册器形态）**
   - 做：新增 `EventDelivery`（`Instance` 实例级 / `Global` 全局发，目标 8）；`PublicEventPublisher` 增加 `publish_envelope(信封, delivery)` 发布口；`EventMapping` 新增 `envelope(delivery)` 注册形态——只登记「这个事件发 SSE + 发送范围」，要求事件 `Args = EventEnvelope<Value>`（core_domain_events 的统一信封）。收到事件后：信封可见性不是 Public 就静默跳过，否则把信封连同登记的发送范围原样交给发布口。
   - 不做：不动真实发布器（M2 做）、不动任何业务插件、不动账本、**不给 Notification 加字段**（新旧两条发布口并存，旧路一字不改）。
   - 完成：新单测过（登记即声明：公开信封原样进发布口并带声明的范围；非公开信封静默跳过）+ `cargo check --workspace --all-targets --locked`。
