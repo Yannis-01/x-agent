@@ -234,7 +234,6 @@ impl Service for PublicEventAdapters {
 #[derive(Default)]
 pub struct PublicEventAdapterConfig {
     pub mappings: Vec<ErasedMapping>,
-    pub runtime: Option<core_runtime_services::runtime_public_events::RuntimePublicEvents>,
 }
 
 pub struct PublicEventAdaptersPlugin;
@@ -266,15 +265,6 @@ impl Plugin for PublicEventAdaptersPlugin {
                 context.cancellation(),
             )))
             .map_err(std::io::Error::other)?;
-        if let Some(runtime) = &input.runtime {
-            context
-                .provide(Arc::new(
-                    core_runtime_services::runtime_public_events::RuntimePublicEvents {
-                        project: runtime.project.clone(),
-                    },
-                ))
-                .map_err(std::io::Error::other)?;
-        }
         let registrar = Arc::new(MappingRegistrar {
             root: context.context().root(),
             publisher: OnceLock::new(),

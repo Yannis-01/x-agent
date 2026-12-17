@@ -12,9 +12,6 @@ use agent_runtime_contracts::execution_and_scheduling::{
 };
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use core_contracts::sse_event::PublicEventEnvelope;
-use core_runtime_services::runtime_public_events::{
-    HookExecutionFact, HookOutputFact, RuntimePublicEvent,
-};
 use core_wire::events::message::{
     EventMessagePartDeltaProperties, EventMessagePartUpdatedProperties, LiveTokenProperties,
     LiveToolPhaseProperties, Part, ReasoningPart, ReasoningPartTime, ReasoningPartType, TextPart,
@@ -474,64 +471,6 @@ fn text<'a>(source: &'a Map<String, Value>, key: &str) -> Result<&'a str, SseOut
         .ok_or(SseOutputError::InvalidEnvelope)
 }
 
-/// `RuntimePublicEvent::HookExecution` → `session.hook_execution`。
-pub(super) fn hook_execution(event: &HookExecutionFact) -> Result<AdaptedEvent, SseOutputError> {
-    AdaptedEvent::new(
-        core_wire::events::session::EventSessionHookExecutionProperties {
-            session_id: event.session_id.as_ref().map(|s| s.to_string()),
-            hook_id: event.hook_id.clone(),
-            hook_name: event.hook_name.clone(),
-            hook_event: event.hook_event.clone(),
-            event_type: event.event_type.clone(),
-            output: event.output.clone(),
-            stdout: event.stdout.clone(),
-            stderr: event.stderr.clone(),
-            exit_code: event.exit_code.map(|c| c as f64),
-            outcome: event.outcome.clone(),
-        },
-    )
-}
-
-/// `RuntimePublicEvent::HookOutput` → `session.hook_output`。
-pub(super) fn hook_output(event: &HookOutputFact) -> Result<AdaptedEvent, SseOutputError> {
-    AdaptedEvent::new(
-        core_wire::events::session::EventSessionHookOutputProperties {
-            session_id: event.session_id.as_ref().map(|s| s.to_string()),
-            source: event.source.clone(),
-            output: event.output.clone(),
-            succeeded: event.succeeded,
-            command: event.command.clone(),
-            blocked: event.blocked,
-        },
-    )
-}
-
-/// 把运行时公开事实投影成 SSE 事件追加输入。
-pub fn project_public_event(
-    event: &RuntimePublicEvent,
-) -> Result<
-    Option<core_contracts::sse_event::EventAppendInput>,
-    core_contracts::sse_event::EventAppendError,
-> {
-    let session_id = match event {
-        RuntimePublicEvent::HookExecution(event) => {
-            event.session_id.as_ref().map(|s| s.to_string())
-        }
-        RuntimePublicEvent::HookOutput(event) => event.session_id.as_ref().map(|s| s.to_string()),
-    }
-    .unwrap_or_default();
-    let adapted = match event {
-        RuntimePublicEvent::HookExecution(event) => hook_execution(event),
-        RuntimePublicEvent::HookOutput(event) => hook_output(event),
-    }
-    .map_err(|_| core_contracts::sse_event::EventAppendError::InvalidContext)?;
-    let (event_type, properties) = adapted.into_parts();
-    Ok(Some(core_contracts::sse_event::EventAppendInput::new(
-        event_type,
-        Some(session_id),
-        properties,
-    )))
-}
 
 /// `message.part.updated` 的载荷：内容块的完整状态。
 fn part_updated(

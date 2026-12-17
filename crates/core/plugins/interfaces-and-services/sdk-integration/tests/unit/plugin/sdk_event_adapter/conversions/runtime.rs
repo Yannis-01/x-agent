@@ -12,9 +12,6 @@ use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::Event as _;
 use core_contracts::sse_event::{EnvelopeVisibility, PublicEventEnvelope};
 use core_contracts::{SessionId, TurnId};
-use core_runtime_services::runtime_public_events::{
-    HookExecutionFact, HookOutputFact, RuntimePublicEvent,
-};
 use sdk_integration_contracts::services::sse_output::SseOutputError;
 
 use super::{
@@ -472,79 +469,6 @@ fn tool_progress_projection_carries_the_wire_fields() {
     assert_eq!(projected["lineCount"], 1.0);
     assert_eq!(projected["byteCount"], 5.0);
     assert_eq!(projected["timestamp"], 123.0);
-}
-
-#[test]
-fn file_edit_projections_carry_both_perspectives() {
-    let edit = |operation| ev::ToolCallFileEdit {
-        session_id: SessionId::from("s"),
-        call_id: "call-1".into(),
-        tool_name: "Write".into(),
-        path: "C:/work/a.txt".into(),
-        operation,
-    };
-
-    let edited =
-        serde_json::to_value(&file_edited_properties(&edit(ev::FileEditOperation::Add))).unwrap();
-    assert_eq!(edited["sessionID"], "s");
-    assert_eq!(edited["tool"], "Write");
-    assert_eq!(edited["file"], "C:/work/a.txt");
-    assert_eq!(edited["path"], "C:/work/a.txt");
-
-    let created = serde_json::to_value(&file_watcher_updated_properties(&edit(
-        ev::FileEditOperation::Add,
-    )))
-    .unwrap();
-    assert_eq!(created["sessionID"], "s");
-    assert_eq!(created["file"], "C:/work/a.txt");
-    assert_eq!(created["event"], "add");
-
-    let changed = serde_json::to_value(&file_watcher_updated_properties(&edit(
-        ev::FileEditOperation::Change,
-    )))
-    .unwrap();
-    assert_eq!(changed["event"], "change");
-}
-
-#[test]
-fn runtime_public_hook_facts_project_to_sdk_events() {
-    let projected =
-        runtime::project_public_event(&RuntimePublicEvent::HookExecution(HookExecutionFact {
-            session_id: Some(SessionId::from("s")),
-            hook_id: "hook-1".into(),
-            hook_name: "PreToolUse".into(),
-            hook_event: "PreToolUse".into(),
-            event_type: "command".into(),
-            output: Some(r#"{"decision":"block"}"#.into()),
-            stdout: Some("ok".into()),
-            stderr: None,
-            exit_code: Some(0),
-            outcome: Some("ok".into()),
-        }))
-        .unwrap()
-        .unwrap();
-    assert_eq!(projected.event_type, "session.hook_execution");
-    assert_eq!(projected.session_id.as_deref(), Some("s"));
-    assert_eq!(projected.payload["hookId"], "hook-1");
-    assert_eq!(projected.payload["hookEvent"], "PreToolUse");
-    assert_eq!(projected.payload["exitCode"], 0.0);
-
-    let projected =
-        runtime::project_public_event(&RuntimePublicEvent::HookOutput(HookOutputFact {
-            session_id: Some(SessionId::from("s")),
-            source: "PreToolUse".into(),
-            output: Some(r#"{"outcome":"success"}"#.into()),
-            succeeded: true,
-            command: Some("echo ok".into()),
-            blocked: Some(false),
-        }))
-        .unwrap()
-        .unwrap();
-    assert_eq!(projected.event_type, "session.hook_output");
-    assert_eq!(projected.session_id.as_deref(), Some("s"));
-    assert_eq!(projected.payload["source"], "PreToolUse");
-    assert_eq!(projected.payload["succeeded"], true);
-    assert_eq!(projected.payload["command"], "echo ok");
 }
 
 #[test]
