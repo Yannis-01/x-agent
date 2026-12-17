@@ -1,4 +1,5 @@
-//! MCP 问询事件由本插件登记后，经事件总线发布与迁移前形状一致的公开事件。
+//! MCP 问询事件由本插件登记后，经事件总线以领域名与业务载荷落账；
+//! 对外名与形状由读侧翻译表给出（翻译侧单测逐字段钉住 wire）。
 
 mod support;
 
@@ -125,7 +126,7 @@ async fn registers_elicitation_mappings_and_publishes_public_events() {
     };
     context
         .emit::<ElicitationRequestedEvent>(ElicitationRequestedEvent::envelope(
-            "event-1".into(),
+            "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e41".into(),
             "2026-01-01T00:00:00.000Z".into(),
             Some("session"),
             None,
@@ -136,10 +137,10 @@ async fn registers_elicitation_mappings_and_publishes_public_events() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(event.event_type, "mcp.elicitation_request");
+    assert_eq!(event.event_type, "mcp/elicitation.requested");
     assert_eq!(event.session_id.as_deref(), Some("session"));
     assert_eq!(event.parent_session_id, None);
-    assert_eq!(event.payload, requested.public_payload());
+    assert_eq!(event.payload, serde_json::to_value(&requested).unwrap());
 
     let completed = ElicitationCompleted {
         session_id: "session".into(),
@@ -150,7 +151,7 @@ async fn registers_elicitation_mappings_and_publishes_public_events() {
     };
     context
         .emit::<ElicitationCompletedEvent>(ElicitationCompletedEvent::envelope(
-            "event-2".into(),
+            "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e42".into(),
             "2026-01-01T00:00:01.000Z".into(),
             Some("session"),
             None,
@@ -161,12 +162,12 @@ async fn registers_elicitation_mappings_and_publishes_public_events() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(event.event_type, "mcp.elicitation_complete");
+    assert_eq!(event.event_type, "mcp/elicitation.completed");
     assert_eq!(event.session_id.as_deref(), Some("session"));
     assert_eq!(event.parent_session_id, None);
-    assert_eq!(event.payload, completed.public_payload());
+    assert_eq!(event.payload, serde_json::to_value(&completed).unwrap());
 
-    // 没有会话归属的问询按工作区路由到其中已绑定的会话。
+    // 没有会话归属的问询按工作区路由：一条工作区记录，不带会话标识。
     let orphan = ElicitationRequested {
         session_id: String::new(),
         server_name: "asker".into(),
@@ -178,7 +179,7 @@ async fn registers_elicitation_mappings_and_publishes_public_events() {
     };
     context
         .emit::<ElicitationRequestedEvent>(ElicitationRequestedEvent::envelope(
-            "event-3".into(),
+            "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e43".into(),
             "2026-01-01T00:00:02.000Z".into(),
             None,
             Some(workspace.as_str()),
@@ -189,8 +190,8 @@ async fn registers_elicitation_mappings_and_publishes_public_events() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(event.event_type, "mcp.elicitation_request");
-    assert_eq!(event.session_id.as_deref(), Some("session"));
+    assert_eq!(event.event_type, "mcp/elicitation.requested");
+    assert_eq!(event.session_id, None);
     assert_eq!(event.parent_session_id, None);
-    assert_eq!(event.payload, orphan.public_payload());
+    assert_eq!(event.payload, serde_json::to_value(&orphan).unwrap());
 }

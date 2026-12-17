@@ -1,5 +1,6 @@
 //! 将公开事件和控制帧转换为 SDK 的 SSE 输出格式。
 mod data;
+mod mcp;
 mod message;
 mod permission;
 mod runtime;
@@ -63,6 +64,16 @@ static EVENT_ADAPTERS: LazyLock<HashMap<&str, EventAdapter>> = LazyLock::new(|| 
             "agent-runtime/loop.live_tool_phase",
             runtime::live_tool_phase as EventAdapter,
         ),
+        // MCP 问询与工具目录：键是领域事件名，读侧改出对外名与形状。
+        (
+            "mcp/elicitation.requested",
+            mcp::elicitation_request as EventAdapter,
+        ),
+        (
+            "mcp/elicitation.completed",
+            mcp::elicitation_completed as EventAdapter,
+        ),
+        ("mcp/tools.changed", mcp::tools_changed as EventAdapter),
     ])
 });
 pub(super) fn convert(frame: &SseOutputFrame) -> Result<SseWireFrame, SseOutputError> {
