@@ -250,3 +250,55 @@ async fn workspace_envelope_writes_one_workspace_record() {
         .unwrap();
     assert_eq!(journal.position(), 1);
 }
+
+/// 同一事实经两条路落账：总线自挂监听（ingress）与注册器发布。
+/// 键格式统一后（ingress 也用 `{编号}:{接收者}`），同一编号只落一条——双轨的前提。
+#[tokio::test]
+async fn ingress_and_publisher_dedupe_the_same_envelope() {
+    use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+    use agent_runtime_contracts::services::execution_and_scheduling::events::EventEnvelope as RuntimeEnvelope;
+    use agent_runtime_contracts::execution_and_scheduling::RunId;
+    use core_contracts::{SessionId, TurnId};
+
+    let (runtime, journal, scopes, bus) = mount().await;
+    let context = runtime.context();
+    let dual_workspace = workspace("dual");
+    let _session = scopes.0.bind_session("bound", &dual_workspace, 1).unwrap();
+    bus.register_catalog(ev::LlmChunkReceivedEvent::NAME, EventVisibility::Workspace)
+        .unwrap();
+    let properties = ev::LlmChunkReceived {
+        session_id: SessionId::from("bound"),
+        run_id: RunId::from("r"),
+        turn_id: TurnId::from("t"),
+        message_id: "msg-1".into(),
+        part_id: "prt_0".into(),
+        field: ev::LlmChunkField::Text,
+        chunk: "你".into(),
+        display_delta: None,
+    };
+    // 路一：总线自挂监听（ingress）接纳 typed 信封。
+    let typed = RuntimeEnvelope::new(UUID, ev::LlmChunkReceivedEvent::NAME, TIMESTAMP, properties.clone())
+        .with_session_id("bound")
+        .with_visibility(ev::EventVisibility::Public);
+    context
+        .parallel::<ev::LlmChunkReceivedEvent>(typed)
+        .await
+        .unwrap();
+    // 路二：注册器形态的发布器以统一信封发布同一事实。
+    let publisher = Publisher::new(scopes.0.clone()).unwrap();
+    publisher
+        .publish_envelope(
+            PublicEventEnvelope::new(
+                UUID,
+                ev::LlmChunkReceivedEvent::NAME,
+                TIMESTAMP,
+                serde_json::to_value(&properties).unwrap(),
+            )
+            .with_visibility(EnvelopeVisibility::Public)
+            .with_session_id("bound"),
+            EventDelivery::Instance,
+        )
+        .await
+        .unwrap();
+    assert_eq!(journal.position(), 1);
+}

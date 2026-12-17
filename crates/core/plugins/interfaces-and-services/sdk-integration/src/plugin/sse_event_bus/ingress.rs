@@ -171,11 +171,17 @@ fn append<P>(
             return;
         }
     };
+    // 发布键与注册器发布路径统一为 `{编号}:{接收者}`：双轨期同一事实两条路只落一条。
+    let key = format!(
+        "{}:{}",
+        envelope.uuid,
+        envelope.session_id.as_deref().unwrap_or_default()
+    );
     let input = EventAppendInput::from_envelope(envelope);
     if service
         .accept(
             Some(workspace),
-            event.uuid.clone(),
+            key,
             issued_at(),
             input,
             progress,
