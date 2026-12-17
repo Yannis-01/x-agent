@@ -163,13 +163,15 @@ pub struct StoreOutcome<T> {
 
 /// Replaceable atomic approval backend.
 pub trait ApprovalStore: Send + Sync {
-    /// 列出所有会话范围下的待审批请求，最多返回 limit 条。默认实现返回空列表。
-    fn list_all_pending(
+    /// 按条件列出全部待审批请求；三个条件都可选，同时给出时取交集。默认实现返回空列表。
+    fn list_pending(
         &self,
-        limit: usize,
+        session: Option<&str>,
+        workspace: Option<&str>,
+        directory: Option<&std::path::Path>,
     ) -> ApprovalFuture<'_, StoreOutcome<Vec<AskRequestView>>> {
+        let _ = (session, workspace, directory);
         Box::pin(async move {
-            let _ = limit;
             Ok(StoreOutcome {
                 result: Ok(Vec::new()),
                 events: Vec::new(),

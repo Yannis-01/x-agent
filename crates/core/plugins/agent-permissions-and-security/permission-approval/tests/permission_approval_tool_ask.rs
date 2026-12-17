@@ -125,6 +125,7 @@ fn ask_request(call_id: &str) -> ToolExecuteAskRequest {
         reasons: vec!["规则没有匹配，需要确认".into()],
         agent: None,
         inheritance_tree: None,
+        directory: None,
     }
 }
 
@@ -150,9 +151,12 @@ async fn sdv_tool_ask_allow() {
         ApprovalLimits::default(),
     )
     .await;
-    let handler = HandleToolExecuteAsk::new(Arc::new(ServiceApproval(
-        rt.context().get::<PermissionApprovalService>().unwrap(),
-    )));
+    let handler = HandleToolExecuteAsk::new(
+        Arc::new(ServiceApproval(
+            rt.context().get::<PermissionApprovalService>().unwrap(),
+        )),
+        None,
+    );
     let mut pending = start(&handler, ask_request("call-1"));
     still_pending(&mut pending).await;
     let page = m
@@ -184,9 +188,12 @@ async fn sdv_tool_ask_rejected() {
         ApprovalLimits::default(),
     )
     .await;
-    let handler = HandleToolExecuteAsk::new(Arc::new(ServiceApproval(
-        rt.context().get::<PermissionApprovalService>().unwrap(),
-    )));
+    let handler = HandleToolExecuteAsk::new(
+        Arc::new(ServiceApproval(
+            rt.context().get::<PermissionApprovalService>().unwrap(),
+        )),
+        None,
+    );
     let mut pending = start(&handler, ask_request("call-1"));
     still_pending(&mut pending).await;
     let id = m
@@ -221,9 +228,12 @@ async fn sdv_tool_ask_cancelled() {
         ApprovalLimits::default(),
     )
     .await;
-    let handler = HandleToolExecuteAsk::new(Arc::new(ServiceApproval(
-        rt.context().get::<PermissionApprovalService>().unwrap(),
-    )));
+    let handler = HandleToolExecuteAsk::new(
+        Arc::new(ServiceApproval(
+            rt.context().get::<PermissionApprovalService>().unwrap(),
+        )),
+        None,
+    );
     let mut pending = start(&handler, ask_request("call-1"));
     still_pending(&mut pending).await;
     let id = m
@@ -255,9 +265,12 @@ async fn sdv_tool_ask_cascade() {
         ApprovalLimits::default(),
     )
     .await;
-    let handler = HandleToolExecuteAsk::new(Arc::new(ServiceApproval(
-        rt.context().get::<PermissionApprovalService>().unwrap(),
-    )));
+    let handler = HandleToolExecuteAsk::new(
+        Arc::new(ServiceApproval(
+            rt.context().get::<PermissionApprovalService>().unwrap(),
+        )),
+        None,
+    );
     let mut first = start(&handler, ask_request("call-1"));
     let mut second = start(&handler, ask_request("call-2"));
     still_pending(&mut first).await;
@@ -299,9 +312,12 @@ async fn sdv_tool_ask_repeated_call() {
         ApprovalLimits::default(),
     )
     .await;
-    let handler = HandleToolExecuteAsk::new(Arc::new(ServiceApproval(
-        rt.context().get::<PermissionApprovalService>().unwrap(),
-    )));
+    let handler = HandleToolExecuteAsk::new(
+        Arc::new(ServiceApproval(
+            rt.context().get::<PermissionApprovalService>().unwrap(),
+        )),
+        None,
+    );
     let mut a = start(&handler, ask_request("call-1"));
     let mut b = start(&handler, ask_request("call-1"));
     still_pending(&mut a).await;
@@ -332,9 +348,12 @@ async fn sdv_tool_ask_route() {
         ApprovalLimits::default(),
     )
     .await;
-    let handler = HandleToolExecuteAsk::new(Arc::new(ServiceApproval(
-        rt.context().get::<PermissionApprovalService>().unwrap(),
-    )));
+    let handler = HandleToolExecuteAsk::new(
+        Arc::new(ServiceApproval(
+            rt.context().get::<PermissionApprovalService>().unwrap(),
+        )),
+        None,
+    );
     let mut no_session = ask_request("call-1");
     no_session.session = None;
     assert!(matches!(
@@ -378,9 +397,12 @@ async fn sdv_tool_ask_always_downgrades_without_settings_writer() {
     let m = support::permission_approval::TestManager(
         rt.context().get::<PermissionApprovalService>().unwrap(),
     );
-    let handler = HandleToolExecuteAsk::new(Arc::new(ServiceApproval(
-        rt.context().get::<PermissionApprovalService>().unwrap(),
-    )));
+    let handler = HandleToolExecuteAsk::new(
+        Arc::new(ServiceApproval(
+            rt.context().get::<PermissionApprovalService>().unwrap(),
+        )),
+        None,
+    );
     let mut pending = start(&handler, ask_request("call-always"));
     still_pending(&mut pending).await;
     let page = m
@@ -414,9 +436,12 @@ async fn dropping_tool_waiter_withdraws_only_its_own_pending_request() {
         ApprovalLimits::default(),
     )
     .await;
-    let handler = HandleToolExecuteAsk::new(Arc::new(ServiceApproval(
-        rt.context().get::<PermissionApprovalService>().unwrap(),
-    )));
+    let handler = HandleToolExecuteAsk::new(
+        Arc::new(ServiceApproval(
+            rt.context().get::<PermissionApprovalService>().unwrap(),
+        )),
+        None,
+    );
     let mut pending = start(&handler, ask_request("interrupted"));
     still_pending(&mut pending).await;
     let id = m
@@ -473,9 +498,12 @@ async fn withdrawn_bridge_closes_pending_even_while_the_listener_is_alive() {
         ApprovalLimits::default(),
     )
     .await;
-    let handler = HandleToolExecuteAsk::new(Arc::new(ServiceApproval(
-        rt.context().get::<PermissionApprovalService>().unwrap(),
-    )));
+    let handler = HandleToolExecuteAsk::new(
+        Arc::new(ServiceApproval(
+            rt.context().get::<PermissionApprovalService>().unwrap(),
+        )),
+        None,
+    );
     let bridge = ApprovalBridge::new(None, |proof| {
         if proof.is_some() {
             ApprovalStatus::Pending

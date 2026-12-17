@@ -210,11 +210,20 @@ impl HttpState {
         else {
             return validation("invalid permission session");
         };
+        let session = query.session_id.clone().or_else(|| session.map(str::to_owned));
+        let directory = match query.directory.as_deref() {
+            Some(value) => match normalize_directory(value) {
+                Ok(path) => Some(path),
+                Err(_) => return validation("invalid permission directory"),
+            },
+            None => None,
+        };
         match self
             .approval
             .list_pending_permissions(ListPendingPermissionsQuery {
-                directory: query.directory,
+                directory: directory.map(|path| path.to_string_lossy().into_owned()),
                 workspace: query.workspace,
+                session,
             })
             .await
         {
@@ -227,7 +236,7 @@ impl HttpState {
                         }
                     }
                 }
-                match pending_requests(&pending.permissions, session) {
+                match pending_requests(&pending.permissions, None) {
                     Ok(requests) => Json(requests).into_response(),
                     Err(_) => unavailable(),
                 }
@@ -560,6 +569,20 @@ fn explain_response(outcome: PermissionExplainOutcome) -> Json<PermissionExplain
 }
 
 // 插件的出参和 SDK 的类型字段相同，转换时经过 JSON，保证返回的内容符合 SDK 的定义。
+/// 把接口入参的目录规范化为绝对路径；空串和无法解析的路径返回错误。
+fn normalize_directory(value: &str) -> Result<std::path::PathBuf, ()> {
+    let path = std::path::Path::new(value);
+    if path.as_os_str().is_empty() {
+        return Err(());
+    }
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    std::env::current_dir()
+        .map(|base| base.join(path))
+        .map_err(|_| ())
+}
+
 fn pending_requests(
     pending: &[PendingPermission],
     session: Option<&str>,

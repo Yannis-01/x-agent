@@ -147,6 +147,7 @@ fn pending_request_conforms_to_sdk_schema() {
             subject: "alice".to_owned(),
             workspace: None,
             session: Some("s".to_owned()),
+            directory: None,
         },
         correlation: AskCorrelation {
             category: "test".to_owned(),
