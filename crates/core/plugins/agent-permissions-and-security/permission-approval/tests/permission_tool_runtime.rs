@@ -554,9 +554,10 @@ async fn sdv_untaken_ask_is_passed_on() {
         .context()
         .get::<PermissionApprovalService>()
         .unwrap();
-    let handler = HandleToolExecuteAsk::new(Arc::new(support::permission_approval::TestManager(
-        approval,
-    )));
+    let handler = HandleToolExecuteAsk::new(
+        Arc::new(support::permission_approval::TestManager(approval)),
+        None,
+    );
     let untaken = codeagent_plugin_permission_approval::permission_approval::handle_tool_execute_ask::handle_tool_ask(
         &handler,
         &ask_request(""),

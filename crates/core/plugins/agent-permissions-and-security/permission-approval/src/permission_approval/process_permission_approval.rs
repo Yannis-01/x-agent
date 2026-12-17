@@ -384,15 +384,19 @@ impl ManagePermissionApproval for PermissionApproval {
     }
     fn list_pending_permissions(
         &self,
-        _: ListPendingPermissionsQuery,
+        query: ListPendingPermissionsQuery,
     ) -> ApprovalFuture<'_, PendingPermissions> {
-        // 列出所有会话范围下的待审批请求。
+        // 按调用方给出的条件过滤，不限制返回数量。
         Box::pin(async move {
             self.maintenance().await?;
             let _commit = self.committing();
             let requests = self.project(
                 self.store
-                    .list_all_pending(DEFAULT_PENDING_PAGE_SIZE)
+                    .list_pending(
+                        query.session.as_deref(),
+                        query.workspace.as_deref(),
+                        query.directory.as_deref().map(std::path::Path::new),
+                    )
                     .await?,
             )?;
             Ok(PendingPermissions {

@@ -16,6 +16,27 @@ use tokio::sync::watch;
 fn failure(message: impl ToString) -> ApprovalError {
     ApprovalError::StoreFailure(message.to_string())
 }
+/// 比较两个目录是否指向同一个位置：按路径组件逐段比较，Windows 下不区分大小写。
+fn same_directory(left: &std::path::Path, right: &std::path::Path) -> bool {
+    let mut left = left.components();
+    let mut right = right.components();
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(left), Some(right)) => {
+                let same = if cfg!(windows) {
+                    left.as_os_str().to_string_lossy().eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
+                } else {
+                    left == right
+                };
+                if !same {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum UserAction {
     Reply(ReplyChoice, Option<String>),
@@ -689,26 +710,41 @@ impl ApprovalStore for MemoryApprovalStore {
             })
         })
     }
-    fn list_all_pending(
+    fn list_pending(
         &self,
-        limit: usize,
+        session: Option<&str>,
+        workspace: Option<&str>,
+        directory: Option<&std::path::Path>,
     ) -> ApprovalFuture<'_, StoreOutcome<Vec<AskRequestView>>> {
+        let session = session.map(str::to_owned);
+        let workspace = workspace.map(str::to_owned);
+        let directory = directory.map(std::path::Path::to_path_buf);
         Box::pin(async move {
-            self.run(|data, _, _, _| {
+            self.run(move |data, _, _, _| {
                 let mut requests = Vec::new();
                 for ids in data.pending.values() {
                     for id in ids {
-                        if requests.len() == limit {
-                            return Ok(requests);
+                        let view = &data
+                            .records
+                            .get(id)
+                            .ok_or_else(|| failure("pending index inconsistent"))?
+                            .record
+                            .view;
+                        if session.as_deref().is_some_and(|value| view.scope.session.as_deref() != Some(value)) {
+                            continue;
                         }
-                        requests.push(
-                            data.records
-                                .get(id)
-                                .ok_or_else(|| failure("pending index inconsistent"))?
-                                .record
-                                .view
-                                .clone(),
-                        );
+                        if workspace.as_deref().is_some_and(|value| view.scope.workspace.as_deref() != Some(value)) {
+                            continue;
+                        }
+                        if directory.as_deref().is_some_and(|value| {
+                            view.scope
+                                .directory
+                                .as_deref()
+                                .is_none_or(|recorded| !same_directory(recorded, value))
+                        }) {
+                            continue;
+                        }
+                        requests.push(view.clone());
                     }
                 }
                 Ok(requests)
