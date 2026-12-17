@@ -102,6 +102,10 @@ pub struct JournalRecord {
         serialize_with = "serialize_envelope_metadata"
     )]
     pub envelope: Option<PublicEventEnvelope>,
+    /// 进程级事实带发布方信封＝「全局发」的声明：每个工作区视图也要读到它。
+    /// 旧式记录（信封由账本合成）不落此字段，读取时按 false，读侧行为不变。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub global_delivery: bool,
     publication_key: String,
     publication_digest: String,
     recorded_at: i64,
@@ -114,6 +118,8 @@ struct StoredRecord {
     event: ServerEvent,
     #[serde(default)]
     envelope: Option<serde_json::Value>,
+    #[serde(default)]
+    global_delivery: bool,
     publication_key: String,
     publication_digest: String,
     recorded_at: i64,
@@ -140,6 +146,7 @@ impl TryFrom<StoredRecord> for JournalRecord {
             workspace: record.workspace,
             event: record.event,
             envelope,
+            global_delivery: record.global_delivery,
             publication_key: record.publication_key,
             publication_digest: record.publication_digest,
             recorded_at: record.recorded_at,
@@ -351,8 +358,11 @@ fn build_record(
     identity: &str,
 ) -> Result<JournalRecord, JournalError> {
     let timestamp = OffsetDateTime::now_utc();
+    // 进程级事实带发布方信封＝全局发：记录显式落标记，读侧按它并入工作区视图。
+    let global_delivery = workspace.is_none() && input.envelope.is_some();
     let mut record = JournalRecord {
         workspace: workspace.clone(),
+        global_delivery,
         envelope: input.envelope,
         event: ServerEvent {
             id: format!("{identity}:{sequence}"),

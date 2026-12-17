@@ -95,6 +95,28 @@ pub trait SseEventBusBackend: Send + Sync + 'static {
 
 type ProgressHandler = Arc<dyn Fn(AcceptedProgress<'_>) + Send + Sync>;
 
+/// 重建进度的提交回调：与显式进度共用同一包装。
+fn reconstructed_observer(
+    reconstructed: &super::ingress::ReconstructedProgress,
+    record: ProgressHandler,
+) -> super::write_queue::CommitObserver {
+    use super::ingress::ReconstructedProgress;
+    match reconstructed {
+        ReconstructedProgress::Chunk(chunk) => {
+            progress_observer(AcceptedProgress::Chunk(chunk), record)
+        }
+        ReconstructedProgress::Block(block) => {
+            progress_observer(AcceptedProgress::Block(block), record)
+        }
+        ReconstructedProgress::ToolCompleted(tool) => {
+            progress_observer(AcceptedProgress::ToolCompleted(tool), record)
+        }
+        ReconstructedProgress::ToolProgress(progress) => {
+            progress_observer(AcceptedProgress::ToolProgress(progress), record)
+        }
+    }
+}
+
 // 写入在独立线程提交，只有已绑定进度处理器的事件才需要持有领域载荷。
 fn progress_observer(
     event: AcceptedProgress<'_>,
@@ -338,6 +360,20 @@ impl SseEventBusService {
                 input,
                 Some(progress_observer(event, record.clone())),
             )?,
+            // 信封路径（注册器发布）不带进程内进度：按事件名从落账载荷重建，实时预览不因迁移断链。
+            (None, Some(record)) => match super::ingress::reconstruct_progress(&input) {
+                Some(reconstructed) => {
+                    let observer = reconstructed_observer(&reconstructed, record.clone());
+                    self.backend.append_with_observer(
+                        workspace,
+                        key,
+                        issued_at,
+                        input,
+                        Some(observer),
+                    )?
+                }
+                None => self.backend.append_publication(workspace, key, issued_at, input)?,
+            },
             _ => self
                 .backend
                 .append_publication(workspace, key, issued_at, input)?,
@@ -365,3 +401,7 @@ impl SseEventBusService {
 impl cordis_plugin_sdk::Service for SseEventBusService {
     const NAME: &'static str = "codeagent.sse_event_bus";
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/plugin/sse_event_bus/service.rs"]
+mod tests;
