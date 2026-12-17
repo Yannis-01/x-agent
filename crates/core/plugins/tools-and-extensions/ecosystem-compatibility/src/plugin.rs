@@ -65,10 +65,6 @@ impl Plugin for ExtensionSidecarPlugin {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension unit activation setup failed");
             return Err(error);
         }
-        if let Err(error) = hooks::install_chat_message(&context, &config.bridge) {
-            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar chat hook setup failed");
-            return Err(error);
-        }
         // Tool policies and permission resolvers are process-wide. A session hook must
         // never become an ambient approval handler for a different session.
         if !config.bridge.is_session_scoped() {
@@ -102,7 +98,10 @@ impl Plugin for ExtensionSidecarPlugin {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar model request setup failed");
             return Err(error);
         }
-        if let Err(error) = hooks::install_subagent_lifecycle(&context, &config.bridge) {
+        let agent_index = hooks::shared_agent_index();
+        if let Err(error) =
+            hooks::install_subagent_lifecycle(&context, &config.bridge, agent_index.clone())
+        {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar subagent lifecycle setup failed");
             return Err(error);
         }
@@ -110,8 +109,8 @@ impl Plugin for ExtensionSidecarPlugin {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar model response setup failed");
             return Err(error);
         }
-        if let Err(error) = hooks::install_system_transform(&context, &config.bridge) {
-            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar system transform setup failed");
+        if let Err(error) = hooks::install_loop_llm_request(&context, &config.bridge, agent_index) {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar loop llm request setup failed");
             return Err(error);
         }
         if let Err(error) = hooks::install_session_compacting(&context, &config.bridge) {
@@ -124,6 +123,10 @@ impl Plugin for ExtensionSidecarPlugin {
         }
         if let Err(error) = hooks::install_session_info(&context, &config.bridge) {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar session info setup failed");
+            return Err(error);
+        }
+        if let Err(error) = hooks::install_session_restore(&context, &config.bridge) {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar session restore setup failed");
             return Err(error);
         }
         if let Err(error) = hooks::install_command_execute(&context, &config.bridge) {
