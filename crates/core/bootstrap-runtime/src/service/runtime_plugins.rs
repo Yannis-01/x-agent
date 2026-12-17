@@ -14,8 +14,8 @@ use crate::{
     turn_runner::{TurnContextPlugin, TurnContextService},
     turns::{TurnAdmissionPlugin, TurnAdmissionService},
 };
-use agent_coordination_contracts::AgentCoordinationService;
 use agent_runtime_contracts::services::AgentRuntimeService;
+use agent_team_contracts::AgentTeamService;
 use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
 use codeagent_plugin_configuration_and_feature_flags::{
     FeatureFlagsPlugin, ProfilePlugin, ProfileService, PublishedProfile,
@@ -128,6 +128,7 @@ use skill_command_contracts::{
     CommandCatalogService, SkillCatalogService, SlashCommandRegistryService,
 };
 use std::{collections::HashMap, io, path::Path, sync::Arc, time::Duration};
+use subagent_contracts::SubagentService;
 use subagent_management_contracts::SubagentCatalogService;
 use task_jobs_contracts::{JobEvent, JobEventType};
 
@@ -1251,9 +1252,10 @@ pub(super) async fn mount_agent_runtime(
     if let Some(tools) = tool_runtime {
         tools::mount_task_list(runtime, tools, data_dir).await?;
     }
-    // agent-coordination 发布 SubagentMetadataService，而 session-controller 把它声明为
-    // 可选依赖：先挂协同插件，再挂会话控制器。
-    mount_agent_coordination(
+    // subagent 发布 SubagentMetadataService，agent_team 发布 AgentTeamService；session-controller
+    // 把前者声明为可选依赖：先挂两个协同插件，再挂会话控制器。
+    mount_subagent(runtime, tool_runtime, data_dir).await?;
+    mount_agent_team(
         runtime,
         tool_runtime,
         data_dir,
@@ -1383,33 +1385,67 @@ async fn mount_session_revert(runtime: &mut BuiltinRuntime, data_dir: &Path) -> 
     Ok(())
 }
 
-/// 挂载 Agent 协同插件：把 `Agent`/`TeamCreate`/`TeamDelete`/`SendMessage` 注册进同一个工具目录，
-/// 真实会话里的工具阶段才能派发子代理与派生团队成员。
+/// 挂载子代理派发插件：注册 `Agent` 与 `SendMessage` 两个工具，真实会话里的工具阶段才能
+/// 派发子代理。
 ///
-/// 依赖工具运行时、对话运行时、会话与会话元数据、子代理定义目录、文件与存储服务：这些都是
-/// `mount`/`mount_context`/`mount_v2` 已发布的服务槽。没有工作区绑定（`FileSystemService` 缺席）
-/// 或工具运行时缺席时只记一条 WARN 并跳过——团队档案要落盘，缺文件服务时插件本就不该挂载。
-/// 已在册时直接返回：对话运行时因模型服务重新发布而再次挂载时，依赖它的本插件已按代次重启。
-async fn mount_agent_coordination(
+/// 依赖工具运行时、对话运行时、会话、定义目录、文件、HTTP 与任务注册表：这些都是
+/// `mount`/`mount_context`/`mount_v2` 已发布的服务槽。工具运行时缺席时只记一条 WARN 并跳过
+/// ——没有注册面的派发插件没有意义。已在册时直接返回：对话运行时因模型服务重新发布而再次挂载
+/// 时，依赖它的本插件已按代次重启。
+async fn mount_subagent(
+    runtime: &mut BuiltinRuntime,
+    tool_runtime: Option<&ToolRuntimeHandle>,
+    data_dir: &Path,
+) -> io::Result<()> {
+    let Some(tools) = tool_runtime else {
+        tracing::warn!("tool runtime is absent; the subagent dispatch plugin is not mounted");
+        return Ok(());
+    };
+    if runtime.context().get::<SubagentService>().is_ok() {
+        return Ok(());
+    }
+    super::host_assembly::mount_serving_service::<_, SubagentService>(runtime, data_dir, || {
+        (
+            codeagent_plugin_subagent::SubagentPlugin,
+            codeagent_plugin_subagent::SubagentConfig {
+                tool_authority: tools.authority.clone(),
+                // 子代理元数据与派发台账都由会话服务回答父会话数据目录
+                // （`SessionApi::get_session_data_dir`），配置里没有它们的路径。
+                gates: codeagent_plugin_subagent::GateSettings::from_env(),
+            },
+        )
+    })
+    .await?;
+    Ok(())
+}
+
+/// 挂载团队插件：注册 `TeamCreate`/`Teammate`/`TeamMessage`/`TeamDelete` 四个工具并发布
+/// `AgentTeamService`，真实会话里的工具阶段才能派生团队成员。
+///
+/// 依赖工具运行时、对话运行时、会话与元数据、文件与存储服务：这些都是装配已发布的服务槽。
+/// 文件服务缺席（没有工作区绑定）或工具运行时缺席时只记一条 WARN 并跳过——团队档案要落盘，
+/// 缺文件服务时插件本就不该挂载。已在册时直接返回：对话运行时因模型服务重新发布而再次挂载时，
+/// 依赖它的本插件已按代次重启。
+async fn mount_agent_team(
     runtime: &mut BuiltinRuntime,
     tool_runtime: Option<&ToolRuntimeHandle>,
     data_dir: &Path,
     startup_runtime: Option<&AgentRuntimeService>,
 ) -> io::Result<()> {
     let Some(tools) = tool_runtime else {
-        tracing::warn!("tool runtime is absent; agent coordination is not mounted");
+        tracing::warn!("tool runtime is absent; the agent team plugin is not mounted");
         return Ok(());
     };
-    if runtime.context().get::<AgentCoordinationService>().is_ok() {
+    if runtime.context().get::<AgentTeamService>().is_ok() {
         return Ok(());
     }
     let Ok(files) = runtime.service::<FileSystemService>() else {
-        tracing::warn!("the file system service is absent; agent coordination is not mounted");
+        tracing::warn!("the file system service is absent; the agent team plugin is not mounted");
         return Ok(());
     };
     let teams_root = data_dir.join(".cac").join("teams");
     if let Some(service) = startup_runtime {
-        use codeagent_plugin_agent_coordination::team::{ArchiveLayer, TeamPaths};
+        use codeagent_plugin_agent_team::team::{ArchiveLayer, TeamPaths};
         let archive = ArchiveLayer::new(
             files,
             TeamPaths::new(teams_root.clone()),
@@ -1432,22 +1468,15 @@ async fn mount_agent_coordination(
             }
         }
     }
-    super::host_assembly::mount_serving_service::<_, AgentCoordinationService>(
-        runtime,
-        data_dir,
-        || {
-            (
-                codeagent_plugin_agent_coordination::AgentCoordinationPlugin,
-                codeagent_plugin_agent_coordination::AgentCoordinationConfig {
-                    tool_authority: tools.authority.clone(),
-                    teams_root,
-                    // 子代理元数据与派发台账都由会话服务回答父会话数据目录
-                    // （`SessionApi::get_session_data_dir`），配置里不再有它们的路径。
-                    gates: codeagent_plugin_agent_coordination::GateSettings::from_env(),
-                },
-            )
-        },
-    )
+    super::host_assembly::mount_serving_service::<_, AgentTeamService>(runtime, data_dir, || {
+        (
+            codeagent_plugin_agent_team::AgentTeamPlugin,
+            codeagent_plugin_agent_team::AgentTeamConfig {
+                tool_authority: tools.authority.clone(),
+                teams_root,
+            },
+        )
+    })
     .await?;
     Ok(())
 }

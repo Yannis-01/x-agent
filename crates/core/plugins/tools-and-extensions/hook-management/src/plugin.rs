@@ -139,10 +139,10 @@ impl CodeAgentHooksPlugin {
                     // 重新 apply 并退役旧引擎。lease_visible 按目录解析且保留代次 pin。
                     let coordination = ctx
                         .context()
-                        .lease_visible::<agent_coordination_contracts::AgentCoordinationService>()
+                        .lease_visible::<subagent_contracts::SubagentService>()
                         .map_err(|_| {
                             hook_management_contracts::HookError::Unavailable(
-                                "agent coordination".into(),
+                                "subagent dispatch".into(),
                             )
                         })?;
                     let (dispatch, caller) = agent::dispatch_for(&request);

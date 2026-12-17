@@ -207,17 +207,19 @@ fn normalize_request(mut request: RunAgentRequest) -> Result<RunAgentRequest, Ag
 
 /// 实例身份准入：先复用 agent-coordination 的准入守护，再按 v2 规则合并。
 ///
-/// 本代次不挂载 v2 Runtime，协同插件注册在准入 waterfall 上的身份监听不会被派发；
-/// 这里直接调用同一对比较函数（`owns`/`identity_conflict`），使团队成员与子代理实例
+/// 本代次不挂载 v2 Runtime，两个协同插件注册在准入 waterfall 上的身份监听不会被派发；
+/// 这里直接调用同一对比较函数（两侧的 `owns`/`identity_conflict`），使团队成员与子代理实例
 /// 的身份守护在 facade 路径与 v2 路径逐字段一致：本层装配的实例（source 为 team/
 /// subagent，或 extras 带团队键）改身份必须 dispose 后重建，否则 AgentOptionsConflict；
-/// 其它实例（宿主装配的主会话）不受该守护，只走下面的合并规则。
+/// 其它实例（宿主装配的主会话）不受该守护，只走下面的合并规则。拆分后两侧人群不相交，
+/// OR 两份判据等价于原合并判据。
 fn admit_options(
     current: &AgentOptions,
     requested: &AgentOptions,
 ) -> Result<AgentOptions, AgentError> {
-    if codeagent_plugin_agent_coordination::admission::owns(current)
-        && codeagent_plugin_agent_coordination::admission::identity_conflict(current, requested)
+    if (codeagent_plugin_subagent::admission::owns(current)
+        || codeagent_plugin_agent_team::admission::owns(current))
+        && codeagent_plugin_subagent::admission::identity_conflict(current, requested)
     {
         return Err(AgentError::AgentOptionsConflict);
     }

@@ -182,7 +182,7 @@ fn cancelled_update_reopens_first_write_even_before_the_next_tick() {
 
 #[test]
 fn waiting_subagents_draining_members_jobs_and_writes_must_each_release_before_close() {
-    use agent_coordination_contracts::team::TeamSummary;
+    use agent_team_contracts::team::TeamSummary;
     for population in [1, 64, 2048] {
         let mut teams = (0..population)
             .map(|index| TeamSummary {
@@ -316,7 +316,7 @@ fn only_the_locked_full_ticket_identifies_a_live_launcher() {
 /// allows handoff consideration, but the durable checkpoint must still veto it.
 #[tokio::test]
 async fn mixed_activity_blocks_idle_and_update_until_each_last_source_settles() {
-    use agent_coordination_contracts::team::TeamSummary;
+    use agent_team_contracts::team::TeamSummary;
     use codeagent_plugin_task_jobs::plugin::jobs::{
         JobActivity, TaskJobsPlugin, TaskJobsPluginConfig, TaskJobsService,
     };

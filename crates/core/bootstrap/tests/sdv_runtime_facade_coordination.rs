@@ -12,10 +12,6 @@ mod coord;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use agent_coordination_contracts::subagent::{DispatchResult, SubagentForm, SubagentStatus};
-use agent_coordination_contracts::team::{
-    CompletionStatus, IdleReason, MemberStatus, StructuredMessage,
-};
 use agent_runtime_contracts::agent_kernel::RunState;
 use agent_runtime_contracts::execution_and_scheduling::AbortDisposition;
 use agent_runtime_contracts::execution_and_scheduling::{
@@ -23,9 +19,10 @@ use agent_runtime_contracts::execution_and_scheduling::{
     RunDisposition, SubmissionId, SubmissionOutcome, VisibilityStatus,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeApi;
-use codeagent_plugin_agent_coordination::subagent::SubagentResults;
-use codeagent_plugin_agent_coordination::team::{Mailbox, NewMailboxEntry};
-use codeagent_plugin_agent_coordination::team::{MemberLifecycle, SpawnMember};
+use agent_team_contracts::team::{CompletionStatus, IdleReason, MemberStatus, StructuredMessage};
+use codeagent_plugin_agent_team::team::{Mailbox, NewMailboxEntry};
+use codeagent_plugin_agent_team::team::{MemberLifecycle, SpawnMember};
+use codeagent_plugin_subagent::subagent::SubagentResults;
 use coord::kernel_assembly::{KernelAssembly, text_round, tool_round};
 use coord::{
     CALLER_AGENT, CoordHarness, CoordTasks, MemoryArchive, MemoryMailbox, PARENT_SESSION, manifest,
@@ -33,6 +30,7 @@ use coord::{
 };
 use core_contracts::{AgentId, SessionId};
 use serde_json::Value;
+use subagent_contracts::subagent::{DispatchResult, SubagentForm, SubagentStatus};
 
 /// 团队冻结系统提示（与 lifecycle::TEAM_SYSTEM_PROMPT 逐字一致）。
 const TEAM_SYSTEM_PROMPT: &str = "You are a teammate in a multi-agent team. Work only on the task your leader gives you in this turn, then report back with a short summary.";
@@ -529,7 +527,7 @@ async fn sdv_background_subagent_via_facade_task_settlement() {
     assert_eq!(background.agent_id, AgentId::from("child-bg"));
     assert_eq!(
         background.result_owner,
-        agent_coordination_contracts::subagent::ResultOwner::Parent
+        subagent_contracts::subagent::ResultOwner::Parent
     );
 
     // 任务登记：归属父会话（owner/root/parent），计入子代理。
@@ -569,7 +567,7 @@ async fn sdv_background_subagent_via_facade_task_settlement() {
     assert_eq!(finishes[0].0, background.task_id);
     assert_eq!(
         finishes[0].1.status,
-        agent_coordination_contracts::ports::TaskTerminalStatus::Completed
+        subagent_contracts::ports::TaskTerminalStatus::Completed
     );
     assert_eq!(finishes[0].1.summary.as_deref(), Some("echo: bg work"));
     let record = harness
@@ -672,7 +670,7 @@ async fn sdv_inherit_fork_via_facade_parent_identity_and_settlement() {
     .await;
     assert_eq!(
         harness.tasks.finishes()[0].1.status,
-        agent_coordination_contracts::ports::TaskTerminalStatus::Completed
+        subagent_contracts::ports::TaskTerminalStatus::Completed
     );
 
     // 子代理继承的父身份经 facade 守护：改父代理即冲突。
@@ -865,7 +863,7 @@ async fn sdv_team_lifecycle_spawn_settle_roster_mailbox_task() {
     assert_eq!(finishes[0].0, task_id);
     assert_eq!(
         finishes[0].1.status,
-        agent_coordination_contracts::ports::TaskTerminalStatus::Completed
+        subagent_contracts::ports::TaskTerminalStatus::Completed
     );
     assert!(finishes[0].1.usage.is_some());
     assert_eq!(lifecycle.running_rounds("alpha", "alice").await, 0);
@@ -1169,7 +1167,7 @@ async fn sdv_background_abort_converges_without_double_execution() {
     .await;
     assert_eq!(
         harness.tasks.finishes()[0].1.status,
-        agent_coordination_contracts::ports::TaskTerminalStatus::Failed
+        subagent_contracts::ports::TaskTerminalStatus::Failed
     );
     let record = harness
         .results
@@ -1272,7 +1270,7 @@ async fn sdv_team_member_parked_abort_converges_via_resume() {
     assert!(failure_reason.is_some());
     assert_eq!(
         harness.tasks.finishes()[0].1.status,
-        agent_coordination_contracts::ports::TaskTerminalStatus::Failed
+        subagent_contracts::ports::TaskTerminalStatus::Failed
     );
     assert_eq!(
         assembly.sends.load(Ordering::SeqCst),

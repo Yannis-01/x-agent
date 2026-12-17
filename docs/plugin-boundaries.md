@@ -85,7 +85,8 @@ Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plu
 | `tools-and-extensions` | `ecosystem_compatibility` | `codeagent-plugin-ecosystem-compatibility` | MVP，把 CodeAgent 扩展脚本经 Node sidecar 接入 Core 事件，消费标准事件的 patch 与 decision；通用 sidecar 运行时在 `crates/compatibility/plugin-host-manager` |
 | `execution-and-scheduling` | `task_management` | `—` | 仅预留契约 |
 | `execution-and-scheduling` | `execution_plans` | `codeagent-plugin-execution-plans` | MVP，已交付 goal（目标闭环）能力：用户为会话设置目标后，模型被自动续推直到目标达成、暂停或预算用完；源码在 `crates/core/plugins/execution-and-scheduling/goal/`，作为该 crate 的一部分，计划功能尚未实现 |
-| `execution-and-scheduling` | `agent_coordination` | `—` | 仅预留契约 |
+| `execution-and-scheduling` | `subagent` | `codeagent-plugin-subagent` | MVP，子代理派发插件：定义解析、门控、执行形态、结果台账与恢复；注册 `Agent`（派发）与 `SendMessage`（给既有子代理投递）两个工具（恒注册，不读特性开关）与两条子代理恢复 REST；发布 `SubagentService`（`codeagent.agent.subagent`）与 `SubagentMetadataService`（`codeagent.agent.subagent-metadata`）；任务端口适配器与 `agent_team` 共享（`crates/common/task-jobs-adapter`） |
+| `execution-and-scheduling` | `agent_team` | `codeagent-plugin-agent-team` | MVP，团队编排插件：档案、邮箱、身份、生命周期、关闭、审批、回收与事件；注册 `TeamCreate`/`Teammate`/`TeamMessage`/`TeamDelete` 四个工具（`team.enabled` 打开才注册，关闭即不注册）与五条团队 REST；发布 `AgentTeamService`（`codeagent.agent.team`）；与 `subagent` 插件之间零依赖、零运行时调用 |
 | `execution-and-scheduling` | `agent_runtime` | `codeagent-plugin-agent-runtime` | 会话调度、对话执行、Turn 检查点与恢复 |
 | `execution-and-scheduling` | `background_jobs` | `codeagent-plugin-background-jobs` | MVP，进程内协作任务宿主与 Turn 调度器 |
 | `task-jobs`（根级） | `task_jobs` | `codeagent-plugin-task-jobs` | MVP，模型侧后台任务的注册表；不占业务域 |
@@ -128,7 +129,9 @@ Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plu
 | `infrastructure` | `kia_checks` | `—` | 仅预留契约 |
 | `observability` | `observability_service` | `codeagent-plugin-observability-service` | MVP |
 | `infrastructure` | `local_subprocess_executor` | `codeagent-plugin-local-subprocess-executor` | MVP |
-| —（根层） | `session_controller` | `codeagent-plugin-session-controller` | MVP，`prompt_async`、`abort` 与只读 `status`、`history`、`children` 五条会话控制路由；`children` 按会话服务枚举下级会话，经 `SubagentMetadataService`（agent-coordination 发布，按请求解析）判定子代理并取 `parentID`，经 `SessionMetaService` 取 `firstPrompt`，响应保持 `SessionArray` 契约；同一 crate 另有独立代次的 `session-prompt-history` 组件承载输入历史（`history.jsonl`），以及仅在 `--inspector <port>` 时启动的回环 inspector 页面宿主和内部 network 页面（订阅模型请求前置 Waterfall、LLM 事件与模型服务请求事件） |
+
+| —（根层） | `session_controller` | `codeagent-plugin-session-controller` | MVP，`prompt_async`、`abort` 与只读 `status`、`history`、`children` 五条会话控制路由；`children` 按会话服务枚举下级会话，经 `SubagentMetadataService`（subagent 发布，按请求解析）判定子代理并取 `parentID`，经 `SessionMetaService` 取 `firstPrompt`，响应保持 `SessionArray` 契约；同一 crate 另有独立代次的 `session-prompt-history` 组件承载输入历史（`history.jsonl`），以及仅在 `--inspector <port>` 时启动的回环 inspector 页面宿主和内部 network 页面（订阅模型请求前置 Waterfall 与 LLM 事件） |
+
 
 合并到同一 L2 的组件保留职责模块：会话包含 `sessions/turn_storage/storage`；Agent Runtime 包含 `agent_loop/application/effects/recovery`；后台任务包含 `background/scheduler`；SDK 接入包含 `edge/events/notifications/sse_event_bus`（SSE 事件总线：汇聚、per-session 积压、回放与两条事件流端点的流适配）；授权包含 `gateway/approval`；隔离包含 `executor/worker_host/wasm_host`。组件 Cordis 类型仍用于兼容现有装配，描述符和工厂统一归属父 L2，不再用多个 crate 冒充一个 L2。
 
