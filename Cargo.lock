@@ -1941,6 +1941,8 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "observability-service-contracts",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "tokio",
 ]
 
