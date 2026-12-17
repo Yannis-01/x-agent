@@ -436,6 +436,7 @@ pub(crate) fn project_config(mut view: Value) -> Result<ConfigInfo, Response> {
     fields.remove("provider");
     normalize_permission_mode_alias(fields);
     normalize_mcp_servers(fields);
+    retain_contract_hook_fields(fields);
     let allowed = take_policy(fields, "allowedMcpServers");
     let denied = take_policy(fields, "deniedMcpServers");
     let strict = take_policy(fields, "strictKnownMarketplaces");
@@ -450,6 +451,84 @@ pub(crate) fn project_config(mut view: Value) -> Result<ConfigInfo, Response> {
     config.strict_known_marketplaces = strict;
     config.blocked_marketplaces = blocked;
     Ok(config)
+}
+
+/// Hook execution reads the raw settings document, so internal handler fields
+/// such as HTTP `method` or command `args` never need to cross the SDK border.
+/// The public projection keeps only the fields the generated contract declares
+/// for each handler type; otherwise `deny_unknown_fields` rejects the whole
+/// configuration read.
+fn retain_contract_hook_fields(fields: &mut Map<String, Value>) {
+    let Some(Value::Object(hooks)) = fields.get_mut("hooks") else {
+        return;
+    };
+    for groups in hooks.values_mut() {
+        let Some(groups) = groups.as_array_mut() else {
+            continue;
+        };
+        for group in groups {
+            let Some(group) = group.as_object_mut() else {
+                continue;
+            };
+            let Some(Value::Array(items)) = group.get_mut("hooks") else {
+                continue;
+            };
+            for item in items {
+                let Some(item) = item.as_object_mut() else {
+                    continue;
+                };
+                let allowed: &[&str] = match item.get("type").and_then(Value::as_str) {
+                    Some("command") => &[
+                        "id",
+                        "type",
+                        "command",
+                        "timeout",
+                        "statusMessage",
+                        "shell",
+                        "commandPowershell",
+                        "if",
+                        "async",
+                        "asyncRewake",
+                        "once",
+                    ],
+                    Some("prompt" | "agent") => &[
+                        "id",
+                        "type",
+                        "prompt",
+                        "model",
+                        "timeout",
+                        "statusMessage",
+                        "if",
+                        "once",
+                    ],
+                    Some("http") => &[
+                        "id",
+                        "type",
+                        "url",
+                        "timeout",
+                        "statusMessage",
+                        "if",
+                        "once",
+                        "allowedEnvVars",
+                        "headers",
+                    ],
+                    Some("mcp_tool") => &[
+                        "id",
+                        "type",
+                        "server",
+                        "tool",
+                        "input",
+                        "timeout",
+                        "statusMessage",
+                        "if",
+                        "once",
+                    ],
+                    _ => continue,
+                };
+                item.retain(|key, _| allowed.contains(&key.as_str()));
+            }
+        }
+    }
 }
 
 /// 设置里的权限模式 `bypass` 与 `bypassPermissions` 等价，但契约只声明后者。

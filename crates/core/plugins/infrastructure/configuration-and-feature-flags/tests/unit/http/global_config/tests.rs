@@ -200,3 +200,28 @@ async fn an_explicit_null_matcher_is_a_bad_request_with_a_field_path() {
         "{body}"
     );
 }
+
+/// UT: internal handler fields stay out of the public projection.
+///
+/// # Brief
+/// - HTTP `method` and command `args` are execution-only fields.
+/// - The projection drops them so the generated contract still decodes.
+#[test]
+fn ut_projection_drops_internal_hook_fields() {
+    let view = serde_json::json!({
+        "hooks": {
+            "PreToolUse": [
+                {"hooks": [
+                    {"id": "h", "type": "http", "url": "http://127.0.0.1:1/hook", "method": "GET"},
+                    {"id": "c", "type": "command", "command": "echo hi", "args": ["-n"]}
+                ]}
+            ]
+        }
+    });
+    let config = project_config(view).unwrap();
+    let hooks = serde_json::to_value(&config).unwrap()["hooks"]["PreToolUse"][0]["hooks"].clone();
+    assert_eq!(hooks[0]["url"], "http://127.0.0.1:1/hook");
+    assert!(hooks[0].get("method").is_none());
+    assert_eq!(hooks[1]["command"], "echo hi");
+    assert!(hooks[1].get("args").is_none());
+}
