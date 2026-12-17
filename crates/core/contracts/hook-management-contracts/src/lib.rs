@@ -138,6 +138,78 @@ pub struct HookRegistration {
     pub origin: HookOrigin,
     pub settings: Value,
 }
+
+/// Installation scope of a plugin-provided hook source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginHookScope {
+    Global,
+    Project { root: std::path::PathBuf },
+    Local { root: std::path::PathBuf },
+}
+
+/// Identity of a plugin hook registration. `owner_lease` is a secret capability
+/// issued per plugin-management catalog instance; it never enters public output.
+#[derive(Clone)]
+pub struct PluginHookSource {
+    pub plugin_id: String,
+    pub version: String,
+    pub scope: PluginHookScope,
+    /// Absolute validation directory: the scope root, or the working directory
+    /// for global sources. Execution always uses the request cwd.
+    pub cwd: std::path::PathBuf,
+    pub owner_lease: String,
+}
+
+impl PluginHookSource {
+    /// Stable path-free source identity. Project roots are reduced to a digest.
+    pub fn source_id(&self) -> String {
+        let (tag, digest) = match &self.scope {
+            PluginHookScope::Global => ("global", "none".to_owned()),
+            PluginHookScope::Project { root } => ("project", path_digest(root)),
+            PluginHookScope::Local { root } => ("local", path_digest(root)),
+        };
+        format!(
+            "plugin:{}@{}:{}:{}",
+            self.plugin_id, self.version, tag, digest
+        )
+    }
+}
+
+impl std::fmt::Debug for PluginHookSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginHookSource")
+            .field("plugin_id", &self.plugin_id)
+            .field("version", &self.version)
+            .field("scope", &self.scope)
+            .field("owner_lease", &"[redacted]")
+            .finish()
+    }
+}
+
+fn path_digest(path: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(path.to_string_lossy().as_bytes()))[..32].to_owned()
+}
+
+/// Receipt for one plugin registration.
+#[derive(Clone, Debug)]
+pub struct PluginHookRegistration {
+    pub generation: u64,
+    pub token: u64,
+    pub content_hash: String,
+}
+
+/// Public, secret-free view of one managed plugin source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginHookIndexEntry {
+    pub source_id: String,
+    pub plugin_id: String,
+    pub version: String,
+    pub scope: PluginHookScope,
+    pub hook_count: usize,
+    pub generation: u64,
+    pub content_hash: String,
+}
 #[derive(Clone, Debug)]
 pub struct ExecuteCodeAgentHookRequest {
     pub invocation_id: Option<String>,
@@ -462,6 +534,51 @@ pub trait CodeAgentHooks: Send + Sync {
         cwd: &'a std::path::Path,
         session_id: &'a str,
     ) -> HookFuture<'a, ()>;
+    /// Registers a managed plugin source. The engine rebuilds every origin from
+    /// `source`; callers cannot forge kind/id/level/cwd/security. Same-source
+    /// registration atomically replaces the previous one and returns a fresh
+    /// owner token used for retirement-safe cleanup.
+    fn register_plugin(
+        &self,
+        source: PluginHookSource,
+        registrations: Vec<HookRegistration>,
+    ) -> Result<PluginHookRegistration, HookError> {
+        let _ = (source, registrations);
+        Err(HookError::Unavailable(
+            "plugin hook registration is unsupported".into(),
+        ))
+    }
+    /// Removes one managed source only when `token` still matches the index.
+    fn unregister_plugin(&self, source_id: &str, token: u64) -> Result<bool, HookError> {
+        let _ = (source_id, token);
+        Err(HookError::Unavailable(
+            "plugin hook registration is unsupported".into(),
+        ))
+    }
+    /// Removes stale sources owned by `owner_lease` that are not in `keep`.
+    fn prune_plugin_sources(
+        &self,
+        owner_lease: &str,
+        keep: Vec<String>,
+    ) -> Result<usize, HookError> {
+        let _ = (owner_lease, keep);
+        Err(HookError::Unavailable(
+            "plugin hook registration is unsupported".into(),
+        ))
+    }
+    /// Retires every source owned by `owner_lease`; the lease cannot register again.
+    fn retire_plugin_owner(&self, owner_lease: &str) -> Result<usize, HookError> {
+        let _ = owner_lease;
+        Err(HookError::Unavailable(
+            "plugin hook registration is unsupported".into(),
+        ))
+    }
+    /// Secret-free index of managed plugin sources, sorted by source id.
+    fn plugin_hooks(&self) -> Result<Vec<PluginHookIndexEntry>, HookError> {
+        Err(HookError::Unavailable(
+            "plugin hook registration is unsupported".into(),
+        ))
+    }
     fn set_disabled(&self, disabled: bool) -> Result<(), HookError>;
     fn end_session(&self, session_id: &str) -> Result<(), HookError>;
 

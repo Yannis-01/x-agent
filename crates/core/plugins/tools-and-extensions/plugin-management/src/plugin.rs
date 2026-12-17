@@ -52,6 +52,7 @@ impl Plugin for PluginManagementPlugin {
         // 状态保存在设置文件里；某个目录或 MCP 客户端挂载时，插件携带的相应组件
         // 被登记到它那里。
         InjectSpec::none()
+            .optional::<hook_management_contracts::services::CodeAgentHooksService>()
             .optional::<ConfigSchemaRegistry>()
             .optional::<SettingsProvider>()
             .optional::<SettingsWriter>()
@@ -88,6 +89,9 @@ impl Plugin for PluginManagementPlugin {
             mcp: context.service_snapshot::<McpService>().ok(),
         };
         let mut catalog = PluginCatalog::new(config.clone(), settings, catalogs);
+        catalog.hook_service = context
+            .service_snapshot::<hook_management_contracts::services::CodeAgentHooksService>()
+            .ok();
         if let Some(raw) = crate::env_access::ENVIRONMENT.var_os("CODEAGENT3_PLUGIN_DIRS") {
             let raw = raw
                 .to_str()

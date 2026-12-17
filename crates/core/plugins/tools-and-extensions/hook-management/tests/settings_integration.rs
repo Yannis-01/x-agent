@@ -759,6 +759,98 @@ async fn common_envelope_defaults_agent_type_and_transcript_path() {
     fixture.settings.dispose().await.unwrap();
 }
 
+/// Managed plugin hooks: registration, index, scope priority, disable switch
+/// and token-protected cleanup.
+#[tokio::test]
+async fn managed_plugin_hooks_register_list_and_cleanup() {
+    let fixture = Fixture::new_visible().await;
+    let host = Arc::new(Host::default());
+    let (fiber, service) = mount(&fixture.runtime, host.clone(), vec![]).await;
+    let registration = |id: &str| {
+        HookRegistration {
+            origin: HookOrigin {
+                dialect: HookDialect::CodeAgent,
+                id: String::new(),
+                level: HookLevel::User,
+                kind: HookSourceKind::Plugin,
+                cwd: PathBuf::new(),
+                session_id: None,
+                content_hash: String::new(),
+                security: false,
+            },
+            settings: json!({"hooks": {"PreToolUse": [
+                {"hooks": [{"id": id, "type": "command", "command": "echo plugin"}]}
+            ]}}),
+        }
+    };
+    let global = PluginHookSource {
+        plugin_id: "demo@market".into(),
+        version: "1.0.0".into(),
+        scope: PluginHookScope::Global,
+        cwd: fixture.root.clone(),
+        owner_lease: "lease-a".into(),
+    };
+    let receipt = service
+        .0
+        .register_plugin(global, vec![registration("global")])
+        .unwrap();
+    let index = service.0.plugin_hooks().unwrap();
+    assert_eq!(index.len(), 1);
+    assert_eq!(index[0].plugin_id, "demo@market");
+    assert!(!index[0].source_id.contains('\\') && !index[0].source_id.contains('/'));
+    let listed = service.0.list(&fixture.root, "").unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|entry| entry.plugin_name.as_deref() == Some("demo@market"))
+    );
+
+    let project = PluginHookSource {
+        plugin_id: "demo@market".into(),
+        version: "1.0.0".into(),
+        scope: PluginHookScope::Project {
+            root: fixture.root.clone(),
+        },
+        cwd: fixture.root.clone(),
+        owner_lease: "lease-a".into(),
+    };
+    service
+        .0
+        .register_plugin(project, vec![registration("project")])
+        .unwrap();
+    let nested = fixture.root.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let listed = service.0.list(&nested, "").unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|entry| entry.config["id"] == "project")
+    );
+    assert!(
+        listed
+            .iter()
+            .all(|entry| entry.config["id"] != "global")
+    );
+
+    service.0.set_disabled(true).unwrap();
+    let listed = service.0.list(&nested, "").unwrap();
+    let plugin = listed
+        .iter()
+        .find(|entry| entry.config["id"] == "project")
+        .unwrap();
+    assert!(!plugin.enabled);
+    service.0.set_disabled(false).unwrap();
+
+    assert!(
+        !service
+            .0
+            .unregister_plugin(&index[0].source_id, receipt.token + 1)
+            .unwrap()
+    );
+    fiber.dispose().await.unwrap();
+    fixture.settings.dispose().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_project_settings_change_binds_its_root_before_first_use() {
     let fixture = Fixture::new_visible().await;
