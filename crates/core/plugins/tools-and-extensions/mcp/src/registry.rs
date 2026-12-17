@@ -28,7 +28,7 @@ use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, ResourceC
 use rmcp::service::ServiceError;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -78,6 +78,13 @@ enum Command {
     /// 调用方在登记任务之外等待各台服务器的连接结果。
     Reload {
         scopes: ReloadScopes,
+        reply: Reply<Reloaded>,
+    },
+    /// 会话切换了工作目录：项目级的配置改从新的目录读取，让全部连接与新配置一致。
+    /// 回复这次重载的安排。
+    SwitchDirectory {
+        directory: PathBuf,
+        trusted: bool,
         reply: Reply<Reloaded>,
     },
     Tools(Reply<Vec<McpToolInfo>>),
@@ -268,6 +275,8 @@ struct Actor {
     directory: Arc<Path>,
     launcher: Arc<dyn McpStdioLauncher>,
     events: mpsc::UnboundedSender<ServerEvent>,
+    /// 当前目录是否受信任。不受信任的目录里，项目级的服务器不自动连接。
+    directory_trusted: bool,
     /// 发布工具列表变化事件时使用的上下文。
     context: Context,
     elicitations: Arc<ElicitationRegistry>,
@@ -309,6 +318,8 @@ pub(crate) fn launch(
         directory: options.directory,
         launcher: options.launcher,
         events,
+        // 启动时按服务的工作目录读取配置，这个目录没有信任状态，按受信任处理。
+        directory_trusted: true,
         context,
         elicitations,
         sessions,
@@ -335,55 +346,81 @@ impl Registry {
     /// 重新读取配置并让 `scopes` 范围内的连接与之一致，等待发起的（重新）
     /// 连接结束后返回结果。连接的握手本身有上限，这里的等待只是兜底。
     pub(crate) async fn reload(&self, scopes: ReloadScopes) -> McpReloaded {
-        let reloaded = match self
+        let requested = self
             .request(|reply| Command::Reload { scopes, reply })
-            .await
-        {
-            Ok(reloaded) => reloaded,
-            Err(error) => {
-                return McpReloaded {
-                    failed: 1,
-                    errors: vec![format!("MCP configuration could not be reloaded: {error}")],
-                    ..McpReloaded::default()
-                };
-            }
-        };
-        let mut result = McpReloaded {
-            refreshed: u64::try_from(reloaded.kept).unwrap_or(u64::MAX),
-            failed: u64::try_from(reloaded.failures.len()).unwrap_or(u64::MAX),
-            errors: reloaded
-                .failures
-                .into_iter()
-                .map(|(name, reason)| format!("{name}: {reason}"))
-                .collect(),
-        };
-        let deadline = tokio::time::Instant::now() + RELOAD_TIMEOUT;
-        for (name, result_waiter) in reloaded.pending {
-            let outcome = tokio::time::timeout_at(deadline, result_waiter).await;
-            let failure = match outcome {
-                // 连接失败不作为错误返回，而是体现在状态的 `failed` 和 `error` 里。
-                Ok(Ok(Ok(status))) if status.state == McpServerState::Connected => None,
-                Ok(Ok(Ok(status))) => Some(
-                    status
-                        .error
-                        .unwrap_or_else(|| "the server could not be connected".to_owned()),
-                ),
-                Ok(Ok(Err(error))) => Some(error.to_string()),
-                // 登记任务已经不在运行，没有人会送回结果。
-                Ok(Err(_dropped)) => {
-                    Some("the MCP registry stopped handling the connection".to_owned())
-                }
-                Err(_elapsed) => Some("the connection attempt did not finish in time".to_owned()),
-            };
-            if let Some(reason) = failure {
-                result.failed = result.failed.saturating_add(1);
-                result.errors.push(format!("{name}: {reason}"));
-            } else {
-                result.refreshed = result.refreshed.saturating_add(1);
-            }
-        }
-        result
+            .await;
+        settle_reload(requested, "reloaded").await
     }
+
+    /// 会话切换工作目录之后调用：项目级的配置改从 `directory` 读取，让全部连接与新
+    /// 目录下的配置一致，并等待发起的（重新）连接结束。
+    ///
+    /// `directory` 受信任时，新目录里项目级的服务器按审批设置自动连接；不受信任时
+    /// 不自动连接，要等用户显式连接。
+    pub(crate) async fn switch_directory(&self, directory: PathBuf, trusted: bool) -> McpReloaded {
+        let requested = self
+            .request(|reply| Command::SwitchDirectory {
+                directory,
+                trusted,
+                reply,
+            })
+            .await;
+        settle_reload(requested, "switched").await
+    }
+}
+
+/// 等待一次重载（或目录切换）发起的连接结束，整理成对外的结果。
+async fn settle_reload(requested: Result<Reloaded, McpError>, action: &str) -> McpReloaded {
+    let reloaded = match requested {
+        Ok(reloaded) => reloaded,
+        Err(error) => {
+            return McpReloaded {
+                failed: 1,
+                errors: vec![format!("MCP configuration could not be {action}: {error}")],
+                ..McpReloaded::default()
+            };
+        }
+    };
+    let mut result = McpReloaded {
+        refreshed: u64::try_from(reloaded.kept).unwrap_or(u64::MAX),
+        failed: u64::try_from(reloaded.failures.len()).unwrap_or(u64::MAX),
+        errors: reloaded
+            .failures
+            .into_iter()
+            .map(|(name, reason)| format!("{name}: {reason}"))
+            .collect(),
+    };
+    let deadline = tokio::time::Instant::now() + RELOAD_TIMEOUT;
+    for (name, result_waiter) in reloaded.pending {
+        let outcome = tokio::time::timeout_at(deadline, result_waiter).await;
+        let failure = match outcome {
+            // 连接失败不作为错误返回，而是体现在状态的 `failed` 和 `error` 里。
+            Ok(Ok(Ok(status))) if status.state == McpServerState::Connected => None,
+            Ok(Ok(Ok(status))) => Some(
+                status
+                    .error
+                    .unwrap_or_else(|| "the server could not be connected".to_owned()),
+            ),
+            Ok(Ok(Err(error))) => Some(error.to_string()),
+            // 登记任务已经不在运行，没有人会送回结果。
+            Ok(Err(_dropped)) => {
+                Some("the MCP registry stopped handling the connection".to_owned())
+            }
+            Err(_elapsed) => Some("the connection attempt did not finish in time".to_owned()),
+        };
+        if let Some(reason) = failure {
+            result.failed = result.failed.saturating_add(1);
+            result.errors.push(format!("{name}: {reason}"));
+        } else {
+            result.refreshed = result.refreshed.saturating_add(1);
+        }
+    }
+    result
+}
+
+/// 两个路径是否指向同一个目录：只比较路径的各个部分，不访问文件系统。
+fn same_directory(left: &Path, right: &Path) -> bool {
+    left.components().eq(right.components())
 }
 
 impl Actor {
@@ -493,6 +530,14 @@ impl Actor {
             }
             Command::Reload { scopes, reply } => {
                 let reloaded = self.reload(scopes).await;
+                self.reply(reply, reloaded);
+            }
+            Command::SwitchDirectory {
+                directory,
+                trusted,
+                reply,
+            } => {
+                let reloaded = self.switch_directory(directory, trusted).await;
                 self.reply(reply, reloaded);
             }
             Command::Tools(reply) => {
@@ -973,6 +1018,21 @@ impl Actor {
         );
     }
 
+    /// 会话切换工作目录：项目级的配置改从 `directory` 读取，然后按新目录下的配置重载
+    /// 全部作用域的连接。新目录与当前目录相同时只更新信任状态，不更换来源目录。
+    async fn switch_directory(
+        &mut self,
+        directory: PathBuf,
+        trusted: bool,
+    ) -> Result<Reloaded, McpError> {
+        self.directory_trusted = trusted;
+        if !same_directory(&directory, &self.directory) {
+            self.store.set_directory(directory.clone());
+            self.directory = Arc::from(directory);
+        }
+        self.reload(ReloadScopes::All).await
+    }
+
     /// 重新读取配置，让 `scopes` 范围内的连接与当前的配置和策略一致：
     ///
     /// - 配置里已经没有这台服务器时断开它；
@@ -1029,6 +1089,13 @@ impl Actor {
                     ));
                 }
                 Verdict::Connect => {
+                    // 当前目录不受信任时，不自动连接这个目录里配置的服务器：它们会
+                    // 启动本机的进程。已经连接的保持不动，用户可以显式连接。
+                    if !self.directory_trusted
+                        && matches!(entry.scope, McpScope::Project | McpScope::Local)
+                    {
+                        continue;
+                    }
                     let unchanged = matches!(
                         self.slots.get(&entry.name),
                         Some(Slot::Connected(connected)) if connected.entry == *entry

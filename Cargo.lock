@@ -1819,6 +1819,7 @@ dependencies = [
  "codeagent-plugin-subagent-management",
  "codeagent-plugin-tool-runtime",
  "configuration-and-feature-flags-contracts",
+ "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
