@@ -166,6 +166,7 @@ async fn sdv_tool_before_event_is_decided_by_permissions() {
 async fn sdv_tool_ask_event_waits_for_user_reply() {
     let rt = runtime();
     let root = rt.context();
+    support::session::mount(&root).await;
     let approval = root
         .spawn(
             PreparedPlugin::prepare(PermissionApprovalPlugin, ApprovalConfig::default()).unwrap(),
@@ -239,6 +240,7 @@ async fn sdv_tool_ask_carries_the_agent_identity() {
 
     let rt = runtime();
     let root = rt.context();
+    support::session::mount(&root).await;
     let approval = root
         .spawn(
             PreparedPlugin::prepare(PermissionApprovalPlugin, ApprovalConfig::default()).unwrap(),

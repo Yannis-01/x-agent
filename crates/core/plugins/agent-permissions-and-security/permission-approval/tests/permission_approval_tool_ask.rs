@@ -382,6 +382,7 @@ async fn sdv_tool_ask_route() {
 #[tokio::test]
 async fn sdv_tool_ask_always_downgrades_without_settings_writer() {
     let rt = support::permission_evaluate::runtime();
+    support::session::mount(&rt.context()).await;
     // 这个测试需要插件内置的“始终允许”授权处理器。
     let owner = rt
         .context()

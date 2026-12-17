@@ -64,6 +64,7 @@ async fn mount() -> (Runtime, Arc<ToolRuntimeService>, Arc<ToolAuthority>) {
     );
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let root = runtime.context();
+    support::session::mount(&root).await;
     root.spawn(PreparedPlugin::prepare(ToolRuntimeProviderPlugin, host).unwrap())
         .await
         .unwrap();

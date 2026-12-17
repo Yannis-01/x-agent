@@ -28,6 +28,8 @@ use codeagent_plugin_permission_approval::contracts::permission_approval::{
 use codeagent_plugin_permission_approval::contracts::services::permission_approval::ExplainPermissionService;
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Runtime, ServiceVisibility};
+#[allow(dead_code)]
+mod support;
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
 use serde_json::{Value, json};
 use std::{convert::Infallible, sync::Arc};
@@ -188,6 +190,7 @@ impl Plugin for FakeServices {
 async fn start(with_services: bool) -> Fixture {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let context = runtime.context();
+    support::session::mount(&context).await;
     let http = context
         .plugin(
             HttpServerPlugin::bind("127.0.0.1:0".parse().expect("loopback address"))

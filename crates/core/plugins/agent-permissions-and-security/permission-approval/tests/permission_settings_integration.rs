@@ -373,6 +373,7 @@ async fn sdv_approval_timeout_from_configuration_plugin() {
     let (paths, root_dir) = write_settings("timeout", r#"{"permissionWaitTimeoutMs":60}"#);
     let runtime = runtime();
     let root = runtime.context();
+    support::session::mount(&root).await;
     let settings = root
         .spawn(PreparedPlugin::prepare(SettingsPlugin, Some(paths)).unwrap())
         .await
@@ -492,6 +493,7 @@ async fn sdv_rule_add_delete_load_through_configuration_plugin() {
     let (paths, root_dir) = write_settings("rules", r#"{"permissions":{"deny":["deny-tool"]}}"#);
     let runtime = runtime();
     let root = runtime.context();
+    support::session::mount(&root).await;
     let settings = root
         .spawn(PreparedPlugin::prepare(SettingsPlugin, Some(paths)).unwrap())
         .await
@@ -890,6 +892,7 @@ async fn sdv_approval_timeout_follows_configuration_changes() {
         write_settings("timeout-change", r#"{"permissionWaitTimeoutMs":600000}"#);
     let runtime = runtime();
     let root = runtime.context();
+    support::session::mount(&root).await;
     let settings = root
         .spawn(PreparedPlugin::prepare(SettingsPlugin, Some(paths)).unwrap())
         .await
