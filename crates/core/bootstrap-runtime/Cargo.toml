@@ -69,6 +69,9 @@ path = "../../common/event-journal"
 [ "dependencies"."codeagent-plugin-observability-service" ]
 "path" = "../plugins/observability/observability-service"
 
+[ "dependencies"."codeagent-plugin-otel-telemetry" ]
+"path" = "../plugins/observability/otel-telemetry"
+
 [ "dependencies"."codeagent-plugin-http-server" ]
 "path" = "../plugins/interfaces-and-services/http-server"
 

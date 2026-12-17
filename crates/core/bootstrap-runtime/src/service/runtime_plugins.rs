@@ -21,7 +21,7 @@ use codeagent_plugin_configuration_and_feature_flags::{
     FeatureFlagsPlugin, ProfilePlugin, ProfileService, PublishedProfile,
     feature_flags::config_from_process,
 };
-use codeagent_plugin_environment_management::{EnvironmentManagementPlugin, EnvironmentProvider};
+use codeagent_plugin_environment_management::EnvironmentProvider;
 use codeagent_plugin_extension_context::ExtensionContextPlugin;
 use codeagent_plugin_extension_management::{
     HostCompatibility, PluginInventoryPlugin, PluginInventoryService, PluginInventorySource,
@@ -235,12 +235,7 @@ pub(super) async fn mount(
     skill_replacement: Option<Box<dyn core_bootstrap_plan::HostMount>>,
     package_trust: Option<TrustedKeyRing>,
 ) -> io::Result<()> {
-    runtime
-        .mount_service::<_, EnvironmentProvider>(
-            EnvironmentManagementPlugin,
-            EnvironmentManagementPlugin::process_config(),
-        )
-        .await?;
+    super::builtin_runtime::mount_environment_and_observers(runtime).await?;
     let tool_cwd = profile
         .as_ref()
         .and_then(|p| p.current().profile.fs.cwd.clone())
@@ -1719,6 +1714,7 @@ pub(super) async fn retire(
         AppService::NAME,
         ToolTelemetryService::NAME,
         StorageTelemetryService::NAME,
+        codeagent_plugin_otel_telemetry::PLUGIN_ID,
         EnvironmentProvider::NAME,
     ] {
         runtime.unmount(&PluginId::from(name)).await?;
