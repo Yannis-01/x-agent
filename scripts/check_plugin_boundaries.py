@@ -289,6 +289,7 @@ CONTRACTS_PACKAGES = {
     "background-jobs-contracts", "observability-service-contracts", "storage-contracts",
     "fs-contracts", "plugin-framework-contracts", "sdk-integration-contracts",
     "task-jobs-contracts", "environment-management-contracts",
+    "lightweight-memory-monitor-contracts",
     "session-controller-contracts",
 }
 FLAGHUB_PACKAGE = "codeagent-flaghub-sdk"

@@ -252,3 +252,85 @@ async fn sdv_rejections_are_counted_in_stats() {
     assert_eq!(2, stats.rejected_registrations);
     assert_eq!(0, stats.live_registrations);
 }
+
+/// Registers a gauge for the first real observable entry and hands the registration to the test.
+struct ObservableRegistrar {
+    tx: mpsc::Sender<Result<observability_service_contracts::Registration, RegistrationError>>,
+}
+
+impl Plugin for ObservableRegistrar {
+    type Config = ();
+    type Input = ();
+    type PrepareError = Infallible;
+    type ApplyError = ResourceError;
+    fn name(&self) -> &str {
+        "test.current_values.observable_registrar"
+    }
+    fn prepare(&self, _: ()) -> Result<(), Infallible> {
+        Ok(())
+    }
+    fn inject(&self, _: &()) -> InjectSpec {
+        InjectSpec::none().require::<CurrentValueRegistrationService>()
+    }
+    async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), ResourceError> {
+        // The memory-monitor session metric is the first observable entry in the registry.
+        let callback: observability_service_contracts::CurrentValueCallback = Arc::new(
+            |observer: &mut dyn observability_service_contracts::ValueObserver| {
+                observer
+                    .observe(observability_service_contracts::CurrentValue::U64(3), &[])
+                    .map_err(Into::into)
+            },
+        );
+        let outcome = context
+            .get::<CurrentValueRegistrationService>()
+            .and_then(|service| {
+                service.call(|service, caller| {
+                    service.register_gauge(
+                        caller,
+                        MetricId::CodeagentProcessSessionsActive,
+                        &[],
+                        callback,
+                    )
+                })
+            });
+        let result = match outcome {
+            Ok(inner) => inner,
+            Err(error) => panic!("service call failed: {error}"),
+        };
+        let _ = self.tx.send(result);
+        Ok(())
+    }
+}
+
+/// SDV for the first real observable entry
+/// # Brief
+/// Register a gauge for the memory-monitor session metric from a mounted plugin, collect once,
+/// unload the plugin and collect again.
+#[tokio::test]
+async fn sdv_observable_gauge_registers_exports_and_revokes() {
+    let fixture = MeterFixture::new();
+    let (runtime, _activation) = activate(Some(fixture.meter())).await;
+    let (tx, rx) = mpsc::channel();
+    let handle = runtime
+        .context()
+        .plugin(ObservableRegistrar { tx }, ())
+        .await
+        .unwrap();
+    let registration = rx.recv().unwrap().expect("registration is accepted");
+    let (unit, exported) =
+        support::meter::points(&fixture.collect(), "codeagent.process.sessions.active");
+    assert_eq!("{session}", unit);
+    assert_eq!(
+        vec![(3.0, Vec::<(String, String)>::new())],
+        exported
+            .into_iter()
+            .map(|point| (point.value, point.attributes))
+            .collect::<Vec<_>>()
+    );
+    handle.dispose().await.unwrap();
+    assert!(!registration.is_active());
+    let exported =
+        support::meter::points(&fixture.collect(), "codeagent.process.sessions.active").1;
+    assert!(exported.is_empty());
+    assert_eq!(0, stats(&runtime).live_registrations);
+}
