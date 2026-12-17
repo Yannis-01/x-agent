@@ -1148,6 +1148,85 @@ async fn all_twenty_eight_native_event_triggers_reach_the_plugin() {
 }
 
 #[tokio::test]
+async fn subagent_stop_carries_the_transcript_alias() {
+    use agent_runtime_contracts::execution_and_scheduling::{
+        AgentContext, LoopPayload, RunId, UsageSummary,
+    };
+    use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
+    use agent_runtime_contracts::services::execution_and_scheduling::loop_events::{
+        LoopLifecycleHook, LoopLifecycleStage,
+    };
+    use std::path::PathBuf;
+
+    let transcript_path = PathBuf::from("C:/transcripts/agent-sub-1.jsonl");
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let transcript_fiber = runtime
+        .context()
+        .plugin(
+            FixedPathTranscriptPlugin,
+            FixedPathTranscriptApi {
+                path: transcript_path.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let host = Arc::new(Host::default());
+    let (fiber, _) = mount(
+        &runtime,
+        host.clone(),
+        vec![command_registration("SubagentStop", "transcript")],
+    )
+    .await;
+
+    let agent_context: AgentContext = serde_json::from_value(serde_json::json!({
+        "identity": {
+            "runtime_id": "runtime",
+            "session_id": "s-1",
+            "agent_instance_id": "instance",
+        },
+        "generation": 1,
+        "agent_id": "sub-1",
+        "parent_agent_id": "main-agent",
+        "agent_name": "subagent",
+        "agent_type": "general-purpose",
+        "system_prompt": "",
+        "presenter": {},
+    }))
+    .unwrap();
+    let hook = LoopLifecycleHook {
+        session_id: "s-1".into(),
+        run_id: RunId::new("r-1"),
+        turn_id: None,
+        stage: LoopLifecycleStage::BeforeLoopEnd,
+        payload: LoopPayload {
+            agent_context: std::sync::Arc::new(agent_context),
+            ..Default::default()
+        },
+        run_usage: UsageSummary::default(),
+        turn_usage: None,
+    };
+    runtime
+        .context()
+        .waterfall::<LoopLifecycleWaterfall, _, _>(hook, |hook| async move { Ok(hook.payload) })
+        .await
+        .unwrap();
+
+    let inputs = host.inputs.lock().unwrap();
+    let input = inputs
+        .iter()
+        .find(|input| input["hook_event_name"] == "SubagentStop")
+        .expect("SubagentStop hook executes");
+    let path = transcript_path.to_string_lossy().to_string();
+    assert_eq!(input["agent_transcript_path"], json!(path));
+    assert_eq!(input["transcript"], json!(path));
+    assert_eq!(input["is_subagent"], json!(true));
+    assert_eq!(input["session_type"], json!("task"));
+    drop(inputs);
+    fiber.dispose().await.unwrap();
+    transcript_fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
 async fn disabled_settings_remain_visible_in_readonly_listing() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let host = Arc::new(Host::default());
