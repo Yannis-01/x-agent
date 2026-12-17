@@ -11,6 +11,7 @@ use crate::config;
 use crate::connection::{self, ConnectFailure, Link, Linked};
 use crate::decision::{self, Verdict};
 use crate::elicitation::{ElicitationRegistry, InFlightSessions};
+use crate::events;
 use crate::store::{ConfigStore, ListKey, WritableScope};
 use crate::tools::{self, ToolSet};
 use codeagent_plugin_tool_runtime::ToolSessionDiscoveryService;
@@ -20,7 +21,8 @@ use mcp_contracts::{
     McpContent, McpElicitation, McpError, McpFuture, McpReadResult, McpRemovedServer,
     McpResourceInfo, McpScope, McpServerEntry, McpServerState, McpServerStatus, McpServerSummary,
     McpService, McpStdioLauncher, McpToolHookError, McpToolHookExecutor, McpToolHookFuture,
-    McpToolHookOutput, McpToolHookRequest, McpToolInfo, McpToolResult,
+    McpToolHookOutput, McpToolHookRequest, McpToolInfo, McpToolResult, ToolsChanged,
+    ToolsChangedEvent,
 };
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, ResourceContents};
 use rmcp::service::ServiceError;
@@ -244,8 +246,8 @@ pub(crate) struct RegistryOptions {
     pub directory: Arc<Path>,
     /// 启动 stdio 服务器的端口，由宿主提供。
     pub launcher: Arc<dyn McpStdioLauncher>,
-    /// 发起 `mcp.elicitation` 和 `mcp.elicitation_result` 两个挂点、发布问询的两个
-    /// 通知事件时使用的上下文。
+    /// 发起 `mcp.elicitation` 和 `mcp.elicitation_result` 两个挂点、发布通知事件
+    /// （问询的两个事件和工具列表变化的事件）时使用的上下文。
     pub hooks: Context,
 }
 
@@ -266,6 +268,8 @@ struct Actor {
     directory: Arc<Path>,
     launcher: Arc<dyn McpStdioLauncher>,
     events: mpsc::UnboundedSender<ServerEvent>,
+    /// 发布工具列表变化事件时使用的上下文。
+    context: Context,
     elicitations: Arc<ElicitationRegistry>,
     /// 各台服务器上正在执行的工具调用所属的会话。
     sessions: Arc<InFlightSessions>,
@@ -284,6 +288,7 @@ pub(crate) fn launch(
     let (events, notifications) = mpsc::unbounded_channel::<ServerEvent>();
     let sessions: Arc<InFlightSessions> = Arc::default();
     let workspace = options.directory.to_string_lossy().into_owned();
+    let context = options.hooks.clone();
     let elicitations = ElicitationRegistry::new(options.hooks, Arc::clone(&sessions), workspace);
     let overview = Arc::new(std::sync::RwLock::new(BTreeMap::new()));
     let registry = Arc::new(Registry {
@@ -304,6 +309,7 @@ pub(crate) fn launch(
         directory: options.directory,
         launcher: options.launcher,
         events,
+        context,
         elicitations,
         sessions,
         service: service.clone(),
@@ -479,7 +485,9 @@ impl Actor {
                     .map(|(name, _)| name.clone())
                     .collect();
                 for name in &names {
-                    self.tear_down(name);
+                    if self.tear_down(name) {
+                        self.tools_changed(name, 0);
+                    }
                 }
                 self.reply(reply, Ok(names.len()));
             }
@@ -604,8 +612,11 @@ impl Actor {
                 }
                 match result {
                     Ok(connected) => {
+                        // 握手完成，工具已经登记：这台服务器提供的工具列表有了变化。
+                        let tool_count = connected.tools().len();
                         self.slots
                             .insert(server.clone(), Slot::Connected(connected));
+                        self.tools_changed(&server, tool_count);
                     }
                     Err(failure) => {
                         // 原因里可能带有服务器标准错误的片段，只保存在状态里，不写进日志。
@@ -623,9 +634,15 @@ impl Actor {
                     return;
                 }
                 self.elicitations.cancel_server(&server);
-                self.slots.remove(&server);
-                self.slots
-                    .insert(server, Slot::Failed("the connection was closed".to_owned()));
+                // 连接意外中断：已经登记的工具随之注销。
+                let was_connected = matches!(self.slots.remove(&server), Some(Slot::Connected(_)));
+                self.slots.insert(
+                    server.clone(),
+                    Slot::Failed("the connection was closed".to_owned()),
+                );
+                if was_connected {
+                    self.tools_changed(&server, 0);
+                }
             }
             ServerEvent::ToolsChanged { server } => {
                 let Some(Slot::Connected(connected)) = self.slots.get(&server) else {
@@ -679,10 +696,16 @@ impl Actor {
                 );
                 match registered {
                     Ok(tool_set) => {
-                        if let Ok(mut current) = connected.registered.lock() {
-                            // 先放上新登记再撤下旧登记，模型一侧不会看到工具消失的空档。
+                        let tool_count = tools.len();
+                        // 先放上新登记再撤下旧登记，模型一侧不会看到工具消失的空档。
+                        let changed = connected.registered.lock().ok().map(|mut current| {
+                            let changed = !same_tools(&current.tools, &tools);
                             current.tool_set = Some(tool_set);
                             current.tools = tools;
+                            changed
+                        });
+                        if changed == Some(true) {
+                            self.tools_changed(&server, tool_count);
                         }
                     }
                     Err(error) => {
@@ -915,13 +938,39 @@ impl Actor {
         });
     }
 
-    /// 停止使用一台服务器的连接：注销它的工具并断开连接。
-    fn tear_down(&mut self, name: &str) {
-        if let Some(slot) = self.slots.remove(name)
-            && let Slot::Connected(connected) = slot
-        {
-            connected.retire();
+    /// 停止使用一台服务器的连接：注销它的工具并断开连接。返回断开之前它是否已经
+    /// 连接，也就是是否注销了工具。
+    fn tear_down(&mut self, name: &str) -> bool {
+        match self.slots.remove(name) {
+            Some(Slot::Connected(connected)) => {
+                connected.retire();
+                true
+            }
+            _ => false,
         }
+    }
+
+    /// 停止使用一台已经不再应当提供工具的服务器：断开、移除或者重新加载后不再启用。
+    /// 断开之前它已经连接时，工具随之注销，为此发布工具列表变化的事件。
+    fn drop_server(&mut self, name: &str) {
+        if self.tear_down(name) {
+            self.tools_changed(name, 0);
+        }
+    }
+
+    /// 发布工具列表变化的事件：一台服务器提供的工具列表变了，客户端据此刷新可用的
+    /// 工具。连接是整个进程共用的，事件不属于某个会话，归属服务的工作目录。
+    fn tools_changed(&self, server: &str, tool_count: usize) {
+        let workspace = self.directory.to_string_lossy().into_owned();
+        events::publish::<ToolsChangedEvent>(
+            &self.context,
+            None,
+            Some(&workspace),
+            ToolsChanged {
+                server_name: server.to_owned(),
+                tool_count,
+            },
+        );
     }
 
     /// 重新读取配置，让 `scopes` 范围内的连接与当前的配置和策略一致：
@@ -946,7 +995,7 @@ impl Actor {
         // 的配置建立的，一并撤下，避免继续按已经不成立的配置运行。
         for (name, invalid) in &merged.invalid {
             if scopes.includes(invalid.scope) {
-                self.tear_down(name);
+                self.drop_server(name);
                 reloaded.failures.push((
                     name.clone(),
                     format!("invalid configuration: {}", invalid.reason),
@@ -964,7 +1013,7 @@ impl Actor {
             .cloned()
             .collect();
         for name in stale {
-            self.tear_down(&name);
+            self.drop_server(&name);
         }
 
         for entry in merged.servers.values() {
@@ -973,7 +1022,7 @@ impl Actor {
             }
             match decision::decide(entry, &loaded.policy) {
                 Verdict::Connect if entry.needs_auth => {
-                    self.tear_down(&entry.name);
+                    self.drop_server(&entry.name);
                     reloaded.failures.push((
                         entry.name.clone(),
                         "the server requires authentication that is not configured".to_owned(),
@@ -993,7 +1042,7 @@ impl Actor {
                     reloaded.pending.push((entry.name.clone(), result));
                 }
                 Verdict::Disabled(_) | Verdict::Denied(_) | Verdict::Pending => {
-                    self.tear_down(&entry.name);
+                    self.drop_server(&entry.name);
                 }
             }
         }
@@ -1099,7 +1148,7 @@ impl Actor {
                 self.store.set_server(writable, name, None).await?;
             }
         }
-        self.tear_down(name);
+        self.drop_server(name);
         Ok(removed)
     }
 
@@ -1113,7 +1162,7 @@ impl Actor {
             .get(name)
             .ok_or_else(|| McpError::NotFound(name.to_owned()))?;
         let verdict = decision::decide(entry, &loaded.policy);
-        self.tear_down(name);
+        self.drop_server(name);
         let list = match verdict {
             Verdict::Pending => {
                 let mut rejected = loaded.policy.rejected_project.clone();
@@ -1139,6 +1188,16 @@ impl Actor {
         }
         self.status_of(name).await
     }
+}
+
+/// 两份工具清单是否提供同一组工具：只比较工具名，不比较顺序和说明。
+fn same_tools(left: &[McpToolInfo], right: &[McpToolInfo]) -> bool {
+    fn names(tools: &[McpToolInfo]) -> Vec<&str> {
+        let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+        names.sort_unstable();
+        names
+    }
+    names(left) == names(right)
 }
 
 /// 远端服务器是否带有凭据；本地子进程没有这个概念。

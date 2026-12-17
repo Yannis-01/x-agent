@@ -10,6 +10,7 @@ use configuration_and_feature_flags_contracts::services::{
     ConfigSchemaRegistry, SettingsProvider, SettingsWriter,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service, ServiceLookupError};
+use core_runtime_services::event_scopes::EventScopesService;
 use core_runtime_services::http_server::HttpServerService;
 use core_runtime_services::public_events::PublicEventMappingService;
 use mcp_contracts::{McpService, McpToolHookExecutorService};
@@ -47,6 +48,7 @@ impl Plugin for McpPlugin {
             .optional::<SettingsWriter>()
             .optional::<HttpServerService>()
             .optional::<PublicEventMappingService>()
+            .optional::<EventScopesService>()
     }
 
     async fn apply(
@@ -69,9 +71,13 @@ impl Plugin for McpPlugin {
                 ),
             }
         }
-        // 传输适配器在场时登记问询事件的公开投影；适配器缺席不影响 MCP 服务本身。
+        // 传输适配器在场时登记 MCP 对外事件的公开投影；适配器缺席不影响 MCP 服务本身。
         if let Ok(registry) = context.service_snapshot::<PublicEventMappingService>() {
-            public_events::register(&context, &registry)?;
+            let scopes = context
+                .service_snapshot::<EventScopesService>()
+                .ok()
+                .map(|service| (*service).clone());
+            public_events::register(&context, &registry, scopes)?;
         }
         // 工具运行时是硬依赖，`require` 保证这里一定能取得。
         let runtime = context
