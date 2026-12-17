@@ -4,7 +4,8 @@ from pathlib import Path
 import tomllib
 from check_plugin_boundaries import PLUGIN_DOMAINS, ROOT_LEVEL_PLUGINS, workspace_members
 ROOT=Path(__file__).resolve().parents[1]
-# The reviewed Core baseline has 30 identities. The model domain design adds these L2 crates.
+# The reviewed Core baseline has 29 identities (the agent coordination split
+# replaced the baseline agent_coordination entry with the two additions below).
 MODEL_DESIGN_ADDITIONS={"cac_llm","model_custom","model_selection"}
 # The storage infrastructure design adds its own L2 crate.
 STORAGE_DESIGN_ADDITIONS={"storage"}
@@ -48,11 +49,14 @@ AGENT_KERNEL_DESIGN_ADDITIONS={"agent_kernel"}
 ENVIRONMENT_DESIGN_ADDITIONS={"environment_management"}
 # The language service host design adds one crate in tools-and-extensions beside tool_lsp.
 LANGUAGE_SERVICE_DESIGN_ADDITIONS={"language_service"}
-ALL_DESIGN_ADDITIONS=MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|PERMISSION_DESIGN_ADDITIONS|CLI_DESIGN_ADDITIONS|TOOL_DESIGN_ADDITIONS|EXTENSION_DESIGN_ADDITIONS|SESSION_CONTROLLER_DESIGN_ADDITIONS|HOOKS_DESIGN_ADDITIONS|PLUGIN_DESIGN_ADDITIONS|TASK_JOBS_DESIGN_ADDITIONS|MCP_DESIGN_ADDITIONS|WORKSPACE_DESIGN_ADDITIONS|SANDBOX_DESIGN_ADDITIONS|WEB_DESIGN_ADDITIONS|TASK_LIST_DESIGN_ADDITIONS|DEFERRED_DISCOVERY_DESIGN_ADDITIONS|MCP_RESOURCES_DESIGN_ADDITIONS|WORKTREE_DESIGN_ADDITIONS|AGENT_KERNEL_DESIGN_ADDITIONS|ENVIRONMENT_DESIGN_ADDITIONS|LANGUAGE_SERVICE_DESIGN_ADDITIONS
+# The agent coordination split design replaces the baseline agent_coordination
+# identity with two L2 crates: subagent dispatch and agent team.
+AGENT_COORDINATION_SPLIT_DESIGN_ADDITIONS={"subagent","agent_team"}
+ALL_DESIGN_ADDITIONS=MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|PERMISSION_DESIGN_ADDITIONS|CLI_DESIGN_ADDITIONS|TOOL_DESIGN_ADDITIONS|EXTENSION_DESIGN_ADDITIONS|SESSION_CONTROLLER_DESIGN_ADDITIONS|HOOKS_DESIGN_ADDITIONS|PLUGIN_DESIGN_ADDITIONS|TASK_JOBS_DESIGN_ADDITIONS|MCP_DESIGN_ADDITIONS|WORKSPACE_DESIGN_ADDITIONS|SANDBOX_DESIGN_ADDITIONS|WEB_DESIGN_ADDITIONS|TASK_LIST_DESIGN_ADDITIONS|DEFERRED_DISCOVERY_DESIGN_ADDITIONS|MCP_RESOURCES_DESIGN_ADDITIONS|WORKTREE_DESIGN_ADDITIONS|AGENT_KERNEL_DESIGN_ADDITIONS|ENVIRONMENT_DESIGN_ADDITIONS|LANGUAGE_SERVICE_DESIGN_ADDITIONS|AGENT_COORDINATION_SPLIT_DESIGN_ADDITIONS
 def check_layout(root, members=None):
     root=root.resolve();data=json.loads((root/"contracts/core-plugins.json").read_text(encoding="utf-8"));problems=[]
     entries=data["plugins"];ids=[entry["plugin_id"] for entry in entries]
-    baseline_count=30
+    baseline_count=29
     if ids.count("http_server") != 1:
         problems.append("Core requires one additional http_server plugin")
     if ids.count("local_subprocess_executor") != 1:

@@ -19,13 +19,14 @@ use std::io::Read;
 use std::sync::OnceLock;
 
 use core_contracts::ModelRef;
-use rustc_hash::FxHashMap;
-use tiktoken_rs::{CoreBPE, Rank};
+use tiktoken_rs::CoreBPE;
+
+use super::bpe::BpeEncoder;
 
 const LOG_TARGET: &str = "codeagent_context_token_meter";
 
 /// GLM4 官方 chat tokenizer 的预分词正则（与上游 `ChatGLM4Tokenizer.pat_str` 保持一致）。
-const GLM4_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+pub(super) const GLM4_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 /// 内嵌词表：GLM4 tiktoken 词表的 gzip 包（原始 2.5 MB，压缩后 1.1 MB）。
 static GLM4_VOCABULARY: &[u8] = include_bytes!("../../../assets/tokenizers/glm4.tokenizer.gz");
@@ -106,9 +107,27 @@ const FAMILY_RULES: &[(&[Marker], VocabularyFamily)] = &[
     ),
 ];
 
-/// 已构建的词表：BPE 表与条目数（内建词表不统计条目数，记为 0）。
+/// 已构建的词表：紧凑编码器或 tiktoken 参考实现（内建词表不统计条目数，记为 0）。
+enum Bpe {
+    /// 只保留估算所需 ranks 的紧凑实现（GLM4 内嵌词表）。
+    Compact(Box<BpeEncoder>),
+    /// tiktoken-rs 的完整实现，用于词表串未公开的 OpenAI 族。
+    Reference(Box<CoreBPE>),
+}
+
+impl Bpe {
+    /// 与 `CoreBPE::encode_ordinary` 等价的 token 数；不可用时返回 `None`。
+    fn count(&self, text: &str) -> Option<u64> {
+        match self {
+            Self::Compact(encoder) => encoder.count(text),
+            Self::Reference(bpe) => Some(bpe.encode_ordinary(text).len() as u64),
+        }
+    }
+}
+
+/// 已构建的词表：BPE 实现与条目数。
 struct Built {
-    bpe: CoreBPE,
+    bpe: Bpe,
     vocabulary: usize,
 }
 
@@ -127,7 +146,7 @@ impl LocalTokenizer {
             return Some(0);
         }
         self.vocabulary(model)
-            .map(|built| built.bpe.encode_ordinary(text).len() as u64)
+            .and_then(|built| built.bpe.count(text))
     }
 
     /// 该模型是否已有可用词表：不触发惰性构建，供估算口径埋点使用。
@@ -188,26 +207,29 @@ impl std::fmt::Debug for LocalTokenizer {
 /// 解压并构建 GLM4 的 BPE 表。
 fn build_glm4() -> Result<Built, String> {
     let vocabulary = gunzip(GLM4_VOCABULARY)?;
-    let ranks = parse_tiktoken_vocabulary(&vocabulary)?;
-    let entries = ranks.len();
-    let bpe = CoreBPE::new(ranks, FxHashMap::default(), GLM4_PATTERN)
-        .map_err(|error| error.to_string())?;
+    let encoder = BpeEncoder::from_vocabulary(&vocabulary, GLM4_PATTERN)?;
     Ok(Built {
-        bpe,
-        vocabulary: entries,
+        vocabulary: encoder.vocabulary_len(),
+        bpe: Bpe::Compact(Box::new(encoder)),
     })
 }
 
 /// OpenAI o200k 词表（gpt-4o / gpt-4.1 / o1 / o3 系）。
 fn build_o200k() -> Result<Built, String> {
     let bpe = tiktoken_rs::o200k_base().map_err(|error| error.to_string())?;
-    Ok(Built { bpe, vocabulary: 0 })
+    Ok(Built {
+        bpe: Bpe::Reference(Box::new(bpe)),
+        vocabulary: 0,
+    })
 }
 
 /// OpenAI cl100k 词表（gpt-4 / gpt-3.5 系）。
 fn build_cl100k() -> Result<Built, String> {
     let bpe = tiktoken_rs::cl100k_base().map_err(|error| error.to_string())?;
-    Ok(Built { bpe, vocabulary: 0 })
+    Ok(Built {
+        bpe: Bpe::Reference(Box::new(bpe)),
+        vocabulary: 0,
+    })
 }
 
 /// 解压内嵌词表：gzip 解压失败意味着资产损坏，直接降级。
@@ -218,60 +240,4 @@ fn gunzip(compressed: &[u8]) -> Result<String, String> {
         .read_to_string(&mut vocabulary)
         .map_err(|error| format!("gunzip glm4 vocabulary: {error}"))?;
     Ok(vocabulary)
-}
-
-/// 解析 tiktoken 词表格式：每行 `<base64 token> <rank>`。
-fn parse_tiktoken_vocabulary(vocabulary: &str) -> Result<FxHashMap<Vec<u8>, Rank>, String> {
-    let mut ranks = FxHashMap::default();
-    ranks.reserve(160_000);
-    for (index, line) in vocabulary.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let mut fields = line.split_ascii_whitespace();
-        let token = fields
-            .next()
-            .ok_or_else(|| format!("missing token on vocabulary line {}", index + 1))?;
-        let rank = fields
-            .next()
-            .ok_or_else(|| format!("missing rank on vocabulary line {}", index + 1))?;
-        let rank = rank
-            .parse::<Rank>()
-            .map_err(|error| format!("invalid rank on vocabulary line {}: {error}", index + 1))?;
-        let bytes = decode_base64(token)
-            .ok_or_else(|| format!("invalid base64 token on vocabulary line {}", index + 1))?;
-        if ranks.insert(bytes, rank).is_some() {
-            return Err(format!("duplicate token on vocabulary line {}", index + 1));
-        }
-    }
-    if ranks.is_empty() {
-        return Err("glm4 vocabulary is empty".to_owned());
-    }
-    Ok(ranks)
-}
-
-/// 标准 base64 解码（tiktoken 词表的 token 均为标准字母表 + `=` 填充）。
-fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let mut buffer = 0_u32;
-    let mut bits = 0_u32;
-    let mut decoded = Vec::with_capacity(input.len() * 3 / 4);
-    for byte in input.bytes() {
-        let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => break,
-            _ => return None,
-        };
-        buffer = (buffer << 6) | u32::from(value);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            decoded.push((buffer >> bits) as u8);
-        }
-    }
-    Some(decoded)
 }

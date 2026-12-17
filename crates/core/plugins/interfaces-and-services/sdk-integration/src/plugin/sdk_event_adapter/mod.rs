@@ -32,6 +32,8 @@ mod adapted {
 
 mod conversions;
 
+pub use conversions::adapt_public_event;
+
 use cordis_plugin_sdk::GenerationCancellation;
 use sdk_integration_contracts::services::sse_output::{
     SseOutputAdapter, SseOutputError, SseOutputFrame, SseOutputService, SseWireFrame,

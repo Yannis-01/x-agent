@@ -10,6 +10,14 @@
 
 ---
 
+> **2026-12-16 修订横幅**：`agent_coordination` 已拆分为 `subagent` + `agent_team` 两个 L2 插件
+> （拆分设计见 [docs/superpowers/specs/2026-12-16-agent-coordination-split-design.md](../../../superpowers/specs/2026-12-16-agent-coordination-split-design.md)）。
+> 本目录历史章节中的旧名（`agent-coordination` crate、`agent-coordination-contracts`、
+> `codeagent.agent.coordination`、合并工具的表述）按存档保留：现状以新契约为准——子代理插件
+> `codeagent-plugin-subagent` 只含派发链路（契约 `subagent-contracts`），`Agent` 工具不再接受
+> 团队参数，`SendMessage` 变为子代理专用并恒注册；任务端口适配器移入公共 crate
+> `crates/common/task-jobs-adapter` 与团队插件共享。
+
 ## 实现状态（2026-12-09）
 
 > **已交付**：契约 crate 落在本仓 `crates/core/contracts/agent-coordination-contracts`（`subagent/{type,api}.rs`），

@@ -13,32 +13,24 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use agent_coordination_contracts::AgentCoordinationError;
-use agent_coordination_contracts::ports::{
-    CancelOrigin, OutputRef, TaskError, TaskHandle, TaskId, TaskProgress, TaskRegistration,
-    TaskRegistrationReceipt, TaskRuntimePort, TaskStatus, TaskTerminalResult,
-};
-use agent_coordination_contracts::subagent::{
-    BoxFuture, CallerContext, DispatchInput, SubagentForm, SubagentMetadata,
-    SubagentMetadataLocation, SubagentMetadataStore,
-};
-use agent_coordination_contracts::team::{
-    Identity, MailboxEntry, Member, MemberStatus, MembershipPointer, TeamManifest, TeamRole,
-};
 use agent_runtime_contracts::execution_and_scheduling::{AgentPresenter, ModelRef};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
+use agent_team_contracts::AgentTeamError;
+use agent_team_contracts::team::{
+    Identity, MailboxEntry, Member, MemberStatus, MembershipPointer, TeamManifest, TeamRole,
+};
 use chrono::Utc;
-use codeagent_plugin_agent_coordination::GateSettings;
-use codeagent_plugin_agent_coordination::subagent::result::ResultLayer;
-use codeagent_plugin_agent_coordination::subagent::types::DispatchPlan;
-use codeagent_plugin_agent_coordination::subagent::{
+use codeagent_plugin_agent_team::team::archive::TeamArchive;
+use codeagent_plugin_agent_team::team::identity::IdentityResolver;
+use codeagent_plugin_agent_team::team::mailbox::{Mailbox, NewMailboxEntry};
+use codeagent_plugin_agent_team::team::{LifecycleLayer, MemberLedger, TeamEventSink};
+use codeagent_plugin_subagent::GateSettings;
+use codeagent_plugin_subagent::subagent::result::ResultLayer;
+use codeagent_plugin_subagent::subagent::types::DispatchPlan;
+use codeagent_plugin_subagent::subagent::{
     Activations, BackgroundExecution, DispatchGate, ForkExecution, SubagentExecution,
     SubagentResults, SyncExecution,
 };
-use codeagent_plugin_agent_coordination::team::archive::TeamArchive;
-use codeagent_plugin_agent_coordination::team::identity::IdentityResolver;
-use codeagent_plugin_agent_coordination::team::mailbox::{Mailbox, NewMailboxEntry};
-use codeagent_plugin_agent_coordination::team::{LifecycleLayer, MemberLedger, TeamEventSink};
 use context_management_contracts::CancellationToken;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
@@ -53,6 +45,15 @@ use context_management_contracts::transcript::AppendReceipt;
 use core_bootstrap::runtime_facade::KernelAgentRuntimeFacade;
 use core_contracts::{AgentId, SessionId};
 use kernel_assembly::{KernelAssembly, binding_facts};
+use subagent_contracts::SubagentError;
+use subagent_contracts::ports::{
+    CancelOrigin, OutputRef, TaskError, TaskHandle, TaskId, TaskProgress, TaskRegistration,
+    TaskRegistrationReceipt, TaskRuntimePort, TaskStatus, TaskTerminalResult,
+};
+use subagent_contracts::subagent::{
+    BoxFuture, CallerContext, DispatchInput, SubagentForm, SubagentMetadata,
+    SubagentMetadataLocation, SubagentMetadataStore,
+};
 
 /// 默认父会话（调用方会话）。
 pub const PARENT_SESSION: &str = "parent-session";
@@ -460,10 +461,8 @@ impl TaskRuntimePort for CoordTasks {
         result: TaskTerminalResult,
     ) -> Result<TaskStatus, TaskError> {
         let status = match result.status {
-            agent_coordination_contracts::ports::TaskTerminalStatus::Completed => {
-                TaskStatus::Completed
-            }
-            agent_coordination_contracts::ports::TaskTerminalStatus::Failed => TaskStatus::Failed,
+            subagent_contracts::ports::TaskTerminalStatus::Completed => TaskStatus::Completed,
+            subagent_contracts::ports::TaskTerminalStatus::Failed => TaskStatus::Failed,
         };
         self.state
             .finishes
@@ -524,20 +523,20 @@ impl TeamArchive for MemoryArchive {
     fn load<'a>(
         &'a self,
         team_name: &'a str,
-    ) -> BoxFuture<'a, Result<TeamManifest, AgentCoordinationError>> {
+    ) -> BoxFuture<'a, Result<TeamManifest, AgentTeamError>> {
         Box::pin(async move {
             self.teams
                 .lock()
                 .expect("archive lock")
                 .get(team_name)
                 .cloned()
-                .ok_or_else(|| AgentCoordinationError::TeamNotFound {
+                .ok_or_else(|| AgentTeamError::TeamNotFound {
                     team_name: team_name.to_owned(),
                 })
         })
     }
 
-    fn list<'a>(&'a self) -> BoxFuture<'a, Result<Vec<TeamManifest>, AgentCoordinationError>> {
+    fn list<'a>(&'a self) -> BoxFuture<'a, Result<Vec<TeamManifest>, AgentTeamError>> {
         Box::pin(async move {
             Ok(self
                 .teams
@@ -553,7 +552,7 @@ impl TeamArchive for MemoryArchive {
         &'a self,
         manifest: TeamManifest,
         expected_revision: u64,
-    ) -> BoxFuture<'a, Result<TeamManifest, AgentCoordinationError>> {
+    ) -> BoxFuture<'a, Result<TeamManifest, AgentTeamError>> {
         Box::pin(async move {
             let mut teams = self.teams.lock().expect("archive lock");
             let stored = teams.get(&manifest.name).cloned();
@@ -577,17 +576,14 @@ impl TeamArchive for MemoryArchive {
         })
     }
 
-    fn delete<'a>(
-        &'a self,
-        team_name: &'a str,
-    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
+    fn delete<'a>(&'a self, team_name: &'a str) -> BoxFuture<'a, Result<(), AgentTeamError>> {
         Box::pin(async move {
             self.teams
                 .lock()
                 .expect("archive lock")
                 .remove(team_name)
                 .map(|_| ())
-                .ok_or_else(|| AgentCoordinationError::TeamNotFound {
+                .ok_or_else(|| AgentTeamError::TeamNotFound {
                     team_name: team_name.to_owned(),
                 })
         })
@@ -619,7 +615,7 @@ impl Mailbox for MemoryMailbox {
         recipient: &'a str,
         sender: &'a str,
         entry: NewMailboxEntry,
-    ) -> BoxFuture<'a, Result<u64, AgentCoordinationError>> {
+    ) -> BoxFuture<'a, Result<u64, AgentTeamError>> {
         Box::pin(async move {
             let mut entries = self.entries.lock().expect("mailbox lock");
             let seq = u64::try_from(entries.len())
@@ -646,7 +642,7 @@ impl Mailbox for MemoryMailbox {
         _recipient_session: &'a SessionId,
         recipient: &'a str,
         limit: usize,
-    ) -> BoxFuture<'a, Result<Vec<MailboxEntry>, AgentCoordinationError>> {
+    ) -> BoxFuture<'a, Result<Vec<MailboxEntry>, AgentTeamError>> {
         Box::pin(async move {
             Ok(self
                 .entries
@@ -667,7 +663,7 @@ impl Mailbox for MemoryMailbox {
         _recipient: &'a str,
         _sender: &'a str,
         _seq: u64,
-    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
+    ) -> BoxFuture<'a, Result<(), AgentTeamError>> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -702,14 +698,14 @@ impl IdentityResolver for MemoryIdentity {
     fn resolve<'a>(
         &'a self,
         session_id: &'a SessionId,
-    ) -> BoxFuture<'a, Result<Option<Identity>, AgentCoordinationError>> {
+    ) -> BoxFuture<'a, Result<Option<Identity>, AgentTeamError>> {
         Box::pin(async move {
             let Some(pointer) = self.pointer(session_id) else {
                 return Ok(None);
             };
             let manifest = self.archive.load(&pointer.team_name).await?;
             if manifest.team_id != pointer.team_id {
-                return Err(AgentCoordinationError::Internal {
+                return Err(AgentTeamError::Internal {
                     detail: "membership points at an unknown team member".to_owned(),
                 });
             }
@@ -723,7 +719,7 @@ impl IdentityResolver for MemoryIdentity {
                     .then(|| manifest.leader_id.clone()),
             };
             let Some(member_agent_id) = member_agent_id else {
-                return Err(AgentCoordinationError::Internal {
+                return Err(AgentTeamError::Internal {
                     detail: "membership points at an unknown team member".to_owned(),
                 });
             };
@@ -743,7 +739,7 @@ impl IdentityResolver for MemoryIdentity {
         &'a self,
         session_id: &'a SessionId,
         pointer: MembershipPointer,
-    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
+    ) -> BoxFuture<'a, Result<(), AgentTeamError>> {
         Box::pin(async move {
             self.pointers
                 .lock()
@@ -756,7 +752,7 @@ impl IdentityResolver for MemoryIdentity {
     fn unbind<'a>(
         &'a self,
         session_id: &'a SessionId,
-    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
+    ) -> BoxFuture<'a, Result<(), AgentTeamError>> {
         Box::pin(async move {
             self.pointers
                 .lock()
@@ -778,7 +774,7 @@ impl SubagentMetadataStore for MemoryMetadata {
         &'a self,
         location: &'a SubagentMetadataLocation,
         metadata: SubagentMetadata,
-    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
+    ) -> BoxFuture<'a, Result<(), SubagentError>> {
         Box::pin(async move {
             let key = format!(
                 "{}/{}",
@@ -796,7 +792,7 @@ impl SubagentMetadataStore for MemoryMetadata {
     fn read_metadata<'a>(
         &'a self,
         location: &'a SubagentMetadataLocation,
-    ) -> BoxFuture<'a, Result<Option<SubagentMetadata>, AgentCoordinationError>> {
+    ) -> BoxFuture<'a, Result<Option<SubagentMetadata>, SubagentError>> {
         Box::pin(async move {
             let key = format!(
                 "{}/{}",
@@ -831,9 +827,9 @@ pub struct CoordHarness {
     /// 元数据存储替身。
     pub metadata: Arc<dyn SubagentMetadataStore>,
     /// 子代理进度上报表（主干 !483 起为执行器与台账的必需依赖）。
-    pub progress: Arc<codeagent_plugin_agent_coordination::subagent::SubagentProgress>,
+    pub progress: Arc<codeagent_plugin_subagent::subagent::SubagentProgress>,
     /// 子代理工作区端口（主干 !489 起为执行器与台账的必需依赖）；本替身不提供隔离。
-    pub workspace: Arc<dyn agent_coordination_contracts::SubagentWorkspacePort>,
+    pub workspace: Arc<dyn subagent_contracts::SubagentWorkspacePort>,
     /// 后台在途运行表。
     pub activations: Arc<Activations>,
     /// 代次取消令牌。
@@ -862,14 +858,12 @@ impl CoordHarness {
         let results = Arc::new(ResultLayer::new(Arc::clone(&gate), Arc::clone(&metadata)));
         let signal = CancellationToken::new();
         // 进度上报表与台账共用同一个任务运行时端口，与生产装配的构造顺序一致。
-        let progress = Arc::new(
-            codeagent_plugin_agent_coordination::subagent::SubagentProgress::new(Arc::new(
-                tasks.clone(),
-            )),
-        );
+        let progress = Arc::new(codeagent_plugin_subagent::subagent::SubagentProgress::new(
+            Arc::new(tasks.clone()),
+        ));
         // 本替身不提供工作区隔离：这些用例验证经内核派发，不请求隔离。
-        let workspace: Arc<dyn agent_coordination_contracts::SubagentWorkspacePort> =
-            Arc::new(agent_coordination_contracts::DisabledWorkspace);
+        let workspace: Arc<dyn subagent_contracts::SubagentWorkspacePort> =
+            Arc::new(subagent_contracts::DisabledWorkspace);
         let activations = Arc::new(Activations::new(signal.clone()));
         Self {
             facade,
@@ -895,7 +889,7 @@ impl CoordHarness {
             Arc::clone(&self.session_service),
             Arc::new(self.tasks.clone()),
             Arc::clone(&self.results)
-                as Arc<dyn codeagent_plugin_agent_coordination::subagent::SubagentResults>,
+                as Arc<dyn codeagent_plugin_subagent::subagent::SubagentResults>,
             Arc::clone(&self.progress),
             Arc::clone(&self.metadata),
             Arc::clone(&self.workspace),
@@ -909,7 +903,7 @@ impl CoordHarness {
             Arc::clone(&self.session_service),
             Arc::new(self.tasks.clone()),
             Arc::clone(&self.results)
-                as Arc<dyn codeagent_plugin_agent_coordination::subagent::SubagentResults>,
+                as Arc<dyn codeagent_plugin_subagent::subagent::SubagentResults>,
             Arc::clone(&self.activations),
             Arc::clone(&self.progress),
             Arc::clone(&self.metadata),
@@ -924,7 +918,7 @@ impl CoordHarness {
             Arc::clone(&self.session_service),
             Arc::new(self.tasks.clone()),
             Arc::clone(&self.results)
-                as Arc<dyn codeagent_plugin_agent_coordination::subagent::SubagentResults>,
+                as Arc<dyn codeagent_plugin_subagent::subagent::SubagentResults>,
             Arc::clone(&self.activations),
             Arc::clone(&self.progress),
             Arc::clone(&self.metadata),
@@ -938,7 +932,7 @@ impl CoordHarness {
             Arc::clone(&self.runtime),
             Arc::clone(&self.session_service),
             Arc::clone(&self.results)
-                as Arc<dyn codeagent_plugin_agent_coordination::subagent::SubagentResults>,
+                as Arc<dyn codeagent_plugin_subagent::subagent::SubagentResults>,
             Arc::clone(&self.activations),
             Arc::clone(&self.workspace),
         )
@@ -976,9 +970,8 @@ impl CoordHarness {
     pub async fn dispatch(
         &self,
         plan: DispatchPlan,
-    ) -> Result<agent_coordination_contracts::subagent::DispatchResult, AgentCoordinationError>
-    {
-        use agent_coordination_contracts::subagent::{DispatchResult, SubagentStatus};
+    ) -> Result<subagent_contracts::subagent::DispatchResult, SubagentError> {
+        use subagent_contracts::subagent::{DispatchResult, SubagentStatus};
         self.results.register(plan.clone()).await?;
         let execution: Box<dyn SubagentExecution + '_> = match plan.form {
             SubagentForm::Sync => Box::new(self.sync()),
@@ -1073,10 +1066,10 @@ pub fn member(member_id: &str, name: &str, agent_id: &str, color: Option<&str>) 
         name: name.to_owned(),
         member_agent_id: AgentId::from(agent_id),
         agent_type: None,
-        backend: agent_coordination_contracts::team::TeamBackend::InProcess,
+        backend: agent_team_contracts::team::TeamBackend::InProcess,
         cwd: PathBuf::new(),
         initial_task: None,
-        model: Some(agent_coordination_contracts::team::MemberModel::Specific {
+        model: Some(agent_team_contracts::team::MemberModel::Specific {
             provider: "script".to_owned(),
             model: "script-model".to_owned(),
             reasoning_effort: None,

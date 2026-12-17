@@ -143,10 +143,17 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
-        plugin_id: "agent_coordination",
+        plugin_id: "subagent",
         domain: "execution-and-scheduling",
-        directory: "crates/core/plugins/execution-and-scheduling/agent-coordination",
-        crate_name: Some("codeagent_plugin_agent_coordination"),
+        directory: "crates/core/plugins/execution-and-scheduling/subagent",
+        crate_name: Some("codeagent_plugin_subagent"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "agent_team",
+        domain: "execution-and-scheduling",
+        directory: "crates/core/plugins/execution-and-scheduling/agent-team",
+        crate_name: Some("codeagent_plugin_agent_team"),
         delivered: true,
     },
     LogicalPluginDescriptor {

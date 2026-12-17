@@ -8,7 +8,8 @@ agent-event-journal = { path = "../../common/event-journal" }
 agent-runtime-contracts = { workspace = true }
 authorization-and-approval-contracts = { workspace = true }
 codeagent-plugin-agent-kernel = { path = "../plugins/execution-and-scheduling/agent-kernel" }
-codeagent-plugin-agent-coordination = { path = "../plugins/execution-and-scheduling/agent-coordination" }
+codeagent-plugin-subagent = { path = "../plugins/execution-and-scheduling/subagent" }
+codeagent-plugin-agent-team = { path = "../plugins/execution-and-scheduling/agent-team" }
 codeagent-plugin-authorization-and-approval = { path = "../plugins/agent-permissions-and-security/authorization-and-approval" }
 codeagent-plugin-cac-llm = { path = "../plugins/model-management/cac-llm" }
 codeagent-plugin-permission-approval = { path = "../plugins/agent-permissions-and-security/permission-approval" }

@@ -476,8 +476,10 @@ async fn handle_result(
 fn auto_mode_permission_denied(reason: &str, code: Option<&str>) -> bool {
     match code {
         Some(code) => permission_contracts::denial_code::is_auto_classifier(Some(code)),
-        None => reason == "auto mode classifier denied the operation"
-            || reason == "auto mode classifier unavailable: write operation denied",
+        None => {
+            reason == "auto mode classifier denied the operation"
+                || reason == "auto mode classifier unavailable: write operation denied"
+        }
     }
 }
 

@@ -1,9 +1,9 @@
 //! 共享宿主的空闲退出。持有连接租约直到响应流或升级后的套接字关闭。
 use super::access::LocalAccess;
 use crate::ServerState;
-use agent_coordination_contracts::AgentCoordinationService;
 use agent_runtime_activity::DetachedWrites;
 use agent_runtime_contracts::execution_and_scheduling::{LoopStatus, VisibilityStatus};
+use agent_team_contracts::AgentTeamService;
 use axum::body::HttpBody;
 use axum::{body::Body, response::Response};
 use serde::{Deserialize, Serialize};
@@ -349,10 +349,7 @@ impl Counts {
         }
     }
 
-    fn include_teams(
-        &mut self,
-        teams: &[agent_coordination_contracts::team::TeamSummary],
-    ) -> Option<()> {
+    fn include_teams(&mut self, teams: &[agent_team_contracts::team::TeamSummary]) -> Option<()> {
         // 收到关闭请求之后，成员仍可能在执行或写入。只排除已经空闲的成员。
         self.running_members = teams.iter().try_fold(0u64, |total, team| {
             let occupied = team.member_count.checked_sub(team.idle_count)?;
@@ -382,7 +379,7 @@ impl Counts {
 #[derive(Clone)]
 pub(super) struct Monitor {
     pub state: ServerState,
-    pub teams: Option<Arc<AgentCoordinationService>>,
+    pub teams: Option<Arc<AgentTeamService>>,
     pub background: DetachedWrites,
     pub access: LocalAccess,
     pub lock: Arc<File>,

@@ -530,11 +530,17 @@ path = "../plugins/tools-and-extensions/plugin-management"
 [ "dependencies"."plugin-management-contracts" ]
 workspace = true
 
-[ "dependencies"."codeagent-plugin-agent-coordination" ]
-path = "../plugins/execution-and-scheduling/agent-coordination"
+[ "dependencies"."codeagent-plugin-subagent" ]
+path = "../plugins/execution-and-scheduling/subagent"
 
-[ "dependencies"."agent-coordination-contracts" ]
+[ "dependencies"."subagent-contracts" ]
 workspace = true
+[ "dependencies"."agent-team-contracts" ]
+workspace = true
+[ "dependencies"."codeagent-plugin-agent-team" ]
+path = "../plugins/execution-and-scheduling/agent-team"
+[ "dependencies"."agent-task-jobs-adapter" ]
+path = "../../common/task-jobs-adapter"
 
 [dependencies.hyper]
 version = "1"

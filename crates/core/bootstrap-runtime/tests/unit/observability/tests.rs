@@ -160,9 +160,11 @@ fn sdv_observability_routes_agent_runtime_family_to_the_runtime_log_and_local_di
         ),
         || {
             tracing::info!(
-                target: codeagent_plugin_agent_coordination::LOG_TARGET,
-                team_name = "team-1",
-                "fixture coordination event"
+
+                target: codeagent_plugin_subagent::LOG_TARGET,
+                agent_id = "agent-1",
+                "fixture subagent dispatch event"
+
             );
             tracing::info!(
                 target: crate::observability::AGENT_RUNTIME_LOG_TARGET,
@@ -187,7 +189,7 @@ fn sdv_observability_routes_agent_runtime_family_to_the_runtime_log_and_local_di
     assert_eq!(runtime_lines.len(), 4);
     assert_eq!(
         runtime_lines[0]["target"],
-        codeagent_plugin_agent_coordination::LOG_TARGET
+        codeagent_plugin_subagent::LOG_TARGET
     );
     assert_eq!(runtime_lines[0]["fields"]["team_name"], "team-1");
     assert_eq!(
@@ -219,7 +221,7 @@ fn sdv_observability_routes_agent_runtime_family_to_the_runtime_log_and_local_di
     assert_eq!(
         local_targets,
         [
-            "codeagent_agent_coordination",
+            "codeagent_agent_subagent",
             "codeagent_agent_runtime",
             "codeagent_tool_runtime",
             "codeagent_background_jobs",
@@ -318,18 +320,18 @@ fn sdv_observability_routes_subagent_events_only_to_its_own_file() {
         ),
         || {
             tracing::info!(
-                target: codeagent_plugin_agent_coordination::SUBAGENT_LOG_TARGET,
+                target: codeagent_plugin_subagent::SUBAGENT_LOG_TARGET,
                 agent_id = "agent-1",
                 "the subagent dispatch was accepted"
             );
             tracing::warn!(
-                target: codeagent_plugin_agent_coordination::SUBAGENT_LOG_TARGET,
+                target: codeagent_plugin_subagent::SUBAGENT_LOG_TARGET,
                 agent_id = "agent-1",
                 code = "runtime",
                 "the subagent dispatch failed"
             );
             tracing::info!(
-                target: codeagent_plugin_agent_coordination::LOG_TARGET,
+                target: codeagent_plugin_subagent::LOG_TARGET,
                 "fixture coordination event"
             );
             tracing::info!(target: "external_dependency", "fixture external event");
@@ -340,7 +342,7 @@ fn sdv_observability_routes_subagent_events_only_to_its_own_file() {
     assert_eq!(subagent_lines.len(), 2);
     assert_eq!(
         subagent_lines[0]["target"],
-        codeagent_plugin_agent_coordination::SUBAGENT_LOG_TARGET
+        codeagent_plugin_subagent::SUBAGENT_LOG_TARGET
     );
     assert_eq!(subagent_lines[0]["level"], "INFO");
     assert_eq!(subagent_lines[0]["fields"]["agent_id"], "agent-1");
@@ -350,7 +352,7 @@ fn sdv_observability_routes_subagent_events_only_to_its_own_file() {
     );
     assert_eq!(
         subagent_lines[1]["target"],
-        codeagent_plugin_agent_coordination::SUBAGENT_LOG_TARGET
+        codeagent_plugin_subagent::SUBAGENT_LOG_TARGET
     );
     assert_eq!(subagent_lines[1]["level"], "WARN");
     assert_eq!(subagent_lines[1]["fields"]["code"], "runtime");
@@ -363,14 +365,14 @@ fn sdv_observability_routes_subagent_events_only_to_its_own_file() {
     assert_eq!(runtime_lines.len(), 1);
     assert_eq!(
         runtime_lines[0]["target"],
-        codeagent_plugin_agent_coordination::LOG_TARGET
+        codeagent_plugin_subagent::LOG_TARGET
     );
 
     let local_lines = local.lines();
     assert_eq!(local_lines.len(), 1);
     assert_eq!(
         local_lines[0]["target"],
-        codeagent_plugin_agent_coordination::LOG_TARGET
+        codeagent_plugin_subagent::LOG_TARGET
     );
 
     assert!(context_management.lines().is_empty());

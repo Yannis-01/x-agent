@@ -1,6 +1,7 @@
 //! 领域信封记录的读侧转换验证：业务载荷翻成 SDK 帧、时间取信封时间戳、
 //! 无 wire 形态的记录跳过、损坏载荷跳过。
 
+use crate::plugin::sdk_event_adapter::adapt_public_event;
 use crate::plugin::sdk_event_adapter::conversions::runtime;
 use agent_runtime_contracts::execution_and_scheduling::{
     RunId, ToolFailureKind, ToolResult, ToolResultData,
@@ -496,4 +497,51 @@ fn file_edit_projections_carry_both_perspectives() {
     )))
     .unwrap();
     assert_eq!(changed["event"], "change");
+}
+
+#[test]
+fn adapt_public_event_renames_domain_events_for_the_extension_path() {
+    let event = envelope(
+        ev::LiveTokenEvent::NAME,
+        "2026-12-14T00:00:06.000Z",
+        ev::LiveToken {
+            turn_id: TurnId::from("t"),
+            attempt_id: "att-1".into(),
+            text: "hi".into(),
+            stream_sequence: 5,
+            turn_state_version: 7,
+            token_index: 3,
+        },
+    );
+    let (event_type, properties) = adapt_public_event(&event).expect("domain event adapts");
+    assert_eq!(event_type, "message.part.delta");
+    assert_eq!(properties["text"], "hi");
+}
+
+#[test]
+fn adapt_public_event_leaves_wire_events_untouched() {
+    let event = envelope(
+        "message.created",
+        "2026-12-14T00:00:07.000Z",
+        serde_json::json!({"sessionID": "s", "info": {"id": "s"}}),
+    );
+    assert!(adapt_public_event(&event).is_none());
+}
+
+#[test]
+fn adapt_public_event_ignores_internal_records() {
+    let mut event = envelope(
+        ev::LiveTokenEvent::NAME,
+        "2026-12-14T00:00:08.000Z",
+        ev::LiveToken {
+            turn_id: TurnId::from("t"),
+            attempt_id: "att-1".into(),
+            text: "hi".into(),
+            stream_sequence: 6,
+            turn_state_version: 7,
+            token_index: 4,
+        },
+    );
+    event.visibility = EnvelopeVisibility::Internal;
+    assert!(adapt_public_event(&event).is_none());
 }
