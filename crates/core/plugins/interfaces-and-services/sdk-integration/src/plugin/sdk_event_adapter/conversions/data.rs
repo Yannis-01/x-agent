@@ -25,11 +25,11 @@ pub(super) fn convert(
         if let Some(parent) = parent_session_id {
             properties.insert("parentSessionID".into(), json!(parent));
         }
-        Ok::<_, SseOutputError>((event.r#type.as_str(), serde_json::Value::Object(properties)))
+        Ok::<_, SseOutputError>((event.r#type.clone(), serde_json::Value::Object(properties)))
     };
     let (event_type, properties) = match adapter {
         Some(adapt) => match adapt(event)? {
-            Some(adapted) => (adapted.sdk_type, adapted.properties),
+            Some(adapted) => adapted.into_parts(),
             // 转换函数不处理的记录（例如升级前写入的 SDK 格式载荷）保持原样。
             None => passthrough()?,
         },
@@ -43,7 +43,7 @@ pub(super) fn convert(
         payload
     };
     Ok(SseWireFrame {
-        event: event_type.to_owned(),
+        event: event_type,
         data,
     })
 }

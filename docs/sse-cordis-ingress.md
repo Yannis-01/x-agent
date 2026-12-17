@@ -48,8 +48,7 @@ journal（序号 / 水位 / 游标）→ 各连接按视图读取 → SDK 转换
     会话目录（`EventScopesService.session`）解析归属、`part_delta` 投影、
     `accept_sync` 落盘；失败只记日志（`public_chunk_rejected` /
     `public_chunk_append_rejected`），不回传发布方。
-  - 宿主投影从 bootstrap 移入 `sdk_event_adapter/runtime_projection.rs`
-    （`project_public_event`），总线与适配器共用同一份投影。
+  - 宿主通过 `sdk_event_adapter::project_public_event` 将 hook 通知映射为账本输入。
   - 单元测试：落盘正确性、三种拒绝路径（非公开 / 会话未绑定 / 无会话）、
     发布键（事件 uuid）去重。
   - 端到端测试（bootstrap）：挂完整服务 → 发一个类型化分片事件 →
