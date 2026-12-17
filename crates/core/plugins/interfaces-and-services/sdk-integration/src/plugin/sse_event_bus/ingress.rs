@@ -8,6 +8,7 @@
 
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use agent_runtime_contracts::services::execution_and_scheduling::events::EventEnvelope;
+use cordis_plugin_sdk::Event as _;
 use core_contracts::sse_event::{EventAppendInput, PublicEventEnvelope};
 use core_runtime_services::event_scopes::EventScopesService;
 use std::sync::Arc;
@@ -33,6 +34,34 @@ impl<'a> AcceptedProgress<'a> {
             Self::ToolCompleted(tool) => tool.session_id.as_str(),
             Self::ToolProgress(progress) => progress.session_id.as_str(),
         }
+    }
+}
+
+/// 从落账输入重建的进程内进度：信封路径（注册器发布）不携带 typed 载荷，
+/// 总线按事件名从载荷反序列化，实时预览不因迁移断链。
+pub(super) enum ReconstructedProgress {
+    Chunk(ev::LlmChunkReceived),
+    Block(ev::LlmBlockReceived),
+    ToolCompleted(ev::ToolCallCompleted),
+    ToolProgress(ev::ToolCallProgress),
+}
+
+/// 按事件名从落账载荷重建进度；非进度事件返回 `None`。
+pub(super) fn reconstruct_progress(input: &EventAppendInput) -> Option<ReconstructedProgress> {
+    match input.event_type.as_str() {
+        ev::LlmChunkReceivedEvent::NAME => serde_json::from_value(input.payload.clone())
+            .ok()
+            .map(ReconstructedProgress::Chunk),
+        ev::LlmBlockReceivedEvent::NAME => serde_json::from_value(input.payload.clone())
+            .ok()
+            .map(ReconstructedProgress::Block),
+        ev::ToolCallCompletedEvent::NAME => serde_json::from_value(input.payload.clone())
+            .ok()
+            .map(ReconstructedProgress::ToolCompleted),
+        ev::ToolCallProgressEvent::NAME => serde_json::from_value(input.payload.clone())
+            .ok()
+            .map(ReconstructedProgress::ToolProgress),
+        _ => None,
     }
 }
 
