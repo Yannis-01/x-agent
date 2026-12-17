@@ -154,12 +154,19 @@ pub struct SkillSlashSync {
     registered: Mutex<Vec<SlashCommandRegistration>>,
     inline: Option<Arc<skill_command_contracts::InlineShell>>,
     subtasks: Option<Arc<dyn skill_command_contracts::SubtaskRunner>>,
+    builtin: Option<Arc<dyn crate::builtin::BuiltinSkills>>,
 }
 
 impl SkillSlashSync {
     /// 创建一个还没有启动同步任务的同步器。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 让内置技能在成为斜杠命令时带上它们的别名。
+    pub fn with_builtin(mut self, builtin: Arc<dyn crate::builtin::BuiltinSkills>) -> Self {
+        self.builtin = Some(builtin);
+        self
     }
 
     /// 登记的斜杠命令在提交正文之前执行其中的内联命令。
@@ -230,10 +237,17 @@ impl SkillSlashSync {
                 None => {}
             }
             // 登记来源：`Skill` 工具和上下文列表靠它判断同名时名称归哪一方。
+            // 内置技能的别名登记为同一个命令的别名；磁盘上的技能没有别名。
+            let aliases = self
+                .builtin
+                .as_ref()
+                .and_then(|builtin| builtin.get_builtin_skill(name))
+                .map(|skill| skill.fields.aliases)
+                .unwrap_or(&[]);
             match registry.register_as(
                 name,
                 description,
-                &[],
+                aliases,
                 skill_command_contracts::SlashCommandOrigin::Skill,
                 Arc::new(SkillInvocation {
                     inline: self.inline.clone(),

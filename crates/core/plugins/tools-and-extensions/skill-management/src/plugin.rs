@@ -1,12 +1,15 @@
 //! 文件型技能目录的 Cordis 适配器。
 
+use crate::builtin::{BuiltinRegistry, BuiltinSkillProvider, Probes};
 use crate::usage_store::ConfigUsageStore;
 use crate::{SkillCatalog, SkillConfig};
 use configuration_and_feature_flags_contracts::services::{
     ChangeOrigin, ChangeTarget, ConfigChanged, SettingsChange,
 };
+use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{
     CallbackError, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service,
+    ServiceVisibility,
 };
 use core_runtime_services::http_server::HttpServerService;
 use skill_command_contracts::ExtensionError;
@@ -15,6 +18,25 @@ use std::{convert::Infallible, sync::Arc, time::Duration};
 
 /// 斜杠命令同步器重新读取目录的间隔。
 const SLASH_SYNC_INTERVAL: Duration = Duration::from_secs(1);
+
+/// 当前已连接的 MCP 服务器的名称，供内置技能核对它们必需的服务器。
+///
+/// MCP 插件晚于本插件挂载，所以每次询问时再查找，查找方式与
+/// [`skill_command_contracts::lookup_hook_service`] 相同。
+fn connected_mcp_servers(context: &cordis_plugin_sdk::Context) -> Vec<String> {
+    context
+        .reflect()
+        .get::<mcp_contracts::McpService>(ServiceVisibility::Published)
+        .ok()
+        .flatten()
+        .map(|mcp| {
+            mcp.connected_servers()
+                .into_iter()
+                .map(|server| server.name)
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 /// 技能管理插件：创建技能目录并发布服务，再把技能同步到斜杠命令注册表。
 pub struct SkillPlugin;
@@ -50,7 +72,17 @@ impl Plugin for SkillPlugin {
         context: PluginRunContext,
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
+        // 随程序发布的内置技能：启动时登记，之后作为内置来源进入技能目录。
+        let lookup_context = context.context().clone();
+        let builtin = Arc::new(BuiltinRegistry::new(Probes {
+            // 本产品还没有加载策略限制的地方：没有限制时放行。
+            policy: Arc::new(crate::builtin::policies_allow_everything),
+            cron_disabled: Arc::new(crate::builtin::cron_disabled_by_environment),
+            connected_mcp: Arc::new(move || connected_mcp_servers(&lookup_context)),
+        }));
+        crate::builtin::register_all(builtin.as_ref());
         let catalogue = SkillCatalog::load(config)?;
+        catalogue.register_provider(Arc::new(BuiltinSkillProvider::new(builtin.clone())));
         // 文件头里的钩子在技能被加载时登记。钩子插件晚于本插件挂载，所以这里
         // 只留下查找钩子服务的方式，登记时再查找。
         catalogue
@@ -129,6 +161,7 @@ impl Plugin for SkillPlugin {
         {
             let sync = Arc::new(
                 crate::slash::SkillSlashSync::new()
+                    .with_builtin(builtin)
                     .with_inline(Arc::new(inline_shell(&context)))
                     .with_subtasks(Arc::new(skill_command_contracts::BackgroundSubtasks::new(
                         context.context().clone(),

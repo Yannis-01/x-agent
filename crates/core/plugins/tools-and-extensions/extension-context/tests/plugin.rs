@@ -786,8 +786,9 @@ async fn connected_mcp_servers_are_listed_apart_from_the_extensions() {
     let mcp = section(&attachments, MCP_HEADER).expect("the MCP listing is attached");
     assert!(mcp.contains("- `filesystem`：16 个工具"), "{mcp}");
     assert!(mcp.contains("- `time`：3 个工具"), "{mcp}");
-    // The two listings are separate attachments. Skills stay in theirs.
-    assert!(!text.contains("MCP"), "{text}");
+    // The two listings are separate attachments. Skills stay in theirs: a skill's
+    // description may mention MCP, so the check looks for the MCP heading.
+    assert!(!text.contains(MCP_HEADER), "{text}");
     assert!(!mcp.contains("可用扩展"), "{mcp}");
 }
 

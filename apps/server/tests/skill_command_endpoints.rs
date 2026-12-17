@@ -302,6 +302,91 @@ async fn every_skill_command_and_slash_endpoint_is_reachable_over_tcp() {
 }
 
 #[tokio::test]
+async fn bundled_skills_are_listed_only_when_the_caller_asks_for_them() {
+    let server = start(SERIAL.lock().await).await;
+    let address = server.address;
+    let bundled = [
+        "batch",
+        "debug",
+        "doctor",
+        "keybindings-help",
+        "loop",
+        "schedule",
+        "skillify",
+        "slim-permission-prompts",
+        "update-config",
+    ];
+
+    // 默认的清单不含内置技能。
+    let (status, listed) = request(address, "GET", "/api/v1/skill", Some(LAUNCHER), None).await;
+    assert_eq!(status, 200, "{listed}");
+    let default_names = names_of(&listed);
+
+    let (status, listed) = request(
+        address,
+        "GET",
+        "/api/v1/skill?includeBundled=true",
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{listed}");
+    assert!(listed.is_array(), "{listed}");
+    let with_bundled = names_of(&listed);
+
+    for name in bundled {
+        assert!(
+            with_bundled.iter().any(|listed| listed == name),
+            "`{name}` is missing from {with_bundled:?}"
+        );
+        assert!(
+            !default_names.iter().any(|listed| listed == name),
+            "`{name}` is bundled and must not be in the default list {default_names:?}"
+        );
+    }
+    // 内置清单是默认清单的超集：两个清单都带上了工作目录里的技能。
+    assert!(default_names.iter().all(|name| with_bundled.contains(name)));
+    assert!(with_bundled.len() > default_names.len());
+    for skill in listed.as_array().unwrap() {
+        asset_shape(
+            skill,
+            &[
+                "name",
+                "description",
+                "scope",
+                "enabled",
+                "location",
+                "skillState",
+                "userInvocable",
+            ],
+        );
+        assert_eq!(skill["skillState"], "on", "{skill}");
+        assert_eq!(skill["enabled"], true, "{skill}");
+    }
+    let keybindings_help = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|skill| skill["name"] == "keybindings-help")
+        .expect("listed");
+    assert_eq!(keybindings_help["userInvocable"], false);
+
+    // 内置技能可以像其他技能一样加载。
+    let (status, detail) = request(
+        address,
+        "GET",
+        "/api/v1/skill/detail?id=debug",
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{detail}");
+    assert!(detail.to_string().contains("Debug Skill"), "{detail}");
+
+    server.serve.abort();
+}
+
+#[tokio::test]
 async fn every_endpoint_rejects_a_missing_or_wrong_token_over_tcp() {
     let server = start(SERIAL.lock().await).await;
     let address = server.address;
@@ -478,6 +563,8 @@ async fn the_server_registers_the_skill_tool_at_startup() {
 
 /// 启动真实的服务，确认可用资产的清单进入了每次请求：上下文注入把它
 /// 登记为附件服务的一个静态附件段，模型据此发现可以调用哪些技能和命令。
+// `static_attachments` 的入参仍然带有已弃用的 `collect_type` 字段，这里只能继续使用它。
+#[allow(deprecated)]
 #[tokio::test]
 async fn the_server_puts_the_available_assets_into_every_request() {
     use context_management_contracts::context::context_attachments::{
@@ -1230,6 +1317,8 @@ async fn the_remaining_v2_paths_of_skills_commands_and_slash_commands_work() {
 }
 
 /// 当前注入给模型的技能清单文本。
+// `static_attachments` 的入参仍然带有已弃用的 `collect_type` 字段，这里只能继续使用它。
+#[allow(deprecated)]
 fn listing_text(server: &Running) -> String {
     use context_management_contracts::context::context_attachments::{
         AttachmentContext, CollectType, attachment_subtype,
