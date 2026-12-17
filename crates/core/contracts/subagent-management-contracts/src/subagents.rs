@@ -98,7 +98,9 @@ impl AgentMemory {
 
 /// 子代理的权限模式。未声明时继承父级，所以没有默认取值。
 ///
-/// `bubble` 是纯内部模式，不能在定义里声明，解析时不会被接受。
+/// `bubble` 只在 `agent.md` 定义里可以声明：它不是第七种会话权限模式，而是这条定义的派发语义
+/// ——子代理沿用调用方会话当前的权限模式运行，它提出的询问照常冒泡到父会话等待答复，不按
+/// "无人值守"改写为拒绝。会话权限模式、创建会话参数与派发覆盖仍然只认六种模式。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AgentPermissionMode {
     Default,
@@ -107,6 +109,8 @@ pub enum AgentPermissionMode {
     DontAsk,
     BypassPermissions,
     Auto,
+    /// 继承调用方会话的权限模式，询问冒泡到父会话；只在定义里可声明。
+    Bubble,
 }
 
 impl AgentPermissionMode {
@@ -118,6 +122,7 @@ impl AgentPermissionMode {
             Self::DontAsk => "dontAsk",
             Self::BypassPermissions => "bypassPermissions",
             Self::Auto => "auto",
+            Self::Bubble => "bubble",
         }
     }
 }

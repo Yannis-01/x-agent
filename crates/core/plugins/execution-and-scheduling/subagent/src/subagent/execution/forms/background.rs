@@ -104,7 +104,7 @@ use subagent_contracts::ports::{
     TaskError, TaskHandle, TaskRuntimePort, TaskTerminalResult, TaskTerminalStatus,
 };
 use subagent_contracts::subagent::{
-    BackgroundResult, BoxFuture, DispatchResult, ResultOwner, SubagentMetadataStore,
+    BackgroundResult, BoxFuture, DispatchResult, ResultOwner, SubagentForm, SubagentMetadataStore,
 };
 
 use crate::subagent::execution::activation::{Activations, TrackedRun};
@@ -113,7 +113,7 @@ use crate::subagent::execution::options::agent_options;
 use crate::subagent::execution::session::create_child_session;
 use crate::subagent::execution::submission::record_submission;
 use crate::subagent::execution::task::cancel::cancel_hook;
-use crate::subagent::execution::task::progress::SubagentProgress;
+use crate::subagent::execution::task::progress::{InFlightRun, SubagentProgress};
 use crate::subagent::execution::task::registration::registration;
 use crate::subagent::execution::{SubagentExecution, SyncExecution};
 use crate::subagent::result::SubagentResults;
@@ -271,10 +271,17 @@ impl SubagentExecution for BackgroundExecution {
 
             // 4. 输出位置随回执给出：后台结果必须有它，缺了就按起步失败结算再报出。
             let handle = receipt.handle;
-            // 4.1 登记进度上报表：任务回执已经给出句柄，此后这个子会话每一轮都会写进登记簿。放在
+            // 4.1 登记在途运行：任务回执已经给出句柄，此后这个子会话每一轮都会写进登记簿。放在
             //     `run_agent` **之前**：运行时可能在另一个任务里立刻开始跑，晚一步就会漏掉运行
-            //     一开始的工具调用。起步失败的各分支在返回之前自己删表项（见本步骤之后的分支）。
-            self.progress.track(session_id.clone(), handle.clone());
+            //     一开始的工具调用；权限改写也按这次登记判断运行能不能等到审批答复。起步失败的
+            //     各分支在返回之前自己删表项（见本步骤之后的分支）。
+            self.progress.track(InFlightRun {
+                session_id: session_id.clone(),
+                handle: Some(handle.clone()),
+                form: SubagentForm::Background,
+                caller: plan.caller.session_id.clone(),
+                bubbles_asks: plan.bubbles_asks,
+            });
             let Some(output) = receipt.output else {
                 tracing::warn!(
                     target: crate::LOG_TARGET,

@@ -87,6 +87,11 @@ pub struct DispatchPlan {
     pub depth: u32,
     /// 派发层按请求与降级规则定下的执行形态。
     pub form: SubagentForm,
+    /// 定义是否声明了 `permissionMode: bubble`：这条运行里的询问照常冒泡到父会话，
+    /// 权限改写不把 `Ask` 改成拒绝。
+    ///
+    /// 显式 `permission_mode` 覆盖会取代定义（覆盖只接受六种会话模式），此时为 `false`。
+    pub bubbles_asks: bool,
     /// 解析到的代理定义名，用于展示与诊断。
     pub definition_name: String,
     /// 计划里的系统提示词：调用方显式值优先，否则取定义；执行层原样使用，不再拼装。

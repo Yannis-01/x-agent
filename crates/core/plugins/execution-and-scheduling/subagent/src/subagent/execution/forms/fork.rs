@@ -133,7 +133,8 @@ use core_contracts::{AgentId, SessionId};
 use subagent_contracts::SubagentError;
 use subagent_contracts::ports::{TaskError, TaskRuntimePort};
 use subagent_contracts::subagent::{
-    BoxFuture, DispatchResult, InheritedResult, SilentForkResult, SubagentMetadataStore,
+    BoxFuture, DispatchResult, InheritedResult, SilentForkResult, SubagentForm,
+    SubagentMetadataStore,
 };
 use subagent_contracts::{SubagentWorkspacePort, WorkspaceLease};
 
@@ -144,7 +145,7 @@ use crate::subagent::execution::isolation;
 use crate::subagent::execution::options::agent_options;
 use crate::subagent::execution::submission::record_submission;
 use crate::subagent::execution::task::cancel::cancel_hook;
-use crate::subagent::execution::task::progress::SubagentProgress;
+use crate::subagent::execution::task::progress::{InFlightRun, SubagentProgress};
 use crate::subagent::execution::task::registration::registration;
 use crate::subagent::result::SubagentResults;
 use crate::subagent::result::metadata::record_metadata;
@@ -178,7 +179,10 @@ enum ForkPolicy {
         metadata: Arc<dyn SubagentMetadataStore>,
     },
     /// 静默 fork：不登记任务、不写盘，只留内存记录。
-    Silent,
+    Silent {
+        /// 在途运行表：静默型没有任务可报进度，但权限改写要按它判断这次运行有没有答复方。
+        progress: Arc<SubagentProgress>,
+    },
 }
 
 /// fork 执行：分叉父会话 →（可选）登记任务 → 提交运行 → 立即返回。
@@ -236,13 +240,15 @@ impl ForkExecution {
 
     /// 构造静默 fork 执行：分叉父会话、提交运行、只留内存记录。
     ///
-    /// 不接元数据存储与任务运行时：这个形态既不写 meta 也不登记任务。隔离工作副本仍然生效：
-    /// 请求隔离时建立副本，运行收场后由无任务监视收尾。
+    /// 不接元数据存储与任务运行时：这个形态既不写 meta 也不登记任务。进度上报表仍要注入——它同时
+    /// 是在途运行表，权限改写按它判断这次运行有没有审批答复方（静默型没有任务句柄，轮次不上报）。
+    /// 隔离工作副本仍然生效：请求隔离时建立副本，运行收场后由无任务监视收尾。
     pub fn silent(
         runtime: Arc<AgentRuntimeService>,
         session: Arc<SessionService>,
         results: Arc<dyn SubagentResults>,
         ledger: Arc<Activations>,
+        progress: Arc<SubagentProgress>,
         workspace: Arc<dyn SubagentWorkspacePort>,
     ) -> Self {
         Self {
@@ -251,7 +257,7 @@ impl ForkExecution {
             results,
             ledger,
             workspace,
-            policy: ForkPolicy::Silent,
+            policy: ForkPolicy::Silent { progress },
         }
     }
 
@@ -305,7 +311,7 @@ impl ForkExecution {
                     full: None,
                     // 继承型要能按会话回溯终态与正文，因此落盘；静默型不写会话文件，子会话只
                     // 存在于内存里，进程结束即消失。
-                    disable_persistence: matches!(self.policy, ForkPolicy::Silent),
+                    disable_persistence: matches!(self.policy, ForkPolicy::Silent { .. }),
                 },
             )
             .await
@@ -411,9 +417,16 @@ impl ForkExecution {
         };
         // 回执里的输出位置不用：继承型结果没有输出字段，位置由关注方按任务台账查询。
         let handle = receipt.handle;
-        // 句柄一给出就登记进度上报表：必须在 `submit` **之前**（与后台形态同一理由，见
-        // `forms::background` 模块文档第 4 步）；起步失败的分支在返回之前删除表项。
-        progress.track(child_session_id.clone(), handle.clone());
+        // 句柄一给出就登记在途运行：必须在 `submit` **之前**（与后台形态同一理由，见
+        // `forms::background` 模块文档第 4 步）；起步失败的分支在返回之前删除表项。权限改写也按
+        // 这次登记判断运行能不能等到审批答复。
+        progress.track(InFlightRun {
+            session_id: child_session_id.clone(),
+            handle: Some(handle.clone()),
+            form: SubagentForm::InheritFork,
+            caller: plan.caller.session_id.clone(),
+            bubbles_asks: plan.bubbles_asks,
+        });
 
         let submission = match self.submit(&plan, &child_session_id).await {
             Ok(submission) => submission,
@@ -468,17 +481,28 @@ impl ForkExecution {
 
     /// 静默型的收场：不写盘、不登记任务，只提交并交给无任务监视。
     ///
-    /// 隔离工作副本同样生效：运行没有开始就由本层收尾，开始之后交给无任务监视。
+    /// 隔离工作副本同样生效：运行没有开始就由本层收尾，开始之后交给无任务监视。分叉出来的子会话
+    /// 已经存在，因此提交之前先登记在途运行（权限改写据此把它的 `Ask` 改成拒绝）；静默型没有任务
+    /// 句柄，轮次只推进不上报。
     async fn finish_silent(
         &self,
         mut plan: DispatchPlan,
         planned_agent_id: AgentId,
         child_session_id: SessionId,
         lease: Option<WorkspaceLease>,
+        progress: &Arc<SubagentProgress>,
     ) -> Result<DispatchResult, SubagentError> {
+        progress.track(InFlightRun {
+            session_id: child_session_id.clone(),
+            handle: None,
+            form: SubagentForm::SilentFork,
+            caller: plan.caller.session_id.clone(),
+            bubbles_asks: plan.bubbles_asks,
+        });
         let submission = match self.submit(&plan, &child_session_id).await {
             Ok(submission) => submission,
             Err(error) => {
+                progress.forget(&child_session_id);
                 isolation::release(&self.workspace, lease).await;
                 self.restore_planned_key(&mut plan, &planned_agent_id).await;
                 return Err(error);
@@ -486,17 +510,19 @@ impl ForkExecution {
         };
         // 受理之后把提交标识写回内存记录：wait/terminate 都按它工作。
         record_submission(self.results.as_ref(), &plan, &submission).await;
-        // 交给无任务监视：等终态、写回内存记录，不发通知；工作副本的收尾在收场时做。
+        // 交给无任务监视：等终态、写回内存记录，不发通知；工作副本的收尾与表项的删除都在收场时做。
         if let Err(error) = self.ledger.track_silent(SilentRun {
             runtime: Arc::clone(&self.runtime),
             results: Arc::clone(&self.results),
             workspace: Arc::clone(&self.workspace),
+            progress: Arc::clone(progress),
             submission,
             agent_id: plan.agent_id.clone(),
-            session_id: child_session_id,
+            session_id: child_session_id.clone(),
             parent_session: plan.parent_session_id.clone(),
             lease,
         }) {
+            progress.forget(&child_session_id);
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 agent_id = %plan.agent_id,
@@ -521,19 +547,11 @@ impl SubagentExecution for ForkExecution {
             let mut plan = plan;
             // 1. 能力检查先于一切会话动作：被拒绝的请求不留孤儿分叉。静默型不登记任务，因此
             //    没有这项检查——它不需要任务运行时。
-            let tracked = match &self.policy {
-                ForkPolicy::Tracked {
-                    task_runtime,
-                    progress,
-                    metadata,
-                } => {
-                    if !task_runtime.is_available() {
-                        return Err(SubagentError::BackgroundUnavailable);
-                    }
-                    Some((task_runtime, progress, metadata))
-                }
-                ForkPolicy::Silent => None,
-            };
+            if let ForkPolicy::Tracked { task_runtime, .. } = &self.policy
+                && !task_runtime.is_available()
+            {
+                return Err(SubagentError::BackgroundUnavailable);
+            }
             // 1.5 隔离能力检查同样先于分叉：分叉不可回滚，不能先造出子会话再发现宿主没有
             //     隔离能力。
             isolation::ensure_available(&plan, &self.workspace)?;
@@ -552,8 +570,12 @@ impl SubagentExecution for ForkExecution {
                 }
             };
             // 5–9. 收场口径由策略决定：差异只有持久化与任务登记，骨架不重复。
-            match tracked {
-                Some((task_runtime, progress, metadata)) => {
+            match &self.policy {
+                ForkPolicy::Tracked {
+                    task_runtime,
+                    progress,
+                    metadata,
+                } => {
                     self.finish_tracked(
                         plan,
                         planned_agent_id,
@@ -565,8 +587,8 @@ impl SubagentExecution for ForkExecution {
                     )
                     .await
                 }
-                None => {
-                    self.finish_silent(plan, planned_agent_id, child_session_id, lease)
+                ForkPolicy::Silent { progress } => {
+                    self.finish_silent(plan, planned_agent_id, child_session_id, lease, progress)
                         .await
                 }
             }

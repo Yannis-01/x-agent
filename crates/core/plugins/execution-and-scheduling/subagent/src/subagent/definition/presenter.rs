@@ -11,7 +11,7 @@ use model_selection_contracts::services::ModelSelector;
 use subagent_contracts::SubagentError;
 use subagent_contracts::subagent::{CallerContext, IsolationMode};
 use subagent_management_contracts::{
-    AgentConfig, AgentDefinition, AgentEffort, AgentIsolation, AgentMcpServer,
+    AgentConfig, AgentDefinition, AgentEffort, AgentIsolation, AgentMcpServer, AgentPermissionMode,
 };
 
 use super::ResolvedDefinition;
@@ -34,6 +34,8 @@ pub(super) fn resolve_fields(
         system_prompt,
         isolation: config.isolation.map(isolation_mode),
         background: config.background,
+        // bubble 只为派发策略置位；它不是会话权限模式，因此不进呈现快照。
+        bubbles_asks: config.permission_mode == Some(AgentPermissionMode::Bubble),
         presenter: definition_presenter(&config, model),
     })
 }
@@ -57,7 +59,12 @@ fn definition_presenter(config: &AgentConfig, model: Option<ModelRef>) -> AgentP
         hooks: (!config.hooks.is_empty()).then(|| config.hooks.clone()),
         effort: config.effort.map(presenter_effort),
         memory: config.memory.map(|memory| memory.as_str().to_owned()),
-        permission_mode: config.permission_mode.map(|mode| mode.as_str().to_owned()),
+        // `bubble` 是派发语义而不是会话权限模式：它留在 `ResolvedDefinition::bubbles_asks` 里，
+        // 快照里的模式留空，执行层据此走"继承调用方当前模式"。
+        permission_mode: config
+            .permission_mode
+            .filter(|mode| *mode != AgentPermissionMode::Bubble)
+            .map(|mode| mode.as_str().to_owned()),
         max_turns: config.max_turns,
         initial_prompt: config.initial_prompt.clone(),
     }

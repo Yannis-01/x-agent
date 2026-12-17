@@ -436,6 +436,9 @@ struct LedgerDocument {
     depth: u32,
     /// 执行形态。
     form: SubagentForm,
+    /// 定义是否声明了 `permissionMode: bubble`；旧记录缺字段时按未声明处理。
+    #[serde(default)]
+    bubbles_asks: bool,
     /// 解析到的定义名。
     definition_name: String,
     /// 请求的代理类型。
@@ -492,6 +495,7 @@ impl LedgerDocument {
                 .map_or_else(String::new, |id| id.as_str().to_owned()),
             depth: record.plan.depth,
             form: record.plan.form,
+            bubbles_asks: record.plan.bubbles_asks,
             definition_name: record.plan.definition_name.clone(),
             agent_type: record.plan.input.agent_type.clone(),
             // 落盘用模型域形状：运行期引用里的空接入标识在盘上写成缺省，读回时还原。
@@ -548,6 +552,7 @@ impl LedgerDocument {
             parent_agent_id: Some(parent_agent_id),
             depth: self.depth,
             form: self.form,
+            bubbles_asks: self.bubbles_asks,
             definition_name: self.definition_name,
             // 系统提示与任务说明不落盘：恢复依赖子会话转录，这两个字段读回时为空。
             // 其余展示字段也不落盘，读回的是只带模型与工具策略的部分快照。
