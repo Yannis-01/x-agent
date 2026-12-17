@@ -40,24 +40,32 @@ pub fn is_cd_git_combination(command: &str, directories: &WorkingDirectories) ->
 }
 
 // 用虚拟工具名查询规则：交给本次判断使用的检查项完成。
+// 返回 None 表示没有任何规则命中，调用方据此区分“未配置”和“显式配置为询问”。
 async fn match_virtual_rule(
     name: &str,
     eval: &Evaluation,
     policies: &[Arc<dyn PermissionPolicy>],
-) -> Result<DecisionVote, PermissionError> {
+) -> Result<Option<DecisionVote>, PermissionError> {
     let mut virtual_eval = eval.clone();
     virtual_eval.request.tool_name = name.to_owned();
     virtual_eval.request.input = json!({});
-    match policies.first() {
-        Some(policy) => Ok(policy.evaluate(&virtual_eval).await?.vote),
-        None => Ok(DecisionVote::Abstain),
-    }
+    let Some(policy) = policies.first() else {
+        return Ok(None);
+    };
+    let result = policy.evaluate(&virtual_eval).await?;
+    Ok(if result.reason == "no rule matched" {
+        None
+    } else {
+        Some(result.vote)
+    })
 }
 
 /// 按顺序执行路径安全检查并返回最终结果。
 ///
 /// `confine` 为假表示当前模式不限定目录（bypassPermissions、auto）：路径在允许目录之外时只有显式配置的
-/// 拒绝规则生效，未配置或配置为询问都不改写结果 B；cd+git 组合检查也不执行。
+/// 拒绝规则生效，未配置或配置为询问都不改写结果 B。
+/// 点文件检查和 cd+git 组合检查不受 `confine` 影响：前者只在显式配置了 `Dotfile` 拒绝规则时拦截，
+/// 后者是内置的拒绝类检查，在所有模式下生效。
 pub async fn check_permission_path_safety(
     result_b: DecisionVote,
     eval: &Evaluation,
@@ -85,8 +93,8 @@ pub async fn check_permission_path_safety(
         };
         match match_virtual_rule(name, eval, policies).await? {
             // 配置为允许时继续后面的检查，结果 B 不变。
-            DecisionVote::Allow => {}
-            DecisionVote::Deny => {
+            Some(DecisionVote::Allow) => {}
+            Some(DecisionVote::Deny) => {
                 return Ok(VoteWithReason {
                     vote: DecisionVote::Deny,
                     reason: format!("{name} rule denied the operation"),
@@ -103,6 +111,7 @@ pub async fn check_permission_path_safety(
         }
     }
     // 2. 点文件检查，只对写操作生效，只看工作目录以下的路径段。
+    // 只有显式配置的拒绝规则在所有模式下拦截；询问规则与目录范围检查一样，在不限定目录的模式下跳过。
     if let Some(path) = path
         && !read_only
         && directories
@@ -110,25 +119,26 @@ pub async fn check_permission_path_safety(
             .is_some_and(|relative| is_dotfile(&relative))
     {
         match match_virtual_rule(DOTFILE, eval, policies).await? {
-            // 未配置或配置为允许时继续；配置为拒绝或询问时直接返回。
-            DecisionVote::Deny => {
+            // 未配置或配置为允许时继续。
+            None | Some(DecisionVote::Allow | DecisionVote::Abstain) => {}
+            Some(DecisionVote::Deny) => {
                 return Ok(VoteWithReason {
                     vote: DecisionVote::Deny,
                     reason: format!("{DOTFILE} rule denies the dotfile write"),
                 });
             }
-            DecisionVote::Ask => {
+            // 询问规则只在限定目录的模式下生效；bypassPermissions 和 auto 保持模式结论。
+            Some(DecisionVote::Ask) if confine => {
                 return Ok(VoteWithReason {
                     vote: DecisionVote::Ask,
                     reason: format!("{DOTFILE} rule asks about the dotfile write"),
                 });
             }
-            _ => {}
+            Some(DecisionVote::Ask) => {}
         }
     }
-    // 3. cd+git 组合安全否决检查，只对没有文件路径的 Bash 命令生效。
-    if confine
-        && path.is_none()
+    // 3. cd+git 组合安全否决检查，只对没有文件路径的 Bash 命令生效；属于内置拒绝，所有模式都执行。
+    if path.is_none()
         && eval.request.tool_name == "Bash"
         && let Some(command) = eval
             .request
