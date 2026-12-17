@@ -146,7 +146,7 @@ fn encode_respects_the_frame_limit_and_round_trips() {
 
 #[test]
 fn contract_types_are_re_exported() {
-    assert_eq!(PROTOCOL_VERSION, "1.0");
+    assert_eq!(PROTOCOL_VERSION, "1.2");
     assert_eq!(
         serde_json::to_value(OutcomeKind::NotRun).unwrap(),
         "not_run"

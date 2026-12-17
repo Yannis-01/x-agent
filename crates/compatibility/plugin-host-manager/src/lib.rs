@@ -10,13 +10,13 @@ pub mod transport;
 
 pub use patch::{PINNED_POINTERS, PatchApplyError, apply_patches};
 pub use protocol::{
-    AbortRequest, AbortScope, AdapterDeclaration, AdapterStatus, AdapterStatusKind,
-    CommandDeclaration, DecisionKind, EventAck, EventNotify, EventTruncated, GrantKind,
-    HookContext, HookDeclaration, HookFrame, HookGrant, HookInvokeRequest, HookInvokeResponse,
-    HookMode, HookPatch, HookPhase, JsonRpcError, JsonRpcFrame, ManifestReport, OutcomeKind,
-    PROTOCOL_VERSION, PatchOp, PluginLoadRequest, PluginLoadResponse, PluginOutcome, PluginTool,
-    RestartReason, SDK_METHODS, ServiceCall, ServiceErrorBody, ServiceResult, SidecarError,
-    SidecarErrorKind, SidecarSnapshot, SidecarState, ToolContext, ToolDeclaration,
+    AbortRequest, AbortScope, ActiveNotify, ActiveSession, AdapterDeclaration, AdapterStatus,
+    AdapterStatusKind, CommandDeclaration, DecisionKind, EventAck, EventNotify, EventTruncated,
+    GrantKind, HookContext, HookDeclaration, HookFrame, HookGrant, HookInvokeRequest,
+    HookInvokeResponse, HookMode, HookPatch, HookPhase, JsonRpcError, JsonRpcFrame, ManifestReport,
+    OutcomeKind, PROTOCOL_VERSION, PatchOp, PluginLoadRequest, PluginLoadResponse, PluginOutcome,
+    PluginTool, RestartReason, SDK_METHODS, ServiceCall, ServiceErrorBody, ServiceResult,
+    SidecarError, SidecarErrorKind, SidecarSnapshot, SidecarState, ToolContext, ToolDeclaration,
     ToolExecuteRequest, ToolExecuteResponse,
 };
 pub use protocol::{CapabilityReport, HookDecision, PluginUnloadRequest};

@@ -34,6 +34,7 @@ REQUIRED = frozenset({"config/default.yaml", TRUST_ROOTS, DESCRIPTOR, DESCRIPTOR
                       WORKER_PROTO, EVENT_SCHEMA, "Cargo.lock", "docs/operations-and-delivery.md"})
 VERSION_FIELDS = frozenset({"target", "version", "revision", "source_dirty", "rustc"})
 TUI_REVISION = "tui_revision"
+SIDECAR_REVISION = "sidecar_revision"
 CALENDAR_VERSION = re.compile(r"[0-9]+(?:\.[0-9]+){3,6}")
 STABLE_SEMVER = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
 NUMERIC = r"0|[1-9][0-9]*"
@@ -174,7 +175,10 @@ def validate_layout(names, target, *, tui=False, format_version=1):
 
 
 def validate_metadata(meta):
-    if not isinstance(meta, dict) or set(meta) - {TUI_REVISION} != VERSION_FIELDS:
+    if (
+        not isinstance(meta, dict)
+        or set(meta) - {TUI_REVISION, SIDECAR_REVISION} != VERSION_FIELDS
+    ):
         raise ReleaseError("invalid release identity")
     executable_names(meta["target"])
     if (not valid_release_version(meta["version"])
@@ -186,6 +190,10 @@ def validate_metadata(meta):
         isinstance(meta[TUI_REVISION], str) and re.fullmatch(r"[a-f0-9]{40}", meta[TUI_REVISION])
     ):
         raise ReleaseError("invalid TUI source revision")
+    if SIDECAR_REVISION in meta and not (
+        isinstance(meta[SIDECAR_REVISION], str) and re.fullmatch(r"[a-f0-9]{40}", meta[SIDECAR_REVISION])
+    ):
+        raise ReleaseError("invalid sidecar source revision")
 
 
 def valid_release_version(version):
@@ -499,10 +507,13 @@ def inspect_archive(path):
             names = list(archive.members) if is_tar else zip_members(archive)
             manifest = parse_json(archive.read(MANIFEST))
             if (not isinstance(manifest, dict)
-                    or set(manifest) - {"expires_at", TUI_REVISION} != VERSION_FIELDS | {"format_version", "files"}
+                    or set(manifest) - {"expires_at", TUI_REVISION, SIDECAR_REVISION}
+                    != VERSION_FIELDS | {"format_version", "files"}
                     or type(manifest["format_version"]) is not int or manifest["format_version"] not in {1, 2}):
                 raise ReleaseError("unsupported release manifest")
-            validate_metadata({key: manifest[key] for key in VERSION_FIELDS | {TUI_REVISION} if key in manifest})
+            validate_metadata(
+                {key: manifest[key] for key in VERSION_FIELDS | {TUI_REVISION, SIDECAR_REVISION} if key in manifest}
+            )
             build_time = None
             if is_tar:
                 require_unix_tar(manifest["target"])

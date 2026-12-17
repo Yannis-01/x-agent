@@ -10,6 +10,7 @@ use codeagent_plugin_tool_runtime::{
     ToolRuntimeHost, ToolRuntimeLimits, ToolRuntimeProviderPlugin,
 };
 use cordis_plugin_sdk::{InjectSpec, ListenerOptions, Plugin, PreparedPlugin, Runtime};
+use core_contracts::sse_event::ServerEvent;
 use external_wire::boundary as wire;
 use std::time::{Duration, Instant};
 use std::{convert::Infallible, num::NonZeroUsize};
@@ -271,6 +272,64 @@ fn ut_shell_env_view_round_trips_strings_and_removals() {
     assert_eq!(restored, env);
 }
 
+#[tokio::test]
+async fn ut_public_file_edited_events_are_translated_for_extensions() {
+    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut policy = SidecarPolicy::new("node", "unit", "workspace");
+    policy.idle_exit = None;
+    let bridge = SidecarBridge::new(policy, Arc::new(RecordingTransport(Arc::clone(&lines))));
+    bridge.ensure_ready().await.unwrap();
+
+    notify_server_event(
+        &bridge,
+        ServerEvent {
+            id: "file-1".to_owned(),
+            sequence: 1,
+            event_type: "agent-runtime/loop.tool_file_edited".to_owned(),
+            session_id: Some("s-1".to_owned()),
+            parent_session_id: None,
+            payload: json!({
+                "session_id": "s-1",
+                "call_id": "c-1",
+                "tool_name": "write",
+                "path": "a.txt",
+                "operation": "Add"
+            }),
+            created_at: "2026-12-17T00:00:00Z".to_owned(),
+        },
+    )
+    .await;
+
+    let recorded = lines.lock().unwrap().join("\n");
+    assert!(recorded.contains("\"event/notify\""), "{recorded}");
+    assert!(recorded.contains("\"file.edited\""), "{recorded}");
+    assert!(recorded.contains("\"path\":\"a.txt\""), "{recorded}");
+}
+
+#[tokio::test]
+async fn ut_active_session_updates_registered_plugin() {
+    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut policy = SidecarPolicy::new("node", "unit", "workspace");
+    policy.idle_exit = None;
+    let bridge = SidecarBridge::new(policy, Arc::new(RecordingTransport(Arc::clone(&lines))));
+    bridge.register_plugin(hook_plugin("active")).await.unwrap();
+    bridge.ensure_ready().await.unwrap();
+    bridge
+        .set_active(Some(
+            codeagent_compatibility_plugin_host_manager::ActiveSession {
+                session_id: "s-1".to_owned(),
+                cwd: "workspace".to_owned(),
+            },
+        ))
+        .await
+        .unwrap();
+
+    let recorded = lines.lock().unwrap().join("\n");
+    assert!(recorded.contains("\"$/active\""), "{recorded}");
+    assert!(recorded.contains("\"sessionID\":\"s-1\""), "{recorded}");
+    assert!(recorded.contains("\"pluginId\":\"active\""), "{recorded}");
+}
+
 #[test]
 fn ut_message_transform_round_trips_text_messages() {
     let message = AdapterMessage {
@@ -485,6 +544,81 @@ enum HookBehavior {
 }
 
 struct HookReader(tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>);
+
+struct RecordingTransport(Arc<std::sync::Mutex<Vec<String>>>);
+
+struct RecordingWriter {
+    replies: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    lines: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl SidecarTransport for RecordingTransport {
+    async fn connect(
+        &self,
+    ) -> Result<(Box<dyn SidecarReader>, Box<dyn SidecarWriter>), SidecarError> {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        Ok((
+            Box::new(HookReader(receiver)),
+            Box::new(RecordingWriter {
+                replies: sender,
+                lines: Arc::clone(&self.0),
+            }),
+        ))
+    }
+
+    async fn shutdown(&self) -> Result<(), SidecarError> {
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl SidecarWriter for RecordingWriter {
+    async fn send(&mut self, line: &str) -> Result<(), SidecarError> {
+        let frame: Value = serde_json::from_str(line).unwrap();
+        if frame["method"].as_str() == Some(wire::UNIT_INITIALIZE) {
+            let result = json!({
+                "protocolVersion": wire::PROTOCOL_VERSION,
+                "adapters": [{"ecosystem": "codeagent", "status": "ok"}],
+                "methods": wire::METHODS.iter().map(|spec| spec.name).collect::<Vec<_>>(),
+                "isolation": {"envFiltered": true, "channel": "application-port"}
+            });
+            let reply = json!({"jsonrpc": "2.0", "id": frame["id"], "result": result});
+            self.replies
+                .send(serde_json::to_vec(&reply).unwrap())
+                .unwrap();
+            return Ok(());
+        }
+        if frame["method"].as_str() == Some(wire::PLUGIN_LOAD) {
+            let plugin_id = frame["params"]["pluginId"].clone();
+            let manifest = json!({
+                "jsonrpc": "2.0",
+                "method": wire::MANIFEST_REPORT,
+                "params": {
+                    "pluginId": plugin_id,
+                    "tools": [],
+                    "commands": [],
+                    "subscriptions": [],
+                    "hooks": []
+                }
+            });
+            self.replies
+                .send(serde_json::to_vec(&manifest).unwrap())
+                .unwrap();
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": frame["id"],
+                "result": {"pluginId": plugin_id, "loadSeq": 1}
+            });
+            self.replies
+                .send(serde_json::to_vec(&reply).unwrap())
+                .unwrap();
+            return Ok(());
+        }
+        self.lines.lock().unwrap().push(line.to_owned());
+        Ok(())
+    }
+}
 
 struct HookWriter {
     replies: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,

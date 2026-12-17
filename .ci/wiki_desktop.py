@@ -16,7 +16,7 @@ from pathlib import Path
 CORE = Path.cwd().resolve()
 sys.path.insert(0, str(CORE / "scripts"))
 from release_assets import (
-    TUI_REVISION,
+    SIDECAR_REVISION, TUI_REVISION,
     ReleaseError,
     package,
     tui_executable_names,
@@ -24,6 +24,7 @@ from release_assets import (
 )
 from release_build import TARGET_PACKAGES, cargo_artifacts, command_output, source_state
 from publish_release import publish
+from package_desktop import collect_sidecar_assets
 
 TARGETS = {
     "windows-x64": ("x86_64-pc-windows-msvc", ("xwin", "build")),
@@ -117,17 +118,17 @@ def staged_output(destination):
             shutil.rmtree(staging)
 
 
-def build_packages(tui, core_sha, tui_sha, destination, cache):
-    # TODO: Production release does not include sidecar resources yet. Integrate
-    # it by declaring AgentPluginHost in .ci/release.yml sources, passing the
-    # checkout and SHA here, validating the clean source, collecting
-    # resources/sidecar assets, and merging them into each package() call.
+def build_packages(tui, core_sha, tui_sha, destination, cache, sidecar=None, sidecar_sha=None):
     if CORE == tui:
         raise ReleaseError("Core and TUI require separate Git checkouts")
     check_source(CORE, core_sha)
     check_source(tui, tui_sha)
     if not (tui / "Cargo.toml").is_file():
         raise ReleaseError(f"CodeAgentTUI at {tui_sha} has no root Cargo.toml")
+    sidecar_assets = {}
+    if sidecar is not None:
+        check_source(sidecar, sidecar_sha)
+        sidecar_assets = collect_sidecar_assets(sidecar)
     version = tomllib.loads((CORE / "crates/core/bootstrap/Cargo.toml").read_text())["package"]["version"]
     if not valid_release_version(version):
         raise ReleaseError("invalid Core product version")
@@ -146,9 +147,12 @@ def build_packages(tui, core_sha, tui_sha, destination, cache):
                                   os.environ, cache / "tui")
         entry, body = tui_executable_names(target)
         output = destination / f"codeagent-{version}-{platform}.zip"
-        package(output, {entry: core_bin["codeagent"], body: tui_bin["codeagent-tui"]},
-                {"version": version, "target": target, "revision": core_sha, TUI_REVISION: tui_sha,
-                 "rustc": compiler, "source_dirty": False}, build_time=instant)
+        assets = {entry: core_bin["codeagent"], body: tui_bin["codeagent-tui"], **sidecar_assets}
+        metadata = {"version": version, "target": target, "revision": core_sha, TUI_REVISION: tui_sha,
+                    "rustc": compiler, "source_dirty": False}
+        if sidecar_sha:
+            metadata[SIDECAR_REVISION] = sidecar_sha
+        package(output, assets, metadata, build_time=instant)
         with output.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         checksums.append(f"{digest}  {output.name}\n")
@@ -177,10 +181,10 @@ def build_packages(tui, core_sha, tui_sha, destination, cache):
     (destination / "SHA256SUMS").write_text("".join(checksums), encoding="ascii")
 
 
-def build(tui, core_sha, tui_sha, destination):
+def build(tui, core_sha, tui_sha, destination, sidecar=None, sidecar_sha=None):
     cache = Path(os.environ.get("CARGO_TARGET_DIR", "target")).resolve() / "wiki-desktop"
     with staged_output(destination) as product, cargo_output(cache) as target:
-        build_packages(tui, core_sha, tui_sha, product, target)
+        build_packages(tui, core_sha, tui_sha, product, target, sidecar, sidecar_sha)
 
 
 if __name__ == "__main__":
@@ -188,9 +192,14 @@ if __name__ == "__main__":
     parser.add_argument("--tui", required=True, type=Path)
     parser.add_argument("--core-sha", required=True)
     parser.add_argument("--tui-sha", required=True)
+    parser.add_argument("--sidecar", type=Path)
+    parser.add_argument("--sidecar-sha")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
+    if (args.sidecar is None) != (args.sidecar_sha is None):
+        parser.error("--sidecar and --sidecar-sha must be provided together")
     try:
-        build(args.tui.resolve(strict=True), args.core_sha, args.tui_sha, args.output)
+        build(args.tui.resolve(strict=True), args.core_sha, args.tui_sha, args.output,
+              args.sidecar.resolve(strict=True) if args.sidecar else None, args.sidecar_sha)
     except (OSError, ValueError, ReleaseError, subprocess.CalledProcessError) as error:
         sys.exit(str(error))

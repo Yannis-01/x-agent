@@ -28,6 +28,15 @@ fn reload_targets_default_sort_and_reject_invalid_values() {
 }
 
 #[test]
+fn prompt_priority_maps_to_runtime_queue_kind() {
+    assert!(prompt_is_steer(None, false));
+    assert!(prompt_is_steer(Some("now"), false));
+    assert!(!prompt_is_steer(Some("later"), false));
+    assert!(prompt_is_steer(Some("next"), false));
+    assert!(!prompt_is_steer(None, true));
+}
+
+#[test]
 fn session_response_json_projects_legacy_shape() {
     let response = SessionResponse {
         info: SessionInfo {

@@ -6,7 +6,8 @@ use crate::service::{SidecarServiceRouter, validate_grant};
 use crate::standard::PERMISSION_EVENT;
 use crate::transport::{SidecarReader, SidecarTransport, SidecarWriter};
 use external_wire::boundary::{
-    self as wire, Direction, FrameError, FrameKind, ParsedFrame, ReadFrame, encode_frame,
+    self as wire, ActiveNotify, ActiveSession, Direction, FrameError, FrameKind, ParsedFrame,
+    ReadFrame, encode_frame,
 };
 use serde_json::Value;
 use std::collections::hash_map::Entry;
@@ -948,6 +949,48 @@ impl SidecarBridge {
             inflight: self.shared.pending.lock().await.len(),
             last_event_id: self.shared.last_event_id.lock().await.clone(),
         }
+    }
+
+    /// 更新已登记插件的初始活跃会话；单元在线时立即下发 `$/active`。
+    pub async fn set_active(&self, active: Option<ActiveSession>) -> Result<(), SidecarError> {
+        let value = serde_json::to_value(&active).map_err(|error| {
+            SidecarError::kind(SidecarErrorKind::Internal).with_detail(error.to_string())
+        })?;
+        let plugin_ids = {
+            let mut requests = self.shared.load_requests.lock().map_err(|error| {
+                SidecarError::kind(SidecarErrorKind::Internal).with_detail(error.to_string())
+            })?;
+            for request in requests.iter_mut() {
+                request.init.insert("active".to_owned(), value.clone());
+            }
+            requests
+                .iter()
+                .map(|request| request.plugin_id.clone())
+                .collect::<Vec<_>>()
+        };
+        if *self.shared.state.read().await == SidecarState::Ready {
+            for plugin_id in plugin_ids {
+                self.notify_active(&plugin_id, active.clone()).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 向在线单元下发协议自身的 `$/active` 通知；单元不把它交给插件事件监听器。
+    pub async fn notify_active(
+        &self,
+        plugin_id: &str,
+        active: Option<ActiveSession>,
+    ) -> Result<(), SidecarError> {
+        self.shared
+            .send_notification(
+                wire::DOLLAR_ACTIVE,
+                &ActiveNotify {
+                    plugin_id: plugin_id.to_owned(),
+                    active,
+                },
+            )
+            .await
     }
 
     pub async fn capability_reports(&self) -> Vec<CapabilityReport> {

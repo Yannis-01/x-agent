@@ -92,11 +92,15 @@ impl CoreSidecarServiceRouter {
         if let Some(agent) = agent {
             options.agent_type = agent;
         }
-        let request = RunAgentRequest::new(
+        let mut request = RunAgentRequest::new(
             SessionId::from(session_id_owned),
             Prompt::text(prompt),
             options,
         );
+        request.steer = Some(prompt_is_steer(
+            priority.as_deref(),
+            optional_bool(&call.args, "queued").unwrap_or(false),
+        ));
         let receipt = runtime
             .call_async(move |runtime, _| async move { runtime.api.run_agent(request).await })
             .await
@@ -372,6 +376,10 @@ impl CoreSidecarServiceRouter {
         }
         Ok(serde_json::json!({"results": results}))
     }
+}
+
+fn prompt_is_steer(priority: Option<&str>, queued: bool) -> bool {
+    !queued && priority != Some("later")
 }
 
 fn call_session_id(call: &ServiceCall) -> Result<&str, ServiceErrorBody> {

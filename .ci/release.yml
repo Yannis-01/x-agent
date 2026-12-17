@@ -10,6 +10,10 @@ sources:
     repo: rit-cac/CodeAgentTUI
     defaultRef: refs/heads/master
     select: [branch, tag]
+  sidecar:
+    repo: rit-cac/AgentPluginHost
+    defaultRef: refs/heads/master
+    select: [branch, tag]
 
 build:
   run: >-
@@ -17,15 +21,17 @@ build:
     --core-sha "$RELEASE_CORE_SHA"
     --tui "$RELEASE_TUI_DIR"
     --tui-sha "$RELEASE_TUI_SHA"
+    --sidecar "$RELEASE_SIDECAR_DIR"
+    --sidecar-sha "$RELEASE_SIDECAR_SHA"
     --output "$RELEASE_ARTIFACTS_DIR"
 
 artifacts:
   directory: dist
   packages:
     - zip: "codeagent-*-windows-x64.zip"
-      contains: [bin/codeagent.exe, bin/tui/codeagent-tui.exe, release.json]
+      contains: [bin/codeagent.exe, bin/tui/codeagent-tui.exe, resources/sidecar/core/src/main.ts, release.json]
     - file: "CodeAgent-Setup-*-x64.exe"
     - zip: "codeagent-*-linux-x64.zip"
-      contains: [bin/codeagent, bin/tui/codeagent-tui, release.json]
+      contains: [bin/codeagent, bin/tui/codeagent-tui, resources/sidecar/core/src/main.ts, release.json]
     - zip: "codeagent-*-linux-arm64.zip"
-      contains: [bin/codeagent, bin/tui/codeagent-tui, release.json]
+      contains: [bin/codeagent, bin/tui/codeagent-tui, resources/sidecar/core/src/main.ts, release.json]

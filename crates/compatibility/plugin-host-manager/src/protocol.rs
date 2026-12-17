@@ -5,12 +5,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub use external_wire::boundary::{
-    AbortRequest, AbortScope, AdapterDeclaration, AdapterStatus, AdapterStatusKind,
-    CapabilityReport, CommandDeclaration, DecisionKind, EventAck, EventNotify, EventTruncated,
-    GrantKind, HookContext, HookDecision, HookDeclaration, HookFrame, HookGrant, HookInvokeRequest,
-    HookInvokeResponse, HookMode, HookPatch, HookPhase, InitializeParams, InitializeResult,
-    IsolationInfo, JsonRpcError, JsonRpcFrame, MAX_FRAME_BYTES, ManifestReport, OutcomeKind,
-    PROTOCOL_VERSION, PatchOp, PluginLoadRequest, PluginLoadResponse, PluginOutcome,
+    AbortRequest, AbortScope, ActiveNotify, ActiveSession, AdapterDeclaration, AdapterStatus,
+    AdapterStatusKind, CapabilityReport, CommandDeclaration, DecisionKind, EventAck, EventNotify,
+    EventTruncated, GrantKind, HookContext, HookDecision, HookDeclaration, HookFrame, HookGrant,
+    HookInvokeRequest, HookInvokeResponse, HookMode, HookPatch, HookPhase, InitializeParams,
+    InitializeResult, IsolationInfo, JsonRpcError, JsonRpcFrame, MAX_FRAME_BYTES, ManifestReport,
+    OutcomeKind, PROTOCOL_VERSION, PatchOp, PluginLoadRequest, PluginLoadResponse, PluginOutcome,
     PluginUnloadRequest, ServiceCall, ServiceErrorBody, ServiceResult, ToolContext,
     ToolDeclaration, ToolExecuteRequest, ToolExecuteResponse,
 };
