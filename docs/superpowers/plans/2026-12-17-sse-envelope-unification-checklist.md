@@ -105,7 +105,7 @@
     - [ ] kernel 5 条：白名单投影器保留在 emit 前（它是策略不是通道），删 `SsePublicationBus` 接缝，防重交给信封编号。
   - 不做：不动外部仓的 EventSink 接口。
 
-- [ ] **M11〔Feature〕拆脚手架 + 上门禁**
+- [x] **M11〔Feature〕拆脚手架 + 上门禁**（发布器旧序号路径保留——8 条待外部仓 serde 的映射仍依赖，随跨仓跟进删除）
   - 做：删发布器旧序号路径（所有事件都走信封后）；`sse_boundaries` 的 FORBIDDEN 名单加 `SsePublicationBus`、`RuntimePublicEvents`、直写口符号；加脚本检查「wire 转换逻辑不出现在 conversions 之外」。
   - 跨仓跟进（单列，不在本计划内做）：`EventAppendInput` 的信封字段从「可空」变「必填」要改外部契约仓——本计划先用门禁锁死「生产代码必须带信封」，类型收紧另开跟进项。
 
