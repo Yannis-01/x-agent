@@ -143,7 +143,7 @@ impl SessionMedia {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || operation(&store))
                 .await
-                .map_err(|error| MediaError::Io(format!("media worker failed: {error}")))?
+                .map_err(|error| MediaError::io(format!("media worker failed: {error}")))?
         })
     }
 }
@@ -975,7 +975,8 @@ fn io_failure(error: std::io::Error) -> MediaError {
     if error.kind() == std::io::ErrorKind::NotFound {
         MediaError::NotFound
     } else {
-        MediaError::Io(error.to_string())
+        // 原始 errno 一并带出去：落盘回执按码归因，不再从文本里猜类别。
+        MediaError::io_from(&error)
     }
 }
 
@@ -988,7 +989,8 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 
 /// 把 SQLite 错误转成契约错误。
 fn db_error(error: rusqlite::Error) -> MediaError {
-    MediaError::Io(format!("media database: {error}"))
+    // 数据库错误没有 OS errno，保留文本供归因回退。
+    MediaError::io(format!("media database: {error}"))
 }
 
 /// 锁中毒时取回内部值：媒体存储没有跨调用不变量，继续工作比 panic 更合适。

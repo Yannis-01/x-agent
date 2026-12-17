@@ -439,6 +439,41 @@ async fn usage_is_normalized() {
 
 // ─── 纯函数口径 ──────────────────────────────────────────────────────────────
 
+#[tokio::test]
+async fn repeated_question_is_served_from_the_session_cache() {
+    let mounted = Mounted::start(BtwScript::text("42")).await;
+
+    let first = mounted.ask("这个数是多少").await.unwrap();
+    // 首尾空白不影响命中：缓存键是去空白后的问题。
+    let second = mounted.ask("  这个数是多少  ").await.unwrap();
+
+    assert_eq!(first.response, "42");
+    assert_eq!(second.response, first.response);
+    assert_eq!(
+        mounted.recorder.calls().len(),
+        1_usize,
+        "命中缓存不得再发模型请求"
+    );
+    mounted.dispose().await;
+}
+
+#[tokio::test]
+async fn a_new_question_clears_the_cached_answer() {
+    let mounted = Mounted::start(BtwScript::text("42")).await;
+
+    mounted.ask("问题一").await.unwrap();
+    mounted.ask("问题一").await.unwrap();
+    mounted.ask("问题二").await.unwrap();
+    mounted.ask("问题二").await.unwrap();
+
+    assert_eq!(
+        mounted.recorder.calls().len(),
+        2_usize,
+        "换问题后重新分发，同一问题再命中"
+    );
+    mounted.dispose().await;
+}
+
 #[test]
 fn anchored_question_puts_the_question_after_the_reminder() {
     let anchored = anchored_question("  问题  ");

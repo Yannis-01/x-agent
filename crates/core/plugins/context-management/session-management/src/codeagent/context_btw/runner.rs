@@ -12,6 +12,8 @@
 //!   [`BtwFailure::SessionUnavailable`]，由端点映射 404。
 //! - 模型调用在插件代次里发起，带独立取消令牌与时限：取消优先于回复读取，迟到的回复不会写回
 //!   任何地方（旁路不写主对话，这一条由「不调用会话写入」保证）。
+//! - 两个入口（端点用的 [`ContextBtw::ask`] 与契约方法）都先查会话级缓存：同一问题在 TTL 内
+//!   重复提交直接返回上次结果，不组装快照、不发模型分发；新问题覆盖该会话条目。
 //!
 //! `TODO(subagent)`：设计稿要求经 subagent 插件 `runForkedAgent` 发请求（`maxTurns=1`、
 //! `skipTranscript`/`skipCacheWrite`、`canUseTool` deny-all），并复用主线程 stop-hooks 保存的
@@ -23,6 +25,7 @@
 //! 旁路也不改会话状态，这里只记一条 debug 日志。
 
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use context_management_contracts::BoxFuture;
@@ -44,6 +47,7 @@ use uuid::Uuid;
 
 use crate::codeagent::model_service::session_model_or_transcript;
 
+use super::cache::SideQuestionCache;
 use super::prompt::prepare_question;
 use super::request::{
     ReplyExtract, extract_reply, side_question_call, to_normalized_token_usage, tool_attempt_reply,
@@ -79,6 +83,8 @@ pub struct ContextBtw {
     run: PluginRunContext,
     /// 单次旁路请求的时限。
     call_timeout: Duration,
+    /// 会话级旁路缓存：同一问题恢复上次结果，不重发模型请求。
+    cache: Arc<SideQuestionCache>,
 }
 
 impl ContextBtw {
@@ -87,12 +93,19 @@ impl ContextBtw {
         Self {
             run,
             call_timeout: SIDE_QUESTION_TIMEOUT,
+            cache: Arc::new(SideQuestionCache::new()),
         }
     }
 
     /// 换一个时限（测试与宿主调参用）。
     pub fn with_call_timeout(mut self, timeout: Duration) -> Self {
         self.call_timeout = timeout;
+        self
+    }
+
+    /// 换一份旁路缓存（测试与宿主调参用）。
+    pub fn with_cache(mut self, cache: Arc<SideQuestionCache>) -> Self {
+        self.cache = cache;
         self
     }
 
@@ -109,8 +122,32 @@ impl ContextBtw {
         let Some(question) = prepare_question(question) else {
             return Err(BtwError::NoResponse.into());
         };
+        // 命中缓存时连请求快照都不必组装：这正是缓存要省掉的那部分工作。
+        if let Some(reply) = self.cached_reply(session_id, question) {
+            return Ok(reply);
+        }
         let request = self.request_context(session_id).await?;
-        Ok(self.answer(session_id, question, &request).await?)
+        let reply = self.answer(session_id, question, &request).await?;
+        self.cache_reply(session_id, question, &reply);
+        Ok(reply)
+    }
+
+    /// 命中缓存时返回上次回复，并记一条 debug（只记会话，不记问题正文与回复内容）。
+    ///
+    /// 设计把这条路径称为「同一问题的响应被同步恢复」：恢复的是完整响应，`usage` 原样返回。
+    fn cached_reply(&self, session_id: &SessionId, question: &str) -> Option<BtwReply> {
+        let reply = self.cache.get(session_id, question)?;
+        tracing::debug!(
+            target: LOG_TARGET,
+            session_id = session_id.as_str(),
+            "btw_cache_hit"
+        );
+        Some(reply)
+    }
+
+    /// 写入成功回复：只缓存成功结果，失败的下一次仍重新走模型。
+    fn cache_reply(&self, session_id: &SessionId, question: &str, reply: &BtwReply) {
+        self.cache.put(session_id, question, reply.clone());
     }
 
     /// 组装旁路提问用的请求快照：会话当前模型 + 该修订的系统提示段、有效消息与工具清单。
@@ -407,7 +444,17 @@ impl ContextBtwApi for ContextBtw {
         question: &'a str,
         request: &'a RequestContext,
     ) -> BoxFuture<'a, Result<BtwReply, BtwError>> {
-        Box::pin(self.answer(session_id, question, request))
+        Box::pin(async move {
+            let Some(question) = prepare_question(question) else {
+                return Err(BtwError::NoResponse);
+            };
+            if let Some(reply) = self.cached_reply(session_id, question) {
+                return Ok(reply);
+            }
+            let reply = self.answer(session_id, question, request).await?;
+            self.cache_reply(session_id, question, &reply);
+            Ok(reply)
+        })
     }
 }
 

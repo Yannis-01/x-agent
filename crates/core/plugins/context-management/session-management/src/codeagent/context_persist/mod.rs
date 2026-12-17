@@ -41,10 +41,11 @@
 //! 全部属性只记长度、阈值、耗时、错误类别、工具名与哈希后的 ID/路径；正文、预览内容与
 //! 本机绝对路径都不进日志。
 //!
-//! # 未接线（仅一处，契约能力缺失）
+//! # 归因与降级
 //!
-//! - `TODO(context-persist): MediaError::Io 只携带折叠后的类别文本，拿不到原始 OS errno，`
-//!   `errorKind / retryable 只能按文本启发式归因；契约给 MediaError 带上原始 errno 后按码判定。`
+//! - 落盘失败按原始 OS errno 归因（`MediaError::Io { message, errno }`）：先按码判定
+//!   `errno` / `retryable`，只有拿不到 errno 时才回退错误文本启发式（见
+//!   [`media::classify_media_error`]）。
 //! - 媒体服务缺席时按设计**降级**：只做诊断、原文照发，不视为缺陷。
 //! - 同 `tool_use_id` 的重复事件由媒体服务的**内容哈希去重**收敛（同内容返回同一路径）；内容变化
 //!   时新建文件，`mustReapply` 由内存替换状态保证字节稳定。
