@@ -7,6 +7,7 @@ mod permission;
 mod runtime;
 mod server;
 mod task_jobs;
+mod team;
 
 use super::adapted::AdaptedEvent;
 use core_contracts::sse_event::PublicEventEnvelope;
@@ -163,6 +164,23 @@ static EVENT_ADAPTERS: LazyLock<HashMap<&str, EventAdapter>> = LazyLock::new(|| 
             "task.notification",
             task_jobs::notification as EventAdapter,
         ),
+        // `team.*`：领域事件名与对外名相同，新信封记录与迁移前旧闭包写入的记录
+        // 共用一个键；旧记录不带信封来源、载荷已是 wire 属性体，由翻译函数判别
+        // 来源后交回直通，wire 输出不变。
+        (
+            "team.member.status.changed",
+            team::status_changed as EventAdapter,
+        ),
+        (
+            "team.member.mode.changed",
+            team::mode_changed as EventAdapter,
+        ),
+        (
+            "team.member.terminated",
+            team::member_terminated as EventAdapter,
+        ),
+        ("team.inbox.message", team::inbox_message as EventAdapter),
+        ("team.deleted", team::deleted as EventAdapter),
     ])
 });
 pub(super) fn convert(frame: &SseOutputFrame) -> Result<SseWireFrame, SseOutputError> {
