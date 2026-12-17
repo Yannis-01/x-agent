@@ -13,7 +13,10 @@
 use codeagent_extension_assets::{
     DEFAULT_MAX_FILE_BYTES, display_path, read_frontmatter_file, scan_commands, scan_skills,
 };
-use plugin_management_contracts::{CommandsDeclaration, PluginManifest, PluginScope};
+use plugin_management_contracts::{
+    CommandsDeclaration, PluginExtensionReport, PluginExtensionService, PluginExtensionSource,
+    PluginManifest, PluginScope,
+};
 use skill_command_contracts::{
     CommandCatalogService, CommandDefinition, CommandProvider, CommandProviderRegistration,
     CommandSummary, ExtensionError, ExtensionScope, SkillCatalogService, SkillDefinition,
@@ -39,6 +42,8 @@ const DEFAULT_AGENTS: &str = "agents";
 pub struct PluginInstance {
     /// 插件的标识，形式是 `名称@市场`。
     pub id: String,
+    /// 规范化后的版本：安装记录优先，其次是清单版本，最后是 `0.0.0`。
+    pub version: String,
     /// 插件所在的市场。
     pub marketplace: String,
     /// 安装的范围。
@@ -51,6 +56,10 @@ pub struct PluginInstance {
     pub manifest: PluginManifest,
 }
 
+/// 晚绑定的扩展服务句柄。插件管理先于扩展 sidecar 挂载，`apply` 时服务还不存在，
+/// 因此先保存句柄，等 sidecar 发布服务后再写入。
+pub type ExtensionHandle = Arc<tokio::sync::RwLock<Option<Arc<PluginExtensionService>>>>;
+
 impl PluginInstance {
     /// 这个实例是否对 `directory` 这个项目目录生效。没有给出目录时指进程的
     /// 当前目录。
@@ -62,6 +71,20 @@ impl PluginInstance {
             .map(Path::to_path_buf)
             .or_else(|| std::env::current_dir().ok());
         directory.is_some_and(|directory| crate::config::same_path(project, &directory))
+    }
+}
+
+impl From<&PluginInstance> for PluginExtensionSource {
+    fn from(instance: &PluginInstance) -> Self {
+        Self {
+            plugin_id: instance.id.clone(),
+            plugin: instance.manifest.name.clone(),
+            version: instance.version.clone(),
+            marketplace: instance.marketplace.clone(),
+            scope: instance.scope,
+            project: instance.project.clone(),
+            root: instance.root.clone(),
+        }
     }
 }
 
@@ -411,7 +434,7 @@ pub struct Registrations {
 
 /// 接受插件来源的三个目录，以及接收插件携带的 MCP 服务器的 MCP 客户端。
 /// 某一项没有挂载时，相应的组件不提供。
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct ComponentCatalogs {
     /// 技能目录。
     pub skills: Option<Arc<SkillCatalogService>>,
@@ -421,9 +444,39 @@ pub struct ComponentCatalogs {
     pub agents: Option<Arc<SubagentCatalogService>>,
     /// MCP 客户端。插件携带的 MCP 服务器登记到这里。
     pub mcp: Option<Arc<mcp_contracts::McpService>>,
+    /// 晚绑定的扩展服务句柄。扩展 sidecar 挂载后写入，插件管理据此登记插件
+    /// 携带的扩展脚本。
+    pub extensions: ExtensionHandle,
 }
 
 impl ComponentCatalogs {
+    /// 晚绑定的扩展服务句柄。
+    pub fn extension_handle(&self) -> ExtensionHandle {
+        Arc::clone(&self.extensions)
+    }
+
+    /// 让扩展集合与 `instances` 一致。扩展服务还没有发布时返回 `None`。
+    pub async fn reconcile_extensions(
+        &self,
+        instances: &[Arc<PluginInstance>],
+    ) -> Option<PluginExtensionReport> {
+        let service = self.extensions.read().await.clone()?;
+        let sources: Vec<PluginExtensionSource> = instances
+            .iter()
+            .map(|instance| instance.as_ref().into())
+            .collect();
+        Some(service.reconcile(&sources).await)
+    }
+
+    /// 用最近一次 reconcile 缓存的实例重新对齐扩展。发现扩展服务时只调用这条
+    /// 路径，不重复登记技能、命令、子代理和 MCP 服务器。
+    pub async fn reconcile_extensions_from_cache(
+        &self,
+        instances: &[Arc<PluginInstance>],
+    ) -> Option<PluginExtensionReport> {
+        self.reconcile_extensions(instances).await
+    }
+
     /// 为每个实例登记它能提供的来源。`working_dir` 是服务的工作目录，用来决定
     /// 项目级和项目本地的实例是否提供子代理。
     pub fn register(&self, instances: &[Arc<PluginInstance>], working_dir: &Path) -> Registrations {

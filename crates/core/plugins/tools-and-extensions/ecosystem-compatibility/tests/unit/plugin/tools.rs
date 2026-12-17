@@ -102,3 +102,82 @@ async fn retire_tools_removes_registered_custom_tools() {
             .any(|schema| schema.name.as_str() == "cleanup-target")
     );
 }
+
+#[tokio::test]
+async fn same_tool_name_in_two_plugins_does_not_collide() {
+    let authority = Arc::new(ToolAuthority::new());
+    let recorder = OperationRecordsHost::new(OperationRecordLimits {
+        max_operations: NonZeroUsize::new(16).unwrap(),
+        max_active: NonZeroUsize::new(8).unwrap(),
+        max_marks: NonZeroUsize::new(4).unwrap(),
+        max_query: NonZeroUsize::new(16).unwrap(),
+        max_storage_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
+    })
+    .unwrap()
+    .recorder();
+    let host = Arc::new(
+        ToolRuntimeHost::new(
+            Arc::clone(&authority),
+            ToolRuntimeLimits::default(),
+            tokio::runtime::Handle::current(),
+            recorder,
+        )
+        .unwrap(),
+    );
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let root = runtime.context();
+    root.spawn(PreparedPlugin::prepare(ToolRuntimeProviderPlugin, host).unwrap())
+        .await
+        .unwrap();
+    let service = root
+        .reflect()
+        .get::<ToolRuntimeService>(ServiceVisibility::Published)
+        .ok()
+        .flatten()
+        .unwrap();
+    let scope = authority.root_scope();
+    let mut policy = codeagent_compatibility_plugin_host_manager::SidecarPolicy::new(
+        "node",
+        "unit",
+        "workspace",
+    );
+    policy.idle_exit = None;
+    let bridge = SidecarBridge::new(
+        policy,
+        Arc::new(
+            codeagent_compatibility_plugin_host_manager::UnitProcessTransport::new("node", "unit"),
+        ),
+    );
+    let declaration = |plugin_id: &str| PluginTool {
+        plugin_id: plugin_id.to_owned(),
+        tool: codeagent_compatibility_plugin_host_manager::ToolDeclaration {
+            name: "lookup".to_owned(),
+            description: "Look something up".to_owned(),
+            parameters: serde_json::from_value(serde_json::json!({"type": "object"})).unwrap(),
+        },
+    };
+
+    let installed = ExtensionTools::install(
+        &bridge,
+        &service,
+        &scope,
+        "workspace",
+        vec![
+            declaration("plugin-extension:demo@team:1.0.0:user:a:extensions/a.ts"),
+            declaration("plugin-extension:other@team:1.0.0:user:b:extensions/a.ts"),
+            declaration("legacy"),
+        ],
+    )
+    .await;
+
+    let names: BTreeSet<_> = installed
+        .registrations
+        .iter()
+        .map(|registration| registration.name().as_str().to_owned())
+        .collect();
+    assert_eq!(names.len(), 3, "{names:?}");
+    assert!(names.contains("plugin.demo.lookup"), "{names:?}");
+    assert!(names.contains("plugin.other.lookup"), "{names:?}");
+    assert!(names.contains("lookup"), "{names:?}");
+    installed.shutdown().await;
+}

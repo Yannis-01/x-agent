@@ -4,8 +4,14 @@
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
 use agent_runtime_contracts::services::execution_and_scheduling::loop_events::LoopLifecycleStage;
 use codeagent_compatibility_plugin_host_manager::{PluginTool, SidecarBridge, SidecarError};
-use context_management_contracts::session::service::{SessionClosedEvent, SessionCreatedEvent};
-use context_management_contracts::session::session::{SessionClosedPayload, SessionCreatedPayload};
+use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
+use context_management_contracts::session::service::{
+    SessionClosedEvent, SessionCreatedEvent, SessionStateRestoredEvent,
+};
+use context_management_contracts::session::session::{
+    SessionClosedPayload, SessionCreatedPayload, SessionStateRestoredPayload,
+};
+use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
 use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::{Listener, PluginRunContext};
 use std::{io, sync::Arc};
@@ -43,11 +49,25 @@ impl UnitActivation {
     /// 确保单元就绪，并让登记的工具与单元这次报告的一致：首次就绪时登记；之后某个插件加载恢复或失败、
     /// 工具声明变化时，撤下旧登记再按新声明登记。单元退出或拉起失败时工具保留，工具调用会重新拉起单元。
     pub(crate) async fn ensure(&self) {
+        // 没有任何已登记插件时不拉起空单元。
+        if !self.bridge.has_registered_plugins() {
+            return;
+        }
         if let Err(error) = self.bridge.ensure_ready().await {
             warn_sidecar_failure(&error, "CodeAgent extension unit unavailable", None);
             return;
         }
-        let declarations = self.bridge.tools().await;
+        self.sync_tools().await;
+    }
+
+    /// 按桥接层当前登记的工具刷新进程级登记。插件扩展注册或注销后调用，让已经
+    /// 消失的工具名称立即从目录里移除。
+    pub(crate) async fn refresh_tools(&self) {
+        self.sync_tools().await;
+    }
+
+    async fn sync_tools(&self) {
+        let declarations = self.bridge.registered_tools().await;
         let mut tools = self.tools.lock().await;
         if tools
             .as_ref()
@@ -57,6 +77,20 @@ impl UnitActivation {
         }
         if let Some((_, previous)) = tools.take() {
             previous.shutdown().await;
+        }
+        if declarations.is_empty() {
+            *tools = Some((
+                declarations,
+                ExtensionTools::install(
+                    &self.bridge,
+                    &self.runtime,
+                    &self.scope,
+                    &self.workspace,
+                    Vec::new(),
+                )
+                .await,
+            ));
+            return;
         }
         let installed = ExtensionTools::install(
             &self.bridge,
@@ -108,11 +142,45 @@ pub(crate) fn install(
         .on(Listener::<SessionCreatedEvent>::observer(
             move |_, envelope: EventEnvelope<SessionCreatedPayload>| {
                 let activation = created.clone();
+                let cwd = envelope.properties.cwd.clone();
                 async move {
+                    activation
+                        .bridge
+                        .record_session_cwd(envelope.session_id().as_str(), &cwd);
                     activation
                         .bridge
                         .session_opened(envelope.session_id().as_str())
                         .await;
+                    Ok(())
+                }
+            },
+        ))
+        .map_err(io::Error::other)?;
+    let restored = activation.clone();
+    context
+        .on(Listener::<SessionStateRestoredEvent>::observer(
+            move |_, envelope: EventEnvelope<SessionStateRestoredPayload>| {
+                let activation = restored.clone();
+                let cwd = envelope.properties.cwd.clone();
+                async move {
+                    activation
+                        .bridge
+                        .record_session_cwd(envelope.session_id().as_str(), &cwd);
+                    Ok(())
+                }
+            },
+        ))
+        .map_err(io::Error::other)?;
+    let moved = activation.clone();
+    context
+        .on(Listener::<SessionCwdChangeEvent>::observer(
+            move |_, envelope: EventEnvelope<SessionCwdChangePayload>| {
+                let activation = moved.clone();
+                let cwd = envelope.properties.directory.clone();
+                async move {
+                    activation
+                        .bridge
+                        .record_session_cwd(envelope.session_id().as_str(), &cwd);
                     Ok(())
                 }
             },

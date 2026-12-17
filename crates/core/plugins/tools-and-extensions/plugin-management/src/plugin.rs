@@ -3,7 +3,7 @@
 use crate::PluginCatalog;
 use crate::catalog::SharedPluginCatalog;
 use crate::config::PluginConfig;
-use crate::providers::ComponentCatalogs;
+use crate::providers::{ComponentCatalogs, ExtensionHandle};
 use crate::settings::SettingsAccess;
 use configuration_and_feature_flags_contracts::services::{
     ChangeTarget, ConfigChanged, ConfigSchemaRegistry, SettingsChange, SettingsProvider,
@@ -16,11 +16,68 @@ use core_runtime_services::http_server::HttpServerService;
 use mcp_contracts::McpService;
 use plugin_management_contracts::{PluginError, PluginManagementService};
 use skill_command_contracts::{CommandCatalogService, SkillCatalogService};
+use std::time::{Duration, Instant};
 use std::{convert::Infallible, sync::Arc};
 use subagent_management_contracts::SubagentCatalogService;
 
 fn unavailable(error: impl std::fmt::Display) -> PluginError {
     PluginError::Unavailable(error.to_string())
+}
+
+/// 插件扩展开关：默认启用，取值 `0` / `false` / `off` / `no` 时关闭。
+const EXTENSIONS_ENV: &str = "CODEAGENT_PLUGIN_EXTENSIONS";
+/// 服务发现轮询间隔。
+const DISCOVERY_INTERVAL: Duration = Duration::from_millis(250);
+/// 发现扩展服务的最长等待时间。
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 插件扩展开关是否启用。
+fn plugin_extensions_enabled() -> bool {
+    !std::env::var_os(EXTENSIONS_ENV).is_some_and(|value| {
+        matches!(
+            value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    })
+}
+
+/// 启动可取消的服务发现轮询：扩展 sidecar 晚于插件管理挂载，`apply` 时服务
+/// 还不存在。发现服务后只对齐插件扩展，不重复登记其他组件。
+fn spawn_extension_discovery(
+    context: &PluginRunContext,
+    catalog: Arc<PluginCatalog>,
+    handle: ExtensionHandle,
+) {
+    let context = context.clone();
+    let cancellation = context.cancellation();
+    tokio::spawn(async move {
+        let started = Instant::now();
+        loop {
+            if cancellation.is_cancelled() {
+                return;
+            }
+            if let Ok(service) =
+                context.service_snapshot::<plugin_management_contracts::PluginExtensionService>()
+            {
+                *handle.write().await = Some(service);
+                catalog.reconcile_extensions_from_cache().await;
+                return;
+            }
+            if started.elapsed() >= DISCOVERY_TIMEOUT {
+                tracing::warn!(
+                    target: "codeagent_plugin_management",
+                    timeout_secs = DISCOVERY_TIMEOUT.as_secs(),
+                    enabled_plugins = catalog.enabled_plugin_count(),
+                    "plugin extension service was not published; plugin extensions stay disabled until the next settings change or reload"
+                );
+                return;
+            }
+            tokio::select! {
+                _ = cancellation.cancelled() => return,
+                _ = tokio::time::sleep(DISCOVERY_INTERVAL) => {}
+            }
+        }
+    });
 }
 
 /// 插件管理插件：读取安装记录和市场注册表，登记插件携带的组件，并发布
@@ -86,7 +143,9 @@ impl Plugin for PluginManagementPlugin {
             commands: context.service_snapshot::<CommandCatalogService>().ok(),
             agents: context.service_snapshot::<SubagentCatalogService>().ok(),
             mcp: context.service_snapshot::<McpService>().ok(),
+            extensions: Default::default(),
         };
+        let extension_handle = catalogs.extension_handle();
         let mut catalog = PluginCatalog::new(config.clone(), settings, catalogs);
         if let Some(raw) = crate::env_access::ENVIRONMENT.var_os("CODEAGENT3_PLUGIN_DIRS") {
             let raw = raw
@@ -99,6 +158,9 @@ impl Plugin for PluginManagementPlugin {
         // 先按当前的记录登记来源，再发布服务：使用者看到服务时，已启用插件
         // 携带的技能、命令、子代理和 MCP 服务器已经登记。
         catalog.reconcile().await;
+        if plugin_extensions_enabled() {
+            spawn_extension_discovery(&context, Arc::clone(&catalog), extension_handle);
+        }
         if has_settings {
             // 设置被其他途径改写时（例如客户端直接修改 `enabledPlugins`），
             // 按新的状态重新登记来源。只关心设置文件的变化：`~/.cac.json` 里没有

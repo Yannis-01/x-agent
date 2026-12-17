@@ -13,6 +13,12 @@ use tool_execution_contracts::{
 
 use crate::LOG_TARGET;
 
+use super::extensions::EXTENSION_PREFIX;
+
+/// 插件扩展工具的命名空间前缀。`ToolName` 只接受字母、数字、`_`、`-` 与 `.`，
+/// 因此用 `.` 分隔；插件名不含 `.`，前缀解析没有歧义。
+const TOOL_NAMESPACE: &str = "plugin.";
+
 const DEFAULT_TOOL_BUDGET_MS: u64 = 600_000;
 
 pub(crate) struct ExtensionTools {
@@ -63,38 +69,62 @@ fn register_tool(
     owner: ToolRegistrationOwner,
     workspace: &str,
 ) -> Result<ToolRegistration, ToolRuntimeError> {
-    let source = ToolSourceId::new(format!(
-        "codeagent/extension/{}/{}",
-        declaration.plugin_id, declaration.tool.name
-    ))?;
-    let definition = build_definition(declaration, bridge.clone(), workspace)?;
+    let PluginTool { plugin_id, tool } = declaration;
+    let plugin_name = extension_plugin_name(&plugin_id);
+    let (registered, wire) = match &plugin_name {
+        Some(name) => (
+            format!("{TOOL_NAMESPACE}{name}.{}", tool.name),
+            tool.name.clone(),
+        ),
+        None => (tool.name.clone(), tool.name.clone()),
+    };
+    let source = ToolSourceId::new(format!("codeagent/extension/{plugin_id}/{}", tool.name))?;
+    let definition = build_definition(
+        registered,
+        wire,
+        plugin_id,
+        tool.description.clone(),
+        serde_json::Value::Object(tool.parameters),
+        bridge.clone(),
+        workspace,
+    )?;
     let options = ToolRegistrationOptions::new(owner, source);
     runtime.register(scope, definition, options)
 }
 
+/// 插件扩展 ID 里的插件名；旧扩展返回 `None`。
+fn extension_plugin_name(plugin_id: &str) -> Option<&str> {
+    let rest = plugin_id.strip_prefix(EXTENSION_PREFIX)?;
+    let end = rest.find('@')?;
+    Some(&rest[..end])
+}
+
 fn build_definition(
-    declaration: PluginTool,
+    registered: String,
+    wire: String,
+    plugin_id: String,
+    description: String,
+    parameters: serde_json::Value,
     bridge: SidecarBridge,
     workspace: &str,
 ) -> Result<ToolDefinition, ToolRuntimeError> {
-    let PluginTool { plugin_id, tool } = declaration;
     let plugin_id: Arc<str> = Arc::from(plugin_id);
-    let name = tool.name.clone();
-    let tool_name: Arc<str> = Arc::from(name.clone());
+    let registered: Arc<str> = Arc::from(registered);
+    let wire: Arc<str> = Arc::from(wire);
     let workspace: Arc<str> = Arc::from(workspace);
     let executor: ToolExecutor = Arc::new(move |execution: ToolExecution| {
         let bridge = bridge.clone();
         let plugin_id = plugin_id.clone();
-        let tool_name = tool_name.clone();
+        let tool_name = wire.clone();
         let workspace = workspace.clone();
         Box::pin(async move {
             execute_extension_tool(bridge, plugin_id, tool_name, workspace, execution).await
         })
     });
     ToolDefinition::new(
-        ToolName::new(name)?,
-        tool.description,
-        serde_json::Value::Object(tool.parameters),
+        ToolName::new(registered.to_string())?,
+        description,
+        parameters,
         Vec::new(),
         None,
         executor,
@@ -114,17 +144,25 @@ async fn execute_extension_tool(
         return Err(ToolRuntimeError::Cancelled);
     }
     let budget_ms = remaining_budget(prepared.context().request().deadline);
+    let session_id = prepared
+        .context()
+        .access()
+        .caller()
+        .session_id()
+        .as_str()
+        .to_owned();
+    // 会话工作目录优先；未知时用户级扩展回退到插件安装根目录，项目级扩展已经被
+    // 会话策略拒绝，不会执行到这里。
+    let directory = bridge
+        .session_cwd(&session_id)
+        .or_else(|| bridge.plugin_root(&plugin_id))
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| workspace.to_string());
     let context = ToolContext {
-        session_id: prepared
-            .context()
-            .access()
-            .caller()
-            .session_id()
-            .as_str()
-            .to_owned(),
+        session_id,
         call_id: prepared.call().call_id.as_str().to_owned(),
-        directory: workspace.to_string(),
-        worktree: workspace.to_string(),
+        directory: directory.clone(),
+        worktree: directory,
     };
     let request = ToolExecuteRequest {
         plugin_id: plugin_id.to_string(),

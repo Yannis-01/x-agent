@@ -136,6 +136,7 @@ fn ut_apply_tool_definition_rejects_non_object_schema() {
 }
 
 #[test]
+#[allow(clippy::field_reassign_with_default)]
 fn ut_subagent_start_data_maps_extension_fields() {
     use agent_runtime_contracts::execution_and_scheduling::{AgentContext, AgentId, ToolPolicy};
 
@@ -182,6 +183,7 @@ fn ut_subagent_after_data_maps_result_context() {
 }
 
 #[test]
+#[allow(clippy::field_reassign_with_default)]
 fn ut_subagent_after_metadata_patch_writes_agent_extras() {
     use agent_runtime_contracts::execution_and_scheduling::AgentId;
 
@@ -278,6 +280,8 @@ async fn ut_public_file_edited_events_are_translated_for_extensions() {
     let mut policy = SidecarPolicy::new("node", "unit", "workspace");
     policy.idle_exit = None;
     let bridge = SidecarBridge::new(policy, Arc::new(RecordingTransport(Arc::clone(&lines))));
+    // 空登记不缓冲事件：先登记一个插件，事件才有目标。
+    bridge.register_plugin(hook_plugin("demo")).await.unwrap();
     bridge.ensure_ready().await.unwrap();
 
     notify_server_event(
@@ -1222,7 +1226,7 @@ async fn ut_permission_ask_rejects_when_unit_cannot_start_with_last_known_listen
         .await
         .unwrap();
     assert_eq!(
-        bridge.declared_hook_listeners(PERMISSION_EVENT, HookPhase::Decide),
+        bridge.declared_hook_listeners(PERMISSION_EVENT, HookPhase::Decide, HookAudience::All),
         ["guard"]
     );
 
@@ -1328,5 +1332,124 @@ async fn ut_tool_rewrite_and_after_keep_values_when_dispatch_fails() {
             .await
             .unwrap(),
         draft
+    );
+}
+
+// ---------------------------------------------------------------------------
+// session-scoped 桥接上的插件扩展 hook
+// ---------------------------------------------------------------------------
+
+/// 带旧版 session requirement 的桥接，装载了一个旧扩展 `guard`。
+async fn scoped_bridge(security: bool) -> SidecarBridge {
+    let mut policy = SidecarPolicy::new("node", "unit", "workspace");
+    policy.idle_exit = None;
+    if security {
+        policy.security_plugin_ids.insert("guard".to_owned());
+    }
+    let transport = Arc::new(HookTransport(std::sync::Mutex::new(HookBehavior::Outcome(
+        "allow",
+    ))));
+    let bridge =
+        SidecarBridge::new_scoped(policy, transport, Some(Arc::new(|_: &str, _: &str| true)));
+    let mut request = hook_plugin("guard");
+    request.grants = vec![codeagent_compatibility_plugin_host_manager::HookGrant {
+        grant_id: "g-1".to_owned(),
+        kind: codeagent_compatibility_plugin_host_manager::GrantKind::Sdk,
+        session_ids: vec!["s-1".to_owned()],
+        capabilities: Vec::new(),
+    }];
+    bridge.load_plugin(request).await.unwrap();
+    bridge
+}
+
+#[tokio::test]
+async fn session_scoped_hooks_ignore_legacy_extensions() {
+    let bridge = scoped_bridge(false).await;
+    assert_eq!(hook_audience(&bridge), HookAudience::PluginExtensions);
+    let all =
+        bridge.declared_hook_listeners(PERMISSION_EVENT, HookPhase::Decide, HookAudience::All);
+    assert!(all.contains(&"guard".to_owned()), "{all:?}");
+    let extensions = bridge.declared_hook_listeners(
+        PERMISSION_EVENT,
+        HookPhase::Decide,
+        HookAudience::PluginExtensions,
+    );
+    assert!(extensions.is_empty(), "{extensions:?}");
+    assert!(!bridge.listens_for_session(
+        PERMISSION_EVENT,
+        HookPhase::Decide,
+        "s-1",
+        HookAudience::PluginExtensions
+    ));
+}
+
+#[tokio::test]
+async fn legacy_permission_ask_returns_next() {
+    // session-scoped 桥接上只有旧扩展声明 permission.ask：交给下一个处理者，由
+    // 宿主决定，而不是认领后返回 NoListener。
+    let outcome = run_permission_ask(scoped_bridge(false).await, false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        ToolOutcome::Denied { reason, .. } if reason == "user approval reached"
+    ));
+}
+
+#[tokio::test]
+async fn legacy_security_plugin_does_not_block_preflight() {
+    // 旧安全插件缺清单不会在插件扩展受众里阻断 permission.ask。
+    let outcome = run_permission_ask(scoped_bridge(true).await, false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        ToolOutcome::Denied { reason, .. } if reason == "user approval reached"
+    ));
+}
+
+#[tokio::test]
+async fn hooks_are_installed_with_plugin_extensions() {
+    let bridge = scoped_bridge(false).await;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("demo");
+    std::fs::create_dir_all(root.join("extensions")).unwrap();
+    let entry = root.join("extensions/a.ts");
+    std::fs::write(&entry, "export {}\n").unwrap();
+    let plugin_id = "plugin-extension:demo@team:1.0.0:user:abc:extensions/a.ts";
+    let request = PluginLoadRequest {
+        plugin_id: plugin_id.to_owned(),
+        ecosystem: "codeagent".to_owned(),
+        entry: entry.to_string_lossy().into_owned(),
+        directory: root.to_string_lossy().into_owned(),
+        worktree: root.to_string_lossy().into_owned(),
+        scope: "user".to_owned(),
+        source_digest: None,
+        init: Default::default(),
+        grants: vec![codeagent_compatibility_plugin_host_manager::HookGrant {
+            grant_id: "plugin-extension-sdk".to_owned(),
+            kind: codeagent_compatibility_plugin_host_manager::GrantKind::Sdk,
+            session_ids: vec!["*".to_owned()],
+            capabilities: Vec::new(),
+        }],
+    };
+    let policy = codeagent_compatibility_plugin_host_manager::ExtensionPolicy {
+        project: None,
+        root: root.clone(),
+    };
+    bridge
+        .register_plugin_extension(request, policy)
+        .await
+        .unwrap();
+    bridge.record_session_cwd("s-1", &root);
+
+    assert!(
+        bridge.listens_for_session(
+            PERMISSION_EVENT,
+            HookPhase::Decide,
+            "s-1",
+            HookAudience::PluginExtensions
+        ),
+        "插件扩展的 permission.ask 必须参与派发"
     );
 }

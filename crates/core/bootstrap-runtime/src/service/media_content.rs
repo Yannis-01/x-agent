@@ -14,11 +14,7 @@ impl MediaDownloadHost for ServerState {
     ) -> impl Future<Output = Option<PathBuf>> + Send {
         async move {
             let media = self.session_media()?;
-            media
-                .api
-                .get_media_absolute_path(session, uri)
-                .await
-                .ok()
+            media.api.get_media_absolute_path(session, uri).await.ok()
         }
     }
 

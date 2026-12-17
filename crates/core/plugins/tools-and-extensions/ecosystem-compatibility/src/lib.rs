@@ -4,6 +4,7 @@ mod descriptor;
 mod plugin;
 
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
+pub use plugin::extensions::{EXTENSION_PREFIX, enabled as plugin_extensions_enabled};
 pub use plugin::{
     Activation, COMPONENT_ID, ExtensionSidecarConfig, ExtensionSidecarPlugin, Factory, LOG_TARGET,
 };

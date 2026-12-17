@@ -1,6 +1,7 @@
 //! CodeAgent 扩展脚本的 Cordis 适配器。
 
 mod activation;
+pub mod extensions;
 mod factory;
 mod hooks;
 mod tools;
@@ -15,6 +16,7 @@ use context_management_contracts::session::service::{
     ActiveSession as CoreActiveSession, ActiveSessionChangedEvent, ActiveSessionService,
 };
 use cordis_plugin_sdk::{InjectSpec, Listener, Plugin, PluginRunContext};
+use plugin_management_contracts::PluginExtensionService;
 use std::path::Path;
 use std::{convert::Infallible, io, sync::Arc};
 use tool_execution_contracts::{ScopeKey, ToolRuntimeService};
@@ -72,31 +74,39 @@ impl Plugin for ExtensionSidecarPlugin {
             config.scope.clone(),
             config.workspace.clone(),
         ));
+        // 插件扩展开关关闭时不发布服务，插件管理也就不会登记插件扩展脚本。
+        if extensions::enabled() {
+            let registry = extensions::ExtensionRegistry::new(
+                config.bridge.clone(),
+                Some(Arc::clone(&activation)),
+            );
+            context
+                .provide(Arc::new(PluginExtensionService::new(registry)))
+                .map_err(io::Error::other)?;
+        }
         if let Err(error) = activation::install(&context, activation.clone()) {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension unit activation setup failed");
             return Err(error);
         }
-        // Tool policies and permission resolvers are process-wide. A session hook must
-        // never become an ambient approval handler for a different session.
-        if !config.bridge.is_session_scoped() {
-            if let Err(error) =
-                hooks::install_tool_before(&context, &config.bridge, config.scope.clone()).await
-            {
-                tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar tool-before setup failed");
-                return Err(error);
-            }
-            if let Err(error) =
-                hooks::install_tool_after(&context, &config.bridge, config.scope.clone()).await
-            {
-                tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar tool-after setup failed");
-                return Err(error);
-            }
-            if let Err(error) =
-                hooks::install_permission_ask(&context, &config.bridge, config.scope.clone()).await
-            {
-                tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar permission setup failed");
-                return Err(error);
-            }
+        // session-scoped 桥接上这些 hook 只服务带会话策略的插件扩展（见
+        // `HookAudience`），因此无条件安装，避免“先挂载、后登记”时漏装。
+        if let Err(error) =
+            hooks::install_tool_before(&context, &config.bridge, config.scope.clone()).await
+        {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar tool-before setup failed");
+            return Err(error);
+        }
+        if let Err(error) =
+            hooks::install_tool_after(&context, &config.bridge, config.scope.clone()).await
+        {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar tool-after setup failed");
+            return Err(error);
+        }
+        if let Err(error) =
+            hooks::install_permission_ask(&context, &config.bridge, config.scope.clone()).await
+        {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar permission setup failed");
+            return Err(error);
         }
         let event_task = match hooks::install_event_notify(&context, &config.bridge) {
             Ok(task) => Some(task),
@@ -193,6 +203,18 @@ fn install_active_session(
                 async move {
                     let active = active_for_workspace(changed.active.as_ref(), workspace.as_ref());
                     if let Err(error) = bridge.set_active(active).await {
+                        tracing::warn!(
+                            target: LOG_TARGET,
+                            error = ?error,
+                            "active_session_notify_failed"
+                        );
+                    }
+                    // 插件扩展按各自的会话策略判断可见性，不能用 workspace 过滤。
+                    let unfiltered = changed.active.as_ref().map(|active| WireActiveSession {
+                        session_id: active.session_id.to_string(),
+                        cwd: active.cwd.to_string_lossy().into_owned(),
+                    });
+                    if let Err(error) = bridge.set_extension_active(unfiltered).await {
                         tracing::warn!(
                             target: LOG_TARGET,
                             error = ?error,

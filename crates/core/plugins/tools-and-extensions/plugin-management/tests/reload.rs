@@ -263,3 +263,120 @@ async fn the_listener_answers_the_plugins_type_with_the_registration() {
     }
     fiber.dispose().await.unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// 扩展失败进入重载报告
+// ---------------------------------------------------------------------------
+
+/// 按开关返回扩展失败的假后端。
+#[derive(Clone)]
+struct FailingBackend {
+    failing: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl plugin_management_contracts::PluginExtensionBackend for FailingBackend {
+    fn reconcile<'a>(
+        &'a self,
+        sources: &'a [plugin_management_contracts::PluginExtensionSource],
+    ) -> plugin_management_contracts::PluginExtensionFuture<
+        'a,
+        plugin_management_contracts::PluginExtensionReport,
+    > {
+        let failing = self.failing.load(std::sync::atomic::Ordering::SeqCst);
+        let count = sources.len() as u64;
+        Box::pin(async move {
+            let mut report = plugin_management_contracts::PluginExtensionReport {
+                registered: count,
+                ..Default::default()
+            };
+            if failing {
+                report
+                    .failures
+                    .push(plugin_management_contracts::PluginExtensionFailure {
+                        plugin: "toolkit".to_owned(),
+                        version: "1.0.0".to_owned(),
+                        marketplace: "team".to_owned(),
+                        scope: "user".to_owned(),
+                        file: "extensions/broken.ts".to_owned(),
+                        stage: plugin_management_contracts::PluginExtensionStage::Load,
+                        reason: "unit rejected the extension".to_owned(),
+                    });
+            }
+            report
+        })
+    }
+}
+
+/// 与 [`fixture`] 相同，另外发布一个可按需失败的扩展服务。
+async fn extension_fixture(
+    failing: Arc<std::sync::atomic::AtomicBool>,
+) -> (TempDir, Arc<PluginCatalog>, PluginManagementService) {
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let team = marketplace(directory.path());
+    let service = plugin_management_contracts::PluginExtensionService::new(FailingBackend {
+        failing: Arc::clone(&failing),
+    });
+    let catalogs = ComponentCatalogs {
+        extensions: Arc::new(tokio::sync::RwLock::new(Some(Arc::new(service)))),
+        ..Default::default()
+    };
+    let config = PluginConfig::new(directory.path().join("root"), &project);
+    let catalog = Arc::new(PluginCatalog::new(config, None, catalogs));
+    let service = PluginManagementService::new(SharedPluginCatalog(Arc::clone(&catalog)));
+    service
+        .add_marketplace(&AddMarketplaceRequest {
+            source: team.to_string_lossy().into_owned(),
+            directory: None,
+        })
+        .await
+        .unwrap();
+    install(&service, "toolkit@team", PluginScope::User, None).await;
+    (directory, catalog, service)
+}
+
+#[tokio::test]
+async fn reload_reports_extension_failures() {
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (_directory, catalog, _service) = extension_fixture(Arc::clone(&failing)).await;
+
+    let result = catalog.reload(ReloadScope::All).await.unwrap();
+    assert_eq!(result.refreshed, 1);
+    assert_eq!(result.extension_failed, 1);
+    assert_eq!(result.extension_errors.len(), 1);
+    assert!(
+        result.extension_errors[0].contains("toolkit"),
+        "{:?}",
+        result.extension_errors
+    );
+    assert!(
+        result.extension_errors[0].contains("extensions/broken.ts"),
+        "{:?}",
+        result.extension_errors
+    );
+}
+
+#[tokio::test]
+async fn reload_reports_poller_extension_failure() {
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (_directory, catalog, _service) = extension_fixture(Arc::clone(&failing)).await;
+    catalog.reconcile().await;
+    // 轮询路径发现的失败只写入 last_extension_report，等待下一次重载汇报。
+    catalog.reconcile_extensions_from_cache().await;
+    assert_eq!(
+        catalog
+            .last_extension_report()
+            .map(|report| report.failures.len()),
+        Some(1)
+    );
+
+    failing.store(false, std::sync::atomic::Ordering::SeqCst);
+    let result = catalog.reload(ReloadScope::All).await.unwrap();
+    assert_eq!(result.extension_failed, 1, "{:?}", result.extension_errors);
+    assert!(
+        result.extension_errors[0].contains("extensions/broken.ts"),
+        "{:?}",
+        result.extension_errors
+    );
+}

@@ -7,8 +7,9 @@ use codeagent_plugin_plugin_management::{
 use codeagent_plugin_skill_management::SkillCatalog;
 use codeagent_plugin_subagent_management::{AgentCatalog, SubagentConfig};
 use plugin_management_contracts::{
-    AddMarketplaceRequest, InstallRequest, PluginListFilter, PluginManagementService, PluginScope,
-    RemoveRequest,
+    AddMarketplaceRequest, InstallRequest, PluginExtensionBackend, PluginExtensionFailure,
+    PluginExtensionFuture, PluginExtensionReport, PluginExtensionSource, PluginExtensionStage,
+    PluginListFilter, PluginManagementService, PluginScope, RemoveRequest,
 };
 use skill_command_contracts::{
     CommandCatalogService, ExtensionError, SkillCatalogService, SkillState,
@@ -99,6 +100,7 @@ async fn build_fixture(local_reviewer: bool) -> Fixture {
         commands: Some(commands.clone()),
         agents: Some(agents.clone()),
         mcp: None,
+        extensions: Default::default(),
     };
     let config = PluginConfig::new(directory.path().join("root"), &project);
     let service = PluginManagementService::new(SharedPluginCatalog(Arc::new(PluginCatalog::new(
@@ -314,4 +316,290 @@ async fn a_plugin_subagent_does_not_shadow_a_local_subagent_of_the_same_name() {
         fixture.agents.get("toolkit:reviewer").unwrap().description,
         "Reviews changes"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 插件扩展：已启用实例、项目目录、晚挂载与退役
+// ---------------------------------------------------------------------------
+
+/// 记录每次 reconcile 收到的来源，并可按需返回失败。
+#[derive(Clone)]
+struct RecordingBackend {
+    calls: Arc<std::sync::Mutex<Vec<Vec<PluginExtensionSource>>>>,
+    failures: Arc<std::sync::Mutex<Vec<PluginExtensionFailure>>>,
+}
+
+impl RecordingBackend {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            failures: Arc::new(std::sync::Mutex::new(Vec::new())),
+        })
+    }
+
+    fn sources(&self) -> Vec<Vec<PluginExtensionSource>> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn fail(&self, failure: PluginExtensionFailure) {
+        self.failures.lock().unwrap().push(failure);
+    }
+}
+
+async fn install_extension_plugin(
+    service: &PluginManagementService,
+    scope: PluginScope,
+    directory: Option<&Path>,
+) {
+    service
+        .install(&InstallRequest {
+            plugin_id: "toolkit".to_owned(),
+            marketplace: None,
+            version: None,
+            scope,
+            directory: directory.map(Path::to_path_buf),
+        })
+        .await
+        .unwrap();
+}
+
+impl PluginExtensionBackend for RecordingBackend {
+    fn reconcile<'a>(
+        &'a self,
+        sources: &'a [PluginExtensionSource],
+    ) -> PluginExtensionFuture<'a, PluginExtensionReport> {
+        self.calls.lock().unwrap().push(sources.to_vec());
+        let failures = std::mem::take(&mut *self.failures.lock().unwrap());
+        Box::pin(async move {
+            let registered = if sources.is_empty() { 0 } else { 1 };
+            PluginExtensionReport {
+                registered,
+                removed: 0,
+                skipped: 0,
+                failures,
+            }
+        })
+    }
+}
+
+struct ExtensionFixture {
+    _directory: tempfile::TempDir,
+    project: PathBuf,
+    catalog: Arc<PluginCatalog>,
+    service: PluginManagementService,
+    backend: Arc<RecordingBackend>,
+    skills: Arc<SkillCatalogService>,
+}
+
+/// 市场里只有一个 `toolkit`，扩展服务在挂载前就已经发布。
+async fn extension_fixture() -> ExtensionFixture {
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let team = directory.path().join("team");
+    write(
+        &team,
+        ".cac-plugin/marketplace.json",
+        r#"{"name":"team","owner":{"name":"Platform"},"plugins":[{"name":"toolkit"}]}"#,
+    );
+    write(
+        &team,
+        "plugins/toolkit/.cac-plugin/plugin.json",
+        r#"{"name":"toolkit","version":"1.0.0"}"#,
+    );
+    write(
+        &team,
+        "plugins/toolkit/skills/review/SKILL.md",
+        "---\nname: review\ndescription: Review changes\n---\nReview the changes.\n",
+    );
+    let skills = Arc::new(SkillCatalogService::new(SkillCatalog::new(None)));
+    let backend = RecordingBackend::new();
+    let catalogs = ComponentCatalogs {
+        skills: Some(Arc::clone(&skills)),
+        commands: None,
+        agents: None,
+        mcp: None,
+        extensions: Arc::new(tokio::sync::RwLock::new(Some(Arc::new(
+            plugin_management_contracts::PluginExtensionService::new(backend.as_ref().clone()),
+        )))),
+    };
+    let config = PluginConfig::new(directory.path().join("root"), &project);
+    let catalog = Arc::new(PluginCatalog::new(config, None, catalogs));
+    let service = PluginManagementService::new(SharedPluginCatalog(Arc::clone(&catalog)));
+    service
+        .add_marketplace(&AddMarketplaceRequest {
+            source: team.to_string_lossy().into_owned(),
+            directory: None,
+        })
+        .await
+        .unwrap();
+    ExtensionFixture {
+        _directory: directory,
+        project,
+        catalog,
+        service,
+        backend,
+        skills,
+    }
+}
+
+#[tokio::test]
+async fn only_enabled_instances_reach_the_extension_catalog() {
+    let fixture = extension_fixture().await;
+    install_extension_plugin(&fixture.service, PluginScope::User, None).await;
+    fixture.catalog.reconcile().await;
+
+    let calls = fixture.backend.sources();
+    assert_eq!(calls.last().map(|call| call.len()), Some(1));
+    assert_eq!(calls.last().unwrap()[0].plugin, "toolkit");
+
+    fixture
+        .service
+        .remove(&plugin_management_contracts::RemoveRequest {
+            plugin_id: "toolkit@team".to_owned(),
+            scope: Some(PluginScope::User),
+            keep_data: true,
+            directory: None,
+        })
+        .await
+        .unwrap();
+    fixture.catalog.reconcile().await;
+    assert_eq!(fixture.backend.sources().last().map(Vec::len), Some(0));
+}
+
+#[tokio::test]
+async fn project_directories_are_preserved() {
+    let fixture = extension_fixture().await;
+    install_extension_plugin(
+        &fixture.service,
+        PluginScope::Project,
+        Some(&fixture.project),
+    )
+    .await;
+    fixture.catalog.reconcile().await;
+
+    let calls = fixture.backend.sources();
+    let source = &calls.last().unwrap()[0];
+    assert_eq!(source.scope, PluginScope::Project);
+    assert_eq!(source.project, Some(normalize(&fixture.project)));
+}
+
+/// 与插件管理一致的规范化路径：解析符号链接并去掉 Windows 的 verbatim 前缀。
+fn normalize(path: &Path) -> PathBuf {
+    let text = fs::canonicalize(path)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) => PathBuf::from(rest),
+        None => PathBuf::from(text),
+    }
+}
+
+#[tokio::test]
+async fn late_mount_is_reconciled() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let team = directory.path().join("team");
+    write(
+        &team,
+        ".cac-plugin/marketplace.json",
+        r#"{"name":"team","owner":{"name":"Platform"},"plugins":[{"name":"toolkit"}]}"#,
+    );
+    write(
+        &team,
+        "plugins/toolkit/.cac-plugin/plugin.json",
+        r#"{"name":"toolkit","version":"1.0.0"}"#,
+    );
+    write(
+        &team,
+        "plugins/toolkit/skills/review/SKILL.md",
+        "---\nname: review\ndescription: Review changes\n---\nReview the changes.\n",
+    );
+    let skills = Arc::new(SkillCatalogService::new(SkillCatalog::new(None)));
+    let handle = codeagent_plugin_plugin_management::ExtensionHandle::default();
+    let catalogs = ComponentCatalogs {
+        skills: Some(Arc::clone(&skills)),
+        commands: None,
+        agents: None,
+        mcp: None,
+        extensions: Arc::clone(&handle),
+    };
+    let config = PluginConfig::new(directory.path().join("root"), &project);
+    let catalog = Arc::new(PluginCatalog::new(config, None, catalogs));
+    let service = PluginManagementService::new(SharedPluginCatalog(Arc::clone(&catalog)));
+    service
+        .add_marketplace(&AddMarketplaceRequest {
+            source: team.to_string_lossy().into_owned(),
+            directory: None,
+        })
+        .await
+        .unwrap();
+    install_extension_plugin(&service, PluginScope::User, None).await;
+
+    // 服务还没有发布：只登记组件，扩展留在缓存里。
+    catalog.reconcile().await;
+    assert_eq!(skills.list_at(None).unwrap().len(), 1);
+    let backend = RecordingBackend::new();
+    *handle.write().await = Some(Arc::new(
+        plugin_management_contracts::PluginExtensionService::new(backend.as_ref().clone()),
+    ));
+
+    // 轮询发现服务：只对齐扩展，不重复登记技能。
+    catalog.reconcile_extensions_from_cache().await;
+    assert_eq!(backend.sources().last().map(Vec::len), Some(1));
+    assert_eq!(skills.list_at(None).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn full_reconcile_does_not_deadlock() {
+    let fixture = extension_fixture().await;
+    install_extension_plugin(&fixture.service, PluginScope::User, None).await;
+
+    // 完整 reconcile 持有 `reconciling` 锁并调用扩展服务；轮询路径要先取同一把锁。
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(
+            fixture.catalog.reconcile(),
+            fixture.catalog.reconcile_extensions_from_cache(),
+        );
+    })
+    .await
+    .expect("reconcile and the poller must both finish");
+
+    assert!(!fixture.backend.sources().is_empty());
+}
+
+#[tokio::test]
+async fn retire_clears_plugin_extensions() {
+    let fixture = extension_fixture().await;
+    install_extension_plugin(&fixture.service, PluginScope::User, None).await;
+    fixture.catalog.reconcile().await;
+
+    fixture.catalog.retire().await;
+    assert_eq!(fixture.backend.sources().last().map(Vec::len), Some(0));
+    assert!(fixture.skills.list_at(None).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn retire_continues_after_failed_extension_unload() {
+    let fixture = extension_fixture().await;
+    install_extension_plugin(&fixture.service, PluginScope::User, None).await;
+    fixture.catalog.reconcile().await;
+    fixture.backend.fail(PluginExtensionFailure {
+        plugin: "toolkit".to_owned(),
+        version: "1.0.0".to_owned(),
+        marketplace: "team".to_owned(),
+        scope: "user".to_owned(),
+        file: "extensions/a.ts".to_owned(),
+        stage: PluginExtensionStage::Unload,
+        reason: "unit refused".to_owned(),
+    });
+
+    fixture.catalog.retire().await;
+    assert_eq!(fixture.backend.sources().last().map(Vec::len), Some(0));
+    assert!(fixture.skills.list_at(None).unwrap().is_empty());
+    let report = fixture.catalog.last_extension_report().expect("a report");
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(report.failures[0].stage, PluginExtensionStage::Unload);
 }

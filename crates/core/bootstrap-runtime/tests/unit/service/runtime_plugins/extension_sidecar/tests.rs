@@ -184,3 +184,71 @@ fn ut_idle_exit_accepts_only_the_configured_range() {
     unsafe { std::env::remove_var(IDLE_EXIT_ENV) };
     assert_eq!(idle_exit(), Duration::from_secs(DEFAULT_IDLE_EXIT_SECS));
 }
+
+#[test]
+fn ut_legacy_prefixed_id_is_skipped() {
+    let directory = TempDir::new().unwrap();
+    let colliding = directory.path().join("plugin-extension:x.ts");
+    let ordinary = directory.path().join("demo.ts");
+    fs::write(&colliding, "").unwrap();
+    fs::write(&ordinary, "").unwrap();
+
+    let ids = plugin_ids(&[colliding, ordinary]);
+
+    assert_eq!(ids.len(), 1);
+    assert_eq!(ids[0].0, "demo");
+}
+
+#[test]
+fn ut_disabled_flag_without_legacy_does_not_mount() {
+    assert!(!sidecar_required(false, false, false, true));
+    assert!(!sidecar_required(false, false, false, false));
+}
+
+#[test]
+fn ut_disabled_flag_keeps_legacy_extensions() {
+    assert!(sidecar_required(false, true, false, false));
+    assert!(sidecar_required(false, false, true, false));
+}
+
+#[test]
+fn ut_plugin_only_extensions_mount_sidecar() {
+    assert!(sidecar_required(true, false, false, true));
+    assert!(!sidecar_required(true, false, false, false));
+}
+
+#[test]
+fn ut_missing_tool_runtime_fails_mount() {
+    assert!(missing_tool_runtime_is_fatal(true));
+    assert!(!missing_tool_runtime_is_fatal(false));
+}
+
+#[test]
+fn ut_feature_is_enabled_by_default_and_disabled_by_flag() {
+    unsafe { std::env::remove_var("CODEAGENT_PLUGIN_EXTENSIONS") };
+    assert!(plugin_extensions_enabled());
+    for value in ["0", "false", "off", "no", "FALSE"] {
+        unsafe { std::env::set_var("CODEAGENT_PLUGIN_EXTENSIONS", value) };
+        assert!(!plugin_extensions_enabled(), "{value}");
+    }
+    unsafe { std::env::set_var("CODEAGENT_PLUGIN_EXTENSIONS", "1") };
+    assert!(plugin_extensions_enabled());
+    unsafe { std::env::remove_var("CODEAGENT_PLUGIN_EXTENSIONS") };
+}
+
+#[test]
+fn ut_runtime_entry_availability_follows_the_override() {
+    let directory = TempDir::new().unwrap();
+    let entry = directory.path().join("main.ts");
+    fs::write(&entry, "").unwrap();
+    unsafe { std::env::set_var("CODEAGENT_SIDECAR_RUNTIME", &entry) };
+    assert!(runtime_entry_available());
+    unsafe {
+        std::env::set_var(
+            "CODEAGENT_SIDECAR_RUNTIME",
+            entry.with_file_name("missing.ts"),
+        )
+    };
+    assert!(!runtime_entry_available());
+    unsafe { std::env::remove_var("CODEAGENT_SIDECAR_RUNTIME") };
+}

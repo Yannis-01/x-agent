@@ -13,8 +13,8 @@ use cac_llm_contracts::{
 };
 use codeagent_compatibility_plugin_host_manager::standard::PERMISSION_EVENT;
 use codeagent_compatibility_plugin_host_manager::{
-    DecisionKind, EventNotify, HookContext, HookInvokeRequest, HookInvokeResponse, HookPhase,
-    OutcomeKind, PluginOutcome, SidecarBridge, apply_patches,
+    DecisionKind, EventNotify, HookAudience, HookContext, HookInvokeRequest, HookInvokeResponse,
+    HookPhase, OutcomeKind, PluginOutcome, SidecarBridge, apply_patches,
 };
 use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
 use codeagent_plugin_tool_runtime::{
@@ -64,6 +64,16 @@ const PRIORITY: i64 = i64::MAX;
 const DEFAULT_BUDGET_MS: u64 = 10_000;
 const LOG_TARGET: &str = "codeagent_extension_sidecar";
 
+/// session-scoped 桥接上这些 hook 只服务带会话策略的插件扩展，旧扩展保持此前不
+/// 参与的行为；非 session-scoped 桥接保持 `All`。
+fn hook_audience(bridge: &SidecarBridge) -> HookAudience {
+    if bridge.is_session_scoped() {
+        HookAudience::PluginExtensions
+    } else {
+        HookAudience::All
+    }
+}
+
 async fn invoke_hook(
     bridge: &SidecarBridge,
     event: &'static str,
@@ -105,17 +115,18 @@ async fn dispatch_tool_hook(
 ) -> ToolHookDispatch {
     let permission = event == PERMISSION_EVENT && phase == HookPhase::Decide;
     let tool_call_before = event == "tools/call" && phase == HookPhase::Before;
+    let audience = hook_audience(bridge);
     if permission
-        && (bridge.has_plugins_without_manifest_for_session(session_id)
-            || bridge.has_security_plugins_without_manifest_for_session(session_id))
-        && let Err(detail) = ensure_permission_manifests(bridge, session_id).await
+        && (bridge.has_plugins_without_manifest_for_session(session_id, audience)
+            || bridge.has_security_plugins_without_manifest_for_session(session_id, audience))
+        && let Err(detail) = ensure_permission_manifests(bridge, session_id, audience).await
     {
         return ToolHookDispatch::Failed(detail);
     }
     if tool_call_before
-        && bridge.has_security_plugins_without_manifest_for_session(session_id)
+        && bridge.has_security_plugins_without_manifest_for_session(session_id, audience)
         && let Err(error) = bridge
-            .ensure_security_plugins_ready_for_session(session_id)
+            .ensure_security_plugins_ready_for_session(session_id, audience)
             .await
     {
         return ToolHookDispatch::Failed(
@@ -125,7 +136,7 @@ async fn dispatch_tool_hook(
         );
     }
     let listeners: Vec<_> = bridge
-        .declared_hook_listeners(event, phase)
+        .declared_hook_listeners(event, phase, audience)
         .into_iter()
         .filter(|id| bridge.allows_plugin_for_session(id, session_id))
         .collect();
@@ -473,7 +484,7 @@ async fn tool_definition_hooks(bridge: &SidecarBridge, session_id: &str, tools: 
     // 对当前会话可见的插件里没有声明这个钩子时不派发，避免每次模型请求都为
     // 每个工具跑一次往返。
     let listens = bridge
-        .declared_hook_listeners("tools/definition", HookPhase::Before)
+        .declared_hook_listeners("tools/definition", HookPhase::Before, hook_audience(bridge))
         .iter()
         .any(|id| {
             bridge.allows_plugin_for_session(id, session_id) && !bridge.is_plugin_disabled(id)
@@ -733,6 +744,8 @@ pub(crate) fn install_subagent_lifecycle(
     Ok(())
 }
 
+// 子代理开始的提示词仍来自 legacy `prompt` 字段；改写走 LoopPromptWaterfall。
+#[allow(deprecated)]
 fn notify_subagent_start(bridge: &SidecarBridge, hook: &LoopLifecycleHook) {
     let agent = &hook.payload.agent_context;
     let prompt = hook
@@ -1641,6 +1654,7 @@ pub(crate) fn install_command_execute(
                         "commands/execute",
                         HookPhase::Before,
                         &session_id,
+                        hook_audience(&bridge),
                     ) {
                         return Ok(content);
                     }
@@ -1698,11 +1712,11 @@ fn parts_to_text(parts: Option<&Value>) -> Option<String> {
     if texts.is_empty() {
         // 显式的空数组表示清空内容；只剩非文本片段时保留原内容，避免把图片等
         // 片段当成"没有改写"而丢弃扩展的意图。
-        return if items.is_empty() {
+        if items.is_empty() {
             Some(String::new())
         } else {
             None
-        };
+        }
     } else {
         Some(texts.join("\n"))
     }
@@ -2035,11 +2049,12 @@ pub(crate) async fn install_permission_ask(
     scope: ScopeKey,
 ) -> io::Result<()> {
     let manifest_bridge = bridge.clone();
+    let audience = hook_audience(bridge);
     let preflight = Listener::<ToolAskEvent>::around(move |_, request, next| {
         let bridge = manifest_bridge.clone();
         Box::pin(async move {
             let session_id = request.input().execution().caller().session_id().as_str();
-            if let Err(detail) = ensure_permission_manifests(&bridge, session_id).await {
+            if let Err(detail) = ensure_permission_manifests(&bridge, session_id, audience).await {
                 return Ok(permission_unavailable(detail));
             }
             next.run(request).await
@@ -2059,6 +2074,7 @@ pub(crate) async fn install_permission_ask(
                         PERMISSION_EVENT,
                         HookPhase::Decide,
                         session_id,
+                        audience,
                     ) {
                         return Ok(ToolAskRoute::Next);
                     }
@@ -2079,25 +2095,31 @@ pub(crate) async fn install_permission_ask(
 async fn ensure_permission_manifests(
     bridge: &SidecarBridge,
     session_id: &str,
+    audience: HookAudience,
 ) -> Result<(), String> {
-    let security = bridge.has_security_plugins_for_session(session_id);
-    if !security && !bridge.has_plugins_without_manifest_for_session(session_id) {
+    let security = bridge.has_security_plugins_for_session(session_id, audience);
+    if !security && !bridge.has_plugins_without_manifest_for_session(session_id, audience) {
         return Ok(());
     }
-    let ready = if bridge.has_security_plugins_without_manifest_for_session(session_id) {
+    let ready = if bridge.has_security_plugins_without_manifest_for_session(session_id, audience) {
         bridge
-            .ensure_security_plugins_ready_for_session(session_id)
+            .ensure_security_plugins_ready_for_session(session_id, audience)
             .await
     } else {
         bridge.ensure_ready().await.map(|_| ())
     };
     match ready {
-        Ok(()) if bridge.has_plugins_without_manifest_for_session(session_id) => {
+        Ok(()) if bridge.has_plugins_without_manifest_for_session(session_id, audience) => {
             Err("有扩展未上报清单，无法确认权限监听".to_owned())
         }
         Err(error)
             if security
-                || bridge.listens_for_session(PERMISSION_EVENT, HookPhase::Decide, session_id) =>
+                || bridge.listens_for_session(
+                    PERMISSION_EVENT,
+                    HookPhase::Decide,
+                    session_id,
+                    audience,
+                ) =>
         {
             Err(error.detail.unwrap_or_else(|| {
                 if security {
