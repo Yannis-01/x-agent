@@ -47,13 +47,20 @@ pub(super) fn catalog_for(
     ] {
         catalog.register(event_type, EventVisibility::Workspace)?;
     }
+    // 进程级四事实。三个宿主直写口已迁统一信封路径：进程级事实带发布方信封落
+    // `global_delivery`，全局流一条、每个工作区视图也各能读到（目标 8），目录
+    // 可见性随之放开为 WorkspaceOrProcess（与 `EventDelivery::Global` 折算一致）。
+    // `global.config.updated` 的发射方在 configuration-and-feature-flags 插件里
+    // 仍走旧闭包映射（经 process binding、不带信封），其激活时以 Process 登记
+    // 此名；此处预登记必须同值，否则目录冲突会阻断插件激活。待该域按 M9 迁入
+    // 统一信封后一并放开。
+    catalog.register("global.config.updated", EventVisibility::Process)?;
     for event_type in [
-        "global.config.updated",
         "providers.refreshed",
         "server.instance.disposed",
         "server.reloaded",
     ] {
-        catalog.register(event_type, EventVisibility::Process)?;
+        catalog.register(event_type, EventVisibility::WorkspaceOrProcess)?;
     }
     catalog.register(
         codeagent_plugin_sdk_integration::sse_event_bus::CATALOG_UPDATED,
