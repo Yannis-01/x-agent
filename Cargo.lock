@@ -2558,7 +2558,11 @@ dependencies = [
 name = "codeagent-plugin-tool-deferred-discovery"
 version = "0.1.0"
 dependencies = [
+ "codeagent-plugin-configuration-and-feature-flags",
+ "codeagent-plugin-environment-management",
  "codeagent-plugin-observability-service",
+ "codeagent-plugin-permission",
+ "codeagent-plugin-permission-approval",
  "codeagent-plugin-tool-runtime",
  "cordis-plugin-sdk",
  "core-contracts",
@@ -2566,6 +2570,7 @@ dependencies = [
  "environment-management-contracts",
  "observability-service-contracts",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
  "tool-deferred-discovery-contracts",

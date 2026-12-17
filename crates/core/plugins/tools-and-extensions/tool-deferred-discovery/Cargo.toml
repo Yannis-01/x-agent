@@ -25,5 +25,10 @@ path = "../tool-runtime"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+codeagent-plugin-configuration-and-feature-flags = { path = "../../infrastructure/configuration-and-feature-flags" }
+codeagent-plugin-environment-management = { path = "../../infrastructure/environment-management" }
 codeagent-plugin-observability-service = { path = "../../observability/observability-service" }
 observability-service-contracts = { workspace = true }
+codeagent-plugin-permission = { path = "../../agent-permissions-and-security/permission" }
+codeagent-plugin-permission-approval = { path = "../../agent-permissions-and-security/permission-approval" }
+tempfile = "3"

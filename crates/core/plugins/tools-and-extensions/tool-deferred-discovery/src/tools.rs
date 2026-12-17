@@ -13,7 +13,7 @@ use crate::{
     model::*,
 };
 use codeagent_plugin_tool_runtime::ToolSessionDiscoveryService;
-use core_contracts::SessionId;
+use core_contracts::{SessionId, ToolCallId};
 use std::{collections::BTreeSet, sync::Arc};
 use tool_execution_contracts::{
     ToolBodyOutput, ToolCall, ToolCallContext, ToolDefinition, ToolEffect, ToolExecution,
@@ -193,6 +193,22 @@ fn refusal(message: &str, tool_name: &str) -> Result<ToolBodyOutput, ToolRuntime
     }))
 }
 
+/// Separator between the outer call id and the target tool name.
+const FORWARDED_CALL_ID_SEPARATOR: &str = "->";
+
+/// The call id of the call `ExecuteTool` forwards to a target tool.
+///
+/// The forwarded call is a second call that goes through the guard chain on its
+/// own, so it must not reuse the id of the outer `ExecuteTool` call: approval
+/// requests are keyed by call id, and a target asking for approval under the
+/// outer id is taken for a conflicting repeat of the outer request. The id is
+/// derived from the outer id and the target name, which keeps it distinct from
+/// the outer call, distinct between targets and stable when the outer call is
+/// retried.
+pub fn forwarded_call_id(outer: &str, tool_name: &str) -> ToolCallId {
+    ToolCallId::new(format!("{outer}{FORWARDED_CALL_ID_SEPARATOR}{tool_name}"))
+}
+
 async fn execute_target(
     tools: &Tools,
     execution: ToolExecution,
@@ -222,7 +238,7 @@ async fn execute_target(
         Err(_) => return refusal(NOT_FOUND_MESSAGE, &input.tool_name),
     };
     let call = ToolCall {
-        call_id: prepared.call().call_id.clone(),
+        call_id: forwarded_call_id(prepared.call().call_id.as_str(), name.as_str()),
         name,
         arguments: input.params,
     };
