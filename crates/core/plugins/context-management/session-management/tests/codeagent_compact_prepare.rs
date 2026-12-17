@@ -1105,5 +1105,7 @@ mod lifecycle;
 mod mount;
 #[path = "codeagent_compact_prepare/pipeline.rs"]
 mod pipeline;
+#[path = "codeagent_compact_prepare/savings.rs"]
+mod savings;
 #[path = "codeagent_compact_prepare/validation.rs"]
 mod validation;

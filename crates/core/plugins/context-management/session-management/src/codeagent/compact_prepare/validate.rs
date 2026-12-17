@@ -172,6 +172,24 @@ pub(crate) fn messages_after_compaction(
     Some(after)
 }
 
+/// 去掉消息里 usage 记录后的副本。
+///
+/// 计量服务以消息列表里最近一条带 usage 的助手消息为基准估算 token。压缩后的消息列表保留锚点
+/// 之后的回复，这些回复的 usage 记录的是压缩前的上下文用量，不能再作为压缩后的基准。收益性
+/// 校验的两侧都去掉 usage，让计量服务按消息内容估算，两侧才是同一口径。
+pub(crate) fn without_usage(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .cloned()
+        .map(|mut message| {
+            if let Some(body) = message.conversation_mut() {
+                body.usage = None;
+            }
+            message
+        })
+        .collect()
+}
+
 /// 字节数组的十六进制小写编码：提示词指纹与消息指纹共用。
 pub(crate) fn hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
