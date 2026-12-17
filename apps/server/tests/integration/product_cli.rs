@@ -612,16 +612,9 @@ fn sdv_auth_status_preserves_both_command_ids() {
 #[test]
 fn sdv_codeagent_core_auth_uses_the_default_resident_data_directory() {
     let root = tempfile::tempdir().unwrap();
-    #[cfg(target_os = "macos")]
-    let (user_root, resident) = (
-        "HOME",
-        root.path()
-            .join("Library/Application Support/codeagent/resident"),
-    );
+    let (user_root, resident) = ("HOME", root.path().join(".cac"));
     #[cfg(windows)]
-    let (user_root, resident) = ("LOCALAPPDATA", root.path().join("codeagent/resident"));
-    #[cfg(not(any(target_os = "macos", windows)))]
-    let (user_root, resident) = ("XDG_DATA_HOME", root.path().join("codeagent/resident"));
+    let user_root = "USERPROFILE";
     let invoke = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_codeagent"))
             .env(user_root, root.path())

@@ -94,3 +94,7 @@ pub(super) enum Ready {
         stopping: tokio::sync::oneshot::Sender<()>,
     },
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/cli/tests/sdk_serve.rs"]
+mod tests;

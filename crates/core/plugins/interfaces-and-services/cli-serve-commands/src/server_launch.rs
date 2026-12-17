@@ -5,7 +5,7 @@ use std::{future::Future, io, path::PathBuf, pin::Pin, sync::Arc};
 /// A validated request to run the local server for an SDK launcher.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ServerLaunch {
-    /// Directory holding this server's data; the host's resident directory when omitted.
+    /// Directory holding this server's data; the user's `.cac` directory when omitted.
     pub data_dir: Option<PathBuf>,
     /// Loopback listener; port 0 selects a free port.
     pub bind: std::net::SocketAddr,

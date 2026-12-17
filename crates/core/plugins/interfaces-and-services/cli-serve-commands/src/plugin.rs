@@ -59,7 +59,7 @@ impl Plugin for ServeCommandGroupPlugin {
         command.options = vec![
             option(
                 CONFIG_DIR,
-                "Directory holding this server's data; defaults to the resident directory",
+                "Directory holding this server's data; defaults to the user's .cac directory",
                 true,
             ),
             option(
