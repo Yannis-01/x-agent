@@ -113,6 +113,37 @@ async fn sdv_prepare_binds_structured_payload_to_model_request() {
 }
 
 #[tokio::test]
+async fn sdv_visible_tools_are_bound_and_sent_to_the_model() {
+    use core_contracts::structured_model::ToolSchema;
+    let request = mock::prepare_request("turn-1", "run-1");
+    let (_, empty, observer) = adapter(Vec::new(), ObserverMode::Accept);
+    let baseline = empty
+        .prepare_observed(request.clone(), observer.clone())
+        .await
+        .unwrap();
+    let (state, port, _) = adapter(vec![mock::success_chunks("ok")], ObserverMode::Accept);
+    let port = port.with_tools(Arc::new(|_| {
+        Ok(vec![ToolSchema {
+            name: "Agent".into(),
+            description: Some("Dispatch a child".into()),
+            input_schema: serde_json::json!({"type":"object"}),
+            cache_control: None,
+            allowed_callers: None,
+            defer_loading: None,
+            eager_input_streaming: None,
+            strict: None,
+        }])
+    }));
+    let prepared = port.prepare_observed(request, observer).await.unwrap();
+    assert_ne!(
+        baseline.descriptor().request_digest,
+        prepared.descriptor().request_digest
+    );
+    prepared.complete(CancellationToken::new()).await.unwrap();
+    assert_eq!(state.sent_tools.lock().unwrap().as_slice(), &["Agent"]);
+}
+
+#[tokio::test]
 async fn sdv_complete_maps_reply_and_observes_once() {
     let (state, adapter, observer) = adapter(
         vec![mock::success_chunks("final text")],

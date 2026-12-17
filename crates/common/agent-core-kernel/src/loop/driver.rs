@@ -946,8 +946,8 @@ impl LoopDriver {
                 Ok(descriptor) => descriptor,
                 Err(error) => return self.defer_preparation(call, error.code).await,
             };
-            let result = self
-                .authorize_prepared(call, request.clone(), descriptor.clone())
+            let mut result = self
+                .authorize_prepared(call, request.clone(), descriptor)
                 .await?;
             if matches!(
                 result.decision,
@@ -957,11 +957,12 @@ impl LoopDriver {
                     Ok(prepared) => prepared,
                     Err(error) => return self.defer_preparation(call, error.code).await,
                 };
-                if prepared != descriptor {
+                if !same_preparation(result.prepared, &prepared) {
                     return self
                         .defer_preparation(call, KernelErrorCode::BindingChanged)
                         .await;
                 }
+                result.prepared = prepared;
             }
             return Ok(Some(result));
         }
@@ -992,7 +993,7 @@ impl LoopDriver {
                 Ok(restored) => restored,
                 Err(error) => return self.defer_preparation(call, error.code).await,
             };
-            if restored != prepared {
+            if !same_preparation(restored, &prepared) {
                 return self
                     .defer_preparation(call, KernelErrorCode::BindingChanged)
                     .await;
@@ -1558,4 +1559,11 @@ enum DecisionFlow {
     Grant(Box<ExecutionGrant>),
     Outcome(ToolOutcome),
     Parked,
+}
+
+// CallPrepared persists the frozen inputs, not the per-call scheduling mode.
+// Recompute scheduling from the live token exactly as on the first prepare.
+fn same_preparation(mut restored: PreparedToolCall, live: &PreparedToolCall) -> bool {
+    restored.execution_mode = live.execution_mode;
+    &restored == live
 }

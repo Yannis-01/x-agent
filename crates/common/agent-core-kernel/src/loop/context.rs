@@ -31,7 +31,11 @@ impl DefaultContextAssembler {
 /// 把一个持久结果投影为工具消息文本（不泄漏凭据；正文仅进入模型上下文）。
 fn outcome_text(outcome: &ToolOutcome) -> String {
     match outcome {
-        ToolOutcome::Succeeded(data) => data.content.to_string(),
+        ToolOutcome::Succeeded(data) => data
+            .content
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| data.content.to_string()),
         ToolOutcome::Failed(data) => format!("tool failed: {}", data.message),
         ToolOutcome::Denied(data) => format!("tool denied: {:?}", data.reason),
         ToolOutcome::Cancelled(data) => format!("tool cancelled: {}", data.reason),
@@ -70,10 +74,20 @@ impl DefaultContextAssembler {
             referenced_facts.push(envelope.fact_id.clone());
             let include = !confirmed_prefix || envelope.run_id == request.run_id;
             match &envelope.fact {
-                DurableFact::ModelResponseCommitted { content, .. } if include => {
+                DurableFact::ModelResponseCommitted {
+                    content,
+                    tool_calls,
+                    ..
+                } if include => {
+                    let mut content = content.clone();
+                    content.extend(tool_calls.iter().map(|call| ModelBlock::Content(
+                        agent_core_spec::agent_kernel::ModelContent::new("tool_use", serde_json::json!({
+                            "type": "tool_use", "id": call.call_id.as_str(), "name": call.tool_name, "input": call.arguments,
+                        }))
+                    )));
                     messages.push(ContextMessage {
                         role: "assistant".to_string(),
-                        content: content.clone(),
+                        content,
                     });
                 }
                 DurableFact::ToolOutcomeCommitted {
@@ -85,11 +99,12 @@ impl DefaultContextAssembler {
                     if include {
                         messages.push(ContextMessage {
                             role: "tool".to_string(),
-                            content: vec![ModelBlock::Text(format!(
-                                "call {}: {}",
-                                call_id.as_str(),
-                                outcome_text(outcome)
-                            ))],
+                            content: vec![ModelBlock::Content(
+                                agent_core_spec::agent_kernel::ModelContent::new("tool_result", serde_json::json!({
+                                    "type": "tool_result", "tool_use_id": call_id.as_str(),
+                                    "content": outcome_text(outcome), "is_error": !matches!(outcome, ToolOutcome::Succeeded(_)),
+                                }))
+                            )],
                         });
                     }
                 }

@@ -1298,7 +1298,11 @@ async fn sdv_e2e_restart_completed_facts_survive() {
                                 ContentBlock::Text { text, .. } => Some(text.clone()),
                                 // Tool results are now native blocks; project their
                                 // text so the "result appears once" assertion holds.
-                                ContentBlock::ToolResult { content, .. } => content
+                                ContentBlock::ToolResult {
+                                    content,
+                                    tool_use_id,
+                                    ..
+                                } => content
                                     .as_ref()
                                     .and_then(|content| match content {
                                         MessageContent::Text(text) => Some(text.clone()),
@@ -1312,7 +1316,7 @@ async fn sdv_e2e_restart_completed_facts_survive() {
                                             })
                                         }
                                     })
-                                    .map(|text| format!("call call-1: {text}")),
+                                    .map(|text| format!("call {tool_use_id}: {text}")),
                                 _ => None,
                             }
                         })
@@ -1746,7 +1750,7 @@ impl PreparedCallBackend for HistoryAwareBackend {
     fn stream(&self, input: AdapterCall) -> ChunkStream {
         self.0.sends.fetch_add(1, Ordering::SeqCst);
         use model_access_contracts::inference::{ContentBlock, MessageContent};
-        // 内核默认装配把工具结果投影为文本「call {call_id}: {outcome}」；据此判定本轮是否已有工具结果。
+        let mut has_tool_result = false;
         let mut full_text = String::new();
         for m in &input.messages {
             match &m.content {
@@ -1756,6 +1760,7 @@ impl PreparedCallBackend for HistoryAwareBackend {
                 }
                 MessageContent::Blocks(blocks) => {
                     for b in blocks {
+                        has_tool_result |= matches!(b, ContentBlock::ToolResult { .. });
                         if let ContentBlock::Text { text, .. } = b {
                             full_text.push_str(text);
                             full_text.push('\n');
@@ -1764,7 +1769,6 @@ impl PreparedCallBackend for HistoryAwareBackend {
                 }
             }
         }
-        let has_tool_result = full_text.contains("call call-");
         let round = if has_tool_result {
             text_round("done")
         } else {
@@ -2160,7 +2164,7 @@ async fn sdv_e2e_team_create() {
     stop(server).await;
 }
 
-/// 场景 8b：子代理——经内核路径调用真实 Agent 工具。当前钉住装配顺序缺口（见用例内注释）。
+/// 场景 8b：经 Agent 工具启动子代理并把结果交回父代理。
 #[tokio::test]
 async fn sdv_e2e_subagent_dispatch() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2179,18 +2183,43 @@ async fn sdv_e2e_subagent_dispatch() {
         text_round("sub done"),
         text_round("parent done"),
     ];
-    let server = start(dir.path(), rounds, vec![]).await;
+    let received = Arc::new(AtomicUsize::new(0));
+    let seen = received.clone();
+    let observer: fixtures::ModelObserver = Arc::new(move |call| {
+        use model_access_contracts::inference::{ContentBlock, MessageContent};
+        for message in &call.messages {
+            if let MessageContent::Blocks(blocks) = &message.content {
+                for block in blocks {
+                    if let ContentBlock::ToolResult {
+                        tool_use_id,
+                        content: Some(MessageContent::Text(body)),
+                        ..
+                    } = block
+                        && tool_use_id == "call-1"
+                        && body.contains("sub done")
+                    {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+    });
+    let server = start_observed(dir.path(), rounds, vec![], Some(observer)).await;
     let address = server.address;
     readiness(address).await;
-    create_session(address, session, dir.path(), "bypassPermissions").await;
+    create_session(address, session, dir.path(), "default").await;
+    let mut stream = open_stream(address, dir.path()).await;
     let (status, receipt) = prompt(address, session, "dispatch a subagent").await;
     assert_eq!(status, 202, "receipt: {receipt}");
     let run_id = receipt["prompt_id"].as_str().expect("run id").to_owned();
+    let asked = next_event(&mut stream, "permission.asked").await;
+    assert_eq!(asked["properties"]["permission"], "Agent");
+    assert_eq!(asked["properties"]["sessionID"], session);
+    assert_eq!(server.sends.load(Ordering::SeqCst), 1);
+    let id = asked["properties"]["id"].as_str().expect("ask id");
+    let (status, _) = reply_permission(address, dir.path(), id, "once").await;
+    assert_eq!(status, 200);
     wait_idle(address, session).await;
-    // 缺口②修复后：Agent 工具同 TeamCreate 经新代次重冻纳入内核固定 Run 目录，
-    // prepare_and_gate 成功（CallPrepared＋ExecutionPermitted），不再「not member」拒绝。
-    // 子代理派发本身在脚本模型下以 Denied 收束（嵌套 run 无独立脚本轮次），属协同派发
-    // 后续项，不在本缺口范围；这里钉住准备门已成功这一修复事实。
     let (_snap, facts) = reopen_run(dir.path(), &run_id).await;
     let kinds: Vec<_> = facts.iter().map(|f| f.fact.kind()).collect();
     assert!(
@@ -2211,11 +2240,21 @@ async fn sdv_e2e_subagent_dispatch() {
         })
         .expect("tool outcome committed");
     assert!(
-        !matches!(
+        matches!(
             outcome,
-            core_contracts::agent_kernel::ToolOutcome::Failed(_)
+            core_contracts::agent_kernel::ToolOutcome::Succeeded(_)
         ),
-        "Agent tool must not be rejected as catalog non-member: {outcome:?}"
+        "Agent dispatch must complete: {outcome:?}"
+    );
+    assert_eq!(
+        server.sends.load(Ordering::SeqCst),
+        3,
+        "parent, child, parent"
+    );
+    assert_eq!(
+        received.load(Ordering::SeqCst),
+        1,
+        "parent receives the child result once"
     );
     stop(server).await;
 }

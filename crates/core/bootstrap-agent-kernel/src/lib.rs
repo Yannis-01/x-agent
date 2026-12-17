@@ -237,6 +237,54 @@ fn verdict_lookup_from(
     })
 }
 
+// Use the same immutable generation as the execution port. A missing host
+// context must never expose an unrestricted catalog on recovery.
+fn model_tools(
+    catalog: Vec<ToolDefinitionView>,
+    contexts: Arc<HostContextRegistry>,
+) -> io::Result<codeagent_plugin_cac_llm::model_port::adapter::ModelTools> {
+    use codeagent_plugin_agent_kernel::r#loop::LoopHostContexts;
+    use core_contracts::agent_kernel::{KernelError, KernelErrorCode};
+    use core_contracts::structured_model::ToolSchema;
+    let frozen =
+        codeagent_plugin_tool_runtime::FrozenCatalog::new(catalog).map_err(io::Error::other)?;
+    Ok(Arc::new(move |request| {
+        if request.context.tool_catalog_digest != frozen.digest {
+            return Err(KernelError::new(
+                KernelErrorCode::BindingChanged,
+                "tool catalog changed",
+            ));
+        }
+        let Some(host) = contexts.context_for(&request.turn_id, &request.run_id) else {
+            return Ok(Vec::new());
+        };
+        let policy = host.agent_context.presenter.tool_policy.as_ref();
+        Ok(frozen
+            .tools
+            .iter()
+            .filter(|tool| {
+                policy.is_none_or(|policy| {
+                    !policy.deny.contains(&tool.tool_name)
+                        && policy
+                            .allow
+                            .as_ref()
+                            .is_none_or(|allow| allow.contains(&tool.tool_name))
+                })
+            })
+            .map(|tool| ToolSchema {
+                name: tool.tool_name.clone(),
+                description: Some(tool.description.clone()),
+                input_schema: tool.input_schema.clone(),
+                cache_control: None,
+                allowed_callers: None,
+                defer_loading: None,
+                eager_input_streaming: None,
+                strict: None,
+            })
+            .collect())
+    }))
+}
+
 /// 按依赖顺序装配 AgentKernel，返回供逆序退役的代次句柄。缺少任一必需端口时拒绝激活。
 #[doc(hidden)]
 pub async fn mount<H: KernelHost>(
@@ -285,18 +333,20 @@ pub async fn mount<H: KernelHost>(
         .await?;
     mount_plugin(policy_id, &mut activation);
 
+    let host_contexts = Arc::new(HostContextRegistry::default());
     // 4) Model 提供方：目录路由适配（无目录时拒绝模型调用）。一致性驱动器可预先
     //    发布脚本化 ModelPort 服务槽；此时不重复挂载目录提供方。
     if host.service::<AgentKernelModelPortService>().is_err() {
         let model_id = PluginId::from(AgentKernelModelPortService::NAME);
-        host.mount(model_id.clone(), ModelPortPlugin, ()).await?;
+        let tools = model_tools(assembly.tool.catalog.clone(), host_contexts.clone())?;
+        host.mount(model_id.clone(), ModelPortPlugin, Some(tools))
+            .await?;
         mount_plugin(model_id, &mut activation);
     }
 
     // 5) 内部 EventSink 接缝：内核、facade 与 sink 共用同一份 Turn／Run→workspace
     //    登记簿。生产路径沿用已挂载的 SseEventBusService 发布接缝，并把登记簿注入
     //    sink，使业务事件按会话归属进入对应 workspace 流（缺口①）。
-    let host_contexts = Arc::new(HostContextRegistry::default());
     let bus = assembly.event_bus.clone().or_else(|| {
         host.service::<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>()
             .ok()

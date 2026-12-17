@@ -1093,6 +1093,16 @@ impl AgentRuntimeApi for KernelAgentRuntimeFacade {
                 if state.lifecycle != RuntimeLifecycle::Open {
                     return Err(AgentError::RuntimeClosed);
                 }
+                // Resolve inherited routes before freezing the child binding. A
+                // provider cannot resolve the literal placeholder "default".
+                let options = &mut request.agent_options;
+                if options.presenter.model.is_none()
+                    && let Some(parent_id) = &options.parent_agent_id
+                    && let Some(parent) = state.sessions.get(parent_id.as_str())
+                    && &parent.options.agent_id == parent_id
+                {
+                    options.presenter.model = parent.options.presenter.model.clone();
+                }
                 if let Some(entry) = state.sessions.get_mut(session_id.as_str()) {
                     let merged = admit_options(&entry.options, &request.agent_options)?;
                     entry.options = merged.clone();

@@ -18,6 +18,7 @@ use agent_runtime_contracts::agent_kernel::{
 use core_contracts::agent_kernel::{
     KernelError, KernelErrorCode, ModelBinding, ModelBlock, RunId, SegmentId,
 };
+use core_contracts::structured_model::ToolSchema;
 use core_contracts::{CallContext, CancellationToken, SubjectId};
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
@@ -76,16 +77,31 @@ impl Default for AdapterOptions {
     }
 }
 
+/// Resolves the immutable tool definitions visible to this run at prepare time.
+pub type ModelTools =
+    Arc<dyn Fn(&PrepareModelCall) -> Result<Vec<ToolSchema>, KernelError> + Send + Sync>;
+
 /// ModelPort 适配实现；发布为 agent_kernel.model_port.v1。
 pub struct ModelPortAdapter {
     binder: Arc<dyn ModelRuntimeBinder>,
     options: AdapterOptions,
+    tools: Option<ModelTools>,
 }
 
 impl ModelPortAdapter {
     /// 以宿主绑定接缝和配置创建适配。
     pub fn new(binder: Arc<dyn ModelRuntimeBinder>, options: AdapterOptions) -> Self {
-        Self { binder, options }
+        Self {
+            binder,
+            options,
+            tools: None,
+        }
+    }
+
+    /// Attach the host-owned catalog without coupling model providers to Tool Runtime.
+    pub fn with_tools(mut self, tools: ModelTools) -> Self {
+        self.tools = Some(tools);
+        self
     }
 
     /// 与 trait prepare 相同的准备路径，返回具体类型以读取证据。
@@ -119,7 +135,11 @@ impl ModelPortAdapter {
                     "resolved model route drifted from the frozen binding",
                 ));
             }
-            let (call, projection) = freeze_call(&request)?;
+            let tools = match &self.tools {
+                Some(resolve) => resolve(&request)?,
+                None => Vec::new(),
+            };
+            let (call, projection) = freeze_call(&request, tools)?;
             // 信封 schema_version 用 PrepareModelCall DTO 自带的 schema_version。
             let request_digest =
                 domain_digest(MODEL_REQUEST_DOMAIN, request.schema_version, &projection)?;
@@ -468,11 +488,9 @@ fn validate_prepare(request: &PrepareModelCall) -> Result<(), KernelError> {
 }
 
 /// 把已装配上下文冻结为 AdapterCall 与语义投影（prepare 零出站）。
-///
-/// 候选边界：PrepareModelCall 未携带工具定义与生成控制项；本适配
-/// 冻结空工具目录与默认控制项，工具目录投影待契约冻结后由内核提供。
 fn freeze_call(
     request: &PrepareModelCall,
+    tools: Vec<ToolSchema>,
 ) -> Result<(AdapterCall, serde_json::Value), KernelError> {
     let mut system = Vec::new();
     let mut messages = Vec::new();
@@ -506,7 +524,7 @@ fn freeze_call(
                     "blocks": project_blocks_json(&message.content),
                 }));
             }
-            // "tool" 结果投影为文本上下文；完整工具链投影待契约冻结。
+            // Tool results are user-side blocks correlated with the assistant call.
             _ => {
                 messages.push(AdapterMessage {
                     role: Role::User,
@@ -524,7 +542,7 @@ fn freeze_call(
     let call = AdapterCall {
         messages,
         system,
-        tools: Vec::new(),
+        tools,
         metadata,
         purpose: CallPurpose::Primary,
         budget: None,
@@ -536,7 +554,9 @@ fn freeze_call(
         "model": request.binding.resolved,
         "system": call.system.iter().map(|block| block.text.clone()).collect::<Vec<_>>(),
         "messages": projected_messages,
-        "tools": [],
+        "tools": call.tools.iter().map(|tool| serde_json::json!({
+            "name": tool.name, "description": tool.description, "input_schema": tool.input_schema,
+        })).collect::<Vec<_>>(),
         "controls": serde_json::to_value(CallControls::default()).map_err(|_| {
             KernelError::new(KernelErrorCode::Internal, "control projection failed")
         })?,
@@ -652,7 +672,11 @@ fn content_block_from_value(
             tool_use_id: field("tool_use_id").as_str().unwrap_or_default().to_owned(),
             content: object
                 .get("content")
-                .and_then(|value| message_content_from_value(value)),
+                .filter(|value| !value.is_null())
+                .map(|value| {
+                    message_content_from_value(value)
+                        .unwrap_or_else(|| MessageContent::Text(value.to_string()))
+                }),
             is_error: object.get("is_error").and_then(|value| value.as_bool()),
             cache_control: None,
         }),
