@@ -7,7 +7,7 @@
 //! 由调度器直接提供经核验的本轮运行时。
 
 pub mod profiles;
-use crate::http_server::RequestPrincipal;
+use crate::http_server::{RequestContext, RequestPrincipal};
 use agent_runtime_contracts::TurnAdmissionScope;
 use cordis_rs::{Context, Service, ServiceLookupError};
 use core_contracts::ModelRouteScope;
@@ -19,85 +19,32 @@ type SessionRouteLookup = dyn Fn(&SessionId, TurnAdmissionScope<'_>) -> Result<O
     + Send
     + Sync;
 
-/// Carry the authenticated identity across queued inputs without treating
-/// other devices of the same owner as the native resident client.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ModelRouteIdentity {
-    principal: RequestPrincipal,
-    native: bool,
-}
-
-impl ModelRouteIdentity {
-    /// Capture only host-verified request extensions, never client headers.
-    pub fn from_extensions(extensions: &axum::http::Extensions) -> Option<Self> {
-        Some(Self {
-            principal: extensions.get::<RequestPrincipal>()?.clone(),
-            native: extensions
-                .get::<crate::http_server::NativeResidentClient>()
-                .is_some(),
-        })
-    }
-}
-
-tokio::task_local! {
-    static MODEL_ROUTE_IDENTITY: Option<ModelRouteIdentity>;
-}
-
-pub fn model_route_identity() -> Option<ModelRouteIdentity> {
-    MODEL_ROUTE_IDENTITY.try_with(Clone::clone).ok().flatten()
-}
-
 /// Only a verified local caller can supplement a missing project binding.
 /// An unscoped background task must never inherit launcher authority.
 pub fn can_resolve_local_project(owner: Option<&str>) -> bool {
-    match (owner, model_route_identity()) {
-        (
-            None,
-            Some(ModelRouteIdentity {
-                principal: RequestPrincipal::Launcher,
-                ..
-            }),
-        ) => true,
-        (
-            Some(owner),
-            Some(ModelRouteIdentity {
-                principal: RequestPrincipal::Device { owner_id },
-                native: true,
-            }),
-        ) => owner_id == "local-user" && owner == owner_id,
-        _ => false,
+    let Some(context) = RequestContext::current() else {
+        return false;
+    };
+    match context.principal() {
+        RequestPrincipal::Launcher => owner.is_none(),
+        RequestPrincipal::Device { owner_id } => {
+            context.is_native_resident()
+                && owner_id == "local-user"
+                && owner == Some(owner_id.as_str())
+        }
     }
-}
-
-/// Carry the same verified caller onto a blocking transcript lookup.
-pub fn with_blocking_model_identity<T>(
-    identity: Option<ModelRouteIdentity>,
-    run: impl FnOnce() -> T,
-) -> T {
-    MODEL_ROUTE_IDENTITY.sync_scope(identity, run)
-}
-
-pub async fn with_model_route_identity<F: Future>(
-    identity: Option<ModelRouteIdentity>,
-    future: F,
-) -> F::Output {
-    MODEL_ROUTE_IDENTITY.scope(identity, future).await
 }
 
 /// The host-authenticated principal, propagated separately from client input.
 pub fn model_route_principal() -> Option<RequestPrincipal> {
-    model_route_identity().map(|identity| identity.principal)
+    RequestContext::current().map(|context| context.principal)
 }
 
 pub async fn with_model_route_principal<F: Future>(
     principal: Option<RequestPrincipal>,
     future: F,
 ) -> F::Output {
-    let identity = principal.map(|principal| ModelRouteIdentity {
-        principal,
-        native: false,
-    });
-    with_model_route_identity(identity, future).await
+    RequestContext::scope(principal.map(RequestContext::from), future).await
 }
 
 /// Trusted lookup for background calls that already own a session.

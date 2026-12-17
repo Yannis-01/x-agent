@@ -72,7 +72,7 @@ pub(super) struct ActiveRun<H> {
     pub origin: InputOrigin,
     /// 本 Run 的限额；未设置的项不施加对应上限。
     pub limits: LoopLimits,
-    pub principal: Option<core_runtime_services::llm::ModelRouteIdentity>,
+    pub principal: Option<core_runtime_services::http_server::RequestContext>,
     /// 本 Run 的输入由 Runtime 自己产生（任务通知）。写入会话时放进 `Message.is_mute`：
     /// 消息照常落盘，但会话服务不广播它的消息事件；用户输入为 `false`。
     pub is_mute: bool,
@@ -438,7 +438,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         {
             return Err(AgentError::AgentOptionsConflict);
         }
-        let principal = core_runtime_services::llm::model_route_identity();
+        let principal = core_runtime_services::http_server::RequestContext::current();
         let queued = match kind {
             QueueKind::Steer => state.steer.len(),
             QueueKind::Followup => state.followup.len(),

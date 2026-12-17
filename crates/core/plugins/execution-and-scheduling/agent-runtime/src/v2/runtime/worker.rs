@@ -85,7 +85,7 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                 .as_ref()
                 .and_then(|extras| extras.get(PROFILE_IDENTITY)?.as_str())
                 .map(|profile| (input.session_id.as_str().to_owned(), profile.to_owned()));
-            let task = tokio::spawn(core_runtime_services::llm::with_model_route_identity(
+            let task = tokio::spawn(core_runtime_services::http_server::RequestContext::scope(
                 principal,
                 with_profile(
                     pin,

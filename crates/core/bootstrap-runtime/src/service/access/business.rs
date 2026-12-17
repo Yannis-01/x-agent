@@ -8,6 +8,7 @@ use axum::{
     middleware::Next,
     response::Response,
 };
+use core_runtime_services::http_server::{RequestContext, RequestPrincipal};
 
 pub(super) async fn run(access: LocalAccess, request: Request, next: Next) -> Response {
     let (mut parts, body) = request.into_parts();
@@ -48,12 +49,9 @@ pub(super) async fn run(access: LocalAccess, request: Request, next: Next) -> Re
         .extensions
         .remove::<std::sync::Arc<super::super::execution_recovery::work_items::MutationLease>>();
     parts.extensions.insert(access);
-    let principal = parts
-        .extensions
-        .get::<core_runtime_services::http_server::RequestPrincipal>()
-        .cloned();
-    let device = match &principal {
-        Some(core_runtime_services::http_server::RequestPrincipal::Device { owner_id }) => parts
+    let context = RequestContext::from_extensions(&parts.extensions);
+    let device = match context.as_ref().map(RequestContext::principal) {
+        Some(RequestPrincipal::Device { owner_id }) => parts
             .headers
             .get("authorization")
             .and_then(|h| h.to_str().ok())
@@ -64,14 +62,11 @@ pub(super) async fn run(access: LocalAccess, request: Request, next: Next) -> Re
             }),
         _ => None,
     };
-    let identity =
-        core_runtime_services::llm::ModelRouteIdentity::from_extensions(&parts.extensions);
     let request = Request::from_parts(parts, Body::from(bytes));
     // 客户端断开后，已接纳的持久写入仍计入排空。
     tokio::spawn(async move {
         let _permit = (permit, managed_write);
-        let serve =
-            core_runtime_services::llm::with_model_route_identity(identity, next.run(request));
+        let serve = RequestContext::scope(context, next.run(request));
         let serve = codeagent_plugin_agent_runtime::with_device_admission(device, serve);
         core_runtime_services::recovery::with_work_item_turn(turn, serve).await
     })

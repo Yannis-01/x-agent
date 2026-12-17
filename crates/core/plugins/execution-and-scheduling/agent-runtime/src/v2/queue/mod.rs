@@ -54,7 +54,7 @@ pub(in crate::v2) struct AcceptedInput {
     /// 只有启动 Run 的输入才会用到它。被上下文装配消费的插队输入不启动 Run，
     /// 它的来源和限额不会被读取。
     pub limits: LoopLimits,
-    pub principal: Option<core_runtime_services::llm::ModelRouteIdentity>,
+    pub principal: Option<core_runtime_services::http_server::RequestContext>,
     /// 受理时刻（Unix 毫秒）；排队事件的 `queuedAt` 用它，跨队列转移时保持不变。
     pub queued_at_ms: u64,
 }
