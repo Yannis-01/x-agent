@@ -35,9 +35,10 @@ pub(crate) fn register(
     http: &HttpRegistrar,
     hooks: Arc<CodeAgentHooksService>,
 ) -> io::Result<()> {
-    http.register_contract(
+    http.register(
         ctx,
-        agent_plugin_http::sdk_route!(core_openapi::v2::hooks::HOOKS_LIST),
+        Method::GET,
+        HOOKS,
         move |principal: Option<Extension<RequestPrincipal>>, Query(query): Query<HooksQuery>| {
             let hooks = hooks.clone();
             async move {
