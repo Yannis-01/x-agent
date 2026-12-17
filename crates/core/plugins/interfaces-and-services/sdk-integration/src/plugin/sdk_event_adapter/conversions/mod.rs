@@ -1,5 +1,6 @@
 //! 将公开事件和控制帧转换为 SDK 的 SSE 输出格式。
 mod data;
+mod hook_management;
 mod language_service;
 mod mcp;
 mod message;
@@ -222,6 +223,17 @@ static EVENT_ADAPTERS: LazyLock<HashMap<&str, EventAdapter>> = LazyLock::new(|| 
         (
             "session-management/loop/detected",
             session_management::loop_detected as EventAdapter,
+        ),
+        // `session.hook_*`：领域事件名与对外名相同（hook 旁路迁移为统一信封）；
+        // 信封记录的领域载荷（snake_case、`exit_code` 整数）在读侧改出 wire 形状，
+        // 旧直写口写入的记录不带信封来源且载荷已是 wire 形状，交回直通。
+        (
+            "session.hook_execution",
+            hook_management::hook_execution as EventAdapter,
+        ),
+        (
+            "session.hook_output",
+            hook_management::hook_output as EventAdapter,
         ),
     ])
 });

@@ -82,6 +82,7 @@ impl Plugin for CodeAgentHooksPlugin {
             .optional::<context_management_contracts::transcript::service::TranscriptService>()
             .optional::<context_management_contracts::context::service::ContextAttachmentsService>()
             .optional::<core_runtime_services::http_server::HttpServerService>()
+            .optional::<core_runtime_services::public_events::PublicEventMappingService>()
     }
     async fn apply(
         &self,
@@ -237,6 +238,12 @@ impl CodeAgentHooksPlugin {
         )))
         .map_err(io::Error::other)?;
         hook_context::register(&ctx, engine.0.hook_contexts.clone())?;
+        // 传输适配器在场时登记 hook 两条通知事件的公开声明；缺席时只走进程内事件。
+        if let Ok(registry) =
+            ctx.service_snapshot::<core_runtime_services::public_events::PublicEventMappingService>()
+        {
+            public_events::register(&ctx, &registry)?;
+        }
         if let Ok(http_server) =
             ctx.service_snapshot::<core_runtime_services::http_server::HttpServerService>()
         {
@@ -338,6 +345,7 @@ pub(crate) mod hook_envelope;
 mod http;
 mod mcp;
 mod prompt;
+mod public_events;
 mod session;
 mod tasks;
 mod tool_runtime;
