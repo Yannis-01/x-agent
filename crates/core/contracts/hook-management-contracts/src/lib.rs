@@ -918,35 +918,66 @@ pub struct DecisionRecheck {
     pub request: ExecuteCodeAgentHookRequest,
 }
 
-/// Query metadata is the read-only projection consumed by `/hooks`. Handler
-/// display fields are required by the typed wire contract; callback IDs and
-/// HTTP headers stay private and callback handlers are filtered before list.
+/// Query metadata is the read-only projection consumed by `/hooks`. Only the
+/// fields the typed wire contract declares for the handler type survive, and
+/// unset optionals are omitted so the strict `HookEntryConfig` still decodes.
+/// Callback handlers are filtered before list.
 pub fn hook_list_metadata(definition: &Value) -> Value {
-    const FIELDS: &[&str] = &[
-        "id",
-        "type",
-        "command",
-        "url",
-        "server",
-        "tool",
-        "prompt",
-        "statusMessage",
-        "enabled",
-        "timeout",
-        "timeout_ms",
-        "additionalContextLimit",
-        "async",
-        "asyncRewake",
-        "once",
-        "shell",
-        "onFailure",
-    ];
+    let Some(object) = definition.as_object() else {
+        return Value::Object(Default::default());
+    };
+    let fields: &[&str] = match object.get("type").and_then(Value::as_str) {
+        Some("command") => &[
+            "id",
+            "type",
+            "command",
+            "timeout",
+            "statusMessage",
+            "shell",
+            "commandPowershell",
+            "if",
+            "async",
+            "asyncRewake",
+            "once",
+        ],
+        Some("prompt" | "agent") => &[
+            "id",
+            "type",
+            "prompt",
+            "model",
+            "timeout",
+            "statusMessage",
+            "if",
+            "once",
+        ],
+        Some("http") => &[
+            "id",
+            "type",
+            "url",
+            "timeout",
+            "statusMessage",
+            "if",
+            "once",
+            "allowedEnvVars",
+            "headers",
+        ],
+        Some("mcp_tool") => &[
+            "id",
+            "type",
+            "server",
+            "tool",
+            "input",
+            "timeout",
+            "statusMessage",
+            "if",
+            "once",
+        ],
+        _ => &["id", "type"],
+    };
     Value::Object(
-        definition
-            .as_object()
-            .into_iter()
-            .flat_map(|object| object.iter())
-            .filter(|(key, _)| FIELDS.contains(&key.as_str()))
+        object
+            .iter()
+            .filter(|(key, value)| fields.contains(&key.as_str()) && !value.is_null())
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
     )

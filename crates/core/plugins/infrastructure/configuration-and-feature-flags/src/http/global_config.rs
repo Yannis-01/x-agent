@@ -440,7 +440,11 @@ pub(crate) fn project_config(mut view: Value) -> Result<ConfigInfo, Response> {
     let denied = take_policy(fields, "deniedMcpServers");
     let strict = take_policy(fields, "strictKnownMarketplaces");
     let blocked = take_policy(fields, "blockedMarketplaces");
-    let mut config: ConfigInfo = serde_json::from_value(view).map_err(|_| unavailable())?;
+    // A projection that cannot decode is bad client-visible data, not an
+    // outage: report 400 with the serde field path instead of a bare 503.
+    let mut config: ConfigInfo = serde_path_to_error::deserialize(view).map_err(|error| {
+        ApiError::invalid_request("config.invalid_request", error.to_string()).into_response()
+    })?;
     config.allowed_mcp_servers = allowed;
     config.denied_mcp_servers = denied;
     config.strict_known_marketplaces = strict;

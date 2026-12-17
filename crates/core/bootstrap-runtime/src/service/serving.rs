@@ -1612,6 +1612,7 @@ fn declared_http_routes(maintenance: bool) -> &'static [agent_plugin_http::Decla
     routes.get_or_init(|| {
         let mut routes = Vec::new();
         routes.extend_from_slice(codeagent_plugin_configuration_and_feature_flags::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_hook_management::HTTP_ROUTES);
         routes.extend_from_slice(codeagent_plugin_model_custom::HTTP_ROUTES);
         routes.extend_from_slice(codeagent_plugin_model_selection::HTTP_ROUTES);
         routes.extend_from_slice(codeagent_plugin_updates_and_operations::HTTP_ROUTES);

@@ -339,6 +339,7 @@ mod tasks;
 mod tool_runtime;
 mod watch;
 pub use factory::{Activation, Factory};
+pub use http::HTTP_ROUTES;
 
 fn register_event<E>(ctx: &PluginRunContext, engine: HooksHandle, intercept: bool) -> io::Result<()>
 where

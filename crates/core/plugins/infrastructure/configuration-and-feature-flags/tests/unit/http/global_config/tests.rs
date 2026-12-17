@@ -175,3 +175,28 @@ async fn an_uncertain_write_is_distinct_from_a_rejected_request() {
     assert_eq!(body["error"]["error_code"], "config.commit_unconfirmed");
     assert!(!body.to_string().contains("private storage error"));
 }
+
+/// A settings projection the contract cannot decode is bad client-visible
+/// data: 400 with the serde field path, not a bare 503 outage.
+#[tokio::test]
+async fn an_explicit_null_matcher_is_a_bad_request_with_a_field_path() {
+    let view = serde_json::json!({
+        "hooks": {
+            "PreToolUse": [
+                {"matcher": null, "hooks": [{"type": "command", "command": "echo"}]}
+            ]
+        }
+    });
+    let response = project_config(view).unwrap_err();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], "invalid_request");
+    assert_eq!(body["error"]["error_code"], "config.invalid_request");
+    assert!(
+        body["error"]["message"].as_str().unwrap().contains("matcher"),
+        "{body}"
+    );
+}
