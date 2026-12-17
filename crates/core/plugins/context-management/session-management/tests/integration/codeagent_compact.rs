@@ -690,6 +690,7 @@ async fn post_compact_result_override_replaces_the_committed_result() {
                 "hook-summary",
                 "hooked summary",
             )),
+            autocontinue_enabled: true,
         },
     )
     .await;
@@ -861,6 +862,7 @@ async fn post_compact_replaced_summary_drives_the_receipt_events_and_persisted_m
         PostCompactDecision {
             action: DecisionAction::Final,
             result_override: Some(replaced),
+            autocontinue_enabled: true,
         },
     )
     .await;

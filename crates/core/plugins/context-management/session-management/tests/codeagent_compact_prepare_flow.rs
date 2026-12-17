@@ -1243,6 +1243,7 @@ async fn mount_post_abort(root: &Context) {
                             Ok::<_, CallbackError>(PostCompactDecision {
                                 action: DecisionAction::Abort,
                                 result_override: None,
+                                autocontinue_enabled: true,
                             })
                         })
                     })

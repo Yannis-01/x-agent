@@ -450,6 +450,7 @@ impl CompactApi for FakeCompact {
                     pre_tokens: 0_u64,
                     messages_summarized: 0_u32,
                     preserved_segment: false,
+                    autocontinue: true,
                 }),
             }
         })

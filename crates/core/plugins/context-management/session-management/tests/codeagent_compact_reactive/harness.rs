@@ -220,6 +220,7 @@ impl FakeCompact {
                 pre_tokens: 0,
                 messages_summarized: 2,
                 preserved_segment: false,
+                autocontinue: true,
             }),
             _ => Err(failure(result, operation_id)),
         }

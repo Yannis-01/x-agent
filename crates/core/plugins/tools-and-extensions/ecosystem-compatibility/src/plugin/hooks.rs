@@ -29,7 +29,7 @@ use context_management_contracts::session::service::SessionInfoGetEvent;
 use context_management_contracts::session::service::SessionStateRestoredEvent;
 use context_management_contracts::session::session::SessionStateRestoredPayload;
 use context_management_contracts::session_management::compact::{
-    CompactTrigger, PostCompactPayload, PreCompactPayload,
+    CompactTrigger, PostCompactDecision, PostCompactPayload, PreCompactPayload,
 };
 use context_management_contracts::session_management::service::compact::{
     CompactPostCompactEvent, CompactPreCompactEvent,
@@ -49,8 +49,8 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     ffi::OsString,
     io,
-    sync::{Arc, Mutex},
     sync::atomic::{AtomicU64, Ordering},
+    sync::{Arc, Mutex},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tool_execution_contracts::{
@@ -411,13 +411,7 @@ async fn loop_llm_request_hooks(
             })
         })
         .unwrap_or_else(|| json!({}));
-    system_transform_prompt(
-        bridge,
-        &session_id,
-        &model,
-        &mut args.request.system_prompt,
-    )
-    .await;
+    system_transform_prompt(bridge, &session_id, &model, &mut args.request.system_prompt).await;
 
     let original = args.request.messages.clone();
     let mut view = json!({
@@ -472,11 +466,7 @@ async fn loop_llm_request_hooks(
 /// 旧 CodeAgent 的 `tool.definition` 在工具进入模型可见清单前逐个触发，扩展可以改写
 /// 工具描述与参数 schema。挂在 `LoopLlmRequestPreWaterfall` 上：`LoopLlmRequestView.tools`
 /// 就是本次请求下发给模型的清单；工具目录接口本身是同步的，不能在它里面发异步钩子。
-async fn tool_definition_hooks(
-    bridge: &SidecarBridge,
-    session_id: &str,
-    tools: &mut [ToolSchema],
-) {
+async fn tool_definition_hooks(bridge: &SidecarBridge, session_id: &str, tools: &mut [ToolSchema]) {
     if tools.is_empty() {
         return;
     }
@@ -660,8 +650,8 @@ async fn system_transform_prompt(
         .collect::<Vec<_>>();
     let mut data = json!({"system": texts});
     if let Some(object) = data.as_object_mut() {
-         object.insert("sessionID".to_owned(), Value::String(session_id.to_owned()));
-         object.insert("model".to_owned(), model.clone());
+        object.insert("sessionID".to_owned(), Value::String(session_id.to_owned()));
+        object.insert("model".to_owned(), model.clone());
     }
     let Some(response) = invoke_hook(
         bridge,
@@ -712,7 +702,7 @@ pub(crate) fn install_subagent_lifecycle(
     let agents = agents.clone();
     context
         .on(Listener::<LoopLifecycleWaterfall>::around(
-            move |_, hook: LoopLifecycleHook, next| {
+            move |_, mut hook: LoopLifecycleHook, next| {
                 let bridge = bridge.clone();
                 let agents = agents.clone();
                 Box::pin(async move {
@@ -730,7 +720,7 @@ pub(crate) fn install_subagent_lifecycle(
                                 notify_subagent_start(&bridge, &hook);
                             }
                             LoopLifecycleStage::BeforeLoopEnd => {
-                                notify_subagent_after(&bridge, &hook);
+                                notify_subagent_after(&bridge, &mut hook).await;
                             }
                             _ => {}
                         }
@@ -769,7 +759,7 @@ fn notify_subagent_start(bridge: &SidecarBridge, hook: &LoopLifecycleHook) {
     });
 }
 
-fn notify_subagent_after(bridge: &SidecarBridge, hook: &LoopLifecycleHook) {
+async fn notify_subagent_after(bridge: &SidecarBridge, hook: &mut LoopLifecycleHook) {
     let agent = &hook.payload.agent_context;
     let result = json!({
         "response": hook.payload.turn.model_response,
@@ -779,19 +769,46 @@ fn notify_subagent_after(bridge: &SidecarBridge, hook: &LoopLifecycleHook) {
     let data = subagent_after_data(agent, result);
     let session_id = hook.session_id.to_string();
     let agent_id = agent.agent_id.as_str().to_owned();
-    let bridge = bridge.clone();
-    tokio::spawn(async move {
-        let _ = invoke_hook(
-            &bridge,
-            "subagent/execute",
-            HookPhase::After,
-            data,
-            &session_id,
-            Some(&agent_id),
-            DEFAULT_BUDGET_MS,
-        )
-        .await;
-    });
+    let Some(response) = invoke_hook(
+        bridge,
+        "subagent/execute",
+        HookPhase::After,
+        data,
+        &session_id,
+        Some(&agent_id),
+        DEFAULT_BUDGET_MS,
+    )
+    .await
+    else {
+        return;
+    };
+    apply_subagent_metadata(&mut hook.payload.agent_context, &response);
+}
+
+/// 把扩展改写后的 `/metadata` 写回代理扩展属性；无效或部分失败时保持原值。
+fn apply_subagent_metadata(agent: &mut Arc<AgentContext>, response: &HookInvokeResponse) {
+    let original = agent.extras.clone().unwrap_or_default();
+    let mut view = json!({ "metadata": original });
+    if apply_plugin_patches(
+        &mut view,
+        "subagent/execute",
+        HookPhase::After,
+        &response.plugins,
+    )
+    .is_err()
+    {
+        return;
+    }
+    let Some(metadata) = view.get("metadata").and_then(Value::as_object) else {
+        return;
+    };
+    let extras = metadata
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let mut next = (**agent).clone();
+    next.extras = Some(extras);
+    *agent = Arc::new(next);
 }
 
 fn subagent_start_data(agent: &AgentContext, prompt: &str) -> Value {
@@ -1302,8 +1319,10 @@ pub(crate) fn install_compaction_autocontinue(
             move |_, payload: PostCompactPayload, next| {
                 let bridge = bridge.clone();
                 Box::pin(async move {
-                    notify_compaction_autocontinue(&bridge, &payload);
-                    next.run(payload).await
+                    let view = compaction_autocontinue_view(&payload);
+                    let mut decision = next.run(payload).await?;
+                    apply_compaction_autocontinue(&bridge, view, &mut decision).await;
+                    Ok(decision)
                 })
             },
         ))
@@ -1311,29 +1330,63 @@ pub(crate) fn install_compaction_autocontinue(
     Ok(())
 }
 
-fn notify_compaction_autocontinue(bridge: &SidecarBridge, payload: &PostCompactPayload) {
-    let session_id = payload.session_id.to_string();
-    let data = compaction_autocontinue_data(
+async fn apply_compaction_autocontinue(
+    bridge: &SidecarBridge,
+    view: Value,
+    decision: &mut PostCompactDecision,
+) {
+    let session_id = view
+        .get("sessionID")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let mut view = view;
+    view["enabled"] = json!(decision.autocontinue_enabled);
+    let Some(response) = invoke_hook(
+        bridge,
+        "session/compact",
+        HookPhase::After,
+        view,
         &session_id,
+        None,
+        DEFAULT_BUDGET_MS,
+    )
+    .await
+    else {
+        return;
+    };
+    apply_compaction_autocontinue_patch(decision, &response);
+}
+
+fn apply_compaction_autocontinue_patch(
+    decision: &mut PostCompactDecision,
+    response: &HookInvokeResponse,
+) {
+    let mut patched = json!({ "enabled": decision.autocontinue_enabled });
+    if apply_plugin_patches(
+        &mut patched,
+        "session/compact",
+        HookPhase::After,
+        &response.plugins,
+    )
+    .is_err()
+    {
+        return;
+    }
+    if let Some(enabled) = patched.get("enabled").and_then(Value::as_bool) {
+        decision.autocontinue_enabled = enabled;
+    }
+}
+
+fn compaction_autocontinue_view(payload: &PostCompactPayload) -> Value {
+    compaction_autocontinue_data(
+        &payload.session_id.to_string(),
         compact_trigger_name(payload.trigger),
         &payload.summary,
         payload.candidate.pre_compact_token_count,
         payload.candidate.post_compact_token_count,
         payload.messages.len(),
-    );
-    let bridge = bridge.clone();
-    tokio::spawn(async move {
-        let _ = invoke_hook(
-            &bridge,
-            "session/compact",
-            HookPhase::After,
-            data,
-            &session_id,
-            None,
-            DEFAULT_BUDGET_MS,
-        )
-        .await;
-    });
+    )
 }
 
 fn compaction_autocontinue_data(

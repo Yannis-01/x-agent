@@ -55,6 +55,9 @@ pub struct PostCompactDecision {
     pub action: DecisionAction,
     /// 替换候选结果：给出后用这份结果落库。
     pub result_override: Option<CompactionResult>,
+    /// 压缩提交后是否允许自动继续。旧生态的 `experimental.compaction.autocontinue`
+    /// 输出 `/enabled`，这里是其内核落点。
+    pub autocontinue_enabled: bool,
 }
 
 /// 压缩终态通知里的清理原因。

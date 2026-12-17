@@ -181,6 +181,7 @@ impl Compact {
                     Ok::<_, CallbackError>(PostCompactDecision {
                         action: DecisionAction::Final,
                         result_override: None,
+                        autocontinue_enabled: true,
                     })
                 },
             )
@@ -191,6 +192,7 @@ impl Compact {
         if post_decision.action == DecisionAction::Abort {
             return Err(CompactError::Aborted);
         }
+        let autocontinue = post_decision.autocontinue_enabled;
         let result = post_decision.result_override.unwrap_or(candidate);
         // 提交区间是请求区间，或收窄到结果记录的替换终点：摘要只覆盖到生成时的最后一条消息，
         // 生成期间追加的消息落在区间之外、原样保留。锚点已不在区间时按区间错误结束，不静默
@@ -272,6 +274,7 @@ impl Compact {
             pre_tokens,
             messages_summarized,
             preserved_segment,
+            autocontinue,
         })
     }
 

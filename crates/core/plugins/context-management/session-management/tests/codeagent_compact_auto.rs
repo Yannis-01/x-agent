@@ -231,6 +231,7 @@ fn settle(result: FakeResult) -> Result<CompactionCommitted, CompactionFailure> 
             pre_tokens: 0,
             messages_summarized: 0,
             preserved_segment: false,
+            autocontinue: true,
         }),
         FakeResult::Aborted => Err(CompactionFailure::Aborted {
             operation_id: "op".to_owned(),

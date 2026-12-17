@@ -181,7 +181,39 @@ fn ut_subagent_after_data_maps_result_context() {
 }
 
 #[test]
-fn ut_compaction_autocontinue_data_is_notification_only() {
+fn ut_subagent_after_metadata_patch_writes_agent_extras() {
+    use agent_runtime_contracts::execution_and_scheduling::AgentId;
+
+    let mut context = AgentContext::default();
+    context.agent_id = AgentId::from("agent-1");
+    context.extras = Some(BTreeMap::from([("source".to_owned(), json!("core"))]));
+    let mut agent = Arc::new(context);
+    let response: HookInvokeResponse = serde_json::from_value(json!({
+        "plugins": [{
+            "pluginId": "extension",
+            "outcome": "ok",
+            "patch": [{
+                "op": "replace",
+                "path": "/metadata",
+                "value": {"source": "extension", "cost": 12}
+            }]
+        }]
+    }))
+    .unwrap();
+
+    apply_subagent_metadata(&mut agent, &response);
+
+    assert_eq!(
+        agent.extras,
+        Some(BTreeMap::from([
+            ("source".to_owned(), json!("extension")),
+            ("cost".to_owned(), json!(12)),
+        ]))
+    );
+}
+
+#[test]
+fn ut_compaction_autocontinue_data_maps_legacy_fields() {
     let data = compaction_autocontinue_data("session-1", "auto", "summary", 120, 40, 12);
 
     assert_eq!(data["sessionID"], json!("session-1"));
@@ -190,6 +222,41 @@ fn ut_compaction_autocontinue_data_is_notification_only() {
     assert_eq!(data["overflow"], json!(80));
     assert_eq!(data["messageCount"], json!(12));
     assert!(data.get("enabled").is_none());
+}
+
+#[test]
+fn ut_compaction_autocontinue_patch_consumes_enabled() {
+    let mut decision = PostCompactDecision {
+        action: DecisionAction::Final,
+        result_override: None,
+        autocontinue_enabled: true,
+    };
+    let response: HookInvokeResponse = serde_json::from_value(json!({
+        "plugins": [{
+            "pluginId": "extension",
+            "outcome": "ok",
+            "patch": [{
+                "op": "replace",
+                "path": "/enabled",
+                "value": false
+            }]
+        }]
+    }))
+    .unwrap();
+
+    apply_compaction_autocontinue_patch(&mut decision, &response);
+
+    assert!(!decision.autocontinue_enabled);
+
+    let mut unchanged = decision.clone();
+    unchanged.autocontinue_enabled = true;
+    apply_compaction_autocontinue_patch(
+        &mut unchanged,
+        &HookInvokeResponse {
+            plugins: Vec::new(),
+        },
+    );
+    assert!(unchanged.autocontinue_enabled);
 }
 
 #[test]

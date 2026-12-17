@@ -81,9 +81,7 @@ pub(crate) async fn mount_extension_sidecar(
         filter,
     );
     bridge
-        .set_service_router(Arc::new(CoreSidecarServiceRouter {
-            context: runtime.context(),
-        }))
+        .set_service_router(Arc::new(CoreSidecarServiceRouter::new(runtime.context())))
         .await;
     let mut registered = std::collections::HashSet::new();
     for (plugin_id, entry) in entries_by_id {
