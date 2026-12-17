@@ -125,6 +125,8 @@ impl Plugin for PermissionEvaluatePlugin {
         let mut config = config.clone();
         // 启动方式由宿主在挂载业务插件前发布；没有发布时按交互式处理。
         config.interactive = core_runtime_services::launch_mode(&ctx).is_interactive();
+        // 权限判断得出原始结论后，经 permission.evaluate.decision 事件交给其他插件改写。
+        config.decision_rewrite_context = Some(ctx.context().clone());
         if let Ok(registry) = ctx
             .service_snapshot::<configuration_and_feature_flags_contracts::services::ConfigSchemaRegistry>()
         {
