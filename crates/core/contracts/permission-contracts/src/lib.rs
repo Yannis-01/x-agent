@@ -1,16 +1,21 @@
-//! 权限与审批插件对外发布的共享契约：权限通知事件、按会话切换和查询权限模式的端口，
-//! 按会话统计待审批请求数量的查询端口与服务槽，以及询问归属的继承树路由规则。
+//! 权限与审批插件对外发布的共享契约：权限通知事件、权限结论改写事件、按会话切换和查询
+//! 权限模式的端口，按会话统计待审批请求数量的查询端口与服务槽，以及询问归属的继承树路由规则。
 //!
 //! 权限插件实现模式端口并发布 [`SessionPermissionModeSwitchService`] 和
 //! [`SessionPermissionModeQueryService`]；审批插件实现 [`CountPendingPermissionAsks`]
 //! 并发布 [`PendingPermissionAsksService`]。其他插件只依赖本 crate，经 Cordis 服务引用调用，
 //! 不依赖权限或审批插件的实现。
 
+pub mod decision_rewrite;
 pub mod directory_scope;
 pub mod events;
 pub mod inheritance_tree;
 pub mod pending_asks;
 
+pub use decision_rewrite::{
+    DecisionRewriteCall, DecisionRewriteValue, PermissionDecisionRewriteEvent,
+    PermissionDecisionRewriteRequest,
+};
 pub use events::permission_routing_session_id;
 pub use inheritance_tree::subagent_root_agent_id;
 pub use pending_asks::{

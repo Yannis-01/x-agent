@@ -131,6 +131,8 @@ pub async fn handle_tool_execute_before(
         call_id = %call.call_id.as_str(),
         tool_name = %call.name.as_str(),
         decision = %decision_name(&summary.decision),
+        original_decision = %decision_name(&summary.original_decision),
+        rewritten = (summary.decision != summary.original_decision),
         mode_id = %summary.mode_id,
         decided_by = summary.source.name(),
         rule_vote = ?summary.rule_vote,

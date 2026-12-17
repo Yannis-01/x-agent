@@ -1,4 +1,5 @@
-//! default 模式：原样返回规则判断结果。
+//! default 模式：规则为询问时，工作目录内的只读操作放行，其余情况原样返回。
+//! 工作目录之外的操作由路径安全检查改写为询问；写操作保持询问。
 use super::*;
 use crate::contracts::permission::*;
 
@@ -16,10 +17,15 @@ impl PermissionMode for DefaultMode {
         eval: &'a Evaluation,
     ) -> PermissionFuture<'a, VoteWithReason> {
         Box::pin(async move {
-            Ok(mode_vote(
-                eval.rule_outcome,
-                "default mode keeps the rule result",
-            ))
+            Ok(match eval.rule_outcome {
+                DecisionVote::Ask if is_read_only(eval) && is_path_in_working_directory(eval) => {
+                    mode_vote(
+                        DecisionVote::Allow,
+                        "default mode allows read-only operations inside the working directories",
+                    )
+                }
+                other => mode_vote(other, "default mode keeps the rule result"),
+            })
         })
     }
     fn on_enter<'a>(

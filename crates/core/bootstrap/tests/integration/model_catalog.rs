@@ -110,7 +110,7 @@ async fn sdv_model_request_file_survives_service_shutdown() {
     };
     use std::io::Read;
     let home = tempfile::tempdir().unwrap();
-    let data = home.path().join("codeagent/resident");
+    let data = home.path().join(".cac");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_address = listener.local_addr().unwrap();
     let (requests, mut received) = mpsc::unbounded_channel();
@@ -152,14 +152,19 @@ async fn sdv_model_request_file_survives_service_shutdown() {
     .await;
     assert_eq!(status, 200, "{session}");
     let session_id = session["id"].as_str().unwrap().to_owned();
-    let id = session_id.clone();
-    let probe = timeout(DEADLINE, receive.recv())
-        .await
+    let id = session_id.clone().into();
+    let probe = timeout(DEADLINE, receive.recv()).await.unwrap().unwrap();
+    // Session resolves aliases such as Windows short paths before choosing its data directory.
+    let path = probe
+        .get::<SessionService>()
+        .unwrap()
+        .call(|sessions, _| sessions.api.get_session_data_dir(&id))
         .unwrap()
         .unwrap()
-        .get::<LlmRuntimeService>()
-        .unwrap();
+        .join("llm/requests.jsonl.gz");
     probe
+        .get::<LlmRuntimeService>()
+        .unwrap()
         .call_async(|service, _| async move {
             let mut ctx = CallContext::new(
                 "test".into(),
@@ -167,7 +172,7 @@ async fn sdv_model_request_file_survives_service_shutdown() {
                 Instant::now() + DEADLINE,
                 "test-model-probe".into(),
             );
-            ctx.session_id = Some(id.into());
+            ctx.session_id = Some(id);
             let api = service.bind(ctx.clone(), None).unwrap();
             let prepared = SessionModelFallback::Initial
                 .scope(&ctx, api.prepare_call(None, None))
@@ -196,16 +201,6 @@ async fn sdv_model_request_file_survives_service_shutdown() {
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
     upstream.abort();
-    let path = data
-        .join(".cac")
-        .join("projects")
-        .join(
-            codeagent_plugin_session_management::codeagent::session::config::sanitize_path(
-                &project,
-            ),
-        )
-        .join(&session_id)
-        .join("llm/requests.jsonl.gz");
     // The environment service is retired by now. The process setting is the
     // independent test oracle for what the mounted plugin should have read.
     if std::env::var("CODEAGENT3_LLM_REQUEST_LOG").is_ok_and(|value| {
@@ -1821,6 +1816,85 @@ async fn assert_inference(
     .await
     .unwrap();
     expect_request(received, text, expected.0, expected.1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn global_config_sdk_receives_changes_from_both_model_endpoints() {
+    use codeagent_sdk::{ClientOptions, EventData, SseOptions, v2::create_code_agent_client_data};
+    use futures_util::StreamExt;
+    let directory = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (address, stop, mut server) = start(directory.path(), upstream.local_addr().unwrap()).await;
+    let mut options = ClientOptions::new(format!("http://{address}"), "fixture", "key");
+    options.auth_token = Some(AUTH.into());
+    options.timeout = Some(DEADLINE);
+    let client = create_code_agent_client_data(options).await.unwrap();
+    let sse = SseOptions {
+        initial_retry: Duration::from_millis(100),
+        max_retry_delay: Duration::from_secs(1),
+        ..Default::default()
+    };
+    let mut stream = client.global_event(None, sse).await.unwrap();
+    // The first read also waits for the local service to finish cold startup.
+    // Do not write until the SDK has received the actual server.connected frame.
+    let connected = tokio::select! {
+        result = &mut server => panic!("service exited before subscription: {result:?}"),
+        item = timeout(Duration::from_secs(30), stream.next()) =>
+            item.expect("timed out waiting for server.connected").unwrap().unwrap(),
+    };
+    assert!(matches!(connected, EventData::Json(value) if value["epoch"].is_string()));
+
+    // A project change stays local. The first global notification below must be
+    // the new model, even when the project and the service share an SDK client.
+    let project = tempfile::tempdir().unwrap();
+    let query = codeagent_sdk::types::requests::config::ConfigUpdateQuery {
+        workspace: None,
+        directory: Some(project.path().to_str().unwrap().into()),
+    };
+    let patch = serde_json::from_value(json!({"promptSuggestionEnabled":false})).unwrap();
+    let view = client.config_update(Some(&query), &patch).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(view).unwrap()["promptSuggestionEnabled"],
+        false
+    );
+    let file = project.path().join(".cac/settings.json");
+    let saved: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(saved["promptSuggestionEnabled"], false);
+
+    let patch = serde_json::from_value(json!({"model":"second/model-b"})).unwrap();
+    let receipt = client.global_config_update(&patch).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(receipt).unwrap()["model"],
+        "second/model-b"
+    );
+    for expected in ["second/model-b", ""] {
+        if expected.is_empty() {
+            let (status, response) =
+                request(address, "PUT", DEFAULT_MODEL, Some(json!({"model":null}))).await;
+            assert_eq!(status, 200, "{response}");
+        }
+        let update = timeout(DEADLINE, async {
+            loop {
+                if let EventData::Known(event) = stream.next().await.unwrap().unwrap() {
+                    let event = serde_json::to_value(event).unwrap();
+                    if event["payload"]["type"] == "global.config.updated" {
+                        break event;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("SDK should decode the global configuration event");
+        assert_eq!(update.get("directory"), Some(&Value::Null));
+        let properties = &update["payload"]["properties"];
+        assert_eq!(properties["patch"], json!({"model":expected}));
+        let read = client.global_config_get().await.unwrap();
+        assert_eq!(properties["info"], serde_json::to_value(read).unwrap());
+    }
+    drop(stream);
+    drop(client);
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 }
 
 async fn start(

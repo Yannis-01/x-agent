@@ -45,17 +45,8 @@ fn shared(configured: bool) {
     let users = [
         ("HOME", tmp.path().join("home")),
         ("USERPROFILE", tmp.path().join("home")),
-        ("LOCALAPPDATA", tmp.path().join("local")),
-        ("XDG_DATA_HOME", tmp.path().join("xdg")),
     ];
-    #[cfg(windows)]
-    let default = tmp.path().join("local/codeagent/resident");
-    #[cfg(target_os = "macos")]
-    let default = tmp
-        .path()
-        .join("home/Library/Application Support/codeagent/resident");
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let default = tmp.path().join("xdg/codeagent/resident");
+    let default = tmp.path().join("home/.cac");
     let data = if configured {
         tmp.path().join("configured 目录")
     } else {

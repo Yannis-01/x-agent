@@ -169,6 +169,17 @@ pub type RefreshPublisher = Arc<dyn Fn() -> RefreshFuture + Send + Sync>;
 /// Reports whether the request's token also grants `providers:read`.
 pub type ProvidersReadCheck = Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>;
 
+/// Coordinates HTTP preference writes with the host's global configuration stream.
+pub type DefaultModelUpdater = Arc<
+    dyn Fn(
+            &ModelSelector,
+            TurnAdmissionScope<'_>,
+            Option<&ModelRef>,
+        ) -> Result<Option<ModelRef>, ModelSelectionError>
+        + Send
+        + Sync,
+>;
+
 /// Host-owned state and callbacks needed by the HTTP boundary.
 pub(crate) struct HttpState {
     pub(crate) selector: Arc<ModelSelector>,
@@ -178,6 +189,7 @@ pub(crate) struct HttpState {
     pub(crate) scope_resolver: Option<CatalogScopeResolver>,
     pub(crate) refresh: Option<RefreshPublisher>,
     pub(crate) providers_read: Option<ProvidersReadCheck>,
+    pub(crate) default_model_updater: Option<DefaultModelUpdater>,
 }
 
 /// Registers every route owned by this plugin for the current activation.
@@ -586,9 +598,11 @@ async fn set_default_model(
         let scope = owner
             .as_deref()
             .map_or(TurnAdmissionScope::Launcher, TurnAdmissionScope::Owner);
-        let model = state
-            .selector
-            .update_default(scope, request.model.map(model_ref).as_ref())?;
+        let requested = request.model.map(model_ref);
+        let model = match &state.default_model_updater {
+            Some(update) => update(&state.selector, scope, requested.as_ref())?,
+            None => state.selector.update_default(scope, requested.as_ref())?,
+        };
         let deployment_default = providers_read
             .then(|| state.catalog.deployment_default_snapshot())
             .flatten();

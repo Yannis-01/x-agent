@@ -2160,7 +2160,7 @@ async fn notify_server_event(bridge: &SidecarBridge, event: ServerEvent) {
         match codeagent_plugin_sdk_integration::plugin::sdk_event_adapter::adapt_public_event(
             &envelope,
         ) {
-            Some((wire_type, wire_payload)) => (wire_type.to_owned(), wire_payload),
+            Some(adapted) => adapted,
             None => {
                 // 未适配的记录按原样转发，但要补上会话标识：会话路由只认载荷里的
                 // sessionID，缺了它会话级 bridge 会直接丢弃这条事件。

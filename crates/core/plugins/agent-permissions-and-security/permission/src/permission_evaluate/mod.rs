@@ -6,6 +6,7 @@ pub mod check_permission_path_safety;
 pub mod check_system_permission_whitelist;
 pub mod complete_model_text;
 pub mod config;
+pub mod decision_rewrite;
 pub mod evaluate_permission;
 pub mod get_permission_check_rules;
 pub mod handle_tool_execute_before;
