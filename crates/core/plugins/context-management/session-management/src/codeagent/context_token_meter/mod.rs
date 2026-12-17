@@ -15,6 +15,7 @@
 //! - `estimation`：采样加权粗估与块级折算（本地词表不可用时的兜底）。
 
 mod anchors;
+mod bpe;
 mod breakdown;
 #[allow(clippy::module_inception, reason = "插件模块与所属子域同名")]
 mod context_token_meter;
