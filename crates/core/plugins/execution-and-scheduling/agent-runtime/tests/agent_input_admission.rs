@@ -151,18 +151,12 @@ async fn the_admission_payload_carries_the_caller_tree() {
         .await
         .unwrap();
 
-    let tree = seen
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("the instance was registered when its first input was accepted");
-    assert_eq!(tree.agent_id.as_str(), "agent-a");
-    assert!(!tree.is_current);
-    let [current] = tree.children.as_slice() else {
-        panic!("the parent has exactly one child: {tree:?}");
-    };
-    assert_eq!(current.agent_id.as_str(), "agent-b");
-    assert!(current.is_current);
+    // 继承树字段保留给旧订阅方，运行时不再维护进程内索引：它恒为 `None`。
+    let tree = seen.lock().unwrap().clone();
+    assert!(
+        tree.is_none(),
+        "the runtime no longer maintains an in-process inheritance tree: {tree:?}"
+    );
     fixture
         .runtime
         .shutdown(ShutdownMode::Graceful)

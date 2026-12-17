@@ -7,12 +7,10 @@
 use context_management_contracts::SessionId;
 use context_management_contracts::session::service::session::SessionService;
 use context_management_contracts::session::{MessageBlock, MessageExt};
+use cordis_plugin_sdk::{Context, PluginRunContext, ServiceVisibility, sdk::PropertyContextExt};
 use core_runtime_services::public_events::{
     ErasedMapping, EventMapping, EventVisibility, Notification, NotificationScope,
     PublicEventMappingService,
-};
-use cordis_plugin_sdk::{
-    Context, PluginRunContext, ServiceVisibility, sdk::PropertyContextExt,
 };
 use permission_contracts::events::{
     EventEnvelope, PermissionRequestAsked, PermissionRequestAskedProperties,
@@ -36,16 +34,15 @@ fn mappings(context: Context) -> Vec<ErasedMapping> {
         &["permission.asked"],
         visibility,
         move |event: &EventEnvelope<PermissionRequestAskedProperties>| {
-            // 工具定位信息属于发起询问的子会话，按事件的原始会话补全。
+            // 工具定位信息属于发起询问的会话，按事件的原始会话补全。
             let origin_session_id = event.session_id.clone()?;
             let mut properties = event.properties.clone();
             complete_message_id(&context, &origin_session_id, &mut properties);
-            // 子代理的询问按继承树根节点路由到父会话；根节点自己发起的询问保持原会话。
-            let notification_session_id = properties
-                .inheritance_tree
-                .as_ref()
-                .and_then(permission_contracts::subagent_root_agent_id)
-                .map_or(origin_session_id, |root_id| root_id.as_str().to_owned());
+            // 询问按身份里的主会话路由：子代理的询问回到父会话，主代理的就是它自己的会话。
+            let notification_session_id =
+                permission_routing_session_id(properties.identity.as_ref())
+                    .map(str::to_owned)
+                    .unwrap_or(origin_session_id);
             Some(Notification {
                 event_type: "permission.asked",
                 scope: NotificationScope::Session {
@@ -66,7 +63,7 @@ fn mappings(context: Context) -> Vec<ErasedMapping> {
             routed_session_notification(
                 "permission.timeout",
                 event,
-                permission_routing_session_id(event.properties.inheritance_tree.as_ref()),
+                permission_routing_session_id(event.properties.identity.as_ref()),
             )
         },
     )
@@ -80,7 +77,7 @@ fn mappings(context: Context) -> Vec<ErasedMapping> {
             routed_session_notification(
                 "permission.replied",
                 event,
-                permission_routing_session_id(event.properties.inheritance_tree.as_ref()),
+                permission_routing_session_id(event.properties.identity.as_ref()),
             )
         },
     )
@@ -94,7 +91,7 @@ fn mappings(context: Context) -> Vec<ErasedMapping> {
             routed_session_notification(
                 "permission.replied",
                 event,
-                permission_routing_session_id(event.properties.inheritance_tree.as_ref()),
+                permission_routing_session_id(event.properties.identity.as_ref()),
             )
         },
     )
@@ -102,7 +99,7 @@ fn mappings(context: Context) -> Vec<ErasedMapping> {
     vec![asked, timeout, replied, effect_resolved]
 }
 
-/// 审批终态事件按继承树根节点路由；没有继承树或根节点自己发起时保持原会话。
+/// 审批终态事件按身份里的主会话路由；没有身份时保持原会话。
 fn routed_session_notification<P>(
     event_type: &'static str,
     event: &EventEnvelope<P>,

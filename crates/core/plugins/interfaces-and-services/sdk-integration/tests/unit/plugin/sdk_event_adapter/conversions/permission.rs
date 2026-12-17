@@ -1,12 +1,12 @@
 //! 权限事件转换：新格式转换为 SDK 字段，历史格式交回调用方原样输出，结果能按 SDK 类型解码。
 use super::*;
-use serde_json::json;
 use core_contracts::sse_event::EnvelopeVisibility;
 use core_wire::events::permission::{
     EventPermissionAskedProperties, EventPermissionModeChangedProperties,
     EventPermissionRepliedProperties, EventPermissionRepliedPropertiesReply,
     EventPermissionRulesUpdatedProperties, EventPermissionTimeoutProperties,
 };
+use serde_json::json;
 
 fn event(kind: &str, properties: Value) -> PublicEventEnvelope {
     PublicEventEnvelope::new(

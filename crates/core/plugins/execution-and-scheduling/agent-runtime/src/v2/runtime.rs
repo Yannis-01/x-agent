@@ -8,8 +8,8 @@ mod admission;
 mod controller;
 mod events;
 mod handle;
-mod inheritance;
 mod instance;
+mod lineage;
 mod permission_wait;
 mod registry;
 pub mod state;
@@ -37,7 +37,6 @@ use cordis_plugin_sdk::{Listener, ListenerOptions};
 use core_contracts::{CancellationToken, SessionId};
 use futures_util::future::BoxFuture;
 pub use handle::AgentHandle;
-use inheritance::{InheritanceIndex, InheritanceIndexHandle};
 use instance::{AgentInstance, AgentInstanceAssembly};
 use registry::{AgentRegistry, AgentRegistryHandle, InstanceAcquisition};
 use std::sync::{

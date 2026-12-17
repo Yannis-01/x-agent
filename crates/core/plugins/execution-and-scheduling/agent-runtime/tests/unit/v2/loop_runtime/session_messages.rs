@@ -173,9 +173,13 @@ fn user_origin_input_is_one_plain_conversation_text_block() {
     assert_eq!(describe(&message), ["text:帮我看看这个文件"]);
     let body = message.conversation().expect("a user message has a body");
     assert!(!body.synthesized, "用户自己输入的消息不是合成的");
-    assert!(
-        body.head.meta.is_empty(),
-        "用户来源的消息不带任何标记，实际为 {:?}",
+    assert_eq!(
+        body.head
+            .meta
+            .get("isUserPrompt")
+            .and_then(|value| value.as_bool()),
+        Some(true),
+        "用户来源的消息带用户提示标记，实际为 {:?}",
         body.head.meta
     );
     assert!(

@@ -25,7 +25,9 @@ fn same_directory(left: &std::path::Path, right: &std::path::Path) -> bool {
             (None, None) => return true,
             (Some(left), Some(right)) => {
                 let same = if cfg!(windows) {
-                    left.as_os_str().to_string_lossy().eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
+                    left.as_os_str()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
                 } else {
                     left == right
                 };
@@ -438,7 +440,7 @@ impl MemoryApprovalStore {
             effect_state: AlwaysEffectState::NotRequested,
             cancelled_by: None,
             notes: Vec::new(),
-            inheritance_tree: command.request.inheritance_tree.clone(),
+            identity: command.request.identity.clone(),
         };
         let record = AskRecord {
             view: view.clone(),
@@ -730,10 +732,16 @@ impl ApprovalStore for MemoryApprovalStore {
                             .ok_or_else(|| failure("pending index inconsistent"))?
                             .record
                             .view;
-                        if session.as_deref().is_some_and(|value| view.scope.session.as_deref() != Some(value)) {
+                        if session
+                            .as_deref()
+                            .is_some_and(|value| view.scope.session.as_deref() != Some(value))
+                        {
                             continue;
                         }
-                        if workspace.as_deref().is_some_and(|value| view.scope.workspace.as_deref() != Some(value)) {
+                        if workspace
+                            .as_deref()
+                            .is_some_and(|value| view.scope.workspace.as_deref() != Some(value))
+                        {
                             continue;
                         }
                         if directory.as_deref().is_some_and(|value| {

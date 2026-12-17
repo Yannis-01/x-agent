@@ -124,7 +124,7 @@ fn ask_request(call_id: &str) -> ToolExecuteAskRequest {
         call_id: call_id.into(),
         reasons: vec!["规则没有匹配，需要确认".into()],
         agent: None,
-        inheritance_tree: None,
+        identity: None,
         directory: None,
     }
 }

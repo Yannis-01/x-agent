@@ -9,9 +9,9 @@ use codeagent_plugin_sdk_integration::plugin::public_events::{
 use codeagent_plugin_sdk_integration::sse_event_bus::{
     EventBusOptions, PublicEventCatalog, SseEventBusConfig, SseEventBusPlugin, SseEventBusService,
 };
+use context_management_contracts::session::ConversationMessageExt;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session::SessionApi;
-use context_management_contracts::session::ConversationMessageExt;
 use context_management_contracts::session::{
     AppendMessageError, CloseReport, ConversationMessage, CreateSessionParams,
     CrossProjectResumeResult, DeleteMessageError, ExportResponse, ForkError, InsertMessageError,
@@ -22,15 +22,15 @@ use context_management_contracts::session::{
 };
 use context_management_contracts::transcript::AppendReceipt;
 use context_management_contracts::{BoxFuture, SessionId};
-use core_contracts::{AgentId, InheritanceTree, ToolCallId};
-use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
 use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext, Runtime};
+use core_contracts::{AgentIdentity, ToolCallId};
+use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
 use permission_contracts::events::{
     EventEnvelope, PermissionEffectOutcome, PermissionReply, PermissionRequestAsked,
     PermissionRequestAskedProperties, PermissionRequestEffectResolved,
-    PermissionRequestEffectResolvedProperties, PermissionRequestOutcome,
-    PermissionRequestResolved, PermissionRequestResolvedProperties,
-    PermissionRequestTimedOut, PermissionRequestTimedOutProperties, PublicEvent,
+    PermissionRequestEffectResolvedProperties, PermissionRequestOutcome, PermissionRequestResolved,
+    PermissionRequestResolvedProperties, PermissionRequestTimedOut,
+    PermissionRequestTimedOutProperties, PublicEvent,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -140,13 +140,12 @@ impl SessionApi for ToolCallSessions {
         _session_id: &SessionId,
         _revision: Option<&MessageRevision>,
     ) -> Result<MessageView, SessionError> {
-        let mut message = Message::Assistant(ConversationMessage::new(vec![
-            MessageBlock::ToolUse {
+        let mut message =
+            Message::Assistant(ConversationMessage::new(vec![MessageBlock::ToolUse {
                 id: ToolCallId::new("c-1"),
                 name: "Bash".into(),
                 input: serde_json::json!({ "command": "echo hello" }),
-            },
-        ]));
+            }]));
         message.head_mut().id = MessageId("m-2".into());
         Ok(MessageView {
             revision: MessageRevision {
@@ -257,16 +256,14 @@ impl Plugin for SessionPlugin {
 async fn mount_approval_events() -> (
     Runtime,
     EventScopesService,
-    tokio::sync::broadcast::Receiver<
-        core_contracts::sse_event::ServerEvent,
-    >,
+    tokio::sync::broadcast::Receiver<core_contracts::sse_event::ServerEvent>,
 ) {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let context = runtime.context();
-    let scopes_plugin = context.plugin(
-        codeagent_plugin_plugin_framework::EventScopesPlugin,
-        (),
-    ).await.unwrap();
+    let scopes_plugin = context
+        .plugin(codeagent_plugin_plugin_framework::EventScopesPlugin, ())
+        .await
+        .unwrap();
     scopes_plugin.ready().await.unwrap();
     let scopes = context
         .get::<EventScopesService>()
@@ -315,23 +312,27 @@ async fn mount_approval_events() -> (
     (runtime, scopes, bus.subscribe())
 }
 
-fn two_level_tree() -> InheritanceTree {
-    InheritanceTree {
-        agent_id: AgentId::from("root"),
-        children: vec![InheritanceTree {
-            agent_id: AgentId::from("child"),
-            children: Vec::new(),
-            is_current: true,
-        }],
-        is_current: false,
+/// 一个子代理的身份：自己的会话是 `child`，主会话是 `root`。
+fn child_identity() -> AgentIdentity {
+    AgentIdentity {
+        agent_id: "child".into(),
+        main_agent_id: "root".into(),
+        main_session_id: "root".into(),
+        session_id: "child".into(),
+        parent_agent_id: Some("root".into()),
+        parent_session_id: Some("root".into()),
+        ..AgentIdentity::default()
     }
 }
 
-fn single_node_tree() -> InheritanceTree {
-    InheritanceTree {
-        agent_id: AgentId::from("root"),
-        children: Vec::new(),
-        is_current: true,
+/// 一个主代理的身份：主会话就是它自己的会话。
+fn root_identity() -> AgentIdentity {
+    AgentIdentity {
+        agent_id: "root".into(),
+        main_agent_id: "root".into(),
+        main_session_id: "root".into(),
+        session_id: "root".into(),
+        ..AgentIdentity::default()
     }
 }
 
@@ -340,7 +341,7 @@ fn asked(
     session_id: &str,
     call_id: Option<&str>,
     message_id: Option<&str>,
-    inheritance_tree: Option<InheritanceTree>,
+    identity: Option<AgentIdentity>,
 ) -> EventEnvelope<PermissionRequestAskedProperties> {
     PermissionRequestAsked::envelope(
         id.into(),
@@ -355,15 +356,13 @@ fn asked(
             always: Vec::new(),
             call_id: call_id.map(str::to_owned),
             message_id: message_id.map(str::to_owned),
-            inheritance_tree,
+            identity,
         },
     )
 }
 
 async fn next_event(
-    events: &mut tokio::sync::broadcast::Receiver<
-        core_contracts::sse_event::ServerEvent,
-    >,
+    events: &mut tokio::sync::broadcast::Receiver<core_contracts::sse_event::ServerEvent>,
 ) -> core_contracts::sse_event::ServerEvent {
     tokio::time::timeout(Duration::from_secs(5), events.recv())
         .await
@@ -396,7 +395,7 @@ async fn approval_events_reach_the_bus_with_the_public_shape() {
         always: Vec::new(),
         call_id: None,
         message_id: None,
-        inheritance_tree: Some(two_level_tree()),
+        identity: Some(child_identity()),
     };
     context
         .emit::<PermissionRequestAsked>(PermissionRequestAsked::envelope(
@@ -412,15 +411,18 @@ async fn approval_events_reach_the_bus_with_the_public_shape() {
     assert_eq!(
         event.session_id.as_deref(),
         Some("root"),
-        "a subagent ask is routed to the inheritance tree root"
+        "a subagent ask is routed to the main session"
     );
     assert_eq!(event.parent_session_id, None);
-    assert_eq!(event.payload, serde_json::to_value(&asked_properties).unwrap());
+    assert_eq!(
+        event.payload,
+        serde_json::to_value(&asked_properties).unwrap()
+    );
 
     let timeout = PermissionRequestTimedOutProperties {
         request_id: "perm-1".into(),
         reason: "permission wait timed out".into(),
-        inheritance_tree: None,
+        identity: None,
     };
     context
         .emit::<PermissionRequestTimedOut>(PermissionRequestTimedOut::envelope(
@@ -441,7 +443,7 @@ async fn approval_events_reach_the_bus_with_the_public_shape() {
         outcome: PermissionRequestOutcome::Approved,
         reply: Some(PermissionReply::Once),
         revision: 1,
-        inheritance_tree: None,
+        identity: None,
     };
     context
         .emit::<PermissionRequestResolved>(PermissionRequestResolved::envelope(
@@ -462,18 +464,16 @@ async fn approval_events_reach_the_bus_with_the_public_shape() {
         effective_reply: Some(PermissionReply::Always),
         reason: None,
         revision: 2,
-        inheritance_tree: None,
+        identity: None,
     };
     context
-        .emit::<PermissionRequestEffectResolved>(
-            PermissionRequestEffectResolved::envelope(
-                "perm-1-effect".into(),
-                "2026-12-08T02:08:03.407Z".into(),
-                Some("root"),
-                None,
-                effect.clone(),
-            ),
-        )
+        .emit::<PermissionRequestEffectResolved>(PermissionRequestEffectResolved::envelope(
+            "perm-1-effect".into(),
+            "2026-12-08T02:08:03.407Z".into(),
+            Some("root"),
+            None,
+            effect.clone(),
+        ))
         .unwrap();
     let event = next_event(&mut events).await;
     assert_eq!(event.event_type, "permission.replied");
@@ -502,7 +502,7 @@ async fn root_asks_keep_their_session_and_complete_the_message_id() {
             "root",
             Some("c-1"),
             None,
-            Some(single_node_tree()),
+            Some(root_identity()),
         ))
         .unwrap();
     let event = next_event(&mut events).await;
@@ -511,13 +511,7 @@ async fn root_asks_keep_their_session_and_complete_the_message_id() {
     assert_eq!(event.payload["message_id"], "m-2");
 
     context
-        .emit::<PermissionRequestAsked>(asked(
-            "perm-kept",
-            "root",
-            Some("c-1"),
-            Some("m-9"),
-            None,
-        ))
+        .emit::<PermissionRequestAsked>(asked("perm-kept", "root", Some("c-1"), Some("m-9"), None))
         .unwrap();
     let event = next_event(&mut events).await;
     assert_eq!(event.payload["message_id"], "m-9");
@@ -555,7 +549,7 @@ async fn subagent_terminal_events_reach_the_root_session_without_the_tree() {
     let timeout = PermissionRequestTimedOutProperties {
         request_id: "perm-1".into(),
         reason: "permission wait timed out".into(),
-        inheritance_tree: Some(two_level_tree()),
+        identity: Some(child_identity()),
     };
     context
         .emit::<PermissionRequestTimedOut>(PermissionRequestTimedOut::envelope(
@@ -571,10 +565,10 @@ async fn subagent_terminal_events_reach_the_root_session_without_the_tree() {
     assert_eq!(
         event.session_id.as_deref(),
         Some("root"),
-        "a subagent timeout is routed to the inheritance tree root"
+        "a subagent timeout is routed to the main session"
     );
     assert!(
-        event.payload.get("inheritance_tree").is_none(),
+        event.payload.get("identity").is_none(),
         "the tree stays internal: {}",
         event.payload
     );
@@ -584,7 +578,7 @@ async fn subagent_terminal_events_reach_the_root_session_without_the_tree() {
         outcome: PermissionRequestOutcome::Expired,
         reply: None,
         revision: 1,
-        inheritance_tree: Some(two_level_tree()),
+        identity: Some(child_identity()),
     };
     context
         .emit::<PermissionRequestResolved>(PermissionRequestResolved::envelope(
@@ -600,10 +594,10 @@ async fn subagent_terminal_events_reach_the_root_session_without_the_tree() {
     assert_eq!(
         event.session_id.as_deref(),
         Some("root"),
-        "a subagent terminal state is routed to the inheritance tree root"
+        "a subagent terminal state is routed to the main session"
     );
     assert!(
-        event.payload.get("inheritance_tree").is_none(),
+        event.payload.get("identity").is_none(),
         "the tree stays internal: {}",
         event.payload
     );

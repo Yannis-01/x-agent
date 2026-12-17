@@ -23,10 +23,6 @@ where
     loop_factory: Arc<F>,
     /// `SessionId → 实例` 目录与进行中的共享创建；发布与摘除都在同一把锁内完成。
     instance_directory: AgentRegistryHandle<F::Handle>,
-    /// 继承索引：受理时登记父链接，构造 Run 上下文时按它建树。
-    ///
-    /// 与 `DispatchGate` 同口径：只活在进程内、随本次插件代次释放，不做裁剪。
-    inheritance: InheritanceIndexHandle,
 }
 
 impl AgentRuntimeController<DefaultLoopFactory> {
@@ -88,7 +84,6 @@ where
             runtime_config: Arc::new(runtime_config),
             loop_factory: Arc::new(loop_factory),
             instance_directory: Arc::new(Mutex::new(AgentRegistry::default())),
-            inheritance: Arc::new(Mutex::new(InheritanceIndex::default())),
         };
         // 权限等待监听属于本代次的 Cordis 上下文：随代次撤销释放，不跨代次残留。
         permission_wait::register::<F>(
@@ -309,8 +304,8 @@ where
         requested: &AgentOptions,
     ) -> Result<(), AgentError> {
         let current = agent_instance.current_options()?;
-        // 调用方的继承树是受理时刻的结构事实；索引里没有该代理时保持 `None`。
-        let caller_tree = self.inheritance.lock().unwrap().tree_for(&current.agent_id);
+        // 继承树字段保留给旧订阅方：运行时不再维护进程内索引，因此恒为 `None`。
+        let caller_tree = None;
         let admission = ev::AgentInputAdmission {
             current,
             requested: requested.clone(),
@@ -345,7 +340,6 @@ where
         let interactive = core_runtime_services::launch_mode(&self.ctx).is_interactive();
         let runtime_config = self.runtime_config.clone();
         let loop_factory = self.loop_factory.clone();
-        let inheritance = Arc::clone(&self.inheritance);
         let generation = tokens.generation;
         let recovery_claim = core_runtime_services::recovery::current_claim();
         let device = super::recovery::device_admission();
@@ -379,10 +373,26 @@ where
                 if let Err(error) = prepared {
                     return Err(fail(error));
                 }
-                let identity = AgentIdentity {
-                    runtime_id: runtime_id.clone(),
-                    session_id: session_id.clone(),
-                    agent_instance_id: format!("{runtime_id}-i{generation}").into(),
+                // 继承位置：根实例自己就是根，不查任何东西；子实例优先复用已在册的父身份，
+                // 父实例不在本代次时再按会话树回溯（持久化事实，重启后同样成立）。
+                let lineage = match agent_options.parent_agent_id.as_ref() {
+                    None => InstanceLineage::default(),
+                    Some(parent_agent_id) => {
+                        // 按代理标识找父实例：注册表按会话索引，恢复场景下两者可能不一致。
+                        let parent = registry_handle
+                            .lock()
+                            .unwrap()
+                            .entries
+                            .values()
+                            .find(|instance| {
+                                instance.identity.agent_id.as_str() == parent_agent_id.as_str()
+                            })
+                            .map(|instance| super::lineage::parent_lineage(&instance.identity));
+                        match parent {
+                            Some(lineage) => lineage,
+                            None => super::lineage::tree_lineage(&ctx, &session_id).await,
+                        }
+                    }
                 };
                 // 调用方没有声明工具名单时，用运行时默认策略补全；合并规则不会替它补。
                 let mut agent_options = agent_options;
@@ -390,6 +400,13 @@ where
                     .presenter
                     .tool_policy
                     .get_or_insert_with(|| runtime_config.default_tool_policy.clone());
+                let identity = identity_for_instance(
+                    runtime_id.clone(),
+                    format!("{runtime_id}-i{generation}").into(),
+                    &session_id,
+                    lineage,
+                    &agent_options,
+                );
                 let agent_instance = AgentInstance::new(AgentInstanceAssembly {
                     ctx,
                     identity,
@@ -399,7 +416,6 @@ where
                     interactive,
                     runtime_config: runtime_config.clone(),
                     loop_factory,
-                    inheritance,
                 });
                 let accept = async {
                     agent_instance.accept_input(prompt, QueueKind::from_steer(steer), limits)

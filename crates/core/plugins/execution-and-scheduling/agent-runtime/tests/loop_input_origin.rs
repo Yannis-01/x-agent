@@ -163,9 +163,9 @@ async fn system_origin_input_is_written_with_origin_markers() {
     );
 }
 
-/// 用户来源的输入写成一条普通的用户消息，不带任何标记；与改动前相同。
+/// 用户来源的输入写成一条普通的用户消息，并带上“真实用户提示”标记。
 #[tokio::test]
-async fn user_origin_input_is_written_without_markers() {
+async fn user_origin_input_is_marked_as_a_user_prompt() {
     let h = harness(final_answer_model(), true).await;
     let sessions = h
         .sessions
@@ -179,9 +179,13 @@ async fn user_origin_input_is_written_without_markers() {
     assert!(matches!(first, Message::User(_)));
     let body = first.conversation().expect("a user message has a body");
     assert!(!body.synthesized);
-    assert!(
-        body.head.meta.is_empty(),
-        "用户输入不带任何标记，实际为 {:?}",
+    assert_eq!(
+        body.head
+            .meta
+            .get("isUserPrompt")
+            .and_then(|value| value.as_bool()),
+        Some(true),
+        "用户输入带用户提示标记，实际为 {:?}",
         body.head.meta
     );
     assert_eq!(
@@ -199,22 +203,24 @@ async fn the_first_message_id_names_the_input_not_earlier_messages() {
         .sessions
         .as_ref()
         .expect("the session service is published");
-    // 一次更早的运行先在会话里留下自己的输入。
+    // 一次更早的运行先在会话里留下自己的输入与回复。
     run(&h.engine, InputOrigin::User).await;
     let earlier = sessions.appended().len();
-    assert_eq!(earlier, 1, "更早的运行写入了它的输入");
+    assert!(earlier >= 1, "更早的运行写入了它的输入");
 
     let report = run(&h.engine, system_origin()).await;
 
+    // 一次运行会追加多条消息（输入与回复），所以要按内容认领本次运行的输入，而不是按位置。
     let appended = sessions.appended();
-    assert_eq!(appended.len(), earlier + 1, "本次运行再写入一条输入");
-    let input_message = &appended[earlier];
-    assert!(
-        input_message
-            .conversation()
-            .is_some_and(|body| body.head.meta.contains_key("inputKind")),
-        "这一条才是本次运行的输入"
-    );
+    let new_messages = &appended[earlier..];
+    let input_message = new_messages
+        .iter()
+        .find(|message| {
+            message
+                .conversation()
+                .is_some_and(|body| body.head.meta.contains_key("inputKind"))
+        })
+        .expect("本次运行的输入在新增消息里");
     assert_eq!(
         report.first_message_id.as_deref(),
         Some(input_message.head().uuid.as_str())
