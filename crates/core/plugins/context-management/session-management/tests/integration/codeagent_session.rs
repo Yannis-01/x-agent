@@ -31,13 +31,16 @@ use context_management_contracts::session::session::{
     CreateSessionParams, SessionApi, SessionCloseReason, SessionError, SessionHandle,
     SessionRestoreSource,
 };
+use context_management_contracts::session::session_meta::MetaValue;
 use context_management_contracts::session::{
     AppendMessageError, CloseReport, ConversationMessage, CrossProjectResumeResult,
     DeleteMessageError, InsertMessageError, ListSessionsParams, Message, MessageBlock, MessageId,
     MessageRange, MessageRevision, MessageView, MessageWriteError, ParentType, ReplaceMessageError,
     ResetMessagesError, RewindMessageError, SessionLogEntry, SessionResponse, SessionScope,
 };
-use context_management_contracts::transcript::transcript::{AppendReceipt, EntryInput};
+use context_management_contracts::transcript::transcript::{
+    AppendReceipt, EntryBase, EntryInput, MetadataChangedEntry, MetadataEventSource,
+};
 use core_contracts::CancellationToken;
 use core_contracts::WorkspaceId;
 use serde_json::{Map, Value, json};
@@ -234,6 +237,33 @@ fn init_on_disk(
         session_id,
         "init-uuid",
         entry_value(EntryInput::SessionInit(init)),
+    )
+}
+
+/// `cd` 之后写下的 cwd 元数据事实（真实条目编码，读取形态）。
+fn cwd_metadata_entry(session_id: &SessionId, directory: &str, deleted: bool) -> Value {
+    let entry = MetadataChangedEntry {
+        base: EntryBase {
+            session_id: session_id.as_str().to_owned(),
+        },
+        plugin_name: codeagent_plugin_session_management::codeagent::session_meta_cwd::PLUGIN_NAME
+            .to_owned(),
+        name: codeagent_plugin_session_management::codeagent::session_meta_cwd::CWD_FIELD
+            .to_owned(),
+        value: (!deleted).then(|| Value::String(directory.to_owned())),
+        deleted,
+        source: if deleted {
+            MetadataEventSource::Delete
+        } else {
+            MetadataEventSource::Set
+        },
+        metadata_projection_revision: 1,
+        expected_metadata_projection_revision: None,
+    };
+    lift(
+        session_id,
+        &format!("cwd-{directory}"),
+        entry_value(EntryInput::MetadataChanged(entry)),
     )
 }
 
@@ -589,6 +619,67 @@ async fn open_session_restores_messages_cwd_and_emits_events() {
                 && p.parent_session_id.as_ref().map(SessionId::as_str) == Some("p")
                 && p.parent_type == Some(ParentType::Parent)
     ));
+}
+
+/// 重新打开会话时当前目录取转录里最后一次 cwd 元数据事实，创建目录仍是 init 记录。
+#[tokio::test]
+async fn open_session_restores_the_last_cwd_from_metadata_changed() {
+    let h = harness();
+    let sid = SessionId::from("restored");
+    h.backend.seed(
+        &sid,
+        vec![
+            init_on_disk(&sid, "/proj", PermissionMode::Default, None),
+            envelope_entry(&sid, "msg-1", "first"),
+            cwd_metadata_entry(&sid, "/after-cd", false),
+            cwd_metadata_entry(&sid, "/after-second-cd", false),
+        ],
+    );
+    let handle = h.session.open_session(&sid, None, None).await.unwrap();
+    assert_eq!(
+        handle.context.workspace.cwd.as_deref(),
+        Some(Path::new("/after-second-cd"))
+    );
+    assert_eq!(
+        h.session.get_cwd(&sid).unwrap(),
+        Path::new("/after-second-cd")
+    );
+    assert_eq!(h.session.get_create_cwd(&sid).unwrap(), Path::new("/proj"));
+}
+
+/// 未登记会话的列表与详情都使用元数据里的当前目录。
+#[tokio::test]
+async fn unregistered_session_queries_report_the_cwd_metadata() {
+    let h = harness();
+    let sid = SessionId::from("switched");
+    h.backend.seed(
+        &sid,
+        vec![
+            init_on_disk(&sid, "/proj", PermissionMode::Default, None),
+            envelope_entry(&sid, "msg-1", "hi"),
+        ],
+    );
+    h.meta.insert_with_plugin(
+        &sid,
+        "session-meta-cwd",
+        "cwd",
+        MetaValue::String("/after-cd".to_owned()),
+    );
+    let response = h.session.get_session(&sid).await.unwrap();
+    assert_eq!(response.info.directory, Path::new("/after-cd"));
+    let listed = h
+        .session
+        .list_sessions(ListSessionsParams {
+            scope: Some(SessionScope::All),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let listed = listed
+        .iter()
+        .find(|session| session.info.id == sid)
+        .expect("the seeded session is listed");
+    assert_eq!(listed.info.directory, Path::new("/after-cd"));
 }
 
 #[tokio::test]

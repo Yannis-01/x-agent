@@ -26,7 +26,7 @@ use core_contracts::SessionId;
 use futures_executor::block_on;
 use serde_json::Value;
 
-use super::codec::{InitInfo, Projected, is_placeholder_title, project};
+use super::codec::{CWD_META_FIELD, InitInfo, Projected, is_placeholder_title, project};
 use super::ids::APP_VERSION;
 use super::session::{Session, map_session_error};
 use crate::codeagent::session_export::{
@@ -106,12 +106,9 @@ struct Listed {
 }
 
 impl Listed {
-    /// 会话目录：init 条目记录的目录，没有 init 条目时为空路径。
+    /// 会话目录：元数据里的当前目录（`cd` 的投影），没有时取 init 条目记录的目录。
     fn directory(&self) -> PathBuf {
-        self.init
-            .as_ref()
-            .map(|init| init.cwd.clone())
-            .unwrap_or_default()
+        current_directory(self.init.as_ref(), &self.metas)
     }
 
     /// 元数据里的 tag。
@@ -193,7 +190,8 @@ struct Facts {
 }
 
 impl Facts {
-    /// 以 init 条目记录的身份组装：目录、父会话与版本取 init 条目，没有 init 条目时目录为空路径。
+    /// 以 init 条目记录的身份组装：目录取元数据里的当前目录（没有时取 init 条目），父会话与版本
+    /// 取 init 条目；没有 init 条目且没有当前目录时目录为空路径。
     ///
     /// `sub_session_parent` 是子代理扫描给出的父会话（只有 `withSubSession` 打开、或按父会话查询时
     /// 才有值）：它同时说明「这条会话的转录在父会话目录的 `subagents/` 下」，因此形态记 `Parent`。
@@ -203,10 +201,7 @@ impl Facts {
         created: Option<u64>,
         sub_session_parent: Option<SessionId>,
     ) -> Self {
-        let directory = init
-            .as_ref()
-            .map(|init| init.cwd.clone())
-            .unwrap_or_default();
+        let directory = current_directory(init.as_ref(), &metas);
         let parent_id = init
             .as_ref()
             .and_then(|init| init.parent_session_id.clone())
@@ -618,6 +613,18 @@ fn filter_directory(params: &ListSessionsParams) -> Result<Option<PathBuf>, Sess
         }
         _ => Ok(params.directory.clone()),
     }
+}
+
+/// 未登记会话的当前目录：元数据里的非空 `cwd` 字符串（`cd` 的投影）优先，回退 init 条目记录的
+/// 目录；都没有时为空路径。
+///
+/// 已登记会话不走这里——注册表保存当前目录。列表与详情共用这一份口径。
+fn current_directory(init: Option<&InitInfo>, metas: &HashMap<String, MetaValue>) -> PathBuf {
+    meta_text(metas, CWD_META_FIELD)
+        .filter(|cwd| !cwd.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| init.map(|init| init.cwd.clone()))
+        .unwrap_or_default()
 }
 
 /// init 条目记录的目录；没有 init 条目，或 init 条目没有目录时为 `NotFound`。
