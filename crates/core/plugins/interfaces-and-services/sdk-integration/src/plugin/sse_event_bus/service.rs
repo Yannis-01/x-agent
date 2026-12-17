@@ -146,14 +146,24 @@ impl SseEventBusService {
         }
     }
 
-    /// Bounded live text only. Never append previews or advance the replay cursor.
+    /// Bounded live text and fixed progress indicators only. Never append previews or advance the replay cursor.
     pub fn preview_text(&self, event: core_contracts::sse_event::PublicEventEnvelope) {
+        let allowed = match event.r#type.as_str() {
+            "message.updated" | "message.part.delta" => true,
+            "message.part.updated" => {
+                let part = &event.properties["part"];
+                part["type"] == "reasoning"
+                    && part["sessionID"].as_str() == event.session_id.as_deref()
+                    && matches!(
+                        part["text"].as_str(),
+                        Some("Waiting for model…" | "Thinking…" | "Preparing tool calls…")
+                    )
+            }
+            _ => false,
+        };
         if self.previews.receiver_count() == 0
             || self.is_retired()
-            || !matches!(
-                event.r#type.as_str(),
-                "message.updated" | "message.part.delta"
-            )
+            || !allowed
             || event.session_id.as_deref().is_none_or(str::is_empty)
             || event.workspace.as_deref().is_none_or(str::is_empty)
             || event.visibility != core_contracts::sse_event::EnvelopeVisibility::Public

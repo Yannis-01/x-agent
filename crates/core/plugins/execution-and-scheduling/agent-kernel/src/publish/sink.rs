@@ -96,14 +96,20 @@ impl SseEventSink {
     /// Resolve workspace, session scope and message parent from the same host binding.
     fn preview_delta(&self, delta: &EphemeralDelta) -> Option<()> {
         use agent_runtime_contracts::agent_kernel::DeltaKind;
-        use core_contracts::sse_event::{EnvelopeVisibility, PublicEventEnvelope};
-        use serde_json::json;
-        // Report the phase once per block. Never forward private reasoning or
-        // partial arguments, and never show a speculative call as running.
-        let progress = match delta.kind {
-            DeltaKind::Reasoning if delta.segment_seq == 1 => Some("Thinking…"),
-            DeltaKind::ToolPreview if delta.segment_seq == 1 => Some("Preparing tool calls…"),
-            DeltaKind::Text => None,
+        let (name, text) = match delta.kind {
+            DeltaKind::Reasoning if delta.segment_seq == 1 => ("message.part.updated", "Thinking…"),
+            DeltaKind::ToolPreview if delta.segment_seq == 1 => {
+                ("message.part.updated", "Preparing tool calls…")
+            }
+            DeltaKind::Text => (
+                "message.part.delta",
+                delta
+                    .payload
+                    .content
+                    .get("text")?
+                    .as_str()
+                    .filter(|s| !s.is_empty())?,
+            ),
             _ => return None,
         };
         let turn = self
@@ -114,22 +120,41 @@ impl SseEventSink {
             .find(|record| record.run_id == delta.run_id && record.attempt_id == delta.attempt_id)?
             .turn_id
             .clone();
-        let ctx = self.contexts.as_ref()?.context_for(&turn, &delta.run_id)?;
-        if ctx.run_id != delta.run_id {
+        self.preview_part(
+            &turn,
+            &delta.run_id,
+            &delta.attempt_id,
+            delta.segment_id.as_str(),
+            delta.segment_seq,
+            name,
+            text,
+        )
+    }
+
+    fn preview_part(
+        &self,
+        turn: &core_contracts::TurnId,
+        run: &core_contracts::agent_kernel::RunId,
+        attempt: &core_contracts::agent_kernel::AttemptId,
+        segment: &str,
+        seq: u64,
+        kind: &str,
+        text: &str,
+    ) -> Option<()> {
+        use core_contracts::sse_event::{EnvelopeVisibility, PublicEventEnvelope};
+        use serde_json::json;
+        let ctx = self.contexts.as_ref()?.context_for(turn, run)?;
+        if &ctx.run_id != run {
             return None;
         }
         let workspace = ctx.workspace.filter(|s| !s.is_empty())?;
         let session = ctx.session_id.as_str();
         let parent = ctx.input_message_id.filter(|s| !s.is_empty())?;
-        let fact = agent_core_kernel::r#loop::model_response_id(&delta.attempt_id);
-        let id = super::projector::message_id(&turn, &fact).ok()?;
+        let fact = agent_core_kernel::r#loop::model_response_id(attempt);
+        let id = super::projector::message_id(turn, &fact).ok()?;
         let now = chrono::Utc::now();
         let send = |name: &str, properties| {
-            let key = format!(
-                "preview:{id}:{}:{}:{name}",
-                delta.segment_id.as_str(),
-                delta.segment_seq
-            );
+            let key = format!("preview:{id}:{segment}:{seq}:{name}");
             self.bus.preview(
                 PublicEventEnvelope::new(key, name, now.to_rfc3339(), properties)
                     .with_visibility(EnvelopeVisibility::Public)
@@ -137,32 +162,26 @@ impl SseEventSink {
                     .with_session_id(session),
             );
         };
-        if delta.segment_seq == 1 {
+        if seq == 1 {
             send(
                 "message.updated",
                 json!({"info":{"id":id,"sessionID":session,"parentID":parent,
                 "role":"assistant","time":{"created":now.timestamp_millis()}}}),
             );
         }
-        if let Some(label) = progress {
+        if kind == "message.part.updated" {
             let time = now.timestamp_millis();
             send(
                 "message.part.updated",
                 json!({
                     "time":time, "part":{
                         "id":format!("{id}-progress"), "sessionID":session, "messageID":id,
-                        "type":"reasoning", "text":label, "time":{"start":time,"end":time}
+                        "type":"reasoning", "text":text, "time":{"start":time,"end":time}
                     }
                 }),
             );
             return Some(());
         }
-        let text = delta
-            .payload
-            .content
-            .get("text")?
-            .as_str()
-            .filter(|s| !s.is_empty())?;
         send(
             "message.part.delta",
             json!({"sessionID":session,"messageID":id,"partID":format!("{id}-0"),"field":"text","delta":text}),
@@ -376,7 +395,18 @@ impl EventSink for SseEventSink {
                 attempt_id: record.attempt_id.clone(),
                 request_digest: record.request_digest.clone(),
             };
+            let turn = record.turn_id.clone();
+            let run = record.run_id.clone();
             self.lock_audit()?.push(record);
+            self.preview_part(
+                &turn,
+                &run,
+                &accepted.attempt_id,
+                "dispatch",
+                1,
+                "message.part.updated",
+                "Waiting for model…",
+            );
             Ok(accepted)
         })
     }
