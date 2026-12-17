@@ -629,13 +629,15 @@ impl Plugin for PermissionEvaluatePlugin {
                             {
                                 resolution
                             }
-                            PreToolDecision::Deny { reason, .. }
-                            | PreToolDecision::Deferred { reason } => {
+                            PreToolDecision::Deny { reason, .. } => {
                                 AskResolution::Rejected { reason }
                             }
                             PreToolDecision::Ask { .. } => AskResolution::Rejected {
                                 reason: "审批等待期间权限已变更，请重新发起操作".into(),
                             },
+                            // 权限层自身不会产生 Deferred；该分支仅保持契约穷尽，
+                            // 并按不可确认处理，避免把推迟误报成拒绝。
+                            PreToolDecision::Deferred { .. } => AskResolution::Unavailable,
                         })
                     })
                 },

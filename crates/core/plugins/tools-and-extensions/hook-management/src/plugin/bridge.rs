@@ -699,10 +699,10 @@ pub(super) fn register(
 
     // UserPromptSubmit 有两个入口，按 Run 去重，只执行一次：
     //
-    // 1. `loop.prompt`（LoopPromptWaterfall）：契约上正确的位置——「用户输入写入会话前的
-    //    明确改写入口」。新内核还没有派发它，这里保留订阅，等内核补上派发点即可直接生效。
-    // 2. `loop.lifecycle` 的 BeforeLoopStart：Run 开始（= 本次用户提交受理后、模型请求前），
-    //    是当前唯一能收到该 Hook 的时机。
+    // 1. `loop.prompt`（LoopPromptWaterfall）：契约上的正确位置——「用户输入写入会话前的
+    //    明确改写入口」，输入落库前完成改写或拒绝。
+    // 2. `loop.lifecycle` 的 BeforeLoopStart：兜底入口，覆盖没有经过 `loop.prompt` 的
+    //    恢复场景；此时输入已落库，只能阻断本轮，不能改写。
     //
     // 输入正文：内核受理 Run 时已把这次输入作为用户消息确认进会话，所以从会话消息读。
     let ups_seen: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>> =

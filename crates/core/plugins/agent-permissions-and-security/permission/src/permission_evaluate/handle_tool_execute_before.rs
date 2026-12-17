@@ -70,6 +70,8 @@ pub fn stricter(left: PreToolDecision, right: PreToolDecision) -> PreToolDecisio
     match (left, right) {
         (decision @ PreToolDecision::Deny { .. }, _)
         | (_, decision @ PreToolDecision::Deny { .. }) => decision,
+        (deferred @ PreToolDecision::Deferred { .. }, _)
+        | (_, deferred @ PreToolDecision::Deferred { .. }) => deferred,
         (PreToolDecision::Ask { reason: left }, PreToolDecision::Ask { reason: right }) => {
             PreToolDecision::Ask {
                 reason: if left == right {

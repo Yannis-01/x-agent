@@ -45,8 +45,8 @@ async fn generated_clients_use_versioned_paths_and_shared_error_envelope() {
         .route("/api/v1/global/health", get(|| async {
             Json(json!({"healthy": true, "version": "test"}))
         }))
-        .route("/api/v1/models", get(|OriginalUri(uri): OriginalUri| async move {
-            assert_eq!(uri.path(), "/api/v1/models");
+        .route("/api/v1/config/providers", get(|OriginalUri(uri): OriginalUri| async move {
+            assert_eq!(uri.path(), "/api/v1/config/providers");
             Json(json!({"providers": [], "default": {}}))
         }))
         .route("/api/v2/global/health", get(|| async {
@@ -88,7 +88,7 @@ async fn generated_clients_use_versioned_paths_and_shared_error_envelope() {
     let current = v2::create_code_agent_client(options.clone()).await.unwrap();
     assert!(old.global_health().await.unwrap().data.unwrap().healthy);
     assert!(
-        old.models_list(None)
+        old.config_providers(None)
             .await
             .unwrap()
             .data

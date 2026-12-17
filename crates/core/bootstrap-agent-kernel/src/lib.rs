@@ -232,6 +232,7 @@ fn verdict_lookup_from(
             PermissionVerdict::Deny { .. } | PermissionVerdict::Unavailable => {
                 ToolPermissionVerdict::Deny
             }
+            PermissionVerdict::Deferred { .. } => ToolPermissionVerdict::Deferred,
         })
     })
 }

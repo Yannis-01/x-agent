@@ -210,9 +210,8 @@ impl Span {
         let outcome = match result.outcome() {
             Ok(ToolOutcome::Completed(value)) if value.is_error => OperationOutcome::BusinessError,
             Ok(ToolOutcome::Completed(_)) => OperationOutcome::Success,
-            Ok(ToolOutcome::Denied { .. } | ToolOutcome::Deferred { .. }) => {
-                OperationOutcome::Denied
-            }
+            Ok(ToolOutcome::Denied { .. }) => OperationOutcome::Denied,
+            Ok(ToolOutcome::Deferred { .. }) => OperationOutcome::Abandoned,
             Err(error) => error_outcome(error),
         };
         let execution = match result.execution() {
@@ -263,8 +262,9 @@ pub(super) fn before_decision_only(
     match value {
         PreToolDecision::Allow => (RecordedDecision::Allow, OperationOutcome::Success),
         PreToolDecision::Ask { .. } => (RecordedDecision::Ask, OperationOutcome::Success),
-        PreToolDecision::Deny { .. } | PreToolDecision::Deferred { .. } => {
-            (RecordedDecision::Deny, OperationOutcome::Denied)
+        PreToolDecision::Deny { .. } => (RecordedDecision::Deny, OperationOutcome::Denied),
+        PreToolDecision::Deferred { .. } => {
+            (RecordedDecision::Deferred, OperationOutcome::Abandoned)
         }
     }
 }

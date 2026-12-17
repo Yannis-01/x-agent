@@ -86,9 +86,13 @@ impl HookHost for Host {
     fn condition<'a>(&'a self, _: &'a str, _: &'a Value) -> HookFuture<'a, bool> {
         Box::pin(async { Ok(true) })
     }
-    fn execute<'a>(&'a self, _: &'a HookInvocation) -> HookFuture<'a, HookRawOutput> {
+    fn execute<'a>(&'a self, invocation: &'a HookInvocation) -> HookFuture<'a, HookRawOutput> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inputs
+                .lock()
+                .unwrap()
+                .push(invocation.request.input.clone());
             tokio::time::sleep(self.delay).await;
             Ok(self.raw.clone())
         })

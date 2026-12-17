@@ -356,11 +356,10 @@ fn decode_event_effects(
         result.effects.initial_user_message = string_field(output, "initialUserMessage")?;
     }
     if event == "PostToolUse" {
-        // 3.x/Claude: PostToolUse 的输出项替换工具结果并进模型。
-        result.updated_tool_output = output
-            .get("updatedToolOutput")
-            .or_else(|| output.get("updatedMCPToolOutput"))
-            .cloned();
+        // Claude: 两个字段作用域不同，可以同时出现，必须分开保留。
+        // `updatedToolOutput` 对所有工具生效；`updatedMCPToolOutput` 只对 MCP 工具生效。
+        result.updated_tool_output = output.get("updatedToolOutput").cloned();
+        result.updated_mcp_tool_output = output.get("updatedMCPToolOutput").cloned();
     }
     if event == "WorktreeCreate" {
         result.worktree_path = string_field(output, "worktreePath")?;

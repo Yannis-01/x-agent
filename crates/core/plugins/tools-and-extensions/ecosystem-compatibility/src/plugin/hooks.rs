@@ -11,10 +11,6 @@ use cac_llm_contracts::{
     ModelRequestBeforeArgs, ModelRequestBeforeEvent, ModelRequestFinishedArgs,
     ModelRequestFinishedEvent, ModelRequestView,
 };
-use cmdline_contracts::{
-    BeforeExecuteDecision, CommandBeforeExecuteArgs, CommandBeforeExecuteEvent, CommandIntent,
-    OptionValue,
-};
 use codeagent_compatibility_plugin_host_manager::standard::PERMISSION_EVENT;
 use codeagent_compatibility_plugin_host_manager::{
     DecisionKind, EventNotify, HookContext, HookInvokeRequest, HookInvokeResponse, HookPhase,
@@ -41,17 +37,20 @@ use context_management_contracts::session_management::service::compact::{
 use cordis_plugin_sdk::{Listener, PluginRunContext};
 use core_contracts::sse_event::ServerEvent;
 use core_contracts::structured_model::{
-    AdapterCall, AdapterMessage, ContentBlock, MessageContent, Role, SystemBlock,
+    AdapterCall, AdapterMessage, ContentBlock, MessageContent, Role, SystemBlock, ToolSchema,
 };
 use serde_json::{Value, json};
 use shell_contracts::{ShellSpawnEvent, ShellSpawnRequest};
-use skill_command_contracts::{CommandDefinitionsArgs, CommandDefinitionsHook, HookCommand};
+use skill_command_contracts::{
+    CommandDefinitionsArgs, CommandDefinitionsHook, HookCommand, SlashCommandBeforeSubmitArgs,
+    SlashCommandBeforeSubmitEvent,
+};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     ffi::OsString,
     io,
-    sync::atomic::{AtomicU64, Ordering},
     sync::{Arc, Mutex},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tool_execution_contracts::{
@@ -412,7 +411,13 @@ async fn loop_llm_request_hooks(
             })
         })
         .unwrap_or_else(|| json!({}));
-    system_transform_prompt(bridge, &session_id, &model, &mut args.request.system_prompt).await;
+    system_transform_prompt(
+        bridge,
+        &session_id,
+        &model,
+        &mut args.request.system_prompt,
+    )
+    .await;
 
     let original = args.request.messages.clone();
     let mut view = json!({
@@ -460,6 +465,96 @@ async fn loop_llm_request_hooks(
         &model,
     )
     .await;
+
+    tool_definition_hooks(bridge, &session_id, &mut args.request.tools).await;
+}
+
+/// 旧 CodeAgent 的 `tool.definition` 在工具进入模型可见清单前逐个触发，扩展可以改写
+/// 工具描述与参数 schema。挂在 `LoopLlmRequestPreWaterfall` 上：`LoopLlmRequestView.tools`
+/// 就是本次请求下发给模型的清单；工具目录接口本身是同步的，不能在它里面发异步钩子。
+async fn tool_definition_hooks(
+    bridge: &SidecarBridge,
+    session_id: &str,
+    tools: &mut [ToolSchema],
+) {
+    if tools.is_empty() {
+        return;
+    }
+    // 对当前会话可见的插件里没有声明这个钩子时不派发，避免每次模型请求都为
+    // 每个工具跑一次往返。
+    let listens = bridge
+        .declared_hook_listeners("tools/definition", HookPhase::Before)
+        .iter()
+        .any(|id| {
+            bridge.allows_plugin_for_session(id, session_id) && !bridge.is_plugin_disabled(id)
+        });
+    if !listens {
+        return;
+    }
+    for tool in tools {
+        let definition = json!({
+            "description": tool.description.clone(),
+            "parameters": tool.input_schema.clone(),
+        });
+        let data = json!({
+            "toolName": tool.name,
+            "toolID": tool.name,
+            "definition": definition.clone(),
+        });
+        let Some(response) = invoke_hook(
+            bridge,
+            "tools/definition",
+            HookPhase::Before,
+            data,
+            session_id,
+            None,
+            DEFAULT_BUDGET_MS,
+        )
+        .await
+        else {
+            continue;
+        };
+        let mut view = json!({ "definition": definition });
+        if apply_plugin_patches(
+            &mut view,
+            "tools/definition",
+            HookPhase::Before,
+            &response.plugins,
+        )
+        .is_err()
+        {
+            continue;
+        }
+        let Some(next) = view.get("definition") else {
+            continue;
+        };
+        apply_tool_definition(tool, next);
+    }
+}
+
+/// 把扩展改写后的工具定义写回 schema。字段缺失时保持原值。
+fn apply_tool_definition(tool: &mut ToolSchema, next: &Value) {
+    match next.get("description") {
+        Some(Value::String(description)) => tool.description = Some(description.clone()),
+        // 扩展把描述显式置空表示隐藏描述，与旧 CodeAgent 的写回规则一致。
+        Some(Value::Null) => tool.description = None,
+        _ => {}
+    }
+    if let Some(parameters) = next.get("parameters") {
+        // 参数 schema 必须是 object 类型的 JSON Schema，或布尔形式的 schema；
+        // 其他形态会让本次请求的工具清单非法。
+        let valid = match parameters {
+            Value::Object(map) => map
+                .get("type")
+                .and_then(Value::as_str)
+                .is_none_or(|kind| kind == "object"),
+            Value::Bool(_) => true,
+            _ => false,
+        };
+        if valid {
+            tool.input_schema = parameters.clone();
+        }
+    }
 }
 
 /// 旧 CodeAgent 的 `chat.message` 是逐条消息触发：输入带角色与消息标识，
@@ -565,8 +660,8 @@ async fn system_transform_prompt(
         .collect::<Vec<_>>();
     let mut data = json!({"system": texts});
     if let Some(object) = data.as_object_mut() {
-        object.insert("sessionID".to_owned(), Value::String(session_id.to_owned()));
-        object.insert("model".to_owned(), model.clone());
+         object.insert("sessionID".to_owned(), Value::String(session_id.to_owned()));
+         object.insert("model".to_owned(), model.clone());
     }
     let Some(response) = invoke_hook(
         bridge,
@@ -1482,45 +1577,82 @@ pub(crate) fn install_command_execute(
 ) -> io::Result<()> {
     let bridge = bridge.clone();
     context
-        .on(Listener::<CommandBeforeExecuteEvent>::around(
-            move |_, args: Arc<CommandBeforeExecuteArgs>, next| {
+        .on(Listener::<SlashCommandBeforeSubmitEvent>::around(
+            move |_, args: Arc<SlashCommandBeforeSubmitArgs>, next| {
                 let bridge = bridge.clone();
                 Box::pin(async move {
-                    let decision = next.run(args.clone()).await?;
-                    let data = command_intent_data(args.intent());
+                    let content = next.run(args.clone()).await?;
+                    let session_id = args.session_id.clone().unwrap_or_default();
+                    // 没有插件声明这个钩子时不派发，避免每次斜杠命令都白跑一次往返。
+                    if !bridge.listens_for_session(
+                        "commands/execute",
+                        HookPhase::Before,
+                        &session_id,
+                    ) {
+                        return Ok(content);
+                    }
+                    // 命令已经展开成最终内容：把它作为单个文本片段预填给扩展，
+                    // 扩展改写后拼回字符串。触发时机与旧 CodeAgent 一致，扩展因此能
+                    // 读到并改写展开结果。进程级的 `cmdline.before_execute` 不是这个
+                    // 钩子的挂点，它没有会话，也不针对 `/命令`。
+                    let parts = json!([{ "type": "text", "text": content }]);
+                    let data = json!({
+                        "command": args.name,
+                        "arguments": args.raw_args,
+                        "parts": parts,
+                    });
                     let Some(response) = invoke_hook(
                         &bridge,
                         "commands/execute",
-                        // 标准事件表与适配器 Profile 都把命令执行前登记为 `before`
-                        // 相位（链式改写）。此前这里发的是 `decide`，相位对不上，
-                        // 适配器找不到对应钩子，`command.execute.before` 永不触发。
                         HookPhase::Before,
                         data,
-                        "",
+                        &session_id,
                         None,
                         DEFAULT_BUDGET_MS,
                     )
                     .await
                     else {
-                        return Ok(decision);
+                        return Ok(content);
                     };
-                    if let PreToolDecision::Deny { reason, .. } = merge_outcomes(&response.plugins)
+                    let mut view = json!({ "parts": [{ "type": "text", "text": content }] });
+                    if apply_plugin_patches(
+                        &mut view,
+                        "commands/execute",
+                        HookPhase::Before,
+                        &response.plugins,
+                    )
+                    .is_err()
                     {
-                        let reason = if reason.trim().is_empty() {
-                            "blocked by extension".to_owned()
-                        } else {
-                            reason
-                        };
-                        return Ok(
-                            BeforeExecuteDecision::abort(reason).expect("reason is not empty")
-                        );
+                        return Ok(content);
                     }
-                    Ok(decision)
+                    Ok(parts_to_text(view.get("/parts")).unwrap_or(content))
                 })
             },
         ))
         .map_err(io::Error::other)?;
     Ok(())
+}
+
+/// 把扩展改写后的片段拼回提交内容。只取文本片段；没有文本片段时返回 `None`，
+/// 由调用方保留处理程序给出的原内容。
+fn parts_to_text(parts: Option<&Value>) -> Option<String> {
+    let items = parts?.as_array()?;
+    let texts = items
+        .iter()
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>();
+    if texts.is_empty() {
+        // 显式的空数组表示清空内容；只剩非文本片段时保留原内容，避免把图片等
+        // 片段当成"没有改写"而丢弃扩展的意图。
+        return if items.is_empty() {
+            Some(String::new())
+        } else {
+            None
+        };
+    } else {
+        Some(texts.join("\n"))
+    }
 }
 
 pub(crate) fn install_shell_env(
@@ -1602,25 +1734,6 @@ fn shell_env_from_view(
             (key, value)
         })
         .collect()
-}
-
-fn command_intent_data(intent: &CommandIntent) -> Value {
-    let options = intent
-        .options
-        .iter()
-        .map(|(key, value)| {
-            let json = match value {
-                OptionValue::Present => json!(true),
-                OptionValue::Text(text) => json!(text),
-            };
-            (key.clone(), json)
-        })
-        .collect::<serde_json::Map<String, Value>>();
-    json!({
-        "command": intent.id,
-        "positionals": intent.positionals,
-        "options": options,
-    })
 }
 
 pub(crate) async fn install_tool_before(
@@ -1835,6 +1948,13 @@ async fn tool_after(
     let mut view = json!({"output": tool_output_view(&draft)});
     apply_plugin_patches(&mut view, "tools/call", HookPhase::After, &response.plugins)
         .map_err(|detail| ToolRuntimeError::Execution { detail })?;
+    // 先应用顶层 metadata（null 表示清空），再让 /output/output 的对象形态覆盖。
+    // 这样扩展改哪一层都能生效；两层同时改写时以更具体的对象形态为准。
+    match view.pointer("/output/metadata") {
+        Some(Value::Null) => draft.result.structured = None,
+        Some(metadata) => draft.result.structured = Some(metadata.clone()),
+        None => {}
+    }
     match view.pointer("/output/output") {
         Some(Value::String(content)) => {
             draft.result.content = content.clone();
@@ -1977,10 +2097,9 @@ async fn permission_ask(
     };
     match permission_decision(&response.plugins) {
         PreToolDecision::Allow => Ok(AskResolution::Allow),
-        PreToolDecision::Deny { reason, .. } | PreToolDecision::Deferred { reason } => {
-            Ok(AskResolution::Rejected { reason })
-        }
+        PreToolDecision::Deny { reason, .. } => Ok(AskResolution::Rejected { reason }),
         PreToolDecision::Ask { .. } => Err(ToolRuntimeError::Unavailable),
+        PreToolDecision::Deferred { .. } => Err(ToolRuntimeError::Unavailable),
     }
 }
 
@@ -2025,19 +2144,35 @@ async fn notify_server_event(bridge: &SidecarBridge, event: ServerEvent) {
     // 而扩展只认契约登记的对外事件名（例如 message.part.delta）。SDK 的 SSE 输出
     // 已经在读侧做了这层翻译；扩展事件通路必须走同一套翻译，否则领域名会被
     // 契约校验判为未登记而丢弃。
-    let envelope = core_contracts::sse_event::PublicEventEnvelope::new(
+    let mut envelope = core_contracts::sse_event::PublicEventEnvelope::new(
         event.id.clone(),
         event.event_type.clone(),
         event.created_at.clone(),
         event.payload.clone(),
     )
     .with_visibility(core_contracts::sse_event::EnvelopeVisibility::Public);
+    // 部分对外事件（例如 permission.asked）的会话标识取自事件外层而不是载荷；
+    // 漏掉它会让读侧翻译失败，回退成没有会话的原始载荷。
+    if let Some(session_id) = &event.session_id {
+        envelope = envelope.with_session_id(session_id.clone());
+    }
     let (event_type, payload) =
         match codeagent_plugin_sdk_integration::plugin::sdk_event_adapter::adapt_public_event(
             &envelope,
         ) {
             Some((wire_type, wire_payload)) => (wire_type.to_owned(), wire_payload),
-            None => (event.event_type.clone(), event.payload.clone()),
+            None => {
+                // 未适配的记录按原样转发，但要补上会话标识：会话路由只认载荷里的
+                // sessionID，缺了它会话级 bridge 会直接丢弃这条事件。
+                let mut payload = event.payload.clone();
+                if let Some(session_id) = &event.session_id
+                    && let Value::Object(map) = &mut payload
+                {
+                    map.entry("sessionID".to_owned())
+                        .or_insert_with(|| Value::String(session_id.clone()));
+                }
+                (event.event_type.clone(), payload)
+            }
         };
     let payload = match payload {
         Value::Object(map) => Some(map),
@@ -2221,6 +2356,8 @@ fn strict_decision(
     match (current, next) {
         (PreToolDecision::Deny { reason, code }, _)
         | (_, PreToolDecision::Deny { reason, code }) => PreToolDecision::Deny { reason, code },
+        (deferred @ PreToolDecision::Deferred { .. }, _)
+        | (_, deferred @ PreToolDecision::Deferred { .. }) => deferred,
         (PreToolDecision::Ask { reason }, _) | (_, PreToolDecision::Ask { reason }) => {
             PreToolDecision::Ask { reason }
         }

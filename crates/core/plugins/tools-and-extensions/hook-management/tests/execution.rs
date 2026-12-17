@@ -264,10 +264,16 @@ async fn global_disable_only_affects_settings_and_query_reports_unavailable_even
     let (fiber, service) = mount(
         &runtime,
         host,
-        vec![registration(definition(
-            "PostRewind",
-            json!({"type":"command","command":"fixture"}),
-        ))],
+        vec![
+            registration(definition(
+                "PreToolUse",
+                json!({"type":"command","command":"fixture"}),
+            )),
+            registration(definition(
+                "PostRewind",
+                json!({"type":"command","command":"fixture"}),
+            )),
+        ],
     )
     .await;
     let list = service
@@ -275,7 +281,7 @@ async fn global_disable_only_affects_settings_and_query_reports_unavailable_even
         .list(&std::env::current_dir().unwrap(), "session")
         .unwrap();
     assert_eq!(list.len(), 1);
-    assert!(!list[0].trigger_available);
+    assert!(list[0].trigger_available);
     service.0.set_disabled(true).unwrap();
     let disabled = service
         .0

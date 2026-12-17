@@ -235,6 +235,16 @@ impl Drop for CancelAssessment {
 /// by another.
 pub(crate) fn restrict(current: PreToolDecision, next: PreToolDecision) -> PreToolDecision {
     match (current, next) {
+        (
+            PreToolDecision::Deferred { reason: left },
+            PreToolDecision::Deferred { reason: right },
+        ) => PreToolDecision::Deferred {
+            reason: if left == right {
+                left
+            } else {
+                format!("{left}\n{right}")
+            },
+        },
         (PreToolDecision::Ask { reason: left }, PreToolDecision::Ask { reason: right }) => {
             PreToolDecision::Ask {
                 reason: if left == right {

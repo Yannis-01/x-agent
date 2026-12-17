@@ -1464,7 +1464,6 @@ dependencies = [
  "agent-runtime-contracts",
  "async-trait",
  "cac-llm-contracts",
- "cmdline-contracts",
  "codeagent-compatibility-plugin-host-manager",
  "codeagent-plugin-observability-service",
  "codeagent-plugin-sdk-integration",
@@ -1626,6 +1625,7 @@ dependencies = [
  "agent-plugin-http",
  "agent-runtime-contracts",
  "codeagent-plugin-configuration-and-feature-flags",
+ "codeagent-plugin-fs",
  "codeagent-plugin-local-subprocess-executor",
  "codeagent-plugin-tool-runtime",
  "configuration-and-feature-flags-contracts",
@@ -2532,7 +2532,11 @@ dependencies = [
 name = "codeagent-plugin-tool-deferred-discovery"
 version = "0.1.0"
 dependencies = [
+ "codeagent-plugin-configuration-and-feature-flags",
+ "codeagent-plugin-environment-management",
  "codeagent-plugin-observability-service",
+ "codeagent-plugin-permission",
+ "codeagent-plugin-permission-approval",
  "codeagent-plugin-tool-runtime",
  "cordis-plugin-sdk",
  "core-contracts",
@@ -2540,6 +2544,7 @@ dependencies = [
  "environment-management-contracts",
  "observability-service-contracts",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
  "tool-deferred-discovery-contracts",

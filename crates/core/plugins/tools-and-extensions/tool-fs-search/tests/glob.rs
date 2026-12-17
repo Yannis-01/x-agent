@@ -364,15 +364,17 @@ async fn real_before_policies_observe_the_same_frozen_input_and_ask_never_starts
         );
         match decision {
             PreToolDecision::Allow => assert_eq!(paths(&outcome), ["file.txt"]),
-            PreToolDecision::Deferred { .. } => assert!(matches!(
-                outcome.outcome(),
-                Ok(ToolOutcome::Deferred { .. })
-            )),
             PreToolDecision::Deny { .. } => {
                 assert!(matches!(outcome.outcome(), Ok(ToolOutcome::Denied { .. })))
             }
             PreToolDecision::Ask { .. } => {
                 assert_eq!(outcome.outcome(), &Err(ToolRuntimeError::Unavailable))
+            }
+            PreToolDecision::Deferred { .. } => {
+                assert!(matches!(
+                    outcome.outcome(),
+                    Ok(ToolOutcome::Deferred { .. })
+                ))
             }
         }
         assert_eq!(
