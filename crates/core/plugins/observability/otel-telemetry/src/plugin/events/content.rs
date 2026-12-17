@@ -18,7 +18,15 @@ fn result_body(content: &str, structured: Option<&serde_json::Value>) -> Body {
     Body::raw(content)
 }
 
-pub(super) fn subscribe(sink: &Sink<'_>) -> Result<(), ResourceError> {
+pub(super) fn tool_input(capture: bool, value: &serde_json::Value) -> Body {
+    if capture {
+        Body::json(value)
+    } else {
+        Body::default()
+    }
+}
+
+fn messages(sink: &Sink<'_>) -> Result<(), ResourceError> {
     sink.listen::<ev::AgentLoopStartEvent>(|e, _| {
         let p = e.properties;
         notice(Notice::Submission {
@@ -84,11 +92,18 @@ pub(super) fn subscribe(sink: &Sink<'_>) -> Result<(), ResourceError> {
             text: Body::raw(&text),
         })
     })?;
-    sink.listen::<ev::ToolCallCompletedEvent>(|e, _| {
+    Ok(())
+}
+
+pub(super) fn subscribe(sink: &Sink<'_>, capture: bool) -> Result<(), ResourceError> {
+    if capture {
+        messages(sink)?;
+    }
+    sink.listen::<ev::ToolCallCompletedEvent>(move |e, _| {
         let p = e.properties;
         let (outcome, details) = labels::tool(&p.result);
         let output = match &p.result {
-            ToolResult::Completed(data) => {
+            ToolResult::Completed(data) if capture => {
                 Some(result_body(&data.content, data.structured.as_ref()))
             }
             _ => None,
@@ -101,22 +116,22 @@ pub(super) fn subscribe(sink: &Sink<'_>) -> Result<(), ResourceError> {
             },
             outcome,
             details,
-            input: Body::json(&p.input),
+            input: tool_input(capture, &p.input),
             output,
         })
     })?;
     // AgentKernel may only publish execution-layer notifications. A matching
     // upper-layer call always wins, so the same operation is never counted twice.
-    sink.listen::<ToolRunningEvent>(|p, stats| {
+    sink.listen::<ToolRunningEvent>(move |p, stats| {
         notice(Notice::Running {
             invocation: p.invocation,
-            input: Body::json(&p.effective_arguments),
+            input: tool_input(capture, &p.effective_arguments),
             session: id(p.caller.session_id().as_str())?,
             call: key(p.call.call_id.as_str())?,
             name: optional_name(p.call.name.as_str(), stats),
         })
     })?;
-    sink.listen::<ToolResultEvent>(|p, _| {
+    sink.listen::<ToolResultEvent>(move |p, _| {
         let r = p.result;
         let input = r.effective_arguments().unwrap_or(&r.call().arguments);
         let (outcome, output, truncated) = match r.outcome() {
@@ -126,7 +141,7 @@ pub(super) fn subscribe(sink: &Sink<'_>) -> Result<(), ResourceError> {
                 } else {
                     Outcome::Completed
                 },
-                Some(result_body(&d.content, d.structured.as_ref())),
+                capture.then(|| result_body(&d.content, d.structured.as_ref())),
                 Some(d.truncated),
             ),
             Ok(ToolOutcome::Denied { .. }) => (Outcome::Rejected, None, None),
@@ -142,7 +157,7 @@ pub(super) fn subscribe(sink: &Sink<'_>) -> Result<(), ResourceError> {
                 failure: None,
                 truncated,
             },
-            input: Body::json(input),
+            input: tool_input(capture, input),
             output,
         })
     })

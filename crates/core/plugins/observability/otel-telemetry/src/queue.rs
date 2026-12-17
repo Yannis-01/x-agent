@@ -4,6 +4,7 @@ use crate::wire::Span;
 use tokio::sync::mpsc;
 
 pub(crate) struct Output {
+    pub traces: bool,
     pub roots: mpsc::Sender<Span>,
     pub signals: Option<mpsc::Sender<Span>>,
     pub children: mpsc::Sender<Span>,
@@ -68,6 +69,7 @@ pub(crate) fn channels(runs: usize, operations: usize) -> (Output, Queues) {
     let (children, spans) = mpsc::channel(operations);
     (
         Output {
+            traces: true,
             roots,
             children,
             signals: None,

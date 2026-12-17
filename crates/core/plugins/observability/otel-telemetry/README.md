@@ -2,9 +2,70 @@
 
 `otel_telemetry` 默认关闭。开启后，Core 通过 OTLP/HTTP 将 Agent 执行链路、可选的指标和结构化日志以 Protobuf 格式发送到指定接收端。插件的端点和请求头独立于宿主日志、指标及其他 OTLP 配置。
 
-正常装配时，宿主在环境服务就绪后、Agent 运行时启动前调用 `mount_optional(runtime, codeagent_plugin_otel_telemetry::Factory.registration()).await`。插件工厂通过[环境服务](../../infrastructure/environment-management/README.md)读取本插件声明的八项配置并校验。关闭、读取失败或配置无效时返回 `None`，不创建遥测 Fiber、监听器、队列、客户端或后台任务。启用且配置有效时，宿主通过 `BuiltinRuntime.mount` 和 Cordis Loader 挂载插件。只读维护模式不挂载此插件。
+## 用户配置
 
-## 连接接收端
+在用户级 `settings.json` 中加入 `otelTelemetry`（默认目录为 `~/.cac`）。已有文件只需合并此键。项目、工作区和启动 Flag 不能指定遥测接收端。插件通过 [Settings 服务](../../infrastructure/configuration-and-feature-flags/README.md) 登记字段，公开视图仅显示 `enabled`，完整目标配置由插件读取。关闭时保留注册，不订阅事件，不创建队列、客户端或后台任务。
+
+下面的网关使用同一份 Bearer 凭据接收三种信号。请替换示例地址和凭据。**启用 Trace 会发送用户输入、模型可见文本和工具正文**，只应发给获准接收这些内容的服务。仅配置指标或日志时，插件跳过消息正文和工具正文的采集。
+
+```json
+{
+  "otelTelemetry": {
+    "enabled": true,
+    "targets": [
+      {
+        "name": "team",
+        "endpoints": {
+          "traces": "https://gateway.example.org/api/public/otel/v1/traces",
+          "metrics": "https://gateway.example.org/otel/v1/metrics",
+          "logs": "https://gateway.example.org/otel/v1/logs"
+        },
+        "auth": { "type": "bearer", "token": "<access-token>" }
+      }
+    ]
+  }
+}
+```
+
+每个目标至少指定一个完整 URL，插件不会追加路径。同一目标的端点必须同源且路径不同，共享一套 HTTP 请求头、证书与连接池。三个信号各自只能配置一次，重复分配会停用整个配置。不同平台或者不同凭据使用各自的目标，例如下列 `targets` 数组。
+
+```json
+[
+  {
+    "name": "langfuse",
+    "endpoints": { "traces": "https://langfuse.example.org/api/public/otel/v1/traces" },
+    "auth": { "type": "basic", "username": "<public-key>", "passwordEnv": "CODEAGENT_OTEL_PASSWORD" },
+    "tls": { "caFile": "D:/secrets/langfuse-ca.crt" }
+  },
+  {
+    "name": "collector",
+    "endpoints": {
+      "metrics": "https://collector.example.org/v1/metrics",
+      "logs": "https://collector.example.org/v1/logs"
+    },
+    "auth": { "type": "apiKey", "header": "X-API-Key", "keyFile": "D:/secrets/api-key" }
+  }
+]
+```
+
+### 认证方式
+
+每个目标都必须提供 `auth`。缺失或无效的凭据会停用该目标，其他有效目标继续工作。认证失败时不会尝试匿名上报。Basic、Bearer 与 API Key 的凭据来源三选一。
+
+| `auth.type` | 必填项 | 凭据来源 |
+|---|---|---|
+| `none` | 显式选择无需 HTTP 认证 | 无 |
+| `basic` | `username`，由插件组装 Basic 请求头 | `password`、`passwordEnv`、`passwordFile` |
+| `bearer` | 插件自动添加 Bearer 前缀 | `token`、`tokenEnv`、`tokenFile` |
+| `apiKey` | `header` 指定请求头名称 | `key`、`keyEnv`、`keyFile` |
+| `headersFile` | `file` 指向包含完整请求头的 JSON 文件 | 可直接复用原有 `codeagent-headers.json` |
+
+- 直接填写的值会以明文保存在用户文件中。限制文件和目录权限，勿提交真实密钥。单个凭据文件是 UTF-8 文本，最多 16 KiB，可含一个结尾换行。所有文件路径必须是本机绝对路径。
+- 环境变量引用仅接受插件已声明的 `CODEAGENT_OTEL_TOKEN`、`CODEAGENT_OTEL_PASSWORD`、`CODEAGENT_OTEL_API_KEY` 或 `CODEAGENT_OTEL_TRACES_SECRET`、`CODEAGENT_OTEL_METRICS_SECRET`、`CODEAGENT_OTEL_LOGS_SECRET`。例如 `{"type":"bearer","tokenEnv":"CODEAGENT_OTEL_TOKEN"}`。
+- 远程地址要求 HTTPS，回环测试可用 HTTP。禁止 URL 用户信息、查询参数和片段。客户端不使用系统代理、不跟随重定向。`tls.caFile` 指定额外信任的 PEM CA。如需 mTLS，同时设置 `tls.clientCertFile` 和 `tls.clientKeyFile`，证书和私钥均为 PEM，每个文件最大 1 MiB。mTLS 可与任一 HTTP 认证方式组合。
+- 只有用户文件完全没有 `otelTelemetry` 时才读取下方旧环境变量配置。显式 `false` 的 `enabled`、省略 `enabled`、空对象或 `otelTelemetry: null` 都会关闭上报。无效配置不会回退到旧凭据。修改配置或轮换凭据后重启实际运行 Agent 的 Core 进程。
+
+## 兼容原有环境变量
 
 在启动 Core 的环境中配置以下变量。PowerShell 示例使用受限文件提供请求头。接收端不需要认证或其他自定义请求头时，省略最后一行。
 
@@ -52,7 +113,7 @@ Bearer 认证可与接收端要求的租户头一起使用。无需指定租户�
 
 在 Core 仓库根目录运行 `cargo test --locked -p codeagent-plugin-otel-telemetry`。常规测试使用本机回环接收器，验证协议、请求头、并发父子关系、丢弃和重试行为。
 
-以下命令会**向配置的接收端发送一条合成 Trace**，仅在联调时运行。探针不读取实际会话。收到成功回执后，按打印的 `session.id` 在接收端查询，确认数据已入库。
+以下独立探针仅读取环境变量，会**向环境变量指定的接收端发送一条合成 Trace**，仅在联调时运行。探针不读取实际会话。收到成功回执后，按打印的 `session.id` 在接收端查询，确认数据已入库。
 
 ```powershell
 $env:CODEAGENT_OTEL_PROBE = 'send'
@@ -112,7 +173,7 @@ try {
 
 ## 采集边界与投递诊断
 
-- **启用后，新 Trace 会携带用户输入、模型可见文本、工具入参和返回正文**，可能包括业务数据、路径和文件内容。仅连接有权接收这些数据的端点。插件对常见凭证做尽力遮盖，无法识别任意文本中的所有秘密。Metrics、Logs 和本机诊断不复制正文。插件仅观察 Cordis 通知，不读历史、SSE 或业务服务，不导出整条事件、隐藏推理、审批规则和私有匹配键。
+- **启用 Trace 后，新 Trace 会携带用户输入、模型可见文本、工具入参和返回正文**，可能包括业务数据、路径和文件内容。仅连接有权接收这些数据的端点。插件对常见凭证做尽力遮盖，无法识别任意文本中的所有秘密。Metrics、Logs 和本机诊断不复制正文。插件仅观察 Cordis 通知，不读历史、SSE 或业务服务，不导出整条事件、隐藏推理、审批规则和私有匹配键。
 - `langfuse.observation.input` 和 `langfuse.observation.output` 映射到对应节点。运行输入优先匹配提交标识和用户消息标识。仅有提前确认的用户消息时，在同会话无并发、10 秒内仅有一个候选的情况下匹配，并标记 `confirmed_prompt_inferred`。合成消息和静默消息不参与。
 - 模型节点按运行、轮次、消息和已结束的 `prt_N` 文本块重组可见回复。只将成功运行末轮唯一成功且未发现截断的回复作为运行输出，标记 `last_turn_reconstructed`。通知丢失可能导致缺字。没有回复事件时不从工具结果推测答案。部分 AgentKernel 版本仅发布阶段事件，因而只有 `model.phase`。
 - 工具优先按运行、轮次和调用标识配对。缺少上层通知时，执行层开始事件只能关联到同会话唯一有轮次的运行，并标记 `execution_session_inferred`。返回事件还须匹配同一调用引用。结果采用已发布的文本，文本为空时使用结构化结果。缺少执行起点时不伪造工具耗时。

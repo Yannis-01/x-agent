@@ -1,9 +1,8 @@
 //! Bounded, independent OTLP fan-out from projected notification facts.
 //! No global meter, tracing subscriber, service lookup or collector dependency.
 use crate::{
-    Config,
     diagnostics::Diagnostics,
-    export::{self, Signal},
+    export::{self, Destination},
     wire::{Span, identity, text},
 };
 use opentelemetry_proto::tonic::{
@@ -280,17 +279,17 @@ fn encode_logs(id: &(Resource, InstrumentationScope), records: Vec<LogRecord>) -
 }
 
 pub(crate) async fn run(
-    client: reqwest::Client,
-    config: Config,
+    metric_target: Option<Destination>,
+    log_target: Option<Destination>,
     mut rx: mpsc::Receiver<Span>,
     stats: &Diagnostics,
 ) {
-    if config.logs.is_none() && config.metrics.is_none() {
+    if log_target.is_none() && metric_target.is_none() {
         return;
     }
     let (mtx, mrx) = mpsc::channel(16);
     let (ltx, lrx) = mpsc::channel(16);
-    let enabled = (config.metrics.is_some(), config.logs.is_some());
+    let enabled = (metric_target.is_some(), log_target.is_some());
     let batch = async move {
         let mut id = identity();
         id.0.attributes.push(text(
@@ -326,14 +325,8 @@ pub(crate) async fn run(
     };
     tokio::join!(
         batch,
-        export::send_signal(
-            &client,
-            &config,
-            Signal::Metrics,
-            mrx,
-            &stats.metric_failures
-        ),
-        export::send_signal(&client, &config, Signal::Logs, lrx, &stats.log_failures)
+        export::send_signal(metric_target, mrx, &stats.metric_failures),
+        export::send_signal(log_target, lrx, &stats.log_failures)
     );
 }
 
