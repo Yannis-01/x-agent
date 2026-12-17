@@ -93,9 +93,9 @@ impl Plugin for FileBackupPlugin {
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
         // 文件历史要按会话消息定位编辑、按 user 消息分轮，并把「回滚文件」登记进 session-history。
-        // 设置服务可选：它在场时读取 `fileCheckpointingEnabled` 与 `fileHistoryDir`（键目录由
-        // configuration-and-feature-flags 插件维护，本插件只读）；发布晚于本插件时框架会重启本
-        // 插件，因此配置改动经重启生效。
+        // 设置服务可选：它在场时读取 `fileCheckpointingEnabled` 与备份目录键（后者在配置总表里
+        // 没有条目，未注册，见 `codeagent::file_backup::settings` 的 BLOCKED 说明）。发布晚于本
+        // 插件时框架会重启本插件，因此配置改动经重启生效。
         InjectSpec::none()
             .require::<SessionHistoryService>()
             .require::<SessionService>()

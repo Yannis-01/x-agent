@@ -99,7 +99,8 @@ async fn post(
     let operation_id = format!("recap-{}", uuid::Uuid::new_v4());
     let trigger = body.trigger.map(trigger_of);
     let language = body.language.map(language_of);
-    let used_language = PromptLanguage::resolve(language.as_ref());
+    // 响应要回带实际使用的语言：与生成内部走同一条优先级（调用方覆写 > 偏好语言 > 缺省中文）。
+    let used_language = recap.resolve_language(&id, language.as_ref()).await;
     let started = Instant::now();
     let result = recap
         .generate_recap(
