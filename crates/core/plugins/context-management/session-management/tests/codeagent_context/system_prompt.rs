@@ -8,9 +8,9 @@ use agent_runtime_contracts::execution_and_scheduling::{AgentContext, Submission
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
     AgentLoopStart, AgentLoopStartEvent,
 };
-use context_management_contracts::context::system_prompt_request::SYSTEM_PROMPT_REQUEST_KEY;
 use context_management_contracts::context::ContextContext;
-use cordis_plugin_sdk::{sdk::PropertyContextExt, DispatchMode, EventRouting};
+use context_management_contracts::context::system_prompt_request::SYSTEM_PROMPT_REQUEST_KEY;
+use cordis_plugin_sdk::{DispatchMode, EventRouting, sdk::PropertyContextExt};
 
 /// 主用例的会话标识。
 const SESSION: &str = "s";

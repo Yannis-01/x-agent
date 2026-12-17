@@ -94,12 +94,10 @@ async fn pre_context_mapper_rewrites_tools_and_messages_that_reach_assembly() {
 
     // 请求与系统提示生成都用 mapper 改写后的工具清单。
     assert!(request.tools.is_empty());
-    assert!(
-        prompt
-            .seen()
-            .expect("prompt was assembled")
-            .tools
-            .is_empty()
+    // 提示词组装只接收会话与模型：工具清单不再经组装入参传递，段落自己取数。
+    assert_eq!(
+        prompt.seen().expect("prompt was assembled").session_id,
+        SessionId::from("s")
     );
     // 消息在原始会话消息之后追加上去。
     assert_eq!(request.messages.len(), 2);

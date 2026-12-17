@@ -801,10 +801,14 @@ fn categories_without_providers_fail_instead_of_inventing_numbers() {
         );
     }
 
-    assert!(matches!(
-        meter.get_token_details(&session(), &model_ref("claude-sonnet")),
-        Err(MeterError::EstimateFailed(_))
-    ));
+    // 明细只给空种子：具体条目由各业务域订阅 `post/context/analyze` 回填。
+    let details = meter
+        .get_token_details(&session(), &model_ref("claude-sonnet"))
+        .expect("details seed must be available");
+    assert!(details.memory_files.is_empty());
+    assert!(details.mcp_tools.is_empty());
+    assert!(details.agents.is_empty());
+    assert!(details.skill_info.is_empty());
     assert_eq!(
         meter.count_tokens_via_api(&session(), &[], None),
         Err(CountTokensError::ApiUnavailable)
@@ -877,5 +881,35 @@ fn per_request_queries_do_not_log() {
         capture.0.lock().unwrap().is_empty(),
         "per-request queries must not log, got: {:?}",
         capture.0.lock().unwrap()
+    );
+}
+
+/// 依赖其他业务域的分类（skill / agents）在 meter 侧不取数：一律按错误返回，
+/// 由调用方经 `post/context/analyze` 回填明细后汇总，不把「没有数据源」当成 0 token。
+#[test]
+fn cross_domain_categories_fail_and_details_are_an_empty_seed() {
+    let meter = ContextTokenMeter::without_tokenizer();
+    let opts = CategoryOpts {
+        model: glm(),
+        tools: Vec::new(),
+        cwd: None,
+    };
+
+    for category in [TokenCategory::Skill, TokenCategory::Agents] {
+        assert!(
+            matches!(
+                meter.get_token_category(&session(), category, &opts),
+                Err(MeterError::EstimateFailed(_))
+            ),
+            "{category:?} without a root view must fail rather than report zero"
+        );
+    }
+    // 明细是空种子，不依赖根视图；分类值由业务域回填明细后汇总。
+    assert!(
+        meter
+            .get_token_details(&session(), &glm())
+            .expect("details seed must be available")
+            .skill_info
+            .is_empty()
     );
 }

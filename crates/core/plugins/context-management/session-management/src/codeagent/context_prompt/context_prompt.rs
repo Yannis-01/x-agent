@@ -12,6 +12,7 @@ use context_management_contracts::context::context_prompt::{
     SystemPromptTransformDecision, TransformHookInput,
 };
 use context_management_contracts::context::service::context_prompt::SystemPromptTransformEvent;
+use context_management_contracts::session::service::SessionService;
 use cordis_plugin_sdk::{CallbackError, PluginRunContext};
 use core_contracts::SessionId;
 
@@ -109,6 +110,9 @@ struct CacheStamp<'a> {
 
 impl ContextPrompt {
     pub fn new(run: PluginRunContext) -> Self {
+        // 内置段在构造时登记：组装路径不必再判断"是否有内置段"，`get_system_prompt` 与
+        // 扩展摘要都按同一条段落管道输出（设计 §807）。段内容经运行上下文取各自服务。
+        let builtin = Self::builtin_sections(&run);
         let prompt = Self {
             sections: Arc::new(Mutex::new(Vec::new())),
             hooks: Arc::new(Mutex::new(Vec::new())),
@@ -118,9 +122,7 @@ impl ContextPrompt {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             run,
         };
-        // 内置段在构造时登记：组装路径不必再判断"是否有内置段"，`get_system_prompt` 与
-        // 扩展摘要都按同一条段落管道输出（设计 §807）。
-        for section in Self::builtin_sections() {
+        for section in builtin {
             let handle = prompt.next_handle();
             Self::locked(&prompt.sections).push((handle, section));
         }
@@ -129,30 +131,36 @@ impl ContextPrompt {
 
     /// 内置提示词段（设计 §807：静态段 product preamble、harness + 动态段 env_info_simple）。
     ///
-    // TODO(design): remaining built-in sections (tool-search guidance /
-    // context-continuation / coding_guidance / memory / language / output_style /
-    // mcp_instructions / scratchpad / token_budget ...) not implemented——这些段的内容由各自
-    // 提供方（工具目录、记忆检索、输出样式、MCP 连接等）决定，提供方未落地前不伪造文本。
-    fn builtin_sections() -> Vec<PromptSection> {
+    /// 其余段由各自业务域注册：延迟工具检索指引归工具域、附加工作目录归权限域。
+    /// 设计里还有若干内置段没有登记，各自缺的是内容来源，不是段落管道：
+    /// - `memory`：`PromptOpts` 没有 query 字段，检索端口在这里无法求值；仓内也没有「按会话取
+    ///   记忆内容」的端口。接入要改 `PromptOpts` 或改用异步段。
+    /// - `language`：仓内没有全局语言配置字段（见 `context_recap` 的同名缺口），语言只能由调用方给。
+    /// - `output_style`：没有任何设置来源登记输出样式。
+    /// - `mcp_instructions`：mcp 域只暴露服务器名与工具计数（`McpServerSummary`），不提供 server
+    ///   instructions，`PromptOpts.mcp_clients` 因此只能传空。
+    /// - `scratchpad`：没有 scratchpad 存储，也没有写入方。
+    /// - `token_budget`：预算与自动压缩阈值归 compact-auto / context-token-meter，本插件不复制口径。
+    /// - `context-continuation` / `coding_guidance`：内容规则来源未落地，不写占位文本。
+    fn builtin_sections(run: &PluginRunContext) -> Vec<PromptSection> {
+        let env_run = run.clone();
         vec![
-            PromptSection {
-                name: "product_preamble".to_string(),
-                priority: PRODUCT_PREAMBLE_PRIORITY,
-                cache_break: false,
-                get_prompt: Arc::new(|_opts| PRODUCT_PREAMBLE.to_string()),
-            },
-            PromptSection {
-                name: "harness".to_string(),
-                priority: HARNESS_PRIORITY,
-                cache_break: false,
-                get_prompt: Arc::new(|_opts| HARNESS.to_string()),
-            },
-            PromptSection {
-                name: "env_info_simple".to_string(),
-                priority: ENV_INFO_SIMPLE_PRIORITY,
-                cache_break: true,
-                get_prompt: Arc::new(Self::env_info_simple),
-            },
+            PromptSection::constant(
+                "product_preamble",
+                PRODUCT_PREAMBLE_PRIORITY,
+                false,
+                PRODUCT_PREAMBLE,
+            ),
+            PromptSection::constant("harness", HARNESS_PRIORITY, false, HARNESS),
+            PromptSection::from_fn(
+                "env_info_simple",
+                ENV_INFO_SIMPLE_PRIORITY,
+                true,
+                move |opts| {
+                    let run = env_run.clone();
+                    Box::pin(async move { Self::env_info_simple(&run, opts) })
+                },
+            ),
         ]
     }
 
@@ -161,11 +169,9 @@ impl ContextPrompt {
     /// 日期不写进提示词：系统提示词是会话级稳定前缀，跨日后不会重算；当天日期只经
     /// context-attachments 的 `date_change` 附件进入模型请求（首日一条、跨日一条变化通知），
     /// 这样"今天是几号"只有一个来源，且与会话日志一致。
-    fn env_info_simple(opts: &PromptOpts) -> String {
-        format!(
-            "Working directory: {}",
-            opts.cwd.as_deref().unwrap_or("unknown")
-        )
+    fn env_info_simple(run: &PluginRunContext, opts: &PromptOpts) -> String {
+        let cwd = session_cwd(run, &opts.session_id);
+        format!("Working directory: {}", cwd.as_deref().unwrap_or("unknown"))
     }
 
     fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -202,16 +208,15 @@ impl ContextPrompt {
         );
     }
 
-    /// 组装选项的指纹：`PromptOpts` 未派生 `PartialEq`，逐字段以 `{:?}` 拼接。
+    /// 组装选项的指纹：只有会话与模型参与（段落内容由各段自行取数，不进指纹）。
     fn fingerprint(opts: &PromptOpts) -> String {
-        format!(
-            "{:?}|{:?}|{:?}|{:?}|{:?}",
-            opts.tools, opts.model, opts.additional_working_directories, opts.mcp_clients, opts.cwd
-        )
+        format!("{:?}|{:?}", opts.session_id, opts.model)
     }
 
     /// 只求值指定缓存类别的段落，按 `priority` 稳定排序后丢弃空白段。
-    fn evaluate(
+    ///
+    /// 段落求值是异步的：段落按会话取数（工具清单、附加目录、记忆检索等）都走异步端口。
+    async fn evaluate(
         sections: &[(u64, PromptSection)],
         opts: &PromptOpts,
         cache_break: bool,
@@ -222,11 +227,14 @@ impl ContextPrompt {
             .collect();
         // 稳定排序：优先级相同的段落保持注册顺序。
         selected.sort_by_key(|(_, section)| section.priority);
-        selected
-            .into_iter()
-            .map(|(id, section)| (*id, (section.get_prompt)(opts)))
-            .filter(|(_, text)| !text.trim().is_empty())
-            .collect()
+        let mut segments = Vec::new();
+        for (id, section) in selected {
+            let text = (section.get_prompt)(opts).await;
+            if !text.trim().is_empty() {
+                segments.push((*id, text));
+            }
+        }
+        segments
     }
 
     /// 按 `priority` 稳定排序全部已注册段落，用句柄 id 从分段结果取值，并返回对应的真实段名。
@@ -361,6 +369,19 @@ fn env_flag(name: &str) -> bool {
         .is_some_and(|value| !value.is_empty() && value != *"0" && value != *"false")
 }
 
+/// 会话当前工作目录：会话服务缺席或查询失败时按 `None` 处理，段落渲染为 `unknown`。
+fn session_cwd(run: &PluginRunContext, session_id: &SessionId) -> Option<String> {
+    run.service_snapshot::<SessionService>()
+        .ok()
+        .and_then(|session| {
+            session
+                .api
+                .get_cwd(session_id)
+                .ok()
+                .map(|path| path.to_string_lossy().into_owned())
+        })
+}
+
 type CachedSegments = (Option<Vec<(u64, String)>>, Option<Vec<(u64, String)>>, u64);
 
 impl ContextPrompt {
@@ -387,7 +408,7 @@ impl ContextPrompt {
         }
     }
 
-    fn resolve_normal(
+    async fn resolve_normal(
         &self,
         session_id: &SessionId,
         opts: &PromptOpts,
@@ -399,7 +420,7 @@ impl ContextPrompt {
         if let Some(segments) = cached {
             return segments;
         }
-        let segments = Self::evaluate(sections, opts, false);
+        let segments = Self::evaluate(sections, opts, false).await;
         let mut sessions = Self::locked(&self.sessions);
         if self.revision.load(Ordering::Relaxed) == revision {
             sessions.entry(session_id.clone()).or_default().normal = Some(NormalCache {
@@ -410,7 +431,7 @@ impl ContextPrompt {
         segments
     }
 
-    fn resolve_volatile(
+    async fn resolve_volatile(
         &self,
         session_id: &SessionId,
         opts: &PromptOpts,
@@ -421,7 +442,7 @@ impl ContextPrompt {
         if let Some(segments) = cached {
             return segments;
         }
-        let segments = Self::evaluate(sections, opts, true);
+        let segments = Self::evaluate(sections, opts, true).await;
         let mut sessions = Self::locked(&self.sessions);
         if self.revision.load(Ordering::Relaxed) == stamp.revision {
             let cache = sessions.entry(session_id.clone()).or_default();
@@ -477,7 +498,8 @@ impl ContextPromptApi for ContextPrompt {
         Box::pin(async move {
             if env_flag("CODEAGENT3_SIMPLE") {
                 // 极简模式不求值任何段落，也不经过 hook。
-                return Ok(Self::simple_prompt(opts.cwd.as_deref()));
+                let cwd = session_cwd(&self.run, &opts.session_id);
+                return Ok(Self::simple_prompt(cwd.as_deref()));
             }
             let fingerprint = Self::fingerprint(&opts);
             let (cached_normal, cached_volatile, generation) =
@@ -487,25 +509,29 @@ impl ContextPromptApi for ContextPrompt {
             let revision = self.revision.load(Ordering::Relaxed);
             // 快照单独一条语句：锁随临时守卫在语句末尾释放，不跨越求值。
             let sections = Self::locked(&self.sections).clone();
-            let normal = self.resolve_normal(
-                session_id,
-                &opts,
-                &fingerprint,
-                revision,
-                &sections,
-                cached_normal,
-            );
-            let volatile = self.resolve_volatile(
-                session_id,
-                &opts,
-                &CacheStamp {
-                    fingerprint: &fingerprint,
+            let normal = self
+                .resolve_normal(
+                    session_id,
+                    &opts,
+                    &fingerprint,
                     revision,
-                    generation,
-                },
-                &sections,
-                cached_volatile,
-            );
+                    &sections,
+                    cached_normal,
+                )
+                .await;
+            let volatile = self
+                .resolve_volatile(
+                    session_id,
+                    &opts,
+                    &CacheStamp {
+                        fingerprint: &fingerprint,
+                        revision,
+                        generation,
+                    },
+                    &sections,
+                    cached_volatile,
+                )
+                .await;
             Ok(self
                 .finalize_prompt(session_id, &opts, &sections, normal, volatile)
                 .await)

@@ -15,6 +15,8 @@ use agent_runtime_contracts::services::execution_and_scheduling::events::{
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
 };
+use context_management_contracts::ToolCatalogService;
+use context_management_contracts::context::ContextContextApi;
 use context_management_contracts::context::message_adapter::{
     MessageAdapterRegistration, MessageAdapterService,
 };
@@ -22,14 +24,12 @@ use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextPromptService, ContextService, ContextTokenMeterService,
 };
 use context_management_contracts::context::system_prompt_request::{
-    SystemPromptRequest, SYSTEM_PROMPT_REQUEST_KEY,
+    SYSTEM_PROMPT_REQUEST_KEY, SystemPromptRequest,
 };
-use context_management_contracts::context::ContextContextApi;
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionCreatedEvent, SessionInfoGetEvent, SessionService,
     SessionStateRestoredEvent,
 };
-use context_management_contracts::ToolCatalogService;
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
     ServiceLookupError,

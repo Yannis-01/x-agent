@@ -22,7 +22,10 @@ fn write_and_edit_rules_grant_read_write_and_read_rules_grant_read_only() {
         rule("Read", "/repo/notes", DecisionVote::Allow),
     ];
     let directories = directories_from_allow_rules(&rules, Path::new("/work"));
-    assert_eq!(directories.read_write, vec![path("/repo/docs"), path("/repo/src")]);
+    assert_eq!(
+        directories.read_write,
+        vec![path("/repo/docs"), path("/repo/src")]
+    );
     assert_eq!(directories.read_only, vec![path("/repo/notes")]);
 }
 
@@ -47,7 +50,8 @@ fn deny_rules_and_rules_without_a_directory_are_ignored() {
         rule("Glob", "/repo", DecisionVote::Allow),
         RuleSpec {
             id: "read".into(),
-            matcher_id: crate::permission_rules::parse_permission_rules::TOOL_NAME_MATCHER_ID.into(),
+            matcher_id: crate::permission_rules::parse_permission_rules::TOOL_NAME_MATCHER_ID
+                .into(),
             behavior: DecisionVote::Allow,
             parameters: serde_json::json!({ "name": "Read" }),
             source: Default::default(),

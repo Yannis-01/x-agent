@@ -352,14 +352,11 @@ impl ContextTokenMeterApi for ContextTokenMeter {
     ) -> Result<u64, MeterError> {
         match category {
             TokenCategory::Tools => self.tools_tokens(&opts.tools, &opts.model),
-            // 其余分类的提供方尚未落地：/context 报告按 0 记录并留痕，不伪造数值。
-            // - SystemPrompt：提示词文本由 context-prompt 组装，未进入本接口入参；
-            // - Messages：消息序列不在 `CategoryOpts` 里，调用方经 `estimate_messages` 自行计量；
-            // - Memory：记忆文件（codeagent.md 等）的加载方插件未实现；
-            // - Skill：skill 清单的加载方插件未实现；
-            // - Agents：自定义 agent 定义清单的提供方插件未实现。
+            // 依赖其他业务域的分类不在这里取数：skill / agents / memory 的明细由各自业务域在
+            // `post/context/analyze` 上回填，context 侧按明细汇总分类值（见 `report.rs` 的
+            // `DETAIL_CATEGORY_SPECS`）。本插件不反向依赖技能、子代理或记忆插件。
             other => Err(MeterError::EstimateFailed(format!(
-                "token category {other:?} has no provider"
+                "token category {other:?} is filled by its domain via post/context/analyze"
             ))),
         }
     }
@@ -369,11 +366,9 @@ impl ContextTokenMeterApi for ContextTokenMeter {
         _session_id: &SessionId,
         _model: &ModelRef,
     ) -> Result<TokenDetails, MeterError> {
-        // TODO(design): 明细数据源（记忆文件逐文件 / MCP 工具逐工具 / 自定义 agent / skill）
-        // 的提供方插件未实现；调用方按空明细记录。提供方缺席是持续状态，不逐次记日志。
-        Err(MeterError::EstimateFailed(
-            "token details have no provider".to_owned(),
-        ))
+        // 明细由各业务域经 `post/context/analyze` 回填；本插件只给空种子，避免把「没有订阅方」
+        // 误报成明细查询失败。
+        Ok(TokenDetails::default())
     }
 
     fn count_tokens_via_api(

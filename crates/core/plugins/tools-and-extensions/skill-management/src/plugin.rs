@@ -65,6 +65,8 @@ impl Plugin for SkillPlugin {
             .optional::<configuration_and_feature_flags_contracts::services::ConfigSchemaRegistry>()
             .optional::<configuration_and_feature_flags_contracts::services::SettingsProvider>()
             .optional::<configuration_and_feature_flags_contracts::services::SettingsWriter>()
+            // `/context` 的 skill 明细由本域回填：事件订阅只读目录与计量服务，两者缺席时跳过。
+            .optional::<context_management_contracts::context::service::ContextTokenMeterService>()
     }
 
     async fn apply(
@@ -147,6 +149,9 @@ impl Plugin for SkillPlugin {
         // 工具限制：每次模型请求之前，从工具清单里去掉被执行的技能或命令禁用的
         // 工具，见 `tool_policy`。
         crate::tool_policy::mount(&context)?;
+        // `/context` 的 skill 明细：订阅分析的 waterfall，用本域目录补齐 skill_info。
+        crate::analyze_details::mount(&context, &catalog)
+            .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
 
         // 先为“退役目录”的任务留一份目录句柄：下面的轮询任务会取得 `catalog`
         // 的所有权，之后就不能再从这里复制了。
