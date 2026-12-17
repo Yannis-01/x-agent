@@ -16,7 +16,6 @@ use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
 const PAGE_SIZE: u32 = 64;
-const SOURCE_DOMAIN: &str = "agent_kernel.host.transcript_source.v1";
 
 pub(super) struct TranscriptExporter {
     store: Arc<SqliteRunStore>,
@@ -218,12 +217,7 @@ fn project(fact: &FactEnvelope) -> Result<Option<(String, Message)>, KernelError
         }
         _ => return Ok(None),
     };
-    let identity = digest::domain_digest(
-        SOURCE_DOMAIN,
-        digest::CANDIDATE_SCHEMA_VERSION,
-        &json!({ "turn_id": fact.turn_id, "fact_id": fact.fact_id }),
-    )?;
-    let source = format!("kernel-fact-{}", identity.value);
+    let source = codeagent_plugin_agent_kernel::publish::transcript_message_id(fact)?;
     let meta = BTreeMap::from([
         (
             "source_fact_id".to_owned(),

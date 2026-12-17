@@ -510,6 +510,7 @@ fn host_context(run_id: RunId) -> LoopHostContext {
     LoopHostContext {
         session_id: SessionId::from("session-real"),
         run_id,
+        input_message_id: None,
         workspace: None,
         agent_context: Arc::new(AgentContext {
             agent_id: "agent-real".into(),

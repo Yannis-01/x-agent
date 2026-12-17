@@ -5,14 +5,14 @@
 //! 条件不满足的行一律 Suppress，不写 journal。投影不发明事件名，不伪造必填占位值，
 //! 不公开 grant／permit／fence／subject 秘密／认证材料／原始堆栈。
 //!
-//! 待登记项（需设计裁决，见 PR-5 报告）：session.completed 的会话／prompt 关联、
+//! 待登记项（需设计裁决，见 PR-5 报告）：
 //! message.part.updated 的 call_id→partID 稳定映射与 input/raw 隐私白名单、
-//! ModelResponseCommitted 的 message.created/updated 选择与消息 ID 映射、
 //! OutcomeUnknown 的逐字段登记、各公开对象的独立 business revision。
 
 use agent_runtime_contracts::agent_kernel::PublicFactProjection;
 use core_contracts::agent_kernel::{
-    ApprovalResolution, DurableFact, FactEnvelope, FactKind, KernelError, RunTerminal, ToolOutcome,
+    ApprovalResolution, DurableFact, FactEnvelope, FactKind, KernelError, ModelBlock, RunTerminal,
+    ToolOutcome,
 };
 
 /// 固定的公开投影版本；同一源事实重试使用同一版本与字段集合。
@@ -20,13 +20,23 @@ pub const PROJECTION_VERSION: &str = "agent_kernel.public_projection.v1";
 /// 公开投影摘要域（contract_freeze.md 3.8 步骤 3）。
 pub const PUBLIC_EVENT_DOMAIN: &str = "agent_kernel.public_event.v1";
 
-/// 投影结果：默认拒绝，只有白名单行生成恰好一个公开投影。
+/// Stable message identity shared by the live event stream and transcript export.
+pub fn transcript_message_id(fact: &FactEnvelope) -> Result<String, KernelError> {
+    let identity = crate::digest::domain_digest(
+        "agent_kernel.host.transcript_source.v1",
+        crate::digest::CANDIDATE_SCHEMA_VERSION,
+        &serde_json::json!({ "turn_id": fact.turn_id, "fact_id": fact.fact_id }),
+    )?;
+    Ok(format!("kernel-fact-{}", identity.value))
+}
+
+/// 投影结果：默认拒绝，只有白名单行生成公开投影。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProjectionOutcome {
     /// 只用于恢复／安全／审计，不生成公开业务事件。
     Suppress,
-    /// 生成恰好一个公开投影，经 EventSink.publish_durable 发布。
-    Publish(Box<PublicFactProjection>),
+    /// 按顺序发布同一事实的所有投影，全部保存后才推进检查点。
+    Publish(Vec<PublicFactProjection>),
 }
 
 /// 白名单投影器：固定 projection_version，逐行匹配 freeze 3.7 已登记公开类型。
@@ -54,6 +64,7 @@ impl FactProjector {
                 | "permission.asked"
                 | "permission.replied"
                 | "permission.timeout"
+                | "message.updated"
                 | "message.part.updated"
         )
     }
@@ -78,6 +89,48 @@ impl FactProjector {
                         "runID": envelope.run_id.as_str(),
                     }),
                 ))
+            }
+            DurableFact::ModelResponseCommitted { content, .. } => {
+                let text = content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ModelBlock::Text(text) => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<String>();
+                if text.is_empty() {
+                    return Ok(ProjectionOutcome::Suppress);
+                }
+                let message_id = transcript_message_id(envelope)?;
+                let time = chrono::DateTime::parse_from_rfc3339(&envelope.occurred_at.0)
+                    .map_err(|_| {
+                        KernelError::new(
+                            core_contracts::agent_kernel::KernelErrorCode::InvalidInput,
+                            "invalid model response time",
+                        )
+                    })?
+                    .timestamp_millis();
+                // Clients bind text to its user parent when the part arrives.
+                let message = self.projection(
+                    envelope,
+                    "message.updated",
+                    &format!("message:{message_id}"),
+                    serde_json::json!({"info": {
+                        "id": message_id, "role": "assistant",
+                        "time": {"created": time, "completed": time}, "finish": "completed",
+                    }}),
+                );
+                let part = self.projection(
+                    envelope,
+                    "message.part.updated",
+                    &format!("message:{message_id}:part:0"),
+                    serde_json::json!({
+                        "part": {"id": format!("{message_id}-0"), "messageID": message_id,
+                            "type": "text", "text": text},
+                        "time": time,
+                    }),
+                );
+                return Ok(ProjectionOutcome::Publish(vec![message, part]));
             }
             DurableFact::ApprovalPending { approval } => Some(self.projection(
                 envelope,
@@ -157,7 +210,7 @@ impl FactProjector {
             _ => None,
         };
         Ok(match projection {
-            Some(projection) => ProjectionOutcome::Publish(Box::new(projection)),
+            Some(projection) => ProjectionOutcome::Publish(vec![projection]),
             None => ProjectionOutcome::Suppress,
         })
     }
@@ -191,7 +244,6 @@ pub fn kind_default_suppress(kind: FactKind) -> bool {
         kind,
         FactKind::RunAdmitted
             | FactKind::RunResumed
-            | FactKind::ModelResponseCommitted
             | FactKind::CallPrepared
             | FactKind::WaitingExternal
             | FactKind::PreparationDeferred

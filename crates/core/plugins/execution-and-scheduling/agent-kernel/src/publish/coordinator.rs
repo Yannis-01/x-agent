@@ -98,35 +98,36 @@ impl PublishCoordinator {
                         state.record_suppressed(envelope.fact_id.clone(), seq);
                         self.state.save(&state)?;
                     }
-                    ProjectionOutcome::Publish(projection) => {
-                        let event = durable_event(envelope, *projection)?;
-                        match self.sink.publish_durable(event.clone()).await {
-                            Ok(receipt) if receipt.journal_fact_id.is_some() => {
-                                state.advance_processed(seq);
-                                self.state.save(&state)?;
-                            }
-                            Ok(_) => {
-                                // 生产 sink 白名单二次闸门 Suppress：不写 journal，已处理可越过。
-                                state.record_suppressed(envelope.fact_id.clone(), seq);
-                                self.state.save(&state)?;
-                            }
-                            Err(error) => {
-                                state.register_gap(PublicationGap {
-                                    publish_key: event.publish_key,
-                                    source_fact_id: event.fact_id,
-                                    turn_id: event.turn_id,
-                                    commit_seq: event.commit_seq,
-                                    payload_digest: event.payload_digest,
-                                    reason: gap_reason(error.code),
-                                    detected_at: now_timestamp(),
-                                });
-                                self.state.save(&state)?;
-                                return Ok(PublishOutcome {
-                                    state,
-                                    stopped_at_gap: Some(seq),
-                                });
+                    ProjectionOutcome::Publish(projections) => {
+                        let mut published = false;
+                        for projection in projections {
+                            let event = durable_event(envelope, projection)?;
+                            match self.sink.publish_durable(event.clone()).await {
+                                Ok(receipt) => published |= receipt.journal_fact_id.is_some(),
+                                Err(error) => {
+                                    state.register_gap(PublicationGap {
+                                        publish_key: event.publish_key,
+                                        source_fact_id: event.fact_id,
+                                        turn_id: event.turn_id,
+                                        commit_seq: event.commit_seq,
+                                        payload_digest: event.payload_digest,
+                                        reason: gap_reason(error.code),
+                                        detected_at: now_timestamp(),
+                                    });
+                                    self.state.save(&state)?;
+                                    return Ok(PublishOutcome {
+                                        state,
+                                        stopped_at_gap: Some(seq),
+                                    });
+                                }
                             }
                         }
+                        if published {
+                            state.advance_processed(seq);
+                        } else {
+                            state.record_suppressed(envelope.fact_id.clone(), seq);
+                        }
+                        self.state.save(&state)?;
                     }
                 }
             }
@@ -215,7 +216,7 @@ impl PublishCoordinator {
 }
 
 /// 由源事实信封与公开投影构造确定性 DurableEvent。
-fn durable_event(
+pub(crate) fn durable_event(
     envelope: &FactEnvelope,
     projection: PublicFactProjection,
 ) -> Result<DurableEvent, KernelError> {
@@ -227,13 +228,13 @@ fn durable_event(
     })?;
     let payload_digest =
         digest::domain_digest(PUBLIC_EVENT_DOMAIN, projection.schema_version, &value)?;
+    let mut publish_key = format!("agent_kernel:{}:{}", envelope.turn_id, envelope.fact_id);
+    if projection.event_type == "message.updated" {
+        publish_key.push_str(":assistant-message");
+    }
     Ok(DurableEvent {
         fact_id: envelope.fact_id.clone(),
-        publish_key: format!(
-            "agent_kernel:{}:{}",
-            envelope.turn_id.as_str(),
-            envelope.fact_id.as_str()
-        ),
+        publish_key,
         commit_seq: envelope.commit_seq,
         run_id: envelope.run_id.clone(),
         turn_id: envelope.turn_id.clone(),

@@ -924,6 +924,7 @@ impl KernelHostAdapter {
         options: &agent_runtime_contracts::execution_and_scheduling::AgentOptions,
         interactive: bool,
         workspace: Option<String>,
+        input_message_id: Option<String>,
     ) {
         use agent_runtime_contracts::execution_and_scheduling::AgentContext;
         use codeagent_plugin_agent_kernel::r#loop::{LoopHostContext, LoopHostContexts};
@@ -950,6 +951,7 @@ impl KernelHostAdapter {
             LoopHostContext {
                 session_id: session_id.clone(),
                 run_id: run_id.clone(),
+                input_message_id,
                 workspace,
                 agent_context,
             },
@@ -1120,6 +1122,9 @@ impl KernelHostAdapter {
                 &request.agent_options,
                 context.interactive,
                 workspace,
+                confirmed_input
+                    .as_ref()
+                    .map(|input| input.input_id.as_str().to_owned()),
             );
         }
         let handle = self

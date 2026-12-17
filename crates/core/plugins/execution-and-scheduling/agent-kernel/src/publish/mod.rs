@@ -25,10 +25,11 @@ pub use checkpoint::{
     GapResetRecorded, PublishCheckpoint, PublishState, PublishStateStore, SqlitePublishStateStore,
     SuppressedEvidence,
 };
+pub(crate) use coordinator::durable_event;
 pub use coordinator::{PublishCoordinator, PublishOutcome, TurnPublicationView};
 pub use projector::{
     FactProjector, PROJECTION_VERSION, PUBLIC_EVENT_DOMAIN, ProjectionOutcome,
-    kind_default_suppress,
+    kind_default_suppress, transcript_message_id,
 };
 pub use sink::SseEventSink;
 

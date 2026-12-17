@@ -8,6 +8,7 @@ use super::{
     runtime_unavailable, unauthenticated, valid_session_id,
 };
 use crate::agent_definition::{self, DefinitionError};
+use agent_runtime_contracts::TurnAdmissionScope;
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentId, AgentOptions, ModelRef, Prompt, PromptPart, RunAgentReceipt, RunAgentRequest,
     RunDisposition, ToolPolicy,
@@ -30,6 +31,7 @@ use core_wire::requests::prompt::{
     PermissionModeInput, PromptAsyncRequest, PromptAsyncRequestPartsItem, SessionPromptAsyncQuery,
 };
 use core_wire::responses::prompt::{AcceptedPromptResponse, AcceptedPromptResponseStatus};
+use model_access_contracts::ModelSelectionBackend;
 use permission_contracts::{
     SessionModeSwitch, SessionPermissionModeSwitchService, SwitchSessionPermissionMode,
 };
@@ -307,6 +309,33 @@ async fn submit_prompt(
     options.presenter.tool_policy = tool_policy(tools, allowed_tools);
     // 有 `agent` 时实例配置由定义补全：系统提示、工具约束与模型都从这里带进 Runtime。
     apply_definition(generation, session_id, &mut options)?;
+    if options.presenter.model.is_none() {
+        let choice = if let Some(selector) = generation.selector.as_ref() {
+            Some(
+                selector
+                    .current(session_id, TurnAdmissionScope::Launcher)
+                    .map_err(|_| Box::new(runtime_unavailable()))?,
+            )
+        } else if let Ok(selector) = generation
+            .root
+            .get::<model_selection_contracts::services::ModelSelector>()
+        {
+            Some(
+                selector
+                    .call(|selector, _| selector.current(session_id, TurnAdmissionScope::Launcher))
+                    .map_err(|_| Box::new(runtime_unavailable()))?
+                    .map_err(|_| Box::new(runtime_unavailable()))?,
+            )
+        } else {
+            None
+        };
+        if let Some(choice) = choice {
+            let Some(provider) = choice.model.provider_id else {
+                return Err(Box::new(runtime_unavailable()));
+            };
+            options.presenter.model = Some(ModelRef::new(provider, choice.model.model_id));
+        }
+    }
     write_system_prompt_request(&mut options, system, append_system_prompt);
     let mut request = RunAgentRequest::new(SessionId::from(session_id.to_owned()), prompt, options);
     request.input_id = prompt_request.message_id.clone();

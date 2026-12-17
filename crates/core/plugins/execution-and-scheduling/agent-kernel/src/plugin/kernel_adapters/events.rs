@@ -1,5 +1,5 @@
 //! Product public-event projection after execution facts have committed.
-use crate::publish::{FactProjector, PUBLIC_EVENT_DOMAIN, ProjectionOutcome};
+use crate::publish::{FactProjector, ProjectionOutcome, durable_event};
 use agent_core_spec::agent_kernel as spec;
 use agent_runtime_contracts::agent_kernel::EventSink;
 use futures_util::future::BoxFuture;
@@ -42,33 +42,13 @@ impl spec::EventSink for FactEvents {
                     .before_publish(&fact.turn_id, fact.commit_seq)
                     .await?;
             }
-            let ProjectionOutcome::Publish(projection) = FactProjector::new().project(&fact)?
-            else {
-                return Ok(());
-            };
-            let payload = *projection;
-            let payload_digest = crate::digest::domain_digest(
-                PUBLIC_EVENT_DOMAIN,
-                payload.schema_version,
-                &serde_json::to_value(&payload).map_err(|_| {
-                    spec::KernelError::new(
-                        spec::KernelErrorCode::InvalidInput,
-                        "projection encoding failed",
-                    )
-                })?,
-            )?;
-            self.events
-                .publish_durable(spec::DurableEvent {
-                    fact_id: fact.fact_id.clone(),
-                    publish_key: format!("agent_kernel:{}:{}", fact.turn_id, fact.fact_id),
-                    commit_seq: fact.commit_seq,
-                    run_id: fact.run_id,
-                    turn_id: fact.turn_id,
-                    schema_version: 1,
-                    payload,
-                    payload_digest,
-                })
-                .await?;
+            if let ProjectionOutcome::Publish(projections) = FactProjector::new().project(&fact)? {
+                for projection in projections {
+                    self.events
+                        .publish_durable(durable_event(&fact, projection)?)
+                        .await?;
+                }
+            }
             Ok(())
         })
     }
