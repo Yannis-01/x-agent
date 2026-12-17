@@ -36,6 +36,7 @@ fn named() -> ResolvedDefinition {
         },
         isolation: None,
         background: false,
+        bubbles_asks: false,
     }
 }
 
@@ -464,7 +465,7 @@ async fn explicit_input_overrides_win_over_the_definition() {
 }
 
 #[tokio::test]
-async fn an_unknown_permission_mode_override_is_rejected() {
+async fn an_internal_permission_mode_override_is_rejected() {
     let layer = layer(true);
     let input = DispatchInput {
         permission_mode: Some("bubble".to_owned()),
@@ -473,9 +474,58 @@ async fn an_unknown_permission_mode_override_is_rejected() {
     let error = layer
         .route_and_gate(general(), &input, &caller())
         .await
-        .expect_err("internal modes are not accepted as overrides");
+        .expect_err("bubble is declarable in a definition only, never as an override");
     assert_eq!(error.code(), "invalid_mode");
     assert_eq!(layer.gate.running(&caller().session_id), 0);
+}
+
+#[tokio::test]
+async fn a_bubble_definition_carries_the_flag_without_a_session_mode() {
+    let layer = layer(true);
+    let mut bubble = named();
+    bubble.bubbles_asks = true;
+
+    let planned = layer
+        .route_and_gate(bubble, &input_default(), &caller())
+        .await
+        .expect("a bubble definition is dispatchable");
+
+    assert!(
+        planned.plan.bubbles_asks,
+        "the definition's bubble flag reaches the plan"
+    );
+    assert!(
+        planned.plan.presenter.permission_mode.is_none(),
+        "bubble is not a session mode: the coordinator fills the inherited mode"
+    );
+    planned.slot.release();
+    assert_eq!(layer.gate.running(&caller().session_id), 0);
+}
+
+#[tokio::test]
+async fn an_explicit_permission_mode_override_replaces_bubble() {
+    let layer = layer(true);
+    let mut bubble = named();
+    bubble.bubbles_asks = true;
+    let input = DispatchInput {
+        permission_mode: Some("acceptEdits".to_owned()),
+        ..input_default()
+    };
+
+    let planned = layer
+        .route_and_gate(bubble, &input, &caller())
+        .await
+        .expect("an explicit mode is dispatchable");
+
+    assert!(
+        !planned.plan.bubbles_asks,
+        "an explicit mode replaces the definition's bubble declaration"
+    );
+    assert_eq!(
+        planned.plan.presenter.permission_mode.as_deref(),
+        Some("acceptEdits")
+    );
+    planned.slot.release();
 }
 
 #[tokio::test]

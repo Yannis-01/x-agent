@@ -249,7 +249,7 @@ permissionMode: plan
 | `effort` | `low`、`medium`、`high`、`max`、`xhigh` 或正整数 | 按未声明处理 |
 | `maxTurns` | 正整数 | 按未声明处理 |
 | `memory` | `user`、`project`、`local` | 按未声明处理 |
-| `permissionMode` | `default`、`plan`、`acceptEdits`、`dontAsk`、`bypassPermissions`、`auto` | 按未声明处理。`bubble` 是内部模式，不能在定义里声明 |
+| `permissionMode` | `default`、`plan`、`acceptEdits`、`dontAsk`、`bypassPermissions`、`auto`、`bubble` | 按未声明处理。`bubble` 只在定义里有效，含义见下 |
 | `skills` | 字符串或字符串列表 | 按未声明处理 |
 | `mcpServers` | 字符串或映射组成的列表，也可以是“名称到配置”的映射 | 类型不对的条目被丢弃 |
 | `hooks` | 映射，键是事件名 | 按未声明处理 |
@@ -257,6 +257,8 @@ permissionMode: plan
 | `isolation` | `worktree` | 按未声明处理 |
 
 每个文件最大 64 KiB。只读取目录下直接的 `.md` 文件，子目录、其他扩展名的文件和符号链接不会被读取。
+
+`permissionMode: bubble` 是定义层面的派发语义，不是第七种会话权限模式：子代理沿用调用方会话当前的权限模式运行（与不声明 `permissionMode` 一样继承），它提出的询问照常冒泡到父会话等待答复，不按"无人值守"改成拒绝。会话权限模式、创建会话参数与派发覆盖仍然只认六种模式，`bubble` 也不能作为派发覆盖；它只在定义面出现。
 
 ## 5. 内置子代理
 
@@ -277,7 +279,7 @@ permissionMode: plan
 
 - **内置子代理的工具名已经换成运行时实际注册的名称。** 设计文档里 `codeagent-guide` 使用的知识库检索工具（`VEDA_KNOWLEDGE_SEARCH`）在当前运行时没有对应项，没有列入；它现在使用读取和搜索文件的工具，提示词相应改为有知识检索工具时才先用它。
 - **定义里声明的工具没有与运行时的工具目录比对。** 详情接口的 `resolvedTools` 只列出声明的工具，`invalidTools` 始终为空。某个工具对子代理是否可用，取决于执行时的权限和工具范围。
-- **权限模式的继承规则由 agent-loop 侧执行。** 例如父级是 `bypassPermissions` 时子代理声明的权限模式不生效，这类规则没有在定义管理里实现。
+- **权限模式的继承规则由 agent-loop 侧执行。** 例如父级是 `bypassPermissions` 时子代理声明的权限模式不生效，这类规则没有在定义管理里实现。`bubble` 同理：定义管理只把它解析为定义字段，继承调用方模式与"询问冒泡、不改写成拒绝"的执行语义在子代理派发插件里。
 - **内置子代理没有别名。** 设计文档没有为内置子代理定义别名，调用方使用清单里的名称。
 - **模型通过上下文得知可用的子代理，见 2.6。** 派发工具的说明里仍然没有清单。如果 agent-loop 侧以后把清单写进工具的说明，需要与上下文里的这一段去重。
 - **清单文字里提到的工具名 `Agent` 是协同插件注册的派发工具。** 那个工具改名时，清单开头的说明要跟着改。

@@ -52,8 +52,8 @@ pub struct DispatchInput {
     pub model: Option<String>,
     /// 调用方显式指定的权限模式（对外名称，camelCase）；`None` 表示沿用定义。
     ///
-    /// 取值只接受会话契约 `parse_permission_mode` 认识的名称；`bubble` 之类内部模式不接受。
-    /// 显式值优先级最高，定义只在未指定时生效。
+    /// 取值只接受会话契约 `parse_permission_mode` 认识的六种名称；`bubble` 只能在定义里声明，
+    /// 不能作为派发覆盖。显式值优先级最高，定义只在未指定时生效。
     pub permission_mode: Option<String>,
     /// 调用方显式指定的工作目录；`None` 表示跟随父会话/宿主默认。
     ///
@@ -146,6 +146,16 @@ pub enum SubagentForm {
     /// [`crate::subagent::Subagent::wait_subagents`] 与
     /// [`crate::subagent::Subagent::terminate`] 仍按 `agent_id` 工作。
     SilentFork,
+}
+
+impl SubagentForm {
+    /// 这次运行是否脱离父回合推进：后台、继承型与静默 fork 都在 `execute` 返回之后继续运行。
+    ///
+    /// 同步形态在父回合里阻塞等待，因此调用方还在，可以等到审批答复；其余三种形态没有实时
+    /// 答复方——需要确认的操作按策略拒绝，而不是无限期等待。
+    pub fn is_detached(self) -> bool {
+        !matches!(self, Self::Sync)
+    }
 }
 
 /// 子代理结果的归属方。

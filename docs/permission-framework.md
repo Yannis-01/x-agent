@@ -213,6 +213,20 @@ Agent Runtime 不读取审批记录，只监听通知事件：`permission.asked`
 
 这个事件不限制改写方向，可以把允许改成拒绝，也可以把拒绝改成允许。只应让受信插件监听它。改写失败时本次权限判断按失败处理，不会退回原始结论。测试见 [permission_decision_rewrite.rs](../crates/core/plugins/agent-permissions-and-security/permission/tests/permission_decision_rewrite.rs)。
 
+#### 子代理：无人值守运行把询问改成拒绝
+
+后台子代理、继承型 fork 与静默 fork 在派发返回之后继续运行，父回合已经收场，没有可以实时答复审批的调用方。子代理插件因此是这个事件的监听方之一：当它在自己的在途运行表里记着某个会话无人值守时，把该会话里工具调用的**最终** `Ask` 改成 `Deny`。实现在 [permission.rs](../crates/core/plugins/execution-and-scheduling/subagent/src/permission.rs)，判定数据在 [progress.rs](../crates/core/plugins/execution-and-scheduling/subagent/src/subagent/execution/task/progress.rs)。
+
+- **按会话判定**：看这次调用来自哪个子会话，以及那次运行是同步（在父回合里等待）还是后台/fork；调用方本身无人值守时，它派发的同步子代理继承同一结论。未登记在表里的会话（主会话、团队成员、已收场的运行）不改写。
+- **`permissionMode: bubble` 例外**：定义文件声明了 `bubble` 的子代理保留 `Ask`，它沿用调用方会话的权限模式运行、询问照常冒泡到父会话。`bubble` 只在 `agent.md` 定义里有效，不是第七种会话模式，也不作为派发覆盖；运行时的呈现快照与会话创建参数都不会出现它。
+- **只改询问**：`Allow` 与已有的 `Deny` 原样返回；该监听注册在 waterfall 最外层（`prepend`），看到的是所有监听器处理后的结论，因此其他受信插件明确允许的调用不会被覆盖。
+- **只覆盖权限结论**：这条改写作用于权限插件给出的结论。钩子等其他 `tool.execute.before` 策略产生的 `Ask` 在合并时仍可能留下（它们不经过这个事件）；权限插件自己的拒绝在合并时优先于钩子询问。
+- **拒绝载荷**：保留原 `Ask` 的原因，追加一句固定说明，`code` 为 `subagent_unattended_denied`。这个码由子代理插件写入，不属于权限插件的 `denial_code` 列表（那组码描述权限插件自己按来源给出的拒绝）。
+- **续命不改写**：恢复候选与 `SendMessage` 唤醒由宿主同步等待终态，视为有答复方。
+- **收场即失效**：子代理运行收场时删除表项，同一会话之后的调用恢复按普通 `Ask` 处理。团队（Agent Team）不在这一策略范围内。
+
+测试：改写规则在子代理插件的 `tests/unit/permission/tests.rs`，事件级行为在 [tests/plugin.rs](../crates/core/plugins/execution-and-scheduling/subagent/tests/plugin.rs)。
+
 ## 配置模块怎么接入
 
 两个插件都把配置模块声明为可选依赖（`InjectSpec::optional`）：挂载了配置插件就通过它读取，没有挂载就使用插件自带的配置。

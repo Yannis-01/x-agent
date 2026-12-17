@@ -98,7 +98,7 @@ use subagent_contracts::subagent::{
 
 use crate::subagent::execution::isolation;
 use crate::subagent::execution::task::cancel::cancel_hook;
-use crate::subagent::execution::task::progress::SubagentProgress;
+use crate::subagent::execution::task::progress::{InFlightRun, SubagentProgress};
 use crate::subagent::execution::task::registration::registration;
 use crate::subagent::result::SubagentResults;
 use crate::subagent::result::metadata::record_metadata;
@@ -229,12 +229,17 @@ impl SubagentExecution for SyncExecution {
             // 前台形态登记：与后台同形地可见；带取消钩子，登记后即可被通用取消接口停止；
             // 结束时结算一次。
             let handle = self.register_foreground(&plan);
-            // 句柄一给出就登记进度上报表：前台任务同样参与 `task.progress`（登记簿的约定），且
-            // 登记必须在 `run_agent` 之前——运行时可能在另一个任务里立刻开跑。前台没有后台监控
-            // 台账，删除点就在下面的等待返回之后。
-            if let Some(handle) = &handle {
-                self.progress.track(session_id.clone(), handle.clone());
-            }
+            // 登记必须在 `run_agent` 之前——运行时可能在另一个任务里立刻开跑。没有任务句柄
+            // （宿主没有后台能力）也要登记：权限改写按这张表判断这次运行能不能等到审批答复，
+            // 同步形态在父回合里等，因此始终是有答复方的。前台没有后台监控台账，删除点就在
+            // 下面的等待返回之后。
+            self.progress.track(InFlightRun {
+                session_id: session_id.clone(),
+                handle: handle.clone(),
+                form: SubagentForm::Sync,
+                caller: plan.caller.session_id.clone(),
+                bubbles_asks: plan.bubbles_asks,
+            });
 
             let mut request = RunAgentRequest::new(
                 session_id.clone(),

@@ -141,12 +141,16 @@ impl Rig {
     }
 
     /// 同一个分叉骨架的静默形态：不登记任务、不写元数据，只留内存记录。
+    ///
+    /// 静默形态仍要登记在途运行（权限改写按它判断答复能力），因此给一份只用于登记的上报表。
     fn silent_execution(&self) -> ForkExecution {
+        let task_runtime: Arc<dyn TaskRuntimePort> = Arc::new(self.tasks.clone());
         ForkExecution::silent(
             self.runtime_service.clone(),
             self.session_service.clone(),
             Arc::clone(&self.results),
             Arc::clone(&self.ledger),
+            Arc::new(SubagentProgress::new(task_runtime)),
             Arc::new(self.workspace.clone()),
         )
     }
@@ -175,6 +179,7 @@ fn plan() -> DispatchPlan {
         parent_agent_id: Some(AgentId::from(CALLER_AGENT)),
         depth: 1,
         form: SubagentForm::InheritFork,
+        bubbles_asks: false,
         definition_name: "reviewer".to_owned(),
         system_prompt: "You review changes.".to_owned(),
         presenter: AgentPresenter {

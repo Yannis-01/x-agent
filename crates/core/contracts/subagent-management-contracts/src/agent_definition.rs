@@ -119,6 +119,8 @@ impl Fields<'_> {
                         "dontAsk",
                         "bypassPermissions",
                         "auto",
+                        // 只在定义里有效的派发语义：继承调用方模式、询问冒泡到父会话。
+                        "bubble",
                     ],
                 )
                 .map(|value| match value {
@@ -127,6 +129,7 @@ impl Fields<'_> {
                     "dontAsk" => AgentPermissionMode::DontAsk,
                     "bypassPermissions" => AgentPermissionMode::BypassPermissions,
                     "auto" => AgentPermissionMode::Auto,
+                    "bubble" => AgentPermissionMode::Bubble,
                     _ => AgentPermissionMode::Default,
                 }),
             skills: self.string_list("skills").unwrap_or_default(),

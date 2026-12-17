@@ -31,6 +31,8 @@
 //! - 工具策略的深度裁剪见 [`tools_for`]（C-3 规则）；
 //! - 模型字符串见 [`resolve_model`]：角色别名交给选模服务解析，解析不了显式失败；
 //! - 权限模式保留定义侧的 camelCase 名称，会话参数需要 snake_case 时由执行层转换；
+//! - `permissionMode: bubble` 不是会话权限模式：它只置位 [`ResolvedDefinition::bubbles_asks`]，
+//!   呈现快照里的模式留空，于是走"继承调用方当前模式"那条分支；
 //! - `max_turns`、`background`、`isolation` 直接透传。
 //!
 //! 展示字段（`mcpServers`、`skills`、`hooks`、`effort`、`memory`、`permissionMode`、`maxTurns`、
@@ -84,6 +86,12 @@ pub struct ResolvedDefinition {
     pub isolation: Option<IsolationMode>,
     /// 是否始终作为后台任务运行。
     pub background: bool,
+    /// 定义是否声明了 `permissionMode: bubble`：这条定义的派发沿用调用方会话的权限模式，
+    /// 它提出的询问冒泡到父会话，不按"无人值守"改写为拒绝。
+    ///
+    /// 声明 bubble 时 `presenter.permission_mode` 为 `None`（bubble 不是会话权限模式），
+    /// 计划因此走"未声明即继承调用方当前模式"那条分支。
+    pub bubbles_asks: bool,
     /// 定义声明的配置快照：agent.md 的展示字段，加上解析后的模型、工具策略与权限模式。
     ///
     /// 派发层把它原样放进 [`crate::subagent::types::DispatchPlan`]；工具策略与轮次在派发层
@@ -203,6 +211,7 @@ pub fn general_purpose() -> ResolvedDefinition {
         system_prompt: GENERAL_PURPOSE_PROMPT.to_owned(),
         isolation: None,
         background: false,
+        bubbles_asks: false,
         presenter: AgentPresenter::default(),
     }
 }

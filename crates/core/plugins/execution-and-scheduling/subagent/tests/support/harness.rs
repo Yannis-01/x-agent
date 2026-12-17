@@ -384,6 +384,7 @@ impl Harness {
             self.session_service.clone(),
             Arc::clone(&self.results),
             Arc::clone(&self.activations),
+            Arc::clone(&self.progress),
             self.workspace_port(),
         )
     }

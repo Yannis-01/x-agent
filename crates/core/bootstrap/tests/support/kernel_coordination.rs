@@ -934,6 +934,7 @@ impl CoordHarness {
             Arc::clone(&self.results)
                 as Arc<dyn codeagent_plugin_subagent::subagent::SubagentResults>,
             Arc::clone(&self.activations),
+            Arc::clone(&self.progress),
             Arc::clone(&self.workspace),
         )
     }
@@ -1025,6 +1026,7 @@ pub fn plan(agent_id: &str, form: SubagentForm, task_prompt: &str) -> DispatchPl
         parent_agent_id: Some(AgentId::from(CALLER_AGENT)),
         depth: 1,
         form,
+        bubbles_asks: false,
         definition_name: "reviewer".to_owned(),
         system_prompt: "You are a reviewer.".to_owned(),
         presenter: AgentPresenter {

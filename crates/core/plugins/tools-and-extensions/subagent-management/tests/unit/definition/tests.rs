@@ -135,7 +135,7 @@ fn a_missing_description_falls_back_to_the_name() {
 fn invalid_optional_values_are_treated_as_undeclared() {
     let agent = definition(
         "name: reviewer\n\
-         effort: someday\nmaxTurns: 0\nmemory: everywhere\npermissionMode: bubble\n\
+         effort: someday\nmaxTurns: 0\nmemory: everywhere\npermissionMode: yolo\n\
          isolation: container\nmode: sidekick\nbackground: yes\nmodel: [a]\n\
          skills: [code-review, 7]",
         PROMPT,
@@ -144,7 +144,6 @@ fn invalid_optional_values_are_treated_as_undeclared() {
     assert_eq!(config.effort, None);
     assert_eq!(config.max_turns, None);
     assert_eq!(config.memory, None);
-    // `bubble` 是内部模式，不能在定义里声明。
     assert_eq!(config.permission_mode, None);
     assert_eq!(config.isolation, None);
     assert_eq!(config.mode, AgentMode::Subagent);

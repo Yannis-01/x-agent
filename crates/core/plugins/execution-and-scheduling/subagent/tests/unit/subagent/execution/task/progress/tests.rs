@@ -1,7 +1,9 @@
-//! `SubagentProgress` 的行为：只在被跟踪的子会话上、只在调用了工具的轮次上报。
+//! `SubagentProgress` 的行为：只在被跟踪的子会话上、只在调用了工具的轮次上报，并且同时回答
+//! "这次运行能不能等到审批答复"。
 //!
 //! 进度上报表只依赖任务运行时端口这一个上游，因此这些用例经 `src/subagent/progress.rs` 的
-//! `#[cfg(test)]` + `#[path]` 入口挂进 lib 测试目标，用一个只记录 `progress` 的替身断言端口入参。
+//! `#[cfg(test)]` + `#[path]` 入口挂进 lib 测试目标，用一个只记录 `progress` 的替身断言端口入参；
+//! "无人值守"的判定与进度共用同一张表，因此也在同一组用例里钉住。
 //! 事件监听器的装配由插件集成用例（`tests/plugin.rs`）覆盖：那里有真实的 Cordis 上下文。
 //!
 //! 边界集中在三处：没有工具的轮次不报、未跟踪的会话不报、收场之后不再报。轮次计数（`round`）
@@ -118,10 +120,37 @@ fn session(session_id: &str) -> SessionId {
     SessionId::from(session_id)
 }
 
+/// 登记一次同步前台运行：最普通的形态（有任务句柄、调用方是主会话、未声明 bubble）。
+fn track(progress: &SubagentProgress, session_id: &str, handle: TaskHandle) {
+    progress.track(InFlightRun {
+        session_id: session(session_id),
+        handle: Some(handle),
+        form: SubagentForm::Sync,
+        caller: session("parent-session"),
+        bubbles_asks: false,
+    });
+}
+
+/// 登记一次脱离父回合的运行：没有任务句柄，形态由用例给出，调用方是主会话。
+fn track_detached(
+    progress: &SubagentProgress,
+    session_id: &str,
+    form: SubagentForm,
+    bubbles_asks: bool,
+) {
+    progress.track(InFlightRun {
+        session_id: session(session_id),
+        handle: None,
+        form,
+        caller: session("parent-session"),
+        bubbles_asks,
+    });
+}
+
 #[test]
 fn a_turn_with_a_tool_reports_the_round_and_the_last_tool() {
     let (progress, tasks) = rig();
-    progress.track(session("agent-1"), handle("task-1"));
+    track(&progress, "agent-1", handle("task-1"));
     progress.observe_tool_completed(&session("agent-1"), "Bash");
 
     progress.complete_turn(&session("agent-1"));
@@ -141,7 +170,7 @@ fn a_turn_with_a_tool_reports_the_round_and_the_last_tool() {
 #[test]
 fn a_turn_without_tools_only_advances_the_round() {
     let (progress, tasks) = rig();
-    progress.track(session("agent-1"), handle("task-1"));
+    track(&progress, "agent-1", handle("task-1"));
 
     // 只有文本、没有工具调用的轮次：不上报，但轮次计数照样推进。
     progress.complete_turn(&session("agent-1"));
@@ -164,7 +193,7 @@ fn a_turn_without_tools_only_advances_the_round() {
 #[test]
 fn the_last_tool_of_the_turn_wins() {
     let (progress, tasks) = rig();
-    progress.track(session("agent-1"), handle("task-1"));
+    track(&progress, "agent-1", handle("task-1"));
     progress.observe_tool_completed(&session("agent-1"), "Bash");
     progress.observe_tool_completed(&session("agent-1"), "Read");
 
@@ -176,7 +205,7 @@ fn the_last_tool_of_the_turn_wins() {
 #[test]
 fn a_reported_tool_is_not_repeated_in_the_next_turn() {
     let (progress, tasks) = rig();
-    progress.track(session("agent-1"), handle("task-1"));
+    track(&progress, "agent-1", handle("task-1"));
     progress.observe_tool_completed(&session("agent-1"), "Bash");
     progress.complete_turn(&session("agent-1"));
 
@@ -202,7 +231,7 @@ fn an_untracked_session_is_ignored() {
 #[test]
 fn forgetting_a_run_stops_further_reports() {
     let (progress, tasks) = rig();
-    progress.track(session("agent-1"), handle("task-1"));
+    track(&progress, "agent-1", handle("task-1"));
     progress.forget(&session("agent-1"));
     // 重复删除是幂等的：收场路径可能调两次。
     progress.forget(&session("agent-1"));
@@ -216,12 +245,12 @@ fn forgetting_a_run_stops_further_reports() {
 #[test]
 fn re_tracking_starts_a_new_run_at_round_one() {
     let (progress, tasks) = rig();
-    progress.track(session("agent-1"), handle("task-1"));
+    track(&progress, "agent-1", handle("task-1"));
     progress.observe_tool_completed(&session("agent-1"), "Bash");
     progress.complete_turn(&session("agent-1"));
 
     // 同一个子会话上的新运行（续命/重试）覆盖旧条目：轮次与最近工具都属于上一次运行。
-    progress.track(session("agent-1"), handle("task-2"));
+    track(&progress, "agent-1", handle("task-2"));
     progress.observe_tool_completed(&session("agent-1"), "Read");
     progress.complete_turn(&session("agent-1"));
 
@@ -236,11 +265,98 @@ fn re_tracking_starts_a_new_run_at_round_one() {
 fn a_failed_report_does_not_panic_or_change_the_round() {
     let (progress, tasks) = rig();
     tasks.script_unavailable();
-    progress.track(session("agent-1"), handle("task-1"));
+    track(&progress, "agent-1", handle("task-1"));
     progress.observe_tool_completed(&session("agent-1"), "Bash");
 
     progress.complete_turn(&session("agent-1"));
 
     assert_eq!(tasks.attempts(), 1, "the report was attempted once");
     assert!(tasks.reports().is_empty(), "nothing was recorded");
+}
+
+#[test]
+fn a_sync_run_that_can_be_answered_keeps_asking() {
+    let (progress, _tasks) = rig();
+    track(&progress, "agent-1", handle("task-1"));
+
+    assert!(
+        !progress.denies_asks(&session("agent-1")),
+        "a sync run blocks in the parent turn, so its asks can be answered"
+    );
+}
+
+#[test]
+fn every_detached_form_denies_asks() {
+    for form in [
+        SubagentForm::Background,
+        SubagentForm::InheritFork,
+        SubagentForm::SilentFork,
+    ] {
+        let (progress, _tasks) = rig();
+        track_detached(&progress, "agent-1", form, false);
+
+        assert!(
+            progress.denies_asks(&session("agent-1")),
+            "{form:?} runs after the parent turn returned, so it has no approver"
+        );
+    }
+}
+
+#[test]
+fn a_bubble_definition_keeps_asking_even_when_detached() {
+    let (progress, _tasks) = rig();
+    track_detached(&progress, "agent-1", SubagentForm::InheritFork, true);
+
+    assert!(
+        !progress.denies_asks(&session("agent-1")),
+        "bubble means the ask travels to the parent session as usual"
+    );
+}
+
+#[test]
+fn a_sync_child_of_an_unattended_run_is_unattended_too() {
+    let (progress, _tasks) = rig();
+    track_detached(&progress, "agent-1", SubagentForm::Background, false);
+    // 孙代理：同步形态，但派发它的运行本身无人值守，因此也没有真正在等的答复方。
+    progress.track(InFlightRun {
+        session_id: session("agent-2"),
+        handle: Some(handle("task-2")),
+        form: SubagentForm::Sync,
+        caller: session("agent-1"),
+        bubbles_asks: false,
+    });
+
+    assert!(progress.denies_asks(&session("agent-2")));
+}
+
+#[test]
+fn a_finished_run_stops_denying_asks() {
+    let (progress, _tasks) = rig();
+    track_detached(&progress, "agent-1", SubagentForm::Background, false);
+    progress.forget(&session("agent-1"));
+
+    assert!(
+        !progress.denies_asks(&session("agent-1")),
+        "a settled run has no subagent left to wait for an approval"
+    );
+    assert!(
+        !progress.denies_asks(&session("parent-session")),
+        "sessions outside the table are never rewritten"
+    );
+}
+
+#[test]
+fn a_silent_run_advances_rounds_without_reporting_progress() {
+    let (progress, tasks) = rig();
+    track_detached(&progress, "agent-1", SubagentForm::SilentFork, false);
+    progress.observe_tool_completed(&session("agent-1"), "Bash");
+
+    progress.complete_turn(&session("agent-1"));
+
+    assert_eq!(
+        tasks.attempts(),
+        0,
+        "a silent fork registers no task, so there is nothing to report to"
+    );
+    assert!(progress.denies_asks(&session("agent-1")));
 }

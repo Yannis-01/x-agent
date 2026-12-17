@@ -177,6 +177,7 @@ fn plan(agent_id: &AgentId, parent_session: &SessionId) -> DispatchPlan {
         parent_agent_id: Some(AgentId::from("lead")),
         depth: 1,
         form: SubagentForm::Background,
+        bubbles_asks: false,
         definition_name: "reviewer".to_owned(),
         system_prompt: "You review changes.".to_owned(),
         presenter: AgentPresenter {

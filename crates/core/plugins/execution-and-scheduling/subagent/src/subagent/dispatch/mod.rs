@@ -236,6 +236,8 @@ impl SubagentDispatch for DispatchLayer {
                 parent_agent_id: Some(caller.agent_id.clone()),
                 depth,
                 form,
+                // 定义声明的 bubble 只在没有显式覆盖时生效：覆盖只接受六种会话模式。
+                bubbles_asks: input.permission_mode.is_none() && resolved.bubbles_asks,
                 definition_name: resolved.definition_name,
                 system_prompt: input
                     .system_prompt

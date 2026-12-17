@@ -597,6 +597,19 @@ async fn an_undeclared_permission_mode_stays_absent() {
 }
 
 #[tokio::test]
+async fn bubble_is_a_dispatch_policy_not_a_session_mode() {
+    let mut reviewer = definition("reviewer");
+    reviewer.config.permission_mode = Some(AgentPermissionMode::Bubble);
+
+    let resolved = resolve_only(reviewer).await;
+
+    // bubble 不进呈现快照：子会话的模式由"未声明即继承调用方"那条分支填充，
+    // 运行面因此仍然只有六种模式（或未声明）。
+    assert!(resolved.presenter.permission_mode.is_none());
+    assert!(resolved.bubbles_asks);
+}
+
+#[tokio::test]
 async fn background_and_max_turns_pass_through_from_the_definition() {
     let mut reviewer = definition("reviewer");
     reviewer.config.background = true;
