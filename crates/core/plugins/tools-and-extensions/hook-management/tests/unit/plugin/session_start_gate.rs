@@ -1,4 +1,5 @@
-use super::SessionStartGate;
+use super::{SessionStartGate, inject_subagent_identity};
+use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,4 +36,16 @@ async fn wait_times_out_instead_of_hanging_the_loop() {
     gate.wait("s-1", Duration::from_millis(100)).await;
     assert!(started.elapsed() >= Duration::from_millis(100));
     assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn subagent_identity_fields_use_the_legacy_vocabulary() {
+    let mut input = json!({});
+    inject_subagent_identity(&mut input, true);
+    assert_eq!(input["is_subagent"], json!(true));
+    assert_eq!(input["session_type"], json!("task"));
+
+    inject_subagent_identity(&mut input, false);
+    assert_eq!(input["is_subagent"], json!(false));
+    assert_eq!(input["session_type"], json!("main"));
 }

@@ -22,6 +22,8 @@ use tool_execution_contracts::{
     ToolRuntimeError,
 };
 
+use super::session::{inject_subagent_identity, session_is_subagent};
+
 const RESULT_HOOK_BUDGET: Duration = Duration::from_secs(30);
 
 const MAX_PENDING_DECISIONS: usize = 4096;
@@ -113,21 +115,23 @@ pub(super) async fn register(
                     let pending = pending.clone();
                     Box::pin(async move {
                         let mut arguments = input.arguments().clone();
-                        let hook = input
-                            .deadline()
-                            .checked_duration_since(Instant::now())
-                            .and_then(|budget| {
-                                hook_request(
-                                    &engine,
-                                    sessions.as_ref(),
-                                    input.call(),
-                                    input.caller(),
-                                    Some(input.registration()),
-                                    input.arguments(),
-                                    "PreToolUse",
-                                    budget,
-                                )
-                            });
+                        let hook = if let Some(budget) =
+                            input.deadline().checked_duration_since(Instant::now())
+                        {
+                            hook_request(
+                                &engine,
+                                sessions.as_ref(),
+                                input.call(),
+                                input.caller(),
+                                Some(input.registration()),
+                                input.arguments(),
+                                "PreToolUse",
+                                budget,
+                            )
+                            .await
+                        } else {
+                            None
+                        };
                         if let Some(hook) = hook {
                             let hook_session = hook.session_id.clone();
                             let batch = run_tool_hook(&engine, &hook).await;
@@ -224,21 +228,23 @@ pub(super) async fn register(
                 let decision = match recorded {
                     Some(recorded) => recorded.decision,
                     None => {
-                        let hook = input
-                            .deadline()
-                            .checked_duration_since(Instant::now())
-                            .and_then(|budget| {
-                                hook_request(
-                                    &engine,
-                                    sessions.as_ref(),
-                                    input.call(),
-                                    input.caller(),
-                                    Some(input.registration()),
-                                    input.effective_arguments(),
-                                    "PreToolUse",
-                                    budget,
-                                )
-                            });
+                        let hook = if let Some(budget) =
+                            input.deadline().checked_duration_since(Instant::now())
+                        {
+                            hook_request(
+                                &engine,
+                                sessions.as_ref(),
+                                input.call(),
+                                input.caller(),
+                                Some(input.registration()),
+                                input.effective_arguments(),
+                                "PreToolUse",
+                                budget,
+                            )
+                            .await
+                        } else {
+                            None
+                        };
                         match hook {
                             Some(hook) => {
                                 let batch = run_tool_hook(&engine, &hook).await;
@@ -306,10 +312,8 @@ fn register_permission_request(
         let applier = applier.clone();
         Box::pin(async move {
             let execution = request.input().execution();
-            if let Some(hook) = execution
-                .deadline()
-                .checked_duration_since(Instant::now())
-                .and_then(|budget| {
+            let hook =
+                if let Some(budget) = execution.deadline().checked_duration_since(Instant::now()) {
                     hook_request(
                         &engine,
                         sessions.as_ref(),
@@ -320,8 +324,11 @@ fn register_permission_request(
                         "PermissionRequest",
                         budget,
                     )
-                })
-            {
+                    .await
+                } else {
+                    None
+                };
+            if let Some(hook) = hook {
                 let session_id = hook.session_id.clone();
                 let cwd = hook.cwd.to_string_lossy().into_owned();
                 let batch = run_tool_hook(&engine, &hook).await;
@@ -424,7 +431,9 @@ async fn handle_result(
         arguments,
         event,
         RESULT_HOOK_BUDGET,
-    ) else {
+    )
+    .await
+    else {
         return;
     };
     request.input[field] = value;
@@ -520,7 +529,7 @@ async fn run_tool_hook(
     event_result(engine, request).await
 }
 
-fn hook_request(
+async fn hook_request(
     engine: &HooksHandle,
     sessions: Option<&ServiceRef<SessionService>>,
     call: &ToolCall,
@@ -544,6 +553,8 @@ fn hook_request(
         "tool_input": arguments,
         "agent_id": caller.agent_id().as_str(),
     });
+    let is_subagent = session_is_subagent(sessions, session.as_str()).await;
+    inject_subagent_identity(&mut input, is_subagent);
     if let Some(server) = mcp_server(registration) {
         input["mcp_server"] = server;
     }
@@ -700,7 +711,8 @@ async fn tool_after_handler(
             "PostToolUse"
         },
         budget,
-    );
+    )
+    .await;
     if let Some(request) = hook {
         let mut request = request;
         if let Some(duration) = input.duration_ms() {

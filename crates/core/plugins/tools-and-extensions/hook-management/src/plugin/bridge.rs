@@ -459,6 +459,7 @@ pub(super) fn register(
                         "agent_type": agent.agent_type,
                         "parent_agent_id": agent.parent_agent_id.as_ref().map(|p| p.to_string()),
                     });
+                    super::session::inject_subagent_identity(&mut input, true);
                     if let (Some(obj), Some(extra_obj)) = (input.as_object_mut(), extra.as_object())
                     {
                         for (k, v) in extra_obj {
@@ -471,7 +472,8 @@ pub(super) fn register(
                         let sub_session =
                             context_management_contracts::SessionId::from(agent.agent_id.as_str());
                         if let Some(path) = engine.0.transcript_path(sub_session.as_str()).await {
-                            input["agent_transcript_path"] = json!(path);
+                            input["agent_transcript_path"] = json!(path.clone());
+                            input["transcript"] = json!(path);
                         }
                     }
                     let session = hook.session_id.to_string();
