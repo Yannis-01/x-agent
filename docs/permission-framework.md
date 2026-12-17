@@ -53,6 +53,8 @@ evaluate_permission(request)
 
 路径安全检查在 bypassPermissions 和 auto 模式下不限定目录：路径在允许目录之外时，只有显式配置的 `External_directory_read` / `External_directory_write` 拒绝规则生效，未配置或配置为询问都不改写模式的结论，cd+git 组合检查也不执行。bypassPermissions 因此放行，auto 模式保留分类器的结论。其余四种模式的结果不变。
 
+点文件检查只看显式配置的 `Dotfile` 规则：未配置或配置为允许时不改写模式的结论，配置为拒绝或询问时直接返回对应结果。它在所有模式下都生效，bypassPermissions 下写入点文件默认放行，配置了 `Dotfile` 询问规则时仍然询问。
+
 规则是接入编排的一个可选检查项，编排不直接引用规则模块。一期只有规则这一个检查项，它的结果就是结果 A，不做合并；一个检查项都没有时结果 A 为 Ask。以后接入多个检查项时，多个结果如何处理需要另行设计。`merge_permission_results.rs` 已删除。
 
 判断失败时返回错误，不会把失败当作 Allow。`evaluate_permission` 只给出结果，不创建询问、不等待用户，也不执行工具。
@@ -350,6 +352,7 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 | `permission-approval/request.effect_resolved` | 审批插件 | 用户选择“始终允许”后，长期授权有了结果 | 请求 ID、结果（applied / not_applied / outcome_unknown）、实际生效的回复（结果未知时没有）、原因、记录版本号 |
 | `permission/session.mode_changed` | 权限插件 | 会话的权限模式切换后 | 切换后的模式、记录版本号 |
 | `permission/rules.updated` | 权限插件 | 规则集每次提交后 | 按来源分组的允许、拒绝、询问规则，规则集版本号 |
+| `working_directories.updated` | 权限插件 | 会话的额外工作目录增删成功后 | 更新后的完整目录列表（每项含路径和来源）、是否写入配置 |
 
 - **外层与命名**：每个事件都用契约仓的统一外层 `EventEnvelope` 包装，可见性为 `public`，来源是发布插件。会话归属写在外层的 `session_id` 上，属性使用下划线命名，可选字段没有取值时不输出。事件类型自带可见性和来源常量，发布方通过类型上的 `envelope` 方法组装外层，不自行决定可见性；事件标识和时间由权限插件生成（`event_envelope` 模块），审批插件共用，契约里不读取进程信息。
 - **对外事件**：`request.asked`、`request.timed_out` 转换成 `permission.asked`、`permission.timeout`；`request.resolved` 和 `request.effect_resolved` 都转换成 `permission.replied`；`session.mode_changed`、`rules.updated` 转换成 `permission.mode_changed`、`permission.rules_updated`。字段转换集中在发送插件的输出适配器里，宿主映射只确定会话路由。
@@ -360,7 +363,7 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 - **模式切换**：`session.mode_changed` 由权限插件在会话模式变化后发出。会话还没有权限记录时，第一次设置模式仍然只是建立记录（版本号从 0 开始）；如果会话此前被明确指定过模式（保存在会话元数据，或创建会话时指定），而这次设置的模式与它不同，建立记录后会发出事件。创建会话时的权限模式随 `session/created` 的请求参数（`permission_mode`，与接口契约的字段名一致）转交，权限插件监听这个事件并把它记为该会话的初始模式。`-p --permission-mode` 和 HTTP `session.create` 的 `permission_mode` 走同一条路径；早期接口和命令行使用的小驼峰键名 `permissionMode` 仍然识别，但不再使用；已经保存过的模式不会被它覆盖。
 - **规则变更**：`rules.updated` 由规则存储在提交变更后发出；内置规则不在分组里单独区分，按来源 `builtin` 分组。
 - **没有会话的事件**：没有会话归属的请求没有路由范围，不会推送给客户端。通过规则接口按目录增删的是工作区级规则，它的 `rules.updated` 事件没有会话：宿主把这个事件发给该工作区下当前已绑定的每个会话，各带自己的会话标识；工作区下还没有会话时不发。进程内仍然只有一条不带会话的事件。
-- **额外工作目录**：`working_directories.updated` 由权限插件在额外工作目录的增删接口成功后发出，定义与权限事件放在同一个共享契约文件，目前还没有改为统一外层。它给出更新后的完整列表（每项含路径和来源），请求带了持久化标记时 `persist` 为真；操作失败（例如删除不存在的目录）或只是查询时不发事件。这个事件总是属于某个会话。
+- **额外工作目录**：`working_directories.updated` 由权限插件在额外工作目录的增删接口成功后发出，定义与权限事件放在同一个共享契约文件，同样带统一外层，会话归属写在外层的 `session_id` 上。它给出更新后的完整列表（每项含路径和来源），请求带了持久化标记时 `persist` 为真；操作失败（例如删除不存在的目录）或只是查询时不发事件。这个事件总是属于某个会话。对外 SSE 事件的名称不变，会话标识仍写在载荷的 `sessionID` 里；时间戳只出现在事件外层，载荷里不再带 `timestamp`。
 - **历史记录**：事件日志里升级前写入的权限记录已经是 SDK 格式，输出适配器按原格式输出，不做转换。
 - SDK 里另有 `permission.requested`，按约定不实现。
 

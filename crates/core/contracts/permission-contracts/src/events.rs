@@ -10,8 +10,6 @@ pub use core_domain_events::{EventEnvelope, EventVisibility};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
-/// 事件时间戳：从 Unix 纪元（1970-01-01T00:00:00Z）起经过的微秒数。
-pub type EventTimestamp = u64;
 
 /// `permission-approval/request.asked` 的属性：一条审批请求已创建，等待用户回复。
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -174,13 +172,7 @@ pub struct WorkingDirectoryEntry {
 
 /// `working_directories.updated` 的内容：会话的额外工作目录已变化，给出更新后的完整列表。
 #[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct WorkingDirectoriesUpdatedProperties {
-    /// 事件时间戳，微秒。
-    pub timestamp: EventTimestamp,
-    /// 发生变化的会话 ID。
-    #[serde(rename = "sessionID")]
-    pub session_id: String,
     /// 更新后的完整额外工作目录列表，不是增量。
     pub directories: Vec<WorkingDirectoryEntry>,
     /// 这次变更是否写入了配置文件。
@@ -289,14 +281,12 @@ public_notification!(
     "permission"
 );
 
-/// 会话的额外工作目录已变化。这个事件还没有改为统一外层，沿用原有的属性结构。
-pub struct WorkingDirectoriesUpdated;
-
-impl Event for WorkingDirectoriesUpdated {
-    const NAME: &'static str = "working_directories.updated";
-    type Args = WorkingDirectoriesUpdatedProperties;
-    type Output = ();
-}
+public_notification!(
+    /// 会话的额外工作目录已变化。
+    WorkingDirectoriesUpdated => "working_directories.updated",
+    WorkingDirectoriesUpdatedProperties,
+    "permission"
+);
 
 /// 为一条属性组装带统一外层的事件：可见性为对外，归属会话的事件不写目录。
 fn envelope<P>(
@@ -322,11 +312,4 @@ fn envelope<P>(
         (true, _) | (false, None) => envelope,
         (false, Some(workspace)) => envelope.with_workspace(workspace),
     }
-}
-/// 取得当前时间戳：从 Unix 纪元起的微秒数；系统时间早于纪元时为 0。
-pub fn event_timestamp() -> EventTimestamp {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|passed| u64::try_from(passed.as_micros()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
 }

@@ -402,10 +402,7 @@ async fn sdv_working_directories_updates_reach_the_event_stream() {
     let properties = &added["properties"];
     assert_eq!(properties["sessionID"], SESSION);
     assert_eq!(properties["persist"], false);
-    assert!(
-        properties["timestamp"].as_u64().unwrap() > 0,
-        "{properties}"
-    );
+    assert!(properties.get("timestamp").is_none(), "{properties}");
     assert_eq!(
         properties["directories"],
         json!([{"path": listed, "source": "session"}]),
