@@ -16,28 +16,19 @@ use tokio::sync::watch;
 fn failure(message: impl ToString) -> ApprovalError {
     ApprovalError::StoreFailure(message.to_string())
 }
-/// 比较两个目录是否指向同一个位置：按路径组件逐段比较，Windows 下不区分大小写。
+
+#[cfg(test)]
+#[path = "../../../tests/unit/store/memory/tests.rs"]
+mod tests;
+
+/// 比较两个目录是否指向同一个位置。
+///
+/// 与权限判断、额外工作目录共用同一个规范化：去掉 Windows 规范路径的 `\\?\` 前缀、统一分隔符、
+/// 解析 `..` 与已存在的符号链接，Windows 下不区分大小写。TUI 恢复待审批列表时按会话目录过滤，
+/// 客户端与 Core 对同一目录的写法不同（盘符大小写、`/` 与 `\`、verbatim 前缀）也必须匹配。
 fn same_directory(left: &std::path::Path, right: &std::path::Path) -> bool {
-    let mut left = left.components();
-    let mut right = right.components();
-    loop {
-        match (left.next(), right.next()) {
-            (None, None) => return true,
-            (Some(left), Some(right)) => {
-                let same = if cfg!(windows) {
-                    left.as_os_str()
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
-                } else {
-                    left == right
-                };
-                if !same {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
+    codeagent_plugin_permission::permission_evaluate::check_path_in_working_directory::normalize_path(left)
+        == codeagent_plugin_permission::permission_evaluate::check_path_in_working_directory::normalize_path(right)
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum UserAction {

@@ -204,6 +204,9 @@ impl Plugin for PermissionApprovalPlugin {
             .optional::<codeagent_plugin_permission::contracts::services::permission::AdditionalDirectoriesService>()
             .optional::<HttpServerService>()
             .optional::<core_runtime_services::public_events::PublicEventMappingService>()
+            // 会话服务：审批以会话为单位，请求记录所属会话的工作目录，供 permission.list 按目录过滤。
+            // 按必选依赖声明：它缺席时本插件不激活，端点不会带着空目录带病上线。
+            .require::<context_management_contracts::session::service::session::SessionService>()
     }
     async fn apply(
         &self,
@@ -414,16 +417,14 @@ impl Plugin for PermissionApprovalPlugin {
         }
         // 监听工具运行时的 tool.execute.ask：权限判断要求询问用户时，工具运行时发起这个事件，
         // 这里创建审批请求并等待用户回复，再把结果告诉工具运行时。
-        let directories = ctx
+        ctx
             .service_snapshot::<context_management_contracts::session::service::session::SessionService>()
-            .ok()
-            .map(|_| {
-                Arc::new(
-                    codeagent_plugin_permission::permission_evaluate::session_permission_adapters::SessionServiceDirectoryReader::new(
-                        ctx.context().clone(),
-                    ),
-                ) as Arc<dyn codeagent_plugin_permission::permission_evaluate::config::ReadSessionDirectory>
-            });
+            .map_err(std::io::Error::other)?;
+        let directories = Some(Arc::new(
+            codeagent_plugin_permission::permission_evaluate::session_permission_adapters::SessionServiceDirectoryReader::new(
+                ctx.context().clone(),
+            ),
+        ) as Arc<dyn codeagent_plugin_permission::permission_evaluate::config::ReadSessionDirectory>);
         let handler = Arc::new(crate::permission_approval::HandleToolExecuteAsk::new(
             permission_approval.clone(),
             directories,

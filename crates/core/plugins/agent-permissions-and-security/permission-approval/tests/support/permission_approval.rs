@@ -169,6 +169,7 @@ pub async fn mount(
     clock: Arc<TestClock>,
     limits: ApprovalLimits,
 ) -> (FiberHandle, TestManager) {
+    super::session::mount(root).await;
     let owner = root
         .spawn(
             PreparedPlugin::prepare(

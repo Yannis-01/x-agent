@@ -275,6 +275,8 @@ fn is_agent_runtime_log(metadata: &tracing::Metadata<'_>) -> bool {
         metadata.target(),
         crate::observability::AGENT_RUNTIME_LOG_TARGET
             | codeagent_plugin_tool_runtime::LOG_TARGET
+            | codeagent_plugin_permission::LOG_TARGET
+            | codeagent_plugin_permission_approval::LOG_TARGET
             | codeagent_plugin_subagent::LOG_TARGET
             | codeagent_plugin_agent_team::LOG_TARGET
             | agent_task_jobs_adapter::LOG_TARGET

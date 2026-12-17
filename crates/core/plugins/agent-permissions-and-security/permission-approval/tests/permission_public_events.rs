@@ -9,22 +9,9 @@ use codeagent_plugin_sdk_integration::plugin::public_events::{
 use codeagent_plugin_sdk_integration::sse_event_bus::{
     EventBusOptions, PublicEventCatalog, SseEventBusConfig, SseEventBusPlugin, SseEventBusService,
 };
-use context_management_contracts::session::ConversationMessageExt;
-use context_management_contracts::session::service::SessionService;
-use context_management_contracts::session::session::SessionApi;
-use context_management_contracts::session::{
-    AppendMessageError, CloseReport, ConversationMessage, CreateSessionParams,
-    CrossProjectResumeResult, DeleteMessageError, ExportResponse, ForkError, InsertMessageError,
-    ListSessionsParams, Message, MessageBlock, MessageExt, MessageId, MessageRange,
-    MessageRevision, MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError,
-    RewindMessageError, SessionCloseReason, SessionError, SessionHandle, SessionInfo,
-    SessionLogEntry, SessionResponse,
-};
-use context_management_contracts::transcript::AppendReceipt;
-use context_management_contracts::{BoxFuture, SessionId};
-use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext, Runtime};
-use core_contracts::{AgentIdentity, ToolCallId};
+use core_contracts::AgentIdentity;
 use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
+use cordis_plugin_sdk::Runtime;
 use permission_contracts::events::{
     EventEnvelope, PermissionEffectOutcome, PermissionReply, PermissionRequestAsked,
     PermissionRequestAskedProperties, PermissionRequestEffectResolved,
@@ -32,225 +19,10 @@ use permission_contracts::events::{
     PermissionRequestResolvedProperties, PermissionRequestTimedOut,
     PermissionRequestTimedOutProperties, PublicEvent,
 };
+#[allow(dead_code)]
+mod support;
+
 use std::{sync::Arc, time::Duration};
-
-/// 只实现读取消息视图的会话替身；其余操作与权限询问映射无关，返回不支持。
-struct ToolCallSessions;
-
-fn unsupported() -> SessionError {
-    SessionError::Internal("the fake session does not support this operation".into())
-}
-
-fn unsupported_write() -> MessageWriteError {
-    MessageWriteError::SessionNotFound
-}
-
-impl SessionApi for ToolCallSessions {
-    fn create_session(
-        &self,
-        _params: CreateSessionParams,
-    ) -> BoxFuture<'_, Result<SessionHandle, SessionError>> {
-        Box::pin(async { Err(unsupported()) })
-    }
-
-    fn open_session<'a>(
-        &'a self,
-        _session_id: &'a SessionId,
-        _cwd: Option<std::path::PathBuf>,
-        _parent_session_id: Option<&'a SessionId>,
-    ) -> BoxFuture<'a, Result<SessionHandle, SessionError>> {
-        Box::pin(async { Err(unsupported()) })
-    }
-
-    fn get_cwd(&self, _session_id: &SessionId) -> Result<std::path::PathBuf, SessionError> {
-        Err(unsupported())
-    }
-
-    fn change_cwd(
-        &self,
-        _session_id: &SessionId,
-        _target_dir: std::path::PathBuf,
-    ) -> Result<std::path::PathBuf, SessionError> {
-        Err(unsupported())
-    }
-
-    fn close_session<'a>(
-        &'a self,
-        _session_id: &'a SessionId,
-        _reason: Option<SessionCloseReason>,
-    ) -> BoxFuture<'a, Result<CloseReport, SessionError>> {
-        Box::pin(async { Err(unsupported()) })
-    }
-
-    fn delete_session<'a>(
-        &'a self,
-        _session_id: &'a SessionId,
-    ) -> BoxFuture<'a, Result<(), SessionError>> {
-        Box::pin(async { Err(unsupported()) })
-    }
-
-    fn list_sessions(
-        &self,
-        _params: ListSessionsParams,
-    ) -> BoxFuture<'_, Result<Vec<SessionResponse>, SessionError>> {
-        Box::pin(async { Err(unsupported()) })
-    }
-
-    fn get_session<'a>(
-        &'a self,
-        _session_id: &'a SessionId,
-    ) -> BoxFuture<'a, Result<SessionResponse, SessionError>> {
-        Box::pin(async { Err(unsupported()) })
-    }
-
-    fn list_children<'a>(
-        &'a self,
-        _session_id: &'a SessionId,
-    ) -> BoxFuture<'a, Result<Vec<SessionResponse>, ForkError>> {
-        Box::pin(async { Err(ForkError::SessionNotFound) })
-    }
-
-    fn agentic_session_search<'a>(
-        &'a self,
-        _query: &'a str,
-        _logs: &'a [SessionLogEntry],
-        _signal: Option<context_management_contracts::CancellationToken>,
-    ) -> BoxFuture<'a, Result<Vec<SessionLogEntry>, SessionError>> {
-        Box::pin(async { Err(unsupported()) })
-    }
-
-    fn check_cross_project_resume(
-        &self,
-        _session_id: &SessionId,
-        _new_cwd: &std::path::Path,
-    ) -> Result<CrossProjectResumeResult, SessionError> {
-        Err(unsupported())
-    }
-
-    fn export_session<'a>(
-        &'a self,
-        _session_id: &'a SessionId,
-        _filename: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<ExportResponse, SessionError>> {
-        Box::pin(async { Err(unsupported()) })
-    }
-
-    fn get_session_messages(
-        &self,
-        _session_id: &SessionId,
-        _revision: Option<&MessageRevision>,
-    ) -> Result<MessageView, SessionError> {
-        let mut message =
-            Message::Assistant(ConversationMessage::new(vec![MessageBlock::ToolUse {
-                id: ToolCallId::new("c-1"),
-                name: "Bash".into(),
-                input: serde_json::json!({ "command": "echo hello" }),
-            }]));
-        message.head_mut().id = MessageId("m-2".into());
-        Ok(MessageView {
-            revision: MessageRevision {
-                revision_id: String::new(),
-            },
-            messages: vec![message],
-        })
-    }
-
-    fn append_message<'a>(
-        &'a self,
-        _session_id: &'a SessionId,
-        _message: Message,
-        _expected_revision: Option<MessageRevision>,
-    ) -> BoxFuture<'a, Result<AppendReceipt, AppendMessageError>> {
-        Box::pin(async { Err(AppendMessageError::Write(unsupported_write())) })
-    }
-
-    fn replace_message<'a>(
-        &'a self,
-        _session_id: &'a SessionId,
-        _range: MessageRange,
-        _messages: Vec<Message>,
-        _expected_revision: Option<MessageRevision>,
-    ) -> BoxFuture<'a, Result<AppendReceipt, ReplaceMessageError>> {
-        Box::pin(async { Err(ReplaceMessageError::Write(unsupported_write())) })
-    }
-
-    fn insert_message<'a>(
-        &'a self,
-        _session_id: &'a SessionId,
-        _before_message_id: Option<MessageId>,
-        _messages: Vec<Message>,
-        _expected_revision: Option<MessageRevision>,
-    ) -> BoxFuture<'a, Result<AppendReceipt, InsertMessageError>> {
-        Box::pin(async { Err(InsertMessageError::Write(unsupported_write())) })
-    }
-
-    fn delete_message<'a>(
-        &'a self,
-        _session_id: &'a SessionId,
-        _range: MessageRange,
-        _expected_revision: Option<MessageRevision>,
-    ) -> BoxFuture<'a, Result<AppendReceipt, DeleteMessageError>> {
-        Box::pin(async { Err(DeleteMessageError::Write(unsupported_write())) })
-    }
-
-    fn rewind_message<'a>(
-        &'a self,
-        _session_id: &'a SessionId,
-        _message_id: MessageId,
-        _expected_revision: Option<MessageRevision>,
-    ) -> BoxFuture<'a, Result<AppendReceipt, RewindMessageError>> {
-        Box::pin(async { Err(RewindMessageError::Write(unsupported_write())) })
-    }
-
-    fn reset_messages<'a>(
-        &'a self,
-        _session_id: &'a SessionId,
-    ) -> BoxFuture<'a, Result<SessionInfo, ResetMessagesError>> {
-        Box::pin(async { Err(ResetMessagesError(unsupported_write())) })
-    }
-}
-
-async fn mount_session_service(root: &Context) {
-    root.plugin(
-        SessionPlugin,
-        Arc::new(SessionService {
-            api: Box::new(ToolCallSessions),
-        }),
-    )
-    .await
-    .unwrap()
-    .ready()
-    .await
-    .unwrap();
-}
-
-/// 会话替身以普通插件挂载，使发布的服务对审批插件的映射可见。
-struct SessionPlugin;
-
-impl Plugin for SessionPlugin {
-    type Config = Arc<SessionService>;
-    type Input = Arc<SessionService>;
-    type PrepareError = std::convert::Infallible;
-    type ApplyError = std::io::Error;
-
-    fn name(&self) -> &str {
-        "test.permission-session"
-    }
-
-    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
-        Ok(config)
-    }
-
-    fn inject(&self, _: &Self::Input) -> InjectSpec {
-        InjectSpec::none()
-    }
-
-    async fn apply(&self, ctx: PluginRunContext, sessions: &Self::Input) -> std::io::Result<()> {
-        ctx.provide(sessions.clone())
-            .map(|_| ())
-            .map_err(std::io::Error::other)
-    }
-}
 
 /// 挂载事件作用域、事件总线、公开事件适配器和审批插件，返回总线订阅口。
 async fn mount_approval_events() -> (
@@ -291,7 +63,7 @@ async fn mount_approval_events() -> (
         .await
         .unwrap();
     adapter.ready().await.unwrap();
-    mount_session_service(&context).await;
+    crate::support::session::mount(&context).await;
     let approval = context
         .plugin(
             PermissionApprovalPlugin,
