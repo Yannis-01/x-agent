@@ -9,7 +9,7 @@ use model_selection_contracts::services::ModelSelector;
 
 use super::*;
 use crate::codeagent::context_token_meter::ContextTokenMeter;
-use crate::codeagent::event_envelope::envelope_for;
+use crate::codeagent::event_envelope::public_envelope_for;
 
 impl Context {
     /// 当前上下文里最新的 usage 锚点，口径与计量服务的回溯一致：压缩边界之前的历史不属于
@@ -101,11 +101,23 @@ impl Context {
             estimate_total_usage,
             context_window,
         };
-        if let Err(error) = inner
-            .run
-            .context()
-            .emit::<ContextUsageEvent>(envelope_for::<ContextUsageEvent, _>(session_id, payload))
-        {
+        // 会话的目录与父子关系在构造信封前取好写进外层标签：客户端把用量测量绑定到工作区
+        // 需要目录，父会话事实让合并这条 `session.updated` 的客户端不把父子关系覆盖成未知。
+        // 会话没登记过事实时标签为空，读侧按无目录输出（客户端丢弃这条测量，与旧投影一致）。
+        let tags = self
+            .public_facts(session_id)
+            .map(|facts| {
+                context_management_contracts::build_session_facts_tags(
+                    Some(facts.directory.as_str()),
+                    None,
+                    facts.parent_session_id.as_deref(),
+                    facts.parent_type.as_deref(),
+                )
+            })
+            .unwrap_or_default();
+        if let Err(error) = inner.run.context().emit::<ContextUsageEvent>(
+            public_envelope_for::<ContextUsageEvent, _>(session_id, payload).with_tags(tags),
+        ) {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,

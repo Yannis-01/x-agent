@@ -6,6 +6,7 @@ mod message;
 mod permission;
 mod runtime;
 mod server;
+mod session_management;
 mod task_jobs;
 mod team;
 
@@ -181,6 +182,47 @@ static EVENT_ADAPTERS: LazyLock<HashMap<&str, EventAdapter>> = LazyLock::new(|| 
         ),
         ("team.inbox.message", team::inbox_message as EventAdapter),
         ("team.deleted", team::deleted as EventAdapter),
+        // `session-management` 领域的信封记录：回退、文件历史、元数据增量、上下文用量、
+        // 压缩边界/开始/增量/终态与复读检测。键是领域事件名，读侧改出对外名与形状；
+        // 迁移前旧闭包写入的记录用对外名落账（如 `session.reverted`、`compact_boundary`），
+        // 不带信封来源，由翻译函数判别后交回直通，wire 输出不变。两条 `session.updated`
+        // 增量（元数据与用量）领域名不同、对外名相同，各登记一条。
+        (
+            "session-management/session/reverted",
+            session_management::session_reverted as EventAdapter,
+        ),
+        (
+            "session-management/file-history/updated",
+            session_management::file_history_updated as EventAdapter,
+        ),
+        (
+            "session-management/session/updated",
+            session_management::session_updated as EventAdapter,
+        ),
+        (
+            "session-management/context/usage",
+            session_management::context_usage as EventAdapter,
+        ),
+        (
+            "session-management/compact/boundary",
+            session_management::compact_boundary as EventAdapter,
+        ),
+        (
+            "session-management/compaction/started",
+            session_management::compaction_started as EventAdapter,
+        ),
+        (
+            "session-management/compaction/delta",
+            session_management::compaction_delta as EventAdapter,
+        ),
+        (
+            "session-management/compaction/ended",
+            session_management::compaction_ended as EventAdapter,
+        ),
+        (
+            "session-management/loop/detected",
+            session_management::loop_detected as EventAdapter,
+        ),
     ])
 });
 pub(super) fn convert(frame: &SseOutputFrame) -> Result<SseWireFrame, SseOutputError> {

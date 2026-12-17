@@ -28,6 +28,19 @@ where
         .with_session_id(session_id.as_str())
 }
 
+/// 为对外通知事件 `E` 组装外层：与 [`envelope_for`] 同一形状，可见性为对外。
+///
+/// 只给经注册器登记公开发送的事件用：信封可见性不是 `Public` 时注册器映射会静默跳过，
+/// 事件不出进程。需要随信封带出会话事实（目录、父会话等）时，在调用点用 `with_tags`
+/// 附加 [`context_management_contracts::session_facts_tags`] 标签。
+pub fn public_envelope_for<E, P>(session_id: &SessionId, properties: P) -> E::Args
+where
+    E: Event<Args = EventEnvelope<P>, Output = ()>,
+{
+    envelope_for::<E, P>(session_id, properties)
+        .with_visibility(context_management_contracts::EventVisibility::Public)
+}
+
 /// 订阅方解包：从统一外层取出会话标识与业务属性，二者都取得所有权，便于搬进异步块。
 pub fn unpack<P>(envelope: EventEnvelope<P>) -> (SessionId, P) {
     (envelope.session_id(), envelope.properties)

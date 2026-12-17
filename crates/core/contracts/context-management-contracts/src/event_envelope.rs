@@ -6,6 +6,7 @@
 
 use core_contracts::SessionId;
 use core_domain_events::EventEnvelope;
+use std::collections::BTreeMap;
 
 /// 从带统一外层的事件读取类型化会话标识。
 pub trait SessionEventEnvelope {
@@ -19,4 +20,51 @@ impl<P> SessionEventEnvelope for EventEnvelope<P> {
             .as_deref()
             .map_or_else(SessionId::default, SessionId::new)
     }
+}
+
+/// 信封 meta 上携带会话事实的标签名。
+///
+/// 发布 `session.updated` 增量（元数据变更与上下文用量）的信封在构造前取好这些事实写进
+/// 外层标签，读侧翻译 `info` 时带出；没有的事实不写标签。
+pub mod session_facts_tags {
+    /// 会话登记的工作目录（`info.directory`）。
+    pub const DIRECTORY: &str = "session_directory";
+    /// 会话创建时刻，Unix 毫秒（`info.time.created`）。
+    pub const CREATED_AT: &str = "session_created_at";
+    /// 父会话标识（`info.parentID`）。
+    pub const PARENT_SESSION_ID: &str = "session_parent_id";
+    /// 父子关系形态（`info.parentType`），值是形态的序列化取值。
+    pub const PARENT_TYPE: &str = "session_parent_type";
+}
+
+/// 组装会话事实标签：缺省的事实（目录未知、无父会话）不写对应键。
+pub fn build_session_facts_tags(
+    directory: Option<&str>,
+    created_at_ms: Option<u64>,
+    parent_session_id: Option<&str>,
+    parent_type: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut tags = BTreeMap::new();
+    if let Some(directory) = directory {
+        tags.insert(session_facts_tags::DIRECTORY.to_owned(), directory.to_owned());
+    }
+    if let Some(created_at) = created_at_ms {
+        tags.insert(
+            session_facts_tags::CREATED_AT.to_owned(),
+            created_at.to_string(),
+        );
+    }
+    if let Some(parent) = parent_session_id {
+        tags.insert(
+            session_facts_tags::PARENT_SESSION_ID.to_owned(),
+            parent.to_owned(),
+        );
+    }
+    if let Some(parent_type) = parent_type {
+        tags.insert(
+            session_facts_tags::PARENT_TYPE.to_owned(),
+            parent_type.to_owned(),
+        );
+    }
+    tags
 }
