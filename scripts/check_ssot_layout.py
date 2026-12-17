@@ -57,7 +57,7 @@ ALL_DESIGN_ADDITIONS=MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|PERMISSION_
 def check_layout(root, members=None):
     root=root.resolve();data=json.loads((root/"contracts/core-plugins.json").read_text(encoding="utf-8"));problems=[]
     entries=data["plugins"];ids=[entry["plugin_id"] for entry in entries]
-    baseline_count=29
+    baseline_count=28
     if ids.count("http_server") != 1:
         problems.append("Core requires one additional http_server plugin")
     if ids.count("local_subprocess_executor") != 1:
