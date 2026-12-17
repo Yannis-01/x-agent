@@ -508,12 +508,13 @@ impl LocalService {
         if let Ok(custom) = context.get::<CustomModels>() {
             let sync_inputs = Arc::downgrade(&transcript_inputs);
             let models = custom.clone();
-            selection_config = selection_config.with_settings_sync(move |scope, model| {
+            selection_config = selection_config.with_settings_sync(move |scope, model, user| {
                 let inputs = sync_inputs.upgrade();
                 let models = models.clone();
                 async move {
                     let project = crate::model_scope::selection_workspace(inputs, scope).await;
-                    codeagent_plugin_model_custom::sync_selection(models, project, model).await
+                    codeagent_plugin_model_custom::sync_selection(models, project, model, user)
+                        .await
                 }
             });
             let project_catalog = catalog.clone();
@@ -1761,7 +1762,7 @@ fn build_router(
         sdk_host_routes(sdk_ready, resident, access.origin())?.with_state(state.clone());
     let maintenance_routes =
         maintenance.then(|| crate::notifications::maintenance_routes(state.clone()));
-    let model_projects = crate::model_scope::LauncherProjects::from_state(&state);
+    let model_projects = crate::model_scope::ModelScopeInputs::from(&state);
     let app = router_with_transport(state, transport, false)
         .merge(release_routes)
         .merge(sdk_routes)

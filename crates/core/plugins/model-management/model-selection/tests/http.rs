@@ -217,7 +217,7 @@ async fn start_with_updater(providers_read: bool, updater: Option<DefaultModelUp
             Ok(CatalogAuthorization {
                 scope: owner.map(|owner| ModelRouteScope::new(owner, None)),
                 desktop_default: is_v2,
-                desktop_bin: false,
+                desktop_read: false,
             })
         })
     });

@@ -259,33 +259,42 @@ impl<'a> ScopedModelRuntime<'a> {
 }
 
 impl CatalogScope<'_> {
-    // A local transcript can have a registered project even when the durable
-    // session lookup has no row. Never replace a scope supplied by the binder.
-    async fn launcher_project(
+    // A transcript can have a trusted local project before a durable binding exists.
+    // Never override a workspace or switch the authenticated owner.
+    async fn local_project(
         &self,
         context: &CallContext,
     ) -> Result<Option<ModelRouteScope>, CoreError> {
-        if self.routes.is_some()
-            || !matches!(
-                core_runtime_services::llm::model_route_principal(),
-                Some(core_runtime_services::http_server::RequestPrincipal::Launcher)
-            )
-        {
-            return Ok(None);
+        use core_runtime_services::http_server::RequestPrincipal;
+        match (
+            core_runtime_services::llm::model_route_principal(),
+            self.routes,
+        ) {
+            (Some(RequestPrincipal::Launcher), None) => {}
+            (Some(RequestPrincipal::Device { owner_id }), Some(route))
+                if route.workspace_id.is_none() && route.owner_id == owner_id => {}
+            _ => return Ok(None),
         }
         let (Some(store), Some(id)) = (self.session_models, context.session_id.clone()) else {
             return Ok(None);
         };
-        store
-            .call_async(move |store, _| async move { store.0.launcher_session_routes(&id).await })
+        let routes = self.routes.cloned();
+        let project = store
+            .call_async(move |store, _| async move { store.0.session_project(&id, routes).await })
             .await
             .map_err(|_| MODEL_UNAVAILABLE)?
-            .map_err(|_| MODEL_UNAVAILABLE)
+            .map_err(|_| MODEL_UNAVAILABLE)?;
+        if let (Some(owner), Some(project)) = (self.routes, &project)
+            && owner.owner_id != project.owner_id
+        {
+            return Err(CoreError::PermissionDenied);
+        }
+        Ok(project)
     }
 
     fn with_project<'a>(&'a self, project: &'a Option<ModelRouteScope>) -> CatalogScope<'a> {
         CatalogScope {
-            routes: self.routes.or(project.as_ref()),
+            routes: project.as_ref().or(self.routes),
             ..self.clone()
         }
     }
@@ -453,7 +462,7 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
             let mut context = self.context.clone();
             let (route, budget, defaults) = match &self.source {
                 RouteSource::Catalog(scope) => {
-                    let project = scope.launcher_project(&self.context).await?;
+                    let project = scope.local_project(&self.context).await?;
                     let scope = scope.with_project(&project);
                     let model = scope.target(options.target, &self.context).await?;
                     if let Some(project) = &project {
@@ -590,7 +599,7 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
         Box::pin(async move {
             let (model, capabilities) = match &self.source {
                 RouteSource::Catalog(scope) => {
-                    let project = scope.launcher_project(&self.context).await?;
+                    let project = scope.local_project(&self.context).await?;
                     let scope = scope.with_project(&project);
                     let model = scope.target(target, &self.context).await?;
                     let capabilities = scope

@@ -52,6 +52,7 @@ pub async fn sync_selection(
     models: ServiceRef<CustomModels>,
     project: Option<(ModelRouteScope, String)>,
     model: ModelRef,
+    sync_user: bool,
 ) -> (bool, bool) {
     let Some(provider) = model.provider_id else {
         return (false, false);
@@ -70,11 +71,12 @@ pub async fn sync_selection(
             // Publish the selectors only after Settings accepts the write. A failure
             // in one layer must not suppress the other layer or undo the session.
             let mutation = SettingsMutation::Patch(fields.clone());
-            let user = settings
-                .writer
-                .write_user(mutation.clone(), None)
-                .await
-                .is_ok()
+            let user = sync_user
+                && settings
+                    .writer
+                    .write_user(mutation.clone(), None)
+                    .await
+                    .is_ok()
                 && management.refresh_selection(fields).is_ok();
             let Some((scope, root)) = project else {
                 return (user, false);
