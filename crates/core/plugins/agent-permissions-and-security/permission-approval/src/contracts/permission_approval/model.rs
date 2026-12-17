@@ -12,6 +12,8 @@ pub struct AskScope {
     pub workspace: Option<String>,
     /// Session boundary.
     pub session: Option<String>,
+    /// 发起请求时会话的工作目录；查不到时为空。
+    pub directory: Option<std::path::PathBuf>,
 }
 
 /// Immutable association with the applicant's operation.
@@ -247,13 +249,16 @@ pub enum ApprovalError {
     StoreFailure(String),
 }
 
-/// SDK HTTP 接口 permission.list 的入参。两个参数目前只是兼容字段，列表返回全部待审批请求。
+/// SDK HTTP 接口 permission.list 的入参。三个条件都可选，同时给出时取交集；
+/// 都不给时返回全部待审批请求。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ListPendingPermissionsQuery {
     /// 工作目录。
     pub directory: Option<String>,
     /// 工作空间 ID。
     pub workspace: Option<String>,
+    /// 会话标识。
+    pub session: Option<String>,
 }
 
 /// 待审批请求的状态，固定为 pending。

@@ -414,8 +414,19 @@ impl Plugin for PermissionApprovalPlugin {
         }
         // 监听工具运行时的 tool.execute.ask：权限判断要求询问用户时，工具运行时发起这个事件，
         // 这里创建审批请求并等待用户回复，再把结果告诉工具运行时。
+        let directories = ctx
+            .service_snapshot::<context_management_contracts::session::service::session::SessionService>()
+            .ok()
+            .map(|_| {
+                Arc::new(
+                    codeagent_plugin_permission::permission_evaluate::session_permission_adapters::SessionServiceDirectoryReader::new(
+                        ctx.context().clone(),
+                    ),
+                ) as Arc<dyn codeagent_plugin_permission::permission_evaluate::config::ReadSessionDirectory>
+            });
         let handler = Arc::new(crate::permission_approval::HandleToolExecuteAsk::new(
             permission_approval.clone(),
+            directories,
         ));
         let interactive = config.interactive;
         ctx.on::<ToolAskEvent>(
