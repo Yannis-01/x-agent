@@ -101,7 +101,7 @@
 - [ ] **M10〔Feature ×3〕旁路退役（必须在 M9 之后）**
   - 三个独立 commit，可并行：
     - [x] hook 2 条：runner 改 emit 信封（三件套残余待收口删除——core-runtime-services 模块、sdk-integration 接线、bootstrap 装配）；
-    - [x] 进程级直写口 3 处（server.reloaded / server.instance.disposed / providers.refreshed）：信封经 process binding 发布，直写删净；global.config.updated 属配置插件旧映射，随该域迁移（`bootstrap-runtime/src/service/startup.rs`、`bootstrap-runtime/src/lib.rs`、`bootstrap-runtime/src/service/serving.rs`，行号以迁移时实际定位为准）。注意：按目标 8 新语义，这些原「只全局」的事件也会进实例流，搬时逐个确认是否符合预期；
+    - [x] 进程级直写口 3 处 + 配置域补遗（global.config.updated 迁 Global）：全部信封化（`bootstrap-runtime/src/service/startup.rs`、`bootstrap-runtime/src/lib.rs`、`bootstrap-runtime/src/service/serving.rs`，行号以迁移时实际定位为准）。注意：按目标 8 新语义，这些原「只全局」的事件也会进实例流，搬时逐个确认是否符合预期；
     - [ ] kernel 5 条：白名单投影器保留在 emit 前（它是策略不是通道），删 `SsePublicationBus` 接缝，防重交给信封编号。
   - 不做：不动外部仓的 EventSink 接口。
 
