@@ -14,6 +14,9 @@ use std::path::{Path, PathBuf};
 
 const LOG_TARGET: &str = "codeagent_transcript_jsonl";
 
+/// 转录文件后缀：文件名带上落盘格式版本，`{session_id}.v2.jsonl`。
+/// 转录文件后缀：文件名带上落盘格式版本，`{session_id}.v2.jsonl`。
+pub const TRANSCRIPT_SUFFIX: &str = ".v2.jsonl";
 /// 子代理转录目录名：`{session_dir}/subagents/`。
 pub(crate) const SUBAGENTS_DIR: &str = "subagents";
 
@@ -91,7 +94,7 @@ impl Layout {
     /// 会话转录文件：`{project_dir}/{session_id}.jsonl`。
     pub fn session_file(&self, working_directory: &Path, session_id: &str) -> PathBuf {
         self.project_dir(working_directory)
-            .join(format!("{session_id}.jsonl"))
+            .join(format!("{session_id}{TRANSCRIPT_SUFFIX}"))
     }
 
     /// 会话目录：`{project_dir}/{session_id}`。
@@ -112,7 +115,7 @@ impl Layout {
     ) -> PathBuf {
         self.session_dir(working_directory, session_id)
             .join(SUBAGENTS_DIR)
-            .join(format!("agent-{agent_id}.jsonl"))
+            .join(format!("agent-{agent_id}{TRANSCRIPT_SUFFIX}"))
     }
 
     /// 子代理会话的主转录：`{project_dir}/{parent_session_id}/subagents/agent-{session_id}.jsonl`。
@@ -128,7 +131,7 @@ impl Layout {
     ) -> PathBuf {
         self.session_dir(working_directory, parent_session_id)
             .join(SUBAGENTS_DIR)
-            .join(format!("agent-{session_id}.jsonl"))
+            .join(format!("agent-{session_id}{TRANSCRIPT_SUFFIX}"))
     }
 
     /// 在所有项目目录中查找会话转录 `projects/*/{session_id}.jsonl`，
@@ -137,7 +140,7 @@ impl Layout {
     /// 调用方须先通过 [`validate_session_id`]：本方法只做扫描，没有错误通道。
     /// 多个命中取 mtime 最新者，mtime 相等取字母序后者，保证结果确定。
     pub fn find_session_file(&self, session_id: &str) -> Option<PathBuf> {
-        self.find_newest(Path::new(&format!("{session_id}.jsonl")))
+        self.find_newest(Path::new(&format!("{session_id}{TRANSCRIPT_SUFFIX}")))
     }
 
     /// 会话数据目录 `{project_dir}/{session_id}/` 的定位：主转录文件不在（或从未写过）时按目录名
@@ -158,7 +161,7 @@ impl Layout {
         self.find_newest(
             &Path::new(session_id)
                 .join(SUBAGENTS_DIR)
-                .join(format!("agent-{agent_id}.jsonl")),
+                .join(format!("agent-{agent_id}{TRANSCRIPT_SUFFIX}")),
         )
     }
 
@@ -173,7 +176,7 @@ impl Layout {
     /// 转录」，按 mtime 取最新会把兄弟文件当成该会话的转录。
     /// 调用方须先通过 [`validate_session_id`]。
     pub fn find_session_agent_file(&self, session_id: &str) -> Option<PathBuf> {
-        let file_name = format!("agent-{session_id}.jsonl");
+        let file_name = format!("agent-{session_id}{TRANSCRIPT_SUFFIX}");
         let mut exact: Vec<(Option<std::time::SystemTime>, PathBuf)> = Vec::new();
         let mut legacy: Vec<(Option<std::time::SystemTime>, PathBuf)> = Vec::new();
         for project_dir in self.project_dirs() {
@@ -259,13 +262,13 @@ impl Layout {
                         let Some(stem) = file_name
                             .to_str()
                             .and_then(|name| name.strip_prefix("agent-"))
-                            .and_then(|name| name.strip_suffix(".jsonl"))
+                            .and_then(|name| name.strip_suffix(TRANSCRIPT_SUFFIX))
                         else {
                             continue;
                         };
                         ids.push(stem.to_owned());
                     }
-                } else if let Some(stem) = name.strip_suffix(".jsonl") {
+                } else if let Some(stem) = name.strip_suffix(TRANSCRIPT_SUFFIX) {
                     ids.push(stem.to_owned());
                 }
             }

@@ -362,10 +362,10 @@ async fn enter_and_exit_worktree_tools_work_end_to_end_via_runtime() {
         .unwrap()
         .insert(session_id.clone(), repo_root.clone());
 
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let host = Arc::new(
         ToolRuntimeHost::new(
-            authority.verifier(),
+            Arc::clone(&authority),
             limits(),
             tokio::runtime::Handle::current(),
             recorder(),

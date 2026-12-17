@@ -21,6 +21,7 @@ use tool_execution_contracts::{ToolBeforeEvent, ToolBeforeRequest};
 /// writes its verdict here before the value reaches an enclosing wrapper, so
 /// a wrapper cannot erase a recorded Deny or Ask.
 pub(crate) struct Assessment {
+    approval: Option<core_runtime_services::recovery::ApprovalBridge>,
     input: Arc<ToolPolicyInput>,
     state: Mutex<AssessmentState>,
     completed: Notify,
@@ -33,6 +34,7 @@ struct AssessmentState {
     restriction: Option<PreToolDecision>,
     active_layers: usize,
     evaluated: Vec<ToolPolicyId>,
+    owners: Vec<GenerationCancellation>,
 }
 impl Assessment {
     fn check_request(&self, request: &ToolBeforeRequest) -> Result<(), CallbackError> {
@@ -92,10 +94,15 @@ impl Assessment {
             result = attempt => result.unwrap_or(Err(ToolRuntimeError::Unavailable)),
         };
         let decision = result.map_err(|_| CallbackError::new("before evaluator failed"))?;
-        if let Ok(mut state) = self.state.lock()
-            && !state.evaluated.contains(id)
         {
-            state.evaluated.push(id.clone());
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| CallbackError::new("before assessment unavailable"))?;
+            if !state.evaluated.contains(id) {
+                state.evaluated.push(id.clone());
+            }
+            state.owners.push(owner.clone());
         }
         Ok(decision)
     }
@@ -114,6 +121,7 @@ impl Assessment {
     }
     pub(super) fn new(input: Arc<ToolPolicyInput>) -> Arc<Self> {
         Arc::new(Self {
+            approval: core_runtime_services::recovery::approval_bridge(),
             input,
             state: Mutex::new(AssessmentState::default()),
             completed: Notify::new(),
@@ -193,6 +201,9 @@ pub(crate) async fn intercept_layer(
         }
     })
     .catch_unwind();
+    // Cordis can resume a suspended listener on its microtask executor.
+    let attempt =
+        core_runtime_services::recovery::with_approval_bridge(assessment.approval.clone(), attempt);
     let result = tokio::select! {
         biased;
         _ = assessment.cancelled() => Err(CallbackError::new("before assessment cancelled")),
@@ -224,6 +235,16 @@ impl Drop for CancelAssessment {
 /// by another.
 pub(crate) fn restrict(current: PreToolDecision, next: PreToolDecision) -> PreToolDecision {
     match (current, next) {
+        (
+            PreToolDecision::Deferred { reason: left },
+            PreToolDecision::Deferred { reason: right },
+        ) => PreToolDecision::Deferred {
+            reason: if left == right {
+                left
+            } else {
+                format!("{left}\n{right}")
+            },
+        },
         (PreToolDecision::Ask { reason: left }, PreToolDecision::Ask { reason: right }) => {
             PreToolDecision::Ask {
                 reason: if left == right {
@@ -235,6 +256,8 @@ pub(crate) fn restrict(current: PreToolDecision, next: PreToolDecision) -> PreTo
         }
         (decision @ PreToolDecision::Deny { .. }, _)
         | (_, decision @ PreToolDecision::Deny { .. }) => decision,
+        (decision @ PreToolDecision::Deferred { .. }, _)
+        | (_, decision @ PreToolDecision::Deferred { .. }) => decision,
         (decision @ PreToolDecision::Ask { .. }, _)
         | (_, decision @ PreToolDecision::Ask { .. }) => decision,
         _ => PreToolDecision::Allow,
@@ -248,7 +271,14 @@ pub(super) async fn evaluate(
     runtime: &Context,
     cancellation_poll: Duration,
     required: &[ToolPolicyId],
-) -> Result<(PreToolDecision, Vec<ToolPolicyId>), ToolRuntimeError> {
+) -> Result<
+    (
+        PreToolDecision,
+        Vec<ToolPolicyId>,
+        Vec<GenerationCancellation>,
+    ),
+    ToolRuntimeError,
+> {
     let assessment = Assessment::new(input.clone());
     let _cancel_assessment = CancelAssessment(assessment.clone());
     let request = ToolBeforeRequest::new(input.clone(), assessment.clone());
@@ -270,9 +300,15 @@ pub(super) async fn evaluate(
         recorded = assessment.seal() => recorded?,
     };
     let missing = assessment.missing_required(required);
+    let owners = assessment
+        .state
+        .lock()
+        .map_err(|_| ToolRuntimeError::Unavailable)?
+        .owners
+        .clone();
     match returned {
-        Some(Ok(returned)) => Ok((restrict(recorded, returned), missing)),
-        _ if matches!(recorded, PreToolDecision::Deny { .. }) => Ok((recorded, missing)),
+        Some(Ok(returned)) => Ok((restrict(recorded, returned), missing, owners)),
+        _ if matches!(recorded, PreToolDecision::Deny { .. }) => Ok((recorded, missing, owners)),
         _ => Err(ToolRuntimeError::Unavailable),
     }
 }

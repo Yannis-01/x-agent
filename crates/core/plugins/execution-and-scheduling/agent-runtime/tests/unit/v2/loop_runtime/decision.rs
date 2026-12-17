@@ -3,21 +3,19 @@ use model_access_contracts::inference::ContentBlock;
 
 /// 构造一个已结算的轮次，附带已完成的工具调用和错误。
 fn settled_turn(tool_calls: Vec<ContentBlock>, errors: Vec<LoopError>) -> LoopContext {
-    let mut ctx = LoopContext::for_test(
-        LoopInput {
-            is_mute: None,
-            runtime_id: "rt".into(),
-            session_id: "s".into(),
-            agent_instance_id: "a".into(),
-            submission_id: "sub".into(),
-            run_id: "r".into(),
-            agent_context: Default::default(),
-            prompt: Prompt::text("hello"),
-            cancellation: Default::default(),
-            origin: InputOrigin::User,
-            limits: LoopLimits::default(),
-        },
-    );
+    let mut ctx = LoopContext::for_test(LoopInput {
+        is_mute: None,
+        runtime_id: "rt".into(),
+        session_id: "s".into(),
+        agent_instance_id: "a".into(),
+        submission_id: "sub".into(),
+        run_id: "r".into(),
+        agent_context: Default::default(),
+        prompt: Prompt::text("hello"),
+        cancellation: Default::default(),
+        origin: InputOrigin::User,
+        limits: LoopLimits::default(),
+    });
     ctx.open_turn();
     ctx.turn_mut().summary.errors = errors;
     ctx.turn_mut().tools = super::super::tool_batch::ToolBatch::from_content(&tool_calls);

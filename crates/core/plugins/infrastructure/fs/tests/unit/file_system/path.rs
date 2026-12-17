@@ -121,3 +121,31 @@ fn dropping_an_unpublished_stage_removes_its_entry() {
     assert!(!temp.path().join(name).exists());
     assert!(parent.stat(&target).unwrap().is_none());
 }
+
+#[test]
+fn ut_independent_publishers_contend_only_on_the_same_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("a");
+    let second = dir.path().join("b");
+    fs::write(&first, "before").unwrap();
+    fs::write(&second, "unrelated").unwrap();
+    let a = resolve(&first, dir.path()).unwrap();
+    let b = resolve(&second, dir.path()).unwrap();
+    let writer = ParentDir::open_existing(&a)
+        .unwrap()
+        .lock_for_publish(&a)
+        .unwrap();
+    let competing = ParentDir::open_existing(&a).unwrap();
+    assert_eq!(
+        competing.lock_for_publish(&a).unwrap_err().code,
+        FsErrorCode::StaleVersion
+    );
+    assert!(
+        ParentDir::open_existing(&b)
+            .unwrap()
+            .lock_for_publish(&b)
+            .is_ok()
+    );
+    drop(writer);
+    assert!(competing.lock_for_publish(&a).is_ok());
+}

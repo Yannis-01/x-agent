@@ -456,10 +456,6 @@ name = "codeagent-stub"
 version = "2.4.0"
 
 [[package]]
-name = "codeagent-tui-bridge"
-version = "2.4.0"
-
-[[package]]
 name = "colorchoice"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1684,6 +1680,7 @@ dependencies = [
 name = "installer-plugin-api"
 version = "2.4.0"
 dependencies = [
+ "chrono",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

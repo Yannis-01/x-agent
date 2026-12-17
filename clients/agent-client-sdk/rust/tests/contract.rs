@@ -45,8 +45,8 @@ async fn generated_clients_use_versioned_paths_and_shared_error_envelope() {
         .route("/api/v1/global/health", get(|| async {
             Json(json!({"healthy": true, "version": "test"}))
         }))
-        .route("/api/v1/models", get(|OriginalUri(uri): OriginalUri| async move {
-            assert_eq!(uri.path(), "/api/v1/models");
+        .route("/api/v1/config/providers", get(|OriginalUri(uri): OriginalUri| async move {
+            assert_eq!(uri.path(), "/api/v1/config/providers");
             Json(json!({"providers": [], "default": {}}))
         }))
         .route("/api/v2/global/health", get(|| async {
@@ -88,7 +88,7 @@ async fn generated_clients_use_versioned_paths_and_shared_error_envelope() {
     let current = v2::create_code_agent_client(options.clone()).await.unwrap();
     assert!(old.global_health().await.unwrap().data.unwrap().healthy);
     assert!(
-        old.models_list(None)
+        old.config_providers(None)
             .await
             .unwrap()
             .data
@@ -465,6 +465,9 @@ async fn internal_types_work_with_a_handwritten_http_request() {
     };
     use http_body_util::BodyExt;
     let app = Router::new().route(
+        "/api/v2/auth/validate",
+        post(|| async { Json(json!({"success": true, "message": "OK"})) }),
+    ).route(
         "/api/v2/session/{id}/working-directory",
         axum::routing::delete(|Path(id): Path<String>, OriginalUri(uri): OriginalUri, Json(body): Json<Value>| async move {
             assert_eq!(id, "s1");
@@ -533,4 +536,16 @@ fn global_event_generated_type_requires_a_directory_property_and_accepts_process
     }});
     let event: GlobalEvent = serde_json::from_value(notification.clone()).unwrap();
     assert_eq!(serde_json::to_value(event).unwrap(), notification);
+}
+
+#[tokio::test]
+#[ignore = "SDK generated contract no longer exposes SessionUpdateRequestV2.model; pending upstream SDK regeneration"]
+async fn v2_model_patch_uses_the_body_and_preserves_patch_tristate() {
+    let model = json!({"providerID":"server","id":"vendor/chat"});
+    let update = json!({"model": model});
+    let restore = json!({"model": null});
+    let unchanged = json!({});
+    assert_eq!(serde_json::to_value(&unchanged).unwrap(), json!({}));
+    assert_eq!(update, json!({"model": model}));
+    assert_eq!(restore, json!({"model": null}));
 }

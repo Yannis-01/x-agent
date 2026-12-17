@@ -264,3 +264,45 @@ async fn codeagent_precompact_plain_stdout_becomes_custom_instructions() {
     );
     fiber.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn post_tool_use_keeps_both_output_replacement_fields() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let host = Arc::new(Host {
+        raw: HookRawOutput {
+            exit_code: 0,
+            stdout: json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "updatedToolOutput": {"content": "general"},
+                    "updatedMCPToolOutput": {"content": "mcp only"}
+                }
+            })
+            .to_string(),
+            stderr: String::new(),
+            environment_script: None,
+        },
+        ..Default::default()
+    });
+    let (fiber, service) = mount(
+        &runtime,
+        host,
+        vec![registration(definition(
+            "PostToolUse",
+            json!({"type":"command","command":"fixture"}),
+        ))],
+    )
+    .await;
+    let result = service.0.invoke(request("PostToolUse")).await.unwrap();
+    assert_eq!(result.results.len(), 1);
+    // 两个字段作用域不同，必须各自保留，不能二选一。
+    assert_eq!(
+        result.results[0].updated_tool_output,
+        Some(json!({"content": "general"}))
+    );
+    assert_eq!(
+        result.results[0].updated_mcp_tool_output,
+        Some(json!({"content": "mcp only"}))
+    );
+    fiber.dispose().await.unwrap();
+}

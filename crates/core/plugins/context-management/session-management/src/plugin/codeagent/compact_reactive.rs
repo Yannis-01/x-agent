@@ -10,7 +10,9 @@ use std::sync::Arc;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
     LoopContinuationWaterfall, LoopStageEvent,
 };
-use context_management_contracts::session::service::{SessionClosedEvent, SessionService};
+use context_management_contracts::session::service::{
+    SessionClosedEvent, SessionMediaService, SessionService,
+};
 use context_management_contracts::session_management::compact::CompactManualRequestedDecision;
 use context_management_contracts::session_management::service::compact::{
     CompactManualRequestedEvent, CompactReactiveService, CompactService,
@@ -21,6 +23,7 @@ use cordis_plugin_sdk::{
 use model_access_contracts::LlmRuntimeService;
 
 use crate::codeagent::compact_reactive::CompactReactive;
+use crate::codeagent::event_envelope::unpack;
 
 /// 挂载响应式压缩触发插件的 Cordis 插件。
 pub struct CompactReactivePlugin;
@@ -45,6 +48,7 @@ impl Plugin for CompactReactivePlugin {
         InjectSpec::none()
             .require::<CompactService>()
             .optional::<SessionService>()
+            .optional::<SessionMediaService>()
             .optional::<LlmRuntimeService>()
     }
 
@@ -95,8 +99,9 @@ impl Plugin for CompactReactivePlugin {
         .options(ListenerOptions::global()))?;
         context.on(Listener::<SessionClosedEvent>::observer({
             let reactive = reactive.clone();
-            move |_, payload| {
-                reactive.on_session_closed(&payload.session_id);
+            move |_, envelope| {
+                let (session_id, _) = unpack(envelope);
+                reactive.on_session_closed(&session_id);
                 async { Ok(()) }
             }
         })

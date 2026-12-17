@@ -258,7 +258,7 @@ flowchart LR
 3. **无人认领**：`AskResolution::Unavailable` → 按拒绝收敛（见 §3.1.6.11-2.5），不得视为放行。
 4. **不改 leader 自身模式**：`mode_grant` 只切被审批会话的模式；"始终允许"只写规则。
 5. **强制计划模式**：强制计划时只授予规划能力，批准与计划版本绑定，批准后按真实权限模式重新装配。
-6. **沙箱相关事件**（`team.sandbox.permission.request`/`team.sandbox.permission.response`）已在事件 crate 声明、映射与白名单都已就位，但**发射点待上游沙箱拦截能力**（当前无实现）。
+6. **沙箱相关事件**（`team.sandbox.permission.request`/`team.sandbox.permission.response`）已在事件契约 crate 声明，但**发射点与公开投影都不存在**：待上游沙箱拦截能力落地后，按"事实 → `TeamEventSink` → 插件公开投影"的同一两层接入（当前无实现，也未登记进事件目录）。
 
 #### 2.5 审批代理：`PermissionApprovalService`（`permission_approval`）✅
 
@@ -283,7 +283,10 @@ flowchart LR
 **降级/边界**：
 
 1. 审批链不可用（无订阅方、无 `EventMapping`）→ `Ask` 一律收敛为 `Unavailable` → 拒绝；**不得**降级为自动放行。后台无直接交互弹窗：走自动决策，无决定即拒绝。
-2. 团队自有事件（13 类 `team.*`）**本轮不发布**：事件契约 crate、`TeamEventSink` 与公开事件登记都已回退，团队协作只走端口与 REST；若后续恢复，需要重新引入事件定义、发射出口与总线登记。
+2. 团队自有事件（13 类 `team.*`）**声明齐全、5 类已发射**：事件声明在
+   `agent-coordination-contracts::team::events`，唯一发射出口是插件内的 `TeamEventSink`，公开投影在
+   插件自己的 `src/plugin/public_events.rs`（登记时自动写事件目录）。其余 8 类缺事实来源，未发射、
+   未登记，逐类条件见 [SSE 事件设计](13-events-and-sse.md#33-落地清单当前实现)。
 3. `binding_digest` 必须随 `AskCorrelation` 携带，避免"答复串到另一次调用"。
 4. 超时由 `timeout` 控制，最长 `max_timeout = 86400s`；超时等价于拒绝，界面必须能收到 `Expired`。
 5. 批准绑定会话、执行代次、工具、参数摘要、权限与有效期；历史批准只有成为显式持久规则时才影响之后的调用。
@@ -392,7 +395,7 @@ flowchart LR
 
 | 字段 | 类型/取值 | 默认值 | 说明 |
 |---|---|---|---|
-| `teammateMode` | `auto` / `tmux` / `in-process` | `auto` | 本期只有 `in-process` 可跑；`tmux`/`iTerm2` 分屏成员 ⛔ 后置（需要独立进程 + IPC 桥 + 跨进程租约） |
+| `teammateMode` | `auto` / `tmux` / `in-process` / `iterm2` | `auto` | 取值解析、探测与决策、显式拒绝已落地（S1，见[分屏成员后端](20-split-pane-backend.md)）；成员宿主与端到端执行 ⛔ 未落地（S2/S3），装配当前按 `host_configured = false` 把 `auto` 解析成进程内 |
 | `teammateDefaultModel` | 三态：具体模型 / `inherit`(null) / 未配置 | 未配置 | 未配置回落硬编码默认模型；`inherit` 跟随 leader 模型 |
 | `cleanupPeriodDays` | 非负整数 | 30 | `0` 表示禁用会话持久化 |
 
@@ -400,8 +403,8 @@ flowchart LR
 
 | 变量 | 语义 | 状态 |
 |---|---|---|
-| `CODEAGENT_CLEANUP_ORPHANED_TEAMS_DAYS` | 孤儿团队保留期（天，默认 7；仅接受正数） | 保留为兼容契约，**当前未读取**（无扫描器实现，待落地） |
-| `CODEAGENT_CLEANUP_ORPHANED_TEAMS_DISABLED` | 孤儿清理总开关（禁用值 `1`） | 保留为兼容契约，**当前未读取**（待落地） |
+| `CODEAGENT_CLEANUP_ORPHANED_TEAMS_DAYS` | 孤儿团队保留期（天，默认 7；仅接受正数） | 保留为兼容契约，**当前未读取**：扫描器已接线（装配期 `sweep_all`），保留期仍取装配常量 7 天 |
+| `CODEAGENT_CLEANUP_ORPHANED_TEAMS_DISABLED` | 孤儿清理总开关（禁用值 `1`） | 保留为兼容契约，**当前未读取**（禁用开关未实现；扫描随装配执行） |
 | `CODEAGENT_DISABLE_BYPASS_PERMISSIONS_MODE` | 禁用 `bypassPermissions` 模式 | 由 `permission` 插件读取，团队只透传模式选择，不自行判定 |
 | `CODEAGENT_MAX_NESTED_AGENT_DEPTH` | 派生深度上限（默认 5） | 由 Task/Subagent 侧读取，团队只透传配额 |
 | `CODEAGENT_MAX_RUNNING_SUBAGENTS_PER_SESSION` | 单会话派发上限（默认 10） | 同上；团队不得自建第二份计数 |
@@ -457,7 +460,7 @@ flowchart LR
 |---|---|---|---|
 | `SubagentStart` | `SubagentStartHook` | 成员 `run_agent` 受理后 | 只对"一轮工作开始"发一次；排队输入重放不重复发 |
 | `SubagentStop` | `SubagentStopHook` | 成员 Run 终态（`finish` 之前） | 与任务终态一一对应，保证外部看到"任务终结即成员停止" |
-| `TeammateIdle` | `TeammateIdleHook` | 一轮工作结束转 idle 时 | 当前无生产者，属待落地；补齐前外部只能靠 `team.member.status.changed`（该事件已由 `LifecycleLayer::finish` 发射） |
+| `TeammateIdle` | `TeammateIdleHook` | 一轮工作结束转 idle 时 | 当前无生产者，属待落地；补齐前外部只能靠 `team.member.status.changed`（`LifecycleLayer::finish` 已发 `idle`、`spawn_member` 发 `running`、`ShutdownCoordinator::request_shutdown` 发 `shutdown_requested`） |
 
 **降级/边界**：hook 处理器失败只记日志，不阻塞成员流程；hook 事件**不得**携带提示词、模型响应、工具参数与输出、本机绝对路径（§3.1.6.7 日志约束）；`TeammateIdle` 不得依赖 `task.subagent_idle` 作为替代（空闲语义归任务注册表，插件不自行发射 `task.*`）。
 

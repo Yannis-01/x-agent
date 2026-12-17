@@ -13,7 +13,7 @@ use codeagent_plugin_tool_ask_user::{
 };
 use codeagent_plugin_tool_runtime::{ToolRuntimeHost, ToolRuntimeProviderPlugin};
 use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};
-use core_contracts::{AgentId, CallContext, SessionId, ToolCallId, TurnId};
+use core_contracts::{AgentId, CallContext, SessionId, ToolCallId, TurnId, WorkspaceId};
 use serde_json::json;
 use std::{
     collections::BTreeSet,
@@ -29,16 +29,16 @@ struct Mounted {
     /// 持有运行时以维持插件生命周期；随测试进程结束一并释放。
     _runtime: Runtime,
     service: Arc<ToolRuntimeService>,
-    authority: ToolAuthority,
+    authority: Arc<ToolAuthority>,
     questions: Arc<AskUserQuestionService>,
 }
 
 /// 挂载真实的工具运行时，再挂载问答插件；授权范围由这里交给插件。
 async fn mount() -> Result<Mounted, Box<dyn std::error::Error>> {
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let host = Arc::new(
         ToolRuntimeHost::new(
-            authority.verifier(),
+            Arc::clone(&authority),
             limits(),
             tokio::runtime::Handle::current(),
             support::test_recorder(),
@@ -104,7 +104,7 @@ impl Mounted {
             "alice".into(),
         );
         request.session_id = Some(SessionId::from("s".to_owned()));
-        // 调用上下文不带工作区：提问的目录来自装配方，而不是调用上下文。
+        // 装配目录与调用上下文携带的会话目录不同，用来区分提问最终记在哪个目录下。
         request.turn_id = Some(TurnId::from(turn.to_owned()));
         ToolCallContext::new(request, access).unwrap()
     }
@@ -126,6 +126,35 @@ impl Mounted {
         match self
             .service
             .prepare(self.call(arguments), self.context(turn))
+            .await
+            .unwrap()
+        {
+            ToolPreparation::Ready(prepared) => Some(prepared),
+            ToolPreparation::Finished(_) => None,
+        }
+    }
+
+    /// 同 [`Self::context`]，并让运行时把会话目录冻结进这次调用。
+    fn context_in_directory(&self, turn: &str, directory: &str) -> ToolCallContext {
+        let context = self.context(turn);
+        let mut request = context.request().clone();
+        request.workspace_id = Some(WorkspaceId::new(directory.to_owned()));
+        ToolCallContext::new(request, context.access().clone()).unwrap()
+    }
+
+    /// 发起一次调用，会话目录为 `directory`。
+    async fn start_in(
+        &self,
+        arguments: serde_json::Value,
+        turn: &str,
+        directory: &str,
+    ) -> Option<tool_execution_contracts::ToolPreparedCall> {
+        match self
+            .service
+            .prepare(
+                self.call(arguments),
+                self.context_in_directory(turn, directory),
+            )
             .await
             .unwrap()
         {
@@ -189,6 +218,68 @@ async fn an_invalid_form_is_rejected_before_any_question_is_asked() {
     assert!(failure.is_error);
     assert!(failure.content.contains("问题文本须跨题唯一"));
     assert!(mounted.questions.tool().store().is_empty());
+}
+
+/// 提问记在运行时冻结进调用的会话目录下，而不是装配方给出的进程目录。
+///
+/// 客户端答复时带的是会话目录，归属校验按目录字符串比较。两者不同时，答复会被
+/// 当成别的目录下的提问而返回 404，等待方的工具调用因此一直停到超时。
+#[tokio::test]
+async fn a_question_is_owned_by_the_directory_of_its_call() {
+    let mounted = mount().await.unwrap();
+    let session_directory = if cfg!(windows) {
+        "C:\\Users\\me\\project"
+    } else {
+        "/home/me/project"
+    };
+    let prepared = mounted
+        .start_in(
+            serde_json::from_str(VALID).unwrap(),
+            "turn-1",
+            session_directory,
+        )
+        .await
+        .unwrap();
+    let invoke = {
+        let service = mounted.service.clone();
+        tokio::spawn(async move { service.invoke(prepared).await.unwrap() })
+    };
+    let request_id = pending_request(&mounted.questions).await;
+    let pending = mounted
+        .questions
+        .tool()
+        .store()
+        .pending(&request_id)
+        .unwrap();
+    assert_eq!(pending.directory, session_directory);
+    assert_eq!(
+        mounted
+            .questions
+            .tool()
+            .store()
+            .list("alice", None, Some("/work"))
+            .len(),
+        0,
+        "the process directory must not own the question"
+    );
+
+    mounted
+        .questions
+        .tool()
+        .reply(
+            &request_id,
+            vec![codeagent_plugin_tool_ask_user::QuestionAnswer {
+                selected: vec!["A".to_owned()],
+                custom: None,
+            }],
+        )
+        .unwrap();
+    let result = invoke.await.unwrap();
+    let Ok(ToolOutcome::Completed(answer)) = result.outcome() else {
+        panic!("the call must complete once the session-scoped reply arrives");
+    };
+    assert!(!answer.is_error, "{}", answer.content);
+    assert!(answer.content.contains("A"), "{}", answer.content);
 }
 
 #[tokio::test]

@@ -1,0 +1,566 @@
+
+[ "package" ]
+"name" = "core-bootstrap-runtime"
+"version" = "0.1.0"
+"edition" = "2024"
+
+[ "features" ]
+default = ["default-tool-lsp"]
+"default-tool-lsp" = [
+    "dep:codeagent-plugin-tool-lsp",
+    "dep:codeagent-plugin-language-service",
+    "dep:language-service-contracts",
+]
+"container-tests" = ["dep:testcontainers"]
+
+[ "dependencies" ]
+
+core-bootstrap-plan = { path = "../bootstrap-plan" }
+core-bootstrap-agent-kernel = { path = "../bootstrap-agent-kernel" }
+core-bootstrap-backup = { path = "../bootstrap-backup" }
+core-bootstrap-recovery = { path = "../bootstrap-recovery" }
+core-bootstrap-transport = { path = "../bootstrap-transport" }
+
+[dependencies.agent-event-journal]
+path = "../../common/event-journal"
+
+[ "dependencies"."async-stream" ]
+"version" = "0.3"
+
+[ "dependencies"."codeagent-plugin-hook-management" ]
+"path" = "../plugins/tools-and-extensions/hook-management"
+
+[ "dependencies"."hook-management-contracts" ]
+"workspace" = true
+
+[ "dependencies"."agent-plugin-http" ]
+"path" = "../../common/plugin-http"
+
+[ "dependencies"."cmdline-contracts" ]
+"path" = "../contracts/cmdline-contracts"
+
+[ "dependencies"."codeagent-plugin-cli-headless-commands" ]
+"path" = "../plugins/interfaces-and-services/cli-headless-commands"
+
+[ "dependencies"."core-wire" ]
+"workspace" = true
+
+[ "dependencies"."codeagent-plugin-updates-and-operations" ]
+"path" = "../plugins/infrastructure/updates-and-operations"
+
+[ "dependencies"."agent-runtime-activity" ]
+"path" = "../../common/runtime-activity"
+
+[ "dependencies"."codeagent-plugin-background-jobs" ]
+"path" = "../plugins/execution-and-scheduling/background-jobs"
+
+[ "dependencies"."codeagent-plugin-task-jobs" ]
+"path" = "../plugins/task-jobs"
+
+[ "dependencies"."codeagent-plugin-tool-task" ]
+"path" = "../plugins/tools-and-extensions/tool-task"
+
+[ "dependencies"."task-jobs-contracts" ]
+"workspace" = true
+
+[ "dependencies"."codeagent-plugin-identity-and-credentials" ]
+"path" = "../plugins/infrastructure/identity-and-credentials"
+
+[ "dependencies"."codeagent-plugin-observability-service" ]
+"path" = "../plugins/observability/observability-service"
+
+[ "dependencies"."codeagent-plugin-otel-telemetry" ]
+"path" = "../plugins/observability/otel-telemetry"
+
+[ "dependencies"."codeagent-plugin-http-server" ]
+"path" = "../plugins/interfaces-and-services/http-server"
+
+[ "dependencies"."codeagent-plugin-sdk-integration" ]
+"path" = "../plugins/interfaces-and-services/sdk-integration"
+
+
+[ "dependencies"."codeagent-plugin-agent-kernel" ]
+"path" = "../plugins/execution-and-scheduling/agent-kernel"
+
+[ "dependencies"."codeagent-plugin-agent-runtime" ]
+"path" = "../plugins/execution-and-scheduling/agent-runtime"
+
+[ "dependencies"."codeagent-plugin-session-controller" ]
+"path" = "../plugins/session-controller"
+
+[ "dependencies"."codeagent-plugin-session-management" ]
+"path" = "../plugins/context-management/session-management"
+
+[ "dependencies"."codeagent-plugin-authorization-and-approval" ]
+"path" = "../plugins/agent-permissions-and-security/authorization-and-approval"
+
+[ "dependencies"."codeagent-plugin-configuration-and-feature-flags" ]
+"path" = "../plugins/infrastructure/configuration-and-feature-flags"
+
+[ "dependencies"."codeagent-plugin-environment-management" ]
+"path" = "../plugins/infrastructure/environment-management"
+
+[ "dependencies"."cordis-loader" ]
+"workspace" = true
+
+[ "dependencies"."cordis-rs" ]
+"workspace" = true
+
+[ "dependencies"."core-contracts" ]
+"workspace" = true
+
+[dependencies.core-assembly]
+path = "../contracts/core-assembly"
+
+[ "dependencies"."codeagent-plugin-sandbox-isolation" ]
+"path" = "../plugins/infrastructure/sandbox-isolation"
+
+[ "dependencies"."agent-local-credentials" ]
+"path" = "../../common/local-credentials"
+
+[ "dependencies"."codeagent-plugin-extension-management" ]
+"path" = "../plugins/tools-and-extensions/extension-management"
+
+[ "dependencies"."codeagent-plugin-memory-management" ]
+"path" = "../plugins/context-management/memory-management"
+
+[ "dependencies"."codeagent-plugin-model-providers" ]
+"path" = "../plugins/model-management/model-providers"
+
+[ "dependencies"."codeagent-plugin-security-checks" ]
+"path" = "../plugins/agent-permissions-and-security/security-checks"
+
+[ "dependencies"."codeagent-plugin-tool-runtime" ]
+"path" = "../plugins/tools-and-extensions/tool-runtime"
+
+[ "dependencies"."codeagent-compatibility-plugin-host-manager" ]
+"path" = "../../compatibility/plugin-host-manager"
+
+[ "dependencies"."codeagent-plugin-ecosystem-compatibility" ]
+"path" = "../plugins/tools-and-extensions/ecosystem-compatibility"
+
+[ "dependencies"."codeagent-plugin-tool-ask-user" ]
+"path" = "../plugins/tools-and-extensions/tool-ask-user"
+
+[ "dependencies"."codeagent-plugin-tool-fs" ]
+"path" = "../plugins/tools-and-extensions/tool-fs"
+
+[ "dependencies"."codeagent-plugin-tool-fs-search" ]
+"path" = "../plugins/tools-and-extensions/tool-fs-search"
+
+[ "dependencies"."codeagent-plugin-tool-mcp-resources" ]
+"path" = "../plugins/tools-and-extensions/tool-mcp-resources"
+[ "dependencies"."codeagent-plugin-tool-deferred-discovery" ]
+"path" = "../plugins/tools-and-extensions/tool-deferred-discovery"
+
+
+[ "dependencies"."codeagent-plugin-tool-shell" ]
+"path" = "../plugins/tools-and-extensions/tool-shell"
+
+[ "dependencies"."codeagent-plugin-tool-web" ]
+"path" = "../plugins/tools-and-extensions/tool-web"
+
+[ "dependencies"."codeagent-plugin-tool-worktree" ]
+"path" = "../plugins/tools-and-extensions/tool-worktree"
+
+[ "dependencies"."codeagent-plugin-git" ]
+"path" = "../plugins/infrastructure/git"
+
+[ "dependencies"."git-contracts" ]
+"workspace" = true
+
+[ "dependencies"."codeagent-plugin-web-fetch-http" ]
+"path" = "../plugins/tools-and-extensions/web-fetch-http"
+
+[ "dependencies"."codeagent-plugin-web-search-tencent-cloud" ]
+"path" = "../plugins/tools-and-extensions/web-search-tencent-cloud"
+
+[ "dependencies"."codeagent-plugin-tool-task-list" ]
+"path" = "../plugins/tools-and-extensions/tool-task-list"
+
+[ "dependencies"."codeagent-plugin-tool-notebook" ]
+"path" = "../plugins/tools-and-extensions/tool-notebook"
+
+[ "dependencies"."codeagent-plugin-tool-lsp" ]
+"path" = "../plugins/tools-and-extensions/tool-lsp"
+"optional" = true
+
+[ "dependencies"."codeagent-plugin-language-service" ]
+"path" = "../plugins/tools-and-extensions/language-service"
+"optional" = true
+
+[ "dependencies"."language-service-contracts" ]
+"workspace" = true
+"optional" = true
+
+[ "dependencies"."codeagent-plugin-local-subprocess-executor" ]
+"path" = "../plugins/infrastructure/local-subprocess-executor"
+
+[ "dependencies"."sandbox-execution-contracts" ]
+"workspace" = true
+
+[ "dependencies"."codeagent-plugin-sandbox-orchestration" ]
+"path" = "../plugins/agent-permissions-and-security/sandbox-orchestration"
+
+[ "dependencies"."codeagent-plugin-hypershell" ]
+"path" = "../plugins/infrastructure/hypershell"
+
+[ "dependencies"."shell-contracts" ]
+"path" = "../contracts/shell-contracts"
+
+[ "dependencies"."subprocess-contracts" ]
+"path" = "../contracts/subprocess-contracts"
+
+[ "dependencies"."testcontainers" ]
+"version" = "=0.28.0"
+"default-features" = false
+"optional" = true
+
+[ "dependencies"."external-wire" ]
+"path" = "../../compatibility/external-wire"
+
+[ "dependencies"."async-trait" ]
+"version" = "0.1"
+
+[ "dependencies"."axum" ]
+"version" = "0.8"
+"features" = ["ws"]
+
+[ "dependencies"."futures-util" ]
+"version" = "0.3"
+
+[ "dependencies"."getrandom" ]
+"version" = "0.4"
+
+[ "dependencies"."hex" ]
+"version" = "0.4"
+
+[ "dependencies"."form_urlencoded" ]
+"version" = "1"
+
+[ "dependencies"."opentelemetry" ]
+"version" = "0.31"
+"default-features" = false
+"features" = ["trace", "metrics", "logs"]
+
+[ "dependencies"."opentelemetry-appender-tracing" ]
+"version" = "0.31"
+"default-features" = false
+
+[ "dependencies"."opentelemetry-otlp" ]
+"version" = "0.31"
+"default-features" = false
+"features" = ["grpc-tonic", "tls-roots", "trace", "metrics", "logs"]
+
+[ "dependencies"."opentelemetry_sdk" ]
+"version" = "0.31"
+"default-features" = false
+"features" = ["trace", "metrics", "logs"]
+
+[ "dependencies"."prost" ]
+"version" = "0.14.3"
+
+[ "dependencies"."serde" ]
+"version" = "1"
+"features" = ["derive"]
+
+[ "dependencies"."serde_json" ]
+"version" = "1"
+
+[dependencies.ring]
+version = "0.17"
+
+[ "dependencies"."sha2" ]
+"version" = "0.10"
+
+[ "dependencies"."subtle" ]
+"version" = "2"
+
+[ "dependencies"."tempfile" ]
+"version" = "3"
+
+[ "dependencies"."thiserror" ]
+"version" = "2"
+
+[ "dependencies"."time" ]
+"version" = "0.3"
+"features" = ["formatting", "parsing"]
+
+[ "dependencies"."tokio" ]
+"version" = "1"
+"features" = ["fs", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"]
+
+[ "dependencies"."tonic" ]
+"version" = "0.14"
+"default-features" = false
+"features" = ["transport", "tls-native-roots"]
+
+[ "dependencies"."tracing" ]
+"version" = "0.1"
+"default-features" = false
+"features" = ["std"]
+
+[ "dependencies"."tracing-appender" ]
+"version" = "0.2"
+
+[ "dependencies"."tracing-opentelemetry" ]
+"version" = "0.32"
+"default-features" = false
+
+[ "dependencies"."tracing-subscriber" ]
+"version" = "0.3"
+"default-features" = false
+"features" = ["fmt", "json", "registry", "std"]
+
+[ "dependencies"."zeroize" ]
+"version" = "1"
+
+[ "dependencies"."zip" ]
+"version" = "9.0.5"
+"default-features" = false
+
+[ "dependencies"."codeagent-plugin-cac-llm" ]
+"path" = "../plugins/model-management/cac-llm"
+
+[dependencies.cac-llm-contracts]
+workspace = true
+
+[ "dependencies"."codeagent-plugin-model-access" ]
+"path" = "../plugins/model-management/model-access"
+
+[ "dependencies"."codeagent-plugin-model-custom" ]
+"path" = "../plugins/model-management/model-custom"
+
+[ "dependencies"."codeagent-plugin-model-selection" ]
+"path" = "../plugins/model-management/model-selection"
+
+[ "dependencies"."codeagent-plugin-runtime-diagnostics" ]
+"path" = "../plugins/infrastructure/runtime-diagnostics"
+
+[ "dependencies"."codeagent-plugin-plugin-framework" ]
+"path" = "../plugins/infrastructure/plugin-framework"
+
+[ "dependencies"."codeagent-plugin-core-primitives" ]
+"path" = "../plugins/infrastructure/core-primitives"
+
+[ "dependencies"."codeagent-plugin-fs" ]
+"path" = "../plugins/infrastructure/fs"
+
+[ "dependencies"."codeagent-plugin-storage" ]
+"path" = "../plugins/infrastructure/storage"
+
+[ "dependencies"."codeagent-plugin-workspace-management" ]
+"path" = "../plugins/infrastructure/workspace-management"
+
+[ "dependencies"."storage-contracts" ]
+"workspace" = true
+
+[ "dependencies"."codeagent-plugin-debug-sessions" ]
+"path" = "../plugins/infrastructure/debug-sessions"
+
+[ "dependencies"."codeagent-plugin-permission" ]
+"path" = "../plugins/agent-permissions-and-security/permission"
+
+[ "dependencies"."codeagent-plugin-permission-approval" ]
+"path" = "../plugins/agent-permissions-and-security/permission-approval"
+
+[ "dependencies"."codeagent-plugin-cli-integration" ]
+"path" = "../plugins/interfaces-and-services/cli-integration"
+
+[ "target" ]
+
+[ "target"."cfg(windows)" ]
+
+[ "target"."cfg(windows)"."dependencies" ]
+
+[ "target"."cfg(windows)"."dependencies"."windows-sys" ]
+"version" = "0.61"
+"features" = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"]
+
+[ "target"."cfg(windows)"."dev-dependencies" ]
+
+[ "target"."cfg(windows)"."dev-dependencies"."windows-sys" ]
+"version" = "0.61"
+"features" = ["Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus"]
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
+[ "target"."cfg(unix)" ]
+
+[ "target"."cfg(unix)"."dependencies" ]
+
+[ "target"."cfg(unix)"."dependencies"."rustix" ]
+"version" = "1"
+"features" = ["fs", "process"]
+
+[ "dev-dependencies" ]
+flate2 = "1"
+
+[ "dev-dependencies"."chrono" ]
+"version" = "0.4"
+
+[ "dev-dependencies"."ed25519-dalek" ]
+"version" = "2.2"
+
+[ "dev-dependencies"."codeagent-sdk" ]
+path = "../../../clients/agent-client-sdk/rust"
+
+[ "dev-dependencies"."opentelemetry-proto" ]
+"version" = "0.31"
+"default-features" = false
+"features" = ["gen-tonic", "trace", "metrics", "logs"]
+
+[ "dev-dependencies"."tower" ]
+"version" = "0.5"
+
+[ "dev-dependencies"."http" ]
+"version" = "1"
+
+[ "dependencies"."rusqlite" ]
+"version" = "0.32"
+
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+"features" = ["io-util", "test-util"]
+
+[ "dev-dependencies"."tokio-stream" ]
+"version" = "0.1"
+"features" = ["net"]
+
+[ "dev-dependencies"."tokio-tungstenite" ]
+"version" = "0.28"
+
+[ "dev-dependencies"."wat" ]
+"version" = "1"
+
+[ "dependencies"."updates-and-operations-contracts" ]
+"workspace" = true
+
+[ "dependencies"."goal-contracts" ]
+"workspace" = true
+
+[ "dependencies"."core-runtime-services" ]
+"path" = "../contracts/core-runtime-services"
+
+[ "dependencies"."debug-sessions-contracts" ]
+"path" = "../contracts/debug-sessions-contracts"
+
+[ "dependencies"."agent-runtime-contracts" ]
+"workspace" = true
+
+[ "dependencies"."authorization-and-approval-contracts" ]
+"workspace" = true
+
+[ "dependencies"."background-jobs-contracts" ]
+"workspace" = true
+
+[ "dependencies"."configuration-and-feature-flags-contracts" ]
+"workspace" = true
+
+[ "dependencies"."fs-contracts" ]
+"workspace" = true
+
+[ "dependencies"."identity-and-credentials-contracts" ]
+"workspace" = true
+
+[ "dependencies"."model-access-contracts" ]
+"workspace" = true
+
+[ "dependencies"."model-selection-contracts" ]
+"workspace" = true
+
+[ "dependencies"."observability-service-contracts" ]
+"workspace" = true
+
+[ "dependencies"."sdk-integration-contracts" ]
+"workspace" = true
+
+[ "dependencies"."context-management-contracts" ]
+"workspace" = true
+
+[ "dependencies"."context-management-external-contracts" ]
+"workspace" = true
+
+[ "dependencies"."tool-execution-contracts" ]
+"workspace" = true
+
+[ "dependencies"."permission-contracts" ]
+"workspace" = true
+
+[ "dependencies"."model-providers-contracts" ]
+"workspace" = true
+
+[ "dependencies"."codeagent-plugin-skill-management" ]
+path = "../plugins/tools-and-extensions/skill-management"
+
+[ "dependencies"."codeagent-plugin-command-management" ]
+path = "../plugins/tools-and-extensions/command-management"
+
+[ "dependencies"."codeagent-plugin-slash-command" ]
+path = "../plugins/tools-and-extensions/slash-command"
+
+[ "dependencies"."skill-command-contracts" ]
+workspace = true
+
+[ "dependencies"."codeagent-extension-assets" ]
+path = "../../common/extension-assets"
+
+[ "dependencies"."extension-management-contracts" ]
+workspace = true
+
+[ "dependencies"."codeagent-plugin-skill-tool" ]
+path = "../plugins/tools-and-extensions/skill-tool"
+
+[ "dependencies"."codeagent-plugin-extension-context" ]
+path = "../plugins/tools-and-extensions/extension-context"
+
+[ "dependencies"."codeagent-plugin-mcp" ]
+"path" = "../plugins/tools-and-extensions/mcp"
+
+[ "dependencies"."mcp-contracts" ]
+"workspace" = true
+
+[ "dependencies"."codeagent-plugin-subagent-management" ]
+path = "../plugins/tools-and-extensions/subagent-management"
+
+[ "dependencies"."subagent-management-contracts" ]
+workspace = true
+
+[ "dependencies"."codeagent-plugin-plugin-management" ]
+path = "../plugins/tools-and-extensions/plugin-management"
+
+[ "dependencies"."plugin-management-contracts" ]
+workspace = true
+
+[ "dependencies"."codeagent-plugin-subagent" ]
+path = "../plugins/execution-and-scheduling/subagent"
+
+[ "dependencies"."subagent-contracts" ]
+workspace = true
+[ "dependencies"."agent-team-contracts" ]
+workspace = true
+[ "dependencies"."codeagent-plugin-agent-team" ]
+path = "../plugins/execution-and-scheduling/agent-team"
+[ "dependencies"."agent-task-jobs-adapter" ]
+path = "../../common/task-jobs-adapter"
+
+[dependencies.hyper]
+version = "1"
+features = ["client", "http1"]
+
+[dependencies.hyper-util]
+version = "0.1"
+features = ["client-legacy", "http1", "tokio"]
+
+[dependencies.http-body-util]
+version = "0.1"
+
+[ "dependencies"."codeagent-plugin-execution-plans" ]
+path = "../plugins/execution-and-scheduling/execution-plans"
+
+[ "dependencies"."cordis-plugin-sdk" ]
+"workspace" = true
+
+[dependencies.base64]
+version = "0.22"

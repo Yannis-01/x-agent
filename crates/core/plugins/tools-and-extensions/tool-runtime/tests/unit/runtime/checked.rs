@@ -1,4 +1,5 @@
 use super::CheckedToolRuntime;
+use crate::runtime::agent_policy::AgentPolicyRegistry;
 use core_contracts::{CallContext, RequestId, SubjectId, TraceId};
 use observability_service_contracts::{
     ObservationError, OperationContext, OperationFact, OperationKind, OperationRecorder,
@@ -283,6 +284,7 @@ async fn runtime_service_enforces_one_policy_on_all_four_access_paths() {
             dispatches: dispatches.clone(),
         }),
         recorder(),
+        Arc::new(AgentPolicyRegistry::new()),
     );
     let caller = authority
         .caller("new-caller-kind".into(), "session".into(), vec![capability])
@@ -374,4 +376,115 @@ async fn runtime_service_enforces_one_policy_on_all_four_access_paths() {
         Err(ToolRuntimeError::Access(ToolAccessError::ForeignAuthority))
     ));
     assert_eq!(dispatches.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn deferred_context_resolves_from_the_agent_policy_table() {
+    use crate::runtime::agent_policy::AgentPolicyRegistry;
+    use agent_runtime_contracts::execution_and_scheduling::runtime::AgentIdentity;
+
+    let authority = ToolAuthority::new();
+    let capability = authority.capability();
+    let info = tool_info(
+        "deferred.tool",
+        authority.root_scope(),
+        vec![capability.clone()],
+    );
+    let name = info.schema.name.clone();
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let policies = Arc::new(AgentPolicyRegistry::new());
+    let service = CheckedToolRuntime::new(
+        authority.verifier(),
+        Arc::new(RecordingRuntime {
+            view: ToolRegistryViewReference::from_runtime_generation(Arc::new(())),
+            infos: vec![info],
+            dispatches: dispatches.clone(),
+        }),
+        recorder(),
+        Arc::clone(&policies),
+    );
+
+    // 未登记实例的延迟上下文在入口被拒绝，不会到达后端。
+    let mut request = context();
+    request.session_id = Some("session".into());
+    request.agent_instance_id = Some("agent".into());
+    let unresolved = ToolCallContext::unresolved(request).unwrap();
+    let denied = service
+        .prepare(
+            ToolCall {
+                call_id: "call".into(),
+                name: name.clone(),
+                arguments: serde_json::json!({}),
+            },
+            unresolved,
+        )
+        .await;
+    assert!(matches!(denied, Err(ToolRuntimeError::NotVisible { .. })));
+    assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+
+    // 登记后同一调用的策略由登记表补齐；被 deny 的工具仍然拒绝。
+    let identity = AgentIdentity {
+        runtime_id: "runtime".into(),
+        session_id: "session".into(),
+        agent_instance_id: "agent".into(),
+    };
+    let caller = authority
+        .caller("agent".into(), "session".into(), vec![capability.clone()])
+        .unwrap();
+    let denied_policy = ToolAccessPolicy::new(
+        caller,
+        authority.root_scope(),
+        None,
+        BTreeSet::from([name.clone()]),
+    )
+    .unwrap();
+    policies.insert_for_test(identity.session_id.clone(), "agent".into(), denied_policy);
+
+    let mut request = context();
+    request.session_id = Some("session".into());
+    request.agent_instance_id = Some("agent".into());
+    let unresolved = ToolCallContext::unresolved(request).unwrap();
+    let denied = service
+        .prepare(
+            ToolCall {
+                call_id: "call".into(),
+                name: name.clone(),
+                arguments: serde_json::json!({}),
+            },
+            unresolved,
+        )
+        .await;
+    assert!(matches!(denied, Ok(ToolPreparation::Finished(_))));
+
+    // 允许时正常到达后端。
+    let caller = authority
+        .caller("agent".into(), "session".into(), vec![capability.clone()])
+        .unwrap();
+    let allowed_policy = ToolAccessPolicy::new(
+        caller,
+        authority.root_scope(),
+        Some(BTreeSet::from([name.clone()])),
+        BTreeSet::new(),
+    )
+    .unwrap();
+    policies.insert_for_test("session".into(), "agent".into(), allowed_policy);
+    let mut request = context();
+    request.session_id = Some("session".into());
+    request.agent_instance_id = Some("agent".into());
+    let unresolved = ToolCallContext::unresolved(request).unwrap();
+    let allowed = service
+        .prepare(
+            ToolCall {
+                call_id: "call".into(),
+                name: name.clone(),
+                arguments: serde_json::json!({}),
+            },
+            unresolved,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(allowed, ToolPreparation::Ready(_)),
+        "expected Ready, got {allowed:?}"
+    );
 }

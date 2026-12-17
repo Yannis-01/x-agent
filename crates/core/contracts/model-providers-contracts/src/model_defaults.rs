@@ -137,6 +137,12 @@ pub type ModelDiscoveryFuture<'a> =
 
 /// A gateway that can freeze validated settings alongside the model adapter.
 pub trait SettingsModelGateway: CustomModelGateway {
+    /// Explicit models are registered separately. Gateways can report conflicts
+    /// with their advertised protocols without treating them as discovered.
+    fn discover_models_for<'a>(&'a self, _configured: &'a [String]) -> ModelDiscoveryFuture<'a> {
+        self.discover_models()
+    }
+
     fn discover_models(&self) -> ModelDiscoveryFuture<'_> {
         let listed = self.list_models();
         Box::pin(async move {

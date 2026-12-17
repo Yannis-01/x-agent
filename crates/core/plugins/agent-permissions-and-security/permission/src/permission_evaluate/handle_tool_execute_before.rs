@@ -32,6 +32,7 @@ pub fn tool_call_from_policy(input: &ToolPolicyInput) -> FrozenToolCall {
             subject: origin.subject_id().to_string(),
             workspace: origin.workspace_id().map(|id| id.to_string()),
             session,
+            run: origin.run_id().map(str::to_owned),
         },
         turn_id: origin
             .turn_id()
@@ -49,8 +50,9 @@ pub fn tool_call_from_policy(input: &ToolPolicyInput) -> FrozenToolCall {
 pub fn pre_tool_decision(decision: &PermissionDecision) -> PreToolDecision {
     match decision {
         PermissionDecision::Allow { .. } => PreToolDecision::Allow,
-        PermissionDecision::Deny { reasons } => PreToolDecision::Deny {
+        PermissionDecision::Deny { reasons, code } => PreToolDecision::Deny {
             reason: reasons.join("；"),
+            code: code.clone(),
         },
         PermissionDecision::Ask(details) => PreToolDecision::Ask {
             reason: if details.reasons.is_empty() {
@@ -68,6 +70,8 @@ pub fn stricter(left: PreToolDecision, right: PreToolDecision) -> PreToolDecisio
     match (left, right) {
         (decision @ PreToolDecision::Deny { .. }, _)
         | (_, decision @ PreToolDecision::Deny { .. }) => decision,
+        (deferred @ PreToolDecision::Deferred { .. }, _)
+        | (_, deferred @ PreToolDecision::Deferred { .. }) => deferred,
         (PreToolDecision::Ask { reason: left }, PreToolDecision::Ask { reason: right }) => {
             PreToolDecision::Ask {
                 reason: if left == right {
@@ -127,6 +131,8 @@ pub async fn handle_tool_execute_before(
         call_id = %call.call_id.as_str(),
         tool_name = %call.name.as_str(),
         decision = %decision_name(&summary.decision),
+        original_decision = %decision_name(&summary.original_decision),
+        rewritten = (summary.decision != summary.original_decision),
         mode_id = %summary.mode_id,
         decided_by = summary.source.name(),
         rule_vote = ?summary.rule_vote,

@@ -115,6 +115,11 @@ impl DetachedWrites {
         self.0.send_modify(|state| state.paused = false);
     }
 
+    /// 已接纳但尚未完成的事务，包括客户端断开后继续执行的写入。
+    pub fn in_flight(&self) -> usize {
+        self.0.borrow().admitted
+    }
+
     pub fn is_paused(&self) -> bool {
         self.0.borrow().paused
     }

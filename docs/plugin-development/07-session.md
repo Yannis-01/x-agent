@@ -21,7 +21,7 @@
 3. 在仓库根目录用现有会话和恢复测试建立基线：
 
 ```sh
-cargo test --locked -p core-bootstrap --test session_lifecycle --test session_messages --test backup_recovery
+cargo test --locked -p codeagent-core --test integration -- session_lifecycle:: session_messages:: backup_recovery::
 ```
 
 给自己的插件补三种场景：两个会话互不污染；重启后仅恢复已持久状态；同一操作重放不会重复执行副作用。扩展阅读：[持久化与恢复](../operations-and-delivery.md#持久化与恢复)。

@@ -5,7 +5,8 @@
 //! 后端配置用 `tempfile::tempdir()` 作 `config_home`；生产写队列参数固定。
 
 use codeagent_plugin_session_management::ContextServiceSnapshot;
-use context_management_contracts::transcript::{ConversationEntryInputExt, MessagePayloadExt};
+use context_management_contracts::transcript::transcript::{UserEntryInput, UserMessage};
+use context_management_contracts::transcript::{UserEntryInputExt, UserMessageExt};
 use std::convert::Infallible;
 use std::future::ready;
 use std::path::Path;
@@ -20,14 +21,13 @@ use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::{
     TranscriptJsonl, TranscriptJsonlApplyError, TranscriptJsonlPrepareError,
 };
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session::MessageBlock;
+use context_management_contracts::session::{MessageBlock, MessageId};
 use context_management_contracts::transcript::JSONL_BACKEND_KIND;
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::transcript::{
-    AppendReceipt, ChainEntryInput, ConversationEntryInput, DeleteReport, EntryInput, EntryRecord,
-    EntryValue, MessagePayload, OperationId, ReadParams, Revision, StoreError, TranscriptApi,
-    TranscriptError, TranscriptMessageInput, TranscriptStoreBackend, TranscriptSummary,
-    TranscriptTarget,
+    AppendReceipt, ChainEntryInput, DeleteReport, EntryInput, EntryRecord, EntryValue, OperationId,
+    ReadParams, Revision, StoreError, TranscriptApi, TranscriptError, TranscriptMessageInput,
+    TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
 };
 use cordis_plugin_sdk::{
     FiberHandle, FiberSnapshot, FiberState, GenerationId, InjectSpec, LifecycleError, Plugin,
@@ -44,27 +44,31 @@ fn config(home: &Path) -> JsonlStoreConfig {
 
 /// 一条用户消息；`uuid` 缺省，由后端生成并经回执返回。
 fn user_input(cwd: &str, text: &str) -> EntryInput {
-    EntryInput::TranscriptMessage(Box::new(TranscriptMessageInput::User(
-        ConversationEntryInput::new(
-            ChainEntryInput {
-                uuid: None,
-                timestamp: "2026-12-02T00:00:00.000Z".into(),
-                is_sidechain: false,
-                cwd: cwd.to_owned(),
-                user_type: "external".into(),
-                version: "1".into(),
-            },
-            Default::default(),
-            MessagePayload::new(vec![MessageBlock::Text {
+    EntryInput::TranscriptMessage(Box::new(TranscriptMessageInput::User(UserEntryInput::new(
+        ChainEntryInput {
+            uuid: None,
+            timestamp: "2026-12-02T00:00:00.000Z".into(),
+            is_sidechain: false,
+            cwd: cwd.to_owned(),
+            user_type: "external".into(),
+            version: "1".into(),
+        },
+        Default::default(),
+        UserMessage::from_blocks(
+            MessageId::default(),
+            &[MessageBlock::Text {
                 text: text.to_owned(),
-            }]),
+            }],
+            false,
         ),
-    )))
+        false,
+    ))))
 }
 
 /// 单个文本块的消息内容在磁盘上的形态（内容块以 `part_type` 判别）。
 fn text_content(text: &str) -> EntryValue {
-    serde_json::json!([{ "part_type": "text", "text": text }])
+    // 单文本块的消息把内容写成字符串。
+    serde_json::json!(text)
 }
 
 /// 断言再注册一个**配置不同**的 jsonl 后端被拒：服务里已经有同类后端，且配置指纹不相等（R35）。
@@ -548,7 +552,7 @@ async fn a_config_update_switches_the_backend_to_the_new_config_home() {
         std::fs::read_dir(stored)
             .unwrap()
             .flatten()
-            .any(|entry| entry.path().join(format!("{session}.jsonl")).is_file()),
+            .any(|entry| entry.path().join(format!("{session}.v2.jsonl")).is_file()),
         "the new backend owns the transcript under the new config_home"
     );
     assert!(

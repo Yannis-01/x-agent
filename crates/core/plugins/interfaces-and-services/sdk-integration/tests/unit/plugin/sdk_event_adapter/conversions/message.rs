@@ -1,5 +1,6 @@
 //! 消息事件转换：会话侧的移除载荷改写成 SDK 的消息结构，结果能按 SDK 类型解码。
 use super::*;
+use serde_json::json;
 use core_contracts::sse_event::EnvelopeVisibility;
 use core_wire::events::message::EventMessageRemovedProperties;
 
@@ -20,8 +21,9 @@ fn adapted(properties: Value) -> Value {
     let converted = removed(&event("message.removed", properties))
         .unwrap()
         .expect("the removal notification is always converted");
-    assert_eq!(converted.sdk_type, "message.removed");
-    converted.properties
+    let (kind_out, properties) = converted.into_parts();
+    assert_eq!(kind_out, "message.removed");
+    properties
 }
 
 /// 一条会话侧投影出来的消息结构：字段与会话插件发布的一致（含 `parentID`）。

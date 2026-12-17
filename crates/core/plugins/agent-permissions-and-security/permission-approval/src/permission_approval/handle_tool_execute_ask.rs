@@ -167,6 +167,7 @@ fn always_allow_plan(request: &ToolExecuteAskRequest) -> AlwaysAuthorizationPlan
                 subject: request.subject.clone(),
                 workspace: request.workspace.clone(),
                 session: request.session.clone().unwrap_or_default(),
+                run: None,
             },
             // 写入配置不依赖内存规则的版本，这里固定为 0。
             "expected_revision": 0,
@@ -207,7 +208,50 @@ trait ResolveToolExecuteAsk: Send + Sync {
         request: ToolExecuteAskRequest,
     ) -> ToolExecuteAskResolution;
 }
-impl ResolveToolExecuteAsk for dyn ManagePermissionApproval {
+/// Only the invocation that created a pending request can withdraw it.
+/// A listener may remain alive on the Cordis executor after the caller aborts.
+struct PendingToolAsk(Option<Box<dyn FnOnce() + Send>>);
+
+impl PendingToolAsk {
+    fn new(owner: &Arc<dyn ManagePermissionApproval>, request_id: String) -> Self {
+        use core_runtime_services::recovery::{ApprovalStatus, approval_bridge};
+        let service = Arc::downgrade(owner);
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        let cancel = move || {
+            let (Some(runtime), Some(owner)) = (runtime, service.upgrade()) else {
+                return;
+            };
+            runtime.spawn(async move {
+                let result = owner.cancel_permission_ask(CancelAsk {
+                    request_id,
+                    command_id: "tool-withdrawn".into(),
+                }).await;
+                if !matches!(result, Ok(_) | Err(ApprovalError::AlreadyFinalized(_))) {
+                    tracing::warn!(target: crate::LOG_TARGET, "withdrawn tool approval could not be closed");
+                }
+            });
+        };
+        match approval_bridge() {
+            Some(bridge) if bridge.status() != ApprovalStatus::Initial => {
+                bridge.on_withdrawal(cancel);
+                Self(Some(Box::new(move || {
+                    bridge.disarm();
+                })))
+            }
+            _ => Self(Some(Box::new(cancel))),
+        }
+    }
+}
+
+impl Drop for PendingToolAsk {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.0.take() {
+            cancel();
+        }
+    }
+}
+
+impl ResolveToolExecuteAsk for Arc<dyn ManagePermissionApproval> {
     // 创建审批请求并等待用户回复，再把审批结果映射为工具运行时的询问结果。
     async fn handle_tool_execute_ask(
         &self,
@@ -253,6 +297,11 @@ impl ResolveToolExecuteAsk for dyn ManagePermissionApproval {
             return ToolExecuteAskResolution::Unavailable;
         };
         let request_id = receipt.request.id;
+        let mut pending = if receipt.created {
+            PendingToolAsk::new(self, request_id.clone())
+        } else {
+            PendingToolAsk(None)
+        };
         let Ok(view) = self.wait_permission_approval(request_id.clone()).await else {
             tracing::error!(
                 target: crate::LOG_TARGET,
@@ -264,6 +313,7 @@ impl ResolveToolExecuteAsk for dyn ManagePermissionApproval {
             );
             return ToolExecuteAskResolution::Unavailable;
         };
+        pending.0 = None;
         match view.state {
             AskState::Approved => ToolExecuteAskResolution::Allow,
             AskState::Rejected => ToolExecuteAskResolution::Rejected {

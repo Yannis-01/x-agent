@@ -168,7 +168,7 @@ let service = LocalService::open_with_assembly(
 
 装配计划由 `crates/core/contracts/core-assembly` 的 `AssemblyPlan`、`PlanEntry` 与 `Batch` 描述：`provides`、`requires` 和 `optional` 声明服务依赖，`validate` 检查 ID 唯一且必需依赖闭合，`order` 计算稳定拓扑顺序，保证提供方先于消费方，同一就绪层级内保持输入顺序。默认装配的条目与顺序登记在 [default_plan.rs](../crates/core/bootstrap/src/service/default_plan.rs)，目前只用于校验；实际执行仍由 `runtime_plugins::mount` 与各 serve 入口的命令式挂载完成。[assembly_plan.rs](../crates/core/bootstrap/src/service/assembly_plan.rs) 把宿主条目与 `bootstrap.core_services`、`bootstrap.default_plugins`、`bootstrap.edge` 三个锚点合并后统一排序。
 
-新增挂载点时必须让提供方先于消费方：为条目声明真实的 `provides` 与 `requires`；只有提供方可能缺席时才使用 `optional`，计划内存在提供方时它仍排在前面。仓库用两条自动检查守住这条约束：[startup_without_restart.rs](../crates/core/bootstrap/tests/startup_without_restart.rs) 启动真实生产装配，要求插件在启动期间不因依赖晚发布而重启；[default_plan_order.rs](../crates/core/bootstrap/tests/default_plan_order.rs) 校验默认装配声明是合法拓扑序，并用真实启动观察到的首次 `Active` 顺序交叉验证声明顺序。修改默认装配或依赖声明后运行这两个测试。
+新增挂载点时必须让提供方先于消费方：为条目声明真实的 `provides` 与 `requires`；只有提供方可能缺席时才使用 `optional`，计划内存在提供方时它仍排在前面。仓库用两条自动检查守住这条约束：[startup_without_restart.rs](../crates/core/bootstrap/tests/integration/startup_without_restart.rs) 启动真实生产装配，要求插件在启动期间不因依赖晚发布而重启；[default_plan_order.rs](../crates/core/bootstrap/tests/integration/default_plan_order.rs) 校验默认装配声明是合法拓扑序，并用真实启动观察到的首次 `Active` 顺序交叉验证声明顺序。修改默认装配或依赖声明后运行这两个测试。
 
 ## 4 当前怎样本地运行和调试
 
@@ -240,7 +240,7 @@ cargo run --locked -p codeagent-core --bin codeagent -- `
 
 模型端需要 Bearer 时，使用现有模型凭据配置流程；手动启动兼容 `CODEAGENT_MODEL_TOKEN`。端点支持约定的 SSE 和用量回执时，才追加 `--model-streaming true`。当前 `--model-address` 接受回环地址，不能直接填远端 HTTPS URL。
 
-调试模型交互时，可在启动参数中追加 `--inspector <port>`，在 `http://127.0.0.1:<port>` 打开 inspector 页面。页面订阅 Agent Runtime 的模型请求前置 Waterfall 与 LLM 流式事件，展示提交编码前的请求投影（系统提示、消息、工具、输出限制）、思考、正文、工具调用和耗时；请求头/响应头是事件字段视图，不是 TLS 报文。未指定该参数时不监听端口、不订阅事件。
+调试模型交互时，可在启动参数中追加 `--inspector <port>`，在 `http://127.0.0.1:<port>` 打开 inspector 页面。页面订阅 Agent Runtime 的模型请求前置 Waterfall 与 LLM 流式事件，展示提交编码前的请求投影（系统提示、消息、工具、输出限制）、思考、正文、工具调用和耗时；同时订阅模型服务的 `model-request` 事件，每次出站请求单独成行，失败时给出状态码、错误码与上游错误正文。Agent Runtime 记录的请求头/响应头是事件字段视图，出站请求的请求头来自模型服务事件，均不是 TLS 报文。未指定该参数时不监听端口、不订阅事件。
 
 Windows 下要在第二个终端使用系统凭据，先在服务启动参数中追加 `--windows-client-credentials`。这是无需取值的开关，会为本次地址在当前登录会话的系统凭据库中写入并续签短期设备令牌。例如，先正常停止前面的调试实例，再在已设置服务令牌的终端运行：
 

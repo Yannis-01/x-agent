@@ -3,8 +3,9 @@ use cordis_plugin_sdk::{FiberState, PreparedPlugin, Runtime};
 use core_contracts::CancellationToken;
 use std::{ffi::OsString, io, path::PathBuf, time::Duration};
 use subprocess_contracts::{
-    SubprocessEnvironment, SubprocessError, SubprocessExecutor, SubprocessExecutorService,
-    SubprocessOutputMode, SubprocessSpec, SubprocessStdin,
+    StreamingProcessError, StreamingProcessLauncher, StreamingProcessSpec, SubprocessEnvironment,
+    SubprocessError, SubprocessExecutor, SubprocessExecutorService, SubprocessOutputMode,
+    SubprocessSpec, SubprocessStdin,
 };
 
 #[path = "support/host.rs"]
@@ -98,6 +99,16 @@ async fn retired_services_reject_new_work_and_remount_does_not_revive_them() {
         old.resolve_executable(program.as_os_str(), &SubprocessEnvironment::new())
             .await,
         Err(SubprocessError::Unavailable)
+    ));
+    let streaming_spec = StreamingProcessSpec {
+        program: fixture_program(),
+        args: Vec::new(),
+        cwd: std::env::current_dir().unwrap(),
+        env: SubprocessEnvironment::new(),
+    };
+    assert!(matches!(
+        old.start(streaming_spec).await,
+        Err(StreamingProcessError::Unavailable)
     ));
     let replacement = ctx
         .spawn(PreparedPlugin::prepare(LocalSubprocessExecutorPlugin, host.executor()).unwrap())

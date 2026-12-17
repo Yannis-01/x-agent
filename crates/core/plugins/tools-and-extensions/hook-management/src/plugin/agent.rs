@@ -1,9 +1,7 @@
 //! agent 型 hook 的派发参数与结果映射：与具体服务解耦，便于单测。
-use agent_coordination_contracts::subagent::{
-    CallerContext, DispatchInput, DispatchResult, RunMode,
-};
 use hook_management_contracts::{HookError, ReadonlyAgentRequest};
 use serde_json::{Value, json};
+use subagent_contracts::subagent::{CallerContext, DispatchInput, DispatchResult, RunMode};
 
 /// 构造一次只读子代理派发：固定 Explore（内置只读定义）与同步形态。
 pub(super) fn dispatch_for(request: &ReadonlyAgentRequest) -> (DispatchInput, CallerContext) {
@@ -33,7 +31,7 @@ pub(super) fn dispatch_for(request: &ReadonlyAgentRequest) -> (DispatchInput, Ca
 
 /// 把派发结果映射成条件门回答：同步结果带内容；执行失败返回 Err（非阻断错误）。
 pub(super) fn outcome(
-    result: Result<DispatchResult, agent_coordination_contracts::AgentCoordinationError>,
+    result: Result<DispatchResult, subagent_contracts::SubagentError>,
 ) -> Result<Value, HookError> {
     match result {
         Ok(DispatchResult::Sync(result)) => {

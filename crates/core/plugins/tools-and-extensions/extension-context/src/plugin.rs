@@ -5,11 +5,14 @@
 //! 工具加载正文。本插件向 `ContextAttachmentsService` 注册一个静态附件段；
 //! 每次组装请求时重新求值，因此目录变化无需重新注册即可反映到请求中。
 //!
-//! 注入由附件服务的三个静态附件段完成，每段各自产出一份清单文本，在界面上显示为
+//! 注入由附件服务的四个静态附件段完成，每段各自产出一份清单文本，在界面上显示为
 //! 文本片段。附件只保存这一份文本，本插件为它们登记序列化服务，把每份清单作为一条
-//! 用户侧文本消息放进请求。三类清单各自独立成段，段与段之间互不影响：某一类没有
-//! 内容时只省略那一段，其余各段照常产出。三段按下列顺序排列：
+//! 用户侧文本消息放进请求。各段各自独立成段，段与段之间互不影响：某一段没有
+//! 内容时只省略那一段，其余各段照常产出。四段按下列顺序排列：
 //!
+//! - [`DEFINITION_SECTION_NAME`]：正在运行的代理的定义，包括系统提示和预先载入的
+//!   技能。只有带定义的代理（子代理，以及用 `agent` 参数指定了定义的主会话）有
+//!   这一段，见 `agent_definition` 模块。
 //! - [`SECTION_NAME`]：当前可用的技能与命令。
 //! - [`MCP_SECTION_NAME`]：已连接的 MCP 服务器和各自的工具数。
 //! - [`AGENT_SECTION_NAME`]：可以派发的子代理。
@@ -41,13 +44,19 @@
 //! 附件服务和四个来源都是可选依赖：缺少附件服务时插件不注册任何内容；
 //! 缺少某个来源时只是不列那一类。
 
+use crate::agent_definition::DEFINITION_SECTION_NAME;
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    AgentDisposedEvent, AgentLoopStartEvent,
+};
 use context_management_contracts::context::context_attachments::{
     AttachmentContext, AttachmentSerializeService, attachment_subtype,
 };
 use context_management_contracts::context::service::context_attachments::ContextAttachmentsService;
 use context_management_contracts::session::SessionError;
 use context_management_contracts::session::{AttachmentMessage, AttachmentMessageExt};
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
+use cordis_plugin_sdk::{
+    CallbackError, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext,
+};
 use core_contracts::structured_model::{AdapterMessage, MessageContent, Role};
 use mcp_contracts::{McpServerSummary, McpService};
 use skill_command_contracts::{
@@ -105,7 +114,7 @@ const LISTING_HEADER: &str = "可用扩展（技能与命令）。用户要求�
      正文载入后严格按照正文执行，用户在请求中给出的内容就是这次使用的参数。\n";
 
 /// 把文本截到至多 `limit` 个字符；发生截断时用省略标记结尾。
-fn truncate(text: &str, limit: usize) -> String {
+pub(crate) fn truncate(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         return text.trim().to_owned();
     }
@@ -490,8 +499,8 @@ impl Plugin for ExtensionContextPlugin {
             Err(error) => return Err(io::Error::other(format!("{error:?}"))),
         }
 
-        // 第二步：登记三个静态附件段。每段在自己的闭包里按请求重新求值，目录和连接
-        // 变化自动生效；某一段没有内容时只省略那一段，不影响其余两段。
+        // 第二步：登记四个静态附件段。每段在自己的闭包里按请求重新求值，目录和连接
+        // 变化自动生效；某一段没有内容时只省略那一段，不影响其余各段。
         //
         // 后面某一段登记失败时，先把已经登记的各段注销再返回错误。否则它们会留在
         // 服务里，而本插件已经激活失败，没有人再负责注销它们。
@@ -505,6 +514,53 @@ impl Plugin for ExtensionContextPlugin {
                     ))
                 }),
             )
+        };
+
+        // 代理定义：系统提示和预先载入的技能，按会话取用，见 `agent_definition` 模块。
+        // 它排在各段清单之前。运行时的通知事件从运行时根上下文发出，订阅时要声明为
+        // 全局监听才能收到。
+        let definitions = Arc::new(crate::agent_definition::AgentDefinitions::default());
+        let observing = Arc::clone(&definitions);
+        let preloading = skills.clone();
+        context
+            .on::<AgentLoopStartEvent>(
+                Listener::<AgentLoopStartEvent>::observer(move |_, payload| {
+                    let definitions = Arc::clone(&observing);
+                    let skills = preloading.clone();
+                    async move {
+                        definitions.record(&payload.properties.agent_context, skills.as_ref());
+                        Ok::<(), CallbackError>(())
+                    }
+                })
+                .options(ListenerOptions::global()),
+            )
+            .map_err(io::Error::other)?;
+        let forgetting = Arc::clone(&definitions);
+        context
+            .on::<AgentDisposedEvent>(
+                Listener::<AgentDisposedEvent>::sync(move |_, payload| {
+                    forgetting.forget(&payload.properties.identity.session_id.to_string());
+                    Ok(())
+                })
+                .options(ListenerOptions::global()),
+            )
+            .map_err(io::Error::other)?;
+        let definition = attachments.api.register_static_section(
+            DEFINITION_SECTION_NAME,
+            Arc::new(move |context: &AttachmentContext| {
+                let listing = definitions
+                    .get(&context.session_id.to_string())
+                    .map(|definition| crate::agent_definition::render(&definition))
+                    .unwrap_or_default();
+                Ok(listing_attachment(
+                    attachment_subtype::SKILL_LISTING,
+                    listing,
+                ))
+            }),
+        );
+        let mut handles = match definition {
+            Ok(handle) => vec![handle],
+            Err(error) => return Err(io::Error::other(format!("{error:?}"))),
         };
         let extension = register(SECTION_NAME, {
             let (registry, skills, commands) = (registry.clone(), skills.clone(), commands.clone());
@@ -520,7 +576,7 @@ impl Plugin for ExtensionContextPlugin {
             let agents = agents.clone();
             Box::new(move || agent_listing(agents.as_ref()))
         });
-        let mut handles = Vec::with_capacity(3);
+        // 代理定义那一段已经登记在 `handles` 里；这里登记其余三段。
         for result in [extension, mcp, agent] {
             match result {
                 Ok(handle) => handles.push(handle),

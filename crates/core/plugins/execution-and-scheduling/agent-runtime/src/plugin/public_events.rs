@@ -7,7 +7,9 @@
 use agent_runtime_contracts::execution_and_scheduling::{LoopOutcome, VisibilityStatus};
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use context_management_contracts::session::service::MessageCreatedEvent;
+use context_management_contracts::session::session::events::MessageCreatedPayload;
 use context_management_contracts::session::{Message, MessageExt};
+use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::PluginRunContext;
 use core_runtime_services::public_events::{
     ErasedMapping, EventMapping, EventVisibility, Notification, NotificationScope,
@@ -20,7 +22,8 @@ use core_wire::events::session::{
     EventSessionCompletedPropertiesReasonVariant2, EventSessionCompletedPropertiesReasonVariant3,
     EventSessionErrorProperties, EventSessionErrorPropertiesError,
     EventSessionErrorPropertiesResult, EventSessionIdleProperties,
-    EventSessionStateChangedProperties, EventSessionStateChangedPropertiesState, UnknownError,
+    EventSessionStateChangedProperties, EventSessionStateChangedPropertiesState,
+    MessageAbortedError, MessageAbortedErrorData, MessageAbortedErrorName, UnknownError,
     UnknownErrorData, UnknownErrorName,
 };
 use std::{
@@ -66,10 +69,11 @@ pub fn mappings() -> Vec<ErasedMapping> {
             "agent_reply_parent",
             &[],
             EventVisibility::Workspace,
-            move |payload| {
+            move |envelope: &EventEnvelope<MessageCreatedPayload>| {
+                let payload = &envelope.properties;
                 // 工具结果是模型下一轮回复的输入：与用户消息一样作为助手回复的父消息。
                 if matches!(payload.message, Message::User(_) | Message::Tool(_)) {
-                    parents.note(payload.session_id.as_str(), &payload.message.head().id.0);
+                    parents.note(envelope.session_id().as_str(), &payload.message.head().id.0);
                 }
                 None
             },
@@ -184,20 +188,18 @@ pub fn mappings() -> Vec<ErasedMapping> {
         },
     )
     .into();
-    // 有错误信息才发 `session.error`，同样单独注册一条映射。
+    // 显式中止和运行错误共用 `session.error`，由这条映射生成对应载荷。
     let failed = EventMapping::<ev::AgentCompletedEvent>::new(
         "agent_completed_error",
         &["session.error"],
         EventVisibility::Workspace,
         move |payload| {
             let payload = &payload.properties;
-            let properties = session_error(&payload)?;
+            let properties = session_error(payload)?;
             let session_id = properties.session_id.clone()?;
             Some(Notification {
                 event_type: "session.error",
-                scope: NotificationScope::Session {
-                    session_id: session_id.as_str().to_owned(),
-                },
+                scope: NotificationScope::Session { session_id },
                 parent_session_id: None,
                 payload: serde_json::to_value(properties).ok()?,
             })
@@ -297,8 +299,50 @@ fn session_completed(payload: &ev::AgentCompleted) -> EventSessionCompletedPrope
     }
 }
 
-/// 有错误信息才发 `session.error`：优先取最后一个 Loop 错误，没有时取实例级故障。
+/// 运行没有成功结束才发 `session.error`：显式中止按用户取消报告，其余情况取最后一个 Loop
+/// 错误或实例级故障。
+///
+/// 成功结束的运行不发。运行记录保留途中出过的错误，例如已被响应式压缩恢复的上下文
+/// 超限；这类错误在恢复成功时即被丢弃，再作为终态错误发出会让客户端把成功的运行
+/// 显示成失败。
 fn session_error(payload: &ev::AgentCompleted) -> Option<EventSessionErrorProperties> {
+    if payload.outcome == LoopOutcome::Completed {
+        return None;
+    }
+    let (error, result, field_final) = if payload.abort_requested {
+        (
+            EventSessionErrorPropertiesError::MessageAbortedError(MessageAbortedError {
+                name: MessageAbortedErrorName::MessageAbortedError,
+                error_code: Some("MessageAbortedError_001".into()),
+                data: MessageAbortedErrorData {
+                    message: "Request was aborted.".into(),
+                },
+            }),
+            EventSessionErrorPropertiesResult::Aborted,
+            None,
+        )
+    } else {
+        (
+            EventSessionErrorPropertiesError::UnknownError(unknown_session_error(payload)?),
+            EventSessionErrorPropertiesResult::Error,
+            Some(true),
+        )
+    };
+
+    Some(EventSessionErrorProperties {
+        session_id: Some(payload.identity.session_id.to_string()),
+        error: Some(error),
+        result: Some(result),
+        retry: None,
+        attempt: None,
+        max_retries: None,
+        field_final,
+        retry_delay_ms: None,
+    })
+}
+
+/// 取最后一条运行错误，错误列表为空时取实例级故障。
+fn unknown_session_error(payload: &ev::AgentCompleted) -> Option<UnknownError> {
     let (error_code, message, reference) = if let Some(error) = payload.errors.last() {
         (
             format!("{:?}:{:?}", error.phase, error.reason),
@@ -310,25 +354,13 @@ fn session_error(payload: &ev::AgentCompleted) -> Option<EventSessionErrorProper
     } else {
         return None;
     };
-    Some(EventSessionErrorProperties {
-        session_id: Some(payload.identity.session_id.to_string()),
-        error: Some(EventSessionErrorPropertiesError::UnknownError(
-            UnknownError {
-                name: UnknownErrorName::UnknownError,
-                error_code: Some(error_code),
-                data: UnknownErrorData {
-                    message,
-                    field_ref: reference,
-                },
-            },
-        )),
-        // 与改造前运行时发布的载荷一致：这是终态错误，不重试。
-        result: Some(EventSessionErrorPropertiesResult::Error),
-        retry: None,
-        attempt: None,
-        max_retries: None,
-        field_final: Some(true),
-        retry_delay_ms: None,
+    Some(UnknownError {
+        name: UnknownErrorName::UnknownError,
+        error_code: Some(error_code),
+        data: UnknownErrorData {
+            message,
+            field_ref: reference,
+        },
     })
 }
 

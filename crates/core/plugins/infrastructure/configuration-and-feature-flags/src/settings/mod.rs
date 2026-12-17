@@ -5,9 +5,11 @@ pub mod document;
 pub mod environment;
 mod external;
 mod global;
+pub(crate) mod global_changes;
 mod hooks;
 mod io;
 mod model_providers;
+mod project_patch;
 mod snapshot;
 mod startup;
 pub mod storage;
@@ -55,6 +57,7 @@ struct State {
     reload: HashSet<PathBuf>,
     global_record: Option<Arc<Record>>,
     global_user: Option<FileLayer>,
+    changes: Option<global_changes::Subscription>,
     records: HashMap<PathBuf, Arc<Record>>,
     snapshots: HashMap<WorkspaceHandle, Arc<SnapshotEntry>>,
     listeners: Vec<mpsc::UnboundedSender<SettingsChange>>,

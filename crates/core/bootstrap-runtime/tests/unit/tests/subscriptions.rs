@@ -1,0 +1,219 @@
+//! Verify persisted session event queries and WebSocket recovery independently of SSE.
+
+use crate::{ServerState, tests::sse_bus_support as sse};
+use axum::{Router, body::Body};
+use codeagent_plugin_session_management::storage::SqliteStore;
+use futures_util::StreamExt;
+use http::{Request, StatusCode};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::time::Duration;
+use tokio::{net::TcpListener, time::timeout};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::{Error as WebSocketError, client::IntoClientRequest},
+};
+use tower::ServiceExt;
+
+const SESSION: &str = "stream-session";
+const EVENTS: &str = "/api/v1/sessions/stream-session/events";
+const BEARER: &str = "Bearer event-secret";
+const TEST_DEADLINE: Duration = Duration::from_secs(5);
+
+fn store_with_session() -> SqliteStore {
+    let store = SqliteStore::open_in_memory().unwrap();
+    create_session(&store);
+    store
+}
+
+fn create_session(store: &SqliteStore) {
+    store
+        .create_workspace("w", "local-user", "/workspace", "p", "2026-11-22T00:00:00Z")
+        .unwrap();
+    store
+        .create_session(
+            SESSION,
+            "w",
+            "c",
+            "2027-02-20T00:00:00Z",
+            "2026-11-22T00:00:00Z",
+        )
+        .unwrap();
+}
+
+fn append(store: &SqliteStore, n: i64) {
+    let position = store
+        .append_event(
+            &format!("evt-{n}"),
+            SESSION,
+            None,
+            "TurnCompleted",
+            1,
+            Some("{}"),
+            &format!("{:x}", Sha256::digest(b"{}")),
+            None,
+            "2026-11-22T00:00:00Z",
+        )
+        .unwrap();
+    assert_eq!(position.sequence, n);
+}
+
+async fn next_ws(socket: &mut WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>) -> Value {
+    let frame = timeout(TEST_DEADLINE, socket.next())
+        .await
+        .expect("WebSocket event read timed out")
+        .expect("WebSocket disconnected before receiving a committed event")
+        .unwrap();
+    serde_json::from_str(frame.to_text().unwrap()).unwrap()
+}
+
+async fn get_status(app: &Router, path: &str) -> StatusCode {
+    app.clone()
+        .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn future_cursor_is_rejected_and_zero_is_valid_for_empty_session() {
+    let store = store_with_session();
+    let (_http, app) = sse::router(ServerState::with_storage(store.clone())).await;
+    assert_eq!(
+        get_status(&app, &format!("{EVENTS}?cursor={SESSION}:0")).await,
+        StatusCode::OK
+    );
+    append(&store, 1);
+    assert_eq!(
+        get_status(&app, &format!("{EVENTS}?cursor={SESSION}:2")).await,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn configured_bearer_is_required_for_persisted_event_http() {
+    let mut state = ServerState::with_storage(store_with_session());
+    state.auth_token = Some("event-secret".into());
+    let _bus = sse::mount(&mut state).await;
+    let (_http, app) = sse::router(state).await;
+    for path in [EVENTS] {
+        for (bearer, status) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some("Bearer wrong"), StatusCode::UNAUTHORIZED),
+            (Some(BEARER), StatusCode::OK),
+        ] {
+            let mut request = Request::builder().uri(path);
+            if let Some(bearer) = bearer {
+                request = request.header("authorization", bearer);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{path}");
+            if status == StatusCode::UNAUTHORIZED {
+                assert_eq!(response.headers()["www-authenticate"], "Bearer");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn sequence_gap_requires_recovery_before_events_can_be_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("events.sqlite");
+    let store = SqliteStore::open(&path).unwrap();
+    create_session(&store);
+    let (mounted, app) = sse::router(ServerState::with_storage(store.clone())).await;
+    append(&store, 1);
+    append(&store, 2);
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute("UPDATE events SET sequence = 3 WHERE sequence = 2", [])
+        .unwrap();
+
+    for sequence in [1, 2] {
+        let path = format!("{EVENTS}?cursor={SESSION}:{sequence}");
+        assert_eq!(get_status(&app, &path).await, StatusCode::CONFLICT);
+    }
+
+    drop(app);
+    mounted.adapter.dispose().await.unwrap();
+    mounted.reader.dispose().await.unwrap();
+    mounted.host.dispose().await.unwrap();
+    drop(mounted);
+    drop(store);
+    temp.close().unwrap();
+}
+
+#[tokio::test]
+async fn websocket_replays_and_continues_persisted_session_facts() {
+    let store = store_with_session();
+    let mut state = ServerState::with_storage(store.clone());
+    state.auth_token = Some("event-secret".into());
+    let _bus = sse::mount(&mut state).await;
+    let (_http, app) = sse::router(state).await;
+    append(&store, 1);
+    append(&store, 2);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn({
+        let app = app.clone();
+        async move { axum::serve(listener, app).await.unwrap() }
+    });
+    let url = format!("ws://{addr}{EVENTS}/ws");
+    let unauthenticated = timeout(TEST_DEADLINE, connect_async(&url)).await.unwrap();
+    let Err(WebSocketError::Http(unauthenticated)) = unauthenticated else {
+        panic!("WebSocket connection without Bearer token was not rejected");
+    };
+    assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(unauthenticated.headers()["www-authenticate"], "Bearer");
+
+    let mut future_cursor = format!("{url}?cursor={SESSION}:3")
+        .into_client_request()
+        .unwrap();
+    future_cursor
+        .headers_mut()
+        .insert("authorization", BEARER.parse().unwrap());
+    let future_cursor = timeout(TEST_DEADLINE, connect_async(future_cursor))
+        .await
+        .unwrap();
+    let Err(WebSocketError::Http(future_cursor)) = future_cursor else {
+        panic!("future WebSocket cursor was not rejected");
+    };
+    assert_eq!(future_cursor.status(), StatusCode::BAD_REQUEST);
+
+    let mut authenticated = format!("{url}?limit=1&cursor={SESSION}:1")
+        .into_client_request()
+        .unwrap();
+    authenticated
+        .headers_mut()
+        .insert("authorization", BEARER.parse().unwrap());
+    let (mut socket, upgrade) = timeout(TEST_DEADLINE, connect_async(authenticated))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(upgrade.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+    let replayed = next_ws(&mut socket).await;
+    assert_eq!(replayed["sequence"], 2);
+    append(&store, 3);
+    let frame = next_ws(&mut socket).await;
+    assert_eq!(frame["event_id"], "evt-3");
+    assert_eq!(frame["event_type"], "TurnCompleted");
+    assert_eq!(frame["sequence"], 3);
+    assert_eq!(frame["payload_json"], "{}");
+    timeout(TEST_DEADLINE, socket.close(None))
+        .await
+        .unwrap()
+        .unwrap();
+    let close = timeout(TEST_DEADLINE, socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(close.is_close());
+    server.abort();
+}

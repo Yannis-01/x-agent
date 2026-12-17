@@ -38,7 +38,7 @@ use hook_management_contracts::services::PostToolUseHook;
 use model_access_contracts::ModelSelectionBackend;
 use model_selection_contracts::services::model_selection::ModelSelector;
 
-use crate::codeagent::context_persist::{ContextPersist, LOG_TARGET, tool_result_space_control};
+use crate::codeagent::context_persist::{ContextPersist, LOG_TARGET};
 
 /// `context-persist` 的装配错误。
 #[derive(Debug, thiserror::Error)]
@@ -90,19 +90,13 @@ impl Plugin for ContextPersistPlugin {
 
         // 容量策略在装配期注册一次（注册即立即执行）。失败只降级为「落盘照常、容量不受控」，
         // 由后续每次扫描重试注册。
-        match persist.register_capacity_control().await {
-            Ok(true) => tracing::debug!(
-                target: LOG_TARGET,
-                max_bytes = tool_result_space_control().max_bytes.unwrap_or(0_u64),
-                "context_persist_capacity_control_registered"
-            ),
-            Ok(false) => {}
-            Err(error) => tracing::warn!(
+        if let Err(error) = persist.register_capacity_control().await {
+            tracing::warn!(
                 target: LOG_TARGET,
                 failure_stage = error.failure_stage,
                 errno = error.errno.as_deref().unwrap_or("none"),
                 "context_persist_capacity_control_registration_failed"
-            ),
+            );
         }
 
         mount_lifecycle(&ctx, persist.clone(), meter.clone(), selector)?;
@@ -164,6 +158,7 @@ fn mount_post_tool_use(
 fn persist_model(hook: &LoopLifecycleHook, selector: Option<&ModelSelector>) -> Option<ModelRef> {
     hook.payload
         .agent_context
+        .presenter
         .model
         .as_ref()
         .map(to_model_ref)

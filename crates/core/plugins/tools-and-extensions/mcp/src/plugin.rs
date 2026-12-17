@@ -80,8 +80,21 @@ impl Plugin for McpPlugin {
         let discovery = context
             .service_snapshot::<ToolSessionDiscoveryService>()
             .map_err(io::Error::other)?;
-        let store = Arc::new(LocalConfigStore::new(config.directory.as_ref(), settings));
+        let mut store = LocalConfigStore::new(config.directory.as_ref(), settings);
+        store.locked_servers = config.locked_servers.clone();
+        if let Some(raw) = crate::env_access::ENVIRONMENT.var_os("CODEAGENT3_LOCKED_MCP_SERVERS") {
+            let raw = raw
+                .into_string()
+                .map_err(|_| io::Error::other("invalid MCP server list encoding"))?;
+            let names = serde_json::from_str::<Vec<String>>(&raw)
+                .unwrap_or_else(|_| raw.split(',').map(|name| name.trim().to_owned()).collect());
+            store
+                .locked_servers
+                .extend(names.into_iter().filter(|name| !name.is_empty()));
+        }
+        let store = Arc::new(store);
         let (registry, run) = registry::launch(registry::RegistryOptions {
+            receipts: config.receipts.clone(),
             store,
             runtime,
             discovery,
@@ -93,6 +106,7 @@ impl Plugin for McpPlugin {
         });
         let service = registry.service();
         let http_service = service.clone();
+        let agent_service = service.clone();
         if let Err(error) = context.spawn_task(run) {
             // 框架不会显示插件返回的错误，这里先记录下来再返回。
             tracing::error!(?error, "the MCP registry task cannot be started");
@@ -102,6 +116,9 @@ impl Plugin for McpPlugin {
             tracing::error!(%error, "the MCP service cannot be published");
             io::Error::other("the MCP service cannot be published")
         })?;
+        // 代理定义里内联声明的 MCP 服务器：代理开始时登记，关闭时移除，见
+        // `agent_servers` 模块。
+        crate::agent_servers::mount(&context, agent_service)?;
         // 路由随当前代次登记；HTTP 服务缺席时只发布服务，登记失败则阻止激活。
         if let Ok(http) = context.service_snapshot::<HttpServerService>() {
             let registrar = http.registrar_for(&context).map_err(io::Error::other)?;

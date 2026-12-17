@@ -1,25 +1,23 @@
+use super::super::llm::LlmOutcome;
 use super::*;
 use core_contracts::CancellationToken;
 use core_contracts::structured_model::ContentBlock;
-use super::super::llm::LlmOutcome;
 
 /// 创建一个使用给定取消令牌的上下文。
 fn context(cancellation: &CancellationToken) -> LoopContext {
-    LoopContext::for_test(
-        LoopInput {
-            is_mute: None,
-            runtime_id: "runtime".into(),
-            session_id: "session".into(),
-            agent_instance_id: "instance".into(),
-            submission_id: "submission".into(),
-            run_id: "run".into(),
-            prompt: Prompt::text("test"),
-            agent_context: Default::default(),
-            cancellation: cancellation.clone(),
-            origin: InputOrigin::User,
-            limits: LoopLimits::default(),
-        },
-    )
+    LoopContext::for_test(LoopInput {
+        is_mute: None,
+        runtime_id: "runtime".into(),
+        session_id: "session".into(),
+        agent_instance_id: "instance".into(),
+        submission_id: "submission".into(),
+        run_id: "run".into(),
+        prompt: Prompt::text("test"),
+        agent_context: Default::default(),
+        cancellation: cancellation.clone(),
+        origin: InputOrigin::User,
+        limits: LoopLimits::default(),
+    })
 }
 
 /// 没有被取消的运行，结算写入不受时限约束。
@@ -157,10 +155,7 @@ fn archiving_a_turn_without_text_clears_the_last_reply() {
     let mut ctx = context(&CancellationToken::new());
     ctx.internal.last_reply = Some("earlier".into());
     ctx.open_turn();
-    ctx.turn_mut().llm.outcome = Some(LlmOutcome::completed(
-        Vec::new(),
-        Default::default(),
-    ));
+    ctx.turn_mut().llm.outcome = Some(LlmOutcome::completed(Vec::new(), Default::default()));
 
     ctx.archive_turn();
 
@@ -186,4 +181,26 @@ fn decisions_follow_the_turn_that_made_them() {
     assert_eq!(history[0].turn_id, ctx.turns()[0].turn_id);
     assert!(history[0].is_continue && history[0].started_next_turn);
     assert_eq!(history[0].source, "goal");
+}
+/// 用量未知只在"没有明确错误"时构成停止原因：中止造成的未知用量留给续推扩展裁决。
+#[test]
+fn unknown_usage_only_stops_a_run_without_a_clear_error() {
+    // 有明确错误：预算检查不登记停止原因（运行是否继续由续推扩展决定）。
+    let mut ctx = context(&CancellationToken::new());
+    ctx.open_turn();
+    ctx.record_model_usage(true, None);
+    ctx.record_error(
+        ErrorPhase::ModelRequest,
+        LoopErrorReason::HandlerFailed,
+        "loop_detected".to_owned(),
+    );
+    ctx.check_model_budget();
+    assert_eq!(ctx.stop_reason(), None, "有明确错误时不应按预算停止");
+
+    // 没有错误：用量未知仍按预算停止处理。
+    let mut ctx = context(&CancellationToken::new());
+    ctx.open_turn();
+    ctx.record_model_usage(true, None);
+    ctx.check_model_budget();
+    assert_eq!(ctx.stop_reason(), Some(StopReason::UnknownUsage));
 }

@@ -9,9 +9,9 @@ use tool_execution_contracts::ToolAuthority;
 #[tokio::test]
 async fn the_host_gate_orders_seal_against_a_waiting_prefix_and_preserves_terminal_registry_claims()
 {
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let host = ToolRuntimeHost::new(
-        authority.verifier(),
+        Arc::clone(&authority),
         limits(1),
         Handle::current(),
         crate::runtime_unit_support::test_recorder(),
@@ -59,9 +59,9 @@ async fn the_host_gate_orders_seal_against_a_waiting_prefix_and_preserves_termin
 
 #[tokio::test]
 async fn prefix_to_tail_transfer_retains_one_owner_without_a_capacity_ceiling() {
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let host = ToolRuntimeHost::new(
-        authority.verifier(),
+        Arc::clone(&authority),
         limits(1),
         Handle::current(),
         crate::runtime_unit_support::test_recorder(),
@@ -95,9 +95,9 @@ async fn prefix_to_tail_transfer_retains_one_owner_without_a_capacity_ceiling() 
 
 #[tokio::test]
 async fn actual_notification_claim_branches_preserve_distinct_rejection_causes() {
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let host = ToolRuntimeHost::new(
-        authority.verifier(),
+        Arc::clone(&authority),
         limits(1),
         Handle::current(),
         crate::runtime_unit_support::test_recorder(),
@@ -166,9 +166,9 @@ async fn diagnostic_sampling_never_waits_on_runtime_state_or_fills_a_busy_sample
         .ok()
         .flatten()
         .unwrap();
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let host = ToolRuntimeHost::new(
-        authority.verifier(),
+        Arc::clone(&authority),
         limits(1),
         Handle::current(),
         recording.recorder(),

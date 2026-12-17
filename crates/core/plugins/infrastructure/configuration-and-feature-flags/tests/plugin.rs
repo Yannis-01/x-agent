@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 #[path = "plugin/feature_flags.rs"]
 mod feature_flags;
+#[path = "plugin/remote_settings.rs"]
+mod remote_settings;
 #[path = "plugin/settings_review.rs"]
 mod settings_review;
 #[path = "support/settings.rs"]

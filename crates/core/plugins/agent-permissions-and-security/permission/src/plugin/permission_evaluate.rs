@@ -45,6 +45,7 @@ use context_management_contracts::session::service::session::events::SessionClos
 use context_management_contracts::session::service::session::events::SessionCreatedEvent;
 use context_management_contracts::session::session::events::SessionClosedPayload;
 use context_management_contracts::session::session::events::SessionCreatedPayload;
+use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::{
     CallbackError, DispatchMode, EventRouting, InjectSpec, Listener, ListenerOptions, Plugin,
     PluginRunContext,
@@ -124,6 +125,8 @@ impl Plugin for PermissionEvaluatePlugin {
         let mut config = config.clone();
         // 启动方式由宿主在挂载业务插件前发布；没有发布时按交互式处理。
         config.interactive = core_runtime_services::launch_mode(&ctx).is_interactive();
+        // 权限判断得出原始结论后，经 permission.evaluate.decision 事件交给其他插件改写。
+        config.decision_rewrite_context = Some(ctx.context().clone());
         if let Ok(registry) = ctx
             .service_snapshot::<configuration_and_feature_flags_contracts::services::ConfigSchemaRegistry>()
         {
@@ -206,8 +209,8 @@ impl Plugin for PermissionEvaluatePlugin {
         }
         let config = &config;
         // 传输适配器在场时登记权限事实的公开投影；适配器缺席不影响权限服务本身。
-        if let Ok(registry) =
-            ctx.service_snapshot::<core_runtime_services::public_events::PublicEventMappingService>()
+        if let Ok(registry) = ctx
+            .service_snapshot::<core_runtime_services::public_events::PublicEventMappingService>()
         {
             super::public_events::register(&ctx, &registry)?;
         }
@@ -326,6 +329,15 @@ impl Plugin for PermissionEvaluatePlugin {
             rules.clone() as Arc<dyn RuleManagement>
         )))
         .map_err(std::io::Error::other)?;
+        // 运行级规则登记：技能或命令声明的工具规则按会话和运行隔离，运行结束后删除。
+        ctx.provide(Arc::new(
+            permission_contracts::RunPermissionRulesService::new(Arc::new(
+                crate::permission_rules::ApplyRunRules::new(
+                    rules.clone() as Arc<dyn RuleManagement>
+                ),
+            )),
+        ))
+        .map_err(std::io::Error::other)?;
         // 3. 六种内置模式通过模式注册能力提供给 Cordis，编排按模式 ID 查找。
         let builtin_modes: Vec<Arc<dyn PermissionMode>> = vec![
             Arc::new(DefaultMode),
@@ -340,7 +352,7 @@ impl Plugin for PermissionEvaluatePlugin {
         }
         // 规则查询、新增和删除接口：配置模块可读写时提供。
         // 配置来源的规则写入配置文件；会话来源的规则只写内存，使用同一个规则存储，判断时直接取用。
-        if let (Some(writer), Some(rule_sync)) = (rule_writer, rule_sync.clone()) {
+        if let (Some(writer), Some(rule_sync)) = (rule_writer.clone(), rule_sync.clone()) {
             let configured = Arc::new(EditConfiguredPermissionRules::new(
                 writer,
                 rule_sync,
@@ -357,6 +369,8 @@ impl Plugin for PermissionEvaluatePlugin {
                     crate::permission_updates::PermissionUpdatesApplier::new(
                         edit_all,
                         shared_sessions.clone(),
+                        directory_writer.clone(),
+                        rule_writer.clone(),
                     ),
                 )),
             ))
@@ -389,11 +403,13 @@ impl Plugin for PermissionEvaluatePlugin {
             )
             .map_err(std::io::Error::other)?;
         }
-        // 创建会话时指定的权限模式随 session/created 的请求参数转交；记为该会话的初始模式，
+        // 创建会话时指定的权限模式随 session-management/session/created 的请求参数转交；记为该会话的初始模式，
         // 权限模块建立该会话的记录时使用它。
         let creation_records = session_records.clone();
         ctx.on::<SessionCreatedEvent>(Listener::observer_sync(
-            move |_, payload: SessionCreatedPayload| {
+            move |_, envelope: EventEnvelope<SessionCreatedPayload>| {
+                let session_id = envelope.session_id();
+                let payload = envelope.properties;
                 if let Some(mode) = payload
                     .params
                     // 键名与接口契约一致，是 `permission_mode`；`permissionMode` 是早期接口和命令行
@@ -402,7 +418,7 @@ impl Plugin for PermissionEvaluatePlugin {
                     .or_else(|| payload.params.get("permissionMode"))
                     .and_then(serde_json::Value::as_str)
                 {
-                    creation_records.set_initial_mode(&payload.session_id.to_string(), mode);
+                    creation_records.set_initial_mode(&session_id.to_string(), mode);
                 }
                 Ok(())
             },
@@ -416,11 +432,12 @@ impl Plugin for PermissionEvaluatePlugin {
             .ok()
             .map(|service| Arc::clone(service.trace(ctx.context().clone()).original()));
         ctx.on::<SessionCreatedEvent>(Listener::observer(
-            move |_, payload: SessionCreatedPayload| {
+            move |_, envelope: EventEnvelope<SessionCreatedPayload>| {
                 let created_directories = created_directories.clone();
                 let directory_sessions = directory_sessions.clone();
                 async move {
-                    let session_id = payload.session_id.to_string();
+                    let session_id = envelope.session_id().to_string();
+                    let payload = envelope.properties;
                     let directories: Vec<std::path::PathBuf> = payload
                         .params
                         .get("additionalDirectories")
@@ -490,12 +507,12 @@ impl Plugin for PermissionEvaluatePlugin {
         let session_rules = rules.clone();
         let closed_directories = Arc::clone(&session_directories);
         ctx.on::<SessionClosedEvent>(
-            Listener::observer(move |_, payload: SessionClosedPayload| {
+            Listener::observer(move |_, envelope: EventEnvelope<SessionClosedPayload>| {
                 let session_records = session_records.clone();
                 let session_rules = session_rules.clone();
                 let closed_directories = closed_directories.clone();
                 async move {
-                    let session_id = payload.session_id.to_string();
+                    let session_id = envelope.session_id().to_string();
                     closed_directories.remove_session(&session_id);
                     if let Err(_) = session_records
                         .remove_session_permission_modes(session_id.clone())
@@ -512,6 +529,27 @@ impl Plugin for PermissionEvaluatePlugin {
                             target: crate::LOG_TARGET,
                             session_id = session_id.as_str(),
                             "permission_session_rules_cleanup_failed"
+                        );
+                    }
+                    Ok::<(), CallbackError>(())
+                }
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map_err(std::io::Error::other)?;
+        // 运行结束后删除这次运行的规则，之后同会话的运行不再受它影响。
+        let completed_rules = rules.clone();
+        ctx.on::<agent_runtime_contracts::services::execution_and_scheduling::events::AgentCompletedEvent>(
+            Listener::<agent_runtime_contracts::services::execution_and_scheduling::events::AgentCompletedEvent>::observer(move |_, envelope| {
+                let rules = completed_rules.clone();
+                let session = envelope.properties.identity.session_id.to_string();
+                let run = envelope.properties.run_id.to_string();
+                async move {
+                    if let Err(_) = rules.remove_run_rules(&session, &run).await {
+                        tracing::error!(
+                            target: crate::LOG_TARGET,
+                            session_id = session.as_str(),
+                            "permission_run_rules_cleanup_failed"
                         );
                     }
                     Ok::<(), CallbackError>(())
@@ -556,11 +594,59 @@ impl Plugin for PermissionEvaluatePlugin {
                 Arc::clone(&rules),
             ),
         );
-        ctx.provide(Arc::new(permission_contracts::directory_scope::SessionDirectoryScopeService::new(
-            directory_scope,
-        )))
+        ctx.provide(Arc::new(
+            permission_contracts::directory_scope::SessionDirectoryScopeService::new(
+                directory_scope,
+            ),
+        ))
         .map_err(std::io::Error::other)?;
 
+        // The approval may outlive a policy change. Re-evaluate the frozen call
+        // without re-running other plugins' before hooks or creating a second ask.
+        let authority = engine.clone();
+        ctx.on::<tool_execution_contracts::ToolAskEvent>(
+            Listener::around(
+                move |_, request: tool_execution_contracts::ToolAskRequest, next| {
+                    use crate::permission_evaluate::handle_tool_execute_before::{
+                        pre_tool_decision, tool_call_from_policy,
+                    };
+                    use tool_execution_contracts::{AskResolution, PreToolDecision};
+                    let engine = authority.clone();
+                    let call = tool_call_from_policy(request.input().execution());
+                    let approved_reasons = request.input().reasons().to_vec();
+                    Box::pin(async move {
+                        let resolution = next.run(request).await?;
+                        if !matches!(resolution, AskResolution::Allow) {
+                            return Ok(resolution);
+                        }
+                        let Ok(current) = engine.evaluate_permission(call).await else {
+                            return Ok(AskResolution::Unavailable);
+                        };
+                        Ok(match pre_tool_decision(&current) {
+                            PreToolDecision::Allow => resolution,
+                            PreToolDecision::Ask { reason }
+                                if approved_reasons.iter().any(|entry| {
+                                    entry == &reason || entry.lines().any(|r| r == reason)
+                                }) =>
+                            {
+                                resolution
+                            }
+                            PreToolDecision::Deny { reason, .. } => {
+                                AskResolution::Rejected { reason }
+                            }
+                            PreToolDecision::Ask { .. } => AskResolution::Rejected {
+                                reason: "审批等待期间权限已变更，请重新发起操作".into(),
+                            },
+                            // 权限层自身不会产生 Deferred；该分支仅保持契约穷尽，
+                            // 并按不可确认处理，避免把推迟误报成拒绝。
+                            PreToolDecision::Deferred { .. } => AskResolution::Unavailable,
+                        })
+                    })
+                },
+            )
+            .options(ListenerOptions::global().prepend()),
+        )
+        .map_err(std::io::Error::other)?;
         ctx.on::<ToolBeforeEvent>(
             Listener::around(move |_, request: ToolBeforeRequest, next| {
                 let engine = engine.clone();

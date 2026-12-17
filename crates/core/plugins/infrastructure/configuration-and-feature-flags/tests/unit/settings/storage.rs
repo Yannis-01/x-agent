@@ -659,3 +659,15 @@ fn read_only_documents_keep_their_contents() {
     assert!(result.is_err());
     assert_eq!(fs::read(target.path()).unwrap(), b"{}");
 }
+
+#[test]
+fn existing_settings_acl_probe_does_not_conflict_with_publication() {
+    let root = tempdir().unwrap();
+    let target = target(root.path());
+    fs::create_dir(target.parent()).unwrap();
+    fs::write(target.path(), r#"{"permissions":{}}"#).unwrap();
+    let mut writer = target.lock(WritableSource::Project, WAIT).unwrap();
+    let draft = parse_flag(r#"{"permissions":{"deny":["tool"]}}"#).unwrap();
+    assert!(writer.commit(draft.clone()).unwrap().changed);
+    assert_eq!(target.read().unwrap(), Some(draft));
+}

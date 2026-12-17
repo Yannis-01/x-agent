@@ -515,3 +515,47 @@ async fn without_an_mcp_client_plugins_still_work() {
     assert_eq!(detail.components.mcp_servers, [INLINE_SERVER, NOTES_SERVER]);
     catalog.retire().await;
 }
+
+#[tokio::test]
+async fn inline_directory_from_env_is_reloaded_when_the_plugin_restarts() {
+    const DIRS: &str = r#"["team/plugins/toolkit"]"#;
+    if std::env::var("CODEAGENT3_PLUGIN_DIRS").as_deref() != Ok(DIRS) {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "inline_directory_from_env_is_reloaded_when_the_plugin_restarts"
+                ])
+                .env("CODEAGENT3_PLUGIN_DIRS", DIRS)
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    codeagent_plugin_environment_management::ensure_test_environment();
+    let dir = tempfile::tempdir().unwrap();
+    marketplace(dir.path());
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let context = runtime.context();
+    let mcp = Arc::new(RecordingMcp::default());
+    context
+        .spawn(PreparedPlugin::prepare(ProvideMcp, mcp.clone()).unwrap())
+        .await
+        .unwrap();
+    let config = PluginConfig::new(dir.path().join("root"), dir.path());
+    let fiber = context
+        .spawn(PreparedPlugin::prepare(PluginManagementPlugin, config).unwrap())
+        .await
+        .unwrap();
+    assert!(mcp.transport(INLINE_SERVER).is_some());
+    mcp.calls.lock().unwrap().clear();
+    fiber.restart().await.unwrap();
+    assert!(
+        mcp.calls()
+            .contains(&format!("add {INLINE_SERVER} persist=false"))
+    );
+    assert!(mcp.transport(INLINE_SERVER).is_some());
+    fiber.dispose().await.unwrap();
+    assert!(mcp.transport(INLINE_SERVER).is_none());
+}

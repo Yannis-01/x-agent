@@ -3,13 +3,17 @@ mod bug_log;
 pub mod crypto;
 mod launcher;
 mod message;
+mod session_model;
+pub use session_model::ModelSync;
 pub use crypto::{CryptoError, CryptoErrorType, clean, decrypt, encrypt, exists};
 pub use message::{
     AssistantMessage, AssistantMessageError, Message, MessageError, UserMessage,
     is_assistant_message, is_user_message,
 };
+mod connection;
 mod openapi_support;
 mod resident;
+pub use connection::{ConnectError, Connection, ConnectionMode, connect, connect_with};
 mod runtime;
 pub use resident::{
     ResidentConnection, ResidentError, ResidentOptions, connect_or_start_resident,

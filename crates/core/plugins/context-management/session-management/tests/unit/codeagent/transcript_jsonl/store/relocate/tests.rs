@@ -20,9 +20,9 @@ fn write_file(path: &Path, text: &str) {
 #[test]
 fn move_path_falls_back_to_copy_when_rename_fails() {
     let root = tempfile::tempdir().unwrap();
-    let source = root.path().join("source.jsonl");
+    let source = root.path().join("source.v2.jsonl");
     write_file(&source, "line-1\n");
-    let target = root.path().join("missing-parent").join("target.jsonl");
+    let target = root.path().join("missing-parent").join("target.v2.jsonl");
     assert!(
         fs::rename(&source, &target).is_err(),
         "前置条件：目标父目录不存在时 rename 必然失败"
@@ -39,7 +39,7 @@ fn move_path_falls_back_to_copy_when_rename_fails() {
 fn move_path_moves_a_directory_tree() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("session-dir");
-    write_file(&source.join("subagents").join("agent-a1.jsonl"), "child\n");
+    write_file(&source.join("subagents").join("agent-a1.v2.jsonl"), "child\n");
     let target = root.path().join("moved").join("session-dir");
     fs::create_dir_all(target.parent().unwrap()).unwrap();
 
@@ -47,7 +47,7 @@ fn move_path_moves_a_directory_tree() {
 
     assert!(!source.exists());
     assert_eq!(
-        fs::read_to_string(target.join("subagents").join("agent-a1.jsonl")).unwrap(),
+        fs::read_to_string(target.join("subagents").join("agent-a1.v2.jsonl")).unwrap(),
         "child\n"
     );
 }
@@ -56,9 +56,9 @@ fn move_path_moves_a_directory_tree() {
 #[test]
 fn copy_path_overwrites_an_existing_file() {
     let root = tempfile::tempdir().unwrap();
-    let source = root.path().join("source.jsonl");
+    let source = root.path().join("source.v2.jsonl");
     write_file(&source, "new\n");
-    let target = root.path().join("target.jsonl");
+    let target = root.path().join("target.v2.jsonl");
     write_file(&target, "old\n");
 
     copy_path(&source, &target).unwrap();
@@ -71,7 +71,7 @@ fn copy_path_overwrites_an_existing_file() {
 #[test]
 fn remove_path_tolerates_a_missing_source() {
     let root = tempfile::tempdir().unwrap();
-    remove_path(&root.path().join("gone.jsonl")).unwrap();
+    remove_path(&root.path().join("gone.v2.jsonl")).unwrap();
 }
 
 /// 目标位置被占用：不搬任何东西。
@@ -115,7 +115,7 @@ fn move_transcripts_moves_the_file_and_the_session_directory() {
     assert!(
         plan.target_dir
             .join("subagents")
-            .join("agent-a1.jsonl")
+            .join("agent-a1.v2.jsonl")
             .is_file()
     );
 }
@@ -136,17 +136,17 @@ fn move_transcripts_works_without_a_session_directory() {
 fn plan_with_content(root: &Path, session_id: &str) -> MovePlan {
     let source_project = root.join("projects").join("-w-a");
     let target_project = root.join("projects").join("-w-b");
-    let source_file = source_project.join(format!("{session_id}.jsonl"));
+    let source_file = source_project.join(format!("{session_id}.v2.jsonl"));
     let source_dir = source_project.join(session_id);
     write_file(&source_file, "line-1\n");
     write_file(
-        &source_dir.join("subagents").join("agent-a1.jsonl"),
+        &source_dir.join("subagents").join("agent-a1.v2.jsonl"),
         "child\n",
     );
     MovePlan {
         source_file,
         source_dir,
-        target_file: target_project.join(format!("{session_id}.jsonl")),
+        target_file: target_project.join(format!("{session_id}.v2.jsonl")),
         target_dir: target_project.join(session_id),
     }
 }

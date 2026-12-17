@@ -142,7 +142,12 @@ impl Plugin for SessionForkPlugin {
         // HTTP 服务可选：没有它时本插件不注册端点。
         if let Ok(http) = context.service_snapshot::<HttpServerService>() {
             let registrar = http.registrar_for(&context)?;
-            session_fork_http::register(&context, &registrar, Arc::clone(&sessions))?;
+            session_fork_http::register(
+                &context,
+                &registrar,
+                Arc::clone(&sessions),
+                context.context().root(),
+            )?;
         }
         Ok(())
     }

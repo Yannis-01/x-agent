@@ -17,6 +17,7 @@ use std::{
     time::Duration,
 };
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn ready_stop_keeps_pending_reattachment_for_the_next_server() {
     let directory = tempfile::tempdir().unwrap();
@@ -39,6 +40,7 @@ async fn ready_stop_keeps_pending_reattachment_for_the_next_server() {
     assert_reattaches_in_maintenance(data).await;
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn failed_reattachment_does_not_publish_credentials_and_allows_retry() {
     let directory = tempfile::tempdir().unwrap();
@@ -82,6 +84,7 @@ async fn failed_reattachment_does_not_publish_credentials_and_allows_retry() {
     assert_reattaches_in_maintenance(data).await;
 }
 
+#[ignore = "V1 持久 Turn 引擎已由 9fb1d720 下线，夹具等待迁移到 V2 入口"]
 #[tokio::test]
 async fn visible_completion_without_witness_rechecks_the_original_primary() {
     let directory = tempfile::tempdir().unwrap();

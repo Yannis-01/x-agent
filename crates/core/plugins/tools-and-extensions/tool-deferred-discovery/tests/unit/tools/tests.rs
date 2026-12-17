@@ -6,6 +6,7 @@ use crate::plugin::register;
 mod fixture;
 
 use fixture::{DeferredTool, Fixture};
+use std::sync::Arc;
 
 async fn loaded(
     tools: Vec<DeferredTool>,
@@ -108,10 +109,11 @@ async fn execute_tool_forwards_only_after_a_ledger_hit_and_runs_the_target() {
         )
         .await;
     let result = fixture
-        .call(
+        .call_with_id(
             "ExecuteTool",
             serde_json::json!({ "tool_name": "EchoTool", "params": { "text": "hi" } }),
             "session-a",
+            "call-outer",
         )
         .await;
     assert_eq!(result["tool_name"], "EchoTool");
@@ -120,6 +122,97 @@ async fn execute_tool_forwards_only_after_a_ledger_hit_and_runs_the_target() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, "EchoTool");
     assert_eq!(calls[0].1["text"], "hi");
+    // The forwarded call is a second call through the guard chain and carries
+    // its own id, derived from the outer call and the target.
+    assert_eq!(
+        *fixture.call_ids.lock().unwrap(),
+        vec!["call-outer->EchoTool"]
+    );
+}
+
+#[test]
+fn the_forwarded_call_id_is_derived_from_the_outer_call_and_the_target() {
+    let outer = "call-outer";
+    let forwarded = forwarded_call_id(outer, "mcp__time__get_current_time");
+    assert_eq!(
+        forwarded.as_str(),
+        "call-outer->mcp__time__get_current_time"
+    );
+    assert_ne!(
+        forwarded.as_str(),
+        outer,
+        "the forwarded call must not reuse the id of the outer call"
+    );
+    assert_eq!(
+        forwarded,
+        forwarded_call_id(outer, "mcp__time__get_current_time"),
+        "the same outer call and target give the same id"
+    );
+    assert_ne!(
+        forwarded,
+        forwarded_call_id(outer, "mcp__filesystem__read_file"),
+        "another target under the same outer call gives another id"
+    );
+    assert_ne!(
+        forwarded,
+        forwarded_call_id("call-other", "mcp__time__get_current_time"),
+        "another outer call gives another id"
+    );
+}
+
+#[tokio::test]
+async fn execute_tool_reports_a_failing_target_with_its_error_text() {
+    let (fixture, _registrations) = loaded(vec![]).await;
+    let executor: tool_execution_contracts::ToolExecutor = Arc::new(|_| {
+        Box::pin(async move { Err(tool_execution_contracts::ToolRuntimeError::Cancelled) })
+    });
+    fixture
+        .discovery
+        .register(
+            &fixture.authority.root_scope(),
+            tool_execution_contracts::ToolDefinition::new(
+                tool_execution_contracts::ToolName::new("FailingTool").unwrap(),
+                "Always cancelled",
+                serde_json::json!({ "type": "object" }),
+                Vec::new(),
+                None,
+                executor,
+                text_output_descriptor(),
+            )
+            .unwrap(),
+            tool_execution_contracts::ToolRegistrationOptions::new(
+                tool_execution_contracts::ToolRegistrationOwner::new(),
+                tool_execution_contracts::ToolSourceId::new("test/deferred").unwrap(),
+            ),
+            codeagent_plugin_tool_runtime::ToolPresentation {
+                search_hint: None,
+                defer_loading: true,
+            },
+        )
+        .unwrap();
+    fixture
+        .call(
+            "ToolSearch",
+            serde_json::json!({ "query": "FailingTool" }),
+            "session-a",
+        )
+        .await;
+    let result = fixture
+        .call_with_id(
+            "ExecuteTool",
+            serde_json::json!({ "tool_name": "FailingTool", "params": {} }),
+            "session-a",
+            "call-outer",
+        )
+        .await;
+    assert_eq!(result["tool_name"], "FailingTool");
+    assert_eq!(result["result"], serde_json::Value::Null);
+    assert!(
+        result["errorText"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()),
+        "the target's failure is reported in errorText: {result}"
+    );
 }
 
 #[tokio::test]

@@ -8,12 +8,18 @@ use codeagent_plugin_agent_runtime::{
     QueueSnapshotEvent,
 };
 use codeagent_plugin_task_jobs::plugin::jobs::{TaskNotification, TaskNotificationProperties};
+use context_management_contracts::EventEnvelope;
 use context_management_contracts::context::context_attachments::attachment_subtype;
 use context_management_contracts::session::MessageExt;
+use context_management_contracts::session::service::session::events::SessionClosedEvent;
+use context_management_contracts::session::session::events::{
+    SessionCloseReason, SessionClosedPayload,
+};
 use cordis_plugin_sdk::{Listener, Runtime};
 use core_contracts::SessionId;
 use futures_util::{StreamExt, stream};
 use model_access_contracts::inference::{ContentBlock, ModelTargetOptions, PrepareCallOptions};
+use task_jobs_contracts::TaskEvent;
 
 mod support;
 use support::loop_services::{
@@ -108,6 +114,49 @@ async fn queued_run_without_llm_service_finishes_without_submission() {
     runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
+#[tokio::test]
+async fn session_closed_disposes_the_runtime_instance_for_that_session() {
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    support::loop_services::publish_session_backed_context(&host).await;
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeService>().unwrap();
+    let receipt = runtime
+        .api
+        .run_agent(request("closed-session", "hello"))
+        .await
+        .unwrap();
+    let report = runtime
+        .api
+        .wait_submission(&"closed-session".into(), &receipt.submission_id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        report.outcome,
+        SubmissionOutcome::Executed(run) if run.outcome == LoopOutcome::Completed
+    ));
+    context
+        .emit::<SessionClosedEvent>(
+            EventEnvelope::new(
+                "00000000-0000-7000-8000-000000000000",
+                "test",
+                "1970-01-01T00:00:00.000Z",
+                SessionClosedPayload {
+                    cwd: None,
+                    reason: SessionCloseReason::UserRequest,
+                },
+            )
+            .with_session_id("closed-session"),
+        )
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(matches!(
+        runtime.api.status(&"closed-session".into()),
+        Err(AgentError::NotFound)
+    ));
+    runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
 /// 调用方未指定模型时实例快照保持 `None`，不把运行时默认值当作真实模型写进实例。
 #[tokio::test]
 async fn unspecified_model_stays_empty_in_the_instance_snapshot() {
@@ -115,7 +164,7 @@ async fn unspecified_model_stays_empty_in_the_instance_snapshot() {
     let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
     let receipt = runtime.run_agent(request("s", "hello")).await.unwrap();
     let control = calls.recv().await.unwrap();
-    assert_eq!(control.input.agent_context.model, None);
+    assert_eq!(control.input.agent_context.presenter.model, None);
     control.complete();
     runtime
         .get(&"s".into())
@@ -212,7 +261,7 @@ async fn model_target_and_output_limit_are_sent_for_a_specified_model() {
     let mut options = AgentOptions::new("agent".into(), "assistant");
     let mut selected = ModelRef::new(" provider ", " model ");
     selected.max_tokens = Some(64);
-    options.model = Some(selected);
+    options.presenter.model = Some(selected);
     let specified = runtime
         .api
         .run_agent(RunAgentRequest::new(
@@ -249,7 +298,7 @@ async fn model_target_and_output_limit_are_sent_for_a_specified_model() {
     }
 
     let mut invalid = AgentOptions::new("agent".into(), "assistant");
-    invalid.model = Some(ModelRef::new(" ", "model"));
+    invalid.presenter.model = Some(ModelRef::new(" ", "model"));
     assert_eq!(
         runtime
             .api
@@ -733,7 +782,7 @@ async fn admission_normalizes_tool_policy_and_distinguishes_expired_from_unknown
         },
     );
     let mut first_request = request("s", "same prompt");
-    first_request.agent_options.tool_policy = Some(ToolPolicy {
+    first_request.agent_options.presenter.tool_policy = Some(ToolPolicy {
         allow: Some(vec![" tool ".into(), "tool".into(), " ".into()]),
         deny: vec!["blocked".into()],
         ..ToolPolicy::default()
@@ -745,6 +794,7 @@ async fn admission_normalizes_tool_policy_and_distinguishes_expired_from_unknown
     let policy = first_call
         .input
         .agent_context
+        .presenter
         .tool_policy
         .as_ref()
         .expect("normalized tool policy");
@@ -760,6 +810,7 @@ async fn admission_normalizes_tool_policy_and_distinguishes_expired_from_unknown
     handle.wait(first.submission_id.clone()).await.unwrap();
     first_request
         .agent_options
+        .presenter
         .tool_policy
         .as_mut()
         .unwrap()
@@ -1227,6 +1278,10 @@ async fn steer_input_is_injected_into_the_next_turn() {
     tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
         .await
         .expect("the first model request must start");
+    let mut queued = request("steer-session", "after current run");
+    queued.steer = Some(false);
+    let followup = runtime.api.run_agent(queued).await.unwrap();
+    assert_eq!(followup.disposition, RunDisposition::Queued { position: 1 });
     // 第一轮模型请求进行中：插队输入不排队等待 Run 结束。
     let steered = runtime
         .api
@@ -1247,10 +1302,24 @@ async fn steer_input_is_injected_into_the_next_turn() {
     assert_eq!(run.outcome, LoopOutcome::Completed);
     assert_eq!(run.turn_count, 2, "the tool call opens a second turn");
 
+    let queued_report = runtime
+        .api
+        .wait_submission(&session, &followup.submission_id)
+        .await
+        .unwrap();
+    assert_ne!(queued_report.run_id.as_ref(), Some(&run.run_id));
+    assert!(matches!(
+        queued_report.outcome,
+        SubmissionOutcome::Executed(_)
+    ));
     // 第二轮请求把插队输入作为最新的用户消息。
     {
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[2].last().unwrap().content,
+            model_access_contracts::inference::MessageContent::Text("after current run".into())
+        );
         assert_eq!(
             requests[1].last().unwrap().content,
             model_access_contracts::inference::MessageContent::Text("steer now".into())
@@ -1284,6 +1353,22 @@ async fn steer_input_is_injected_into_the_next_turn() {
 }
 
 /// 一条终态任务通知；`sessionID` 由调用方指定。
+/// 把一条终态通知包进统一外层；标识逐次递增，互不相同。
+fn task_event(
+    properties: TaskNotificationProperties,
+) -> task_jobs_contracts::EventEnvelope<TaskNotificationProperties> {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let event_id = format!("0192f0a1-7c3b-7cc8-9d2e-{sequence:012x}");
+    let session_id = properties.session_id.clone();
+    TaskNotification::envelope(
+        event_id,
+        "2026-12-16T00:00:00.000Z".into(),
+        &session_id,
+        properties,
+    )
+}
+
 fn task_notification(session: &str) -> TaskNotificationProperties {
     TaskNotificationProperties {
         session_id: session.into(),
@@ -1295,11 +1380,24 @@ fn task_notification(session: &str) -> TaskNotificationProperties {
         usage: None,
         foreground: None,
         cancelled: None,
+        settled_at_ms: None,
         attributes: [(String::from("agent_type"), serde_json::json!("subagent"))]
             .into_iter()
             .collect(),
         routing: Default::default(),
     }
+}
+
+/// 一条带结算标识的终态通知：同一任务的不同结算用各自的时刻与摘要。
+fn settled_notification(
+    session: &str,
+    summary: &str,
+    settled_at: i64,
+) -> TaskNotificationProperties {
+    let mut properties = task_notification(session);
+    properties.summary = summary.to_owned();
+    properties.settled_at_ms = Some(settled_at);
+    properties
 }
 
 /// `task.notification` 在 Run 进行中到达：通知按会话投进插队队列，下一轮请求以它为最新的
@@ -1339,8 +1437,11 @@ async fn task_notification_is_steered_into_the_next_turn() {
         .expect("the first model request must start");
     // 后台任务在第一轮模型请求进行中进入终态：没有调用方 waiting，通知只能靠插队进入下一轮。
     context
-        .emit::<TaskNotification>(task_notification("task-notification-session"))
+        .emit::<TaskNotification>(task_event(task_notification("task-notification-session")))
         .expect("the notification must dispatch");
+    context
+        .emit::<TaskNotification>(task_event(task_notification("task-notification-session")))
+        .expect("redelivery must be idempotent");
     release.notify_one();
 
     let report = runtime
@@ -1367,6 +1468,16 @@ async fn task_notification_is_steered_into_the_next_turn() {
     assert!(text.contains("output_file: C:/tmp/task_web.out"));
     // 通知同时写入会话：是一条 steer 附件消息，元数据就是通知正文；消息标记为 mute，
     // 会话服务不广播 message/created。
+    assert_eq!(
+        sessions
+            .appended()
+            .iter()
+            .filter(|m| matches!(m,
+        context_management_contracts::session::Message::Attachment(body)
+        if body.content.as_str().is_some_and(|s|s.starts_with("[task.notification]"))))
+            .count(),
+        1
+    );
     let persisted = sessions
         .appended()
         .into_iter()
@@ -1386,6 +1497,99 @@ async fn task_notification_is_steered_into_the_next_turn() {
     runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
+/// 同一任务被反复唤醒时每次结算各自送达：重复投递同一次结算幂等，后一次结算不能被丢掉。
+///
+/// 后台子代理每被唤醒一轮都会重新登记并结算一次，`task_id` 始终不变。投递键若只取任务编号，
+/// 第二条起就会被实例当成重复输入丢掉，调用方再也收不到后续完成。
+#[tokio::test]
+async fn each_settlement_of_a_task_reaches_the_next_turn() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    let context_api = TestContext::default();
+    publish_context(&host, context_api.clone()).await;
+    let sessions = publish_sessions(&host).await;
+    context_api.attach_sessions(&sessions);
+    publish_model(
+        &host,
+        gated_tool_model(
+            Arc::clone(&entered),
+            Arc::clone(&release),
+            Arc::clone(&requests),
+        ),
+    )
+    .await;
+    publish_turn_attachment_collection(&host).await;
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeService>().unwrap();
+    let session = SessionId::from("repeat-notification-session");
+
+    let first = runtime
+        .api
+        .run_agent(request("repeat-notification-session", "hello"))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the first model request must start");
+    let first_turn = settled_notification(
+        "repeat-notification-session",
+        "第1轮完成",
+        1_700_000_000_000,
+    );
+    let second_turn = settled_notification(
+        "repeat-notification-session",
+        "第2轮完成",
+        1_700_000_000_001,
+    );
+    context
+        .emit::<TaskNotification>(task_event(first_turn.clone()))
+        .expect("the notification must dispatch");
+    context
+        .emit::<TaskNotification>(task_event(first_turn))
+        .expect("redelivery must be idempotent");
+    context
+        .emit::<TaskNotification>(task_event(second_turn))
+        .expect("a later settlement of the same task must dispatch");
+    release.notify_one();
+
+    let report = runtime
+        .api
+        .wait_submission(&session, &first.submission_id)
+        .await
+        .unwrap();
+    let SubmissionOutcome::Executed(run) = &report.outcome else {
+        panic!("expected an executed run: {report:?}");
+    };
+    assert_eq!(run.outcome, LoopOutcome::Completed);
+
+    let requests = requests.lock().unwrap().clone();
+    let injected = requests[1]
+        .iter()
+        .filter_map(|message| match &message.content {
+            model_access_contracts::inference::MessageContent::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        injected.contains("第1轮完成"),
+        "the first settlement must be injected: {injected}"
+    );
+    assert!(
+        injected.contains("第2轮完成"),
+        "a later settlement is a new input, not a duplicate: {injected}"
+    );
+    assert_eq!(
+        injected.matches("第1轮完成").count(),
+        1,
+        "the redelivered settlement must stay deduplicated: {injected}"
+    );
+    runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
 /// 会话没有在册实例时通知被丢弃：不为通知创建实例，也不留下任何状态。
 #[tokio::test]
 async fn task_notification_without_an_instance_is_dropped() {
@@ -1395,7 +1599,7 @@ async fn task_notification_without_an_instance_is_dropped() {
     let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
     let runtime = context.lease::<AgentRuntimeService>().unwrap();
     context
-        .emit::<TaskNotification>(task_notification("ghost-session"))
+        .emit::<TaskNotification>(task_event(task_notification("ghost-session")))
         .expect("the notification must dispatch");
     assert!(runtime.api.status(&"ghost-session".into()).is_err());
     assert!(runtime.api.list().unwrap().is_empty());
@@ -1439,7 +1643,7 @@ async fn foreground_task_notifications_are_not_steered() {
     let mut properties = task_notification("foreground-task-session");
     properties.foreground = Some(true);
     context
-        .emit::<TaskNotification>(properties)
+        .emit::<TaskNotification>(task_event(properties))
         .expect("the notification must dispatch");
     release.notify_one();
 
@@ -1500,7 +1704,7 @@ async fn task_notification_wakes_an_idle_session() {
     assert_eq!(requests.lock().unwrap().len(), 1);
     // 实例此刻空闲：没有活动 Run 可插队，通知以新的 Run 执行。
     context
-        .emit::<TaskNotification>(task_notification("idle-task-session"))
+        .emit::<TaskNotification>(task_event(task_notification("idle-task-session")))
         .expect("the notification must dispatch");
     for _ in 0..200 {
         if requests.lock().unwrap().len() >= 2 {
@@ -1524,7 +1728,7 @@ async fn task_notification_wakes_an_idle_session() {
         "unexpected notification text: {text}"
     );
     // 唤醒路径写出的通知消息同样是静音消息：消息照常落盘，但会话服务不广播它的
-    // `message/created`，客户端不会把它当用户说过的话。
+    // `session-management/message/created`，客户端不会把它当用户说过的话。
     let persisted = sessions
         .appended()
         .into_iter()
@@ -1597,4 +1801,53 @@ async fn run_context_carries_the_inheritance_tree() {
     child_control.complete();
 
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// SDV: concurrent clients order by the actor's receipt, not by transport arrival.
+#[tokio::test]
+async fn concurrent_followups_run_once_in_receipt_order_without_a_second_writer() {
+    const N: usize = 32;
+    let ctx = support::context_test_context().await;
+    let (runtime, mut calls) = controlled(
+        &ctx,
+        RuntimeConfig {
+            max_pending_inputs: N,
+            ..Default::default()
+        },
+    );
+    let runtime = Arc::new(runtime);
+    runtime.run_agent(request("busy", "head")).await.unwrap();
+    let head = calls.recv().await.unwrap();
+    let barrier = Arc::new(tokio::sync::Barrier::new(N));
+    let clients = (0..N).map(|i| {
+        let runtime = runtime.clone();
+        let barrier = barrier.clone();
+        async move {
+            let text = format!("operation-{i}");
+            let mut input = request("busy", &text);
+            input.steer = Some(false);
+            barrier.wait().await;
+            let receipt = runtime.run_agent(input).await.unwrap();
+            let RunDisposition::Queued { position } = receipt.disposition else {
+                panic!("second writer");
+            };
+            (position, text)
+        }
+    });
+    let mut expected = futures_util::future::join_all(clients).await;
+    expected.sort_by_key(|item| item.0);
+    assert!(calls.try_recv().is_err());
+    head.complete();
+    for (index, (position, text)) in expected.into_iter().enumerate() {
+        assert_eq!(position as usize, index + 1);
+        let call = tokio::time::timeout(std::time::Duration::from_secs(5), calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(call.input.prompt.text, text);
+        assert!(calls.try_recv().is_err());
+        call.complete();
+    }
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+    assert!(calls.try_recv().is_err());
 }

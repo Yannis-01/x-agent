@@ -11,7 +11,9 @@
 //! 查询单个会话在返回前派发 `post/session/get` waterfall，其他领域可以就地补齐自己负责的字段。
 //! 错误统一使用 `ApiError` 信封：参数非法 400，会话不存在 404，其余 500。
 
-use super::super::session_view::{check_session_id, session_error, session_json};
+use super::super::session_view::{
+    check_session_id, dispatch_info_get_waterfall, session_error, session_json,
+};
 use crate::codeagent::compact::COMPACT_SUMMARY_PREFIX;
 use crate::codeagent::session::view;
 use crate::codeagent::session::{display, pre_compact};
@@ -19,9 +21,7 @@ use crate::codeagent::session_archive::DELETE_TIMEOUT;
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path, Query};
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::session::MessageExt;
-use context_management_contracts::session::service::{
-    SessionArchiveService, SessionInfoGetEvent, SessionService,
-};
+use context_management_contracts::session::service::{SessionArchiveService, SessionService};
 use context_management_contracts::session::session::SessionScope;
 use context_management_contracts::session::session_archive::ArchiveError;
 use context_management_contracts::session::{
@@ -208,27 +208,6 @@ async fn get(
     Ok(Json(
         dispatch_info_get_waterfall(root, session_json(&response)).await,
     ))
-}
-
-/// 派发 `post/session/get` waterfall：订阅方（例如权限、审批等领域）补齐自己负责的字段。
-///
-/// 没有订阅方时原样返回；分发失败只留痕，不影响这次只读查询的结果。
-async fn dispatch_info_get_waterfall(root: &Context, body: serde_json::Value) -> serde_json::Value {
-    let terminal_body = body.clone();
-    match root
-        .waterfall::<SessionInfoGetEvent, _, _>(body, move |body| async move { Ok(body) })
-        .await
-    {
-        Ok(body) => body,
-        Err(error) => {
-            tracing::warn!(
-                target: "codeagent_session",
-                error = ?error,
-                "session_info_get_waterfall_failed"
-            );
-            terminal_body
-        }
-    }
 }
 
 /// 删除会话：关闭它，再删除它的元数据与转录文件。
@@ -636,13 +615,7 @@ fn part_json(
             } else {
                 text.as_str()
             };
-            Some(serde_json::json!({
-                "id": id,
-                "sessionID": session_id,
-                "messageID": message_id,
-                "type": "text",
-                "text": text,
-            }))
+            Some(view::text_part(session_id, message_id, index, text))
         }
         MessageBlock::Thinking { thinking: text } => Some(serde_json::json!({
             "id": id,

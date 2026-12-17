@@ -2,6 +2,7 @@
 #![doc = include_str!("../README.md")]
 
 pub mod feature_flags;
+pub mod hot_profile;
 mod http;
 mod manager;
 mod plugin;
@@ -14,7 +15,7 @@ pub use plugin::{ModelProviderSettings, SettingsPlugin, UserGlobalSettings};
 pub use settings::StartupSettings;
 
 pub use configuration_and_feature_flags_contracts::config::*;
-pub use http::HTTP_ROUTES;
+pub use http::{HTTP_ROUTES, WorkspaceConfigResolver, WorkspaceConfigScopeError};
 pub use manager::{ConfigManager, ConfigProposal, resolve_platform_login_policy};
 pub use plugin::{FeatureFlagsPlugin, ProfilePlugin, ProfileService};
 pub use profile::{PlatformLoginProfileExt, ProfileExt};

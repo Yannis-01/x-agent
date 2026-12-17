@@ -190,3 +190,20 @@ async fn check_idle_event_stream(retire: bool) {
         fiber.dispose().await.unwrap();
     }
 }
+
+#[test]
+fn occupied_loopback_port_reports_bind_failure_and_can_be_reused() {
+    use codeagent_plugin_http_server::HttpServerPlugin;
+    use std::io::ErrorKind;
+    use std::net::TcpListener;
+
+    let occupied = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = occupied.local_addr().unwrap();
+    assert!(
+        matches!(HttpServerPlugin::bind(addr), Err(error) if error.kind() == ErrorKind::AddrInUse)
+    );
+    drop(occupied);
+    let reservation = HttpServerPlugin::bind(addr).unwrap();
+    drop(reservation);
+    TcpListener::bind(addr).unwrap();
+}

@@ -37,8 +37,6 @@ pub struct DefaultLoopHandle {
     control: Mutex<Control>,
     /// Loop 所处 Cordis 宿主的运行上下文，由工厂在创建时复制；未注入时为 `None`。
     plugin_ctx: Option<PluginRunContext>,
-    // 句柄继承业务所有者已建立的会话绑定，供每轮派生公开事件 Scope。
-    session_event_scope: Option<core_runtime_services::event_scopes::EventScopeBinding>,
 }
 
 impl DefaultLoopHandle {
@@ -55,16 +53,7 @@ impl DefaultLoopHandle {
                 turn_count: 0,
             }),
             plugin_ctx,
-            session_event_scope: None,
         }
-    }
-
-    pub(super) fn with_event_scope(
-        mut self,
-        scope: Option<core_runtime_services::event_scopes::EventScopeBinding>,
-    ) -> Self {
-        self.session_event_scope = scope;
-        self
     }
 
     /// 在取消操作使用的同一把锁下检查并开启新一轮。
@@ -108,7 +97,6 @@ impl LoopHandle for DefaultLoopHandle {
             Arc::clone(&self.stop),
             self.input.cancellation.clone(),
         );
-        ctx.internal.events.session_scope = self.session_event_scope.clone();
         self.execute(&mut ctx).await;
         let report = ctx.build_report();
         tracing::debug!(
@@ -164,9 +152,11 @@ impl DefaultLoopHandle {
             self.engine.run_turns(ctx, self),
         )
         .await;
-        self.engine
-            .lifecycle_waterfall(ctx, LoopLifecycleStage::BeforeLoopEnd)
-            .await;
+        if !ctx.internal.handed_off {
+            self.engine
+                .lifecycle_waterfall(ctx, LoopLifecycleStage::BeforeLoopEnd)
+                .await;
+        }
         // 两轮之间被受理的中止没有轮次结算，在这里补写终止说明；已写过时不会重复。
         self.engine.append_interruption_notice(ctx).await;
         self.seal();

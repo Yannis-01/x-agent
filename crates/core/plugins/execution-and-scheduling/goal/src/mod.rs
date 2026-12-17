@@ -18,7 +18,7 @@
 //! - [`tools`]：模型可用的两个工具，查看目标和声明完成或请求暂停。
 //! - [`visibility`]：两个目标工具的可见性。子代理会话里，监听器在组装模型请求之前把它们从工具名单里
 //!   去掉。
-//! - [`format`]：`/goal` 查询时显示的状态文本，以及替换目标之前的确认提示。
+//! - [`mod@format]：`/goal` 查询时显示的状态文本，以及替换目标之前的确认提示。
 //! - [`command`]：`/goal` 斜杠命令的参数解析与执行。
 //! - [`http`]：`POST /api/v2/session/{session_id}/goal` 接口的处理与错误映射。
 //!
@@ -26,6 +26,7 @@
 //! 事件的载荷类型与事件名在 `goal-contracts` crate 里。
 
 pub mod accounting;
+pub mod attachments;
 pub mod clock;
 pub mod command;
 pub mod continuation;

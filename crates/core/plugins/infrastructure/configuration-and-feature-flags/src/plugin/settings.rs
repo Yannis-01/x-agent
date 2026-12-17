@@ -1,18 +1,26 @@
+use crate::WorkspaceConfigResolver;
 use crate::settings::{
     ChangeFuture, ChangeHook, ModelProviderWrite, SettingsEngine, SettingsPaths, StartupSettings,
     storage::SchemaExport,
 };
 use agent_runtime_activity::{DetachedWritePermit, DetachedWrites};
+use agent_runtime_contracts::TurnAdmissionScope;
 use configuration_and_feature_flags_contracts::services::{
     BoundWorkspace, ConfigSchemaRegistry, SettingsBackend, SettingsFuture, SettingsProvider,
     SettingsWriter,
     settings_events::{ConfigChanged, ReviewSettingsChange, SettingsChange},
 };
 use configuration_and_feature_flags_contracts::settings::*;
+use cordis_plugin_sdk::ServiceRef;
 use cordis_plugin_sdk::{
     EventRouting, GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service,
 };
-use core_runtime_services::http_server::HttpServerService;
+use core_contracts::ModelRef;
+use core_runtime_services::{
+    http_server::HttpServerService, public_events::PublicEventMappingService,
+};
+use model_access_contracts::{ModelSelectionBackend, ModelSelectionError};
+use model_selection_contracts::services::ModelSelector;
 use std::{convert::Infallible, io, path::PathBuf, sync::Arc, time::Duration};
 
 struct CordisHook(PluginRunContext, std::sync::Weak<SettingsEngine>);
@@ -41,10 +49,14 @@ impl ChangeHook for CordisHook {
     }
 }
 
+type ModelLookup = Arc<dyn Fn() -> Option<ServiceRef<ModelSelector>> + Send + Sync>;
+
 struct Services {
+    model_lookup: Option<ModelLookup>,
     engine: Arc<SettingsEngine>,
     active: GenerationCancellation,
     activity: DetachedWrites,
+    model_writes: std::sync::Mutex<()>,
 }
 
 async fn export_schema(
@@ -122,6 +134,64 @@ impl Service for UserGlobalSettings {
 }
 
 impl UserGlobalSettings {
+    pub(crate) fn model_selector(&self) -> Option<ServiceRef<ModelSelector>> {
+        self.0.model_lookup.as_ref()?()
+    }
+
+    pub(crate) async fn patch_global(&self, patch: Document) -> Result<Document, SettingsError> {
+        self.0
+            .run(move |engine| async move { engine.commit_global(patch).await })
+            .await
+    }
+    pub(crate) async fn patch_project(
+        &self,
+        binding: WorkspaceBinding,
+        patch: Document,
+    ) -> Result<Document, SettingsError> {
+        self.0
+            .run(move |engine| async move { engine.patch_project(binding, patch).await })
+            .await
+    }
+
+    /// Both HTTP adapters call this on a blocking worker. A resident device can
+    /// share the launcher's storage row. Compare only the launcher's visible
+    /// preference, never copy a device's private preference into a process event.
+    pub fn update_default_model(
+        &self,
+        selector: &ModelSelector,
+        scope: TurnAdmissionScope<'_>,
+        requested: Option<&ModelRef>,
+    ) -> Result<Option<ModelRef>, ModelSelectionError> {
+        let _permit = self
+            .0
+            .admit()
+            .map_err(|_| ModelSelectionError::Unavailable)?;
+        let _guard = self
+            .0
+            .model_writes
+            .lock()
+            .map_err(|_| ModelSelectionError::Unavailable)?;
+        let before = selector.default_preference(TurnAdmissionScope::Launcher)?;
+        let committed = selector.update_default(scope, requested)?;
+        let visible = match scope {
+            TurnAdmissionScope::Launcher => committed.clone(),
+            TurnAdmissionScope::Owner(_) => match selector
+                .default_preference(TurnAdmissionScope::Launcher)
+            {
+                Ok(model) => model,
+                Err(_) => {
+                    // The write already succeeded, so it must not be retried as a failed write.
+                    tracing::warn!("Could not read the launcher preference after a model change");
+                    return Ok(committed);
+                }
+            },
+        };
+        if before != visible {
+            self.0.engine.notify_model_change(visible);
+        }
+        Ok(committed)
+    }
+
     /// Returns the public view of user and deployment settings without a workspace binding.
     pub fn read(&self) -> SettingsFuture<'_, Document> {
         self.0
@@ -137,6 +207,24 @@ impl Service for ModelProviderSettings {
 }
 
 impl ModelProviderSettings {
+    /// Transient process inputs, separate from the writable user snapshot.
+    pub fn startup_model_layers(&self) -> Result<(Document, Document), SettingsError> {
+        let _permit = self.0.admit()?;
+        Ok((
+            self.0.engine.model_selectors(None)?,
+            self.0.engine.model_flags(),
+        ))
+    }
+
+    /// Only the model and provider selectors of an authorized shared project.
+    pub fn project_selectors(
+        &self,
+        project: &crate::settings::ProjectModelSettings,
+    ) -> Result<Document, SettingsError> {
+        let _permit = self.0.admit()?;
+        self.0.engine.model_selectors(Some(project))
+    }
+
     pub fn user_snapshot(&self) -> Result<Option<Document>, SettingsError> {
         let _permit = self.0.admit()?;
         self.0.engine.user_model_settings()
@@ -260,6 +348,8 @@ impl SettingsBackend for Services {
 /// Mounted once per Core. Workspace identity is an input to the published services.
 #[derive(Default)]
 pub struct SettingsPlugin {
+    model_lookup: Option<ModelLookup>,
+    workspace_resolver: Option<WorkspaceConfigResolver>,
     user_settings_dir: Option<PathBuf>,
     startup: StartupSettings,
 }
@@ -267,6 +357,8 @@ pub struct SettingsPlugin {
 /// Preserve the unit-style mount for hosts supplying their own SettingsPaths.
 #[allow(non_upper_case_globals)]
 pub const SettingsPlugin: SettingsPlugin = SettingsPlugin {
+    model_lookup: None,
+    workspace_resolver: None,
     user_settings_dir: None,
     startup: StartupSettings {
         enabled_sources: None,
@@ -275,6 +367,22 @@ pub const SettingsPlugin: SettingsPlugin = SettingsPlugin {
 };
 
 impl SettingsPlugin {
+    /// The host mounts model selection after sessions, which already depend on Settings.
+    /// Resolve it per request so its arrival cannot restart Settings and all its consumers.
+    pub fn with_model_lookup(
+        mut self,
+        lookup: impl Fn() -> Option<ServiceRef<ModelSelector>> + Send + Sync + 'static,
+    ) -> Self {
+        self.model_lookup = Some(Arc::new(lookup));
+        self
+    }
+
+    /// Resolve project selectors using the host's authenticated workspace inventory.
+    pub fn with_workspace_resolver(mut self, resolver: WorkspaceConfigResolver) -> Self {
+        self.workspace_resolver = Some(resolver);
+        self
+    }
+
     /// Override only the user settings.json location when using the host environment.
     pub fn with_user_settings_dir(dir: Option<PathBuf>) -> Self {
         Self {
@@ -308,17 +416,27 @@ impl Plugin for SettingsPlugin {
         Ok(Arc::new(engine))
     }
     fn inject(&self, _: &Self::Input) -> InjectSpec {
-        InjectSpec::none().optional::<HttpServerService>()
+        InjectSpec::none()
+            .optional::<HttpServerService>()
+            .optional::<PublicEventMappingService>()
     }
     async fn apply(
         &self,
         ctx: PluginRunContext,
         engine: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
+        let model_lookup = self.model_lookup.clone().or_else(|| {
+            // The selector mounts later and consumes Settings. Resolve it on
+            // each preference request without remounting the settings service.
+            let root = ctx.context().clone().root();
+            Some(Arc::new(move || root.get::<ModelSelector>().ok()))
+        });
         let services = Arc::new(Services {
+            model_lookup,
             engine: engine.clone(),
             active: ctx.cancellation(),
             activity: DetachedWrites::default(),
+            model_writes: Default::default(),
         });
         let user_settings = Arc::new(UserGlobalSettings(services.clone()));
         ctx.provide(Arc::new(ConfigSchemaRegistry::new(services.clone())))
@@ -327,17 +445,19 @@ impl Plugin for SettingsPlugin {
             .map_err(io::Error::other)?;
         ctx.provide(Arc::new(SettingsWriter::new(services.clone())))
             .map_err(io::Error::other)?;
-        ctx.provide(Arc::new(UserGlobalSettings(services.clone())))
+        super::remote_settings::mount(&ctx)?;
+        ctx.provide(user_settings.clone())
             .map_err(io::Error::other)?;
         ctx.provide(Arc::new(ModelProviderSettings(services.clone())))
             .map_err(io::Error::other)?;
         if let Ok(http) = ctx.service_snapshot::<HttpServerService>() {
             let registrar = http.registrar_for(&ctx).map_err(io::Error::other)?;
-            crate::http::global_config::register(
+            crate::http::global_config::register(&ctx, &registrar, user_settings.clone())?;
+            crate::http::workspace_config::register(
                 &ctx,
                 &registrar,
-                user_settings,
-                ctx.context().clone(),
+                user_settings.clone(),
+                self.workspace_resolver.clone(),
             )?;
         }
         let mut notices = engine.subscribe();
@@ -349,6 +469,7 @@ impl Plugin for SettingsPlugin {
         }
         // Establish the baseline before the first external file change.
         let _ = engine.poll_global().await;
+        let public_events = super::public_events::mount(&ctx, engine, user_settings)?;
         let schema_watch = watch_schema(engine.clone(), ctx.cancellation()).await;
         let hook: Arc<dyn ChangeHook> = Arc::new(CordisHook(ctx.clone(), Arc::downgrade(engine)));
         engine.set_change_hook(Some(hook.clone()));
@@ -403,6 +524,9 @@ impl Plugin for SettingsPlugin {
                 let _ = watch.await;
                 let _ = global_watch.await;
                 let _ = schema_watch.await;
+                if let Some(task) = public_events {
+                    let _ = task.await;
+                }
                 notify.abort();
                 let _ = notify.await;
                 retiring_engine.remove_change_hook(&retiring_hook);

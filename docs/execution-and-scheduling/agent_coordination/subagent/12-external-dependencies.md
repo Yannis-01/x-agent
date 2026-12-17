@@ -162,7 +162,7 @@ pub trait TaskRuntimePort: Send + Sync {
 |---|---|
 | `is_available` | 恒 `true`：构造适配器就是"注册表在位"的证据 |
 | `register` | `JobSpec { kind: Managed, label: description, owner: owner_session_id, parent_session_id, owning_turn: None, tool_call, termination: Unsupported, cancel: None, output: Append, output_limit: None, liveness: ActivityObserved, counts_as_subagent }`；启动闭包只把 `LaunchContext.output_path` 存进回执 |
-| `progress` | `ProgressReport { last_tool_name, description: None, usage: None, summary: None }`；返回 `Running`。生产调用方是 `subagent/progress.rs::SubagentProgress`（三种子代理形态都登记）：它按 `loop.stage` 的 `TurnEnd` 逐轮上报，`last_tool_name` 取本轮最后一次 `loop.tool_call_completed` 的工具名；端口的 `round` 在登记簿没有对应字段，适配器丢弃 |
+| `progress` | `ProgressReport { last_tool_name, description: None, usage: None, summary: None }`；返回 `Running`。生产调用方是 `subagent/execution/task/progress.rs::SubagentProgress`（三种子代理形态都登记）：它按 `loop.stage` 的 `TurnEnd` 逐轮上报，`last_tool_name` 取本轮最后一次 `loop.tool_call_completed` 的工具名；端口的 `round` 在登记簿没有对应字段，适配器丢弃 |
 | `finish` | 先 `append(摘要 + '\n')`（失败只记 WARN），再 `finish(Terminal::Completed|Failed, 摘要)`；用量被丢弃（登记簿没有该字段） |
 | `stop` | `Parent/User → StopCause::User`；`Shutdown/Crash → StopCause::System`；`AlreadyStopping → Running`；登记簿以 `UnsupportedType` 拒绝时先 `finish(Failed, "terminated by caller")` 再返回 `Failed`（见下方“协调任务的终止口径”） |
 | 状态 | `Foreground/Running/Stopping → Running`、`Completed → Completed`、`Failed → Failed`、`Terminated → Stopped` |
@@ -188,7 +188,7 @@ pub trait TaskRuntimePort: Send + Sync {
 | 场景 | 行为 |
 |------|------|
 | `TaskJobsService` 缺席 | 属于**必需依赖**：协同插件的代次停在 `Pending`、不进入 `apply`，不发布 `AgentCoordinationService` / `SubagentMetadataService`、不注册任何工具与 REST；`DisabledTaskRuntime` 桩及其单测已删除，因此**不存在**“后台请求降级为同步执行、继承型在分叉前拒绝”的装配形态 |
-| 服务在位（生产唯一形态） | 后台子代理与继承型登记真实任务后立即返回；终态由**后台监控台账**（`subagent/background_ledger.rs`）等待 `wait_submission` 后 `finish` 结算，任务不会停在 `Running` |
+| 服务在位（生产唯一形态） | 后台子代理与继承型登记真实任务后立即返回；终态由**在途 activation 表**（`subagent/execution/activation.rs`）等待 `wait_submission` 后 `finish` 结算，任务不会停在 `Running` |
 | 已探测可用、登记却被拒 | **不降级**（会重走建会话/分叉），按任务真实失败报出 |
 | `start` 返回 `QuotaExceeded` | 按"并发超限"报出，不降级、不建会话 |
 | 监控等不到终态 | 按 `Failed` 结算并记 WARN；终止方已认领时记录写 `Terminated`，任务由 `stop` 收场 |
@@ -235,9 +235,11 @@ pub trait TaskRuntimePort: Send + Sync {
 已注册 4 条映射；子代理不自定义 EventBus/TaskEventPublisher，只在登记、进度、结算与终止处调用
 端口。同步子代理不登记任务，因此不产生 `task.*`。
 
-团队侧 13 类 `team.*` 事件**本轮不发布**（已回退）：事件契约 crate、`TeamEventSink` 与
-公开事件登记都已删除，团队协作只走端口与 REST。`task.*`（4 类）不受影响，仍由 `task-jobs`
-插件声明、发射并在 bootstrap 注册映射。
+团队侧 13 类 `team.*` 事件**已声明、5 类已发射**：声明在
+`agent-coordination-contracts::team::events`，唯一发射出口是插件内的 `team::events::TeamEventSink`，
+公开投影在插件自己的 `src/plugin/public_events.rs`（登记时自动写事件目录）。其余 8 类缺事实来源，
+未发射、未登记，条件见 [团队 SSE 事件与映射](../team/13-events-and-sse.md)。`task.*`（4 类）不受影响，
+仍由 `task-jobs` 插件声明、发射并在 bootstrap 注册映射。
 
 **剩余 TODO**：
 
@@ -287,7 +289,7 @@ pub trait TaskRuntimePort: Send + Sync {
 | `close_session` | `session_id` | `Result<CloseReport, SessionError>` | 子代理收尾 | 租约归零才 dispose；失败返回 `CloseIncomplete` 并附报告 |
 | `delete_session` | `session_id` | `Result<(), SessionError>` | 显式清理 | 关会话 + 删元数据 + 删转录；父会话删除**不自动**级联子会话 |
 | `get_session_messages` | `session_id`、`revision?` | `Result<MessageView, SessionError>` | 恢复重建 | 读取会话消息视图（子代理自己的会话转录） |
-| `api.fork_session` | `&SessionId`、`ForkOptions { mode, agent_id, at_anchor, custom_title, full }` | `Result<ForkOutcome, ForkError>` | 继承型 fork 派发前 | 复制可达消息并登记新会话；`ForkOutcome.parent_session_id` 必须等于请求里的父会话，否则按实现违约报 `Internal` |
+| `api.fork_session` | `&SessionId`、`ForkOptions { mode, agent_id, at_anchor, custom_title, full, disable_persistence }` | `Result<ForkOutcome, ForkError>` | 继承型 / 静默 fork 派发前 | 复制可达消息并登记新会话；继承型 `disable_persistence: false`（要能按会话回溯），静默型 `true`（子会话只存在于内存，不写转录与 init 条目）；`ForkOutcome.parent_session_id` 必须等于请求里的父会话，否则按实现违约报 `Internal` |
 
 **关键约束**
 
@@ -308,7 +310,7 @@ pub trait TaskRuntimePort: Send + Sync {
 > **实现状态：✅ 已落地。** 协同层不依赖某个“工作区插件”，而是经
 > `agent_coordination_contracts::workspace::SubagentWorkspacePort` 访问会话的 `session-worktree`
 > 服务（`codeagent.context.session-worktree`，由 session-management 发布，适配器在
-> `subagent/workspace.rs`）。宿主没有该服务时注入 `DisabledWorkspace`：请求隔离的派发在任何
+> `ports/session_worktree.rs`）。宿主没有该服务时注入 `DisabledWorkspace`：请求隔离的派发在任何
 > 会话动作之前被拒绝，未请求隔离的派发不受影响。
 >
 > 继承型 fork **默认不隔离**，子代理沿用父会话的工作目录；只有派发显式请求隔离

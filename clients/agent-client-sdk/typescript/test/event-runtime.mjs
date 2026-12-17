@@ -627,6 +627,39 @@ for (const [version, sdk] of [
   ["v1", v1],
   ["v2", v2],
 ]) {
+  test(version + " config.update respects explicit workspace and directory selectors", async () => {
+    const observed = [];
+    const configPatch = { promptSuggestionEnabled: true };
+    const api = await sdk.createCodeAgentClient({
+      ...credentials,
+      baseUrl: "http://localhost",
+      directory: "/default",
+      fetch: async (req) => {
+        const url = new URL(req.url);
+        if (url.pathname.endsWith("/auth/validate")) return Response.json({ success: true });
+        assert.equal(req.method, "PATCH");
+        assert.equal(url.pathname, "/api/" + version + "/config");
+        assert.deepEqual(await req.json(), configPatch);
+        observed.push([...url.searchParams].sort());
+        return Response.json(configPatch);
+      },
+    });
+    for (const location of [
+      { workspace: "other" },
+      { workspace: "other", directory: "/explicit" },
+      { directory: "/explicit" },
+      {},
+    ]) {
+      await api.config.update({ ...location, configPatch });
+    }
+    assert.deepEqual(observed, [
+      [["workspace", "other"]],
+      [["directory", "/explicit"], ["workspace", "other"]],
+      [["directory", "/explicit"]],
+      [["directory", "/default"]],
+    ]);
+  });
+
   test(
     version + " injects directory only for the specified route groups",
     async () => {
@@ -655,6 +688,10 @@ for (const [version, sdk] of [
           version === "v2" ? "/default" : null,
           path,
         );
+      }
+      for (const path of ["/config", "/config/providers"]) {
+        const response = await api.get({ url: path, query: { workspace: "other" } });
+        assert.equal(response.data, "/default", path);
       }
       for (const path of [
         "/vcs",

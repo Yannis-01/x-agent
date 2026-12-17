@@ -133,3 +133,106 @@ fn failed_publication_reconciles_under_the_file_lock_and_keeps_the_original_erro
     let public = serde_json::to_value(providers).unwrap();
     assert_eq!(public[0]["main_model"], "new-model");
 }
+
+#[test]
+fn startup_overrides_shadow_whole_providers_without_leaking_into_user_writes() {
+    use serde_json::json;
+    let doc = |v| serde_json::from_value::<Document>(v).unwrap();
+    let initial = doc(json!({
+        "provider":"shared","model":"disk",
+        "enterprise":{"providers":{
+            "shared":{"mainModel":"disk","apiKey":"disk-only"},
+            "editable":{"mainModel":"previous","apiBaseUrl":"https://example.test/v1"}
+        }}
+    }));
+    let file = SettingsFile {
+        committed: RefCell::new(initial.clone()),
+        locked: Cell::new(false),
+        operations: RefCell::new(Vec::new()),
+    };
+    let management = ProviderManagement::with_startup_layers(
+        initial,
+        ProviderManagementPolicy {
+            valid_base_url: |_| true,
+            has_environment_credential: |_| false,
+            profile_available: |_| true,
+            protect_credential: |_| unreachable!(),
+        },
+        doc(json!({"model":"additional"})),
+        doc(
+            json!({"provider":"shared","enterprise":{"providers":{"shared":{"mainModel":"flag"}}}}),
+        ),
+    )
+    .unwrap();
+    let local = doc(
+        json!({"provider":"other","model":"local","enterprise":{"providers":{
+            "shared":{"apiKey":"local-only"},"project":{"mainModel":"project"}
+        }}}),
+    );
+    let inputs = management
+        .project_inputs(doc(json!({"model":"project"})), Some(local.clone()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(inputs["provider"], "shared");
+    assert_eq!(inputs["model"], "local");
+    let serialized = serde_json::to_value(inputs).unwrap();
+    assert!(
+        serialized["enterprise"]["providers"]
+            .get("shared")
+            .is_none()
+    );
+    assert_eq!(
+        serialized["enterprise"]["providers"]["project"]["mainModel"],
+        "project"
+    );
+    let summaries = serde_json::to_value(management.list(|| Ok(Some(local))).unwrap()).unwrap();
+    let row = summaries
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["provider_id"] == "shared")
+        .unwrap();
+    assert_eq!(row["readonly"], true);
+    assert_eq!(row["credential_configured"], false);
+    assert!(matches!(
+        management.apply(
+            || file.lock(),
+            || Ok(None),
+            ("shared", ProviderMutation::SetModel("change".into())),
+            None,
+            |_| unreachable!(),
+            |_, _| unreachable!()
+        ),
+        Err(ProviderManagementError::Mutation(
+            codeagent_plugin_model_custom::provider_store::StoreError::FlagOverride
+        ))
+    ));
+    management
+        .apply(
+            || file.lock(),
+            || Ok(None),
+            ("editable", ProviderMutation::SetModel("next".into())),
+            None,
+            |effective| {
+                assert_eq!(effective["model"], "additional");
+                let value = serde_json::to_value(effective).unwrap();
+                assert_eq!(
+                    value["enterprise"]["providers"]["shared"],
+                    json!({"mainModel":"flag"})
+                );
+                Ok((None, Vec::new()))
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    let saved = serde_json::to_value(&*file.committed.borrow()).unwrap();
+    assert_eq!(saved["model"], "disk");
+    assert_eq!(
+        saved["enterprise"]["providers"]["shared"],
+        json!({"mainModel":"disk","apiKey":"disk-only"})
+    );
+    assert_eq!(
+        saved["enterprise"]["providers"]["editable"]["mainModel"],
+        "next"
+    );
+}

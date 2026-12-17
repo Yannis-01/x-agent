@@ -4,8 +4,8 @@
 //! - `agent-runtime/loop-lifecycle` 的 `BeforeTurnStart` 阶段（[`LoopLifecycleWaterfall`]）：轮次
 //!   开始前评估压力、投影裁剪旧工具结果，并把非持久化副本写回内存消息视图。该阶段在
 //!   `run_context_assembly` 之前 `await`，因此随后的上下文组装天然读到投影后的消息。
-//! - `compact/completed`：压缩收尾后无条件重置该会话的裁剪周期。
-//! - `session/next/closed`：会话关闭时丢弃该会话的周期状态。
+//! - `session-management/compact/completed`：压缩收尾后无条件重置该会话的裁剪周期。
+//! - `session-management/session/next/closed`：会话关闭时丢弃该会话的周期状态。
 //!
 //! 本插件把裁剪器以 [`ContextHistoryPruneService`] 发布到运行代次；调用方只依赖契约即可按
 //! `ContextHistoryPruneService::NAME` 解析。
@@ -19,6 +19,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopLifecycleHook, LoopLifecycleStage,
 };
 use context_management_contracts::BoxFuture;
+use context_management_contracts::EventEnvelope;
 use context_management_contracts::context::context_history_prune::{
     CycleResetReason, CycleState, HistoryPruneApi, HistoryPruneResult,
 };
@@ -39,7 +40,8 @@ use model_access_contracts::ModelSelectionBackend;
 use model_selection_contracts::services::model_selection::ModelSelector;
 
 use crate::ContextServiceSnapshot;
-use crate::codeagent::context_history_prune::{HistoryPruner, LOG_TARGET, PressureThresholds};
+use crate::codeagent::context_history_prune::{HistoryPruner, PressureThresholds};
+use crate::codeagent::event_envelope::unpack;
 
 /// 挂载失败原因：服务发布或事件订阅被拒，或会话服务不可用。
 #[derive(Debug, thiserror::Error)]
@@ -119,9 +121,10 @@ impl Plugin for ContextHistoryPrunePlugin {
         // 压缩收尾（成功、失败、中止各发布一次）后无条件重置裁剪周期，并带上压缩操作标识。
         context.on(Listener::<CompactCompletedEvent>::observer({
             let pruner = Arc::clone(&pruner);
-            move |_, args: CompactCompletedArgs| {
+            move |_, envelope: EventEnvelope<CompactCompletedArgs>| {
+                let (session_id, args) = unpack(envelope);
                 pruner.reset_cycle_traced(
-                    &args.session_id,
+                    &session_id,
                     reset_reason(args.reason),
                     Some(args.operation_id.as_str()),
                 );
@@ -133,8 +136,9 @@ impl Plugin for ContextHistoryPrunePlugin {
         // 会话关闭：丢弃该会话的周期状态，避免进程内状态随会话数量增长。
         context.on(Listener::<SessionClosedEvent>::observer({
             let pruner = Arc::clone(&pruner);
-            move |_, payload| {
-                pruner.forget_session(&payload.session_id);
+            move |_, envelope| {
+                let (session_id, _) = unpack(envelope);
+                pruner.forget_session(&session_id);
                 async { Ok(()) }
             }
         })
@@ -145,12 +149,6 @@ impl Plugin for ContextHistoryPrunePlugin {
                 pruner: Arc::clone(&pruner),
             }),
         }))?;
-        tracing::debug!(
-            target: LOG_TARGET,
-            soft_pct = pruner.thresholds().soft(),
-            hard_pct = pruner.thresholds().hard(),
-            "history_prune_plugin_started"
-        );
         Ok(())
     }
 }
@@ -165,6 +163,7 @@ fn turn_start_model(
 ) -> Option<ModelRef> {
     hook.payload
         .agent_context
+        .presenter
         .model
         .as_ref()
         .map(to_model_ref)

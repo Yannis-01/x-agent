@@ -12,8 +12,8 @@ use std::{
 };
 use tokio::{runtime::Handle, sync::Notify};
 use tool_execution_contracts::{
-    ToolAfterRegistration, ToolAuthorityVerifier, ToolExecutionRegistration, ToolPolicyId,
-    ToolRegistration, ToolRuntimeError,
+    ToolAfterRegistration, ToolAuthority, ToolAuthorityVerifier, ToolExecutionRegistration,
+    ToolPolicyId, ToolRegistration, ToolRuntimeError,
 };
 
 /// Runtime mechanism parameters. Following the reference implementation, the
@@ -154,9 +154,14 @@ struct State {
     notifications: BTreeMap<u64, NotificationOwner>,
     execution_tasks: BTreeMap<u64, ExecutionTask>,
 }
+type DispatchAdmission = dyn Fn(&str, &str, &str, &str, &serde_json::Value) -> bool + Send + Sync;
 pub(crate) struct HostInner {
+    pub(super) dispatch_admission: Option<Arc<DispatchAdmission>>,
     pub(crate) diagnostics: super::diagnostics::Diagnostics,
     pub(crate) authority: ToolAuthorityVerifier,
+    /// Mints the caller for deferred per-instance policies; it never authorizes by itself.
+    pub(crate) authority_minter: Arc<ToolAuthority>,
+    pub(crate) agent_policies: Arc<super::agent_policy::AgentPolicyRegistry>,
     pub(super) limits: ToolRuntimeLimits,
     pub(super) required_before: Vec<ToolPolicyId>,
     pub(super) required_after: Vec<ToolPolicyId>,
@@ -173,6 +178,18 @@ pub struct ToolRuntimeHost {
     pub(crate) inner: Arc<HostInner>,
 }
 impl ToolRuntimeHost {
+    /// The host may bind a final admission check to the actual session, run, call ID,
+    /// name and rewritten arguments. This runs after existing permission checks.
+    pub fn with_dispatch_admission(
+        mut self,
+        admit: impl Fn(&str, &str, &str, &str, &serde_json::Value) -> bool + Send + Sync + 'static,
+    ) -> Result<Self, ToolRuntimeError> {
+        Arc::get_mut(&mut self.inner)
+            .ok_or(ToolRuntimeError::Unavailable)?
+            .dispatch_admission = Some(Arc::new(admit));
+        Ok(self)
+    }
+
     /// Configure mandatory policy identities before publishing this host. An
     /// active/shared host cannot be reconfigured underneath admitted calls.
     pub fn with_required_before(
@@ -198,24 +215,32 @@ impl ToolRuntimeHost {
     /// refusal/closure affects diagnostics only, never callback authorization or
     /// results. The recording owner has its own explicit lifecycle.
     pub fn new(
-        authority: ToolAuthorityVerifier,
+        authority: Arc<ToolAuthority>,
         limits: ToolRuntimeLimits,
         executor: Handle,
         recorder: observability_service_contracts::OperationRecorder,
     ) -> Result<Self, ToolRuntimeError> {
         limits.validate()?;
+        let verifier = authority.verifier();
         Ok(Self {
             inner: Arc::new(HostInner {
                 diagnostics: super::diagnostics::Diagnostics::new(recorder),
-                authority,
+                authority: verifier,
+                authority_minter: Arc::clone(&authority),
+                agent_policies: Arc::new(super::agent_policy::AgentPolicyRegistry::new()),
                 limits,
                 required_before: Vec::new(),
+                dispatch_admission: None,
                 required_after: Vec::new(),
                 executor,
                 state: Mutex::new(State::default()),
                 changed: Notify::new(),
             }),
         })
+    }
+    /// The per-instance policy table populated from gent.loop_start.
+    pub fn agent_policies(&self) -> &Arc<super::agent_policy::AgentPolicyRegistry> {
+        &self.inner.agent_policies
     }
     pub fn active_calls(&self) -> usize {
         self.inner

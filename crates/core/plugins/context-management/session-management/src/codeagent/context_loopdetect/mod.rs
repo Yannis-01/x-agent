@@ -18,15 +18,18 @@
 //! `AfterTurnEnd` 消费中止登记并驱动自愈（非复读轮清零计数、工具复读连续 15 轮非复读清零），
 //! `BeforeLoopStart` 清理本轮检测中间态。
 //!
-//! compact 压缩轮命中（`TODO(context-loopdetect)` 的 terminate 语义）直接终止本次请求且不重试；
-//! idle 超时与复读同时命中时按 idle 处理，终止恢复流程。命中同时发布 `loop/detected` 领域事件，
+//! NOTE(context-loopdetect-compact-terminate)：compact 压缩轮命中的 terminate 语义已落地——直接
+//! 终止本次请求且不重试，因此无需动作。若压缩轮改走其它恢复路径（例如允许重试），回看此处与
+//! `LoopRecoveryAction` 的级别映射。
+//! idle 超时与复读同时命中时按 idle 处理，终止恢复流程。命中同时发布 `session-management/loop/detected` 领域事件，
 //! 由宿主投影成公开 SSE。
 //!
-//! # 未接线部分（如实记录）
+//! # 无需动作（如实记录）
 //!
-//! - `TODO(observability): 事件总线 emit 未接线`——observability 契约只提供操作记录与查询，
-//!   没有面向插件的任意事件发布接口；`loop.detected` 的平台 SSE 已由领域事件 + 宿主映射覆盖，
-//!   其余遥测仍以 `tracing` 结构化字段承载。
+//! - NOTE(context-loopdetect-telemetry)：事件总线 emit 不再等待——团队已定可观测统一由
+//!   `tracing` 承载；observability 契约只提供操作记录与查询、没有面向插件的任意事件发布接口，
+//!   且 `loop.detected` 的平台 SSE 已由领域事件 + 宿主映射覆盖，因此无需动作。若将来事件总线
+//!   成为唯一遥测出口，回看此处与 `observe_detection` 一并迁移。
 
 mod content;
 mod feedback;
@@ -71,6 +74,9 @@ pub struct ContextLoopdetect {
     agent_sessions: Arc<Mutex<HashMap<String, SessionId>>>,
     /// 模型请求的 Agent 标识 → 请求来源：`pre/model-request` 登记，用于 compact 轮终止。
     agent_sources: Arc<Mutex<HashMap<String, String>>>,
+    /// 会话 → 当前模型请求的序号与键：每次 `pre/model-request` 前进一次，
+    /// 让内容检测按"一次模型响应"重置流式历史，避免命中缓存跨轮复用。
+    request_keys: Arc<Mutex<HashMap<String, (u64, String)>>>,
 }
 
 impl ContextLoopdetect {
@@ -83,6 +89,7 @@ impl ContextLoopdetect {
             session: None,
             agent_sessions: Arc::new(Mutex::new(HashMap::new())),
             agent_sources: Arc::new(Mutex::new(HashMap::new())),
+            request_keys: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -193,9 +200,10 @@ impl ContextLoopdetect {
             detail_chars = result.detail.as_deref().map(str::len).unwrap_or(0_usize),
             "loop_detected"
         );
-        // TODO(observability): loop.detected 的事件总线 emit 未接线（设计遥测表要求
-        // observability.emit 发布 {sessionID, message, level, retryCount, detail, count}），
-        // 当前只写 tracing 结构化字段；detail 属模型输出，接线上前不落日志。
+        // NOTE(context-loopdetect-telemetry)：`loop.detected` 不再等事件总线——可观测统一由
+        // `tracing` 承载，设计遥测表的 {sessionID, message, level, retryCount, count} 都已作为
+        // 结构化字段落在这里；`detail` 属模型输出，按日志规则不落盘，因此无需动作。若将来事件
+        // 总线成为唯一遥测出口，回看此处在发布侧补齐 `detail`。
     }
 
     /// 登记 Agent → 会话：轮次开始时由生命周期事件给出。
@@ -260,8 +268,12 @@ impl ContextLoopdetect {
             .agent_sources
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // 请求来源的路由键可能是会话本身（分片带 `session_id` 时），也可能是 Agent。
+        // 请求来源与请求键的路由键可能是会话本身（分片带 `session_id` 时），也可能是 Agent。
         sources.remove(session_id.as_str());
+        self.request_keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session_id.as_str());
         for agent in removed {
             sources.remove(&agent);
         }
@@ -274,6 +286,28 @@ impl ContextLoopdetect {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         sources.insert(agent_id.to_owned(), source.to_owned());
+    }
+
+    /// 为一次新的模型请求生成稳定键：会话 + 自增序号。
+    pub fn begin_request(&self, key: &str) -> String {
+        let mut keys = self
+            .request_keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = keys.entry(key.to_owned()).or_insert((0_u64, String::new()));
+        entry.0 = entry.0.saturating_add(1_u64);
+        entry.1 = format!("{key}:{}", entry.0);
+        entry.1.clone()
+    }
+
+    /// 读取会话当前模型请求的键；没有登记时用 `{key}:0` 兜底。
+    pub fn current_request_key(&self, key: &str) -> String {
+        self.request_keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key)
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(|| format!("{key}:0"))
     }
 
     /// 读取 Agent 当前的请求来源。
@@ -312,6 +346,19 @@ impl ContextLoopdetect {
         if let Some(text) = self.take_feedback(session_id) {
             self.inject_feedback(session_id, &text).await;
         }
+    }
+
+    /// 中止后清掉本轮命中缓存与流式历史。
+    ///
+    /// 中止的那次请求已经结束，命中缓存不能带到下一次模型响应里，否则下一轮的第一个分片
+    /// 就会命中陈旧结果、立刻再次中止。重试计数、放养标志与工具调用窗口保持不变。
+    pub fn reset_after_abort(&self, session_id: &SessionId) {
+        let now = now_ms();
+        self.store
+            .with_entry(session_id, &self.config, &self.tool_config, now, |entry| {
+                entry.content.clear_hit_cache(now);
+                entry.tool.clear_hit_cache();
+            });
     }
 
     /// 清除重试许可（重试轮已经开始，或恢复被终止）。
@@ -410,7 +457,6 @@ impl ContextLoopdetectApi for ContextLoopdetect {
             LoopLevel::Error => result.detail.clone(),
         };
         Some(LoopDetectedSignal {
-            session_id: session_id.clone(),
             message: feedback::detected_message(level).to_owned(),
             level,
             retry_count,
@@ -529,17 +575,6 @@ impl ContextLoopdetectApi for ContextLoopdetect {
                     skip_detection: state.skip_detection,
                 }
             },
-        );
-        tracing::debug!(
-            target: LOG_TARGET,
-            session_id = %session_id,
-            retried = outcome.retried,
-            self_healed = outcome.self_healed,
-            content_retry_count = outcome.content_retry_count,
-            tool_retry_count = outcome.tool_retry_count,
-            non_tool_loop_turns = outcome.non_tool_loop_turns,
-            skip_detection = outcome.skip_detection,
-            "loop_turn_recorded"
         );
         outcome
     }

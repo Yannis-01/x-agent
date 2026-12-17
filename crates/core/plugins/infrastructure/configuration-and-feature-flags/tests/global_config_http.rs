@@ -1,16 +1,19 @@
-//! 通过真实插件路由验证 `/api/v2/global/config` 的身份边界、配置投影和模型偏好。
+//! 通过真实插件路由验证 v1 和 v2 全局配置的身份边界、配置投影和模型偏好。
+
+#[path = "support/global_config_events.rs"]
+mod global_config_events;
 
 use agent_runtime_contracts::TurnAdmissionScope;
 use axum::{Router, body::Body, extract::Request, http::StatusCode, response::Response};
-use codeagent_plugin_configuration_and_feature_flags::{SettingsPlugin, settings::SettingsPaths};
+use codeagent_plugin_configuration_and_feature_flags::{
+    SettingsPlugin, WorkspaceConfigResolver, WorkspaceConfigScopeError, settings::SettingsPaths,
+};
 use configuration_and_feature_flags_contracts::{
     services::ConfigSchemaRegistry,
     settings::{FieldSpec, Registration, WritableSource},
 };
 use cordis_plugin_sdk::sdk::PropertyContextExt;
-use cordis_plugin_sdk::{
-    FiberState, InjectSpec, Plugin, PluginRunContext, Runtime, ServiceVisibility,
-};
+use cordis_plugin_sdk::{FiberState, Plugin, PluginRunContext, Runtime, ServiceVisibility};
 use core_contracts::{ModelRef, ModelRole, ModelRouteScope};
 use core_runtime_services::http_server::{
     HttpServerService, NativeResidentClient, RequestPrincipal,
@@ -19,16 +22,27 @@ use model_access_contracts::{ModelSelectionBackend, ModelSelectionError, Session
 use model_selection_contracts::services::ModelSelector;
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
 use tower::ServiceExt;
 
+const V1_PATH: &str = "/api/v1/global/config";
 const PATH: &str = "/api/v2/global/config";
 
 #[derive(Clone, Default)]
 struct PreferenceBackend {
-    preference: Arc<Mutex<Option<ModelRef>>>,
+    preferences: Arc<Mutex<HashMap<Option<String>, ModelRef>>>,
+    writers: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+fn preference_owner(scope: TurnAdmissionScope<'_>) -> Option<String> {
+    match scope {
+        // Like the SQLite store, launcher and the local device share the same row.
+        TurnAdmissionScope::Launcher | TurnAdmissionScope::Owner("local-user") => None,
+        TurnAdmissionScope::Owner(owner) => Some(owner.to_string()),
+    }
 }
 
 impl ModelSelectionBackend for PreferenceBackend {
@@ -68,14 +82,19 @@ impl ModelSelectionBackend for PreferenceBackend {
 
     fn default_preference(
         &self,
-        _scope: TurnAdmissionScope<'_>,
+        scope: TurnAdmissionScope<'_>,
     ) -> Result<Option<ModelRef>, ModelSelectionError> {
-        Ok(self.preference.lock().unwrap().clone())
+        Ok(self
+            .preferences
+            .lock()
+            .unwrap()
+            .get(&preference_owner(scope))
+            .cloned())
     }
 
     fn set_default(
         &self,
-        _scope: TurnAdmissionScope<'_>,
+        scope: TurnAdmissionScope<'_>,
         model: Option<&ModelRef>,
     ) -> Result<(), ModelSelectionError> {
         if let Some(model) = model
@@ -83,7 +102,14 @@ impl ModelSelectionBackend for PreferenceBackend {
         {
             return Err(ModelSelectionError::ModelUnavailable);
         }
-        *self.preference.lock().unwrap() = model.cloned();
+        let owner = preference_owner(scope);
+        self.writers.lock().unwrap().push(owner.clone());
+        let mut preferences = self.preferences.lock().unwrap();
+        if let Some(model) = model {
+            preferences.insert(owner, model.clone());
+        } else {
+            preferences.remove(&owner);
+        }
         Ok(())
     }
 
@@ -130,46 +156,20 @@ impl Plugin for ModelSelectionFixture {
     }
 }
 
-/// 真实 `SettingsPlugin` 的委托夹具。
-///
-/// 生产装配由组合根决定依赖声明；这里补上模型选择依赖，使路由可以验证
-/// 通过 `ModelSelector` 读写偏好的行为，其余生命周期与路由登记全部走真实实现。
-struct SettingsFixture;
-
-impl Plugin for SettingsFixture {
-    type Config = <SettingsPlugin as Plugin>::Config;
-    type Input = <SettingsPlugin as Plugin>::Input;
-    type PrepareError = <SettingsPlugin as Plugin>::PrepareError;
-    type ApplyError = <SettingsPlugin as Plugin>::ApplyError;
-
-    fn name(&self) -> &str {
-        SettingsPlugin.name()
-    }
-
-    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
-        SettingsPlugin.prepare(config)
-    }
-
-    fn inject(&self, _input: &Self::Input) -> InjectSpec {
-        InjectSpec::none()
-            .optional::<HttpServerService>()
-            .optional::<ModelSelector>()
-    }
-
-    async fn apply(
-        &self,
-        ctx: PluginRunContext,
-        input: &Self::Input,
-    ) -> Result<(), Self::ApplyError> {
-        SettingsPlugin.apply(ctx, input).await
-    }
-}
-
 async fn start_with_paths(
     home_dir: PathBuf,
     user_dir: PathBuf,
 ) -> (Runtime, Router, PreferenceBackend) {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
+    start_plugins(runtime, SettingsPlugin, home_dir, user_dir).await
+}
+
+async fn start_plugins(
+    runtime: Runtime,
+    settings_plugin: SettingsPlugin,
+    home_dir: PathBuf,
+    user_dir: PathBuf,
+) -> (Runtime, Router, PreferenceBackend) {
     let context = runtime.context();
     let http = context
         .plugin(
@@ -183,14 +183,25 @@ async fn start_with_paths(
         .expect("HTTP server plugin");
     http.ready().await.expect("HTTP server ready");
     let preference = PreferenceBackend::default();
-    let selector = Arc::new(ModelSelector::new(preference.clone()));
-    context
-        .plugin(ModelSelectionFixture, selector)
-        .await
-        .expect("model selection fixture");
+    let writer = preference.clone();
+    let selector = Arc::new(
+        ModelSelector::new(preference.clone()).with_default_update(Box::new(
+            move |scope, model| {
+                let mut resolved = model.cloned();
+                if let Some(model) = &mut resolved
+                    && model.provider_id.is_none()
+                {
+                    model.provider_id = Some("resolved-provider".into());
+                }
+                writer.set_default(scope, resolved.as_ref())?;
+                Ok(resolved)
+            },
+        )),
+    );
+    let model_services = context.clone();
     let settings = context
         .plugin(
-            SettingsFixture,
+            settings_plugin.with_model_lookup(move || model_services.get().ok()),
             Some(SettingsPaths {
                 home_dir,
                 user_dir,
@@ -200,6 +211,18 @@ async fn start_with_paths(
         .await
         .expect("settings plugin");
     settings.ready().await.expect("settings plugin ready");
+    let registry = context.get::<ConfigSchemaRegistry>().unwrap();
+    context
+        .plugin(ModelSelectionFixture, selector)
+        .await
+        .expect("model selection fixture")
+        .ready()
+        .await
+        .expect("model selector ready");
+    // Publishing a late model selector must not retire the settings generation.
+    registry
+        .call(|_, _| ())
+        .expect("settings registry remains active");
     assert_eq!(settings.state().state, FiberState::Active);
     let router = context
         .reflect()
@@ -221,11 +244,18 @@ async fn start() -> (Runtime, Router, tempfile::TempDir, PreferenceBackend) {
     (runtime, router, directory, preference)
 }
 
-async fn get(router: &Router, principal: Option<RequestPrincipal>, resident: bool) -> Response {
+async fn request(
+    router: &Router,
+    path: &str,
+    principal: Option<RequestPrincipal>,
+    resident: bool,
+    patch: Option<Value>,
+) -> Response {
     let mut request = Request::builder()
-        .method("GET")
-        .uri(PATH)
-        .body(Body::empty())
+        .method(if patch.is_some() { "PATCH" } else { "GET" })
+        .uri(path)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(patch.map_or_else(Body::empty, |value| Body::from(value.to_string())))
         .expect("valid request");
     if let Some(principal) = principal {
         request.extensions_mut().insert(principal);
@@ -240,31 +270,18 @@ async fn get(router: &Router, principal: Option<RequestPrincipal>, resident: boo
         .expect("route answers")
 }
 
+async fn get(router: &Router, principal: Option<RequestPrincipal>, resident: bool) -> Response {
+    request(router, PATH, principal, resident, None).await
+}
+
 async fn patch(
     router: &Router,
     principal: Option<RequestPrincipal>,
     resident: bool,
     body: Value,
 ) -> (StatusCode, Value) {
-    let mut request = Request::builder()
-        .method("PATCH")
-        .uri(PATH)
-        .header(axum::http::header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body.to_string()))
-        .expect("valid request");
-    if let Some(principal) = principal {
-        request.extensions_mut().insert(principal);
-    }
-    if resident {
-        request.extensions_mut().insert(NativeResidentClient);
-    }
-    let response = router
-        .clone()
-        .oneshot(request)
-        .await
-        .expect("route answers");
-    let status = response.status();
-    (status, body_json(response).await)
+    let response = request(router, PATH, principal, resident, Some(body)).await;
+    (response.status(), body_json(response).await)
 }
 
 async fn body_json(response: Response) -> Value {
@@ -272,6 +289,45 @@ async fn body_json(response: Response) -> Value {
         .await
         .expect("read the body");
     serde_json::from_slice(&bytes).expect("body is JSON")
+}
+
+#[tokio::test]
+async fn disabled_user_source_rejects_global_settings_before_writing() {
+    use codeagent_plugin_configuration_and_feature_flags::StartupSettings;
+    use configuration_and_feature_flags_contracts::settings::ConfigSource;
+
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path();
+    let preferences = home.join(".cac.json");
+    let original = r#"{"verbose":false}"#;
+    std::fs::write(&preferences, original).unwrap();
+    let settings = SettingsPlugin.with_startup_settings(StartupSettings {
+        enabled_sources: Some(vec![ConfigSource::Project]),
+        ..Default::default()
+    });
+    let (_runtime, router, _) = start_plugins(
+        Runtime::new(tokio::runtime::Handle::current()),
+        settings,
+        home.to_owned(),
+        home.join("config"),
+    )
+    .await;
+    for path in [V1_PATH, PATH] {
+        let response = request(
+            &router,
+            path,
+            Some(RequestPrincipal::Launcher),
+            false,
+            Some(json!({"verbose":true})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            body_json(response).await["error"]["error_code"],
+            "config.source_disabled"
+        );
+        assert_eq!(std::fs::read_to_string(&preferences).unwrap(), original);
+    }
 }
 
 #[tokio::test]
@@ -287,10 +343,7 @@ async fn global_config_requires_a_launcher_or_resident_client() {
             .and_then(|value| value.to_str().ok()),
         Some("Bearer")
     );
-    assert_eq!(
-        body_json(anonymous).await["code"],
-        serde_json::json!("permission_denied")
-    );
+    assert_eq!(body_json(anonymous).await["error"]["code"], "unauthorized");
 
     let device = get(
         &router,
@@ -302,7 +355,7 @@ async fn global_config_requires_a_launcher_or_resident_client() {
     .await;
     assert_eq!(device.status(), StatusCode::FORBIDDEN);
     assert_eq!(
-        body_json(device).await["code"],
+        body_json(device).await["error"]["error_code"],
         serde_json::json!("auth.scope_insufficient")
     );
 
@@ -337,10 +390,13 @@ async fn global_config_requires_a_launcher_or_resident_client() {
 #[tokio::test]
 async fn resident_device_reads_the_effective_model_preference() {
     let (_runtime, router, _directory, preference) = start().await;
-    *preference.preference.lock().unwrap() = Some(ModelRef {
-        provider_id: Some("deepseek".into()),
-        model_id: "model".into(),
-    });
+    preference.preferences.lock().unwrap().insert(
+        None,
+        ModelRef {
+            provider_id: Some("deepseek".into()),
+            model_id: "model".into(),
+        },
+    );
 
     let response = get(
         &router,
@@ -407,23 +463,146 @@ async fn global_config_rejects_non_resident_devices_for_writes() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["code"], "auth.scope_insufficient");
+    assert_eq!(body["error"]["error_code"], "auth.scope_insufficient");
 }
 
 #[tokio::test]
-async fn global_config_rejects_invalid_model_patches() {
-    let (_runtime, router, _directory, _preference) = start().await;
+async fn both_versions_write_registered_settings_and_preserve_model_preference() {
+    let (runtime, router, directory, preference) = start().await;
+    runtime
+        .context()
+        .get::<ConfigSchemaRegistry>()
+        .unwrap()
+        .call(|registry, _| {
+            registry.register_fields(Registration::new(
+                "test.language",
+                [FieldSpec::string("language")],
+            ))
+        })
+        .unwrap()
+        .unwrap();
+    preference.preferences.lock().unwrap().insert(
+        None,
+        ModelRef {
+            provider_id: Some("provider".into()),
+            model_id: "vendor/model".into(),
+        },
+    );
 
-    for body in [json!({"theme": "dark"}), json!({"model": "deepseek/"})] {
-        let (status, error) = patch(
+    for (path, other, language, theme) in [
+        (V1_PATH, PATH, "zh-CN", "dark"),
+        (PATH, V1_PATH, "en-US", "light"),
+    ] {
+        let response = request(
             &router,
+            path,
             Some(RequestPrincipal::Launcher),
             false,
-            body.clone(),
+            Some(json!({ "language": language, "theme": theme })),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {error}");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let written = body_json(response).await;
+        assert_eq!(written["language"], language);
+        assert_eq!(written["theme"], theme);
+        assert_eq!(written["provider"], "provider");
+        assert_eq!(written["model"], "vendor/model");
+        let read = request(
+            &router,
+            other,
+            Some(RequestPrincipal::Launcher),
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(read.status(), StatusCode::OK);
+        assert_eq!(body_json(read).await, written);
+
+        let stored = |file: &str| {
+            let bytes = std::fs::read(directory.path().join(file)).expect("stored configuration");
+            serde_json::from_slice::<Value>(&bytes).expect("valid JSON")
+        };
+        let global = stored(".cac.json");
+        let user = stored("config/settings.json");
+        assert_eq!(global["theme"], theme);
+        assert!(global.get("language").is_none());
+        assert_eq!(user["language"], language);
+        assert!(user.get("theme").is_none());
     }
+}
+
+#[tokio::test]
+async fn resident_device_can_only_change_its_own_model_preference() {
+    let (_runtime, router, _directory, preference) = start().await;
+    let device = || {
+        Some(RequestPrincipal::Device {
+            owner_id: "alice".into(),
+        })
+    };
+    for path in [V1_PATH, PATH] {
+        let denied = request(&router, path, device(), true, Some(json!({"theme":"dark"}))).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            body_json(denied).await["error"]["error_code"],
+            "auth.scope_insufficient"
+        );
+        let model = request(
+            &router,
+            path,
+            device(),
+            true,
+            Some(json!({"model":"bare-id"})),
+        )
+        .await;
+        assert_eq!(model.status(), StatusCode::OK);
+        assert_eq!(body_json(model).await["model"], "bare-id");
+        let read = request(&router, path, device(), true, None).await;
+        let current = body_json(read).await;
+        assert_eq!(current["provider"], "resolved-provider");
+        assert_eq!(current["model"], "bare-id");
+        assert!(current.get("theme").is_none());
+    }
+    assert_eq!(
+        *preference.writers.lock().unwrap(),
+        [Some("alice".to_owned()), Some("alice".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn invalid_global_patches_are_rejected_without_partial_changes() {
+    let (_runtime, router, _directory, preference) = start().await;
+    let launcher = || Some(RequestPrincipal::Launcher);
+    let baseline = body_json(get(&router, launcher(), false).await).await;
+    for body in [
+        json!(null),
+        json!([]),
+        json!({}),
+        json!({"theme": false}),
+        json!({"theme": "dark", "unknownSetting": true}),
+        json!({"model": "deepseek/"}),
+        json!({"model": "   "}),
+        json!({"model": null}),
+        json!({"model": 4}),
+        json!({"model": "provider/model", "theme":"dark"}),
+        json!({"model": "", "provider": "provider"}),
+        json!({"theme": "dark", "provider": "provider"}),
+        json!({"theme": "dark", "sessionID": "session"}),
+        json!({"theme": "dark", "scope": "user"}),
+        json!({"patch":{"theme":"dark"}}),
+    ] {
+        let (status, error) = patch(&router, launcher(), false, body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {error}");
+        assert_eq!(error["error"]["code"], "invalid_request");
+        assert_eq!(error["error"]["error_code"], "config.invalid_request");
+        assert!(error["error"]["message"].is_string());
+    }
+    assert_eq!(
+        body_json(get(&router, launcher(), false).await).await,
+        baseline
+    );
+    assert!(preference.preferences.lock().unwrap().is_empty());
+    assert!(preference.writers.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -542,4 +721,193 @@ async fn global_config_projects_settings_without_rewriting_them() {
         std::fs::read_to_string(&settings_path).unwrap(),
         settings.to_string()
     );
+}
+
+struct EventFixture {
+    router: Router,
+    notifications: global_config_events::Notifications,
+    runtime: Runtime,
+    _home: tempfile::TempDir,
+}
+
+impl EventFixture {
+    async fn start() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config");
+        let project = home.path().join("project");
+        std::fs::create_dir(&config).unwrap();
+        std::fs::create_dir(&project).unwrap();
+        let runtime = Runtime::new(tokio::runtime::Handle::current());
+        let notifications = global_config_events::Notifications::mount(&runtime).await;
+        let resolver = WorkspaceConfigResolver(Arc::new(move |principal, workspace, _| {
+            if matches!(principal, RequestPrincipal::Launcher) && workspace == Some("test") {
+                Ok(project.clone())
+            } else {
+                Err(WorkspaceConfigScopeError::NotFound)
+            }
+        }));
+        let (runtime, router, _) = start_plugins(
+            runtime,
+            SettingsPlugin.with_workspace_resolver(resolver),
+            home.path().to_owned(),
+            config,
+        )
+        .await;
+        runtime
+            .context()
+            .get::<ConfigSchemaRegistry>()
+            .unwrap()
+            .call(|registry, _| {
+                registry.register_fields(Registration::new(
+                    "test.prompt",
+                    [FieldSpec::boolean("promptSuggestionEnabled")],
+                ))
+            })
+            .unwrap()
+            .unwrap();
+        Self {
+            router,
+            notifications,
+            runtime,
+            _home: home,
+        }
+    }
+
+    async fn write(&self, path: &str, body: Value) -> Value {
+        let response = request(
+            &self.router,
+            path,
+            Some(RequestPrincipal::Launcher),
+            false,
+            Some(body),
+        )
+        .await;
+        let status = response.status();
+        let receipt = body_json(response).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {receipt}");
+        receipt
+    }
+}
+
+#[tokio::test]
+async fn remote_settings_do_not_override_or_broadcast_global_config() {
+    use configuration_and_feature_flags_contracts::services::{
+        RemoteSettingsProvider, RemoteSettingsWriter,
+    };
+
+    let mut fixture = EventFixture::start().await;
+    let ctx = fixture.runtime.context();
+    let key = "promptSuggestionEnabled";
+    let remote = [(key.to_owned(), json!(false))].into_iter().collect();
+    ctx.get::<RemoteSettingsWriter>()
+        .unwrap()
+        .call(|writer, _| writer.replace(remote))
+        .unwrap()
+        .unwrap();
+
+    // 同名全局设置的写入应产生首条通知，且不改变远程快照。
+    let change = json!({(key): true});
+    let receipt = fixture.write(PATH, change.clone()).await;
+    let event = fixture.notifications.next().await;
+    assert_eq!(receipt[key], true);
+    assert_eq!(event["info"], receipt);
+    assert_eq!(event["patch"], change);
+    let value = ctx
+        .get::<RemoteSettingsProvider>()
+        .unwrap()
+        .call(|reader, _| reader.get_as::<bool>(key))
+        .unwrap()
+        .unwrap();
+    assert_eq!(value, Some(false));
+}
+
+#[tokio::test]
+async fn resident_model_change_reaches_the_launcher_when_the_preference_is_shared() {
+    let mut fixture = EventFixture::start().await;
+    let (status, _) = patch(
+        &fixture.router,
+        Some(RequestPrincipal::Device {
+            owner_id: "local-user".into(),
+        }),
+        true,
+        json!({"model":"small"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let event = fixture.notifications.next().await;
+    let read = get(&fixture.router, Some(RequestPrincipal::Launcher), false).await;
+    assert_eq!(event["info"], body_json(read).await);
+    assert_eq!(event["patch"], json!({"model":"resolved-provider/small"}));
+}
+
+#[tokio::test]
+async fn model_notifications_use_committed_values_and_exclude_owner_preferences() {
+    let mut fixture = EventFixture::start().await;
+    let receipt = fixture.write(V1_PATH, json!({"model":"small"})).await;
+    assert_eq!(receipt["model"], "small");
+    let first = fixture.notifications.next().await;
+    assert_eq!(first["info"]["provider"], "resolved-provider");
+    assert_eq!(first["info"]["model"], "small");
+    assert_eq!(first["patch"], json!({"model":"resolved-provider/small"}));
+
+    // 相同的裸 ID、等价的完整引用和另一位用户的偏好都不能进入进程通知。
+    // 下一个已知变化是清除，按顺序读取可避免依靠睡眠来断言没有多余事件。
+    fixture.write(PATH, json!({"model":"small"})).await;
+    fixture
+        .write(PATH, json!({"model":"resolved-provider/small"}))
+        .await;
+    let (status, _) = patch(
+        &fixture.router,
+        Some(RequestPrincipal::Device {
+            owner_id: "alice".into(),
+        }),
+        true,
+        json!({"model":"private/other"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    fixture.write(PATH, json!({"model":""})).await;
+    let cleared = fixture.notifications.next().await;
+    assert_eq!(cleared["patch"], json!({"model":""}));
+    assert!(cleared["info"].get("provider").is_none());
+    assert!(cleared["info"].get("model").is_none());
+
+    fixture.write(V1_PATH, json!({"model":""})).await;
+    let updated = fixture.write(PATH, json!({"verbose":true})).await;
+    let next = fixture.notifications.next().await;
+    assert_eq!(next["info"], updated);
+    assert_eq!(next["patch"], json!({"verbose":true}));
+}
+
+#[tokio::test]
+async fn two_file_commits_emit_one_complete_notification_and_project_edits_emit_none() {
+    let mut fixture = EventFixture::start().await;
+    let changes = json!({"promptSuggestionEnabled":true,"verbose":true});
+    let receipt = fixture.write(PATH, changes.clone()).await;
+    let event = fixture.notifications.next().await;
+    assert_eq!(event["info"], receipt);
+    assert_eq!(event["patch"], changes);
+
+    fixture.write(V1_PATH, changes).await;
+    let (status, _) = patch(
+        &fixture.router,
+        Some(RequestPrincipal::Launcher),
+        false,
+        json!({"model":"small","verbose":false}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let local = fixture
+        .write(
+            "/api/v2/config?workspace=test",
+            json!({"promptSuggestionEnabled":false}),
+        )
+        .await;
+    assert_eq!(local["promptSuggestionEnabled"], false);
+
+    let updated = fixture.write(V1_PATH, json!({"verbose":false})).await;
+    let next = fixture.notifications.next().await;
+    assert_eq!(next["patch"], json!({"verbose":false}));
+    assert_eq!(next["info"], updated);
+    assert_eq!(next["info"]["promptSuggestionEnabled"], true);
 }

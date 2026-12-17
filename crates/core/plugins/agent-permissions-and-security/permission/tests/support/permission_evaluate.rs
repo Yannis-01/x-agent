@@ -17,6 +17,7 @@ pub fn scope() -> EvaluationScope {
         subject: "alice".into(),
         workspace: Some("w".into()),
         session: "s".into(),
+        run: None,
     }
 }
 /// 测试会话的 ID；会话权限模式只按它记录。
@@ -236,7 +237,10 @@ pub async fn evaluate_with_config(
         Arc::new(TestSessionPermissionMode(
             root.get::<SessionPermissionModeService>().unwrap(),
         )),
-        config,
+        PermissionConfig {
+            decision_rewrite_context: Some(root.clone()),
+            ..config
+        },
     )
     .evaluate_permission(call())
     .await
@@ -300,7 +304,10 @@ pub async fn evaluate_request(
         Arc::new(TestSessionPermissionMode(
             root.get::<SessionPermissionModeService>().unwrap(),
         )),
-        config,
+        PermissionConfig {
+            decision_rewrite_context: Some(root.clone()),
+            ..config
+        },
     )
     .evaluate_permission(request)
     .await

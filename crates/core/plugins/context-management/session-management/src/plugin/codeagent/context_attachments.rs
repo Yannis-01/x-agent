@@ -13,13 +13,18 @@ use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLif
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextTokenMeterService,
 };
-use context_management_contracts::session::service::{SessionClosedEvent, SessionService};
+use context_management_contracts::session::SessionCreatedPayload;
+use context_management_contracts::session::service::{
+    SessionClosedEvent, SessionCreatedEvent, SessionService,
+};
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
     ServiceLookupError,
 };
 
 use crate::codeagent::context_attachments::{ContextAttachments, LifecycleCollect};
+use crate::codeagent::event_envelope::unpack;
+use context_management_contracts::EventEnvelope;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ContextAttachmentsPluginError {
@@ -76,6 +81,21 @@ impl Plugin for ContextAttachmentsPlugin {
         }
         ContextAttachments::subscribe_self_retained(&attachments, &context)?;
 
+        // 会话创建：系统提示词不再注入日期，首日日期改由一条静音附件给出。`session-management/session/created`
+        // 由会话等待订阅方完成，因此这次写入发生在 `create_session` 返回之前。
+        context.on(Listener::<SessionCreatedEvent>::observer({
+            let attachments = Arc::clone(&attachments);
+            move |_, envelope: EventEnvelope<SessionCreatedPayload>| {
+                let (session_id, _) = unpack(envelope);
+                let attachments = Arc::clone(&attachments);
+                Box::pin(async move {
+                    attachments.on_session_created(&session_id).await;
+                    Ok(())
+                })
+            }
+        })
+        .options(ListenerOptions::global()))?;
+
         // 用户输入提交 / 轮次开始 / 轮次结束三个时机都来自 agent loop 的生命周期：
         // 本插件只订阅，不要求执行侧发出任何附件相关事件。生命周期是 waterfall，
         // 这里只旁路收集，载荷原样传给下一个订阅方；收集与写入的失败已在业务层记录
@@ -97,8 +117,9 @@ impl Plugin for ContextAttachmentsPlugin {
         // 会话关闭：丢弃该会话的自留项日期状态。
         context.on(Listener::<SessionClosedEvent>::observer({
             let attachments = Arc::clone(&attachments);
-            move |_, payload| {
-                attachments.on_session_closed(&payload.session_id);
+            move |_, envelope| {
+                let (session_id, _) = unpack(envelope);
+                attachments.on_session_closed(&session_id);
                 async { Ok(()) }
             }
         })

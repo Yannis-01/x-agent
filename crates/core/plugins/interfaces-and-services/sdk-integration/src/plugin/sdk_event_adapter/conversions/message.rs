@@ -7,8 +7,9 @@
 
 use super::AdaptedEvent;
 use core_contracts::sse_event::PublicEventEnvelope;
+use core_wire::events::message::EventMessageRemovedProperties;
 use sdk_integration_contracts::services::sse_output::SseOutputError;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 fn source(event: &PublicEventEnvelope) -> Result<&Map<String, Value>, SseOutputError> {
     event
@@ -33,16 +34,12 @@ pub(super) fn removed(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent
         .session_id
         .clone()
         .ok_or(SseOutputError::InvalidEnvelope)?;
-    let mut properties = Map::new();
-    properties.insert("sessionID".into(), json!(session_id));
-    properties.insert("messageID".into(), json!(text(source, "messageID")?));
-    if let Some(info) = removable_info(source.get("info")) {
-        properties.insert("info".into(), info);
-    }
-    Ok(Some(AdaptedEvent {
-        sdk_type: "message.removed",
-        properties: Value::Object(properties),
-    }))
+    AdaptedEvent::new(EventMessageRemovedProperties {
+        session_id,
+        message_id: text(source, "messageID")?.to_owned(),
+        info: removable_info(source.get("info")).and_then(|info| serde_json::from_value(info).ok()),
+    })
+    .map(Some)
 }
 
 /// 把要删除的消息结构改写成语义等价的 SDK 结构；没有对应的线上结构时返回 `None`。

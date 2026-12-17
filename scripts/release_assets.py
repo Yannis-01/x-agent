@@ -145,7 +145,7 @@ def resource_name(name):
     return (name in REQUIRED or bool(re.fullmatch(r"migrations/[0-9]{3}_[a-z0-9_]+\.sql", name))
             or name.startswith("proto/codeagent/v1/") and name.endswith(".proto")
             or name.startswith("schemas/codeagent/v1/") and name.endswith(".schema.json")
-            or name.startswith("resources/sidecar/") and name.endswith((".ts", ".mjs", ".json")))
+            or name.startswith("resources/sidecar/") and name.endswith((".ts", ".js", ".mjs", ".json")))
 
 
 def validate_layout(names, target, *, tui=False, format_version=1):

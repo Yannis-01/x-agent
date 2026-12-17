@@ -1,6 +1,6 @@
 //! goal 的目标更新事件：`session.goal.updated`。
 //!
-//! 业务接口在每次目标写入成功之后调用一个通知（[`GoalService::set_notifier`]）。本模块把通知
+//! 业务接口在每次目标写入成功之后调用一个通知（[`crate::goal::service::GoalService::set_notifier`]）。本模块把通知
 //! 接到 Cordis 的事件上：[`goal_update_notifier`] 返回通知闭包，它在给定的上下文上发布
 //! `session.goal.updated`，内容是写入之后的完整目标；目标被清除时内容为空。
 //!

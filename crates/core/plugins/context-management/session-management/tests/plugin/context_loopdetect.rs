@@ -17,6 +17,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
 };
 use cac_llm_contracts::{ModelChunkArgs, ModelChunkEvent, ModelChunkOutput, ModelChunkView};
 use codeagent_plugin_session_management::ContextServiceSnapshot;
+use codeagent_plugin_session_management::codeagent::event_envelope::envelope_for;
 use codeagent_plugin_session_management::plugin::codeagent::context_loopdetect::ContextLoopdetectPlugin;
 use context_management_contracts::SessionId;
 use context_management_contracts::ToolCallId;
@@ -189,7 +190,11 @@ async fn detection_aborts_with_error_and_injects_feedback() {
         error.error.is_none(),
         "同一轮已中止过：后续分片不再重复报错"
     );
-    assert!(service.api.session_state(&session).content_detected);
+    // 中止后命中缓存被清掉（否则下一次模型响应的第一个分片会再次命中），但重试计数保留。
+    assert_eq!(
+        service.api.session_state(&session).content_retry_count,
+        1_u32
+    );
 
     // 重试轮的轮次开始：暂存的纠偏反馈写成 `<system-reminder>` 用户消息。
     dispatch_lifecycle(
@@ -251,11 +256,13 @@ async fn tool_blocks_drive_detection_and_close_releases_state() {
     assert_eq!(service.api.session_state(&session).tool_retry_count, 1_u32);
 
     // 会话关闭：检测状态与 Agent 归属一起释放。
-    root.emit::<SessionClosedEvent>(SessionClosedPayload {
-        session_id: session.clone(),
-        cwd: None,
-        reason: context_management_contracts::session::SessionCloseReason::Other,
-    })
+    root.emit::<SessionClosedEvent>(envelope_for::<SessionClosedEvent, _>(
+        &session.clone(),
+        SessionClosedPayload {
+            cwd: None,
+            reason: context_management_contracts::session::SessionCloseReason::Other,
+        },
+    ))
     .expect("session closed emit must succeed");
     wait_until(|| {
         service.api.session_state(&session)
@@ -870,7 +877,9 @@ async fn scenario_loop_detected_event_is_published() {
     run.on(Listener::<LoopDetectedEvent>::observer({
         let seen = Arc::clone(&seen);
         move |_, signal| {
-            seen.lock().unwrap().push(signal.level.as_str().to_owned());
+            seen.lock()
+                .unwrap()
+                .push(signal.properties.level.as_str().to_owned());
             async { Ok(()) }
         }
     })

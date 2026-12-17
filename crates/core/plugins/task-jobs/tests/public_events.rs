@@ -14,10 +14,11 @@ use codeagent_plugin_task_jobs::plugin::jobs::{
 use cordis_plugin_sdk::Runtime;
 use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
 use std::{sync::Arc, time::Duration};
-use task_jobs_contracts::TaskEventRouting;
+use task_jobs_contracts::{EventEnvelope, TaskEvent, TaskEventRouting};
 
 fn config(dir: &std::path::Path) -> TaskJobsPluginConfig {
     TaskJobsPluginConfig {
+        activity: Default::default(),
         enabled: true,
         max_running_per_session: 2,
         output_limit: 1024,
@@ -44,6 +45,33 @@ async fn mount_task_plugin(
     let plugin = context.plugin(TaskJobsPlugin, config(dir)).await.unwrap();
     plugin.ready().await.unwrap();
     plugin
+}
+
+/// 下一个事件标识：按时间有序的布局，测试里只需逐次递增、互不相同。
+fn next_event_id() -> String {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("0192f0a1-7c3b-7cc8-9d2e-{sequence:012x}")
+}
+
+const TIMESTAMP: &str = "2026-12-16T00:00:00.000Z";
+
+/// 把三条 `task.*` 业务属性分别包进统一外层；外层的会话归属取自业务属性。
+fn started_event(properties: TaskStartedProperties) -> EventEnvelope<TaskStartedProperties> {
+    let session_id = properties.session_id.clone();
+    TaskStarted::envelope(next_event_id(), TIMESTAMP.into(), &session_id, properties)
+}
+
+fn progress_event(properties: TaskProgressProperties) -> EventEnvelope<TaskProgressProperties> {
+    let session_id = properties.session_id.clone();
+    TaskProgress::envelope(next_event_id(), TIMESTAMP.into(), &session_id, properties)
+}
+
+fn notification_event(
+    properties: TaskNotificationProperties,
+) -> EventEnvelope<TaskNotificationProperties> {
+    let session_id = properties.session_id.clone();
+    TaskNotification::envelope(next_event_id(), TIMESTAMP.into(), &session_id, properties)
 }
 
 #[tokio::test]
@@ -113,7 +141,7 @@ async fn registers_task_mappings_and_publishes_public_events() {
         routing: routing.clone(),
     };
     let started_expected = public_payload(&started, false);
-    context.emit::<TaskStarted>(started).unwrap();
+    context.emit::<TaskStarted>(started_event(started)).unwrap();
     let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
         .await
         .unwrap()
@@ -135,7 +163,9 @@ async fn registers_task_mappings_and_publishes_public_events() {
         routing: routing.clone(),
     };
     let progress_expected = public_payload(&progress, false);
-    context.emit::<TaskProgress>(progress).unwrap();
+    context
+        .emit::<TaskProgress>(progress_event(progress))
+        .unwrap();
     let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
         .await
         .unwrap()
@@ -155,6 +185,7 @@ async fn registers_task_mappings_and_publishes_public_events() {
         usage: None,
         foreground: Some(false),
         cancelled: None,
+        settled_at_ms: None,
         attributes: [
             (
                 String::from("agent_type"),
@@ -167,7 +198,9 @@ async fn registers_task_mappings_and_publishes_public_events() {
         routing,
     };
     let notification_expected = public_payload(&notification, true);
-    context.emit::<TaskNotification>(notification).unwrap();
+    context
+        .emit::<TaskNotification>(notification_event(notification))
+        .unwrap();
     let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
         .await
         .unwrap()
@@ -207,6 +240,7 @@ async fn task_notifications_use_bound_scopes_without_sql_or_global_fallback() {
                 scopes: Some(Arc::new(scopes.clone())),
                 options: EventBusOptions {
                     journal: Some(journal.clone()),
+                    ..Default::default()
                 },
             },
         )
@@ -243,7 +277,7 @@ async fn task_notifications_use_bound_scopes_without_sql_or_global_fallback() {
         routing: Default::default(),
     };
     context
-        .parallel::<TaskProgress>(properties("bound"))
+        .parallel::<TaskProgress>(progress_event(properties("bound")))
         .await
         .unwrap();
     let records = journal
@@ -254,7 +288,7 @@ async fn task_notifications_use_bound_scopes_without_sql_or_global_fallback() {
     assert_eq!(records[0].event.event_type, "task.progress");
     assert_eq!(records[0].event.payload["task_id"], "task-1");
     let _ = context
-        .parallel::<TaskProgress>(properties("unbound"))
+        .parallel::<TaskProgress>(progress_event(properties("unbound")))
         .await;
     assert_eq!(journal.position(), 1);
     assert_eq!(

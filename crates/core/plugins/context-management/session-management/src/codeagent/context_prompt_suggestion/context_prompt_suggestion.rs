@@ -338,15 +338,15 @@ impl ContextPromptSuggestion {
     ) -> Result<PromptSuggestion, SuggestionError> {
         // 入口 abort 预检（AR-PSG-01）：已取消时连消息都不读。
         if is_cancelled(signal.as_ref()) {
-            return Err(self.suppressed(session_id, REASON_ABORTED));
+            return Err(Self::suppressed(REASON_ABORTED));
         }
         // 开关第一层：env 层（AR-PSG-04）。未设置按启用，falsy 关闭。
         if !self.config.enabled {
-            return Err(self.suppressed(session_id, REASON_DISABLED));
+            return Err(Self::suppressed(REASON_DISABLED));
         }
         // 开关第二层：配置层 `promptSuggestionEnabled`，与 env 层相与。
         if !self.settings_enabled(session_id).await {
-            return Err(self.suppressed(session_id, REASON_DISABLED));
+            return Err(Self::suppressed(REASON_DISABLED));
         }
         // AR-PSG-06：读失败立刻重读一次（有界重试，不 sleep）。
         let messages = match retry_once(|| self.session_messages_once(session_id)) {
@@ -359,11 +359,11 @@ impl ContextPromptSuggestion {
                     first_error = ?first,
                     "suggestion_session_unavailable"
                 );
-                return Err(self.suppressed(session_id, REASON_SESSION_STATE));
+                return Err(Self::suppressed(REASON_SESSION_STATE));
             }
         };
         if let Err(reason) = gate(&messages) {
-            return Err(self.suppressed(session_id, reason));
+            return Err(Self::suppressed(reason));
         }
         // TODO(decision: gate-pending-permission 端口路径 A 还是 B，用户暂缓决定):
         // 交互式待审批状态只在 permission-approval 插件的实现
@@ -385,21 +385,21 @@ impl ContextPromptSuggestion {
         // `rate_limit`：设计稿自述为死代码（`USER_TYPE === "external"` 编译期不可达、
         // `currentLimits` 是模块级字面量从不更新），不实现。
         if self.in_plan_mode(session_id).await {
-            return Err(self.suppressed(session_id, REASON_PLAN_MODE));
+            return Err(Self::suppressed(REASON_PLAN_MODE));
         }
         let Some(context) = conversation_context(&messages) else {
-            return Err(self.suppressed(session_id, REASON_NO_CONTEXT));
+            return Err(Self::suppressed(REASON_NO_CONTEXT));
         };
         // TODO(subagent): 设计稿要求经 `runForkedAgent` ephemeral fork 生成（AR-PSG-02）：
         // ① 工具拒绝走 `canUseTool`（传 `tools: []` 会让缓存 0% 命中）；②
         // `clearSessionContext: true`；③ 禁止覆盖 `effort` / `maxOutputTokens` 等任何 API 参数。
         // 当前仓内没有 subagent 插件，这里直连 `LlmRuntime` 做一次旁路补全调用。
         let Some(catalog) = self.catalog.as_ref() else {
-            return Err(self.suppressed(session_id, REASON_MODEL_UNAVAILABLE));
+            return Err(Self::suppressed(REASON_MODEL_UNAVAILABLE));
         };
         let model = self.resolve_model(session_id, catalog);
         let Some(provider) = catalog.resolve(&model) else {
-            return Err(self.suppressed(session_id, REASON_MODEL_UNAVAILABLE));
+            return Err(Self::suppressed(REASON_MODEL_UNAVAILABLE));
         };
         let messages = [
             KernelMessage::System(SUGGESTION_PROMPT.to_owned()),
@@ -419,7 +419,7 @@ impl ContextPromptSuggestion {
         .await;
         // 生成后的二次 abort 检查（AR-PSG-01）：取消优先于模型结果，取消不计失败。
         if is_cancelled(signal.as_ref()) {
-            return Err(self.suppressed(session_id, REASON_ABORTED));
+            return Err(Self::suppressed(REASON_ABORTED));
         }
         let action = match reply {
             Ok(Ok(reply)) => reply.action,
@@ -458,11 +458,11 @@ impl ContextPromptSuggestion {
         };
         let elapsed = started.elapsed();
         let ModelAction::Final(text) = action else {
-            return Err(self.suppressed(session_id, REASON_NO_TEXT));
+            return Err(Self::suppressed(REASON_NO_TEXT));
         };
         let text = text.trim();
         if let Some(reason) = should_filter_suggestion(text) {
-            return Err(self.suppressed(session_id, reason.as_str()));
+            return Err(Self::suppressed(reason.as_str()));
         }
         let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         tracing::info!(
@@ -510,14 +510,7 @@ impl ContextPromptSuggestion {
         };
         match settings.prompt_suggestion_enabled(&cwd).await {
             Some(enabled) => enabled,
-            None => {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    session_id = session_id.as_str(),
-                    "suggestion_settings_default"
-                );
-                true
-            }
+            None => true,
         }
     }
 
@@ -559,16 +552,9 @@ impl ContextPromptSuggestion {
         context
     }
 
-    /// 记录一次抑制（AR-PSG-05：按原因遥测）并返回带原因码的错误。
-    ///
-    /// 埋点实现是 `suggestion_suppressed`（见模块文档的事件映射）；不记建议文本与正文。
-    fn suppressed(&self, session_id: &SessionId, reason: &str) -> SuggestionError {
-        tracing::debug!(
-            target: LOG_TARGET,
-            session_id = session_id.as_str(),
-            reason,
-            "suggestion_suppressed"
-        );
+    /// 返回带原因码的抑制错误。抑制原因由 HTTP 入口在回包时记一条 `suggestion_suppressed`
+    /// （AR-PSG-05：按原因遥测），这里不重复记录；不记建议文本与正文。
+    fn suppressed(reason: &str) -> SuggestionError {
         SuggestionError(reason.to_owned())
     }
 }

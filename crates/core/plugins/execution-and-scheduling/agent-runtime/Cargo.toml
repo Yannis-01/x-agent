@@ -28,6 +28,7 @@ cordis = []
 
 [dev-dependencies]
 agent-event-journal = { path = "../../../../common/event-journal" }
+task-jobs-contracts = { workspace = true }
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "test-util"] }
 
 [ "dependencies"."core-plugin-catalog" ]

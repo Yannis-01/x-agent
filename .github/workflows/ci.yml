@@ -171,7 +171,7 @@ jobs:
           CODEAGENT_TEST_NATIVE_WORKER: '1'
         run: cargo +stable test --locked -p codeagent-plugin-sandbox-isolation --lib native_worker_cannot_read_host_data_open_tcp_or_create_a_process
       - name: Verify signed Worker startup, invocation and shutdown
-        run: cargo +stable test --locked -p codeagent-core --test worker_startup native::signed_native_worker_round_trips_and_reaps -- --ignored --exact
+        run: python3 -B scripts/require_tests_ran.py cargo +stable test --locked -p codeagent-core --test integration worker_startup::native::signed_native_worker_round_trips_and_reaps -- --ignored --exact
 
   container-integration:
     needs: format
@@ -198,8 +198,8 @@ jobs:
           rustc +stable --edition=2024 --target=x86_64-unknown-linux-musl \
             -C linker=rust-lld -C link-self-contained=yes "$fixture/fixture.rs" \
             -o "$CODEAGENT_MODEL_CONTAINER_CONTEXT/fixture"
-          cargo +stable test --locked -p codeagent-core --features container-tests \
-            --test model_stream_signals container::containerized_provider_preserves_completed_output_and_drops_interrupted_output \
+          python3 -B scripts/require_tests_ran.py cargo +stable test --locked -p codeagent-core --features container-tests \
+            --test integration model_stream_signals::container::containerized_provider_preserves_completed_output_and_drops_interrupted_output \
             -- --ignored --exact
 
   release-build:

@@ -12,6 +12,7 @@ use tokio::sync::{oneshot, watch};
 
 /// 一个登记在册的任务。
 pub struct JobRecord {
+    pub(super) lease: Mutex<Option<Arc<super::registry::JobLease>>>,
     id: JobId,
     spec: JobSpec,
     pub(super) status: Mutex<JobStatus>,
@@ -56,12 +57,14 @@ impl JobRecord {
         status: JobStatus,
         output: Option<super::output::OutputFile>,
         done: oneshot::Sender<()>,
+        lease: Option<Arc<super::registry::JobLease>>,
     ) -> Self {
         let (status_tx, _) = watch::channel(status);
         Self {
             id,
             spec,
             status: Mutex::new(status),
+            lease: Mutex::new(lease),
             status_waiters: status_tx,
             process: Mutex::new(None),
             output: Mutex::new(output),
@@ -135,6 +138,14 @@ impl JobRecord {
     /// 读取方是否已收集终态。
     pub(super) fn acknowledged(&self) -> bool {
         self.acknowledged.load(Ordering::Acquire)
+    }
+
+    /// 结算时刻（Unix 毫秒）；尚未结算时为 0。
+    ///
+    /// 同一任务被反复唤醒时会重新登记，每次结算各有一条记录，因此这个值与结算次数一一对应：
+    /// 消费方用它区分「同一任务的第几次结算」，而不是把同一任务的多次结算当成同一条事件。
+    pub(super) fn finished_at_ms(&self) -> i64 {
+        self.finished_at.load(Ordering::Acquire)
     }
 
     /// 保存最后一次进度用量。

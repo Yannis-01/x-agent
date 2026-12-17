@@ -16,7 +16,6 @@ impl Event for ExecuteCodeAgentHook {
     type Args = ExecuteCodeAgentHookRequest;
     type Output = HookBatchResult;
 }
-
 /// Refresh the settings snapshot owned by the Hooks plugin.
 pub struct SessionReload;
 impl Event for SessionReload {
@@ -31,14 +30,12 @@ impl Event for PreToolUseHook {
     type Args = ExecuteCodeAgentHookRequest;
     type Output = HookBatchResult;
 }
-
 pub struct PostToolUseHook;
 impl Event for PostToolUseHook {
     const NAME: &'static str = "PostToolUse";
     type Args = ExecuteCodeAgentHookRequest;
     type Output = HookBatchResult;
 }
-
 pub struct PostToolUseFailureHook;
 impl Event for PostToolUseFailureHook {
     const NAME: &'static str = "PostToolUseFailure";
@@ -94,12 +91,12 @@ pub struct HookExecutionPayload {
     pub outcome: Option<String>,
 }
 
-/// `session.hook_execution`：hook 触发执行时的纯通知事件。
+/// `hook-management/session.hook_execution`：hook 触发执行时的纯通知事件（EventEnvelope 包裹）。
 pub struct HookExecutionEvent;
 
 impl cordis_plugin_sdk::Event for HookExecutionEvent {
-    const NAME: &'static str = "session.hook_execution";
-    type Args = HookExecutionPayload;
+    const NAME: &'static str = "hook-management/session.hook_execution";
+    type Args = core_domain_events::EventEnvelope<HookExecutionPayload>;
     type Output = ();
 }
 
@@ -120,12 +117,12 @@ pub struct HookOutputPayload {
     pub blocked: Option<bool>,
 }
 
-/// `session.hook_output`：触发归并完成后的纯通知事件。
+/// `hook-management/session.hook_output`：触发归并完成后的纯通知事件（EventEnvelope 包裹）。
 pub struct HookOutputEvent;
 
 impl cordis_plugin_sdk::Event for HookOutputEvent {
-    const NAME: &'static str = "session.hook_output";
-    type Args = HookOutputPayload;
+    const NAME: &'static str = "hook-management/session.hook_output";
+    type Args = core_domain_events::EventEnvelope<HookOutputPayload>;
     type Output = ();
 }
 impl Event for SubagentStartHook {

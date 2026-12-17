@@ -7,6 +7,7 @@ fn powershell_raw_products_cannot_borrow_bash_native_exit_interpretation() {
             serde_json::to_value(Output {
                 preflight_unavailable: false,
                 task_id: None,
+                output_file: None,
                 background: false,
                 exit_code: Some(1),
                 signal: None,
@@ -55,6 +56,7 @@ fn output(command: &str, exit_code: i32) -> ToolRawOutput {
         serde_json::to_value(Output {
             preflight_unavailable: false,
             task_id: None,
+            output_file: None,
             background: false,
             exit_code: Some(exit_code),
             signal: None,
@@ -92,6 +94,7 @@ fn a_restart_after_timeout_is_explained_to_the_model() {
         serde_json::to_value(Output {
             preflight_unavailable: false,
             task_id: Some("build_1".into()),
+            output_file: Some(std::path::PathBuf::from("/tmp/outputs/build_1.log")),
             background: true,
             exit_code: None,
             signal: None,
@@ -110,9 +113,11 @@ fn a_restart_after_timeout_is_explained_to_the_model() {
     assert!(!result.is_error);
     assert!(result.content.contains("restarted in the background"));
     assert!(result.content.contains("running from the beginning"));
+    assert!(result.content.contains("/tmp/outputs/build_1.log"));
     let structured = result.structured.unwrap();
     assert_eq!(structured["status"], "background");
     assert_eq!(structured["task_id"], "build_1");
+    assert_eq!(structured["output_file"], "/tmp/outputs/build_1.log");
     assert!(
         structured.get("restarted_after_timeout").is_none(),
         "the internal flag never reaches the structured result"
@@ -178,4 +183,26 @@ fn progress_tail_window_keeps_the_last_hundred_lines() {
     assert_eq!(lines[0], "line-151");
     assert_eq!(lines[99], "line-250");
     assert_eq!(window.total_lines(), 250);
+}
+
+#[test]
+fn a_sandbox_bypass_argument_is_no_longer_part_of_the_command_tools() {
+    // The sandbox decides where a command runs. The model has no argument
+    // that moves a command out of it, so the old bypass name is simply unknown.
+    let bypass = parse(
+        ShellKind::Bash,
+        true,
+        &serde_json::json!({
+            "command": "echo hi",
+            "dangerouslyDisableSandbox": true,
+        }),
+    );
+    assert!(matches!(bypass, Err(ToolRuntimeError::InvalidInput { .. })));
+    let schema = command_schema();
+    assert!(
+        schema["properties"]
+            .get("dangerouslyDisableSandbox")
+            .is_none()
+    );
+    assert!(schema["additionalProperties"].eq(&serde_json::Value::Bool(false)));
 }

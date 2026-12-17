@@ -64,23 +64,23 @@ fn pop_is_first_in_first_out() {
     assert!(queue.is_empty());
 }
 
-/// 转入的插队输入按受理序号插入，与已有排队输入保持同一条 FIFO。
+/// 插队输入优先触发下一轮，普通任务相对次序及原始回执不变。
 #[test]
-fn insert_ordered_keeps_acceptance_order() {
+fn promotion_preserves_regular_fifo_and_both_receipts() {
     let mut queue = FollowupQueue::default();
     queue.push(queued(1, QueueKind::Followup, "before"));
     queue.push(queued(3, QueueKind::Followup, "after"));
 
-    queue.insert_ordered(queued(2, QueueKind::Steer, "steer"));
+    queue.promote(queued(2, QueueKind::Steer, "steer"));
 
-    assert_eq!(texts(&queue), ["before", "steer", "after"]);
+    assert_eq!(texts(&queue), ["steer", "before", "after"]);
     assert_eq!(
-        queue.queue[1].kind,
+        queue.queue[0].kind,
         QueueKind::Followup,
         "a moved input is scheduled as a follow-up"
     );
     assert_eq!(
-        queue.queue[1].submission_id.as_str(),
+        queue.queue[0].submission_id.as_str(),
         "instance-s2",
         "the receipt identity is preserved"
     );

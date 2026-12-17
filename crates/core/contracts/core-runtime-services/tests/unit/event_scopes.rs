@@ -99,3 +99,17 @@ async fn consecutive_publishes_reach_the_bus_in_call_order() {
         (0..total).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn normalize_workspace_treats_verbatim_and_plain_paths_as_the_same_key() {
+    let plain = normalize_workspace("E:\\project\\agent\\workspace").unwrap();
+    assert_eq!(
+        normalize_workspace(r"\\?\E:\project\agent\workspace").unwrap(),
+        plain
+    );
+    assert_eq!(
+        normalize_workspace(r"\\?\UNC\server\share\workspace").unwrap(),
+        "//server/share/workspace"
+    );
+    assert!(normalize_workspace("relative/workspace").is_err());
+}

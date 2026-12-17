@@ -20,6 +20,12 @@
 [ "dependencies"."flate2" ]
 "version" = "1"
 
+[ "dependencies"."fancy-regex" ]
+"version" = "0.19"
+
+[ "dependencies"."base64" ]
+"version" = "0.22"
+
 [ "dependencies"."chrono" ]
 "version" = "0.4"
 "default-features" = false

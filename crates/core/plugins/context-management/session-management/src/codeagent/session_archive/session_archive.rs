@@ -47,6 +47,10 @@ pub const DELETE_TIMEOUT: Duration = Duration::from_secs(5_u64);
 /// 会话的归档、删除与过期清理。
 #[derive(Clone)]
 pub struct SessionArchive {
+    pub(crate) recovery: Option<
+        Arc<agent_runtime_contracts::services::execution_and_scheduling::AgentRecoveryService>,
+    >,
+    gate: Option<crate::codeagent::session_gate::ArchiveGate>,
     sessions: Arc<SessionService>,
     tags: Arc<SessionMetaTagService>,
     /// 标题插件在场时，删除前等待它在途的标题生成；缺席时不等待。
@@ -60,7 +64,14 @@ impl SessionArchive {
             sessions,
             tags,
             titles: None,
+            recovery: None,
+            gate: None,
         }
+    }
+
+    pub(crate) fn with_gate(mut self, gate: crate::codeagent::session_gate::ArchiveGate) -> Self {
+        self.gate = Some(gate);
+        self
     }
 
     /// 接入标题服务：删除前等待在途的标题生成。
@@ -72,6 +83,22 @@ impl SessionArchive {
     /// 会话 ID 形状非法时拒绝，且不触碰存储。
     fn check_id(session_id: &SessionId) -> Result<(), ArchiveError> {
         validate_session_id(session_id).map_err(|_| ArchiveError::InvalidSessionId)
+    }
+
+    async fn flush_title(&self, session_id: &SessionId, timeout: Duration) {
+        // 尽力而为：等待超时或没有标题插件都继续删除。
+        if let Some(titles) = &self.titles {
+            titles
+                .api
+                .wait_pending_title(session_id, timeout.min(TITLE_FLUSH_TIMEOUT))
+                .await;
+        }
+    }
+
+    fn recovery_pending(&self, id: &SessionId) -> bool {
+        self.recovery
+            .as_ref()
+            .is_some_and(|s| s.api.protects(id).unwrap_or(true))
     }
 
     /// 确认会话存在；读取失败按会话不存在处理，调用方不必区分两种读取失败。
@@ -110,13 +137,7 @@ impl SessionArchiveApi for SessionArchive {
         Box::pin(async move {
             Self::check_id(session_id)?;
             self.ensure_exists(session_id).await?;
-            // 尽力而为：等待超时或没有标题插件都继续删除。
-            if let Some(titles) = &self.titles {
-                titles
-                    .api
-                    .wait_pending_title(session_id, timeout.min(TITLE_FLUSH_TIMEOUT))
-                    .await;
-            }
+            self.flush_title(session_id, timeout).await;
             self.sessions
                 .api
                 .delete_session(session_id)
@@ -165,7 +186,44 @@ impl SessionArchiveApi for SessionArchive {
                 .map(|session| session.info.id);
             let mut result = CleanupResult::default();
             for session_id in expired {
-                match self.delete_session(&session_id, Duration::ZERO).await {
+                if self.recovery_pending(&session_id) {
+                    continue;
+                }
+                // 仅在会话所有者确认没有活动代次时清理。扫描后可能又有客户端打开或更新。
+                let Some(_guard) = self
+                    .gate
+                    .as_ref()
+                    .and_then(|gate| gate.cleaning(&session_id))
+                else {
+                    continue;
+                };
+                if !matches!(
+                    self.sessions.api.get_workspace(&session_id),
+                    Err(SessionError::NotFound)
+                ) {
+                    continue;
+                }
+                self.flush_title(&session_id, Duration::ZERO).await;
+                if !self
+                    .sessions
+                    .api
+                    .get_session(&session_id)
+                    .await
+                    .is_ok_and(|s| s.info.time.updated.is_some_and(|updated| updated < cutoff))
+                {
+                    continue;
+                }
+                // 扫描与最后一次异步读取之间可能新登记了输入，持有清理独占权时重新核对。
+                if self.recovery_pending(&session_id) {
+                    continue;
+                }
+                match self
+                    .sessions
+                    .api
+                    .delete_session(&session_id)
+                    .await
+                    .map_err(delete_error)
+                {
                     // 列出之后已被别处删除的会话同样算清理完成。
                     Ok(_) | Err(ArchiveError::NotFound) => {
                         result.messages = result.messages.saturating_add(1_u32);

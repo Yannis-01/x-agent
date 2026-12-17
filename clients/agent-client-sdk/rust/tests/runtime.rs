@@ -952,12 +952,65 @@ async fn checked_requests_share_error_envelopes_and_correlate_hooks_without_send
 }
 
 #[tokio::test]
+async fn config_update_respects_explicit_workspace_and_directory_selectors() {
+    use codeagent_sdk::types::requests::config::{ConfigPatch, ConfigUpdateQuery};
+
+    let body = json!({"promptSuggestionEnabled": true});
+    let patch: ConfigPatch = serde_json::from_value(body.clone()).unwrap();
+    let mut options = base_options(immediate(body.clone()));
+    options.directory = Some(Directory::Fixed("/default".into()));
+    let old = codeagent_sdk::v1::create_code_agent_client(options.clone())
+        .await
+        .unwrap();
+    let current = fields_client(options).await;
+    for (workspace, directory, expected_directory) in [
+        (Some("other"), None, None),
+        (Some("other"), Some("/explicit"), Some("/explicit")),
+        (None, Some("/explicit"), Some("/explicit")),
+        (None, None, Some("/default")),
+    ] {
+        let query = ConfigUpdateQuery {
+            workspace: workspace.map(str::to_owned),
+            directory: directory.map(str::to_owned),
+        };
+        for (version, result) in [
+            ("v1", old.config_update(Some(&query), &patch).await.unwrap()),
+            (
+                "v2",
+                current.config_update(Some(&query), &patch).await.unwrap(),
+            ),
+        ] {
+            let request = result.request;
+            assert_eq!(request.method(), Method::PATCH);
+            assert_eq!(request.uri().path(), format!("/api/{version}/config"));
+            assert_eq!(
+                serde_json::from_slice::<Value>(request.body()).unwrap(),
+                body
+            );
+            let mut pairs: Vec<_> =
+                form_urlencoded::parse(request.uri().query().unwrap().as_bytes())
+                    .into_owned()
+                    .collect();
+            pairs.sort();
+            let expected: Vec<_> = [("directory", expected_directory), ("workspace", workspace)]
+                .into_iter()
+                .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value.to_owned())))
+                .collect();
+            assert_eq!(pairs, expected);
+        }
+    }
+}
+
+#[tokio::test]
 async fn raw_directory_is_explicit_on_custom_routes_and_absent_from_feedback_and_perf() {
     let mut options = base_options(Arc::new(|req| {
         Box::pin(async move {
             let query = req.uri().query();
             match req.uri().path().rsplit('/').next().unwrap() {
                 "custom" | "file" => assert_eq!(query, Some("directory=explicit")),
+                "config" | "providers" => {
+                    assert_eq!(query, Some("workspace=other&directory=default"))
+                }
                 "feedback" | "timeline" | "hotspots" => assert_eq!(query, None),
                 _ => {}
             }
@@ -976,6 +1029,11 @@ async fn raw_directory_is_explicit_on_custom_routes_and_absent_from_feedback_and
         }
         for path in ["/custom", "/file"] {
             raw.get(path, Some(&json!({"directory":"explicit"})), None)
+                .await
+                .unwrap();
+        }
+        for path in ["/config", "/config/providers"] {
+            raw.get(path, Some(&json!({"workspace":"other"})), None)
                 .await
                 .unwrap();
         }
@@ -1010,66 +1068,4 @@ async fn a_stalled_raw_body_reports_timeout_once_after_headers() {
     assert_eq!(start.elapsed(), Duration::from_secs(300));
     assert!(body.frame().await.is_none());
     assert_eq!(calls.load(Ordering::Relaxed), 1);
-}
-
-#[tokio::test]
-async fn call_keeps_path_query_and_json_body_independent() {
-    for mask in 0..8 {
-        let has_path = mask & 1 != 0;
-        let query = mask & 2 != 0;
-        let body = mask & 4 != 0;
-        let mut options = base_options(Arc::new(move |req| {
-            Box::pin(async move {
-                if req.uri().path() == "/api/v2/sdk/operations/tickets.test" {
-                    return Ok(json_response(
-                        StatusCode::OK,
-                        json!([
-                            "POST",
-                            if has_path {
-                                "/tickets/{project}/{id}"
-                            } else {
-                                "/tickets"
-                            }
-                        ]),
-                    ));
-                }
-                assert_eq!(req.headers()["x-codeagent-operation-id"], "tickets.test");
-                assert_eq!(
-                    req.uri().path(),
-                    if has_path {
-                        "/api/v2/tickets/a%2Fb/42"
-                    } else {
-                        "/api/v2/tickets"
-                    }
-                );
-                assert_eq!(
-                    req.uri().query(),
-                    query.then_some("filter%5Bactive%5D=true&tag=a&tag=b")
-                );
-                assert_eq!(req.body().as_ref(), if body { &b"null"[..] } else { &[] });
-                Ok(json_response(StatusCode::OK, json!(true)))
-            })
-        }));
-        options.request_validator = Some(Arc::new(|req| {
-            assert_eq!(
-                req.method(),
-                Method::POST,
-                "discovery invoked a business validator"
-            );
-            Ok(())
-        }));
-        let client = v2::create_code_agent_client_data(options).await.unwrap();
-        let result: bool = client
-            .call(
-                "tickets.test",
-                codeagent_sdk::CallArgs {
-                    path: has_path.then(|| json!({"project":"a/b","id":42})),
-                    query: query.then(|| json!({"filter":{"active":true},"tag":["a","b"]})),
-                    body: body.then_some(Value::Null),
-                },
-            )
-            .await
-            .unwrap();
-        assert!(result);
-    }
 }

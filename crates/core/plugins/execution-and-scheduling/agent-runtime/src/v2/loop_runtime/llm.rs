@@ -1,9 +1,9 @@
 //! 一次模型调用的数据：请求从装配到提交的状态，以及与流式、非流式无关的最终结果。
 
+use super::tool_batch::ToolBatch;
 use agent_runtime_contracts::execution_and_scheduling::LoopErrorReason;
 use core_contracts::structured_model::{AdapterMessage, ContentBlock, SystemBlock, ToolSchema};
 use core_contracts::{ErrorCategory, ModelRef, ModelUsage, RequestId};
-use super::tool_batch::ToolBatch;
 
 /// 一个内容块和它在模型回复中的位置索引。
 pub(super) struct ContentSlot {
@@ -173,7 +173,6 @@ impl LlmRequestState {
             Self::Unprepared | Self::Prepared(_) => None,
         }
     }
-
 }
 
 #[cfg(test)]

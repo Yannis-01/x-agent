@@ -76,6 +76,8 @@ pub(crate) struct PreparedHit {
     /// 以操作标识构造的边界消息与摘要消息。
     pub boundary_marker: Message,
     pub summary_messages: Vec<Message>,
+    /// 预备摘要覆盖到的最后一条消息：提交时只替换到它为止的消息，其后的消息原样保留。
+    pub replace_until: MessageId,
 }
 
 /// 校验链：逐项核对入参与作用域，全部通过时返回可交付的预备摘要。
@@ -145,6 +147,7 @@ pub(crate) fn validate(
         summary_text: summary_text.clone(),
         boundary_marker: boundary_message(&operation_id),
         summary_messages: vec![summary_message(&operation_id, summary_text)],
+        replace_until: scope.anchor.clone(),
     })
 }
 
@@ -215,16 +218,16 @@ pub(crate) fn scope_prefix_fingerprint(messages: &[Message]) -> PrefixFingerprin
     prefix_fingerprint(&messages[boundary_start..end])
 }
 
-/// 构造交付给压缩主流程的压缩结果：边界与摘要消息以新生成的操作标识构造。
+/// 构造交付给压缩主流程的压缩结果：边界与摘要消息以新生成的操作标识构造，提交区间收窄到锚点。
 ///
-/// `messages_summarized` 固定为 0：提交时由压缩主流程按实际被压缩的消息条数填写。
+/// `messages_summarized` 固定为 0：提交时由压缩主流程按提交区间实际被压缩的消息条数填写。
 pub(crate) fn prepared_result(hit: PreparedHit, trigger: CompactTrigger) -> CompactionResult {
     CompactionResult {
         boundary_marker: hit.boundary_marker,
         summary_messages: hit.summary_messages,
         attachments: Vec::new(),
         hook_results: Vec::new(),
-        messages_to_keep: None,
+        replace_until: Some(hit.replace_until),
         pre_compact_token_count: 0,
         post_compact_token_count: 0,
         true_post_compact_token_count: 0,

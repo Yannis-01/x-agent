@@ -42,7 +42,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use context_management_contracts::context::context_history_prune::{
-    CycleResetReason, CycleState, HistoryPruneResult, HistoryPruneStage, NoopReason,
+    CycleResetReason, CycleState, HistoryPruneResult, HistoryPruneStage,
 };
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::session::service::SessionService;
@@ -128,16 +128,7 @@ impl HistoryPruner {
         let cycle = self.stages.state(session_id);
         let decision = decide_history_prune_stages(estimate.pressure, &self.thresholds);
         let active = active_stage(decision, cycle);
-        telemetry::evaluate(
-            session_id,
-            &estimate,
-            &self.thresholds,
-            cycle,
-            decision,
-            active,
-        );
         if active == HistoryPruneStage::None {
-            telemetry::noop(session_id, NoopReason::BelowThreshold, active);
             return HistoryPruneResult::unchanged(messages);
         }
         let tools = index_tool_uses(messages);
@@ -145,7 +136,6 @@ impl HistoryPruner {
         if !outcome.did_prune() {
             // 全在保护窗口、全低于单结果门槛或没有只读结果：不置位，后续压力升高仍可重试。
             // 本周期已有生效档位时保留粘性档位——此时视图里的投影仍然有效。
-            telemetry::noop(session_id, NoopReason::NoCandidates, active);
             return HistoryPruneResult::unchanged_stage(messages, active);
         }
         // 先写回、再按**成功**的写回置位：全部写回失败时不能落下"已应用"的粘性档位与遥测。
@@ -153,7 +143,6 @@ impl HistoryPruner {
             .write_back(session_id, messages, &outcome, active)
             .await;
         if written == 0_usize {
-            telemetry::noop(session_id, NoopReason::NoCandidates, active);
             let applied = self.stages.state(session_id).applied_stage();
             return HistoryPruneResult::unchanged_stage(messages, applied);
         }

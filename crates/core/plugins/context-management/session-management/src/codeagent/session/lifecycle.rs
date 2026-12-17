@@ -61,7 +61,7 @@ impl Session {
         &self,
         params: CreateSessionParams,
     ) -> Result<SessionHandle, SessionError> {
-        // 创建请求的参数原样转交给 `session/created` 的订阅方；typed 权限模式除外：
+        // 创建请求的参数原样转交给 `session-management/session/created` 的订阅方；typed 权限模式除外：
         // 权限插件监听的是公开参数，这里补一份公开名称，保持两侧模式一致。
         let mut params = params;
         let mut create_params = std::mem::take(&mut params.params);
@@ -79,6 +79,7 @@ impl Session {
         let context = entry.context.clone();
         let generation = entry.generation;
         let session_id = context.session_id.clone();
+        let _opening = self.inner.archive_gate.opening(&session_id)?;
         // ④ 同步登记：ID 已登记则拒绝，不登记半初始化条目。
         if self.register(entry)?.is_some() {
             return Err(already_registered());
@@ -213,6 +214,7 @@ impl Session {
         generation: u64,
     ) -> CreationGateGuard<'a> {
         let registry = &self.inner.registry;
+        let pending = &self.inner.pending;
         let events = &self.inner.events;
         let cleanup_session = session_id.clone();
         CreationGateGuard {
@@ -227,6 +229,8 @@ impl Session {
                 {
                     registry.remove(&cleanup_session);
                 }
+                // 待落盘的 init 随登记一起撤销：失败的创建不留任何可落盘的痕迹。
+                pending.forget(&cleanup_session);
                 // 创建失败或 Future 被取消时撤销作用域；回调可能查会话，所以先释放注册表锁。
                 events.release_scope(cleanup_session.as_str(), generation);
             })),
@@ -241,7 +245,7 @@ impl Session {
         init: Option<EntryInput>,
         params: std::collections::BTreeMap<String, Value>,
     ) -> Result<SessionHandle, SessionError> {
-        // 登记成功后立刻打开元数据门闩：此后到达的 `session-meta/create` 初值写入才被允许。
+        // 登记成功后立刻打开元数据门闩：此后到达的 `session-management/session-meta/create` 初值写入才被允许。
         self.inner.meta.lifecycle.session_opened(&session_id);
         let mut gate = self.creation_gate(&session_id, generation);
         // 只为赢得登记的会话建立作用域，并在首个 created 通知前完成 SSE 桥接。
@@ -251,23 +255,17 @@ impl Session {
             .bind_scope(session_id.as_str(), workspace_cwd(&context), generation)
             .map_err(SessionError::Internal)?;
         if let Some(init) = init {
-            match self.write_init_entry(&session_id, &context, init).await {
-                Ok(init_uuid) => self.record_init_uuid(&session_id, generation, init_uuid),
-                Err(error) => {
-                    // 只撤销本次登记的条目：期间该 ID 可能已被销毁并重新登记。
-                    if let Ok(mut registry) = self.write_registry()
-                        && registry
-                            .get(&session_id)
-                            .is_some_and(|entry| entry.generation == generation)
-                    {
-                        registry.remove(&session_id);
-                    }
-                    return Err(map_session_error(error));
-                }
-            }
+            // 只登记待落盘的 init，不碰磁盘：会话文件在第一次真实写入时才创建（见 `PendingInits`）。
+            self.inner.pending.defer(
+                &session_id,
+                workspace_cwd(&context).to_path_buf(),
+                context.parent_session_id.clone(),
+                init,
+            );
         }
         gate.armed = false;
-        // ⑥ 登记完成，发布 `created`；订阅方失败不外溢到发布方。
+        // ⑥ 登记完成，发布 `created` 并等待订阅方：订阅方在创建返回前跑 hook、写会话消息，
+        // 不等待会让首轮"读修订再追加"与它们并发抢修订。订阅方失败不外溢到发布方。
         let handle = SessionHandle {
             context,
             generation,
@@ -279,16 +277,15 @@ impl Session {
             .as_deref()
             .unwrap_or(Path::new(""))
             .to_path_buf();
-        self.inner.events.created(SessionCreatedPayload {
-            session_id,
-            cwd,
-            params,
-        });
+        self.inner
+            .events
+            .created(&session_id, SessionCreatedPayload { cwd, params })
+            .await;
         Ok(handle)
     }
 
     /// 登记一个没有转录的会话条目（不落盘分叉）并打开它的元数据门闩：绑定事件作用域、不写任何
-    /// 转录文件、不发事件——调用方在登记成功之后自己发布 `session/created`，与落盘分叉保持同一
+    /// 转录文件、不发事件——调用方在登记成功之后自己发布 `session-management/session/created`，与落盘分叉保持同一
     /// 事件顺序（注册表里已有可读会话，再通知订阅方）。
     ///
     /// ID 已登记返回 `AlreadyExists`，本次登记随之撤销；作用域绑定失败按 `Internal` 报告。会话的
@@ -323,6 +320,7 @@ impl Session {
         cwd: Option<PathBuf>,
         parent_session_id: Option<&SessionId>,
     ) -> Result<SessionHandle, SessionError> {
+        let _opening = self.inner.archive_gate.opening(session_id)?;
         // ① 已登记：幂等返回其句柄，不重发事件，忽略 cwd 覆写。已标记 `disposed` 的条目正在
         //    销毁、即将从注册表移除，不交出它的句柄：按未登记（NotFound）处理。
         if let Some(handle) = self.registered_live_handle(session_id)? {
@@ -360,21 +358,25 @@ impl Session {
         // 恢复同样开启新的元数据代次：门闩先于 `state_restored` 的异步重建，重建期间写入即可用。
         self.inner.meta.lifecycle.session_opened(session_id);
         gate.armed = false;
-        // ⑤ 只发布 `state_restored`：恢复不是新建，不重发 `created`（否则 `session-meta/create`
-        //    的初值逻辑会在每次恢复时覆盖已持久化的元数据）。
+        // ⑤ 只发布 `state_restored` 并等待订阅方：恢复不是新建，不重发 `created`（否则
+        //    `session-management/session-meta/create` 的初值逻辑会在每次恢复时覆盖已持久化的元数据）。订阅方在恢复
+        //    返回前重放状态、跑 SessionStart hook，不等待会让首轮"读修订再追加"与它们并发抢修订。
         self.inner
             .events
-            .state_restored(SessionStateRestoredPayload {
-                session_id: session_id.clone(),
-                source: SessionRestoreSource::Open,
-                cwd: context
-                    .workspace
-                    .cwd
-                    .as_deref()
-                    .unwrap_or(Path::new(""))
-                    .to_path_buf(),
-                created_at,
-            });
+            .state_restored(
+                session_id,
+                SessionStateRestoredPayload {
+                    source: SessionRestoreSource::Open,
+                    cwd: context
+                        .workspace
+                        .cwd
+                        .as_deref()
+                        .unwrap_or(Path::new(""))
+                        .to_path_buf(),
+                    created_at,
+                },
+            )
+            .await;
         Ok(SessionHandle {
             context,
             generation,
@@ -428,7 +430,6 @@ impl Session {
     ) -> Result<SessionEntry, SessionError> {
         let Restored {
             init,
-            init_uuid,
             messages: _,
             entry_cwd,
         } = restored;
@@ -467,7 +468,6 @@ impl Session {
             disable_persistence: false,
             // 旧转录缺 `parentType` 时按独立会话处理：不随父会话关闭。
             parent_type: init.as_ref().and_then(|info| info.parent_type),
-            init_uuid,
             disposed: false,
             write_lock: Arc::default(),
         })
@@ -549,38 +549,6 @@ impl Session {
                 .and_then(|info| info.parent_session_id.clone())
                 .or_else(|| parent_session_id.cloned()),
         })
-    }
-
-    /// 初始化会话转录并追加 init 条目，返回转录层给 init 条目分配的 uuid。
-    async fn write_init_entry(
-        &self,
-        session_id: &SessionId,
-        context: &SessionContext,
-        init: EntryInput,
-    ) -> Result<String, TranscriptError> {
-        let transcript = &self.inner.transcript.api;
-        transcript
-            .create_transcripts(
-                session_id,
-                workspace_cwd(context),
-                context.parent_session_id.clone(),
-            )
-            .await?;
-        let receipt = transcript
-            .append_entry(session_id, init, None, None)
-            .await?;
-        Ok(receipt.uuid)
-    }
-
-    /// 记下 init 条目的 uuid。只写回本次登记的那个会话：它在 init 落盘前已被撤销登记或被
-    /// 重新登记时无事发生。
-    fn record_init_uuid(&self, session_id: &SessionId, generation: u64, init_uuid: String) {
-        if let Ok(mut registry) = self.write_registry()
-            && let Some(entry) = registry.get_mut(session_id)
-            && entry.generation == generation
-        {
-            entry.init_uuid = Some(init_uuid);
-        }
     }
 
     /// 变更当前工作目录：改 `workspace.cwd` 与 `session_project_dir`（会话数据随 `cd` 迁到新工作
@@ -709,7 +677,7 @@ impl Session {
             .await
     }
 
-    /// 按给定原因关闭会话；dispose 链把原因随 `session/next/closed` 发给订阅方。
+    /// 按给定原因关闭会话；dispose 链把原因随 `session-management/session/next/closed` 发给订阅方。
     ///
     /// 关闭连带它的全部已登记下级会话：先更深的下级、再直接下级，最后是本会话（顺序由
     /// [`Session::close_order`] 给出）。下级沿用本次调用的原因，不另造「父会话关闭」这类原因；
@@ -751,7 +719,7 @@ impl Session {
     /// 关闭走 [`Self::close`]，因此挂在它下面的已登记子会话一并关闭；转录删除同时清掉会话数据
     /// 目录（`get_session_data_dir` 指向的目录），会话没有主转录文件时同样清目录。
     ///
-    /// 删除成功后发布 `session/next/deleted`。它是通知型事件：只在删除已生效后发出，删除返回前
+    /// 删除成功后发布 `session-management/session/next/deleted`。它是通知型事件：只在删除已生效后发出，删除返回前
     /// 等待全部订阅方执行完成，某个订阅方失败不影响删除结果。
     pub(crate) async fn delete(&self, session_id: &SessionId) -> Result<(), SessionError> {
         self.get_session(session_id).await?;
@@ -768,6 +736,8 @@ impl Session {
             .delete_session_meta(session_id)
             .await
             .map_err(|error| SessionError::Internal(format!("{error:?}")))?;
+        // 从未落盘的会话也要丢掉待落盘登记：删除之后同 ID 的写入不能凭空把它复活。
+        self.inner.pending.forget(session_id);
         self.inner
             .transcript
             .api
@@ -776,9 +746,7 @@ impl Session {
             .map_err(SessionError::Transcript)?;
         self.inner
             .events
-            .deleted(SessionDeletedPayload {
-                session_id: session_id.clone(),
-            })
+            .deleted(session_id, SessionDeletedPayload {})
             .await;
         // 删除事件先交给现有作用域，之后只退役这一次会话，不能影响同 ID 的新代次。
         if let Some(generation) = generation {
@@ -852,8 +820,6 @@ impl Session {
 struct Restored {
     /// 首个 init 条目记录的会话身份。
     init: Option<InitInfo>,
-    /// 首个 init 条目的 uuid；条目没有 uuid 时为 `None`。
-    init_uuid: Option<String>,
     /// 可进入会话视图的消息，按文件顺序。
     messages: Vec<Message>,
     /// 首条带非空顶层 `cwd` 的条目记录的工作目录。
@@ -877,12 +843,6 @@ fn restore(session_id: &SessionId, records: &[EntryRecord]) -> Restored {
             Projected::Init(info) => {
                 if restored.init.is_none() {
                     restored.init = Some(info);
-                    restored.init_uuid = record
-                        .entry
-                        .get("uuid")
-                        .and_then(Value::as_str)
-                        .filter(|uuid| !uuid.is_empty())
-                        .map(str::to_owned);
                 }
             }
             Projected::Message(mut message) => {
@@ -1081,7 +1041,6 @@ impl NewSession {
             permission_mode: self.permission_mode,
             disable_persistence: self.disable_persistence,
             parent_type: Some(self.parent_type),
-            init_uuid: None,
             disposed: false,
             write_lock: Arc::default(),
         }

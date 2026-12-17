@@ -26,7 +26,7 @@ use hook_management_contracts::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
@@ -53,9 +53,10 @@ pub trait SessionWorktreeHost: Send + Sync {
     fn metas(&self) -> Option<Arc<SessionMetaService>>;
     fn settings(&self) -> Option<Arc<SettingsProvider>>;
     fn is_directory_trusted<'a>(&'a self, directory: &'a Path) -> BoxFuture<'a, bool>;
-    fn emit_cwd_changed(&self, payload: SessionCwdChangePayload);
-    fn emit_worktree_entered(&self, payload: SessionWorktreeEnterPayload);
-    fn emit_worktree_exited(&self, payload: SessionWorktreeExitPayload);
+    /// 三个事件都以 `EventEnvelope` 包裹：会话归属单独传入，业务属性不带 `session_id`。
+    fn emit_cwd_changed(&self, session_id: &SessionId, payload: SessionCwdChangePayload);
+    fn emit_worktree_entered(&self, session_id: &SessionId, payload: SessionWorktreeEnterPayload);
+    fn emit_worktree_exited(&self, session_id: &SessionId, payload: SessionWorktreeExitPayload);
     fn dispatch_create_hook<'a>(
         &'a self,
         req: ExecuteCodeAgentHookRequest,
@@ -229,12 +230,14 @@ impl SessionWorktreeManager {
             return;
         }
         let trusted = self.host.is_directory_trusted(&directory).await;
-        self.host.emit_cwd_changed(SessionCwdChangePayload {
-            session_id: session_id.clone(),
-            previous_directory,
-            directory,
-            trusted,
-        });
+        self.host.emit_cwd_changed(
+            session_id,
+            SessionCwdChangePayload {
+                previous_directory,
+                directory,
+                trusted,
+            },
+        );
     }
 
     fn persistent_meta(&self, session_id: &SessionId) -> Option<Arc<SessionMetaService>> {
@@ -342,11 +345,13 @@ impl SessionWorktreeManager {
             self.set_active(persisted.clone());
             self.emit_cwd_switch_if_changed(session_id, previous, persisted.worktree_path.clone())
                 .await;
-            self.host
-                .emit_worktree_entered(SessionWorktreeEnterPayload {
+            self.host.emit_worktree_entered(
+                session_id,
+                SessionWorktreeEnterPayload {
                     worktree: persisted,
                     restored: true,
-                });
+                },
+            );
         } else {
             self.clear_active(session_id);
             self.delete_meta(session_id).await;
@@ -459,6 +464,7 @@ impl SessionWorktreeManager {
                         )
                     })?;
                 let worktree_path = PathBuf::from(wt_path_str);
+                validate_hook_worktree_path(&original_cwd, &worktree_path)?;
                 let (original_branch, original_head_commit) = if let Some(git) = self.host.git() {
                     match git.resolve_repo(&original_cwd).await {
                         Ok(Some(info)) => (
@@ -534,11 +540,13 @@ impl SessionWorktreeManager {
         self.set_active(persisted.clone());
         self.emit_cwd_switch_if_changed(session_id, previous, persisted.worktree_path.clone())
             .await;
-        self.host
-            .emit_worktree_entered(SessionWorktreeEnterPayload {
+        self.host.emit_worktree_entered(
+            session_id,
+            SessionWorktreeEnterPayload {
                 worktree: persisted.clone(),
                 restored: false,
-            });
+            },
+        );
 
         tracing::info!(target: LOG_TARGET, "session entered worktree");
         Ok(WorktreeSession {
@@ -574,13 +582,15 @@ impl SessionWorktreeManager {
                     persisted.original_cwd.clone(),
                 )
                 .await;
-                self.host.emit_worktree_exited(SessionWorktreeExitPayload {
-                    session_id: session_id.clone(),
-                    action: WorktreeExitAction::Keep,
-                    original_cwd: persisted.original_cwd.clone(),
-                    worktree_path: persisted.worktree_path.clone(),
-                    worktree_branch: Some(persisted.worktree_branch.clone()),
-                });
+                self.host.emit_worktree_exited(
+                    session_id,
+                    SessionWorktreeExitPayload {
+                        action: WorktreeExitAction::Keep,
+                        original_cwd: persisted.original_cwd.clone(),
+                        worktree_path: persisted.worktree_path.clone(),
+                        worktree_branch: Some(persisted.worktree_branch.clone()),
+                    },
+                );
                 Ok(WorktreeExitResponse {
                     action: WorktreeExitAction::Keep,
                     original_cwd: persisted.original_cwd,
@@ -672,14 +682,16 @@ impl SessionWorktreeManager {
                     };
                     match self.host.dispatch_remove_hook(remove_req).await {
                         Ok(Some(batch)) if hook_batch_was_handled(&batch) => {
-                            if batch.outcome != HookOutcome::Success
-                                || !batch.blocking_errors.is_empty()
-                            {
+                            let path_exists =
+                                matches!(persisted.worktree_path.try_exists(), Ok(true));
+                            if path_exists {
                                 let msg = batch
                                     .blocking_errors
                                     .first()
                                     .cloned()
-                                    .unwrap_or_else(|| "WorktreeRemove hook failed".to_owned());
+                                    .unwrap_or_else(|| {
+                                        "WorktreeRemove hook completed without removing the worktree".to_owned()
+                                    });
                                 Err(WorktreeError::HookFailed(msg))
                             } else {
                                 Ok(())
@@ -737,13 +749,15 @@ impl SessionWorktreeManager {
                     persisted.original_cwd.clone(),
                 )
                 .await;
-                self.host.emit_worktree_exited(SessionWorktreeExitPayload {
-                    session_id: session_id.clone(),
-                    action: WorktreeExitAction::Remove,
-                    original_cwd: persisted.original_cwd.clone(),
-                    worktree_path: persisted.worktree_path.clone(),
-                    worktree_branch: Some(persisted.worktree_branch.clone()),
-                });
+                self.host.emit_worktree_exited(
+                    session_id,
+                    SessionWorktreeExitPayload {
+                        action: WorktreeExitAction::Remove,
+                        original_cwd: persisted.original_cwd.clone(),
+                        worktree_path: persisted.worktree_path.clone(),
+                        worktree_branch: Some(persisted.worktree_branch.clone()),
+                    },
+                );
                 tracing::info!(target: LOG_TARGET, "session exited and removed worktree");
                 Ok(WorktreeExitResponse {
                     action: WorktreeExitAction::Remove,
@@ -886,6 +900,53 @@ fn validate_directory(target: &Path) -> Result<(), WorktreeError> {
     Ok(())
 }
 
+/// Reject hook-provided worktrees that can escape the requested workspace:
+/// relative components are rejected before canonicalization, and a path under
+/// the repo root may not traverse a symlink.
+fn validate_hook_worktree_path(
+    original_cwd: &Path,
+    worktree_path: &Path,
+) -> Result<(), WorktreeError> {
+    if !worktree_path.is_absolute() || !worktree_path.is_dir() {
+        return Err(WorktreeError::InvalidInput(
+            "hook worktree_path must be an absolute directory".into(),
+        ));
+    }
+    if worktree_path
+        .components()
+        .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+    {
+        return Err(WorktreeError::InvalidInput(
+            "hook worktree_path must not contain . or ..".into(),
+        ));
+    }
+    let repo_root = original_cwd.canonicalize().map_err(|error| {
+        WorktreeError::Io(format!("worktree root canonicalization failed: {error}"))
+    })?;
+    let canonical_worktree = worktree_path.canonicalize().map_err(|error| {
+        WorktreeError::Io(format!("hook worktree canonicalization failed: {error}"))
+    })?;
+    if !canonical_worktree.starts_with(&repo_root) {
+        return Ok(());
+    }
+    let mut current = worktree_path;
+    while current.starts_with(original_cwd) {
+        let is_symlink = std::fs::symlink_metadata(current)
+            .map(|metadata| metadata.is_symlink())
+            .unwrap_or(false);
+        if is_symlink {
+            return Err(WorktreeError::InvalidInput(
+                "hook worktree_path must not traverse a symlink".into(),
+            ));
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent;
+    }
+    Ok(())
+}
+
 fn hook_batch_was_handled(batch: &HookBatchResult) -> bool {
     !batch.provenance.is_empty()
         || !batch.results.is_empty()
@@ -909,6 +970,10 @@ fn map_git_err(err: GitError) -> WorktreeError {
         other => WorktreeError::Git(other.to_string()),
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/session_worktree.rs"]
+mod tests;
 
 /// Cordis service adapter holding an `Arc<SessionWorktreeManager>`.
 #[derive(Clone)]
@@ -952,45 +1017,7 @@ impl SessionWorktreeApi for SessionWorktreeHandle {
     }
 }
 
-/// Unit marker type kept compatible with `ctx.plugin(SessionWorktree, ())`.
+/// 仅作 `ctx.plugin(SessionWorktree, ())` 的插件标记；业务一律通过
+/// `SessionWorktreeService` 获取，标记类型不实现 `SessionWorktreeApi`。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SessionWorktree;
-
-impl SessionWorktreeApi for SessionWorktree {
-    fn create_worktree_session<'a>(
-        &'a self,
-        _session_id: &'a SessionId,
-        _name: Option<String>,
-    ) -> BoxFuture<'a, Result<WorktreeSession, WorktreeError>> {
-        Box::pin(async move {
-            Err(WorktreeError::Git(
-                "SessionWorktree must be accessed via SessionWorktreeService".to_owned(),
-            ))
-        })
-    }
-
-    fn exit_worktree<'a>(
-        &'a self,
-        _session_id: &'a SessionId,
-        _action: WorktreeExitAction,
-        _discard_changes: bool,
-    ) -> BoxFuture<'a, Result<WorktreeExitResponse, WorktreeError>> {
-        Box::pin(async move {
-            Err(WorktreeError::Git(
-                "SessionWorktree must be accessed via SessionWorktreeService".to_owned(),
-            ))
-        })
-    }
-
-    fn cleanup_stale_worktrees(&self) -> BoxFuture<'_, Result<(), WorktreeError>> {
-        Box::pin(async move { Ok(()) })
-    }
-
-    fn parse_pr_reference(&self, input: &str) -> Result<Option<u32>, WorktreeError> {
-        let trimmed = input.trim();
-        if let Some(digits) = trimmed.strip_prefix('#') {
-            return Ok(digits.parse::<u32>().ok().filter(|n| *n > 0));
-        }
-        Ok(None)
-    }
-}

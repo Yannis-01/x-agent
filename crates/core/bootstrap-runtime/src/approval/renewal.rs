@@ -1,0 +1,98 @@
+//! 审批续期的宿主适配：可信身份、密封检查点验签和调度器交接。
+
+use super::{ApprovalError, require_operator};
+use crate::mock_runtime::agent_loop::CheckpointSealKey;
+use crate::{ServerState, write_json::WriteJson};
+use authorization_and_approval_contracts::{ApprovalRenewalReceipt, RuntimeApprovalStoreError};
+use axum::http::HeaderMap;
+#[cfg(test)]
+use axum::{http::StatusCode, response::IntoResponse};
+use codeagent_plugin_authorization_and_approval::plugin::approval::renewal::{
+    QueuedRenewal as PluginQueuedRenewal, RenewalQueue, RenewalSubmitError,
+};
+pub(crate) use codeagent_plugin_authorization_and_approval::plugin::approval::renewal::{
+    Renewal, RenewalInput,
+};
+use tokio::sync::mpsc;
+
+pub(crate) use codeagent_plugin_authorization_and_approval::CANDIDATES_PATH;
+
+pub(crate) type QueuedRenewal = PluginQueuedRenewal<RuntimeApprovalStoreError>;
+
+/// 组合根保留调度器错误到 HTTP 错误的映射；队列实现属于审批插件。
+#[derive(Clone, Default)]
+pub(crate) struct ReapprovalQueue(RenewalQueue<CheckpointSealKey, RuntimeApprovalStoreError>);
+
+impl ReapprovalQueue {
+    /// 只交给持有当前 Provider 和门禁的调度器，未配置执行能力时明确拒绝。
+    pub(crate) fn attach(&self, key: &CheckpointSealKey) -> Option<mpsc::Receiver<QueuedRenewal>> {
+        self.0.attach(key)
+    }
+
+    fn discovery_key(&self) -> Option<CheckpointSealKey> {
+        self.0.discovery_key()
+    }
+
+    async fn submit(&self, command: Renewal) -> Result<ApprovalRenewalReceipt, ApprovalError> {
+        self.0.submit(command).await.map_err(|error| match error {
+            RenewalSubmitError::Unavailable => ApprovalError::Unavailable,
+            RenewalSubmitError::OutcomeUnknown => ApprovalError::OutcomeUnknown,
+            RenewalSubmitError::Worker(error) => error.into(),
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/approval/renewal/tests.rs"]
+mod tests;
+
+impl codeagent_plugin_authorization_and_approval::RenewalHttpBackend for ServerState {
+    fn require_operator(&self, headers: &HeaderMap) -> Result<(), ApprovalError> {
+        require_operator(self, headers)
+    }
+
+    fn candidate_verifier(
+        &self,
+    ) -> Option<
+        impl FnMut(&str, &authorization_and_approval_contracts::StoredApprovalCheckpoint) -> bool
+        + Send
+        + 'static,
+    > {
+        use crate::mock_runtime::agent_loop::{TurnCheckpoint, WaitingCheckpointBinding};
+        let key = self.reapprovals.discovery_key()?;
+        Some(move |id: &str, checkpoint: &authorization_and_approval_contracts::StoredApprovalCheckpoint| {
+            TurnCheckpoint::validate_renewal_candidate(
+                &key,
+                &checkpoint.sealed_json,
+                WaitingCheckpointBinding {
+                    turn_id: &checkpoint.turn_id,
+                    session_id: &checkpoint.session_id,
+                    workspace_id: &checkpoint.workspace_id,
+                    subject_id: &checkpoint.owner_id,
+                    waiting_version: checkpoint.waiting_version,
+                },
+                id,
+            ).is_ok()
+        })
+    }
+
+    async fn submit_renewal(
+        &self,
+        command: Renewal,
+    ) -> Result<ApprovalRenewalReceipt, ApprovalError> {
+        self.reapprovals.submit(command).await
+    }
+}
+
+impl From<WriteJson<RenewalInput>> for RenewalInput {
+    fn from(value: WriteJson<RenewalInput>) -> Self {
+        value.0
+    }
+}
+
+pub(crate) fn routes(
+    state: std::sync::Arc<ServerState>,
+) -> agent_plugin_http::HostRoutes<crate::RouteState> {
+    codeagent_plugin_authorization_and_approval::renewal_routes::<_, WriteJson<RenewalInput>>(state)
+        .with_state(())
+}

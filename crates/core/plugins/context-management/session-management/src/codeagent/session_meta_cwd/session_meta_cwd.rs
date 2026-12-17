@@ -2,14 +2,14 @@
 //!
 //! `cd` 的流程按 AR-CW-01..05：同一会话串行排队 → 目标目录校验（纯盘符规范化、消解 `.`/`..`、
 //! 同目录幂等）→ 信任判断 → 转录 `flush` 与迁移 → `session.change_cwd` → 把新目录写入 session-meta → 发
-//! `session/cwd_change`。迁移失败时会话保持原目录、**不调** `change_cwd`，因此不存在"目录已改、
+//! `session-management/session/cwd_change`。迁移失败时会话保持原目录、**不调** `change_cwd`，因此不存在"目录已改、
 //! 转录没搬"的中间状态；session-meta 写入失败时把目录与转录一起回滚到原处。
 //!
 //! 发布的事件只陈述"会话的工作目录已切换"，不针对任何消费方：需要响应的插件自行订阅
-//! `session/cwd_change`，并发布各自领域的事件。
+//! `session-management/session/cwd_change`，并发布各自领域的事件。
 //!
 //! 工作目录的元数据记录（写入方 `session-meta-cwd`，字段 `cwd`，值为路径字符串）有两个写入时机：
-//! - 会话创建：`session-meta/create` 钩子（由 `session/created` 触发）里把会话当前的工作目录写入；
+//! - 会话创建：`session-management/session-meta/create` 钩子（由 `session-management/session/created` 触发）里把会话当前的工作目录写入；
 //! - `cd`：目录切换成功后写入新目录。
 //!
 //! 关闭持久化的会话没有可落盘的元数据事实，两个时机都跳过。
@@ -19,7 +19,7 @@
 //! （`flush` → `relocate_transcript`），元数据记录经 `SessionMetaService`。
 //!
 //! 三个端口可注入，装配见 `plugin/codeagent/session_meta_cwd.rs`：
-//! - [`CwdEventSink`]：`cd` 完成后的事件出口（`ctx.emit` 发布 `session/cwd_change`，测试用记录型假件）；
+//! - [`CwdEventSink`]：`cd` 完成后的事件出口（`ctx.emit` 发布 `session-management/session/cwd_change`，测试用记录型假件）；
 //! - [`CwdClock`]：`cd` 的耗时日志使用的时钟（默认 [`SystemClock`]）；
 //! - [`DirectoryTrust`]：目标目录是否已受用户信任（生产实现是 `workspace_management` 的
 //!   `WorkspaceService`；缺席或查询失败按未受信任处理）。
@@ -52,6 +52,7 @@ use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::transcript::TranscriptError;
 use core_contracts::SessionId;
 
+use crate::codeagent::transcript::PendingInits;
 use crate::codeagent::workspace_trust::{DirectoryTrust, directory_trusted};
 
 /// 日志 target。
@@ -63,12 +64,13 @@ pub const PLUGIN_NAME: &str = "session-meta-cwd";
 /// 工作目录在 session-meta 里的字段名。
 pub const CWD_FIELD: &str = "cwd";
 
-/// `cd` 完成后的事件出口：生产实现经 Cordis `ctx.emit` 发布 `session/cwd_change`，测试用记录型假件。
+/// `cd` 完成后的事件出口：生产实现经 Cordis `ctx.emit` 发布 `session-management/session/cwd_change`，
+/// 测试用记录型假件。事件以 `EventEnvelope` 包裹，会话标识单独传入，业务属性不带 `session_id`。
 ///
 /// 发布失败只记日志、不影响 `cd` 结果：目录已经切换完成，订阅方的失败不应让调用方重试迁移。
 pub trait CwdEventSink: Send + Sync {
-    /// 发布 `session/cwd_change`：会话的工作目录已从 `previous_directory` 切到 `directory`。
-    fn directory_changed(&self, payload: SessionCwdChangePayload);
+    /// 发布 `session-management/session/cwd_change`：会话的工作目录已从 `previous_directory` 切到 `directory`。
+    fn directory_changed(&self, session_id: &SessionId, payload: SessionCwdChangePayload);
 }
 
 /// `cd` 的耗时日志使用的时钟；测试可注入固定时刻。
@@ -101,6 +103,8 @@ pub struct SessionMetaCwd {
     session: Arc<SessionService>,
     transcript: Arc<TranscriptService>,
     meta: Arc<SessionMetaService>,
+    /// 待落盘的会话初始化登记表：还没有落盘的会话写不了元数据事实，记账写入先跳过。
+    pending: PendingInits,
     events: Arc<dyn CwdEventSink>,
     clock: Arc<dyn CwdClock>,
     /// 目标目录的信任判定；`None` 表示宿主没有提供信任来源，按未受信任处理。
@@ -119,6 +123,7 @@ impl SessionMetaCwd {
         session: Arc<SessionService>,
         transcript: Arc<TranscriptService>,
         meta: Arc<SessionMetaService>,
+        pending: PendingInits,
         events: Arc<dyn CwdEventSink>,
         clock: Arc<dyn CwdClock>,
     ) -> Self {
@@ -126,6 +131,7 @@ impl SessionMetaCwd {
             session,
             transcript,
             meta,
+            pending,
             events,
             clock,
             trust: None,
@@ -214,12 +220,14 @@ impl SessionMetaCwd {
             return Err(self.roll_back_switch(session_id, &current, error).await);
         }
         // 目录已切换（含 session-meta 记录）：对外发布工作目录变更事件，由各订阅方按需响应。
-        self.events.directory_changed(SessionCwdChangePayload {
-            session_id: session_id.clone(),
-            previous_directory: previous_directory.clone(),
-            directory: directory.clone(),
-            trusted,
-        });
+        self.events.directory_changed(
+            session_id,
+            SessionCwdChangePayload {
+                previous_directory: previous_directory.clone(),
+                directory: directory.clone(),
+                trusted,
+            },
+        );
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         tracing::info!(
             target: LOG_TARGET,
@@ -334,7 +342,27 @@ impl SessionMetaCwd {
         if self.persistence_disabled(session_id).unwrap_or(false) {
             return Ok(());
         }
+        // 会话还没有落盘：`cd` 不写元数据事实（否则会把空会话的文件建出来）。新目录已经记在
+        // 待落盘的 init 落点与注册表里，落盘后的第一条消息按当前目录补写这条记录。
+        if self.defer_if_unmaterialized(session_id) {
+            return Ok(());
+        }
         self.write_cwd(session_id, directory).await
+    }
+
+    /// 元数据里已有的工作目录：键不存在、值不是字符串或读取失败时都按「未知」返回 `None`，
+    /// 让调用方照常写入而不是被一次读失败挡住。
+    async fn stored_cwd(&self, session_id: &SessionId) -> Option<PathBuf> {
+        let value = self
+            .meta
+            .api
+            .get_session_meta(session_id, PLUGIN_NAME, CWD_FIELD)
+            .await
+            .ok()??;
+        match value {
+            MetaValue::String(directory) => Some(PathBuf::from(directory)),
+            _ => None,
+        }
     }
 
     /// 以本插件身份把 `directory` 写入 session-meta 的 [`CWD_FIELD`] 字段，值取路径的字符串形式。
@@ -358,18 +386,36 @@ impl SessionMetaCwd {
             .map(|_| ())
     }
 
-    /// `session-meta/create` 钩子：把会话当前的工作目录写入 session-meta。
+    /// `session-management/session-meta/create` 钩子：把会话当前的工作目录写入 session-meta。
     ///
     /// 与 `cd` 共用会话串行锁：这里读到的一定是写入时刻的当前目录，不会用一个过期的创建目录
     /// 覆盖 `cd` 刚写入的新目录。读不到工作目录（会话只带工作区标识，或已经不存在）、关闭持久化、
-    /// 写入失败都只记日志：写入在监听器里完成，发布 `session/created` 的一方不等它，也不因它失败。
+    /// 写入失败都只记日志：写入在监听器里完成，发布 `session-management/session/created` 的一方不等它，也不因它失败。
     pub async fn on_session_created(&self, session_id: &SessionId) {
+        if self.defer_if_unmaterialized(session_id) {
+            return;
+        }
+        self.record_current_cwd(session_id).await;
+    }
+
+    /// 会话落盘后的第一条消息（`session-management/message/created`）：补写被跳过的 cwd 记录。
+    ///
+    /// 与创建钩子同样按值比对，已有相同记录时什么都不写，因此每轮只会多一次内存投影读。
+    pub async fn on_session_message(&self, session_id: &SessionId) {
+        self.record_current_cwd(session_id).await;
+    }
+
+    /// 串行地把会话当前的工作目录按值比对写入 session-meta。
+    async fn record_current_cwd(&self, session_id: &SessionId) {
         let lock = self.session_lock(session_id);
         let _serial = lock.lock().await;
         let Ok(directory) = self.session.api.get_cwd(session_id) else {
             return;
         };
         if self.persistence_disabled(session_id).unwrap_or(false) {
+            return;
+        }
+        if self.stored_cwd(session_id).await.as_deref() == Some(directory.as_path()) {
             return;
         }
         if let Err(error) = self.write_cwd(session_id, &directory).await {
@@ -380,6 +426,17 @@ impl SessionMetaCwd {
                 "session_cwd_meta_create_write_failed"
             );
         }
+    }
+
+    /// 会话还没有落盘时跳过本次记账写入并按「稍后补写」返回 `true`。
+    ///
+    /// 元数据事实写进转录会把空会话的文件建出来，而记账写入不该制造会话文件；目录已经由转录的
+    /// init 条目与注册表承载，落盘后的第一条消息再补写这条记录。
+    fn defer_if_unmaterialized(&self, session_id: &SessionId) -> bool {
+        if !self.pending.is_pending(session_id) {
+            return false;
+        }
+        true
     }
 
     /// session-meta 写入失败后的回滚：先把会话目录改回 `previous_directory`，再把转录搬回原处。

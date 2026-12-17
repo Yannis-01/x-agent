@@ -1,56 +1,20 @@
-//! 裁剪遥测：`context.history_prune.evaluate` / `.noop` / `.applied` / `.cycle_reset`。
+//! 裁剪遥测：`context.history_prune.applied` / `.cycle_reset` 与估算失败留痕。
 //!
-//! TODO(observability): 事件总线 emit 未接线。仓库的 observability 插件只提供本地操作记录
-//! （operation facts），没有面向插件的事件发布接口，因此四类遥测暂以 `tracing` 结构化字段
-//! 承载；事件总线就绪后把本模块的函数改成发布同名事件即可，调用点不变。
+//! 压力评估与「本轮未裁剪」每次请求都会发生，属于正常流程，不记日志；只有真的裁剪了、
+//! 周期被重置或估算失败才留痕。
+//!
+//! NOTE(context-history-prune-telemetry)：事件总线 emit 不再等待——团队已定可观测统一由
+//! `tracing` 承载，仓库的 observability 插件也只提供本地操作记录（operation facts）、没有面向
+//! 插件的事件发布接口，这些遥测以 `tracing` 结构化字段落地即为最终形态，因此无需动作。若将来
+//! 事件总线成为唯一遥测出口，回看此处把本模块的函数改成发布同名事件即可，调用点不变。
 
 use context_management_contracts::context::context_history_prune::{
-    CycleResetReason, CycleState, HistoryPruneResult, HistoryPruneStage, NoopReason, PruneDecision,
+    CycleResetReason, CycleState, HistoryPruneResult, HistoryPruneStage, NoopReason,
 };
 use core_contracts::SessionId;
 
-use super::pressure::{PressureEstimate, PressureThresholds};
-
 /// 本插件的日志 target。
 pub const LOG_TARGET: &str = "codeagent_context_history_prune";
-
-/// 评估事件：压力、预算、本轮决策与本周期生效档位。
-pub fn evaluate(
-    session_id: &SessionId,
-    estimate: &PressureEstimate,
-    thresholds: &PressureThresholds,
-    cycle: CycleState,
-    decision: PruneDecision,
-    active: HistoryPruneStage,
-) {
-    tracing::debug!(
-        target: LOG_TARGET,
-        event = "context.history_prune.evaluate",
-        session_id = %session_id,
-        estimated_input_tokens = estimate.estimated_input_tokens,
-        effective_input_budget = estimate.effective_input_budget,
-        pressure = estimate.pressure,
-        soft_threshold = thresholds.soft(),
-        hard_threshold = thresholds.hard(),
-        decision = decision_label(decision),
-        active_stage = stage_label(active),
-        soft_applied = cycle.soft_applied,
-        hard_applied = cycle.hard_applied,
-        "history_prune_evaluated"
-    );
-}
-
-/// 未裁剪：原因与生效档位。
-pub fn noop(session_id: &SessionId, reason: NoopReason, active: HistoryPruneStage) {
-    tracing::debug!(
-        target: LOG_TARGET,
-        event = "context.history_prune.noop",
-        session_id = %session_id,
-        reason = reason.as_str(),
-        active_stage = stage_label(active),
-        "history_prune_skipped"
-    );
-}
 
 /// 已裁剪：档位、释放量、软/硬计数；投影只作用于本次请求，不落盘。
 pub fn applied(session_id: &SessionId, result: &HistoryPruneResult) {
@@ -130,13 +94,5 @@ fn stage_label(stage: HistoryPruneStage) -> &'static str {
         HistoryPruneStage::None => "none",
         HistoryPruneStage::Soft => "soft",
         HistoryPruneStage::Hard => "hard",
-    }
-}
-
-fn decision_label(decision: PruneDecision) -> &'static str {
-    match decision {
-        PruneDecision::Noop(_) => "noop",
-        PruneDecision::Soft => "soft",
-        PruneDecision::Hard => "hard",
     }
 }

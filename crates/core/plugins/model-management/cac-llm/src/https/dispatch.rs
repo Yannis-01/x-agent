@@ -45,6 +45,7 @@ impl HttpsModelProvider {
             task_budget: None,
             signal: context.cancellation_token.clone(),
         };
+        call.metadata.session_id = context.session_id.as_ref().map(|id| id.as_str().to_owned());
         for message in request.messages {
             match message {
                 KernelMessage::System(text) => {
@@ -211,19 +212,33 @@ impl HttpsModelProvider {
             self.codec.builtin.is_some(),
         )) as ModelChunkStream<'a>
     }
-    /// 发送结构化 Chat 请求并交付正文、思考及工具参数增量。无工具声明时拒绝上游工具调用。
+    /// 发送结构化模型请求并交付正文、思考及工具参数增量。无工具声明时拒绝上游工具调用。
     pub(super) fn structured_stream(
         &self,
-        call: AdapterCall,
+        mut call: AdapterCall,
         context: CallContext,
         remaining_tokens: u64,
     ) -> model_access_contracts::inference::ChunkStream {
+        if let Some(session) = &context.session_id {
+            call.metadata.session_id = Some(session.as_str().to_owned());
+        }
+        let codec: Arc<dyn ProtocolCodec> =
+            if self.codec.builtin == Some(super::HttpsModelProtocol::OpenAiResponses) {
+                Arc::new(
+                    agent_codec_openai_responses::OpenAiResponsesCodec::for_call(
+                        self.codec.codec.profile().clone(),
+                        &call,
+                    ),
+                )
+            } else {
+                self.codec.codec.clone()
+            };
         let source = AttemptSource::Structured {
             allow_tool_chunks: !call.tools.is_empty(),
             call,
             remaining_tokens,
         };
-        hooked_stream(self.clone(), self.codec.codec.clone(), source, context).0
+        hooked_stream(self.clone(), codec, source, context).0
     }
 
     /// 为本次 HTTP 出站绑定凭据、计时和取消令牌，返回上游帧及解码上下文。
@@ -465,9 +480,15 @@ async fn run_attempt(
     let agent_id = call
         .as_ref()
         .and_then(|call| call.metadata.agent_id.clone());
-    let session_id = call
+    // Kernel and raw retry attempts have no structured call on the hook bus.
+    let session_id = context
+        .session_id
         .as_ref()
-        .and_then(|call| call.metadata.session_id.clone());
+        .map(|id| id.as_str().to_owned())
+        .or_else(|| {
+            call.as_ref()
+                .and_then(|call| call.metadata.session_id.clone())
+        });
     let (chunks, terminal) = decode_attempt(
         codec.clone(),
         frames,
@@ -872,7 +893,13 @@ fn encode_attempt(
             remaining_tokens,
             ..
         } => {
-            if provider.codec.builtin != Some(super::HttpsModelProtocol::OpenAiChat) {
+            if !matches!(
+                provider.codec.builtin,
+                Some(
+                    super::HttpsModelProtocol::OpenAiChat
+                        | super::HttpsModelProtocol::OpenAiResponses
+                )
+            ) {
                 return Err(ErrorCategory::Validation.into());
             }
             let encoded =

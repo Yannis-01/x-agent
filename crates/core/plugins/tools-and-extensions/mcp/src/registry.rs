@@ -6,6 +6,7 @@
 //!
 //! 登记表被整体丢弃时，连接和工具登记随各自的守卫一起回收。
 
+pub mod receipts;
 use crate::config;
 use crate::connection::{self, ConnectFailure, Link, Linked};
 use crate::decision::{self, Verdict};
@@ -135,6 +136,7 @@ impl Connected {
             runtime,
             discovery,
             scope,
+            &entry.scope,
             &entry.name,
             &tools,
             service,
@@ -229,6 +231,7 @@ pub(crate) struct McpReloaded {
 
 /// 启动登记表所需的依赖。
 pub(crate) struct RegistryOptions {
+    pub receipts: Option<Arc<dyn receipts::ReceiptJournal>>,
     /// 配置的读取与写入。
     pub store: Arc<dyn ConfigStore>,
     /// MCP 工具登记到的工具运行时。
@@ -248,6 +251,7 @@ pub(crate) struct RegistryOptions {
 
 /// 进程内的入口。请求经消息交给登记任务。
 pub(crate) struct Registry {
+    receipts: Option<Arc<dyn receipts::ReceiptJournal>>,
     tx: mpsc::Sender<Command>,
     elicitations: Arc<ElicitationRegistry>,
     /// 已连接的服务器和各自的工具数，供同步读取。
@@ -283,10 +287,14 @@ pub(crate) fn launch(
     let elicitations = ElicitationRegistry::new(options.hooks, Arc::clone(&sessions), workspace);
     let overview = Arc::new(std::sync::RwLock::new(BTreeMap::new()));
     let registry = Arc::new(Registry {
+        receipts: options.receipts,
         tx,
         elicitations: Arc::clone(&elicitations),
         overview: Arc::clone(&overview),
     });
+    if let Some(journal) = &registry.receipts {
+        journal.attach(receipts::ReceiptClient(Arc::downgrade(&registry)));
+    }
     let service = McpService::from_arc(Arc::clone(&registry) as Arc<dyn McpBackend>);
     let actor = Actor {
         store: options.store,
@@ -663,6 +671,7 @@ impl Actor {
                     Arc::clone(&self.runtime),
                     Arc::clone(&self.discovery),
                     &self.scope,
+                    &connected.entry.scope,
                     &server,
                     &tools,
                     self.service.clone(),
@@ -1302,7 +1311,7 @@ impl McpBackend for Registry {
                 .await?;
             // 配置里的 `timeout` 是单次工具调用的上限。
             let limit = call_limit(&connected, None);
-            call_connected(connected, &tool, arguments, limit).await
+            call_connected(connected, &tool, arguments, limit, self.receipts.as_deref()).await
         })
     }
 
@@ -1364,7 +1373,7 @@ impl McpToolHookExecutor for Registry {
                 .sessions()
                 .enter(&request.server, request.session_id.clone());
             let limit = call_limit(&connected, Some(request.deadline));
-            let call = call_connected(connected, &request.tool, request.arguments, limit);
+            let call = call_connected(connected, &request.tool, request.arguments, limit, None);
             tokio::select! {
                 biased;
                 _ = request.cancellation.cancelled() => Err(McpToolHookError::Cancelled),
@@ -1401,7 +1410,12 @@ async fn call_connected(
     tool: &str,
     arguments: serde_json::Value,
     limit: tokio::time::Instant,
+    journal: Option<&dyn receipts::ReceiptJournal>,
 ) -> Result<McpToolResult, McpError> {
+    let meta = journal
+        .map(|j| receipts::metadata(j, &connected, tool, &arguments))
+        .transpose()?
+        .flatten();
     let Some(arguments) = arguments.as_object().cloned() else {
         return Err(McpError::Invalid(
             "tool arguments must be an object".to_owned(),
@@ -1410,6 +1424,7 @@ async fn call_connected(
     let mut params = CallToolRequestParams::default();
     params.name = tool.to_owned().into();
     params.arguments = Some(arguments);
+    params.meta = meta;
     let outcome =
         tokio::time::timeout_at(limit, connected.linked.connection.peer.call_tool(params)).await;
     match outcome {

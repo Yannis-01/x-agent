@@ -1,11 +1,13 @@
 //! Cordis lifecycle adapter for `session-worktree`: publishes `SessionWorktreeService`,
 //! registers `worktree.*` config schema, attaches session lifecycle / `ToolBeforeEvent` escape
-//! guards, emits `session/cwd_change` / `session/worktree_enter` / `session/worktree_exit`,
+//! guards, emits `session-management/session/cwd_change` / `session-management/session/worktree_enter` / `session-management/session/worktree_exit`,
 //! and mounts `POST /api/v2/worktree/exit`.
 
 #[path = "session_worktree_http.rs"]
 mod session_worktree_http;
 
+use crate::codeagent::event_envelope::envelope_for;
+use crate::codeagent::event_envelope::unpack;
 use crate::codeagent::session_worktree::config::register_fields;
 use crate::codeagent::session_worktree::guard::evaluate_tool_before;
 use crate::codeagent::session_worktree::{
@@ -114,8 +116,13 @@ impl SessionWorktreeHost for CordisWorktreeHost {
         Box::pin(async move { directory_trusted(trust.as_deref(), directory).await })
     }
 
-    fn emit_cwd_changed(&self, payload: SessionCwdChangePayload) {
-        if let Err(error) = self.ctx.emit::<SessionCwdChangeEvent>(payload) {
+    fn emit_cwd_changed(&self, session_id: &SessionId, payload: SessionCwdChangePayload) {
+        if let Err(error) = self
+            .ctx
+            .emit::<SessionCwdChangeEvent>(envelope_for::<SessionCwdChangeEvent, _>(
+                session_id, payload,
+            ))
+        {
             tracing::warn!(
                 target: LOG_TARGET,
                 event = SessionCwdChangeEvent::NAME,
@@ -125,8 +132,12 @@ impl SessionWorktreeHost for CordisWorktreeHost {
         }
     }
 
-    fn emit_worktree_entered(&self, payload: SessionWorktreeEnterPayload) {
-        if let Err(error) = self.ctx.emit::<SessionWorktreeEnterEvent>(payload) {
+    fn emit_worktree_entered(&self, session_id: &SessionId, payload: SessionWorktreeEnterPayload) {
+        if let Err(error) =
+            self.ctx.emit::<SessionWorktreeEnterEvent>(
+                envelope_for::<SessionWorktreeEnterEvent, _>(session_id, payload),
+            )
+        {
             tracing::warn!(
                 target: LOG_TARGET,
                 event = SessionWorktreeEnterEvent::NAME,
@@ -136,8 +147,13 @@ impl SessionWorktreeHost for CordisWorktreeHost {
         }
     }
 
-    fn emit_worktree_exited(&self, payload: SessionWorktreeExitPayload) {
-        if let Err(error) = self.ctx.emit::<SessionWorktreeExitEvent>(payload) {
+    fn emit_worktree_exited(&self, session_id: &SessionId, payload: SessionWorktreeExitPayload) {
+        if let Err(error) = self
+            .ctx
+            .emit::<SessionWorktreeExitEvent>(envelope_for::<SessionWorktreeExitEvent, _>(
+                session_id, payload,
+            ))
+        {
             tracing::warn!(
                 target: LOG_TARGET,
                 event = SessionWorktreeExitEvent::NAME,
@@ -288,10 +304,11 @@ impl Plugin for SessionWorktree {
 
         context.on(Listener::<SessionStateRestoredEvent>::observer({
             let mgr = Arc::clone(&manager);
-            move |_, payload| {
+            move |_, envelope| {
+                let (session_id, _) = unpack(envelope);
                 let mgr = Arc::clone(&mgr);
                 async move {
-                    mgr.on_session_state_restored(&payload.session_id).await;
+                    mgr.on_session_state_restored(&session_id).await;
                     Ok(())
                 }
             }
@@ -300,10 +317,11 @@ impl Plugin for SessionWorktree {
 
         context.on(Listener::<SessionClosedEvent>::observer({
             let mgr = Arc::clone(&manager);
-            move |_, payload| {
+            move |_, envelope| {
+                let (session_id, _) = unpack(envelope);
                 let mgr = Arc::clone(&mgr);
                 async move {
-                    mgr.on_session_closed(&payload.session_id).await;
+                    mgr.on_session_closed(&session_id).await;
                     Ok(())
                 }
             }
@@ -354,8 +372,14 @@ fn stricter_decision(a: PreToolDecision, b: PreToolDecision) -> PreToolDecision 
     match (&a, &b) {
         (PreToolDecision::Deny { .. }, _) => a,
         (_, PreToolDecision::Deny { .. }) => b,
+        (PreToolDecision::Deferred { .. }, _) => a,
+        (_, PreToolDecision::Deferred { .. }) => b,
         (PreToolDecision::Ask { .. }, _) => a,
         (_, PreToolDecision::Ask { .. }) => b,
         _ => PreToolDecision::Allow,
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/plugin/codeagent/session_worktree.rs"]
+mod tests;

@@ -14,6 +14,8 @@ use context_management_contracts::session::session_media::{
 };
 use context_management_contracts::validate_session_id;
 
+use crate::codeagent::transcript_jsonl::TRANSCRIPT_SUFFIX;
+
 /// 媒体目录名。
 pub const MEDIA_DIR: &str = "media";
 
@@ -268,7 +270,8 @@ impl MediaLayout {
                 candidates.push((modified_time(&session_dir), session_dir));
                 continue;
             }
-            let transcript = project_dir.join(format!("{}.jsonl", session_id.as_str()));
+            let transcript =
+                project_dir.join(format!("{}{TRANSCRIPT_SUFFIX}", session_id.as_str()));
             if transcript.is_file() {
                 candidates.push((modified_time(&transcript), session_dir));
             }

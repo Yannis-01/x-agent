@@ -47,12 +47,14 @@ pub fn recorder() -> OperationRecorder {
 pub struct Fixture {
     pub runtime: Runtime,
     pub context: cordis_plugin_sdk::Context,
-    pub authority: ToolAuthority,
+    pub authority: Arc<ToolAuthority>,
     pub host: Arc<ToolRuntimeHost>,
     pub fiber: cordis_plugin_sdk::FiberHandle,
     pub service: Arc<ToolRuntimeService>,
     pub discovery: Arc<ToolSessionDiscoveryService>,
     pub calls: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+    /// The call ids the deferred tools were invoked with, in order.
+    pub call_ids: Arc<Mutex<Vec<String>>>,
 }
 
 pub struct DeferredTool {
@@ -63,10 +65,10 @@ pub struct DeferredTool {
 
 impl Fixture {
     pub async fn new(deferred: Vec<DeferredTool>) -> Self {
-        let authority = ToolAuthority::new();
+        let authority = Arc::new(ToolAuthority::new());
         let host = Arc::new(
             ToolRuntimeHost::new(
-                authority.verifier(),
+                Arc::clone(&authority),
                 limits(),
                 tokio::runtime::Handle::current(),
                 recorder(),
@@ -92,6 +94,7 @@ impl Fixture {
             .flatten()
             .unwrap();
         let calls = Arc::new(Mutex::new(Vec::new()));
+        let call_ids = Arc::new(Mutex::new(Vec::new()));
         let fixture = Self {
             runtime,
             context,
@@ -101,6 +104,7 @@ impl Fixture {
             service,
             discovery,
             calls,
+            call_ids,
         };
         fixture.register_deferred(deferred).await;
         fixture
@@ -109,12 +113,19 @@ impl Fixture {
     async fn register_deferred(&self, deferred: Vec<DeferredTool>) {
         for tool in deferred {
             let calls = self.calls.clone();
+            let call_ids = self.call_ids.clone();
             let name = tool.name.to_owned();
             let executor: ToolExecutor = Arc::new(move |execution: ToolExecution| {
                 let calls = calls.clone();
+                let call_ids = call_ids.clone();
                 let name = name.clone();
                 Box::pin(async move {
-                    let arguments = execution.prepared().effective_arguments().clone();
+                    let prepared = execution.prepared();
+                    let arguments = prepared.effective_arguments().clone();
+                    call_ids
+                        .lock()
+                        .unwrap()
+                        .push(prepared.call().call_id.as_str().to_owned());
                     calls
                         .lock()
                         .unwrap()
@@ -189,8 +200,19 @@ impl Fixture {
         arguments: serde_json::Value,
         session: &str,
     ) -> serde_json::Value {
+        self.call_with_id(name, arguments, session, "call").await
+    }
+
+    /// Invoke one tool through the runtime under the given call id.
+    pub async fn call_with_id(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+        session: &str,
+        call_id: &str,
+    ) -> serde_json::Value {
         let call = ToolCall {
-            call_id: "call".into(),
+            call_id: call_id.into(),
             name: ToolName::new(name).unwrap(),
             arguments,
         };

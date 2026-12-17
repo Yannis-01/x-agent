@@ -10,20 +10,28 @@ plugin_id = "ecosystem_compatibility"
 logical_plugins = ["ecosystem_compatibility"]
 
 [dependencies]
-codeagent-compatibility-sidecar-manager = { path = "../../../../compatibility/sidecar-manager" }
+core-runtime-services = { path = "../../../contracts/core-runtime-services" }
+codeagent-compatibility-plugin-host-manager = { path = "../../../../compatibility/plugin-host-manager" }
+codeagent-plugin-sdk-integration = { path = "../../interfaces-and-services/sdk-integration" }
 codeagent-plugin-tool-runtime = { path = "../tool-runtime" }
 agent-runtime-contracts = { workspace = true }
+cac-llm-contracts = { workspace = true }
 context-management-contracts = { workspace = true }
 tool-execution-contracts = { workspace = true }
-cmdline-contracts = { path = "../../../contracts/cmdline-contracts" }
 goal-contracts = { workspace = true }
 shell-contracts = { workspace = true }
+skill-command-contracts = { path = "../../../contracts/skill-command-contracts" }
 core-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
 cordis-plugin-sdk = { workspace = true }
 serde_json = "1"
+time = { version = "0.3", features = ["formatting"] }
+tokio = { version = "1", features = ["rt", "sync"] }
 tracing = "0.1"
 
 [dev-dependencies]
+async-trait = "0.1"
+external-wire = { path = "../../../../compatibility/external-wire" }
 tokio = { version = "1", features = ["macros", "rt"] }
 codeagent-plugin-observability-service = { path = "../../observability/observability-service" }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }

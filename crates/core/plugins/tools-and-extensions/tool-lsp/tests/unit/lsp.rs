@@ -1,4 +1,5 @@
 use super::*;
+use language_service_contracts::{LanguageFuture, LspResult};
 use std::path::PathBuf;
 
 struct Fixed {
@@ -9,55 +10,74 @@ struct Fixed {
     edges: Option<Vec<CallEdge>>,
 }
 impl LanguageService for Fixed {
-    fn is_connected(&self) -> bool {
-        self.connected
+    fn is_connected<'a>(&'a self, _path: &std::path::Path) -> LanguageFuture<'a, bool> {
+        Box::pin(std::future::ready(self.connected))
     }
-    fn definition(
-        &self,
+    fn definition<'a>(
+        &'a self,
         _path: &std::path::Path,
         _position: LspPosition,
-    ) -> Option<Vec<SymbolLocation>> {
-        self.locations.clone()
+    ) -> LanguageFuture<'a, LspResult<Vec<SymbolLocation>>> {
+        Box::pin(std::future::ready(self.locations.clone().map(Ok)))
     }
-    fn references(
-        &self,
+    fn references<'a>(
+        &'a self,
         _path: &std::path::Path,
         _position: LspPosition,
-    ) -> Option<Vec<SymbolLocation>> {
-        self.locations.clone()
+    ) -> LanguageFuture<'a, LspResult<Vec<SymbolLocation>>> {
+        Box::pin(std::future::ready(self.locations.clone().map(Ok)))
     }
-    fn hover(&self, _path: &std::path::Path, _position: LspPosition) -> Option<Hover> {
-        Some(Hover {
+    fn hover<'a>(
+        &'a self,
+        _path: &std::path::Path,
+        _position: LspPosition,
+    ) -> LanguageFuture<'a, LspResult<Hover>> {
+        Box::pin(std::future::ready(Some(Ok(Hover {
             contents: "fn example() -> i32".into(),
-        })
+        }))))
     }
-    fn document_symbols(&self, _path: &std::path::Path) -> Option<Vec<Symbol>> {
-        self.symbols.clone()
+    fn document_symbols<'a>(
+        &'a self,
+        _path: &std::path::Path,
+    ) -> LanguageFuture<'a, LspResult<Vec<Symbol>>> {
+        Box::pin(std::future::ready(self.symbols.clone().map(Ok)))
     }
-    fn workspace_symbols(&self, _query: &str) -> Option<Vec<Symbol>> {
-        self.symbols.clone()
+    fn workspace_symbols<'a>(
+        &'a self,
+        _directory: &std::path::Path,
+        _query: &'a str,
+    ) -> LanguageFuture<'a, LspResult<Vec<Symbol>>> {
+        Box::pin(std::future::ready(self.symbols.clone().map(Ok)))
     }
-    fn implementation(
-        &self,
+    fn implementation<'a>(
+        &'a self,
         _path: &std::path::Path,
         _position: LspPosition,
-    ) -> Option<Vec<SymbolLocation>> {
-        self.locations.clone()
+    ) -> LanguageFuture<'a, LspResult<Vec<SymbolLocation>>> {
+        Box::pin(std::future::ready(self.locations.clone().map(Ok)))
     }
-    fn call_hierarchy_prepare(
-        &self,
+    fn call_hierarchy_prepare<'a>(
+        &'a self,
         _path: &std::path::Path,
         _position: LspPosition,
-    ) -> Option<Vec<CallHierarchyItem>> {
-        self.items.clone()
+    ) -> LanguageFuture<'a, LspResult<Vec<CallHierarchyItem>>> {
+        Box::pin(std::future::ready(self.items.clone().map(Ok)))
     }
-    fn incoming_calls(&self, _item: &CallHierarchyItem) -> Option<Vec<CallEdge>> {
-        self.edges.clone()
+    fn incoming_calls<'a>(
+        &'a self,
+        _item: &'a CallHierarchyItem,
+    ) -> LanguageFuture<'a, LspResult<Vec<CallEdge>>> {
+        Box::pin(std::future::ready(self.edges.clone().map(Ok)))
     }
-    fn outgoing_calls(&self, _item: &CallHierarchyItem) -> Option<Vec<CallEdge>> {
-        self.edges.clone()
+    fn outgoing_calls<'a>(
+        &'a self,
+        _item: &'a CallHierarchyItem,
+    ) -> LanguageFuture<'a, LspResult<Vec<CallEdge>>> {
+        Box::pin(std::future::ready(self.edges.clone().map(Ok)))
     }
-    fn did_change(&self, _path: &std::path::Path) {}
+    fn did_change<'a>(&'a self, _path: &std::path::Path) -> LanguageFuture<'a, ()> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
 struct IgnoreAll;
@@ -174,8 +194,8 @@ fn gitignore_filtering_drops_ignored_locations_in_batches() {
     assert!(filter_locations(Vec::new(), &IgnoreAll).is_empty());
 }
 
-#[test]
-fn a_missing_server_becomes_guidance_text_and_an_unconnected_service_is_degraded() {
+#[tokio::test]
+async fn a_missing_server_becomes_guidance_text_and_an_unconnected_service_is_degraded() {
     let service = Fixed {
         connected: true,
         locations: None,
@@ -183,11 +203,14 @@ fn a_missing_server_becomes_guidance_text_and_an_unconnected_service_is_degraded
         items: None,
         edges: None,
     };
-    let output = locations(
-        LspOperation::GoToDefinition,
-        service.definition(Path::new("/work/a.rs"), LspPosition::default()),
-        &IgnoreNone,
-    );
+    let found = service
+        .definition(Path::new("/work/a.rs"), LspPosition::default())
+        .await;
+    let output = match settle(found) {
+        Settled::Missing => None,
+        Settled::Failed(error) => Some(failed(LspOperation::GoToDefinition, error)),
+        Settled::Found(found) => locations(LspOperation::GoToDefinition, Some(found), &IgnoreNone),
+    };
     assert!(output.is_none(), "a missing server is signalled by None");
     assert!(
         render_result(&Output {
@@ -201,6 +224,18 @@ fn a_missing_server_becomes_guidance_text_and_an_unconnected_service_is_degraded
         .contains("No LSP server available")
     );
 
+    // 服务器处理了请求但返回错误时，原因进入 `error` 字段，结果被标记为失败。
+    let error = failed(
+        LspOperation::GoToDefinition,
+        "-32603: internal error".into(),
+    );
+    assert_eq!(error.error.as_deref(), Some("-32603: internal error"));
+    assert_eq!(error.result, "The language server reported an error");
+    // 对模型呈现时，错误原因就是结果内容，并且这次调用被标记为失败。
+    let presented = describe(&ToolRawOutput::new(serde_json::to_value(&error).unwrap())).unwrap();
+    assert_eq!(presented.content, "-32603: internal error");
+    assert!(presented.is_error);
+
     let service = Fixed {
         connected: false,
         locations: Some(vec![location("/work/a.rs", 1)]),
@@ -208,7 +243,7 @@ fn a_missing_server_becomes_guidance_text_and_an_unconnected_service_is_degraded
         items: None,
         edges: None,
     };
-    assert!(!service.is_connected());
+    assert!(!service.is_connected(Path::new("/work/a.rs")).await);
 }
 
 #[test]

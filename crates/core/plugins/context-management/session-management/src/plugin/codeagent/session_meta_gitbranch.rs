@@ -1,16 +1,18 @@
 //! `session-meta-gitbranch` 的 Cordis 适配入口：把 [`SessionMetaGitBranch`] 接到会话元数据上。
 //!
 //! 服务类型由共享契约层定义，本 crate 只负责生命周期：`prepare` 生成运行输入 → `inject`
-//! 声明 `SessionMetaService` / `SessionService` 依赖（`GitService` 可选）→ `apply` 订阅分支
-//! 可能变化的五个时点。
+//! 声明 `SessionMetaService` / `SessionService` / `PendingInits` 依赖（`GitService` 可选）→
+//! `apply` 订阅分支可能变化的时点。
 //!
 //! 订阅约定：
-//! - `session-meta/create`：新建会话时按会话当前工作目录探测一次；
-//! - `session/state-restored`：会话恢复（进程重启后重新打开）时按恢复的工作目录刷新一次，
+//! - `session-management/session-meta/create`：新建会话时按会话当前工作目录探测一次；
+//! - `session-management/session/state-restored`：会话恢复（进程重启后重新打开）时按恢复的工作目录刷新一次，
 //!   停摆期间换过的分支不会一直留在元数据里；
-//! - `session/cwd_change`：`cd` 成功后按新目录重新探测；
-//! - `session/worktree_enter`：进入隔离 Worktree 时分支由 Worktree 记录直接给出；
-//! - `session/worktree_exit`：退出后按切回的原始目录重新探测。
+//! - `session-management/session/cwd_change`：`cd` 成功后按新目录重新探测；
+//! - `session-management/session/worktree_enter`：进入隔离 Worktree 时分支由 Worktree 记录直接给出；
+//! - `session-management/session/worktree_exit`：退出后按切回的原始目录重新探测。
+//! - `session-management/message/created`：会话落盘后的第一条消息补写前面因会话尚未落盘而跳过的分支（按值比对，
+//!   已有相同值时不重复写）。
 //!
 //! 监听器里的失败都不外溢：调用方的会话创建、`cd` 与 Worktree 切换都不等待、也不因它失败。
 //!
@@ -22,13 +24,16 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
+use context_management_contracts::EventEnvelope;
 use context_management_contracts::session::service::session_meta::SessionMetaCreateEvent;
 use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
 use context_management_contracts::session::service::{
-    SessionMetaService, SessionService, SessionStateRestoredEvent, SessionWorktreeEnterEvent,
-    SessionWorktreeExitEvent,
+    MessageCreatedEvent, SessionMetaService, SessionService, SessionStateRestoredEvent,
+    SessionWorktreeEnterEvent, SessionWorktreeExitEvent,
 };
-use context_management_contracts::session::session::SessionStateRestoredPayload;
+use context_management_contracts::session::session::{
+    MessageCreatedPayload, SessionStateRestoredPayload,
+};
 use context_management_contracts::session::session_meta::MetaCreatePayload;
 use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
 use context_management_contracts::session::session_meta_gitbranch::GIT_BRANCH_PLUGIN_NAME;
@@ -40,7 +45,9 @@ use cordis_plugin_sdk::{
 };
 use git_contracts::GitService;
 
+use crate::codeagent::event_envelope::unpack;
 use crate::codeagent::session_meta_gitbranch::SessionMetaGitBranch;
+use crate::codeagent::transcript::PendingInits;
 
 /// `session-meta-gitbranch` 的装配错误。
 #[derive(Debug, thiserror::Error)]
@@ -71,11 +78,12 @@ impl Plugin for SessionMetaGitBranchPlugin {
     }
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
-        // 会话目录经会话服务读取、分支事实经 session-meta 写入，都不可缺席。git 服务缺席时
-        // 插件照常激活，只是不探测、不写值（见组件文档）。
+        // 会话目录经会话服务读取、分支事实经 session-meta 写入、会话是否已落盘经 pending-init，
+        // 都不可缺席。git 服务缺席时插件照常激活，只是不探测、不写值（见组件文档）。
         InjectSpec::none()
             .require::<SessionMetaService>()
             .require::<SessionService>()
+            .require::<PendingInits>()
             .optional::<GitService>()
     }
 
@@ -86,12 +94,14 @@ impl Plugin for SessionMetaGitBranchPlugin {
     ) -> Result<(), Self::ApplyError> {
         let meta = ctx.service_snapshot::<SessionMetaService>()?;
         let sessions = ctx.service_snapshot::<SessionService>()?;
+        let pending = ctx.service_snapshot::<PendingInits>()?;
         let git = ctx.service_snapshot::<GitService>().ok();
-        let branch = SessionMetaGitBranch::new(meta, git);
+        let branch = SessionMetaGitBranch::new(meta, git, (*pending).clone());
         mount_session_created(&ctx, &branch, &sessions)?;
         mount_session_restored(&ctx, &branch)?;
         mount_directory_changes(&ctx, &branch)?;
         mount_worktree_changes(&ctx, &branch)?;
+        mount_first_message(&ctx, &branch, &sessions)?;
         Ok(())
     }
 }
@@ -105,13 +115,42 @@ fn mount_session_created(
     let branch = branch.clone();
     let sessions = Arc::clone(sessions);
     ctx.on(Listener::<SessionMetaCreateEvent>::new(
-        move |_ctx, payload: MetaCreatePayload| {
+        move |_ctx, envelope: EventEnvelope<MetaCreatePayload>| {
             let branch = branch.clone();
             let sessions = Arc::clone(&sessions);
             async move {
+                let (session_id, _) = unpack(envelope);
                 // 会话只带工作区标识时读不到目录：没有可探测的目录就不写。
-                if let Ok(directory) = sessions.api.get_cwd(&payload.session_id) {
-                    branch.refresh(&payload.session_id, &directory).await;
+                if let Ok(directory) = sessions.api.get_cwd(&session_id) {
+                    branch.refresh(&session_id, &directory).await;
+                }
+                Ok(())
+            }
+        },
+    ))
+    .map(|_| ())
+}
+
+/// 会话落盘后的第一条消息：补写创建时因会话尚未落盘而跳过的分支。
+///
+/// 只在还没有分支记录时探测（[`SessionMetaGitBranch::refresh_if_absent`]），因此后续消息只多一次
+/// 内存投影读，不会每轮跑一次 git 探测。
+fn mount_first_message(
+    ctx: &PluginRunContext,
+    branch: &SessionMetaGitBranch,
+    sessions: &Arc<SessionService>,
+) -> Result<(), ResourceError> {
+    let branch = branch.clone();
+    let sessions = Arc::clone(sessions);
+    ctx.on(Listener::<MessageCreatedEvent>::new(
+        move |_ctx, envelope: EventEnvelope<MessageCreatedPayload>| {
+            let branch = branch.clone();
+            let sessions = Arc::clone(&sessions);
+            async move {
+                let (session_id, _) = unpack(envelope);
+                // 会话只带工作区标识时读不到目录：没有可探测的目录就不写。
+                if let Ok(directory) = sessions.api.get_cwd(&session_id) {
+                    branch.refresh_if_absent(&session_id, &directory).await;
                 }
                 Ok(())
             }
@@ -127,10 +166,11 @@ fn mount_session_restored(
 ) -> Result<(), ResourceError> {
     let branch = branch.clone();
     ctx.on(Listener::<SessionStateRestoredEvent>::new(
-        move |_ctx, payload: SessionStateRestoredPayload| {
+        move |_ctx, envelope: EventEnvelope<SessionStateRestoredPayload>| {
             let branch = branch.clone();
             async move {
-                branch.refresh(&payload.session_id, &payload.cwd).await;
+                let (session_id, payload) = unpack(envelope);
+                branch.refresh(&session_id, &payload.cwd).await;
                 Ok(())
             }
         },
@@ -145,12 +185,11 @@ fn mount_directory_changes(
 ) -> Result<(), ResourceError> {
     let branch = branch.clone();
     ctx.on(Listener::<SessionCwdChangeEvent>::new(
-        move |_ctx, payload: SessionCwdChangePayload| {
+        move |_ctx, envelope: EventEnvelope<SessionCwdChangePayload>| {
             let branch = branch.clone();
             async move {
-                branch
-                    .refresh(&payload.session_id, &payload.directory)
-                    .await;
+                let (session_id, payload) = unpack(envelope);
+                branch.refresh(&session_id, &payload.directory).await;
                 Ok(())
             }
         },
@@ -165,10 +204,10 @@ fn mount_worktree_changes(
 ) -> Result<(), ResourceError> {
     let entered = branch.clone();
     ctx.on(Listener::<SessionWorktreeEnterEvent>::new(
-        move |_ctx, payload: SessionWorktreeEnterPayload| {
+        move |_ctx, envelope: EventEnvelope<SessionWorktreeEnterPayload>| {
             let entered = entered.clone();
             async move {
-                let session_id = payload.worktree.session_id.clone();
+                let (session_id, payload) = unpack(envelope);
                 entered
                     .record(&session_id, Some(&payload.worktree.worktree_branch))
                     .await;
@@ -178,12 +217,11 @@ fn mount_worktree_changes(
     ))?;
     let exited = branch.clone();
     ctx.on(Listener::<SessionWorktreeExitEvent>::new(
-        move |_ctx, payload: SessionWorktreeExitPayload| {
+        move |_ctx, envelope: EventEnvelope<SessionWorktreeExitPayload>| {
             let exited = exited.clone();
             async move {
-                exited
-                    .refresh(&payload.session_id, &payload.original_cwd)
-                    .await;
+                let (session_id, payload) = unpack(envelope);
+                exited.refresh(&session_id, &payload.original_cwd).await;
                 Ok(())
             }
         },

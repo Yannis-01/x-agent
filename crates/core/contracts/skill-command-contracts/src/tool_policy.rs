@@ -36,6 +36,16 @@ use std::time::{Duration, Instant};
 /// 被丢弃，不会套到这个会话之后的普通输入上。
 const PENDING_LIFETIME: Duration = Duration::from_secs(600);
 
+/// 一组等待绑定到运行上的权限规则，由命令的斜杠调用登记，运行开始时取出。
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PendingRules {
+    /// 登记时这个会话里正在进行的运行；没有时为空。
+    run_at_record: Option<String>,
+    recorded_at: Instant,
+    allow: Vec<String>,
+    deny: Vec<String>,
+}
+
 /// 最多记住多少个会话。超过时先忘记没有限制的会话。
 const REMEMBERED_SESSIONS: usize = 10_000;
 
@@ -70,6 +80,9 @@ struct Session {
 
 static SESSIONS: Mutex<BTreeMap<String, Session>> = Mutex::new(BTreeMap::new());
 
+/// 每个会话里等待绑定到运行上的权限规则。
+static PENDING_RULES: Mutex<BTreeMap<String, Vec<PendingRules>>> = Mutex::new(BTreeMap::new());
+
 /// 从文件头的写法里取出可以被限制的工具名称。
 ///
 /// 名称首尾的空白被去掉，重复的只算一次。带有参数条件的写法（名称后面有
@@ -82,6 +95,20 @@ pub fn tool_names(entries: &[String]) -> BTreeSet<String> {
             (!entry.is_empty() && !entry.contains('(')).then(|| entry.to_owned())
         })
         .collect()
+}
+
+/// 资产声明的工具规则中，需要交给权限模块的部分：`allowed-tools` 的全部条目，
+/// 以及 `disallowed-tools` 里带有参数条件的条目。
+///
+/// 只有工具名的禁用条目已经通过 [`restrict`] 从发给模型的工具清单里剔除，
+/// 不在这里重复；带有参数条件的条目无法在工具清单里区分，只能由权限模块拒绝。
+pub fn permission_rules(allowed: &[String], disallowed: &[String]) -> (Vec<String>, Vec<String>) {
+    let deny = disallowed
+        .iter()
+        .filter(|entry| entry.contains('('))
+        .cloned()
+        .collect();
+    (allowed.to_vec(), deny)
 }
 
 /// 登记一条工具限制。`entries` 是文件头里 `disallowed-tools` 的原始写法。
@@ -110,6 +137,62 @@ pub fn restrict(session_id: &str, scope: Scope, entries: &[String]) {
 /// 判断自己适用于哪一次运行。
 pub fn disallowed_tools(session_id: &str, run_id: &str) -> BTreeSet<String> {
     disallowed_tools_at(session_id, run_id, Instant::now())
+}
+
+/// 登记一组等待绑定到下一次运行上的权限规则。
+///
+/// 命令由用户以 `/名称` 调用时，它声明的规则属于接下来开始的那一次运行。
+/// 那次运行还没有开始，所以先记在这里，等它开始时由 [`take_permission_rules`] 取出。
+pub fn queue_permission_rules(session_id: &str, allow: Vec<String>, deny: Vec<String>) {
+    if session_id.is_empty() || (allow.is_empty() && deny.is_empty()) {
+        return;
+    }
+    let sessions = lock();
+    let run_at_record = sessions
+        .get(session_id)
+        .and_then(|session| session.current_run.clone());
+    let mut pending = pending_rules();
+    pending
+        .entry(session_id.to_owned())
+        .or_default()
+        .push(PendingRules {
+            run_at_record,
+            recorded_at: Instant::now(),
+            allow,
+            deny,
+        });
+}
+
+/// 一次运行开始时，取出属于它的权限规则；没有时返回空。
+///
+/// 只取出登记时不是“正在进行”的那次运行所对应的规则，并且丢弃过期的规则。
+pub fn take_permission_rules(session_id: &str, run_id: &str) -> (Vec<String>, Vec<String>) {
+    let now = Instant::now();
+    let mut pending = pending_rules();
+    let Some(entries) = pending.get_mut(session_id) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut allow = Vec::new();
+    let mut deny = Vec::new();
+    entries.retain_mut(|entry| {
+        let expired = now.duration_since(entry.recorded_at) >= PENDING_LIFETIME;
+        let applies = !expired && entry.run_at_record.as_deref() != Some(run_id);
+        if applies {
+            allow.append(&mut entry.allow);
+            deny.append(&mut entry.deny);
+        }
+        !applies && !expired
+    });
+    if entries.is_empty() {
+        pending.remove(session_id);
+    }
+    (allow, deny)
+}
+
+fn pending_rules() -> std::sync::MutexGuard<'static, BTreeMap<String, Vec<PendingRules>>> {
+    PENDING_RULES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn disallowed_tools_at(session_id: &str, run_id: &str, now: Instant) -> BTreeSet<String> {

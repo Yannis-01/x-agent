@@ -65,7 +65,7 @@ fn assistant_line(n: usize, timestamp: Option<&str>) -> Vec<u8> {
         "assistant",
         n,
         timestamp,
-        json!({"content": [{"part_type": "text", "text": "ok"}]}),
+        json!({"content": [{"type": "text", "text": "ok"}]}),
     )
 }
 
@@ -129,7 +129,7 @@ fn assert_io_error_without_session(result: Result<Vec<TranscriptSummary>, Transc
 fn three_sessions(config_home: &Path) -> [PathBuf; 3] {
     [
         write_file(
-            &file_in(config_home, "D--work", &format!("{SESSION_A}.jsonl")),
+            &file_in(config_home, "D--work", &format!("{SESSION_A}.v2.jsonl")),
             [
                 user_line(1, "first a", Some(&iso(10))),
                 assistant_line(2, Some(&iso(20))),
@@ -137,7 +137,7 @@ fn three_sessions(config_home: &Path) -> [PathBuf; 3] {
             .concat(),
         ),
         write_file(
-            &file_in(config_home, "C--other", &format!("{SESSION_B}.jsonl")),
+            &file_in(config_home, "C--other", &format!("{SESSION_B}.v2.jsonl")),
             [
                 user_line(1, "first b", Some(&iso(30))),
                 assistant_line(2, Some(&iso(40))),
@@ -146,7 +146,7 @@ fn three_sessions(config_home: &Path) -> [PathBuf; 3] {
             .concat(),
         ),
         write_file(
-            &file_in(config_home, "D--work", &format!("{SESSION_C}.jsonl")),
+            &file_in(config_home, "D--work", &format!("{SESSION_C}.v2.jsonl")),
             [
                 user_line(1, "first c", Some(&iso(5))),
                 assistant_line(2, Some(&iso(59))),
@@ -257,15 +257,15 @@ async fn scan_breaks_updated_at_ties_by_session_id_ascending() {
     // 三个会话 updated_at 相同。文件名就是会话 ID，同一目录内按名字遍历的顺序恒等于字母序，
     // 所以把目录名反过来放：按名字遍历得到 C、B、A，期望结果必须是 A、B、C。
     write_file(
-        &file_in(config_home.path(), "aaa", &format!("{SESSION_C}.jsonl")),
+        &file_in(config_home.path(), "aaa", &format!("{SESSION_C}.v2.jsonl")),
         user_line(1, "c", Some(&iso(30))),
     );
     write_file(
-        &file_in(config_home.path(), "mmm", &format!("{SESSION_B}.jsonl")),
+        &file_in(config_home.path(), "mmm", &format!("{SESSION_B}.v2.jsonl")),
         user_line(1, "b", Some(&iso(30))),
     );
     write_file(
-        &file_in(config_home.path(), "zzz", &format!("{SESSION_A}.jsonl")),
+        &file_in(config_home.path(), "zzz", &format!("{SESSION_A}.v2.jsonl")),
         user_line(1, "a", Some(&iso(30))),
     );
     assert_eq!(
@@ -278,7 +278,7 @@ async fn scan_breaks_updated_at_ties_by_session_id_ascending() {
 async fn first_prompt_prefers_first_prompt_entry_then_user_text_and_truncates() {
     let config_home = tempfile::tempdir().unwrap();
     let layout = Layout::new(config_home.path());
-    let p = |id: &str| file_in(config_home.path(), "p", &format!("{id}.jsonl"));
+    let p = |id: &str| file_in(config_home.path(), "p", &format!("{id}.v2.jsonl"));
 
     // A：`first-prompt` 条目优先于任何 user 行，哪怕它排在 user 行之后。
     write_file(
@@ -309,8 +309,8 @@ async fn first_prompt_prefers_first_prompt_entry_then_user_text_and_truncates() 
             1,
             None,
             json!({"content": [
-                {"part_type": "text", "text": "block text"},
-                {"part_type": "text", "text": "second block"},
+                {"type": "text", "text": "block text"},
+                {"type": "text", "text": "second block"},
             ]}),
         ),
     );
@@ -345,7 +345,7 @@ async fn first_prompt_prefers_first_prompt_entry_then_user_text_and_truncates() 
 async fn first_prompt_skips_meta_users_and_content_without_text() {
     let config_home = tempfile::tempdir().unwrap();
     let layout = Layout::new(config_home.path());
-    let p = |id: &str| file_in(config_home.path(), "p", &format!("{id}.jsonl"));
+    let p = |id: &str| file_in(config_home.path(), "p", &format!("{id}.v2.jsonl"));
 
     // A：旁路 user（isMeta=true）、content 为数字 / 对象 / 空串 / 首 text 块为空 / 数组里没有
     //    text 块的 user 都不算，assistant 行即使有文本也不算，直到一条真正的文本 user。
@@ -353,15 +353,15 @@ async fn first_prompt_skips_meta_users_and_content_without_text() {
         &p(SESSION_A),
         [
             line(json!({"type": "user", "uuid": "u-1", "isMeta": true, "message": {"content": "meta"}})),
-            line(json!({"type": "user", "uuid": "u-2", "isMeta": true, "message": {"content": [{"part_type": "text", "text": "meta block"}]}})),
+            line(json!({"type": "user", "uuid": "u-2", "isMeta": true, "message": {"content": [{"type": "text", "text": "meta block"}]}})),
             line(json!({"type": "user", "uuid": "u-3", "message": {"content": 42}})),
             line(json!({"type": "user", "uuid": "u-4", "message": {"content": {"role": "user", "content": "nested"}}})),
             line(json!({"type": "user", "uuid": "u-5", "message": {"content": ""}})),
-            line(json!({"type": "user", "uuid": "u-6", "message": {"content": [{"part_type": "image"}, {"part_type": "text", "text": ""}]}})),
-            line(json!({"type": "user", "uuid": "u-7", "message": {"content": [{"part_type": "tool_result", "tool_use_id": "t"}]}})),
+            line(json!({"type": "user", "uuid": "u-6", "message": {"content": [{"type": "image"}, {"type": "text", "text": ""}]}})),
+            line(json!({"type": "user", "uuid": "u-7", "message": {"content": [{"type": "tool_result", "tool_use_id": "t"}]}})),
             line(json!({"type": "user", "uuid": "u-8", "message": {"content": []}})),
             line(json!({"type": "assistant", "uuid": "a-1", "message": {"content": "assistant text"}})),
-            line(json!({"type": "user", "uuid": "u-9", "message": {"content": [{"part_type": "text", "text": "real"}]}})),
+            line(json!({"type": "user", "uuid": "u-9", "message": {"content": [{"type": "text", "text": "real"}]}})),
         ]
         .concat(),
     );
@@ -473,7 +473,7 @@ async fn scan_counts_messages_exactly_even_beyond_tail_window() {
     // 总大小远超 64KB 的 head 窗口：末尾那条带时间戳的行在窗口之外。
     assert!(bytes.len() as u64 > TAIL_WINDOW_BYTES);
     let path = write_file(
-        &file_in(config_home.path(), "p", &format!("{SESSION_A}.jsonl")),
+        &file_in(config_home.path(), "p", &format!("{SESSION_A}.v2.jsonl")),
         &bytes,
     );
 
@@ -499,17 +499,17 @@ async fn scan_skips_corrupt_and_non_uuid_files() {
     let p = |name: &str| file_in(config_home.path(), "p", name);
 
     // 文件名不是 UUID 形状：即使内容合法也跳过。
-    write_file(&p("notes.jsonl"), user_line(1, "notes", None));
+    write_file(&p("notes.v2.jsonl"), user_line(1, "notes", None));
     // UUID 形状但内容损坏（非空却无一行可解析）：跳过。
     write_file(
-        &p(&format!("{SESSION_A}.jsonl")),
+        &p(&format!("{SESSION_A}.v2.jsonl")),
         b"{broken json\n{\"type\":\"nope\"}\n\n   \n",
     );
-    // UUID 形状但扩展名不是 .jsonl / 是目录：跳过。
+    // UUID 形状但扩展名不是 .v2.jsonl / 是目录：跳过。
     write_file(&p(&format!("{SESSION_B}.txt")), user_line(1, "txt", None));
-    fs::create_dir_all(p(&format!("{SESSION_C}.jsonl"))).unwrap();
+    fs::create_dir_all(p(&format!("{SESSION_C}.v2.jsonl"))).unwrap();
     // 唯一合法的会话。
-    write_file(&p(&format!("{SESSION_D}.jsonl")), user_line(1, "ok", None));
+    write_file(&p(&format!("{SESSION_D}.v2.jsonl")), user_line(1, "ok", None));
 
     assert_eq!(
         session_ids(&scan_summaries(&layout, None).await.unwrap()),
@@ -522,7 +522,7 @@ async fn scan_lists_an_empty_session_file_with_zero_messages() {
     let config_home = tempfile::tempdir().unwrap();
     let layout = Layout::new(config_home.path());
     // 空文件是尚未写入任何条目的会话：列出，0 条消息，时间戳取 mtime。
-    let path = file_in(config_home.path(), "p", &format!("{SESSION_A}.jsonl"));
+    let path = file_in(config_home.path(), "p", &format!("{SESSION_A}.v2.jsonl"));
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     File::create(&path)
         .unwrap()
@@ -544,7 +544,7 @@ async fn scan_lists_an_empty_session_file_with_zero_messages() {
 async fn scan_falls_back_to_file_mtime_when_no_timestamp_is_parseable() {
     let config_home = tempfile::tempdir().unwrap();
     let layout = Layout::new(config_home.path());
-    let p = |id: &str| file_in(config_home.path(), "p", &format!("{id}.jsonl"));
+    let p = |id: &str| file_in(config_home.path(), "p", &format!("{id}.v2.jsonl"));
     let mtime = Duration::from_millis(1_700_000_000_000);
 
     // A：时间戳缺失 / 为 null / 无法解析 → created_at = updated_at = mtime（2023 年）。
@@ -588,7 +588,7 @@ async fn scan_falls_back_to_file_mtime_when_no_timestamp_is_parseable() {
 async fn first_prompt_comes_from_the_head_window_only() {
     let config_home = tempfile::tempdir().unwrap();
     let layout = Layout::new(config_home.path());
-    let p = |id: &str| file_in(config_home.path(), "p", &format!("{id}.jsonl"));
+    let p = |id: &str| file_in(config_home.path(), "p", &format!("{id}.v2.jsonl"));
     let filler: Vec<u8> = (0..1500).flat_map(|n| assistant_line(n, None)).collect();
     assert!(filler.len() as u64 > TAIL_WINDOW_BYTES);
 
@@ -634,20 +634,20 @@ async fn scan_ignores_non_project_entries_and_nested_directories() {
         &config_home.path().join("projects").join("README"),
         user_line(1, "readme", None),
     );
-    // 子代理转录与更深层级里的文件不匹配 projects/*/*.jsonl。
+    // 子代理转录与更深层级里的文件不匹配 projects/*/*.v2.jsonl。
     write_file(
         &file_in(config_home.path(), "p", SESSION_A)
             .join("subagents")
-            .join("agent-a1b2-.jsonl"),
+            .join("agent-a1b2-.v2.jsonl"),
         user_line(1, "agent", None),
     );
     write_file(
-        &file_in(config_home.path(), "p", "nested").join(format!("{SESSION_B}.jsonl")),
+        &file_in(config_home.path(), "p", "nested").join(format!("{SESSION_B}.v2.jsonl")),
         user_line(1, "nested", None),
     );
-    // 只有 projects/{project}/{uuid}.jsonl 被列出。
+    // 只有 projects/{project}/{uuid}.v2.jsonl 被列出。
     write_file(
-        &file_in(config_home.path(), "p", &format!("{SESSION_C}.jsonl")),
+        &file_in(config_home.path(), "p", &format!("{SESSION_C}.v2.jsonl")),
         user_line(1, "session", None),
     );
 
@@ -707,7 +707,7 @@ async fn timestamps_come_from_the_whole_file_even_when_the_last_line_exceeds_the
         "assistant",
         2,
         Some(&iso(40)),
-        json!({"content": [{"part_type": "text", "text": "x".repeat(200 * 1024)}]}),
+        json!({"content": [{"type": "text", "text": "x".repeat(200 * 1024)}]}),
     );
     let bytes = [user_line(1, "first", Some(&iso(10))), giant].concat();
     assert!(bytes.len() as u64 > TAIL_WINDOW_BYTES);
@@ -720,7 +720,7 @@ async fn timestamps_come_from_the_whole_file_even_when_the_last_line_exceeds_the
         "only the first line is complete inside the window"
     );
     let path = write_file_with_mtime(
-        &file_in(config_home.path(), "p", &format!("{SESSION_A}.jsonl")),
+        &file_in(config_home.path(), "p", &format!("{SESSION_A}.v2.jsonl")),
         &bytes,
         Duration::from_millis(1_700_000_000_000),
     );
@@ -742,7 +742,7 @@ async fn timestamps_follow_file_order_not_min_or_max() {
     // 时间戳序列 30、10、50、20：created_at 取首个（30，不是最小值 10），updated_at 取末个
     // （20，不是最大值 50）——「首 / 末」指文件顺序。
     write_file(
-        &file_in(config_home.path(), "p", &format!("{SESSION_A}.jsonl")),
+        &file_in(config_home.path(), "p", &format!("{SESSION_A}.v2.jsonl")),
         [
             user_line(1, "a", Some(&iso(30))),
             assistant_line(2, Some(&iso(10))),
@@ -763,12 +763,12 @@ async fn timestamps_follow_file_order_not_min_or_max() {
 
 // ---- 子代理会话扫描（路径即关系） ----
 
-/// 子代理会话的转录路径：`{project}/{parent}/subagents/agent-{child}.jsonl`。
+/// 子代理会话的转录路径：`{project}/{parent}/subagents/agent-{child}.v2.jsonl`。
 fn sub_session_file(config_home: &Path, project: &str, parent: &str, child: &str) -> PathBuf {
     file_in(
         config_home,
         project,
-        &format!("{parent}/subagents/agent-{child}.jsonl"),
+        &format!("{parent}/subagents/agent-{child}.v2.jsonl"),
     )
 }
 
@@ -803,7 +803,7 @@ async fn scan_sub_summaries_lists_every_transcript_under_a_subagents_directory()
     );
     // 主会话文件与 `subagents/` 里的旁路元数据都不算子会话。
     write_file(
-        &file_in(config_home.path(), "D--work", &format!("{SESSION_A}.jsonl")),
+        &file_in(config_home.path(), "D--work", &format!("{SESSION_A}.v2.jsonl")),
         [user_line(1, "parent", Some(&iso(30)))].concat(),
     );
     write_file(
@@ -834,7 +834,7 @@ async fn scan_sub_summaries_skips_names_that_are_not_session_ids() {
         &file_in(
             config_home.path(),
             "D--work",
-            &format!("{SESSION_A}/subagents/agent-not-a-session.jsonl"),
+            &format!("{SESSION_A}/subagents/agent-not-a-session.v2.jsonl"),
         ),
         [user_line(1, "not a session", Some(&iso(10)))].concat(),
     );
@@ -868,7 +868,7 @@ async fn scan_sub_summaries_is_empty_without_subagents_directories() {
     let config_home = tempfile::tempdir().unwrap();
     let layout = Layout::new(config_home.path());
     write_file(
-        &file_in(config_home.path(), "D--work", &format!("{SESSION_A}.jsonl")),
+        &file_in(config_home.path(), "D--work", &format!("{SESSION_A}.v2.jsonl")),
         [user_line(1, "parent", Some(&iso(10)))].concat(),
     );
     std::fs::create_dir_all(file_in(

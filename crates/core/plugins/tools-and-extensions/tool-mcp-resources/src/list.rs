@@ -22,7 +22,12 @@ pub struct ListMcpResources {
 
 /// Model-visible description, kept byte-stable for prompt caching.
 pub fn describe() -> &'static str {
-    "\nLists available resources from configured MCP servers.\nEach resource object includes a 'server' field indicating which server it's from.\n\nUsage examples:\n- List all resources from all servers: `listMcpResources`\n- List resources from a specific server: `listMcpResources({ server: \"myserver\" })`\n"
+    "Retrieve available resources from configured MCP servers. \
+     Each returned resource carries the standard MCP resource fields plus a 'server' field \
+     identifying which server it belongs to.\n\n\
+     Parameters:\n\
+     - server (optional): the name of a specific MCP server to list resources from. \
+     When omitted, resources from every server are returned."
 }
 
 pub fn input_schema() -> Value {

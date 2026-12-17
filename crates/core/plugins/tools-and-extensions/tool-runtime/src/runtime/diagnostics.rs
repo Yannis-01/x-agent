@@ -211,6 +211,7 @@ impl Span {
             Ok(ToolOutcome::Completed(value)) if value.is_error => OperationOutcome::BusinessError,
             Ok(ToolOutcome::Completed(_)) => OperationOutcome::Success,
             Ok(ToolOutcome::Denied { .. }) => OperationOutcome::Denied,
+            Ok(ToolOutcome::Deferred { .. }) => OperationOutcome::Abandoned,
             Err(error) => error_outcome(error),
         };
         let execution = match result.execution() {
@@ -247,7 +248,11 @@ pub(super) fn error_outcome(error: &ToolRuntimeError) -> OperationOutcome {
     })
 }
 pub(super) fn before_decision(
-    value: &(PreToolDecision, Vec<ToolPolicyId>),
+    value: &(
+        PreToolDecision,
+        Vec<ToolPolicyId>,
+        Vec<cordis_plugin_sdk::GenerationCancellation>,
+    ),
 ) -> (RecordedDecision, OperationOutcome) {
     before_decision_only(&value.0)
 }
@@ -258,6 +263,9 @@ pub(super) fn before_decision_only(
         PreToolDecision::Allow => (RecordedDecision::Allow, OperationOutcome::Success),
         PreToolDecision::Ask { .. } => (RecordedDecision::Ask, OperationOutcome::Success),
         PreToolDecision::Deny { .. } => (RecordedDecision::Deny, OperationOutcome::Denied),
+        PreToolDecision::Deferred { .. } => {
+            (RecordedDecision::Deferred, OperationOutcome::Abandoned)
+        }
     }
 }
 pub(super) fn ask_decision(value: &AskResolution) -> (RecordedDecision, OperationOutcome) {

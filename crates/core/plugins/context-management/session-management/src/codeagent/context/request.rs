@@ -1,5 +1,6 @@
 //! 请求上下文组装：会话消息、请求级附件、pre/post hook 的编排，以及会话消息到模型消息的转换。
 
+use super::tool_result_backfill::{backfill_missing_tool_results, remove_inflight_tool_uses};
 use super::*;
 use context_management_contracts::session::MessageExt;
 use model_access_contracts::inference::{
@@ -71,7 +72,11 @@ impl Inner {
         };
         // 已解析的修订属于请求快照；pre 中的 revision 只读，不改变它。
         let resolved_revision = view.revision.clone();
-        let tools = self.tools(session_id, &model);
+        let tools = self.tools(
+            session_id,
+            option.as_ref().and_then(|option| option.agent.as_ref()),
+            &model,
+        );
         // pre 在装配之前发布：载荷是本次装配的输入，订阅方可改写输入或直接返回上下文。
         let payload = PreContextPayload {
             session_id: session_id.clone(),
@@ -213,6 +218,20 @@ impl Inner {
         let mut messages =
             self.adapter_messages(&inputs.session_id, &inputs.query_source, session_messages);
         apply_message_option(&mut messages, option);
+        // 工具执行期间的在途调用不属于已结算历史：从本次请求里移除，不能补成“结果丢失”。
+        let inflight = self.tool_phase.inflight();
+        if !inflight.is_empty() {
+            remove_inflight_tool_uses(&mut messages, &inflight);
+        }
+        let backfilled = backfill_missing_tool_results(&mut messages);
+        if backfilled > 0_usize {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = %inputs.session_id,
+                count = backfilled,
+                "tool_results_backfilled"
+            );
+        }
         Ok(RequestContext {
             session_id: inputs.session_id.clone(),
             revision,

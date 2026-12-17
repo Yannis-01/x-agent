@@ -11,9 +11,13 @@ use context_management_contracts::session::MessageExt;
 impl ContextAttachments {
     /// 自留项（设计 §1597 的主流程成分）：按会话状态和收集时机产出。
     ///
-    /// 已落地的两项——跨日通知（`date_change`）、当前上下文用量（`token_usage`）；
-    /// 其余项的提供方未实现，只经统一漏斗留痕。
+    /// 已落地的两项——日期提醒（`date_change`）、当前上下文用量（`token_usage`）；
+    /// 其余项的提供方未实现，暂不产出：
+    /// - TODO(design): budget_usd——计价表与成本累计服务未落地；
+    /// - TODO(design): changed_files——文件变更追踪（session-worktree / file-backup）未接入本编排层；
+    /// - TODO(design): critical_system_reminder——关键系统提醒的规则源未落地。
     ///
+    /// 日期提醒对主线程与子代理都产出；用量类附件只在主线程产出（`main_thread`）。
     /// 用量类附件（`token_usage`）每轮只产出一次：只在轮次开始时产出，用户输入提交与轮次
     /// 结束不再产出。自留项都不在组装期产出（见 `ContextAttachments::self_retained_for`）。
     /// `token_usage` 默认关闭，只在 `CODEAGENT3_ENABLE_TOKEN_USAGE_ATTACHMENT` 为真值时产出。
@@ -27,16 +31,16 @@ impl ContextAttachments {
         model: &ModelRef,
         messages: &[Message],
         phase: &AttachmentCollectPhase,
+        main_thread: bool,
     ) -> Vec<AttachmentMessage> {
         let mut attachments = Vec::new();
-        attachments.extend(self.date_change(session_id, messages));
-        if let AttachmentCollectPhase::TurnStart { .. } = phase {
+        attachments.extend(self.date_change(messages));
+        if main_thread && let AttachmentCollectPhase::TurnStart { .. } = phase {
             let meter = self.meter(session_id);
             if token_usage_attachment_enabled() {
                 attachments.extend(self.token_usage(session_id, messages, model, meter.as_deref()));
             }
         }
-        self.log_unimplemented_self_retained(session_id, model);
         attachments
     }
 
@@ -56,31 +60,43 @@ impl ContextAttachments {
         }
     }
 
-    /// 跨日通知（设计 §1597 `date_change`）：按会话记录最近一次已发布的本地日期，
-    /// 日期变化时发布一次；写入成功后才把日期记入 `last_dates`，写入失败下次重发。
+    /// 日期提醒（设计 §1597 `date_change`）：以会话里最后一条日期附件的日期为准，
+    /// 同日不产出、更早产出变化正文、没有日期附件产出首日正文。
     ///
-    /// 除了进程内的日期状态，还要看会话本身：插件每代次重建时进程内状态是空的，
-    /// 只靠它会让同一天的跨日通知在后续时机重复写入，因此已落在会话里的同日通知同样跳过。
+    /// 判定只读会话消息：插件每代次重建时进程内状态是空的，会话日志才是跨代次一致的事实来源。
+    /// 进程内状态只在写入时做"当天只落一条"的并发预留（见 `write_messages`），不参与这里判定。
     ///
     /// 通知本身是给模型看的（模型要知道今天是哪天），不是对话内容：附件带
     /// `is_mute`，既不发布消息事件，也不出现在消息接口里，界面因此不渲染它；
-    /// 它照常落盘并在上下文组装时发给模型。
-    fn date_change(
-        &self,
-        session_id: &SessionId,
-        messages: &[Message],
-    ) -> Option<AttachmentMessage> {
+    /// 它照常落盘并在上下文组装时发给模型（序列化时再包上 `system-reminder`）。
+    fn date_change(&self, messages: &[Message]) -> Option<AttachmentMessage> {
         let today = chrono::Local::now().date_naive();
-        let content = format!("Today's date is now {today}.");
-        let published = Self::locked(date_state())
-            .get(session_id)
-            .copied()
-            .is_some_and(|previous| previous == today)
-            || has_date_change(messages, &content);
-        if published {
-            return None;
-        }
+        let content = date_reminder_content(today, last_date_change_date(messages))?;
         Some(AttachmentMessage::text(attachment_subtype::DATE_CHANGE, content).with_is_mute(true))
+    }
+
+    /// `session/created` 订阅入口：会话创建返回前写入当天的日期附件。
+    ///
+    /// `session/created` 由会话以 `parallel` 分发并等待，因此这里的写入在 `create_session`
+    /// 返回前完成；随后首轮"先读修订、再以该修订追加"读到的修订已经包含它，不会与创建
+    /// 并发抢修订。它与轮次收集共用同一判定：同日不写、更早写变化、没有写过首日。
+    ///
+    /// 写入失败只留痕（`write_messages` 记录并释放预留位），不影响会话创建；附件整体关闭时
+    /// 不做任何事。
+    pub async fn on_session_created(&self, session_id: &SessionId) {
+        if attachments_disabled() {
+            return;
+        }
+        let today = chrono::Local::now().date_naive();
+        let last = last_date_change_date(&self.session_messages(session_id));
+        let Some(content) = date_reminder_content(today, last) else {
+            return;
+        };
+        let attachment =
+            AttachmentMessage::text(attachment_subtype::DATE_CHANGE, content).with_is_mute(true);
+        let (messages, dates) = Self::messages_of_with_date(vec![attachment]);
+        // 写入失败由 `write_messages` 记录并释放当天预留位，后续轮次收集仍可补发。
+        let _ = self.write_messages(session_id, messages, dates).await;
     }
 
     /// 当前上下文用量（设计 §1597 `token_usage`）：经域内 context-token-meter 计量。
@@ -109,21 +125,6 @@ impl ContextAttachments {
                 None
             }
         }
-    }
-
-    /// 未落地的自留项统一漏斗：每次收集记一条 debug（列出缺失的提供方），不伪造任何数据。
-    // TODO(design): budget_usd provider not implemented——计价表与成本累计服务未落地。
-    // TODO(design): changed_files provider not implemented——文件变更追踪（session-worktree /
-    // file-backup）未接入本编排层。
-    // TODO(design): critical_system_reminder provider not implemented——关键系统提醒的规则源未落地。
-    fn log_unimplemented_self_retained(&self, session_id: &SessionId, model: &ModelRef) {
-        tracing::debug!(
-            target: LOG_TARGET,
-            session_id = %session_id,
-            model = ?model,
-            items = "budget_usd, changed_files, critical_system_reminder",
-            "attachment_self_retained_unavailable"
-        );
     }
 }
 
@@ -156,7 +157,17 @@ impl AttachmentSerializeService for DateChangeSerializer {
         &self,
         attachment: &AttachmentMessage,
     ) -> Result<AdapterMessage, SessionError> {
-        text_model_message(attachment)
+        match text_model_message(attachment)? {
+            AdapterMessage {
+                role,
+                content: MessageContent::Text(text),
+            } => Ok(AdapterMessage {
+                role,
+                content: MessageContent::Text(date_reminder_wrapped(&text)),
+            }),
+            // `text_model_message` 只产出文本；保留原样以覆盖将来的序列化扩展。
+            message => Ok(message),
+        }
     }
 }
 
@@ -187,12 +198,52 @@ pub(super) fn register_serializers(attachments: &ContextAttachments) -> Result<(
     Ok(())
 }
 
-/// 会话里是否已有同一条跨日通知：按附件的提供方类型和内容比对，避免同日重复注入。
-fn has_date_change(messages: &[Message], content: &str) -> bool {
-    messages.iter().any(|message| {
-        message.provider().is_some_and(|body| {
-            body.subtype == attachment_subtype::DATE_CHANGE
-                && body.content.as_str() == Some(content)
-        })
-    })
+/// 日期提醒注入给模型时必须自报"这是系统注入"，并提醒模型不要向用户复述本次注入。
+const DATE_REMINDER_NOTICE: &str =
+    "DO NOT mention this to user explicitly because they are already aware.";
+
+/// 首日日期正文：会话第一次拿到日期，不说"日期已变"。
+fn first_date_content(today: chrono::NaiveDate) -> String {
+    format!("Today's date is {today}.")
+}
+
+/// 跨日变化正文：只有真正跨日才出现"The date has changed"。
+fn changed_date_content(today: chrono::NaiveDate) -> String {
+    format!("The date has changed. Today's date is now {today}.")
+}
+
+/// 按最后一条已发布日期决定本次要写的正文：同日不写、更早写变化、没有写过首日。
+fn date_reminder_content(
+    today: chrono::NaiveDate,
+    last: Option<chrono::NaiveDate>,
+) -> Option<String> {
+    match last {
+        Some(date) if date == today => None,
+        Some(_) => Some(changed_date_content(today)),
+        None => Some(first_date_content(today)),
+    }
+}
+
+/// 改为发给模型时的包裹形态：落盘正文保持纯文本，只有模型消息带提醒标记。
+fn date_reminder_wrapped(content: &str) -> String {
+    format!("<system-reminder>\n{content}\n{DATE_REMINDER_NOTICE}\n</system-reminder>")
+}
+
+/// 会话里最后一条日期附件的日期：从正文里取第一个 `YYYY-MM-DD` 形态的本地日期。
+///
+/// 首日与变化两种正文都带同一个日期串，解析口径因此与会话日志的写入顺序解耦：只看最后一条
+/// `date_change` 附件，插件重启、fork 复制历史后都能得到同一个结论。
+fn last_date_change_date(messages: &[Message]) -> Option<chrono::NaiveDate> {
+    messages
+        .iter()
+        .rev()
+        .filter_map(|message| message.provider())
+        .filter(|body| body.subtype == attachment_subtype::DATE_CHANGE)
+        .find_map(|body| body.content.as_str().and_then(date_in_text))
+}
+
+/// 文本里的第一个 `YYYY-MM-DD` 日期；按非数字、非连字符切分后逐个尝试解析。
+fn date_in_text(text: &str) -> Option<chrono::NaiveDate> {
+    text.split(|character: char| !(character.is_ascii_digit() || character == '-'))
+        .find_map(|token| chrono::NaiveDate::parse_from_str(token, "%Y-%m-%d").ok())
 }

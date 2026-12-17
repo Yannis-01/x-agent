@@ -259,11 +259,11 @@ fn the_schemas_match_the_reference_shape() {
 fn the_description_is_the_reference_text() {
     assert_eq!(
         describe(),
-        "\nLists available resources from configured MCP servers.\n\
-         Each resource object includes a 'server' field indicating which server it's from.\n\
-         \n\
-         Usage examples:\n\
-         - List all resources from all servers: `listMcpResources`\n\
-         - List resources from a specific server: `listMcpResources({ server: \"myserver\" })`\n"
+        "Retrieve available resources from configured MCP servers. \
+         Each returned resource carries the standard MCP resource fields plus a 'server' field \
+         identifying which server it belongs to.\n\n\
+         Parameters:\n\
+         - server (optional): the name of a specific MCP server to list resources from. \
+         When omitted, resources from every server are returned."
     );
 }

@@ -65,7 +65,7 @@ evaluate_permission(request)
 
 | 模式 | 结果 A 为 Ask 时 |
 |---|---|
-| default | Ask |
+| default | 只读且路径在允许目录内 → Allow；其余 Ask |
 | plan | 只读 → Allow；写 → Deny |
 | acceptEdits | 写且路径在允许目录内 → Allow；其余 Ask |
 | bypassPermissions | Allow |
@@ -198,6 +198,14 @@ Agent Runtime 不读取审批记录，只监听通知事件：`permission.asked`
 
 工具调用里的调用 ID、会话 ID、调用主体、工具名和工具入参来自工具运行时的事件。工具版本在事件里没有，暂记为未知。测试见 [permission_tool_events.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/tests/permission_tool_events.rs)。
 
+### 改写权限结论
+
+其他插件可以基于权限插件的原始结论生成新结论：监听 permission.evaluate.decision 事件，参数是本次调用资料和当前结论，返回改写后的结论。权限插件在得出原始结论后、把它返回给工具运行时之前派发这个事件；	ool.execute.before 和 	ool.execute.ask 审批复核两条路径使用同一套改写。
+
+事件类型是 [PermissionDecisionRewriteEvent](../crates/core/contracts/permission-contracts/src/decision_rewrite.rs)，参数里的结论是三态的 DecisionRewriteValue，字段与权限插件内部的 PermissionDecision 一致。它是 waterfall：多个监听器按顺序处理，每个监听器看到的是上游给出的结论；没有监听器或监听器原样返回时，结论不变。
+
+这个事件不限制改写方向，可以把允许改成拒绝，也可以把拒绝改成允许。只应让受信插件监听它。改写失败时本次权限判断按失败处理，不会退回原始结论。测试见 [permission_decision_rewrite.rs](../crates/core/plugins/agent-permissions-and-security/permission/tests/permission_decision_rewrite.rs)。
+
 ## 配置模块怎么接入
 
 两个插件都把配置模块声明为可选依赖（`InjectSpec::optional`）：挂载了配置插件就通过它读取，没有挂载就使用插件自带的配置。
@@ -235,10 +243,11 @@ Agent Runtime 不读取审批记录，只监听通知事件：`permission.asked`
 
 | 接口 | 作用 |
 |---|---|
+| `GET /api/v2/session/{sessionID}/working-directory` | 列出该会话当前生效的全部额外工作目录，每项带路径和来源 |
 | `POST /api/v2/session/{sessionID}/working-directory` | 添加一个目录；请求里的 `persist` 为真时写入用户级配置，否则只对该会话生效 |
 | `DELETE /api/v2/session/{sessionID}/working-directory` | 删除一个目录。请求里的 `persist` 不带或为假时只对该会话移除，不改动配置文件；为真时同时把用户级配置里的这个目录从配置文件里移除 |
 
-两个接口都返回更新后的目录列表，每个目录带来源。只对该会话移除一个配置里的目录时，配置文件和其他会话都不受影响，该会话的权限判断也不再使用这个目录。选择持久化删除而目录来自项目级或本地级等只能手工编辑的配置时，删除接口返回 400 并说明来源；目录不存在时返回 404。插件之间的调用使用 `AdditionalDirectoriesService`。
+三个接口都返回目录列表，每个目录带来源；查询返回当前列表，添加和删除返回的是操作后的列表。只对该会话移除一个配置里的目录时，配置文件和其他会话都不受影响，该会话的权限判断也不再使用这个目录。选择持久化删除而目录来自项目级或本地级等只能手工编辑的配置时，删除接口返回 400 并说明来源；目录不存在时返回 404。插件之间的调用使用 `AdditionalDirectoriesService`。
 
 Bash 命令不做目录范围判断，额外工作目录只影响带有目标路径的工具调用。
 
@@ -291,7 +300,7 @@ Read、Write、Edit 自己不检查目录，目标路径是否在允许目录之
 - 会话对象（会话详情、列表、派生和回退的响应）直接读取会话元数据里的 `permission_mode`，字段名由共享契约的 `PERMISSION_MODE_META_NAME` 给出。会话插件因此不依赖权限插件，也不逐行查询。会话刚建立、权限插件还没有写入元数据时，或者值不是契约里的已知模式时，省略这个字段，值只保留在 `metadata` 里。
 - 创建会话的响应向权限插件发布 `SessionPermissionModeQueryService` 查询，经共享契约的 `query_session_permission_mode` 调用；查询会建立会话的权限记录并把模式写入会话元数据。权限插件没有挂载或暂时无法回答时省略这个字段。
 
-会话条目里创建时记录的模式不作为来源，它在切换后不会更新。验证方式是 [tests/session_update_http.rs](../crates/core/bootstrap/tests/session_update_http.rs) 和会话管理插件的 `tests/unit/codeagent/session_view/tests.rs`。
+会话条目里创建时记录的模式不作为来源，它在切换后不会更新。验证方式是 [tests/integration/session_update_http.rs](../crates/core/bootstrap/tests/integration/session_update_http.rs) 和会话管理插件的 `tests/unit/codeagent/session_view/tests.rs`。
 
 ## 创建询问与处理审批
 

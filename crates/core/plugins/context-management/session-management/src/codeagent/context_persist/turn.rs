@@ -14,9 +14,13 @@
 //! （无窗口时回退 `200_000`）时，按结果大小降序补落盘，直到回到预算内；已落盘的结果保留原样。
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use context_management_contracts::ToolCallId;
+use context_management_contracts::context::context_persist::PersistToolResultError;
 use context_management_contracts::context::service::ContextTokenMeterService;
+use context_management_contracts::session::service::{SessionMediaService, SessionService};
+use context_management_contracts::session::session_media::MediaPath;
 use context_management_contracts::session::{
     Message, MessageBlock, MessageExt, MessageId, MessageRange,
 };
@@ -143,30 +147,16 @@ impl ContextPersist {
         }
     }
 
-    /// 把一条消息里选中的工具结果落盘，并用一条持久化预览消息替换它。
+    /// 把一条消息里选中的工具结果落盘，并用替换后的消息覆盖它。
     ///
     /// 同一条消息里的多个结果一次性替换，避免逐条替换互相覆盖。
-    async fn persist_message(
+    pub(super) async fn persist_message(
         &self,
         session_id: &SessionId,
         message: &Message,
         candidates: &[ToolResultCandidate],
-    ) -> Result<u32, context_management_contracts::context::context_persist::PersistToolResultError>
-    {
-        let Some(media_service) = self.media_service() else {
-            tracing::warn!(
-                target: LOG_TARGET,
-                session_id = %session_id,
-                "context_persist_media_service_unavailable"
-            );
-            return Err(
-                context_management_contracts::context::context_persist::PersistToolResultError {
-                    failure_stage: "write_file",
-                    errno: None,
-                    retryable: true,
-                },
-            );
-        };
+    ) -> Result<u32, PersistToolResultError> {
+        let media_service = self.media_for_write(session_id)?;
         let Some(session) = self.session_service() else {
             return Ok(0_u32);
         };
@@ -197,13 +187,8 @@ impl ContextPersist {
             {
                 continue;
             }
-            let path =
-                media::store_tool_result(media_service, session_id, candidate.text.as_bytes())
-                    .await?;
-            let display = media::absolute_path(media_service, session_id, path.0.as_str())
-                .await
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| path.0.as_str().to_owned());
+            let display =
+                store_result(media_service, session_id, candidate.text.as_bytes()).await?;
             let preview = generate_preview(&candidate.text);
             let block_text = build_persisted_output(&display, utf16_len(&candidate.text), &preview);
             *content = serde_json::Value::String(block_text);
@@ -215,29 +200,80 @@ impl ContextPersist {
         if persisted == 0_u32 {
             return Ok(0_u32);
         }
-        let range = MessageRange {
-            start: message.head().id.clone(),
-            end: message.head().id.clone(),
-        };
-        session
-            .api
-            .replace_message(session_id, range, vec![replacement], None)
-            .await
-            .map_err(|error| {
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    session_id = %session_id,
-                    error = ?error,
-                    "context_persist_replace_message_failed"
-                );
-                context_management_contracts::context::context_persist::PersistToolResultError {
-                    failure_stage: "write_file",
-                    errno: None,
-                    retryable: true,
-                }
-            })?;
+        write_back(&session, session_id, replacement).await?;
         Ok(persisted)
     }
+
+    /// 落盘所需的媒体服务；缺席时记诊断并返回落盘失败回执。
+    pub(super) fn media_for_write(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<&Arc<SessionMediaService>, PersistToolResultError> {
+        self.media_service().ok_or_else(|| {
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id = %session_id,
+                "context_persist_media_service_unavailable"
+            );
+            PersistToolResultError {
+                failure_stage: "write_file",
+                errno: None,
+                retryable: true,
+            }
+        })
+    }
+}
+
+/// 写入一条工具结果并返回它写在引用里的路径。
+pub(super) async fn store_result(
+    media: &SessionMediaService,
+    session_id: &SessionId,
+    bytes: &[u8],
+) -> Result<String, PersistToolResultError> {
+    let path = media::store_tool_result(media, session_id, bytes).await?;
+    Ok(display_location(media, session_id, &path).await)
+}
+
+/// 媒体条目写在引用里的路径：能解析出绝对路径时用 [`media::display_path`]，否则用媒体 URI。
+pub(super) async fn display_location(
+    media: &SessionMediaService,
+    session_id: &SessionId,
+    path: &MediaPath,
+) -> String {
+    media::absolute_path(media, session_id, path.0.as_str())
+        .await
+        .map(|path| media::display_path(&path))
+        .unwrap_or_else(|_| path.0.as_str().to_owned())
+}
+
+/// 用替换后的消息覆盖原消息；写回失败时记诊断并返回落盘失败回执。
+pub(super) async fn write_back(
+    session: &SessionService,
+    session_id: &SessionId,
+    replacement: Message,
+) -> Result<(), PersistToolResultError> {
+    let range = MessageRange {
+        start: replacement.head().id.clone(),
+        end: replacement.head().id.clone(),
+    };
+    session
+        .api
+        .replace_message(session_id, range, vec![replacement], None)
+        .await
+        .map(|_| ())
+        .map_err(|error| {
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id = %session_id,
+                error = ?error,
+                "context_persist_replace_message_failed"
+            );
+            PersistToolResultError {
+                failure_stage: "write_file",
+                errno: None,
+                retryable: true,
+            }
+        })
 }
 
 /// 把候选按所在消息分组（键是消息在视图里的下标）。
@@ -270,7 +306,7 @@ fn group_candidates(messages: &[Message]) -> BTreeMap<usize, Vec<ToolResultCandi
 }
 
 /// 助手消息里的 `tool_use_id → 工具名`。
-fn tool_names(messages: &[Message]) -> BTreeMap<ToolCallId, String> {
+pub(super) fn tool_names(messages: &[Message]) -> BTreeMap<ToolCallId, String> {
     let mut names = BTreeMap::new();
     for message in messages {
         for block in message.blocks() {

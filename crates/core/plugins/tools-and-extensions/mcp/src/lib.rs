@@ -7,17 +7,25 @@
 //!
 //! 工具是否进入模型的上下文、按需加载与搜索，由消费工具运行时的一方决定；
 //! 本插件只负责登记与转发。依赖方向是单向的：本插件不依赖对话运行时或会话。
+//!
+//! 带定义的代理可以在定义里内联声明 MCP 服务器。本插件订阅运行时的
+//! `agent.loop_start` 通知，在代理开始时为它登记这些服务器，在代理关闭时移除，
+//! 见 `agent_servers` 模块。
 
+mod agent_servers;
 mod config;
 mod connection;
 mod decision;
 mod descriptor;
 mod elicitation;
+mod env_access;
 mod events;
 mod http;
 mod plugin;
 mod registry;
+pub use registry::receipts;
 mod reload;
+mod stdio_launcher;
 mod store;
 mod tools;
 mod validation;
@@ -32,13 +40,17 @@ use tool_execution_contracts::{ScopeKey, ToolAuthority};
 pub struct McpConfig {
     /// 服务的工作目录：项目级的 `.mcp.json` 从这里读取，子进程也在这里启动。
     pub directory: Arc<Path>,
-    /// 启动 stdio 服务器的端口。工具与扩展域的插件不直接创建进程，由宿主提供实现。
+    /// 启动 stdio 服务器的端口。工具与扩展域的插件不直接创建进程；启动器由宿主
+    /// 装配，实现基于 `subprocess-contracts` 的流式进程端口。
     pub launcher: Arc<dyn McpStdioLauncher>,
     /// 工具登记所在的权限作用域，由宿主签发。
     pub tool_scope: ScopeKey,
     /// 用户级和项目本地服务器所在的全局状态文件。为空时是用户主目录下的 `.cac.json`。
     /// 它只用于向接口报告配置文件的位置；读写由配置插件完成。
     global_store: Option<PathBuf>,
+    receipts: Option<Arc<dyn receipts::ReceiptJournal>>,
+    /// Server names the host has locked for this process.
+    pub locked_servers: std::collections::BTreeSet<String>,
 }
 
 impl McpConfig {
@@ -50,7 +62,16 @@ impl McpConfig {
             launcher,
             tool_scope: ToolAuthority::new().root_scope(),
             global_store: None,
+            receipts: None,
+            locked_servers: Default::default(),
         }
+    }
+
+    /// Bind the host journal for negotiated operation receipts.
+    #[must_use]
+    pub fn with_receipts(mut self, journal: Arc<dyn receipts::ReceiptJournal>) -> Self {
+        self.receipts = Some(journal);
+        self
     }
 
     /// 改用宿主签发的工具作用域。
@@ -70,6 +91,7 @@ impl McpConfig {
 }
 
 pub use plugin::{Activation, Factory, McpPlugin};
+pub use stdio_launcher::StreamingStdioLauncher;
 
 pub use crate::descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use http::HTTP_ROUTES;

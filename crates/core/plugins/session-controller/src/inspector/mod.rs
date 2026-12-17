@@ -3,8 +3,8 @@
 //! The host is inert unless the process was launched with `--inspector <port>`.
 //! When enabled it owns a loopback-only HTTP server; page plugins register an
 //! HTML document plus one API handler on top of it. The network page observes
-//! Agent Runtime model events, so no model transport or provider plugin is
-//! modified.
+//! Agent Runtime model events and the model service's own request events, so
+//! no model transport or provider plugin is modified.
 
 mod assets;
 mod capture;
@@ -34,7 +34,7 @@ pub(crate) async fn mount(ctx: &PluginRunContext) -> io::Result<()> {
     let page = Page::new(
         "network",
         "网络",
-        "模型请求前置投影与流式回复（Agent 事件采集）",
+        "模型请求投影、流式回复与出站请求尝试（Agent 与模型服务事件采集）",
         assets::NETWORK,
         Arc::new(NetworkPage::new(store)),
     );

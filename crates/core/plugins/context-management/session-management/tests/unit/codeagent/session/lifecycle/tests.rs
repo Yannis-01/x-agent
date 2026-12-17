@@ -1,6 +1,7 @@
 use super::*;
 use crate::support::{
-    InMemoryBackend, RecordingEventSink, meta_service, stored_cwd, test_config, transcript_service,
+    InMemoryBackend, RecordingEventSink, meta_service, stored_cwd, test_config,
+    transcript_service_with_pending,
 };
 use context_management_contracts::session::session::SessionApi;
 
@@ -15,7 +16,7 @@ struct Harness {
 fn harness() -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let backend = InMemoryBackend::new();
-    let transcript = transcript_service(&backend);
+    let (transcript, pending) = transcript_service_with_pending(&backend);
     let (meta, _) = meta_service();
     let sink = RecordingEventSink {
         events: Arc::default(),
@@ -26,6 +27,7 @@ fn harness() -> Harness {
         meta,
         Arc::new(sink.clone()),
         test_config(dir.path()),
+        pending,
     );
     Harness {
         _dir: dir,
@@ -285,7 +287,6 @@ async fn a_workspace_with_only_an_id_reports_the_pending_workspace_table() {
         permission_mode: PermissionMode::Default,
         disable_persistence: true,
         parent_type: None,
-        init_uuid: None,
         disposed: false,
         write_lock: Arc::default(),
     });
@@ -399,8 +400,8 @@ async fn open_restores_a_workspace_id_without_a_recorded_cwd() {
     assert!(handle.context.session_project_dir.as_os_str().is_empty());
     assert!(h.sink.events.lock().unwrap().iter().any(|event| matches!(
         event,
-        crate::support::RecordedEvent::StateRestored(payload)
-            if payload.session_id == sid && payload.cwd.as_os_str().is_empty()
+        crate::support::RecordedEvent::StateRestored(session_id, payload)
+            if session_id == &sid && payload.cwd.as_os_str().is_empty()
     )));
     assert!(matches!(
         h.session.get_cwd(&sid),
@@ -428,7 +429,7 @@ fn seed_sub_session(h: &Harness, child: &SessionId, parent: &SessionId) {
                 "uuid": "child-1",
                 "timestamp": "2026-12-01T00:00:01.000Z",
                 "cwd": "/proj",
-                "message": {"role": "user", "content": [{"type": "text", "text": "child"}]},
+                "message": {"id": "child-msg", "role": "user", "content": [{"type": "text", "text": "child"}]},
             }),
         ],
     );

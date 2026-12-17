@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::codeagent::session::codec;
+use crate::codeagent::transcript::{entry_value, with_entry_envelope};
 use crate::support;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -145,7 +146,10 @@ fn exporter(fake: FakeTranscript) -> (SessionExport, Arc<Mutex<Vec<ReadCall>>>) 
 /// 一条 user 消息记录；`extra` 并入条目顶层（例如 `agentId`）。
 fn message_record(revision: u64, id: &str, text: &str, extra: Value) -> EntryRecord {
     let input = codec::message_entry(&support::user_message(id, text), Path::new("/w"));
-    let mut entry = serde_json::to_value(&input).unwrap();
+    let mut entry = with_entry_envelope(
+        &SessionId::from(SESSION),
+        entry_value(EntryInput::TranscriptMessage(Box::new(input))),
+    );
     entry
         .as_object_mut()
         .unwrap()
@@ -521,7 +525,10 @@ async fn export_lists_attachment_references_as_unverified() {
             message_record(1_u64, "m1", "see attached", json!({})),
             EntryRecord {
                 revision: 2_u64,
-                entry: serde_json::to_value(&input).unwrap(),
+                entry: with_entry_envelope(
+                    &SessionId::from(SESSION),
+                    entry_value(EntryInput::TranscriptMessage(Box::new(input))),
+                ),
                 operation_id: None,
                 created_at: 0_u64,
             },

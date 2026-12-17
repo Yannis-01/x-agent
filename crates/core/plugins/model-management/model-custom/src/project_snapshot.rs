@@ -58,7 +58,7 @@ pub struct ProjectModelSnapshots {
 
 struct ProjectModelSnapshot {
     revision: Option<[u8; 32]>,
-    selected: Option<ModelRef>,
+    selected: Option<(ModelRef, Option<String>)>,
     generation: Arc<()>,
     handle: ScopedAdapterHandle,
     providers: BTreeMap<String, ProviderSnapshot>,
@@ -83,7 +83,7 @@ impl ProjectModelSnapshots {
     pub(super) fn selected_model(
         &self,
         scope: &ModelRouteScope,
-    ) -> Result<Option<ModelRef>, ErrorCategory> {
+    ) -> Result<Option<(ModelRef, Option<String>)>, ErrorCategory> {
         let Some(workspace) = &scope.workspace_id else {
             return Ok(None);
         };
@@ -171,8 +171,11 @@ impl ProjectModelSnapshots {
             return Ok(());
         }
         let settings = CustomSettings::from_documents(None, document.as_ref())?;
-        // Only an explicit pair overrides the user default. It may reference a user route.
-        let selected = settings.selected.clone();
+        // Effective selectors may reference an existing deployment route.
+        let selected = settings
+            .selected
+            .clone()
+            .map(|model| (model, settings.active_provider.clone()));
         let masks = settings
             .providers
             .keys()

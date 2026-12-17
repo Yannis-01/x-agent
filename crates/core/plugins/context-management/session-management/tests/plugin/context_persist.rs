@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_runtime_contracts::execution_and_scheduling::ModelRef as AgentModelRef;
-use agent_runtime_contracts::execution_and_scheduling::{AgentContext, LoopPayload};
+use agent_runtime_contracts::execution_and_scheduling::{
+    AgentContext, AgentPresenter, LoopPayload,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopLifecycleHook, LoopLifecycleStage,
@@ -63,6 +65,7 @@ impl Mounted {
                         SessionMediaConfig {
                             config_home: config_home.to_owned(),
                             enforce_interval: Some(Duration::from_millis(20_u64)),
+                            event_writer: Default::default(),
                         },
                     )
                     .expect("prepare session-media"),
@@ -142,7 +145,10 @@ impl Mounted {
             stage: LoopLifecycleStage::AfterTurnEnd,
             payload: LoopPayload {
                 agent_context: Arc::new(AgentContext {
-                    model: Some(AgentModelRef::new("test", "model-x")),
+                    presenter: AgentPresenter {
+                        model: Some(AgentModelRef::new("test", "model-x")),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -249,6 +255,35 @@ async fn publishes_service_and_persists_large_tool_result() {
         "preview block: {text}"
     );
     assert!(text.contains("Preview"));
+}
+
+#[tokio::test]
+async fn preview_reference_uses_forward_slashes_and_points_to_the_file() {
+    let home = tempfile::tempdir().expect("temp home");
+    session_dir(home.path());
+    let mounted = Mounted::start(home.path()).await;
+    let _service = mounted.persist_service();
+    create_session(&mounted).await;
+    mounted
+        .append_tool_result("tool-1", "Bash", Value::String("x".repeat(12_000_usize)))
+        .await;
+    mounted.turn_end().await;
+    wait_for_tool_results(&mounted.media(), 1_usize).await;
+
+    // 反斜杠进模型请求的 JSON 后会被转义，模型照抄回工具参数时容易转义错；引用统一用正斜杠。
+    let path = reference_path(&mounted.tool_result_text());
+    assert!(!path.contains('\\'), "reference path: {path}");
+    assert!(Path::new(&path).is_file(), "reference path: {path}");
+}
+
+/// 预览块里 `saved to:` 之后、换行之前的路径。
+fn reference_path(block: &str) -> String {
+    block
+        .split("saved to: ")
+        .nth(1)
+        .and_then(|rest| rest.split('\n').next())
+        .expect("reference path")
+        .to_owned()
 }
 
 #[tokio::test]

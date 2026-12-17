@@ -241,6 +241,12 @@ sequenceDiagram
 > `session_id = agentId`，区别只在是否已有活动 Run、实例是否已被 dispose。
 > **恢复范围：只处理异步子代理**；同步子代理跟随父回合、fork 子代理随父会话，二者都不做恢复
 > （teammate 成员的恢复路由属团队文档）。
+>
+> **实现状态（2026-12-14）**：`Subagent::send_message` 已落地，路由与本节一致——`Running` 走
+> `run_agent(steer = Some(true))` 排队到下一轮，`Completed`/`Failed`/`Terminated` 走恢复层的
+> `deliver`（开新一轮、受理即返回，不等待终态），`Pending` 固定拒绝。续命 `resume_stopped`
+> 同样放行 `Completed`（“继续一个跑完的子代理”与“重试一次失败的运行”是同一个动作），差别只
+> 在它要等到这一轮收场。模型侧的入口是 `SendMessage` 省略 `team_name` 时的子代理分支。
 
 
 ```mermaid
@@ -363,7 +369,7 @@ sequenceDiagram
 | 系统错误 | LlmProvider 调用失败（限流/服务端错误） | 作为可恢复候选，任务标记失败，等待用户恢复 |
 | 用户输入错误 | 创建子代理时任务描述/说明缺失 | 校验拒绝，返回 `AgentCoordinationError::MissingField`，SDK 返回 400，一次列出缺失项 |
 | 用户输入错误 | 指定的代理类型不存在 | 拒绝创建并列出可用类型，返回 `AgentCoordinationError::AgentTypeNotFound` |
-| 用户输入错误 | 收件人格式非法（非纯名字或标识） | 拒绝，要求使用纯名字或标识 |
+| 用户输入错误 | 收件人格式非法（既不是团队名册名也不是子代理标识） | 拒绝，团队路径要求名册成员名，子代理路径要求标识 |
 | 用户输入错误 | 恢复时选择不在候选中的编号 | 拒绝并回显 |
 | 业务逻辑错误 | 嵌套深度超限（>5 层） | 拒绝启动，返回当前深度与上限，不创建任务 |
 | 业务逻辑错误 | 会话并发超限（>10） | 拒绝启动，返回当前运行数与上限，提示等待已有子代理完成或调高上限 |

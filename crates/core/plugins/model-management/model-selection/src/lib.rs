@@ -1,8 +1,15 @@
 //! 管理会话选模与个人默认，不负责接入装配或 Turn 派发。
 
+mod http;
 mod plugin;
 mod session_model_selection;
-pub use plugin::{ModelSelectionPlugin, SelectionConfig};
+pub use http::{
+    CatalogAuthorization, CatalogCaller, CatalogProviderRead, CatalogRead, CatalogReader,
+    CatalogScopeError, CatalogScopeFuture, CatalogScopeResolver, DeclaredProviderRead,
+    DeclaredUnavailable, DefaultModelUpdater, HTTP_ROUTES, ModelCatalogQuery, ProvidersReadCheck,
+    RefreshFuture, RefreshPublisher, TranscriptScopeResolver,
+};
+pub use plugin::{ModelSelectionPlugin, SelectionConfig, with_launcher_project};
 pub use session_model_selection::{TranscriptModelError, TranscriptModelStore};
 
 mod descriptor;
