@@ -47,11 +47,34 @@ pub fn model_route_identity() -> Option<ModelRouteIdentity> {
     MODEL_ROUTE_IDENTITY.try_with(Clone::clone).ok().flatten()
 }
 
-pub fn native_model_client() -> bool {
-    MODEL_ROUTE_IDENTITY.try_with(|identity| matches!(identity,
-        Some(ModelRouteIdentity { principal: RequestPrincipal::Device { owner_id }, native: true })
-            if owner_id == "local-user"
-    )).unwrap_or(false)
+/// Only a verified local caller can supplement a missing project binding.
+/// An unscoped background task must never inherit launcher authority.
+pub fn can_resolve_local_project(owner: Option<&str>) -> bool {
+    match (owner, model_route_identity()) {
+        (
+            None,
+            Some(ModelRouteIdentity {
+                principal: RequestPrincipal::Launcher,
+                ..
+            }),
+        ) => true,
+        (
+            Some(owner),
+            Some(ModelRouteIdentity {
+                principal: RequestPrincipal::Device { owner_id },
+                native: true,
+            }),
+        ) => owner_id == "local-user" && owner == owner_id,
+        _ => false,
+    }
+}
+
+/// Carry the same verified caller onto a blocking transcript lookup.
+pub fn with_blocking_model_identity<T>(
+    identity: Option<ModelRouteIdentity>,
+    run: impl FnOnce() -> T,
+) -> T {
+    MODEL_ROUTE_IDENTITY.sync_scope(identity, run)
 }
 
 pub async fn with_model_route_identity<F: Future>(

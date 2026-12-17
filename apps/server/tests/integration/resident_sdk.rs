@@ -272,6 +272,15 @@ async fn resident_catalog_and_session_selection_share_only_the_trusted_project()
     // No selector, then an existing directory with no workspace registration.
     assert_user_only(client.config_providers(None).await.unwrap().data.unwrap());
     assert_user_only(catalog().await.unwrap().data.unwrap());
+    let create = from_value(json!({"directory":directory})).unwrap();
+    let user_choice = json!({"model":{"providerID":"first","id":"model-a"}});
+    let user_session = client
+        .session_create(Some(&create), &from_value(user_choice.clone()).unwrap())
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    assert_eq!(user_session.model.unwrap().id, "model-a");
     let registered = client
         .workspaces_create(&from_value(json!({"cwd":directory})).unwrap())
         .await
@@ -312,10 +321,33 @@ async fn resident_catalog_and_session_selection_share_only_the_trusted_project()
             .as_u16(),
         403
     );
-    client.interceptors().request.eject(browser);
-
-    let create = from_value(json!({"directory":directory})).unwrap();
     let choice = json!({"model":{"providerID":"second","id":"model-b"}});
+    let update = from_value(choice.clone()).unwrap();
+    // An ordinary request with the very same credential cannot borrow native access.
+    assert!(
+        client
+            .session_update(&user_session.id, None, &update)
+            .await
+            .unwrap()
+            .response
+            .status()
+            .is_client_error()
+    );
+    client.interceptors().request.eject(browser);
+    let changed = client
+        .session_update(&user_session.id, None, &update)
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    assert_eq!(changed.model.unwrap().id, "model-b");
+    let restore = from_value(user_choice).unwrap();
+    client
+        .session_update(&user_session.id, None, &restore)
+        .await
+        .unwrap()
+        .data
+        .unwrap();
     let session = client
         .session_create(Some(&create), &from_value(choice.clone()).unwrap())
         .await

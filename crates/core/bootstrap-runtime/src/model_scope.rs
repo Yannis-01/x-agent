@@ -11,6 +11,7 @@ use codeagent_plugin_session_management::storage::{ModelWorkspaceMatch, SqliteSt
 use codeagent_plugin_workspace_management::{WorkspaceError, WorkspaceId, WorkspaceService};
 use cordis_rs::{Context, ServiceLookupError, ServiceRef};
 use core_contracts::ModelRouteScope;
+use core_wire::responses::workspace::Workspace;
 use model_access_contracts::ModelSelectionError;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -133,38 +134,7 @@ impl LauncherProjects {
         workspace: Option<String>,
         directory: Option<String>,
     ) -> Result<Option<ModelRouteScope>, ModelScopeError> {
-        if workspace.as_deref().is_some_and(|id| !valid_selector(id))
-            || directory.as_deref().is_some_and(|path| {
-                !valid_selector(path)
-                    || !Path::new(path).is_absolute()
-                    || Path::new(path)
-                        .components()
-                        .any(|part| part == std::path::Component::ParentDir)
-            })
-        {
-            return Err(ModelScopeError::InvalidSelector);
-        }
-        let expected = workspace.clone();
-        let record = self
-            .workspaces
-            .call_async(move |service, _| async move {
-                match (workspace, directory) {
-                    (_, Some(path)) => service.get_workspace_by_path(path).await,
-                    (Some(id), None) => service.get_workspace(&id).await.map(Some),
-                    (None, None) => Ok(None),
-                }
-            })
-            .await
-            .map_err(|_| ModelScopeError::Unavailable)?
-            .map_err(|error| match error {
-                WorkspaceError::NotFound | WorkspaceError::InvalidId => {
-                    ModelScopeError::WorkspaceNotFound
-                }
-                _ => ModelScopeError::Unavailable,
-            })?;
-        if expected.is_some() && record.as_ref().map(|w| &w.id) != expected.as_ref() {
-            return Err(ModelScopeError::WorkspaceNotFound);
-        }
+        let record = registered_workspace(&self.workspaces, workspace, directory).await?;
         let Some(record) = record else {
             return Ok(None);
         };
@@ -177,6 +147,45 @@ impl LauncherProjects {
         .await
         .map_err(|_| ModelScopeError::Unavailable)?
     }
+}
+
+/// The workspace service owns registration and path normalization. A supplied
+/// id must agree with the directory, even when that directory is unregistered.
+async fn registered_workspace(
+    workspaces: &ServiceRef<WorkspaceService>,
+    workspace: Option<String>,
+    directory: Option<String>,
+) -> Result<Option<Workspace>, ModelScopeError> {
+    if workspace.as_deref().is_some_and(|id| !valid_selector(id))
+        || directory.as_deref().is_some_and(|path| {
+            !valid_selector(path)
+                || !Path::new(path).is_absolute()
+                || path.split(['/', '\\']).any(|part| part == "..")
+        })
+    {
+        return Err(ModelScopeError::InvalidSelector);
+    }
+    let expected = workspace.clone();
+    let record = workspaces
+        .call_async(move |service, _| async move {
+            match (workspace, directory) {
+                (_, Some(path)) => service.get_workspace_by_path(path).await,
+                (Some(id), None) => service.get_workspace(&id).await.map(Some),
+                (None, None) => Ok(None),
+            }
+        })
+        .await
+        .map_err(|_| ModelScopeError::Unavailable)?
+        .map_err(|error| match error {
+            WorkspaceError::NotFound | WorkspaceError::InvalidId => {
+                ModelScopeError::WorkspaceNotFound
+            }
+            _ => ModelScopeError::Unavailable,
+        })?;
+    if expected.is_some() && record.as_ref().map(|w| &w.id) != expected.as_ref() {
+        return Err(ModelScopeError::WorkspaceNotFound);
+    }
+    Ok(record)
 }
 
 pub(crate) enum CatalogScopeResolution {
@@ -242,60 +251,47 @@ pub(crate) async fn resident_model_scope(
     let Some(directory) = directory else {
         return Ok(Some(user));
     };
-    if !valid_selector(&directory)
-        || !Path::new(&directory).is_absolute()
-        || directory.split(['/', '\\']).any(|part| part == "..")
-    {
-        return Err(ModelScopeError::InvalidSelector);
-    }
     let workspaces = inputs
         .context
         .as_ref()
         .ok_or(ModelScopeError::Unavailable)?
         .get::<WorkspaceService>()
         .map_err(|_| ModelScopeError::Unavailable)?;
-    let requested = directory.clone();
-    let record = workspaces
-        .call_async(|service, _| async move {
-            let Some(record) = service.get_workspace_by_path(&directory).await? else {
-                return Ok(None);
-            };
-            let trusted = service.is_trusted(&record.cwd).await?;
-            Ok::<_, WorkspaceError>(Some((record, trusted)))
-        })
-        .await
-        .map_err(|_| ModelScopeError::Unavailable)?
-        .map_err(|_| ModelScopeError::Unavailable)?;
+    let record = registered_workspace(&workspaces, None, Some(directory.clone())).await?;
+    let trusted = match &record {
+        Some(project) => workspaces
+            .call_async(|service, _| async move { service.is_trusted(&project.cwd).await })
+            .await
+            .map_err(|_| ModelScopeError::Unavailable)?
+            .map_err(|_| ModelScopeError::Unavailable)?,
+        None => false,
+    };
     let inputs = inputs.clone();
     tokio::task::spawn_blocking(move || {
-        let store = inputs.storage.as_ref();
-        let Some((record, trusted)) = record else {
-            // An unregistered directory may still belong to another owner.
-            let canonical = canonical_launcher_directory(&requested)?;
-            for path in [Some(requested.as_str()), canonical.to_str()]
-                .into_iter()
-                .flatten()
-            {
-                if let Some((stored, _)) = resolve_workspace(store, None, None, Some(path), None)?
-                    && stored.owner_id != user.owner_id
-                {
-                    return Err(ModelScopeError::WorkspaceNotFound);
-                }
-            }
-            return Ok(Some(user));
+        let (id, root) = match record {
+            Some(project) => (Some(project.id), project.cwd),
+            None => (
+                None,
+                canonical_launcher_directory(&directory)?
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
         };
-        // The two registries allocate IDs independently. Reject a conflicting
-        // durable binding by either ID or directory, including foreign owners.
-        let scope = ModelRouteScope::new("local-user", Some(record.id.clone()));
-        for (id, path) in [
-            (Some(record.id.as_str()), None),
-            (None, Some(record.cwd.as_str())),
-        ]
-        .into_iter()
-        .chain((requested != record.cwd).then_some((None, Some(requested.as_str()))))
-        {
-            if let Some((stored, root)) = resolve_workspace(store, None, id, path, None)?
-                && (stored != scope || root != record.cwd)
+        let scope = ModelRouteScope::new(&user.owner_id, id);
+        // Check both spellings independently. An exact match in the durable
+        // store would otherwise hide a conflicting canonical path.
+        let selectors = scope
+            .workspace_id
+            .as_deref()
+            .map(|id| (Some(id), None))
+            .into_iter()
+            .chain([(None, Some(root.as_str()))])
+            .chain((directory != root).then_some((None, Some(directory.as_str()))));
+        for (id, path) in selectors {
+            if let Some((stored, stored_root)) =
+                resolve_workspace(inputs.storage.as_ref(), None, id, path, None)?
+                && (stored.owner_id != user.owner_id
+                    || (scope.workspace_id.is_some() && (stored != scope || stored_root != root)))
             {
                 return Err(ModelScopeError::WorkspaceNotFound);
             }
@@ -303,7 +299,7 @@ pub(crate) async fn resident_model_scope(
         if !trusted {
             return Ok(Some(user));
         }
-        load_catalog_workspace(inputs.context, scope, &record.cwd)
+        load_catalog_workspace(inputs.context, scope, &root)
     })
     .await
     .map_err(|_| ModelScopeError::Unavailable)?
@@ -656,13 +652,10 @@ pub(crate) async fn selection_workspace(
         return None;
     }
     let projects = LauncherProjects::from_inputs(&inputs)?;
-    let record = projects
-        .workspaces
-        .call_async(move |service, _| async move { service.get_workspace(&id).await })
+    let record = registered_workspace(&projects.workspaces, Some(id), None)
         .await
-        .ok()?
-        .ok()?;
-    (Some(&record.id) == scope.workspace_id.as_ref()).then_some((scope, record.cwd))
+        .ok()??;
+    Some((scope, record.cwd))
 }
 
 #[cfg(test)]

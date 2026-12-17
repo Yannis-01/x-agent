@@ -20,7 +20,10 @@ use axum::{
 };
 pub use codeagent_plugin_model_selection::ModelCatalogQuery;
 use codeagent_plugin_model_selection::{CatalogAuthorization, CatalogCaller};
-use context_management_contracts::session::{SessionError, service::SessionService};
+use context_management_contracts::session::{
+    SessionError,
+    service::{SessionService, SessionWorktreeService},
+};
 use core_contracts::{ModelRouteScope, SessionId};
 use model_access_contracts::ModelSelectionError;
 use std::path::{Path as FsPath, PathBuf};
@@ -418,7 +421,6 @@ pub(crate) fn transcript_model_routes(
     inputs: &crate::model_scope::ModelScopeInputs,
     session_id: &SessionId,
     owner: Option<&str>,
-    native_resident: bool,
 ) -> Result<Option<ModelRouteScope>, ModelSelectionError> {
     let configured = match crate::model_scope::project_settings_service(inputs.context.clone())? {
         Some(service) => service
@@ -429,34 +431,23 @@ pub(crate) fn transcript_model_routes(
     if !configured {
         return Ok(owner.map(|owner| ModelRouteScope::new(owner, None)));
     }
-    let sessions = inputs
+    let context = inputs
         .context
         .as_ref()
-        .ok_or(ModelSelectionError::Unavailable)?
-        .get::<SessionService>()
-        .map_err(|_| ModelSelectionError::Unavailable)?;
-    let location = sessions
-        .call(|service, _| {
-            let workspace = service.api.get_workspace_id(session_id)?;
-            let root = workspace
-                .is_none()
-                .then(|| service.api.get_create_cwd(session_id))
-                .transpose()?;
-            Ok::<_, SessionError>((workspace, root))
-        })
-        .map_err(|_| ModelSelectionError::Unavailable)?;
-    let (workspace, root) = match location {
-        Ok(location) => location,
-        // Offline transcript sessions are still readable after restart.
-        Err(SessionError::NotFound) => {
-            return Ok(owner.map(|owner| ModelRouteScope::new(owner, None)));
-        }
-        Err(_) => return Err(ModelSelectionError::Unavailable),
-    };
+        .ok_or(ModelSelectionError::Unavailable)?;
     let handle =
         tokio::runtime::Handle::try_current().map_err(|_| ModelSelectionError::Unavailable)?;
-    if native_resident && owner == Some("local-user") && workspace.is_none() {
-        // Never fall through to a durable directory binding after trust was revoked.
+    let Some(location) = handle.block_on(session_location(context, session_id))? else {
+        // Offline transcript sessions are still readable after restart.
+        return Ok(owner.map(|owner| ModelRouteScope::new(owner, None)));
+    };
+    let workspace = location.id;
+    let root = location.cwd.filter(|_| workspace.is_none());
+    if workspace.is_none()
+        && owner.is_some()
+        && core_runtime_services::llm::can_resolve_local_project(owner)
+    {
+        // Even a previously loaded project must still be trusted at dispatch.
         let directory = root
             .as_deref()
             .filter(|path| path.is_absolute())
@@ -479,4 +470,39 @@ pub(crate) fn transcript_model_routes(
     handle
         .block_on(routes.resolve(inputs))
         .map_err(|_| ModelSelectionError::Unavailable)
+}
+
+/// A normal /cd migrates the session. A temporary worktree changes only the
+/// execution directory, and an explicit workspace always takes precedence.
+pub(crate) async fn session_location(
+    context: &cordis_rs::Context,
+    session_id: &SessionId,
+) -> Result<Option<context_management_contracts::session::SessionDirectory>, ModelSelectionError> {
+    use model_access_contracts::ModelSelectionError::Unavailable;
+    let location = context
+        .get::<SessionService>()
+        .map_err(|_| Unavailable)?
+        .call(|service, _| service.api.get_workspace(session_id))
+        .map_err(|_| Unavailable)?;
+    let mut location = match location {
+        Ok(location) => location,
+        Err(SessionError::NotFound) => return Ok(None),
+        Err(_) => return Err(Unavailable),
+    };
+    if location.id.is_none() {
+        let worktrees = match context.get::<SessionWorktreeService>() {
+            Ok(service) => service,
+            Err(cordis_rs::ServiceLookupError::Missing { .. }) => return Ok(Some(location)),
+            Err(_) => return Err(Unavailable),
+        };
+        if let Some(tree) = worktrees
+            .call_async(|service, _| async move { service.api.active_worktree(session_id).await })
+            .await
+            .map_err(|_| Unavailable)?
+            .map_err(|_| Unavailable)?
+        {
+            location.cwd = Some(tree.original_cwd);
+        }
+    }
+    Ok(Some(location))
 }

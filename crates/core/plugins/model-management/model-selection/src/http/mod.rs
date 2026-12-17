@@ -158,7 +158,7 @@ pub type CatalogReader = Arc<dyn Fn(Option<ModelRouteScope>) -> CatalogReadFutur
 
 /// Resolves the model scope of a transcript-backed session.
 pub type TranscriptScopeResolver = Arc<
-    dyn Fn(&SessionId, Option<&str>, bool) -> Result<Option<ModelRouteScope>, ModelSelectionError>
+    dyn Fn(&SessionId, Option<&str>) -> Result<Option<ModelRouteScope>, ModelSelectionError>
         + Send
         + Sync,
 >;

@@ -253,29 +253,19 @@ impl CatalogScope<'_> {
         &self,
         context: &CallContext,
     ) -> Result<Option<ModelRouteScope>, CoreError> {
-        use core_runtime_services::{http_server::RequestPrincipal, llm};
-        let resident = match (self.routes, llm::model_route_principal()) {
-            (None, Some(RequestPrincipal::Launcher)) => false,
-            (Some(scope), Some(RequestPrincipal::Device { owner_id }))
-                if scope.workspace_id.is_none()
-                    && scope.owner_id == owner_id
-                    && llm::native_model_client() =>
-            {
-                true
-            }
-            _ => return Ok(None),
-        };
+        if self.routes.is_some_and(|r| r.workspace_id.is_some())
+            || !core_runtime_services::llm::can_resolve_local_project(
+                self.routes.map(|r| r.owner_id.as_str()),
+            )
+        {
+            return Ok(None);
+        }
         let (Some(store), Some(id)) = (self.session_models, context.session_id.clone()) else {
             return Ok(None);
         };
+        let routes = self.routes.cloned();
         let project = store
-            .call_async(move |store, _| async move {
-                if resident {
-                    store.0.resident_session_routes(&id).await
-                } else {
-                    store.0.launcher_session_routes(&id).await
-                }
-            })
+            .call_async(move |store, _| async move { store.0.session_project(&id, routes).await })
             .await
             .map_err(|_| MODEL_UNAVAILABLE)?
             .map_err(|_| MODEL_UNAVAILABLE)?;

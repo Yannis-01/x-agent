@@ -19,7 +19,7 @@ pub type TranscriptModelFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<ModelRef>, TranscriptModelError>> + Send + 'a>>;
 
 /// Resolved by the host using a registered workspace, never a caller-supplied root.
-pub type LauncherRouteFuture<'a> =
+pub type SessionRouteFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<ModelRouteScope>, ModelSelectionError>> + Send + 'a>>;
 
 /// Reads persisted model selections for transcript-backed sessions.
@@ -108,14 +108,12 @@ pub trait TranscriptModelSelect: Send + Sync {
         target: Option<ModelRef>,
     ) -> SessionModelUpdateFuture<'a>;
 
-    /// For a local launcher session with no durable route, use the recorded creation directory.
-    fn launcher_session_routes<'a>(&'a self, _id: &'a SessionId) -> LauncherRouteFuture<'a> {
-        Box::pin(async { Ok(None) })
-    }
-
-    /// Resolve a project from a native resident session without a durable workspace.
-    /// Implementations that cannot authenticate the native client keep the owner scope.
-    fn resident_session_routes<'a>(&'a self, _id: &'a SessionId) -> LauncherRouteFuture<'a> {
+    /// Ask the host to supplement an incomplete route for an authenticated local caller.
+    fn session_project<'a>(
+        &'a self,
+        _id: &'a SessionId,
+        _routes: Option<ModelRouteScope>,
+    ) -> SessionRouteFuture<'a> {
         Box::pin(async { Ok(None) })
     }
 

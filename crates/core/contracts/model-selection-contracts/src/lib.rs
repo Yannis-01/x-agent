@@ -6,8 +6,8 @@ mod transcript_model;
 pub use services::*;
 pub use session_update::{SessionModelTarget, SessionUpdateV2};
 pub use transcript_model::{
-    LauncherRouteFuture, ModelSync, SessionModelRequest, SessionModelUpdate,
-    SessionModelUpdateFuture, TranscriptModelError, TranscriptModelFuture, TranscriptModelReader,
+    ModelSync, SessionModelRequest, SessionModelUpdate, SessionModelUpdateFuture,
+    SessionRouteFuture, TranscriptModelError, TranscriptModelFuture, TranscriptModelReader,
     TranscriptModelSelect, TranscriptModelSelection, TranscriptModelSelector, TranscriptModelWrite,
     TranscriptModelWriter,
 };

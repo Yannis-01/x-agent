@@ -38,7 +38,11 @@ struct NamedDefaults {
 }
 
 type ModelResolver = dyn Fn(Option<&ModelRouteScope>, ModelRef) -> Option<ModelRef> + Send + Sync;
-type SettingsSync = dyn Fn(Option<ModelRouteScope>, ModelRef) -> Pin<Box<dyn Future<Output = (bool, bool)> + Send>>
+type SettingsSync = dyn Fn(
+        Option<ModelRouteScope>,
+        ModelRef,
+        bool,
+    ) -> Pin<Box<dyn Future<Output = (bool, bool)> + Send>>
     + Send
     + Sync;
 type SettingsDefault =
@@ -70,10 +74,12 @@ impl SelectionConfig {
     /// The host supplies access to the authorized user and workspace layers.
     pub fn with_settings_sync<F, Fut>(mut self, sync: F) -> Self
     where
-        F: Fn(Option<ModelRouteScope>, ModelRef) -> Fut + Send + Sync + 'static,
+        F: Fn(Option<ModelRouteScope>, ModelRef, bool) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = (bool, bool)> + Send + 'static,
     {
-        self.settings_sync = Some(Arc::new(move |scope, model| Box::pin(sync(scope, model))));
+        self.settings_sync = Some(Arc::new(move |scope, model, user| {
+            Box::pin(sync(scope, model, user))
+        }));
         self
     }
 
@@ -311,22 +317,34 @@ impl Selection {
 
     // Keep the authenticated workspace on inference calls. For unscoped requests,
     // let the host resolve project settings from the registered session.
+    async fn resolve_session_routes(
+        &self,
+        id: &SessionId,
+        routes: Option<ModelRouteScope>,
+    ) -> Result<Option<ModelRouteScope>, ModelSelectionError> {
+        use core_runtime_services::llm;
+        let identity = llm::model_route_identity();
+        let selection = self.clone();
+        let id = id.clone();
+        tokio::task::spawn_blocking(move || {
+            selection.require_active()?;
+            llm::with_blocking_model_identity(identity, || selection.session_routes(&id, routes))
+        })
+        .await
+        .map_err(|_| ModelSelectionError::Unavailable)?
+    }
+
     fn session_routes(
         &self,
         id: &SessionId,
         routes: Option<ModelRouteScope>,
-        native_resident: bool,
     ) -> Result<Option<ModelRouteScope>, ModelSelectionError> {
         if let Some(resolve) = &self.config.transcript_scope
             && routes
                 .as_ref()
                 .is_none_or(|scope| scope.workspace_id.is_none())
         {
-            return resolve(
-                id,
-                routes.as_ref().map(|scope| scope.owner_id.as_str()),
-                native_resident,
-            );
+            return resolve(id, routes.as_ref().map(|scope| scope.owner_id.as_str()));
         }
         Ok(routes)
     }
@@ -388,40 +406,12 @@ impl TranscriptModelSelect for Selection {
         Box::pin(self.apply_selection(id, caller, request, SelectionSource::User))
     }
 
-    fn launcher_session_routes<'a>(
+    fn session_project<'a>(
         &'a self,
         id: &'a SessionId,
-    ) -> model_selection_contracts::LauncherRouteFuture<'a> {
-        let selection = self.clone();
-        let id = id.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                selection.require_active()?;
-                selection.session_routes(&id, None, false)
-            })
-            .await
-            .map_err(|_| ModelSelectionError::Unavailable)?
-        })
-    }
-
-    fn resident_session_routes<'a>(
-        &'a self,
-        id: &'a SessionId,
-    ) -> model_selection_contracts::LauncherRouteFuture<'a> {
-        if !core_runtime_services::llm::native_model_client() {
-            return Box::pin(async { Ok(None) });
-        }
-        let selection = self.clone();
-        let id = id.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                selection.require_active()?;
-                let local = ModelRouteScope::new("local-user", None);
-                selection.session_routes(&id, Some(local), true)
-            })
-            .await
-            .map_err(|_| ModelSelectionError::Unavailable)?
-        })
+        routes: Option<ModelRouteScope>,
+    ) -> model_selection_contracts::SessionRouteFuture<'a> {
+        Box::pin(self.resolve_session_routes(id, routes))
     }
 
     fn select<'a>(
@@ -471,14 +461,9 @@ impl Selection {
                 .as_ref()
                 .is_none_or(|scope| scope.owner_id == "local-user")
             && !session.memory_only().map_err(transcript_error)?;
-        let routes = caller.clone();
-        let selection = self.clone();
-        let id = session_id.clone();
-        let native = core_runtime_services::llm::native_model_client();
-        let routes =
-            tokio::task::spawn_blocking(move || selection.session_routes(&id, routes, native))
-                .await
-                .map_err(|_| ModelSelectionError::Unavailable)??;
+        let routes = self
+            .resolve_session_routes(session_id, caller.clone())
+            .await?;
         let model = match request {
             SessionModelRequest::Read => {
                 let model = self.resolve_initial_model(routes, true).await?;
@@ -694,7 +679,7 @@ impl Selection {
         if let Some(model) = store.get(id).await.map_err(transcript_error)? {
             return Ok(model);
         }
-        let routes = self.launcher_session_routes(id).await?;
+        let routes = self.resolve_session_routes(id, None).await?;
         let model = self.resolve_initial_model(routes, true).await?;
         self.defer_initial_model(id, model)
     }
@@ -717,7 +702,7 @@ impl Selection {
         if let Some(model) = saved {
             return Ok(model);
         }
-        let routes = self.session_routes(id, None, false)?;
+        let routes = self.session_routes(id, None)?;
         let scope = routes
             .as_ref()
             .map_or(TurnAdmissionScope::Launcher, |scope| {
