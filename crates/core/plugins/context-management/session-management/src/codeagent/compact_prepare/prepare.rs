@@ -33,9 +33,9 @@ use super::config::PrepareConfig;
 use super::state::{PrepareScope, PrepareStore, ScopeState};
 use super::validate::{
     MissReason, TokenCounts, ValidateInput, messages_after_compaction, prepared_result,
-    scope_prefix_fingerprint, validate,
+    scope_prefix_fingerprint, validate, without_usage,
 };
-use crate::codeagent::compact::compaction_policy_fingerprint;
+use crate::codeagent::compact::{compact_error_kind, compaction_policy_fingerprint};
 use crate::codeagent::compact_auto::config::{AutoCompactConfig, read_user_settings};
 
 const LOG_TARGET: &str = "codeagent_compact_prepare";
@@ -80,6 +80,41 @@ fn prefix_gate(measured: Result<u64, &'static str>, minimum: u64) -> PrefixGate 
     }
 }
 
+/// 轮次开始未触发预生成的原因，附上判定用的数值：`actual` 是实际值，`threshold` 是它没有
+/// 达到的下限或档位。只进调试日志，不带会话内容。
+#[derive(Clone, Copy, Debug)]
+struct Skip {
+    reason: &'static str,
+    actual: Option<u64>,
+    threshold: Option<u64>,
+}
+
+impl Skip {
+    /// 只带原因的未触发。
+    fn at(reason: &'static str) -> Self {
+        Self {
+            reason,
+            actual: None,
+            threshold: None,
+        }
+    }
+
+    /// 实际值未达到下限：日志带上实际值与下限，便于对照配置。
+    fn below(actual: u64, threshold: u64, reason: &'static str) -> Self {
+        Self {
+            reason,
+            actual: Some(actual),
+            threshold: Some(threshold),
+        }
+    }
+}
+
+impl From<&'static str> for Skip {
+    fn from(reason: &'static str) -> Self {
+        Self::at(reason)
+    }
+}
+
 impl CompactPrepare {
     /// 以当前 Cordis 代次的运行上下文构造插件；`settings` 为用户设置服务，未发布时为空。
     pub fn new(run: PluginRunContext, settings: Option<SettingsProvider>) -> Self {
@@ -101,26 +136,34 @@ impl CompactPrepare {
         if payload.turn_id.as_ref().is_none_or(|turn| turn.is_empty()) {
             return;
         }
-        // 每轮开始都会走到这里；未达到预备档位等原因由 `on_turn_start` 的返回值说明，属于
-        // 正常流程，不记日志。
-        let _ = self.on_turn_start(&payload.session_id).await;
+        // 每轮开始都会走到这里；未触发预生成属于正常流程，原因与判定用的数值只进调试日志。
+        if let Err(skip) = self.on_turn_start(&payload.session_id).await {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = %payload.session_id,
+                reason = skip.reason,
+                actual = skip.actual,
+                threshold = skip.threshold,
+                "compact_prepare_turn_start_skipped"
+            );
+        }
     }
 
     /// 轮次开始处理器：开关、消息、计量与档位满足时启动后台生成。
     ///
     /// 去重与冷却不在这一层判定：它们与作用域登记在同一次加锁里完成（见 [`Self::start_generation`]），
     /// 否则两个并发到达的轮次开始回调会各启动一次生成。
-    async fn on_turn_start(&self, session_id: &SessionId) -> Result<(), &'static str> {
+    async fn on_turn_start(&self, session_id: &SessionId) -> Result<(), Skip> {
         let config = PrepareConfig::from_env();
         if !config.enabled {
-            return Err("switch_off");
+            return Err(Skip::at("switch_off"));
         }
         let messages = self
             .session_messages(session_id)
             .await
             .ok_or("messages_unavailable")?;
-        if messages.len() < 2 {
-            return Err("not_enough_messages");
+        if messages.len() < 2_usize {
+            return Err(Skip::at("not_enough_messages"));
         }
         // TODO(compact-prepare): 请求来源资格未实现。轮次开始阶段通知不带请求来源，本插件无法
         // 区分主线程与子代理的轮次，子代理的轮次同样参与预生成；需要在 agent-runtime 的通知里
@@ -129,12 +172,16 @@ impl CompactPrepare {
         // 自动压缩未启用（用户设置关闭，或进程级开关关闭）时不预生成：预备摘要只对自动触发的
         // 压缩交付，这时生成摘要不会被使用。
         if !auto.enabled {
-            return Err("auto_compact_disabled");
+            return Err(Skip::at("auto_compact_disabled"));
         }
         let current_tokens = self.count_tokens(session_id, &messages).await?;
         let prepare_level = (auto.threshold as f64 * config.ratio) as u64;
         if current_tokens < prepare_level {
-            return Err("below_prepare_level");
+            return Err(Skip::below(
+                current_tokens,
+                prepare_level,
+                "below_prepare_level",
+            ));
         }
         // 前缀 token 下限：只对够大的前缀预生成，避免把很小的片段压成摘要。前缀是锚点之前的
         // 消息切片（与校验链的指纹范围一致）；计量失败与校验链的 `TokensUnavailable` 同义，
@@ -147,28 +194,22 @@ impl CompactPrepare {
         ) {
             PrefixGate::Enough => {}
             PrefixGate::BelowMinimum { tokens, minimum } => {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    session_id = %session_id,
-                    prefix_tokens = tokens,
-                    minimum,
-                    "compact_prepare_prefix_below_minimum"
-                );
-                return Err("below_min_prefix_tokens");
+                return Err(Skip::below(tokens, minimum, "below_min_prefix_tokens"));
             }
-            PrefixGate::Unavailable => {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    session_id = %session_id,
-                    error.type = "tokens_unavailable",
-                    "compact_prepare_prefix_tokens_unavailable"
-                );
-                return Err("tokens_unavailable");
-            }
+            PrefixGate::Unavailable => return Err(Skip::at("tokens_unavailable")),
         }
         // TODO(compact-prepare): 策略兼容守卫未实现。设计要求已注册 `PreCompact` hook 时跳过预备；
         // hook 插件没有提供「是否为某事件配置了 hook」的查询能力，接通后在此处补充该检查。
-        self.start_generation(session_id, messages, config).await
+        self.start_generation(session_id, messages, config).await?;
+        // 触发了一次后台预生成：流程事件，记下触发它的两个数值。
+        tracing::info!(
+            target: LOG_TARGET,
+            session_id = %session_id,
+            current_tokens,
+            prepare_level,
+            "compact_prepare_generation_started"
+        );
+        Ok(())
     }
 
     /// 启动后台生成：先在锁内登记「生成中」的作用域与生成代次，再解析模型并启动任务。
@@ -297,6 +338,9 @@ impl CompactPrepare {
             return None;
         }
         let deadline = Instant::now() + config.timeout;
+        // 交付前可能要等待在途生成：记下等待时长，日志里才能把「压缩前卡了多久」和后台
+        // 生成对上。
+        let waiting = Instant::now();
         loop {
             // 收益性校验要先知道作用域是否就绪：未就绪时不必计量，直接等待在途生成。
             let pending = {
@@ -323,7 +367,15 @@ impl CompactPrepare {
                 self.validate_locked(&mut store, payload, tokens, &config)
             };
             match decision {
-                Ok(result) => return Some(result),
+                Ok(result) => {
+                    tracing::info!(
+                        target: LOG_TARGET,
+                        session_id = %payload.session_id,
+                        waited_ms = waiting.elapsed().as_millis() as u64,
+                        "compact_prepare_delivered"
+                    );
+                    return Some(result);
+                }
                 Err(MissReason::NotReady) if Instant::now() < deadline => {
                     tokio::time::sleep(WAIT_POLL_INTERVAL).await;
                 }
@@ -332,6 +384,9 @@ impl CompactPrepare {
                         target: LOG_TARGET,
                         session_id = %payload.session_id,
                         reason = ?reason,
+                        current_tokens = tokens.as_ref().map(|counts| counts.current),
+                        after_compaction_tokens =
+                            tokens.as_ref().map(|counts| counts.after_compaction),
                         "compact_prepare_not_delivered"
                     );
                     return None;
@@ -406,8 +461,11 @@ impl CompactPrepare {
             .map(|anchor_index| (anchor_index, summary_text.clone()))
     }
 
-    /// 收益性校验的两个 token 数：当前上下文按入参的完整消息列表计量，压缩后按
-    /// 「边界消息、摘要消息、锚点之后的消息」计量。任一次计量取不到结果时返回 `None`。
+    /// 收益性校验的两个 token 数：当前上下文与压缩后的消息列表都去掉 usage 后按消息内容计量。
+    /// 压缩后的列表是「边界消息、摘要消息、锚点之后的消息」。任一次计量取不到结果时返回 `None`。
+    ///
+    /// 计量服务会把列表里最近一条带 usage 的助手消息当作基准；保留的尾部里这样的回复记录的是
+    /// 压缩前的上下文用量，不去掉的话压缩前后的 token 数相同，预备摘要永远通不过收益性校验。
     // TODO(compact-prepare): 设计口径是「摘要加保留尾部的 token 数」，本仓的 token 计量接口只对
     // 完整消息列表计量，无法把摘要与保留尾部分开计量。这里把边界消息也计入压缩后一侧，
     // 比设计口径更严格；计量接口支持按部分消息计量后改为只计「摘要 + 保留尾部」。
@@ -419,8 +477,14 @@ impl CompactPrepare {
         summary_text: &str,
     ) -> Option<TokenCounts> {
         let after = messages_after_compaction(messages, anchor_index, summary_text)?;
-        let current = self.count_tokens(session_id, messages).await.ok()?;
-        let after_compaction = self.count_tokens(session_id, &after).await.ok()?;
+        let current = self
+            .count_tokens(session_id, &without_usage(messages))
+            .await
+            .ok()?;
+        let after_compaction = self
+            .count_tokens(session_id, &without_usage(&after))
+            .await
+            .ok()?;
         Some(TokenCounts {
             current,
             after_compaction,
@@ -578,6 +642,13 @@ impl CompactPrepare {
     }
 }
 
+/// 一次后台生成的结局，决定日志的级别；失败只记错误种类，`Engine` 变体的正文不进日志。
+enum GenerationOutcome {
+    Ready,
+    Aborted,
+    Failed(&'static str),
+}
+
 /// 一次后台预生成任务：不持有状态锁跨 `.await`，结束时按代次比对后写入结果。
 struct GenerationTask {
     run: PluginRunContext,
@@ -592,6 +663,7 @@ struct GenerationTask {
 
 impl GenerationTask {
     async fn run(self) {
+        let started = Instant::now();
         let Ok(_permit) = self.permits.acquire().await else {
             return;
         };
@@ -623,7 +695,13 @@ impl GenerationTask {
         } else {
             outcome
         };
-        self.store
+        let reported = match &outcome {
+            Ok(_) => GenerationOutcome::Ready,
+            Err(CompactError::Aborted) => GenerationOutcome::Aborted,
+            Err(error) => GenerationOutcome::Failed(compact_error_kind(error)),
+        };
+        let applied = self
+            .store
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .record_generation_outcome(
@@ -632,6 +710,38 @@ impl GenerationTask {
                 outcome,
                 self.config.cooldown,
             );
+        // 结果没有被采用（作用域已被替换或清理）时，这次生成不再对应任何作用域，不记日志。
+        if applied {
+            self.report(reported, started.elapsed());
+        }
+    }
+
+    /// 把一次后台生成的结局写进日志：摘要就绪是流程事件，失败是错误，中止只进调试日志。
+    fn report(&self, outcome: GenerationOutcome, elapsed: Duration) {
+        let elapsed_ms = elapsed.as_millis() as u64;
+        match outcome {
+            GenerationOutcome::Ready => tracing::info!(
+                target: LOG_TARGET,
+                session_id = %self.session_id,
+                elapsed_ms,
+                "compact_prepare_summary_ready"
+            ),
+            // 作用域失效（会话关闭、压缩完成、前缀变化）会中止在途生成，属于正常流程。
+            GenerationOutcome::Aborted => tracing::debug!(
+                target: LOG_TARGET,
+                session_id = %self.session_id,
+                elapsed_ms,
+                "compact_prepare_generation_aborted"
+            ),
+            GenerationOutcome::Failed(error_kind) => tracing::warn!(
+                target: LOG_TARGET,
+                session_id = %self.session_id,
+                elapsed_ms,
+                error_kind,
+                cooldown_ms = self.config.cooldown.as_millis() as u64,
+                "compact_prepare_generation_failed"
+            ),
+        }
     }
 }
 
