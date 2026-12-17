@@ -3831,6 +3831,7 @@ dependencies = [
  "configuration-and-feature-flags-contracts",
  "cordis-rs",
  "core-contracts",
+ "core-domain-events",
  "external-wire",
  "futures-util",
  "model-access-contracts",
