@@ -11,16 +11,32 @@ use context_management_contracts::SessionId;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
     CreateSessionParams, Message, MessageBlock, MessageExt, MessageView, SessionHandle,
+    SessionResponse,
 };
 use context_management_contracts::session::{ForkError, ForkOptions, ForkOutcome};
+use context_management_contracts::{session::service::SessionInfoGetEvent, session_slug};
+use cordis_plugin_sdk::{DispatchMode, EventRouting};
 use cordis_rs::Context;
+use core_runtime_services::server_lifecycle::{ReloadRequested, ReloadScope, ReloadType};
 use mcp_contracts::McpService;
 use serde_json::Value;
-use skill_command_contracts::CommandCatalogService;
+use skill_command_contracts::{CommandCatalogService, SkillCatalogService};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{collections::BTreeMap, path::PathBuf};
 
 pub(crate) struct CoreSidecarServiceRouter {
     pub(crate) context: Context,
+    reload_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl CoreSidecarServiceRouter {
+    pub(crate) fn new(context: Context) -> Self {
+        Self {
+            context,
+            reload_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -32,8 +48,11 @@ impl SidecarServiceRouter for CoreSidecarServiceRouter {
             "session.fork" => self.fork_session(&call).await,
             "abort" => self.abort_session(&call).await,
             "session.messages" => self.session_messages(&call).await,
+            "session.get" => self.session_get(&call).await,
             "command.list" => self.command_list(&call).await,
             "mcp.status" => self.mcp_status(&call).await,
+            "skill.list" => self.skill_list(&call).await,
+            "server.reload" => self.server_reload(&call).await,
             method => Err(method_not_offered(method)),
         }
     }
@@ -73,11 +92,15 @@ impl CoreSidecarServiceRouter {
         if let Some(agent) = agent {
             options.agent_type = agent;
         }
-        let request = RunAgentRequest::new(
+        let mut request = RunAgentRequest::new(
             SessionId::from(session_id_owned),
             Prompt::text(prompt),
             options,
         );
+        request.steer = Some(prompt_is_steer(
+            priority.as_deref(),
+            optional_bool(&call.args, "queued").unwrap_or(false),
+        ));
         let receipt = runtime
             .call_async(move |runtime, _| async move { runtime.api.run_agent(request).await })
             .await
@@ -109,6 +132,37 @@ impl CoreSidecarServiceRouter {
         }))
     }
 
+    async fn session_get(&self, call: &ServiceCall) -> Result<Value, ServiceErrorBody> {
+        let session_id = SessionId::from(call_session_id(call)?.to_owned());
+        let sessions = self
+            .context
+            .get::<SessionService>()
+            .map_err(service_unavailable)?;
+        let response: SessionResponse = sessions
+            .call_async(move |service, _| async move {
+                let session_id = session_id.clone();
+                service.api.get_session(&session_id).await
+            })
+            .await
+            .map_err(service_unavailable)?
+            .map_err(session_error)?;
+        let terminal = session_response_json(&response);
+        let context = self.context.with_event_routing(EventRouting::Broadcast);
+        match context
+            .waterfall::<SessionInfoGetEvent, _, _>(
+                session_response_json(&response),
+                move |body| async move { Ok::<_, cordis_plugin_sdk::CallbackError>(body) },
+            )
+            .await
+        {
+            Ok(body) => Ok(body),
+            Err(error) => {
+                tracing::warn!(target = "extension_sidecar_sdk", error = ?error, "session_info_get_waterfall_failed");
+                Ok(terminal)
+            }
+        }
+    }
+
     async fn command_list(&self, call: &ServiceCall) -> Result<Value, ServiceErrorBody> {
         let directory = optional_string(&call.args, "directory")
             .or_else(|| call.ctx.cwd.clone())
@@ -130,6 +184,35 @@ impl CoreSidecarServiceRouter {
                 })
             })
             .collect::<Vec<_>>();
+        Ok(Value::Array(data))
+    }
+
+    async fn skill_list(&self, call: &ServiceCall) -> Result<Value, ServiceErrorBody> {
+        let directory = optional_string(&call.args, "directory")
+            .or_else(|| call.ctx.cwd.clone())
+            .map(PathBuf::from);
+        let catalog = self
+            .context
+            .get::<SkillCatalogService>()
+            .map_err(service_unavailable)?;
+        let data: Vec<Value> = catalog
+            .call(move |service, _| {
+                let mut data = Vec::new();
+                for summary in service.list_at(directory.as_deref())? {
+                    let definition = service.get(&summary.name)?;
+                    data.push(serde_json::json!({
+                        "name": summary.name,
+                        "description": summary.description,
+                        "location": summary.path,
+                        "content": definition.content,
+                        "userInvocable": summary.invocable_by_user(),
+                        "source": "skill",
+                    }));
+                }
+                Ok::<_, skill_command_contracts::ExtensionError>(data)
+            })
+            .map_err(service_unavailable)?
+            .map_err(skill_error)?;
         Ok(Value::Array(data))
     }
 
@@ -236,6 +319,67 @@ impl CoreSidecarServiceRouter {
         let receipt = receipt.map_err(agent_error)?;
         serde_json::to_value(receipt).map_err(encode_error)
     }
+
+    async fn server_reload(&self, call: &ServiceCall) -> Result<Value, ServiceErrorBody> {
+        let Ok(_guard) = self.reload_lock.try_lock() else {
+            return Err(reload_conflict());
+        };
+        let scope = reload_scope(
+            optional_string(&call.args, "scope")
+                .as_deref()
+                .unwrap_or("all"),
+        )?;
+        let targets = requested_reload_targets(&call.args)?;
+        let directory = optional_string(&call.args, "directory")
+            .or_else(|| call.ctx.cwd.clone())
+            .map(PathBuf::from);
+        let workspace = optional_string(&call.args, "workspace");
+        let context = self.context.with_event_routing(EventRouting::Broadcast);
+        let reload_id = next_reload_id();
+        let mut results = BTreeMap::new();
+        for target in targets {
+            let dispatch = context.events().dispatch::<ReloadRequested>(
+                DispatchMode::Parallel,
+                ReloadRequested {
+                    reload_id: reload_id.clone(),
+                    scope,
+                    target,
+                    directory: directory.clone(),
+                    workspace: workspace.clone(),
+                },
+            );
+            let collected = match dispatch {
+                Ok(dispatch) => dispatch.collect().await,
+                Err(error) => Err(error),
+            };
+            let outputs = collected.map_err(service_unavailable)?;
+            let mut success: u64 = 0;
+            let mut failed: u64 = 0;
+            let mut errors = Vec::new();
+            if outputs.is_empty() {
+                failed = 1;
+                errors.push(format!(
+                    "reload participant unavailable: {}",
+                    target.as_str()
+                ));
+            } else {
+                for output in outputs {
+                    success = success.saturating_add(output.success);
+                    failed = failed.saturating_add(output.failed);
+                    errors.extend(output.errors);
+                }
+            }
+            results.insert(
+                target.as_str().to_owned(),
+                serde_json::json!({"success": success, "failed": failed, "errors": errors}),
+            );
+        }
+        Ok(serde_json::json!({"results": results}))
+    }
+}
+
+fn prompt_is_steer(priority: Option<&str>, queued: bool) -> bool {
+    !queued && priority != Some("later")
 }
 
 fn call_session_id(call: &ServiceCall) -> Result<&str, ServiceErrorBody> {
@@ -254,6 +398,112 @@ fn optional_string(args: &Value, field: &str) -> Option<String> {
 
 fn optional_bool(args: &Value, field: &str) -> Option<bool> {
     args.get(field).and_then(Value::as_bool)
+}
+
+fn session_response_json(item: &SessionResponse) -> Value {
+    let time = &item.info.time;
+    let mut time_json = serde_json::json!({
+        "created": time.created.map(|millis| millis as f64).unwrap_or_default(),
+    });
+    if let Some(updated) = time.updated {
+        time_json["updated"] = serde_json::json!(updated as f64);
+    }
+    if let Some(archived) = time
+        .archived
+        .as_deref()
+        .and_then(|millis| millis.parse::<f64>().ok())
+    {
+        time_json["archived"] = serde_json::json!(archived);
+    }
+    let mut value = serde_json::json!({
+        "id": item.info.id.to_string(),
+        "slug": session_slug(item.info.id.as_str()),
+        "directory": item.info.directory.to_string_lossy(),
+        "projectID": item.info.project_id,
+        "version": item.info.version.clone().unwrap_or_default(),
+        "time": time_json,
+        "title": item.title.clone().unwrap_or_default(),
+        "tag": item.tag,
+        "metadata": item.metadata,
+        "fileSize": item.file_size,
+        "messageCount": item.message_count,
+    });
+    if let Some(parent) = item.info.parent_id.as_ref() {
+        value["parentID"] = serde_json::json!(parent.to_string());
+    }
+    if let Some(parent_type) = item.info.parent_type {
+        value["parentType"] = serde_json::json!(parent_type_name(parent_type));
+    }
+    value
+}
+
+fn parent_type_name(
+    parent_type: context_management_contracts::session::ParentType,
+) -> &'static str {
+    match parent_type {
+        context_management_contracts::session::ParentType::Root => "root",
+        context_management_contracts::session::ParentType::ForkRoot => "fork_root",
+        context_management_contracts::session::ParentType::Parent => "parent",
+    }
+}
+
+fn next_reload_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or_default();
+    format!("sdk-reload-{nanos}")
+}
+
+fn reload_scope(value: &str) -> Result<ReloadScope, ServiceErrorBody> {
+    match value {
+        "user" => Ok(ReloadScope::User),
+        "project" => Ok(ReloadScope::Project),
+        "all" => Ok(ReloadScope::All),
+        _ => Err(invalid_args("scope")),
+    }
+}
+
+fn requested_reload_targets(args: &Value) -> Result<Vec<ReloadType>, ServiceErrorBody> {
+    let Some(raw) = args.get("types").and_then(Value::as_array) else {
+        return Ok(ReloadType::ALL.to_vec());
+    };
+    if raw.is_empty() {
+        return Err(invalid_args("types"));
+    }
+    let mut targets = Vec::new();
+    for value in raw {
+        let Some(name) = value.as_str() else {
+            return Err(invalid_args("types"));
+        };
+        let Some(target) = reload_target(name) else {
+            return Err(invalid_args("types"));
+        };
+        targets.push(target);
+    }
+    targets.sort_by_key(|target| {
+        ReloadType::ALL
+            .iter()
+            .position(|item| item == target)
+            .unwrap_or_default()
+    });
+    targets.dedup();
+    if targets.is_empty() {
+        return Err(invalid_args("types"));
+    }
+    Ok(targets)
+}
+
+fn reload_target(value: &str) -> Option<ReloadType> {
+    match value {
+        "skills" => Some(ReloadType::Skills),
+        "commands" => Some(ReloadType::Commands),
+        "agents" => Some(ReloadType::Agents),
+        "extensions" => Some(ReloadType::Extensions),
+        "mcp" => Some(ReloadType::Mcp),
+        "plugins" => Some(ReloadType::Plugins),
+        _ => None,
+    }
 }
 
 fn public_message(session_id: &str, message: &Message) -> Option<Value> {
@@ -400,6 +650,14 @@ fn method_not_offered(method: &str) -> ServiceErrorBody {
     }
 }
 
+fn reload_conflict() -> ServiceErrorBody {
+    ServiceErrorBody {
+        code: "service.conflict".to_owned(),
+        message: "reload already in progress".to_owned(),
+        detail: None,
+    }
+}
+
 fn service_unavailable(error: impl std::fmt::Display) -> ServiceErrorBody {
     ServiceErrorBody {
         code: "service.unavailable".to_owned(),
@@ -448,6 +706,14 @@ fn command_error(error: skill_command_contracts::ExtensionError) -> ServiceError
     }
 }
 
+fn skill_error(error: skill_command_contracts::ExtensionError) -> ServiceErrorBody {
+    ServiceErrorBody {
+        code: "service.invalid_result".to_owned(),
+        message: "skill list failed".to_owned(),
+        detail: Some(format!("{error:?}")),
+    }
+}
+
 fn mcp_error(error: mcp_contracts::McpError) -> ServiceErrorBody {
     ServiceErrorBody {
         code: "service.invalid_result".to_owned(),
@@ -455,3 +721,7 @@ fn mcp_error(error: mcp_contracts::McpError) -> ServiceErrorBody {
         detail: Some(format!("{error:?}")),
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/service/runtime_plugins/extension_sidecar_sdk/tests.rs"]
+mod tests;

@@ -7,9 +7,15 @@ mod tools;
 
 pub use factory::{Activation, Factory};
 
-use codeagent_compatibility_plugin_host_manager::SidecarBridge;
+use codeagent_compatibility_plugin_host_manager::{
+    ActiveSession as WireActiveSession, SidecarBridge,
+};
 use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
+use context_management_contracts::session::service::{
+    ActiveSession as CoreActiveSession, ActiveSessionChangedEvent, ActiveSessionService,
+};
+use cordis_plugin_sdk::{InjectSpec, Listener, Plugin, PluginRunContext};
+use std::path::Path;
 use std::{convert::Infallible, io, sync::Arc};
 use tool_execution_contracts::{ScopeKey, ToolRuntimeService};
 
@@ -26,6 +32,10 @@ pub struct ExtensionSidecarConfig {
 }
 
 pub struct ExtensionSidecarPlugin;
+
+#[cfg(test)]
+#[path = "../tests/unit/plugin_active_session.rs"]
+mod tests;
 
 impl Plugin for ExtensionSidecarPlugin {
     type Config = ExtensionSidecarConfig;
@@ -45,6 +55,7 @@ impl Plugin for ExtensionSidecarPlugin {
         InjectSpec::none()
             .require::<ToolRuntimeService>()
             .require::<SseEventBusService>()
+            .optional::<ActiveSessionService>()
     }
 
     async fn apply(
@@ -94,6 +105,10 @@ impl Plugin for ExtensionSidecarPlugin {
                 return Err(error);
             }
         };
+        if let Err(error) = install_active_session(&context, &config.bridge, &config.workspace) {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar active session setup failed");
+            return Err(error);
+        }
         if let Err(error) = hooks::install_model_request(&context, &config.bridge) {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar model request setup failed");
             return Err(error);
@@ -161,4 +176,50 @@ impl Plugin for ExtensionSidecarPlugin {
             .map_err(io::Error::other)?;
         Ok(())
     }
+}
+
+fn install_active_session(
+    context: &PluginRunContext,
+    bridge: &SidecarBridge,
+    workspace: &Arc<str>,
+) -> io::Result<()> {
+    let bridge = bridge.clone();
+    let workspace = Arc::clone(workspace);
+    context
+        .on(Listener::<ActiveSessionChangedEvent>::observer(
+            move |_, changed| {
+                let bridge = bridge.clone();
+                let workspace = Arc::clone(&workspace);
+                async move {
+                    let active = active_for_workspace(changed.active.as_ref(), workspace.as_ref());
+                    if let Err(error) = bridge.set_active(active).await {
+                        tracing::warn!(
+                            target: LOG_TARGET,
+                            error = ?error,
+                            "active_session_notify_failed"
+                        );
+                    }
+                    Ok(())
+                }
+            },
+        ))
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+fn active_for_workspace(
+    active: Option<&CoreActiveSession>,
+    workspace: &str,
+) -> Option<WireActiveSession> {
+    let active = active.filter(|active| path_contains(Path::new(workspace), &active.cwd))?;
+    Some(WireActiveSession {
+        session_id: active.session_id.to_string(),
+        cwd: active.cwd.to_string_lossy().into_owned(),
+    })
+}
+
+fn path_contains(root: &Path, candidate: &Path) -> bool {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let candidate = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    candidate == root || candidate.starts_with(&root)
 }

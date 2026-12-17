@@ -320,12 +320,12 @@ fn sdv_observability_routes_subagent_events_only_to_its_own_file() {
         ),
         || {
             tracing::info!(
-                target: codeagent_plugin_subagent::SUBAGENT_LOG_TARGET,
+                target: codeagent_plugin_subagent::LOG_TARGET,
                 agent_id = "agent-1",
                 "the subagent dispatch was accepted"
             );
             tracing::warn!(
-                target: codeagent_plugin_subagent::SUBAGENT_LOG_TARGET,
+                target: codeagent_plugin_subagent::LOG_TARGET,
                 agent_id = "agent-1",
                 code = "runtime",
                 "the subagent dispatch failed"
@@ -342,7 +342,7 @@ fn sdv_observability_routes_subagent_events_only_to_its_own_file() {
     assert_eq!(subagent_lines.len(), 2);
     assert_eq!(
         subagent_lines[0]["target"],
-        codeagent_plugin_subagent::SUBAGENT_LOG_TARGET
+        codeagent_plugin_subagent::LOG_TARGET
     );
     assert_eq!(subagent_lines[0]["level"], "INFO");
     assert_eq!(subagent_lines[0]["fields"]["agent_id"], "agent-1");
@@ -352,7 +352,7 @@ fn sdv_observability_routes_subagent_events_only_to_its_own_file() {
     );
     assert_eq!(
         subagent_lines[1]["target"],
-        codeagent_plugin_subagent::SUBAGENT_LOG_TARGET
+        codeagent_plugin_subagent::LOG_TARGET
     );
     assert_eq!(subagent_lines[1]["level"], "WARN");
     assert_eq!(subagent_lines[1]["fields"]["code"], "runtime");

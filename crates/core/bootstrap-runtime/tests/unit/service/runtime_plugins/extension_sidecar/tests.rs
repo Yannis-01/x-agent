@@ -65,6 +65,116 @@ fn ut_discovery_collects_user_and_project_scripts() {
 }
 
 #[test]
+fn ut_configured_extensions_reads_local_entries() {
+    let root = TempDir::new().unwrap();
+    let script = root.path().join("demo.ts");
+    fs::write(&script, "").unwrap();
+    let config = root.path().join("extensions.json");
+    fs::write(
+        &config,
+        serde_json::json!({
+            "extensions": [
+                "./demo.ts",
+                ["./demo.ts", { "answer": 42 }],
+                { "path": "./demo.ts", "options": { "answer": 42 } },
+                "npm-package",
+                "missing.ts"
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let entries = configured_extensions(vec![(config, root.path().to_path_buf())]);
+
+    assert_eq!(entries.len(), 3);
+    assert!(entries.iter().all(|entry| entry == &script));
+}
+
+#[test]
+fn ut_configured_entries_are_deduplicated_after_auto_scan() {
+    let root = TempDir::new().unwrap();
+    let script = root.path().join("demo.ts");
+    fs::write(&script, "").unwrap();
+
+    let entries = deduplicate_extension_paths(vec![
+        script.clone(),
+        root.path().join("./demo.ts"),
+        script.clone(),
+    ]);
+
+    assert_eq!(entries, vec![script]);
+}
+
+#[test]
+fn ut_extension_meta_records_first_updated_and_same_states() {
+    let directory = TempDir::new().unwrap();
+    let entry = directory.path().join("demo.ts");
+    fs::write(&entry, "").unwrap();
+    let meta_dir = directory.path().join("meta");
+    let entries = vec![("demo".to_owned(), entry)];
+
+    assert_eq!(touch_extension_meta(&entries, &meta_dir), vec!["first"]);
+    assert_eq!(touch_extension_meta(&entries, &meta_dir), vec!["same"]);
+
+    let path = meta_dir.join("extension-meta.json");
+    let mut store = read_extension_meta(&path);
+    store
+        .get_mut("demo")
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .insert("fingerprint".to_owned(), serde_json::json!("stale"));
+    fs::write(&path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
+
+    assert_eq!(touch_extension_meta(&entries, &meta_dir), vec!["updated"]);
+}
+
+#[test]
+fn ut_npm_entries_and_entrypoints_are_resolved() {
+    let root = TempDir::new().unwrap();
+    let config = root.path().join("extensions.json");
+    fs::write(
+        &config,
+        serde_json::json!({
+            "extensions": [
+                "demo-extension",
+                ["demo-extension", { "version": "1.2.3", "registry": "https://example.invalid" }],
+                "./demo.ts"
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let entries = npm_extensions(vec![(config, root.path().to_path_buf())]);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].spec, "demo-extension");
+    assert_eq!(
+        entries[1].options.get("version"),
+        Some(&serde_json::json!("1.2.3"))
+    );
+    assert_eq!(entries[1].spec, "demo-extension");
+
+    let package = root.path().join("node_modules/demo-extension");
+    fs::create_dir_all(package.join("dist")).unwrap();
+    fs::write(
+        package.join("package.json"),
+        serde_json::json!({"version": "1.2.3", "main": "./dist/entry.js"}).to_string(),
+    )
+    .unwrap();
+    fs::write(package.join("dist/entry.js"), "export {}\n").unwrap();
+
+    assert_eq!(package_version(&package).as_deref(), Some("1.2.3"));
+    assert_eq!(
+        npm_entrypoint(&package),
+        Some(package.join("dist/entry.js"))
+    );
+    assert_eq!(bare_package_name("demo-extension"), "demo-extension");
+    assert_eq!(bare_package_name("@scope/demo@1.2.3"), "@scope/demo");
+}
+
+#[test]
 fn ut_idle_exit_accepts_only_the_configured_range() {
     // SAFETY: 只有本用例读写该环境变量。
     unsafe { std::env::set_var(IDLE_EXIT_ENV, "120") };

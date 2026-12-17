@@ -120,7 +120,8 @@ def collect_sidecar_assets(sidecar_dir):
             if not file.is_file():
                 continue
             relative = file.relative_to(source)
-            assets[f"resources/sidecar/{package}/{relative}"] = file
+            relative_name = relative.as_posix()
+            assets[f"resources/sidecar/{package}/{relative_name}"] = file
         assets[f"resources/sidecar/{package}/package.json"] = manifest
     return assets
 

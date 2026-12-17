@@ -21,6 +21,9 @@ use crate::codeagent::session_archive::DELETE_TIMEOUT;
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path, Query};
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::session::MessageExt;
+use context_management_contracts::session::service::{
+    ActiveSession, ActiveSessionChanged, ActiveSessionChangedEvent, ActiveSessionService,
+};
 use context_management_contracts::session::service::{SessionArchiveService, SessionService};
 use context_management_contracts::session::session::SessionScope;
 use context_management_contracts::session::session_archive::ArchiveError;
@@ -36,6 +39,7 @@ use std::{io, sync::Arc};
 /// 注册的 API 版本前缀。两个版本的会话端点参数与响应格式相同（见 `core-openapi` 的 v1/v2
 /// 定义），这里为同一组处理各注册一次。
 const VERSIONS: [&str; 2] = ["/api/v1", "/api/v2"];
+const LOG_TARGET: &str = "codeagent_session";
 
 /// `GET /session` 的 query param；字段名与对外 API 一致。
 #[derive(Default, Deserialize)]
@@ -94,6 +98,7 @@ pub(crate) fn register(
     ctx: &cordis_plugin_sdk::PluginRunContext,
     http: &HttpRegistrar,
     sessions: Arc<SessionService>,
+    active: Arc<ActiveSessionService>,
     transcripts: Arc<TranscriptService>,
     settings: Option<SettingsProvider>,
     root: Context,
@@ -102,6 +107,7 @@ pub(crate) fn register(
         let collection = format!("{prefix}/session");
         let by_id = format!("{prefix}/session/{{session_id}}");
         let message_path = format!("{prefix}/session/{{session_id}}/message");
+        let activate_path = format!("{prefix}/session/{{session_id}}/activate");
         http.register(ctx, Method::GET, &collection, {
             let sessions = Arc::clone(&sessions);
             move |Query(query): Query<ListQuery>| {
@@ -140,11 +146,24 @@ pub(crate) fn register(
         })?;
         http.register(ctx, Method::DELETE, &by_id, {
             let sessions = Arc::clone(&sessions);
+            let active = Arc::clone(&active);
             let root = root.clone();
             move |Path(session_id): Path<String>| {
                 let sessions = Arc::clone(&sessions);
+                let active = Arc::clone(&active);
                 let root = root.clone();
-                async move { delete(&sessions, &root, session_id).await }
+                async move { delete(&sessions, &active, &root, session_id).await }
+            }
+        })?;
+        http.register(ctx, Method::POST, &activate_path, {
+            let sessions = Arc::clone(&sessions);
+            let active = Arc::clone(&active);
+            let root = root.clone();
+            move |Path(session_id): Path<String>| {
+                let sessions = Arc::clone(&sessions);
+                let active = Arc::clone(&active);
+                let root = root.clone();
+                async move { activate(&sessions, &active, &root, session_id).await }
             }
         })?;
     }
@@ -210,28 +229,62 @@ async fn get(
     ))
 }
 
+/// 设置当前活跃会话，并通知扩展子系统按实例下发新的 `active`。
+async fn activate(
+    sessions: &SessionService,
+    active: &ActiveSessionService,
+    root: &Context,
+    session_id: String,
+) -> Result<Json<bool>, ApiError> {
+    check_session_id(&session_id)?;
+    let session_id = SessionId::from(session_id);
+    let response = sessions
+        .api
+        .get_session(&session_id)
+        .await
+        .map_err(session_error)?;
+    let next = ActiveSession {
+        session_id: response.info.id,
+        cwd: response.info.directory,
+    };
+    active.set(Some(next.clone()));
+    if let Err(error) =
+        root.emit::<ActiveSessionChangedEvent>(ActiveSessionChanged { active: Some(next) })
+    {
+        tracing::warn!(
+            target: LOG_TARGET,
+            error = %error,
+            "active_session_changed_publish_failed"
+        );
+    }
+    Ok(Json(true))
+}
+
 /// 删除会话：关闭它，再删除它的元数据与转录文件。
 ///
 /// `session-archive` 在场时经它删除：删除前先尽力等待在途的标题生成（AR-SA-04），再走会话
 /// 服务的删除管线。它不在场时直接调用会话服务的删除管线，两个路径返回相同的结果。
 async fn delete(
     sessions: &SessionService,
+    active: &ActiveSessionService,
     root: &Context,
     session_id: String,
 ) -> Result<Json<bool>, ApiError> {
     check_session_id(&session_id)?;
     let session_id = SessionId::from(session_id);
     if let Ok(archive) = root.get::<SessionArchiveService>() {
+        let deleted_id = session_id.clone();
         archive
             .call_async(|archive, _| async move {
                 archive
                     .api
-                    .delete_session(&session_id, DELETE_TIMEOUT)
+                    .delete_session(&deleted_id, DELETE_TIMEOUT)
                     .await
             })
             .await
             .map_err(|_| ApiError::internal("session deletion failed"))?
             .map_err(archive_error)?;
+        clear_active_if_current(active, root, &session_id);
         return Ok(Json(true));
     }
     sessions
@@ -239,7 +292,27 @@ async fn delete(
         .delete_session(&session_id)
         .await
         .map_err(session_error)?;
+    clear_active_if_current(active, root, &session_id);
     Ok(Json(true))
+}
+
+fn clear_active_if_current(active: &ActiveSessionService, root: &Context, session_id: &SessionId) {
+    if !active
+        .current()
+        .is_some_and(|current| current.session_id == *session_id)
+    {
+        return;
+    }
+    active.set(None);
+    if let Err(error) =
+        root.emit::<ActiveSessionChangedEvent>(ActiveSessionChanged { active: None })
+    {
+        tracing::warn!(
+            target: LOG_TARGET,
+            error = %error,
+            "active_session_changed_publish_failed"
+        );
+    }
 }
 
 /// 经 `session-archive` 删除失败时按语义映射状态码。

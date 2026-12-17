@@ -162,7 +162,12 @@ class ReleaseAssets(unittest.TestCase):
                     entry = f"bin/codeagent{suffix}"
                     tui = f"bin/tui/codeagent-tui{suffix}"
                     assets = {entry: b"product-launcher", tui: b"independent-tui"}
-                    identity = {**self.metadata(), "target": target, "tui_revision": "a" * 40}
+                    identity = {
+                        **self.metadata(),
+                        "target": target,
+                        "tui_revision": "a" * 40,
+                        "sidecar_revision": "b" * 40,
+                    }
                     with self.assertRaises(ReleaseError):
                         package(archive, {entry: assets[entry]}, identity)
                     with self.assertRaises(ReleaseError):
@@ -172,6 +177,9 @@ class ReleaseAssets(unittest.TestCase):
                     manifest = verify_archive(archive, signature, public)
                     self.assertEqual(manifest["revision"], identity["revision"])
                     self.assertEqual(manifest["tui_revision"], identity["tui_revision"])
+                    self.assertEqual(
+                        manifest["sidecar_revision"], identity["sidecar_revision"]
+                    )
                     self.assertEqual(set(manifest["files"]), set(assets))
 
     def test_native_product_is_a_regular_executable_in_zip_and_tar(self):

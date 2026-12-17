@@ -82,6 +82,8 @@ pub struct CompactionCommitted {
     pub messages_summarized: u32,
     /// 压缩边界之后是否仍保留了未压缩的消息段。
     pub preserved_segment: bool,
+    /// 压缩后是否允许自动继续，来自 `post/compact` 决策。
+    pub autocontinue: bool,
 }
 
 /// 压缩请求未能提交的终态，均携带操作 ID 供关联开始与增量事件。

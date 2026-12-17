@@ -26,8 +26,8 @@ use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, 
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::service::session_revert::events::MessageRemovedEvent;
 use context_management_contracts::session::service::{
-    MessageCreatedEvent, SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent,
-    SessionMetaService, SessionService, SessionStateRestoredEvent,
+    ActiveSessionService, MessageCreatedEvent, SessionClosedEvent, SessionCreatedEvent,
+    SessionDeletedEvent, SessionMetaService, SessionService, SessionStateRestoredEvent,
 };
 use context_management_contracts::session::session::{
     MessageCreatedPayload, SessionClosedPayload, SessionCreatedPayload, SessionDeletedPayload,
@@ -255,6 +255,8 @@ impl Plugin for SessionPlugin {
                 None => Ok(None),
             },
         ))))?;
+        let active = Arc::new(ActiveSessionService::default());
+        ctx.provide(Arc::clone(&active))?;
         let sessions = Arc::new(SessionService {
             api: Box::new(session),
         });
@@ -271,6 +273,7 @@ impl Plugin for SessionPlugin {
                 &ctx,
                 &registrar,
                 Arc::clone(&sessions),
+                Arc::clone(&active),
                 Arc::clone(&transcript),
                 settings,
                 ctx.context().root(),
