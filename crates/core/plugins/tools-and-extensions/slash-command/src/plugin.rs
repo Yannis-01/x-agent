@@ -29,7 +29,7 @@ impl Plugin for SlashCommandPlugin {
     }
 
     async fn apply(&self, context: PluginRunContext, (): &()) -> Result<(), Self::ApplyError> {
-        let registry = SlashCommandRegistry::new();
+        let registry = SlashCommandRegistry::with_context(context.context().clone());
         // 内置的 `/reload`：与 `POST /server/reload` 做同样的事，见 `reload` 模块。
         // 它由注册表自己提供，登记在注册表的代次里，随注册表一起退役。
         if let Err(error) = crate::reload::register(

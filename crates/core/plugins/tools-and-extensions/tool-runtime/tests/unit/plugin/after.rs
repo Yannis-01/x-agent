@@ -1,5 +1,6 @@
 //! Exercise the production installer receipt with real SDK/Runtime ownership.
 use super::*;
+use crate::{ToolExecutionExtensionConfig, ToolExecutionExtensionPlugin};
 use tool_execution_contracts::*;
 
 use crate::runtime_unit_support as support;
@@ -12,6 +13,7 @@ use std::{
 };
 use support::*;
 use tokio::sync::Semaphore;
+use tool_execution_contracts::ToolEnvironmentEvent;
 
 struct Capture;
 struct Config {
@@ -77,6 +79,119 @@ fn append(suffix: &'static str) -> ToolAfterHandler {
             Ok(draft)
         })
     })
+}
+
+#[tokio::test]
+async fn after_input_reports_the_actual_body_duration() {
+    let f = Fixture::new(1).await;
+    struct DelayedEnvironment;
+    struct Config;
+    impl Plugin for DelayedEnvironment {
+        type Config = Config;
+        type Input = Config;
+        type PrepareError = Infallible;
+        type ApplyError = std::io::Error;
+        fn name(&self) -> &str {
+            "test.delayed-environment"
+        }
+        fn prepare(&self, config: Config) -> Result<Config, Infallible> {
+            Ok(config)
+        }
+        fn inject(&self, _: &Config) -> InjectSpec {
+            InjectSpec::none()
+        }
+        async fn apply(
+            &self,
+            context: PluginRunContext,
+            _: &Config,
+        ) -> Result<(), Self::ApplyError> {
+            context
+                .on(Listener::<ToolEnvironmentEvent>::around(
+                    |_, request, next| {
+                        Box::pin(async move {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            next.run(request).await
+                        })
+                    },
+                ))
+                .map_err(std::io::Error::other)?;
+            Ok(())
+        }
+    }
+    f.context.plugin(DelayedEnvironment, Config).await.unwrap();
+    let id = ToolPolicyId::new();
+    let durations = Arc::new(std::sync::Mutex::new(Vec::<Option<u64>>::new()));
+    let recorded = durations.clone();
+    let handler: ToolAfterHandler = Arc::new(move |input, downstream| {
+        recorded.lock().unwrap().push(input.duration_ms());
+        Box::pin(async move { Ok(downstream) })
+    });
+    let (owner, _receipt) = mount(&f, id.clone(), handler).await;
+    f.register(
+        tool(
+            "after.duration",
+            Arc::new(|_| {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    Ok(raw_text("done"))
+                })
+            }),
+        )
+        .with_required_after(vec![id]),
+    );
+    let result = f
+        .invoke(call("after.duration", json!({})), f.call_context())
+        .await;
+    assert!(matches!(
+        result.outcome(),
+        Ok(ToolOutcome::Completed(output)) if output.content == "done"
+    ));
+    let durations = durations.lock().unwrap();
+    assert_eq!(durations.len(), 1);
+    assert!(
+        durations[0].is_some_and(|duration| duration >= 20),
+        "actual body duration must reach the after policy: {durations:?}"
+    );
+    assert!(
+        durations[0].is_some_and(|duration| duration < 200),
+        "environment waterfall time is not tool body duration: {durations:?}"
+    );
+    owner.dispose().await.unwrap();
+    f.fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn delegated_body_execution_state_is_returned() {
+    let f = Fixture::new(1).await;
+    let delegate = Arc::new(|_: Arc<ToolExecutionInput>| {
+        Ok(ToolDelegateRoute::Handled(Box::pin(async {
+            Ok(raw_text("delegated"))
+        })))
+    });
+    let extension = f
+        .context
+        .plugin(
+            ToolExecutionExtensionPlugin,
+            ToolExecutionExtensionConfig {
+                scope: f.authority.root_scope(),
+                priority: 0,
+                around: None,
+                delegate: Some(delegate),
+            },
+        )
+        .await
+        .unwrap();
+    f.register(tool("after.delegate", echo()));
+    let result = f
+        .invoke(call("after.delegate", json!({})), f.call_context())
+        .await;
+    assert!(matches!(
+        result.outcome(),
+        Ok(ToolOutcome::Completed(output)) if output.content == "delegated"
+    ));
+    assert_eq!(result.execution(), ToolExecutionState::Returned);
+    extension.dispose().await.unwrap();
+    f.fiber.dispose().await.unwrap();
 }
 #[tokio::test]
 async fn unregister_orders_admission_and_old_or_forged_receipts_do_not_remove_replacements() {

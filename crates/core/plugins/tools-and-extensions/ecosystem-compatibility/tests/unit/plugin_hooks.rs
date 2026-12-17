@@ -60,6 +60,81 @@ fn ut_compacting_instructions_follow_legacy_join_semantics() {
 }
 
 #[test]
+fn ut_apply_tool_definition_writes_back_rewritten_fields() {
+    let mut tool = tool_schema();
+    apply_tool_definition(
+        &mut tool,
+        &json!({
+            "description": "new",
+            "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+        }),
+    );
+    assert_eq!(tool.description.as_deref(), Some("new"));
+    assert_eq!(tool.input_schema["properties"]["q"]["type"], "string");
+}
+
+#[test]
+fn ut_apply_tool_definition_clears_description_with_null() {
+    let mut tool = tool_schema();
+    apply_tool_definition(&mut tool, &json!({"description": null}));
+    assert_eq!(tool.description, None);
+}
+
+#[test]
+fn ut_apply_tool_definition_keeps_fields_when_absent() {
+    let mut tool = tool_schema();
+    apply_tool_definition(&mut tool, &json!({}));
+    assert_eq!(tool.description.as_deref(), Some("old"));
+    assert_eq!(tool.input_schema, json!({"type": "object"}));
+}
+
+fn tool_schema() -> ToolSchema {
+    ToolSchema {
+        name: "grep".to_owned(),
+        description: Some("old".to_owned()),
+        input_schema: json!({"type": "object"}),
+        cache_control: None,
+        allowed_callers: None,
+        defer_loading: None,
+        eager_input_streaming: None,
+        strict: None,
+    }
+}
+
+#[test]
+fn ut_parts_to_text_joins_text_parts_and_skips_others() {
+    let parts = json!([
+        { "type": "text", "text": "a" },
+        { "type": "file", "mime": "image/png", "url": "x" },
+        { "type": "text", "text": "b" },
+    ]);
+    assert_eq!(parts_to_text(Some(&parts)).as_deref(), Some("a\nb"));
+}
+
+#[test]
+fn ut_parts_to_text_returns_none_without_text_parts() {
+    let parts = json!([{ "type": "file", "mime": "image/png", "url": "x" }]);
+    assert_eq!(parts_to_text(Some(&parts)), None);
+    assert_eq!(parts_to_text(None), None);
+}
+
+#[test]
+fn ut_parts_to_text_clears_content_with_empty_array() {
+    let parts = json!([]);
+    assert_eq!(parts_to_text(Some(&parts)).as_deref(), Some(""));
+}
+
+#[test]
+fn ut_apply_tool_definition_rejects_non_object_schema() {
+    let mut tool = tool_schema();
+    apply_tool_definition(&mut tool, &json!({ "parameters": { "type": "string" } }));
+    assert_eq!(tool.input_schema, json!({"type": "object"}));
+
+    apply_tool_definition(&mut tool, &json!({ "parameters": true }));
+    assert_eq!(tool.input_schema, json!(true));
+}
+
+#[test]
 fn ut_subagent_start_data_maps_extension_fields() {
     use agent_runtime_contracts::execution_and_scheduling::{AgentContext, AgentId, ToolPolicy};
 
@@ -564,6 +639,7 @@ fn tool_inputs() -> ToolInputs {
         stop,
         deadline,
         ToolExecutionFeedback::new(|_| Ok(())),
+        None,
     ));
     ToolInputs {
         decision,

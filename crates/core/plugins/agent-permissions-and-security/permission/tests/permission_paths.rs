@@ -42,6 +42,30 @@ fn sdv_normalize_path_removes_parent_segments() {
     );
 }
 
+/// SDV for resolving an existing parent alias before appending a missing child.
+/// # Brief
+/// Windows can return an 8.3 short name from `temp_dir`. A configured existing
+/// directory is canonicalized, but a missing file under it is not; normalization
+/// must resolve the parent alias so both spellings compare equal.
+#[test]
+fn sdv_normalize_path_resolves_the_existing_parent_alias() {
+    let base = std::env::temp_dir().join(format!(
+        "codex-normalize-parent-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&base).unwrap();
+    let canonical = std::fs::canonicalize(&base).unwrap();
+    assert_eq!(
+        normalize_path(&base.join("missing.txt")),
+        normalize_path(&canonical.join("missing.txt"))
+    );
+    let _ = std::fs::remove_dir_all(base);
+}
+
 fn evaluation(tool: &str, input: Value) -> Evaluation {
     let scope = EvaluationScope {
         subject: "alice".into(),

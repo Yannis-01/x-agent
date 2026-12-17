@@ -26,9 +26,14 @@ pub(crate) fn collect(event: &str, batch: &mut HookBatchResult, result: HookResu
         if batch.updated_tool_output.is_some() {
             batch.diagnostics.push("hook.output_race_condition".into());
         }
-        batch
-            .updated_tool_output
-            .get_or_insert_with(|| patch.clone());
+        // 整体替换工具产物：多个 Hook 是竞争关系，后完成的 Hook 覆盖前一个。
+        batch.updated_tool_output = Some(patch.clone());
+    }
+    if let Some(patch) = &result.updated_mcp_tool_output {
+        if batch.updated_mcp_tool_output.is_some() {
+            batch.diagnostics.push("hook.output_race_condition".into());
+        }
+        batch.updated_mcp_tool_output = Some(patch.clone());
     }
     batch.stop_loop |= result.stop_loop;
     if result.decision == Some(HookDecision::Deny) {

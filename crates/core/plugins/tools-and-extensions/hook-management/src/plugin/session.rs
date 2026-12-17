@@ -229,29 +229,15 @@ pub(super) fn register(
     .options(ListenerOptions::global()))
         .map_err(io::Error::other)?;
 
-    // STUB(SessionEnd needs cwd and a close reason before dispose. session.closed
-    // contains only the session ID, so it drives settings cleanup.)
-    let closed = engine.clone();
-    let closed_gate = gate.clone();
-    ctx.on(Listener::<SessionClosedEvent>::sync(
-        move |_, envelope: EventEnvelope<SessionClosedPayload>| {
-            let session_id = envelope.session_id();
-            let _ = closed.end_session(session_id.as_str());
-            closed_gate.forget(session_id.as_str());
-            closed.0.hook_contexts.clear(session_id.as_str());
-            Ok(())
-        },
-    )
-    .options(ListenerOptions::global()))
-        .map_err(io::Error::other)?;
-
     // SessionEnd：关闭前通知型 hook；cwd/reason 优先取事件载荷（master 已补），缓存兜底。
     let end_engine = engine.clone();
     let end_cwd_cache = cwd_cache.clone();
+    let end_gate = gate.clone();
     ctx.on(Listener::<SessionClosedEvent>::observer(
         move |_, envelope: EventEnvelope<SessionClosedPayload>| {
             let engine = end_engine.clone();
             let cwd_cache = end_cwd_cache.clone();
+            let end_gate = end_gate.clone();
             async move {
                 let session_id = envelope.session_id();
                 let payload = envelope.properties;
@@ -270,6 +256,9 @@ pub(super) fn register(
                     non_interactive: true,
                 };
                 let _batch = super::event_result(&engine, request).await;
+                engine.end_session(session_id.as_str()).ok();
+                end_gate.forget(session_id.as_str());
+                engine.0.hook_contexts.clear(session_id.as_str());
                 Ok(())
             }
         },
