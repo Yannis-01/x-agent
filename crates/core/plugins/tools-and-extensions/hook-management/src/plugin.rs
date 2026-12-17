@@ -79,6 +79,7 @@ impl Plugin for CodeAgentHooksPlugin {
             .optional::<subprocess_contracts::SubprocessExecutorService>()
             .optional::<context_management_contracts::session::service::SessionService>()
             .optional::<context_management_contracts::session::service::SessionMetaService>()
+            .optional::<context_management_contracts::transcript::service::TranscriptService>()
             .optional::<context_management_contracts::context::service::ContextAttachmentsService>()
             .optional::<core_runtime_services::http_server::HttpServerService>()
     }

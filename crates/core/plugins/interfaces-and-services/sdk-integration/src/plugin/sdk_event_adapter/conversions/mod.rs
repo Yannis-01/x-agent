@@ -7,6 +7,7 @@ mod server;
 
 use super::adapted::AdaptedEvent;
 use core_contracts::sse_event::PublicEventEnvelope;
+pub use runtime::project_public_event;
 use sdk_integration_contracts::services::sse_output::{
     SseOutputError, SseOutputFrame, SseWireFrame,
 };
