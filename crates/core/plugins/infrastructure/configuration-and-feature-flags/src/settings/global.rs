@@ -99,6 +99,9 @@ impl SettingsEngine {
                 origin,
             };
             s.listeners.retain(|tx| tx.send(change.clone()).is_ok());
+            if origin == ChangeOrigin::ExternalChange {
+                s.global_committed();
+            }
         }
     }
 
@@ -254,7 +257,12 @@ impl SettingsEngine {
             .map_err(|e| SettingsError::Unavailable(e.to_string()))?
     }
 
-    async fn commit_global(&self, patch: Document) -> Result<Document, SettingsError> {
+    pub(crate) async fn commit_global(&self, patch: Document) -> Result<Document, SettingsError> {
+        if !self.inner.startup.allows(ConfigSource::User) {
+            return Err(SettingsError::SourceDisabled {
+                source: ConfigSource::User,
+            });
+        }
         let global = self.global_cac_layer()?;
         let user = self.global_user()?;
         let grec = self.global_record(&global.target).await?;
@@ -302,7 +310,7 @@ impl SettingsEngine {
     }
 }
 
-fn raw_document(record: &Record) -> Result<Arc<Document>, SettingsError> {
+pub(super) fn raw_document(record: &Record) -> Result<Arc<Document>, SettingsError> {
     match &record.disk {
         Disk::Missing => Ok(Arc::default()),
         Disk::Present(d, _) => Ok(d.clone()),

@@ -104,6 +104,7 @@ export function transport(
       if (
         directory &&
         !url.searchParams.has("directory") &&
+        !(request.method === "PATCH" && path === "/config" && url.searchParams.has("workspace")) &&
         usesDirectory(version, path)
       ) {
         const current =
