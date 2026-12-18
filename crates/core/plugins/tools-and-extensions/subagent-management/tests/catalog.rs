@@ -12,12 +12,9 @@ use subagent_management_contracts::{
 use tempfile::TempDir;
 
 fn write_agent(root: &Path, file: &str, frontmatter: &str, body: &str) {
-    fs::create_dir_all(root).unwrap();
-    fs::write(
-        root.join(file),
-        format!("---\n{frontmatter}\n---\n{body}\n"),
-    )
-    .unwrap();
+    let path = root.join(file);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, format!("---\n{frontmatter}\n---\n{body}\n")).unwrap();
 }
 
 fn names(catalog: &SubagentCatalogService) -> Vec<String> {
@@ -160,14 +157,7 @@ fn broken_files_are_skipped_and_do_not_hide_valid_ones() {
         "description: A reference",
         "Reference text.",
     );
-    // 子目录里的文件不属于这个来源。
-    write_agent(
-        &user.path().join("nested"),
-        "nested.md",
-        "name: nested",
-        "You are nested.",
-    );
-
+    // 子目录里的文件也会被扫描，下面由专门的测试覆盖。
     let project = TempDir::new().unwrap();
     let catalog = catalog_with(user.path(), project.path());
     let custom: Vec<_> = catalog
@@ -179,13 +169,109 @@ fn broken_files_are_skipped_and_do_not_hide_valid_ones() {
         .collect();
     assert_eq!(custom, ["valid"]);
     assert!(matches!(
-        catalog.get("nested"),
-        Err(AgentCatalogError::NotFound(name)) if name == "nested"
-    ));
-    assert!(matches!(
         catalog.get("does-not-exist"),
         Err(AgentCatalogError::NotFound(_))
     ));
+}
+
+#[test]
+fn definitions_are_found_in_nested_directories_at_any_depth() {
+    let user = TempDir::new().unwrap();
+    write_agent(user.path(), "top.md", "name: top", "You are top.");
+    write_agent(
+        user.path(),
+        "review/finder.md",
+        "name: finder",
+        "You are the finder.",
+    );
+    write_agent(
+        user.path(),
+        "review/deep/reader.md",
+        "name: reader",
+        "You are the reader.",
+    );
+    // 目录名与文件名都不参与名称：两份文件名相同的定义仍然各自独立。
+    write_agent(
+        user.path(),
+        "review/deep/finder.md",
+        "name: deep-finder",
+        "You are the deep finder.",
+    );
+    // 至多向下 8 层：第 8 层里的文件能找到，第 9 层里的找不到。
+    write_agent(
+        user.path(),
+        "d1/d2/d3/d4/d5/d6/d7/d8/eight.md",
+        "name: eight",
+        "You are eight.",
+    );
+    write_agent(
+        user.path(),
+        "d1/d2/d3/d4/d5/d6/d7/d8/d9/nine.md",
+        "name: nine",
+        "You are nine.",
+    );
+    // 子目录里没有声明名称的 Markdown 仍然只是参考文档。
+    write_agent(
+        user.path(),
+        "review/notes.md",
+        "description: A reference",
+        "Reference text.",
+    );
+    let project = TempDir::new().unwrap();
+
+    let catalog = catalog_with(user.path(), project.path());
+    let user_defined: Vec<String> = catalog
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|agent| agent.source == AgentSource::User)
+        .map(|agent| agent.name)
+        .collect();
+    assert_eq!(
+        user_defined,
+        ["deep-finder", "eight", "finder", "reader", "top"]
+    );
+    assert_eq!(
+        catalog.get("deep-finder").unwrap().system_prompt,
+        "You are the deep finder."
+    );
+    assert!(matches!(
+        catalog.get("nine"),
+        Err(AgentCatalogError::NotFound(name)) if name == "nine"
+    ));
+}
+
+#[test]
+fn nested_definitions_can_be_updated_and_removed_by_name() {
+    let user = TempDir::new().unwrap();
+    write_agent(
+        user.path(),
+        "review/deep/reader.md",
+        "name: reader\ndescription: Before",
+        "You are the reader.",
+    );
+    let project = TempDir::new().unwrap();
+    let catalog = catalog_with(user.path(), project.path());
+
+    catalog
+        .update(
+            AgentSource::User,
+            "reader",
+            &AgentFields {
+                description: Some("After".to_owned()),
+                ..AgentFields::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(catalog.get("reader").unwrap().description, "After");
+    assert!(user.path().join("review/deep/reader.md").is_file());
+
+    catalog.remove(AgentSource::User, "reader").unwrap();
+    assert!(matches!(
+        catalog.get("reader"),
+        Err(AgentCatalogError::NotFound(_))
+    ));
+    assert!(!user.path().join("review/deep/reader.md").exists());
 }
 
 #[test]
