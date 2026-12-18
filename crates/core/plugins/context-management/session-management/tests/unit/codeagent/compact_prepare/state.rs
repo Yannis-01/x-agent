@@ -100,3 +100,39 @@ fn session_without_scope_is_not_cooling_down() {
 
     assert!(!store.in_cooldown(&SessionId::from("s"), Instant::now()));
 }
+
+/// UT for 丢弃：删除作用域、进入冷却，并返回被丢弃的作用域。
+///
+/// # Brief
+/// 登记一个生成中的作用域后调用 `discard`，断言返回的作用域的代次与被丢弃的一致、作用域已不在
+/// 表中、会话处于冷却期内；过了冷却时长后不再处于冷却期。
+#[test]
+fn discard_removes_the_scope_and_starts_the_cooldown() {
+    let (mut store, session_id) = store_with(ScopeState::Generating);
+    let now = Instant::now();
+    let cooldown = Duration::from_millis(300_u64);
+
+    let discarded = store.discard(&session_id, cooldown, now);
+
+    assert_eq!(discarded.map(|scope| scope.generation), Some(1_u64));
+    assert!(store.scope(&session_id).is_none());
+    assert!(store.in_cooldown(&session_id, now));
+    assert!(!store.in_cooldown(&session_id, now + cooldown));
+}
+
+/// UT for 丢弃：没有作用域的会话同样进入冷却。
+///
+/// # Brief
+/// 对没有登记作用域的会话调用 `discard`，断言返回 `None` 且会话处于冷却期内（会话完成了一次
+/// 压缩、已经没有预备作用域时也是如此）。
+#[test]
+fn discard_without_a_scope_still_starts_the_cooldown() {
+    let mut store = PrepareStore::default();
+    let session_id = SessionId::from("s");
+    let now = Instant::now();
+
+    let discarded = store.discard(&session_id, Duration::from_secs(60_u64), now);
+
+    assert!(discarded.is_none());
+    assert!(store.in_cooldown(&session_id, now));
+}

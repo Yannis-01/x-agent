@@ -300,16 +300,19 @@ async fn aborted_generation_does_not_enter_cooldown() {
     assert_eq!(harness.engine.generations().len(), 2_usize);
 }
 
-/// SDV for 多轮复用：预备摘要交付后，压缩后的新前缀在下一轮开始重新预生成并被再次交付。
+/// SDV for 多轮复用：预备摘要交付后进入冷却，冷却结束后压缩后的新前缀在下一轮开始重新
+/// 预生成并被再次交付。
 ///
 /// # Brief
-/// 预备开关开启，token 数 140000；轮次开始后以触发来源为自动调用压缩，断言命中的是第 1 次生成
-/// 的摘要，会话只剩边界与摘要两条消息；随后再次发布轮次开始，断言引擎再被调用 1 次（为新前缀
-/// 预生成）；再次调用压缩，断言命中的是第 2 次生成的摘要，引擎调用次数仍为 2。
+/// 预备开关开启，token 数 140000，冷却时长 300 毫秒；轮次开始后以触发来源为自动调用压缩，
+/// 断言命中的是第 1 次生成的摘要，会话只剩边界与摘要两条消息；压缩完成后随即进入冷却：
+/// 发布轮次开始，断言引擎没有被再次调用；等待 600 毫秒后再次发布轮次开始，断言引擎再被
+/// 调用 1 次（重新预生成）；再次调用压缩，断言命中的是第 2 次生成的摘要，引擎调用次数仍为 2。
 #[tokio::test]
 async fn prepared_summary_is_regenerated_after_each_delivery() {
     let _env = support::env_lock::env_lock();
     set_prepare_switch(true);
+    let _cooldown = ScopedEnv::set(&[("CODEAGENT3_PREPARED_COMPACTION_COOLDOWN_MS", "300")]);
     let harness = harness(140_000_u64).await;
     turn_start(&harness.root, "t1");
     settle().await;
@@ -324,6 +327,15 @@ async fn prepared_summary_is_regenerated_after_each_delivery() {
     assert_eq!(session_messages(&harness.session).len(), 2_usize);
 
     turn_start(&harness.root, "t2");
+    settle().await;
+    assert_eq!(
+        harness.engine.generations().len(),
+        1_usize,
+        "no generation is started during the cooldown after a compaction"
+    );
+
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    turn_start(&harness.root, "t3");
     assert!(wait_for_generations(&harness.engine, 2_usize).await);
     settle().await;
 
