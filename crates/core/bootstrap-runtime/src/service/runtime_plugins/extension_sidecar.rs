@@ -28,6 +28,18 @@ pub(crate) async fn mount_extension_sidecar(
     state: &crate::ServerState,
     data_dir: &Path,
 ) -> io::Result<()> {
+    mount_extension_sidecar_with_bridge(runtime, state, data_dir)
+        .await
+        .map(|_| ())
+}
+
+/// [`mount_extension_sidecar`] 的可观测变体：挂载成功时返回桥接层，供测试断言
+/// 旧扩展与插件扩展的登记情况。未挂载时返回 `None`。
+pub(crate) async fn mount_extension_sidecar_with_bridge(
+    runtime: &mut crate::service::builtin_runtime::BuiltinRuntime,
+    state: &crate::ServerState,
+    data_dir: &Path,
+) -> io::Result<Option<SidecarBridge>> {
     let requirements = state
         .host
         .execution_recovery
@@ -58,7 +70,7 @@ pub(crate) async fn mount_extension_sidecar(
             data_dir = %data_dir.display(),
             "no CodeAgent extension scripts and no plugin extension runtime; sidecar disabled"
         );
-        return Ok(());
+        return Ok(None);
     }
     let scopes = requirements
         .and_then(|registry| registry.session_extensions())
@@ -90,7 +102,7 @@ pub(crate) async fn mount_extension_sidecar(
             .iter()
             .all(|(id, _)| scopes.sessions_for(id).is_empty());
         if profile_skips_mount(no_legacy_target, plugin_extensions) {
-            return Ok(());
+            return Ok(None);
         }
     }
     let workspace: Arc<str> = Arc::from(std::env::current_dir()?.to_string_lossy().as_ref());
@@ -192,8 +204,9 @@ pub(crate) async fn mount_extension_sidecar(
         if let Err(error) = bridge.shutdown().await {
             tracing::warn!(target: LOG_TARGET, error = ?error, "sidecar shutdown failed");
         }
-        return Ok(());
+        return Ok(None);
     };
+    let result_bridge = bridge.clone();
     let config = ExtensionSidecarConfig {
         bridge: bridge.clone(),
         scope,
@@ -230,7 +243,7 @@ pub(crate) async fn mount_extension_sidecar(
         registry.publish(registered)?;
     }
     tracing::info!(target: LOG_TARGET, "CodeAgent extension sidecar mounted");
-    Ok(())
+    Ok(Some(result_bridge))
 }
 
 /// session profile 是否让挂载直接返回。插件扩展开启时不能提前返回：profile 只约束

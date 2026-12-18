@@ -9,7 +9,7 @@ use codeagent_compatibility_plugin_host_manager::{
     ExtensionPolicy, GrantKind, HookGrant, PluginLoadRequest, SDK_METHODS, SidecarBridge,
     SidecarError,
 };
-use codeagent_extension_assets::DEFAULT_MAX_FILE_BYTES;
+use codeagent_extension_assets::{DEFAULT_MAX_FILE_BYTES, normalize_absolute};
 use plugin_management_contracts::{
     PluginExtensionBackend, PluginExtensionFailure, PluginExtensionFuture, PluginExtensionReport,
     PluginExtensionSource, PluginExtensionStage, normalize_extension_version,
@@ -67,8 +67,8 @@ impl ExtensionKey {
             version: normalize_extension_version(&source.version),
             marketplace: source.marketplace.clone(),
             scope: source.scope.as_str(),
-            project: source.project.as_deref().map(normalize),
-            root: normalize(&source.root),
+            project: source.project.as_deref().map(normalize_absolute),
+            root: normalize_absolute(&source.root),
             file: file.to_owned(),
         }
     }
@@ -92,8 +92,8 @@ impl ExtensionKey {
             && self.version == normalize_extension_version(&source.version)
             && self.marketplace == source.marketplace
             && self.scope == source.scope.as_str()
-            && self.project == source.project.as_deref().map(normalize)
-            && self.root == normalize(&source.root)
+            && self.project == source.project.as_deref().map(normalize_absolute)
+            && self.root == normalize_absolute(&source.root)
     }
 }
 
@@ -111,19 +111,6 @@ fn install_hash(root: &Path, project: Option<&Path>) -> String {
         hash.push_str(&format!("{byte:02x}"));
     }
     hash
-}
-
-/// 规范化绝对路径：解析符号链接并去掉 Windows 的 verbatim 前缀。
-fn normalize(path: &Path) -> PathBuf {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let text = resolved.to_string_lossy().into_owned();
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
-    }
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) => PathBuf::from(rest),
-        None => resolved,
-    }
 }
 
 /// 索引条目的状态。
@@ -377,7 +364,7 @@ impl ExtensionRegistry {
 /// 扫描一个插件的 `extensions/` 目录。
 fn discover(source: &PluginExtensionSource) -> Discovered {
     let mut discovered = Discovered::default();
-    let root = normalize(&source.root);
+    let root = normalize_absolute(&source.root);
     let directory = root.join(EXTENSION_DIR);
     // `extensions` 自身是符号链接时不跟随：扫描根必须在插件安装目录内。
     let metadata = match directory.symlink_metadata() {
@@ -547,7 +534,7 @@ fn validate_entry(root: &Path, file: &str) -> Result<PathBuf, String> {
     // 入口必须真实存在：解析后的目标才是包含检查的对象，字面路径里的 `..` 不算数。
     let resolved = std::fs::canonicalize(&candidate)
         .map_err(|_| "extension entry cannot be resolved".to_owned())?;
-    let resolved = normalize(&resolved);
+    let resolved = normalize_absolute(&resolved);
     if resolved != root && !resolved.starts_with(root) {
         return Err("extension entry escapes the plugin root".to_owned());
     }

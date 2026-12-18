@@ -738,11 +738,32 @@ async fn direct_registration_reconciles_extensions_once() {
         .await
         .unwrap();
     fiber.dispose().await.unwrap();
+
+    // retire 后扩展句柄已清空：再次登记不得重新对齐扩展。
+    let before = backend.sources().len();
+    service
+        .register_extension_service(Arc::new(
+            plugin_management_contracts::PluginExtensionService::new(backend.as_ref().clone()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.sources().len(),
+        before,
+        "retire 后不得重新登记扩展服务"
+    );
 }
 
 #[tokio::test]
 async fn version_is_normalized() {
-    for (recorded, expected) in [("1.0", "1.0.0"), ("1", "1.0.0"), ("1.2", "1.2.0")] {
+    for (recorded, expected) in [
+        ("1.0", "1.0.0"),
+        ("1", "1.0.0"),
+        ("1.2", "1.2.0"),
+        ("1.0.0-alpha.1", "1.0.0-alpha.1"),
+        ("1.0.0+build.5", "1.0.0+build.5"),
+        ("1.0.0-alpha.1+build.5", "1.0.0-alpha.1+build.5"),
+    ] {
         let directory = tempfile::tempdir().unwrap();
         let project = directory.path().join("project");
         fs::create_dir_all(&project).unwrap();

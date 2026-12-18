@@ -295,23 +295,7 @@ fn path_within(root: &Path, candidate: &Path) -> bool {
     candidate == root || candidate.starts_with(&root)
 }
 
-/// 规范化绝对路径：解析符号链接并去掉 Windows 的 verbatim 前缀。
-pub(crate) fn normalize_absolute(path: &Path) -> PathBuf {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    strip_verbatim_prefix(resolved)
-}
-
-/// 去掉 Windows 路径的 `\\?\` 前缀，得到普通的绝对路径。
-pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
-    let text = path.to_string_lossy().into_owned();
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
-    }
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) => PathBuf::from(rest),
-        None => path,
-    }
-}
+pub(crate) use codeagent_extension_assets::normalize_absolute;
 
 impl RuntimeShared {
     /// 插件扩展的会话策略。
@@ -1303,6 +1287,22 @@ impl SidecarBridge {
             inflight: self.shared.pending.lock().await.len(),
             last_event_id: self.shared.last_event_id.lock().await.clone(),
         }
+    }
+
+    /// 已登记（尚未装载）的插件 ID，按字典序返回。单元未启动时
+    /// `snapshot().plugins` 为空，但旧扩展与插件扩展已经在登记表中。
+    pub async fn registered_plugin_ids(&self) -> Vec<String> {
+        let requests = self
+            .shared
+            .load_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut ids: Vec<_> = requests
+            .iter()
+            .map(|request| request.plugin_id.clone())
+            .collect();
+        ids.sort();
+        ids
     }
 
     /// 更新已登记插件的初始活跃会话；单元在线时立即下发 `$/active`。

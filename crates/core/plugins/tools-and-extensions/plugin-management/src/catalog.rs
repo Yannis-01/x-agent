@@ -800,6 +800,9 @@ impl PluginCatalog {
         &self,
         service: Arc<plugin_management_contracts::PluginExtensionService>,
     ) {
+        if self.retired.load(Ordering::Acquire) {
+            return;
+        }
         *self.catalogs.extension_handle().write().await = Some(service);
         if let Some(report) = self.reconcile_extensions_from_cache().await {
             tracing::info!(
@@ -944,6 +947,7 @@ impl PluginCatalog {
         // 只记录日志，不阻止其余组件退役。
         self.reconcile_extensions(&[]).await;
         self.retired.store(true, Ordering::Release);
+        *self.catalogs.extension_handle().write().await = None;
         let registered: Vec<(String, RegisteredMcp)> = match self.registered_mcp.lock() {
             Ok(registered) => registered
                 .iter()

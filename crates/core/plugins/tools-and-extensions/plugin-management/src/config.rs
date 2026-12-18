@@ -1,5 +1,6 @@
 //! 插件管理插件使用的路径。
 
+use codeagent_extension_assets::strip_verbatim_prefix;
 use plugin_management_contracts::PluginError;
 use std::path::{Path, PathBuf};
 
@@ -127,17 +128,6 @@ pub fn normalize_path(path: &Path) -> PathBuf {
         return strip_verbatim_prefix(real);
     }
     lexical_path(path)
-}
-
-fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
-    let text = path.to_string_lossy().into_owned();
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
-    }
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) => PathBuf::from(rest),
-        None => path,
-    }
 }
 
 /// 两个路径是否指向同一个位置。

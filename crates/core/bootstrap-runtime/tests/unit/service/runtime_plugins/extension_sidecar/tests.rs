@@ -381,11 +381,20 @@ async fn ut_mount_keeps_legacy_when_disabled() {
     set_mount_env(Some("0"), Some(legacy.to_str().unwrap()));
     let (mut runtime, state) = mountable_host().await;
 
-    mount_extension_sidecar(&mut runtime, &state, directory.path())
+    let bridge = mount_extension_sidecar_with_bridge(&mut runtime, &state, directory.path())
         .await
-        .unwrap();
+        .unwrap()
+        .expect("旧扩展存在时必须挂载 sidecar");
 
-    // 旧扩展仍然挂载，但开关关闭时不发布扩展服务。
+    // 旧扩展仍然登记，但开关关闭时不发布扩展服务。
+    assert!(
+        bridge
+            .registered_plugin_ids()
+            .await
+            .iter()
+            .any(|id| id.contains("legacy")),
+        "旧扩展必须进入登记表"
+    );
     assert!(!published_service(&runtime));
     unsafe { std::env::remove_var("CODEAGENT_SIDECAR_RUNTIME") };
 }
@@ -424,9 +433,15 @@ async fn ut_mount_without_tool_runtime_keeps_legacy_when_disabled() {
     mount_sse_bus(&mut runtime).await;
     let state = ServerState::default();
 
-    mount_extension_sidecar(&mut runtime, &state, directory.path())
+    // 没有工具运行时时 sidecar 插件无法挂载；开关关闭只保证不返回错误，
+    // 旧扩展也无法装载（与改动前行为一致）。
+    let mounted = mount_extension_sidecar_with_bridge(&mut runtime, &state, directory.path())
         .await
         .unwrap();
+    assert!(
+        mounted.is_none(),
+        "缺少工具运行时且开关关闭时不挂载 sidecar"
+    );
     assert!(!published_service(&runtime));
     unsafe { std::env::remove_var("CODEAGENT_SIDECAR_RUNTIME") };
 }

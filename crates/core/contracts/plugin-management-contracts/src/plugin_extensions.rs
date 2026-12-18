@@ -12,12 +12,11 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
-/// 规范化扩展版本：`1.0` 与 `1` 补齐为三段，保留预发布与构建元数据；无法解析时
-/// 回退 `0.0.0`。
-pub fn normalize_extension_version(version: &str) -> String {
+/// 尝试规范化扩展版本：`1.0` 与 `1` 补齐为三段，保留预发布与构建元数据。
+pub fn try_normalize_extension_version(version: &str) -> Result<String, String> {
     let trimmed = version.trim();
     if let Ok(parsed) = semver::Version::parse(trimmed) {
-        return parsed.to_string();
+        return Ok(parsed.to_string());
     }
     let parts: Vec<&str> = trimmed.split('.').collect();
     if !parts.is_empty()
@@ -26,14 +25,48 @@ pub fn normalize_extension_version(version: &str) -> String {
             .iter()
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
     {
-        return format!(
+        return Ok(format!(
             "{}.{}.{}",
             parts.first().copied().unwrap_or("0"),
             parts.get(1).copied().unwrap_or("0"),
             parts.get(2).copied().unwrap_or("0")
+        ));
+    }
+    Err(format!("\"{version}\" is not a semantic version"))
+}
+
+/// 规范化扩展版本；无法解析时回退 `0.0.0`。
+pub fn normalize_extension_version(version: &str) -> String {
+    try_normalize_extension_version(version).unwrap_or_else(|_| "0.0.0".to_owned())
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::{normalize_extension_version, try_normalize_extension_version};
+
+    #[test]
+    fn short_versions_are_padded() {
+        assert_eq!(normalize_extension_version("1"), "1.0.0");
+        assert_eq!(normalize_extension_version("1.2"), "1.2.0");
+    }
+
+    #[test]
+    fn prerelease_and_build_metadata_are_preserved() {
+        assert_eq!(
+            normalize_extension_version("1.0.0-alpha.1+build.5"),
+            "1.0.0-alpha.1+build.5"
+        );
+        assert_eq!(
+            normalize_extension_version("1.0.0+build.5"),
+            "1.0.0+build.5"
         );
     }
-    "0.0.0".to_owned()
+
+    #[test]
+    fn invalid_version_falls_back_to_zero() {
+        assert_eq!(normalize_extension_version("not-a-version"), "0.0.0");
+        assert!(try_normalize_extension_version("not-a-version").is_err());
+    }
 }
 
 /// 一次扩展处理里失败发生的阶段。
