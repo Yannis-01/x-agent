@@ -1,6 +1,6 @@
 //! `agent_kernel.event_sink.v1` 的 Cordis 适配：以宿主注入的 PublicationBus
 //! 构造生产 SseEventSink 并发布服务槽（PR-5）。PublicationBus 由宿主以现有
-//! SseEventBusService 的 journal 与发布键去重实现；本插件不持有业务状态。
+//! 宿主总线的作用域绑定与发布键去重实现；本插件不持有业务状态。
 
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use crate::publish::{AgentKernelEventSinkService, FactProjector, PublicationBus,
 /// 发布生产 EventSink 所需的宿主接缝与已绑定 workspace。
 #[derive(Clone)]
 pub struct AgentKernelEventSinkConfig {
-    /// 宿主发布接缝（接现有 SseEventBusService 的 journal 与发布键去重）。
+    /// 宿主发布接缝（走作用域绑定的 cordis 事件路径，发布键去重归总线）。
     pub bus: Arc<dyn PublicationBus>,
     /// 已绑定的工作区作用域；None 表示待宿主按 Turn 绑定。
     pub workspace: Option<String>,

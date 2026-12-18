@@ -10,6 +10,10 @@ pub mod mocks;
 #[path = "publication.rs"]
 pub mod publication;
 
+#[path = "journal_publication_bus.rs"]
+pub mod journal_publication_bus;
+pub use journal_publication_bus::JournalPublicationBus;
+
 #[path = "conformance.rs"]
 pub mod conformance;
 

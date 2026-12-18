@@ -34,7 +34,7 @@ fn now_nanos() -> i64 {
         .unwrap_or(0)
 }
 
-/// 生产 EventSink：接现有 SseEventBusService 的 journal 与发布键去重。
+/// 生产 EventSink：durable 经白名单投影＋发布接缝落账，ephemeral 走瞬态预览。
 pub struct SseEventSink {
     bus: Arc<dyn PublicationBus>,
     projector: Arc<FactProjector>,
@@ -275,6 +275,7 @@ impl EventSink for SseEventSink {
                     issued_at,
                     input,
                 )
+                .await
                 .map_err(map_failure)?;
             // 只有 journal 实际保存后才分配身份与 cursor；三者齐全才算 Published。
             let journal = self.bus.journal();
