@@ -24,7 +24,6 @@ goal-contracts = { workspace = true }
 shell-contracts = { workspace = true }
 skill-command-contracts = { path = "../../../contracts/skill-command-contracts" }
 core-contracts = { workspace = true }
-environment-management-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
 cordis-plugin-sdk = { workspace = true }
 serde_json = "1"

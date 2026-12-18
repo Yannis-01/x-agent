@@ -56,7 +56,7 @@ routed_skills: []
 - 项目级插件扩展只对属于该项目的会话生效，覆盖事件、工具执行、SDK 回调与
   `$/active`。
 - 保留旧扩展来源的行为与授权模型。
-- 提供运行时开关与可观测的 reconcile 报告。
+- 提供可观测的 reconcile 报告。
 
 **Non-Goals:**
 
@@ -81,10 +81,10 @@ routed_skills: []
 | `crates/core/plugins/tools-and-extensions/plugin-management/src/providers.rs` | `ComponentCatalogs` 保存晚绑定句柄并暴露异步 reconcile | `crates/core/plugins/tools-and-extensions/plugin-management/src/providers.rs::ComponentCatalogs` | 1 |
 | `crates/core/plugins/tools-and-extensions/plugin-management/src/plugin.rs` | 注入晚绑定句柄、启动可取消的服务发现轮询 | `crates/core/plugins/tools-and-extensions/plugin-management/src/plugin.rs::apply` | 1 |
 | `crates/core/plugins/tools-and-extensions/plugin-management/src/reload.rs` | 把扩展失败映射进 `ReloadPartResult` | `crates/core/plugins/tools-and-extensions/plugin-management/src/reload.rs` | 1 |
-| `crates/core/bootstrap-runtime/src/service/runtime_plugins/extension_sidecar.rs` | 只要运行时入口存在且开关启用就挂载；保留旧扩展挂载；读取开关 | `crates/core/bootstrap-runtime/src/service/runtime_plugins/extension_sidecar.rs::mount_extension_sidecar` | 1 |
+| `crates/core/bootstrap-runtime/src/service/runtime_plugins/extension_sidecar.rs` | 只要运行时入口存在就挂载；保留旧扩展挂载 | `crates/core/bootstrap-runtime/src/service/runtime_plugins/extension_sidecar.rs::mount_extension_sidecar` | 1 |
 | `crates/compatibility/plugin-host-manager/src/runtime.rs` | 注册/注销、入口校验、会话策略、cwd、统一安全 ID、工具执行过滤 | `crates/compatibility/plugin-host-manager/src/runtime.rs::SidecarBridge` | 1 |
 | `crates/core/plugins/tools-and-extensions/ecosystem-compatibility/src/plugin/extensions.rs` | 扫描、索引、diff、pending 状态与服务实现 | `specs/plugin-extension-scripts/spec.md` | 1 |
-| `crates/core/plugins/tools-and-extensions/ecosystem-compatibility/src/plugin.rs` | 发布服务、检查开关、安装 session-scoped 下的 hook、未过滤的扩展 active 同步 | `crates/core/plugins/tools-and-extensions/ecosystem-compatibility/src/plugin.rs::apply` | 1 |
+| `crates/core/plugins/tools-and-extensions/ecosystem-compatibility/src/plugin.rs` | 发布服务并主动登记、安装 session-scoped 下的 hook、未过滤的扩展 active 同步 | `crates/core/plugins/tools-and-extensions/ecosystem-compatibility/src/plugin.rs::apply` | 1 |
 | `crates/core/plugins/tools-and-extensions/ecosystem-compatibility/src/plugin/activation.rs` | 记录会话创建/恢复/cwd 变更；单元激活时刷新进程级工具登记 | `crates/core/plugins/tools-and-extensions/ecosystem-compatibility/src/plugin/activation.rs::UnitActivation` | 1 |
 | `crates/core/plugins/tools-and-extensions/ecosystem-compatibility/src/plugin/hooks.rs` | 按 `HookAudience` 过滤 listener 发现、权限预检与派发 batch | `crates/core/plugins/tools-and-extensions/ecosystem-compatibility/src/plugin/hooks.rs::dispatch_tool_hook` | 1 |
 | `crates/core/plugins/tools-and-extensions/ecosystem-compatibility/src/plugin/tools.rs` | 工具命名空间、原名回传、会话 cwd 作为 ToolContext | `crates/core/plugins/tools-and-extensions/ecosystem-compatibility/src/plugin/tools.rs::build_definition` | 1 |
@@ -92,7 +92,7 @@ routed_skills: []
 | `crates/compatibility/plugin-host-manager/tests/runtime_bridge.rs` | 桥接层注册/注销/会话策略/cwd/安全集合测试 | `design.md##Test Design` | 1 |
 | `crates/core/plugins/tools-and-extensions/plugin-management/tests/providers.rs` | 已启用实例、项目目录、晚挂载与 retire 测试 | `design.md##Test Design` | 1 |
 | `crates/core/plugins/tools-and-extensions/plugin-management/tests/reload.rs` | 扩展失败进入 reload 报告的测试 | `design.md##Test Design` | 1 |
-| `crates/core/bootstrap-runtime/tests/unit/service/runtime_plugins/extension_sidecar/tests.rs` | 插件-only 挂载与开关测试 | `design.md##Test Design` | 1 |
+| `crates/core/bootstrap-runtime/tests/unit/service/runtime_plugins/extension_sidecar/tests.rs` | 插件-only 挂载测试 | `design.md##Test Design` | 1 |
 
 ### D1-1. 服务调用 + reconcile 驱动，插件不调用宿主
 
@@ -226,7 +226,7 @@ plugin-extension:<name>@<marketplace>:<version>:<scope>:<install-hash>:<file>
 发送清空通知，并删除不允许的插件扩展的 `init.active`，但不清空 `session_cwd`。
 
 `session_opened` 在没有任何已登记插件时返回 `false`；`UnitActivation::ensure`
-在桥接层没有已登记插件时不拉起单元。这样默认开启开关但没有任何扩展的部署不会
+在桥接层没有已登记插件时不拉起单元。这样没有任何扩展的部署不会
 启动空单元，也不会为无目标事件缓冲。
 
 桥接层增加 `has_registered_plugins()`，区分“没有登记”和“已登记但尚未启动”；
@@ -347,19 +347,11 @@ struct PluginExtensionFailure {
   `plugin.name`、`plugin.version`、`plugin.marketplace`、`plugin.scope`、
   `extension.file`、`stage`、`reason`。
 
-### D1-11. 运行时开关与回滚
+### D1-11. 默认启用
 
-环境变量 `CODEAGENT_PLUGIN_EXTENSIONS` 控制插件扩展，默认启用；取值
-`0` / `false` / `off` / `no` 时关闭。关闭时：
-
-- `mount_extension_sidecar` 仍为旧扩展挂载 sidecar；
-- `ExtensionSidecarPlugin::apply` 不发布 `PluginExtensionService`，也不调用
-  `register_extension_service`；
-- 已运行的单元在下一次空闲退出或进程重启后不再装载插件扩展；
-- 旧扩展来源不受影响。
-
-回滚只需设置环境变量并重启，不需要改代码。该开关在挂载时读取，不提供运行期
-动态切换。
+插件扩展开关不存在：只要 sidecar 挂载，`ExtensionSidecarPlugin::apply` 就发布
+`PluginExtensionService` 并调用 `register_extension_service`。需要停用某个插件的
+扩展脚本时，禁用该插件即可；插件管理的启用状态是唯一事实源。
 
 ### D1-12. 安全插件统一视图
 
@@ -429,12 +421,7 @@ retire 的扩展清理是 best-effort：个别卸载失败不阻止技能、命�
 ### D1-17. ToolRuntimeService 前置条件
 
 `ExtensionSidecarPlugin` 依赖 `ToolRuntimeService` 安装 tool-before、tool-after 与
-`permission.ask`。当插件扩展开关启用但 `state.tool_runtime` 缺失时，
-`mount_extension_sidecar` 返回错误且不发布 `PluginExtensionService`，不再静默
-返回 `Ok(())`。开关关闭时，旧扩展仍按现有逻辑挂载；若旧扩展需要 hook 而
-`ToolRuntimeService` 缺失，保持现有行为（关闭 bridge 后返回 `Ok(())`），因为
-该路径与插件扩展无关。
-
+返回 `Ok(None)`。
 ## Risks / Trade-offs
 
 - [共享单元会执行项目扩展的模块顶层代码] → 插件代码与 hooks/MCP 同信任级别；
@@ -471,7 +458,7 @@ retire 的扩展清理是 best-effort：个别卸载失败不阻止技能、命�
 - 集成测试: `ecosystem-compatibility` 使用记录帧的假传输层验证
   `plugin/load` / `plugin/unload` 的实际发送、单元未就绪时清理不拉起、单元已
   运行时启用立即装载；`plugin-management` 使用临时安装目录验证端到端
-  reconcile 与 reload 报告；`bootstrap-runtime` 验证插件-only 挂载与开关。
+  reconcile 与 reload 报告；`bootstrap-runtime` 验证插件-only 挂载。
 
 ### Spec → Test 映射
 
@@ -516,9 +503,6 @@ retire 的扩展清理是 best-effort：个别卸载失败不阻止技能、命�
 | 用户级扩展 cwd 未知回退 | project=None，会话无 cwd | `fn user_tool_falls_back_to_plugin_root()` | sdv | ToolContext 使用插件根目录 `[design.md:D1-9]` |
 | 同名工具不冲突 | 两个插件声明同名工具 | `fn same_tool_name_in_two_plugins_does_not_collide()` | sdv | 两个带命名空间的工具均注册 `[design.md:D1-9]` |
 | 非权限扩展失败不阻断其他扩展 | 一个扩展扫描失败，另一个合法 | `fn one_failure_does_not_abort_other_extensions()` | sdv | 合法扩展注册，failed=1 `[design.md:D1-10]` |
-| 运行时开关关闭且存在旧扩展 | `CODEAGENT_PLUGIN_EXTENSIONS=0`，旧扩展存在 | `fn disabled_flag_keeps_legacy_extensions()` | sdv | 旧扩展加载，插件扩展不注册 `[design.md:D1-11]` |
-| 运行时开关关闭且无旧扩展 | `CODEAGENT_PLUGIN_EXTENSIONS=0`，无旧扩展 | `fn disabled_flag_without_legacy_does_not_mount()` | sdv | 不挂载、不发布服务、不注册插件扩展 `[design.md:D1-11]` |
-| 默认启用 | 未设置开关 | `fn feature_is_enabled_by_default()` | sdv | 插件扩展注册 `[design.md:D1-11]` |
 | sidecar 主动注册 | sidecar 发布服务并调用 register_extension_service | `fn direct_registration_reconciles_extensions_once()` | sdv | 扩展被注册，且不重复登记其他组件 `[design.md:D1-2]` |
 | retire 清理 | 先注册再调用 retire | `fn retire_unregisters_plugin_extensions()` | sdv | 扩展被注销 `[design.md:D1-13]` |
 | retire 部分卸载失败 | 一个扩展拒绝 unload 后 retire | `fn retire_continues_after_failed_extension_unload()` | sdv | 记录失败，其他组件继续退役 `[design.md:D1-16]` |
@@ -537,9 +521,7 @@ retire 的扩展清理是 best-effort：个别卸载失败不阻止技能、命�
 | reload 报告扩展失败 | reload 时扩展扫描失败 | `fn reload_reports_extension_failures()` | sdv | `ReloadPartResult` 含插件与文件 `[design.md:D1-10]` |
 | set_active(None) 保留 cwd | 先记录 cwd 再清空活跃会话 | `fn set_active_none_keeps_session_cwd()` | sdv | cwd 映射保留 `[design.md:D1-7]` |
 | 完整 reconcile 不死锁 | 启动时完整 reconcile 与直接注册并发 | `fn full_reconcile_does_not_deadlock()` | sdv | 两条路径都完成，报告不丢 `[design.md:D1-2]` |
-| 关闭开关不注册 | `CODEAGENT_PLUGIN_EXTENSIONS=0` | `fn ut_mount_skips_when_disabled_and_no_legacy()` | sdv | 不发布服务、不调用注册 `[design.md:D1-2]` |
 | 缺少 ToolRuntimeService | 无工具运行时 | `fn missing_tool_runtime_fails_mount()` | sdv | 返回错误且不发布服务 `[design.md:D1-17]` |
-| 关闭开关且缺少 ToolRuntimeService | 开关关闭，无工具运行时 | `fn flag_off_without_tool_runtime_keeps_legacy_behavior()` | sdv | 不返回错误、不发布服务、旧扩展按原逻辑处理 `[design.md:D1-17]` |
 
 ## Review Focus
 

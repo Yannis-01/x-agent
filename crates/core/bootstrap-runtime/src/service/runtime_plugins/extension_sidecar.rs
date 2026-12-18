@@ -7,7 +7,6 @@ use codeagent_compatibility_plugin_host_manager::{
 };
 use codeagent_plugin_ecosystem_compatibility::{
     COMPONENT_ID, EXTENSION_PREFIX, ExtensionSidecarConfig, ExtensionSidecarPlugin, LOG_TARGET,
-    plugin_extensions_enabled,
 };
 use context_management_contracts::session::service::ActiveSessionService;
 use core_contracts::PluginId;
@@ -57,10 +56,8 @@ pub(crate) async fn mount_extension_sidecar_with_bridge(
             .filter(|id| !id.is_empty())
             .map(str::to_owned)
             .collect();
-    let plugin_extensions = plugin_extensions_enabled();
     let runtime_available = runtime_entry_available();
     if !sidecar_required(
-        plugin_extensions,
         !entries.is_empty(),
         !security_plugin_ids.is_empty(),
         runtime_available,
@@ -101,7 +98,7 @@ pub(crate) async fn mount_extension_sidecar_with_bridge(
         let no_legacy_target = entries_by_id
             .iter()
             .all(|(id, _)| scopes.sessions_for(id).is_empty());
-        if profile_skips_mount(no_legacy_target, plugin_extensions) {
+        if profile_skips_mount(no_legacy_target) {
             return Ok(None);
         }
     }
@@ -193,7 +190,7 @@ pub(crate) async fn mount_extension_sidecar_with_bridge(
         .as_ref()
         .map(|handle| handle.authority.root_scope().clone())
     else {
-        if missing_tool_runtime_is_fatal(plugin_extensions) {
+        if missing_tool_runtime_is_fatal() {
             if let Err(error) = bridge.shutdown().await {
                 tracing::warn!(target: LOG_TARGET, error = ?error, "sidecar shutdown failed");
             }
@@ -246,30 +243,24 @@ pub(crate) async fn mount_extension_sidecar_with_bridge(
     Ok(Some(result_bridge))
 }
 
-/// session profile 是否让挂载直接返回。插件扩展开启时不能提前返回：profile 只约束
-/// 旧扩展的会话授权，插件扩展按自己的安装范围与项目目录判断可见性。
-fn profile_skips_mount(no_legacy_target: bool, plugin_extensions: bool) -> bool {
-    no_legacy_target && !plugin_extensions
+/// session profile 不再让挂载提前返回：profile 只约束旧扩展的会话授权，
+/// 插件扩展按自己的安装范围与项目目录判断可见性。
+fn profile_skips_mount(no_legacy_target: bool) -> bool {
+    no_legacy_target && !runtime_entry_available()
 }
 
-/// 是否需要挂载 sidecar：插件扩展开启时只要有运行时入口就挂载；关闭时沿用旧规则，
-/// 只有存在旧扩展或安全插件时才挂载。
+/// 是否需要挂载 sidecar：存在旧扩展、安全插件或可用的运行时入口时挂载。
 fn sidecar_required(
-    plugin_extensions: bool,
     legacy_extensions: bool,
     security_plugins: bool,
     runtime_available: bool,
 ) -> bool {
-    if !plugin_extensions {
-        return legacy_extensions || security_plugins;
-    }
     legacy_extensions || security_plugins || runtime_available
 }
 
-/// 缺少 `ToolRuntimeService` 时是否算错误：插件扩展需要它安装 hook，旧扩展保持
-/// 原有行为。
-fn missing_tool_runtime_is_fatal(plugin_extensions: bool) -> bool {
-    plugin_extensions
+/// 缺少 `ToolRuntimeService` 时算错误：sidecar 插件需要它安装 hook。
+fn missing_tool_runtime_is_fatal() -> bool {
+    true
 }
 
 fn path_contains(root: &Path, candidate: &Path) -> bool {

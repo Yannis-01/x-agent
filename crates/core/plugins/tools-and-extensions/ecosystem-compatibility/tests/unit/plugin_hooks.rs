@@ -1779,7 +1779,6 @@ impl Plugin for PublishManagement {
 
 #[tokio::test]
 async fn ut_sidecar_apply_registers_the_extension_service() {
-    unsafe { std::env::remove_var("CODEAGENT_PLUGIN_EXTENSIONS") };
     let authority = Arc::new(ToolAuthority::new());
     let recorder = OperationRecordsHost::new(OperationRecordLimits {
         max_operations: NonZeroUsize::new(16).unwrap(),

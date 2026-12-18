@@ -1478,7 +1478,6 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
- "environment-management-contracts",
  "external-wire",
  "goal-contracts",
  "plugin-management-contracts",

@@ -41,11 +41,7 @@ async fn mount_sse_bus(runtime: &mut BuiltinRuntime) {
         .unwrap();
 }
 
-fn set_mount_env(extensions: Option<&str>, legacy: Option<&str>) {
-    match extensions {
-        Some(value) => unsafe { std::env::set_var("CODEAGENT_PLUGIN_EXTENSIONS", value) },
-        None => unsafe { std::env::remove_var("CODEAGENT_PLUGIN_EXTENSIONS") },
-    }
+fn set_mount_env(legacy: Option<&str>) {
     match legacy {
         Some(value) => unsafe { std::env::set_var("CODEAGENT_SIDECAR_EXTENSIONS", value) },
         None => unsafe { std::env::remove_var("CODEAGENT_SIDECAR_EXTENSIONS") },
@@ -296,59 +292,15 @@ fn ut_legacy_prefixed_id_is_skipped() {
 }
 
 #[test]
-fn ut_disabled_flag_without_legacy_does_not_mount() {
-    assert!(!sidecar_required(false, false, false, true));
-    assert!(!sidecar_required(false, false, false, false));
-}
-
-#[test]
-fn ut_disabled_flag_keeps_legacy_extensions() {
-    assert!(sidecar_required(false, true, false, false));
-    assert!(sidecar_required(false, false, true, false));
-}
-
-#[test]
 fn ut_plugin_only_extensions_mount_sidecar() {
-    assert!(sidecar_required(true, false, false, true));
-    assert!(!sidecar_required(true, false, false, false));
+    assert!(sidecar_required(false, false, true));
+    assert!(!sidecar_required(false, false, false));
 }
-
 #[test]
-fn ut_missing_tool_runtime_fails_mount() {
-    assert!(missing_tool_runtime_is_fatal(true));
-    assert!(!missing_tool_runtime_is_fatal(false));
+fn ut_legacy_extensions_mount_sidecar() {
+    assert!(sidecar_required(true, false, false));
+    assert!(sidecar_required(false, true, false));
 }
-
-#[test]
-fn ut_flag_off_without_tool_runtime_keeps_legacy_behavior() {
-    // 开关关闭 + 缺少 ToolRuntimeService：旧扩展按原逻辑处理，不算错误。
-    assert!(sidecar_required(false, true, false, false));
-    assert!(!missing_tool_runtime_is_fatal(false));
-}
-
-#[test]
-fn ut_profile_without_legacy_targets_does_not_skip_plugin_extensions() {
-    // session profile 存在但没有绑定任何旧扩展文件（空 entries 的 all() 为真）：
-    // 插件扩展开启时仍要挂载，关闭时才提前返回。
-    assert!(!profile_skips_mount(true, true));
-    assert!(profile_skips_mount(true, false));
-    assert!(!profile_skips_mount(false, false));
-}
-
-#[test]
-fn ut_feature_is_enabled_by_default() {
-    let _guard = MOUNT_ENV.lock().unwrap();
-    unsafe { std::env::remove_var("CODEAGENT_PLUGIN_EXTENSIONS") };
-    assert!(plugin_extensions_enabled());
-    for value in ["0", "false", "off", "no", "FALSE"] {
-        unsafe { std::env::set_var("CODEAGENT_PLUGIN_EXTENSIONS", value) };
-        assert!(!plugin_extensions_enabled(), "{value}");
-    }
-    unsafe { std::env::set_var("CODEAGENT_PLUGIN_EXTENSIONS", "1") };
-    assert!(plugin_extensions_enabled());
-    unsafe { std::env::remove_var("CODEAGENT_PLUGIN_EXTENSIONS") };
-}
-
 #[test]
 fn ut_runtime_entry_availability_follows_the_override() {
     let _guard = MOUNT_ENV.lock().unwrap();
@@ -374,7 +326,7 @@ async fn ut_mount_publishes_service_for_plugin_only_host() {
     let entry = directory.path().join("main.ts");
     fs::write(&entry, "").unwrap();
     unsafe { std::env::set_var("CODEAGENT_SIDECAR_RUNTIME", &entry) };
-    set_mount_env(None, Some(""));
+    set_mount_env(Some(""));
     let (mut runtime, state) = mountable_host().await;
 
     mount_extension_sidecar(&mut runtime, &state, directory.path())
@@ -389,28 +341,7 @@ async fn ut_mount_publishes_service_for_plugin_only_host() {
 }
 
 #[tokio::test]
-async fn ut_mount_skips_when_disabled_and_no_legacy() {
-    let _guard = MOUNT_ENV.lock().unwrap();
-    let directory = TempDir::new().unwrap();
-    let entry = directory.path().join("main.ts");
-    fs::write(&entry, "").unwrap();
-    unsafe { std::env::set_var("CODEAGENT_SIDECAR_RUNTIME", &entry) };
-    set_mount_env(Some("0"), Some(""));
-    let (mut runtime, state) = mountable_host().await;
-
-    mount_extension_sidecar(&mut runtime, &state, directory.path())
-        .await
-        .unwrap();
-
-    assert!(
-        !published_service(&runtime),
-        "开关关闭且没有旧扩展时不发布服务"
-    );
-    unsafe { std::env::remove_var("CODEAGENT_SIDECAR_RUNTIME") };
-}
-
-#[tokio::test]
-async fn ut_mount_keeps_legacy_when_disabled() {
+async fn ut_mount_keeps_legacy_extensions() {
     let _guard = MOUNT_ENV.lock().unwrap();
     let directory = TempDir::new().unwrap();
     let entry = directory.path().join("main.ts");
@@ -418,7 +349,7 @@ async fn ut_mount_keeps_legacy_when_disabled() {
     let legacy = directory.path().join("legacy.ts");
     fs::write(&legacy, "").unwrap();
     unsafe { std::env::set_var("CODEAGENT_SIDECAR_RUNTIME", &entry) };
-    set_mount_env(Some("0"), Some(legacy.to_str().unwrap()));
+    set_mount_env(Some(legacy.to_str().unwrap()));
     let (mut runtime, state) = mountable_host().await;
 
     let bridge = mount_extension_sidecar_with_bridge(&mut runtime, &state, directory.path())
@@ -426,7 +357,6 @@ async fn ut_mount_keeps_legacy_when_disabled() {
         .unwrap()
         .expect("旧扩展存在时必须挂载 sidecar");
 
-    // 旧扩展仍然登记，但开关关闭时不发布扩展服务。
     assert!(
         bridge
             .registered_plugin_ids()
@@ -435,53 +365,25 @@ async fn ut_mount_keeps_legacy_when_disabled() {
             .any(|id| id.contains("legacy")),
         "旧扩展必须进入登记表"
     );
-    assert!(!published_service(&runtime));
+    assert!(published_service(&runtime));
     unsafe { std::env::remove_var("CODEAGENT_SIDECAR_RUNTIME") };
 }
-
 #[tokio::test]
-async fn ut_mount_without_tool_runtime_fails_when_enabled() {
+async fn ut_mount_without_tool_runtime_fails() {
     let _guard = MOUNT_ENV.lock().unwrap();
     let directory = TempDir::new().unwrap();
     let entry = directory.path().join("main.ts");
     fs::write(&entry, "").unwrap();
     unsafe { std::env::set_var("CODEAGENT_SIDECAR_RUNTIME", &entry) };
-    set_mount_env(None, Some(""));
+    set_mount_env(Some(""));
     let mut runtime = BuiltinRuntime::new();
     mount_sse_bus(&mut runtime).await;
     let state = ServerState::default();
 
     let error = mount_extension_sidecar(&mut runtime, &state, directory.path())
         .await
-        .expect_err("缺少工具运行时且开关开启时必须返回错误");
+        .expect_err("缺少工具运行时必须返回错误");
     assert!(error.to_string().contains("tool runtime"), "{error}");
-    assert!(!published_service(&runtime));
-    unsafe { std::env::remove_var("CODEAGENT_SIDECAR_RUNTIME") };
-}
-
-#[tokio::test]
-async fn ut_mount_without_tool_runtime_keeps_legacy_when_disabled() {
-    let _guard = MOUNT_ENV.lock().unwrap();
-    let directory = TempDir::new().unwrap();
-    let entry = directory.path().join("main.ts");
-    fs::write(&entry, "").unwrap();
-    let legacy = directory.path().join("legacy.ts");
-    fs::write(&legacy, "").unwrap();
-    unsafe { std::env::set_var("CODEAGENT_SIDECAR_RUNTIME", &entry) };
-    set_mount_env(Some("0"), Some(legacy.to_str().unwrap()));
-    let mut runtime = BuiltinRuntime::new();
-    mount_sse_bus(&mut runtime).await;
-    let state = ServerState::default();
-
-    // 没有工具运行时时 sidecar 插件无法挂载；开关关闭只保证不返回错误，
-    // 旧扩展也无法装载（与改动前行为一致）。
-    let mounted = mount_extension_sidecar_with_bridge(&mut runtime, &state, directory.path())
-        .await
-        .unwrap();
-    assert!(
-        mounted.is_none(),
-        "缺少工具运行时且开关关闭时不挂载 sidecar"
-    );
     assert!(!published_service(&runtime));
     unsafe { std::env::remove_var("CODEAGENT_SIDECAR_RUNTIME") };
 }

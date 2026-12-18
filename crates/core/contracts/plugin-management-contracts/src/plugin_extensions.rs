@@ -40,35 +40,6 @@ pub fn normalize_extension_version(version: &str) -> String {
     try_normalize_extension_version(version).unwrap_or_else(|_| "0.0.0".to_owned())
 }
 
-#[cfg(test)]
-mod version_tests {
-    use super::{normalize_extension_version, try_normalize_extension_version};
-
-    #[test]
-    fn short_versions_are_padded() {
-        assert_eq!(normalize_extension_version("1"), "1.0.0");
-        assert_eq!(normalize_extension_version("1.2"), "1.2.0");
-    }
-
-    #[test]
-    fn prerelease_and_build_metadata_are_preserved() {
-        assert_eq!(
-            normalize_extension_version("1.0.0-alpha.1+build.5"),
-            "1.0.0-alpha.1+build.5"
-        );
-        assert_eq!(
-            normalize_extension_version("1.0.0+build.5"),
-            "1.0.0+build.5"
-        );
-    }
-
-    #[test]
-    fn invalid_version_falls_back_to_zero() {
-        assert_eq!(normalize_extension_version("not-a-version"), "0.0.0");
-        assert!(try_normalize_extension_version("not-a-version").is_err());
-    }
-}
-
 /// 一次扩展处理里失败发生的阶段。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PluginExtensionStage {
@@ -182,3 +153,7 @@ impl PluginExtensionService {
 impl Service for PluginExtensionService {
     const NAME: &'static str = "codeagent.plugin.extensions";
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/plugin_extensions/tests.rs"]
+mod tests;

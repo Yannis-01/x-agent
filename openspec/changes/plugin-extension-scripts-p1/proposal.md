@@ -36,7 +36,7 @@ CodeAgent 的目录型插件已经支持项目级/用户级安装与启用/禁�
 - `crates/core/plugins/tools-and-extensions/plugin-management`：reconcile 时收集
   已启用插件实例并调用扩展目录服务；`PluginInstance` 补充规范化版本；retire
   时清理插件扩展；`PluginReloaded` 增加扩展失败报告。
-- `crates/core/bootstrap-runtime`：只要 sidecar 运行时入口存在且开关启用就挂载
+- `crates/core/bootstrap-runtime`：只要 sidecar 运行时入口存在就挂载
   sidecar，不再因旧扩展为空而跳过。
 - `crates/compatibility/plugin-host-manager`：新增插件扩展的注册/注销、按插件
   的入口白名单、会话范围策略、cwd 记录与本地清理；事件、SDK、工具和
@@ -44,6 +44,5 @@ CodeAgent 的目录型插件已经支持项目级/用户级安装与启用/禁�
 - `crates/core/plugins/tools-and-extensions/ecosystem-compatibility`：实现索引、
   扫描、diff 与 sidecar 注册，发布服务；会话创建/恢复/cwd 变更写入 cwd；工具
   按会话过滤并加插件命名空间。
-- 新增环境变量 `CODEAGENT_PLUGIN_EXTENSIONS`（默认启用）作为运行时回滚开关。
 - 不修改 `boundary-wire` 外部协议，不修改 CodeAgentPluginHost 的加载协议；
   单元继续使用既有 `plugin/load` / `plugin/unload`。

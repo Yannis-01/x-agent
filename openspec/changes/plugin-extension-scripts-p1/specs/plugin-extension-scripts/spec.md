@@ -211,25 +211,6 @@ and reason.
 - **THEN** the reload result reports the extension failure with its plugin and
   file identity
 
-### Requirement: Plugin extensions can be disabled at runtime startup
-The system SHALL honor `CODEAGENT_PLUGIN_EXTENSIONS`; when it is set to `0`,
-`false`, `off`, or `no`, the system SHALL not publish the plugin extension service
-and SHALL not register plugin extension scripts.
-
-#### Scenario: Feature disabled
-- **WHEN** the host starts with `CODEAGENT_PLUGIN_EXTENSIONS=0`
-- **THEN** no plugin extension service is published and no plugin extension script
-  is registered
-
-#### Scenario: Feature disabled with legacy extensions
-- **WHEN** the host starts with `CODEAGENT_PLUGIN_EXTENSIONS=0` and legacy
-  extension entries exist
-- **THEN** legacy extensions still load and no plugin extension script is registered
-
-#### Scenario: Feature enabled by default
-- **WHEN** the host starts without `CODEAGENT_PLUGIN_EXTENSIONS`
-- **THEN** plugin extension scripts are registered for enabled plugins
-
 ### Requirement: Late sidecar mount is reconciled
 The system SHALL reconcile plugin extensions when the extension sidecar publishes
 its service after plugin management has already mounted.

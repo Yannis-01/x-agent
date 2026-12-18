@@ -76,33 +76,26 @@ impl Plugin for ExtensionSidecarPlugin {
             config.scope.clone(),
             config.workspace.clone(),
         ));
-        // 插件扩展开关关闭时不发布服务，插件管理也就不会登记插件扩展脚本。
-        if extensions::enabled() {
-            let registry = extensions::ExtensionRegistry::new(
-                config.bridge.clone(),
-                Some(Arc::clone(&activation)),
+        let registry = extensions::ExtensionRegistry::new(
+            config.bridge.clone(),
+            Some(Arc::clone(&activation)),
+        );
+        let service = Arc::new(PluginExtensionService::new(registry));
+        context
+            .provide(Arc::clone(&service))
+            .map_err(io::Error::other)?;
+        // 主动登记：插件管理不声明本服务为可选依赖，避免 Cordis 因可选依赖
+        // 出现而重启它、重复登记技能/命令/子代理/MCP。
+        if let Ok(management) = context.service_snapshot::<PluginManagementService>()
+            && let Err(error) = management
+                .register_extension_service(Arc::clone(&service))
+                .await
+        {
+            tracing::warn!(
+                target: LOG_TARGET,
+                error = %error,
+                "plugin management refused the extension service"
             );
-            let service = Arc::new(PluginExtensionService::new(registry));
-            context
-                .provide(Arc::clone(&service))
-                .map_err(io::Error::other)?;
-            // 主动登记：插件管理不再声明本服务为可选依赖，避免 Cordis 因可选依赖
-            // 出现而重启它、重复登记技能/命令/子代理/MCP。
-            if let Ok(management) = context.service_snapshot::<PluginManagementService>()
-                && let Err(error) = management
-                    .register_extension_service(Arc::clone(&service))
-                    .await
-            {
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    error = %error,
-                    "plugin management refused the extension service"
-                );
-            }
-        }
-        if let Err(error) = activation::install(&context, activation.clone()) {
-            tracing::error!(target: LOG_TARGET, error = ?error, "extension unit activation setup failed");
-            return Err(error);
         }
         // 工具策略进程级注册，但派发按会话过滤：会话级 bridge 只把钩子发给该会话
         // 已授权的插件，不会成为其他会话的审批处理器。
