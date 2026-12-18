@@ -6,7 +6,7 @@ use external_wire::boundary::{FrameError, FrameReader, ReadFrame};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, OnceCell};
 use tokio::task::JoinHandle;
@@ -71,9 +71,16 @@ struct UnitProcess {
 impl UnitProcess {
     #[cfg(any(unix, windows))]
     fn new(mut child: Child) -> Self {
-        let stderr_task = child.stderr.take().map(|mut stderr| {
+        let stderr_task = child.stderr.take().map(|stderr| {
             tokio::spawn(async move {
-                let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    tracing::warn!(
+                        target: "codeagent_extension_sidecar",
+                        line = %line,
+                        "sidecar unit stderr"
+                    );
+                }
             })
         });
         Self {
@@ -188,6 +195,13 @@ impl UnitProcessTransport {
                 command.env(name, value);
             }
         }
+        // 给 unit 一个可写 HOME；显式 with_env 仍然优先。
+        let home = std::env::var_os("CODEAGENT_SIDECAR_HOME")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("codeagent-sidecar-home"));
+        let _ = std::fs::create_dir_all(&home);
+        command.env("HOME", &home).env("USERPROFILE", &home);
         command
     }
 

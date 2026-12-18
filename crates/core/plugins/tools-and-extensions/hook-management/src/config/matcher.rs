@@ -86,6 +86,14 @@ fn literal_match(pattern: &str, value: &str, dialect: HookDialect) -> bool {
             "spawn_agent" => vec![value, "Agent"],
             _ => vec![value],
         }
+    } else if dialect == HookDialect::CodeAgent {
+        match value {
+            "PowerShell" | "powershell" => vec![value, "Bash", "bash"],
+            "Bash" | "bash" => vec![value, "PowerShell", "powershell"],
+            "Agent" => vec![value, "Task"],
+            "Task" => vec![value, "Agent"],
+            _ => vec![value],
+        }
     } else {
         match value {
             "Agent" => vec![value, "Task"],

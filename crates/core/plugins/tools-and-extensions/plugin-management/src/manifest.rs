@@ -3,12 +3,13 @@
 //! 清单的写法由 `plugin-management-contracts` 里的类型描述；这里检查名称、版本
 //! 和路径是否符合规则，并在插件目录里找出实际存在的组件。
 
-use codeagent_extension_assets::validate_command_name;
+use codeagent_extension_assets::{display_path, validate_command_name};
 use plugin_management_contracts::{
     CommandEntry, CommandsDeclaration, McpServersDeclaration, PathList, PluginComponents,
     PluginError, PluginManifest,
 };
 use std::path::{Component, Path, PathBuf};
+use subagent_management_contracts::{AgentSource, parse_agent_definition};
 
 /// 清单的文件名。
 pub const PLUGIN_MANIFEST: &str = "plugin.json";
@@ -290,40 +291,73 @@ fn skill_names(location: &Path) -> Vec<String> {
     .collect()
 }
 
-/// 一个位置上的子代理名称。子代理目录按文件头里的 `name` 区分定义，这里取
-/// 同样的名称；文件没有声明名称时取文件名。
-fn agent_names(location: &Path) -> Vec<String> {
+/// 列出 `location` 里及其子目录中的子代理定义文件，以及每个文件相对 `location`
+/// 的目录 namespace。符号链接既不当作文件读取，也不跟随进入其他目录。
+pub(crate) fn agent_files(location: &Path) -> Vec<(PathBuf, Vec<String>)> {
     let mut files = Vec::new();
     if location.is_file() {
-        files.push(location.to_path_buf());
-    } else if let Ok(entries) = std::fs::read_dir(location) {
-        let mut found: Vec<PathBuf> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.symlink_metadata()
-                    .is_ok_and(|meta| meta.file_type().is_file())
-                    && path.extension().is_some_and(|extension| extension == "md")
-            })
-            .collect();
-        found.sort();
-        files.extend(found);
+        files.push((location.to_path_buf(), Vec::new()));
+        return files;
     }
+    collect_agent_files(location, MAX_SCAN_DEPTH, &mut Vec::new(), &mut files);
+    files.sort_by(|left, right| left.0.cmp(&right.0));
     files
+}
+
+fn collect_agent_files(
+    directory: &Path,
+    depth: usize,
+    namespace: &mut Vec<String>,
+    files: &mut Vec<(PathBuf, Vec<String>)>,
+) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        if meta.file_type().is_file() {
+            if path.extension().is_some_and(|extension| extension == "md") {
+                files.push((path, namespace.clone()));
+            }
+        } else if meta.file_type().is_dir() && depth > 0 {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            namespace.push(name.to_owned());
+            collect_agent_files(&path, depth - 1, namespace, files);
+            namespace.pop();
+        }
+    }
+}
+
+/// 一个位置上的子代理名称。名称由目录 namespace 和文件头里的 `name` 组成；
+/// 文件没有声明名称时取文件名。
+fn agent_names(location: &Path) -> Vec<String> {
+    agent_files(location)
         .into_iter()
-        .map(|file| {
-            codeagent_extension_assets::read_frontmatter_file(
+        .filter_map(|(file, namespace)| {
+            let frontmatter = codeagent_extension_assets::read_frontmatter_file(
                 &file,
                 codeagent_extension_assets::DEFAULT_MAX_FILE_BYTES,
             )
-            .ok()
-            .and_then(|frontmatter| frontmatter.text("name").map(str::to_owned))
-            .unwrap_or_else(|| {
-                file.file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .unwrap_or_default()
-                    .to_owned()
-            })
+            .ok()?;
+            let label = file
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("unnamed");
+            let definition = parse_agent_definition(
+                &frontmatter,
+                AgentSource::Plugin,
+                &display_path(&file),
+                label,
+            )
+            .ok()??;
+            let mut parts = namespace;
+            parts.push(definition.name);
+            Some(parts.join(":"))
         })
         .collect()
 }

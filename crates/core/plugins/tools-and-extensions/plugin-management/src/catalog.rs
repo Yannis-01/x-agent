@@ -572,6 +572,9 @@ impl PluginCatalog {
     /// 按当前的记录和启用状态，重新登记插件携带的技能、命令、子代理和 MCP
     /// 服务器。
     pub async fn reconcile(&self) {
+        if self.retired.load(Ordering::Acquire) {
+            return;
+        }
         self.reconcile_reported().await;
     }
 
