@@ -12,7 +12,7 @@ use codeagent_compatibility_plugin_host_manager::{
 use codeagent_extension_assets::DEFAULT_MAX_FILE_BYTES;
 use plugin_management_contracts::{
     PluginExtensionBackend, PluginExtensionFailure, PluginExtensionFuture, PluginExtensionReport,
-    PluginExtensionSource, PluginExtensionStage,
+    PluginExtensionSource, PluginExtensionStage, normalize_extension_version,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -64,7 +64,7 @@ impl ExtensionKey {
     fn new(source: &PluginExtensionSource, file: &str) -> Self {
         Self {
             plugin_name: source.plugin.clone(),
-            version: normalize_version(&source.version),
+            version: normalize_extension_version(&source.version),
             marketplace: source.marketplace.clone(),
             scope: source.scope.as_str(),
             project: source.project.as_deref().map(normalize),
@@ -89,31 +89,12 @@ impl ExtensionKey {
     /// 这个条目是否属于 `source` 这份安装。
     fn belongs_to(&self, source: &PluginExtensionSource) -> bool {
         self.plugin_name == source.plugin
-            && self.version == normalize_version(&source.version)
+            && self.version == normalize_extension_version(&source.version)
             && self.marketplace == source.marketplace
             && self.scope == source.scope.as_str()
             && self.project == source.project.as_deref().map(normalize)
             && self.root == normalize(&source.root)
     }
-}
-
-/// 规范化版本：`1.0` 与 `1` 都写成 `1.0.0`，非法版本回退 `0.0.0`。
-fn normalize_version(version: &str) -> String {
-    let parts: Vec<&str> = version.trim().split('.').collect();
-    if !parts.is_empty()
-        && parts.len() <= 3
-        && parts
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-    {
-        return format!(
-            "{}.{}.{}",
-            parts.first().copied().unwrap_or("0"),
-            parts.get(1).copied().unwrap_or("0"),
-            parts.get(2).copied().unwrap_or("0")
-        );
-    }
-    "0.0.0".to_owned()
 }
 
 /// 安装根目录与项目目录的 SHA-256 摘要，取前 32 位十六进制。

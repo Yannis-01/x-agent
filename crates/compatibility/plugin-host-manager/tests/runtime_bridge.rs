@@ -2926,7 +2926,7 @@ fn unload_error_handler(fail: Arc<AtomicBool>) -> FrameHandler {
 }
 
 #[tokio::test]
-async fn plugin_extension_registration_records_policy_and_whitelist() {
+async fn ut_plugin_extension_registration_records_policy_and_whitelist() {
     let (_directory, root, entry) = plugin_root();
     let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
     let bridge = SidecarBridge::new(ext_policy(), transport.clone());
@@ -2955,7 +2955,7 @@ async fn plugin_extension_registration_records_policy_and_whitelist() {
 }
 
 #[tokio::test]
-async fn enabling_plugin_loads_into_running_unit() {
+async fn ut_enabling_plugin_loads_into_running_unit() {
     let (_directory, root, entry) = plugin_root();
     let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
     let bridge = SidecarBridge::start(ext_policy(), transport.clone())
@@ -2987,7 +2987,7 @@ async fn enabling_plugin_loads_into_running_unit() {
 }
 
 #[tokio::test]
-async fn cleanup_does_not_start_unit() {
+async fn ut_cleanup_does_not_start_unit() {
     let (_directory, root, entry) = plugin_root();
     let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
     let bridge = SidecarBridge::new(ext_policy(), transport.clone());
@@ -3017,7 +3017,7 @@ async fn cleanup_does_not_start_unit() {
 }
 
 #[tokio::test]
-async fn failed_unload_keeps_state_for_retry() {
+async fn ut_failed_unload_keeps_state_for_retry() {
     let (_directory, root, entry) = plugin_root();
     let fail = Arc::new(AtomicBool::new(true));
     let transport = MockTransport::new(unload_error_handler(Arc::clone(&fail)));
@@ -3047,7 +3047,7 @@ async fn failed_unload_keeps_state_for_retry() {
 }
 
 #[tokio::test]
-async fn failed_register_keeps_state_for_retry() {
+async fn ut_failed_register_keeps_state_for_retry() {
     let (_directory, root, entry) = plugin_root();
     let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
     let bridge = SidecarBridge::new(ext_policy(), transport.clone());
@@ -3076,7 +3076,7 @@ async fn failed_register_keeps_state_for_retry() {
 }
 
 #[tokio::test]
-async fn project_extensions_are_session_scoped() {
+async fn ut_project_extensions_are_session_scoped() {
     let (directory, root, entry) = plugin_root();
     let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
     // 旧版 session requirement 拒绝全部会话；插件扩展只按自己的策略判断。
@@ -3104,7 +3104,7 @@ async fn project_extensions_are_session_scoped() {
 }
 
 #[tokio::test]
-async fn user_extensions_are_visible_to_all_sessions() {
+async fn ut_user_extensions_are_visible_to_all_sessions() {
     let (_directory, root, entry) = plugin_root();
     let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
     let bridge = scoped(transport, false);
@@ -3127,7 +3127,7 @@ async fn user_extensions_are_visible_to_all_sessions() {
 }
 
 #[tokio::test]
-async fn unknown_session_cwd_is_denied() {
+async fn ut_unknown_session_cwd_is_denied() {
     let (_directory, root, entry) = plugin_root();
     let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
     let bridge = SidecarBridge::new(ext_policy(), transport);
@@ -3146,7 +3146,7 @@ async fn unknown_session_cwd_is_denied() {
 }
 
 #[tokio::test]
-async fn delayed_session_cwd_is_re_evaluated() {
+async fn ut_delayed_session_cwd_is_re_evaluated() {
     let (_directory, root, entry) = plugin_root();
     let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
     let bridge = scoped(transport, false);
@@ -3169,7 +3169,7 @@ async fn delayed_session_cwd_is_re_evaluated() {
 }
 
 #[tokio::test]
-async fn restored_session_cwd_is_recorded() {
+async fn ut_restored_session_cwd_is_recorded() {
     let (_directory, root, entry) = plugin_root();
     let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
     let bridge = SidecarBridge::new(ext_policy(), transport);
@@ -3192,7 +3192,7 @@ async fn restored_session_cwd_is_recorded() {
 }
 
 #[tokio::test]
-async fn session_cwd_outside_workspace_is_recorded() {
+async fn ut_session_cwd_outside_workspace_is_recorded() {
     let (directory, root, entry) = plugin_root();
     let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
     let bridge = SidecarBridge::new(ext_policy(), transport);
@@ -3213,7 +3213,7 @@ async fn session_cwd_outside_workspace_is_recorded() {
 }
 
 #[tokio::test]
-async fn session_scoped_project_session_opens() {
+async fn ut_session_scoped_project_session_opens() {
     let (directory, root, entry) = plugin_root();
     let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
     let bridge = scoped(transport, false);
@@ -3238,7 +3238,7 @@ async fn session_scoped_project_session_opens() {
 }
 
 #[tokio::test]
-async fn session_scoped_tools_are_registered() {
+async fn ut_session_scoped_tools_are_registered() {
     let (_directory, root, entry) = plugin_root();
     let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
     let bridge = scoped(transport, false);
@@ -3266,7 +3266,7 @@ async fn session_scoped_tools_are_registered() {
 }
 
 #[tokio::test]
-async fn tool_execution_is_denied_outside_project() {
+async fn ut_tool_execution_is_denied_outside_project() {
     let (directory, root, entry) = plugin_root();
     let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
     let bridge = scoped(transport, false);
@@ -3371,7 +3371,7 @@ fn service_call_for(plugin_id: &str, session: &str, call_id: &str) -> String {
 }
 
 #[tokio::test]
-async fn service_call_is_denied_outside_project() {
+async fn ut_service_call_is_denied_outside_project() {
     let (directory, root, entry) = plugin_root();
     let transport = MockTransport::new(acking(unload_error_handler(Arc::new(AtomicBool::new(
         false,
@@ -3421,7 +3421,7 @@ async fn service_call_is_denied_outside_project() {
 }
 
 #[tokio::test]
-async fn policy_gates_events_and_sdk_without_session_filter() {
+async fn ut_policy_gates_events_and_sdk_without_session_filter() {
     let (directory, root, entry) = plugin_root();
     let transport = MockTransport::new(acking(unload_error_handler(Arc::new(AtomicBool::new(
         false,
@@ -3475,7 +3475,7 @@ async fn policy_gates_events_and_sdk_without_session_filter() {
 }
 
 #[tokio::test]
-async fn empty_registry_does_not_start_unit() {
+async fn ut_empty_registry_does_not_start_unit() {
     let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
     let bridge = SidecarBridge::new_scoped(
         ext_policy(),
@@ -3487,7 +3487,7 @@ async fn empty_registry_does_not_start_unit() {
 }
 
 #[tokio::test]
-async fn empty_registry_drops_events() {
+async fn ut_empty_registry_drops_events() {
     let transport = MockTransport::new(acking(unload_error_handler(Arc::new(AtomicBool::new(
         false,
     )))));
@@ -3499,7 +3499,7 @@ async fn empty_registry_drops_events() {
 }
 
 #[tokio::test]
-async fn set_active_none_keeps_session_cwd() {
+async fn ut_set_active_none_keeps_session_cwd() {
     let (_directory, root, entry) = plugin_root();
     let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
     let bridge = SidecarBridge::new(ext_policy(), transport);
@@ -3530,7 +3530,7 @@ async fn set_active_none_keeps_session_cwd() {
 }
 
 #[tokio::test]
-async fn tool_registration_is_not_session_scoped() {
+async fn ut_tool_registration_is_not_session_scoped() {
     let (_directory, root, entry) = plugin_root();
     let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
     let bridge = scoped(transport, false);
@@ -3558,7 +3558,7 @@ async fn tool_registration_is_not_session_scoped() {
 }
 
 #[tokio::test]
-async fn unregister_refreshes_tool_catalog() {
+async fn ut_unregister_refreshes_tool_catalog() {
     let (_directory, root, entry) = plugin_root();
     let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
     let bridge = scoped(transport, false);
@@ -3580,7 +3580,7 @@ async fn unregister_refreshes_tool_catalog() {
 }
 
 #[tokio::test]
-async fn security_plugin_base_id_marks_extensions() {
+async fn ut_security_plugin_base_id_marks_extensions() {
     let (_directory, root, entry) = plugin_root();
     let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
     let mut policy = ext_policy();
@@ -3611,7 +3611,7 @@ async fn security_plugin_base_id_marks_extensions() {
 }
 
 #[tokio::test]
-async fn cold_start_reloads_plugin_extensions_in_order() {
+async fn ut_cold_start_reloads_plugin_extensions_in_order() {
     let (_directory, root, entry) = plugin_root();
     let second = root.join("extensions/b.ts");
     std::fs::write(&second, "export {}\n").unwrap();
@@ -3665,7 +3665,7 @@ async fn cold_start_reloads_plugin_extensions_in_order() {
 }
 
 #[tokio::test]
-async fn legacy_extensions_are_unchanged() {
+async fn ut_legacy_extensions_are_unchanged() {
     let (directory, root, entry) = plugin_root();
     let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
     let bridge = SidecarBridge::start(policy(), transport.clone())
@@ -3700,12 +3700,26 @@ async fn legacy_extensions_are_unchanged() {
         bridge.snapshot().await.plugins,
         vec!["demo".to_owned(), plugin_id.to_owned()]
     );
+    // 实际装载结果：旧扩展与插件扩展的工具都在目录里，证明两者都装载成功。
+    let tools = bridge.tools().await;
+    assert!(
+        tools
+            .iter()
+            .any(|tool| tool.plugin_id == "demo" && tool.tool.name == "lookup"),
+        "{tools:?}"
+    );
+    assert!(
+        tools
+            .iter()
+            .any(|tool| tool.plugin_id == plugin_id && tool.tool.name == "lookup"),
+        "{tools:?}"
+    );
     assert!(!bridge.is_security_plugin("demo"));
     let _ = directory;
 }
 
 #[tokio::test]
-async fn replaced_entry_is_rejected_on_load() {
+async fn ut_replaced_entry_is_rejected_on_load() {
     let (_directory, root, entry) = plugin_root();
     let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
     let bridge = SidecarBridge::new(ext_policy(), transport.clone());
@@ -3738,7 +3752,7 @@ async fn replaced_entry_is_rejected_on_load() {
 }
 
 #[tokio::test]
-async fn tool_catalog_is_process_global() {
+async fn ut_tool_catalog_is_process_global() {
     let (directory, root, entry) = plugin_root();
     let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
     let bridge = scoped(transport.clone(), false);

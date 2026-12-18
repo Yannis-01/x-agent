@@ -1467,6 +1467,7 @@ dependencies = [
  "codeagent-compatibility-plugin-host-manager",
  "codeagent-extension-assets",
  "codeagent-plugin-observability-service",
+ "codeagent-plugin-plugin-management",
  "codeagent-plugin-sdk-integration",
  "codeagent-plugin-tool-runtime",
  "context-management-contracts 0.1.0",
@@ -6291,6 +6292,7 @@ name = "plugin-management-contracts"
 version = "0.1.0"
 dependencies = [
  "cordis-rs",
+ "semver",
  "serde",
  "serde_json",
  "thiserror",

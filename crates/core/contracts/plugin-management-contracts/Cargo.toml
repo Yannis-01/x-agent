@@ -9,4 +9,5 @@ description = "Domain types, management port and Service slot of directory-based
 cordis-rs = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+semver = "1"
 thiserror = "2"

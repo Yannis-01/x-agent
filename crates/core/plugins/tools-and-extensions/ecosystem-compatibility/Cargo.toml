@@ -34,6 +34,7 @@ tracing = "0.1"
 
 [dev-dependencies]
 async-trait = "0.1"
+codeagent-plugin-plugin-management = { path = "../plugin-management" }
 external-wire = { path = "../../../../compatibility/external-wire" }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt"] }

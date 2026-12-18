@@ -367,11 +367,12 @@ async fn reload_reports_extension_failures() {
 
 #[tokio::test]
 async fn reload_reports_extension_failure_found_by_direct_registration() {
-    let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    // 安装阶段不失败，确保失败只来自直接登记路径。
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (_directory, catalog, _service) = extension_fixture(Arc::clone(&failing)).await;
-    catalog.reconcile().await;
+    failing.store(true, std::sync::atomic::Ordering::SeqCst);
     // 直接登记路径发现的失败只写入 pending，等待下一次重载汇报；这条路径不经过
-    // 完整 reconcile。
+    // 完整 reconcile，因此注册路径失效时本用例会失败。
     let service = plugin_management_contracts::PluginExtensionService::new(FailingBackend {
         failing: Arc::clone(&failing),
     });

@@ -444,6 +444,48 @@ async fn plugin_id_uses_the_normalized_version() {
 }
 
 #[tokio::test]
+async fn version_falls_back_for_invalid_versions() {
+    let (_directory, root) = plugin_root();
+    write(&root, "extensions/a.ts", "export {}\n");
+    let registry = registry(RecordingTransport::offline());
+    let mut invalid = source(&root, PluginScope::User, None);
+    invalid.version = "not-a-version".to_owned();
+    registry.reconcile(&[invalid]).await;
+    let entries = registry.entries.lock().await;
+    assert!(
+        entries
+            .keys()
+            .next()
+            .unwrap()
+            .plugin_id()
+            .contains(":0.0.0:"),
+        "{}",
+        entries.keys().next().unwrap().plugin_id()
+    );
+}
+
+#[tokio::test]
+async fn prerelease_and_build_versions_are_preserved() {
+    for version in ["1.0.0-alpha.1", "1.0.0+build.5", "1.0.0-alpha.1+build.5"] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("demo");
+        std::fs::create_dir_all(root.join("extensions")).unwrap();
+        write(&root, "extensions/a.ts", "export {}\n");
+        let registry = registry(RecordingTransport::offline());
+        let mut source = source(&root, PluginScope::User, None);
+        source.version = version.to_owned();
+        registry.reconcile(&[source]).await;
+
+        let entries = registry.entries.lock().await;
+        let id = entries.keys().next().unwrap().plugin_id();
+        assert!(
+            id.contains(&format!(":{version}:")),
+            "{version} must survive in {id}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn reconcile_is_idempotent() {
     let (_directory, root) = plugin_root();
     write(&root, "extensions/a.ts", "export {}\n");

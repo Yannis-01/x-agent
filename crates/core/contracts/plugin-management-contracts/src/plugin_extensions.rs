@@ -12,6 +12,30 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
+/// 规范化扩展版本：`1.0` 与 `1` 补齐为三段，保留预发布与构建元数据；无法解析时
+/// 回退 `0.0.0`。
+pub fn normalize_extension_version(version: &str) -> String {
+    let trimmed = version.trim();
+    if let Ok(parsed) = semver::Version::parse(trimmed) {
+        return parsed.to_string();
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if !parts.is_empty()
+        && parts.len() < 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return format!(
+            "{}.{}.{}",
+            parts.first().copied().unwrap_or("0"),
+            parts.get(1).copied().unwrap_or("0"),
+            parts.get(2).copied().unwrap_or("0")
+        );
+    }
+    "0.0.0".to_owned()
+}
+
 /// 一次扩展处理里失败发生的阶段。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PluginExtensionStage {
