@@ -42,18 +42,20 @@ pub(crate) struct SessionEntry {
 }
 
 impl SessionEntry {
-    /// 会话工作区的主工作目录；工作区只有 `id` 时回退到创建时的工作目录（此时它也是空路径）。
+    /// 会话工作区的主工作目录；登记的 `cwd` 缺席时回退到创建时的工作目录。
     ///
     /// 转录条目的 `cwd` 字段与会话查询响应的目录字段需要一个"当前工作目录"的路径表示，消息写入
-    /// 与查询都经这里取值。`TODO(workspace-table)`：工作区表落地后按 `id` 查表补全
-    /// `workspace.cwd`，回退分支随之删除。
+    /// 与查询都经这里取值。`NOTE(workspace-reserved)`：工作区标识是契约保留字段，不参与目录定位
+    /// （`系统设计-内核-上下文-会话-会话数据管理.md` §session.get「契约保留，当前不参与定位」）；
+    /// 创建与恢复都会按「cwd 缺省回退 process.cwd()」把 `workspace.cwd` 填好，回退分支只服务
+    /// 手工登记的旧条目。
     pub(crate) fn workspace_cwd(&self) -> &Path {
         workspace_cwd(&self.context)
     }
 }
 
-/// 会话上下文的当前工作目录：取工作区的 `cwd`，工作区只有 `id` 时回退到创建时的工作目录
-/// （此时为空路径）。登记事件作用域等只拿到上下文、还没有条目的场合经这里取值。
+/// 会话上下文的当前工作目录：取工作区的 `cwd`，登记值缺席时回退到创建时的工作目录
+/// （`NOTE(workspace-reserved)`）。登记事件作用域等只拿到上下文、还没有条目的场合经这里取值。
 pub(super) fn workspace_cwd(context: &SessionContext) -> &Path {
     context
         .workspace

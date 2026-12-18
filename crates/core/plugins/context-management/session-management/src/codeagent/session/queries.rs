@@ -466,8 +466,8 @@ impl Session {
     /// 已登记会话的身份；未登记为 `None`。
     fn registered(&self, session_id: &SessionId) -> Result<Option<Registered>, SessionError> {
         match self.with_entry(session_id, |entry| Registered {
-            // 当前工作目录取工作区 `cwd`；工作区只有 `id` 时回退创建时的工作目录（此时为空路径），
-            // `TODO(workspace-table)` 见 `SessionEntry::workspace_cwd`。
+            // 当前工作目录取工作区 `cwd`；登记值缺席时回退创建时的工作目录
+            // （`NOTE(workspace-reserved)` 见 `SessionEntry::workspace_cwd`）。
             cwd: entry.workspace_cwd().to_path_buf(),
             original_cwd: entry.context.original_cwd.clone(),
             parent_id: entry.context.parent_session_id.clone(),

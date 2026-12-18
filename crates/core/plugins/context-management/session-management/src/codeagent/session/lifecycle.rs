@@ -116,10 +116,13 @@ impl Session {
             dispose_session_id,
             disable_persistence,
         } = parts;
-        // ② 工作区：主工作目录缺失时按既有约定取当前目录。
-        let cwd = resolve_create_cwd(cwd, workspace_id.as_ref())?;
-        let workspace = new_workspace(cwd, workspace_id)?;
-        let cwd = project_cwd(&workspace)?;
+        // ② 工作目录：`directory` 可选，缺省回退 process.cwd()（设计 AR-SE-10；cd 实现设计 §4 同）。
+        // `workspace` 是契约保留字段，只作为标识记录，不参与目录定位（会话数据管理 §session.get）。
+        let cwd = resolve_cwd(cwd)?;
+        let workspace = SessionDirectory {
+            id: workspace_id,
+            cwd: Some(cwd.clone()),
+        };
         // 先销毁旧会话；旧会话未登记时无事发生。这里走 dispose 树（与设计的 disposeSession
         // 一致）：旧会话的下级同样不该留在注册表里。
         if let Some(previous) = dispose_session_id {
@@ -538,9 +541,9 @@ impl Session {
     ///
     /// 创建时的工作目录（`original_cwd`）取转录 init 条目记录的目录，不随之后的 `cd` 改变；当前
     /// 工作目录取转录里最后一次 cwd 元数据事实（`cd` 的结果），没有事实时回退记录目录，打开会话
-    /// 时的覆写只改变它——覆写不参与数据目录推导。工作区由转录记录的目录构造，init 条目记录了
-    /// 工作区 ID 时一并填入；只有工作区 ID、没有目录时 `cwd` 与项目目录都为空
-    /// （`TODO(workspace-table)`）。
+    /// 时的覆写只改变它——覆写不参与数据目录推导。`workspaceID` 只按 init 条目恢复标识
+    /// （`NOTE(workspace-reserved)`：工作区标识是契约保留字段，不参与目录定位）；转录没有任何
+    /// 记录目录时按设计的缺省规则回退 process.cwd()（AR-SE-10）。
     ///
     /// 真实工作目录（`session_cwd`）与当前工作目录同源起算，之后只有 `cd` 改它：worktree 的临时
     /// 切换只改 `workspace.cwd`，因此恢复一个带活动 worktree 的会话后仍能读到真实所属目录。
@@ -566,35 +569,14 @@ impl Session {
             .filter(|cwd| !cwd.as_os_str().is_empty())
             .or(entry_cwd);
         let workspace_id = init.as_ref().and_then(|info| info.workspace_id.clone());
-        let (mut workspace, original_cwd) = match recorded_cwd {
-            Some(recorded) => {
-                let mut workspace = SessionDirectory {
-                    id: None,
-                    cwd: Some(recorded.clone()),
-                };
-                workspace.id = workspace_id;
-                (workspace, recorded)
-            }
-            // 只有工作区标识：转录没有记录目录，`cwd` 需按工作区表补全。
-            // TODO(workspace-table): 工作区表落地后按 id 补全 `workspace.cwd` 与创建时的工作目录。
-            None if workspace_id.is_some() => (
-                SessionDirectory {
-                    id: workspace_id,
-                    cwd: None,
-                },
-                PathBuf::new(),
-            ),
-            // 既没有目录也没有工作区标识：沿用既有约定取当前目录。
-            None => {
-                let cwd = resolve_cwd(None)?;
-                (
-                    SessionDirectory {
-                        id: None,
-                        cwd: Some(cwd.clone()),
-                    },
-                    cwd,
-                )
-            }
+        // 创建时的工作目录：转录记录 → 缺省回退 process.cwd()（AR-SE-10）。
+        let original_cwd = match recorded_cwd {
+            Some(recorded) => recorded,
+            None => resolve_cwd(None)?,
+        };
+        let mut workspace = SessionDirectory {
+            id: workspace_id,
+            cwd: Some(original_cwd.clone()),
         };
         // 当前目录：覆写 > 最后一次 cwd 元数据事实 > 记录目录（旧转录没有事实）。
         if let Some(current) = cwd.or(metadata_cwd.clone()) {
@@ -603,14 +585,9 @@ impl Session {
         // 真实工作目录与当前目录同源：worktree 之后只改当前目录，这里保持不变。
         let session_cwd = workspace.cwd.clone().unwrap_or_default();
         // 数据目录按磁盘事实推导：`cd` 把握手与会话目录迁到新项目目录；没有事实的旧转录取
-        // 记录目录。工作区只有 `id` 时两者都未知，项目目录留空。
-        let data_cwd = metadata_cwd
-            .or_else(|| (!original_cwd.as_os_str().is_empty()).then_some(original_cwd.clone()));
-        let session_project_dir = match data_cwd {
-            Some(directory) => self.inner.config.session_project_dir(&directory),
-            // TODO(workspace-table): 工作区表落地后按 id 补全项目目录。
-            None => PathBuf::new(),
-        };
+        // 记录目录。创建目录总由上面补全，项目目录因此总能推导（会话数据管理 §转录读写）。
+        let data_cwd = metadata_cwd.unwrap_or_else(|| original_cwd.clone());
+        let session_project_dir = self.inner.config.session_project_dir(&data_cwd);
         Ok(SessionContext {
             session_id: session_id.clone(),
             workspace,
@@ -630,19 +607,18 @@ impl Session {
     /// 的实际位置。
     ///
     /// worktree 的临时切换走 `change_worktree_cwd`（只改当前工作目录，不动真实工作目录）。
-    /// 会话未登记返回 `Err(NotFound)`；
-    /// 变更前没有工作目录（工作区只有 `id`）返回
-    /// `Err(InvalidInput)`（`TODO(workspace-table)`：工作区表落地后按表补全，不再缺失）。
+    /// 会话未登记返回 `Err(NotFound)`；变更前没有登记目录时按设计的缺省规则取
+    /// process.cwd()（AR-SE-10）。
     pub(super) fn change_cwd(
         &self,
         session_id: &SessionId,
         target_dir: PathBuf,
     ) -> Result<PathBuf, SessionError> {
+        // 旧目录在取写锁之前解析：缺省回退要做路径规范化（文件系统调用），不把这段等待带进临界区。
+        let cwd = self.with_entry(session_id, |entry| entry.context.workspace.cwd.clone())?;
+        let previous = effective_cwd(cwd.as_deref())?;
         let mut registry = self.write_registry()?;
         let entry = registry.get_mut(session_id).ok_or(SessionError::NotFound)?;
-        let Some(previous) = entry.context.workspace.cwd.take() else {
-            return Err(workspace_cwd_missing());
-        };
         entry.context.session_project_dir = self.inner.config.session_project_dir(&target_dir);
         entry.context.session_cwd = target_dir.clone();
         entry.context.workspace.cwd = Some(target_dir);
@@ -656,38 +632,32 @@ impl Session {
         session_id: &SessionId,
         target_dir: PathBuf,
     ) -> Result<PathBuf, SessionError> {
+        let cwd = self
+            .with_entry(session_id, |entry| {
+                (!entry.disposed).then(|| entry.context.workspace.cwd.clone())
+            })?
+            .ok_or(SessionError::NotFound)?;
+        let previous = effective_cwd(cwd.as_deref())?;
         let mut registry = self.write_registry()?;
         let entry = registry
             .get_mut(session_id)
             .filter(|entry| !entry.disposed)
             .ok_or(SessionError::NotFound)?;
-        let cwd = entry
-            .context
-            .workspace
-            .cwd
-            .as_mut()
-            .ok_or_else(workspace_cwd_missing)?;
-        Ok(std::mem::replace(cwd, target_dir))
+        entry.context.workspace.cwd = Some(target_dir);
+        Ok(previous)
     }
 
-    /// 读取工作区的主工作目录。工作区只有 `id`、`cwd` 需按工作区表补全时无法给出。
-    /// 会话未登记返回 `Err(NotFound)`。
+    /// 读取会话当前工作目录；会话未登记返回 `Err(NotFound)`。
+    ///
+    /// 登记目录缺席时按设计的缺省规则回退 process.cwd()（AR-SE-10）；`workspace` 标识不参与定位
+    /// （会话数据管理 §session.get「契约保留，当前不参与定位」）。
     pub(super) fn get_cwd(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {
-        let cwd = self.with_entry(session_id, |entry| {
-            entry
-                .context
-                .workspace
-                .cwd
-                .as_deref()
-                .map(Path::to_path_buf)
-        })?;
-        cwd.ok_or_else(workspace_table_missing)
+        let cwd = self.with_entry(session_id, |entry| entry.context.workspace.cwd.clone())?;
+        effective_cwd(cwd.as_deref())
     }
 
     /// 读取会话工作区：`id` 与 `cwd` 的当前值；会话未登记返回 `Err(NotFound)`。
-    ///
-    /// 工作区只有 `id` 时返回注册表内的已知值（`cwd` 为空）。
-    /// `TODO(workspace-table)`：工作区表落地后按 `id` 补全 `cwd` 再返回。
+    /// `NOTE(workspace-reserved)`：标识是契约保留字段，本方法只如实读出登记值，不按标识反查目录。
     pub(super) fn get_workspace(
         &self,
         session_id: &SessionId,
@@ -706,12 +676,16 @@ impl Session {
     /// 读取会话创建时的工作目录（不可变，新建时取创建目录，恢复时取转录 init 条目的目录）；
     /// 会话未登记返回 `Err(NotFound)`。
     ///
-    /// 工作区只有 `id`、创建目录未知时返回 `Err(Internal)`
-    /// （`TODO(workspace-table)`：工作区表落地后按表补全，不再缺失）。
+    /// 登记值为空时按设计缺省规则回退当前工作目录、再回退 process.cwd()（AR-SE-10）。
     pub(super) fn get_create_cwd(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {
-        let created = self.with_entry(session_id, |entry| entry.context.original_cwd.clone())?;
+        let (created, cwd) = self.with_entry(session_id, |entry| {
+            (
+                entry.context.original_cwd.clone(),
+                entry.context.workspace.cwd.clone(),
+            )
+        })?;
         if created.as_os_str().is_empty() {
-            return Err(workspace_table_missing());
+            return effective_cwd(cwd.as_deref());
         }
         Ok(created)
     }
@@ -723,15 +697,22 @@ impl Session {
     /// 返回绝对路径：配置根目录相对（环境变量或当前目录回退）时先取绝对形式，与其余
     /// `get_cwd` / `get_create_cwd` 直接返回登记值不同。
     ///
-    /// 会话未登记返回 `Err(NotFound)`；工作区只有 `id`、项目目录未知时返回 `Err(Internal)`
-    /// （`TODO(workspace-table)`：工作区表落地后按表补全，不再缺失）。
+    /// 会话未登记返回 `Err(NotFound)`；登记的 `session_project_dir` 为空时按当前工作目录推导
+    /// （会话数据管理 §「转录读写（按 sessionProjectDir 定位文件）」）。
     pub(super) fn session_data_dir(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {
-        let project_dir = self.with_entry(session_id, |entry| {
-            entry.context.session_project_dir.clone()
+        let (project_dir, cwd) = self.with_entry(session_id, |entry| {
+            (
+                entry.context.session_project_dir.clone(),
+                entry.context.workspace.cwd.clone(),
+            )
         })?;
-        if project_dir.as_os_str().is_empty() {
-            return Err(workspace_table_missing());
-        }
+        let project_dir = match project_dir.as_os_str().is_empty() {
+            false => project_dir,
+            true => self
+                .inner
+                .config
+                .session_project_dir(&effective_cwd(cwd.as_deref())?),
+        };
         let directory = project_dir.join(session_id.as_str());
         std::path::absolute(&directory).map_err(|error| {
             SessionError::Internal(format!("session data dir unavailable: {error}"))
@@ -1148,63 +1129,18 @@ impl NewSession {
     }
 }
 
-/// 由创建参数构造工作区并校验"`id` 与 `cwd` 至少存在一个"。
+/// 会话的有效工作目录：登记的目录优先，缺席时回退 process.cwd()。
 ///
-/// 给出 `cwd` 时必须是已存在的目录；既不给出 `cwd` 也不给出工作区标识时沿用既有约定取当前目录。
-fn resolve_create_cwd(
-    cwd: Option<PathBuf>,
-    workspace_id: Option<&WorkspaceId>,
-) -> Result<Option<PathBuf>, SessionError> {
-    match (cwd, workspace_id) {
-        // 只有工作区标识：主工作目录按工作区表补全（`TODO(workspace-table)`），这里保持缺失。
-        (None, Some(_)) => Ok(None),
-        (cwd, _) => resolve_cwd(cwd).map(Some),
+/// 依据：`详细设计-内核-上下文-会话管理.md` AR-SE-10「cwd 缺省回退 process.cwd()」与
+/// `directory/cd/design.md` §4「不注入会让服务端回退 process.cwd()」。`workspace` 是契约保留标识，
+/// 不参与目录定位（`系统设计-内核-上下文-会话-会话数据管理.md` §session.get）。
+fn effective_cwd(registered: Option<&Path>) -> Result<PathBuf, SessionError> {
+    match registered {
+        Some(cwd) => Ok(cwd.to_path_buf()),
+        None => resolve_cwd(None),
     }
 }
 
-/// 由创建参数构造会话的工作目录；`id` 与 `cwd` 皆缺失时返回 `InvalidInput`。
-fn new_workspace(
-    cwd: Option<PathBuf>,
-    workspace_id: Option<WorkspaceId>,
-) -> Result<SessionDirectory, SessionError> {
-    if cwd.is_none() && workspace_id.is_none() {
-        return Err(SessionError::InvalidInput(
-            "session directory requires at least one of id or cwd".into(),
-        ));
-    }
-    Ok(SessionDirectory {
-        id: workspace_id,
-        cwd,
-    })
-}
-
-/// 项目目录（`session_project_dir`）必须由主工作目录推导。
-///
-/// 只有工作区标识时无法推导：工作区表尚未落地，当前拒绝创建（`TODO(workspace-table)`：按 `id`
-/// 查出 `cwd` 后，这里改为查表）。
-fn project_cwd(workspace: &SessionDirectory) -> Result<PathBuf, SessionError> {
-    workspace
-        .cwd
-        .as_deref()
-        .map(Path::to_path_buf)
-        .ok_or_else(|| {
-            SessionError::InvalidInput("cwd is required until the workspace table lands".into())
-        })
-}
-
-/// 工作区只有 `id`、`cwd` 需按工作区表补全时的错误。
-/// `TODO(workspace-table)`：工作区表落地后按 `id` 查表补全，不再返回该错误。
-fn workspace_table_missing() -> SessionError {
-    SessionError::Internal("workspace table lookup is not implemented".into())
-}
-
-/// 变更工作目录前没有可用旧值（工作区只有 `id`）时的错误。
-/// `TODO(workspace-table)`：工作区表落地后按 `id` 查表补全，不再返回该错误。
-fn workspace_cwd_missing() -> SessionError {
-    SessionError::InvalidInput(
-        "workspace cwd is unavailable until the workspace table lands".into(),
-    )
-}
 /// 新建会话的原始入参（校验与解析之前）。
 struct CreateParts {
     session_id: Option<SessionId>,
