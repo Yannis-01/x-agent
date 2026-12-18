@@ -12,7 +12,9 @@
 mod fake_services;
 
 use agent_runtime_contracts::execution_and_scheduling::AgentPresenter;
-use subagent_contracts::ports::TaskId;
+use core_contracts::CancellationToken;
+use subagent_contracts::DisabledWorkspace;
+use subagent_contracts::ports::{TaskId, TaskTerminalStatus};
 use subagent_contracts::subagent::{
     CallerContext, DispatchInput, RecoveryCandidateErrorType, RecoveryCandidateStatus,
     SubagentForm, SubagentStatus,
@@ -24,8 +26,8 @@ use super::*;
 use crate::config::GateSettings;
 use crate::subagent::types::{DispatchPlan, DispatchRecord};
 use fake_services::{
-    DiskFileStore, FakeAgentRuntime, FakeMetadataStore, FakeSession, agent_runtime_service,
-    session_service,
+    DiskFileStore, FakeAgentRuntime, FakeMetadataStore, FakeSession, FakeTaskRuntime,
+    agent_runtime_service, session_service,
 };
 
 /// 一次恢复测试用的装配：层本身加上两个可断言的替身句柄。
@@ -48,6 +50,7 @@ fn rig() -> Rig {
         Arc::new(agent_runtime_service(runtime.clone())),
         Arc::new(session_service(session.clone())),
         Arc::new(FakeMetadataStore::new()),
+        None,
     );
     Rig {
         layer,
@@ -150,6 +153,7 @@ async fn a_crashed_record_is_a_process_crashed_candidate_and_resumes_in_a_new_ge
         Arc::new(agent_runtime_service(runtime)),
         Arc::new(session_service(session)),
         metadata,
+        None,
     );
 
     let parent = SessionId::from("parent");
@@ -251,6 +255,7 @@ async fn a_record_that_is_still_live_in_this_process_is_not_a_crashed_candidate(
         Arc::new(agent_runtime_service(FakeAgentRuntime::new())),
         Arc::new(session_service(FakeSession::new())),
         metadata,
+        None,
     );
 
     // 派发已落盘、运行已受理：盘上与内存里都是 `Running`，也就是“这次运行还在跑”。
@@ -911,5 +916,270 @@ async fn resuming_a_completed_record_starts_a_new_round() {
         rig.runtime.requests().len(),
         1,
         "the resume submits one run"
+    );
+}
+
+/// 带唤醒跟踪端口包的装配：任务端口、进度表与 activation 表都是可断言的替身。
+///
+/// 与 [`rig`] 的唯一差别是最后一项 `tracking`：生产装配注入全套，唤醒轮次因此与首轮派发
+/// 走同一条登记、跟踪、结算链路。
+struct TrackedRig {
+    /// 被驱动的恢复层；台账与任务登记都从这里走。
+    layer: RecoveryLayer,
+    /// 运行时替身：记录提交、脚本化终态。
+    runtime: FakeAgentRuntime,
+    /// 任务端口替身：登记、进度与结算都记录在它上面。
+    tasks: FakeTaskRuntime,
+    /// 进度上报表：与后台执行同一份，用例据 `denies_asks` 观察表项的存在与删除。
+    progress: Arc<SubagentProgress>,
+    /// 在途 activation 表：投递把唤醒轮次交给它。
+    activations: Arc<Activations>,
+}
+
+/// 装配一个注入跟踪端口包的恢复层。
+fn tracked_rig() -> TrackedRig {
+    let runtime = FakeAgentRuntime::new();
+    let session = FakeSession::new();
+    let gate = Arc::new(DispatchGate::new(GateSettings::from_pairs(&[])));
+    let tasks = FakeTaskRuntime::available();
+    let progress = Arc::new(SubagentProgress::new(Arc::new(tasks.clone())));
+    let activations = Arc::new(Activations::new(CancellationToken::new()));
+    let layer = RecoveryLayer::new(
+        gate,
+        Arc::new(agent_runtime_service(runtime.clone())),
+        Arc::new(session_service(session)),
+        Arc::new(FakeMetadataStore::new()),
+        Some(DeliverTracking {
+            activations: Arc::clone(&activations),
+            task_runtime: Arc::new(tasks.clone()),
+            progress: Arc::clone(&progress),
+            workspace: Arc::new(DisabledWorkspace),
+        }),
+    );
+    TrackedRig {
+        layer,
+        runtime,
+        tasks,
+        progress,
+        activations,
+    }
+}
+
+/// 等到这次运行在台账里收场；监控任务是并发跑的，用例只在超时后失败。
+async fn wait_for_settlement(layer: &RecoveryLayer, agent_id: &AgentId) -> DispatchRecord {
+    for _ in 0..200 {
+        if let Some(record) = layer.gate.record(agent_id)
+            && record.status != SubagentStatus::Running
+            && record.terminal_at.is_some()
+        {
+            return record;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("the wake-up round never settled in the dispatch ledger");
+}
+
+#[tokio::test]
+async fn a_delivered_round_registers_the_task_and_the_activations_table_settles_it() {
+    let rig = tracked_rig();
+    insert(
+        &rig.layer,
+        "agent-1",
+        "parent",
+        SubagentStatus::Completed,
+        None,
+        Some("READY"),
+        Some(Utc::now()),
+    );
+    // 新一轮的报告由替身在 `wait_submission` 时交付；先挂住等待，让“已登记、还没收场”成为
+    // 可观察的时点。
+    rig.runtime.script_completed("PROTECT 8");
+    rig.runtime.hold_waits();
+
+    let agent_id = AgentId::from("agent-1");
+    let parent = SessionId::from("parent");
+    let delivered = rig
+        .layer
+        .deliver(&parent, &agent_id, "act on night one")
+        .await
+        .expect("a finished subagent accepts another round");
+    assert!(!delivered.queued, "a finished record starts a new round");
+
+    // 登记：与首轮后台派发同一口径——`task_id` 就是子代理标识，归属父会话，可被通用取消停止。
+    let registrations = rig.tasks.registrations();
+    assert_eq!(registrations.len(), 1, "the wake-up round is registered");
+    assert_eq!(
+        registrations[0].task_id.as_ref().map(TaskId::as_str),
+        Some("agent-1"),
+        "the task id stays the subagent id, so the parent needs no mapping"
+    );
+    assert!(
+        !registrations[0].foreground,
+        "a woken round is a background task"
+    );
+    assert_eq!(registrations[0].owner_session_id, parent);
+    assert!(registrations[0].counts_as_subagent);
+    assert_eq!(rig.tasks.cancellable(), vec![true]);
+    // 任务编号写回台账：终止链路与任务视图都按它对齐。
+    let record = rig.layer.gate.record(&agent_id).expect("a record");
+    assert_eq!(record.task_id.as_ref().map(TaskId::as_str), Some("agent-1"));
+
+    // 进度表项在提交之前登记：后台形态无人值守，权限改写据此把 `Ask` 改成拒绝。
+    assert!(
+        rig.progress.denies_asks(&SessionId::from("agent-1")),
+        "the round is tracked before it is submitted"
+    );
+    // 投递把这一轮交给在途 activation 表：它随后等终态（等待在放行之前一直挂着）。
+    for _ in 0..200 {
+        if rig.runtime.wait_calls() == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(rig.runtime.wait_calls(), 1);
+    assert_eq!(rig.runtime.wait_requests()[0].0, SessionId::from("agent-1"));
+
+    // 放行等待：监控任务收场，台账终态、任务结算与进度表项一次落地。
+    rig.runtime.release_waits();
+    let settled = wait_for_settlement(&rig.layer, &agent_id).await;
+    assert_eq!(settled.status, SubagentStatus::Completed);
+    assert_eq!(settled.summary.as_deref(), Some("PROTECT 8"));
+    let finishes = rig.tasks.finishes();
+    assert_eq!(
+        finishes.len(),
+        1,
+        "the task is settled once, by the monitor"
+    );
+    assert_eq!(finishes[0].1.status, TaskTerminalStatus::Completed);
+    assert!(
+        !rig.progress.denies_asks(&SessionId::from("agent-1")),
+        "the progress entry is removed when the round settles"
+    );
+    rig.activations.cancel_all();
+    rig.activations.drain().await;
+}
+
+#[tokio::test]
+async fn a_delivered_round_retries_the_task_registration_window() {
+    let rig = tracked_rig();
+    insert(
+        &rig.layer,
+        "agent-1",
+        "parent",
+        SubagentStatus::Completed,
+        None,
+        Some("READY"),
+        Some(Utc::now()),
+    );
+    // 首轮监控把台账写成终态之后、任务端口结算之前的微窗口：同 id 在册未终态，登记被拒一次。
+    rig.tasks.script_register_conflict_next();
+
+    let agent_id = AgentId::from("agent-1");
+    rig.layer
+        .deliver(&SessionId::from("parent"), &agent_id, "act")
+        .await
+        .expect("the registration window is retried, the wake-up still lands");
+
+    assert_eq!(
+        rig.tasks.register_attempts(),
+        2,
+        "the first attempt hits the settlement window"
+    );
+    assert_eq!(rig.tasks.register_count(), 1, "the retry is accepted once");
+    let record = rig.layer.gate.record(&agent_id).expect("a record");
+    assert_eq!(record.task_id.as_ref().map(TaskId::as_str), Some("agent-1"));
+}
+
+#[tokio::test]
+async fn a_sync_record_woken_up_registers_a_background_task() {
+    let rig = tracked_rig();
+    // 同步形态的首轮没有任务编号（`plan` 的形态就是 `Sync`）：唤醒轮按后台形态登记后，
+    // 这条记录才第一次有了可查询的任务视图。
+    insert(
+        &rig.layer,
+        "agent-1",
+        "parent",
+        SubagentStatus::Completed,
+        None,
+        Some("READY"),
+        Some(Utc::now()),
+    );
+    let agent_id = AgentId::from("agent-1");
+    assert!(
+        rig.layer
+            .gate
+            .record(&agent_id)
+            .expect("a record")
+            .task_id
+            .is_none(),
+        "a synchronous dispatch starts without a task id"
+    );
+
+    rig.layer
+        .deliver(&SessionId::from("parent"), &agent_id, "act")
+        .await
+        .expect("a completed record accepts another round");
+
+    let registrations = rig.tasks.registrations();
+    assert_eq!(registrations.len(), 1);
+    assert_eq!(
+        registrations[0].kind,
+        subagent_contracts::ports::TaskKind::LocalAgent
+    );
+    assert!(!registrations[0].foreground);
+    assert_eq!(
+        registrations[0].task_id.as_ref().map(TaskId::as_str),
+        Some("agent-1")
+    );
+    assert_eq!(
+        rig.layer
+            .gate
+            .record(&agent_id)
+            .expect("a record")
+            .task_id
+            .as_ref()
+            .map(TaskId::as_str),
+        Some("agent-1"),
+        "the woken synchronous record gains a task id"
+    );
+}
+
+#[tokio::test]
+async fn a_resumed_round_settles_the_task_side_too() {
+    let rig = tracked_rig();
+    insert(
+        &rig.layer,
+        "agent-1",
+        "parent",
+        SubagentStatus::Failed,
+        Some("api_error"),
+        None,
+        Some(Utc::now()),
+    );
+    rig.runtime.script_completed("DONE");
+
+    let agent_id = AgentId::from("agent-1");
+    let resumed = rig
+        .layer
+        .resume_stopped(&SessionId::from("parent"), &agent_id, "continue")
+        .await
+        .expect("the resumed run completes");
+
+    // 续命等到了终态：结算走与监控任务同一个入口，任务与台账都落到同一个终态。
+    assert_eq!(resumed.status, SubagentStatus::Completed);
+    let finishes = rig.tasks.finishes();
+    assert_eq!(
+        finishes.len(),
+        1,
+        "the task of the resumed round is settled"
+    );
+    assert_eq!(finishes[0].1.status, TaskTerminalStatus::Completed);
+    assert_eq!(finishes[0].1.summary.as_deref(), Some("DONE"));
+    let record = rig.layer.gate.record(&agent_id).expect("a record");
+    assert_eq!(record.status, SubagentStatus::Completed);
+    assert_eq!(record.summary.as_deref(), Some("DONE"));
+    assert!(
+        !rig.progress.denies_asks(&SessionId::from("agent-1")),
+        "the progress entry is removed once the resume settles"
     );
 }

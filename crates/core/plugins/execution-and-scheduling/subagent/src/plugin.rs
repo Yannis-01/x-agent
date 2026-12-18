@@ -67,9 +67,9 @@ use crate::subagent::definition::DefinitionLayer;
 use crate::subagent::dispatch::gate::DispatchGate;
 use crate::subagent::result::ledger::LedgerStoreLayer;
 use crate::subagent::{
-    Activations, BackgroundExecution, DispatchLayer, ForkExecution, MetadataStoreLayer,
-    RecoveryLayer, ResultLayer, SubagentCoordinator, SubagentPorts, SubagentProgress,
-    SubagentResults, SyncExecution,
+    Activations, BackgroundExecution, DeliverTracking, DispatchLayer, ForkExecution,
+    MetadataStoreLayer, RecoveryLayer, ResultLayer, SubagentCoordinator, SubagentPorts,
+    SubagentProgress, SubagentResults, SyncExecution,
 };
 use crate::tools::{agent_tool, message_tool, tool_source_id};
 
@@ -261,12 +261,21 @@ impl Plugin for SubagentPlugin {
                 Arc::clone(&workspace),
             )),
             results,
+            // 唤醒轮次与后台派发共用同一份登记、跟踪与结算链路：任务端口、进度上报表、
+            // 在途 activation 表与工作副本端口都在这里交给恢复层，投递受理的新一轮因此与
+            // 首轮派发一样登记任务、写入轮次事件，并由同一张表收场结算。
             recovery: Arc::new(RecoveryLayer::with_ledger(
                 gate,
                 ledger_store,
                 agent_runtime.clone(),
                 session.clone(),
                 metadata_store.clone(),
+                Some(DeliverTracking {
+                    activations: activations.clone(),
+                    task_runtime: task_runtime.clone(),
+                    progress: Arc::clone(&progress),
+                    workspace: Arc::clone(&workspace),
+                }),
             )),
             task_runtime: task_runtime.clone(),
             runtime: agent_runtime,

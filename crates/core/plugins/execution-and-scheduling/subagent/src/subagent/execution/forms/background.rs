@@ -100,9 +100,7 @@ use context_management_contracts::session::service::SessionService;
 use core_contracts::SessionId;
 use subagent_contracts::SubagentError;
 use subagent_contracts::SubagentWorkspacePort;
-use subagent_contracts::ports::{
-    TaskError, TaskHandle, TaskRuntimePort, TaskTerminalResult, TaskTerminalStatus,
-};
+use subagent_contracts::ports::{TaskError, TaskRuntimePort};
 use subagent_contracts::subagent::{
     BackgroundResult, BoxFuture, DispatchResult, ResultOwner, SubagentForm, SubagentMetadataStore,
 };
@@ -113,15 +111,12 @@ use crate::subagent::execution::options::agent_options;
 use crate::subagent::execution::session::create_child_session;
 use crate::subagent::execution::submission::record_submission;
 use crate::subagent::execution::task::cancel::cancel_hook;
-use crate::subagent::execution::task::progress::{InFlightRun, SubagentProgress};
-use crate::subagent::execution::task::registration::registration;
+use crate::subagent::execution::task::progress::SubagentProgress;
+use crate::subagent::execution::task::round;
 use crate::subagent::execution::{SubagentExecution, SyncExecution};
 use crate::subagent::result::SubagentResults;
 use crate::subagent::result::metadata::record_metadata;
 use crate::subagent::types::DispatchPlan;
-
-/// 起步失败时的固定结算摘要：父级据此在任务台账里区分“没跑起来”和“跑完失败”。
-const START_FAILED_SUMMARY: &str = "start failed";
 
 /// 登记被其声称可用的端口拒绝时的固定 `detail`，与同一条 WARN 正文一致。
 const REFUSED_REGISTRATION_DETAIL: &str =
@@ -243,31 +238,30 @@ impl SubagentExecution for BackgroundExecution {
             .await;
 
             // 3. 登记任务：一次派发登记一次；回执里的句柄用于结算（终止按任务编号）。
-            //    取消钩子让通用任务取消接口可用：停止时先中断 Run 并结算派发台账，任务终态由
-            //    登记簿在调用钩子之后自己写。
+            //    与唤醒轮次共用同一份登记实现（[`round::register`]）——归属口径、同 id 重开与
+            //    重试窗口只能有一处定义。取消钩子让通用任务取消接口可用：停止时先中断 Run 并
+            //    结算派发台账，任务终态由登记簿在调用钩子之后自己写。
             let cancel = cancel_hook(Arc::clone(&self.runtime), Arc::clone(&self.results), &plan);
-            let receipt = match self
-                .task_runtime
-                .register(registration(&plan, false), Some(cancel))
-            {
-                Ok(receipt) => receipt,
-                // 可用性检查已经放行，登记才反悔：按真实失败报出，不回退同步（裁决 37）。
-                Err(TaskError::Unavailable) => {
-                    tracing::warn!(
-                        target: crate::LOG_TARGET,
-                        "the task runtime refused a registration it had reported as available"
-                    );
-                    // 运行不会开始：工作副本由本层收尾，不留无人认领的目录。
-                    isolation::release(&self.workspace, lease).await;
-                    return Err(SubagentError::Task {
-                        detail: REFUSED_REGISTRATION_DETAIL.to_owned(),
-                    });
-                }
-                Err(error) => {
-                    isolation::release(&self.workspace, lease).await;
-                    return Err(crate::error::task_error(error));
-                }
-            };
+            let receipt =
+                match round::register(self.task_runtime.as_ref(), &plan, false, cancel).await {
+                    Ok(receipt) => receipt,
+                    // 可用性检查已经放行，登记才反悔：按真实失败报出，不回退同步（裁决 37）。
+                    Err(TaskError::Unavailable) => {
+                        tracing::warn!(
+                            target: crate::LOG_TARGET,
+                            "the task runtime refused a registration it had reported as available"
+                        );
+                        // 运行不会开始：工作副本由本层收尾，不留无人认领的目录。
+                        isolation::release(&self.workspace, lease).await;
+                        return Err(SubagentError::Task {
+                            detail: REFUSED_REGISTRATION_DETAIL.to_owned(),
+                        });
+                    }
+                    Err(error) => {
+                        isolation::release(&self.workspace, lease).await;
+                        return Err(crate::error::task_error(error));
+                    }
+                };
 
             // 4. 输出位置随回执给出：后台结果必须有它，缺了就按起步失败结算再报出。
             let handle = receipt.handle;
@@ -275,20 +269,24 @@ impl SubagentExecution for BackgroundExecution {
             //     `run_agent` **之前**：运行时可能在另一个任务里立刻开始跑，晚一步就会漏掉运行
             //     一开始的工具调用；权限改写也按这次登记判断运行能不能等到审批答复。起步失败的
             //     各分支在返回之前自己删表项（见本步骤之后的分支）。
-            self.progress.track(InFlightRun {
-                session_id: session_id.clone(),
-                handle: Some(handle.clone()),
-                form: SubagentForm::Background,
-                caller: plan.caller.session_id.clone(),
-                bubbles_asks: plan.bubbles_asks,
-            });
+            round::track(
+                &self.progress,
+                &plan,
+                &session_id,
+                Some(handle.clone()),
+                SubagentForm::Background,
+            );
             let Some(output) = receipt.output else {
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     "the task runtime registered a background task without an output file"
                 );
-                self.progress.forget(&session_id);
-                settle(self.task_runtime.as_ref(), &handle);
+                round::abandon(
+                    self.task_runtime.as_ref(),
+                    &self.progress,
+                    &session_id,
+                    Some(&handle),
+                );
                 isolation::release(&self.workspace, lease).await;
                 return Err(SubagentError::Task {
                     detail: NO_OUTPUT_DETAIL.to_owned(),
@@ -306,8 +304,12 @@ impl SubagentExecution for BackgroundExecution {
             {
                 Ok(submission) => submission,
                 Err(error) => {
-                    self.progress.forget(&session_id);
-                    settle(self.task_runtime.as_ref(), &handle);
+                    round::abandon(
+                        self.task_runtime.as_ref(),
+                        &self.progress,
+                        &session_id,
+                        Some(&handle),
+                    );
                     // 运行没有开始：工作副本由本层收尾。
                     isolation::release(&self.workspace, lease).await;
                     return Err(error);
@@ -381,20 +383,4 @@ pub(crate) async fn run_background(
         .await
         .map(|receipt| receipt.submission_id)
         .map_err(crate::error::agent_error)
-}
-
-/// 按起步失败的固定终态结算一次，结算失败只记日志。
-///
-/// 后台与继承型共用：两个形态的“已登记但没跑起来”是同一件事，台账里也该是同一个终态。结算
-/// 失败说明任务已不在本层能控制的范围（被并发终止、运行时已退出），日志是唯一还能做的事。
-pub(crate) fn settle(task_runtime: &dyn TaskRuntimePort, handle: &TaskHandle) {
-    let result = TaskTerminalResult {
-        status: TaskTerminalStatus::Failed,
-        summary: Some(START_FAILED_SUMMARY.to_owned()),
-        usage: None,
-    };
-    if task_runtime.finish(handle, result).is_err() {
-        tracing::warn!(
-            target: crate::LOG_TARGET,"the failed background task could not be settled");
-    }
 }
