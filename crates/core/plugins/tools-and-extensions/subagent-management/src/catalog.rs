@@ -114,26 +114,17 @@ impl FileSystemAgentProvider {
     }
 
     /// 扫描这个目录，连同没能加载的定义文件一起返回。
+    ///
+    /// 定义文件可以放在这个目录的任意一层子目录里：`review/finder.md` 与
+    /// `review/deep/reader.md` 都会被发现，名称仍然取自文件头里的 `name`，
+    /// 与文件所在的目录和文件名无关。
     fn scan_reporting(&self) -> (Vec<Scanned>, Vec<(String, String)>) {
-        let Ok(entries) = fs::read_dir(&self.root) else {
-            return (Vec::new(), Vec::new());
-        };
-        let mut paths: Vec<_> = entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .collect();
+        let mut paths = Vec::new();
+        collect_markdown_files(&self.root, MAX_SCAN_DEPTH, &mut paths);
         paths.sort();
         let mut agents: Vec<Scanned> = Vec::new();
         let mut skipped = Vec::new();
         for path in paths {
-            // 用 `symlink_metadata` 判断的是目录项本身：符号链接不是普通文件，
-            // 不跟随它去读取目录之外的内容。
-            let is_plain_file = fs::symlink_metadata(&path)
-                .map(|metadata| metadata.file_type().is_file())
-                .unwrap_or(false);
-            if !is_plain_file || !path.extension().is_some_and(|extension| extension == "md") {
-                continue;
-            }
             let entry = path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -303,6 +294,34 @@ impl AgentProvider for FileSystemAgentProvider {
             Ok(()) => Ok(Some(scanned.definition)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(AgentCatalogError::Unavailable(error.kind().to_string())),
+        }
+    }
+}
+
+/// 扫描定义文件时最多向下进入的子目录层数。
+const MAX_SCAN_DEPTH: usize = 8;
+
+/// 收集 `directory` 里及其子目录中的 Markdown 文件，至多向下 `depth` 层。
+///
+/// 用 `symlink_metadata` 判断的是目录项本身：符号链接既不当作文件读取，也不
+/// 跟随它进入其他目录，所以读取不会超出 `directory` 所在的目录树，也不会被
+/// 指回上层的链接带入循环。读不出来的目录项直接跳过。
+fn collect_markdown_files(directory: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let file_type = metadata.file_type();
+        if file_type.is_file() {
+            if path.extension().is_some_and(|extension| extension == "md") {
+                out.push(path);
+            }
+        } else if file_type.is_dir() && depth > 0 {
+            collect_markdown_files(&path, depth - 1, out);
         }
     }
 }
