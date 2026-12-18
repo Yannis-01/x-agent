@@ -3,6 +3,7 @@
 use crate::QuerySource;
 use crate::SessionId;
 use crate::session_management::DecisionAction;
+use crate::session_management::compact::CompactError;
 use crate::session_management::compact::CompactTrigger;
 use crate::session_management::compact::CompactionResult;
 use crate::session_management::compact::compact_prepare::{PrefixFingerprint, PreparedLease};
@@ -35,6 +36,10 @@ pub struct PreCompactDecision {
 ///
 /// `summary` 是模型返回的纯摘要正文；`summary_text` 是写入转录的摘要消息正文（固定前缀 +
 /// 去除 `<analysis>`/`<summary>` 草稿后的内容），两者都随候选结果给出，订阅方不必再解构消息。
+///
+/// 压缩在引擎阶段失败或被取消时同样分发一次：此时 `failure` 给出失败原因，`candidate` 是没有
+/// 摘要的空壳（`messages_summarized` 为 0），`summary` 与 `summary_text` 为空串。订阅方以
+/// `failure` 是否有值区分两种载荷。
 #[derive(Clone, Debug)]
 pub struct PostCompactPayload {
     pub session_id: SessionId,
@@ -47,6 +52,8 @@ pub struct PostCompactPayload {
     pub summary: String,
     /// 写入转录的摘要消息正文。
     pub summary_text: String,
+    /// 引擎阶段失败或被取消的原因；候选结果已生成时为空。
+    pub failure: Option<CompactError>,
 }
 
 /// `post/compact` 的决策。此阶段仅接受 `Final`。
