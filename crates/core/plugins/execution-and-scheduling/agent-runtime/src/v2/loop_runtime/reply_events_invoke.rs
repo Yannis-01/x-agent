@@ -13,7 +13,7 @@
 //! 内部领域通知失败只记录日志；公开增量由宿主投影并沿执行 Scope 保存，确认失败会取消运行。
 
 use super::LoopEngine;
-use crate::v2::envelope::envelope;
+use crate::v2::envelope::{envelope, public_envelope};
 use agent_runtime_contracts::execution_and_scheduling::RunId;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::Event as _;
@@ -196,7 +196,9 @@ impl<'a> ReplyEventEmitter<'a> {
         } else {
             configured.to_owned()
         };
-        let emitted = self.plugin_ctx.emit::<ev::LlmReplyStartedEvent>(envelope(
+        // 对外公开事件：父消息（本轮的用户输入或工具结果）随信封标签带出，读侧整形
+        // `message.created` 的 `info.parentID`。
+        let mut started = public_envelope(
             ev::LlmReplyStartedEvent::NAME,
             self.session_id.to_string(),
             ev::LlmReplyStarted {
@@ -208,7 +210,16 @@ impl<'a> ReplyEventEmitter<'a> {
                 model_id: self.announced_model_id.clone(),
                 mode: self.model.mode.clone(),
             },
-        ));
+        );
+        if let Some(parent) = crate::plugin::parent_for_assistant(
+            self.session_id.as_str(),
+        ) {
+            started = started.with_tags(std::collections::BTreeMap::from([(
+                crate::plugin::REPLY_PARENT_TAG.to_owned(),
+                parent,
+            )]));
+        }
+        let emitted = self.plugin_ctx.emit::<ev::LlmReplyStartedEvent>(started);
         LoopEngine::report_emit_failure("loop.llm_reply_started", emitted);
     }
 
@@ -227,7 +238,8 @@ impl<'a> ReplyEventEmitter<'a> {
             }
             (outcome, _) => outcome,
         };
-        let emitted = self.plugin_ctx.emit::<ev::LlmReplyCompletedEvent>(envelope(
+        // 对外公开事件：父消息随信封标签带出，读侧整形失败收尾的 `message.updated`。
+        let mut completed = public_envelope(
             ev::LlmReplyCompletedEvent::NAME,
             self.session_id.to_string(),
             ev::LlmReplyCompleted {
@@ -241,7 +253,16 @@ impl<'a> ReplyEventEmitter<'a> {
                 created_at_ms: self.announced_at_ms,
                 outcome,
             },
-        ));
+        );
+        if let Some(parent) = crate::plugin::parent_for_assistant(
+            self.session_id.as_str(),
+        ) {
+            completed = completed.with_tags(std::collections::BTreeMap::from([(
+                crate::plugin::REPLY_PARENT_TAG.to_owned(),
+                parent,
+            )]));
+        }
+        let emitted = self.plugin_ctx.emit::<ev::LlmReplyCompletedEvent>(completed);
         LoopEngine::report_emit_failure("loop.llm_reply_completed", emitted);
     }
 

@@ -2,9 +2,7 @@
 
 use super::*;
 use core_contracts::sse_event::EventAppendError;
-use core_runtime_services::public_events::{
-    EventVisibility, Notification, PublicEventPublisher,
-};
+use core_runtime_services::public_events::{EventVisibility, PublicEventPublisher};
 use cordis_plugin_sdk::{InjectSpec, Runtime};
 use goal_contracts::{
     EventEnvelope, EventSessionGoalUpdatedProperties, EventVisibility as EnvelopeVisibility,
@@ -18,18 +16,10 @@ use std::{
 
 type Recorded = Vec<(EventEnvelope<serde_json::Value>, EventDelivery)>;
 
-/// 记录信封发布口的发布器；注册器映射不得再走旧的通知发布口。
+/// 记录信封发布口的发布器。
 struct RecordingPublisher(Arc<Mutex<Recorded>>);
 
 impl PublicEventPublisher for RecordingPublisher {
-    fn publish<'a>(
-        &'a self,
-        _notification: Notification,
-        _visibility: EventVisibility,
-    ) -> Pin<Box<dyn Future<Output = Result<(), EventAppendError>> + Send + 'a>> {
-        unreachable!("declarative mappings publish envelopes, not notifications")
-    }
-
     fn publish_envelope<'a>(
         &'a self,
         envelope: EventEnvelope<serde_json::Value>,

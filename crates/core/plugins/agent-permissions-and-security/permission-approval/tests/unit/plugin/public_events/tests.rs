@@ -8,9 +8,7 @@ use cordis_plugin_sdk::{
     Event as _, PluginRunContext, PreparedPlugin, Runtime, sdk::FunctionPlugin,
 };
 use core_contracts::sse_event::EventAppendError;
-use core_runtime_services::public_events::{
-    EventDelivery, EventVisibility, Notification, PublicEventPublisher,
-};
+use core_runtime_services::public_events::{EventDelivery, EventVisibility, PublicEventPublisher};
 use permission_contracts::events::{
     EventEnvelope, PermissionEffectOutcome, PermissionReply, PermissionRequestAsked,
     PermissionRequestAskedProperties, PermissionRequestEffectResolved,
@@ -23,26 +21,13 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-/// 把两种发布口的调用分开记账：信封路径与旧通知路径互不掩盖。
+/// 记录信封发布口的调用。
 #[derive(Default)]
 struct Recording {
     envelopes: Mutex<Vec<(EventEnvelope<serde_json::Value>, EventDelivery)>>,
-    notifications: Mutex<Vec<Notification>>,
 }
 
 impl PublicEventPublisher for Recording {
-    fn publish<'a>(
-        &'a self,
-        notification: Notification,
-        _visibility: EventVisibility,
-    ) -> Pin<Box<dyn Future<Output = Result<(), EventAppendError>> + Send + 'a>> {
-        self.notifications
-            .lock()
-            .unwrap()
-            .push(notification);
-        Box::pin(std::future::ready(Ok(())))
-    }
-
     fn publish_envelope<'a>(
         &'a self,
         envelope: EventEnvelope<serde_json::Value>,
@@ -146,10 +131,6 @@ async fn asked_envelope_reaches_the_publisher_without_shaping() {
             "message_id": "msg-1"
         })
     );
-    assert!(
-        take(&recording.notifications).is_empty(),
-        "the mapping no longer projects notifications"
-    );
 }
 
 /// 到期、终态与长期授权结果的信封原样到达信封发布口：载荷保持业务字段，映射不做对外整形。
@@ -235,10 +216,6 @@ async fn terminal_envelopes_reach_the_publisher_without_shaping() {
             "effective_reply": "always",
             "revision": 2
         })
-    );
-    assert!(
-        take(&recording.notifications).is_empty(),
-        "the mapping no longer projects notifications"
     );
 }
 

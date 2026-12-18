@@ -8,7 +8,7 @@
 //! 与稳定错误分类留在 Agent Runtime 的滚动日志里，供不接事件总线的运维侧定位。
 
 use super::*;
-use crate::v2::envelope::envelope;
+use crate::v2::envelope::{envelope, public_envelope};
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::Event as _;
 
@@ -66,6 +66,29 @@ pub(crate) enum RuntimeEvent {
     AgentCompleted(ev::AgentCompleted),
 }
 
+/// `agent-runtime/agent.idle`：状态变为空闲时的伴生事件（读侧翻成 `session.idle`）。
+///
+/// 与 [`ev::AgentStatusChangedEvent`] 同一载荷，只是事件名不同：一条状态事件按对外
+/// 契约产出 `session.state_changed` 与（空闲时）`session.idle` 两条帧，各一条记录。
+pub struct AgentIdleEvent;
+
+impl cordis_plugin_sdk::Event for AgentIdleEvent {
+    const NAME: &'static str = "agent-runtime/agent.idle";
+    type Args = ev::EventEnvelope<ev::AgentStatusChanged>;
+    type Output = ();
+}
+
+/// `agent-runtime/agent.failed`：运行没有成功结束时的伴生事件（读侧翻成 `session.error`）。
+///
+/// 与 [`ev::AgentCompletedEvent`] 同一载荷。成功结束的 Run 不发。
+pub struct AgentFailedEvent;
+
+impl cordis_plugin_sdk::Event for AgentFailedEvent {
+    const NAME: &'static str = "agent-runtime/agent.failed";
+    type Args = ev::EventEnvelope<ev::AgentCompleted>;
+    type Output = ();
+}
+
 /// 发布一组事件。调用方必须已释放状态锁。
 pub(crate) fn emit(ctx: &PluginRunContext, identity: &AgentIdentity, events: &[RuntimeEvent]) {
     for event in events {
@@ -88,22 +111,47 @@ pub(crate) fn emit(ctx: &PluginRunContext, identity: &AgentIdentity, events: &[R
                 *event,
             ),
             RuntimeEvent::StatusChanged(status) => {
-                ctx.emit::<ev::AgentStatusChangedEvent>(envelope(
+                let emitted = ctx.emit::<ev::AgentStatusChangedEvent>(public_envelope(
                     ev::AgentStatusChangedEvent::NAME,
                     identity.session_id.to_string(),
                     ev::AgentStatusChanged {
                         identity: identity.clone(),
                         status: *status,
                     },
-                ))
+                ));
+                // 状态变为空闲时追加伴生事件：读侧翻成 `session.idle`（不节流，单独一条记录）。
+                let _ = emitted;
+                if *status == VisibilityStatus::Idle {
+                    ctx.emit::<AgentIdleEvent>(public_envelope(
+                        AgentIdleEvent::NAME,
+                        identity.session_id.to_string(),
+                        ev::AgentStatusChanged {
+                            identity: identity.clone(),
+                            status: *status,
+                        },
+                    ))
+                } else {
+                    Ok(())
+                }
             }
             RuntimeEvent::AgentCompleted(payload) => {
                 log_run_failure(payload);
-                ctx.emit::<ev::AgentCompletedEvent>(envelope(
+                let emitted = ctx.emit::<ev::AgentCompletedEvent>(public_envelope(
                     ev::AgentCompletedEvent::NAME,
                     identity.session_id.to_string(),
                     payload.clone(),
-                ))
+                ));
+                // 运行没有成功结束时追加伴生事件：读侧翻成 `session.error`；成功结束不发。
+                let _ = emitted;
+                if payload.outcome != LoopOutcome::Completed {
+                    ctx.emit::<AgentFailedEvent>(public_envelope(
+                        AgentFailedEvent::NAME,
+                        identity.session_id.to_string(),
+                        payload.clone(),
+                    ))
+                } else {
+                    Ok(())
+                }
             }
         };
     }

@@ -7,6 +7,7 @@
 mod admission;
 mod controller;
 mod events;
+pub use events::{AgentFailedEvent, AgentIdleEvent};
 mod handle;
 mod instance;
 mod lineage;

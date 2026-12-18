@@ -1,4 +1,7 @@
 //! 通过真实回环 HTTP 核对目录、会话选择和每次出站模型请求。
+//!
+//! CatalogUpdated 无生产写入方，其直写口随 SSE 死代码封门删除；本套件不再覆盖
+//! 该事件的发布与透传，目录强刷通知保留 providers.refreshed。
 
 use agent_runtime_contracts::TurnAdmissionScope;
 use axum::{
@@ -2043,13 +2046,12 @@ async fn v2_catalog_merges_visible_contributions_after_refresh() {
     assert_eq!(item["models"][MODEL]["max_context_tokens"], 4096.0);
     assert_eq!(item["models"][MODEL]["max_input_tokens"], 3072.0);
     assert!(item["models"].get("missing").is_none());
+    // CatalogUpdated 无生产写入方，直写口随 SSE 死代码封门删除；强刷通知只保留
+    // providers.refreshed（由 serving 层经 process binding 落账）。
     timeout(DEADLINE, async {
         loop {
             let frames = String::from_utf8_lossy(&event_bytes);
-            if frames.contains("\"type\":\"providers.refreshed\"")
-                && frames.contains("event: CatalogUpdated")
-                && frames.contains("\"type\":\"CatalogUpdated\"")
-            {
+            if frames.contains("\"type\":\"providers.refreshed\"") {
                 break;
             }
             assert!(stream.read_buf(&mut event_bytes).await.unwrap() > 0);
@@ -2057,15 +2059,6 @@ async fn v2_catalog_merges_visible_contributions_after_refresh() {
     })
     .await
     .unwrap();
-    let frames = String::from_utf8_lossy(&event_bytes);
-    let updated = frames
-        .lines()
-        .filter_map(|line| line.strip_prefix("data: "))
-        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
-        .find(|data| data["payload"]["type"] == "CatalogUpdated")
-        .unwrap();
-    assert_eq!(updated["directory"], Value::Null);
-    assert_eq!(updated["payload"]["properties"], json!({}));
 
     let (status, reloaded) = request(address, "GET", CATALOG, None).await;
     assert_eq!(status, 200, "{reloaded}");
@@ -2087,12 +2080,6 @@ async fn v2_catalog_merges_visible_contributions_after_refresh() {
     })
     .await
     .unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&event_bytes)
-            .matches("event: CatalogUpdated")
-            .count(),
-        1
-    );
 
     drop(stream);
     stop.send(()).unwrap();

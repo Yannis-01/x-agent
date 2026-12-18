@@ -30,7 +30,7 @@ pub use plugin::{
     AgentRuntimeProviderPlugin, SqliteRunStorePlugin,
 };
 pub use publish::{
-    AgentKernelEventSinkService, FactProjector, GapResetRecorded, JournalPublicationBus,
+    AgentKernelEventSinkService, FactProjector, GapResetRecorded,
     PROJECTION_VERSION, PUBLIC_EVENT_DOMAIN, ProjectionOutcome, PublicationBus, PublicationFailure,
     PublishCheckpoint, PublishCoordinator, PublishOutcome, PublishState, PublishStateStore,
     SqlitePublishStateStore, SseEventSink, SuppressedEvidence, TurnPublicationView,

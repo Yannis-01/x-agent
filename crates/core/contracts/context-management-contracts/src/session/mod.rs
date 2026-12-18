@@ -10,6 +10,8 @@ pub use message_ext::{
 
 #[path = "file-backup/mod.rs"]
 pub mod file_backup;
+#[path = "message-notification/mod.rs"]
+pub mod message_notification;
 #[path = "session-archive/mod.rs"]
 pub mod session_archive;
 #[path = "session-fork/mod.rs"]

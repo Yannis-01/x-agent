@@ -1,4 +1,5 @@
 use super::*;
+use core_contracts::sse_event::EventAppendInput;
 use agent_event_journal::{EventJournal, EventView, JournalOptions};
 use cordis_rs::{InjectSpec, Listener, ListenerOptions, Runtime};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -94,11 +95,14 @@ async fn run(label: &str, total: u64, in_flight: usize, payload_bytes: usize) {
                 let sent = Instant::now();
                 let payload = serde_json::json!({ "index": index, "text": text });
                 let result = binding
-                    .publish(
+                    .publish_input(
                         format!("bench:{index}"),
                         index as i64,
-                        "bench.event".into(),
-                        payload,
+                        EventAppendInput::new(
+                            "bench.event",
+                            binding.origin().session.clone(),
+                            payload,
+                        ),
                     )
                     .await;
                 waits.lock().unwrap().push(sent.elapsed().as_millis());

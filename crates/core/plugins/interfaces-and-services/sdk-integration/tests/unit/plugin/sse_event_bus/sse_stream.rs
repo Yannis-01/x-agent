@@ -12,11 +12,17 @@ fn bus() -> SseEventBusService {
     let backend = EventBus::new(Default::default()).unwrap();
     for number in 1..=3 {
         backend
-            .append(EventAppendInput::new(
-                "demo.updated",
+            .append_with_observer(
                 None,
-                json!({"number": number}),
-            ))
+                format!("demo:{number}"),
+                time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+                EventAppendInput::new(
+                    "demo.updated",
+                    None,
+                    json!({"number": number}),
+                ),
+                None,
+            )
             .unwrap();
     }
     SseEventBusService::new(backend).with_catalog(PublicEventCatalog::default())
@@ -221,11 +227,17 @@ async fn sdk_replay_skips_invalid_properties_and_delivers_the_next_business_even
         .unwrap();
     let backend = EventBus::new(Default::default()).unwrap();
     backend
-        .append(EventAppendInput::new(
-            "permission.timeout",
+        .append_with_observer(
             None,
-            json!({"requestID":"old"}),
-        ))
+            "legacy:permission".into(),
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+            EventAppendInput::new(
+                "permission.timeout",
+                None,
+                json!({"requestID":"old"}),
+            ),
+            None,
+        )
         .unwrap();
     let mut input =
         EventAppendInput::new("demo.updated", Some("child".into()), json!({"extra": [9]}));

@@ -6,9 +6,12 @@ use sdk_integration_contracts::services::sse_output::SseWireFrame;
 use serde_json::json;
 use std::collections::BTreeMap;
 
+/// `None` 时由 `super::control_event_id` 兜底生成，见其文档。
 pub(super) fn connected(epoch: &str, id: Option<&str>) -> SseWireFrame {
     let data = json!(EventServerConnected {
-        id: id.unwrap_or_default().to_owned(),
+        id: id
+            .map(str::to_owned)
+            .unwrap_or_else(|| super::control_event_id("connected")),
         field_type: EventServerConnectedType::ServerConnected,
         properties: BTreeMap::from([("epoch".to_owned(), json!(epoch))]),
     });
@@ -18,9 +21,12 @@ pub(super) fn connected(epoch: &str, id: Option<&str>) -> SseWireFrame {
     }
 }
 
+/// `None` 时由 `super::control_event_id` 兜底生成，见其文档。
 pub(super) fn heartbeat(interval_ms: u64, id: Option<&str>) -> SseWireFrame {
     let data = json!(EventServerHeartbeat {
-        id: id.unwrap_or_default().to_owned(),
+        id: id
+            .map(str::to_owned)
+            .unwrap_or_else(|| super::control_event_id("heartbeat")),
         field_type: EventServerHeartbeatType::ServerHeartbeat,
         properties: EventServerHeartbeatProperties {
             interval_ms: interval_ms as f64,

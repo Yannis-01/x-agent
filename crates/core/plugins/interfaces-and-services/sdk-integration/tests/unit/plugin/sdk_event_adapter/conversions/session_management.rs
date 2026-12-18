@@ -517,3 +517,352 @@ fn session_management_frames_convert_through_the_data_pipeline() {
         })
     );
 }
+
+// ---------------------------------------------------------------------------
+// 会话生命周期与消息事件（旧闭包投影迁来）的信封路径翻译。
+// ---------------------------------------------------------------------------
+
+/// 用户消息的完整 serde 形状（`type` 判别 + 消息头 + 内容块）。
+fn user_message_json(id: &str, text: &str) -> serde_json::Value {
+    json!({
+        "type": "user",
+        "head": {
+            "id": id,
+            "uuid": format!("uuid-{id}"),
+            "timestamp": "2026-12-18T00:00:00.000Z",
+            "is_persist": true,
+            "is_mute": false,
+            "meta": {},
+        },
+        "subtype": null,
+        "content": [ { "part_type": "text", "text": text } ],
+        "model_response_id": null,
+        "usage": null,
+        "synthesized": false,
+        "is_api_error": false,
+        "stop_reason": null,
+    })
+}
+
+fn assistant_message_json(id: &str) -> serde_json::Value {
+    json!({
+        "type": "assistant",
+        "head": {
+            "id": id,
+            "uuid": format!("uuid-{id}"),
+            "timestamp": "2026-12-18T00:00:00.000Z",
+            "is_persist": true,
+            "is_mute": false,
+            "meta": {},
+        },
+        "subtype": null,
+        "content": [],
+        "model_response_id": null,
+        "usage": null,
+        "synthesized": false,
+        "is_api_error": false,
+        "stop_reason": null,
+    })
+}
+
+#[test]
+fn envelope_path_session_created_translates_to_the_wire_properties() {
+    let event = envelope_record(
+        "session-management/session/created",
+        json!({
+            "cwd": "D:/work/project",
+            "params": { "title": "我的会话" },
+            "parent_session_id": null,
+            "parent_type": "root",
+        }),
+    );
+    let (sdk_type, properties) = session_created(&event)
+        .unwrap()
+        .expect("envelope-path properties are converted")
+        .into_parts();
+    assert_eq!(sdk_type, "session.created");
+    let info = &properties["info"];
+    assert_eq!(properties["sessionID"], "session-7");
+    assert_eq!(info["id"], "session-7");
+    assert_eq!(info["directory"], "D:/work/project");
+    assert_eq!(info["title"], "我的会话");
+    assert_eq!(info["projectID"], "default");
+    assert_eq!(info["slug"], "session7");
+    assert!(info["version"].is_string());
+    // 无父会话：parentID/parentType 不输出（旧闭包同口径）。
+    assert!(info.get("parentID").is_none());
+    assert_eq!(info["time"]["created"], info["time"]["updated"]);
+}
+
+#[test]
+fn envelope_path_session_closed_translates_to_session_deleted_with_facts() {
+    let mut event = envelope_record(
+        "session-management/session/next/closed",
+        json!({
+            "cwd": "D:/fallback",
+            "reason": "user_request",
+            "parent_session_id": null,
+            "parent_type": null,
+        }),
+    );
+    event.meta.tags = Some(facts_tags());
+    // 登记表没有标题：读侧用默认标题补齐。
+    event.meta.tags.as_mut().unwrap().remove(session_facts_tags::TITLE);
+    let (sdk_type, properties) = session_closed(&event)
+        .unwrap()
+        .expect("envelope-path properties are converted")
+        .into_parts();
+    assert_eq!(sdk_type, "session.deleted");
+    let info = &properties["info"];
+    assert_eq!(properties["sessionID"], "session-7");
+    // 目录与创建时刻取外层标签，标题缺省取默认值。
+    assert_eq!(info["directory"], "D:/work/project");
+    assert_eq!(info["time"]["created"], 1765000000000.0);
+    assert_eq!(info["title"], "(session)");
+    assert_eq!(info["parentID"], "parent-1");
+    assert_eq!(info["parentType"], "parent");
+}
+
+#[test]
+fn session_closed_prefers_the_payload_parent_over_tags() {
+    let mut event = envelope_record(
+        "session-management/session/next/closed",
+        json!({
+            "cwd": null,
+            "reason": "delete",
+            "parent_session_id": "payload-parent",
+            "parent_type": "fork_root",
+        }),
+    );
+    event.meta.tags = Some(facts_tags());
+    let (_, properties) = session_closed(&event)
+        .unwrap()
+        .expect("converted")
+        .into_parts();
+    let info = &properties["info"];
+    // 关闭载荷自带的父子关系优先于登记表标签。
+    assert_eq!(info["parentID"], "payload-parent");
+    assert_eq!(info["parentType"], "fork_root");
+}
+
+#[test]
+fn envelope_path_session_deleted_translates_to_the_wire_properties() {
+    let event = envelope_record(
+        "session-management/session/next/deleted",
+        json!({ "parent_session_id": null, "parent_type": null }),
+    );
+    let (sdk_type, properties) = session_deleted(&event)
+        .unwrap()
+        .expect("envelope-path properties are converted")
+        .into_parts();
+    assert_eq!(sdk_type, "session.next.deleted");
+    assert_eq!(properties, json!({ "sessionID": "session-7" }));
+}
+
+#[test]
+fn envelope_path_message_created_translates_to_the_wire_properties() {
+    let event = envelope_record(
+        "session-management/message/created",
+        json!({
+            "message_id": "u1",
+            "uuid": "uuid-u1",
+            "message": user_message_json("u1", "你好"),
+        }),
+    );
+    let (sdk_type, properties) = message_created(&event)
+        .unwrap()
+        .expect("envelope-path properties are converted")
+        .into_parts();
+    assert_eq!(sdk_type, "message.created");
+    let info = &properties["info"];
+    assert_eq!(properties["sessionID"], "session-7");
+    assert_eq!(info["id"], "u1");
+    assert_eq!(info["sessionID"], "session-7");
+    assert_eq!(info["role"], "user");
+    assert_eq!(info["parentID"], Value::Null);
+    assert_eq!(info["modelID"], "");
+    assert_eq!(info["providerID"], "");
+    assert_eq!(info["agent"], "");
+    assert!(info["time"]["created"].is_number());
+}
+
+#[test]
+fn message_created_carries_the_parent_message_tag() {
+    let mut event = envelope_record(
+        "session-management/message/created",
+        json!({
+            "message_id": "a1",
+            "uuid": "uuid-a1",
+            "message": assistant_message_json("a1"),
+        }),
+    );
+    event.meta.tags = Some(BTreeMap::from([(
+        message_facts_tags::PARENT_MESSAGE_ID.to_owned(),
+        "u1".to_owned(),
+    )]));
+    let (_, properties) = message_created(&event)
+        .unwrap()
+        .expect("converted")
+        .into_parts();
+    assert_eq!(properties["info"]["parentID"], "u1");
+    assert_eq!(properties["info"]["role"], "assistant");
+}
+
+#[test]
+fn message_created_skips_mute_and_boundary_messages() {
+    for message_type in ["system", "compact_boundary", "revert_boundary"] {
+        let mut message = user_message_json("m1", "x");
+        message["type"] = json!(message_type);
+        let event = envelope_record(
+            "session-management/message/created",
+            json!({
+                "message_id": "m1",
+                "uuid": "uuid-m1",
+                "message": message,
+            }),
+        );
+        // 不可对外表达的消息按损坏记录跳过，不产出帧。
+        assert!(matches!(
+            message_created(&event),
+            Err(SseOutputError::InvalidEnvelope)
+        ));
+    }
+    // 静默消息（is_mute）同样跳过。
+    let mut message = user_message_json("m2", "x");
+    message["head"]["is_mute"] = json!(true);
+    let event = envelope_record(
+        "session-management/message/created",
+        json!({
+            "message_id": "m2",
+            "uuid": "uuid-m2",
+            "message": message,
+        }),
+    );
+    assert!(matches!(
+        message_created(&event),
+        Err(SseOutputError::InvalidEnvelope)
+    ));
+}
+
+#[test]
+fn envelope_path_message_body_updated_translates_to_the_wire_properties() {
+    let event = envelope_record(
+        "session-management/message/body-updated",
+        json!({
+            "message_id": "u1",
+            "uuid": "uuid-u1",
+            "message": user_message_json("u1", "你好"),
+        }),
+    );
+    let (sdk_type, properties) = message_body_updated(&event)
+        .unwrap()
+        .expect("envelope-path properties are converted")
+        .into_parts();
+    assert_eq!(sdk_type, "message.updated");
+    assert_eq!(properties["sessionID"], "session-7");
+    assert_eq!(properties["info"]["id"], "u1");
+    assert_eq!(properties["info"]["role"], "user");
+}
+
+#[test]
+fn envelope_path_message_text_part_translates_to_the_wire_properties() {
+    let event = envelope_record(
+        "session-management/message/text-part",
+        json!({ "message_id": "u1", "index": 2, "text": "第二段" }),
+    );
+    let (sdk_type, properties) = message_text_part(&event)
+        .unwrap()
+        .expect("envelope-path properties are converted")
+        .into_parts();
+    assert_eq!(sdk_type, "message.part.updated");
+    // 片段标识与历史查询一致：`{message_id}-{index}`。
+    assert_eq!(
+        properties["part"],
+        json!({
+            "id": "u1-2",
+            "sessionID": "session-7",
+            "messageID": "u1",
+            "type": "text",
+            "text": "第二段",
+        })
+    );
+    assert!(properties["time"].is_number());
+}
+
+#[test]
+fn envelope_path_message_removed_translates_to_the_wire_properties() {
+    let event = envelope_record(
+        "session-management/message/removed",
+        json!({
+            "message_id": "u1",
+            "info": null,
+        }),
+    );
+    let (sdk_type, properties) = message_removed(&event)
+        .unwrap()
+        .expect("envelope-path properties are converted")
+        .into_parts();
+    assert_eq!(sdk_type, "message.removed");
+    assert_eq!(
+        properties,
+        json!({ "sessionID": "session-7", "messageID": "u1" })
+    );
+    // 严格解码：与旧闭包投影的载荷是同一个 core-wire 契约类型。
+    serde_json::from_value::<core_wire::events::message::EventMessageRemovedProperties>(properties)
+        .expect("removed properties decode as the SDK contract");
+}
+
+#[test]
+fn message_removed_with_info_strips_incompatible_parent_id() {
+    let event = envelope_record(
+        "session-management/message/removed",
+        json!({
+            "message_id": "u1",
+            "info": { "uuid": "uuid-u1", "message": user_message_json("u1", "你好") },
+        }),
+    );
+    let (_, properties) = message_removed(&event)
+        .unwrap()
+        .expect("converted")
+        .into_parts();
+    let info = properties["info"].as_object().expect("info is an object");
+    // 用户角色的线上结构没有 parentID：与 message.rs 的口径一致，省略该键。
+    assert!(!info.contains_key("parentID"));
+    assert_eq!(info["id"], "u1");
+    assert_eq!(info["role"], "user");
+}
+
+#[test]
+fn envelope_path_session_compacted_translates_to_the_wire_properties() {
+    let event = envelope_record(
+        "session-management/session/compacted",
+        json!({
+            "operation_id": "op-9",
+            "revision": { "revision_id": "r-3" },
+            "trigger": "Manual",
+        }),
+    );
+    let (sdk_type, properties) = session_compacted(&event)
+        .unwrap()
+        .expect("envelope-path properties are converted")
+        .into_parts();
+    assert_eq!(sdk_type, "session.compacted");
+    assert_eq!(
+        properties,
+        json!({ "sessionID": "session-7", "trigger": "manual" })
+    );
+}
+
+#[test]
+fn legacy_session_lifecycle_records_pass_through_unchanged() {
+    // 旧闭包写入的记录：载荷已是整形后的形状，适配器交回直通。
+    for (event_type, adapter) in [
+        ("session.created", session_created as fn(&PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError>),
+        ("session.deleted", session_closed),
+        ("session.next.deleted", session_deleted),
+        ("session.compacted", session_compacted),
+    ] {
+        let event = legacy_record(event_type, json!({ "sessionID": "session-7" }));
+        assert!(adapter(&event).unwrap().is_none());
+    }
+}

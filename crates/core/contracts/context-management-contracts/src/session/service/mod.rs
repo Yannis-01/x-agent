@@ -4,6 +4,8 @@ pub use context_management_external_contracts::session::service::*;
 
 #[path = "../../service/file-backup/mod.rs"]
 pub mod file_backup;
+#[path = "../../service/message-notification/mod.rs"]
+pub mod message_notification;
 #[path = "../../service/session-active/mod.rs"]
 pub mod session_active;
 #[path = "../../service/session-archive/mod.rs"]
@@ -30,6 +32,7 @@ pub mod session_revert;
 pub mod session_worktree;
 
 pub use file_backup::FileBackupService;
+pub use message_notification::{MessageBodyUpdatedEvent, MessageTextPartEvent};
 pub use session_active::{
     ActiveSession, ActiveSessionChanged, ActiveSessionChangedEvent, ActiveSessionService,
 };

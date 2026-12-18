@@ -10,19 +10,30 @@
 use super::AdaptedEvent;
 use context_management_contracts::context::context_loopdetect::LoopDetectedSignal;
 use context_management_contracts::context::context_usage::ContextUsage;
+use context_management_contracts::message_facts_tags;
 use context_management_contracts::session::file_backup::FileHistoryUpdatedPayload;
+use context_management_contracts::session::message_notification::events::MessageTextPart;
+use context_management_contracts::session::session::{
+    MessageCreatedPayload, SessionClosedPayload, SessionCreatedPayload, SessionDeletedPayload,
+};
 use context_management_contracts::session::session_meta::{
     MetaChangedEntry, SessionMetaUpdatedPayload,
 };
 use context_management_contracts::session::session_meta_tag::TAG_NAME;
-use context_management_contracts::session::session_revert::events::SessionRevertedPayload;
+use context_management_contracts::session::session_revert::events::{
+    MessageRemovedPayload, SessionRevertedPayload,
+};
+use context_management_contracts::session::{Message, MessageExt, PartKind};
+use context_management_contracts::transcript::PartKindExt;
 use context_management_contracts::session_management::compact::{
     CompactBoundary, CompactTrigger, CompactionDelta, CompactionEnded, CompactionStarted,
+    SessionCompacted,
 };
 use context_management_contracts::session_facts_tags;
 use context_management_contracts::session_slug;
 use core_contracts::sse_event::PublicEventEnvelope;
 use core_wire::events::file_history::EventFileHistoryUpdatedProperties;
+use core_wire::events::message::EventMessageRemovedProperties;
 use core_wire::events::session::EventSessionRevertedProperties;
 use core_wire::requests::prompt::PermissionModeInput;
 use sdk_integration_contracts::services::sse_output::SseOutputError;
@@ -87,6 +98,125 @@ fn session_id(event: &PublicEventEnvelope) -> Result<String, SseOutputError> {
 /// 外层标签里的会话事实。
 fn fact<'a>(event: &'a PublicEventEnvelope, tag: &str) -> Option<&'a str> {
     event.meta.tags.as_ref()?.get(tag).map(String::as_str)
+}
+
+
+/// 没有任何标题来源时的会话标题，与会话查询的标题回退链终点一致。
+const DEFAULT_TITLE: &str = "(session)";
+
+/// 创建会话的请求里的 `title`：是非空字符串时有效。
+fn requested_title(params: &std::collections::BTreeMap<String, Value>) -> Option<String> {
+    match params.get("title") {
+        Some(Value::String(title)) if !title.trim().is_empty() => Some(title.clone()),
+        _ => None,
+    }
+}
+
+/// 父子关系形态的序列化取值（与载荷上 `ParentType` 的 serde 形态一致）。
+fn parent_type_text(
+    parent_type: Option<context_management_contracts::session::ParentType>,
+) -> Option<String> {
+    parent_type
+        .and_then(|parent_type| serde_json::to_value(parent_type).ok())
+        .and_then(|value| value.as_str().map(str::to_owned))
+}
+
+/// `message.created` / `message.updated` 的 `info`：结构与 SDK 契约里的
+/// `UserMessage` / `AssistantMessage` 一致：`id`、`sessionID`、`role` 直接放在
+/// `info` 里。助手消息的 `parentID` 是它所回复的用户消息，客户端据此把回复归到
+/// 对应的一轮；拿不到父消息时为 `null`。system 等角色没有对应的线上结构，返回
+/// `None`。
+fn message_info(
+    message: &Message,
+    session_id: &str,
+    parent_id: Option<&str>,
+    created_at: f64,
+) -> Option<Value> {
+    if message.head().is_mute {
+        return None;
+    }
+    let role = match message {
+        Message::System(_) | Message::CompactBoundary(_) | Message::RevertBoundary(_) => {
+            return None;
+        }
+        // 工具结果是模型下一轮回复的输入：SDK 契约把它作为用户消息，客户端据它的 ID 认定后续回复的归属。
+        Message::User(_) | Message::Tool(_) => "user",
+        // 附件和扩展消息显示为用户消息；没有可显示的片段时没有通知。
+        Message::Attachment(_) | Message::Extension(_) => {
+            attachment_parts(session_id, message)?;
+            "user"
+        }
+        Message::Assistant(_) => "assistant",
+    };
+    Some(json!({
+        "id": message.head().id.0,
+        "sessionID": session_id,
+        "role": role,
+        "time": { "created": created_at },
+        "parentID": parent_id,
+        "modelID": "",
+        "providerID": "",
+        "agent": "",
+    }))
+}
+
+/// `message.removed` 的 `info`：与 `message.created` 相同的消息结构，再按
+/// `message.rs` 的口径改写 `parentID`——用户角色的线上结构里没有这个字段，
+/// 助手角色只接受字符串，两种情况下省略它，保证每一帧都能被 SDK 解码。
+fn removable_message_info(mut info: Value) -> Option<Value> {
+    let fields = info.as_object_mut()?;
+    match fields.get("role").and_then(Value::as_str)? {
+        "user" => {
+            fields.remove("parentID");
+        }
+        "assistant" => {
+            if !fields.get("parentID").is_some_and(Value::is_string) {
+                fields.remove("parentID");
+            }
+        }
+        _ => return None,
+    }
+    Some(info)
+}
+
+/// 附件或扩展消息给界面的片段，与消息接口里的片段一致；没有可显示的片段时为 `None`。
+///
+/// 片段类型取消息的 `part_kind`：元数据是对象时，它的字段就是片段的字段；元数据是
+/// 字符串且片段类型为 `Text` / `Reasoning` 时，片段的文本就是这段字符串。标识字段
+/// 在这里补齐，元数据里的同名字段以这里为准。
+fn attachment_parts(session_id: &str, message: &Message) -> Option<Vec<Value>> {
+    let attachment = message.provider()?;
+    let part_kind = attachment.part_kind?;
+    let mut part = match &attachment.content {
+        Value::String(text) if matches!(part_kind, PartKind::Text | PartKind::Reasoning) => {
+            let mut part = json!({ "text": text });
+            // 线上的推理片段必须带起始时间：取消息头的创建时间。
+            if matches!(part_kind, PartKind::Reasoning) {
+                part["time"] = json!({ "start": created_ms(&attachment.head.timestamp) });
+            }
+            part
+        }
+        Value::Object(fields) => Value::Object(fields.clone()),
+        _ => return None,
+    };
+    let message_id = &attachment.head.id.0;
+    let fields = part.as_object_mut()?;
+    for (key, value) in [
+        ("id", Value::String(format!("{message_id}-0"))),
+        ("sessionID", Value::String(session_id.to_owned())),
+        ("messageID", Value::String(message_id.clone())),
+        ("type", Value::String(part_kind.as_str().to_owned())),
+    ] {
+        fields.insert(key.to_owned(), value);
+    }
+    Some(vec![part])
+}
+
+/// 消息头的创建时间（RFC 3339）换算成 Unix 纪元起的毫秒数；解析失败按 0 处理。
+fn created_ms(timestamp: &str) -> f64 {
+    time::OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339)
+        .map(|moment| moment.unix_timestamp() as f64 * 1000.0 + f64::from(moment.millisecond()))
+        .unwrap_or_default()
 }
 
 /// 触发来源的对外取值：wire 的 `reason` / `trigger` 只有 `auto` / `manual`（`reactive` 归 `auto`）。
@@ -339,6 +469,200 @@ pub(super) fn loop_detected(
             "retryCount": payload.retry_count,
             "detail": payload.detail,
             "count": payload.count,
+        }),
+    )))
+}
+
+/// `session-management/session/created` → `session.created`：目录、父子关系与请求标题
+/// 都在载荷里，创建/更新时刻取信封时间。
+pub(super) fn session_created(
+    event: &PublicEventEnvelope,
+) -> Result<Option<AdaptedEvent>, SseOutputError> {
+    if !from_session_management(event) {
+        return Ok(None);
+    }
+    let payload: SessionCreatedPayload = payload(event)?;
+    let session_id = session_id(event)?;
+    let title = requested_title(&payload.params).unwrap_or_else(|| DEFAULT_TITLE.to_owned());
+    let info = session_info(
+        &session_id,
+        &payload.cwd.to_string_lossy(),
+        time_ms(event),
+        time_ms(event),
+        &title,
+        payload.parent_session_id.as_ref().map(|parent| parent.as_str()),
+        parent_type_text(Some(payload.parent_type)).as_deref(),
+        &[],
+    );
+    Ok(Some(AdaptedEvent::from_parts(
+        "session.created",
+        json!({ "sessionID": session_id, "info": info }),
+    )))
+}
+
+/// `session-management/session/next/closed` → `session.deleted`：会话关闭后不再可用，
+/// 沿用 `session.deleted` 兼容既有客户端。目录、创建时刻、标题与父子关系是发布方在
+/// 构造信封前取好的外层标签事实；标签缺席（会话没登记过）时退回载荷目录与信封时间。
+pub(super) fn session_closed(
+    event: &PublicEventEnvelope,
+) -> Result<Option<AdaptedEvent>, SseOutputError> {
+    if !from_session_management(event) {
+        return Ok(None);
+    }
+    let payload: SessionClosedPayload = payload(event)?;
+    let session_id = session_id(event)?;
+    let directory = fact(event, session_facts_tags::DIRECTORY)
+        .map(str::to_owned)
+        .or_else(|| payload.cwd.map(|cwd| cwd.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    let created_at = fact(event, session_facts_tags::CREATED_AT)
+        .and_then(|created_at| created_at.parse::<f64>().ok())
+        .unwrap_or_else(|| time_ms(event));
+    let title = fact(event, session_facts_tags::TITLE)
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or(DEFAULT_TITLE)
+        .to_owned();
+    // 关闭载荷自带的父子关系是发布方确认的事实：优先于登记表标签。
+    let parent = payload
+        .parent_session_id
+        .as_ref()
+        .map(|parent| parent.as_str().to_owned())
+        .or_else(|| fact(event, session_facts_tags::PARENT_SESSION_ID).map(str::to_owned));
+    let parent_type = parent_type_text(payload.parent_type)
+        .or_else(|| fact(event, session_facts_tags::PARENT_TYPE).map(str::to_owned));
+    let info = session_info(
+        &session_id,
+        &directory,
+        created_at,
+        time_ms(event),
+        &title,
+        parent.as_deref(),
+        parent_type.as_deref(),
+        &[],
+    );
+    Ok(Some(AdaptedEvent::from_parts(
+        "session.deleted",
+        json!({ "sessionID": session_id, "info": info }),
+    )))
+}
+
+/// `session-management/session/next/deleted` → `session.next.deleted`：通知型事件，
+/// 只带会话标识。
+pub(super) fn session_deleted(
+    event: &PublicEventEnvelope,
+) -> Result<Option<AdaptedEvent>, SseOutputError> {
+    if !from_session_management(event) {
+        return Ok(None);
+    }
+    let _: SessionDeletedPayload = payload(event)?;
+    let session_id = session_id(event)?;
+    Ok(Some(AdaptedEvent::from_parts(
+        "session.next.deleted",
+        json!({ "sessionID": session_id }),
+    )))
+}
+
+/// `session-management/message/created` → `message.created`：消息结构与父消息事实
+/// （外层标签）整形为 SDK 的消息结构。不可对外表达的消息（静默、system、无可显示
+/// 附件）跳过记录。
+pub(super) fn message_created(
+    event: &PublicEventEnvelope,
+) -> Result<Option<AdaptedEvent>, SseOutputError> {
+    if !from_session_management(event) {
+        return Ok(None);
+    }
+    let payload: MessageCreatedPayload = payload(event)?;
+    let session_id = session_id(event)?;
+    let parent_id = fact(event, message_facts_tags::PARENT_MESSAGE_ID);
+    let info = message_info(&payload.message, &session_id, parent_id, time_ms(event))
+        .ok_or(SseOutputError::InvalidEnvelope)?;
+    Ok(Some(AdaptedEvent::from_parts(
+        "message.created",
+        json!({ "sessionID": session_id, "info": info }),
+    )))
+}
+
+/// `session-management/message/body-updated` → `message.updated`：会话写入产生的整条
+/// 消息刷新，与 `message.created` 同一结构、同一父消息事实。
+pub(super) fn message_body_updated(
+    event: &PublicEventEnvelope,
+) -> Result<Option<AdaptedEvent>, SseOutputError> {
+    if !from_session_management(event) {
+        return Ok(None);
+    }
+    let payload: MessageCreatedPayload = payload(event)?;
+    let session_id = session_id(event)?;
+    let parent_id = fact(event, message_facts_tags::PARENT_MESSAGE_ID);
+    let info = message_info(&payload.message, &session_id, parent_id, time_ms(event))
+        .ok_or(SseOutputError::InvalidEnvelope)?;
+    Ok(Some(AdaptedEvent::from_parts(
+        "message.updated",
+        json!({ "sessionID": session_id, "info": info }),
+    )))
+}
+
+/// `session-management/message/text-part` → `message.part.updated`：用户输入的
+/// 可持久化文本片段，片段标识与历史查询一致。
+pub(super) fn message_text_part(
+    event: &PublicEventEnvelope,
+) -> Result<Option<AdaptedEvent>, SseOutputError> {
+    if !from_session_management(event) {
+        return Ok(None);
+    }
+    let payload: MessageTextPart = payload(event)?;
+    let session_id = session_id(event)?;
+    let message_id = payload.message_id.0.clone();
+    let part = json!({
+        "id": format!("{message_id}-{}", payload.index),
+        "sessionID": session_id,
+        "messageID": message_id,
+        "type": "text",
+        "text": payload.text,
+    });
+    Ok(Some(AdaptedEvent::from_parts(
+        "message.part.updated",
+        json!({ "sessionID": session_id, "part": part, "time": time_ms(event) }),
+    )))
+}
+
+/// `session-management/message/removed` → `message.removed`：会话标识、消息标识与
+/// 可选的消息结构。载荷里的可选 `info` 转不出来时只发标识，不丢整条通知。
+pub(super) fn message_removed(
+    event: &PublicEventEnvelope,
+) -> Result<Option<AdaptedEvent>, SseOutputError> {
+    if !from_session_management(event) {
+        return Ok(None);
+    }
+    let payload: MessageRemovedPayload = payload(event)?;
+    let session_id = session_id(event)?;
+    let info = payload
+        .info
+        .as_ref()
+        .and_then(|info| removable_message_info(message_info(&info.message, &session_id, None, time_ms(event))?))
+        .and_then(|info| serde_json::from_value(info).ok());
+    AdaptedEvent::new(EventMessageRemovedProperties {
+        session_id,
+        message_id: payload.message_id.0.clone(),
+        info,
+    })
+    .map(Some)
+}
+
+/// `session-management/session/compacted` → `session.compacted`：core-wire 只认
+/// `sessionID` 与 `trigger`，其余统计项可选、没有就不写。
+pub(super) fn session_compacted(
+    event: &PublicEventEnvelope,
+) -> Result<Option<AdaptedEvent>, SseOutputError> {
+    if !from_session_management(event) {
+        return Ok(None);
+    }
+    let payload: SessionCompacted = payload(event)?;
+    let session_id = session_id(event)?;
+    Ok(Some(AdaptedEvent::from_parts(
+        "session.compacted",
+        json!({
+            "sessionID": session_id,
+            "trigger": trigger_text(payload.trigger),
         }),
     )))
 }

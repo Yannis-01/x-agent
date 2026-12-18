@@ -14,9 +14,7 @@ use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{PluginRunContext, PreparedPlugin, Runtime};
 use core_contracts::sse_event::EventAppendError;
 use core_domain_events::{EventEnvelope, EventVisibility as EnvelopeVisibility};
-use core_runtime_services::public_events::{
-    EventDelivery, EventVisibility, Notification, PublicEventPublisher,
-};
+use core_runtime_services::public_events::{EventDelivery, EventVisibility, PublicEventPublisher};
 use serde_json::json;
 use std::future::Future;
 use std::pin::Pin;
@@ -26,26 +24,13 @@ use std::time::{Duration, Instant};
 /// 用例里的 leader 会话标识（也是信封的路由事实）。
 const LEADER_SESSION: &str = "parent-session";
 
-/// 把两种发布口的调用分开记账：信封路径与旧通知路径互不掩盖。
+/// 记录信封发布口的调用。
 #[derive(Default)]
 struct Recording {
     envelopes: Mutex<Vec<(EventEnvelope<serde_json::Value>, EventDelivery)>>,
-    notifications: Mutex<Vec<Notification>>,
 }
 
 impl PublicEventPublisher for Recording {
-    fn publish<'a>(
-        &'a self,
-        notification: Notification,
-        _visibility: EventVisibility,
-    ) -> Pin<Box<dyn Future<Output = Result<(), EventAppendError>> + Send + 'a>> {
-        self.notifications
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(notification);
-        Box::pin(std::future::ready(Ok(())))
-    }
-
     fn publish_envelope<'a>(
         &'a self,
         envelope: EventEnvelope<serde_json::Value>,
@@ -208,14 +193,6 @@ async fn session_events_reach_the_publisher_routed_by_the_leader_session() {
             "reason": "terminated",
         })
     );
-    assert!(
-        recording
-            .notifications
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .is_empty(),
-        "the mappings no longer project notifications"
-    );
 }
 
 /// 进程级两条经发射出口原样到达信封发布口：全局发，信封不带会话，载荷直通
@@ -277,12 +254,5 @@ async fn session_events_without_a_routing_session_stay_silent() {
             .unwrap_or_else(|error| error.into_inner())
             .is_empty(),
         "a session event without a session must stay silent, never downgraded to the process stream"
-    );
-    assert!(
-        recording
-            .notifications
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .is_empty()
     );
 }

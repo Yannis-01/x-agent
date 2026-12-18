@@ -55,7 +55,6 @@ pub struct EventBus {
     journal: Arc<EventJournal>,
     broadcast: Arc<RwLock<Option<broadcast::Sender<ServerEvent>>>>,
     listeners: Arc<RwLock<Vec<Arc<dyn Fn(&ServerEvent) + Send + Sync>>>>,
-    publication_sequence: AtomicU64,
     publication_identity: EpochManager,
     retired: AtomicBool,
     retirement: tokio::sync::watch::Sender<bool>,
@@ -122,7 +121,6 @@ impl EventBus {
             journal,
             broadcast,
             listeners,
-            publication_sequence: AtomicU64::new(0),
             publication_identity: EpochManager::new()?,
             retired: AtomicBool::new(false),
             retirement: tokio::sync::watch::channel(false).0,
@@ -330,9 +328,9 @@ fn reply(sink: Option<ReplySink>, result: Result<EventAppendReceipt, EventAppend
 
 fn map_journal_error(error: JournalError) -> EventAppendError {
     match error {
-        JournalError::InvalidPublication
-        | JournalError::PublicationConflict
-        | JournalError::PublicationExpired => EventAppendError::InvalidContext,
+        JournalError::PublicationConflict => EventAppendError::PublicationConflict,
+        JournalError::PublicationExpired => EventAppendError::PublicationExpired,
+        JournalError::InvalidPublication => EventAppendError::InvalidContext,
         _ => EventAppendError::Unavailable,
     }
 }
@@ -364,23 +362,6 @@ fn notify(
 impl SseEventBusBackend for EventBus {
     fn journal(&self) -> Arc<EventJournal> {
         self.journal.clone()
-    }
-    fn append(&self, input: EventAppendInput) -> Result<EventAppendReceipt, EventAppendError> {
-        let sequence = self
-            .publication_sequence
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                value.checked_add(1)
-            })
-            .map_err(|_| EventAppendError::SequenceExhausted)?;
-        self.enqueue_and_wait(
-            BatchAppend {
-                workspace: None,
-                publication_key: format!("{}:{sequence}", self.publication_identity.current()),
-                issued_at: time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
-                input,
-            },
-            None,
-        )
     }
     fn append_with_observer(
         &self,
@@ -421,18 +402,6 @@ impl SseEventBusBackend for EventBus {
             on_commit: None,
         };
         Box::pin(async move { queue.push_async(entry).await })
-    }
-    fn next_publication_key(&self) -> Result<(String, i64), EventAppendError> {
-        let sequence = self
-            .publication_sequence
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                value.checked_add(1)
-            })
-            .map_err(|_| EventAppendError::SequenceExhausted)?;
-        Ok((
-            format!("{}:{sequence}", self.publication_identity.current()),
-            time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
-        ))
     }
     fn write_queue_stats(&self) -> WriteQueueStats {
         self.queue_stats()

@@ -16,7 +16,11 @@ use core_contracts::sse_event::PublicEventEnvelope;
 use sdk_integration_contracts::services::sse_output::{
     SseOutputError, SseOutputFrame, SseWireFrame,
 };
-use std::{collections::HashMap, sync::LazyLock};
+use std::{
+    collections::HashMap,
+    sync::LazyLock,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 /// 按事件类型登记的转换函数：返回 `None` 表示这条记录保持原样输出。
 type EventAdapter = fn(&PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError>;
@@ -223,6 +227,53 @@ static EVENT_ADAPTERS: LazyLock<HashMap<&str, EventAdapter>> = LazyLock::new(|| 
             "session-management/loop/detected",
             session_management::loop_detected as EventAdapter,
         ),
+        // `session-management` 会话生命周期与消息事件（旧闭包投影迁来）：领域名键承接
+        // 信封路径的新记录，对外名键（未被其它域占用的）承接旧闭包时代的记录；旧记录
+        // 不带信封来源、载荷已是整形后的形状，由翻译函数判别后交回直通。
+        // `message.created` / `message.updated` / `message.removed` 的对外名键已由
+        // agent-runtime 与消息域占用，旧记录沿用各自的直通/翻译口径。
+        (
+            "session-management/session/created",
+            session_management::session_created as EventAdapter,
+        ),
+        ("session.created", session_management::session_created as EventAdapter),
+        (
+            "session-management/session/next/closed",
+            session_management::session_closed as EventAdapter,
+        ),
+        ("session.deleted", session_management::session_closed as EventAdapter),
+        (
+            "session-management/session/next/deleted",
+            session_management::session_deleted as EventAdapter,
+        ),
+        (
+            "session.next.deleted",
+            session_management::session_deleted as EventAdapter,
+        ),
+        (
+            "session-management/message/created",
+            session_management::message_created as EventAdapter,
+        ),
+        (
+            "session-management/message/body-updated",
+            session_management::message_body_updated as EventAdapter,
+        ),
+        (
+            "session-management/message/text-part",
+            session_management::message_text_part as EventAdapter,
+        ),
+        (
+            "session-management/message/removed",
+            session_management::message_removed as EventAdapter,
+        ),
+        (
+            "session-management/session/compacted",
+            session_management::session_compacted as EventAdapter,
+        ),
+        (
+            "session.compacted",
+            session_management::session_compacted as EventAdapter,
+        ),
         // `session.hook_*`：领域事件名与对外名相同（hook 旁路迁移为统一信封）；
         // 信封记录的领域载荷（snake_case、`exit_code` 整数）在读侧改出 wire 形状，
         // 旧直写口写入的记录不带信封来源且载荷已是 wire 形状，交回直通。
@@ -250,8 +301,14 @@ pub(super) fn convert(frame: &SseOutputFrame) -> Result<SseWireFrame, SseOutputE
             *global,
             EVENT_ADAPTERS.get(event.r#type.as_str()).copied(),
         ),
-        SseOutputFrame::Connected { epoch, .. } => Ok(server::connected(epoch, None)),
-        SseOutputFrame::Heartbeat { interval_ms } => Ok(server::heartbeat(*interval_ms, None)),
+        SseOutputFrame::Connected { epoch, .. } => {
+            let id = control_event_id("connected");
+            Ok(server::connected(epoch, Some(&id)))
+        }
+        SseOutputFrame::Heartbeat { interval_ms } => {
+            let id = control_event_id("heartbeat");
+            Ok(server::heartbeat(*interval_ms, Some(&id)))
+        }
         SseOutputFrame::Reset {
             reason,
             current_event_id,
@@ -259,6 +316,18 @@ pub(super) fn convert(frame: &SseOutputFrame) -> Result<SseWireFrame, SseOutputE
         } => Ok(server::stream_reset(reason, current_event_id)),
         SseOutputFrame::Checkpoint { .. } => Err(SseOutputError::ConversionFailed),
     }
+}
+
+/// 控制帧不是账本事实，id 在转换入口按发射时刻生成：`evt_{kind}_{Unix 毫秒}`，
+/// kind 为 "connected" / "heartbeat"。connected 每条流只发一次、心跳间隔最短
+/// 5 秒，同一条流内的 id 不会重复；id 只补齐 SDK 契约的信封形状，不进入游标，
+/// 客户端不得用它做 Last-Event-ID 续传。
+fn control_event_id(kind: &str) -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or_default();
+    format!("evt_{kind}_{millis}")
 }
 
 /// 把一条公开事件记录翻译成对外事件名与对外载荷。

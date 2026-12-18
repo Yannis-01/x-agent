@@ -290,13 +290,21 @@ pub async fn mount<H: KernelHost>(
     //    登记簿。生产路径沿用已挂载的 SseEventBusService 发布接缝，并把登记簿注入
     //    sink，使业务事件按会话归属进入对应 workspace 流（缺口①）。
     let host_contexts = Arc::new(HostContextRegistry::default());
+    // 发布接缝走作用域绑定的 cordis 事件路径：与统一信封同一条总线写线程。
+    let scopes = host
+        .service::<core_runtime_services::event_scopes::EventScopesService>()
+        .ok()
+        .map(|service| service.0.clone());
     let bus = assembly.event_bus.clone().or_else(|| {
         host.service::<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>()
             .ok()
-            .map(|service| {
-                Arc::new(crate::events::agent_kernel_sink::SsePublicationBus::new(
-                    (*service).clone(),
-                )) as Arc<dyn PublicationBus>
+            .and_then(|service| {
+                scopes.clone().map(|scopes| {
+                    Arc::new(crate::events::agent_kernel_sink::SsePublicationBus::new(
+                        (*service).clone(),
+                        scopes,
+                    )) as Arc<dyn PublicationBus>
+                })
             })
     });
     if let Some(bus) = bus {
