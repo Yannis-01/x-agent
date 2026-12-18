@@ -92,6 +92,9 @@ fn directory_source(source: ConfigSource) -> AdditionalDirectorySource {
 /// 从合并后的配置里取出权限模块需要的各项。
 pub fn permission_settings_from_effective(effective: &Value) -> PermissionSettings {
     let permissions = effective.get("permissions");
+    let explainer_enabled = effective
+        .get("permissionExplainerEnabled")
+        .and_then(Value::as_bool);
     let timeout = effective
         .get("permissionWaitTimeoutMs")
         .and_then(Value::as_i64)
@@ -114,10 +117,8 @@ pub fn permission_settings_from_effective(effective: &Value) -> PermissionSettin
             .and_then(|p| p.get("disableBypassPermissionsMode"))
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        explainer_enabled: effective
-            .get("permissionExplainerEnabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        // 规格是默认开启：只有配置显式写 false 才关闭；缺省、null 或类型不符都按开启处理。
+        explainer_enabled: explainer_enabled.unwrap_or(true),
         rule_layers: Vec::new(),
         additional_directory_layers: Vec::new(),
     }
@@ -204,6 +205,7 @@ impl ReadPermissionSettings for SettingsPermissionReader {
 }
 
 /// 让配置模块认识权限模块使用的配置项；没有登记的配置项不会出现在读取结果里。
+/// `permissionExplainerEnabled` 默认开启，只有显式配置为 false 才关闭解释。
 pub fn permission_field_registration()
 -> configuration_and_feature_flags_contracts::settings::Registration {
     use configuration_and_feature_flags_contracts::settings::FieldSpec;
@@ -212,7 +214,7 @@ pub fn permission_field_registration()
         [
             FieldSpec::object("permissions").open(),
             FieldSpec::integer("permissionWaitTimeoutMs"),
-            FieldSpec::boolean("permissionExplainerEnabled"),
+            FieldSpec::boolean("permissionExplainerEnabled").default_value(true),
         ],
     )
 }

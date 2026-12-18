@@ -108,7 +108,8 @@ routed_skills: [rust-async]
 
 | 触发分支 | 固定 error 字符串 | 模型出站 |
 |---|---|---|
-| 成功读到开关 false 或缺省 | `permission.explain.disabled` | 0 |
+| 成功读到开关 false | `permission.explain.disabled` | 0 |
+| 开关缺省、null 或类型不符 | 继续解释，不返回 disabled | 按后续阶段 |
 | 读取配置失败 | `permission.explain.settings_unavailable` | 0 |
 | 请求查询明确 NotFound | `permission.explain.request_not_found` | 0 |
 | 请求查询其他存储/服务失败 | `permission.explain.approval_unavailable` | 0 |
@@ -171,7 +172,8 @@ routed_skills: [rust-async]
 | 正常解释 | 已认证、顶层 true、真实 Bash Pending、上游分别给 LOW/MEDIUM/HIGH | `sdv_server_explains_pending_tool` | sdv | 200、success=true、正文为指定字面量、对应 risk、无 error；Pending/执行 0 `[spec:11-13]` |
 | 后挂载模型 | 真实解释组件先启动、同一个 Pending、随后挂载模型运行时 | `sdv_explainer_late_model_keeps_pending_request` | sdv | 发布前 model_unavailable，发布后 success=true；同 ID `[spec:19-21]` |
 | 解释组件重建 | Pending 后撤回/重发模型，真实组件依赖重建 | `sdv_explainer_restart_does_not_resolve_approval` | sdv | 审批 ID/Pending 不变，批准/拒绝/取消事件 0，执行 0 `[spec:23-25]` |
-| 缺省及关闭开关 | 顶层缺失、false；另含仅嵌套 permissions 的 true | `sdv_explainer_disabled_never_calls_model` | sdv | 三种均 disabled、模型出站 0 `[spec:31-33]` |
+| 关闭开关 | 顶层 false | `sdv_explainer_disabled_never_calls_model` | sdv | disabled、模型出站 0 `[spec:31-33]` |
+| 默认开启 | 开关缺失、null、类型不符 | `sdv_explainer_disabled_never_calls_model`、`sdv_server_explain_enabled_by_default` | sdv | 不返回 disabled，按请求与模型状态继续 |
 | 配置读取失败 | 有服务、设置读取器返回错误 | `sdv_explainer_distinguishes_failure_stages` | sdv | settings_unavailable `[spec:35-37]` |
 | 请求不存在 | 顶层 true、请求 ID missing | `sdv_explainer_distinguishes_failure_stages` | sdv | request_not_found、出站 0 `[spec:39-41]` |
 | 模型准备失败 | 两槽都无、默认模型无效、bind/prepare 分别失败 | `sdv_explainer_distinguishes_failure_stages` | sdv | 每项 model_unavailable `[spec:43-45]` |
@@ -185,14 +187,14 @@ routed_skills: [rust-async]
 | HTTP 形状及未知内部错误 | 注入每个 Outcome 与意外 Err | `explain_response_follows_sdk_shape` | ut（内部） | success/字段/各固定 error 按 D1-3 的字面量矩阵；Err 不变 None `[spec:27-29]` |
 | 原 auto 模式 | 原有写操作、真实模型输出 allow/deny/ask | `auto_mode_decides_by_the_mounted_model_service` | sdv | 原有判定、拒绝计数与失效处理不变 `[permission/tests/permission_auto_model.rs:158-180]` |
 | Review Focus：假模型假成功 | 完整服务测试中移除依赖声明或不发解释模型请求 | `sdv_server_explains_pending_tool` | sdv | success 或上游请求断言失败，不能变成零用例通过 `[spec:79-81]` |
-| Review Focus：关闭与嵌套误配置 | 缺省/false/嵌套 true，具有真实 Pending | `sdv_explainer_disabled_never_calls_model` | sdv | 不调用模型，不以模型不可用掩盖关闭 `[spec:31-33]` |
+| Review Focus：默认开启与显式关闭 | 缺省/null/类型不符、显式 false，具有真实 Pending | `sdv_explainer_disabled_never_calls_model` | sdv | 只有显式 false 不调用模型，缺省不被误判为关闭 `[spec:31-37]` |
 | Review Focus：模型短暂撤回 | 解释组件模型依赖在 Pending 时变化 | `sdv_explainer_restart_does_not_resolve_approval` | sdv | 解释可失败或重建，工具不执行、审批不被本组件取消 `[spec:23-25]` |
 | Review Focus：敏感失败原文 | Finish Err 内含测试 key、工具参数、绝对路径 | `sdv_explainer_distinguishes_failure_stages` | sdv | 固定原因字符串，日志/响应无夹具原文 `[spec:47-49]` |
 
 ## Review Focus
 
 1. 完整服务只做 unknown-request 或替换最终解释结果时容易假绿：`1.1/1.2` 的完整服务测试必须有真实审批与模型出站断言。
-2. 只把开关写进 `permissions` 的旧夹具会悄悄关闭功能：`1.3/1.4` 覆盖缺省、false 和嵌套 true。
+2. 把缺省当成关闭会让功能在未配置时不可用：`1.3/1.4` 覆盖缺省、null、类型不符和显式 false。
 3. 直接给状态插件追加可选模型依赖可能取消 Pending：`1.1/1.2` 验证解释组件自身重建不动审批；全审批 L2 重启仍按既有规则。
 4. 模型错误携带提示词/令牌/路径时不能进入错误展示：`1.3/1.4` 用含敏感标记的夹具验证固定映射。
 5. 模型一直不回复时调用方不能无限等待：`1.5/1.6` 用注入的短上限验证等待上限生效。
