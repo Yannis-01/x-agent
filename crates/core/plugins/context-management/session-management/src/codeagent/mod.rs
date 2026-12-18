@@ -25,6 +25,7 @@ pub mod context_token_meter;
 pub mod event_envelope;
 pub mod file_backup;
 pub mod model_service;
+pub(crate) mod model_thinking;
 pub mod session;
 pub mod session_archive;
 pub mod session_export;

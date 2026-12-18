@@ -817,9 +817,11 @@ async fn a_second_turn_start_while_generating_does_not_start_another_generation(
     mounted.dispose().await;
 }
 
-/// 生成失败后凭证随任务释放：后续轮次开始时仍能重新生成。
+/// 生成失败后凭证随任务释放，同时按会话退避：退避期内后续轮次直接跳过，不重发模型调用。
+///
+/// 凭证必须随生成结束释放，否则这个会话会被永久挡住，退避结束后也生成不出标题。
 #[tokio::test]
-async fn a_failed_generation_releases_the_in_flight_guard() {
+async fn a_failed_generation_releases_the_in_flight_guard_and_defers_the_retry() {
     let dir = tempfile::tempdir().unwrap();
     let calls = ModelCallLog::default();
     let catalog = Arc::new(fake_catalog(&[fake_model(
@@ -840,15 +842,29 @@ async fn a_failed_generation_releases_the_in_flight_guard() {
         .unwrap();
     assert_eq!(calls_settled_at(&calls, 1).await, 1, "首次触发应调用模型");
 
+    // 在途凭证已释放：等待在途生成应立即返回，而不是等满 timeout。
+    let waited = Instant::now();
+    mounted
+        .title()
+        .api
+        .wait_pending_title(&mounted.session, Duration::from_millis(500))
+        .await;
+    assert!(
+        waited.elapsed() < Duration::from_millis(400),
+        "失败不得占住在途凭证，实际耗时 {:?}",
+        waited.elapsed()
+    );
+
     mounted
         .runtime
         .context()
         .emit::<LoopStageEvent>(stage_event(turn_start(&mounted.session)))
         .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
-        calls_settled_at(&calls, 2).await,
-        2,
-        "失败不得占住凭证，后续轮次仍应能重新生成"
+        recorded_calls(&calls).len(),
+        1,
+        "失败退避期内后续轮次不得重发注定失败的调用"
     );
     assert_eq!(mounted.ai_title().await, None, "失败不落盘");
     mounted.dispose().await;
