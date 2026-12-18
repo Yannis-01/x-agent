@@ -465,3 +465,70 @@ fn rejects_non_tls_remote_targets_and_unsafe_authorities() {
     assert_eq!(config.sampling_ratio, 0.25);
     assert!(config.authorization.unwrap().is_sensitive());
 }
+
+#[tokio::test]
+async fn http_diagnostics_are_written_to_a_separate_daily_log() {
+    use codeagent_plugin_http_server::{LOG_TARGET, PluginHttpRoutes};
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let local = Captured::default();
+    let console = local.clone();
+    let (writer, guard) = super::buffered_log_writer(dir.path(), "http-server.log");
+    let subscriber = super::subscriber(
+        None,
+        move || console.clone(),
+        io::sink,
+        io::sink,
+        io::sink,
+        io::sink,
+        io::sink,
+    )
+    .with(super::http_log_layer(writer));
+
+    async {
+        tracing::warn!(target: super::TARGET, "unrelated host diagnostic");
+        tracing::debug!(target: LOG_TARGET, plugin = "probe", "HTTP route registered");
+        let request = axum::http::Request::get("/api/v2/sdk/operations/private-marker")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = PluginHttpRoutes::default().dispatch(request).await;
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+        tracing::warn!(target: LOG_TARGET, "HTTP route registration conflict");
+        tracing::debug!(target: LOG_TARGET, plugin = "probe", "HTTP route unregistered");
+    }
+    .with_subscriber(subscriber)
+    .await;
+    drop(guard);
+
+    let local = local.lines();
+    assert_eq!(local.len(), 2);
+    assert_eq!(local[1]["target"], LOG_TARGET);
+    let mut messages = Vec::new();
+    for file in std::fs::read_dir(dir.path()).unwrap() {
+        let file = file.unwrap();
+        assert!(
+            file.file_name()
+                .to_string_lossy()
+                .starts_with("http-server.log.")
+        );
+        let raw = std::fs::read_to_string(file.path()).unwrap();
+        assert!(!raw.contains("private-marker"));
+        for line in raw.lines() {
+            let record: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(record["target"], LOG_TARGET);
+            messages.push(record["fields"]["message"].as_str().unwrap().to_owned());
+        }
+    }
+    messages.sort();
+    assert_eq!(
+        messages,
+        [
+            "HTTP route registered",
+            "HTTP route registration conflict",
+            "HTTP route unregistered",
+            "SDK operation lookup failed",
+        ]
+    );
+}

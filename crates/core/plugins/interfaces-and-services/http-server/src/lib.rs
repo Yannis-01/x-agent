@@ -1,4 +1,7 @@
 //! Built-in HTTP listener and dynamic plugin routes.
+/// HTTP 服务的诊断日志目标，由宿主分流到独立的滚动文件。
+pub const LOG_TARGET: &str = "codeagent_http_server";
+
 mod descriptor;
 pub mod middleware;
 mod plugin;

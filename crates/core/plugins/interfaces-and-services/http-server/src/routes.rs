@@ -33,6 +33,7 @@ pub struct PluginHttpRoutes(Arc<Routes>);
 
 #[derive(Clone)]
 struct Route {
+    plugin: Arc<str>,
     operation: Option<&'static str>,
     path: Arc<str>,
     router: Router,
@@ -113,8 +114,20 @@ impl PluginHttpRoutes {
             .method_not_allowed_fallback(|| async { StatusCode::NOT_FOUND })
             .fallback(|| async { StatusCode::NOT_FOUND });
         let mut table = self.0.lock().unwrap();
-        for (_, declaration) in table.operations.values() {
-            check_host_route(&probe, declaration)?;
+        for (route, declaration) in table.operations.values() {
+            if let Err(error) = check_host_route(&probe, declaration) {
+                let plugin = route.plugin.clone();
+                let declaration = *declaration;
+                drop(table);
+                log_conflict(
+                    &plugin,
+                    declaration.1.method,
+                    Some(declaration),
+                    "host_route",
+                    None,
+                );
+                return Err(error);
+            }
         }
         table.host = Some(probe);
         Ok(())
@@ -166,6 +179,11 @@ impl PluginHttpRoutes {
             .get(&(version.prefix(), id.as_ref()))
             .and_then(|(route, declaration)| route.is_active().then_some(&declaration.1))
             .or_else(|| version.builtin_contracts().find(|c| c.id == id));
+        drop(table);
+        if contract.is_none() {
+            tracing::debug!(target: crate::LOG_TARGET, api_version = version_name(version),
+                "error.type" = "operation_not_found", "SDK operation lookup failed");
+        }
         Some(match contract {
             Some(c) if c.response.kind == "sse" => agent_plugin_http::ApiError::invalid_request(
                 "sdk.stream_requires_subscription",
@@ -199,6 +217,7 @@ impl PluginHttpRoutes {
         let Some(route) = route else {
             return self.declared_response(request.method(), request.uri().path());
         };
+        crate::middleware::record_owner(&route.plugin, route.operation);
         if !matches_operation(&mut request, &route.path, route.operation) {
             return Some(operation_changed());
         }
@@ -340,6 +359,26 @@ fn conflicts_with_builtin(route: &RouteDeclaration) -> bool {
     })
 }
 
+fn log_conflict(
+    plugin: &str,
+    method: &str,
+    declaration: Option<&RouteDeclaration>,
+    reason: &'static str,
+    existing_plugin: Option<&str>,
+) {
+    tracing::warn!(target: crate::LOG_TARGET, plugin, method, existing_plugin,
+        operation_id = declaration.map(|r| r.1.id),
+        api_version = declaration.map(|r| version_name(r.0)),
+        "error.type" = reason, "HTTP route registration conflict");
+}
+
+fn version_name(version: Version) -> &'static str {
+    match version {
+        Version::V1 => "v1",
+        Version::V2 => "v2",
+    }
+}
+
 fn insert_route(
     routes: &Arc<Routes>,
     ctx: &PluginRunContext,
@@ -349,28 +388,32 @@ fn insert_route(
     mount: HttpMount,
     declaration: Option<&'static RouteDeclaration>,
 ) -> io::Result<()> {
-    if method == Method::GET
-        && [Version::V1, Version::V2].into_iter().any(|v| {
-            path.strip_prefix(v.prefix())
-                .is_some_and(|p| p.starts_with("/sdk/operations/"))
-        })
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "operation discovery endpoint is reserved",
-        ));
-    }
-    let path: Arc<str> = path.into();
     let plugin_name = ctx
         .context()
         .fiber()
         .ok_or_else(|| io::Error::other("HTTP route owner is unavailable"))?
         .state()
         .plugin_name;
+    let conflict = |reason, existing: Option<&str>| {
+        log_conflict(&plugin_name, method.as_str(), declaration, reason, existing);
+    };
+    if method == Method::GET
+        && [Version::V1, Version::V2].into_iter().any(|v| {
+            path.strip_prefix(v.prefix())
+                .is_some_and(|p| p.starts_with("/sdk/operations/"))
+        })
+    {
+        conflict("reserved_endpoint", None);
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "operation discovery endpoint is reserved",
+        ));
+    }
+    let path: Arc<str> = path.into();
     let registration = RegisteredRoute {
         method: method.clone(),
         path: path.clone(),
-        plugin_name,
+        plugin_name: plugin_name.clone(),
         operation_id: declaration.map(|r| r.1.id),
         auth: declaration.map(|r| r.1.auth),
     };
@@ -378,19 +421,31 @@ fn insert_route(
     let cleanup = (Arc::downgrade(routes), method.clone(), path.clone());
     let mut table = routes.lock().unwrap();
     let key = declaration.map(|r| (r.0.prefix(), r.1.id));
-    if let Some(r) = declaration
-        && (conflicts_with_builtin(r) || table.operations.contains_key(&(r.0.prefix(), r.1.id)))
-    {
+    let existing = key.and_then(|key| table.operations.get(&key));
+    if existing.is_some() || declaration.is_some_and(conflicts_with_builtin) {
+        let existing = existing.map(|(route, _)| route.plugin.clone());
+        drop(table);
+        let reason = if existing.is_some() {
+            "duplicate_operation"
+        } else {
+            "builtin_conflict"
+        };
+        conflict(reason, existing.as_deref());
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "duplicate SDK operation ID or route",
         ));
     }
-    if let (Some(host), Some(r)) = (&table.host, declaration) {
-        check_host_route(host, r)?;
+    if let (Some(host), Some(r)) = (&table.host, declaration)
+        && let Err(error) = check_host_route(host, r)
+    {
+        drop(table);
+        conflict("host_route", None);
+        return Err(error);
     }
     let matched = table.methods.entry(method.clone()).or_default();
     let route = Route {
+        plugin: plugin_name.clone(),
         operation: declaration.map(|r| r.1.id),
         path: path.clone(),
         router,
@@ -398,14 +453,23 @@ fn insert_route(
         mount,
         upgrades: upgrades.clone(),
     };
-    matched
-        .insert(path.to_string(), route.clone())
-        .map_err(io::Error::other)?;
+    if let Err(error) = matched.insert(path.to_string(), route.clone()) {
+        if let matchit::InsertError::Conflict { with } = &error {
+            let existing = table
+                .registrations
+                .get(&(method.clone(), Arc::from(with.as_str())))
+                .map(|(row, _)| row.plugin_name.clone());
+            drop(table);
+            conflict("duplicate_route", existing.as_deref());
+        }
+        return Err(io::Error::other(error));
+    }
+    let api_version = declaration.map(|r| version_name(r.0));
     let effect = ctx.defer("HTTP route", move || async move {
         let (routes, method, path) = cleanup;
         if let Some(routes) = routes.upgrade() {
             let mut table = routes.lock().unwrap();
-            table.registrations.remove(&(method.clone(), path.clone()));
+            let registration = table.registrations.remove(&(method.clone(), path.clone()));
             if let Some(key) = key {
                 table.operations.remove(&key);
             }
@@ -413,7 +477,13 @@ fn insert_route(
                 .methods
                 .get_mut(&method)
                 .and_then(|router| router.remove(path.to_string()));
+            drop(table);
             drop(removed);
+            if let Some((row, _)) = registration {
+                tracing::debug!(target: crate::LOG_TARGET, plugin = row.plugin_name.as_ref(),
+                    method = row.method.as_str(), operation_id = row.operation_id, api_version,
+                    "HTTP route unregistered");
+            }
         }
         upgrades.close_and_drain().await;
         Ok::<(), Infallible>(())
@@ -426,9 +496,13 @@ fn insert_route(
     }
     table
         .registrations
-        .insert((method, path), (registration, route.clone()));
+        .insert((method.clone(), path), (registration, route.clone()));
     if let Some(r) = declaration {
         table.operations.insert((r.0.prefix(), r.1.id), (route, r));
     }
+    drop(table);
+    tracing::debug!(target: crate::LOG_TARGET, plugin = plugin_name.as_ref(),
+        method = method.as_str(), operation_id = declaration.map(|r| r.1.id), api_version,
+        "HTTP route registered");
     Ok(())
 }
