@@ -140,13 +140,31 @@ impl KernelPolicyAdapter {
         target: ApprovalState,
         idempotency_key: &str,
     ) -> Result<(), KernelError> {
+        self.record_decision_with_feedback(approval_id, target, idempotency_key, None)
+            .await
+    }
+
+    /// Records an answer together with the feedback a user supplied when denying.
+    pub async fn record_decision_with_feedback(
+        &self,
+        approval_id: &ApprovalId,
+        target: ApprovalState,
+        idempotency_key: &str,
+        denial_message: Option<&str>,
+    ) -> Result<(), KernelError> {
         let record = self
             .ledger
             .load(approval_id)?
             .ok_or_else(approval_missing)?;
+        let denial_message = denial_message.filter(|_| target == ApprovalState::Denied);
         let decision_digest = decision_digest(approval_id, target);
-        self.ledger
-            .decide(approval_id, target, idempotency_key, &decision_digest)?;
+        self.ledger.decide(
+            approval_id,
+            target,
+            idempotency_key,
+            &decision_digest,
+            denial_message,
+        )?;
         let decision = self.resolution_decision(&record, target)?;
         let operation = mirror_operation(approval_id, target.as_str());
         self.mirror(&record.request, decision, &operation).await?;
@@ -229,6 +247,7 @@ impl KernelPolicyAdapter {
             state: ApprovalState::Pending,
             idempotency_key: None,
             decision_digest: None,
+            denial_message: None,
         })?;
         let record = self.ledger.load(&approval_id)?.ok_or_else(|| {
             KernelError::new(
@@ -265,7 +284,10 @@ impl KernelPolicyAdapter {
             }
             ApprovalState::Denied => Ok(PolicyDecision::Deny(DenialFact {
                 reason: DenialReason::Rejected,
-                message: "approval denied".to_string(),
+                message: record
+                    .denial_message
+                    .clone()
+                    .unwrap_or_else(|| "approval denied".to_string()),
             })),
             ApprovalState::Cancelled => Ok(PolicyDecision::Deny(DenialFact {
                 reason: DenialReason::Rejected,
@@ -411,6 +433,7 @@ impl PolicyService for KernelPolicyAdapter {
                         state: ApprovalState::Pending,
                         idempotency_key: None,
                         decision_digest: None,
+                        denial_message: None,
                     })?;
                     let record = self.ledger.load(&approval_id)?.ok_or_else(|| {
                         KernelError::new(
@@ -459,6 +482,7 @@ impl PolicyService for KernelPolicyAdapter {
                     ApprovalState::Expired,
                     request.operation_id.as_str(),
                     &digest,
+                    None,
                 )?;
                 state = ApprovalState::Expired;
             }

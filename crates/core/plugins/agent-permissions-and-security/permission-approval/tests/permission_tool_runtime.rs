@@ -357,6 +357,84 @@ async fn sdv_ask_flow_on_public_ask_waterfall() {
     );
 }
 
+/// 用户拒绝并附上反馈时，反馈就是工具结果的拒绝原因，模型据此调整下一步。
+#[tokio::test]
+async fn sdv_rejection_feedback_becomes_the_tool_result() {
+    let (runtime, service, authority) = mount().await;
+    let root = runtime.context();
+    let context = call_context(&authority);
+    support::permission_evaluate::open(&root, "default").await;
+    service
+        .register(
+            &authority.root_scope(),
+            ordinary_tool(),
+            ToolRegistrationOptions::new(
+                ToolRegistrationOwner::new(),
+                ToolSourceId::new("test/ordinary").unwrap(),
+            ),
+        )
+        .unwrap();
+    let invoking = {
+        let service = service.clone();
+        let context = context.clone();
+        tokio::spawn(async move {
+            let prepared = match service
+                .prepare(call("Ordinary", "call-feedback"), context)
+                .await
+                .unwrap()
+            {
+                ToolPreparation::Ready(prepared) => prepared,
+                ToolPreparation::Finished(result) => {
+                    panic!("finished early: {:?}", result.outcome())
+                }
+            };
+            service.invoke(prepared).await.unwrap()
+        })
+    };
+    let approval = root.get::<PermissionApprovalService>().unwrap();
+    let pending = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let pending = approval
+                .call_async(|s, _| async move {
+                    s.list_pending_permissions(ListPendingPermissionsQuery::default())
+                        .await
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            if let Some(first) = pending.permissions.first() {
+                return first.id.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    approval
+        .call_async(|s, _| async move {
+            s.reply_permission(ReplyPermission {
+                request_id: pending,
+                reply: Some(ReplyChoice::Reject),
+                message: Some("use the scratch directory instead".into()),
+            })
+            .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), invoking)
+        .await
+        .unwrap()
+        .unwrap();
+    match result.outcome() {
+        Ok(ToolOutcome::Denied { reason, .. }) => assert_eq!(
+            reason, "use the scratch directory instead",
+            "the model must see the user's feedback"
+        ),
+        other => panic!("expected denial with feedback, got {other:?}"),
+    }
+}
+
 /// 再挂一个监听同一个事件的插件，它总是返回给定的结论。
 async fn mount_listener<E>(
     root: &cordis_plugin_sdk::Context,

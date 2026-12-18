@@ -335,7 +335,13 @@ impl ResolveToolExecuteAsk for Arc<dyn ManagePermissionApproval> {
         match view.state {
             AskState::Approved => ToolExecuteAskResolution::Allow,
             AskState::Rejected => ToolExecuteAskResolution::Rejected {
-                reason: "用户拒绝了这次操作".into(),
+                reason: view
+                    .reply_message
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or("用户拒绝了这次操作")
+                    .to_owned(),
             },
             AskState::Cancelled | AskState::Expired => ToolExecuteAskResolution::Cancelled,
             AskState::Pending => ToolExecuteAskResolution::Unavailable,
