@@ -357,15 +357,20 @@ pub async fn retire<H: KernelHost>(
 }
 
 /// 生产最小并行装配输入：空工具目录（不接纳任何工具，v2 仍驱动全部真实工具），
-/// 耐久审批真值，无额外 EventSink 接缝（沿用 PR-5 已装配的 SSE 服务槽）。
+/// 耐久审批真值，无额外 EventSink 接缝（沿用已装配的 SSE 服务槽）。
 /// 工具上下文工厂 fail-closed：空目录不会进入准备，工厂永不被调用。
+///
+/// 仅在 `AgentKernelStartup::enabled` 为真（并行装配）时由装配方调用。
 #[doc(hidden)]
 pub fn minimal_assembly(data_dir: &Path) -> io::Result<AgentKernelAssembly> {
     use codeagent_plugin_tool_runtime::kernel_tool_port::{ToolContextFactory, ToolHookAudit};
     use core_contracts::agent_kernel::{KernelError, KernelErrorCode};
-    let ledger =
-        SqliteApprovalLedger::open(data_dir.join("db").join("agent-kernel-approvals.sqlite"))
-            .map_err(io::Error::other)?;
+    // 审批台账与工具回执落在数据目录的 db 子目录下；存储组件打开数据库时不会
+    // 创建上级目录，这里显式创建。
+    let db_dir = data_dir.join("db");
+    std::fs::create_dir_all(&db_dir)?;
+    let ledger = SqliteApprovalLedger::open(db_dir.join("agent-kernel-approvals.sqlite"))
+        .map_err(io::Error::other)?;
     let context: ToolContextFactory = Arc::new(|_request| {
         Err(KernelError::new(
             KernelErrorCode::NotReady,
@@ -377,7 +382,7 @@ pub fn minimal_assembly(data_dir: &Path) -> io::Result<AgentKernelAssembly> {
             ownership: Default::default(),
             hook_audit: ToolHookAudit::new(),
             catalog: Vec::new(),
-            receipt_path: data_dir.join("db").join("agent-kernel-receipts.sqlite"),
+            receipt_path: db_dir.join("agent-kernel-receipts.sqlite"),
             context,
         },
         BTreeMap::new(),

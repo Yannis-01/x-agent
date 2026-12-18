@@ -16,7 +16,10 @@ pub use frontmatter::{
     split_frontmatter,
 };
 pub use loaders::{LoadedCommand, LoadedSkill, scan_commands, scan_skills};
-pub use paths::{display_path, validate_agent_name, validate_command_name, validate_skill_name};
+pub use paths::{
+    display_path, normalize_absolute, strip_verbatim_prefix, validate_agent_name,
+    validate_command_name, validate_skill_name,
+};
 pub use policy::{
     CommandFields, FieldIssue, FieldReport, Policy, RunContext, Shell, SkillFields, glob_is_valid,
     parse_command_fields, parse_policy, parse_skill_fields, placeholder_hints,

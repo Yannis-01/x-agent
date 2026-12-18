@@ -8,8 +8,8 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -44,7 +44,9 @@ fn expand_placeholders(value: &mut Value, root: &Path) {
                 .replace("${CLAUDE_PLUGIN_DATA}", &root)
                 .replace("${CODEAGENT3_PLUGIN_DATA}", &root);
         }
-        Value::Array(items) => items.iter_mut().for_each(|item| expand_placeholders(item, root)),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| expand_placeholders(item, root)),
         Value::Object(fields) => fields
             .values_mut()
             .for_each(|item| expand_placeholders(item, root)),
@@ -185,20 +187,13 @@ impl PluginCatalog {
             let (scope, cwd) = match &instance.project {
                 Some(root) => {
                     let scope = if instance.scope == PluginScope::Local {
-                        PluginHookScope::Local {
-                            root: root.clone(),
-                        }
+                        PluginHookScope::Local { root: root.clone() }
                     } else {
-                        PluginHookScope::Project {
-                            root: root.clone(),
-                        }
+                        PluginHookScope::Project { root: root.clone() }
                     };
                     (scope, root.clone())
                 }
-                None => (
-                    PluginHookScope::Global,
-                    self.config.working_dir.clone(),
-                ),
+                None => (PluginHookScope::Global, self.config.working_dir.clone()),
             };
             let source = PluginHookSource {
                 plugin_id: instance.id.clone(),
@@ -250,7 +245,11 @@ impl PluginCatalog {
             .map(|(id, (token, _))| (id.clone(), *token))
             .collect();
         for (source_id, token) in stale {
-            if hooks.0.unregister_plugin(&source_id, token).unwrap_or(false) {
+            if hooks
+                .0
+                .unregister_plugin(&source_id, token)
+                .unwrap_or(false)
+            {
                 self.owned_hooks.lock().unwrap().remove(&source_id);
             }
         }

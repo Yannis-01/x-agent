@@ -22,7 +22,7 @@ impl Factory {
     /// availability is the lifecycle guard, not the value of the legacy switch.
     pub fn registration(&self) -> Option<(OtelTelemetryPlugin, Config)> {
         env_access::ENVIRONMENT.read(env_access::ENABLED).ok()?;
-        Some((OtelTelemetryPlugin, Config(Source::Hosted)))
+        Some((OtelTelemetryPlugin, Config(Source::Hosted, None)))
     }
 
     /// Reject accidental cross-L2 assembly. This is a wiring check, not an authorization credential.

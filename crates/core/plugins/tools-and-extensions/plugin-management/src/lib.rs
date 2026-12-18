@@ -21,8 +21,8 @@
 mod builtin;
 mod catalog;
 mod config;
-mod http;
 mod hooks;
+mod http;
 mod install;
 mod manifest;
 mod marketplace;
@@ -39,7 +39,7 @@ pub use config::{CACHE_DIR_ENV, PluginConfig};
 pub use http::HTTP_ROUTES;
 pub use mcp::{McpDeclarations, PluginDirectories};
 pub use plugin::PluginManagementPlugin;
-pub use providers::{ComponentCatalogs, PluginInstance};
+pub use providers::{ComponentCatalogs, ExtensionHandle, PluginInstance};
 pub use settings::{EnabledLayers, EnabledValue, SettingsAccess};
 
 mod descriptor;

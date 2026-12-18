@@ -175,8 +175,8 @@ impl Traces {
                     &run,
                     op.clone(),
                     Kind::Tool { name },
-                    at,
-                    tick,
+                    (at, tick),
+                    output,
                     &self.counts,
                 ) {
                     return false;
@@ -208,7 +208,14 @@ impl Traces {
                 if active.children.contains_key(&op) {
                     return true;
                 }
-                if !active.begin(run, op.clone(), Kind::Tool { name }, at, tick, &self.counts) {
+                if !active.begin(
+                    run,
+                    op.clone(),
+                    Kind::Tool { name },
+                    (at, tick),
+                    output,
+                    &self.counts,
+                ) {
                     return false;
                 }
                 if let Some(child) = active.children.get_mut(&op) {

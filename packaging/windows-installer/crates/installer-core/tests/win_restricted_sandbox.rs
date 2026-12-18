@@ -213,6 +213,9 @@ fn a_failing_service_registration_is_reported_and_does_not_fail_the_install() {
         auto_start_name: None,
         uninstall_registry_key: None,
         installed_files: Vec::new(),
+        profile_id: None,
+        created_symlinks: Vec::new(),
+        modified_shell_files: Vec::new(),
     };
     let ctx = installer_plugin_api::PluginContext {
         options: &options,

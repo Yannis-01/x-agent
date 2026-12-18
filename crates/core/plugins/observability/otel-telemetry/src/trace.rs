@@ -62,10 +62,11 @@ impl Active {
         run: &Run,
         op: Operation,
         kind: Kind,
-        at: SystemTime,
-        tick: Instant,
+        time: (SystemTime, Instant),
+        output: &Output,
         counts: &Diagnostics,
     ) -> bool {
+        let (at, tick) = time;
         let Some(turn) = op.turn() else {
             return self.unmatched(counts);
         };
@@ -94,6 +95,7 @@ impl Active {
             parent = &phase.span;
         }
         let span = OpenSpan::start(Some(parent), run, kind, at).turn(turn);
+        output.started(&span);
         let phase = matches!(op, Operation::ModelPhase(_)).then(|| (tick, PhaseStats::default()));
         if matches!(op, Operation::ModelPhase(_) | Operation::Model { .. }) {
             self.capture.turn(turn);
@@ -145,8 +147,10 @@ impl Active {
     }
 
     fn emit(&mut self, span: Span, output: &Output, counts: &Diagnostics) -> bool {
-        let span = output.observe(span, &output.children, counts);
-        if output.traces && output.children.try_send(span).is_err() {
+        if let Some(span) = output.record(span, &output.children, counts)
+            && output.traces
+            && output.children.try_send(span).is_err()
+        {
             counts.dropped_children.inc();
             self.stats.dropped_children += 1;
             return false;
@@ -163,16 +167,17 @@ impl Active {
         at: SystemTime,
     ) -> usize {
         let count = self.children.len();
-        let slot = output
-            .traces
+        let slot = (output.traces && output.journal.is_none())
             .then(|| output.roots.try_reserve().ok())
             .flatten();
         self.stats.unfinished = count as u64;
         let mut lost = 0;
         for pending in self.children.into_values() {
             let span = pending.finish(Details::None, Outcome::Unknown, at);
-            let span = output.observe(span, &output.children, counts);
-            if output.traces && (slot.is_none() || output.children.try_send(span).is_err()) {
+            if let Some(span) = output.record(span, &output.children, counts)
+                && output.traces
+                && (slot.is_none() || output.children.try_send(span).is_err())
+            {
                 lost += 1;
             }
         }
@@ -191,7 +196,9 @@ impl Active {
         self.capture
             .write(&mut root, outcome == Outcome::Completed && count == 0);
         let span = root.finish(outcome, at);
-        let span = output.observe(span, &output.roots, counts);
+        let Some(span) = output.record(span, &output.roots, counts) else {
+            return lost;
+        };
         if !output.traces {
             return lost;
         }
@@ -226,6 +233,16 @@ impl Traces {
         }
     }
 
+    pub fn close_one(&mut self, output: &Output, at: SystemTime) -> bool {
+        let Some(key) = self.runs.keys().next().cloned() else {
+            return false;
+        };
+        if let Some(active) = self.runs.remove(&key) {
+            active.settle(None, output, &self.counts, at);
+        }
+        true
+    }
+
     pub fn close(self, output: &Output, at: SystemTime) -> usize {
         self.runs
             .into_values()
@@ -242,6 +259,9 @@ impl Traces {
         for (_, active) in self.runs.extract_if(|_, a| a.expired(now)) {
             active.settle(None, output, &self.counts, at);
             n += 1;
+            if output.journal.as_ref().is_some_and(|b| b.borrow().full()) {
+                break;
+            }
         }
         self.counts.expired_runs.add(n);
         n
@@ -252,6 +272,7 @@ impl Traces {
         run: Run,
         agent: Option<String>,
         parent: Option<String>,
+        output: &Output,
         at: SystemTime,
         tick: Instant,
     ) -> bool {
@@ -271,6 +292,7 @@ impl Traces {
                 .map(|p| &p.root)
         });
         let root = OpenSpan::start(parent_span, &run, Kind::Agent, at);
+        output.started(&root);
         let waiting = self
             .inputs
             .remove(&run.session)
@@ -309,7 +331,7 @@ impl Traces {
                 self.created.insert(session, tick);
                 true
             }
-            Fact::Start { run, agent, parent } => self.start(run, agent, parent, at, tick),
+            Fact::Start { run, agent, parent } => self.start(run, agent, parent, output, at, tick),
             Fact::Turns(run, turns) => {
                 let Some(active) = self.runs.get_mut(&run) else {
                     return self.missing();
@@ -332,7 +354,7 @@ impl Traces {
                 let Some(active) = self.runs.get_mut(&run) else {
                     return self.missing();
                 };
-                active.begin(&run, op, kind, at, tick, counts)
+                active.begin(&run, op, kind, (at, tick), output, counts)
             }
             Fact::Finish(run, op, outcome, details) => {
                 let Some(active) = self.runs.get_mut(&run) else {
@@ -385,6 +407,7 @@ impl Traces {
                     return active.unmatched(counts);
                 };
                 let span = OpenSpan::start(Some(tool), run, Kind::Permission, at).turn(turn);
+                output.started(&span);
                 active.children.insert(
                     key,
                     Pending {

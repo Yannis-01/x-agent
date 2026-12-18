@@ -1,0 +1,18 @@
+[package]
+name = "codeagent-installer-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform pure-text interactive & silent CLI installer for CodeAgent"
+
+[[bin]]
+name = "codeagent-installer-cli"
+path = "src/main.rs"
+
+[dependencies]
+installer-core = { path = "../installer-core" }
+installer-plugin-api = { path = "../installer-plugin-api" }
+clap.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

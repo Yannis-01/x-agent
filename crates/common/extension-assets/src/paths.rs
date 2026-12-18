@@ -1,12 +1,31 @@
 //! 技能、命令和子代理加载器共用的名称与显示路径检查。
 
 use crate::AssetError;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// 把路径统一成正斜杠形式，供日志、错误消息和线协议使用，
 /// 这样 Windows 与其他平台的输出保持一致。
 pub fn display_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
+}
+
+/// 规范化绝对路径：解析符号链接并去掉 Windows 的 verbatim 前缀；无法解析时保留
+/// 原路径。用于扩展入口、项目目录与安装根目录的比较。
+pub fn normalize_absolute(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_verbatim_prefix(resolved)
+}
+
+/// 去掉 Windows 路径的 `\\?\` 前缀，得到普通的绝对路径。
+pub fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy().into_owned();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) => PathBuf::from(rest),
+        None => path,
+    }
 }
 
 /// 校验技能名称。技能和命令的名称都是类似命令的标识符：允许使用冒号，

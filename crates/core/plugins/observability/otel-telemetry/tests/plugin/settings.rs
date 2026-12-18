@@ -33,6 +33,12 @@ static READER: &dyn NativeReader = &Env;
 impl NativeReader for Env {
     fn read(&self, _: &NativeConsumer, name: &str) -> io::Result<Option<OsString>> {
         match name {
+            "CODEAGENT3_CONFIG_DIR" => {
+                thread_local! {
+                    static USER: tempfile::TempDir = tempfile::tempdir().unwrap();
+                }
+                USER.with(|dir| Ok(Some(dir.path().as_os_str().to_owned())))
+            }
             "CODEAGENT_OTEL_ENABLED" => Ok(Some("false".into())),
             "CODEAGENT_OTEL_TOKEN" => Ok(Some("metrics-token".into())),
             _ => panic!("must not mix legacy environment with user settings"),

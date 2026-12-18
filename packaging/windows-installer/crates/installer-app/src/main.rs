@@ -655,6 +655,9 @@ mod tests {
             auto_start_name: Some("CodeAgent".to_string()),
             uninstall_registry_key: None,
             installed_files: vec![],
+            profile_id: None,
+            created_symlinks: vec![],
+            modified_shell_files: vec![],
         };
         std::fs::write(
             dir.join("install-receipt.json"),

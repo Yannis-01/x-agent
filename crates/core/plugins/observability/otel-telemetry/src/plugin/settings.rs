@@ -22,7 +22,7 @@ pub(super) fn inject(config: &Config) -> InjectSpec {
 
 fn legacy() -> Result<Vec<Target>, ConfigError> {
     match Config::from_env()? {
-        Some(Config(Source::Explicit(target))) => Ok(vec![*target]),
+        Some(Config(Source::Explicit(target), _)) => Ok(vec![*target]),
         None => Ok(Vec::new()),
         _ => Err(ConfigError),
     }

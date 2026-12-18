@@ -48,20 +48,7 @@ and start with a letter or a digit"
 
 /// 校验版本并把它补全为语义化版本。`1` 和 `1.2` 分别补全为 `1.0.0` 和 `1.2.0`。
 pub fn normalize_version(version: &str) -> Result<String, String> {
-    let trimmed = version.trim();
-    if let Ok(parsed) = semver::Version::parse(trimmed) {
-        return Ok(parsed.to_string());
-    }
-    let parts: Vec<&str> = trimmed.split('.').collect();
-    let is_short_numeric = parts.len() < 3
-        && parts
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
-    if is_short_numeric {
-        let number = |index: usize| parts.get(index).copied().unwrap_or("0");
-        return Ok(format!("{}.{}.{}", number(0), number(1), number(2)));
-    }
-    Err(format!("\"{version}\" is not a semantic version"))
+    plugin_management_contracts::try_normalize_extension_version(version)
 }
 
 /// 清单里声明的位置必须是插件目录内的相对路径。开头的 `./` 是允许的。
