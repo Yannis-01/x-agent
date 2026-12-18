@@ -3,9 +3,6 @@
 #![allow(dead_code)]
 
 use codeagent_plugin_tool_runtime::{ToolRuntimeHost, ToolRuntimeLimits};
-use configuration_and_feature_flags_contracts::{
-    FeatureAttributes, FeatureEvaluation, FeatureFlagBackend, FeatureFlagSdk, FeatureSource,
-};
 use cordis_plugin_sdk::{
     Context, InjectSpec, Plugin, PluginRunContext, PreparedPlugin, Runtime, Service,
     ServiceVisibility, sdk::PropertyContextExt,
@@ -172,48 +169,38 @@ impl Plugin for BlockingHooksPlugin {
     }
 }
 
-/// A flag service that answers one configured key and reports every other key
-/// as unknown.
-#[derive(Clone)]
-struct FixedFlags(Option<bool>);
+/// A selector published by a controlling plugin; `None` means it abstains.
+#[derive(Clone, Copy)]
+struct FixedTrack(Option<task_list_contracts::TaskTrack>);
 
-impl FeatureFlagBackend for FixedFlags {
-    fn evaluate(&self, key: &str, _: &FeatureAttributes) -> Option<FeatureEvaluation> {
-        if key != codeagent_plugin_tool_task_list::TASK_TRACK_FEATURE {
-            return None;
-        }
-        self.0.map(|enabled| {
-            FeatureEvaluation::new(serde_json::Value::Bool(enabled), FeatureSource::Force)
-        })
-    }
-
-    fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
-        tokio::sync::watch::channel(0).1
+impl task_list_contracts::TaskTrackSelector for FixedTrack {
+    fn select(&self) -> Option<task_list_contracts::TaskTrack> {
+        self.0
     }
 }
 
-/// Publishes the flag service with the Task track set to `enabled`.
-async fn publish_flags(
+/// Publishes the selector service with the configured choice.
+async fn publish_track(
     context: &Context,
-    enabled: Option<bool>,
+    track: Option<task_list_contracts::TaskTrack>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     context
-        .spawn(PreparedPlugin::prepare(FlagsPlugin, FixedFlags(enabled))?)
+        .spawn(PreparedPlugin::prepare(TrackPlugin, FixedTrack(track))?)
         .await?;
     Ok(())
 }
 
-/// Hosts a `FeatureFlagSdk` over a fixed backend.
-struct FlagsPlugin;
+/// Hosts a `TaskTrackSelectorService` over a fixed selector.
+struct TrackPlugin;
 
-impl Plugin for FlagsPlugin {
-    type Config = FixedFlags;
+impl Plugin for TrackPlugin {
+    type Config = FixedTrack;
     type Input = Self::Config;
     type PrepareError = std::convert::Infallible;
     type ApplyError = cordis_plugin_sdk::ResourceError;
 
     fn name(&self) -> &str {
-        "test.feature-flags"
+        "test.task-track"
     }
 
     fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
@@ -229,8 +216,10 @@ impl Plugin for FlagsPlugin {
         context: PluginRunContext,
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        let backend: Arc<dyn FeatureFlagBackend> = Arc::new(config.clone());
-        context.provide(Arc::new(FeatureFlagSdk::new(backend)))?;
+        let selector: Arc<dyn task_list_contracts::TaskTrackSelector> = Arc::new(*config);
+        context.provide(Arc::new(
+            task_list_contracts::TaskTrackSelectorService::new(selector),
+        ))?;
         Ok(())
     }
 }
@@ -240,20 +229,55 @@ pub async fn mount(task_root: &std::path::Path) -> Result<Mounted, Box<dyn std::
     mount_with(task_root, None, None).await
 }
 
-/// Mounts with the Task track flag set to `enabled`.
+/// Mounts with a controlling plugin that selects the Task track or `TodoWrite`.
 pub async fn mount_with_track(
     task_root: &std::path::Path,
     enabled: bool,
 ) -> Result<Mounted, Box<dyn std::error::Error>> {
-    mount_with(task_root, Some(enabled), None).await
+    mount_with(
+        task_root,
+        Some(if enabled {
+            Some(task_list_contracts::TaskTrack::Tasks)
+        } else {
+            Some(task_list_contracts::TaskTrack::TodoWrite)
+        }),
+        None,
+    )
+    .await
 }
 
-/// Mounts with the Task track flag, when given, and, when given, a hook
-/// pipeline that blocks that one event.
+/// Mounts with the Task track selected and a hook pipeline that blocks
+/// `blocked_event`.
+pub async fn mount_with_blocking_hook(
+    task_root: &std::path::Path,
+    blocked_event: &'static str,
+) -> Result<Mounted, Box<dyn std::error::Error>> {
+    mount_with(task_root, None, Some(blocked_event)).await
+}
+
+/// Mounts with `CODEAGENT3_ENABLE_TASKS` reading back as `value`.
+pub async fn mount_with_env(
+    task_root: &std::path::Path,
+    value: Option<&str>,
+) -> Result<Mounted, Box<dyn std::error::Error>> {
+    mount_with_options(task_root, None, None, value).await
+}
+
+/// Mounts with a selector choice, when given, and, when given, a hook pipeline
+/// that blocks that one event. The inner `None` is a selector that abstains.
 pub async fn mount_with(
     task_root: &std::path::Path,
-    task_track_enabled: Option<bool>,
+    track: Option<Option<task_list_contracts::TaskTrack>>,
     blocked_event: Option<&'static str>,
+) -> Result<Mounted, Box<dyn std::error::Error>> {
+    mount_with_options(task_root, track, blocked_event, None).await
+}
+
+async fn mount_with_options(
+    task_root: &std::path::Path,
+    track: Option<Option<task_list_contracts::TaskTrack>>,
+    blocked_event: Option<&'static str>,
+    tasks_env: Option<&str>,
 ) -> Result<Mounted, Box<dyn std::error::Error>> {
     let authority = Arc::new(ToolAuthority::new());
     let host = Arc::new(
@@ -267,8 +291,8 @@ pub async fn mount_with(
     );
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let root = runtime.context();
-    if task_track_enabled.is_some() {
-        publish_flags(&root, task_track_enabled).await?;
+    if let Some(track) = track {
+        publish_track(&root, track).await?;
     }
     if let Some(event) = blocked_event {
         let hooks = Arc::new(CodeAgentHooksService(Arc::new(BlockingHooks(event))));
@@ -293,6 +317,11 @@ pub async fn mount_with(
             codeagent_plugin_tool_task_list::TaskListConfig {
                 task_root: task_root.to_path_buf(),
                 scope,
+                read_env: tasks_env.map(|value| {
+                    let value = value.to_owned();
+                    Arc::new(move |_: &str| Some(value.clone()))
+                        as codeagent_plugin_tool_task_list::ReadEnv
+                }),
                 registrations: (0..5)
                     .map(|_| registration("codeagent/tool/task-list"))
                     .collect(),

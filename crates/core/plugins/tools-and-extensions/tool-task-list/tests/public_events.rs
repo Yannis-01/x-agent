@@ -121,6 +121,7 @@ async fn mount(
         .plugin(
             TaskListPlugin,
             TaskListConfig {
+                read_env: None,
                 task_root: task_root.to_path_buf(),
                 scope: authority.root_scope(),
                 registrations: (0..5)
