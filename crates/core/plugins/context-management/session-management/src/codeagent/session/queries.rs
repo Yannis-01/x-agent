@@ -19,7 +19,7 @@ use context_management_contracts::session::{
     SessionInfo, SessionResponse, SessionTime,
 };
 use context_management_contracts::transcript::{
-    ReadOptions, ReadParams, TranscriptError, TranscriptSummary, TranscriptTarget,
+    EntryType, ReadParams, TranscriptError, TranscriptSummary, TranscriptTarget,
 };
 use core_contracts::SessionId;
 use futures_executor::block_on;
@@ -153,8 +153,10 @@ impl Session {
             .await
     }
 
-    /// 按给定读取目标取链头的 init 条目；语义同 [`Self::load_init`]。
+    /// 按给定读取目标取本会话的 init 条目；语义同 [`Self::load_init`]。
     ///
+    /// 直接按 `SessionInit` 过滤：原始读取不重放，branch 形态的基线拼接又已剔除父会话 init，
+    /// 命中项就是本会话自己的 init，不必为一条 init 重放整份转录。
     /// `SubSession` 目标只按父会话精确定位，因此「读不到」既表示文件不存在，也表示这条会话不在该
     /// 父会话目录下——调用方按 `NotFound` 处理。
     async fn load_init_at(
@@ -162,11 +164,8 @@ impl Session {
         target: TranscriptTarget,
     ) -> Result<Option<InitInfo>, SessionError> {
         let params = ReadParams {
+            select: Some(vec![EntryType::SessionInit]),
             limit: Some(1),
-            opts: ReadOptions {
-                keep_pre_compact: true,
-                ..ReadOptions::default()
-            },
             ..ReadParams::default()
         };
         match self

@@ -276,6 +276,251 @@ pub fn entry_timestamp_millis(value: &EntryValue) -> Option<u64> {
     parse_iso8601_millis(value.get(TIMESTAMP)?.as_str()?)
 }
 
+/// 行内顶层判别信息：不做完整 JSON 解析，只扫描顶层 `type` / `subtype` / `_codeagentRevision`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineTags {
+    /// 按 `type` / `subtype` 判定的条目类别，与 [`entry_type`] 同源。
+    pub entry_type: Option<EntryType>,
+    /// 顶层是否带可用的行内修订号（现代写入格式）。
+    pub has_inline_revision: bool,
+}
+
+/// 只扫描一行顶层字段来预判条目类别与行内修订号，用于 `select` / 跳过快照的提前剔除。
+///
+/// 返回 `None` 表示不能可靠判别（不是 JSON 对象、键值含转义、重复键或结构异常），
+/// 调用方必须回退到完整 JSON 解析。扫描不构建 `Value`，只走一遍字节。
+pub fn scan_line_tags(line: &[u8]) -> Option<LineTags> {
+    let mut at = skip_json_ws(line, 0);
+    if line.get(at) != Some(&b'{') {
+        return None;
+    }
+    at += 1;
+    let mut disk_type: Option<Option<&[u8]>> = None;
+    let mut subtype: Option<Option<&[u8]>> = None;
+    let mut inline_revision: Option<bool> = None;
+    loop {
+        at = skip_json_ws(line, at);
+        if line.get(at) == Some(&b'}') {
+            at += 1;
+            break;
+        }
+        if line.get(at) != Some(&b'"') {
+            return None;
+        }
+        let (key, next) = scan_plain_string(line, at)?;
+        at = skip_json_ws(line, next);
+        if line.get(at) != Some(&b':') {
+            return None;
+        }
+        at = skip_json_ws(line, at + 1);
+        match key {
+            b"type" => {
+                if disk_type.is_some() {
+                    return None;
+                }
+                let (value, next) = scan_string_or_skip(line, at)?;
+                disk_type = Some(value);
+                at = next;
+            }
+            b"subtype" => {
+                if subtype.is_some() {
+                    return None;
+                }
+                let (value, next) = scan_string_or_skip(line, at)?;
+                subtype = Some(value);
+                at = next;
+            }
+            b"_codeagentRevision" => {
+                if inline_revision.is_some() {
+                    return None;
+                }
+                let (flag, next) = scan_inline_revision(line, at)?;
+                inline_revision = Some(flag);
+                at = next;
+            }
+            _ => at = skip_json_value(line, at)?,
+        }
+        at = skip_json_ws(line, at);
+        match line.get(at) {
+            Some(b',') => at += 1,
+            Some(b'}') => {
+                at += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    if skip_json_ws(line, at) != line.len() {
+        return None;
+    }
+    let disk_type = match disk_type {
+        Some(Some(bytes)) => Some(std::str::from_utf8(bytes).ok()?),
+        _ => None,
+    };
+    let subtype = match subtype {
+        Some(Some(bytes)) => Some(std::str::from_utf8(bytes).ok()?),
+        _ => None,
+    };
+    Some(LineTags {
+        entry_type: disk_type.and_then(|disk_type| EntryType::from_disk(disk_type, subtype)),
+        has_inline_revision: inline_revision == Some(true),
+    })
+}
+
+/// 跳过 JSON 空白字符。
+fn skip_json_ws(line: &[u8], mut at: usize) -> usize {
+    while matches!(line.get(at), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        at += 1;
+    }
+    at
+}
+
+/// 扫描一个不含转义的 JSON 字符串，返回（内部字节, 结束引号之后的下标）。
+fn scan_plain_string(line: &[u8], at: usize) -> Option<(&[u8], usize)> {
+    if line.get(at) != Some(&b'"') {
+        return None;
+    }
+    let start = at + 1;
+    let mut index = start;
+    while let Some(byte) = line.get(index).copied() {
+        match byte {
+            b'"' => return Some((&line[start..index], index + 1)),
+            b'\\' | 0..=0x1f => return None,
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// 从值起点取字符串；值不是字符串时跳过它并返回 `None`（与 `as_str()` 的缺失语义一致）。
+fn scan_string_or_skip(line: &[u8], at: usize) -> Option<(Option<&[u8]>, usize)> {
+    if line.get(at) == Some(&b'"') {
+        let (value, next) = scan_plain_string(line, at)?;
+        Some((Some(value), next))
+    } else {
+        Some((None, skip_json_value(line, at)?))
+    }
+}
+
+/// 顶层 `_codeagentRevision` 是否为可用的无符号整数；不是时照常跳过该值并返回 `false`。
+fn scan_inline_revision(line: &[u8], at: usize) -> Option<(bool, usize)> {
+    let mut index = at;
+    while line.get(index).is_some_and(u8::is_ascii_digit) {
+        index += 1;
+    }
+    if index > at
+        && matches!(
+            line.get(index),
+            None | Some(b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
+        )
+    {
+        return Some((true, index));
+    }
+    Some((false, skip_json_value(line, at)?))
+}
+
+/// 跳过一个 JSON 值（只找值边界，不做完整校验）；结构异常返回 `None`。
+fn skip_json_value(line: &[u8], at: usize) -> Option<usize> {
+    let at = skip_json_ws(line, at);
+    match line.get(at).copied()? {
+        b'"' => skip_json_string(line, at),
+        b'{' | b'[' => skip_json_container(line, at),
+        b't' => expect_literal(line, at, b"true"),
+        b'f' => expect_literal(line, at, b"false"),
+        b'n' => expect_literal(line, at, b"null"),
+        b'-' | b'0'..=b'9' => skip_json_number(line, at),
+        _ => None,
+    }
+}
+
+fn expect_literal(line: &[u8], at: usize, literal: &[u8]) -> Option<usize> {
+    line[at..]
+        .starts_with(literal)
+        .then_some(at + literal.len())
+}
+
+fn skip_json_number(line: &[u8], mut at: usize) -> Option<usize> {
+    while let Some(byte) = line.get(at).copied() {
+        match byte {
+            b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9' => at += 1,
+            _ => break,
+        }
+    }
+    Some(at)
+}
+
+fn skip_json_string(line: &[u8], at: usize) -> Option<usize> {
+    let mut index = at + 1;
+    while let Some(byte) = line.get(index).copied() {
+        match byte {
+            b'"' => return Some(index + 1),
+            b'\\' => index += 2,
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_container(line: &[u8], at: usize) -> Option<usize> {
+    let mut depth: usize = 0;
+    let mut index = at;
+    while let Some(byte) = line.get(index).copied() {
+        match byte {
+            b'"' => index = skip_json_string(line, index)?,
+            b'{' | b'[' => {
+                depth += 1;
+                index += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.checked_sub(1)?;
+                index += 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 #[path = "../../../tests/unit/codeagent/transcript_jsonl/format/tests.rs"]
 mod tests;
+
+/// 最后一个 `compact` op（新形态）或旧形态的 `compact_boundary` 条目在记录中的下标。
+///
+/// 这是记录层的判别，只服务 fork 复制「从压缩边界开始」的片段选择，不做任何视图重放。
+pub fn last_compact_index(records: &[EntryRecord]) -> Option<usize> {
+    records
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, record)| {
+            let is_compact_op = record_kind(&record.entry) == Some(RecordKind::Op)
+                && is_compact_op_entry(&record.entry);
+            let is_legacy_boundary = record.entry.get(SUBTYPE).and_then(Value::as_str)
+                == Some(LEGACY_COMPACT_BOUNDARY_SUBTYPE);
+            (is_compact_op || is_legacy_boundary).then_some(index)
+        })
+}
+
+/// 旧格式的压缩边界 `subtype` 取值。
+const LEGACY_COMPACT_BOUNDARY_SUBTYPE: &str = "compact_boundary";
+
+/// `op` 条目的操作种类是否为 `compact`。
+fn is_compact_op_entry(entry: &EntryValue) -> bool {
+    const COMPACT: &str = "compact";
+    const FIELD_OP: &str = "op";
+    const FIELD_KIND: &str = "kind";
+    // 新形态：`type=operation`，操作种类写在顶层 `subtype`。
+    if entry.get(SUBTYPE).and_then(Value::as_str) == Some(COMPACT) {
+        return true;
+    }
+    // 升级前的写法：载荷放在 `op` 对象里。
+    entry
+        .get(FIELD_OP)
+        .and_then(|op| op.get(FIELD_KIND))
+        .and_then(Value::as_str)
+        == Some(COMPACT)
+}

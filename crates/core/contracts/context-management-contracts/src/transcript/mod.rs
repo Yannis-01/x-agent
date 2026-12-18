@@ -2,6 +2,9 @@
 
 pub use context_management_external_contracts::transcript::*;
 
+pub mod stream;
+pub use stream::{ReadChunkExt, chunked_entries_stream, empty_entry_stream, error_entry_stream};
+
 pub mod transcript_ext;
 pub use transcript_ext::{
     AssistantEntryInputExt, EntryTypeExt, MessagePartExt, OperationEntryInputExt, PartKindExt,

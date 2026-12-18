@@ -3,12 +3,14 @@ mod compat;
 use context_management_contracts::BoxFuture;
 use context_management_contracts::transcript::EntryTypeExt;
 use context_management_contracts::transcript::transcript::{
-    AppendReceipt, DeleteReport, EntryInput, EntryRecord, EntryType, EntryValue, OperationId,
-    ReadParams, Revision, StoreError, SubSessionSummary, TranscriptApi,
-    TranscriptCompatibleBackend, TranscriptError, TranscriptForkReport, TranscriptForkRequest,
-    TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
+    AppendReceipt, BoxEntryStream, DeleteReport, EntryInput, EntryRecord, EntryType, EntryValue,
+    OperationId, ReadChunk, ReadParams, ReadStreamParams, Revision, StoreError, SubSessionSummary,
+    TranscriptApi, TranscriptCompatibleBackend, TranscriptError, TranscriptForkReport,
+    TranscriptForkRequest, TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
 };
+use context_management_contracts::transcript::{empty_entry_stream, error_entry_stream};
 use core_contracts::SessionId;
+use futures_util::StreamExt;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -443,6 +445,38 @@ impl TranscriptApi for Transcript {
                 .read_events(target, params)
                 .await
         })
+    }
+
+    /// 流式读取（语义见 trait 文档）：路由规则与 [`Self::read_events`] 一致；拿到后端后把共享句柄交给
+    /// 它的流式实现，让后端在自己的读路径上逐段产出。
+    ///
+    /// 待落盘的主转录按空流回答；路由失败以一个 `Err` 项结束，不以空流掩盖「读不到历史」。
+    fn read_events_stream<'a>(
+        &'a self,
+        target: &'a TranscriptTarget,
+        params: ReadStreamParams,
+        chunk: ReadChunk,
+    ) -> BoxEntryStream<'a> {
+        Box::pin(
+            futures_util::stream::once(async move {
+                let session_id = match target {
+                    TranscriptTarget::Session(session_id) => session_id,
+                    TranscriptTarget::SubSession { session_id, .. } => session_id,
+                    TranscriptTarget::Agent { session_id, .. } => session_id,
+                };
+                // 待落盘的主转录还没有文件：与 `read_events` 一样按空转录答复。
+                if matches!(target, TranscriptTarget::Session(_))
+                    && self.pending.is_pending(session_id)
+                {
+                    return empty_entry_stream();
+                }
+                match self.backend_for(session_id).await {
+                    Ok(backend) => backend.read_events_stream(target, params, chunk),
+                    Err(error) => error_entry_stream(error),
+                }
+            })
+            .flatten(),
+        )
     }
 
     fn flush<'a>(

@@ -42,7 +42,7 @@ use context_management_contracts::session::{
     MessageAnchor, ParentType, SessionDirectory, SessionError, SessionResponse,
 };
 use context_management_contracts::transcript::transcript::{
-    EntryRecord, ReadParams, TranscriptError, TranscriptTarget,
+    EntryRecord, EntryType, ReadParams, TranscriptError, TranscriptTarget,
 };
 use context_management_contracts::transcript::{
     TranscriptForkContent, TranscriptForkLocation, TranscriptForkRequest,
@@ -58,6 +58,7 @@ use super::fork_origin::{ForkOrigin, ForkRequestParams};
 use super::ids::{generate_session_id, new_random, now_iso8601};
 use super::lifecycle::{next_generation, replay_records};
 use super::registry::SessionEntry;
+use super::replay::{ReplayOptions, replay_view};
 use crate::codeagent::session_meta::projection::TITLE_PLUGIN_NAME;
 use crate::codeagent::session_meta_title::CUSTOM_TITLE;
 
@@ -67,7 +68,8 @@ const LOG_TARGET: &str = "codeagent_session";
 impl Session {
     /// 读源会话的可达视图；空结果按会话不存在处理。
     async fn read_source(&self, session_id: &SessionId) -> Result<Vec<EntryRecord>, ForkError> {
-        self.inner
+        let records = self
+            .inner
             .transcript
             .api
             .read_events(
@@ -75,7 +77,8 @@ impl Session {
                 &ReadParams::default(),
             )
             .await
-            .map_err(map_read_error)
+            .map_err(map_read_error)?;
+        Ok(replay_view(&records, &ReplayOptions::default()))
     }
 
     /// 分叉的完整流程；语义见 [`SessionApi::fork_session`]。
@@ -413,9 +416,13 @@ impl Session {
             .map(|_| ())
     }
 
-    /// 读会话的父会话 ID：取可达视图最前的 init 条目（读取失败按「未知」处理）。
+    /// 读会话的父会话 ID：取转录中最新的 init 条目（读取失败按「未知」处理）。
+    ///
+    /// 优先按 `SessionInit` 过滤，避免为取一条 init 把整份转录重放一遍；branch 形态的父会话 init
+    /// 已在基线拼接时剔除，剩下的 init 就是本会话自己的。
     async fn parent_of(&self, session_id: &SessionId) -> Option<SessionId> {
         let params = ReadParams {
+            select: Some(vec![EntryType::SessionInit]),
             limit: Some(1),
             ..ReadParams::default()
         };

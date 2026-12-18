@@ -35,6 +35,7 @@ use super::message_api::{live_entry, lock_target};
 use super::message_log::{MessageLog, Op};
 use super::queries::simplify_verbatim;
 use super::registry::{SessionEntry, scope_cwd, workspace_cwd};
+use super::replay::{ReplayOptions, replay_view};
 use super::session::{Session, map_session_error};
 
 /// 下一个会话代次：进程级单调计数器，首个代次为 1。
@@ -471,7 +472,8 @@ impl Session {
             .await
         {
             Ok(records) if records.is_empty() => Err(SessionError::NotFound),
-            Ok(records) => Ok(records),
+            // 模型视图：`compact` op 照常替换它覆盖的区间，恢复出的消息列表与压缩后一致。
+            Ok(records) => Ok(replay_view(&records, &ReplayOptions::default())),
             Err(TranscriptError::BackendUnavailable { .. }) => Err(SessionError::NotFound),
             Err(error) => Err(map_session_error(error)),
         }

@@ -26,7 +26,7 @@ use context_management_contracts::transcript::transcript::{
 use support::*;
 
 use context_management_contracts::transcript::transcript::{
-    EntryInput, ReadOptions, ReadParams, TranscriptTarget,
+    EntryInput, ReadParams, TranscriptTarget,
 };
 
 /// 每个 [`EntryType`] 在磁盘上的 `type` / `subtype` 判别，与契约层 `entry_value` 的写入规则一致。
@@ -149,18 +149,13 @@ fn revisions_of(backend: &InMemoryBackend, session_id: &str, params: &ReadParams
     revisions(&resolve(backend.read_events(&target, params)).unwrap())
 }
 
+/// 读取全部原始条目（转录层不做视图重放，默认就返回落盘顺序的全部记录）。
 fn keep_dead_branches() -> ReadParams {
-    ReadParams {
-        opts: ReadOptions {
-            keep_dead_branches: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    }
+    ReadParams::default()
 }
 
 #[test]
-fn backend_lifts_chain_fields_and_replays_op_entries() {
+fn backend_lifts_chain_fields_and_returns_raw_entries() {
     let backend = InMemoryBackend::new();
     let sid = SessionId::from("s");
     resolve(backend.create_transcripts(&sid, Path::new("."), None)).unwrap();
@@ -199,25 +194,14 @@ fn backend_lifts_chain_fields_and_replays_op_entries() {
         "to": m2,
     });
     resolve(backend.append_entry(&sid, delete, None, None)).unwrap();
-    let reach = resolve(backend.read_events(
+    let raw = resolve(backend.read_events(
         &TranscriptTarget::Session(sid.clone()),
         &ReadParams::default(),
     ))
     .unwrap();
-    assert_eq!(reach.len(), 1); // 只剩 m1
-    let all = resolve(backend.read_events(
-        &TranscriptTarget::Session(sid.clone()),
-        &ReadParams {
-            opts: ReadOptions {
-                keep_dead_branches: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    ))
-    .unwrap();
-    // 历史视图：内容条目原样返回（m1、m2），op 本身不出现。
-    assert_eq!(all.len(), 2);
+    // 原始读取：m1、m2 与删除 op 都按落盘顺序返回（视图重放由会话层负责）。
+    assert_eq!(raw.len(), 3);
+    // 摘要仍按视图统计：删除 op 之后只剩 1 条消息。
     assert_eq!(
         resolve(backend.list_transcripts(None)).unwrap()[0].message_count,
         1
@@ -707,9 +691,9 @@ fn delete_transcript_removes_the_session_and_reports_whether_it_existed() {
 }
 
 #[test]
-fn reachable_entries_keep_every_content_entry_and_put_metadata_last() {
+fn raw_entries_keep_file_order() {
     let backend = InMemoryBackend::new();
-    // v2 没有父链：内容条目按文件序全部进视图，元数据条目接在消息之后。
+    // 转录层返回落盘顺序的原始条目（视图重放由会话层负责）。
     backend.seed(
         &SessionId::from("foreign"),
         vec![
@@ -720,7 +704,7 @@ fn reachable_entries_keep_every_content_entry_and_put_metadata_last() {
     );
     assert_eq!(
         revisions_of(&backend, "foreign", &ReadParams::default()),
-        [1, 3, 2]
+        [1, 2, 3]
     );
 
     // 侧链条目同样按文件序进入视图（是否为侧链由调用方按 `is_sidechain` 判断）。
