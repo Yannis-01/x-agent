@@ -296,20 +296,14 @@ async fn unknown_settings_key_preserves_old_snapshot_frontmatter_typo_is_ignored
     fiber.dispose().await.unwrap();
 }
 #[tokio::test]
-async fn malformed_mcp_is_skipped_and_unavailable_events_have_distinct_diagnostics() {
+async fn malformed_mcp_is_skipped_with_a_diagnostic() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let (fiber,service)=mount(&runtime,Arc::new(Host::default()),vec![registration(json!({"hooks":{
         "PreToolUse":[{"hooks":[{"type":"mcp_tool","server":"missing-tool"},{"type":"command","command":"valid"}]}],
-        "PreShellExecute":[{"hooks":[{"type":"command","command":"never"}]}],
-        "PostRewind":[{"hooks":[{"type":"command","command":"never"}]}]
     }}))]).await;
     let batch = service.0.invoke(request("PreToolUse")).await.unwrap();
     assert_eq!(batch.results.len(), 1);
-    for expected in [
-        "hook.mcp.invalid_config",
-        "hook.event_not_triggered:PreShellExecute",
-        "hook.trigger_unavailable:PostRewind",
-    ] {
+    for expected in ["hook.mcp.invalid_config"] {
         assert!(batch.diagnostics.iter().any(|d| d == expected));
     }
     fiber.dispose().await.unwrap();
@@ -1312,7 +1306,7 @@ async fn updated_input_replaces_the_whole_tool_input() {
 
 #[tokio::test]
 async fn all_aliases_and_unavailable_events_obey_the_catalog() {
-    assert_eq!(EVENTS.len(), 35);
+    assert_eq!(EVENTS.len(), 28);
     assert_eq!(ALIASES.len(), 22);
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let host = Arc::new(Host::default());
@@ -1326,16 +1320,6 @@ async fn all_aliases_and_unavailable_events_obey_the_catalog() {
         let req = request(canonical);
         let rows = service.0.list(&req.cwd, &req.session_id).unwrap();
         assert_eq!(rows[0].event, canonical);
-    }
-    for event in &EVENTS[28..] {
-        service
-            .0
-            .replace(vec![callback_registration(event, "unavailable", false)])
-            .unwrap();
-        let req = request(event);
-        let rows = service.0.list(&req.cwd, &req.session_id).unwrap();
-        assert!(rows.is_empty(), "legacy list hides unavailable events");
-        assert!(service.0.invoke(req).await.unwrap().results.is_empty());
     }
     assert_eq!(host.calls.load(Ordering::SeqCst), 0);
     fiber.dispose().await.unwrap();

@@ -24,7 +24,7 @@ pub use hook_management_contracts::{ALIASES, EVENTS};
 /// Events with a real producer in this process. `InstructionsLoaded` is in the
 /// settings catalog for compatibility but nothing dispatches it yet.
 pub(crate) fn trigger_available(event: &str) -> bool {
-    (EVENTS[..28].contains(&event) && event != "InstructionsLoaded")
+    (EVENTS.contains(&event) && event != "InstructionsLoaded")
         || matches!(
             event,
             "UserPromptExpansion" | "PreModelRequest" | "PostModelRequest"
@@ -88,14 +88,12 @@ pub(crate) fn build(registrations: Vec<HookRegistration>) -> Result<Snapshot, Ho
                 continue;
             };
             if !trigger_available(event) {
-                // Design 3.1.6.5.3: the 11 Extension events and 2 declared-only events
-                // report `hook.event_not_triggered` when configured; `hook.trigger_unavailable`
-                // is reserved for 28-list events whose EL-K03 dispatch point is missing.
+                // Pipeline events without a dispatch point and known events of
+                // other dialects report `hook.trigger_unavailable`; unknown-to-
+                // pipeline CodeAgent events report `hook.event_not_triggered`.
                 snapshot.diagnostics.push(format!(
                     "{}:{key}",
-                    if matches!(event, "PostRewind" | "PostShellExecute")
-                        || origin.dialect != HookDialect::CodeAgent
-                    {
+                    if origin.dialect != HookDialect::CodeAgent || EVENTS.contains(&event) {
                         "hook.trigger_unavailable"
                     } else {
                         "hook.event_not_triggered"
