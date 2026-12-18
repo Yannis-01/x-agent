@@ -1,13 +1,16 @@
 //! 用户用 `@` 指定的子代理：不经过模型，直接派发。
 //!
 //! TUI 在用户选中一个子代理后，往输入框里插入 `@"名称 (agent)"`，然后整条输入作为普通
-//! 提示词提交。本模块让这种输入成为一次确定的调用：主会话每次开始运行之前，运行时先发出
-//! `agent-runtime/agent.loop_start` 并等待订阅方完成。本插件在这个通知里读取用户这次的
-//! 输入，找出其中的子代理引用，把其余的文字作为任务直接交给派发服务
-//! ([`SubagentService`](subagent_contracts::SubagentService))。用户明确指定了子代理，所以
-//! 派发这一步不再请求批准；子代理内部的工具调用照常审批。
+//! 提示词提交。本模块让这种输入成为一次确定的调用：上下文管理在组装每次请求时先发出
+//! `post/context` 决策，这时用户这次的输入已经在会话消息里。本插件在这个决策里读取
+//! 最后一条用户消息，找出其中的子代理引用，把其余的文字作为任务直接交给派发服务
+//! ([`SubagentService`](subagent_contracts::SubagentService))，再把处理情况作为这次请求的
+//! 一段附件交给模型。用户明确指定了子代理，所以派发这一步不再请求批准；子代理内部的
+//! 工具调用照常审批。
 //!
 //! 只识别 TUI 的写法 `@"名称 (agent)"`。用户自己输入的 `@名称` 可能是在引用文件，不处理。
+//! 只处理主会话：子代理的输入由模型撰写，其中的 `@` 不是用户写的。主会话是运行时在
+//! `agent-runtime/agent.loop_start` 里报告为没有上级代理的会话，本插件在开始运行时记下。
 //!
 //! 运行方式和结果的去向由派发模块决定，本模块只发起调用：
 //!
@@ -33,9 +36,6 @@ use subagent_contracts::subagent::{
     BoxFuture, CallerContext, DispatchInput, DispatchResult, Subagent,
 };
 use subagent_management_contracts::{AgentDefinition, AgentMode, SubagentCatalogService};
-
-/// 用户指定的子代理所在的静态附件段的名称。附件服务按名称去重，因此同一运行时内是唯一的。
-pub const MENTION_SECTION_NAME: &str = "requested_subagents";
 
 /// TUI 在选中的子代理名称后面加上的标记，完整的写法是 `@"名称 (agent)"`。
 const AGENT_SUFFIX: &str = " (agent)";
@@ -127,16 +127,25 @@ impl Dispatcher for dyn Subagent {
     }
 }
 
-/// 按会话记住最近一次直接派发：它对应哪条用户消息，结果如何。
+/// 按会话记住两件事：它是不是主会话，以及最近一次直接派发对应哪条用户消息、结果如何。
 ///
-/// 一条用户消息只派发一次：运行时可能为同一条消息再次开始运行（例如续跑），这时从记录里
-/// 看到这条消息已经处理过，就不再派发。
+/// 一条用户消息只派发一次：同一轮里每次组装请求都会经过这里，从记录里看到这条消息
+/// 已经处理过，就不再派发。
 #[derive(Default)]
 pub struct Invocations {
-    sessions: Mutex<BTreeMap<String, Record>>,
+    sessions: Mutex<BTreeMap<String, Session>>,
 }
 
 /// 一个会话的记录。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct Session {
+    /// 运行时是否把这个会话报告为主会话（没有上级代理）。
+    main: bool,
+    /// 最近一次直接派发。
+    last: Option<Record>,
+}
+
+/// 一次直接派发。
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Record {
     /// 用户消息的编号。
@@ -148,12 +157,33 @@ struct Record {
 }
 
 impl Invocations {
+    /// 记下运行时对一个代理实例的报告：它的会话是不是主会话。
+    pub fn observe(&self, agent: &AgentContext) {
+        let session = agent.identity.session_id.to_string();
+        let main = agent.parent_agent_id.is_none();
+        let mut sessions = self.lock();
+        if !sessions.contains_key(&session) && sessions.len() >= MAX_SESSIONS {
+            // 按键（会话编号）删除最早的一个，只为给新会话腾出位置。
+            if let Some(oldest) = sessions.keys().next().cloned() {
+                sessions.remove(&oldest);
+            }
+        }
+        sessions.entry(session).or_default().main = main;
+    }
+
+    /// 一个会话是否被报告为主会话；没有收到过它的报告时为假。
+    pub fn is_main(&self, session: &str) -> bool {
+        self.lock().get(session).is_some_and(|session| session.main)
+    }
+
     /// 一个会话最近一次直接派发所对应的子代理和结果；最近一次派发不是因为消息 `message`
     /// 发起时返回 `None`。
     pub fn get(&self, session: &str, message: &str) -> Option<(String, Outcome)> {
         let sessions = self.lock();
         sessions
-            .get(session)
+            .get(session)?
+            .last
+            .as_ref()
             .filter(|record| record.message == message)
             .map(|record| (record.agent.clone(), record.outcome.clone()))
     }
@@ -167,14 +197,11 @@ impl Invocations {
                 sessions.remove(&oldest);
             }
         }
-        sessions.insert(
-            session.to_owned(),
-            Record {
-                message: message.to_owned(),
-                agent,
-                outcome,
-            },
-        );
+        sessions.entry(session.to_owned()).or_default().last = Some(Record {
+            message: message.to_owned(),
+            agent,
+            outcome,
+        });
     }
 
     /// 会话结束后删除它的记录。
@@ -182,7 +209,7 @@ impl Invocations {
         self.lock().remove(session);
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Record>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Session>> {
         // 记录只在持锁期间读写，锁里没有可以 panic 的代码； poisoned 时沿用其中的数据。
         self.sessions
             .lock()
@@ -236,32 +263,28 @@ pub fn request(text: &str, catalog: &SubagentCatalogService) -> Request {
     })
 }
 
-/// 主会话开始运行之前，处理用户这次输入里用 `@` 指定的子代理。
+/// 为这次请求里用户指定的子代理派发（如果还没有派发过）。返回是否发起了派发。
 ///
-/// 只处理主会话：子代理的输入由模型撰写，其中的 `@` 不是用户写的。`messages` 是这个会话
-/// 当前的消息。返回是否发起了派发。
+/// `messages` 是这个会话当前的消息；最后一条用户消息里恰好指定了一个可以派发的子代理、
+/// 并且给出了任务时才派发。
 pub async fn invoke_for<D: Dispatcher + ?Sized>(
-    agent: &AgentContext,
     messages: &[Message],
+    session: &str,
     catalogue: &SubagentCatalogService,
     dispatcher: &D,
     invocations: &Invocations,
 ) -> bool {
-    if agent.parent_agent_id.is_some() {
-        return false;
-    }
-    let session = agent.identity.session_id.to_string();
     let Some((message, text)) = last_user_input(messages) else {
         return false;
     };
     // 同一条用户消息只派发一次。
     let invocation = match request(&text, catalogue) {
-        Request::Invoke(invocation) if invocations.get(&session, &message).is_none() => invocation,
+        Request::Invoke(invocation) if invocations.get(session, &message).is_none() => invocation,
         _ => return false,
     };
     let name = invocation.name.clone();
-    let outcome = invoke(dispatcher, &session, &invocation).await;
-    invocations.record(&session, &message, name, outcome);
+    let outcome = invoke(dispatcher, session, &invocation).await;
+    invocations.record(session, &message, name, outcome);
     true
 }
 
@@ -304,27 +327,30 @@ pub async fn invoke<D: Dispatcher + ?Sized>(
     }
 }
 
-/// 这次请求里应该注入给模型的文字：用户指定的子代理现在是什么情况。
+/// 这次请求里应该交给模型的文字：用户指定的子代理现在是什么情况。没有指定子代理时
+/// 返回 `None`。
 ///
-/// 输入里没有子代理引用时返回空串。应当直接派发却没有记录时（派发服务没有挂载），
-/// 提醒模型调用派发工具。
-pub fn note(
+/// 先为还没有派发的子代理发起派发，再根据记录写出文字。`dispatcher` 为 `None` 表示派发
+/// 服务没有挂载：这时无法直接派发，文字退回到提醒模型调用派发工具。
+pub async fn attachment<D: Dispatcher + ?Sized>(
     messages: &[Message],
     session: &str,
     catalog: &SubagentCatalogService,
+    dispatcher: Option<&D>,
     invocations: &Invocations,
-) -> String {
-    let Some((message, text)) = last_user_input(messages) else {
-        return String::new();
-    };
-    match request(&text, catalog) {
-        Request::Unrelated => String::new(),
+) -> Option<String> {
+    let (message, text) = last_user_input(messages)?;
+    if let Some(dispatcher) = dispatcher {
+        invoke_for(messages, session, catalog, dispatcher, invocations).await;
+    }
+    Some(match request(&text, catalog) {
+        Request::Unrelated => return None,
         Request::Declined(reason) => decline(&reason),
         Request::Invoke(invocation) => match invocations.get(session, &message) {
             Some((agent, outcome)) if agent == invocation.name => report(&agent, &outcome),
             _ => fallback(&invocation.name),
         },
-    }
+    })
 }
 
 /// 最后一条用户消息的编号和文本；没有用户消息，或者文本为空时返回 `None`。

@@ -3,8 +3,8 @@
 use agent_runtime_contracts::execution_and_scheduling::AgentContext;
 use codeagent_plugin_extension_context::agent_mention::Dispatcher;
 use codeagent_plugin_extension_context::agent_mention::{
-    DISPATCH_TOOL, Invocations, MAX_RESULT_CHARS, MENTION_SECTION_NAME, Outcome, Reason, Request,
-    invoke_for, note, request,
+    DISPATCH_TOOL, Invocations, MAX_RESULT_CHARS, Outcome, Reason, Request, attachment, invoke_for,
+    request,
 };
 use codeagent_plugin_subagent_management::{AgentCatalog, SubagentConfig};
 use context_management_contracts::session::ConversationMessageExt as _;
@@ -140,6 +140,39 @@ impl Dispatcher for FakeDispatcher {
     }
 }
 
+/// 一条带任务的用户消息：请 `code-reviewer` 审查这次改动。
+fn review_request() -> Message {
+    user("m-1", "请让 @\"code-reviewer (agent)\" 审查这次改动。")
+}
+
+/// 派发服务没有挂载时，这次请求里告诉模型的文字。
+async fn recorded_note(
+    messages: &[Message],
+    session: &str,
+    catalogue: &SubagentCatalogService,
+    invocations: &Invocations,
+) -> Option<String> {
+    attachment(
+        messages,
+        session,
+        catalogue,
+        None::<&FakeDispatcher>,
+        invocations,
+    )
+    .await
+}
+
+/// 派发服务已挂载时，这次请求里告诉模型的文字；需要时先发起派发。
+async fn dispatching_note(
+    messages: &[Message],
+    session: &str,
+    catalogue: &SubagentCatalogService,
+    dispatcher: &FakeDispatcher,
+    invocations: &Invocations,
+) -> Option<String> {
+    attachment(messages, session, catalogue, Some(dispatcher), invocations).await
+}
+
 #[test]
 fn a_reference_inserted_by_the_tui_together_with_a_task_is_dispatched_directly() {
     let (_directory, catalogue) = catalogue();
@@ -254,13 +287,18 @@ async fn the_dispatch_asks_for_the_named_subagent_and_leaves_the_way_of_running_
     let (_directory, catalogue) = catalogue();
     let dispatcher = FakeDispatcher::new(Reply::Sync(Some("done".to_owned())));
     let invocations = Invocations::default();
-    let messages = [user(
-        "m-1",
-        "请让 @\"code-reviewer (agent)\" 审查这次改动。",
-    )];
-    let agent = agent_context("session-1", None);
+    let messages = [review_request()];
 
-    assert!(invoke_for(&agent, &messages, &catalogue, &dispatcher, &invocations).await);
+    assert!(
+        invoke_for(
+            &messages,
+            "session-1",
+            &catalogue,
+            &dispatcher,
+            &invocations
+        )
+        .await
+    );
 
     let calls = dispatcher.calls();
     assert_eq!(calls.len(), 1, "one dispatch for one user message");
@@ -278,24 +316,44 @@ async fn the_dispatch_asks_for_the_named_subagent_and_leaves_the_way_of_running_
 }
 
 #[tokio::test]
-async fn a_user_message_is_dispatched_once_and_a_subagent_never_dispatches() {
+async fn a_user_message_is_dispatched_once_and_main_sessions_are_told_apart() {
     let (_directory, catalogue) = catalogue();
     let dispatcher = FakeDispatcher::new(Reply::Sync(None));
     let invocations = Invocations::default();
-    let messages = [
-        user("m-0", "你好"),
-        user("m-1", "请让 @\"code-reviewer (agent)\" 审查这次改动。"),
-    ];
-    let main = agent_context("session-1", None);
-    let child = agent_context("session-2", Some("agent"));
+    let messages = [user("m-0", "你好"), review_request()];
 
-    // 子代理的输入由模型撰写，其中的 @ 不是用户写的，不处理。
-    assert!(!invoke_for(&child, &messages, &catalogue, &dispatcher, &invocations).await);
-    assert!(dispatcher.calls().is_empty());
+    // 运行时报告 session-1 的代理没有上级，它是主会话；session-2 的代理有上级，不是。
+    invocations.observe(&agent_context("session-1", None));
+    invocations.observe(&agent_context("session-2", Some("agent")));
+    assert!(invocations.is_main("session-1"));
+    assert!(!invocations.is_main("session-2"));
+    // 没有收到过报告的会话不当作主会话。
+    assert!(!invocations.is_main("session-3"));
+    // 会话结束后记录被清除。
+    invocations.forget("session-2");
+    assert!(!invocations.is_main("session-2"));
 
-    assert!(invoke_for(&main, &messages, &catalogue, &dispatcher, &invocations).await);
-    // 运行时为同一条用户消息再次开始运行时，不再派发。
-    assert!(!invoke_for(&main, &messages, &catalogue, &dispatcher, &invocations).await);
+    assert!(
+        invoke_for(
+            &messages,
+            "session-1",
+            &catalogue,
+            &dispatcher,
+            &invocations
+        )
+        .await
+    );
+    // 同一条用户消息再次经过时，不再派发。
+    assert!(
+        !invoke_for(
+            &messages,
+            "session-1",
+            &catalogue,
+            &dispatcher,
+            &invocations
+        )
+        .await
+    );
     assert_eq!(dispatcher.calls().len(), 1);
 
     // 新的一条用户消息可以再次派发。
@@ -304,7 +362,7 @@ async fn a_user_message_is_dispatched_once_and_a_subagent_never_dispatches() {
         .cloned()
         .chain([user("m-2", "再让 @\"test-writer (agent)\" 写测试")])
         .collect();
-    assert!(invoke_for(&main, &next, &catalogue, &dispatcher, &invocations).await);
+    assert!(invoke_for(&next, "session-1", &catalogue, &dispatcher, &invocations).await);
     assert_eq!(dispatcher.calls().len(), 2);
     assert_eq!(
         dispatcher.calls()[1].0.agent_type.as_deref(),
@@ -313,19 +371,15 @@ async fn a_user_message_is_dispatched_once_and_a_subagent_never_dispatches() {
 
     // 输入里没有可以派发的引用时不派发。
     let plain = [user("m-3", "请让 @\"nobody (agent)\" 做这件事")];
-    assert!(!invoke_for(&main, &plain, &catalogue, &dispatcher, &invocations).await);
-    assert!(!invoke_for(&main, &[], &catalogue, &dispatcher, &invocations).await);
+    assert!(!invoke_for(&plain, "session-1", &catalogue, &dispatcher, &invocations).await);
+    assert!(!invoke_for(&[], "session-1", &catalogue, &dispatcher, &invocations).await);
     assert_eq!(dispatcher.calls().len(), 2);
 }
 
 #[tokio::test]
 async fn the_outcome_follows_what_the_dispatch_module_returns() {
     let (_directory, catalogue) = catalogue();
-    let messages = [user(
-        "m-1",
-        "请让 @\"code-reviewer (agent)\" 审查这次改动。",
-    )];
-    let agent = agent_context("session-1", None);
+    let messages = [review_request()];
 
     let long = "结".repeat(MAX_RESULT_CHARS + 40);
     for (reply, expected) in [
@@ -357,7 +411,16 @@ async fn the_outcome_follows_what_the_dispatch_module_returns() {
     ] {
         let invocations = Invocations::default();
         let dispatcher = FakeDispatcher::new(reply);
-        assert!(invoke_for(&agent, &messages, &catalogue, &dispatcher, &invocations).await);
+        assert!(
+            invoke_for(
+                &messages,
+                "session-1",
+                &catalogue,
+                &dispatcher,
+                &invocations
+            )
+            .await
+        );
         assert_eq!(
             invocations.get("session-1", "m-1"),
             Some(("code-reviewer".to_owned(), expected))
@@ -370,39 +433,68 @@ async fn the_outcome_follows_what_the_dispatch_module_returns() {
     // 会话结束后记录被清除。
     let invocations = Invocations::default();
     let dispatcher = FakeDispatcher::new(Reply::Sync(None));
-    invoke_for(&agent, &messages, &catalogue, &dispatcher, &invocations).await;
+    invoke_for(
+        &messages,
+        "session-1",
+        &catalogue,
+        &dispatcher,
+        &invocations,
+    )
+    .await;
     invocations.forget("session-1");
     assert_eq!(invocations.get("session-1", "m-1"), None);
 }
 
-#[test]
-fn the_model_is_told_what_happened_to_the_subagent_the_user_asked_for() {
+#[tokio::test]
+async fn the_subagent_is_dispatched_while_the_request_is_assembled() {
     let (_directory, catalogue) = catalogue();
-    let messages = [user(
-        "m-1",
-        "请让 @\"code-reviewer (agent)\" 审查这次改动。",
-    )];
-    let session = "session-1";
+    let dispatcher = FakeDispatcher::new(Reply::Sync(Some("两处问题".to_owned())));
     let invocations = Invocations::default();
-    let text = |invocations: &Invocations, messages: &[Message]| {
-        note(messages, session, &catalogue, invocations)
-    };
+    let messages = [review_request()];
 
-    // 已经直接派发并且完成：把结果交给模型转述。
-    invocations.record(
-        session,
-        "m-1",
-        "code-reviewer".to_owned(),
-        Outcome::Finished {
-            content: Some("两处问题".to_owned()),
-        },
-    );
-    let done = text(&invocations, &messages);
-    assert!(done.contains("程序已经把任务交给它，它已经完成"), "{done}");
-    assert!(done.contains("<result>\n两处问题\n</result>"), "{done}");
-    assert!(done.contains("不要再次派发"), "{done}");
+    // 第一次组装这条消息的请求：派发，并把结果交给模型。
+    let note = attachment(
+        &messages,
+        "session-1",
+        &catalogue,
+        Some(&dispatcher),
+        &invocations,
+    )
+    .await
+    .expect("the user named a subagent");
+    assert!(note.contains("<result>\n两处问题\n</result>"), "{note}");
+    assert!(note.contains("不要再次派发"), "{note}");
+    assert_eq!(dispatcher.calls().len(), 1);
+
+    // 同一轮里再次组装请求（例如工具调用之后）：结果照常告诉模型，但不再派发。
+    let again = attachment(
+        &messages,
+        "session-1",
+        &catalogue,
+        Some(&dispatcher),
+        &invocations,
+    )
+    .await
+    .expect("the user named a subagent");
+    assert!(again.contains("<result>\n两处问题\n</result>"), "{again}");
+    assert_eq!(dispatcher.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn the_model_is_told_what_happened_to_the_subagent_the_user_asked_for() {
+    let (_directory, catalogue) = catalogue();
+    let messages = [review_request()];
+    let session = "session-1";
+    macro_rules! text {
+        ($invocations:expr) => {
+            recorded_note(&messages, session, &catalogue, $invocations)
+                .await
+                .unwrap_or_default()
+        };
+    }
 
     // 在后台运行。
+    let invocations = Invocations::default();
     invocations.record(
         session,
         "m-1",
@@ -411,7 +503,7 @@ fn the_model_is_told_what_happened_to_the_subagent_the_user_asked_for() {
             task_id: "task-3".to_owned(),
         },
     );
-    let running = text(&invocations, &messages);
+    let running = text!(&invocations);
     assert!(
         running.contains("它正在后台运行（任务 `task-3`）"),
         "{running}"
@@ -427,7 +519,7 @@ fn the_model_is_told_what_happened_to_the_subagent_the_user_asked_for() {
             reason: "too many subagents".to_owned(),
         },
     );
-    let failed = text(&invocations, &messages);
+    let failed = text!(&invocations);
     assert!(failed.contains("但是没有成功"), "{failed}");
     assert!(
         failed.contains("<reason>\ntoo many subagents\n</reason>"),
@@ -435,8 +527,18 @@ fn the_model_is_told_what_happened_to_the_subagent_the_user_asked_for() {
     );
     assert!(!failed.contains("请调用 Agent 工具"), "{failed}");
 
-    // 没有直接派发过（派发服务没有挂载）：提醒模型调用派发工具。
-    let fallback = text(&Invocations::default(), &messages);
+    // 结束了但没有输出。
+    invocations.record(
+        session,
+        "m-1",
+        "code-reviewer".to_owned(),
+        Outcome::Finished { content: None },
+    );
+    let empty = text!(&invocations);
+    assert!(empty.contains("没有产生任何输出"), "{empty}");
+
+    // 派发服务没有挂载：无法直接派发，提醒模型调用派发工具。
+    let fallback = text!(&Invocations::default());
     assert!(fallback.contains("请调用 Agent 工具完成派发"), "{fallback}");
     assert!(
         fallback.contains("subagent_type 填写 `code-reviewer`"),
@@ -451,62 +553,67 @@ fn the_model_is_told_what_happened_to_the_subagent_the_user_asked_for() {
         "code-reviewer".to_owned(),
         Outcome::Finished { content: None },
     );
-    assert!(text(&earlier, &messages).contains("请调用 Agent 工具完成派发"));
+    assert!(text!(&earlier).contains("请调用 Agent 工具完成派发"));
 }
 
-#[test]
-fn the_model_is_told_why_a_reference_was_not_dispatched() {
+#[tokio::test]
+async fn the_model_is_told_why_a_reference_was_not_dispatched() {
     let (_directory, catalogue) = catalogue();
-    let text = |input: &str| {
-        note(
-            &[user("m-1", input)],
-            "session-1",
-            &catalogue,
-            &Invocations::default(),
-        )
-    };
+    let dispatcher = FakeDispatcher::new(Reply::Sync(None));
+    macro_rules! text {
+        ($input:expr) => {
+            dispatching_note(
+                &[user("m-1", $input)],
+                "session-1",
+                &catalogue,
+                &dispatcher,
+                &Invocations::default(),
+            )
+            .await
+            .unwrap_or_default()
+        };
+    }
 
-    assert!(text("请让 @\"nobody (agent)\" 做这件事").contains("没有这个名称的子代理"));
-    assert!(text("请让 @\"lead (agent)\" 安排工作").contains("它不能作为子代理派发"));
-    assert!(text("@\"code-reviewer (agent)\"").contains("但没有说明要它做什么"));
-    let many = text("让 @\"test-writer (agent)\" 写测试，再让 @\"code-reviewer (agent)\" 审查。");
+    assert!(text!("请让 @\"nobody (agent)\" 做这件事").contains("没有这个名称的子代理"));
+    assert!(text!("请让 @\"lead (agent)\" 安排工作").contains("它不能作为子代理派发"));
+    assert!(text!("@\"code-reviewer (agent)\"").contains("但没有说明要它做什么"));
+    let many = text!("让 @\"test-writer (agent)\" 写测试，再让 @\"code-reviewer (agent)\" 审查。");
     assert!(many.contains("`test-writer`、`code-reviewer`"), "{many}");
     assert!(many.contains(DISPATCH_TOOL), "{many}");
+    // 这些情况都没有派发。
+    assert!(dispatcher.calls().is_empty());
 }
 
-#[test]
-fn nothing_is_added_when_the_user_did_not_name_a_subagent() {
+#[tokio::test]
+async fn nothing_is_added_when_the_user_did_not_name_a_subagent() {
     let (_directory, catalogue) = catalogue();
-    let invocations = Invocations::default();
-    assert_eq!(
-        note(
-            &[user("m-1", "你好")],
-            "session-1",
-            &catalogue,
-            &invocations
-        ),
-        ""
-    );
-    assert_eq!(
-        note(
-            &[user("m-1", "@code-reviewer 请审查")],
-            "session-1",
-            &catalogue,
-            &invocations
-        ),
-        ""
-    );
+    let dispatcher = FakeDispatcher::new(Reply::Sync(None));
+    macro_rules! text {
+        ($messages:expr) => {
+            dispatching_note(
+                $messages,
+                "session-1",
+                &catalogue,
+                &dispatcher,
+                &Invocations::default(),
+            )
+            .await
+        };
+    }
+
+    assert_eq!(text!(&[user("m-1", "你好")]), None);
+    assert_eq!(text!(&[user("m-1", "@code-reviewer 请审查")]), None);
     // 只有更早的消息里指定了子代理，最后一条没有。
     let messages = [
         user("m-0", "让 @\"code-reviewer (agent)\" 审查"),
         user("m-1", "谢谢"),
     ];
-    assert_eq!(note(&messages, "session-1", &catalogue, &invocations), "");
-    assert_eq!(note(&[], "session-1", &catalogue, &invocations), "");
+    assert_eq!(text!(&messages), None);
+    assert_eq!(text!(&[]), None);
+    assert!(dispatcher.calls().is_empty());
 }
 
 #[test]
-fn the_section_and_the_tool_have_stable_names() {
-    assert_eq!(MENTION_SECTION_NAME, "requested_subagents");
+fn the_dispatch_tool_has_a_stable_name() {
     assert_eq!(DISPATCH_TOOL, "Agent");
 }
