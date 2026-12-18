@@ -137,70 +137,7 @@ pub(crate) fn install(
     context: &PluginRunContext,
     activation: Arc<UnitActivation>,
 ) -> io::Result<()> {
-    let created = activation.clone();
-    context
-        .on(Listener::<SessionCreatedEvent>::observer(
-            move |_, envelope: EventEnvelope<SessionCreatedPayload>| {
-                let activation = created.clone();
-                let cwd = envelope.properties.cwd.clone();
-                async move {
-                    activation
-                        .bridge
-                        .record_session_cwd(envelope.session_id().as_str(), &cwd);
-                    activation
-                        .bridge
-                        .session_opened(envelope.session_id().as_str())
-                        .await;
-                    Ok(())
-                }
-            },
-        ))
-        .map_err(io::Error::other)?;
-    let restored = activation.clone();
-    context
-        .on(Listener::<SessionStateRestoredEvent>::observer(
-            move |_, envelope: EventEnvelope<SessionStateRestoredPayload>| {
-                let activation = restored.clone();
-                let cwd = envelope.properties.cwd.clone();
-                async move {
-                    activation
-                        .bridge
-                        .record_session_cwd(envelope.session_id().as_str(), &cwd);
-                    Ok(())
-                }
-            },
-        ))
-        .map_err(io::Error::other)?;
-    let moved = activation.clone();
-    context
-        .on(Listener::<SessionCwdChangeEvent>::observer(
-            move |_, envelope: EventEnvelope<SessionCwdChangePayload>| {
-                let activation = moved.clone();
-                let cwd = envelope.properties.directory.clone();
-                async move {
-                    activation
-                        .bridge
-                        .record_session_cwd(envelope.session_id().as_str(), &cwd);
-                    Ok(())
-                }
-            },
-        ))
-        .map_err(io::Error::other)?;
-    let closed = activation.clone();
-    context
-        .on(Listener::<SessionClosedEvent>::observer(
-            move |_, envelope: EventEnvelope<SessionClosedPayload>| {
-                let activation = closed.clone();
-                async move {
-                    activation
-                        .bridge
-                        .session_closed(envelope.session_id().as_str())
-                        .await;
-                    Ok(())
-                }
-            },
-        ))
-        .map_err(io::Error::other)?;
+    install_session_cwd(context, &activation.bridge)?;
     context
         .on(Listener::<LoopLifecycleWaterfall>::around(
             move |_, input, next| {
@@ -217,6 +154,67 @@ pub(crate) fn install(
                     }
                     next.run(input).await
                 })
+            },
+        ))
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+/// 记录会话工作目录的监听器。写入必须先于 `session_opened` 的策略判断，否则
+/// 项目级插件扩展会对刚创建的会话不可见。
+pub(crate) fn install_session_cwd(
+    context: &PluginRunContext,
+    bridge: &SidecarBridge,
+) -> io::Result<()> {
+    let created = bridge.clone();
+    context
+        .on(Listener::<SessionCreatedEvent>::observer(
+            move |_, envelope: EventEnvelope<SessionCreatedPayload>| {
+                let bridge = created.clone();
+                let cwd = envelope.properties.cwd.clone();
+                async move {
+                    bridge.record_session_cwd(envelope.session_id().as_str(), &cwd);
+                    bridge.session_opened(envelope.session_id().as_str()).await;
+                    Ok(())
+                }
+            },
+        ))
+        .map_err(io::Error::other)?;
+    let restored = bridge.clone();
+    context
+        .on(Listener::<SessionStateRestoredEvent>::observer(
+            move |_, envelope: EventEnvelope<SessionStateRestoredPayload>| {
+                let bridge = restored.clone();
+                let cwd = envelope.properties.cwd.clone();
+                async move {
+                    bridge.record_session_cwd(envelope.session_id().as_str(), &cwd);
+                    Ok(())
+                }
+            },
+        ))
+        .map_err(io::Error::other)?;
+    let moved = bridge.clone();
+    context
+        .on(Listener::<SessionCwdChangeEvent>::observer(
+            move |_, envelope: EventEnvelope<SessionCwdChangePayload>| {
+                let bridge = moved.clone();
+                let cwd = envelope.properties.directory.clone();
+                async move {
+                    bridge.record_session_cwd(envelope.session_id().as_str(), &cwd);
+                    Ok(())
+                }
+            },
+        ))
+        .map_err(io::Error::other)?;
+    let closed = bridge.clone();
+    context
+        .on(Listener::<SessionClosedEvent>::observer(
+            move |_, envelope: EventEnvelope<SessionClosedPayload>| {
+                let bridge = closed.clone();
+                async move {
+                    bridge.session_closed(envelope.session_id().as_str()).await;
+                    Ok(())
+                }
             },
         ))
         .map_err(io::Error::other)?;

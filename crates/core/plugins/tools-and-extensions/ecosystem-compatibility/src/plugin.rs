@@ -16,7 +16,7 @@ use context_management_contracts::session::service::{
     ActiveSession as CoreActiveSession, ActiveSessionChangedEvent, ActiveSessionService,
 };
 use cordis_plugin_sdk::{InjectSpec, Listener, Plugin, PluginRunContext};
-use plugin_management_contracts::PluginExtensionService;
+use plugin_management_contracts::{PluginExtensionService, PluginManagementService};
 use std::path::Path;
 use std::{convert::Infallible, io, sync::Arc};
 use tool_execution_contracts::{ScopeKey, ToolRuntimeService};
@@ -58,6 +58,8 @@ impl Plugin for ExtensionSidecarPlugin {
             .require::<ToolRuntimeService>()
             .require::<SseEventBusService>()
             .optional::<ActiveSessionService>()
+            // 插件管理先于本插件挂载；它没有挂载时扩展服务仍然发布，只是没人登记。
+            .optional::<PluginManagementService>()
     }
 
     async fn apply(
@@ -80,9 +82,23 @@ impl Plugin for ExtensionSidecarPlugin {
                 config.bridge.clone(),
                 Some(Arc::clone(&activation)),
             );
+            let service = Arc::new(PluginExtensionService::new(registry));
             context
-                .provide(Arc::new(PluginExtensionService::new(registry)))
+                .provide(Arc::clone(&service))
                 .map_err(io::Error::other)?;
+            // 主动登记：插件管理不再声明本服务为可选依赖，避免 Cordis 因可选依赖
+            // 出现而重启它、重复登记技能/命令/子代理/MCP。
+            if let Ok(management) = context.service_snapshot::<PluginManagementService>()
+                && let Err(error) = management
+                    .register_extension_service(Arc::clone(&service))
+                    .await
+            {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    error = %error,
+                    "plugin management refused the extension service"
+                );
+            }
         }
         if let Err(error) = activation::install(&context, activation.clone()) {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension unit activation setup failed");

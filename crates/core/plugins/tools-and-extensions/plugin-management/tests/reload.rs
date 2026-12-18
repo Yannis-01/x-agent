@@ -366,12 +366,16 @@ async fn reload_reports_extension_failures() {
 }
 
 #[tokio::test]
-async fn reload_reports_poller_extension_failure() {
+async fn reload_reports_extension_failure_found_by_direct_registration() {
     let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let (_directory, catalog, _service) = extension_fixture(Arc::clone(&failing)).await;
     catalog.reconcile().await;
-    // 轮询路径发现的失败只写入 last_extension_report，等待下一次重载汇报。
-    catalog.reconcile_extensions_from_cache().await;
+    // 直接登记路径发现的失败只写入 pending，等待下一次重载汇报；这条路径不经过
+    // 完整 reconcile。
+    let service = plugin_management_contracts::PluginExtensionService::new(FailingBackend {
+        failing: Arc::clone(&failing),
+    });
+    catalog.register_extension_service(Arc::new(service)).await;
     assert_eq!(
         catalog
             .last_extension_report()

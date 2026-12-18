@@ -64,7 +64,7 @@ impl ExtensionKey {
     fn new(source: &PluginExtensionSource, file: &str) -> Self {
         Self {
             plugin_name: source.plugin.clone(),
-            version: source.version.clone(),
+            version: normalize_version(&source.version),
             marketplace: source.marketplace.clone(),
             scope: source.scope.as_str(),
             project: source.project.as_deref().map(normalize),
@@ -89,12 +89,31 @@ impl ExtensionKey {
     /// 这个条目是否属于 `source` 这份安装。
     fn belongs_to(&self, source: &PluginExtensionSource) -> bool {
         self.plugin_name == source.plugin
-            && self.version == source.version
+            && self.version == normalize_version(&source.version)
             && self.marketplace == source.marketplace
             && self.scope == source.scope.as_str()
             && self.project == source.project.as_deref().map(normalize)
             && self.root == normalize(&source.root)
     }
+}
+
+/// 规范化版本：`1.0` 与 `1` 都写成 `1.0.0`，非法版本回退 `0.0.0`。
+fn normalize_version(version: &str) -> String {
+    let parts: Vec<&str> = version.trim().split('.').collect();
+    if !parts.is_empty()
+        && parts.len() <= 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return format!(
+            "{}.{}.{}",
+            parts.first().copied().unwrap_or("0"),
+            parts.get(1).copied().unwrap_or("0"),
+            parts.get(2).copied().unwrap_or("0")
+        );
+    }
+    "0.0.0".to_owned()
 }
 
 /// 安装根目录与项目目录的 SHA-256 摘要，取前 32 位十六进制。
@@ -238,6 +257,7 @@ impl ExtensionRegistry {
             .collect();
         let mut stale = stale;
         stale.sort();
+        let mut tools_changed = false;
         for key in stale {
             let Some(entry) = entries.get(&key).cloned() else {
                 continue;
@@ -253,7 +273,7 @@ impl ExtensionRegistry {
                     entries.remove(&key);
                     if registered {
                         report.removed = report.removed.saturating_add(1);
-                        self.refresh_tools().await;
+                        tools_changed = true;
                     }
                 }
                 Err(error) => {
@@ -278,7 +298,7 @@ impl ExtensionRegistry {
                     // 并在下一次 reconcile 重试，失败进入报告。
                     if ready && !loaded.contains(&plugin_id) {
                         match self.bridge.load_plugin(request).await {
-                            Ok(_) => {}
+                            Ok(_) => tools_changed = true,
                             Err(error) => {
                                 if let Some(entry) = entries.get_mut(&key) {
                                     entry.state = EntryState::PendingRegister;
@@ -311,6 +331,7 @@ impl ExtensionRegistry {
                     if let Some(entry) = entries.get_mut(&key) {
                         entry.state = EntryState::Registered;
                     }
+                    tools_changed = true;
                 }
                 _ => {
                     match self
@@ -333,6 +354,7 @@ impl ExtensionRegistry {
                                 },
                             );
                             report.registered = report.registered.saturating_add(1);
+                            tools_changed = true;
                         }
                         Err(error) => {
                             let stage = if ready {
@@ -355,8 +377,9 @@ impl ExtensionRegistry {
                 }
             }
         }
-        // 一次 reconcile 结束后统一刷新一次工具目录，避免逐条重装。
-        if report.registered > 0 || report.removed > 0 {
+        // 一次 reconcile 结束后统一刷新一次工具目录，避免逐条重装。重试装载成功、
+        // 卸载成功与重新启用取消移除都会改变工具集合。
+        if tools_changed {
             self.refresh_tools().await;
         }
         report
@@ -376,14 +399,19 @@ fn discover(source: &PluginExtensionSource) -> Discovered {
     let root = normalize(&source.root);
     let directory = root.join(EXTENSION_DIR);
     // `extensions` 自身是符号链接时不跟随：扫描根必须在插件安装目录内。
-    let Ok(metadata) = directory.symlink_metadata() else {
-        discovered.failures.push(failure(
-            &ExtensionKey::new(source, ""),
-            PluginExtensionStage::Scan,
-            "extensions directory cannot be inspected",
-        ));
-        discovered.scan_failed = true;
-        return discovered;
+    let metadata = match directory.symlink_metadata() {
+        Ok(metadata) => metadata,
+        // 没有 `extensions/` 目录是正常情况：不注册、不报告失败。
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return discovered,
+        Err(_) => {
+            discovered.failures.push(failure(
+                &ExtensionKey::new(source, ""),
+                PluginExtensionStage::Scan,
+                "extensions directory cannot be inspected",
+            ));
+            discovered.scan_failed = true;
+            return discovered;
+        }
     };
     if metadata.file_type().is_symlink() {
         discovered.failures.push(failure(

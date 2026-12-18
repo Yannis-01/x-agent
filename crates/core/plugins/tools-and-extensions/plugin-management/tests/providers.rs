@@ -6,7 +6,10 @@ use codeagent_plugin_plugin_management::{
 };
 use codeagent_plugin_skill_management::SkillCatalog;
 use codeagent_plugin_subagent_management::{AgentCatalog, SubagentConfig};
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, PreparedPlugin, Runtime};
+use cordis_plugin_sdk::sdk::PropertyContextExt;
+use cordis_plugin_sdk::{
+    InjectSpec, Plugin, PluginRunContext, PreparedPlugin, Runtime, ServiceVisibility,
+};
 use plugin_management_contracts::{
     AddMarketplaceRequest, InstallRequest, PluginExtensionBackend, PluginExtensionFailure,
     PluginExtensionFuture, PluginExtensionReport, PluginExtensionSource, PluginExtensionStage,
@@ -572,7 +575,7 @@ async fn full_reconcile_does_not_deadlock() {
 }
 
 #[tokio::test]
-async fn retire_clears_plugin_extensions() {
+async fn retire_unregisters_plugin_extensions() {
     let fixture = extension_fixture().await;
     install_extension_plugin(&fixture.service, PluginScope::User, None).await;
     fixture.catalog.reconcile().await;
@@ -607,37 +610,40 @@ async fn retire_continues_after_failed_extension_unload() {
 }
 
 // ---------------------------------------------------------------------------
-// 服务发现轮询
+// sidecar 主动登记扩展服务
 // ---------------------------------------------------------------------------
 
-/// 环境变量是进程级的，轮询相关用例串行执行。
-static POLLER_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// 新建一个宿主运行时。
+fn plugin_runtime() -> Runtime {
+    Runtime::new(tokio::runtime::Handle::current())
+}
 
-/// 挂载插件管理。扩展服务由调用方稍后发布到同一个运行时。
-async fn mount_plugin_management(directory: &Path) -> (Runtime, cordis_plugin_sdk::FiberHandle) {
-    let runtime = Runtime::new(tokio::runtime::Handle::current());
+/// 挂载插件管理。可选依赖必须在此之前发布。
+async fn mount_plugin_management(
+    runtime: &Runtime,
+    directory: &Path,
+) -> cordis_plugin_sdk::FiberHandle {
     let context = runtime.context();
     let project = directory.join("project");
     fs::create_dir_all(&project).unwrap();
     let config = PluginConfig::new(directory.join("root"), &project);
-    let fiber = context
+    context
         .spawn(PreparedPlugin::prepare(PluginManagementPlugin, config).unwrap())
         .await
-        .unwrap();
-    (runtime, fiber)
+        .unwrap()
 }
 
-/// 把扩展服务发布到运行时的测试插件。
-struct PublishExtensionService;
+/// 把技能目录发布到运行时的测试插件。
+struct PublishSkillCatalog(Arc<SkillCatalogService>);
 
-impl Plugin for PublishExtensionService {
-    type Config = Arc<plugin_management_contracts::PluginExtensionService>;
-    type Input = Arc<plugin_management_contracts::PluginExtensionService>;
+impl Plugin for PublishSkillCatalog {
+    type Config = Arc<SkillCatalogService>;
+    type Input = Arc<SkillCatalogService>;
     type PrepareError = std::convert::Infallible;
     type ApplyError = std::io::Error;
 
     fn name(&self) -> &str {
-        "test-publish-extension-service"
+        "test-publish-skill-catalog"
     }
 
     fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
@@ -653,6 +659,7 @@ impl Plugin for PublishExtensionService {
         context: PluginRunContext,
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
+        let _ = self;
         context
             .provide(Arc::clone(config))
             .map(|_| ())
@@ -660,63 +667,77 @@ impl Plugin for PublishExtensionService {
     }
 }
 
-async fn publish_extension_service(runtime: &Runtime, backend: &Arc<RecordingBackend>) {
-    let service = Arc::new(plugin_management_contracts::PluginExtensionService::new(
-        backend.as_ref().clone(),
-    ));
+async fn publish_skill_catalog(runtime: &Runtime, skills: &Arc<SkillCatalogService>) {
     runtime
         .context()
-        .spawn(PreparedPlugin::prepare(PublishExtensionService, service).unwrap())
+        .spawn(
+            PreparedPlugin::prepare(PublishSkillCatalog(Arc::clone(skills)), Arc::clone(skills))
+                .unwrap(),
+        )
         .await
         .unwrap();
 }
 
 #[tokio::test]
-async fn poller_discovers_a_late_service() {
-    let _guard = POLLER_ENV.lock().unwrap();
-    unsafe {
-        std::env::remove_var("CODEAGENT_PLUGIN_EXTENSIONS");
-        std::env::remove_var("CODEAGENT_PLUGIN_EXTENSIONS_DISCOVERY_TIMEOUT_MS");
-    }
+async fn direct_registration_reconciles_extensions_once() {
     let directory = tempfile::tempdir().unwrap();
-    let (runtime, fiber) = mount_plugin_management(directory.path()).await;
-    let backend = RecordingBackend::new();
+    let runtime = plugin_runtime();
+    let skills = Arc::new(SkillCatalogService::new(SkillCatalog::new(None)));
+    publish_skill_catalog(&runtime, &skills).await;
+    let fiber = mount_plugin_management(&runtime, directory.path()).await;
 
-    // 服务晚于插件管理挂载：轮询发现后只对齐扩展，不重复登记其他组件。
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    publish_extension_service(&runtime, &backend).await;
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while backend.sources().is_empty() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the poller must discover the service"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert_eq!(backend.sources().len(), 1);
-    fiber.dispose().await.unwrap();
-}
-
-#[tokio::test]
-async fn disabled_flag_skips_poller() {
-    let _guard = POLLER_ENV.lock().unwrap();
-    unsafe {
-        std::env::set_var("CODEAGENT_PLUGIN_EXTENSIONS", "0");
-        std::env::remove_var("CODEAGENT_PLUGIN_EXTENSIONS_DISCOVERY_TIMEOUT_MS");
-    }
-    let directory = tempfile::tempdir().unwrap();
-    let (runtime, fiber) = mount_plugin_management(directory.path()).await;
-    let backend = RecordingBackend::new();
-    publish_extension_service(&runtime, &backend).await;
-
-    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-    assert!(
-        backend.sources().is_empty(),
-        "the poller must not start when the flag is off"
+    // 安装一个带技能的插件：插件管理在挂载与安装时各登记一次组件。
+    let service = runtime
+        .context()
+        .reflect()
+        .get::<PluginManagementService>(ServiceVisibility::Published)
+        .unwrap()
+        .expect("plugin management service");
+    let team = directory.path().join("team");
+    write(
+        &team,
+        ".cac-plugin/marketplace.json",
+        r#"{"name":"team","owner":{"name":"Platform"},"plugins":[{"name":"toolkit"}]}"#,
     );
+    write(
+        &team,
+        "plugins/toolkit/.cac-plugin/plugin.json",
+        r#"{"name":"toolkit","version":"1.0.0"}"#,
+    );
+    write(
+        &team,
+        "plugins/toolkit/skills/review/SKILL.md",
+        "---\nname: review\ndescription: Review changes\n---\nReview the changes.\n",
+    );
+    service
+        .add_marketplace(&AddMarketplaceRequest {
+            source: team.to_string_lossy().into_owned(),
+            directory: None,
+        })
+        .await
+        .unwrap();
+    install_extension_plugin(&service, PluginScope::User, None).await;
+    let registered_skills = skills.list_at(None).unwrap().len();
+    assert_eq!(registered_skills, 1);
+
+    let backend = RecordingBackend::new();
+    service
+        .register_extension_service(Arc::new(
+            plugin_management_contracts::PluginExtensionService::new(backend.as_ref().clone()),
+        ))
+        .await
+        .unwrap();
+
+    // 只对齐扩展一次，且不重复登记技能。
+    assert_eq!(backend.sources().len(), 1);
+    assert_eq!(skills.list_at(None).unwrap().len(), 1);
+
+    // 同一个服务句柄仍然可用：插件管理没有因为登记而重启。
+    service
+        .list(None, &PluginListFilter::default())
+        .await
+        .unwrap();
     fiber.dispose().await.unwrap();
-    unsafe { std::env::remove_var("CODEAGENT_PLUGIN_EXTENSIONS") };
 }
 
 #[tokio::test]

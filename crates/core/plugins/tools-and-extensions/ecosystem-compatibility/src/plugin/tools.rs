@@ -94,7 +94,7 @@ fn register_tool(
     };
     // 同一插件的两个脚本声明同名工具时，用脚本文件名词干区分，两个都能进目录。
     if !used.insert(registered.clone()) {
-        let stem = extension_file_stem(&plugin_id).unwrap_or_default();
+        let stem = extension_file_stem(&plugin_id).unwrap_or("extension");
         registered = format!("{registered}.{stem}");
         used.insert(registered.clone());
     }
@@ -116,7 +116,7 @@ fn register_tool(
 fn extension_file_stem(plugin_id: &str) -> Option<&str> {
     let file = plugin_id.rsplit(':').next()?;
     let name = file.rsplit('/').next()?;
-    Some(name.split('.').next().unwrap_or(name))
+    name.split('.').next().filter(|stem| !stem.is_empty())
 }
 
 /// 插件扩展 ID 里的插件名；旧扩展返回 `None`。

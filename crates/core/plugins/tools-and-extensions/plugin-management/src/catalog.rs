@@ -780,8 +780,8 @@ impl PluginCatalog {
         self.last_extension_report()
     }
 
-    /// 用缓存的已启用实例重新对齐扩展。扩展服务晚于插件管理发布时，服务发现
-    /// 轮询调用这条路径，不重复登记技能、命令、子代理和 MCP 服务器。
+    /// 用缓存的已启用实例重新对齐扩展。sidecar 登记扩展服务时调用这条路径，
+    /// 不重复登记技能、命令、子代理和 MCP 服务器。
     pub async fn reconcile_extensions_from_cache(&self) -> Option<PluginExtensionReport> {
         // 先取 reconciling 锁再读缓存：并发的完整 reconcile 可能正在更新缓存，先读
         // 会用旧实例列表把新状态改回去。
@@ -792,6 +792,25 @@ impl PluginCatalog {
             .unwrap_or_else(|error| error.into_inner())
             .clone();
         self.reconcile_extensions_locked(&instances).await
+    }
+
+    /// 登记 sidecar 发布的扩展服务：写入晚绑定句柄，再用缓存的已启用实例对齐
+    /// 扩展。只走扩展路径，不重复登记技能、命令、子代理和 MCP 服务器。
+    pub async fn register_extension_service(
+        &self,
+        service: Arc<plugin_management_contracts::PluginExtensionService>,
+    ) {
+        *self.catalogs.extension_handle().write().await = Some(service);
+        if let Some(report) = self.reconcile_extensions_from_cache().await {
+            tracing::info!(
+                target: "codeagent_extension_sidecar",
+                registered = report.registered,
+                removed = report.removed,
+                skipped = report.skipped,
+                failures = report.failures.len(),
+                "plugin extensions reconciled after the sidecar registered"
+            );
+        }
     }
 
     /// 让扩展集合与 `instances` 一致。`retire` 用空列表清理全部插件扩展。
@@ -1494,6 +1513,16 @@ const MARKETPLACE_FILE: &str = marketplace::MARKETPLACE_MANIFEST;
 pub struct SharedPluginCatalog(pub Arc<PluginCatalog>);
 
 impl PluginManagementBackend for SharedPluginCatalog {
+    fn register_extension_service<'a>(
+        &'a self,
+        service: Arc<plugin_management_contracts::PluginExtensionService>,
+    ) -> PluginFuture<'a, ()> {
+        Box::pin(async move {
+            self.0.register_extension_service(service).await;
+            Ok(())
+        })
+    }
+
     fn list<'a>(
         &'a self,
         directory: Option<&'a Path>,

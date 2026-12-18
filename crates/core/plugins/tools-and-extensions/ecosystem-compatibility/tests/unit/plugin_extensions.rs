@@ -19,6 +19,7 @@ struct RecordingTransport {
     starts: AtomicUsize,
     fail_load: Arc<AtomicBool>,
     fail_unload: Arc<AtomicBool>,
+    tools: bool,
 }
 
 impl RecordingTransport {
@@ -30,6 +31,7 @@ impl RecordingTransport {
             starts: AtomicUsize::new(0),
             fail_load: Arc::new(AtomicBool::new(false)),
             fail_unload: Arc::new(AtomicBool::new(false)),
+            tools: false,
         })
     }
 
@@ -41,6 +43,20 @@ impl RecordingTransport {
             starts: AtomicUsize::new(0),
             fail_load: Arc::new(AtomicBool::new(false)),
             fail_unload: Arc::new(AtomicBool::new(false)),
+            tools: false,
+        })
+    }
+
+    /// 在线且清单里声明一个 `lookup` 工具。
+    fn online_with_tools() -> Arc<Self> {
+        Arc::new(Self {
+            incoming: AsyncMutex::new(None),
+            sent: Arc::new(StdMutex::new(Vec::new())),
+            online: true,
+            starts: AtomicUsize::new(0),
+            fail_load: Arc::new(AtomicBool::new(false)),
+            fail_unload: Arc::new(AtomicBool::new(false)),
+            tools: true,
         })
     }
 
@@ -65,6 +81,7 @@ impl SidecarTransport for RecordingTransport {
                 online: self.online,
                 fail_load: Arc::clone(&self.fail_load),
                 fail_unload: Arc::clone(&self.fail_unload),
+                tools: self.tools,
             }),
         ))
     }
@@ -96,6 +113,7 @@ struct RecordingWriter {
     online: bool,
     fail_load: Arc<AtomicBool>,
     fail_unload: Arc<AtomicBool>,
+    tools: bool,
 }
 
 #[async_trait::async_trait]
@@ -158,7 +176,15 @@ impl RecordingWriter {
                         "params": {
                             "pluginId": plugin_id,
                             "hooks": [],
-                            "tools": [],
+                            "tools": if self.tools {
+                                vec![serde_json::json!({
+                                    "name": "lookup",
+                                    "description": "Look up",
+                                    "parameters": {"type": "object"}
+                                })]
+                            } else {
+                                Vec::new()
+                            },
                             "commands": [],
                             "subscriptions": []
                         }
@@ -253,6 +279,23 @@ async fn plugin_without_extensions_registers_nothing() {
     assert_eq!(report.removed, 0);
     assert_eq!(report.skipped, 0);
     assert!(report.failures.is_empty());
+}
+
+#[tokio::test]
+async fn plugin_without_extensions_directory_registers_nothing() {
+    // 完全不创建 `extensions/`：正常情况，不注册、不报告失败。
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("demo");
+    std::fs::create_dir_all(&root).unwrap();
+    let registry = registry(RecordingTransport::offline());
+    let report = registry
+        .reconcile(&[source(&root, PluginScope::User, None)])
+        .await;
+
+    assert_eq!(report.registered, 0);
+    assert_eq!(report.removed, 0);
+    assert_eq!(report.skipped, 0);
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
 }
 
 #[tokio::test]
@@ -383,8 +426,10 @@ async fn plugin_id_uses_the_normalized_version() {
     let (_directory, root) = plugin_root();
     write(&root, "extensions/a.ts", "export {}\n");
     let registry = registry(RecordingTransport::offline());
-    let normalized = source(&root, PluginScope::User, None);
-    registry.reconcile(&[normalized]).await;
+    // 安装记录里的简写版本：ID 必须使用规范化后的 `1.0.0`。
+    let mut short = source(&root, PluginScope::User, None);
+    short.version = "1.0".to_owned();
+    registry.reconcile(&[short]).await;
     let entries = registry.entries.lock().await;
     assert!(
         entries
@@ -680,6 +725,37 @@ async fn cold_start_load_failure_is_retried() {
 }
 
 #[tokio::test]
+async fn cold_start_retry_refreshes_tools() {
+    let (_directory, root) = plugin_root();
+    write(&root, "extensions/a.ts", "export {}\n");
+    let transport = RecordingTransport::online_with_tools();
+    transport.fail_load.store(true, Ordering::SeqCst);
+    let registry = registry(Arc::clone(&transport));
+    let sources = [source(&root, PluginScope::User, None)];
+    registry.reconcile(&sources).await;
+    let key = registry.entries.lock().await.keys().next().unwrap().clone();
+
+    // 冷启动装载失败：工具不在目录里。
+    registry.bridge.ensure_ready().await.unwrap();
+    assert!(registry.bridge.registered_tools().await.is_empty());
+
+    let failed = registry.reconcile(&sources).await;
+    assert_eq!(failed.failures.len(), 1);
+    assert_eq!(
+        registry.entries.lock().await.get(&key).unwrap().state,
+        EntryState::PendingRegister
+    );
+
+    // 重试装载成功：工具必须立刻进入进程级目录。
+    transport.fail_load.store(false, Ordering::SeqCst);
+    let retried = registry.reconcile(&sources).await;
+    assert!(retried.failures.is_empty(), "{:?}", retried.failures);
+    let tools = registry.bridge.registered_tools().await;
+    assert_eq!(tools.len(), 1, "{tools:?}");
+    assert_eq!(tools[0].tool.name, "lookup");
+}
+
+#[tokio::test]
 async fn reconcile_retries_pending_remove() {
     let (_directory, root) = plugin_root();
     write(&root, "extensions/a.ts", "export {}\n");
@@ -725,7 +801,7 @@ async fn pending_register_delete_is_not_counted_as_removed() {
 }
 
 #[tokio::test]
-async fn scan_failure_keeps_existing_entries() {
+async fn removed_extensions_directory_clears_entries() {
     let (_directory, root) = plugin_root();
     write(&root, "extensions/a.ts", "export {}\n");
     let registry = registry(RecordingTransport::offline());
@@ -734,15 +810,14 @@ async fn scan_failure_keeps_existing_entries() {
         .await;
     assert_eq!(registry.entries.lock().await.len(), 1);
 
-    // 扫描根消失：保留现有条目，不把整份安装误判为 stale。
+    // 删除整个 `extensions/` 目录是正常情况：条目被清理，不报告扫描失败。
     std::fs::remove_dir_all(root.join("extensions")).unwrap();
     let report = registry
         .reconcile(&[source(&root, PluginScope::User, None)])
         .await;
-    assert_eq!(report.removed, 0);
-    assert_eq!(report.failures.len(), 1);
-    assert_eq!(report.failures[0].stage, PluginExtensionStage::Scan);
-    assert_eq!(registry.entries.lock().await.len(), 1);
+    assert_eq!(report.removed, 1);
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert!(registry.entries.lock().await.is_empty());
 }
 
 #[cfg(unix)]

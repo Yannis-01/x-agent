@@ -3,7 +3,7 @@
 use crate::PluginCatalog;
 use crate::catalog::SharedPluginCatalog;
 use crate::config::PluginConfig;
-use crate::providers::{ComponentCatalogs, ExtensionHandle};
+use crate::providers::ComponentCatalogs;
 use crate::settings::SettingsAccess;
 use configuration_and_feature_flags_contracts::services::{
     ChangeTarget, ConfigChanged, ConfigSchemaRegistry, SettingsChange, SettingsProvider,
@@ -16,88 +16,11 @@ use core_runtime_services::http_server::HttpServerService;
 use mcp_contracts::McpService;
 use plugin_management_contracts::{PluginError, PluginManagementService};
 use skill_command_contracts::{CommandCatalogService, SkillCatalogService};
-use std::time::{Duration, Instant};
 use std::{convert::Infallible, sync::Arc};
 use subagent_management_contracts::SubagentCatalogService;
 
 fn unavailable(error: impl std::fmt::Display) -> PluginError {
     PluginError::Unavailable(error.to_string())
-}
-
-/// 插件扩展开关：默认启用，取值 `0` / `false` / `off` / `no` 时关闭。
-const EXTENSIONS_ENV: &str = "CODEAGENT_PLUGIN_EXTENSIONS";
-/// 服务发现轮询间隔。
-const DISCOVERY_INTERVAL: Duration = Duration::from_millis(250);
-/// 发现扩展服务的最长等待时间（毫秒），可用环境变量覆盖以便测试。
-const DISCOVERY_TIMEOUT_ENV: &str = "CODEAGENT_PLUGIN_EXTENSIONS_DISCOVERY_TIMEOUT_MS";
-const DEFAULT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// 插件扩展开关是否启用。
-fn plugin_extensions_enabled() -> bool {
-    !std::env::var_os(EXTENSIONS_ENV).is_some_and(|value| {
-        matches!(
-            value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        )
-    })
-}
-
-/// 发现超时：默认 60 秒，可用环境变量覆盖（测试用短超时）。
-fn discovery_timeout() -> Duration {
-    std::env::var(DISCOVERY_TIMEOUT_ENV)
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .map(Duration::from_millis)
-        .unwrap_or(DEFAULT_DISCOVERY_TIMEOUT)
-}
-
-/// 启动可取消的服务发现轮询：扩展 sidecar 晚于插件管理挂载，`apply` 时服务
-/// 还不存在。发现服务后只对齐插件扩展，不重复登记其他组件。
-fn spawn_extension_discovery(
-    context: &PluginRunContext,
-    catalog: Arc<PluginCatalog>,
-    handle: ExtensionHandle,
-) {
-    let context = context.clone();
-    let cancellation = context.cancellation();
-    let timeout = discovery_timeout();
-    tokio::spawn(async move {
-        let started = Instant::now();
-        loop {
-            if cancellation.is_cancelled() {
-                return;
-            }
-            if let Ok(service) =
-                context.service_snapshot::<plugin_management_contracts::PluginExtensionService>()
-            {
-                *handle.write().await = Some(service);
-                if let Some(report) = catalog.reconcile_extensions_from_cache().await {
-                    tracing::info!(
-                        target: "codeagent_extension_sidecar",
-                        registered = report.registered,
-                        removed = report.removed,
-                        skipped = report.skipped,
-                        failures = report.failures.len(),
-                        "plugin extensions reconciled after the sidecar mounted"
-                    );
-                }
-                return;
-            }
-            if started.elapsed() >= timeout {
-                tracing::warn!(
-                    target: "codeagent_extension_sidecar",
-                    timeout_ms = timeout.as_millis() as u64,
-                    enabled_plugins = catalog.enabled_plugin_count(),
-                    "plugin extension service was not published; plugin extensions stay disabled until the next settings change or reload"
-                );
-                return;
-            }
-            tokio::select! {
-                _ = cancellation.cancelled() => return,
-                _ = tokio::time::sleep(DISCOVERY_INTERVAL) => {}
-            }
-        }
-    });
 }
 
 /// 插件管理插件：读取安装记录和市场注册表，登记插件携带的组件，并发布
@@ -137,8 +60,6 @@ impl Plugin for PluginManagementPlugin {
             .optional::<SubagentCatalogService>()
             .optional::<McpService>()
             .optional::<HttpServerService>()
-            // 扩展服务晚于本插件挂载：先声明依赖，服务发现轮询才能看到它。
-            .optional::<plugin_management_contracts::PluginExtensionService>()
     }
 
     async fn apply(
@@ -167,7 +88,6 @@ impl Plugin for PluginManagementPlugin {
             mcp: context.service_snapshot::<McpService>().ok(),
             extensions: Default::default(),
         };
-        let extension_handle = catalogs.extension_handle();
         let mut catalog = PluginCatalog::new(config.clone(), settings, catalogs);
         if let Some(raw) = crate::env_access::ENVIRONMENT.var_os("CODEAGENT3_PLUGIN_DIRS") {
             let raw = raw
@@ -180,9 +100,6 @@ impl Plugin for PluginManagementPlugin {
         // 先按当前的记录登记来源，再发布服务：使用者看到服务时，已启用插件
         // 携带的技能、命令、子代理和 MCP 服务器已经登记。
         catalog.reconcile().await;
-        if plugin_extensions_enabled() {
-            spawn_extension_discovery(&context, Arc::clone(&catalog), extension_handle);
-        }
         if has_settings {
             // 设置被其他途径改写时（例如客户端直接修改 `enabledPlugins`），
             // 按新的状态重新登记来源。只关心设置文件的变化：`~/.cac.json` 里没有
@@ -237,19 +154,3 @@ impl Plugin for PluginManagementPlugin {
 
 mod factory;
 pub use factory::{Activation, Factory};
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn discovery_timeout_reads_the_environment() {
-        // 环境变量是进程级的，两个断言放在同一个用例里。
-        unsafe { std::env::set_var(DISCOVERY_TIMEOUT_ENV, "250") };
-        assert_eq!(discovery_timeout(), Duration::from_millis(250));
-        unsafe { std::env::set_var(DISCOVERY_TIMEOUT_ENV, "not-a-number") };
-        assert_eq!(discovery_timeout(), DEFAULT_DISCOVERY_TIMEOUT);
-        unsafe { std::env::remove_var(DISCOVERY_TIMEOUT_ENV) };
-        assert_eq!(discovery_timeout(), DEFAULT_DISCOVERY_TIMEOUT);
-    }
-}

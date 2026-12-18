@@ -165,6 +165,8 @@ async fn same_tool_name_in_two_plugins_does_not_collide() {
         "workspace",
         vec![
             declaration("plugin-extension:demo@team:1.0.0:user:a:extensions/a.ts"),
+            // 同一插件的另一个脚本声明同名工具：用脚本文件名词干区分。
+            declaration("plugin-extension:demo@team:1.0.0:user:b:extensions/b.ts"),
             declaration("plugin-extension:other@team:1.0.0:user:b:extensions/a.ts"),
             declaration("legacy"),
         ],
@@ -176,8 +178,9 @@ async fn same_tool_name_in_two_plugins_does_not_collide() {
         .iter()
         .map(|registration| registration.name().as_str().to_owned())
         .collect();
-    assert_eq!(names.len(), 3, "{names:?}");
+    assert_eq!(names.len(), 4, "{names:?}");
     assert!(names.contains("plugin.demo.lookup"), "{names:?}");
+    assert!(names.contains("plugin.demo.lookup.b"), "{names:?}");
     assert!(names.contains("plugin.other.lookup"), "{names:?}");
     assert!(names.contains("lookup"), "{names:?}");
     installed.shutdown().await;

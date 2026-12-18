@@ -744,6 +744,7 @@ impl SidecarBridge {
         policy: ExtensionPolicy,
     ) -> Result<(), SidecarError> {
         self.check_extension_entry(&policy.root, &request.entry)?;
+        let root = policy.root.clone();
         self.shared
             .disabled_plugins
             .write()
@@ -760,10 +761,9 @@ impl SidecarBridge {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(
                 request.plugin_id.clone(),
-                (
-                    request.entry.clone(),
-                    PathBuf::from(request.directory.clone()),
-                ),
+                // 白名单保存策略里的安装根目录：入口包含检查以它为准，不依赖请求
+                // 里的 directory 与策略一致。
+                (request.entry.clone(), root),
             );
         if let Some(base) = extension_base_id(&request)
             && self.shared.policy.security_plugin_ids.contains(&base)
@@ -1003,6 +1003,11 @@ impl SidecarBridge {
             .write()
             .ok()
             .map(|mut cwd| cwd.remove(session_id));
+    }
+
+    /// 会话是否已被 `session_opened` 接纳。用于诊断与回归测试。
+    pub async fn is_session_open(&self, session_id: &str) -> bool {
+        self.shared.open_sessions.lock().await.contains(session_id)
     }
 
     /// 登记的授权是上限。每次拉起时取交集，已撤销全部授权的插件跳过装载。

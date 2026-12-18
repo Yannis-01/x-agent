@@ -3306,6 +3306,120 @@ async fn tool_execution_is_denied_outside_project() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn replaced_entry_symlink_is_rejected_on_load() {
+    let (_directory, root, entry) = plugin_root();
+    let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
+    let bridge = SidecarBridge::new(ext_policy(), transport.clone());
+    let plugin_id = "plugin-extension:demo@team:1.0.0:user:abc:extensions/a.ts";
+    let request = ext_request(plugin_id, &entry, &root);
+    bridge
+        .register_plugin_extension(
+            request.clone(),
+            ExtensionPolicy {
+                project: None,
+                root: root.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // 注册后把入口换成指向插件根目录外的符号链接。
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("outside.ts");
+    std::fs::write(&target, "export {}\n").unwrap();
+    std::fs::remove_file(&entry).unwrap();
+    std::os::unix::fs::symlink(&target, &entry).unwrap();
+
+    let error = bridge.load_plugin(request).await.unwrap_err();
+    assert!(
+        error
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("entry")),
+        "{error:?}"
+    );
+}
+
+/// 记录是否被调用的服务路由器。
+struct RecordingRouter(Arc<AtomicBool>);
+
+#[async_trait]
+impl SidecarServiceRouter for RecordingRouter {
+    async fn call(&self, _call: ServiceCall) -> Result<Value, ServiceErrorBody> {
+        self.0.store(true, Ordering::SeqCst);
+        Ok(json!({"queued": true}))
+    }
+}
+
+fn service_call_for(plugin_id: &str, session: &str, call_id: &str) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "service/call",
+        "params": {
+            "pluginId": plugin_id,
+            "service": "sdk",
+            "method": "promptAsync",
+            "args": {"sessionID": session, "prompt": "hello"},
+            "ctx": {"sessionID": session},
+            "serviceSeq": 1,
+            "callId": call_id
+        }
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn service_call_is_denied_outside_project() {
+    let (directory, root, entry) = plugin_root();
+    let transport = MockTransport::new(acking(unload_error_handler(Arc::new(AtomicBool::new(
+        false,
+    )))));
+    let bridge = scoped(transport.clone(), false);
+    let plugin_id = "plugin-extension:demo@team:1.0.0:project:abc:extensions/a.ts";
+    bridge
+        .register_plugin_extension(
+            ext_request(plugin_id, &entry, &root),
+            ExtensionPolicy {
+                project: Some(root.clone()),
+                root: root.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    bridge.ensure_ready().await.unwrap();
+    let called = Arc::new(AtomicBool::new(false));
+    bridge
+        .set_service_router(Arc::new(RecordingRouter(Arc::clone(&called))))
+        .await;
+    let outside = directory.path().join("other");
+    std::fs::create_dir_all(&outside).unwrap();
+    bridge.record_session_cwd("outside", &outside);
+
+    transport
+        .queue(service_call_for(plugin_id, "outside", "c-out"))
+        .await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while service_results(&transport.sent().await).is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the service call must be answered"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    assert!(
+        !called.load(Ordering::SeqCst),
+        "项目外会话的 service/call 不得到达路由器"
+    );
+    let results = service_results(&transport.sent().await);
+    assert!(
+        results.iter().any(|result| result["ok"] == false),
+        "{results:?}"
+    );
+}
+
 #[tokio::test]
 async fn policy_gates_events_and_sdk_without_session_filter() {
     let (directory, root, entry) = plugin_root();
