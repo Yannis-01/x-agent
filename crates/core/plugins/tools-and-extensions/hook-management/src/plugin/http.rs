@@ -49,17 +49,11 @@ pub(crate) fn register(
     )
 }
 
-/// `hooks.list` is a root-only operation; the contract's `Auth::root` is
-/// enforced here because the host router does not apply it automatically.
+/// Like the other extension read routes, `hooks.list` only requires an
+/// authenticated principal; the host does not enforce per-route auth metadata.
 fn authorize(principal: Option<RequestPrincipal>) -> Result<(), ApiError> {
     match principal {
-        Some(RequestPrincipal::Launcher) => Ok(()),
-        Some(RequestPrincipal::Device { .. }) => Err(auth_error(
-            StatusCode::FORBIDDEN,
-            ApiErrorCode::Forbidden,
-            "auth.scope_insufficient",
-            "Insufficient access to the hook configuration",
-        )),
+        Some(_) => Ok(()),
         None => Err(auth_error(
             StatusCode::UNAUTHORIZED,
             ApiErrorCode::Unauthorized,

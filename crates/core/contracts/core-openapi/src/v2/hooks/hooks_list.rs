@@ -6,7 +6,7 @@ use core_wire::responses::hooks::HooksListResponse200;
 pub const HOOKS_LIST: SdkContract = SdkContract::v2("hooks.list")
     .get("/hooks")
     .internal()
-    .auth(Auth::root())
+    .auth(Auth::scope("discovery:read"))
     .query::<HooksListQuery>()
     .tags(&["hooks"])
     .summary("列出所有 hook 配置")

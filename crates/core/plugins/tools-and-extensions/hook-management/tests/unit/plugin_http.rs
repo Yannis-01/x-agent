@@ -188,3 +188,19 @@ fn ut_event_metadata_json_exposes_matcher_field_and_empty_display_text() {
     assert_eq!(stop["event"], "Stop");
     assert!(!stop.contains_key("matcherField"));
 }
+
+/// UT: hooks.list requires an authenticated principal, like other extension reads.
+#[test]
+fn ut_hooks_list_authorization_matches_extension_reads() {
+    assert!(authorize(
+        Some(core_runtime_services::http_server::RequestPrincipal::Launcher),
+    )
+    .is_ok());
+    assert!(authorize(
+        Some(core_runtime_services::http_server::RequestPrincipal::Device {
+            owner_id: "local-user".into(),
+        }),
+    )
+    .is_ok());
+    assert!(authorize(None).is_err());
+}
