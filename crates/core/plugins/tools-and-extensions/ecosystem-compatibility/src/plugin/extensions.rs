@@ -32,12 +32,14 @@ const SDK_GRANT_ID: &str = "plugin-extension-sdk";
 
 /// 插件扩展开关：默认启用，取值 `0` / `false` / `off` / `no` 时关闭。
 pub fn enabled() -> bool {
-    !std::env::var_os("CODEAGENT_PLUGIN_EXTENSIONS").is_some_and(|value| {
-        matches!(
-            value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        )
-    })
+    !crate::env_access::ENVIRONMENT
+        .var_os("CODEAGENT_PLUGIN_EXTENSIONS")
+        .is_some_and(|value| {
+            matches!(
+                value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        })
 }
 
 /// 失败原因：优先用协议里的说明，没有时退回错误种类。
