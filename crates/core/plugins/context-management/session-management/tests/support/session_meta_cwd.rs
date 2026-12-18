@@ -45,7 +45,7 @@ use core_contracts::{SessionId, WorkspaceId};
 use tokio::sync::Notify;
 
 use codeagent_plugin_session_management::codeagent::session_meta_cwd::{
-    CwdEventSink, SessionMetaCwd, SystemClock,
+    CwdEventSink, CwdScopeSwitch, SessionMetaCwd, SystemClock,
 };
 use codeagent_plugin_session_management::codeagent::transcript::PendingInits;
 use codeagent_plugin_session_management::codeagent::workspace_trust::DirectoryTrust;
@@ -65,6 +65,7 @@ fn fake_handle(session_id: &SessionId, cwd: PathBuf) -> SessionHandle {
                 cwd: Some(cwd.clone()),
             },
             original_cwd: cwd.clone(),
+            session_cwd: cwd.clone(),
             session_project_dir: cwd,
             parent_session_id: None,
         },
@@ -669,6 +670,35 @@ impl CwdEventSink for RecordingEvents {
     }
 }
 
+/// 记录 `cd` 之后的会话作用域改绑：会话标识与新目录。
+#[derive(Clone, Default)]
+pub struct RecordingScope {
+    switches: Arc<Mutex<Vec<(SessionId, PathBuf)>>>,
+}
+
+impl RecordingScope {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 已收到的作用域改绑，按调用顺序。
+    pub fn switches(&self) -> Vec<(SessionId, PathBuf)> {
+        self.switches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl CwdScopeSwitch for RecordingScope {
+    fn switch_workspace(&self, session_id: &SessionId, directory: &Path) {
+        self.switches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((session_id.clone(), directory.to_path_buf()));
+    }
+}
+
 // ---- 装配辅助 ----
 
 /// 装配一个使用替身的业务实例（事件出口由调用方持有以便断言）。
@@ -708,6 +738,19 @@ pub fn business_with_pending(
     trust: Option<Arc<dyn DirectoryTrust>>,
     pending: PendingInits,
 ) -> Arc<SessionMetaCwd> {
+    business_with_scope(session, transcript, meta, events, trust, pending, None)
+}
+
+/// 同 [`business_with_pending`]，并可注入 `cd` 之后的作用域改绑端口。
+pub fn business_with_scope(
+    session: &Arc<CwdFakeSession>,
+    transcript: &CwdFakeTranscript,
+    meta: &CwdFakeMeta,
+    events: &RecordingEvents,
+    trust: Option<Arc<dyn DirectoryTrust>>,
+    pending: PendingInits,
+    scope: Option<Arc<dyn CwdScopeSwitch>>,
+) -> Arc<SessionMetaCwd> {
     Arc::new(
         SessionMetaCwd::new(
             Arc::new(SessionService {
@@ -724,7 +767,8 @@ pub fn business_with_pending(
             Arc::new(events.clone()),
             Arc::new(SystemClock),
         )
-        .with_directory_trust(trust),
+        .with_directory_trust(trust)
+        .with_scope_switch(scope),
     )
 }
 

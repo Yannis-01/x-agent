@@ -34,7 +34,7 @@ use super::ids::{APP_VERSION, generate_session_id, legacy_message_id};
 use super::message_api::{live_entry, lock_target};
 use super::message_log::{MessageLog, Op};
 use super::queries::simplify_verbatim;
-use super::registry::{SessionEntry, workspace_cwd};
+use super::registry::{SessionEntry, scope_cwd, workspace_cwd};
 use super::session::{Session, map_session_error};
 
 /// 下一个会话代次：进程级单调计数器，首个代次为 1。
@@ -179,7 +179,8 @@ impl Session {
         })
     }
 
-    /// 新建会话的上下文：创建时的工作目录等于本次 cwd，项目目录（数据所在目录）由配置推导。
+    /// 新建会话的上下文：创建时的工作目录与真实工作目录都等于本次 cwd，项目目录（数据所在目录）
+    /// 由配置推导。
     pub(super) fn new_context(
         &self,
         session_id: &SessionId,
@@ -192,6 +193,7 @@ impl Session {
             workspace,
             original_cwd: cwd.to_path_buf(),
             session_project_dir: self.inner.config.session_project_dir(cwd),
+            session_cwd: cwd.to_path_buf(),
             parent_session_id,
         }
     }
@@ -261,10 +263,11 @@ impl Session {
         self.inner.meta.lifecycle.session_opened(&session_id);
         let mut gate = self.creation_gate(&session_id, generation);
         // 只为赢得登记的会话建立作用域，并在首个 created 通知前完成 SSE 桥接。
-        // 作用域绑定在会话登记时的工作目录上；之后的 `cd` 不改绑（同一代次内注册表也不允许隐式改绑）。
+        // 作用域绑定在会话的真实工作目录上：worktree 的临时切换不改它；`cd` 之后由 session-meta-cwd
+        // 在切换成功后改绑（同一代次内注册表不允许隐式改绑，改绑要先释放再以同代次绑定）。
         self.inner
             .events
-            .bind_scope(session_id.as_str(), workspace_cwd(&context), generation)
+            .bind_scope(session_id.as_str(), scope_cwd(&context), generation)
             .map_err(SessionError::Internal)?;
         if let Some(init) = init {
             // 只登记待落盘的 init，不碰磁盘：会话文件在第一次真实写入时才创建（见 `PendingInits`）。
@@ -321,10 +324,10 @@ impl Session {
             return Err(SessionError::AlreadyExists);
         }
         let mut gate = self.creation_gate(&session_id, generation);
-        // 作用域绑定在会话登记时的工作目录上；失败只撤销本次登记（条目尚未发布）。
+        // 作用域绑定在会话的真实工作目录上；失败只撤销本次登记（条目尚未发布）。
         self.inner
             .events
-            .bind_scope(session_id.as_str(), workspace_cwd(&context), generation)
+            .bind_scope(session_id.as_str(), scope_cwd(&context), generation)
             .map_err(SessionError::Internal)?;
         self.inner.meta.lifecycle.session_opened(&session_id);
         gate.armed = false;
@@ -358,10 +361,10 @@ impl Session {
             return Ok(existing);
         }
         let mut gate = self.creation_gate(session_id, generation);
-        // 恢复同样由会话所有者绑定，SSE 无需读旧 SQL 行猜测它属于哪个 workspace。
+        // 恢复同样由会话所有者绑定真实工作目录，SSE 无需读旧 SQL 行猜测它属于哪个 workspace。
         self.inner
             .events
-            .bind_scope(session_id.as_str(), workspace_cwd(&context), generation)
+            .bind_scope(session_id.as_str(), scope_cwd(&context), generation)
             .map_err(SessionError::Internal)?;
         // 恢复通知带上会话的工作目录和创建时刻，与 `get_session` 出自同一次读取。在开启新的
         // 元数据代次之前读取：此刻读到的是上一次运行留下的完整投影，读取失败按未知处理。
@@ -512,6 +515,9 @@ impl Session {
     /// 工作区 ID 时一并填入；只有工作区 ID、没有目录时 `cwd` 与项目目录都为空
     /// （`TODO(workspace-table)`）。
     ///
+    /// 真实工作目录（`session_cwd`）与当前工作目录同源起算，之后只有 `cd` 改它：worktree 的临时
+    /// 切换只改 `workspace.cwd`，因此恢复一个带活动 worktree 的会话后仍能读到真实所属目录。
+    ///
     /// 数据目录（`session_project_dir`）按磁盘事实推导：`cd` 把握手与会话目录迁到新项目目录，
     /// 因此取最后一次 cwd 元数据事实的目录；没有事实的旧转录取 init 记录目录。
     ///
@@ -567,6 +573,8 @@ impl Session {
         if let Some(current) = cwd.or(metadata_cwd.clone()) {
             workspace.cwd = Some(current);
         }
+        // 真实工作目录与当前目录同源：worktree 之后只改当前目录，这里保持不变。
+        let session_cwd = workspace.cwd.clone().unwrap_or_default();
         // 数据目录按磁盘事实推导：`cd` 把握手与会话目录迁到新项目目录；没有事实的旧转录取
         // 记录目录。工作区只有 `id` 时两者都未知，项目目录留空。
         let data_cwd = metadata_cwd
@@ -581,6 +589,7 @@ impl Session {
             workspace,
             original_cwd,
             session_project_dir,
+            session_cwd,
             parent_session_id: init
                 .as_ref()
                 .and_then(|info| info.parent_session_id.clone())
@@ -588,11 +597,13 @@ impl Session {
         })
     }
 
-    /// 变更当前工作目录：改 `workspace.cwd` 与 `session_project_dir`（会话数据随 `cd` 迁到新工作
-    /// 目录的项目目录），创建时的工作目录不变；返回变更前的当前工作目录。调用方
-    /// （session-meta-cwd）在转录迁移成功后调用，`get_session_data_dir` 因此指向磁盘上的实际位置。
+    /// 变更当前工作目录：改 `workspace.cwd`、真实工作目录 `session_cwd` 与 `session_project_dir`
+    /// （会话数据随 `cd` 迁到新工作目录的项目目录），创建时的工作目录不变；返回变更前的当前工作
+    /// 目录。调用方（session-meta-cwd）在转录迁移成功后调用，`get_session_data_dir` 因此指向磁盘上
+    /// 的实际位置。
     ///
-    /// worktree 的临时切换走 `change_worktree_cwd`。会话未登记返回 `Err(NotFound)`；
+    /// worktree 的临时切换走 `change_worktree_cwd`（只改当前工作目录，不动真实工作目录）。
+    /// 会话未登记返回 `Err(NotFound)`；
     /// 变更前没有工作目录（工作区只有 `id`）返回
     /// `Err(InvalidInput)`（`TODO(workspace-table)`：工作区表落地后按表补全，不再缺失）。
     pub(super) fn change_cwd(
@@ -606,11 +617,13 @@ impl Session {
             return Err(workspace_cwd_missing());
         };
         entry.context.session_project_dir = self.inner.config.session_project_dir(&target_dir);
+        entry.context.session_cwd = target_dir.clone();
         entry.context.workspace.cwd = Some(target_dir);
         Ok(previous)
     }
 
-    /// 临时切换本会话的工作目录。转录与文件历史没有迁移，仍从原项目目录读取。
+    /// 临时切换本会话的工作目录（worktree 进出走这里）：只改当前工作目录，真实工作目录
+    /// `session_cwd` 与数据目录都不动。转录与文件历史没有迁移，仍从原项目目录读取。
     pub(crate) fn change_worktree_cwd(
         &self,
         session_id: &SessionId,

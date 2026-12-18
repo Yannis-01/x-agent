@@ -154,6 +154,7 @@ impl FakeSession {
                     cwd: Some(state.cwd.clone()),
                 },
                 original_cwd: state.cwd.clone(),
+                session_cwd: state.cwd.clone(),
                 session_project_dir: state.cwd.clone(),
                 parent_session_id: None,
             },
