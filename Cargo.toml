@@ -252,30 +252,3 @@ inherits = "release"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
-
-# TODO(临时本地联调)：契约仓 D:/Sunmao/AgentContracts 的 master 已提交 serde 补齐
-# （bd11d76）。该提交合入源仓 gitcode 默认分支后，运行 `cargo update` 刷新本仓
-# Cargo.lock，并删除本段 [patch]。路径依赖仅用于本地联调，见 AGENTS.md 外部 Git 依赖。
-[patch."ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git"]
-agent-core-spec = { path = "../AgentContracts/crates/agent-core-spec" }
-agent-runtime-contracts = { path = "../AgentContracts/crates/agent-runtime-contracts" }
-authorization-and-approval-contracts = { path = "../AgentContracts/crates/authorization-and-approval-contracts" }
-background-jobs-contracts = { path = "../AgentContracts/crates/background-jobs-contracts" }
-boundary-wire = { path = "../AgentContracts/crates/boundary-wire" }
-configuration-and-feature-flags-contracts = { path = "../AgentContracts/crates/configuration-and-feature-flags-contracts" }
-context-management-contracts = { path = "../AgentContracts/crates/context-management-contracts" }
-core-contracts = { path = "../AgentContracts/crates/core-contracts" }
-core-domain-events = { path = "../AgentContracts/crates/core-domain-events" }
-core-proto = { path = "../AgentContracts/crates/core-proto" }
-core-wire = { path = "../AgentContracts/crates/core-wire" }
-environment-management-contracts = { path = "../AgentContracts/crates/environment-management-contracts" }
-fs-contracts = { path = "../AgentContracts/crates/fs-contracts" }
-identity-and-credentials-contracts = { path = "../AgentContracts/crates/identity-and-credentials-contracts" }
-model-access-contracts = { path = "../AgentContracts/crates/model-access-contracts" }
-observability-service-contracts = { path = "../AgentContracts/crates/observability-service-contracts" }
-plugin-framework-contracts = { path = "../AgentContracts/crates/plugin-framework-contracts" }
-sdk-integration-contracts = { path = "../AgentContracts/crates/sdk-integration-contracts" }
-session-controller-contracts = { path = "../AgentContracts/crates/session-controller-contracts" }
-storage-contracts = { path = "../AgentContracts/crates/storage-contracts" }
-task-jobs-contracts = { path = "../AgentContracts/crates/task-jobs-contracts" }
-tool-execution-contracts = { path = "../AgentContracts/crates/tool-execution-contracts" }
