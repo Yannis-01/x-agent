@@ -43,7 +43,7 @@ use codeagent_plugin_subagent::subagent::definition::{
 use codeagent_plugin_subagent::subagent::dispatch::gate::DispatchGate;
 use codeagent_plugin_subagent::subagent::dispatch::{DispatchLayer, SubagentDispatch};
 use codeagent_plugin_subagent::subagent::execution::{SubagentExecution, SyncExecution};
-use codeagent_plugin_subagent::subagent::recovery::RecoveryLayer;
+use codeagent_plugin_subagent::subagent::recovery::{DeliverTracking, RecoveryLayer};
 use codeagent_plugin_subagent::subagent::result::{
     BackgroundSettlement, ResultLayer, SubagentResults, TerminationClaim,
 };
@@ -314,6 +314,24 @@ impl Harness {
             self.runtime_service.clone(),
             self.session_service.clone(),
             Arc::clone(&self.metadata),
+            None,
+        )
+    }
+
+    /// 恢复层（注入唤醒跟踪端口包）：任务端口、进度表、activation 表与工作副本端口都与
+    /// 后台执行同一份，用于验证唤醒轮次真的走登记、跟踪与结算链路。
+    pub fn recovery_with_tracking(&self) -> RecoveryLayer {
+        RecoveryLayer::new(
+            self.gate(),
+            self.runtime_service.clone(),
+            self.session_service.clone(),
+            Arc::clone(&self.metadata),
+            Some(DeliverTracking {
+                activations: Arc::clone(&self.activations),
+                task_runtime: Arc::new(self.tasks.clone()),
+                progress: Arc::clone(&self.progress),
+                workspace: self.workspace_port(),
+            }),
         )
     }
 

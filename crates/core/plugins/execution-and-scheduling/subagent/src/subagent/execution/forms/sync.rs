@@ -98,8 +98,8 @@ use subagent_contracts::subagent::{
 
 use crate::subagent::execution::isolation;
 use crate::subagent::execution::task::cancel::cancel_hook;
-use crate::subagent::execution::task::progress::{InFlightRun, SubagentProgress};
-use crate::subagent::execution::task::registration::registration;
+use crate::subagent::execution::task::progress::SubagentProgress;
+use crate::subagent::execution::task::round;
 use crate::subagent::result::SubagentResults;
 use crate::subagent::result::metadata::record_metadata;
 use crate::subagent::result::outcome::project_outcome;
@@ -171,15 +171,15 @@ impl SyncExecution {
     /// 任务运行时不可用或登记被拒都只记 WARN 并返回 `None`：同步结果由本层直接交给调用方，
     /// 登记是旁路事实，不该把一次成功的派发换成失败（与后台形态“端口反悔即失败”不同——
     /// 那里没有同步结果可交）。
-    fn register_foreground(&self, plan: &DispatchPlan) -> Option<TaskHandle> {
+    ///
+    /// 登记走与后台形态、唤醒轮次同一份实现（[`round::register`]）：`foreground = true` 是同步
+    /// 形态唯一的差异，归属口径、同 id 重开与重试窗口都不在这里另写。
+    async fn register_foreground(&self, plan: &DispatchPlan) -> Option<TaskHandle> {
         if !self.task_runtime.is_available() {
             return None;
         }
         let cancel = cancel_hook(Arc::clone(&self.runtime), Arc::clone(&self.results), plan);
-        match self
-            .task_runtime
-            .register(registration(plan, true), Some(cancel))
-        {
+        match round::register(self.task_runtime.as_ref(), plan, true, cancel).await {
             Ok(receipt) => Some(receipt.handle),
             Err(error) => {
                 let error = crate::error::task_error(error);
@@ -228,18 +228,18 @@ impl SubagentExecution for SyncExecution {
 
             // 前台形态登记：与后台同形地可见；带取消钩子，登记后即可被通用取消接口停止；
             // 结束时结算一次。
-            let handle = self.register_foreground(&plan);
+            let handle = self.register_foreground(&plan).await;
             // 登记必须在 `run_agent` 之前——运行时可能在另一个任务里立刻开跑。没有任务句柄
             // （宿主没有后台能力）也要登记：权限改写按这张表判断这次运行能不能等到审批答复，
             // 同步形态在父回合里等，因此始终是有答复方的。前台没有后台监控台账，删除点就在
             // 下面的等待返回之后。
-            self.progress.track(InFlightRun {
-                session_id: session_id.clone(),
-                handle: handle.clone(),
-                form: SubagentForm::Sync,
-                caller: plan.caller.session_id.clone(),
-                bubbles_asks: plan.bubbles_asks,
-            });
+            round::track(
+                &self.progress,
+                &plan,
+                &session_id,
+                handle.clone(),
+                SubagentForm::Sync,
+            );
 
             let mut request = RunAgentRequest::new(
                 session_id.clone(),
