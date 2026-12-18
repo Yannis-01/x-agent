@@ -15,7 +15,7 @@ const MAX_HEADERS: usize = 32;
 /// An explicit snapshot for embedders, or instructions to resolve the host's
 /// user settings once Cordis services are available. Never log either form.
 #[derive(Clone)]
-pub struct Config(pub(crate) Source);
+pub struct Config(pub(crate) Source, pub(crate) Option<std::path::PathBuf>);
 
 #[derive(Clone)]
 pub(crate) enum Source {
@@ -31,6 +31,7 @@ pub(crate) struct Target {
     pub(crate) headers: HeaderMap,
     pub(crate) roots: Vec<reqwest::Certificate>,
     pub(crate) identity: Option<reqwest::Identity>,
+    pub(crate) certificate_id: Option<[u8; 32]>,
 }
 
 /// Invalid or incomplete opt-in configuration. No secret or destination in diagnostics.
@@ -54,6 +55,29 @@ impl Config {
                 .map(|value| value.into_string().map_err(|_| ConfigError))
                 .transpose()
         })
+        .map(|config| {
+            config.map(|mut config| {
+                config.1 = user_storage();
+                config
+            })
+        })
+    }
+
+    /// Set a private, absolute storage directory for a standalone embedder.
+    /// Custom lookups do not implicitly write to the account's home directory.
+    pub fn with_storage_dir(mut self, directory: std::path::PathBuf) -> Result<Self, ConfigError> {
+        if !directory.is_absolute() {
+            return Err(ConfigError);
+        }
+        self.1 = Some(directory);
+        Ok(self)
+    }
+
+    pub(crate) fn storage_dir(&self) -> Option<std::path::PathBuf> {
+        if matches!(self.0, Source::Hosted) {
+            return user_storage();
+        }
+        self.1.clone()
     }
 
     /// Read a snapshot without mutating the process environment.
@@ -99,15 +123,28 @@ impl Config {
             (None, Some(path)) => parse_headers(&read_local(&path, MAX_HEADER_BYTES)?)?,
             (Some(_), Some(_)) => return Err(ConfigError),
         };
-        Ok(Some(Self(Source::Explicit(Box::new(Target {
-            traces: Some(endpoint),
-            metrics,
-            logs,
-            headers,
-            roots,
-            identity: None,
-        })))))
+        Ok(Some(Self(
+            Source::Explicit(Box::new(Target {
+                traces: Some(endpoint),
+                metrics,
+                logs,
+                headers,
+                roots,
+                identity: None,
+                certificate_id: None,
+            })),
+            None,
+        )))
     }
+}
+
+// Resolve only the user root, never the current workspace or a project setting.
+fn user_storage() -> Option<std::path::PathBuf> {
+    let root = match env_access::ENVIRONMENT.read(env_access::CONFIG_DIR).ok()? {
+        Some(dir) if !dir.is_empty() => std::path::PathBuf::from(dir),
+        _ => std::env::home_dir()?.join(".cac"),
+    };
+    root.is_absolute().then(|| root.join("otel-telemetry"))
 }
 
 fn roots(path: Option<&str>, endpoint: &Url) -> Result<Vec<reqwest::Certificate>, ConfigError> {

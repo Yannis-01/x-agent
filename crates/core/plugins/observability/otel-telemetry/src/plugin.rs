@@ -7,7 +7,7 @@ pub use factory::{Activation, Factory};
 use crate::{
     Config, LOG_TARGET,
     diagnostics::Diagnostics,
-    export,
+    export, spool,
     trace::{Event, Traces},
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
@@ -63,6 +63,7 @@ impl Plugin for OtelTelemetryPlugin {
         // task with a bounded deferred cleanup and abort even if cleanup itself is cancelled.
         let task = Worker(tokio::spawn(run(
             routes,
+            config.storage_dir(),
             rx,
             shutdown,
             ReportOnDrop(diagnostics),
@@ -107,42 +108,33 @@ impl Drop for Worker {
 
 async fn run(
     routes: export::Routes,
-    mut events: mpsc::Receiver<Event>,
-    mut shutdown: oneshot::Receiver<()>,
+    directory: Option<std::path::PathBuf>,
+    events: mpsc::Receiver<Event>,
+    shutdown: oneshot::Receiver<()>,
     diagnostics: ReportOnDrop,
 ) {
     let (mut output, spans) = crate::queue::channels(crate::trace::MAX_RUNS, 2048);
-    let (tx, rx) = mpsc::channel(512);
     output.traces = routes.traces.is_some();
+    let counts = diagnostics.0.clone();
+    if let Some(dir) = directory
+        && let Some(store) = spool::Store::open(dir, &routes, counts.clone()).await
+    {
+        drop(spans);
+        output.checkpoint_starts = output.traces || routes.logs.is_some();
+        output.journal = Some(Default::default());
+        let (writer, wake) = store.writer();
+        tokio::join!(
+            project(events, shutdown, counts, output, Some(writer)),
+            store.deliver(routes, wake)
+        );
+        store.close().await;
+        return;
+    }
+    let (tx, rx) = mpsc::channel(512);
     output.signals = (routes.metrics.is_some() || routes.logs.is_some()).then_some(tx);
     let signals = crate::signals::run(routes.metrics, routes.logs, rx, &diagnostics.0);
-    let counts = diagnostics.0.clone();
-    let project = async move {
-        let mut traces = Traces::new(counts.clone());
-        let period = Duration::from_secs(60);
-        let mut sweep = time::interval_at(time::Instant::now() + period, period);
-        sweep.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-        let mut stopping = false;
-        loop {
-            tokio::select! {
-                _ = &mut shutdown, if !stopping => {
-                    events.close();
-                    stopping = true;
-                }
-                _ = sweep.tick() => {
-                    traces.expire(Instant::now(), std::time::SystemTime::now(), &output);
-                    counts.report();
-                }
-                next = events.recv() => match next {
-                    Some(event) => { traces.apply(event, &output); }
-                    None => break,
-                }
-            }
-        }
-        traces.close(&output, std::time::SystemTime::now());
-    };
     tokio::join!(
-        project,
+        project(events, shutdown, counts, output, None),
         async {
             if let Some(trace) = routes.traces {
                 export::send(trace, spans, &diagnostics.0).await;
@@ -150,6 +142,84 @@ async fn run(
         },
         signals
     );
+}
+
+async fn project(
+    mut events: mpsc::Receiver<Event>,
+    mut shutdown: oneshot::Receiver<()>,
+    counts: Arc<Diagnostics>,
+    mut output: crate::queue::Output,
+    writer: Option<spool::Writer>,
+) {
+    let mut traces = Traces::new(counts.clone());
+    let period = Duration::from_secs(60);
+    let mut sweep = time::interval_at(time::Instant::now() + period, period);
+    sweep.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut stopping = false;
+    let timer = time::sleep(Duration::ZERO);
+    tokio::pin!(timer);
+    let mut armed = false;
+    loop {
+        let mut flush = false;
+        tokio::select! {
+            _ = &mut shutdown, if !stopping => {
+                events.close();
+                stopping = true;
+            }
+            _ = sweep.tick() => {
+                let now = Instant::now();
+                let at = std::time::SystemTime::now();
+                loop {
+                    traces.expire(now, at, &output);
+                    if let (Some(writer),Some(batch)) = (&writer,&mut output.journal)
+                        && batch.get_mut().full() {
+                        writer.flush(batch.take()).await;
+                        armed = false;
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(writer) = &writer {
+                    writer.sweep().await;
+                }
+                counts.report();
+            }
+            _ = &mut timer, if armed => {
+                flush = true;
+            }
+            next = events.recv() => match next {
+                Some(event) => { traces.apply(event, &output); }
+                None => break,
+            }
+        }
+        if let (Some(writer), Some(batch)) = (&writer, &mut output.journal) {
+            let batch = batch.get_mut();
+            if flush || batch.full() {
+                writer.flush(std::mem::take(batch)).await;
+                armed = false;
+            } else if !batch.empty() && !armed {
+                timer
+                    .as_mut()
+                    .reset(time::Instant::now() + Duration::from_millis(200));
+                armed = true;
+            }
+        }
+    }
+    let at = std::time::SystemTime::now();
+    if let Some(writer) = writer {
+        while traces.close_one(&output, at) {
+            if let Some(batch) = &mut output.journal
+                && batch.get_mut().full()
+            {
+                writer.flush(batch.take()).await;
+            }
+        }
+        if let Some(batch) = output.journal {
+            writer.flush(batch.into_inner()).await;
+        }
+    } else {
+        traces.close(&output, at);
+    }
 }
 
 #[cfg(test)]
