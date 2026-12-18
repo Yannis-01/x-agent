@@ -93,7 +93,9 @@ test(
             try {
               const first = await stream.next();
               assert.equal(frame.event, "server.connected");
-              assert.equal(typeof frame.data.epoch, "string");
+              assert.equal(frame.data.type, frame.event);
+              assert.equal(typeof frame.data.id, "string");
+              assert.equal(typeof frame.data.properties.epoch, "string");
               assert.equal(first.done, true);
             } finally {
               abort.abort();
