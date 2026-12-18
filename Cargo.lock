@@ -1574,6 +1574,7 @@ dependencies = [
  "mcp-contracts",
  "serde_json",
  "skill-command-contracts",
+ "subagent-contracts",
  "subagent-management-contracts",
  "tempfile",
  "tokio",

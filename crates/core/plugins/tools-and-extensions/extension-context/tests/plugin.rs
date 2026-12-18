@@ -14,6 +14,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::events::{
     AgentDisposedEvent, AgentLifecycle, AgentLoopStart, AgentLoopStartEvent, EventEnvelope,
 };
 use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
+use codeagent_plugin_extension_context::agent_mention::MENTION_SECTION_NAME;
 use codeagent_plugin_extension_context::{
     AGENT_SECTION_NAME, DEFINITION_SECTION_NAME, ExtensionContextPlugin, MCP_SECTION_NAME,
     SECTION_NAME,
@@ -520,12 +521,13 @@ async fn a_second_serializer_registration_for_skill_listings_is_refused() {
 async fn each_listing_owns_its_own_section() {
     let f = fixture(true, true).await;
     let attachments = f.attachments();
-    // The definition of the running agent comes first; the three listings follow in a
-    // fixed order, each in its own section.
+    // The definition of the running agent and the subagents the user asked for come
+    // first; the three listings follow in a fixed order, each in its own section.
     assert_eq!(
         attachments.section_names(),
         vec![
             DEFINITION_SECTION_NAME,
+            MENTION_SECTION_NAME,
             SECTION_NAME,
             MCP_SECTION_NAME,
             AGENT_SECTION_NAME
@@ -533,7 +535,12 @@ async fn each_listing_owns_its_own_section() {
     );
     // The service rejects a second section under a taken name, which proves
     // each of ours is registered.
-    for name in [SECTION_NAME, MCP_SECTION_NAME, AGENT_SECTION_NAME] {
+    for name in [
+        MENTION_SECTION_NAME,
+        SECTION_NAME,
+        MCP_SECTION_NAME,
+        AGENT_SECTION_NAME,
+    ] {
         let again = attachments
             .register_static_section(name, Arc::new(|_: &AttachmentContext| Ok(Vec::new())));
         assert!(again.is_err(), "our section must already own {name}");

@@ -5,14 +5,17 @@
 //! 工具加载正文。本插件向 `ContextAttachmentsService` 注册一个静态附件段；
 //! 每次组装请求时重新求值，因此目录变化无需重新注册即可反映到请求中。
 //!
-//! 注入由附件服务的四个静态附件段完成，每段各自产出一份清单文本，在界面上显示为
+//! 注入由附件服务的五个静态附件段完成，每段各自产出一份清单文本，在界面上显示为
 //! 文本片段。附件只保存这一份文本，本插件为它们登记序列化服务，把每份清单作为一条
 //! 用户侧文本消息放进请求。各段各自独立成段，段与段之间互不影响：某一段没有
-//! 内容时只省略那一段，其余各段照常产出。四段按下列顺序排列：
+//! 内容时只省略那一段，其余各段照常产出。五段按下列顺序排列：
 //!
 //! - [`DEFINITION_SECTION_NAME`]：正在运行的代理的定义，包括系统提示和预先载入的
 //!   技能。只有带定义的代理（子代理，以及用 `agent` 参数指定了定义的主会话）有
 //!   这一段，见 `agent_definition` 模块。
+//! - [`MENTION_SECTION_NAME`]：用户这次输入里用 `@` 指定的子代理现在的情况。这个子代理
+//!   已经由本插件直接派发，不经过模型，见 `agent_mention` 模块。只有用户在最后一条消息里
+//!   指定了子代理时才有这一段。
 //! - [`SECTION_NAME`]：当前可用的技能与命令。
 //! - [`MCP_SECTION_NAME`]：已连接的 MCP 服务器和各自的工具数。
 //! - [`AGENT_SECTION_NAME`]：可以派发的子代理。
@@ -45,6 +48,8 @@
 //! 缺少某个来源时只是不列那一类。
 
 use crate::agent_definition::DEFINITION_SECTION_NAME;
+use crate::agent_mention::MENTION_SECTION_NAME;
+use agent_runtime_contracts::execution_and_scheduling::AgentContext;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
     AgentDisposedEvent, AgentLoopStartEvent,
 };
@@ -53,9 +58,12 @@ use context_management_contracts::context::context_attachments::{
 };
 use context_management_contracts::context::service::context_attachments::ContextAttachmentsService;
 use context_management_contracts::session::SessionError;
+use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{AttachmentMessage, AttachmentMessageExt};
+use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{
     CallbackError, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext,
+    ServiceVisibility,
 };
 use core_contracts::structured_model::{AdapterMessage, MessageContent, Role};
 use mcp_contracts::{McpServerSummary, McpService};
@@ -64,6 +72,7 @@ use skill_command_contracts::{
     SlashCommandRegistryService,
 };
 use std::{convert::Infallible, io, sync::Arc};
+use subagent_contracts::SubagentService;
 use subagent_management_contracts::{AgentMode, AgentSource, SubagentCatalogService};
 
 /// 技能与命令清单所在的静态附件段的名称。附件服务按名称去重，因此同一运行时内是唯一的。
@@ -333,12 +342,14 @@ pub fn render_mcp(servers: &[McpServerSummary]) -> String {
 
 /// 子代理清单开头的说明：告诉模型怎样把任务交给其中的一项。
 ///
-/// 派发工具 `Agent` 由协同插件注册。这里只在文字里提到它的名字，不依赖那个
-/// 插件；工具改名时这段说明要跟着改。
+/// 派发工具 `Agent` 由 `subagent` 插件注册。这里只在文字里提到它的名字，不依赖那个
+/// 插件；工具改名时这段说明要跟着改。用户用 `@` 指定了子代理的那次请求另有
+/// `requested_subagents` 一段，它说明那次指定的处理情况，优先于这里的通用做法。
 const AGENT_HEADER: &str = "可用子代理。一项任务可以交给子代理在独立的上下文里完成，\
      并且下面有合适的子代理时，调用 Agent 工具，subagent_type 填写它的名称，\
      名称区分大小写。没有合适的子代理时不要填写 subagent_type，\
-     此时使用通用子代理。\n";
+     此时使用通用子代理。用户在消息里用 @ 指定了子代理时，\
+     按“用户指定的子代理”那一段的说明处理。\n";
 
 /// 可以作为子代理派发的定义，带截到单条上限的描述。
 ///
@@ -499,7 +510,7 @@ impl Plugin for ExtensionContextPlugin {
             Err(error) => return Err(io::Error::other(format!("{error:?}"))),
         }
 
-        // 第二步：登记四个静态附件段。每段在自己的闭包里按请求重新求值，目录和连接
+        // 第二步：登记五个静态附件段。每段在自己的闭包里按请求重新求值，目录和连接
         // 变化自动生效；某一段没有内容时只省略那一段，不影响其余各段。
         //
         // 后面某一段登记失败时，先把已经登记的各段注销再返回错误。否则它们会留在
@@ -519,16 +530,28 @@ impl Plugin for ExtensionContextPlugin {
         // 代理定义：系统提示和预先载入的技能，按会话取用，见 `agent_definition` 模块。
         // 它排在各段清单之前。运行时的通知事件从运行时根上下文发出，订阅时要声明为
         // 全局监听才能收到。
+        //
+        // 同一个通知里还处理用户用 `@` 指定的子代理：主会话开始运行之前直接派发，见
+        // `agent_mention` 模块。派发服务和会话服务可能晚于本插件挂载，所以在事件到达时
+        // 再查找它们。
         let definitions = Arc::new(crate::agent_definition::AgentDefinitions::default());
         let observing = Arc::clone(&definitions);
         let preloading = skills.clone();
+        let invocations = Arc::new(crate::agent_mention::Invocations::default());
+        let invoking = Arc::clone(&invocations);
+        // 事件上下文在激活之后仍然可以用来查找已发布的服务。
+        let lookup = context.context().clone();
         context
             .on::<AgentLoopStartEvent>(
                 Listener::<AgentLoopStartEvent>::observer(move |_, payload| {
                     let definitions = Arc::clone(&observing);
                     let skills = preloading.clone();
+                    let invocations = Arc::clone(&invoking);
+                    let lookup = lookup.clone();
                     async move {
-                        definitions.record(&payload.properties.agent_context, skills.as_ref());
+                        let agent = &payload.properties.agent_context;
+                        definitions.record(agent, skills.as_ref());
+                        invoke_requested(&lookup, agent, invocations.as_ref()).await;
                         Ok::<(), CallbackError>(())
                     }
                 })
@@ -536,10 +559,13 @@ impl Plugin for ExtensionContextPlugin {
             )
             .map_err(io::Error::other)?;
         let forgetting = Arc::clone(&definitions);
+        let closing = Arc::clone(&invocations);
         context
             .on::<AgentDisposedEvent>(
                 Listener::<AgentDisposedEvent>::sync(move |_, payload| {
-                    forgetting.forget(&payload.properties.identity.session_id.to_string());
+                    let session = payload.properties.identity.session_id.to_string();
+                    forgetting.forget(&session);
+                    closing.forget(&session);
                     Ok(())
                 })
                 .options(ListenerOptions::global()),
@@ -562,6 +588,40 @@ impl Plugin for ExtensionContextPlugin {
             Ok(handle) => vec![handle],
             Err(error) => return Err(io::Error::other(format!("{error:?}"))),
         };
+        // 用户指定的子代理：主会话开始运行之前已经直接派发，这里把结果告诉模型，见
+        // `agent_mention` 模块。它紧跟在代理定义之后：静态段超出上限时从最后一段开始
+        // 删除，这一段应当留到后面。
+        let noting = (agents.clone(), Arc::clone(&invocations));
+        let mention = attachments.api.register_static_section(
+            MENTION_SECTION_NAME,
+            Arc::new(move |context: &AttachmentContext| {
+                let listing = noting
+                    .0
+                    .as_ref()
+                    .map(|catalog| {
+                        crate::agent_mention::note(
+                            &context.messages,
+                            &context.session_id.to_string(),
+                            catalog,
+                            noting.1.as_ref(),
+                        )
+                    })
+                    .unwrap_or_default();
+                Ok(listing_attachment(
+                    attachment_subtype::SKILL_LISTING,
+                    listing,
+                ))
+            }),
+        );
+        match mention {
+            Ok(handle) => handles.push(handle),
+            Err(error) => {
+                for handle in handles {
+                    let _ = attachments.api.unregister_static_section(handle);
+                }
+                return Err(io::Error::other(format!("{error:?}")));
+            }
+        }
         let extension = register(SECTION_NAME, {
             let (registry, skills, commands) = (registry.clone(), skills.clone(), commands.clone());
             Box::new(move || {
@@ -576,7 +636,7 @@ impl Plugin for ExtensionContextPlugin {
             let agents = agents.clone();
             Box::new(move || agent_listing(agents.as_ref()))
         });
-        // 代理定义那一段已经登记在 `handles` 里；这里登记其余三段。
+        // 代理定义和用户指定的子代理这两段已经登记在 `handles` 里；这里登记其余三段。
         for result in [extension, mcp, agent] {
             match result {
                 Ok(handle) => handles.push(handle),
@@ -602,6 +662,52 @@ impl Plugin for ExtensionContextPlugin {
             .map_err(io::Error::other)?;
         Ok(())
     }
+}
+
+/// 主会话开始运行之前，处理用户这次输入里用 `@` 指定的子代理。
+///
+/// 派发服务、子代理目录和会话服务可能晚于本插件挂载，所以在事件到达时再查找它们；
+/// 其中任何一个没有挂载时什么都不做，附件段会退回到提醒模型调用派发工具。判断与派发
+/// 本身在 [`crate::agent_mention::invoke_for`] 里。
+async fn invoke_requested(
+    lookup: &cordis_plugin_sdk::Context,
+    agent: &AgentContext,
+    invocations: &crate::agent_mention::Invocations,
+) {
+    let (sessions, catalogue, dispatch) = (
+        lookup
+            .reflect()
+            .get::<SessionService>(ServiceVisibility::Published)
+            .ok()
+            .flatten(),
+        lookup
+            .reflect()
+            .get::<SubagentCatalogService>(ServiceVisibility::Published)
+            .ok()
+            .flatten(),
+        lookup
+            .reflect()
+            .get::<SubagentService>(ServiceVisibility::Published)
+            .ok()
+            .flatten(),
+    );
+    let (Some(sessions), Some(catalogue), Some(dispatch)) = (sessions, catalogue, dispatch) else {
+        return;
+    };
+    let Ok(view) = sessions
+        .api
+        .get_session_messages(&agent.identity.session_id, None)
+    else {
+        return;
+    };
+    crate::agent_mention::invoke_for(
+        agent,
+        &view.messages,
+        &catalogue,
+        dispatch.subagent.as_ref(),
+        invocations,
+    )
+    .await;
 }
 
 /// 清单附件的序列化服务：清单全文作为一条用户侧文本发给模型。
