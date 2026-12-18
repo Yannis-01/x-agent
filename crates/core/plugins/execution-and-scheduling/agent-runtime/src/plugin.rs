@@ -20,6 +20,7 @@ use tool_execution_contracts::ToolRuntimeService;
 
 pub use factory::{Activation, AgentRuntimePlugin};
 pub use public_events::mappings as public_event_mappings;
+pub(crate) use public_events::{parent_for_assistant, REPLY_PARENT_TAG};
 
 /// 宿主发布给 V2 Loop 的模型调用接口。
 impl Plugin for AgentRuntimePlugin {

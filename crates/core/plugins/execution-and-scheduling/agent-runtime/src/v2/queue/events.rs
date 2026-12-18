@@ -8,16 +8,17 @@
 //! 不产生事件。`is_mute` 的输入（Runtime 自己的任务通知）不进入任何事件。
 
 use super::AcceptedInput;
-use crate::v2::envelope::envelope;
+use crate::v2::envelope::{envelope, public_envelope};
 use agent_runtime_contracts::services::execution_and_scheduling::events::EventEnvelope;
 use cordis_plugin_sdk::{Event, PluginRunContext};
+use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
 #[path = "../../../tests/unit/v2/queue/events.rs"]
 mod tests;
 
 /// 排队区里的一条输入；快照与消费事件共用同一种条目。
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct QueuedInput {
     /// 提交标识；与受理回执、取消请求里的 commandUuid 一致。
     pub submission_id: String,
@@ -28,7 +29,7 @@ pub struct QueuedInput {
 }
 
 /// 入队后的排队区全量快照；空列表表示排队区已清空。
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct QueueSnapshot {
     /// 会话标识。
     pub session_id: String,
@@ -37,7 +38,7 @@ pub struct QueueSnapshot {
 }
 
 /// 出队事实：本次从排队区取走的输入，按受理顺序排列。
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct QueueConsumed {
     /// 会话标识。
     pub session_id: String,
@@ -119,13 +120,15 @@ pub(in crate::v2) fn consumed<'a>(
 /// 只登记真正发生的变化（可见输入入队、出队或被清空），`emit` 不再二次过滤。
 pub(in crate::v2) fn emit(ctx: &PluginRunContext, events: &[QueueEvent]) {
     for event in events {
+        // 排队区事实经注册器映射对外发布（读侧翻成 `session.queued_command_*`），
+        // 信封可见性设为对外。
         let _ = match event {
-            QueueEvent::Snapshot(snapshot) => ctx.emit::<QueueSnapshotEvent>(envelope(
+            QueueEvent::Snapshot(snapshot) => ctx.emit::<QueueSnapshotEvent>(public_envelope(
                 QueueSnapshotEvent::NAME,
                 snapshot.session_id.clone(),
                 snapshot.clone(),
             )),
-            QueueEvent::Consumed(consumed) => ctx.emit::<QueueConsumedEvent>(envelope(
+            QueueEvent::Consumed(consumed) => ctx.emit::<QueueConsumedEvent>(public_envelope(
                 QueueConsumedEvent::NAME,
                 consumed.session_id.clone(),
                 consumed.clone(),

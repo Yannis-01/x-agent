@@ -2,7 +2,9 @@
 //!
 //! 外层的结构定义在契约仓；这里只负责生成标识和时间，并把它们填进外层。
 
-use agent_runtime_contracts::services::execution_and_scheduling::events::{EventEnvelope, SOURCE};
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    EventEnvelope, EventVisibility, SOURCE,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(test)]
@@ -13,7 +15,7 @@ mod tests;
 static EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// 为 agent-runtime 发布的一个业务载荷生成事件外层。
-pub(super) fn envelope<P>(
+pub(crate) fn envelope<P>(
     event_type: impl Into<String>,
     session_id: impl Into<String>,
     properties: P,
@@ -21,6 +23,17 @@ pub(super) fn envelope<P>(
     EventEnvelope::new(now_event_id(), event_type, now_rfc3339(), properties)
         .with_source(SOURCE)
         .with_session_id(session_id)
+}
+
+/// 为经注册器登记公开发送的载荷生成外层：与 [`envelope`] 同一形状，可见性为对外。
+///
+/// 信封可见性不是 `Public` 时注册器映射会静默跳过，事件不出进程。
+pub(crate) fn public_envelope<P>(
+    event_type: impl Into<String>,
+    session_id: impl Into<String>,
+    properties: P,
+) -> EventEnvelope<P> {
+    envelope(event_type, session_id, properties).with_visibility(EventVisibility::Public)
 }
 
 /// 生成一个按时间有序的事件标识，写成 UUID 的 36 位字符串格式。
