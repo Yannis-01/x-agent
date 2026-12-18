@@ -4,12 +4,12 @@ use super::{HttpsModelProvider, ResponseFormat};
 use crate::hooks::{self, TerminalOutcome, filter_chunk};
 use crate::transport::{CONNECT_TIMEOUT, HttpTransport, model_request};
 use agent_model_inference_support::RequestBodyDebug;
+use agent_model_inference_support::observation::Truncation;
 use cac_llm_contracts::ModelRequestView;
 use core_contracts::{
     CallContext, CancellationToken, ErrorCategory, KernelMessage, KernelModelRequest, ModelAction,
-    ModelAdapter, ModelChunk, ModelChunkStream, ModelContentBlock, ModelFailure,
-    ModelFailureDetail, ModelRef, ModelReply as KernelModelReply, ModelStreamHeader, ModelUsage,
-    TextToolFeedback,
+    ModelAdapter, ModelChunk, ModelChunkStream, ModelContentBlock, ModelFailure, ModelRef,
+    ModelReply as KernelModelReply, ModelStreamHeader, ModelUsage, TextToolFeedback,
 };
 use futures_util::{StreamExt, stream};
 use model_access_contracts::inference::{
@@ -379,7 +379,8 @@ fn hooked_stream(
             let mut pending_request: Option<ModelRequestView> = None;
             let mut pending_call: Option<AdapterCall> = None;
             loop {
-                let (mut chunks, retry) = run_attempt(
+                agent_model_inference_support::observation::reset_attempt_diagnostics();
+                let attempt_stream = run_attempt(
                     &provider,
                     codec.clone(),
                     &source,
@@ -392,9 +393,18 @@ fn hooked_stream(
                     pending_request.take(),
                     pending_call.take(),
                     status_slot.clone(),
-                )
-                .await;
-                while let Some(chunk) = chunks.next().await {
+                );
+                let (mut chunks, retry) = agent_model_inference_support::with_provider_mapper(
+                    provider.error_mapper.clone(), attempt_stream,
+                ).await;
+                while let Some(mut chunk) = agent_model_inference_support::with_provider_mapper(
+                    provider.error_mapper.clone(), chunks.next(),
+                ).await {
+                    if let Chunk::Finish(Err(failure)) = &mut chunk {
+                        let mut diagnostics = failure.diagnostics().copied().unwrap_or_default();
+                        diagnostics.attempt = std::num::NonZeroU32::new(attempt);
+                        failure.set_diagnostics(diagnostics);
+                    }
                     yield chunk;
                 }
                 let next = retry
@@ -1008,7 +1018,7 @@ fn invalid_hook_request() -> CallFailure {
 }
 
 fn truncated_call_failure() -> CallFailure {
-    CallFailure::from(ModelFailure::from_detail(ModelFailureDetail::Truncated))
+    CallFailure::from(Truncation::InternalStream.failure())
 }
 
 fn attempt_debug(provider: &HttpsModelProvider, call: Option<&AdapterCall>) -> RequestBodyDebug {
@@ -1061,7 +1071,7 @@ fn map_kernel_chunks(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         yield ModelChunk::Finish(Err(decoded_failure(
-            ModelFailure::from_detail(ModelFailureDetail::Truncated),
+            Truncation::InternalStream.failure(),
             status,
             usage,
         )));

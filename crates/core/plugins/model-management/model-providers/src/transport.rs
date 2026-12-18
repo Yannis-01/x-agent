@@ -2,6 +2,7 @@
 
 use agent_codec_openai_chat::streaming::{UsageMode, decode_frames, has_model_content};
 use agent_model_inference_support::RequestBodyDebug;
+use agent_model_inference_support::observation::{record_response, record_send_error};
 pub(super) use agent_model_inference_support::sse::within_call;
 use agent_model_inference_support::sse::{
     SseTimers, body_frames, check_active, checked_body, read_bytes,
@@ -120,6 +121,11 @@ pub(super) fn structured<'a>(
     })
 }
 
+fn send_failure(error: impl std::error::Error + 'static) -> ErrorCategory {
+    record_send_error(&error);
+    ErrorCategory::Unavailable
+}
+
 async fn exchange<T, F>(
     addr: SocketAddr,
     bearer: Option<&HeaderValue>,
@@ -132,12 +138,10 @@ where
     F: Future<Output = Result<T, ErrorCategory>>,
 {
     // 直接连接构造时校验的 SocketAddr，忽略代理设置，也无需 DNS 解析。
-    let socket = TcpStream::connect(addr)
-        .await
-        .map_err(|_| ErrorCategory::Unavailable)?;
+    let socket = TcpStream::connect(addr).await.map_err(send_failure)?;
     let (mut sender, connection) = http1::handshake(TokioIo::new(socket))
         .await
-        .map_err(|_| ErrorCategory::Unavailable)?;
+        .map_err(send_failure)?;
     let mut request = Request::post(CHAT_PATH)
         .header(header::HOST, addr.to_string())
         .header(header::CONTENT_TYPE, "application/json")
@@ -152,10 +156,8 @@ where
 
     let exchange = async move {
         debug.record(&request).await;
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|_| ErrorCategory::Unavailable)?;
+        let response = sender.send_request(request).await.map_err(send_failure)?;
+        record_response(response.status().as_u16(), accept == "text/event-stream");
         read(checked_body(response, accept)?).await
     };
 

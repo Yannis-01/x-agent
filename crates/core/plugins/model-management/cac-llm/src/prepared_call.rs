@@ -1,5 +1,5 @@
 //! Single-dispatch execution for an already bound model route.
-use core_contracts::{ErrorCategory, ModelFailure, ModelFailureDetail};
+use core_contracts::ErrorCategory;
 use futures_util::{StreamExt, stream};
 use model_access_contracts::inference::{
     AdapterCall, BlockHeader, CallFailure, Chunk, ChunkStream, ContentBlock, ContentBlockType,
@@ -202,7 +202,9 @@ fn already_dispatched() -> CallFailure {
 }
 
 fn truncated() -> CallFailure {
-    ModelFailure::from_detail(ModelFailureDetail::Truncated).into()
+    agent_model_inference_support::observation::Truncation::InternalStream
+        .failure()
+        .into()
 }
 
 fn failed(error: CallFailure) -> ChunkStream {

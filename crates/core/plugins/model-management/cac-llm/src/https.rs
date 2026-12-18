@@ -90,6 +90,7 @@ enum ResponseFormat {
 
 #[derive(Clone)]
 pub struct HttpsModelProvider {
+    error_mapper: Option<Arc<dyn model_access_contracts::inference::ProviderErrorMapper>>,
     client: GatewayClient,
     endpoint: Uri,
     base: Option<Uri>,
@@ -108,6 +109,14 @@ pub struct HttpsModelProvider {
 }
 
 impl HttpsModelProvider {
+    /// Bind provider-specific rules to this adapter and its in-flight clones.
+    pub fn with_error_mapper(
+        mut self,
+        mapper: Arc<dyn model_access_contracts::inference::ProviderErrorMapper>,
+    ) -> Self {
+        self.error_mapper = Some(mapper);
+        self
+    }
     /// 本次调用使用的 hook 入口：显式绑定优先，否则使用当前插件代次。
     pub(super) fn hook_bus(&self) -> Option<Arc<ModelHookBus>> {
         self.hooks.clone().or_else(hooks::current)
@@ -396,7 +405,7 @@ impl KernelModelProvider for HttpsModelProvider {
                 _ => {}
             }
         }
-        Err(ModelFailure::from_detail(ModelFailureDetail::Truncated))
+        Err(agent_model_inference_support::observation::Truncation::InternalStream.failure())
     }
 }
 
@@ -535,6 +544,7 @@ impl HttpsModelGateway {
     pub fn model(&self, model_id: String) -> io::Result<HttpsModelProvider> {
         validate_model_id(&model_id)?;
         Ok(HttpsModelProvider {
+            error_mapper: None,
             client: self.client.clone(),
             endpoint: self.model_endpoint.clone(),
             base: Some(self.base.clone()),

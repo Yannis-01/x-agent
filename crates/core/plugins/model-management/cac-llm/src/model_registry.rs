@@ -1,9 +1,10 @@
 //! 同一模型注册表供候选查询、选择验证和绑定后的调用使用。
 
+use agent_model_inference_support::observation::Truncation;
 use core_contracts::{
     CallContext, ErrorCategory, KernelModelRequest, ModelAdapter, ModelAdapterIdentity,
-    ModelCapabilities, ModelChunk, ModelChunkStream, ModelFailure, ModelFailureDetail,
-    ModelProviderInfo, ModelRef, ModelReply, ModelRole, ModelRouteScope, TextProviderIdentity,
+    ModelCapabilities, ModelChunk, ModelChunkStream, ModelFailure, ModelProviderInfo, ModelRef,
+    ModelReply, ModelRole, ModelRouteScope, TextProviderIdentity,
 };
 use futures_util::{StreamExt, stream};
 use model_access_contracts::inference::CallPurpose;
@@ -1068,24 +1069,36 @@ impl PinnedRoute {
     ) -> Result<ModelReply, ModelFailure> {
         let model = self.route.model_ref.clone();
         let mut stream = self.dispatch_chunks(request, context.clone())?;
-        let mut log = CallLog::start(&model, &context, CallPurpose::Auxiliary);
+        let mut log = CallLog::start(
+            &model,
+            &context,
+            CallPurpose::Auxiliary,
+            uuid::Uuid::new_v4(),
+        );
         let result = loop {
-            match log.wire.scope(stream.next()).await {
-                Some(ModelChunk::TextDelta { text, .. }) => {
+            match log
+                .wire
+                .scope(async {
+                    stream.next().await.unwrap_or_else(|| {
+                        ModelChunk::Finish(Err(Truncation::InternalStream.failure()))
+                    })
+                })
+                .await
+            {
+                ModelChunk::TextDelta { text, .. } => {
                     if !text.is_empty() {
                         log.first_token();
                     }
                     context.emit_token(&text);
                 }
-                Some(ModelChunk::Start(header)) => log.response_model(header.model_id.as_deref()),
-                Some(ModelChunk::BlockCompleted { .. }) => {}
-                Some(ModelChunk::Finish(result)) => break result,
-                None => break Err(ModelFailure::from_detail(ModelFailureDetail::Truncated)),
+                ModelChunk::Start(header) => log.response_model(header.model_id.as_deref()),
+                ModelChunk::BlockCompleted { .. } => {}
+                ModelChunk::Finish(result) => break result,
             }
         };
         match &result {
             Ok(reply) => log.success(&reply.usage, None),
-            Err(error) => log.failure(error.category, error.usage.as_ref()),
+            Err(error) => log.model_failure(error),
         }
         result
     }

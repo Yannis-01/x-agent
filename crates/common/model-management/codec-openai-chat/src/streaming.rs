@@ -3,8 +3,9 @@
 use super::finalize;
 use super::{Usage, reasoning_text};
 use agent_model_inference_support::completed_block;
+use agent_model_inference_support::observation::{self, Truncation};
 use agent_model_inference_support::{UpstreamError, WireFrames, protocol_failure, tools::WireCall};
-use core_contracts::{ErrorCategory, ModelFailure, ModelFailureDetail, ModelStreamHeader};
+use core_contracts::{ErrorCategory, ModelFailure, ModelStreamHeader};
 use core_contracts::{ModelChunk, ModelChunkStream, TextOperation};
 use futures_util::{StreamExt, stream::BoxStream};
 use model_access_contracts::inference::{Chunk as OutputChunk, ReasoningDelta, ToolCallDelta};
@@ -144,9 +145,11 @@ pub(super) fn read_sse<'a>(
         let mut bytes = 0usize;
         loop {
             check_active().map_err(ModelFailure::from)?;
-            let frame = frames.next().await.unwrap_or_else(|| Err(truncated())).map_err(|error| {
-                if fixed_text_tools { error } else { reply.preserve_usage(error) }
-            })?;
+            let frame = frames.next().await
+                .unwrap_or_else(|| Err(Truncation::MissingTerminal.failure()))
+                .map_err(|error| {
+                    if fixed_text_tools { error } else { reply.preserve_usage(error) }
+                })?;
             if !fixed_text_tools {
                 bytes = bytes.saturating_add(frame.data.len());
                 if bytes > MAX_STREAM_BYTES {
@@ -154,6 +157,7 @@ pub(super) fn read_sse<'a>(
                 }
             }
             let Some(frame) = parse_frame(frame)? else {
+                observation::record_terminal();
                 yield SseEvent::Done(reply);
                 return;
             };
@@ -173,10 +177,6 @@ pub(super) fn read_sse<'a>(
             }
         }
     })
-}
-
-pub(super) fn truncated() -> ModelFailure {
-    ModelFailure::from_detail(ModelFailureDetail::Truncated)
 }
 
 /// Decode the shared Chat SSE envelope. Only the protocol terminator maps to None.
@@ -407,7 +407,10 @@ impl ReplyFragments {
         self,
         enabled_tools: &[TextOperation],
     ) -> Result<core_contracts::ModelReply, ModelFailure> {
-        let reason = self.finish_reason.as_deref().ok_or_else(truncated)?;
+        let reason = self
+            .finish_reason
+            .as_deref()
+            .ok_or_else(|| Truncation::MissingFinishReason.failure())?;
         let usage = self
             .usage
             .ok_or_else(|| protocol_failure(ErrorCategory::Validation))?;
