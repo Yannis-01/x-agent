@@ -169,7 +169,7 @@ Agent Runtime 不读取审批记录，只监听通知事件：`permission.asked`
 - **规则增删查**：`directory` 和 `workspace` 都是可选项；只读来源返回 400，规则不存在返回 404。配置模块没有提供写附加配置（`additionalSettings`）的入口，往它写规则时按不可写来源返回 400。
 - **工作目录的确定**：规格要求 `directory` 为空时取当前会话的工作目录，或用 `workspace` 反查。按工作空间 ID 反查目录目前没有来源，所以只传 `workspace`、不传 `directory` 的请求会返回 400，不会退回到别的目录。`directory` 和 `workspace` 都不传时使用默认工作目录；按当前会话取工作目录还没有来源，代码里标有 TODO。
 
-- **审批风险解释**：接口是 `GET /api/v2/permission/{requestID}/explain`，由配置文件**顶层**的 `permissionExplainerEnabled: true` 启用，放在 `permissions` 对象里不生效。解释由独立的解释组件生成：它自己声明模型服务依赖，因此模型服务在组件启动后才挂载、被替换或重新发布时都能继续使用，这些变化不会取消或重建待审批的审批请求。解释和 auto 模式的分类调用都使用模型侧解析出的小模型：每次调用前通过模型选择服务按 `Small` 角色查询模型，再把查到的模型传给模型调用；没有配置小模型时由模型选择服务自行回退，权限与审批不做额外处理。解释采用辅助调用，最长等待 480 秒；auto 模式的分类调用仍使用自己的 8 秒策略。
+- **审批风险解释**：接口是 `GET /api/v2/permission/{requestID}/explain`，默认开启；配置文件**顶层**的 `permissionExplainerEnabled: false` 关闭，放在 `permissions` 对象里不生效。解释由独立的解释组件生成：它自己声明模型服务依赖，因此模型服务在组件启动后才挂载、被替换或重新发布时都能继续使用，这些变化不会取消或重建待审批的审批请求。解释和 auto 模式的分类调用都使用模型侧解析出的小模型：每次调用前通过模型选择服务按 `Small` 角色查询模型，再把查到的模型传给模型调用；没有配置小模型时由模型选择服务自行回退，权限与审批不做额外处理。解释采用辅助调用，最长等待 480 秒；auto 模式的分类调用仍使用自己的 8 秒策略。
 - **解释的返回**：生成解释不改变审批决定，也不执行工具。成功时返回 200、`success=true` 和 `explanation`。没有生成解释时返回 200、`success=false` 和固定的原因字符串：`permission.explain.disabled`（未开启）、`settings_unavailable`（读不到配置）、`request_not_found`（审批请求不存在）、`approval_unavailable`（审批服务暂时不可用）、`model_unavailable`（模型服务缺失或请求准备失败）、`model_failed`（模型调用出错）、`timeout`（超过等待上限）、`invalid_response`（模型回复不是约定的 JSON）、`internal_error`（未预期的内部错误）。原因里不包含模型原文、工具入参或本机路径。审批插件所在服务没有发布解释服务时返回 503。
 
   直接调用示例：

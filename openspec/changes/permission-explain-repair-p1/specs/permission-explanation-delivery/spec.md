@@ -29,8 +29,12 @@
 系统 SHALL 保留 `success/explanation/error` 响应结构。已发布解释服务的业务失败 SHALL 返回 HTTP 200、`success=false`、无 `explanation`，`error` 使用固定的 `permission.explain.<reason>` 字符串；不得返回原始模型响应、工具入参、密钥、HTTP 正文或本机绝对路径。解释服务未发布 SHALL 继续返回 HTTP 503。
 
 #### Scenario: Feature is disabled
-- **WHEN** 顶层 `permissionExplainerEnabled` 缺失或为 false
+- **WHEN** 顶层 `permissionExplainerEnabled` 显式为 false
 - **THEN** 返回 `permission.explain.disabled`，模型出站次数为 0
+
+#### Scenario: Feature is enabled by default
+- **WHEN** 顶层 `permissionExplainerEnabled` 缺失、为 null 或不是布尔值
+- **THEN** 解释功能保持开启，按请求查询和模型可用性继续，不返回 `permission.explain.disabled`
 
 #### Scenario: Settings cannot be read
 - **WHEN** 解释服务存在，但配置读取失败
