@@ -101,6 +101,7 @@ fn projection_externalizes_large_content_once_and_limits_combined_previews() {
 async fn both_subscribers_receive_one_media_reference_instead_of_inline_image_bytes() {
     use crate::tests::sse_bus_support as support;
     use codeagent_plugin_session_management::codeagent::session_media::SessionMedia;
+    use core_contracts::sse_event::EventAppendInput;
     let sid = "11111111-1111-4111-8111-111111111111";
     let home = tempfile::tempdir().unwrap();
     let root = home.path().join("projects/project").join(sid);
@@ -132,10 +133,20 @@ async fn both_subscribers_receive_one_media_reference_instead_of_inline_image_by
     support::next_event(&mut first, "server.connected").await;
     support::next_event(&mut second, "server.connected").await;
     let image = STANDARD.encode(vec![8; 2 * 1024 * 1024]);
-    binding.publish("large-image".into(), time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
-        "message.part.updated".into(),serde_json::json!({"sessionID":sid,"time":1,"part":{
-        "id":"file","messageID":"msg","type":"file","sessionID":sid,"mime":"image/png","url":format!("data:image/png;base64,{image}")
-    }})).await.unwrap();
+    binding
+        .publish_input(
+            "large-image".into(),
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+            EventAppendInput::new(
+                "message.part.updated",
+                binding.origin().session.clone(),
+                serde_json::json!({"sessionID":sid,"time":1,"part":{
+                    "id":"file","messageID":"msg","type":"file","sessionID":sid,"mime":"image/png","url":format!("data:image/png;base64,{image}")
+                }}),
+            ),
+        )
+        .await
+        .unwrap();
     let (_, left) = support::next_event(&mut first, "message.part.updated").await;
     let (_, right) = support::next_event(&mut second, "message.part.updated").await;
     assert_eq!(left, right);

@@ -10,11 +10,17 @@ fn confirmed_events_are_ordered_and_stored_without_subscribers() {
     let journal_id = bus.journal().identity();
     for index in 1..=3 {
         let receipt = bus
-            .append(EventAppendInput::new(
-                "process.updated",
+            .append_with_observer(
                 None,
-                serde_json::json!({"n": index}),
-            ))
+                format!("ordered:{index}"),
+                time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+                EventAppendInput::new(
+                    "process.updated",
+                    None,
+                    serde_json::json!({"n": index}),
+                ),
+                None,
+            )
             .unwrap();
         assert_eq!(receipt.event.id, format!("{journal_id}:{index}"));
     }
@@ -87,11 +93,17 @@ fn restarting_the_bus_changes_legacy_epoch_without_changing_durable_identity() {
 fn missing_session_binding_is_rejected_instead_of_becoming_global() {
     let bus = EventBus::new(Default::default()).unwrap();
     assert!(matches!(
-        bus.append(EventAppendInput::new(
-            "session.updated",
-            Some("unknown".into()),
-            serde_json::json!({"directory": "C:/project"})
-        )),
+        bus.append_with_observer(
+            None,
+            "binding:0".into(),
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+            EventAppendInput::new(
+                "session.updated",
+                Some("unknown".into()),
+                serde_json::json!({"directory": "C:/project"})
+            ),
+            None,
+        ),
         Err(EventAppendError::InvalidContext)
     ));
     assert_eq!(bus.journal().position(), 0);
@@ -100,19 +112,31 @@ fn missing_session_binding_is_rejected_instead_of_becoming_global() {
 #[tokio::test]
 async fn retired_bus_rejects_new_events_and_keeps_confirmed_records() {
     let bus = EventBus::new(Default::default()).unwrap();
-    bus.append(EventAppendInput::new(
-        "process.updated",
+    bus.append_with_observer(
         None,
-        serde_json::json!({}),
-    ))
+        "retire:0".into(),
+        time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+        EventAppendInput::new(
+            "process.updated",
+            None,
+            serde_json::json!({}),
+        ),
+        None,
+    )
     .unwrap();
     bus.retire().await;
     assert!(matches!(
-        bus.append(EventAppendInput::new(
-            "process.updated",
+        bus.append_with_observer(
             None,
-            serde_json::json!({})
-        )),
+            "retire:1".into(),
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+            EventAppendInput::new(
+                "process.updated",
+                None,
+                serde_json::json!({})
+            ),
+            None,
+        ),
         Err(EventAppendError::Retired)
     ));
     assert_eq!(bus.journal().position(), 1);
@@ -201,7 +225,7 @@ fn fire_and_forget_bursts_wait_when_full_and_all_commit() {
 }
 
 #[tokio::test]
-async fn async_append_waits_for_durable_commit() {
+async fn accepted_appends_wait_for_durable_commit() {
     use crate::sse_event_bus::SseEventBusService;
     let bus = EventBus::new(Default::default()).unwrap();
     let service = SseEventBusService::new(bus.clone());
@@ -215,7 +239,7 @@ async fn async_append_waits_for_durable_commit() {
     };
     let journal = bus.journal();
     assert!(matches!(
-        service.append_async(global(0)).await,
+        service.accept_sync(None, "global:0".into(), 0, global(0)),
         Err(EventAppendError::InvalidContext)
     ));
     assert_eq!(journal.position(), 0);
@@ -223,7 +247,14 @@ async fn async_append_waits_for_durable_commit() {
         .register_catalog("server.reloaded", crate::sse_event_bus::EventVisibility::Process)
         .unwrap();
     for index in 0..8 {
-        let receipt = service.append_async(global(index)).await.unwrap();
+        let receipt = service
+            .accept_sync(
+                None,
+                format!("global:{}", index + 1),
+                time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+                global(index),
+            )
+            .unwrap();
         assert_eq!(receipt.event.sequence, index as u64 + 1);
         assert_eq!(journal.position(), receipt.event.sequence);
     }

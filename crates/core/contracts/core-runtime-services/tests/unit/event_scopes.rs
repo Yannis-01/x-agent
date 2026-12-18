@@ -1,4 +1,5 @@
 use super::*;
+use core_contracts::sse_event::EventAppendInput;
 use cordis_rs::{InjectSpec, Listener, ListenerOptions};
 use std::future::Future;
 
@@ -51,11 +52,14 @@ async fn arrivals(
 fn publish(binding: EventScopeBinding, index: u64) -> impl Future<Output = ()> {
     async move {
         let _ = binding
-            .publish(
+            .publish_input(
                 format!("ordered:{index}"),
                 index as i64,
-                "message.part.delta".into(),
-                serde_json::json!({ "index": index }),
+                EventAppendInput::new(
+                    "message.part.delta",
+                    binding.origin().session.clone(),
+                    serde_json::json!({ "index": index }),
+                ),
             )
             .await;
     }
