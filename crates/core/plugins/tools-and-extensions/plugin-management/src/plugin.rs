@@ -87,6 +87,7 @@ impl Plugin for PluginManagementPlugin {
             commands: context.service_snapshot::<CommandCatalogService>().ok(),
             agents: context.service_snapshot::<SubagentCatalogService>().ok(),
             mcp: context.service_snapshot::<McpService>().ok(),
+            extensions: Default::default(),
         };
         let mut catalog = PluginCatalog::new(config.clone(), settings, catalogs);
         catalog.hook_service = context

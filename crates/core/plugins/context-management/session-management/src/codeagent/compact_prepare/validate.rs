@@ -130,8 +130,6 @@ pub(crate) fn validate(
     if now.duration_since(*completed_at) >= ttl {
         return Err(MissReason::Expired);
     }
-    // TODO(compact-prepare): 「压缩后仍超阈值」的检查没有输入：`pre/compact` 的入参不带自动
-    // 压缩阈值，主流程也不掌握阈值。依赖主流程掌握阈值或契约仓补充该字段后实现。
     // 收益性校验的计量结果取不到时不交付：收益性是校验链的必备输入，不能按「视为通过」处理。
     let Some(tokens) = input.tokens else {
         return Err(MissReason::TokensUnavailable);
@@ -139,6 +137,10 @@ pub(crate) fn validate(
     if tokens.after_compaction >= tokens.current {
         return Err(MissReason::InsufficientSavings);
     }
+    // NOTE(compact-prepare): 设计的校验链还有「压缩后仍达到自动压缩阈值」一步，这里不做。
+    // 预备档位低于自动压缩阈值，摘要覆盖到预备时的最后一条消息，压缩时原样保留的只是它之后
+    // 追加的消息；要让这部分连同摘要达到自动压缩阈值，追加的消息得占满几乎整个阈值，
+    // 上下文早在那之前就超出模型窗口。
     // 同一个预备摘要只交付一次：命中后由调用方删除作用域，不存在「已租出」的中间状态。
     // 边界与摘要消息以新生成的操作标识构造；压缩结果里的消息标识即由它而来。
     let operation_id = uuid::Uuid::new_v4().to_string();

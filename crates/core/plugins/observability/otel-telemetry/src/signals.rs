@@ -29,7 +29,7 @@ const BOUNDS: &[f64] = &[
     0.01, 0.05, 0.1, 0.25, 0.5, 1., 2.5, 5., 10., 30., 60., 120., 300.,
 ];
 const DELTA: i32 = AggregationTemporality::Delta as i32;
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -98,6 +98,7 @@ fn diagnostic(span: &Span, observed: u64) -> Option<LogRecord> {
                     | "codeagent.session.id"
                     | "codeagent.run.id"
                     | "codeagent.turn.id"
+                    | "codeagent.recovery"
                     | "codeagent.outcome"
                     | "codeagent.run.usage_status"
                     | "codeagent.run.stop_reason"
@@ -278,6 +279,37 @@ fn encode_logs(id: &(Resource, InstrumentationScope), records: Vec<LogRecord>) -
     .encode_to_vec()
 }
 
+pub(crate) struct Encoder {
+    pub id: (Resource, InstrumentationScope),
+    pub start: u64,
+}
+
+impl Encoder {
+    pub fn new() -> Self {
+        let mut id = identity();
+        id.0.attributes.push(text(
+            "service.instance.id",
+            &format!("{:032x}", rand::random::<u128>()),
+        ));
+        Self { id, start: now() }
+    }
+
+    pub fn metrics(&mut self, spans: &[Span]) -> Vec<u8> {
+        let end = now().max(self.start + 1);
+        let start = std::mem::replace(&mut self.start, end);
+        encode_metrics(&self.id, metrics(spans, start, end))
+    }
+
+    pub fn logs(&self, spans: &[Span]) -> Option<Vec<u8>> {
+        let observed = now();
+        let records: Vec<_> = spans
+            .iter()
+            .filter_map(|s| diagnostic(s, observed))
+            .collect();
+        (!records.is_empty()).then(|| encode_logs(&self.id, records))
+    }
+}
+
 pub(crate) async fn run(
     metric_target: Option<Destination>,
     log_target: Option<Destination>,
@@ -291,12 +323,7 @@ pub(crate) async fn run(
     let (ltx, lrx) = mpsc::channel(16);
     let enabled = (metric_target.is_some(), log_target.is_some());
     let batch = async move {
-        let mut id = identity();
-        id.0.attributes.push(text(
-            "service.instance.id",
-            &format!("{:032x}", rand::random::<u128>()),
-        ));
-        let mut start = now();
+        let mut encoder = Encoder::new();
         while let Some(first) = rx.recv().await {
             let until = Instant::now() + Duration::from_secs(1);
             let mut spans = vec![first];
@@ -306,21 +333,15 @@ pub(crate) async fn run(
                     _ => break,
                 }
             }
-            let end = now().max(start + 1);
-            if enabled.0
-                && mtx
-                    .try_send(encode_metrics(&id, metrics(&spans, start, end)))
-                    .is_err()
-            {
+            if enabled.0 && mtx.try_send(encoder.metrics(&spans)).is_err() {
                 stats.metric_failures.inc();
             }
-            if enabled.1 {
-                let records: Vec<_> = spans.iter().filter_map(|s| diagnostic(s, end)).collect();
-                if !records.is_empty() && ltx.try_send(encode_logs(&id, records)).is_err() {
-                    stats.log_failures.inc();
-                }
+            if enabled.1
+                && let Some(body) = encoder.logs(&spans)
+                && ltx.try_send(body).is_err()
+            {
+                stats.log_failures.inc();
             }
-            start = end;
         }
     };
     tokio::join!(

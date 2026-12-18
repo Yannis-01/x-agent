@@ -73,10 +73,7 @@ fn a_manifest_file_is_a_marketplace_rooted_above_it() {
             .unwrap();
 
     assert_eq!(nested.root(), crate::config::normalize_path(&root));
-    assert_eq!(
-        single.root(),
-        crate::config::normalize_path(loose.path())
-    );
+    assert_eq!(single.root(), crate::config::normalize_path(loose.path()));
     let text = single.read().unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(text.name, "team");
 }

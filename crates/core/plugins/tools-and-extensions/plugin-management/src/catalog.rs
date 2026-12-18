@@ -20,14 +20,14 @@ use plugin_management_contracts::{
     FILE_SOURCE, InstallReport, InstallRequest, InstalledPlugin, MarketplaceDetail,
     MarketplaceManifest, MarketplacePlugin, MarketplacePluginEntry, MarketplaceSource,
     MarketplaceSummary, PluginComponents, PluginDependency, PluginDetail, PluginError,
-    PluginFuture, PluginListFilter, PluginManagementBackend, PluginManifest, PluginScope,
-    PluginStatus, RemoveReport, RemoveRequest, RemovedMarketplace, SetEnabledRequest, plugin_id,
-    split_plugin_id,
+    PluginExtensionFailure, PluginExtensionReport, PluginFuture, PluginListFilter,
+    PluginManagementBackend, PluginManifest, PluginScope, PluginStatus, RemoveReport,
+    RemoveRequest, RemovedMarketplace, SetEnabledRequest, plugin_id, split_plugin_id,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// 一个安装对应的插件在磁盘上的情况。
 struct LoadedPlugin {
@@ -54,6 +54,24 @@ pub struct PluginReloaded {
     pub failed: u64,
     /// 加载失败的插件及原因。
     pub errors: Vec<String>,
+    /// 扩展脚本失败的个数。
+    pub extension_failed: u64,
+    /// 扩展脚本失败的身份与原因。
+    pub extension_errors: Vec<String>,
+}
+
+/// 扩展失败在重载报告里的写法：插件身份、文件、阶段与原因。
+fn extension_error(failure: &PluginExtensionFailure) -> String {
+    format!(
+        "{}@{}:{}:{} {} [{}]: {}",
+        failure.plugin,
+        failure.marketplace,
+        failure.version,
+        failure.scope,
+        failure.file,
+        failure.stage.as_str(),
+        failure.reason
+    )
 }
 
 /// 一台已经登记到 MCP 模块的服务器。
@@ -268,6 +286,13 @@ pub struct PluginCatalog {
     pub(crate) owned_hooks: Mutex<std::collections::HashMap<String, (u64, String)>>,
     /// 串行化重新登记，两次并发的登记不会交错地添加和移除服务器。
     reconciling: tokio::sync::Mutex<()>,
+    /// 最近一次 reconcile 构造出的已启用实例。扩展服务可能晚于插件管理挂载，
+    /// 发现服务后用这份缓存对齐扩展，不重新登记其他组件。
+    instance_cache: RwLock<Vec<Arc<PluginInstance>>>,
+    /// 最近一次扩展处理的结果。
+    last_extension_report: Mutex<Option<PluginExtensionReport>>,
+    /// 自上次重载汇报以来累积的扩展失败；轮询路径发现的失败也在这里等待汇报。
+    pending_extension_failures: Mutex<Vec<PluginExtensionFailure>>,
     retired: AtomicBool,
 }
 
@@ -290,6 +315,9 @@ impl PluginCatalog {
             hook_owner_lease: crate::hooks::new_hook_owner_lease(),
             owned_hooks: Mutex::new(std::collections::HashMap::new()),
             reconciling: tokio::sync::Mutex::new(()),
+            instance_cache: RwLock::new(Vec::new()),
+            last_extension_report: Mutex::new(None),
+            pending_extension_failures: Mutex::new(Vec::new()),
             retired: AtomicBool::new(false),
         }
     }
@@ -609,6 +637,16 @@ impl PluginCatalog {
                 result.errors.push(format!("{id}: {reason}"));
             }
         }
+        let mut pending = self
+            .pending_extension_failures
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for failure in std::mem::take(&mut *pending) {
+            if includes(PluginScope::parse(&failure.scope).unwrap_or(PluginScope::User)) {
+                result.extension_failed = result.extension_failed.saturating_add(1);
+                result.extension_errors.push(extension_error(&failure));
+            }
+        }
         Ok(result)
     }
 
@@ -649,10 +687,22 @@ impl PluginCatalog {
                 let (_, marketplace) = split_plugin_id(id).unwrap_or(("", ""));
                 instances.push(Arc::new(PluginInstance {
                     id: id.clone(),
+                    version: normalize_version(&entry.version)
+                        .or_else(|_| {
+                            manifest
+                                .version
+                                .as_deref()
+                                .and_then(|version| normalize_version(version).ok())
+                                .ok_or_else(|| "no version".to_owned())
+                        })
+                        .unwrap_or_else(|_| "0.0.0".to_owned()),
                     marketplace: marketplace.to_owned(),
                     scope: entry.scope,
                     root: entry.install_path.clone(),
-                    project: entry.scope.belongs_to_project().then_some(directory),
+                    project: entry
+                        .scope
+                        .belongs_to_project()
+                        .then(|| normalize_path(&directory)),
                     manifest,
                 }));
                 if loaded.errors.is_empty() {
@@ -670,6 +720,11 @@ impl PluginCatalog {
             match manifest::read_plugin_manifest(&root) {
                 Ok(manifest) => instances.push(Arc::new(PluginInstance {
                     id: plugin_id(&manifest.name, "inline"),
+                    version: manifest
+                        .version
+                        .as_deref()
+                        .and_then(|version| normalize_version(version).ok())
+                        .unwrap_or_else(|| "0.0.0".to_owned()),
                     marketplace: "inline".into(),
                     scope: PluginScope::User,
                     root,
@@ -683,8 +738,116 @@ impl PluginCatalog {
             *registrations = self.catalogs.register(&instances, &self.config.working_dir);
         }
         self.reconcile_mcp(&instances).await;
+        *self
+            .instance_cache
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = instances.clone();
+        let _ = self.reconcile_extensions_locked(&instances).await;
         self.reconcile_hooks(&instances).await;
         reconciled
+    }
+
+    /// 让扩展集合与 `instances` 一致。调用方必须已经持有 `reconciling` 锁。
+    async fn reconcile_extensions_locked(
+        &self,
+        instances: &[Arc<PluginInstance>],
+    ) -> Option<PluginExtensionReport> {
+        let Some(report) = self.catalogs.reconcile_extensions(instances).await else {
+            // 扩展服务还没有发布，或者已经随 sidecar 退役；下一次设置变化或重载
+            // 会再试一次。
+            return None;
+        };
+        for failure in &report.failures {
+            tracing::warn!(
+                target: "codeagent_extension_sidecar",
+                {
+                    "plugin.id" = %failure.plugin_id,
+                    "plugin.name" = %failure.plugin,
+                    "plugin.version" = %failure.version,
+                    "plugin.marketplace" = %failure.marketplace,
+                    "plugin.scope" = %failure.scope,
+                    "extension.file" = %failure.file,
+                    stage = failure.stage.as_str(),
+                    reason = %failure.reason,
+                },
+                "plugin extension reconcile failed"
+            );
+        }
+        if !report.failures.is_empty() {
+            let mut pending = self
+                .pending_extension_failures
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            // 同一个失败可能在多次 reconcile 里重复出现；重载只汇报一次。
+            for failure in &report.failures {
+                if !pending.contains(failure) {
+                    pending.push(failure.clone());
+                }
+            }
+        }
+        *self
+            .last_extension_report
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(report);
+        self.last_extension_report()
+    }
+
+    /// 用缓存的已启用实例重新对齐扩展。sidecar 登记扩展服务时调用这条路径，
+    /// 不重复登记技能、命令、子代理和 MCP 服务器。
+    pub async fn reconcile_extensions_from_cache(&self) -> Option<PluginExtensionReport> {
+        // 先取 reconciling 锁再读缓存：并发的完整 reconcile 可能正在更新缓存，先读
+        // 会用旧实例列表把新状态改回去。
+        let _serial = self.reconciling.lock().await;
+        let instances = self
+            .instance_cache
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        self.reconcile_extensions_locked(&instances).await
+    }
+
+    /// 登记 sidecar 发布的扩展服务：写入晚绑定句柄，再用缓存的已启用实例对齐
+    /// 扩展。只走扩展路径，不重复登记技能、命令、子代理和 MCP 服务器。
+    pub async fn register_extension_service(
+        &self,
+        service: Arc<plugin_management_contracts::PluginExtensionService>,
+    ) {
+        if self.retired.load(Ordering::Acquire) {
+            return;
+        }
+        *self.catalogs.extension_handle().write().await = Some(service);
+        if let Some(report) = self.reconcile_extensions_from_cache().await {
+            tracing::info!(
+                target: "codeagent_extension_sidecar",
+                registered = report.registered,
+                removed = report.removed,
+                skipped = report.skipped,
+                failures = report.failures.len(),
+                "plugin extensions reconciled after the sidecar registered"
+            );
+        }
+    }
+
+    /// 让扩展集合与 `instances` 一致。`retire` 用空列表清理全部插件扩展。
+    pub async fn reconcile_extensions(&self, instances: &[Arc<PluginInstance>]) {
+        let _serial = self.reconciling.lock().await;
+        let _ = self.reconcile_extensions_locked(instances).await;
+    }
+
+    /// 最近一次扩展处理的结果。
+    pub fn last_extension_report(&self) -> Option<PluginExtensionReport> {
+        self.last_extension_report
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// 最近一次 reconcile 得到的已启用插件实例数。
+    pub fn enabled_plugin_count(&self) -> usize {
+        self.instance_cache
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .len()
     }
 
     /// 让 MCP 模块里的插件服务器与已启用的插件保持一致：不再需要的服务器被
@@ -792,7 +955,11 @@ impl PluginCatalog {
     /// 撤销这个目录：移除它登记的 MCP 服务器，注销它登记的全部来源，之后拒绝
     /// 所有操作。
     pub async fn retire(&self) {
+        // 先清理插件扩展：sidecar 仍在运行，可以发送 `plugin/unload`。个别卸载失败
+        // 只记录日志，不阻止其余组件退役。
+        self.reconcile_extensions(&[]).await;
         self.retired.store(true, Ordering::Release);
+        *self.catalogs.extension_handle().write().await = None;
         let registered: Vec<(String, RegisteredMcp)> = match self.registered_mcp.lock() {
             Ok(registered) => registered
                 .iter()
@@ -1372,6 +1539,16 @@ const MARKETPLACE_FILE: &str = marketplace::MARKETPLACE_MANIFEST;
 pub struct SharedPluginCatalog(pub Arc<PluginCatalog>);
 
 impl PluginManagementBackend for SharedPluginCatalog {
+    fn register_extension_service<'a>(
+        &'a self,
+        service: Arc<plugin_management_contracts::PluginExtensionService>,
+    ) -> PluginFuture<'a, ()> {
+        Box::pin(async move {
+            self.0.register_extension_service(service).await;
+            Ok(())
+        })
+    }
+
     fn list<'a>(
         &'a self,
         directory: Option<&'a Path>,

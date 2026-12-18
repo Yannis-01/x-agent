@@ -17,8 +17,16 @@ fn sdk_inventory_follows_listener_configuration() {
             (Method::POST, routes::HANDSHAKE, true),
             (Method::POST, routes::STOP, true),
             (Method::POST, web_start.as_str(), resident),
-            (Method::GET, core_bootstrap_transport::web_client::PAGE, resident),
-            (Method::GET, core_bootstrap_transport::web_client::SCRIPT, resident),
+            (
+                Method::GET,
+                core_bootstrap_transport::web_client::PAGE,
+                resident,
+            ),
+            (
+                Method::GET,
+                core_bootstrap_transport::web_client::SCRIPT,
+                resident,
+            ),
             (Method::GET, "/api/v1/global/health", sdk_ready || resident),
             (Method::HEAD, "/api/v1/global/health", sdk_ready || resident),
             (Method::GET, "/api/v2/global/health", sdk_ready || resident),

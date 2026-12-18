@@ -1,6 +1,7 @@
 //! CodeAgent 扩展脚本的 Cordis 适配器。
 
 mod activation;
+pub mod extensions;
 mod factory;
 mod hooks;
 mod tools;
@@ -15,6 +16,7 @@ use context_management_contracts::session::service::{
     ActiveSession as CoreActiveSession, ActiveSessionChangedEvent, ActiveSessionService,
 };
 use cordis_plugin_sdk::{InjectSpec, Listener, Plugin, PluginRunContext};
+use plugin_management_contracts::{PluginExtensionService, PluginManagementService};
 use std::path::Path;
 use std::{convert::Infallible, io, sync::Arc};
 use tool_execution_contracts::{ScopeKey, ToolRuntimeService};
@@ -56,6 +58,8 @@ impl Plugin for ExtensionSidecarPlugin {
             .require::<ToolRuntimeService>()
             .require::<SseEventBusService>()
             .optional::<ActiveSessionService>()
+            // 插件管理先于本插件挂载；它没有挂载时扩展服务仍然发布，只是没人登记。
+            .optional::<PluginManagementService>()
     }
 
     async fn apply(
@@ -72,9 +76,26 @@ impl Plugin for ExtensionSidecarPlugin {
             config.scope.clone(),
             config.workspace.clone(),
         ));
-        if let Err(error) = activation::install(&context, activation.clone()) {
-            tracing::error!(target: LOG_TARGET, error = ?error, "extension unit activation setup failed");
-            return Err(error);
+        let registry = extensions::ExtensionRegistry::new(
+            config.bridge.clone(),
+            Some(Arc::clone(&activation)),
+        );
+        let service = Arc::new(PluginExtensionService::new(registry));
+        context
+            .provide(Arc::clone(&service))
+            .map_err(io::Error::other)?;
+        // 主动登记：插件管理不声明本服务为可选依赖，避免 Cordis 因可选依赖
+        // 出现而重启它、重复登记技能/命令/子代理/MCP。
+        if let Ok(management) = context.service_snapshot::<PluginManagementService>()
+            && let Err(error) = management
+                .register_extension_service(Arc::clone(&service))
+                .await
+        {
+            tracing::warn!(
+                target: LOG_TARGET,
+                error = %error,
+                "plugin management refused the extension service"
+            );
         }
         // 工具策略进程级注册，但派发按会话过滤：会话级 bridge 只把钩子发给该会话
         // 已授权的插件，不会成为其他会话的审批处理器。
@@ -189,6 +210,18 @@ fn install_active_session(
                 async move {
                     let active = active_for_workspace(changed.active.as_ref(), workspace.as_ref());
                     if let Err(error) = bridge.set_active(active).await {
+                        tracing::warn!(
+                            target: LOG_TARGET,
+                            error = ?error,
+                            "active_session_notify_failed"
+                        );
+                    }
+                    // 插件扩展按各自的会话策略判断可见性，不能用 workspace 过滤。
+                    let unfiltered = changed.active.as_ref().map(|active| WireActiveSession {
+                        session_id: active.session_id.to_string(),
+                        cwd: active.cwd.to_string_lossy().into_owned(),
+                    });
+                    if let Err(error) = bridge.set_extension_active(unfiltered).await {
                         tracing::warn!(
                             target: LOG_TARGET,
                             error = ?error,

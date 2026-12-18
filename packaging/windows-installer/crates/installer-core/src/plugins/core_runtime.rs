@@ -47,6 +47,7 @@ impl InstallerPlugin for CoreRuntimePlugin {
             default_selected: true,
             payload_path: Some("core.zip".to_string()),
             source_plugin_id: self.id().to_string(),
+            env_vars: Default::default(),
         }]
     }
 

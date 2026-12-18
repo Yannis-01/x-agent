@@ -6,6 +6,7 @@
 //!
 //! 操作是异步的：启用状态保存在设置文件里，要经过配置服务读写。
 
+use crate::PluginExtensionService;
 use crate::plugins::{
     AddMarketplaceRequest, AddedMarketplace, EnabledReport, InstallReport, InstallRequest,
     InstalledPlugin, MarketplaceDetail, MarketplacePlugin, MarketplaceSummary, PluginDetail,
@@ -23,6 +24,21 @@ pub type PluginFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, PluginError
 
 /// 插件管理的后端端口。HTTP 边界只经过这里，不直接读写记录文件。
 pub trait PluginManagementBackend: Send + Sync + 'static {
+    /// 登记扩展 sidecar 发布的扩展服务。扩展 sidecar 晚于插件管理挂载，主动调用
+    /// 这条路径，插件管理只用缓存的已启用实例对齐扩展，不重复登记其他组件。
+    ///
+    /// 默认实现返回 [`PluginError::Unsupported`]：不提供插件扩展的后端无需实现。
+    fn register_extension_service<'a>(
+        &'a self,
+        service: Arc<PluginExtensionService>,
+    ) -> PluginFuture<'a, ()> {
+        drop(service);
+        Box::pin(async move {
+            Err(PluginError::Unsupported(
+                "plugin extension registration is not supported".to_owned(),
+            ))
+        })
+    }
     /// 列出在 `directory` 这个项目目录里可见、并且符合 `filter` 的插件。
     fn list<'a>(
         &'a self,
@@ -78,6 +94,14 @@ impl PluginManagementService {
     /// 用一个后端建立 Service 槽。
     pub fn new(backend: impl PluginManagementBackend) -> Self {
         Self(Arc::new(backend))
+    }
+
+    /// 登记扩展 sidecar 发布的扩展服务，并用缓存的已启用实例对齐扩展。
+    pub async fn register_extension_service(
+        &self,
+        service: Arc<PluginExtensionService>,
+    ) -> Result<(), PluginError> {
+        self.0.register_extension_service(service).await
     }
 
     /// 列出在 `directory` 这个项目目录里可见、并且符合 `filter` 的插件。

@@ -92,10 +92,7 @@ impl HostAssembly {
     }
 
     /// 供 CLI 与既有构造函数注入惰性的特性开关工厂。
-    pub fn with_feature_flag_factory(
-        mut self,
-        feature_flags: FeatureFlagStartupFactory,
-    ) -> Self {
+    pub fn with_feature_flag_factory(mut self, feature_flags: FeatureFlagStartupFactory) -> Self {
         self.feature_flags = Some(feature_flags);
         self
     }

@@ -27,8 +27,9 @@ fn environment_declaration_is_read_only_and_scoped_to_telemetry() {
         .unwrap();
     assert_eq!(declaration.owner(), crate::PLUGIN_ID);
     let fields = declaration.fields();
-    assert_eq!(fields.len(), 14);
+    assert_eq!(fields.len(), 15);
     for (name, sensitive) in [
+        ("CODEAGENT3_CONFIG_DIR", false),
         ("CODEAGENT_OTEL_ENABLED", false),
         ("CODEAGENT_OTEL_TRACES_ENDPOINT", false),
         ("CODEAGENT_OTEL_METRICS_ENDPOINT", false),

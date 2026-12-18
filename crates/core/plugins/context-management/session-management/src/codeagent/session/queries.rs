@@ -1,9 +1,9 @@
-//! `session` 插件的查询：会话列表、会话详情、跨项目恢复判定与导出，以及它们共用的 init 条目
-//! 读取和标题回退链。
+//! `session` 插件的查询：会话列表、会话详情、会话存在性判定、跨项目恢复判定与导出，以及它们共用
+//! 的 init 条目读取和标题回退链。
 //!
-//! `SessionApi` 的实现块只有一处（`session.rs`），那里把这四个方法逐行转发到本模块的固有方法
-//! `Session::list_sessions` / `Session::get_session` / `Session::check_cross_project_resume` /
-//! `Session::export_session`。
+//! `SessionApi` 的实现块只有一处（`session.rs`），那里把这五个方法逐行转发到本模块的固有方法
+//! `Session::list_sessions` / `Session::get_session` / `Session::session_exists` /
+//! `Session::check_cross_project_resume` / `Session::export_session`。
 //!
 //! 身份信息的来源按"注册表 → init 条目 → 转录摘要"回退：已登记的会话以注册表为准，未登记的会话
 //! 只读转录链头的 init 条目（`Session::load_init`），不加载整个转录。注册表锁绝不跨 `await`
@@ -444,6 +444,24 @@ impl Session {
             None => Facts::from_init(init, metas, None, Some(parent_session_id.clone())),
         };
         Ok(assemble(session_id, facts, summary.as_ref()))
+    }
+
+    /// 会话是否存在（`SessionApi::session_exists` 的实现）：进程内登记的会话（含禁用持久化的
+    /// 会话）直接存在；未登记的会话交给转录端口判定，只存在于兼容插槽里的历史会话此时被翻译
+    /// 并导入主后端。注册表锁不跨 `await`：查表只取是否存在，读转录在锁释放之后进行。
+    pub(super) async fn session_exists(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<bool, SessionError> {
+        if self.registered(session_id)?.is_some() {
+            return Ok(true);
+        }
+        self.inner
+            .transcript
+            .api
+            .session_exists(session_id)
+            .await
+            .map_err(SessionError::Transcript)
     }
 
     /// 跨项目恢复判定（AR-SE-19）：原目录取注册表里的原目录，未登记的会话取 init 条目记录的

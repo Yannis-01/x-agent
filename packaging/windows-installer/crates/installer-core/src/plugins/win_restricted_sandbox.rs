@@ -132,6 +132,7 @@ impl InstallerPlugin for WinRestrictedSandboxPlugin {
             default_selected: true,
             payload_path: Some("components/sandbox.zip".to_string()),
             source_plugin_id: self.id().to_string(),
+            env_vars: Default::default(),
         }]
     }
 

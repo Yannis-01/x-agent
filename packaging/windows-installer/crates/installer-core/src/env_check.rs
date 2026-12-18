@@ -1,10 +1,12 @@
 //! Profile-driven and pluggable Windows environment check pipeline.
 
-use crate::integration::{find_windows_terminal, hide_console_window};
+use crate::integration::hide_console_window;
+#[cfg(windows)]
+use crate::integration::find_windows_terminal;
 use crate::paths::{extract_drive_label, inspect_disk_space, MIN_REQUIRED_BYTES};
 use installer_plugin_api::{
-    DeclarativeCheckKind, DeclarativeEnvCheck, EnvCheckItem, EnvCheckOverride, EnvCheckStatus,
-    ExternalEnvCheckOutput, InstallerProfile,
+    matches_current_platform, DeclarativeCheckKind, DeclarativeEnvCheck, EnvCheckItem,
+    EnvCheckOverride, EnvCheckStatus, ExternalEnvCheckOutput, InstallerProfile,
 };
 use std::collections::HashSet;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -74,7 +76,9 @@ pub fn run_env_check_pipeline(
 
     if let Some(prof) = profile {
         for decl in &prof.env_checks.custom_checks {
-            if disabled.contains(decl.key.as_str()) {
+            if disabled.contains(decl.key.as_str())
+                || !matches_current_platform(&decl.platforms)
+            {
                 continue;
             }
             let mut item = evaluate_declarative_check(decl, target_install_dir, payload_dir);
@@ -210,23 +214,41 @@ fn evaluate_declarative_check(
             fail_detail_zh,
             fail_detail_en,
         } => {
-            let (ok, observed) = evaluate_registry_check(hive, subkey, value_name.as_deref(), expected.as_deref());
-            build_decl_item(
-                decl,
-                ok,
-                pass_detail_zh
-                    .clone()
-                    .unwrap_or_else(|| format!("注册表项已就绪：{subkey} ({observed})")),
-                pass_detail_en
-                    .clone()
-                    .unwrap_or_else(|| format!("Registry entry present: {subkey} ({observed})")),
-                fail_detail_zh
-                    .clone()
-                    .unwrap_or_else(|| format!("未检测到注册表项：{hive}\\{subkey}")),
-                fail_detail_en
-                    .clone()
-                    .unwrap_or_else(|| format!("Missing registry entry: {hive}\\{subkey}")),
-            )
+            #[cfg(windows)]
+            {
+                let (ok, observed) = evaluate_registry_check(hive, subkey, value_name.as_deref(), expected.as_deref());
+                build_decl_item(
+                    decl,
+                    ok,
+                    pass_detail_zh
+                        .clone()
+                        .unwrap_or_else(|| format!("注册表项已就绪：{subkey} ({observed})")),
+                    pass_detail_en
+                        .clone()
+                        .unwrap_or_else(|| format!("Registry entry present: {subkey} ({observed})")),
+                    fail_detail_zh
+                        .clone()
+                        .unwrap_or_else(|| format!("未检测到注册表项：{hive}\\{subkey}")),
+                    fail_detail_en
+                        .clone()
+                        .unwrap_or_else(|| format!("Missing registry entry: {hive}\\{subkey}")),
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (hive, subkey, value_name, expected, pass_detail_zh, pass_detail_en, fail_detail_zh, fail_detail_en);
+                EnvCheckItem {
+                    key: decl.key.clone(),
+                    label_zh: decl.label_zh.clone(),
+                    label_en: decl.label_en.clone(),
+                    detail_zh: "仅 Windows 适用的注册表检查（当前平台已跳过）".to_string(),
+                    detail_en: "Windows-only registry check (skipped on this platform)".to_string(),
+                    badge_zh: "跳过".to_string(),
+                    badge_en: "Skipped".to_string(),
+                    status: EnvCheckStatus::Pass,
+                    required: false,
+                }
+            }
         }
         DeclarativeCheckKind::Tcp {
             host,
@@ -363,13 +385,35 @@ fn expand_vars(input: &str, install_dir: &Path, payload_dir: &Path) -> String {
     let mut out = input
         .replace("${INSTALL_DIR}", &install_dir.to_string_lossy())
         .replace("${PAYLOAD_DIR}", &payload_dir.to_string_lossy());
-    for var in ["LOCALAPPDATA", "APPDATA", "USERPROFILE", "ProgramData", "SystemRoot"] {
+    if let Some(rest) = out.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        {
+            out = format!("{}/{}", PathBuf::from(home).display(), rest);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        out = out.replace("${HOME}", &home).replace("$HOME", &home);
+    }
+    for var in [
+        "LOCALAPPDATA",
+        "APPDATA",
+        "USERPROFILE",
+        "HOME",
+        "XDG_DATA_HOME",
+        "ProgramData",
+        "SystemRoot",
+    ] {
         let token = format!("%{var}%");
         if out.contains(&token) {
             if let Ok(val) = std::env::var(var) {
                 out = out.replace(&token, &val);
             }
         }
+    }
+    if !cfg!(windows) {
+        out = out.replace('\\', "/");
     }
     out
 }
@@ -420,6 +464,7 @@ fn evaluate_registry_check(
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 fn evaluate_registry_check(
     _hive: &str,
     _subkey: &str,
@@ -472,12 +517,22 @@ fn check_os() -> EnvCheckItem {
     }
     #[cfg(not(windows))]
     {
+        let pretty = read_linux_os_release()
+            .unwrap_or_else(|| format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH));
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let detail = match kernel {
+            Some(k) => format!("{pretty} (Kernel {k} · {})", std::env::consts::ARCH),
+            None => format!("{pretty} ({})", std::env::consts::ARCH),
+        };
         EnvCheckItem {
             key: "os".to_string(),
             label_zh: "操作系统".to_string(),
             label_en: "Operating system".to_string(),
-            detail_zh: format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH),
-            detail_en: format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH),
+            detail_zh: detail.clone(),
+            detail_en: detail,
             badge_zh: "已通过".to_string(),
             badge_en: "Passed".to_string(),
             status: EnvCheckStatus::Pass,
@@ -486,18 +541,37 @@ fn check_os() -> EnvCheckItem {
     }
 }
 
+#[cfg(not(windows))]
+fn read_linux_os_release() -> Option<String> {
+    let content = std::fs::read_to_string("/etc/os-release").ok()?;
+    for line in content.lines() {
+        if let Some(val) = line.strip_prefix("PRETTY_NAME=") {
+            let trimmed = val.trim().trim_matches('"').trim_matches('\'');
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn check_disk(target_install_dir: &Path, is_elevated: bool, required_bytes: u64) -> EnvCheckItem {
     let min_bytes = required_bytes.max(MIN_REQUIRED_BYTES);
     let min_mb = (min_bytes as f64 / (1024.0 * 1024.0)).ceil() as u64;
     let info = inspect_disk_space(target_install_dir, is_elevated);
     let drive = extract_drive_label(target_install_dir);
+    let target_label = if cfg!(windows) {
+        format!("{drive}\\")
+    } else {
+        drive.clone()
+    };
 
     if info.valid && info.free_bytes >= min_bytes {
         EnvCheckItem {
             key: "disk".to_string(),
             label_zh: "磁盘可用空间".to_string(),
             label_en: "Available disk space".to_string(),
-            detail_zh: format!("{drive}\\ 可用 {:.1} GB（最低要求 {min_mb} MB）", info.free_gb),
+            detail_zh: format!("{target_label} 可用 {:.1} GB（最低要求 {min_mb} MB）", info.free_gb),
             detail_en: format!("{:.1} GB free on {drive} ({min_mb} MB required)", info.free_gb),
             badge_zh: "已通过".to_string(),
             badge_en: "Passed".to_string(),
@@ -511,7 +585,7 @@ fn check_disk(target_install_dir: &Path, is_elevated: bool, required_bytes: u64)
             label_en: "Available disk space".to_string(),
             detail_zh: info
                 .error_zh
-                .unwrap_or_else(|| format!("{drive}\\ 空间不足（需要至少 {min_mb} MB）")),
+                .unwrap_or_else(|| format!("{target_label} 空间不足（需要至少 {min_mb} MB）")),
             detail_en: info
                 .error_en
                 .unwrap_or_else(|| format!("Insufficient free space on {drive} ({min_mb} MB required)")),
@@ -525,27 +599,29 @@ fn check_disk(target_install_dir: &Path, is_elevated: bool, required_bytes: u64)
 
 fn check_memory(min_gb: u64) -> EnvCheckItem {
     #[cfg(windows)]
-    {
-        if let Some((total_bytes, avail_bytes)) = read_physical_memory_bytes() {
-            let total_gb = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-            let avail_gb = avail_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-            let ok = total_gb >= (min_gb as f64) * 0.9;
-            return EnvCheckItem {
-                key: "memory".to_string(),
-                label_zh: "系统内存".to_string(),
-                label_en: "System memory".to_string(),
-                detail_zh: format!("物理内存 {total_gb:.1} GB（可用 {avail_gb:.1} GB · 要求 {min_gb} GB）"),
-                detail_en: format!("{total_gb:.1} GB RAM ({avail_gb:.1} GB free · {min_gb} GB required)"),
-                badge_zh: if ok { "已通过" } else { "偏低" }.to_string(),
-                badge_en: if ok { "Passed" } else { "Low" }.to_string(),
-                status: if ok {
-                    EnvCheckStatus::Pass
-                } else {
-                    EnvCheckStatus::Warn
-                },
-                required: false,
-            };
-        }
+    let mem_pair = read_physical_memory_bytes();
+    #[cfg(not(windows))]
+    let mem_pair = read_linux_memory_bytes();
+
+    if let Some((total_bytes, avail_bytes)) = mem_pair {
+        let total_gb = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let avail_gb = avail_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let ok = total_gb >= (min_gb as f64) * 0.9;
+        return EnvCheckItem {
+            key: "memory".to_string(),
+            label_zh: "系统内存".to_string(),
+            label_en: "System memory".to_string(),
+            detail_zh: format!("物理内存 {total_gb:.1} GB（可用 {avail_gb:.1} GB · 要求 {min_gb} GB）"),
+            detail_en: format!("{total_gb:.1} GB RAM ({avail_gb:.1} GB free · {min_gb} GB required)"),
+            badge_zh: if ok { "已通过" } else { "偏低" }.to_string(),
+            badge_en: if ok { "Passed" } else { "Low" }.to_string(),
+            status: if ok {
+                EnvCheckStatus::Pass
+            } else {
+                EnvCheckStatus::Warn
+            },
+            required: false,
+        };
     }
     EnvCheckItem {
         key: "memory".to_string(),
@@ -560,30 +636,76 @@ fn check_memory(min_gb: u64) -> EnvCheckItem {
     }
 }
 
-fn check_terminal() -> EnvCheckItem {
-    let has_wt = find_windows_terminal().is_some();
-    if has_wt {
-        EnvCheckItem {
-            key: "terminal".to_string(),
-            label_zh: "终端环境".to_string(),
-            label_en: "Terminal environment".to_string(),
-            detail_zh: "已检测到 Windows Terminal (wt.exe)，可获得最佳 TUI 显示体验".to_string(),
-            detail_en: "Windows Terminal (wt.exe) detected for optimal TUI rendering".to_string(),
-            badge_zh: "已通过".to_string(),
-            badge_en: "Passed".to_string(),
-            status: EnvCheckStatus::Pass,
-            required: false,
+#[cfg(not(windows))]
+fn read_linux_memory_bytes() -> Option<(u64, u64)> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut total_kb: Option<u64> = None;
+    let mut avail_kb: Option<u64> = None;
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok());
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok());
         }
-    } else {
+    }
+    let total = total_kb?;
+    let avail = avail_kb.unwrap_or(total / 2);
+    Some((total.saturating_mul(1024), avail.saturating_mul(1024)))
+}
+
+fn check_terminal() -> EnvCheckItem {
+    #[cfg(windows)]
+    {
+        let has_wt = find_windows_terminal().is_some();
+        if has_wt {
+            EnvCheckItem {
+                key: "terminal".to_string(),
+                label_zh: "终端环境".to_string(),
+                label_en: "Terminal environment".to_string(),
+                detail_zh: "已检测到 Windows Terminal (wt.exe)，可获得最佳 TUI 显示体验".to_string(),
+                detail_en: "Windows Terminal (wt.exe) detected for optimal TUI rendering".to_string(),
+                badge_zh: "已通过".to_string(),
+                badge_en: "Passed".to_string(),
+                status: EnvCheckStatus::Pass,
+                required: false,
+            }
+        } else {
+            EnvCheckItem {
+                key: "terminal".to_string(),
+                label_zh: "终端环境".to_string(),
+                label_en: "Terminal environment".to_string(),
+                detail_zh: "将使用系统经典控制台宿主（推荐安装 Windows Terminal）".to_string(),
+                detail_en: "Using Windows Console Host (Windows Terminal recommended)".to_string(),
+                badge_zh: "兼容".to_string(),
+                badge_en: "Compatible".to_string(),
+                status: EnvCheckStatus::Pass,
+                required: false,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let term = std::env::var("TERM").unwrap_or_else(|_| "unknown".to_string());
+        let lang = std::env::var("LC_ALL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("LANG").ok().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| "C".to_string());
+        let is_utf8 = lang.to_ascii_uppercase().contains("UTF-8")
+            || lang.to_ascii_uppercase().contains("UTF8");
         EnvCheckItem {
             key: "terminal".to_string(),
-            label_zh: "终端环境".to_string(),
-            label_en: "Terminal environment".to_string(),
-            detail_zh: "将使用系统经典控制台宿主（推荐安装 Windows Terminal）".to_string(),
-            detail_en: "Using Windows Console Host (Windows Terminal recommended)".to_string(),
-            badge_zh: "兼容".to_string(),
-            badge_en: "Compatible".to_string(),
-            status: EnvCheckStatus::Pass,
+            label_zh: "终端与编码".to_string(),
+            label_en: "Terminal & locale".to_string(),
+            detail_zh: format!("TERM={term} · 区域编码 {lang}"),
+            detail_en: format!("TERM={term} · locale {lang}"),
+            badge_zh: if is_utf8 { "已通过" } else { "提示" }.to_string(),
+            badge_en: if is_utf8 { "Passed" } else { "Notice" }.to_string(),
+            status: if is_utf8 {
+                EnvCheckStatus::Pass
+            } else {
+                EnvCheckStatus::Warn
+            },
             required: false,
         }
     }
@@ -591,53 +713,81 @@ fn check_terminal() -> EnvCheckItem {
 
 fn check_running_processes() -> EnvCheckItem {
     #[cfg(windows)]
-    {
-        let running = find_running_codeagent_pids();
-        if running.is_empty() {
-            EnvCheckItem {
-                key: "running_process".to_string(),
-                label_zh: "运行冲突检查".to_string(),
-                label_en: "Process conflict check".to_string(),
-                detail_zh: "未检测到正在运行的 codeagent / codeagent-tui 进程".to_string(),
-                detail_en: "No running codeagent or codeagent-tui processes detected".to_string(),
-                badge_zh: "已通过".to_string(),
-                badge_en: "Passed".to_string(),
-                status: EnvCheckStatus::Pass,
-                required: false,
-            }
-        } else {
-            let summary = running
-                .iter()
-                .map(|(name, pid)| format!("{name} (PID {pid})"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            EnvCheckItem {
-                key: "running_process".to_string(),
-                label_zh: "运行冲突检查".to_string(),
-                label_en: "Process conflict check".to_string(),
-                detail_zh: format!("检测到运行中的实例：{summary}（安装时将自动关闭目标安装目录内的进程）"),
-                detail_en: format!("Running instances detected: {summary} (instances inside target install folder will be closed automatically)"),
-                badge_zh: "提示".to_string(),
-                badge_en: "Running".to_string(),
-                status: EnvCheckStatus::Warn,
-                required: false,
-            }
-        }
-    }
+    let running = find_running_codeagent_pids();
     #[cfg(not(windows))]
-    {
+    let running = find_running_linux_codeagent_pids();
+
+    if running.is_empty() {
         EnvCheckItem {
             key: "running_process".to_string(),
             label_zh: "运行冲突检查".to_string(),
             label_en: "Process conflict check".to_string(),
-            detail_zh: "无冲突进程".to_string(),
-            detail_en: "No conflicting processes".to_string(),
+            detail_zh: "未检测到正在运行的 codeagent / codeagent-tui 进程".to_string(),
+            detail_en: "No running codeagent or codeagent-tui processes detected".to_string(),
             badge_zh: "已通过".to_string(),
             badge_en: "Passed".to_string(),
             status: EnvCheckStatus::Pass,
             required: false,
         }
+    } else {
+        let summary = running
+            .iter()
+            .map(|(name, pid)| format!("{name} (PID {pid})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        EnvCheckItem {
+            key: "running_process".to_string(),
+            label_zh: "运行冲突检查".to_string(),
+            label_en: "Process conflict check".to_string(),
+            detail_zh: format!(
+                "检测到运行中的实例：{summary}（安装时将自动关闭目标安装目录内的进程）"
+            ),
+            detail_en: format!(
+                "Running instances detected: {summary} (instances inside target install folder will be closed automatically)"
+            ),
+            badge_zh: "提示".to_string(),
+            badge_en: "Running".to_string(),
+            status: EnvCheckStatus::Warn,
+            required: false,
+        }
     }
+}
+
+#[cfg(not(windows))]
+fn find_running_linux_codeagent_pids() -> Vec<(String, u32)> {
+    let self_pid = std::process::id();
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 || pid == self_pid {
+            continue;
+        }
+        let exe_path = std::fs::read_link(entry.path().join("exe")).ok();
+        let name = exe_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                std::fs::read_to_string(entry.path().join("comm"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+            });
+        if let Some(name) = name {
+            if matches!(
+                name.as_str(),
+                "codeagent" | "codeagent-tui" | "codeagent-core"
+            ) {
+                found.push((name, pid));
+            }
+        }
+    }
+    found
 }
 
 #[cfg(windows)]

@@ -6,7 +6,7 @@ use codeagent_compatibility_plugin_host_manager::{
     SDK_METHODS, SidecarBridge, SidecarPolicy, UnitProcessTransport,
 };
 use codeagent_plugin_ecosystem_compatibility::{
-    COMPONENT_ID, ExtensionSidecarConfig, ExtensionSidecarPlugin, LOG_TARGET,
+    COMPONENT_ID, EXTENSION_PREFIX, ExtensionSidecarConfig, ExtensionSidecarPlugin, LOG_TARGET,
 };
 use context_management_contracts::session::service::ActiveSessionService;
 use core_contracts::PluginId;
@@ -27,6 +27,18 @@ pub(crate) async fn mount_extension_sidecar(
     state: &crate::ServerState,
     data_dir: &Path,
 ) -> io::Result<()> {
+    mount_extension_sidecar_with_bridge(runtime, state, data_dir)
+        .await
+        .map(|_| ())
+}
+
+/// [`mount_extension_sidecar`] 的可观测变体：挂载成功时返回桥接层，供测试断言
+/// 旧扩展与插件扩展的登记情况。未挂载时返回 `None`。
+pub(crate) async fn mount_extension_sidecar_with_bridge(
+    runtime: &mut crate::service::builtin_runtime::BuiltinRuntime,
+    state: &crate::ServerState,
+    data_dir: &Path,
+) -> io::Result<Option<SidecarBridge>> {
     let requirements = state
         .host
         .execution_recovery
@@ -44,13 +56,18 @@ pub(crate) async fn mount_extension_sidecar(
             .filter(|id| !id.is_empty())
             .map(str::to_owned)
             .collect();
-    if entries.is_empty() && security_plugin_ids.is_empty() {
+    let runtime_available = runtime_entry_available();
+    if !sidecar_required(
+        !entries.is_empty(),
+        !security_plugin_ids.is_empty(),
+        runtime_available,
+    ) {
         tracing::info!(
             target: LOG_TARGET,
             data_dir = %data_dir.display(),
-            "no CodeAgent extension scripts found; sidecar disabled"
+            "no CodeAgent extension scripts and no plugin extension runtime; sidecar disabled"
         );
-        return Ok(());
+        return Ok(None);
     }
     let scopes = requirements
         .and_then(|registry| registry.session_extensions())
@@ -75,20 +92,25 @@ pub(crate) async fn mount_extension_sidecar(
             "CodeAgent extension metadata updated"
         );
     }
-    if let Some(scopes) = &scopes
-        && entries_by_id
+    if let Some(scopes) = &scopes {
+        // session profile 存在但没有绑定任何旧扩展文件：插件扩展开启时仍要挂载，
+        // 否则插件扩展会静默失效。
+        let no_legacy_target = entries_by_id
             .iter()
-            .all(|(id, _)| scopes.sessions_for(id).is_empty())
-    {
-        return Ok(());
+            .all(|(id, _)| scopes.sessions_for(id).is_empty());
+        if profile_skips_mount(no_legacy_target) {
+            return Ok(None);
+        }
     }
     let workspace: Arc<str> = Arc::from(std::env::current_dir()?.to_string_lossy().as_ref());
-    let active = runtime
+    let current = runtime
         .context()
         .get::<ActiveSessionService>()
         .ok()
         .and_then(|service| service.call(|service, _| service.current()).ok())
-        .flatten()
+        .flatten();
+    let active = current
+        .clone()
         .filter(|active| path_contains(Path::new(workspace.as_ref()), &active.cwd));
     let (node, entry) = sidecar_runtime()?;
     let mut policy = SidecarPolicy::new(&node, &entry, &workspace);
@@ -111,6 +133,10 @@ pub(crate) async fn mount_extension_sidecar(
     bridge
         .set_service_router(Arc::new(CoreSidecarServiceRouter::new(runtime.context())))
         .await;
+    // 挂载前创建的会话没有恢复事件：用当前活跃会话补种 cwd，插件扩展据此判断可见性。
+    if let Some(active) = &current {
+        bridge.record_session_cwd(active.session_id.as_str(), &active.cwd);
+    }
     let mut registered = std::collections::HashSet::new();
     for (plugin_id, entry) in entries_by_id {
         let mut request = load_request(&entry, &workspace, plugin_id.clone());
@@ -147,17 +173,37 @@ pub(crate) async fn mount_extension_sidecar(
     {
         tracing::warn!(target: LOG_TARGET, error = ?error, "active session initial sync failed");
     }
+    if let Err(error) = bridge
+        .set_extension_active(current.map(|active| {
+            codeagent_compatibility_plugin_host_manager::ActiveSession {
+                session_id: active.session_id.to_string(),
+                cwd: active.cwd.to_string_lossy().into_owned(),
+            }
+        }))
+        .await
+    {
+        tracing::warn!(target: LOG_TARGET, error = ?error, "plugin extension active session sync failed");
+    }
     tracing::info!(target: LOG_TARGET, extensions = registered.len(), "CodeAgent extensions registered for on-demand loading");
     let Some(scope) = state
         .tool_runtime
         .as_ref()
         .map(|handle| handle.authority.root_scope().clone())
     else {
+        if missing_tool_runtime_is_fatal() {
+            if let Err(error) = bridge.shutdown().await {
+                tracing::warn!(target: LOG_TARGET, error = ?error, "sidecar shutdown failed");
+            }
+            return Err(io::Error::other(
+                "extension sidecar requires the tool runtime to publish plugin extensions",
+            ));
+        }
         if let Err(error) = bridge.shutdown().await {
             tracing::warn!(target: LOG_TARGET, error = ?error, "sidecar shutdown failed");
         }
-        return Ok(());
+        return Ok(None);
     };
+    let result_bridge = bridge.clone();
     let config = ExtensionSidecarConfig {
         bridge: bridge.clone(),
         scope,
@@ -194,7 +240,27 @@ pub(crate) async fn mount_extension_sidecar(
         registry.publish(registered)?;
     }
     tracing::info!(target: LOG_TARGET, "CodeAgent extension sidecar mounted");
-    Ok(())
+    Ok(Some(result_bridge))
+}
+
+/// session profile 不再让挂载提前返回：profile 只约束旧扩展的会话授权，
+/// 插件扩展按自己的安装范围与项目目录判断可见性。
+fn profile_skips_mount(no_legacy_target: bool) -> bool {
+    no_legacy_target && !runtime_entry_available()
+}
+
+/// 是否需要挂载 sidecar：存在旧扩展、安全插件或可用的运行时入口时挂载。
+fn sidecar_required(
+    legacy_extensions: bool,
+    security_plugins: bool,
+    runtime_available: bool,
+) -> bool {
+    legacy_extensions || security_plugins || runtime_available
+}
+
+/// 缺少 `ToolRuntimeService` 时算错误：sidecar 插件需要它安装 hook。
+fn missing_tool_runtime_is_fatal() -> bool {
+    true
 }
 
 fn path_contains(root: &Path, candidate: &Path) -> bool {
@@ -777,17 +843,34 @@ fn plugin_ids(entries: &[PathBuf]) -> Vec<(String, PathBuf)> {
     let mut used = std::collections::HashSet::new();
     entries
         .iter()
-        .map(|entry| {
+        .filter_map(|entry| {
             let base = extension_id(entry);
+            // 旧扩展的 ID 来自文件名；与插件扩展前缀冲突时跳过，避免覆盖插件扩展。
+            if base.starts_with(EXTENSION_PREFIX) {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    entry = %entry.display(),
+                    "legacy extension is skipped because its id collides with the plugin extension prefix"
+                );
+                return None;
+            }
             let mut plugin_id = base.clone();
             let mut sequence = 2_u32;
             while !used.insert(plugin_id.clone()) {
                 plugin_id = format!("{base}-{sequence}");
                 sequence = sequence.saturating_add(1);
             }
-            (plugin_id, entry.clone())
+            Some((plugin_id, entry.clone()))
         })
         .collect()
+}
+
+/// 运行时入口是否存在。插件扩展开启时只有入口存在才挂载 sidecar。
+fn runtime_entry_available() -> bool {
+    std::env::var_os("CODEAGENT_SIDECAR_RUNTIME")
+        .map(PathBuf::from)
+        .is_some_and(|path| path.is_file())
+        || Path::new(&runtime_entry()).is_file()
 }
 
 /// 旧 CodeAgent 的扩展 ID：npm 用 `<包名>@npm`，本地用 `<包名>@local`。
