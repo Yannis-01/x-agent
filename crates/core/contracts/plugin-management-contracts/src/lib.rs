@@ -10,8 +10,10 @@
 //! 记录与市场注册表的读写、缓存目录的维护和组件目录的接入由 plugin-management
 //! 插件提供，这些文件的格式不经过这里。
 
+pub mod plugin_extensions;
 pub mod plugins;
 pub mod plugins_services;
 
+pub use plugin_extensions::*;
 pub use plugins::*;
 pub use plugins_services::*;

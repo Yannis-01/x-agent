@@ -27,8 +27,12 @@ pub(crate) fn mount(
                 let result = match catalog.reload(request.scope).await {
                     Ok(reloaded) => ReloadPartResult {
                         success: reloaded.refreshed,
-                        failed: reloaded.failed,
-                        errors: reloaded.errors,
+                        failed: reloaded.failed.saturating_add(reloaded.extension_failed),
+                        errors: reloaded
+                            .errors
+                            .into_iter()
+                            .chain(reloaded.extension_errors)
+                            .collect(),
                     },
                     Err(error) => ReloadPartResult {
                         failed: 1,

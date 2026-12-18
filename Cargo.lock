@@ -859,6 +859,7 @@ name = "codeagent-compatibility-plugin-host-manager"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "codeagent-extension-assets",
  "external-wire",
  "libc",
  "serde",
@@ -1492,7 +1493,9 @@ dependencies = [
  "async-trait",
  "cac-llm-contracts",
  "codeagent-compatibility-plugin-host-manager",
+ "codeagent-extension-assets",
  "codeagent-plugin-observability-service",
+ "codeagent-plugin-plugin-management",
  "codeagent-plugin-sdk-integration",
  "codeagent-plugin-tool-runtime",
  "context-management-contracts 0.1.0",
@@ -1502,9 +1505,12 @@ dependencies = [
  "core-runtime-services",
  "external-wire",
  "goal-contracts",
+ "plugin-management-contracts",
  "serde_json",
+ "sha2 0.10.9",
  "shell-contracts",
  "skill-command-contracts",
+ "tempfile",
  "time",
  "tokio",
  "tool-execution-contracts",
@@ -6365,6 +6371,7 @@ name = "plugin-management-contracts"
 version = "0.1.0"
 dependencies = [
  "cordis-rs",
+ "semver",
  "serde",
  "serde_json",
  "thiserror",

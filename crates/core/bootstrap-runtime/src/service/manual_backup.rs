@@ -11,13 +11,13 @@ use crate::{
     ErrorResponse, RequestIdentity, ServerState, device_credentials::TokenScope,
     write_json::WriteJson,
 };
-pub(crate) use core_bootstrap_backup::ManualError;
 use axum::{
     Extension, Json,
     extract::{FromRequest, Request as HttpRequest, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
+pub(crate) use core_bootstrap_backup::ManualError;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};

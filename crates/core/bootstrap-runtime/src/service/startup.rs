@@ -1324,7 +1324,9 @@ async fn mount_sse_event_bus_with_journal(
     runtime
         .mount_service::<_, PublicEventAdapters>(
             PublicEventAdaptersPlugin,
-            codeagent_plugin_sdk_integration::plugin::public_events::PublicEventAdapterConfig { mappings },
+            codeagent_plugin_sdk_integration::plugin::public_events::PublicEventAdapterConfig {
+                mappings,
+            },
         )
         .await?;
     let output = runtime

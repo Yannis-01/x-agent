@@ -1,6 +1,7 @@
 //! 工具决策合并的优先级。
 
 use super::*;
+use crate::{ExtensionSidecarConfig, ExtensionSidecarPlugin};
 use codeagent_compatibility_plugin_host_manager::{
     PluginLoadRequest, SidecarError, SidecarErrorKind, SidecarPolicy, SidecarReader, SidecarState,
     SidecarTransport, SidecarWriter,
@@ -9,6 +10,7 @@ use codeagent_plugin_observability_service::{OperationRecordLimits, OperationRec
 use codeagent_plugin_tool_runtime::{
     ToolRuntimeHost, ToolRuntimeLimits, ToolRuntimeProviderPlugin,
 };
+use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{InjectSpec, ListenerOptions, Plugin, PreparedPlugin, Runtime};
 use core_contracts::model::MediaType;
 use core_contracts::sse_event::ServerEvent;
@@ -138,6 +140,7 @@ fn ut_apply_tool_definition_rejects_non_object_schema() {
 }
 
 #[test]
+#[allow(clippy::field_reassign_with_default)]
 fn ut_subagent_start_data_maps_extension_fields() {
     use agent_runtime_contracts::execution_and_scheduling::{AgentContext, AgentId, ToolPolicy};
 
@@ -184,6 +187,7 @@ fn ut_subagent_after_data_maps_result_context() {
 }
 
 #[test]
+#[allow(clippy::field_reassign_with_default)]
 fn ut_subagent_after_metadata_patch_writes_agent_extras() {
     use agent_runtime_contracts::execution_and_scheduling::AgentId;
 
@@ -280,6 +284,8 @@ async fn ut_public_file_edited_events_are_translated_for_extensions() {
     let mut policy = SidecarPolicy::new("node", "unit", "workspace");
     policy.idle_exit = None;
     let bridge = SidecarBridge::new(policy, Arc::new(RecordingTransport(Arc::clone(&lines))));
+    // 空登记不缓冲事件：先登记一个插件，事件才有目标。
+    bridge.register_plugin(hook_plugin("demo")).await.unwrap();
     bridge.ensure_ready().await.unwrap();
 
     notify_server_event(
@@ -651,7 +657,11 @@ impl SidecarWriter for RecordingWriter {
                     "tools": [],
                     "commands": [],
                     "subscriptions": [],
-                    "hooks": []
+                    "hooks": [
+                        {"event": "tools/call", "phase": "before", "hook": "tool.execute.before", "mode": "chain"},
+                        {"event": "tools/call", "phase": "after", "hook": "tool.execute.after", "mode": "chain"},
+                        {"event": PERMISSION_EVENT, "phase": "decide", "hook": "permission.ask", "mode": "decide"}
+                    ]
                 }
             });
             self.replies
@@ -662,6 +672,14 @@ impl SidecarWriter for RecordingWriter {
                 "id": frame["id"],
                 "result": {"pluginId": plugin_id, "loadSeq": 1}
             });
+            self.replies
+                .send(serde_json::to_vec(&reply).unwrap())
+                .unwrap();
+            return Ok(());
+        }
+        if frame["method"].as_str() == Some(wire::HOOK_INVOKE) {
+            self.lines.lock().unwrap().push(line.to_owned());
+            let reply = json!({"jsonrpc": "2.0", "id": frame["id"], "result": {"plugins": []}});
             self.replies
                 .send(serde_json::to_vec(&reply).unwrap())
                 .unwrap();
@@ -1291,7 +1309,7 @@ async fn ut_permission_ask_rejects_when_unit_cannot_start_with_last_known_listen
         .await
         .unwrap();
     assert_eq!(
-        bridge.declared_hook_listeners(PERMISSION_EVENT, HookPhase::Decide),
+        bridge.declared_hook_listeners(PERMISSION_EVENT, HookPhase::Decide, HookAudience::All),
         ["guard"]
     );
 
@@ -1398,4 +1416,474 @@ async fn ut_tool_rewrite_and_after_keep_values_when_dispatch_fails() {
             .unwrap(),
         draft
     );
+}
+
+// ---------------------------------------------------------------------------
+// session-scoped 桥接上的插件扩展 hook
+// ---------------------------------------------------------------------------
+
+/// 带旧版 session requirement 的桥接，装载了一个旧扩展 `guard`。
+async fn scoped_bridge(security: bool, start: bool) -> SidecarBridge {
+    let mut policy = SidecarPolicy::new("node", "unit", "workspace");
+    policy.idle_exit = None;
+    if security {
+        policy.security_plugin_ids.insert("guard".to_owned());
+    }
+    let transport = Arc::new(HookTransport(std::sync::Mutex::new(HookBehavior::Outcome(
+        "allow",
+    ))));
+    let bridge =
+        SidecarBridge::new_scoped(policy, transport, Some(Arc::new(|_: &str, _: &str| true)));
+    let mut request = hook_plugin("guard");
+    request.grants = vec![codeagent_compatibility_plugin_host_manager::HookGrant {
+        grant_id: "g-1".to_owned(),
+        kind: codeagent_compatibility_plugin_host_manager::GrantKind::Sdk,
+        session_ids: vec!["s-1".to_owned()],
+        capabilities: Vec::new(),
+    }];
+    if start {
+        bridge.load_plugin(request).await.unwrap();
+    } else {
+        bridge.register_plugin(request).await.unwrap();
+    }
+    bridge
+}
+
+#[tokio::test]
+async fn ut_session_scoped_hooks_ignore_legacy_extensions() {
+    let bridge = scoped_bridge(false, true).await;
+    assert_eq!(hook_audience(&bridge), HookAudience::PluginExtensions);
+    let all =
+        bridge.declared_hook_listeners(PERMISSION_EVENT, HookPhase::Decide, HookAudience::All);
+    assert!(all.contains(&"guard".to_owned()), "{all:?}");
+    let extensions = bridge.declared_hook_listeners(
+        PERMISSION_EVENT,
+        HookPhase::Decide,
+        HookAudience::PluginExtensions,
+    );
+    assert!(extensions.is_empty(), "{extensions:?}");
+    assert!(!bridge.listens_for_session(
+        PERMISSION_EVENT,
+        HookPhase::Decide,
+        "s-1",
+        HookAudience::PluginExtensions
+    ));
+}
+
+#[tokio::test]
+async fn ut_legacy_permission_ask_returns_next() {
+    // session-scoped 桥接上只有旧扩展声明 permission.ask：交给下一个处理者，由
+    // 宿主决定，而不是认领后返回 NoListener。
+    let bridge = scoped_bridge(false, false).await;
+    let outcome = run_permission_ask(bridge.clone(), false).await.unwrap();
+    assert!(matches!(
+        outcome,
+        ToolOutcome::Denied { reason, .. } if reason == "user approval reached"
+    ));
+    // 预检不得为了旧扩展的 permission.ask 拉起单元。
+    assert_eq!(bridge.snapshot().await.state, SidecarState::Stopped);
+}
+
+#[tokio::test]
+async fn ut_legacy_security_plugin_does_not_block_preflight() {
+    // 旧安全插件缺清单不会在插件扩展受众里阻断 permission.ask。
+    let bridge = scoped_bridge(true, false).await;
+    let outcome = run_permission_ask(bridge.clone(), false).await.unwrap();
+    assert!(matches!(
+        outcome,
+        ToolOutcome::Denied { reason, .. } if reason == "user approval reached"
+    ));
+    assert_eq!(bridge.snapshot().await.state, SidecarState::Stopped);
+}
+
+#[tokio::test]
+async fn ut_hooks_are_installed_with_plugin_extensions() {
+    let bridge = scoped_bridge(false, true).await;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("demo");
+    std::fs::create_dir_all(root.join("extensions")).unwrap();
+    let entry = root.join("extensions/a.ts");
+    std::fs::write(&entry, "export {}\n").unwrap();
+    let plugin_id = "plugin-extension:demo@team:1.0.0:user:abc:extensions/a.ts";
+    let request = PluginLoadRequest {
+        plugin_id: plugin_id.to_owned(),
+        ecosystem: "codeagent".to_owned(),
+        entry: entry.to_string_lossy().into_owned(),
+        directory: root.to_string_lossy().into_owned(),
+        worktree: root.to_string_lossy().into_owned(),
+        scope: "user".to_owned(),
+        source_digest: None,
+        init: Default::default(),
+        grants: vec![codeagent_compatibility_plugin_host_manager::HookGrant {
+            grant_id: "plugin-extension-sdk".to_owned(),
+            kind: codeagent_compatibility_plugin_host_manager::GrantKind::Sdk,
+            session_ids: vec!["*".to_owned()],
+            capabilities: Vec::new(),
+        }],
+    };
+    let policy = codeagent_compatibility_plugin_host_manager::ExtensionPolicy {
+        project: None,
+        root: root.clone(),
+    };
+    bridge
+        .register_plugin_extension(request, policy)
+        .await
+        .unwrap();
+    bridge.record_session_cwd("s-1", &root);
+
+    assert!(
+        bridge.listens_for_session(
+            PERMISSION_EVENT,
+            HookPhase::Decide,
+            "s-1",
+            HookAudience::PluginExtensions
+        ),
+        "插件扩展的 permission.ask 必须参与派发"
+    );
+}
+
+#[tokio::test]
+async fn ut_dispatch_batch_excludes_legacy_extensions() {
+    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let transport = Arc::new(RecordingTransport(Arc::clone(&lines)));
+    let mut policy = SidecarPolicy::new("node", "unit", "workspace");
+    policy.idle_exit = None;
+    let bridge =
+        SidecarBridge::new_scoped(policy, transport, Some(Arc::new(|_: &str, _: &str| true)));
+    let mut legacy = hook_plugin("guard");
+    legacy.grants = vec![codeagent_compatibility_plugin_host_manager::HookGrant {
+        grant_id: "g-1".to_owned(),
+        kind: codeagent_compatibility_plugin_host_manager::GrantKind::Sdk,
+        session_ids: vec!["s-1".to_owned()],
+        capabilities: Vec::new(),
+    }];
+    bridge.load_plugin(legacy).await.unwrap();
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("demo");
+    std::fs::create_dir_all(root.join("extensions")).unwrap();
+    let entry = root.join("extensions/a.ts");
+    std::fs::write(&entry, "export {}\n").unwrap();
+    let plugin_id = "plugin-extension:demo@team:1.0.0:user:abc:extensions/a.ts";
+    bridge
+        .register_plugin_extension(
+            PluginLoadRequest {
+                plugin_id: plugin_id.to_owned(),
+                ecosystem: "codeagent".to_owned(),
+                entry: entry.to_string_lossy().into_owned(),
+                directory: root.to_string_lossy().into_owned(),
+                worktree: root.to_string_lossy().into_owned(),
+                scope: "user".to_owned(),
+                source_digest: None,
+                init: Default::default(),
+                grants: vec![codeagent_compatibility_plugin_host_manager::HookGrant {
+                    grant_id: "plugin-extension-sdk".to_owned(),
+                    kind: codeagent_compatibility_plugin_host_manager::GrantKind::Sdk,
+                    session_ids: vec!["*".to_owned()],
+                    capabilities: Vec::new(),
+                }],
+            },
+            codeagent_compatibility_plugin_host_manager::ExtensionPolicy {
+                project: None,
+                root: root.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    bridge.record_session_cwd("s-1", &root);
+
+    let dispatch = dispatch_tool_hook(
+        &bridge,
+        "tools/call",
+        HookPhase::Before,
+        json!({"args": {}}),
+        "s-1",
+        None,
+        1_000,
+        "c-1",
+    )
+    .await;
+    assert!(matches!(dispatch, ToolHookDispatch::Done(_)));
+
+    let frames = lines.lock().unwrap().clone();
+    let invoke = frames
+        .iter()
+        .find(|frame| frame.contains("\"method\":\"hook/invoke\""))
+        .expect("hook/invoke frame");
+    let frame: Value = serde_json::from_str(invoke).unwrap();
+    let batch: Vec<String> = frame["params"]["batch"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap().to_owned())
+        .collect();
+    assert!(batch.contains(&plugin_id.to_owned()), "{batch:?}");
+    assert!(
+        !batch.contains(&"guard".to_owned()),
+        "旧扩展不得进入 session-scoped 的插件扩展 hook batch: {batch:?}"
+    );
+}
+
+/// 一个只在 `apply` 里安装三类工具 hook 的测试插件，用来验证真实安装顺序。
+struct InstallToolHooks;
+
+impl Plugin for InstallToolHooks {
+    type Config = (SidecarBridge, ScopeKey);
+    type Input = (SidecarBridge, ScopeKey);
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = std::io::Error;
+
+    fn name(&self) -> &str {
+        "test-install-tool-hooks"
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        config: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        install_tool_hooks(&context, &config.0, config.1.clone()).await
+    }
+}
+
+#[tokio::test]
+async fn ut_tool_hooks_are_installed_before_any_plugin_extension() {
+    let bridge = scoped_bridge(false, false).await;
+    let authority = Arc::new(ToolAuthority::new());
+    let recorder = OperationRecordsHost::new(OperationRecordLimits {
+        max_operations: NonZeroUsize::new(16).unwrap(),
+        max_active: NonZeroUsize::new(8).unwrap(),
+        max_marks: NonZeroUsize::new(4).unwrap(),
+        max_query: NonZeroUsize::new(16).unwrap(),
+        max_storage_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
+    })
+    .unwrap()
+    .recorder();
+    let host = Arc::new(
+        ToolRuntimeHost::new(
+            Arc::clone(&authority),
+            ToolRuntimeLimits::default(),
+            tokio::runtime::Handle::current(),
+            recorder,
+        )
+        .unwrap(),
+    );
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    runtime
+        .context()
+        .spawn(PreparedPlugin::prepare(ToolRuntimeProviderPlugin, host).unwrap())
+        .await
+        .unwrap();
+    let scope = authority.root_scope();
+
+    // session-scoped 桥上还没有任何插件扩展：三类 hook 仍然必须安装成功。
+    let fiber = runtime
+        .context()
+        .spawn(PreparedPlugin::prepare(InstallToolHooks, (bridge.clone(), scope)).unwrap())
+        .await
+        .unwrap();
+    assert!(!bridge.listens_for_session(
+        PERMISSION_EVENT,
+        HookPhase::Decide,
+        "s-1",
+        HookAudience::PluginExtensions
+    ));
+
+    // 登记插件扩展后，已安装的 handler 按受众能看到它。
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("demo");
+    std::fs::create_dir_all(root.join("extensions")).unwrap();
+    let entry = root.join("extensions/a.ts");
+    std::fs::write(&entry, "export {}\n").unwrap();
+    let request = PluginLoadRequest {
+        plugin_id: "plugin-extension:demo@team:1.0.0:user:abc:extensions/a.ts".to_owned(),
+        ecosystem: "codeagent".to_owned(),
+        entry: entry.to_string_lossy().into_owned(),
+        directory: root.to_string_lossy().into_owned(),
+        worktree: root.to_string_lossy().into_owned(),
+        scope: "user".to_owned(),
+        source_digest: None,
+        init: Default::default(),
+        grants: vec![codeagent_compatibility_plugin_host_manager::HookGrant {
+            grant_id: "plugin-extension-sdk".to_owned(),
+            kind: codeagent_compatibility_plugin_host_manager::GrantKind::Sdk,
+            session_ids: vec!["*".to_owned()],
+            capabilities: Vec::new(),
+        }],
+    };
+    let policy = codeagent_compatibility_plugin_host_manager::ExtensionPolicy {
+        project: None,
+        root: root.clone(),
+    };
+    bridge
+        .register_plugin_extension(request, policy)
+        .await
+        .unwrap();
+    bridge.record_session_cwd("s-1", &root);
+    bridge.ensure_ready().await.unwrap();
+
+    let listens = bridge.listens_for_session(
+        PERMISSION_EVENT,
+        HookPhase::Decide,
+        "s-1",
+        HookAudience::PluginExtensions,
+    );
+    assert!(
+        listens,
+        "插件扩展登记后，已安装的 permission.ask handler 必须能看到它"
+    );
+    fiber.dispose().await.unwrap();
+}
+
+/// 把插件管理服务发布到运行时的测试插件。
+struct PublishManagement(Arc<plugin_management_contracts::PluginManagementService>);
+
+impl Plugin for PublishManagement {
+    type Config = Arc<plugin_management_contracts::PluginManagementService>;
+    type Input = Arc<plugin_management_contracts::PluginManagementService>;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = std::io::Error;
+
+    fn name(&self) -> &str {
+        "test-publish-plugin-management"
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        config: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        let _ = self;
+        context
+            .provide(Arc::clone(config))
+            .map(|_| ())
+            .map_err(std::io::Error::other)
+    }
+}
+
+#[tokio::test]
+async fn ut_sidecar_apply_registers_the_extension_service() {
+    let authority = Arc::new(ToolAuthority::new());
+    let recorder = OperationRecordsHost::new(OperationRecordLimits {
+        max_operations: NonZeroUsize::new(16).unwrap(),
+        max_active: NonZeroUsize::new(8).unwrap(),
+        max_marks: NonZeroUsize::new(4).unwrap(),
+        max_query: NonZeroUsize::new(16).unwrap(),
+        max_storage_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
+    })
+    .unwrap()
+    .recorder();
+    let host = Arc::new(
+        ToolRuntimeHost::new(
+            Arc::clone(&authority),
+            ToolRuntimeLimits::default(),
+            tokio::runtime::Handle::current(),
+            recorder,
+        )
+        .unwrap(),
+    );
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    runtime
+        .context()
+        .spawn(PreparedPlugin::prepare(ToolRuntimeProviderPlugin, host).unwrap())
+        .await
+        .unwrap();
+    runtime
+        .context()
+        .spawn(
+            PreparedPlugin::prepare(
+                codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusPlugin,
+                codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusConfig {
+                    catalog: Default::default(),
+                    options: Default::default(),
+                    scopes: None,
+                    output: None,
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let config = codeagent_plugin_plugin_management::PluginConfig::new(
+        directory.path().join("root"),
+        &project,
+    );
+    let catalog = Arc::new(codeagent_plugin_plugin_management::PluginCatalog::new(
+        config,
+        None,
+        codeagent_plugin_plugin_management::ComponentCatalogs::default(),
+    ));
+    let management = Arc::new(plugin_management_contracts::PluginManagementService::new(
+        codeagent_plugin_plugin_management::SharedPluginCatalog(Arc::clone(&catalog)),
+    ));
+    runtime
+        .context()
+        .spawn(
+            PreparedPlugin::prepare(PublishManagement(Arc::clone(&management)), management)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(catalog.last_extension_report().is_none());
+
+    // sidecar 挂载：发布扩展服务并主动登记到插件管理。
+    let mut policy = SidecarPolicy::new("node", "unit", "workspace");
+    policy.idle_exit = None;
+    let bridge = SidecarBridge::new(
+        policy,
+        Arc::new(
+            codeagent_compatibility_plugin_host_manager::UnitProcessTransport::new("node", "unit"),
+        ),
+    );
+    let sidecar = ExtensionSidecarConfig {
+        bridge,
+        scope: authority.root_scope(),
+        workspace: Arc::from("workspace"),
+    };
+    let fiber = runtime
+        .context()
+        .spawn(PreparedPlugin::prepare(ExtensionSidecarPlugin, sidecar).unwrap())
+        .await
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while catalog.last_extension_report().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the sidecar must register the extension service"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        runtime
+            .context()
+            .reflect()
+            .get::<plugin_management_contracts::PluginExtensionService>(
+                cordis_plugin_sdk::ServiceVisibility::Published,
+            )
+            .unwrap()
+            .is_some(),
+        "the sidecar must publish the extension service"
+    );
+    fiber.dispose().await.unwrap();
 }

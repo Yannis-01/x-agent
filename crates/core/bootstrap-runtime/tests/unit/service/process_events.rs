@@ -2,8 +2,8 @@
 //! 并入工作区视图（目标 8）、全局流帧形状与直写口时代一致（老客户端红线）。
 
 use super::*;
-use crate::tests::sse_bus_support as support;
 use crate::ServerState;
+use crate::tests::sse_bus_support as support;
 use agent_event_journal::EventView;
 use core_runtime_services::event_scopes::normalize_workspace;
 use serde_json::Value;
@@ -69,7 +69,10 @@ async fn process_envelope_publication_lands_once_and_reaches_workspace_views() {
     let _runtime = support::mount(&mut state).await;
     let scopes = state.event_scopes().unwrap();
     let origin = workspace("delivery");
-    scopes.0.bind_session("delivery-session", &origin, 1).unwrap();
+    scopes
+        .0
+        .bind_session("delivery-session", &origin, 1)
+        .unwrap();
     let bound = normalize_workspace(&origin).unwrap();
     let other = normalize_workspace(&workspace("delivery-other")).unwrap();
     let journal = state.sse_event_bus().unwrap().journal();
