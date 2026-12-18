@@ -176,6 +176,7 @@ impl<'a> Run<'a> {
         });
         self.emit::<PermissionRequestAsked, _>(PermissionRequestAskedProperties {
             request_id: request.clone(),
+            extras: Default::default(),
             tool: "shell".into(),
             input: [("command".into(), PRIVATE.into())].into_iter().collect(),
             patterns: vec![PRIVATE.into()],
@@ -186,6 +187,7 @@ impl<'a> Run<'a> {
         });
         self.emit::<PermissionRequestResolved, _>(PermissionRequestResolvedProperties {
             request_id: request,
+            extras: Default::default(),
             outcome: PermissionRequestOutcome::Rejected,
             reply: Some(PermissionReply::Reject),
             revision: 1,

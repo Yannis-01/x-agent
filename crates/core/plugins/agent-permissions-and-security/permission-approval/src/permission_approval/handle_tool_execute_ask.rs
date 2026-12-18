@@ -302,6 +302,7 @@ impl ResolveToolExecuteAsk for Arc<dyn ManagePermissionApproval> {
             timeout: None,
             always_plan: Some(always_allow_plan(&request)),
             identity: request.identity.clone(),
+            extras: Default::default(),
         };
         let Ok(receipt) = self.create_permission_ask(create).await else {
             tracing::error!(

@@ -1,6 +1,7 @@
 use core_contracts::AgentIdentity;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// 一次审批请求所属的范围：主体、工作区和会话。
@@ -60,6 +61,11 @@ pub struct CreateAskRequest {
     /// 只承担对外事件的路由事实，不参与审批判定。同一代理的继承树在 Run 内不变，因此它不影响
     /// 幂等比较的语义。
     pub identity: Option<AgentIdentity>,
+    /// 其他插件在创建请求之前通过 `permission-approval/request.will_ask` 补充的扩展数据。
+    ///
+    /// 审批插件不解释、不修改，只随通知事件原样发出。它不参与幂等比较：重试命中旧请求时沿用
+    /// 第一次创建的扩展数据。
+    pub extras: BTreeMap<String, Value>,
 }
 
 /// Request decision lifecycle.
@@ -149,6 +155,8 @@ pub struct AskRequestView {
     pub notes: Vec<String>,
     /// 创建时冻结的发起代理继承树；公开事件据此把子代理询问路由到根节点。
     pub identity: Option<AgentIdentity>,
+    /// 创建时冻结的扩展数据，随通知事件原样发出。
+    pub extras: BTreeMap<String, Value>,
 }
 
 /// Create response includes existing records on equivalent retries.

@@ -6,11 +6,13 @@
 //! 并发布 [`PendingPermissionAsksService`]。其他插件只依赖本 crate，经 Cordis 服务引用调用，
 //! 不依赖权限或审批插件的实现。
 
+pub mod ask_extras;
 pub mod decision_rewrite;
 pub mod directory_scope;
 pub mod events;
 pub mod pending_asks;
 
+pub use ask_extras::{PermissionAskExtrasArgs, PermissionRequestWillAsk};
 pub use decision_rewrite::{
     DecisionRewriteCall, DecisionRewriteValue, PermissionDecisionRewriteEvent,
     PermissionDecisionRewriteRequest,
