@@ -10,6 +10,7 @@ pub mod ask_extras;
 pub mod decision_rewrite;
 pub mod directory_scope;
 pub mod events;
+pub mod plan_mode_exit;
 pub mod pending_asks;
 
 pub use ask_extras::{PermissionAskExtrasArgs, PermissionRequestWillAsk};
@@ -18,6 +19,7 @@ pub use decision_rewrite::{
     PermissionDecisionRewriteRequest,
 };
 pub use events::permission_routing_session_id;
+pub use plan_mode_exit::{PlanModeExitDecision, PlanModeExitEvent, PlanModeExitRequest};
 pub use pending_asks::{
     CountPendingPermissionAsks, PendingAsksError, PendingPermissionAsksService,
 };

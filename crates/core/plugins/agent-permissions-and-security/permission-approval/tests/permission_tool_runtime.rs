@@ -1,6 +1,9 @@
 //! 真实工具运行时下的验证：工具执行前的事件是公共 waterfall，权限插件直接监听它完成权限判断。
 pub mod support;
 use codeagent_plugin_observability_service::{OperationRecordLimits, OperationRecordsHost};
+use codeagent_plugin_permission::permission_evaluate::plan_mode_tools::{
+    ENTER_PLAN_MODE, EXIT_PLAN_MODE,
+};
 use codeagent_plugin_permission::PermissionConfig;
 use codeagent_plugin_permission_approval::contracts::permission_approval::{
     ListPendingPermissionsQuery, ManagePermissionApproval, ReplyChoice, ReplyPermission,
@@ -119,6 +122,18 @@ fn call(tool: &str, id: &str) -> ToolCall {
         name: ToolName::new(tool).unwrap(),
         arguments: json!({}),
     }
+}
+
+async fn mode(root: &cordis_plugin_sdk::Context) -> String {
+    use codeagent_plugin_permission::contracts::permission::ManageSessionPermissionMode;
+    root.get::<codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService>()
+        .unwrap()
+        .call_async(|s, _| async move { s.get_session_permission_mode("s".into()).await })
+        .await
+        .unwrap()
+        .unwrap()
+        .binding
+        .mode_id
 }
 
 /// 一个没有声明目标路径的可写工具，用来触发询问。
@@ -355,6 +370,100 @@ async fn sdv_ask_flow_on_public_ask_waterfall() {
         "after reply: {:?}",
         result.outcome()
     );
+}
+
+/// SDV for the plan mode exit gate on the real tool runtime.
+/// # Brief
+/// A plan mode exit gate turns ExitPlanMode into an approval: the session stays in plan mode until
+/// the request is approved, and only the approval lets the tool run and restore the previous mode.
+#[tokio::test]
+async fn sdv_plan_mode_exit_waits_for_approval_before_leaving() {
+    use permission_contracts::{PlanModeExitDecision, PlanModeExitEvent, PlanModeExitRequest};
+
+    let (runtime, service, authority) = mount().await;
+    let root = runtime.context();
+    let context = call_context(&authority);
+    support::permission_evaluate::open(&root, "acceptEdits").await;
+    // 队友会话要退出 plan 模式必须经过 leader 审批。
+    let gate = root
+        .spawn(
+            PreparedPlugin::prepare(
+                cordis_plugin_sdk::sdk::FunctionPlugin::new("plan-exit-gate", move |ctx: cordis_plugin_sdk::PluginRunContext, _: Arc<()>| async move {
+                        ctx.on::<PlanModeExitEvent>(
+                            cordis_plugin_sdk::Listener::mapper(
+                                |_, mut args: PlanModeExitRequest| async move {
+                                    args.decision = PlanModeExitDecision::Ask(
+                                        "leader approval required".into(),
+                                    );
+                                    Ok(args)
+                                },
+                            )
+                            .options(cordis_plugin_sdk::ListenerOptions::global()),
+                        )
+                        .unwrap();
+                        Ok::<_, std::io::Error>(())
+                    }),
+                (),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    invoke(&service, ENTER_PLAN_MODE, json!({}), context.clone()).await;
+    assert_eq!(mode(&root).await, "plan");
+
+    let invoking = {
+        let service = service.clone();
+        let context = context.clone();
+        tokio::spawn(async move {
+            invoke(&service, EXIT_PLAN_MODE, json!({}), context).await
+        })
+    };
+    let approval = root.get::<PermissionApprovalService>().unwrap();
+    let pending = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let pending = approval
+                .call_async(|s, _| async move {
+                    s.list_pending_permissions(ListPendingPermissionsQuery::default())
+                        .await
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            if let Some(first) = pending.permissions.first() {
+                return first.id.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // 审批完成前会话仍在 plan 模式，工具没有执行退出。
+    assert!(!invoking.is_finished());
+    assert_eq!(mode(&root).await, "plan");
+    approval
+        .call_async(|s, _| async move {
+            s.reply_permission(ReplyPermission {
+                request_id: pending,
+                reply: Some(ReplyChoice::Once),
+                message: None,
+            })
+            .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), invoking)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(result.outcome(), Ok(ToolOutcome::Completed(_))),
+        "exit after approval: {:?}",
+        result.outcome()
+    );
+    assert_eq!(mode(&root).await, "acceptEdits");
+    gate.dispose().await.unwrap();
 }
 
 /// 再挂一个监听同一个事件的插件，它总是返回给定的结论。

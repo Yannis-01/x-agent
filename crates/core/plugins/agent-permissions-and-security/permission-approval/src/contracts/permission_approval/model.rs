@@ -322,6 +322,12 @@ pub struct PendingPermission {
     /// 虚拟工具名。
     #[serde(rename = "virtual_tool", skip_serializing_if = "Option::is_none")]
     pub virtual_tool: Option<String>,
+    /// 创建请求时其他插件通过 permission-approval/request.will_ask 补充的扩展数据。
+    ///
+    /// 与 permission-approval/request.asked 等通知事件携带的 extras 一致，由调用方按同一份
+    /// 数据处理列表结果；审批插件不解释、不修改。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub extras: std::collections::BTreeMap<String, Value>,
 }
 
 impl PendingPermission {
@@ -365,6 +371,7 @@ impl PendingPermission {
                 .map(str::to_owned),
             is_danger: None,
             virtual_tool: None,
+            extras: view.extras.clone(),
         }
     }
 }

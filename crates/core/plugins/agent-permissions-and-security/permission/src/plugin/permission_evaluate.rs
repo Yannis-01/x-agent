@@ -129,6 +129,8 @@ impl Plugin for PermissionEvaluatePlugin {
         config.interactive = core_runtime_services::launch_mode(&ctx).is_interactive();
         // 权限判断得出原始结论后，经 permission.evaluate.decision 事件交给其他插件改写。
         config.decision_rewrite_context = Some(ctx.context().clone());
+        // 退出 plan 模式之前，经 permission.plan_mode.exit 事件让其他插件决定是否需要审批。
+        config.plan_mode_exit_context = Some(ctx.context().clone());
         if let Ok(registry) = ctx
             .service_snapshot::<configuration_and_feature_flags_contracts::services::ConfigSchemaRegistry>()
         {
@@ -634,6 +636,14 @@ impl Plugin for PermissionEvaluatePlugin {
                     Box::pin(async move {
                         let resolution = next.run(request).await?;
                         if !matches!(resolution, AskResolution::Allow) {
+                            return Ok(resolution);
+                        }
+                        // plan 模式工具和问答工具的询问不来自普通权限判断（例如退出 plan 模式
+                        // 来自拦截事件），批准后不做权限重校验，否则 plan 模式对写操作的拒绝
+                        // 会覆盖用户刚刚给出的批准。
+                        if crate::permission_evaluate::handle_tool_execute_before::is_exempt_from_permission(
+                            call.tool_name.as_str(),
+                        ) {
                             return Ok(resolution);
                         }
                         let Ok(current) = engine.evaluate_permission(call).await else {
