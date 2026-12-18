@@ -10,7 +10,9 @@ mod service;
 mod sse_stream;
 mod write_queue;
 
-pub use bus::{BROADCAST_CAPACITY, EventBus, EventBusOptions, EventListener, WriteQueueStats};
+pub use bus::{
+    BROADCAST_CAPACITY, EventBus, EventBusOptions, EventListener, WriteFilter, WriteQueueStats,
+};
 pub use catalog::{EventVisibility, PublicEventCatalog};
 pub use ingress::AcceptedProgress;
 pub use routing::EventRouting;

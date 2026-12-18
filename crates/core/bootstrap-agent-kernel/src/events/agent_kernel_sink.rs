@@ -60,6 +60,7 @@ fn map_append_error(error: EventAppendError) -> PublicationFailure {
         EventAppendError::PublicationExpired => PublicationFailure::WindowExpired,
         EventAppendError::Retired => PublicationFailure::Retired,
         EventAppendError::InvalidContext => PublicationFailure::Invalid,
+        EventAppendError::Filtered => PublicationFailure::Filtered,
         _ => PublicationFailure::Unavailable,
     }
 }
