@@ -93,6 +93,9 @@ path = "../../model-management/model-providers"
 [ "dev-dependencies"."codeagent-plugin-tool-runtime" ]
 "path" = "../../tools-and-extensions/tool-runtime"
 
+[ "dev-dependencies"."codeagent-plugin-session-management" ]
+"path" = "../../context-management/session-management"
+
 [ "dev-dependencies"."codeagent-plugin-observability-service" ]
 "path" = "../../observability/observability-service"
 
