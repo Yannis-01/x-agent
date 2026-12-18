@@ -38,6 +38,9 @@ pub(crate) struct Diagnostics {
     pub signal_overflow: Counter,
     pub metric_failures: Counter,
     pub log_failures: Counter,
+    pub storage_failures: Counter,
+    pub evicted_batches: Counter,
+    pub recovered_spans: Counter,
 }
 
 impl Diagnostics {
@@ -65,6 +68,15 @@ impl Diagnostics {
         let signal_overflow = self.signal_overflow.take();
         let metric_failures = self.metric_failures.take();
         let log_failures = self.log_failures.take();
+        let storage_failures = self.storage_failures.take();
+        let evicted_batches = self.evicted_batches.take();
+        let recovered_spans = self.recovered_spans.take();
+        if storage_failures | evicted_batches != 0 {
+            tracing::warn!(target: LOG_TARGET, storage_failures, evicted_batches, "OTel storage incomplete");
+        }
+        if recovered_spans != 0 {
+            tracing::info!(target: LOG_TARGET, recovered_spans, "OTel recovered unfinished operations");
+        }
         if signal_overflow | metric_failures | log_failures != 0 {
             tracing::warn!(target: LOG_TARGET, signal_overflow, metric_failures, log_failures,
                 "OTel signal delivery incomplete");

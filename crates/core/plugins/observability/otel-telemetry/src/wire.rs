@@ -103,6 +103,25 @@ impl OpenSpan {
         Self { span, root_session }
     }
 
+    /// Called only at admission, before any content is attached.
+    pub(crate) fn checkpoint(&self) -> Span {
+        self.span.clone()
+    }
+
+    pub(crate) fn interrupted(span: Span, last_seen: u64) -> Span {
+        let mut span = Self {
+            span,
+            root_session: String::new(),
+        }
+        .finish(
+            Outcome::Unknown,
+            UNIX_EPOCH + std::time::Duration::from_nanos(last_seen),
+        );
+        span.attributes
+            .push(text("codeagent.recovery", "unclean_exit"));
+        span
+    }
+
     pub(crate) fn body(&mut self, input: bool, body: &crate::content::Body, json: bool) {
         let (key, trunc) = if input {
             ("langfuse.observation.input", "codeagent.input.truncated")
@@ -245,19 +264,32 @@ pub(crate) fn identity() -> (Resource, InstrumentationScope) {
 }
 
 pub(crate) fn encode(spans: Vec<Span>) -> Vec<u8> {
-    let (resource, scope) = identity();
-    ExportTraceServiceRequest {
+    encode_with(spans, identity())
+}
+
+pub(crate) fn encode_with(mut spans: Vec<Span>, id: (Resource, InstrumentationScope)) -> Vec<u8> {
+    encode_buffer(&mut spans, id)
+}
+
+// Lend the vector to prost, avoiding a second copy of the observation bodies.
+pub(crate) fn encode_buffer(
+    spans: &mut Vec<Span>,
+    (resource, scope): (Resource, InstrumentationScope),
+) -> Vec<u8> {
+    let mut request = ExportTraceServiceRequest {
         resource_spans: vec![ResourceSpans {
             resource: Some(resource),
             scope_spans: vec![ScopeSpans {
                 scope: Some(scope),
-                spans,
+                spans: std::mem::take(spans),
                 ..Default::default()
             }],
             ..Default::default()
         }],
-    }
-    .encode_to_vec()
+    };
+    let bytes = request.encode_to_vec();
+    *spans = std::mem::take(&mut request.resource_spans[0].scope_spans[0].spans);
+    bytes
 }
 
 #[cfg(test)]

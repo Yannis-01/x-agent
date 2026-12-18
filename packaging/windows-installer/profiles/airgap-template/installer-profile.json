@@ -25,7 +25,7 @@
         "label_en": "Offline payload verification",
         "required": true,
         "kind": "file",
-        "path": "${PAYLOAD_DIR}\\core.zip",
+        "path": "${PAYLOAD_DIR}/core.zip",
         "must_be_dir": false,
         "pass_detail_zh": "离线核心包已在本地载荷目录就绪",
         "pass_detail_en": "Offline core archive is staged locally",

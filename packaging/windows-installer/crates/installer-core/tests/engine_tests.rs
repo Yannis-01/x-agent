@@ -6,7 +6,7 @@ use installer_plugin_api::{
 };
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
@@ -235,6 +235,7 @@ fn external_manifest_plugin_discovery_and_custom_rust_plugin_work() {
                 default_selected: true,
                 payload_path: None,
                 source_plugin_id: self.id().to_string(),
+                env_vars: Default::default(),
             }]
         }
         fn install_component(
@@ -697,8 +698,13 @@ fn validate_config_dir_rejects_relative_and_invalid_paths() {
 
     assert!(validate_config_dir(Path::new("")).is_err());
     assert!(validate_config_dir(Path::new(".cac")).is_err());
-    assert!(validate_config_dir(Path::new(r"C:\Users\Dev\bad*path")).is_err());
-    assert!(validate_config_dir(Path::new(r"C:\Users\Dev\.cac")).is_ok());
+    if cfg!(windows) {
+        assert!(validate_config_dir(Path::new(r"C:\Users\Dev\bad*path")).is_err());
+        assert!(validate_config_dir(Path::new(r"C:\Users\Dev\.cac")).is_ok());
+    } else {
+        assert!(validate_config_dir(Path::new("/tmp/bad\0path")).is_err());
+        assert!(validate_config_dir(Path::new("/home/dev/.cac")).is_ok());
+    }
 }
 
 #[test]
@@ -746,8 +752,16 @@ fn default_install_dirs_prefer_d_drive_then_user_home_and_program_files() {
     assert_eq!(branding.default_user_install_subpath, "CodeAgentCLI");
     assert_eq!(branding.default_all_users_install_subpath, "CodeAgentCLI");
 
-    let with_d = default_user_install_dir_with_d_drive_check(&branding, || true);
-    assert_eq!(with_d, Path::new(r"D:\CodeAgentCLI"));
+    if cfg!(windows) {
+        let with_d = default_user_install_dir_with_d_drive_check(&branding, || true);
+        assert_eq!(with_d, Path::new(r"D:\CodeAgentCLI"));
+    } else {
+        let (user_inst, _) = default_paths(InstallScope::CurrentUser, &branding);
+        assert_eq!(
+            user_inst.file_name().and_then(|n| n.to_str()),
+            Some("CodeAgentCLI")
+        );
+    }
 
     let without_d = default_user_install_dir_with_d_drive_check(&branding, || false);
     assert_eq!(
@@ -764,8 +778,194 @@ fn default_install_dirs_prefer_d_drive_then_user_home_and_program_files() {
         all_users_inst.file_name().and_then(|n| n.to_str()),
         Some("CodeAgentCLI")
     );
-    assert!(
-        all_users_inst.to_string_lossy().to_ascii_lowercase().contains("program files"),
-        "all-users default install dir should live under Program Files: {all_users_inst:?}"
+    if cfg!(windows) {
+        assert!(
+            all_users_inst.to_string_lossy().to_ascii_lowercase().contains("program files"),
+            "all-users default install dir should live under Program Files: {all_users_inst:?}"
+        );
+    } else {
+        assert_eq!(all_users_inst, Path::new("/opt/CodeAgentCLI"));
+    }
+}
+
+#[test]
+fn platform_matching_and_template_var_expansion_work() {
+    use installer_plugin_api::{expand_template_vars, matches_platform};
+
+    assert!(matches_platform(&[], "linux"));
+    assert!(matches_platform(&["Linux".to_string()], "linux"));
+    assert!(matches_platform(&["unix".to_string()], "linux"));
+    assert!(!matches_platform(&["windows".to_string()], "linux"));
+    assert!(matches_platform(&["windows".to_string()], "windows"));
+
+    let install_dir = Path::new("/opt/CodeAgentCLI");
+    let data_dir = Path::new("/home/dev/.cac");
+
+    assert_eq!(
+        expand_template_vars("${INSTALL_DIR}/tools:${BIN_DIR}:${DATA_DIR}", install_dir, data_dir),
+        format!(
+            "{}/tools:{}:{}",
+            install_dir.display(),
+            install_dir.join("bin").display(),
+            data_dir.display()
+        )
     );
+}
+
+#[test]
+fn posix_and_fish_shell_env_scripts_and_rc_blocks_are_idempotent() {
+    use installer_core::integration::{
+        extract_install_dir_from_shell_content, remove_managed_shell_block, render_fish_env_script,
+        render_posix_env_script, upsert_managed_shell_block, MANAGED_SHELL_END, MANAGED_SHELL_START,
+    };
+
+    let install_dir = Path::new("/opt/my 'codeagent'/dir");
+    let env_vars = vec![
+        ("CLI_INSTALL_DIR".to_string(), install_dir.to_string_lossy().to_string()),
+        ("CUSTOM_VAR".to_string(), "value with 'quotes'".to_string()),
+    ];
+
+    let sh = render_posix_env_script(install_dir, true, &env_vars);
+    assert!(sh.contains("export PATH="));
+    assert!(sh.contains("export CLI_INSTALL_DIR='/opt/my '\\''codeagent'\\''/dir'"));
+    assert!(sh.contains("export CUSTOM_VAR='value with '\\''quotes'\\'''"));
+
+    let fish = render_fish_env_script(install_dir, true, &env_vars);
+    assert!(fish.contains("set -gx PATH "));
+    assert!(fish.contains("set -gx CLI_INSTALL_DIR "));
+
+    let env_sh_path = Path::new("/home/dev/.local/share/CodeAgentCLI/env.sh");
+    let initial_rc = "export FOO=bar\n";
+    let once = upsert_managed_shell_block(initial_rc, env_sh_path);
+    assert!(once.contains(MANAGED_SHELL_START));
+    assert!(once.contains(MANAGED_SHELL_END));
+    assert_eq!(
+        extract_install_dir_from_shell_content(&once),
+        Some(PathBuf::from("/home/dev/.local/share/CodeAgentCLI"))
+    );
+
+    let twice = upsert_managed_shell_block(&once, env_sh_path);
+    assert_eq!(once, twice, "repeated upserts must remain idempotent");
+
+    let cleaned = remove_managed_shell_block(&twice);
+    assert!(!cleaned.contains(MANAGED_SHELL_START));
+    assert!(cleaned.contains("export FOO=bar"));
+}
+
+#[test]
+fn profile_and_component_env_vars_expand_and_filter_by_platform() {
+    let temp = TempDir::new().unwrap();
+    let payload_dir = temp.path().join("payload");
+    let install_dir = temp.path().join("install");
+    let data_dir = temp.path().join("data");
+    fs::create_dir_all(&payload_dir).unwrap();
+    build_fixture_payload(&payload_dir);
+
+    let profile = serde_json::json!({
+        "profile_id": "custom-env",
+        "display_name_zh": "测试区域配置",
+        "display_name_en": "Test Profile",
+        "env_vars": {
+            "PROFILE_HOME_EXPANDED": "${DATA_DIR}/profile-cache"
+        }
+    });
+    fs::write(
+        payload_dir.join("installer-profile.json"),
+        serde_json::to_vec_pretty(&profile).unwrap(),
+    )
+    .unwrap();
+
+    let plugins_dir = payload_dir.join("plugins");
+    fs::create_dir_all(&plugins_dir).unwrap();
+    let current_platform = if cfg!(windows) { "windows" } else { "linux" };
+    let other_platform = if cfg!(windows) { "linux" } else { "windows" };
+    let plugin_manifest = serde_json::json!({
+        "id": "platform.filter.test",
+        "display_name": "Platform Filter Test",
+        "version": "1.0.0",
+        "platforms": [current_platform],
+        "components": [
+            {
+                "id": "active_comp",
+                "name_zh": "当前平台组件",
+                "name_en": "Active Comp",
+                "desc_zh": "desc",
+                "desc_en": "desc",
+                "size_mb": 0.1,
+                "required": false,
+                "default_selected": true,
+                "platforms": [current_platform],
+                "env_vars": {
+                    "ACTIVE_COMP_BIN": "${BIN_DIR}"
+                }
+            },
+            {
+                "id": "inactive_comp",
+                "name_zh": "其他平台组件",
+                "name_en": "Inactive Comp",
+                "desc_zh": "desc",
+                "desc_en": "desc",
+                "size_mb": 0.1,
+                "required": false,
+                "default_selected": true,
+                "platforms": [other_platform],
+                "env_vars": {
+                    "INACTIVE_COMP_VAR": "should-not-appear"
+                }
+            }
+        ]
+    });
+    fs::write(
+        plugins_dir.join("platform_filter.plugin.json"),
+        serde_json::to_vec_pretty(&plugin_manifest).unwrap(),
+    )
+    .unwrap();
+
+    let engine = InstallerEngine::with_defaults(payload_dir).unwrap();
+    let comps = engine.list_components();
+    assert!(comps.iter().any(|c| c.id == "active_comp"));
+    assert!(!comps.iter().any(|c| c.id == "inactive_comp"));
+
+    let options = InstallOptions {
+        install_dir: install_dir.clone(),
+        data_dir: data_dir.clone(),
+        scope: InstallScope::CurrentUser,
+        selected_components: vec!["active_comp".to_string()],
+        desktop_shortcut: false,
+        add_to_path: false,
+        auto_start: false,
+        upgrade: false,
+        silent: true,
+        register_uninstaller: false,
+    };
+    let receipt = engine
+        .execute_install(&options, &MemoryProgressSink::new())
+        .unwrap();
+    assert_eq!(receipt.profile_id.as_deref(), Some("custom-env"));
+
+    let resolved_env = engine.resolve_install_env_vars(
+        &install_dir,
+        &data_dir,
+        &options.selected_components,
+        true,
+    );
+    assert_eq!(
+        resolved_env.get("PROFILE_HOME_EXPANDED").map(String::as_str),
+        Some(format!("{}/profile-cache", data_dir.display()).as_str())
+    );
+    assert_eq!(
+        resolved_env.get("ACTIVE_COMP_BIN").map(String::as_str),
+        Some(install_dir.join("bin").display().to_string().as_str())
+    );
+    assert!(!resolved_env.contains_key("INACTIVE_COMP_VAR"));
+
+    if !cfg!(windows) {
+        assert!(receipt
+            .configured_env_vars
+            .iter()
+            .any(|(k, v)| k == "PROFILE_HOME_EXPANDED"
+                && v == &format!("{}/profile-cache", data_dir.display())));
+    }
+
+    let _ = engine.execute_uninstall(&install_dir);
 }

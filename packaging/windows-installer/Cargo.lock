@@ -452,6 +452,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-installer-cli"
+version = "2.4.0"
+dependencies = [
+ "clap",
+ "installer-core",
+ "installer-plugin-api",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "codeagent-stub"
 version = "2.4.0"
 
@@ -1665,6 +1677,7 @@ dependencies = [
  "chrono",
  "hex",
  "installer-plugin-api",
+ "libc",
  "serde",
  "serde_json",
  "sha2 0.10.9",

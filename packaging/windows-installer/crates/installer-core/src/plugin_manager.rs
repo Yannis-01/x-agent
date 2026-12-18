@@ -3,9 +3,9 @@
 use crate::integration::hide_console_window;
 use crate::payload::extract_zip_safe;
 use installer_plugin_api::{
-    ComponentSpec, EnvCheckItem, EnvCheckStatus, ExternalComponentDef, ExternalEnvCheckOutput,
-    ExternalHookSpec, ExternalPluginManifest, InstallOptions, InstalledReceipt, InstallerError,
-    InstallerPlugin, PluginContext, PluginProfileConfig, Result,
+    matches_current_platform, ComponentSpec, EnvCheckItem, EnvCheckStatus, ExternalComponentDef,
+    ExternalEnvCheckOutput, ExternalHookSpec, ExternalPluginManifest, InstallOptions,
+    InstalledReceipt, InstallerError, InstallerPlugin, PluginContext, PluginProfileConfig, Result,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -97,6 +97,10 @@ impl PluginManager {
 
                 if self.disabled_plugin_ids.contains(&manifest.id) {
                     info!(plugin_id = %manifest.id, "skipping plugin disabled by profile");
+                    continue;
+                }
+                if !matches_current_platform(&manifest.platforms) {
+                    info!(plugin_id = %manifest.id, "skipping plugin not targeting current platform");
                     continue;
                 }
                 if seen_ids.contains(&manifest.id) {
@@ -350,6 +354,7 @@ impl InstallerPlugin for ExternalManifestPlugin {
         self.manifest
             .components
             .iter()
+            .filter(|c| matches_current_platform(&c.platforms))
             .map(|c| ComponentSpec {
                 id: c.id.clone(),
                 name_zh: c.name_zh.clone(),
@@ -361,6 +366,7 @@ impl InstallerPlugin for ExternalManifestPlugin {
                 default_selected: c.default_selected,
                 payload_path: c.payload_zip.clone(),
                 source_plugin_id: self.manifest.id.clone(),
+                env_vars: c.env_vars.clone(),
             })
             .collect()
     }

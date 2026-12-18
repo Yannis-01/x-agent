@@ -141,11 +141,30 @@ pub fn extract_zip_safe(zip_path: &Path, dest_dir: &Path) -> Result<Vec<String>>
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "file".to_string());
         let tmp_path = out_path.with_file_name(format!("{file_name}.tmp_extract"));
+        let entry_unix_mode = entry.unix_mode();
         let copy_res = (|| -> Result<()> {
             {
                 let mut out_file = fs::File::create(&tmp_path)?;
                 io::copy(&mut entry, &mut out_file)?;
             }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let rel_str = rel_path.to_string_lossy().replace('\\', "/");
+                let mut mode = entry_unix_mode.unwrap_or(0o644) & 0o777;
+                if rel_str.starts_with("bin/")
+                    || rel_str.ends_with(".sh")
+                    || rel_str.ends_with(".run")
+                    || (mode & 0o111 != 0)
+                {
+                    mode |= 0o755;
+                } else {
+                    mode |= 0o644;
+                }
+                let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode));
+            }
+            #[cfg(not(unix))]
+            let _ = entry_unix_mode;
             replace_file_resilient(&tmp_path, &out_path)?;
             Ok(())
         })();

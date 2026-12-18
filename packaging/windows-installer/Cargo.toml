@@ -4,6 +4,7 @@ members = [
     "crates/installer-plugin-api",
     "crates/installer-core",
     "crates/installer-app",
+    "crates/installer-cli",
     "crates/codeagent-stub",
 ]
 

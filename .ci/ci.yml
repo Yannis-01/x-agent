@@ -85,6 +85,20 @@ jobs:
         run: python3 -B packaging/windows-installer/scripts/build_installer.py --desktop-zip-dir tmp/ci/packages --output-dir tmp/ci/packages --target-dir "${CARGO_TARGET_DIR:-target}/windows-installer"
         log: package-windows-installer-x64.log
 
+      - id: linux-installer-x64
+        name: Linux x64 Self-Extracting Installer (.run + install.sh)
+        "on": [push, manual]
+        needs: [zip-linux-x64]
+        run: python3 -B packaging/linux-installer/scripts/build_installer.py --platform linux-x64 --desktop-zip-dir tmp/ci/packages --output-dir tmp/ci/packages --target-dir "${CARGO_TARGET_DIR:-target}/linux-installer-x64"
+        log: package-linux-installer-x64.log
+
+      - id: linux-installer-arm64
+        name: Linux ARM64 Self-Extracting Installer (.run + install.sh)
+        "on": [push, manual]
+        needs: [zip-linux-arm64]
+        run: python3 -B packaging/linux-installer/scripts/build_installer.py --platform linux-arm64 --desktop-zip-dir tmp/ci/packages --output-dir tmp/ci/packages --target-dir "${CARGO_TARGET_DIR:-target}/linux-installer-arm64"
+        log: package-linux-installer-arm64.log
+
       - id: idle-memory-check
         name: 启动真实界面与空载内存检查
         needs: [zip-linux-x64]
@@ -112,6 +126,16 @@ jobs:
           paths:
             - tmp/ci/packages/CodeAgent-Setup-*.exe
             - tmp/ci/packages/CodeAgent-Setup-*.sha256
+
+      - name: 归档 Linux 自解压安装包
+        "on": [push, manual]
+        needs: [linux-installer-x64, linux-installer-arm64]
+        uses: saveDist
+        with:
+          paths:
+            - tmp/ci/packages/CodeAgent-Setup-*-linux-*.run
+            - tmp/ci/packages/CodeAgent-Setup-*-linux-*.run.sha256
+            - tmp/ci/packages/install*.sh
 
   mr-quality:
     "on": [merge_request]

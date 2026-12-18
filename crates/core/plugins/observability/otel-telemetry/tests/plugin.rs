@@ -1,4 +1,6 @@
 //! Exercise Cordis delivery, deactivation, and the actual OTLP/HTTP payload.
+#[path = "plugin/recovery.rs"]
+mod recovery;
 #[path = "plugin/settings.rs"]
 mod settings;
 mod support;
@@ -30,6 +32,15 @@ async fn read_request(
     stream: TcpStream,
     authorization: Option<&str>,
     api_key: Option<&str>,
+) -> (String, Vec<u8>) {
+    respond(stream, authorization, api_key, None).await
+}
+
+async fn respond(
+    stream: TcpStream,
+    authorization: Option<&str>,
+    api_key: Option<&str>,
+    fail: Option<&str>,
 ) -> (String, Vec<u8>) {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -63,9 +74,15 @@ async fn read_request(
         assert!(!body.windows(secret.len()).any(|s| s == secret.as_bytes()));
         assert!(headers.values().all(|value| !value.contains(secret)));
     }
-    reader.get_mut().write_all(
+    if fail == Some(signal.as_str()) {
+        reader.get_mut().write_all(
+            b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ).await.unwrap();
+    } else {
+        reader.get_mut().write_all(
         b"HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     ).await.unwrap();
+    }
     (signal, body)
 }
 
@@ -147,10 +164,16 @@ async fn mount() -> (Runtime, Activation, TcpListener) {
 
 async fn mount_with_signals(all: bool) -> (Runtime, Activation, TcpListener) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!(
-        "http://{}/tenant/collector/v1/traces",
-        listener.local_addr().unwrap()
-    );
+    let (host, activation) = mount_at(listener.local_addr().unwrap(), all, None).await;
+    (host, activation, listener)
+}
+
+async fn mount_at(
+    addr: std::net::SocketAddr,
+    all: bool,
+    dir: Option<&std::path::Path>,
+) -> (Runtime, Activation) {
+    let endpoint = format!("http://{addr}/tenant/collector/v1/traces");
     let config = Config::from_lookup(|key| match key {
         "CODEAGENT_OTEL_ENABLED" => Some("true".into()),
         "CODEAGENT_OTEL_TRACES_ENDPOINT" => Some(endpoint.clone()),
@@ -161,6 +184,10 @@ async fn mount_with_signals(all: bool) -> (Runtime, Activation, TcpListener) {
     })
     .unwrap()
     .unwrap();
+    let config = match dir {
+        Some(dir) => config.with_storage_dir(dir.to_owned()).unwrap(),
+        None => config,
+    };
     let host = Runtime::new(tokio::runtime::Handle::current());
     let ctx = host.context();
     let activation = Factory
@@ -168,7 +195,7 @@ async fn mount_with_signals(all: bool) -> (Runtime, Activation, TcpListener) {
         .await
         .unwrap();
 
-    (host, activation, listener)
+    (host, activation)
 }
 
 #[tokio::test]

@@ -33,6 +33,7 @@ impl InstallerPlugin for OptionalComponentsPlugin {
                 default_selected: true,
                 payload_path: Some("components/browser.zip".to_string()),
                 source_plugin_id: self.id().to_string(),
+                env_vars: Default::default(),
             },
             ComponentSpec {
                 id: "semantic".to_string(),
@@ -45,6 +46,7 @@ impl InstallerPlugin for OptionalComponentsPlugin {
                 default_selected: true,
                 payload_path: Some("components/semantic.zip".to_string()),
                 source_plugin_id: self.id().to_string(),
+                env_vars: Default::default(),
             },
             ComponentSpec {
                 id: "docparse".to_string(),
@@ -57,6 +59,7 @@ impl InstallerPlugin for OptionalComponentsPlugin {
                 default_selected: false,
                 payload_path: Some("components/docparse.zip".to_string()),
                 source_plugin_id: self.id().to_string(),
+                env_vars: Default::default(),
             },
         ];
 
