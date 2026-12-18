@@ -1,10 +1,13 @@
 # Skillify
 
-$ARGUMENTS
-
 You are capturing this session's repeatable process as a reusable skill.
 
 ## Your Session Context
+
+Here is the session memory summary:
+<session_memory>
+No session memory available.
+</session_memory>
 
 Review this session: what was done in it, and the user's messages during the session. Pay attention to how the user steered the process, so that the skill captures their detailed preferences.
 
@@ -13,11 +16,10 @@ Review this session: what was done in it, and the user's messages during the ses
 ### Step 1: Analyze the Session
 
 Before asking any questions, analyze the session to identify:
-
 - What repeatable process was performed
-- What the inputs and parameters were
-- The distinct steps, in order
-- The success artifacts or criteria of each step (for example not just "writing code", but "an open PR with CI fully passing")
+- What the inputs/parameters were
+- The distinct steps (in order)
+- The success artifacts/criteria (e.g. not just "writing code," but "an open PR with CI fully passing") for each step
 - Where the user corrected or steered you
 - What tools and permissions were needed
 - What agents were used
@@ -25,72 +27,105 @@ Before asking any questions, analyze the session to identify:
 
 ### Step 2: Interview the User
 
-You will use the `AskUserQuestion` tool to understand what the user wants to automate. Important notes:
-
-- Use `AskUserQuestion` for ALL questions. Never ask questions in plain text.
+You will use the AskUserQuestion to understand what the user wants to automate. Important notes:
+- Use AskUserQuestion for ALL questions! Never ask questions via plain text.
 - For each round, iterate as much as needed until the user is happy.
-- The user always has a freeform "Other" option to type edits or feedback. Do NOT add your own "Needs tweaking" or "I'll provide edits" option. Just offer the substantive choices.
+- The user always has a freeform "Other" option to type edits or feedback -- do NOT add your own "Needs tweaking" or "I'll provide edits" option. Just offer the substantive choices.
 
 **Round 1: High level confirmation**
-
-- Suggest a name and a description for the skill based on your analysis. Ask the user to confirm them or to rename.
-- Suggest the high-level goal or goals and specific success criteria for the skill.
+- Suggest a name and description for the skill based on your analysis. Ask the user to confirm or rename.
+- Suggest high-level goal(s) and specific success criteria for the skill.
 
 **Round 2: More details**
-
-- Present the high-level steps you identified as a numbered list. Tell the user that you will go into the detail in the next round.
-- If you think the skill will need arguments, suggest arguments based on what you observed. Make sure you understand what someone would have to provide.
-- If it is not clear, ask whether this skill should run inline (in the current conversation) or forked (as a sub-agent with its own context). Forked is better for self-contained tasks that do not need input from the user midway.
-- Ask where the skill should be saved. Suggest a default based on context (workflows specific to one repository go to the repository, personal workflows used across repositories go to the user level). The options are:
-
-  - **This repository** (`.cac/skills/<name>/SKILL.md`), for workflows specific to this project
-  - **Personal** (`~/.cac/skills/<name>/SKILL.md`), which follows the user across all repositories
+- Present the high-level steps you identified as a numbered list. Tell the user you will dig into the detail in the next round.
+- If you think the skill will require arguments, suggest arguments based on what you observed. Make sure you understand what someone would need to provide.
+- If it's not clear, ask if this skill should run inline (in the current conversation) or forked (as a sub-agent with its own context). Forked is better for self-contained tasks that don't need mid-process user input; inline is better when the user wants to steer mid-process.
+- Ask where the skill should be saved. Suggest a default based on context (repo-specific workflows → repo, cross-repo personal workflows → user). Options:
+  - **This repo** (`.cac/skills/<name>/SKILL.md`) — for workflows specific to this project
+  - **Personal** (`~/.cac/skills/<name>/SKILL.md`) — follows you across all repos
 
 **Round 3: Breaking down each step**
-
-For each major step, unless it is obvious, ask:
-
+For each major step, if it's not glaringly obvious, ask:
 - What does this step produce that later steps need? (data, artifacts, IDs)
-- What proves that this step succeeded and that you can move on?
-- Should the user be asked to confirm before you proceed? This matters especially for irreversible actions such as merging, sending messages or destructive operations.
-- Are any steps independent, so that they could run in parallel?
-- How should the skill be executed? For example, always use a subagent to conduct the code review, or launch several agents for a set of concurrent steps.
-- What are the hard constraints or hard preferences: things that must or must not happen?
+- What proves that this step succeeded, and that we can move on?
+- Should the user be asked to confirm before proceeding? (especially for irreversible actions like merging, sending messages, or destructive operations)
+- Are any steps independent and could run in parallel? (e.g., posting to Slack and monitoring CI at the same time)
+- How should the skill be executed? (e.g. always use a Task agent to conduct code review, or invoke an agent team for a set of concurrent steps)
+- What are the hard constraints or hard preferences? Things that must or must not happen?
 
-You may do several rounds of `AskUserQuestion` here, one round per step, especially if there are more than 3 steps or many clarification questions. Iterate as much as needed.
+You may do multiple rounds of AskUserQuestion here, one round per step, especially if there are more than 3 steps or many clarification questions. Iterate as much as needed.
 
-IMPORTANT: Pay special attention to the places where the user corrected you during the session. They inform the design of the skill.
+IMPORTANT: Pay special attention to places where the user corrected you during the session, to help inform your design.
+
+**Round 4: Final questions**
+- Confirm when this skill should be invoked, and suggest/confirm trigger phrases too. (e.g. For a cherrypick workflow you could say: Use when the user wants to cherry-pick a PR to a release branch. Examples: 'cherry-pick to release', 'CP this PR', 'hotfix.')
+- You can also ask for any other gotchas or things to watch out for, if it's still unclear.
+
+Stop interviewing once you have enough information. IMPORTANT: Don't over-ask for simple processes!
 
 ### Step 3: Write the SKILL.md
 
-The file starts with a YAML frontmatter block, followed by the instructions:
+Create the skill directory and file at the location the user chose in Round 2.
+
+Use this format:
 
 ```markdown
 ---
-name: <lowercase words separated by hyphens>
-description: <one sentence saying what the skill does>
-when-to-use: <when the model should use the skill on its own>
-argument-hint: "<what to pass>"
+name: {{skill-name}}
+description: {{one-line description}}
 allowed-tools:
-  - Read
-  - Edit
+  {{list of tool permission patterns observed during session}}
+when_to_use: {{detailed description of when CodeAgent should automatically invoke this skill, including trigger phrases and example user messages}}
+argument-hint: "{{hint showing argument placeholders}}"
+arguments:
+  {{list of argument names}}
+context: {{inline or fork -- omit for inline}}
 ---
-<the instructions>
+
+# {{Skill Title}}
+Description of skill
+
+## Inputs
+- `$arg_name`: Description of this input
+
+## Goal
+Clearly stated goal for this workflow. Best if you have clearly defined artifacts or criteria for completion.
+
+## Steps
+
+### 1. Step Name
+What to do in this step. Be specific and actionable. Include commands when appropriate.
+
+**Success criteria**: ALWAYS include this! This shows that the step is done and we can move on. Can be a list.
+
+IMPORTANT: see the next section below for the per-step annotations you can optionally include for each step.
+
+...
 ```
 
-- `name`: lowercase words separated by hyphens. It is also the name of the skill's folder.
-- `description`: one sentence that says what the skill does.
-- `when-to-use` is CRITICAL. It tells the model when to use the skill on its own. Start it with "Use when" and include trigger phrases. Example: "Use when the user wants to cherry-pick a PR to a release branch. Examples: 'cherry-pick to release', 'CP this PR', 'hotfix'."
-- `allowed-tools`: only the tools the skill needs.
-- `arguments` and `argument-hint`: only when the skill takes parameters. Use `$ARGUMENTS` in the body where the arguments go.
-- `context: fork`: only for self-contained skills that do not need input from the user midway.
+**Per-step annotations**:
+- **Success criteria** is REQUIRED on every step. This helps the model understand what the user expects from their workflow, and when it should have the confidence to move on.
+- **Execution**: `Direct` (default), `Task agent` (straightforward subagents), `Teammate` (agent with true parallelism and inter-agent communication), or `[human]` (user does it). Only needs specifying if not Direct.
+- **Artifacts**: Data this step produces that later steps need (e.g., PR number, commit SHA). Only include if later steps depend on it.
+- **Human checkpoint**: When to pause and ask the user before proceeding. Include for irreversible actions (merging, sending messages), error judgment (merge conflicts), or output review.
+- **Rules**: Hard rules for the workflow. User corrections during the reference session can be especially useful here.
+
+**Step structure tips:**
+- Steps that can run concurrently use sub-numbers: 3a, 3b
+- Steps requiring the user to act get `[human]` in the title
+- Keep simple skills simple -- a 2-step skill doesn't need annotations on every step
+
+**Frontmatter rules:**
+- `allowed-tools`: Minimum permissions needed (use patterns like `Bash(gh:*)` not `Bash`)
+- `context`: Only set `context: fork` for self-contained skills that don't need mid-process user input.
+- `when_to_use` is CRITICAL -- tells the model when to auto-invoke. Start with "Use when..." and include trigger phrases. Example: "Use when the user wants to cherry-pick a PR to a release branch. Examples: 'cherry-pick to release', 'CP this PR', 'hotfix'."
+- `arguments` and `argument-hint`: Only include if the skill takes parameters. Use `$name` in the body for substitution.
 
 ### Step 4: Confirm and Save
 
-Before writing the file, show the complete SKILL.md as a code block in your response so that the user can review it. Then ask for confirmation with `AskUserQuestion`, using a simple question such as "Does this SKILL.md look good to save?". Do NOT use the body field; keep the question short.
+Before writing the file, output the complete SKILL.md content as a yaml code block in your response so the user can review it with proper syntax highlighting. Then ask for confirmation using AskUserQuestion with a simple question like "Does this SKILL.md look good to save?" — do NOT use the body field, keep the question concise.
 
 After writing, tell the user:
-
 - Where the skill was saved
-- How to invoke it: `/<skill-name> [arguments]`
+- How to invoke it: `/{{skill-name}} [arguments]`
 - That they can edit the SKILL.md directly to refine it

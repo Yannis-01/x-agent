@@ -8,8 +8,16 @@ pub(super) static SKILLIFY: BuiltinSkill = BuiltinSkill {
     description: "Capture this session's repeatable process into a skill. Call at end of the process you want to capture with an optional description.",
     body: include_str!("../../bundled/skillify.md"),
     when_to_use: None,
-    argument_hint: Some("[description of the process to capture]"),
-    allowed_tools: &["Read", "Write", "Edit"],
+    argument_hint: Some("[description of the process you want to capture]"),
+    allowed_tools: &[
+        "Read",
+        "Write",
+        "Edit",
+        "Glob",
+        "Grep",
+        "AskUserQuestion",
+        "Bash(mkdir:*)",
+    ],
     user_invocable: true,
     fields: BuiltinField {
         // 只在用户点名时执行，不列入给模型的清单。
