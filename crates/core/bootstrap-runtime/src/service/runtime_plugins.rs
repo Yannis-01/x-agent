@@ -614,9 +614,9 @@ pub(super) async fn mount_context(
     data_dir: &Path,
     session_root: &Path,
 ) -> io::Result<()> {
-    // 配置根目录沿用现网布局 `<data-dir>/.cac`：会话转录落在其下的 `projects/`，与技能、命令和
-    // 设置的目录保持一致。session-meta 与 file-backup 的存储也放在这里。
-    let config_home = session_root.join(".cac");
+    // 会话转录落在数据根目录下的 `projects/`，session-meta 与 file-backup 也存放在这里。
+    // ACP 宿主可以单独指定会话根目录；未指定时沿用服务数据根目录。
+    let config_home = session_root.to_path_buf();
     runtime
         .mount_service::<_, TranscriptService>(Transcript::new(), ())
         .await?;
@@ -1353,7 +1353,7 @@ async fn mount_agent_team(
         tracing::warn!("the file system service is absent; the agent team plugin is not mounted");
         return Ok(());
     };
-    let teams_root = data_dir.join(".cac").join("teams");
+    let teams_root = data_dir.join("teams");
     if let Some(service) = startup_runtime {
         use codeagent_plugin_agent_team::team::{ArchiveLayer, TeamPaths};
         let archive = ArchiveLayer::new(
@@ -1485,7 +1485,7 @@ pub(super) async fn mount_session_controller(
             PluginId::from(HISTORY_SLOT),
             codeagent_plugin_session_controller::PromptHistoryPlugin,
             codeagent_plugin_session_controller::PromptHistoryConfig {
-                config_home: data_dir.join(".cac"),
+                config_home: data_dir.to_path_buf(),
             },
         )
         .await?;

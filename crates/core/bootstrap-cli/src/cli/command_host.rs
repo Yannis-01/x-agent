@@ -1170,8 +1170,8 @@ impl SessionMount for SessionLoader {
             })
             .await
             .map_err(io::Error::other)??;
-            // 会话元数据库与常驻服务一样放在配置根 `<data-dir>/.cac` 下。
-            let config_home = data_dir.join(".cac");
+            // 会话元数据库与常驻服务一样放在数据根目录下。
+            let config_home = data_dir.clone();
             let mut mounted: Vec<String> = Vec::new();
             macro_rules! mount {
                 ($name:expr, $plugin:expr, $config:expr) => {{
