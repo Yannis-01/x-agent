@@ -1034,6 +1034,7 @@ dependencies = [
  "futures-util",
  "model-access-contracts",
  "permission-contracts",
+ "serde",
  "serde_json",
  "task-jobs-contracts",
  "tokio",
@@ -3417,10 +3418,12 @@ dependencies = [
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-cac-llm",
  "codeagent-plugin-permission-approval",
+ "codeagent-plugin-plugin-framework",
  "codeagent-plugin-sdk-integration",
  "codeagent-plugin-subagent",
  "codeagent-plugin-tool-runtime",
  "context-management-contracts 0.1.0",
+ "cordis-plugin-sdk",
  "cordis-rs",
  "core-contracts",
  "core-runtime-services",
@@ -3430,6 +3433,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tool-execution-contracts",
+ "tracing",
 ]
 
 [[package]]
