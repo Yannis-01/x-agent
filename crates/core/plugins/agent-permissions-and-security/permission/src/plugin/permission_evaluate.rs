@@ -355,7 +355,9 @@ impl Plugin for PermissionEvaluatePlugin {
             Arc::new(AcceptEditsMode),
             Arc::new(BypassPermissionsMode::new(bypass_disabled.clone())),
             Arc::new(DontAskMode),
-            Arc::new(AutoMode::new(config.auto_classifier.clone())),
+            Arc::new(
+                AutoMode::new(config.auto_classifier.clone()).with_interactive(config.interactive),
+            ),
         ];
         for mode in builtin_modes {
             provide_mode(&ctx, mode).map_err(std::io::Error::other)?;

@@ -64,6 +64,13 @@ fn code(result: &Result<PermissionDecision, PermissionError>) -> &'static str {
     }
 }
 
+fn denial_code(result: &Result<PermissionDecision, PermissionError>) -> Option<String> {
+    match result {
+        Ok(PermissionDecision::Deny { code, .. }) => code.clone(),
+        _ => None,
+    }
+}
+
 async fn mounted(
     config: PermissionConfig,
 ) -> (cordis_plugin_sdk::Runtime, cordis_plugin_sdk::FiberHandle) {
@@ -124,7 +131,7 @@ async fn sdv_mode_decision_matrix() {
         ("acceptEdits", inside_write, "allow"),
         ("bypassPermissions", read_only.clone(), "allow"),
         ("dontAsk", read_only.clone(), "deny"),
-        ("auto", json!({ "isReadOnly": false }), "deny"),
+        ("auto", json!({ "isReadOnly": false }), "ask"),
     ];
     let outside_read = json!({ "isReadOnly": true, "resolvedFilePath": "/outside/a.txt" });
     set_mode(&root, "default").await;
@@ -175,7 +182,7 @@ async fn sdv_mode_from_session_creation_decides() {
 }
 /// SDV for the auto mode without a classifier.
 /// # Brief
-/// Without a classifier, read-only operations are allowed and writes are denied.
+/// Without a classifier, read-only operations are allowed and writes are handed to the user.
 #[tokio::test]
 async fn sdv_mode_auto_unavailable() {
     let (runtime, plugin) = mounted(config()).await;
@@ -187,7 +194,52 @@ async fn sdv_mode_auto_unavailable() {
     );
     assert_eq!(
         code(&decide(&root, "ask-tool", json!({ "isReadOnly": false })).await),
-        "deny"
+        "ask"
+    );
+    let details = decide(&root, "ask-tool", json!({ "isReadOnly": false }))
+        .await
+        .unwrap();
+    let PermissionDecision::Ask(details) = details else {
+        panic!("a write operation without a classifier must be handed to the user")
+    };
+    assert!(
+        details
+            .reasons
+            .iter()
+            .any(|r| r.contains("classifier unavailable: asking the user")),
+        "{:?}",
+        details.reasons
+    );
+    plugin.dispose().await.unwrap();
+}
+
+/// SDV for the auto mode without a classifier in a non-interactive launch.
+/// # Brief
+/// Without a classifier and without an interactive caller, writes are denied with the
+/// `auto_classifier_no_verdict` code.
+#[tokio::test]
+async fn sdv_mode_auto_unavailable_non_interactive() {
+    let runtime = runtime();
+    let root = runtime.context();
+    mount_launch_mode(&root, core_runtime_services::LaunchMode::NonInteractiveCli).await;
+    MOUNTED_CONFIG.with(|slot| *slot.borrow_mut() = Some(config()));
+    let plugin = mount_permission_with(&root, config()).await;
+    add_rules(
+        &root,
+        WORKSPACE,
+        vec![tool_rule("deny", "deny-tool", DecisionVote::Deny)],
+    )
+    .await;
+    set_mode(&root, "auto").await;
+    assert_eq!(
+        code(&decide(&root, "ask-tool", json!({ "isReadOnly": true })).await),
+        "allow"
+    );
+    let written = decide(&root, "ask-tool", json!({ "isReadOnly": false })).await;
+    assert_eq!(code(&written), "deny");
+    assert_eq!(
+        denial_code(&written).as_deref(),
+        Some("auto_classifier_no_verdict")
     );
     plugin.dispose().await.unwrap();
 }
@@ -276,7 +328,7 @@ async fn sdv_mode_auto_strip_rules() {
     let command = json!({ "command": "python script.py", "isReadOnly": false });
     assert_eq!(code(&decide(&root, "Bash", command.clone()).await), "allow");
     set_mode(&root, "auto").await;
-    assert_eq!(code(&decide(&root, "Bash", command.clone()).await), "deny");
+    assert_eq!(code(&decide(&root, "Bash", command.clone()).await), "ask");
     set_mode(&root, "default").await;
     assert_eq!(code(&decide(&root, "Bash", command.clone()).await), "allow");
     plugin.dispose().await.unwrap();
@@ -484,8 +536,9 @@ async fn sdv_path_safety_bypass_skips_directory_check() {
 /// # Brief
 /// In auto mode a path outside the allowed directories no longer overrides the classifier: its
 /// Allow, Ask and Deny are returned as given. Without a classifier the existing fallback applies,
-/// so an outside read is allowed and an outside write is denied. The built-in cd+git deny runs
-/// before the classifier and denies regardless of the classifier outcome.
+/// so an outside read is allowed; an outside write is handed to the user because no path safety
+/// rule denies it. The built-in cd+git deny runs before the classifier and denies regardless of
+/// the classifier outcome.
 #[tokio::test]
 async fn sdv_path_safety_auto_keeps_classifier_result() {
     let outside_write = json!({ "isReadOnly": false, "resolvedFilePath": "/outside/a.txt" });
@@ -519,7 +572,7 @@ async fn sdv_path_safety_auto_keeps_classifier_result() {
     );
     assert_eq!(
         code(&decide(&root, "ask-tool", outside_write.clone()).await),
-        "deny"
+        "ask"
     );
     plugin.dispose().await.unwrap();
 }
