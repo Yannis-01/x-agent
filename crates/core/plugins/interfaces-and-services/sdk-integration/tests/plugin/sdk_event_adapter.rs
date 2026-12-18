@@ -84,10 +84,9 @@ async fn server_output_matches_sdk_event_properties() {
         .unwrap()
         .unwrap();
     assert_eq!(connected.event, "server.connected");
-    let connected: core_wire::events::server::EventServerConnected = serde_json::from_value(
-        json!({"id": "test", "type": connected.event, "properties": connected.data}),
-    )
-    .unwrap();
+    let connected: core_wire::events::server::EventServerConnected =
+        serde_json::from_value(connected.data).unwrap();
+    assert_eq!(connected.id, "");
     assert_eq!(connected.properties["epoch"], "epoch");
     let heartbeat = service
         .call(|service, _| {
@@ -98,9 +97,10 @@ async fn server_output_matches_sdk_event_properties() {
         .unwrap()
         .unwrap();
     assert_eq!(heartbeat.event, "server.heartbeat");
-    let properties: core_wire::events::server::EventServerHeartbeatProperties =
+    let heartbeat: core_wire::events::server::EventServerHeartbeat =
         serde_json::from_value(heartbeat.data).unwrap();
-    assert_eq!(properties.interval_ms, 15000.0);
+    assert_eq!(heartbeat.id, "");
+    assert_eq!(heartbeat.properties.interval_ms, 15000.0);
     let reset = service
         .call(|service, _| {
             service.0.convert(&SseOutputFrame::Reset {

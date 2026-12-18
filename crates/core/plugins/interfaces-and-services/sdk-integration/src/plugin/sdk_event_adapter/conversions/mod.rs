@@ -79,8 +79,8 @@ pub(super) fn convert(frame: &SseOutputFrame) -> Result<SseWireFrame, SseOutputE
             *global,
             EVENT_ADAPTERS.get(event.r#type.as_str()).copied(),
         ),
-        SseOutputFrame::Connected { epoch, .. } => Ok(server::connected(epoch)),
-        SseOutputFrame::Heartbeat { interval_ms } => Ok(server::heartbeat(*interval_ms)),
+        SseOutputFrame::Connected { epoch, .. } => Ok(server::connected(epoch, None)),
+        SseOutputFrame::Heartbeat { interval_ms } => Ok(server::heartbeat(*interval_ms, None)),
         SseOutputFrame::Reset {
             reason,
             current_event_id,
