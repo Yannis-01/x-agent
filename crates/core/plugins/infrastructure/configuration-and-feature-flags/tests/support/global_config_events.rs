@@ -3,8 +3,8 @@ use cordis_plugin_sdk::{Plugin, PluginRunContext, Runtime};
 use core_contracts::sse_event::EventAppendError;
 use core_domain_events::{EventEnvelope, EventVisibility as EnvelopeVisibility};
 use core_runtime_services::public_events::{
-    ErasedMapping, EventDelivery, Notification, EventVisibility, PublicEventMappingRegistrar,
-    PublicEventMappingService, PublicEventPublisher,
+    ErasedMapping, EventDelivery, PublicEventMappingRegistrar, PublicEventMappingService,
+    PublicEventPublisher,
 };
 use serde_json::Value;
 use std::{convert::Infallible, future::Future, io, pin::Pin, sync::Arc, time::Duration};
@@ -26,15 +26,6 @@ impl PublicEventMappingRegistrar for Capture {
 }
 
 impl PublicEventPublisher for Capture {
-    fn publish<'a>(
-        &'a self,
-        _notification: Notification,
-        _visibility: EventVisibility,
-    ) -> Pin<Box<dyn Future<Output = Result<(), EventAppendError>> + Send + 'a>> {
-        // 旧通知投影已退役：映射必须以信封形态发布，走旧口在这里失败而不是被静默接受。
-        Box::pin(std::future::ready(Err(EventAppendError::Unavailable)))
-    }
-
     fn publish_envelope<'a>(
         &'a self,
         envelope: EventEnvelope<Value>,

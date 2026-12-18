@@ -256,6 +256,59 @@ async fn workspace_envelope_writes_one_workspace_record() {
     assert_eq!(empty_records.len(), 1);
 }
 
+/// 发布键按接收者区分且跨代次幂等：会话换代重绑后重发同一编号仍去重；
+/// 同一编号发给另一个接收者则各落一条（键形如 `{编号}:{接收者}`）。
+#[tokio::test]
+async fn publication_key_dedups_across_generations_and_separates_receivers() {
+    let (_runtime, journal, scopes, bus) = mount().await;
+    bus.register_catalog(ENVELOPE_TYPE, EventVisibility::Workspace)
+        .unwrap();
+    let generation_workspace = workspace("generation");
+    let _first = scopes
+        .0
+        .bind_session("s1", &generation_workspace, 1)
+        .unwrap();
+    let publisher = Publisher::new(scopes.0.clone()).unwrap();
+    publisher
+        .publish_envelope(
+            envelope(ENVELOPE_TYPE, UUID, Some("s1"), None),
+            EventDelivery::Instance,
+        )
+        .await
+        .unwrap();
+    assert_eq!(journal.position(), 1);
+    // 会话换代重绑（代次 2）：同一编号重发仍命中同一发布键，不重复落盘。
+    let _rebound = scopes
+        .0
+        .bind_session("s1", &generation_workspace, 2)
+        .unwrap();
+    publisher
+        .publish_envelope(
+            envelope(ENVELOPE_TYPE, UUID, Some("s1"), None),
+            EventDelivery::Instance,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        journal.position(),
+        1,
+        "republishing the same uuid after a generation bump dedups by publication key"
+    );
+    // 同一编号发给另一个接收者：键里的接收者不同，各落一条。
+    let _second = scopes
+        .0
+        .bind_session("s2", &generation_workspace, 1)
+        .unwrap();
+    publisher
+        .publish_envelope(
+            envelope(ENVELOPE_TYPE, UUID, Some("s2"), None),
+            EventDelivery::Instance,
+        )
+        .await
+        .unwrap();
+    assert_eq!(journal.position(), 2);
+}
+
 /// 拆旧轨后总线不再自挂监听：typed 事件没人登记映射就谁也不落账；
 /// 注册器形态的发布器仍是唯一落账路径。
 #[tokio::test]

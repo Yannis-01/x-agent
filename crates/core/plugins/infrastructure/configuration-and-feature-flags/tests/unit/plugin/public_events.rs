@@ -13,33 +13,20 @@ use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_contracts::sse_event::EventAppendError;
 use core_domain_events::{EventEnvelope, EventVisibility as EnvelopeVisibility};
 use core_runtime_services::public_events::{
-    ErasedMapping, EventDelivery, EventVisibility, Notification, PublicEventPublisher,
+    ErasedMapping, EventDelivery, EventVisibility, PublicEventPublisher,
 };
 use serde_json::json;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-/// 把两种发布口的调用分开记账：信封路径与旧通知路径互不掩盖。
+/// 信封发布口的调用记账：记录到达发布口的统一信封与发送范围。
 #[derive(Default)]
 struct Recording {
     envelopes: Mutex<Vec<(EventEnvelope<serde_json::Value>, EventDelivery)>>,
-    notifications: Mutex<Vec<Notification>>,
 }
 
 impl PublicEventPublisher for Recording {
-    fn publish<'a>(
-        &'a self,
-        notification: Notification,
-        _visibility: EventVisibility,
-    ) -> Pin<Box<dyn Future<Output = Result<(), EventAppendError>> + Send + 'a>> {
-        self.notifications
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(notification);
-        Box::pin(std::future::ready(Ok(())))
-    }
-
     fn publish_envelope<'a>(
         &'a self,
         envelope: EventEnvelope<serde_json::Value>,
@@ -138,14 +125,6 @@ async fn updates_reach_the_publisher_as_global_envelopes() {
         envelope.properties,
         json!({"info":{"verbose":true},"patch":{"verbose":true}})
     );
-    assert!(
-        recording
-            .notifications
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .is_empty(),
-        "the mapping no longer projects notifications"
-    );
 }
 
 /// 非公开信封不是对外事件：映射静默跳过，不发布也不报错。
@@ -175,12 +154,5 @@ async fn internal_envelopes_stay_silent() {
             .unwrap_or_else(|error| error.into_inner())
             .is_empty(),
         "an internal envelope must not reach the publisher"
-    );
-    assert!(
-        recording
-            .notifications
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .is_empty()
     );
 }
