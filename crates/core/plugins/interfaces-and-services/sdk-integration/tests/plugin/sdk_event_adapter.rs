@@ -86,7 +86,23 @@ async fn server_output_matches_sdk_event_properties() {
     assert_eq!(connected.event, "server.connected");
     let connected: core_wire::events::server::EventServerConnected =
         serde_json::from_value(connected.data).unwrap();
-    assert_eq!(connected.id, "");
+    // 生产路径下 id 由转换入口按发射时刻生成：evt_connected_{Unix 毫秒}。
+    let connected_at: u64 = connected
+        .id
+        .strip_prefix("evt_connected_")
+        .expect("connected id carries the evt_connected_ prefix")
+        .parse()
+        .expect("connected id suffix is epoch millis");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert!(
+        connected_at <= now && now - connected_at < 60_000,
+        "connected id {} must be stamped near now {}",
+        connected.id,
+        now
+    );
     assert_eq!(connected.properties["epoch"], "epoch");
     let heartbeat = service
         .call(|service, _| {
@@ -99,7 +115,23 @@ async fn server_output_matches_sdk_event_properties() {
     assert_eq!(heartbeat.event, "server.heartbeat");
     let heartbeat: core_wire::events::server::EventServerHeartbeat =
         serde_json::from_value(heartbeat.data).unwrap();
-    assert_eq!(heartbeat.id, "");
+    // 生产路径下 id 由转换入口按发射时刻生成：evt_heartbeat_{Unix 毫秒}。
+    let emitted_at: u64 = heartbeat
+        .id
+        .strip_prefix("evt_heartbeat_")
+        .expect("heartbeat id carries the evt_heartbeat_ prefix")
+        .parse()
+        .expect("heartbeat id suffix is epoch millis");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert!(
+        emitted_at <= now && now - emitted_at < 60_000,
+        "heartbeat id {} must be stamped near now {}",
+        heartbeat.id,
+        now
+    );
     assert_eq!(heartbeat.properties.interval_ms, 15000.0);
     let reset = service
         .call(|service, _| {

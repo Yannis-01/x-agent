@@ -16,7 +16,11 @@ use core_contracts::sse_event::PublicEventEnvelope;
 use sdk_integration_contracts::services::sse_output::{
     SseOutputError, SseOutputFrame, SseWireFrame,
 };
-use std::{collections::HashMap, sync::LazyLock};
+use std::{
+    collections::HashMap,
+    sync::LazyLock,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 /// 按事件类型登记的转换函数：返回 `None` 表示这条记录保持原样输出。
 type EventAdapter = fn(&PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError>;
@@ -297,8 +301,14 @@ pub(super) fn convert(frame: &SseOutputFrame) -> Result<SseWireFrame, SseOutputE
             *global,
             EVENT_ADAPTERS.get(event.r#type.as_str()).copied(),
         ),
-        SseOutputFrame::Connected { epoch, .. } => Ok(server::connected(epoch, None)),
-        SseOutputFrame::Heartbeat { interval_ms } => Ok(server::heartbeat(*interval_ms, None)),
+        SseOutputFrame::Connected { epoch, .. } => {
+            let id = control_event_id("connected");
+            Ok(server::connected(epoch, Some(&id)))
+        }
+        SseOutputFrame::Heartbeat { interval_ms } => {
+            let id = control_event_id("heartbeat");
+            Ok(server::heartbeat(*interval_ms, Some(&id)))
+        }
         SseOutputFrame::Reset {
             reason,
             current_event_id,
@@ -306,6 +316,18 @@ pub(super) fn convert(frame: &SseOutputFrame) -> Result<SseWireFrame, SseOutputE
         } => Ok(server::stream_reset(reason, current_event_id)),
         SseOutputFrame::Checkpoint { .. } => Err(SseOutputError::ConversionFailed),
     }
+}
+
+/// 控制帧不是账本事实，id 在转换入口按发射时刻生成：`evt_{kind}_{Unix 毫秒}`，
+/// kind 为 "connected" / "heartbeat"。connected 每条流只发一次、心跳间隔最短
+/// 5 秒，同一条流内的 id 不会重复；id 只补齐 SDK 契约的信封形状，不进入游标，
+/// 客户端不得用它做 Last-Event-ID 续传。
+fn control_event_id(kind: &str) -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or_default();
+    format!("evt_{kind}_{millis}")
 }
 
 /// 把一条公开事件记录翻译成对外事件名与对外载荷。
