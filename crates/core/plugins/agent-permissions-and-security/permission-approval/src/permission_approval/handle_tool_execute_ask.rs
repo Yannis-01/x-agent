@@ -53,8 +53,11 @@ pub struct ToolExecuteAskAgent {
 /// 回给工具运行时的询问结果。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ToolExecuteAskResolution {
-    /// 用户同意，本次调用可以执行。
-    Allow,
+    /// 用户同意，本次调用可以执行；附带用户在批准时补充的反馈。
+    Allow {
+        /// 用户批准时附带的反馈，没有则为空。
+        feedback: Option<String>,
+    },
     /// 用户拒绝。
     Rejected {
         /// 拒绝原因。
@@ -333,7 +336,12 @@ impl ResolveToolExecuteAsk for Arc<dyn ManagePermissionApproval> {
         };
         pending.0 = None;
         match view.state {
-            AskState::Approved => ToolExecuteAskResolution::Allow,
+            AskState::Approved => ToolExecuteAskResolution::Allow {
+                feedback: view
+                    .reply_message
+                    .map(|text| text.trim().to_owned())
+                    .filter(|text| !text.is_empty()),
+            },
             AskState::Rejected => ToolExecuteAskResolution::Rejected {
                 reason: view
                     .reply_message
@@ -403,7 +411,7 @@ pub(crate) async fn resolve_directory(
 /// 把处理器的结论转成工具运行时的询问结论。
 fn resolution(result: ToolExecuteAskResolution) -> tool_execution_contracts::AskResolution {
     match result {
-        ToolExecuteAskResolution::Allow => tool_execution_contracts::AskResolution::Allow,
+        ToolExecuteAskResolution::Allow { .. } => tool_execution_contracts::AskResolution::Allow,
         ToolExecuteAskResolution::Rejected { reason } => {
             tool_execution_contracts::AskResolution::Rejected { reason }
         }
@@ -420,10 +428,35 @@ pub fn handle_tool_ask(
     handler: &HandleToolExecuteAsk,
     request: &tool_execution_contracts::services::tool_runtime::ToolAskRequest,
 ) -> Pin<Box<dyn Future<Output = Option<tool_execution_contracts::AskResolution>> + Send>> {
+    let handled = handle_tool_ask_with_feedback(handler, request);
+    Box::pin(async move {
+        handled.await.map(|(resolution, _)| resolution)
+    })
+}
+
+/// 与 [handle_tool_ask] 相同，但同时返回用户批准时附带的反馈。
+pub fn handle_tool_ask_with_feedback(
+    handler: &HandleToolExecuteAsk,
+    request: &tool_execution_contracts::services::tool_runtime::ToolAskRequest,
+) -> Pin<
+    Box<
+        dyn Future<
+                Output = Option<(
+                    tool_execution_contracts::AskResolution,
+                    Option<String>,
+                )>,
+            > + Send,
+    >,
+> {
     match handler.route(tool_request(request)) {
-        ToolExecuteAskRoute::Handle(future) => {
-            Box::pin(async move { Some(resolution(future.await)) })
-        }
+        ToolExecuteAskRoute::Handle(future) => Box::pin(async move {
+            let result = future.await;
+            let feedback = match &result {
+                ToolExecuteAskResolution::Allow { feedback } => feedback.clone(),
+                _ => None,
+            };
+            Some((resolution(result), feedback))
+        }),
         ToolExecuteAskRoute::Next => Box::pin(async { None }),
     }
 }
