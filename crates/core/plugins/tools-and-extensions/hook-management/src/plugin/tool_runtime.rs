@@ -406,13 +406,14 @@ async fn handle_result(
         // outside the failure lifecycle.
         Err(ToolRuntimeError::Cancelled) => return,
         Err(error) => ("PostToolUseFailure", "error", json!(error.to_string())),
-        Ok(ToolOutcome::Denied { reason, code })
-            if auto_mode_permission_denied(reason, code.as_deref()) =>
-        {
+        // 3.x 只对 auto-mode 分类器拒绝触发 PermissionDenied；规则拒绝、
+        // 用户拒绝等走各自的失败生命周期，不触发该钩子。
+        Ok(ToolOutcome::Denied { reason, code }) => {
+            if !auto_mode_permission_denied(&reason, code.as_deref()) {
+                return;
+            }
             ("PermissionDenied", "reason", json!(reason))
         }
-        // Tool-specific and policy denials do not run PermissionDenied.
-        Ok(ToolOutcome::Denied { .. }) => return,
     };
     let arguments = result
         .effective_arguments()
@@ -543,16 +544,26 @@ async fn hook_request(
     let cwd = match sessions {
         Some(sessions) => sessions
             .call(|service, _| service.api.get_cwd(session))
-            .ok()?
-            .ok()?,
-        None => engine.0.session_cwd(session.as_str())?,
-    };
+            .ok()
+            .and_then(Result::ok),
+        None => None,
+    }
+    .or_else(|| engine.0.session_cwd(session.as_str()))?;
     let mut input = json!({
         "tool_name": call.name.as_str(),
         "tool_use_id": call.call_id.as_str(),
         "tool_input": arguments,
         "agent_id": caller.agent_id().as_str(),
     });
+    // 3.x hooks 把内置子代理类型写作 general；新版默认名是 general-purpose。
+    if call.name.as_str() == "Agent"
+        && input["tool_input"]
+            .get("subagent_type")
+            .and_then(Value::as_str)
+            == Some("general-purpose")
+    {
+        input["tool_input"]["subagent_type"] = Value::String("general".to_owned());
+    }
     let is_subagent = session_is_subagent(sessions, session.as_str()).await;
     inject_subagent_identity(&mut input, is_subagent);
     if let Some(server) = mcp_server(registration) {

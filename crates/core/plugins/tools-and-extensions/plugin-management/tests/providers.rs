@@ -84,6 +84,16 @@ async fn build_fixture(local_reviewer: bool) -> Fixture {
         "plugins/toolkit/agents/reviewer.md",
         "---\nname: reviewer\ndescription: Reviews changes\n---\nYou review changes.\n",
     );
+    write(
+        &team,
+        "plugins/toolkit/agents/nested/agent.md",
+        "---\nname: nested-agent\ndescription: Nested agent\n---\nNested agent prompt.\n",
+    );
+    write(
+        &team,
+        "plugins/toolkit/agents/nested/deep/reader.md",
+        "---\nname: deep-reader\ndescription: Deep reader\n---\nDeep reader prompt.\n",
+    );
     let skills = Arc::new(SkillCatalogService::new(SkillCatalog::new(None)));
     let commands = Arc::new(CommandCatalogService::new(CommandCatalog::new()));
     let agents = Arc::new(SubagentCatalogService::new(if local_reviewer {
@@ -272,6 +282,16 @@ async fn plugin_subagents_are_registered_under_the_plugin_namespace() {
         .expect("the plugin subagent is listed under the plugin namespace");
     assert_eq!(reviewer.source, AgentSource::Plugin);
     assert_eq!(reviewer.system_prompt, "You review changes.");
+    let nested = agents
+        .iter()
+        .find(|agent| agent.name == "toolkit:nested:nested-agent")
+        .expect("the nested legacy agent layout is discovered");
+    assert_eq!(nested.system_prompt, "Nested agent prompt.");
+    let deep = agents
+        .iter()
+        .find(|agent| agent.name == "toolkit:nested:deep:deep-reader")
+        .expect("the deeply nested agent layout is discovered");
+    assert_eq!(deep.system_prompt, "Deep reader prompt.");
     assert_eq!(
         fixture.agents.get("toolkit:reviewer").unwrap().description,
         "Reviews changes"

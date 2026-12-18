@@ -70,3 +70,19 @@ fn ut_codex_alias_mapping_preserved() {
     assert!(literal_match("Agent", "spawn_agent", HookDialect::Codex));
     assert!(!literal_match("Task", "Agent", HookDialect::Codex));
 }
+
+/// UT: CodeAgent keeps the PowerShell/Bash matcher alias.
+#[test]
+fn ut_codeagent_shell_alias_mapping_preserved() {
+    assert!(literal_match(
+        "Bash",
+        "PowerShell",
+        HookDialect::CodeAgent
+    ));
+    assert!(literal_match(
+        "PowerShell",
+        "Bash",
+        HookDialect::CodeAgent
+    ));
+    assert!(!literal_match("Bash", "PowerShell", HookDialect::Claude));
+}

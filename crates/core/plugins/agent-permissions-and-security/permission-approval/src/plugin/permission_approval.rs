@@ -509,7 +509,9 @@ impl Plugin for PermissionApprovalPlugin {
                     }
                 })
             })
-            .options(ListenerOptions::global()),
+            // 用户审批是最后一道处理方：扩展的 permission.ask 与其他策略监听先裁决，
+            // 它们不接管时才弹交互审批。
+            .options(ListenerOptions::global().priority(i32::MIN)),
         )
         .map_err(std::io::Error::other)?;
         // 7. 关闭时只处理业务状态：取消 Pending 并唤醒等待者。

@@ -1,7 +1,7 @@
 //! SDK 路由的参数与投影纯函数测试。
 
 use super::*;
-use context_management_contracts::session::{ParentType, SessionInfo, SessionTime};
+use context_management_contracts::session::{MessageBlock, ParentType, SessionInfo, SessionTime};
 use core_contracts::SessionId;
 use serde_json::Map;
 
@@ -34,6 +34,38 @@ fn prompt_priority_maps_to_runtime_queue_kind() {
     assert!(!prompt_is_steer(Some("later"), false));
     assert!(prompt_is_steer(Some("next"), false));
     assert!(!prompt_is_steer(None, true));
+}
+
+#[test]
+fn tool_result_error_uses_legacy_error_field() {
+    let error = public_part(
+        "s-1",
+        "m-1",
+        0,
+        &MessageBlock::ToolResult {
+            tool_use_id: "t-1".into(),
+            content: serde_json::json!("boom"),
+            is_error: true,
+        },
+        0.0,
+    );
+    assert_eq!(error["state"]["status"], serde_json::json!("error"));
+    assert_eq!(error["state"]["error"], serde_json::json!("boom"));
+    assert!(error["state"].get("output").is_none());
+
+    let completed = public_part(
+        "s-1",
+        "m-1",
+        0,
+        &MessageBlock::ToolResult {
+            tool_use_id: "t-2".into(),
+            content: serde_json::json!("ok"),
+            is_error: false,
+        },
+        0.0,
+    );
+    assert_eq!(completed["state"]["status"], serde_json::json!("completed"));
+    assert_eq!(completed["state"]["output"], serde_json::json!("ok"));
 }
 
 #[test]

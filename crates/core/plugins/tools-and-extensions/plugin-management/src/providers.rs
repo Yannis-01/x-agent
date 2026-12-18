@@ -317,35 +317,17 @@ impl PluginAgentProvider {
         })
     }
 
-    fn files(&self) -> Vec<PathBuf> {
+    fn files(&self) -> Vec<(PathBuf, Vec<String>)> {
         let mut files = Vec::new();
         for location in &self.locations {
-            if location.is_file() {
-                files.push(location.clone());
-                continue;
-            }
-            let Ok(entries) = std::fs::read_dir(location) else {
-                continue;
-            };
-            let mut found: Vec<PathBuf> = entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    // 用符号链接自身的类型判断，不跟随它去读取目录之外的内容。
-                    path.symlink_metadata()
-                        .is_ok_and(|meta| meta.file_type().is_file())
-                        && path.extension().is_some_and(|extension| extension == "md")
-                })
-                .collect();
-            found.sort();
-            files.extend(found);
+            files.extend(crate::manifest::agent_files(location));
         }
         files
     }
 
     fn scan(&self) -> Vec<AgentDefinition> {
         let mut agents: Vec<AgentDefinition> = Vec::new();
-        for file in self.files() {
+        for (file, namespace) in self.files() {
             let Ok(frontmatter) = read_frontmatter_file(&file, DEFAULT_MAX_FILE_BYTES) else {
                 continue;
             };
@@ -360,8 +342,11 @@ impl PluginAgentProvider {
                 label,
             ) {
                 Ok(Some(mut definition)) => {
-                    // 注册到插件的命名空间里：`插件名:名称`。
-                    definition.name = qualified(&self.plugin, &definition.name);
+                    // 注册到插件的命名空间里：`插件名:目录...:名称`。
+                    let mut parts = vec![self.plugin.clone()];
+                    parts.extend(namespace.iter().cloned());
+                    parts.push(definition.name.clone());
+                    definition.name = parts.join(":");
                     // 同一个插件里有多份文件声明了同一个名称时，先扫描到的生效。
                     if agents.iter().any(|known| known.name == definition.name) {
                         tracing::warn!(

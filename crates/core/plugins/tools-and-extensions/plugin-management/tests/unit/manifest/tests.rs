@@ -134,6 +134,16 @@ fn components_are_discovered_from_the_default_locations() {
         "---\nname: reviewer\n---\nReview.\n",
     );
     write(&root, "agents/nested/ignored.md", "ignored");
+    write(
+        &root,
+        "agents/nested/agent.md",
+        "---\nname: nested-agent\n---\nNested agent.\n",
+    );
+    write(
+        &root,
+        "agents/nested/deep/reader.md",
+        "---\nname: deep-reader\n---\nDeep reader.\n",
+    );
     write(&root, "hooks/hooks.json", "{\"hooks\":{\"PreToolUse\":[]}}");
     write(
         &root,
@@ -149,7 +159,10 @@ fn components_are_discovered_from_the_default_locations() {
     assert!(issues.is_empty(), "{issues:?}");
     assert_eq!(components.skills, ["deep:nested", "review"]);
     assert_eq!(components.commands, ["deploy", "hello", "ops:rollback"]);
-    assert_eq!(components.agents, ["reviewer"]);
+    assert_eq!(
+        components.agents,
+        ["nested:deep:deep-reader", "nested:nested-agent", "reviewer"]
+    );
     assert_eq!(components.hooks, ["hooks.json"]);
     // MCP 服务器不在这里列出：它们的名称带插件前缀，由插件目录在检查配置后给出。
     assert!(components.mcp_servers.is_empty());

@@ -151,10 +151,14 @@ async fn execute_extension_tool(
 }
 
 fn produced(response: ToolExecuteResponse) -> ToolBodyOutput {
-    ToolBodyOutput::Produced(ToolRawOutput::new(serde_json::json!({
+    let mut value = serde_json::json!({
         "output": response.output,
         "isError": response.is_error,
-    })))
+    });
+    if let Some(metadata) = response.metadata {
+        value["metadata"] = serde_json::Value::Object(metadata);
+    }
+    ToolBodyOutput::Produced(ToolRawOutput::new(value))
 }
 
 fn remote_error(error: SidecarError) -> ToolExecuteResponse {
@@ -196,6 +200,9 @@ fn output_descriptor() -> ToolOutputDescriptor {
             .get("isError")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        if let Some(metadata) = value.get("metadata") {
+            result.structured = (!metadata.is_null()).then(|| metadata.clone());
+        }
         Ok(result)
     })
 }

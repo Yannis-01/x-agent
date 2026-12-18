@@ -764,6 +764,7 @@ impl SidecarBridge {
                             "error.type" = ?error.kind,
                             "rpc.error_code" = error.json_rpc.as_deref().map(|rpc| rpc.code),
                             "rpc.reason_code" = error.registered_reason(),
+                            "rpc.detail" = error.detail.as_deref(),
                         },
                         "CodeAgent extension load failed"
                     );
@@ -1960,6 +1961,11 @@ impl SidecarBridge {
             SidecarError::kind(SidecarErrorKind::ProtocolMismatch)
                 .with_detail(format!("{}: {error}", wire::REASON_UNIT_PROTOCOL_MISMATCH))
         })?;
+        // 隔离自检失败（环境变量未过滤）时不能继续使用该单元。
+        if !result.isolation.env_filtered {
+            return Err(SidecarError::kind(SidecarErrorKind::ProtocolMismatch)
+                .with_detail("unit isolation self-check failed: envFiltered=false"));
+        }
         let missing = missing_methods(&result.methods);
         if !missing.is_empty() {
             return Err(
@@ -2344,6 +2350,15 @@ async fn reader_loop(
                 };
                 if let Err(error) = result {
                     tracing_sidecar_error(&error);
+                }
+                // 持续有帧到达时也要及时启动反向服务调用，避免 SDK 回调被饿死。
+                for (call, cancel) in service_starts.drain(..) {
+                    tokio::spawn(run_service(
+                        Arc::clone(&shared),
+                        call,
+                        connection.generation,
+                        cancel,
+                    ));
                 }
             }
             Ok(None) => break,

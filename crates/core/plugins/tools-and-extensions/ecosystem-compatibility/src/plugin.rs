@@ -76,27 +76,23 @@ impl Plugin for ExtensionSidecarPlugin {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension unit activation setup failed");
             return Err(error);
         }
-        // Tool policies and permission resolvers are process-wide. A session hook must
-        // never become an ambient approval handler for a different session.
-        if !config.bridge.is_session_scoped() {
-            if let Err(error) =
-                hooks::install_tool_before(&context, &config.bridge, config.scope.clone()).await
-            {
-                tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar tool-before setup failed");
-                return Err(error);
-            }
-            if let Err(error) =
-                hooks::install_tool_after(&context, &config.bridge, config.scope.clone()).await
-            {
-                tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar tool-after setup failed");
-                return Err(error);
-            }
-            if let Err(error) =
-                hooks::install_permission_ask(&context, &config.bridge, config.scope.clone()).await
-            {
-                tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar permission setup failed");
-                return Err(error);
-            }
+        // 工具策略进程级注册，但派发按会话过滤：会话级 bridge 只把钩子发给该会话
+        // 已授权的插件，不会成为其他会话的审批处理器。
+        if let Err(error) =
+            hooks::install_tool_before(&context, &config.bridge, config.scope.clone()).await
+        {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar tool-before setup failed");
+            return Err(error);
+        }
+        if let Err(error) =
+            hooks::install_tool_after(&context, &config.bridge, config.scope.clone()).await
+        {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar tool-after setup failed");
+            return Err(error);
+        }
+        if let Err(error) = hooks::install_permission_ask(&context, &config.bridge).await {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar permission setup failed");
+            return Err(error);
         }
         let event_task = match hooks::install_event_notify(&context, &config.bridge) {
             Ok(task) => Some(task),
