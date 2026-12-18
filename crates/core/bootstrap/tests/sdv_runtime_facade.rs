@@ -704,7 +704,6 @@ async fn sdv_queued_steer_maps_queued_and_waits_successor() {
             tool_round("need approval", &[("call-a", "tool-a", json!({"x":1}))]),
             text_round("done"),
             text_round("queued echo"),
-            text_round("second queued echo"),
         ],
         &tools,
         RiskLevel::High,
@@ -729,17 +728,6 @@ async fn sdv_queued_steer_maps_queued_and_waits_successor() {
     assert_eq!(position, 1);
     assert_ne!(queued.submission_id, first.submission_id);
 
-    let mut second_request = request("session-queued", "second queued input");
-    second_request.steer = Some(false);
-    let second = facade
-        .run_agent(second_request)
-        .await
-        .expect("second queued run");
-    assert!(matches!(
-        second.disposition,
-        RunDisposition::Queued { position: 2 }
-    ));
-
     // 收束当前 Run：Denied 后显式接管；内核 finalize 自动接纳排队后继。
     let turn = facade
         .identity()
@@ -761,22 +749,7 @@ async fn sdv_queued_steer_maps_queued_and_waits_successor() {
         SubmissionOutcome::Executed(_)
     ));
 
-    // Waiting out of order must return the successor for each operation.
-    let second_report = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        facade.wait_submission(&session, &second.submission_id),
-    )
-    .await
-    .expect("second successor settled")
-    .expect("wait second queued");
-    let SubmissionOutcome::Executed(second_run_report) = &second_report.outcome else {
-        panic!("expected second successor, got {:?}", second_report.outcome);
-    };
-    assert_eq!(
-        second_run_report.reply.as_deref(),
-        Some("second queued echo")
-    );
-
+    // 排队提交等待后继 Run 终态（恢复扫描/watcher 补登记）。
     let queued_report = facade
         .wait_submission(&session, &queued.submission_id)
         .await
@@ -797,8 +770,7 @@ async fn sdv_queued_steer_maps_queued_and_waits_successor() {
         Some(started_run(&first)),
         "successor must be a distinct run"
     );
-    assert_ne!(queued_report.run_id, second_report.run_id);
-    assert_eq!(assembly.sends.load(Ordering::SeqCst), 4);
+    assert_eq!(assembly.sends.load(Ordering::SeqCst), 3);
     assembly.retire().await;
 }
 

@@ -43,20 +43,18 @@ use context_management_contracts::session::session_revert::events::{
     MessageRemovedPayload, RemovedMessageInfo,
 };
 use context_management_contracts::session::{
-    AppendMessageError, ConfirmedMessageError, DeleteMessageError, InsertMessageError, Message,
-    MessageCreatedPayload, MessageId, MessageRange, MessageRevision, MessageView,
-    MessageWriteError, ReplaceMessageError, RewindMessageError, SessionError,
+    AppendMessageError, DeleteMessageError, InsertMessageError, Message, MessageCreatedPayload,
+    MessageId, MessageRange, MessageRevision, MessageView, MessageWriteError, ReplaceMessageError,
+    RewindMessageError, SessionError,
 };
-use context_management_contracts::transcript::transcript::{
-    AppendReceipt, ConfirmedRead, EntryInput, OperationId, OperationKind, ReadOptions, ReadParams,
-    ReadRange, TranscriptTarget,
-};
+use context_management_contracts::transcript::transcript::OperationKind;
+use context_management_contracts::transcript::transcript::{AppendReceipt, EntryInput};
 use core_contracts::SessionId;
 use serde_json::Value;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use super::codec::{entry_metadata_field, message_entry, op_entry};
+use super::codec::{message_entry, op_entry};
 use super::ids::generate_message_id;
 use super::message_log::{MessageLog, Op, revision_id, revision_number};
 use super::registry::SessionEntry;
@@ -65,7 +63,6 @@ use crate::codeagent::transcript::{entry_value, with_entry_envelope};
 
 /// 日志 target。
 const LOG_TARGET: &str = "codeagent_session";
-const CONFIRMED_MESSAGE_DIGEST: &str = "codeagentConfirmedMessageDigest";
 
 /// 一次消息写入算好的内容。
 ///
@@ -140,34 +137,6 @@ impl Session {
         })?
     }
 
-    pub(super) async fn confirmed_messages(
-        &self,
-        session_id: &SessionId,
-        confirmed: ConfirmedRead,
-    ) -> Result<Vec<Message>, ConfirmedMessageError> {
-        let records = self
-            .inner
-            .transcript
-            .api
-            .read_events(
-                &TranscriptTarget::Session(session_id.clone()),
-                &ReadParams {
-                    opts: ReadOptions {
-                        confirmed: Some(confirmed),
-                        ..ReadOptions::default()
-                    },
-                    ..ReadParams::default()
-                },
-            )
-            .await
-            .map_err(|_| ConfirmedMessageError::NotReady)?;
-        let (log, dropped) = super::lifecycle::replay_records(&records, session_id);
-        if dropped != 0 {
-            return Err(ConfirmedMessageError::NotReady);
-        }
-        Ok(log.view().to_vec())
-    }
-
     /// 追加一条消息；流程见模块文档。
     pub(super) async fn append_message(
         &self,
@@ -185,97 +154,6 @@ impl Session {
             },
         )
         .await
-    }
-
-    /// Commits one durable message under the same lock as other message changes.
-    pub(super) async fn append_confirmed_message(
-        &self,
-        session_id: SessionId,
-        mut message: Message,
-        operation_id: OperationId,
-        request_digest: String,
-    ) -> Result<AppendReceipt, ConfirmedMessageError> {
-        use ConfirmedMessageError::{InvalidInput, NotReady, OperationConflict, Write};
-
-        if !message.head().is_persist
-            || operation_id.is_empty()
-            || operation_id.trim() != operation_id
-            || operation_id.chars().any(char::is_control)
-            || request_digest.len() != 64
-            || !request_digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
-            return Err(InvalidInput);
-        }
-        let (write_lock, disable_persistence) = self
-            .read_entry(&session_id, lock_target)
-            .map_err(Write)?
-            .map_err(Write)?;
-        if disable_persistence {
-            return Err(NotReady);
-        }
-        let _serialized = write_lock.lock().await;
-        // Generate a UUID for this attempt. If the operation already exists the
-        // transcript returns the original UUID and no new projection is needed.
-        let uuid = self.fresh_uuid();
-        let head = message.head_mut();
-        head.uuid.clone_from(&uuid);
-        head.meta.insert(
-            CONFIRMED_MESSAGE_DIGEST.to_owned(),
-            Value::String(request_digest.clone()),
-        );
-        let mut plan = self
-            .read_entry(&session_id, |entry| {
-                live_entry(entry, &write_lock).map_err(Write)?;
-                self.plan_append(entry, vec![message], true)
-                    .map_err(|_| InvalidInput)
-            })
-            .map_err(Write)??;
-        let input = plan.entries.pop().ok_or(InvalidInput)?;
-        let transcript = &self.inner.transcript.api;
-        let receipt = transcript
-            .append_entry(&session_id, input, None, Some(operation_id.clone()))
-            .await
-            .map_err(|error| Write(map_write_error(error)))?;
-        if receipt.uuid != uuid {
-            let existing = transcript
-                .read_events(
-                    &TranscriptTarget::Session(session_id.clone()),
-                    &ReadParams {
-                        range: ReadRange {
-                            from: receipt.revision,
-                            to: Some(receipt.revision),
-                            limit: None,
-                        },
-                        opts: ReadOptions {
-                            keep_dead_branches: true,
-                            ..ReadOptions::default()
-                        },
-                        ..ReadParams::default()
-                    },
-                )
-                .await
-                .map_err(|error| Write(map_write_error(error)))?;
-            let [record] = existing.as_slice() else {
-                return Err(NotReady);
-            };
-            if record.operation_id.as_deref() != Some(operation_id.as_str())
-                || entry_metadata_field(&record.entry, CONFIRMED_MESSAGE_DIGEST)
-                    .and_then(Value::as_str)
-                    != Some(request_digest.as_str())
-            {
-                return Err(OperationConflict);
-            }
-            return Ok(receipt);
-        }
-
-        self.update_locked_entry(&session_id, &write_lock, |entry| entry.log.apply(plan.op))
-            .map_err(Write)?;
-        for payload in plan.created {
-            if !payload.message.head().is_mute {
-                self.inner.events.message_created(&session_id, payload);
-            }
-        }
-        Ok(receipt)
     }
 
     /// 用新消息替换闭区间内的消息；流程见模块文档。

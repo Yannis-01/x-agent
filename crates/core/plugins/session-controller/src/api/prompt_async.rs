@@ -8,7 +8,6 @@ use super::{
     runtime_unavailable, unauthenticated, valid_session_id,
 };
 use crate::agent_definition::{self, DefinitionError};
-use agent_runtime_contracts::TurnAdmissionScope;
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentId, AgentOptions, ModelRef, Prompt, PromptPart, RunAgentReceipt, RunAgentRequest,
     RunDisposition, ToolPolicy,
@@ -32,7 +31,6 @@ use core_wire::requests::prompt::{
     SessionPromptAsyncQuery,
 };
 use core_wire::responses::prompt::{AcceptedPromptResponse, AcceptedPromptResponseStatus};
-use model_access_contracts::ModelSelectionBackend;
 use model_selection_contracts::TranscriptModelWriter;
 use permission_contracts::{
     SessionModeSwitch, SessionPermissionModeSwitchService, SwitchSessionPermissionMode,
@@ -206,7 +204,7 @@ fn definition_error(error: DefinitionError) -> Box<ErrorResponse> {
 fn accepted_prompt_response(
     session_id: &str,
     workspace: Option<&str>,
-    message_id: String,
+    requested_message_id: Option<&str>,
     receipt: RunAgentReceipt,
 ) -> AcceptedPromptResponse {
     let submission_id = receipt.submission_id.to_string();
@@ -214,7 +212,9 @@ fn accepted_prompt_response(
         RunDisposition::Started { run_id } => (
             AcceptedPromptResponseStatus::Started,
             run_id.to_string(),
-            message_id,
+            requested_message_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| submission_id.clone()),
             None,
         ),
         RunDisposition::Queued { .. } => (
@@ -352,46 +352,8 @@ async fn submit_prompt(
     options.presenter.tool_policy = tool_policy(tools, allowed_tools);
     // 有 `agent` 时实例配置由定义补全：系统提示、工具约束与模型都从这里带进 Runtime。
     apply_definition(generation, session_id, &mut options)?;
-    if options.presenter.model.is_none() {
-        let choice = if let Some(selector) = generation.selector.as_ref() {
-            Some(
-                selector
-                    .current(session_id, TurnAdmissionScope::Launcher)
-                    .map_err(|_| Box::new(runtime_unavailable()))?,
-            )
-        } else if let Ok(selector) = generation
-            .root
-            .get::<model_selection_contracts::services::ModelSelector>()
-        {
-            Some(
-                selector
-                    .call(|selector, _| selector.current(session_id, TurnAdmissionScope::Launcher))
-                    .map_err(|_| Box::new(runtime_unavailable()))?
-                    .map_err(|_| Box::new(runtime_unavailable()))?,
-            )
-        } else {
-            None
-        };
-        if let Some(choice) = choice {
-            let Some(provider) = choice.model.provider_id else {
-                return Err(Box::new(runtime_unavailable()));
-            };
-            options.presenter.model = Some(ModelRef::new(provider, choice.model.model_id));
-        }
-    }
     write_system_prompt_request(&mut options, system, append_system_prompt);
     let mut request = RunAgentRequest::new(SessionId::from(session_id.to_owned()), prompt, options);
-    // Give each submission its own identity before admission. Repeated text is
-    // a new turn unless the caller explicitly reuses a message ID.
-    let message_id = match prompt_request.message_id {
-        Some(id) if !id.trim().is_empty() => id.trim().to_owned(),
-        _ => {
-            let mut bytes = [0; 16];
-            getrandom::fill(&mut bytes).map_err(|_| Box::new(runtime_unavailable()))?;
-            format!("msg-{:032x}", u128::from_be_bytes(bytes))
-        }
-    };
-    request.input_id = Some(message_id.clone());
     request.steer = prompt_request.queued.map(|queued| !queued);
     // 钩子使用会话绑定后的模型。拒绝启动时保留原有权限模式和系统提示词。
     use cordis_plugin_sdk::ServiceLookupError;
@@ -426,7 +388,7 @@ async fn submit_prompt(
     Ok(accepted_prompt_response(
         session_id,
         request_query.workspace.as_deref(),
-        message_id,
+        prompt_request.message_id.as_deref(),
         receipt,
     ))
 }

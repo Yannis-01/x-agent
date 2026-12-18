@@ -13,7 +13,7 @@ use codeagent_plugin_configuration_and_feature_flags::{
 };
 use codeagent_plugin_identity_and_credentials::protect_settings_model_credential;
 use codeagent_plugin_model_custom::{
-    HttpConfig, LockedProviderSettings, ModelWorkspaceError, ModelWorkspaceHost, ProbeRuntime,
+    HttpConfig, LockedProviderSettings, ModelWorkspaceError, ModelWorkspaceHost,
     ProviderManagement as ManagedProviders, ProviderManagementPolicy, SettingsModelConnections,
 };
 use configuration_and_feature_flags_contracts::settings::{Document, SettingsError};
@@ -86,7 +86,6 @@ impl ProviderManagement {
         &self,
         workspace: Arc<dyn ModelWorkspaceHost>,
         connections: SettingsModelConnections,
-        probe_runtime: ProbeRuntime,
     ) -> HttpConfig {
         let settings = self.settings.clone();
         let lock_settings = settings.clone();
@@ -94,7 +93,6 @@ impl ProviderManagement {
             management: Some(self.providers.clone()),
             connections,
             workspace,
-            probe_runtime,
             lock_settings: Arc::new(move || {
                 let settings = lock_settings.clone();
                 Box::pin(async move {
@@ -176,13 +174,8 @@ impl ModelWorkspaceHost for ModelWorkspaceAccess {
         workspace: Option<&str>,
         directory: Option<&str>,
     ) -> Result<Option<(ModelRouteScope, String)>, ModelWorkspaceError> {
-        crate::model_scope::resolve_model_workspace(
-            self.0.storage.as_ref(),
-            owner,
-            workspace,
-            directory,
-        )
-        .map_err(ModelWorkspaceError::from)
+        crate::model_scope::resolve_model_workspace(self.0.storage.as_ref(), owner, workspace, directory)
+            .map_err(ModelWorkspaceError::from)
     }
 }
 

@@ -3,7 +3,7 @@ use agent_runtime_contracts::execution_and_scheduling::RuntimeLifecycle;
 use agent_runtime_contracts::services::AgentRuntimeService;
 use codeagent_plugin_cli_headless_commands::{
     HeadlessOutcome, HeadlessRequest,
-    runtime::{create_prompt_session, settle_prompt, submit_in_session},
+    runtime::{settle_prompt, submit_prompt},
 };
 use codeagent_plugin_permission_approval::contracts::services::permission_approval::PermissionApprovalService;
 use context_management_contracts::session::service::SessionService;
@@ -26,96 +26,64 @@ pub(super) async fn drive(
     hook: Hook,
     halt: oneshot::Sender<()>,
 ) {
-    let outcome = async {
-        // Create the session once. During startup the kernel facade can be
-        // replaced while the final tool catalog is frozen, so retrying the
-        // whole helper would create duplicate sessions and audit records.
-        let request = hook.request;
-        let session = create_prompt_session(&sessions, &request).await?;
-        let (runtime, accepted) =
-            submit_when_runtime_is_stable(&context, session, &request).await?;
-        let record = hook.record.clone();
-        let receipt = accepted.clone();
-        // A failed audit write must never cause a second submission.
-        let _ = tokio::task::spawn_blocking(move || record.accept(receipt)).await;
-        let (result, run_id) = settle_prompt(&runtime, accepted).await?;
-        if result.reply.is_some()
-            && let Some(id) = run_id
-        {
-            hook.record.settled(id);
+    let outcome = match wait_for_runtime(&context).await {
+        Ok(runtime) => {
+            async {
+                let accepted = submit_prompt(
+                    &runtime,
+                    &sessions,
+                    &hook.request,
+                    core_runtime_services::http_server::RequestPrincipal::Launcher,
+                )
+                .await?;
+                let record = hook.record.clone();
+                let receipt = accepted.clone();
+                // A failed audit write must never cause a second submission.
+                let _ = tokio::task::spawn_blocking(move || record.accept(receipt)).await;
+                let (result, run_id) = settle_prompt(&runtime, accepted).await?;
+                if result.reply.is_some()
+                    && let Some(id) = run_id
+                {
+                    hook.record.settled(id);
+                }
+                Ok(result)
+            }
+            .await
         }
-        Ok(result)
-    }
-    .await;
-
+        Err(error) => Err(error),
+    };
     let _ = hook.done.send(outcome);
     let _ = halt.send(());
 }
 
-/// Submit against the current runtime generation, tolerating the short window
-/// in which the startup catalog refreeze retires the previous generation.
-async fn submit_when_runtime_is_stable(
+// A bound socket and an open scheduler can both precede mount_permissions.
+// SessionCreated must reach the permission evaluator before the first model turn.
+async fn wait_for_runtime(
     context: &cordis_rs::Context,
-    session: core_contracts::SessionId,
-    request: &HeadlessRequest,
-) -> io::Result<(
-    cordis_rs::ServiceRef<AgentRuntimeService>,
-    codeagent_plugin_cli_headless_commands::HeadlessAccepted,
-)> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+) -> io::Result<cordis_rs::ServiceRef<AgentRuntimeService>> {
+    let deadline = Duration::from_secs(60);
+    let started = std::time::Instant::now();
     loop {
-        if let Ok(runtime) = wait_for_runtime_once(context) {
-            // The first facade can be replaced once the coordination tools are
-            // registered and the final kernel catalog is frozen. Require the
-            // same provider to remain open across a short quiet window before
-            // submitting so the receipt belongs to the final generation.
-            let provider = runtime.provider();
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            let stable = wait_for_runtime_once(context)
-                .ok()
-                .filter(|current| current.provider() == provider);
-            if let Some(runtime) = stable {
-                match submit_in_session(
-                    &runtime,
-                    session.clone(),
-                    request,
-                    core_runtime_services::http_server::RequestPrincipal::Launcher,
-                )
-                .await
-                {
-                    Ok(accepted) => return Ok((runtime, accepted)),
-                    Err(error) if error.kind() == io::ErrorKind::NotConnected => {}
-                    Err(error) => return Err(error),
-                }
+        if context.get::<PermissionApprovalService>().is_ok()
+            && context
+                .get::<permission_contracts::SessionPermissionModeSwitchService>()
+                .is_ok()
+            && let Ok(service) = context.get::<AgentRuntimeService>()
+        {
+            let open = service
+                .call(|service, _| service.api.lifecycle() == RuntimeLifecycle::Open)
+                .unwrap_or(false);
+            if open {
+                return Ok(service);
             }
         }
-        if std::time::Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "agent runtime did not become available in time",
+        if started.elapsed() >= deadline {
+            return Err(io::Error::other(
+                "agent or permission services did not become ready in time",
             ));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-}
-
-fn wait_for_runtime_once(
-    context: &cordis_rs::Context,
-) -> Result<cordis_rs::ServiceRef<AgentRuntimeService>, ()> {
-    if context.get::<PermissionApprovalService>().is_err()
-        || context
-            .get::<permission_contracts::SessionPermissionModeSwitchService>()
-            .is_err()
-    {
-        return Err(());
-    }
-    let service = context.get::<AgentRuntimeService>().map_err(|_| ())?;
-    service
-        .call(|service, _| service.api.lifecycle() == RuntimeLifecycle::Open)
-        .ok()
-        .filter(|open| *open)
-        .map(|_| service)
-        .ok_or(())
 }
 
 /// Only a private print process changes the host launch context.

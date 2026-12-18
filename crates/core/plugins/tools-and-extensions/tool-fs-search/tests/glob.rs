@@ -315,9 +315,6 @@ async fn real_before_policies_observe_the_same_frozen_input_and_ask_never_starts
     use std::sync::{Arc, Mutex};
     for decision in [
         PreToolDecision::Allow,
-        PreToolDecision::Deferred {
-            reason: "later".into(),
-        },
         PreToolDecision::Deny {
             code: None,
             reason: "deny".into(),

@@ -628,16 +628,6 @@ fn mirror_request_digest(
     decision: &PolicyDecision,
     operation: &OperationId,
 ) -> Result<Digest, KernelError> {
-    // A parked batch can revisit an already authorized automatic call. Its
-    // first issuance time belongs to the stored receipt, not the replay key.
-    // Keep the entire binding and any approval/expiry evidence in the digest.
-    let mut decision = decision.clone();
-    if let PolicyDecision::Allow(grant) = &mut decision
-        && grant.expires_at.is_none()
-        && grant.grant_id == grant_identity(request, None)
-    {
-        grant.issued_at = Timestamp(String::new());
-    }
     let value = serde_json::json!({
         "decision_request": request,
         "decision": decision,

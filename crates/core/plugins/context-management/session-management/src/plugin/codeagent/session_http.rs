@@ -369,7 +369,7 @@ async fn messages(
         Err(error) => return Err(session_error(error)),
     };
     // 展示视角与模型视图不是同一份数据：压缩过且要求展示压缩前消息时，按展示视角重读转录。
-    let mut messages = display_messages(
+    let messages = display_messages(
         sessions,
         transcripts,
         settings,
@@ -378,31 +378,6 @@ async fn messages(
         std::mem::take(&mut view.messages),
     )
     .await;
-    // Kernel commits its own public events. Its transcript copy is muted to
-    // avoid a second publication, but the already published answer belongs in
-    // history. Mirror public text and tool status, never reasoning, inputs or output.
-    for message in &mut messages {
-        if let Message::Assistant(body) = message
-            && body.head.id.0.starts_with("kernel-fact-")
-            && body.head.meta.contains_key("source_fact_id")
-            && body.head.meta.contains_key("source_turn_id")
-        {
-            let text = body
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    MessageBlock::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<String>();
-            body.content
-                .retain(|block| matches!(block, MessageBlock::ToolUse { .. }));
-            if !text.is_empty() {
-                body.content.insert(0, MessageBlock::Text { text });
-            }
-            body.head.is_mute = body.content.is_empty();
-        }
-    }
     // 工具结果在后续消息里，先按调用 ID 建索引，供工具 part 合并成完成或失败状态。
     let mut results: std::collections::HashMap<&str, (&Message, &MessageBlock)> =
         std::collections::HashMap::new();
@@ -728,12 +703,7 @@ fn part_json(
             name,
             input,
         } => {
-            let kernel = message.head().meta.contains_key("source_fact_id");
-            let input_map = if kernel {
-                Default::default()
-            } else {
-                input.as_object().cloned().unwrap_or_default()
-            };
+            let input_map = input.as_object().cloned().unwrap_or_default();
             let start = created;
             // 工具结果为 `completed` 或 `error`；调用还没有结果时是 `pending`。
             let state = match results.get(call_id.as_str()) {
@@ -744,17 +714,9 @@ fn part_json(
                     },
                 )) => {
                     let end = created_millis(&result_message.head().timestamp);
-                    let text = if kernel {
-                        if *is_error {
-                            "Tool call did not complete".to_owned()
-                        } else {
-                            String::new()
-                        }
-                    } else {
-                        content
-                            .as_str()
-                            .map_or_else(|| content.to_string(), str::to_owned)
-                    };
+                    let text = content
+                        .as_str()
+                        .map_or_else(|| content.to_string(), str::to_owned);
                     if *is_error {
                         serde_json::json!({
                             "status": "error",
@@ -776,7 +738,7 @@ fn part_json(
                 _ => serde_json::json!({
                     "status": "pending",
                     "input": input_map,
-                    "raw": if kernel { String::new() } else { input.to_string() },
+                    "raw": input.to_string(),
                 }),
             };
             Some(serde_json::json!({

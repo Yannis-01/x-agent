@@ -879,6 +879,7 @@ dependencies = [
  "axum",
  "codeagent-acp-sdk",
  "codeagent-plugin-acp-integration",
+ "codeagent-plugin-agent-runtime",
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-background-jobs",
  "codeagent-plugin-cac-llm",
@@ -1011,6 +1012,31 @@ dependencies = [
  "serde_json",
  "tokio",
  "tool-execution-contracts",
+]
+
+[[package]]
+name = "codeagent-plugin-agent-runtime"
+version = "0.1.0"
+dependencies = [
+ "agent-event-journal",
+ "agent-runtime-contracts",
+ "codeagent-plugin-plugin-framework",
+ "codeagent-plugin-sdk-integration",
+ "codeagent-plugin-task-jobs",
+ "context-management-contracts 0.1.0",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "core-runtime-services",
+ "core-wire",
+ "futures-util",
+ "model-access-contracts",
+ "permission-contracts",
+ "serde_json",
+ "task-jobs-contracts",
+ "tokio",
+ "tool-execution-contracts",
+ "tracing",
 ]
 
 [[package]]
@@ -1438,7 +1464,6 @@ name = "codeagent-plugin-core-primitives"
 version = "0.1.0"
 dependencies = [
  "agent-runtime-activity",
- "agent-runtime-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
@@ -1507,6 +1532,7 @@ dependencies = [
  "agent-plugin-http",
  "agent-runtime-contracts",
  "axum",
+ "codeagent-plugin-agent-runtime",
  "codeagent-plugin-cac-llm",
  "codeagent-plugin-model-providers",
  "context-management-contracts 0.1.0",
@@ -2286,7 +2312,6 @@ dependencies = [
  "core-runtime-services",
  "core-wire",
  "futures-util",
- "getrandom 0.4.3",
  "model-access-contracts",
  "model-selection-contracts",
  "permission-contracts",
@@ -2314,6 +2339,7 @@ dependencies = [
  "base64 0.22.1",
  "cac-llm-contracts",
  "chrono",
+ "codeagent-plugin-agent-runtime",
  "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-environment-management",
  "codeagent-plugin-git",
@@ -3209,6 +3235,7 @@ dependencies = [
  "codeagent-compatibility-plugin-host-manager",
  "codeagent-extension-assets",
  "codeagent-plugin-agent-kernel",
+ "codeagent-plugin-agent-runtime",
  "codeagent-plugin-agent-team",
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-background-jobs",
@@ -3429,6 +3456,7 @@ dependencies = [
  "cmdline-contracts",
  "cmdline-host",
  "codeagent-plugin-acp-integration",
+ "codeagent-plugin-agent-runtime",
  "codeagent-plugin-cac-llm",
  "codeagent-plugin-cli-agent-commands",
  "codeagent-plugin-cli-command-commands",
@@ -3558,6 +3586,7 @@ name = "core-bootstrap-recovery"
 version = "0.1.0"
 dependencies = [
  "agent-runtime-contracts",
+ "codeagent-plugin-agent-runtime",
  "codeagent-plugin-mcp",
  "codeagent-plugin-session-management",
  "context-management-contracts 0.1.0",
@@ -3596,6 +3625,7 @@ dependencies = [
  "codeagent-compatibility-plugin-host-manager",
  "codeagent-extension-assets",
  "codeagent-plugin-agent-kernel",
+ "codeagent-plugin-agent-runtime",
  "codeagent-plugin-agent-team",
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-background-jobs",
@@ -4381,7 +4411,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6133,7 +6163,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6651,7 +6681,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6994,7 +7024,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7830,7 +7860,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9074,7 +9104,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

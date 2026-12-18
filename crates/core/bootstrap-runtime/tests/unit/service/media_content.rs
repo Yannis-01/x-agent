@@ -76,12 +76,8 @@ fn projection_externalizes_large_content_once_and_limits_combined_previews() {
         limits,
     );
     assert_eq!(domain_progress["output"], "ok");
-    assert_eq!(
-        domain_progress["full_output"],
-        tool["part"]["state"]["output"]
-    );
-    let mut domain_completed =
-        json!({"result":{"Completed":{"content":"y".repeat(32768),"is_error":false}}});
+    assert_eq!(domain_progress["full_output"], tool["part"]["state"]["output"]);
+    let mut domain_completed = json!({"result":{"Completed":{"content":"y".repeat(32768),"is_error":false}}});
     project(
         &writer,
         sid,

@@ -30,12 +30,13 @@ use std::sync::{Arc, Mutex};
 const GET: (Method, &str) = (Method::GET, "/api/v1/session/{session_id}");
 
 /// session 插件按设计注册的端点数：列出、查询、读取消息、删除，各一份 v1 与 v2。
-const SESSION_ROUTES: usize = 4_usize;
-const ROUTES: [(Method, &str); 4_usize] = [
+const SESSION_ROUTES: usize = 5_usize;
+const ROUTES: [(Method, &str); 5_usize] = [
     (Method::GET, "/api/v1/session"),
     GET,
     (Method::GET, "/api/v1/session/{session_id}/message"),
     (Method::DELETE, "/api/v1/session/{session_id}"),
+    (Method::POST, "/api/v1/session/{session_id}/activate"),
 ];
 
 const LIST: (Method, &str) = (Method::GET, "/api/v1/session");

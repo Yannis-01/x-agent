@@ -473,13 +473,10 @@ fn settle_from_invocation(
                     message: result.content.clone(),
                 })
             } else {
-                // Descriptors such as Read put the actual output in content and
-                // only pagination metadata in structured. Prefer the model text.
-                let content = if result.content.is_empty() {
-                    result.structured.clone().unwrap_or_default()
-                } else {
-                    serde_json::Value::String(result.content.clone())
-                };
+                let content = result
+                    .structured
+                    .clone()
+                    .unwrap_or_else(|| serde_json::Value::String(result.content.clone()));
                 ToolOutcome::Succeeded(ToolResultData { content })
             }
         }

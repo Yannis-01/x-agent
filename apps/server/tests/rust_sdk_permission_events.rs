@@ -26,7 +26,7 @@ use codeagent_sdk::{
             prompt::PermissionModeInput,
             session::{
                 SessionCreateQuery, SessionCreateRequest, SessionUpdateQuery,
-                SessionUpdateRequestV2,
+                SessionUpdateRequest,
             },
         },
     },
@@ -706,8 +706,7 @@ async fn update(v2: &Client, workspace: &str, permission_mode: Option<Permission
             directory: Some(workspace.to_owned()),
             workspace: None,
         }),
-        &SessionUpdateRequestV2 {
-            model: None,
+        &SessionUpdateRequest {
             title: None,
             tag: None,
             metadata: None,
@@ -800,7 +799,7 @@ async fn next_asked(
             assert_eq!(asked.properties.permission, tool);
             assert!(asked.properties.patterns.is_empty());
             assert_eq!(
-                asked.properties.extras.as_ref().and_then(|e| e.get("subagent")),
+                asked.properties.metadata.get("subagent"),
                 Some(&json!({ "team": "blue", "origin": "sdk-fixture" }))
             );
             return asked.properties;

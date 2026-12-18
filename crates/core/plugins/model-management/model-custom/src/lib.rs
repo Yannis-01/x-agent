@@ -21,7 +21,7 @@ pub use config::{CustomModelConfig, ModelConnection, ProviderRegistration};
 pub use discovery::ActiveModelDiscovery;
 pub use http::{
     HTTP_ROUTES, HttpConfig, LockSettings, LockedSettingsFuture, ModelWorkspaceError,
-    ModelWorkspaceHost, ProbeRuntime, ProjectSettings, is_provider_read, is_provider_write,
+    ModelWorkspaceHost, ProjectSettings, is_provider_read, is_provider_write,
 };
 pub use management::{
     LockedProviderSettings, ProviderManagement, ProviderManagementError, ProviderManagementPolicy,

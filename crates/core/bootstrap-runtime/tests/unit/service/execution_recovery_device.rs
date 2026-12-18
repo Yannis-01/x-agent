@@ -2,13 +2,13 @@
 
 use crate::device_credentials::{TokenScope, token_digest};
 use crate::service::execution_recovery::Journal;
-use agent_runtime_contracts::AgentRecoveryApi;
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentOptions, Prompt, RecoveryKey as Key, RecoveryOperation as Op, RecoveryPhase as Phase,
     RecoveryReceipt, RunAgentRequest, SubmissionId, ToolEvidence,
 };
+use agent_runtime_contracts::AgentRecoveryApi;
 use agent_runtime_contracts::services::execution_and_scheduling::RecoveryError as Error;
-use core_bootstrap_recovery::journal::{DeviceAdmission, with_device_admission};
+use codeagent_plugin_agent_runtime::{DeviceAdmission, with_device_admission};
 use core_contracts::SessionId;
 use std::time::Duration;
 

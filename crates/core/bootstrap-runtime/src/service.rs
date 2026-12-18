@@ -84,6 +84,7 @@ mod plugin_supervision;
 mod rate_limit;
 mod runtime_maintenance;
 mod runtime_plugins;
+pub use core_bootstrap_agent_kernel::AgentKernelStartup;
 /// 内核装配需要的宿主能力。`KernelHost` 定义在 agent-kernel crate，
 /// `BuiltinRuntime` 定义在插件框架 crate，两个类型都不属于本 crate，因此按孤儿
 /// 规则用本地包装实现该 trait，而不直接为 `BuiltinRuntime` 写 impl。

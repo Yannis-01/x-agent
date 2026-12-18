@@ -628,10 +628,11 @@ async fn replacement_keeps_service_resolvable_for_default_consumers() {
         "127.0.0.1:0".parse().unwrap(),
         "local-test-token",
         &Profile::default(),
-        HostAssembly::default().with_replacement(
-            FeatureFlagSdk::NAME,
-            MountReplacementFeatureFlags(mounts.clone()),
-        ),
+        HostAssembly::default()
+            .with_replacement(
+                FeatureFlagSdk::NAME,
+                MountReplacementFeatureFlags(mounts.clone()),
+            ),
     )
     .await
     .unwrap();
@@ -1024,13 +1025,11 @@ async fn assemble_runs_custom_host_and_releases_resources_on_repeated_shutdown()
         assemble(
             AssemblyRequest::new(&path, "127.0.0.1:0".parse().unwrap(), "local-test-token")
                 .with_profile(Profile::default())
-                .with_assembly(
-                    HostAssembly::default().with_post_assembly(ObserveToolRuntime {
-                        order: order.clone(),
-                        label: "custom-host",
-                        expected: true,
-                    }),
-                ),
+                .with_assembly(HostAssembly::default().with_post_assembly(ObserveToolRuntime {
+                    order: order.clone(),
+                    label: "custom-host",
+                    expected: true,
+                })),
         ),
     )
     .await
@@ -1141,16 +1140,12 @@ async fn invalid_host_plans_do_not_enter_any_mount_hook() {
     for (plan, diagnostic) in plans {
         let order = Arc::new(Mutex::new(Vec::new()));
         let result = assemble(
-            AssemblyRequest::new(
-                path.clone(),
-                "127.0.0.1:0".parse().unwrap(),
-                "local-test-token",
-            )
-            .with_assembly(plan.with_pre_assembly(ObserveToolRuntime {
-                order: order.clone(),
-                label: "unexpected mount",
-                expected: false,
-            })),
+            AssemblyRequest::new(path.clone(), "127.0.0.1:0".parse().unwrap(), "local-test-token")
+                .with_assembly(plan.with_pre_assembly(ObserveToolRuntime {
+                    order: order.clone(),
+                    label: "unexpected mount",
+                    expected: false,
+                })),
         )
         .await;
         let Err(AssembleError::Plan(AssemblyPlanError::Invalid(error))) = result else {
@@ -1200,21 +1195,17 @@ async fn assemble_waits_for_the_last_custom_mount() {
     })
     .await
     .unwrap();
-    let pending =
-        std::future::poll_fn(|cx| std::task::Poll::Ready(startup.as_mut().poll(cx).is_pending()))
-            .await;
-    assert!(
-        pending,
-        "the last host hook still owns the readiness barrier"
-    );
+    let pending = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(startup.as_mut().poll(cx).is_pending())
+    })
+    .await;
+    assert!(pending, "the last host hook still owns the readiness barrier");
     resume.send(()).unwrap();
     let core = timeout(DEADLINE, startup).await.unwrap().unwrap();
-    assert!(
-        timeout(DEADLINE, health_ready(core.local_addr().unwrap()))
-            .await
-            .unwrap()
-            .unwrap()
-    );
+    assert!(timeout(DEADLINE, health_ready(core.local_addr().unwrap()))
+        .await
+        .unwrap()
+        .unwrap());
     timeout(DEADLINE, core.shutdown(ShutdownReason::Requested))
         .await
         .unwrap()
@@ -1232,12 +1223,11 @@ async fn cancelling_assemble_while_a_host_hook_is_pending_releases_startup_resou
     drop(listener);
     let (entered, mount_started) = oneshot::channel();
     let (resume, mount_released) = oneshot::channel();
-    let request = AssemblyRequest::new(&path, address, "local-test-token").with_assembly(
-        HostAssembly::default().with_post_assembly(PausedHostMount {
+    let request = AssemblyRequest::new(&path, address, "local-test-token")
+        .with_assembly(HostAssembly::default().with_post_assembly(PausedHostMount {
             entered,
             resume: mount_released,
-        }),
-    );
+        }));
     let task = tokio::spawn(assemble(request));
     mount_started.await.unwrap();
     task.abort();
@@ -1312,12 +1302,8 @@ impl HostMount for MountReplacementSlot {
                 "test.host-assembly.replacement-slot",
                 |_: PluginRunContext, _: Arc<()>| async { Ok::<(), io::Error>(()) },
             );
-            context
-                .mount(self.0.into(), plugin, ())
-                .await?
-                .ready()
-                .await
-                .map_err(io::Error::other)?;
+            context.mount(self.0.into(), plugin, ())
+                .await?.ready().await.map_err(io::Error::other)?;
             Ok(())
         })
     }
@@ -1341,8 +1327,7 @@ async fn event_http_replacement_is_selected_before_the_default_mount() {
 
 #[tokio::test]
 async fn prompt_history_replacement_skips_the_default_mount() {
-    assert_serving_slot_replacement("session-prompt-history", "codeagent.session-prompt-history")
-        .await;
+    assert_serving_slot_replacement("session-prompt-history", "codeagent.session-prompt-history").await;
 }
 
 #[tokio::test]
@@ -1370,13 +1355,7 @@ async fn assert_serving_slot_replacement(slot: &'static str, default_name: &str)
     {
         let observed = observed.lock().unwrap();
         assert!(!observed.iter().any(|name| name == default_name));
-        assert_eq!(
-            observed
-                .iter()
-                .filter(|name| *name == "test.host-assembly.replacement-slot")
-                .count(),
-            1
-        );
+        assert_eq!(observed.iter().filter(|name| *name == "test.host-assembly.replacement-slot").count(), 1);
     }
     timeout(DEADLINE, core.shutdown(ShutdownReason::Requested))
         .await
@@ -1394,8 +1373,9 @@ async fn event_http_replacement_must_activate_before_readiness() {
     let address = listener.local_addr().unwrap();
     drop(listener);
 
-    let request = AssemblyRequest::new(path, address, "fixture")
-        .with_assembly(HostAssembly::default().with_replacement("codeagent.event-http", NoopMount));
+    let request = AssemblyRequest::new(path, address, "fixture").with_assembly(
+        HostAssembly::default().with_replacement("codeagent.event-http", NoopMount),
+    );
     let result = timeout(DEADLINE, assemble(request)).await.unwrap();
     let Err(AssembleError::Readiness(error)) = result else {
         panic!("an unmounted event replacement must fail before readiness");
@@ -1414,8 +1394,9 @@ async fn session_statusline_replacement_must_activate_before_readiness() {
     let address = listener.local_addr().unwrap();
     drop(listener);
 
-    let request = AssemblyRequest::new(path, address, "fixture")
-        .with_assembly(HostAssembly::default().with_replacement("session-statusline", NoopMount));
+    let request = AssemblyRequest::new(path, address, "fixture").with_assembly(
+        HostAssembly::default().with_replacement("session-statusline", NoopMount),
+    );
     let result = timeout(DEADLINE, assemble(request)).await.unwrap();
     let Err(AssembleError::Readiness(error)) = result else {
         panic!("an unmounted event replacement must fail before readiness");
@@ -1438,8 +1419,7 @@ async fn session_statusline_replacement_skips_the_default_mount() {
         let observed = Arc::new(Mutex::new(Vec::new()));
         let mut host = HostAssembly::default().with_pre_assembly(ObserveMounts(observed.clone()));
         if replace {
-            host =
-                host.with_replacement(SLOT, CountMount(MountReplacementSlot(SLOT), calls.clone()));
+            host = host.with_replacement(SLOT, CountMount(MountReplacementSlot(SLOT), calls.clone()));
         }
         let request = AssemblyRequest::new(path, "127.0.0.1:0".parse().unwrap(), "fixture")
             .with_assembly(host);
@@ -1447,20 +1427,8 @@ async fn session_statusline_replacement_skips_the_default_mount() {
         assert_eq!(calls.load(Ordering::Relaxed), usize::from(replace));
         {
             let observed = observed.lock().unwrap();
-            assert_eq!(
-                observed
-                    .iter()
-                    .filter(|name| name.as_str() == DEFAULT)
-                    .count(),
-                usize::from(!replace)
-            );
-            assert_eq!(
-                observed
-                    .iter()
-                    .filter(|name| name.as_str() == REPLACEMENT)
-                    .count(),
-                usize::from(replace)
-            );
+            assert_eq!(observed.iter().filter(|name| name.as_str() == DEFAULT).count(), usize::from(!replace));
+            assert_eq!(observed.iter().filter(|name| name.as_str() == REPLACEMENT).count(), usize::from(replace));
         }
         timeout(DEADLINE, core.shutdown(ShutdownReason::Requested))
             .await
@@ -1519,11 +1487,7 @@ async fn product_can_assemble_settings_model_routes() {
     let routes = request.observe_route_inventory();
     let core = timeout(DEADLINE, assemble(request)).await.unwrap().unwrap();
     let routes = timeout(DEADLINE, routes).await.unwrap().unwrap().unwrap();
-    assert!(
-        routes
-            .iter()
-            .any(|route| route.path.as_ref() == "/api/v1/model-providers/{provider_id}")
-    );
+    assert!(routes.iter().any(|route| route.path.as_ref() == "/api/v1/model-providers/{provider_id}"));
     timeout(DEADLINE, core.shutdown(ShutdownReason::Requested))
         .await
         .unwrap()
