@@ -1,4 +1,4 @@
-//! Bootstrap 内核装配验证：kernel 代次 active、缺端口 fail-closed、
+//! PR-6 bootstrap 并行装配验证：kernel 代次 active、缺端口 fail-closed、
 //! 经真实端口黄金两轮＋审批恢复、逆序退役。一致性驱动器经 kernel 真实端口驱动。
 
 #[path = "support.rs"]
@@ -49,7 +49,19 @@ fn host(
     crate::service::KernelRuntimeHost(runtime)
 }
 use crate::service::builtin_runtime::BuiltinRuntime;
-use std::path::Path;
+use crate::{AgentKernelStartup, LocalService};
+use agent_runtime_contracts::services::AgentRuntimeService;
+use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
+use codeagent_plugin_configuration_and_feature_flags::Profile;
+use codeagent_plugin_model_providers::LoopbackModelProvider;
+use core_contracts::ModelRef;
+use std::{net::SocketAddr, path::Path};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::oneshot,
+    time::timeout,
+};
 
 type RuntimeMode = tool_execution_contracts::ToolExecutionMode;
 
@@ -714,6 +726,127 @@ async fn approval_recovery_single_effect_and_completed() {
         .unwrap();
 }
 
+// ---- 服务端到端：kernel 代次并行 active，v2 仍权威，公开协议零变化 ----
+
+const AUTH: &str = "pr6-server-test";
+
+async fn start_server(
+    directory: &Path,
+    enabled: bool,
+) -> (
+    SocketAddr,
+    cordis_rs::Context,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let service = LocalService::open_with_agent_kernel(
+        directory,
+        "127.0.0.1:0".parse().unwrap(),
+        AUTH,
+        &Profile::default(),
+        AgentKernelStartup {
+            enabled,
+            facade: false,
+        },
+    )
+    .await
+    .unwrap();
+    let address = service.local_addr().unwrap();
+    let context = service.cordis_context();
+    let gateway = service.artifact_gateway();
+    let route =
+        LoopbackModelProvider::new("127.0.0.1:9".parse().unwrap(), "model-a", Some("key-a"))
+            .unwrap()
+            .with_dispatch_fingerprint(None);
+    let config = CatalogConfig {
+        default: ModelRef {
+            provider_id: Some("first".into()),
+            model_id: "model-a".into(),
+        },
+        providers: [ProviderRegistration {
+            id: "first".into(),
+            name: "first".into(),
+            models: [("model-a".into(), route)].into(),
+        }]
+        .into(),
+    };
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(service.serve_with_model_catalog(config, gateway, async {
+        let _ = stopped.await;
+    }));
+    (address, context, stop, server)
+}
+
+async fn http_get(address: SocketAddr, path: &str) -> (u16, serde_json::Value) {
+    timeout(Duration::from_secs(10), async {
+        let mut socket = TcpStream::connect(address).await.unwrap();
+        let message = format!(
+            "GET {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        );
+        socket.write_all(message.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).await.unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let body = serde_json::from_str(body).unwrap_or_else(|_| serde_json::Value::String(body.to_owned()));
+        (status, body)
+    })
+    .await
+    .unwrap()
+}
+
+async fn wait_kernel(context: &cordis_rs::Context, present: bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let found = context.get::<AgentKernelLoopFactoryService>().is_ok();
+        if found == present {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "kernel presence={present} not reached"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn server_startup_kernel_active_v2_authoritative_public_protocol_unchanged() {
+    let enabled_dir = tempfile::tempdir().unwrap();
+    let (address, context, stop, server) = start_server(enabled_dir.path(), true).await;
+    wait_kernel(&context, true).await;
+    // kernel 代次 active，但 v2 仍是唯一权威执行服务。
+    assert!(context.get::<AgentKernelLoopFactoryService>().is_ok());
+    assert!(context.get::<AgentKernelRuntimeService>().is_ok());
+    assert!(context.get::<AgentRuntimeService>().is_ok());
+    // 公开协议零变化：既有 v2 路由照常应答。
+    let (status, body) = http_get(address, "/api/v2/question").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, serde_json::json!([]));
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(15), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // 默认关闭：不装配 kernel，v2 与公开协议不变。
+    let disabled_dir = tempfile::tempdir().unwrap();
+    let (address2, context2, stop2, server2) = start_server(disabled_dir.path(), false).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(context2.get::<AgentKernelLoopFactoryService>().is_err());
+    assert!(context2.get::<AgentRuntimeService>().is_ok());
+    let (status2, body2) = http_get(address2, "/api/v2/question").await;
+    assert_eq!(status2, 200);
+    assert_eq!(body2, serde_json::json!([]));
+    stop2.send(()).unwrap();
+    timeout(Duration::from_secs(15), server2)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 #[tokio::test]
 async fn real_assembly_executes_a_legacy_tool_through_the_original_runtime() {
     let data_dir = tempfile::tempdir().unwrap();
@@ -740,7 +873,6 @@ async fn real_assembly_executes_a_legacy_tool_through_the_original_runtime() {
         agent_kernel::real_assembly(data_dir.path(), &catalog, authority, call_contexts.clone())
             .unwrap();
     assembly.set_event_bus(Some(memory_event_bus()));
-    assembly.set_export_transcript(false);
     assert!(
         assembly.legacy_permission_tools().contains(
             &codeagent_plugin_tool_runtime::kernel_tool_port::digest::tool_binding_digest(

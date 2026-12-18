@@ -417,7 +417,7 @@ async fn sdv_consumer_prompt_async_via_facade_same_slot() {
         ]
     );
 
-    // 内核真实执行一次（不双执行）；未指定消息标识时由 HTTP 入口分配。
+    // 内核真实执行一次（不双执行）；message_id 缺省回落到提交标识。
     let session = SessionId::new("session-facade");
     let submissions = facade.list().expect("list");
     assert_eq!(submissions.len(), 1);

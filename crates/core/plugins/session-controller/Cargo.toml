@@ -12,7 +12,6 @@ logical_plugins = ["session_controller"]
 core-plugin-catalog = { path = "../../contracts/core-plugin-catalog" }
 core-runtime-services = { path = "../../contracts/core-runtime-services" }
 axum = "0.8"
-getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"

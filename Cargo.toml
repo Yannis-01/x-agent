@@ -66,6 +66,7 @@ members = [
     "crates/core/plugins/execution-and-scheduling/subagent",
     "crates/core/plugins/execution-and-scheduling/agent-team",
     "crates/core/plugins/execution-and-scheduling/agent-kernel",
+    "crates/core/plugins/execution-and-scheduling/agent-runtime",
     "crates/core/plugins/execution-and-scheduling/background-jobs",
     "crates/core/plugins/execution-and-scheduling/execution-plans",
     "crates/core/plugins/infrastructure/configuration-and-feature-flags",

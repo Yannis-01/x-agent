@@ -205,7 +205,6 @@ pub async fn admit<S: agent_runtime_contracts::agent_kernel::RunStore>(
     catalog_digest: Digest,
 ) -> agent_runtime_contracts::agent_kernel::RunLease {
     let request = agent_runtime_contracts::agent_kernel::AdmitRun {
-        confirmed_input: None,
         schema_version: 1,
         turn_id: TurnId::new(turn),
         run_id: RunId::new(run),

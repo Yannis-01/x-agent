@@ -152,7 +152,6 @@ pub struct SseEventBusService {
     artifacts: Arc<std::sync::OnceLock<ArtifactHandler>>,
     progress: Arc<std::sync::OnceLock<ProgressHandler>>,
     counters: Arc<Counters>,
-    previews: broadcast::Sender<(u64, Arc<core_contracts::sse_event::PublicEventEnvelope>)>,
 }
 
 impl SseEventBusService {
@@ -164,43 +163,7 @@ impl SseEventBusService {
             artifacts: Arc::default(),
             progress: Arc::default(),
             counters: Arc::default(),
-            previews: broadcast::channel(256).0,
         }
-    }
-
-    /// Bounded live text and fixed progress indicators only. Never append previews or advance the replay cursor.
-    pub fn preview_text(&self, event: core_contracts::sse_event::PublicEventEnvelope) {
-        let allowed = match event.r#type.as_str() {
-            "message.updated" | "message.part.delta" => true,
-            "message.part.updated" => {
-                let part = &event.properties["part"];
-                part["type"] == "reasoning"
-                    && part["sessionID"].as_str() == event.session_id.as_deref()
-                    && matches!(
-                        part["text"].as_str(),
-                        Some("Waiting for model…" | "Thinking…" | "Preparing tool calls…")
-                    )
-            }
-            _ => false,
-        };
-        if self.previews.receiver_count() == 0
-            || self.is_retired()
-            || !allowed
-            || event.session_id.as_deref().is_none_or(str::is_empty)
-            || event.workspace.as_deref().is_none_or(str::is_empty)
-            || event.visibility != core_contracts::sse_event::EnvelopeVisibility::Public
-        {
-            return;
-        }
-        let _ = self
-            .previews
-            .send((self.journal().position(), Arc::new(event)));
-    }
-
-    pub(super) fn subscribe_previews(
-        &self,
-    ) -> broadcast::Receiver<(u64, Arc<core_contracts::sse_event::PublicEventEnvelope>)> {
-        self.previews.subscribe()
     }
 
     pub fn with_catalog(mut self, catalog: PublicEventCatalog) -> Self {

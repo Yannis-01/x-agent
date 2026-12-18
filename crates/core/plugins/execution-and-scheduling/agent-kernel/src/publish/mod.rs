@@ -25,11 +25,10 @@ pub use checkpoint::{
     GapResetRecorded, PublishCheckpoint, PublishState, PublishStateStore, SqlitePublishStateStore,
     SuppressedEvidence,
 };
-pub(crate) use coordinator::durable_event;
 pub use coordinator::{PublishCoordinator, PublishOutcome, TurnPublicationView};
 pub use projector::{
     FactProjector, PROJECTION_VERSION, PUBLIC_EVENT_DOMAIN, ProjectionOutcome,
-    kind_default_suppress, transcript_message_id,
+    kind_default_suppress,
 };
 pub use sink::SseEventSink;
 
@@ -55,8 +54,6 @@ pub enum PublicationFailure {
 pub trait PublicationBus: Send + Sync {
     /// 发布所用的 journal（身份与 cursor 来源）。
     fn journal(&self) -> Arc<EventJournal>;
-    /// Live-only text. A transport without live consumers drops it.
-    fn preview(&self, _event: core_contracts::sse_event::PublicEventEnvelope) {}
     /// 以 publish_key＋payload_digest 在窗口内幂等发布，取得保存回执。
     fn publish(
         &self,

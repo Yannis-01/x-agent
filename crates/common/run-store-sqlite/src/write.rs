@@ -677,9 +677,6 @@ pub(crate) fn admit(state: &mut StoreState, request: AdmitRun) -> Result<RunLeas
     check_id(request.operation_id.as_str())?;
     request.binding.validate()?;
     request.request_digest.validate()?;
-    if let Some(input) = &request.confirmed_input {
-        input.validate()?;
-    }
     for fact in &request.initial_facts {
         validate_new_fact(fact)?;
         reject_store_owned(fact.kind)?;
@@ -698,10 +695,7 @@ pub(crate) fn admit(state: &mut StoreState, request: AdmitRun) -> Result<RunLeas
             // Idempotent replay precedes revision checks; the original lease
             // is returned without creating a second Run.
             if let Some(operation) = existing.operations.get(&request.operation_id) {
-                let mut receipt =
-                    replay_lease(operation, OperationKind::Admit, &request.request_digest)?;
-                receipt.admission_replayed = true;
-                return Ok(receipt);
+                return replay_lease(operation, OperationKind::Admit, &request.request_digest);
             }
             let Some(expected) = request.expected_revision else {
                 return Err(error(
@@ -737,7 +731,6 @@ pub(crate) fn admit(state: &mut StoreState, request: AdmitRun) -> Result<RunLeas
     let admitted = DurableFact::RunAdmitted {
         binding: request.binding.clone(),
         input: request.input.clone(),
-        confirmed_input: request.confirmed_input.clone(),
     };
     let admitted_digest = digest::fact_payload_digest(&admitted)?;
     append_fact(
@@ -794,7 +787,6 @@ pub(crate) fn admit(state: &mut StoreState, request: AdmitRun) -> Result<RunLeas
         .get(&request.run_id)
         .ok_or_else(|| error(KernelErrorCode::Internal, "admitted run record disappeared"))?;
     let lease = RunLease {
-        admission_replayed: false,
         handle: handle_of(&request.turn_id, admitted_run, &request.run_id),
         fencing_token: FencingToken(fence),
         binding: request.binding.clone(),
@@ -929,7 +921,6 @@ pub(crate) fn resume(state: &mut StoreState, request: ResumeRun) -> Result<RunLe
         .get(&request.run_id)
         .ok_or_else(|| error(KernelErrorCode::Internal, "run record disappeared"))?;
     let lease = RunLease {
-        admission_replayed: false,
         handle: handle_of(&request.turn_id, run, &request.run_id),
         fencing_token: FencingToken(fence),
         binding: run.binding.clone(),

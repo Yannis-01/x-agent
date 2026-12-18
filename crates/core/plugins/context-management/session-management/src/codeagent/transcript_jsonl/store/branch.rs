@@ -9,78 +9,18 @@
 //! 父会话的内容与元数据记录保留：这是分支继承上下文的语义。
 
 use std::collections::HashSet;
-use std::path::PathBuf;
 
-use context_management_contracts::transcript::ConfirmedRead;
 use context_management_contracts::transcript::transcript::{EntryRecord, EntryType, EntryValue};
 use core_contracts::SessionId;
 
 use super::JsonlStore;
 use crate::codeagent::transcript_jsonl::format::{RecordKind, entry_type, record_kind};
-use crate::codeagent::transcript_jsonl::load::{LoadedTranscript, load_exact_prefix};
+use crate::codeagent::transcript_jsonl::load::LoadedTranscript;
 
 /// 基线回溯的最大层数：防御畸形数据造成的长链或环。
 pub(super) const MAX_BRANCH_DEPTH: usize = 32;
 
 impl JsonlStore {
-    /// Resolve a confirmed child and every ancestor at its recorded fork cut.
-    /// The normal read may truncate an unavailable branch, but this path must
-    /// return no history if any required prefix cannot be validated.
-    pub(super) async fn read_confirmed_history(
-        &self,
-        session_id: &SessionId,
-        mut file: PathBuf,
-        confirmed: &ConfirmedRead,
-    ) -> Option<Vec<EntryRecord>> {
-        let mut end = confirmed.revision.checked_add(1)?;
-        let mut visited = HashSet::from([session_id.clone()]);
-        let mut confirmation = Some(confirmed.clone());
-        let mut levels = Vec::new();
-        loop {
-            let result = tokio::task::spawn_blocking(move || {
-                load_exact_prefix(&file, end, confirmation.as_ref())
-            })
-            .await
-            .ok()??;
-            let (records, head) = result;
-            levels.push(records);
-            let Some(head) = head else { break };
-            if levels.len() > 1 && head.local_revision_base < head.parent_revision {
-                // Older nested branches reused the ancestor's revision numbers,
-                // so their recorded cut cannot prove when local rows were added.
-                return None;
-            }
-            // The leaf confirmation uses its local revision namespace. The
-            // parent cut stored when forking is independent of that receipt.
-            end = if levels.len() == 1 {
-                head.parent_revision
-            } else {
-                end.min(head.parent_revision)
-            };
-            if end == 0 {
-                break;
-            }
-            let parent = SessionId::new(head.parent_session_id);
-            if levels.len() > MAX_BRANCH_DEPTH || !visited.insert(parent.clone()) {
-                return None;
-            }
-            file = self.locate_session_for_read(&parent).await?;
-            confirmation = None;
-        }
-        Some(
-            levels
-                .into_iter()
-                .enumerate()
-                .rev()
-                .flat_map(|(index, records)| {
-                    records
-                        .into_iter()
-                        .filter(move |record| keep_in_baseline(record, index == 0))
-                })
-                .collect(),
-        )
-    }
-
     /// 把会话自身的记录与父会话基线拼成完整的记录序列（按修订升序）。
     pub(super) async fn resolve_branch_baseline(
         &self,

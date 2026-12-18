@@ -113,6 +113,11 @@ plugin_id = "permission_approval"
 implementation = "codeagent-plugin-permission-approval"
 
 [[plugins]]
+# agent_runtime 是当前基线实现；agent_kernel 与其同槽，不能同时启用。
+plugin_id = "agent_runtime"
+implementation = "codeagent-plugin-agent-runtime"
+
+[[plugins]]
 plugin_id = "background_jobs"
 implementation = "codeagent-plugin-background-jobs"
 

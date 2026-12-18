@@ -627,7 +627,6 @@ impl Plugin for CustomModelPlugin {
                     workspace: http.workspace,
                     lock_settings: http.lock_settings,
                     project_settings: http.project_settings,
-                    probe_runtime: http.probe_runtime,
                 }),
             )
             .map_err(io::Error::other)?;

@@ -301,17 +301,11 @@ impl LocalService {
         let workspace = Arc::new(crate::model_provider_http::ModelWorkspaceAccess(
             (&self.state).into(),
         ));
-        // Inference depends on the custom model defaults and is mounted later.
-        let context = self.runtime.context();
-        let probe_runtime = Arc::new(move || context.get::<LlmRuntimeService>().ok());
         let custom = custom.with_http(match &management {
-            Some(management) => {
-                management.http_config(workspace, SETTINGS_MODEL_CONNECTIONS, probe_runtime)
-            }
+            Some(management) => management.http_config(workspace, SETTINGS_MODEL_CONNECTIONS),
             None => codeagent_plugin_model_custom::HttpConfig::probe_only(
                 workspace,
                 SETTINGS_MODEL_CONNECTIONS,
-                probe_runtime,
             ),
         });
         let models = match self
@@ -1677,9 +1671,9 @@ fn sdk_host_routes(
                 &codeagent_plugin_updates_and_operations::shared_host::routes::web_start()?,
                 agent_plugin_http::HostMethod::post(core_bootstrap_transport::web_client::start)
                     .layer(axum::extract::DefaultBodyLimit::max(1024))
-                    .layer(Extension(core_bootstrap_transport::web_client::WebOrigin(
-                        origin.to_owned(),
-                    ))),
+                    .layer(Extension(
+                        core_bootstrap_transport::web_client::WebOrigin(origin.to_owned()),
+                    )),
             )
             .route(
                 core_bootstrap_transport::web_client::PAGE,
@@ -2112,8 +2106,12 @@ struct ListenerStartup {
     http: Arc<core_runtime_services::http_server::HttpServerService>,
     app: axum::Router,
     address: std::net::SocketAddr,
-    sdk_ready_token:
-        Option<io::Result<(super::sdk_ready::ReadyOutput, zeroize::Zeroizing<String>)>>,
+    sdk_ready_token: Option<
+        io::Result<(
+            super::sdk_ready::ReadyOutput,
+            zeroize::Zeroizing<String>,
+        )>,
+    >,
     assembly_ready: Option<tokio::sync::oneshot::Sender<()>>,
     route_inventory: Option<super::RouteInventorySender>,
     reattachment: io::Result<bool>,

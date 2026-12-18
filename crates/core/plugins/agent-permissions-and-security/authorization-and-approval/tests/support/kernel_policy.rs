@@ -89,7 +89,6 @@ pub fn new_fact(fact_id: &str, payload: DurableFact) -> NewFact {
 
 pub fn admit_request(turn: &str, run: &str, op: &str, expected_revision: Option<u64>) -> AdmitRun {
     AdmitRun {
-        confirmed_input: None,
         schema_version: 1,
         turn_id: TurnId::new(turn),
         run_id: RunId::new(run),

@@ -227,7 +227,6 @@ pub fn retryable_failure_chunks() -> Vec<Chunk> {
 
 pub struct MockState {
     pub sends: AtomicUsize,
-    pub sent_tools: Mutex<Vec<String>>,
     pub prepares: AtomicUsize,
     pub attempts: Mutex<Vec<Vec<Chunk>>>,
     /// 模拟传输最终编码正文声明的模型（漂移测试用）。
@@ -244,7 +243,6 @@ impl MockRuntime {
     pub fn new(attempts: Vec<Vec<Chunk>>) -> (Arc<MockState>, Self) {
         let state = Arc::new(MockState {
             sends: AtomicUsize::new(0),
-            sent_tools: Mutex::default(),
             prepares: AtomicUsize::new(0),
             attempts: Mutex::new(attempts),
             wire_model: Mutex::new(MODEL_ID.to_owned()),
@@ -384,11 +382,6 @@ impl MockBackend {
         if let Some(gate) = wire_gate::current() {
             gate.accept_final_send(&encoded).await?;
         }
-        self.state
-            .sent_tools
-            .lock()
-            .unwrap()
-            .extend(input.tools.iter().map(|tool| tool.name.clone()));
         self.state.sends.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }

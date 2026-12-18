@@ -43,7 +43,8 @@ SANDBOX_DESIGN_ADDITIONS={"hypershell","sandbox_orchestration"}
 WEB_DESIGN_ADDITIONS={"tool_web", "web_fetch_http", "web_search_tencent_cloud"}
 # The worktree 3-layer design adds git infrastructure and tool_worktree plugins.
 WORKTREE_DESIGN_ADDITIONS={"git", "tool_worktree"}
-# AgentKernel replaces the retired agent_runtime L2; the baseline count drops by one.
+# The AgentKernel extraction phase adds the kernel L2 beside agent_runtime;
+# agent_runtime retirement is a later M5 decision.
 AGENT_KERNEL_DESIGN_ADDITIONS={"agent_kernel"}
 ENVIRONMENT_DESIGN_ADDITIONS={"environment_management"}
 # The language service host design adds one crate in tools-and-extensions beside tool_lsp.
@@ -57,7 +58,7 @@ ALL_DESIGN_ADDITIONS=MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|PERMISSION_
 def check_layout(root, members=None):
     root=root.resolve();data=json.loads((root/"contracts/core-plugins.json").read_text(encoding="utf-8"));problems=[]
     entries=data["plugins"];ids=[entry["plugin_id"] for entry in entries]
-    baseline_count=28
+    baseline_count=29
     if ids.count("http_server") != 1:
         problems.append("Core requires one additional http_server plugin")
     if ids.count("local_subprocess_executor") != 1:

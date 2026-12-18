@@ -83,21 +83,17 @@ impl From<TurnRunnerError> for authorization_and_approval_contracts::RuntimeAppr
         use authorization_and_approval_contracts::RuntimeApprovalStoreError as Outcome;
         match error {
             TurnRunnerError::KernelUnavailable => Outcome::Unavailable,
-            TurnRunnerError::NotActive
-            | TurnRunnerError::AlreadyClaimed
-            | TurnRunnerError::ContextMismatch
-            | TurnRunnerError::Checkpoint(_) => Outcome::StateConflict,
+            TurnRunnerError::NotActive | TurnRunnerError::AlreadyClaimed | TurnRunnerError::ContextMismatch | TurnRunnerError::Checkpoint(_) => {
+                Outcome::StateConflict
+            }
             TurnRunnerError::CheckpointStorage(outcome) => outcome,
-            TurnRunnerError::Storage(source)
-            | TurnRunnerError::Persistence(TurnPersistenceError::Storage(source)) => {
+            TurnRunnerError::Storage(source) | TurnRunnerError::Persistence(TurnPersistenceError::Storage(source)) => {
                 match source.into() {
                     Outcome::Unavailable => Outcome::OutcomeUnknown,
                     known => known,
                 }
             }
-            TurnRunnerError::Persistence(TurnPersistenceError::Application(_)) => {
-                Outcome::StateConflict
-            }
+            TurnRunnerError::Persistence(TurnPersistenceError::Application(_)) => Outcome::StateConflict,
             _ => Outcome::OutcomeUnknown,
         }
     }

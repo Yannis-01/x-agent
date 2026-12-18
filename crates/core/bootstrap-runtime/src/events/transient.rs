@@ -132,7 +132,10 @@ impl TransientHub {
                                 .with_visibility(ev::EventVisibility::Public),
                             )
                             .is_ok(),
-                        Payload::Tool { operation, phase } => context
+                        Payload::Tool {
+                            operation,
+                            phase,
+                        } => context
                             .emit::<ev::LiveToolPhaseEvent>(
                                 ev::EventEnvelope::new(
                                     format!("{attempt_id}:{id}"),

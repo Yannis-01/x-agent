@@ -34,6 +34,3 @@
 
 [ "dependencies"."core-runtime-services" ]
 "path" = "../../../contracts/core-runtime-services"
-
-[dependencies.agent-runtime-contracts]
-workspace = true

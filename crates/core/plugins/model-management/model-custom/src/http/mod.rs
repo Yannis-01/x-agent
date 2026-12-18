@@ -26,7 +26,6 @@ use cordis_plugin_sdk::{Context, PluginRunContext, ServiceRef};
 use core_contracts::ModelRouteScope;
 use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::ErrorResponse;
-use model_access_contracts::LlmRuntimeService;
 use model_providers_contracts::{
     requests::provider::ProviderTestRequest, responses::provider::ProviderCrudResponse,
 };
@@ -197,8 +196,6 @@ pub type LockSettings = Arc<dyn Fn() -> LockedSettingsFuture + Send + Sync>;
 /// Reads the model inputs for an authorized project root.
 pub type ProjectSettings =
     Arc<dyn Fn(&str) -> Result<Option<Document>, SettingsError> + Send + Sync>;
-/// Resolves the current inference service after the host has mounted it.
-pub type ProbeRuntime = Arc<dyn Fn() -> Option<ServiceRef<LlmRuntimeService>> + Send + Sync>;
 
 /// Host-owned state and callbacks needed by the provider HTTP boundary.
 #[derive(Clone)]
@@ -208,7 +205,6 @@ pub struct HttpConfig {
     pub workspace: Arc<dyn ModelWorkspaceHost>,
     pub lock_settings: LockSettings,
     pub project_settings: ProjectSettings,
-    pub probe_runtime: ProbeRuntime,
 }
 
 impl HttpConfig {
@@ -217,7 +213,6 @@ impl HttpConfig {
     pub fn probe_only(
         workspace: Arc<dyn ModelWorkspaceHost>,
         connections: SettingsModelConnections,
-        probe_runtime: ProbeRuntime,
     ) -> Self {
         Self {
             management: None,
@@ -225,7 +220,6 @@ impl HttpConfig {
             workspace,
             lock_settings: Arc::new(|| Box::pin(async { Err(settings_unavailable()) })),
             project_settings: Arc::new(|_| Err(settings_unavailable())),
-            probe_runtime,
         }
     }
 }
@@ -289,7 +283,6 @@ pub(crate) struct HttpState {
     pub(crate) workspace: Arc<dyn ModelWorkspaceHost>,
     pub(crate) lock_settings: LockSettings,
     pub(crate) project_settings: ProjectSettings,
-    pub(crate) probe_runtime: ProbeRuntime,
 }
 
 #[derive(Deserialize)]
@@ -969,7 +962,10 @@ impl HttpState {
             Ok(Err(error)) => return Err(scope_error(error)),
             Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE.into_response()),
         };
-        let Some(runtime) = (self.probe_runtime)() else {
+        let Ok(runtime) = self
+            .context
+            .get::<core_runtime_services::llm::LlmRuntimeService>()
+        else {
             return Ok(Err(ProbeError::Failed(PROBE_UNAVAILABLE)));
         };
         let catalog = self.catalog.clone();

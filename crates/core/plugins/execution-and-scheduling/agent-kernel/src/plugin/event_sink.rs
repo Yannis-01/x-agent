@@ -54,8 +54,7 @@ impl Plugin for AgentKernelEventSinkPlugin {
             input.workspace.clone(),
         )
         .with_contexts(input.contexts.clone())
-        .with_tool_names(input.tool_names.clone())
-        .with_message_display(Some(ctx.clone()));
+        .with_tool_names(input.tool_names.clone());
         ctx.provide(Arc::new(AgentKernelEventSinkService {
             api: Box::new(sink),
         }))

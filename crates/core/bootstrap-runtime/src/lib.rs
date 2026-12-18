@@ -48,7 +48,10 @@ pub use wasi_tool::{WasiTextBinding, WasiTextCatalog, WasiTextGateway};
 mod service;
 pub use core_assembly as assembly_plan;
 pub use core_bootstrap_agent_kernel::{
-    AgentKernelStartup, cutover, dual_read, host_adapter, migration, runtime_facade,
+    cutover, dual_read, host_adapter, migration, runtime_facade,
+};
+pub use service::{
+    AgentKernelStartup, LocalService, ReasonCode, ServiceState, ServiceStatus, StatusFile,
 };
 pub use service::{
     AssemblyContext, AssemblyPlanError, AssemblyRequest, HostAssembly, HostMount,
@@ -63,12 +66,8 @@ pub use service::{
     preview_builtin_persistence, preview_builtin_plugin,
 };
 pub use service::{InstalledWorkerRuntime, WorkerBinding};
-pub use service::{LocalService, ReasonCode, ServiceState, ServiceStatus, StatusFile};
 pub use service::{confirm_local_session_recovery, initialize_local_worker_state};
 pub use service::{mount_sse_event_bus, platform_login};
-mod dispatch_supervisor;
-mod dispatch_work;
-mod maintenance;
 mod persistence;
 mod recovery_report;
 pub mod scheduler;
@@ -180,7 +179,9 @@ fn router_with_transport(
     let mut routes = core_bootstrap_transport::RouterBuilder::new(state.clone(), transport)
         .route(
             "/health",
-            agent_plugin_http::HostMethod::get(core_bootstrap_transport::health::<ServerState>),
+            agent_plugin_http::HostMethod::get(
+                core_bootstrap_transport::health::<ServerState>,
+            ),
         )
         .merge(
             codeagent_plugin_sdk_integration::capabilities::host_routes().route_layer(

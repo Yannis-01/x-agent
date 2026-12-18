@@ -34,8 +34,7 @@ pub async fn submit_prompt(
     submit_in_session(runtime, session, request, principal).await
 }
 
-/// Create the session used by a headless prompt.
-pub async fn create_prompt_session(
+pub(crate) async fn create_prompt_session(
     sessions: &cordis_plugin_sdk::ServiceRef<SessionService>,
     request: &HeadlessRequest,
 ) -> io::Result<SessionId> {
@@ -56,8 +55,7 @@ pub async fn create_prompt_session(
     Ok(created.context.session_id)
 }
 
-/// Submit a headless prompt in an already-created session.
-pub async fn submit_in_session(
+pub(crate) async fn submit_in_session(
     runtime: &cordis_plugin_sdk::ServiceRef<AgentRuntimeService>,
     session: SessionId,
     request: &HeadlessRequest,

@@ -14,8 +14,6 @@
 //!
 //! 写法照 `agent-coordination/tests/plugin.rs` 的 `PluginHarness`。
 
-use std::convert::Infallible;
-use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,97 +22,13 @@ use codeagent_plugin_execution_plans::goal::service::{GoalService, GoalServiceHa
 use codeagent_plugin_execution_plans::{ExecutionPlansConfig, ExecutionPlansPlugin, Factory};
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{
-    Context, DisposeReport, FiberHandle, FiberState, InjectSpec, Plugin, PluginRunContext, Runtime,
-    Service, ServiceVisibility,
+    Context, DisposeReport, FiberHandle, FiberState, Runtime, Service, ServiceVisibility,
 };
 
 use super::{
     FakeHttpServer, FakeRuntime, FakeSession, FakeSessionMeta, FakeSlashRegistry, FakeToolRuntime,
-    meta_service, tool_runtime_service,
+    meta_service, publish_empty_slot, publish_service, tool_runtime_service,
 };
-
-struct Provides<S: Service>(Arc<S>);
-
-impl<S: Service> Plugin for Provides<S> {
-    type Config = ();
-    type Input = ();
-    type PrepareError = Infallible;
-    type ApplyError = io::Error;
-
-    fn name(&self) -> &str {
-        S::NAME
-    }
-
-    fn prepare(&self, (): ()) -> Result<(), Infallible> {
-        Ok(())
-    }
-
-    fn inject(&self, _input: &()) -> InjectSpec {
-        InjectSpec::none()
-    }
-
-    async fn apply(&self, context: PluginRunContext, _input: &()) -> Result<(), io::Error> {
-        context
-            .provide(Arc::clone(&self.0))
-            .map(|_| ())
-            .map_err(|_| io::Error::other("a fake service could not be published"))
-    }
-}
-
-/// 把服务槽登记为**空**的插件：注入声明被满足，但读取方拿到“未发布”。
-///
-/// 用它表达“必需服务缺席”：依赖门禁对空槽位放行，插件的 `apply` 才会真的读到“未发布”。只不
-/// 发布这个服务的话，插件会停在等待依赖上，`apply` 根本不运行。写法照
-/// `agent-coordination/tests/support/cordis.rs` 的 `ProvidesEmpty`。
-pub struct ProvidesEmpty<S: Service>(std::marker::PhantomData<S>);
-
-impl<S: Service> Default for ProvidesEmpty<S> {
-    fn default() -> Self {
-        Self(std::marker::PhantomData)
-    }
-}
-
-impl<S: Service> Plugin for ProvidesEmpty<S> {
-    type Config = ();
-    type Input = ();
-    type PrepareError = Infallible;
-    type ApplyError = io::Error;
-
-    fn name(&self) -> &str {
-        S::NAME
-    }
-
-    fn prepare(&self, (): ()) -> Result<(), Infallible> {
-        Ok(())
-    }
-
-    fn inject(&self, _input: &()) -> InjectSpec {
-        InjectSpec::none()
-    }
-
-    async fn apply(&self, context: PluginRunContext, _input: &()) -> Result<(), io::Error> {
-        context
-            .provide_optional::<S>(None)
-            .map(|_| ())
-            .map_err(|_| io::Error::other("the empty fake slot could not be published"))
-    }
-}
-
-/// 发布一个已经构造好的服务，作为不依赖任何服务的插件。
-pub async fn publish_service<S: Service>(host: &Runtime, service: Arc<S>) {
-    host.context()
-        .plugin(Provides(service), ())
-        .await
-        .expect("a fake service is published");
-}
-
-/// 把一个服务槽登记为空，作为不依赖任何服务的插件。
-pub async fn publish_empty_slot<S: Service>(host: &Runtime) {
-    host.context()
-        .plugin(ProvidesEmpty::<S>::default(), ())
-        .await
-        .expect("an empty service slot is published");
-}
 
 /// 卸载等待的上限：足够宽松，只用来在对实现不满意时报错而不是挂住。
 const WAIT_TIMEOUT: Duration = Duration::from_secs(5);

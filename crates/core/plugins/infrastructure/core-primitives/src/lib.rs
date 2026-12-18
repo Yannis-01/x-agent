@@ -1,6 +1,6 @@
 //! Core scope admission built on the single Cordis runtime.
 mod plugin;
-pub use plugin::{CorePrimitivesPlugin, LaunchContextPlugin, RecoveryPlugin};
+pub use plugin::{CorePrimitivesPlugin, LaunchContextPlugin};
 
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
