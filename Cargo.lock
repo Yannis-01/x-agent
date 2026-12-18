@@ -2051,6 +2051,7 @@ dependencies = [
  "codeagent-plugin-observability-service",
  "codeagent-plugin-plugin-framework",
  "codeagent-plugin-sdk-integration",
+ "codeagent-plugin-session-management",
  "codeagent-plugin-tool-runtime",
  "configuration-and-feature-flags-contracts",
  "context-management-contracts 0.1.0",
