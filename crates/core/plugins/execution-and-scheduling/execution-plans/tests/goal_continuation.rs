@@ -12,7 +12,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::events::{
 };
 use codeagent_plugin_execution_plans::goal::accounting::USAGE_WRITE_THRESHOLD;
 use codeagent_plugin_execution_plans::goal::continuation::{
-    BUDGET_NOTICE, Decision, KIND_CONTINUATION, decide, split_run_usage,
+    BUDGET_NOTICE, Decision, KIND_CONTINUATION, decide, decide_with_completion, split_run_usage,
 };
 use codeagent_plugin_execution_plans::goal::evaluation::{GoalEvaluator, ModelGoalEvaluator};
 use codeagent_plugin_execution_plans::goal::service::{GoalError, GoalService, SetOutcome};
@@ -145,15 +145,50 @@ fn a_stopped_run_because_the_context_is_full_pauses_the_goal() {
 }
 
 #[test]
-fn step_7_a_goal_waiting_for_evaluation_needs_an_evaluation() {
-    // 模型声明了完成，目标在等待评估：判断表本身不决定续推还是停下，交给评估器。
+fn step_8_a_goal_declared_complete_in_this_run_needs_an_evaluation() {
+    // 模型在本轮声明了完成，目标在等待评估：判断表本身不决定续推还是停下，交给评估器。
     assert_eq!(
-        decide(
+        decide_with_completion(
             &input(LoopOutcome::Completed, InputOrigin::User, false),
             Some(with_status(sample_goal(), GoalStatus::Complete)),
+            true,
             true
         ),
         Decision::NeedsEvaluation
+    );
+}
+
+#[test]
+fn a_complete_goal_without_a_declaration_in_this_run_is_inert() {
+    // 历史目标已经是 complete：后续普通 Run 不评估、不续推，也不因中断、失败或停止改成暂停。
+    for outcome in [
+        LoopOutcome::Completed,
+        LoopOutcome::Failed,
+        LoopOutcome::Stopped,
+        LoopOutcome::Interrupted,
+    ] {
+        let mut input = input(outcome.clone(), InputOrigin::User, false);
+        input.abort_requested = true;
+        assert_eq!(
+            decide_with_completion(
+                &input,
+                Some(with_status(sample_goal(), GoalStatus::Complete)),
+                true,
+                false
+            ),
+            Decision::Stop { goal: None },
+            "{outcome:?}"
+        );
+    }
+    let cancelled = input(LoopOutcome::Completed, InputOrigin::User, true);
+    assert_eq!(
+        decide_with_completion(
+            &cancelled,
+            Some(with_status(sample_goal(), GoalStatus::Complete)),
+            true,
+            false
+        ),
+        Decision::Stop { goal: None }
     );
 }
 
@@ -163,9 +198,10 @@ fn a_complete_goal_is_not_evaluated_before_the_earlier_steps_allow_it() {
     // 结束，或者本进程没有激活过这个目标时，不评估，目标按前面步骤的结论处理。
     let complete = || Some(with_status(sample_goal(), GoalStatus::Complete));
     // 4. 询问期间用户按了中断：目标转为暂停。
-    let Decision::Stop { goal: Some(goal) } = decide(
+    let Decision::Stop { goal: Some(goal) } = decide_with_completion(
         &input(LoopOutcome::Completed, InputOrigin::User, true),
         complete(),
+        true,
         true,
     ) else {
         panic!("an interrupted inquiry is not evaluated");
@@ -175,7 +211,7 @@ fn a_complete_goal_is_not_evaluated_before_the_earlier_steps_allow_it() {
     let mut aborted = input(LoopOutcome::Completed, InputOrigin::User, false);
     aborted.abort_requested = true;
     assert!(matches!(
-        decide(&aborted, complete(), true),
+        decide_with_completion(&aborted, complete(), true, true),
         Decision::Stop { goal: Some(goal) } if goal.status == GoalStatus::Paused
     ));
     // 6. 这次 Run 没有正常结束：被用户中断的 Run 不评估（设计 7.2.1 节）。
@@ -186,7 +222,12 @@ fn a_complete_goal_is_not_evaluated_before_the_earlier_steps_allow_it() {
     ] {
         assert!(
             matches!(
-                decide(&input(outcome.clone(), InputOrigin::User, false), complete(), true),
+                decide_with_completion(
+                    &input(outcome.clone(), InputOrigin::User, false),
+                    complete(),
+                    true,
+                    true,
+                ),
                 Decision::Stop { goal: Some(goal) } if goal.status == GoalStatus::Paused
             ),
             "{outcome:?}"
@@ -194,12 +235,12 @@ fn a_complete_goal_is_not_evaluated_before_the_earlier_steps_allow_it() {
     }
     // 3. 重启后的保护：插件生成的输入不能自己激活目标。
     assert_eq!(
-        decide(&system_input(), complete(), false),
+        decide_with_completion(&system_input(), complete(), false, true),
         Decision::Stop { goal: None }
     );
     // 1. 子代理会话不改动目标。
     assert_eq!(
-        decide(&subagent_input(), complete(), true),
+        decide_with_completion(&subagent_input(), complete(), true, true),
         Decision::Stop { goal: None }
     );
 }
@@ -1427,6 +1468,7 @@ async fn a_declared_completion_that_passes_evaluation_stays_complete_and_stops()
     });
     let harness = Harness::new()
         .with_goal(complete_goal())
+        .with_completion_declared_in_run()
         .with_evaluator(Arc::new(evaluator))
         .activated()
         .await;
@@ -1445,6 +1487,7 @@ async fn a_declared_completion_that_is_rejected_returns_to_active_and_continues_
     });
     let harness = Harness::new()
         .with_goal(complete_goal())
+        .with_completion_declared_in_run()
         .with_evaluator(Arc::new(evaluator))
         .activated()
         .await;
@@ -1466,6 +1509,7 @@ async fn a_blocked_evaluation_pauses_the_goal() {
     });
     let harness = Harness::new()
         .with_goal(complete_goal())
+        .with_completion_declared_in_run()
         .with_evaluator(Arc::new(evaluator))
         .activated()
         .await;
@@ -1482,6 +1526,7 @@ async fn a_blocked_evaluation_pauses_the_goal() {
 async fn a_failed_evaluation_continues_and_counts_toward_the_breaker() {
     let harness = Harness::new()
         .with_goal(complete_goal())
+        .with_completion_declared_in_run()
         .with_evaluator(Arc::new(FakeEvaluator::failing()))
         .activated()
         .await;
@@ -1505,6 +1550,7 @@ async fn the_third_consecutive_evaluation_failure_pauses_the_goal() {
     goal.consecutive_evaluation_failures = Some(2);
     let harness = Harness::new()
         .with_goal(goal)
+        .with_completion_declared_in_run()
         .with_evaluator(Arc::new(FakeEvaluator::failing()))
         .activated()
         .await;
@@ -1537,6 +1583,7 @@ async fn an_interrupt_during_the_evaluation_pauses_the_goal() {
     let evaluator = FakeEvaluator::hanging();
     let harness = Harness::new()
         .with_goal(complete_goal())
+        .with_completion_declared_in_run()
         .with_evaluator(Arc::new(evaluator.clone()))
         .activated()
         .await;
@@ -1703,6 +1750,7 @@ async fn the_evaluator_reads_the_evidence_of_this_run_only() {
     messages.push(support::assistant_message("first", "这次 Run 的工作"));
     let harness = Harness::new()
         .with_goal(complete_goal())
+        .with_completion_declared_in_run()
         .with_evaluator(Arc::new(evaluator.clone()))
         .with_messages(messages)
         .activated()
@@ -1728,6 +1776,7 @@ async fn the_evaluator_receives_the_objective_of_the_goal() {
     });
     let harness = Harness::new()
         .with_goal(goal)
+        .with_completion_declared_in_run()
         .with_evaluator(Arc::new(evaluator.clone()))
         .activated()
         .await;
@@ -1746,6 +1795,7 @@ async fn without_a_session_service_the_evidence_is_empty_and_the_evaluator_is_st
     });
     let harness = Harness::new()
         .with_goal(complete_goal())
+        .with_completion_declared_in_run()
         .with_evaluator(Arc::new(evaluator.clone()))
         .activated()
         .await;
@@ -1766,6 +1816,7 @@ async fn a_failed_read_of_the_session_messages_is_an_empty_evidence() {
     let evaluator = FakeEvaluator::failing();
     let harness = Harness::new()
         .with_goal(complete_goal())
+        .with_completion_declared_in_run()
         .with_evaluator(Arc::new(evaluator.clone()))
         .with_session(session.service())
         .activated()
@@ -1779,7 +1830,11 @@ async fn a_failed_read_of_the_session_messages_is_an_empty_evidence() {
 #[tokio::test]
 async fn without_an_evaluator_a_declared_completion_counts_as_a_failed_evaluation() {
     // 没有配置评估器：与配置了评估器但模型服务不在位时结果相同（设计 7.2.5 节）。
-    let harness = Harness::new().with_goal(complete_goal()).activated().await;
+    let harness = Harness::new()
+        .with_goal(complete_goal())
+        .with_completion_declared_in_run()
+        .activated()
+        .await;
     let decided = harness
         .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
         .await;
@@ -1804,6 +1859,7 @@ async fn the_evaluation_result_and_the_counters_are_persisted() {
     });
     let harness = Harness::new()
         .with_goal(complete_goal())
+        .with_completion_declared_in_run()
         .with_meta(meta.clone())
         .with_evaluator(Arc::new(evaluator))
         .activated()
@@ -1831,6 +1887,7 @@ async fn a_passed_evaluation_clears_the_rejection_count() {
     });
     let harness = Harness::new()
         .with_goal(goal)
+        .with_completion_declared_in_run()
         .with_evaluator(Arc::new(evaluator))
         .activated()
         .await;
@@ -1853,6 +1910,7 @@ async fn the_third_rejected_completion_in_a_row_pauses_the_goal() {
     });
     let harness = Harness::new()
         .with_goal(goal)
+        .with_completion_declared_in_run()
         .with_evaluator(Arc::new(evaluator))
         .activated()
         .await;
@@ -1880,6 +1938,7 @@ async fn a_rejected_completion_whose_usage_reaches_the_budget_stops_at_budget_li
     });
     let harness = Harness::new()
         .with_goal(goal)
+        .with_completion_declared_in_run()
         .with_evaluator(Arc::new(evaluator))
         .activated()
         .await;
@@ -1901,6 +1960,7 @@ async fn a_goal_changed_during_the_evaluation_is_not_overwritten_and_not_continu
     let held = FakeEvaluator::held();
     let harness = Harness::new()
         .with_goal(complete_goal())
+        .with_completion_declared_in_run()
         .with_evaluator(Arc::new(held.clone()))
         .activated()
         .await;
@@ -1929,6 +1989,7 @@ async fn an_evaluation_based_on_an_outdated_goal_is_not_written() {
     });
     let harness = Harness::new()
         .with_goal(complete_goal())
+        .with_completion_declared_in_run()
         .with_evaluator(Arc::new(held.clone()))
         .activated()
         .await;
@@ -1957,6 +2018,7 @@ async fn an_evaluation_whose_goal_was_cleared_meanwhile_leaves_the_goal_cleared(
     let held = FakeEvaluator::held();
     let harness = Harness::new()
         .with_goal(complete_goal())
+        .with_completion_declared_in_run()
         .with_evaluator(Arc::new(held.clone()))
         .activated()
         .await;
@@ -1980,6 +2042,7 @@ async fn a_rejected_evaluation_whose_goal_was_cleared_meanwhile_leaves_the_goal_
     });
     let harness = Harness::new()
         .with_goal(complete_goal())
+        .with_completion_declared_in_run()
         .with_evaluator(Arc::new(held.clone()))
         .activated()
         .await;
@@ -2001,6 +2064,7 @@ async fn an_evaluation_that_cannot_be_written_leaves_the_goal_complete_and_stops
     let meta = support::FakeSessionMeta::new();
     let harness = Harness::new()
         .with_goal(complete_goal())
+        .with_completion_declared_in_run()
         .with_meta(meta.clone())
         .with_evaluator(Arc::new(held.clone()))
         .activated()
@@ -2028,6 +2092,7 @@ async fn the_time_a_goal_spends_paused_by_an_evaluation_is_not_counted() {
     });
     let harness = Harness::new()
         .with_goal(complete_goal())
+        .with_completion_declared_in_run()
         .with_evaluator(Arc::new(evaluator))
         .activated()
         .await;
@@ -2167,6 +2232,7 @@ async fn a_goal_overwritten_by_the_evaluation_write_is_not_continued() {
     });
     let harness = Harness::new()
         .with_goal(complete_goal())
+        .with_completion_declared_in_run()
         .with_meta(meta.clone())
         .with_evaluator(Arc::new(evaluator))
         .activated()
@@ -2195,6 +2261,7 @@ async fn a_reply_without_a_verdict_is_an_evaluation_failure_not_a_pass() {
     let model = support::FakeModel::replying("The goal is not satisfied yet: tests fail.");
     let harness = Harness::new()
         .with_goal(complete_goal())
+        .with_completion_declared_in_run()
         .with_evaluator(Arc::new(ModelGoalEvaluator::new(
             Arc::new(model),
             ModelRole::Small,
@@ -2229,6 +2296,7 @@ async fn a_negated_verdict_after_a_label_is_not_a_pass() {
     let model = support::FakeModel::replying("verdict: not satisfied");
     let harness = Harness::new()
         .with_goal(complete_goal())
+        .with_completion_declared_in_run()
         .with_evaluator(Arc::new(ModelGoalEvaluator::new(
             Arc::new(model),
             ModelRole::Small,
@@ -2292,6 +2360,7 @@ async fn a_positive_verdict_followed_by_a_contradiction_is_not_a_pass() {
     let model = support::FakeModel::replying("verdict: satisfied, but the tests fail");
     let harness = Harness::new()
         .with_goal(complete_goal())
+        .with_completion_declared_in_run()
         .with_evaluator(Arc::new(ModelGoalEvaluator::new(
             Arc::new(model),
             ModelRole::Small,
