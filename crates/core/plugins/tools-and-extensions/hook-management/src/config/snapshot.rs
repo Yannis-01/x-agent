@@ -318,6 +318,7 @@ fn parse_matcher_blocks(
                 "command",
                 "args",
                 "url",
+                "method",
                 "headers",
                 "allowedEnvVars",
                 "server",
