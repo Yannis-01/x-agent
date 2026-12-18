@@ -30,7 +30,7 @@ use codeagent_plugin_execution_plans::goal::continuation::{
 use codeagent_plugin_execution_plans::goal::evaluation::GoalEvaluator;
 use codeagent_plugin_execution_plans::goal::events::goal_update_notifier;
 use codeagent_plugin_execution_plans::goal::service::GoalService;
-use codeagent_plugin_execution_plans::goal::state::Goal;
+use codeagent_plugin_execution_plans::goal::state::{Goal, GoalStatus};
 use codeagent_plugin_execution_plans::goal::visibility::mapper_listener;
 use context_management_contracts::context::context::events::{
     PreContextDecision, PreContextPayload,
@@ -175,6 +175,8 @@ pub struct HarnessBuilder {
     session: Option<Arc<SessionService>>,
     /// 相当于模型在这次 Run 里已经调用过 `update_goal(paused)`：挂载之后设置的暂停请求。
     pause_requested: Option<String>,
+    /// 相当于模型在这次 Run 里已经成功调用过 `update_goal(complete)`。
+    completion_declared: bool,
     /// Agent Runtime 替身。为空时宿主上没有运行时，业务接口不能提交输入。
     runtime: Option<FakeRuntime>,
 }
@@ -194,6 +196,7 @@ impl Harness {
             evaluator: None,
             session: None,
             pause_requested: None,
+            completion_declared: false,
             runtime: None,
         }
     }
@@ -397,6 +400,14 @@ impl HarnessBuilder {
         self
     }
 
+    /// 相当于模型在这次 Run 里已经成功调用过 `update_goal(complete)`。
+    ///
+    /// 只允许与 `complete` 目标一起使用；预置一个不等待评估的目标会让测试静默失去声明。
+    pub fn with_completion_declared_in_run(mut self) -> Self {
+        self.completion_declared = true;
+        self
+    }
+
     /// 让基座发布一份 Agent Runtime 替身，并把它注入被测的业务接口。
     ///
     /// 不指定时宿主上没有运行时：业务接口不能提交输入，[`Harness::submitted`] 恒为空。
@@ -477,6 +488,7 @@ impl IntoFuture for HarnessBuilder {
                 evaluator,
                 session,
                 pause_requested,
+                completion_declared,
                 runtime,
             } = self;
             if let Some(goal) = goal {
@@ -566,6 +578,22 @@ impl IntoFuture for HarnessBuilder {
                 harness
                     .service
                     .set_pause_requested_in_run(&"s".into(), &reason);
+            }
+            if completion_declared {
+                let goal = harness
+                    .goal()
+                    .await
+                    .expect("a completion declaration requires a goal");
+                assert_eq!(
+                    goal.status,
+                    GoalStatus::Complete,
+                    "a completion declaration requires a goal waiting for evaluation"
+                );
+                harness.service.set_completion_declared_in_run(
+                    &"s".into(),
+                    &goal.goal_id,
+                    goal.revision,
+                );
             }
             harness
         })
