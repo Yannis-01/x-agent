@@ -10,9 +10,12 @@
 //! 1. **取上游 `Arc`**：八个必需服务全部解析成功才开始（缺席即失败），可选服务缺席按能力降级。
 //! 2. **造一次代次取消令牌**：门控台账、在途 activation 表与进度上报表共用它；代次退出时
 //!    `cancel` 它，在途后台监控随之收场。
-//! 2.1 **装配进度上报表**：`SubagentProgress` 持有"子会话 → 任务句柄"的表，并在本代次挂两个全局
+//! 2.1 **装配进度上报表**：`SubagentProgress` 持有"子会话 → 在途运行"的表，并在本代次挂两个全局
 //!    监听器（工具调用完成、轮次结束），按轮把进度写进任务登记簿。监听器登记失败只记 WARN：
 //!    进度是旁路能力，缺了它后台与继承型照样可派发。
+//! 2.2 **挂权限结论改写监听**：后台与两种 fork 没有实时答复方，它们的 `Ask` 由改写监听改成拒绝
+//!    （定义声明了 `permissionMode: bubble` 的除外）。策略不是旁路能力：登记失败让整代装配失败，
+//!    此时工具还没有注册，返回错误不需要回滚外部注册面。
 //! 3. **子代理各层 + 执行形态 + 任务运行时端口**：定义、门控、派发、三种执行形态、派发台账与
 //!    后台监控台账；任务注册表是必需依赖，端口直接映射到真实登记簿。
 //! 4. **发布服务槽**：`SubagentService` 与 `SubagentMetadataService`。
@@ -173,6 +176,10 @@ impl Plugin for SubagentPlugin {
             tracing::warn!(
                 target: crate::LOG_TARGET,"the subagent progress listeners could not be registered");
         }
+        // 2.2 权限结论改写：把无人值守运行里的 `Ask` 改成拒绝。表就是上面那一份——两种消费者共用
+        //     同一个写入与删除时点。登记失败按装配失败处理：策略缺席时后台子代理可能永久停在一条
+        //     无人答复的审批上；此时还没注册任何工具，返回错误不需要回滚外部注册面。
+        crate::permission::register(&context, Arc::clone(&progress))?;
         // 隔离工作副本端口：有会话 worktree 服务就真的建副本，否则用不可用桩——请求隔离的派发
         // 因此在任何会话动作之前被拒绝，未请求隔离的派发不受影响。
         let workspace: Arc<dyn SubagentWorkspacePort> = match session_worktree {
@@ -250,6 +257,7 @@ impl Plugin for SubagentPlugin {
                 session.clone(),
                 results.clone(),
                 activations.clone(),
+                Arc::clone(&progress),
                 Arc::clone(&workspace),
             )),
             results,

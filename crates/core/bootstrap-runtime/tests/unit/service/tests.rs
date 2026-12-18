@@ -1,5 +1,7 @@
 //! 可信启动配置通过 Cordis 选择业务观察出口。
 
+#[path = "tests/current_values.rs"]
+mod current_values;
 #[path = "launch_context.rs"]
 mod launch_context;
 #[path = "tests/workspace_settings.rs"]

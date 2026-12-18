@@ -35,6 +35,9 @@ pub(crate) struct Diagnostics {
     pub dropped_children: Counter,
     pub failed_batches: Counter,
     pub partial_batches: Counter,
+    pub signal_overflow: Counter,
+    pub metric_failures: Counter,
+    pub log_failures: Counter,
 }
 
 impl Diagnostics {
@@ -59,6 +62,13 @@ impl Diagnostics {
         let dropped_children = self.dropped_children.take();
         let failed_batches = self.failed_batches.take();
         let partial_batches = self.partial_batches.take();
+        let signal_overflow = self.signal_overflow.take();
+        let metric_failures = self.metric_failures.take();
+        let log_failures = self.log_failures.take();
+        if signal_overflow | metric_failures | log_failures != 0 {
+            tracing::warn!(target: LOG_TARGET, signal_overflow, metric_failures, log_failures,
+                "OTel signal delivery incomplete");
+        }
         // A tool may legitimately settle without executing, e.g. denied by policy.
         if unpaired_tools > 0 {
             tracing::info!(target: LOG_TARGET, unpaired_tools, "OTel tool settlements without start");

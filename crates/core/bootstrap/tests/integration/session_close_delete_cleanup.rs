@@ -260,11 +260,10 @@ async fn sdv_deleting_a_session_closes_subagent_children_and_removes_its_data_di
     let address = running.address;
     wait_ready(address).await;
 
-    // 服务把配置根放在 `{data_dir}/.cac`，会话数据目录与转录都在它下面的项目目录里。
+    // 会话数据目录与转录都在数据根目录下的项目目录里。
     let project = running
         .home
         .path()
-        .join(".cac")
         .join("projects")
         .join(sanitize_path(&running.work));
     create_session(address, PARENT, &running.work, None).await;

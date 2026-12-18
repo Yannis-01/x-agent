@@ -10,7 +10,13 @@
 //! 聚合的各层（定义、派发、各执行形态、结果、恢复），[`tools`] 的两个工具定义与执行体
 //! （`Agent` 派发子代理，`SendMessage` 给既有子代理投递消息——两者恒注册，不读任何特性
 //! 开关），[`http`] 的两条子代理恢复 REST 与插件装配（[`plugin::SubagentPlugin`] 的
-//! `apply`：发布两个服务槽、注册两个工具、两条路由、进度监听，登记一个有序 defer）。
+//! `apply`：发布两个服务槽、注册两个工具、两条路由、进度监听与权限结论改写，登记一个有序
+//! defer）。
+//!
+//! 权限结论改写（私有模块 `permission`）监听 `permission.evaluate.decision`：后台与两种 fork
+//! 在父回合收场后继续运行、没有实时答复方，它们会话里的 `Ask` 因此被改写成拒绝；定义声明了
+//! `permissionMode: bubble` 的子代理保留询问，照常冒泡到父会话。判定数据来自在途运行表
+//! （[`subagent::SubagentProgress`]），与任务进度共用同一份写入与删除时点。
 //!
 //! 任务运行时端口只有真实形态：注册表服务（`TaskJobsService`）是必需依赖，装配用
 //! [`ports::TaskJobsRuntime`]（来自公共 crate `agent-task-jobs-adapter`）把端口映射到
@@ -41,6 +47,8 @@ pub mod plugin;
 pub mod ports;
 pub mod subagent;
 pub mod tools;
+
+mod permission;
 
 pub use config::{GateSettings, SubagentConfig};
 pub use context::CallerView;

@@ -304,12 +304,9 @@ where
         requested: &AgentOptions,
     ) -> Result<(), AgentError> {
         let current = agent_instance.current_options()?;
-        // 继承树字段保留给旧订阅方：运行时不再维护进程内索引，因此恒为 `None`。
-        let caller_tree = None;
         let admission = ev::AgentInputAdmission {
             current,
             requested: requested.clone(),
-            caller_tree,
         };
         self.ctx
             .waterfall::<ev::AgentInputAdmissionWaterfall, _, _>(admission, |_| async move {

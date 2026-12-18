@@ -42,6 +42,7 @@ use permission_contracts::events::{
     PermissionRequestTimedOutProperties, PermissionRulesUpdated, PermissionRulesUpdatedProperties,
     PermissionSessionModeChanged, PermissionSessionModeChangedProperties,
 };
+use permission_contracts::{PermissionAskExtrasArgs, PermissionRequestWillAsk};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -159,6 +160,43 @@ impl Plugin for AuthFixturePlugin {
 }
 
 /// 测试专用的 Cordis 插件：监听权限插件和审批插件发布的内部事件，并逐条写入日志文件。
+/// 往每次询问里塞入固定的扩展数据，验证它随 `permission.asked` 到达 SDK。
+struct ExtrasPlugin;
+
+impl Plugin for ExtrasPlugin {
+    type Config = ();
+    type Input = ();
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        "test.permission-events-extras"
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(&self, ctx: PluginRunContext, _: &Self::Input) -> Result<(), Self::ApplyError> {
+        ctx.on::<PermissionRequestWillAsk>(
+            Listener::mapper(|_, mut args: PermissionAskExtrasArgs| async move {
+                args.extras.insert(
+                    "subagent".into(),
+                    json!({ "team": "blue", "origin": "sdk-fixture" }),
+                );
+                Ok(args)
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map(|_| ())
+        .map_err(io::Error::other)
+    }
+}
+
 struct ListenerPlugin;
 
 impl Plugin for ListenerPlugin {
@@ -361,6 +399,15 @@ async fn sdk_permission_events_child_host() {
         .await
         .unwrap();
     listener.ready().await.unwrap();
+    let extras = service
+        .mount_plugin(
+            PluginId::from("test.permission-events-extras"),
+            ExtrasPlugin,
+            (),
+        )
+        .await
+        .unwrap();
+    extras.ready().await.unwrap();
 
     let invoking = {
         let service = runtime.service.clone();
@@ -751,6 +798,10 @@ async fn next_asked(
             assert_eq!(asked.properties.session_id, SESSION);
             assert_eq!(asked.properties.permission, tool);
             assert!(asked.properties.patterns.is_empty());
+            assert_eq!(
+                asked.properties.metadata.get("subagent"),
+                Some(&json!({ "team": "blue", "origin": "sdk-fixture" }))
+            );
             return asked.properties;
         }
     }

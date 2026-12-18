@@ -11,6 +11,12 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+/// 权限通知事件附带扩展数据时使用的容器：键是扩展名，值不做约定。
+///
+/// 发布方不解释也不修改其中的内容，只负责原样传输；内容由其他插件通过
+/// [`super::PermissionRequestWillAsk`] waterfall 放入。
+pub type EventExtras = BTreeMap<String, Value>;
+
 /// `permission-approval/request.asked` 的属性：一条审批请求已创建，等待用户回复。
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PermissionRequestAskedProperties {
@@ -20,6 +26,9 @@ pub struct PermissionRequestAskedProperties {
     pub tool: String,
     /// 工具的有效入参。
     pub input: serde_json::Map<String, Value>,
+    /// 其他插件补充的扩展数据，随事件原样传输。
+    #[serde(default, skip_serializing_if = "EventExtras::is_empty")]
+    pub extras: EventExtras,
     /// 导致询问的匹配模式，可以为空。
     pub patterns: Vec<String>,
     /// 选择“始终允许”时会写入的规则，可以为空。
@@ -32,7 +41,7 @@ pub struct PermissionRequestAskedProperties {
     pub message_id: Option<String>,
     /// 发起询问的代理继承树；子代理发起的请求才有。
     ///
-    /// 这是进程内事件的路由事实：宿主映射按根节点确定对外事件的会话。它不进入对外载荷，
+    /// 这是进程内事件的路由事实：发布方在构造信封时按根节点确定对外路由的会话。它不进入对外载荷，
     /// 客户端只从 `sessionID` 读取最终路由。
     #[serde(skip_serializing)]
     pub identity: Option<AgentIdentity>,
@@ -45,6 +54,9 @@ pub struct PermissionRequestTimedOutProperties {
     pub request_id: String,
     /// 到期原因。
     pub reason: String,
+    /// 创建请求时其他插件补充的扩展数据，随事件原样传输。
+    #[serde(default, skip_serializing_if = "EventExtras::is_empty")]
+    pub extras: EventExtras,
     /// 发起询问的代理继承树；子代理发起的请求才有。
     ///
     /// 这是进程内事件的路由事实，不进入对外载荷。
@@ -88,6 +100,9 @@ pub struct PermissionRequestResolvedProperties {
     /// 用户的回复；到期和取消时没有用户回复，不输出。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply: Option<PermissionReply>,
+    /// 创建请求时其他插件补充的扩展数据，随事件原样传输。
+    #[serde(default, skip_serializing_if = "EventExtras::is_empty")]
+    pub extras: EventExtras,
     /// 审批记录的版本号。
     pub revision: u64,
     /// 发起询问的代理继承树；子代理发起的请求才有。
@@ -120,6 +135,9 @@ pub struct PermissionRequestEffectResolvedProperties {
     /// 实际生效的回复；结果未知时没有生效的回复，不输出。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_reply: Option<PermissionReply>,
+    /// 创建请求时其他插件补充的扩展数据，随事件原样传输。
+    #[serde(default, skip_serializing_if = "EventExtras::is_empty")]
+    pub extras: EventExtras,
     /// 没有写入或结果未知的原因。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,

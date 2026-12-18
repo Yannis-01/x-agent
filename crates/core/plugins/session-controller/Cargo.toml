@@ -31,6 +31,9 @@ workspace = true
 [dependencies.core-contracts]
 workspace = true
 
+[dependencies.core-domain-events]
+workspace = true
+
 [dependencies.permission-contracts]
 workspace = true
 [dependencies.core-wire]

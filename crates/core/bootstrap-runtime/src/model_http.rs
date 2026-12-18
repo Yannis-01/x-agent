@@ -9,7 +9,7 @@ use crate::{
     device_credentials::TokenScope,
     model_scope::{
         CatalogScopeResolution, ModelScopeError, authorize_desktop_catalog_scope,
-        authorize_model_scope, launcher_catalog_scope,
+        authorize_model_scope, launcher_catalog_scope, resident_selector,
     },
 };
 use axum::{
@@ -20,7 +20,10 @@ use axum::{
 };
 pub use codeagent_plugin_model_selection::ModelCatalogQuery;
 use codeagent_plugin_model_selection::{CatalogAuthorization, CatalogCaller};
-use context_management_contracts::session::{SessionError, service::SessionService};
+use context_management_contracts::session::{
+    SessionError,
+    service::{SessionService, SessionWorktreeService},
+};
 use core_contracts::{ModelRouteScope, SessionId};
 use model_access_contracts::ModelSelectionError;
 use std::path::{Path as FsPath, PathBuf};
@@ -51,26 +54,44 @@ fn is_session_creation(path: &str) -> bool {
 /// uses the workspace selection before personal and deployment defaults.
 /// An empty catalog still permits session creation without a stored model.
 pub(crate) async fn launcher_project(
-    State(projects): State<Option<crate::model_scope::LauncherProjects>>,
+    State(inputs): State<crate::model_scope::ModelScopeInputs>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    use core_runtime_services::http_server::RequestPrincipal;
+    use core_runtime_services::http_server::{NativeResidentClient, RequestPrincipal};
     if request.method() == axum::http::Method::POST
         && is_session_creation(request.uri().path())
-        && matches!(
-            request.extensions().get::<RequestPrincipal>(),
-            Some(RequestPrincipal::Launcher)
-        )
-        && let Some(projects) = projects
         && let Ok(Query(query)) =
             Query::<core_wire::requests::session::SessionCreateQuery>::try_from_uri(request.uri())
         && (query.workspace.is_some() || query.directory.is_some())
     {
-        match projects
-            .for_creation(query.workspace, query.directory)
-            .await
-        {
+        let resolved = match request.extensions().get::<RequestPrincipal>() {
+            Some(RequestPrincipal::Launcher) => {
+                match crate::model_scope::LauncherProjects::from_inputs(&inputs) {
+                    Some(projects) => {
+                        projects
+                            .for_creation(query.workspace, query.directory)
+                            .await
+                    }
+                    None => Ok(None),
+                }
+            }
+            Some(RequestPrincipal::Device { owner_id })
+                if owner_id == "local-user"
+                    && request.extensions().get::<NativeResidentClient>().is_some()
+                    && resident_selector(query.workspace.as_deref())
+                    && (query.workspace.is_some()
+                        || query
+                            .directory
+                            .as_deref()
+                            .is_some_and(|path| FsPath::new(path).is_absolute())) =>
+            {
+                crate::model_scope::resident_model_scope(&inputs, query.workspace, query.directory)
+                    .await
+            }
+            _ => Ok(None),
+        };
+        match resolved {
             Ok(Some(scope)) => {
                 return codeagent_plugin_model_selection::with_launcher_project(
                     scope,
@@ -186,7 +207,7 @@ async fn authorize_catalog_query(
         is_v2,
     )
     .await?;
-    if catalog_identity.is_err() && !authorization.desktop_bin {
+    if catalog_identity.is_err() && !authorization.desktop_read {
         return Err(ModelHttpError::MissingCatalogScope);
     }
     Ok(AuthorizedModelCatalogQuery {
@@ -225,6 +246,19 @@ pub(crate) async fn resolve_catalog_scope(
             )?;
             return Ok((CatalogScopeResolution::Resolved(scope), true));
         }
+        if is_v2
+            && caller.native_resident
+            && owner.as_deref() == Some("local-user")
+            && resident_selector(query.workspace.as_deref())
+        {
+            return Ok((
+                CatalogScopeResolution::Resident {
+                    workspace: query.workspace,
+                    directory: query.directory,
+                },
+                true,
+            ));
+        }
         let launcher = is_v2 && resolution_inputs.has_launcher_token && caller.launcher;
         let scope = if launcher
             && query.workspace.is_none()
@@ -250,7 +284,7 @@ pub(crate) async fn resolve_catalog_scope(
         Ok((scope, false))
     })
     .await;
-    let (resolution, desktop_bin) = match resolved {
+    let (resolution, desktop_read) = match resolved {
         Ok(Ok(resolved)) => resolved,
         Ok(Err(error)) => return Err(error),
         Err(_) => return Err(ModelHttpError::Unavailable),
@@ -259,7 +293,7 @@ pub(crate) async fn resolve_catalog_scope(
     Ok(CatalogAuthorization {
         scope,
         desktop_default: desktop,
-        desktop_bin,
+        desktop_read,
     })
 }
 
@@ -323,6 +357,7 @@ fn provider_read_identity(
         })
 }
 
+#[derive(Debug)]
 pub(crate) enum ModelHttpError {
     Unauthorized,
     MissingCatalogScope,
@@ -400,30 +435,32 @@ pub(crate) fn transcript_model_routes(
     if !configured {
         return Ok(owner.map(|owner| ModelRouteScope::new(owner, None)));
     }
-    let sessions = inputs
+    let context = inputs
         .context
         .as_ref()
-        .ok_or(ModelSelectionError::Unavailable)?
-        .get::<SessionService>()
-        .map_err(|_| ModelSelectionError::Unavailable)?;
-    let location = sessions
-        .call(|service, _| {
-            let workspace = service.api.get_workspace_id(session_id)?;
-            let root = workspace
-                .is_none()
-                .then(|| service.api.get_create_cwd(session_id))
-                .transpose()?;
-            Ok::<_, SessionError>((workspace, root))
-        })
-        .map_err(|_| ModelSelectionError::Unavailable)?;
-    let (workspace, root) = match location {
-        Ok(location) => location,
+        .ok_or(ModelSelectionError::Unavailable)?;
+    let handle =
+        tokio::runtime::Handle::try_current().map_err(|_| ModelSelectionError::Unavailable)?;
+    let Some(location) = handle.block_on(session_location(context, session_id))? else {
         // Offline transcript sessions are still readable after restart.
-        Err(SessionError::NotFound) => {
-            return Ok(owner.map(|owner| ModelRouteScope::new(owner, None)));
-        }
-        Err(_) => return Err(ModelSelectionError::Unavailable),
+        return Ok(owner.map(|owner| ModelRouteScope::new(owner, None)));
     };
+    let workspace = location.id;
+    let root = location.cwd.filter(|_| workspace.is_none());
+    if owner == Some("local-user") && resident_selector(workspace.as_ref().map(|id| id.as_str())) {
+        // Even a previously loaded project must still be trusted at dispatch.
+        let directory = root
+            .as_deref()
+            .filter(|path| path.is_absolute())
+            .and_then(FsPath::to_str);
+        return handle
+            .block_on(crate::model_scope::resident_model_scope(
+                inputs,
+                workspace.map(|id| id.as_str().to_owned()),
+                directory.map(str::to_owned),
+            ))
+            .map_err(|_| ModelSelectionError::Unavailable);
+    }
     let routes = crate::model_scope::transcript_routes(
         inputs,
         owner,
@@ -432,8 +469,42 @@ pub(crate) fn transcript_model_routes(
     )
     .map_err(|_| ModelSelectionError::Unavailable)?;
     // The plugin runs this synchronous resolver on a blocking worker.
-    tokio::runtime::Handle::try_current()
-        .map_err(|_| ModelSelectionError::Unavailable)?
+    handle
         .block_on(routes.resolve(inputs))
         .map_err(|_| ModelSelectionError::Unavailable)
+}
+
+/// A normal /cd migrates the session. A temporary worktree changes only the
+/// execution directory, and an explicit workspace always takes precedence.
+pub(crate) async fn session_location(
+    context: &cordis_rs::Context,
+    session_id: &SessionId,
+) -> Result<Option<context_management_contracts::session::SessionDirectory>, ModelSelectionError> {
+    use model_access_contracts::ModelSelectionError::Unavailable;
+    let location = context
+        .get::<SessionService>()
+        .map_err(|_| Unavailable)?
+        .call(|service, _| service.api.get_workspace(session_id))
+        .map_err(|_| Unavailable)?;
+    let mut location = match location {
+        Ok(location) => location,
+        Err(SessionError::NotFound) => return Ok(None),
+        Err(_) => return Err(Unavailable),
+    };
+    if location.id.is_none() {
+        let worktrees = match context.get::<SessionWorktreeService>() {
+            Ok(service) => service,
+            Err(cordis_rs::ServiceLookupError::Missing { .. }) => return Ok(Some(location)),
+            Err(_) => return Err(Unavailable),
+        };
+        if let Some(tree) = worktrees
+            .call_async(|service, _| async move { service.api.active_worktree(session_id).await })
+            .await
+            .map_err(|_| Unavailable)?
+            .map_err(|_| Unavailable)?
+        {
+            location.cwd = Some(tree.original_cwd);
+        }
+    }
+    Ok(Some(location))
 }

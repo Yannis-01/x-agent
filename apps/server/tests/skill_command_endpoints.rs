@@ -1496,6 +1496,56 @@ async fn command_status(
     .await
 }
 
+/// 会话命令在 v1 和 v2 的契约里都有登记，v1 路径的行为与 v2 路径一致：请求里
+/// 没有 `command` 时两个版本都拒绝，`parts` 不能代替 `command`。
+#[tokio::test]
+async fn the_session_command_is_served_on_the_v1_path_as_on_the_v2_path() {
+    let server = start(SERIAL.lock().await).await;
+    let address = server.address;
+    let (status, created) = request(
+        address,
+        "POST",
+        "/api/v1/session",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+    let session_id = created["id"].as_str().expect("a session id");
+
+    let bodies = [
+        serde_json::json!({}),
+        serde_json::json!({
+            "parts": [{"type": "file", "mime": "text/plain", "url": "data:text/plain;base64,aGk="}]
+        }),
+    ];
+    for body in bodies {
+        let (status_v1, answer_v1) = request(
+            address,
+            "POST",
+            &format!("/api/v1/session/{session_id}/command"),
+            Some(LAUNCHER),
+            Some(&body),
+        )
+        .await;
+        let (status_v2, answer_v2) = request(
+            address,
+            "POST",
+            &format!("/api/v2/session/{session_id}/command"),
+            Some(LAUNCHER),
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status_v1, 400, "{body}: {answer_v1}");
+        assert_eq!(status_v2, status_v1, "{body}: {answer_v2}");
+        assert_eq!(answer_v1, answer_v2, "{body}");
+        let answer = answer_v1.to_string();
+        assert!(answer.contains("Command is required"), "{body}: {answer}");
+        assert!(!answer.contains("commandUuid"), "{body}: {answer}");
+    }
+    server.serve.abort();
+}
+
 /// 文件头中的调用控制字段决定用户和模型各自能否调用。
 #[tokio::test]
 async fn the_calling_switches_in_the_frontmatter_are_enforced() {

@@ -1,5 +1,5 @@
 //! Bounded OTLP/HTTP batches. Retry the identical bytes only for transient errors.
-use crate::{Config, LOG_TARGET, diagnostics::Diagnostics, wire::encode};
+use crate::{LOG_TARGET, config::Target, diagnostics::Diagnostics, wire::encode};
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse;
 use prost::Message;
 use reqwest::{
@@ -14,12 +14,62 @@ const INTERVAL: Duration = Duration::from_secs(1);
 const TIMEOUT: Duration = Duration::from_secs(3);
 const RETRIES: u32 = 2;
 
-pub(crate) fn client(config: &Config) -> Result<Client, reqwest::Error> {
+// A client owns exactly one target's credentials, TLS identity and trust roots.
+// Only this module can pair that client with its validated same-origin URLs.
+pub(crate) struct Destination {
+    client: Client,
+    url: reqwest::Url,
+    signal: Signal,
+}
+
+#[derive(Default)]
+pub(crate) struct Routes {
+    pub traces: Option<Destination>,
+    pub metrics: Option<Destination>,
+    pub logs: Option<Destination>,
+}
+
+impl Routes {
+    pub fn build(targets: Vec<Target>) -> Self {
+        let mut routes = Self::default();
+        for target in targets {
+            let Ok(client) = client(&target) else {
+                tracing::warn!(target: LOG_TARGET, "OTel target client unavailable");
+                continue;
+            };
+            let route = |url, signal| Destination {
+                client: client.clone(),
+                url,
+                signal,
+            };
+            if let Some(url) = target.traces {
+                routes.traces = Some(route(url, Signal::Trace));
+            }
+            if let Some(url) = target.metrics {
+                routes.metrics = Some(route(url, Signal::Metrics));
+            }
+            if let Some(url) = target.logs {
+                routes.logs = Some(route(url, Signal::Logs));
+            }
+        }
+        routes
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.traces.is_none() && self.metrics.is_none() && self.logs.is_none()
+    }
+}
+
+fn client(config: &Target) -> Result<Client, reqwest::Error> {
     let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
+        .default_headers(config.headers.clone())
         .no_proxy()
         .timeout(TIMEOUT);
+    if let Some(identity) = &config.identity {
+        builder = builder.identity(identity.clone());
+    }
     for root in &config.roots {
         builder = builder.add_root_certificate(root.clone());
     }
@@ -27,8 +77,7 @@ pub(crate) fn client(config: &Config) -> Result<Client, reqwest::Error> {
 }
 
 pub(crate) async fn send(
-    client: Client,
-    config: Config,
+    destination: Destination,
     mut rx: crate::queue::Queues,
     stats: &Diagnostics,
 ) {
@@ -40,15 +89,21 @@ pub(crate) async fn send(
         }
         let deadline = Instant::now() + INTERVAL;
         let mut batch = Vec::with_capacity(BATCH);
+        let mut size = first.encoded_len();
         batch.push(first);
-        while batch.len() < BATCH {
+        // Leave headroom for the last span and the resource envelope on the
+        // 8 MiB endpoint. A single operation may carry two bounded bodies.
+        while batch.len() < BATCH && size < 4 * 1024 * 1024 {
             match timeout_at(deadline, rx.recv()).await {
-                Ok(Some(span)) => batch.push(span),
+                Ok(Some(span)) => {
+                    size += span.encoded_len();
+                    batch.push(span)
+                }
                 _ => break,
             }
         }
         let count = batch.len();
-        match upload(&client, &config, encode(batch)).await {
+        match upload(&destination, encode(batch)).await {
             Err(failure) => {
                 if failure.reason == "partial_success" {
                     stats.partial_batches.inc();
@@ -78,17 +133,62 @@ struct Failure {
     retry_after: Option<Duration>,
 }
 
-async fn upload(client: &Client, config: &Config, body: Vec<u8>) -> Result<(), Failure> {
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Signal {
+    Trace,
+    Metrics,
+    Logs,
+}
+
+pub(crate) async fn send_signal(
+    destination: Option<Destination>,
+    mut batches: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    failures: &crate::diagnostics::Counter,
+) {
+    let mut unavailable = false;
+    let Some(destination) = destination else {
+        return;
+    };
+    let signal = destination.signal;
+    while let Some(body) = batches.recv().await {
+        match upload(&destination, body).await {
+            Ok(()) => {
+                if unavailable {
+                    tracing::info!(target: LOG_TARGET, ?signal, "OTel signal export recovered");
+                }
+                unavailable = false;
+            }
+            Err(err) => {
+                failures.inc();
+                if !unavailable {
+                    tracing::warn!(target: LOG_TARGET, ?signal, status=err.status, reason=err.reason, "OTel signal export incomplete");
+                }
+                unavailable = true;
+                if let Some(delay) = err.retry_after {
+                    sleep(delay).await;
+                }
+            }
+        }
+    }
+}
+
+async fn upload(destination: &Destination, body: Vec<u8>) -> Result<(), Failure> {
+    let Destination {
+        client,
+        url,
+        signal,
+    } = destination;
     for attempt in 0..=RETRIES {
         let result = client
-            .post(config.endpoint.clone())
-            .headers(config.headers.clone())
+            .post(url.clone())
             .header(CONTENT_TYPE, "application/x-protobuf")
             .body(body.clone())
             .send()
             .await;
         let failure = match result {
-            Ok(response) if response.status().is_success() => return accepted(response).await,
+            Ok(response) if response.status().is_success() => {
+                return accepted(response, *signal).await;
+            }
             Ok(response) => {
                 let status = response.status().as_u16();
                 let mut failure = Failure {
@@ -141,7 +241,7 @@ fn retry_after(value: &str, now: std::time::SystemTime) -> Option<Duration> {
 
 // Never retry partial success: a second copy would duplicate the accepted spans.
 // Do not retain an unbounded proxy error page or log the server-provided message.
-async fn accepted(mut response: Response) -> Result<(), Failure> {
+async fn accepted(mut response: Response, signal: Signal) -> Result<(), Failure> {
     let status = response.status().as_u16();
     let invalid = || Failure {
         status,
@@ -162,8 +262,23 @@ async fn accepted(mut response: Response) -> Result<(), Failure> {
     let rejected = if !bytes.is_empty() && (json || bytes.first() == Some(&b'{')) {
         json_rejected(&bytes).ok_or_else(invalid)?
     } else {
-        let ack = ExportTraceServiceResponse::decode(bytes.as_slice()).map_err(|_| invalid())?;
-        ack.partial_success.is_some_and(|p| p.rejected_spans != 0)
+        use opentelemetry_proto::tonic::collector::{
+            logs::v1::ExportLogsServiceResponse, metrics::v1::ExportMetricsServiceResponse,
+        };
+        match signal {
+            Signal::Trace => ExportTraceServiceResponse::decode(bytes.as_slice())
+                .map_err(|_| invalid())?
+                .partial_success
+                .is_some_and(|p| p.rejected_spans != 0),
+            Signal::Metrics => ExportMetricsServiceResponse::decode(bytes.as_slice())
+                .map_err(|_| invalid())?
+                .partial_success
+                .is_some_and(|p| p.rejected_data_points != 0),
+            Signal::Logs => ExportLogsServiceResponse::decode(bytes.as_slice())
+                .map_err(|_| invalid())?
+                .partial_success
+                .is_some_and(|p| p.rejected_log_records != 0),
+        }
     };
     if rejected {
         return Err(Failure {
@@ -196,7 +311,11 @@ fn json_rejected(bytes: &[u8]) -> Option<bool> {
         return Some(rejected);
     }
     if let Some(partial) = object.get("partialSuccess") {
-        return match partial.as_object()?.get("rejectedSpans") {
+        let obj = partial.as_object()?;
+        return match ["rejectedSpans", "rejectedLogRecords", "rejectedDataPoints"]
+            .iter()
+            .find_map(|key| obj.get(*key))
+        {
             None => Some(false),
             Some(n) => n
                 .as_u64()

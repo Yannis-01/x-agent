@@ -38,8 +38,9 @@ use core_runtime_services::http_server::HttpServerService;
 use model_access_contracts::LlmRuntimeService;
 use model_selection_contracts::services::ModelSelector;
 
-use crate::codeagent::context::{Context, MessageAdapters, ToolPhaseTracker};
+use crate::codeagent::context::{Context, MessageAdapters, SessionPublicFacts, ToolPhaseTracker};
 use crate::codeagent::event_envelope::unpack;
+use context_management_contracts::session::session::ParentType;
 
 /// 日志 target。
 const LOG_TARGET: &str = "codeagent_context";
@@ -337,12 +338,21 @@ fn fill_session_usage(sessions: &SessionService, body: &mut serde_json::Value) {
 /// 会话关闭时撤销登记：会话已离开会话插件的内存，下一次使用必须重新走
 /// `create_session_context` 的恢复路径，而不是继续拿旧句柄去读。
 /// 事件来自其他插件，按全局监听注册；登记失败不阻断会话事件发布方。
+/// 创建/恢复载荷里的目录与父子关系一并登记为公开事实，供轮尾用量信封带出。
 fn register_recovery(context: &PluginRunContext, api: &Arc<Context>) -> Result<(), ResourceError> {
     context.on(Listener::<SessionCreatedEvent>::observer({
         let api = Arc::clone(api);
         move |_, envelope| {
-            let (session_id, _) = unpack(envelope);
+            let (session_id, payload) = unpack(envelope);
             api.register_session(&session_id);
+            api.register_public_facts(&session_id, SessionPublicFacts {
+                directory: payload.cwd.to_string_lossy().into_owned(),
+                parent_session_id: payload
+                    .parent_session_id
+                    .as_ref()
+                    .map(|parent| parent.as_str().to_owned()),
+                parent_type: parent_type_text(Some(payload.parent_type)),
+            });
             async { Ok(()) }
         }
     })
@@ -350,8 +360,16 @@ fn register_recovery(context: &PluginRunContext, api: &Arc<Context>) -> Result<(
     context.on(Listener::<SessionStateRestoredEvent>::observer({
         let api = Arc::clone(api);
         move |_, envelope| {
-            let (session_id, _) = unpack(envelope);
+            let (session_id, payload) = unpack(envelope);
             api.register_session(&session_id);
+            api.register_public_facts(&session_id, SessionPublicFacts {
+                directory: payload.cwd.to_string_lossy().into_owned(),
+                parent_session_id: payload
+                    .parent_session_id
+                    .as_ref()
+                    .map(|parent| parent.as_str().to_owned()),
+                parent_type: parent_type_text(payload.parent_type),
+            });
             async { Ok(()) }
         }
     })
@@ -366,4 +384,13 @@ fn register_recovery(context: &PluginRunContext, api: &Arc<Context>) -> Result<(
     })
     .options(ListenerOptions::global()))?;
     Ok(())
+}
+
+/// 父子关系形态的序列化取值（与载荷上 `ParentType` 的 serde 形态一致）。
+fn parent_type_text(parent_type: Option<ParentType>) -> Option<String> {
+    parent_type.and_then(|parent_type| {
+        serde_json::to_value(parent_type)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+    })
 }

@@ -21,7 +21,7 @@ use std::convert::Infallible;
 use std::io;
 use std::sync::Arc;
 
-use crate::codeagent::event_envelope::envelope_for;
+use crate::codeagent::event_envelope::public_envelope_for;
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path};
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::session::file_backup::{
@@ -233,7 +233,7 @@ impl FileBackupEvents for CordisFileBackupEvents {
         // 业务属性为空、会话 ID 写在外层：历史版本曾带全量状态副本导致事件膨胀（AR-FB-03）。
         if let Err(error) =
             self.ctx
-                .emit::<FileHistoryUpdatedEvent>(envelope_for::<FileHistoryUpdatedEvent, _>(
+                .emit::<FileHistoryUpdatedEvent>(public_envelope_for::<FileHistoryUpdatedEvent, _>(
                     session_id,
                     FileHistoryUpdatedPayload {},
                 ))

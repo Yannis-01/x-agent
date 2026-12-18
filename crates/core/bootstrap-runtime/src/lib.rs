@@ -148,16 +148,28 @@ fn router_with_transport(
             .is_some()
         },
         move |event: codeagent_plugin_http_server::LifecycleEvent| {
-            use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
+            use core_runtime_services::event_scopes::EventScopesService;
             if let Some(context) = &event_context
-                && let Ok(bus) = context.get::<SseEventBusService>()
+                && let Ok(scopes) = context.get::<EventScopesService>()
+                && let Ok(directory) = scopes.call(|service, _| service.clone())
             {
-                let input = core_contracts::sse_event::EventAppendInput::new(
-                    event.event_type,
-                    None,
-                    event.payload,
-                );
-                let _ = bus.call(|service, _| service.append(input));
+                let event_type = event.event_type;
+                let payload = event.payload;
+                // 进程级生命周期事实改走统一信封：经 process binding 落账并带
+                // global_delivery，工作区视图也能读到（目标 8）。发布闭包是同步的，
+                // 不能等待回执：派发后即返回，保持原直写口即发即忘的语义。
+                tokio::spawn(async move {
+                    if let Err(error) =
+                        crate::service::process_events::publish(&directory, event_type, payload)
+                            .await
+                    {
+                        tracing::warn!(
+                            target: crate::service::process_events::LOG_TARGET,
+                            error = ?error,
+                            "server lifecycle event publication failed"
+                        );
+                    }
+                });
             }
         },
     );

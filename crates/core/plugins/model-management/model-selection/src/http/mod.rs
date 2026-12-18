@@ -93,8 +93,9 @@ pub struct CatalogAuthorization {
     pub scope: Option<ModelRouteScope>,
     /// Whether the desktop "default" pointer may be projected.
     pub desktop_default: bool,
-    /// Whether the request was authorized through the desktop install directory.
-    pub desktop_bin: bool,
+    /// Host verified a desktop catalog read for the resolved user or project scope.
+    /// This never authorizes provider management or writes.
+    pub desktop_read: bool,
 }
 
 /// Failure to resolve a catalog scope.
@@ -339,10 +340,10 @@ async fn catalog_response(
         None => CatalogAuthorization {
             scope: owner.map(|owner| ModelRouteScope::new(owner, None)),
             desktop_default: false,
-            desktop_bin: false,
+            desktop_read: false,
         },
     };
-    if !providers_read && !authorization.desktop_bin {
+    if !providers_read && !authorization.desktop_read {
         return missing_catalog_scope();
     }
 

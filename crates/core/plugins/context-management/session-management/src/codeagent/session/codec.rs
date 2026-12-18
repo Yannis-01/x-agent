@@ -29,6 +29,8 @@ use crate::codeagent::session::ids::APP_VERSION;
 
 /// init 条目顶层 `subtype` 的取值。
 pub const INIT_SUBTYPE: &str = "init";
+/// 元数据事实条目的 `subtype`（`type=system` 的 `MetadataChanged`）。
+pub const METADATA_SUBTYPE: &str = "metadata_changed";
 /// 压缩边界条目顶层 `subtype` 的取值。
 pub const COMPACT_BOUNDARY_SUBTYPE: &str = "compact_boundary";
 /// 回退边界条目顶层 `subtype` 的取值。
@@ -37,6 +39,11 @@ pub const REVERT_BOUNDARY_SUBTYPE: &str = "revert_boundary";
 pub const COMMAND_SUBTYPE: &str = "command";
 /// hook 结果消息的 `subtype`。
 pub const HOOK_RESULT_SUBTYPE: &str = "hook_result";
+
+/// 记录当前工作目录的元数据写入方名（`MetadataChanged.plugin_name`）。
+pub const CWD_META_PLUGIN: &str = "session-meta-cwd";
+/// 当前工作目录在元数据里的字段名（`MetadataChanged.name`）。
+pub const CWD_META_FIELD: &str = "cwd";
 
 /// 占位标题前缀：`trim()` 后为空或以任一前缀开头的标题在标题回退链中被跳过。
 pub const PLACEHOLDER_TITLE_PREFIXES: [&str; 5] = [
@@ -66,6 +73,14 @@ const PROVIDER_ID: &str = "providerId";
 const MODEL_ID: &str = "modelId";
 /// 真实用户提示的标记：产生方在消息头元数据里写 `true`，条目落为顶层 `isUserPrompt`。
 const USER_PROMPT: &str = "isUserPrompt";
+/// 元数据事实条目的写入方字段（`MetadataChanged.plugin_name`）。
+const META_PLUGIN: &str = "plugin_name";
+/// 元数据事实条目的字段名字段（`MetadataChanged.name`）。
+const META_NAME: &str = "name";
+/// 元数据事实条目的值字段（`MetadataChanged.value`）。
+const META_VALUE: &str = "value";
+/// 元数据事实条目的删除标记（`MetadataChanged.deleted`）。
+const META_DELETED: &str = "deleted";
 
 /// 从 init 条目恢复的会话上下文。
 #[derive(Debug, Clone)]
@@ -332,6 +347,39 @@ pub fn project(entry: &EntryValue) -> Projected {
         return Projected::Other;
     };
     project_message(message).map_or(Projected::Other, Projected::Message)
+}
+
+/// 一条转录条目对会话当前工作目录的影响。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CwdMetaChange {
+    /// 不是 cwd 元数据事实。
+    NotCwd,
+    /// 当前工作目录被写成这个目录。
+    Set(PathBuf),
+    /// 当前工作目录被删除（或写成非法值）：恢复时回退到记录目录。
+    Cleared,
+}
+
+/// 解析 `MetadataChanged` 条目里的 cwd 事实。
+///
+/// 只认 `type=system`、`subtype=metadata_changed`、`plugin_name=session-meta-cwd`、
+/// `name=cwd` 的条目：其他写入方的同名键不是会话工作目录。`deleted=true` 或值不是字符串时按
+/// 删除处理；值按写入时的路径字符串恢复，不做规范化（与 init 条目一致）。
+pub fn cwd_meta_change(entry: &EntryValue) -> CwdMetaChange {
+    if entry.get(TYPE).and_then(Value::as_str) != Some("system")
+        || entry.get(SUBTYPE).and_then(Value::as_str) != Some(METADATA_SUBTYPE)
+        || entry.get(META_PLUGIN).and_then(Value::as_str) != Some(CWD_META_PLUGIN)
+        || entry.get(META_NAME).and_then(Value::as_str) != Some(CWD_META_FIELD)
+    {
+        return CwdMetaChange::NotCwd;
+    }
+    if entry.get(META_DELETED).and_then(Value::as_bool) == Some(true) {
+        return CwdMetaChange::Cleared;
+    }
+    match entry.get(META_VALUE).and_then(Value::as_str) {
+        Some(directory) if !directory.is_empty() => CwdMetaChange::Set(PathBuf::from(directory)),
+        _ => CwdMetaChange::Cleared,
+    }
 }
 
 /// 边界条目：边界消息只带消息标识。

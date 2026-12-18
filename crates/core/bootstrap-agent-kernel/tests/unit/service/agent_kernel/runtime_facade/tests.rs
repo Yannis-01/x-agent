@@ -1,7 +1,6 @@
 //! PR-9 facade 单元测试：错误/终态映射、输入规范化、opt-in 决策。
 
 use super::*;
-use crate::AgentKernelStartup;
 use agent_runtime_contracts::execution_and_scheduling::{AgentOptions, LoopLimits, Prompt};
 use core_contracts::agent_kernel::{KernelError, KernelErrorCode};
 
@@ -146,31 +145,6 @@ fn normalize_trims_and_sorts_like_v2() {
     // 正文不裁剪（与 v2 一致：只校验非空）。
     assert_eq!(normalized.prompt.text, " hello ");
     let _ = LoopLimits::default();
-}
-
-#[test]
-fn opt_in_defaults_to_v2() {
-    let startup = AgentKernelStartup::default();
-    assert!(!startup.enabled);
-    assert!(!startup.facade);
-    assert!(!startup.facade_requested());
-    // facade 单独开启不生效：必须同时开启并行装配。
-    let facade_only = AgentKernelStartup {
-        enabled: false,
-        facade: true,
-    };
-    assert!(!facade_only.facade_requested());
-    // 并行装配单独开启仍是 PR-6 语义：v2 权威，不替代。
-    let parallel_only = AgentKernelStartup {
-        enabled: true,
-        facade: false,
-    };
-    assert!(!parallel_only.facade_requested());
-    let both = AgentKernelStartup {
-        enabled: true,
-        facade: true,
-    };
-    assert!(both.facade_requested());
 }
 
 /// 实例复用合并规则逐字段镜像 v2 admission::merge_options：身份必须一致，

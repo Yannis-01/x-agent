@@ -65,3 +65,43 @@ fn the_event_declares_the_envelope_as_its_argument() {
         properties(),
     ));
 }
+
+/// 信封路径的记录按序列化后的领域属性落账：目录、状态与原因各占一个键，
+/// 状态取值与读侧翻译词表一致，原因没有内容时保持 `null`。
+#[test]
+fn properties_serialize_with_the_wire_status_vocabulary() {
+    for (status, wire) in [
+        (LspStatus::Initialized, "initialized"),
+        (LspStatus::Reinitializing, "reinitializing"),
+        (LspStatus::Shutdown, "shutdown"),
+        (LspStatus::Failed, "failed"),
+    ] {
+        let properties = LspUpdatedProperties {
+            workspace: "D:/work/project".into(),
+            status,
+            error: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&properties).unwrap(),
+            serde_json::json!({
+                "workspace": "D:/work/project",
+                "status": wire,
+                "error": null,
+            }),
+            "{wire}"
+        );
+    }
+    let failed = LspUpdatedProperties {
+        workspace: "D:/work/project".into(),
+        status: LspStatus::Failed,
+        error: Some("server crashed".into()),
+    };
+    assert_eq!(
+        serde_json::to_value(&failed).unwrap(),
+        serde_json::json!({
+            "workspace": "D:/work/project",
+            "status": "failed",
+            "error": "server crashed",
+        })
+    );
+}

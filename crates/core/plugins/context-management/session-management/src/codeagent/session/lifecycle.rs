@@ -26,7 +26,10 @@ use context_management_contracts::transcript::{
 use core_contracts::{SessionId, WorkspaceId};
 use serde_json::Value;
 
-use super::codec::{InitInfo, Projected, init_entry, op_entry, permission_mode_name, project};
+use super::codec::{
+    CwdMetaChange, InitInfo, Projected, cwd_meta_change, init_entry, op_entry,
+    permission_mode_name, project,
+};
 use super::ids::{APP_VERSION, generate_session_id, legacy_message_id};
 use super::message_api::{live_entry, lock_target};
 use super::message_log::{MessageLog, Op};
@@ -453,6 +456,7 @@ impl Session {
             init,
             messages: _,
             entry_cwd,
+            metadata_cwd,
         } = restored;
         let (log, dropped_unreadable) = replay_records(records.iter(), session_id);
         // 汇总后只记一条：恢复循环会遍历整份转录，逐条记录只会在高频读路径上刷屏。
@@ -465,8 +469,14 @@ impl Session {
                 "transcript_entry_dropped_on_restore"
             );
         }
-        let context =
-            self.restored_context(session_id, &init, entry_cwd, cwd, parent_session_id)?;
+        let context = self.restored_context(
+            session_id,
+            &init,
+            entry_cwd,
+            metadata_cwd,
+            cwd,
+            parent_session_id,
+        )?;
         // 创建时刻取转录里记录的首个写入时间，不能用本次恢复的时钟：否则每次恢复都会把
         // 会话"变新"。都没有可靠时间时记 0（未知），不伪造当前时刻。
         let created_at_ms = restored_created_at(records);
@@ -494,12 +504,16 @@ impl Session {
         })
     }
 
-    /// 恢复出的上下文：工作目录覆写 → init 记录 → 条目顶层 → 当前目录。
+    /// 恢复出的上下文：工作目录覆写 → cwd 元数据事实 → init 记录 → 条目顶层 → 当前目录。
     ///
     /// 创建时的工作目录（`original_cwd`）取转录 init 条目记录的目录，不随之后的 `cd` 改变；当前
-    /// 工作目录是工作区的 `cwd`，打开会话时的覆写只改变它。工作区由转录记录的目录构造，init 条目
-    /// 记录了工作区 ID 时一并填入；只有工作区 ID、没有目录时 `cwd` 与项目目录都为空
+    /// 工作目录取转录里最后一次 cwd 元数据事实（`cd` 的结果），没有事实时回退记录目录，打开会话
+    /// 时的覆写只改变它——覆写不参与数据目录推导。工作区由转录记录的目录构造，init 条目记录了
+    /// 工作区 ID 时一并填入；只有工作区 ID、没有目录时 `cwd` 与项目目录都为空
     /// （`TODO(workspace-table)`）。
+    ///
+    /// 数据目录（`session_project_dir`）按磁盘事实推导：`cd` 把握手与会话目录迁到新项目目录，
+    /// 因此取最后一次 cwd 元数据事实的目录；没有事实的旧转录取 init 记录目录。
     ///
     /// 父会话取「init 记录 → 打开时的父会话断言」：两者不一致时按 init 记录返回，不伪造事实；
     /// 只有 init 缺失或不含父会话（旧子代理转录没有 init 的边界）时才用断言补位。
@@ -508,10 +522,11 @@ impl Session {
         session_id: &SessionId,
         init: &Option<InitInfo>,
         entry_cwd: Option<PathBuf>,
+        metadata_cwd: Option<PathBuf>,
         cwd: Option<PathBuf>,
         parent_session_id: Option<&SessionId>,
     ) -> Result<SessionContext, SessionError> {
-        // 创建时的工作目录与项目目录取转录记录的目录，覆写只改变本次的工作目录。
+        // 创建时的工作目录取转录 init 记录（没有时取条目顶层记录）的目录。
         let recorded_cwd = init
             .as_ref()
             .map(|info| info.cwd.clone())
@@ -548,17 +563,18 @@ impl Session {
                 )
             }
         };
-        // 恢复时的工作目录覆写只改变本次会话的工作区 `cwd`。
-        if let Some(cwd) = cwd {
-            workspace.cwd = Some(cwd);
+        // 当前目录：覆写 > 最后一次 cwd 元数据事实 > 记录目录（旧转录没有事实）。
+        if let Some(current) = cwd.or(metadata_cwd.clone()) {
+            workspace.cwd = Some(current);
         }
-        // 数据仍在其记录目录（创建时的工作目录）对应的项目目录下，直到 `cd` 把它迁走；
-        // 工作区只有 `id` 时创建目录未知，项目目录留空。
-        let session_project_dir = if original_cwd.as_os_str().is_empty() {
+        // 数据目录按磁盘事实推导：`cd` 把握手与会话目录迁到新项目目录；没有事实的旧转录取
+        // 记录目录。工作区只有 `id` 时两者都未知，项目目录留空。
+        let data_cwd = metadata_cwd
+            .or_else(|| (!original_cwd.as_os_str().is_empty()).then_some(original_cwd.clone()));
+        let session_project_dir = match data_cwd {
+            Some(directory) => self.inner.config.session_project_dir(&directory),
             // TODO(workspace-table): 工作区表落地后按 id 补全项目目录。
-            PathBuf::new()
-        } else {
-            self.inner.config.session_project_dir(&original_cwd)
+            None => PathBuf::new(),
         };
         Ok(SessionContext {
             session_id: session_id.clone(),
@@ -861,6 +877,8 @@ struct Restored {
     messages: Vec<Message>,
     /// 首条带非空顶层 `cwd` 的条目记录的工作目录。
     entry_cwd: Option<PathBuf>,
+    /// 转录里最后一次 cwd 元数据事实给出的当前工作目录；`cd` 之后就是新目录。
+    metadata_cwd: Option<PathBuf>,
 }
 
 /// 按修订顺序投影转录条目：首个 `Init` 给出会话身份，`Message` 按序收集（空 `id` 按会话 ID 与
@@ -875,6 +893,12 @@ fn restore(session_id: &SessionId, records: &[EntryRecord]) -> Restored {
                 .and_then(Value::as_str)
                 .filter(|cwd| !cwd.is_empty())
                 .map(PathBuf::from);
+        }
+        // cwd 元数据事实按修订顺序覆盖：最后一条决定当前目录，删除则回到记录目录。
+        match cwd_meta_change(entry) {
+            CwdMetaChange::Set(directory) => restored.metadata_cwd = Some(directory),
+            CwdMetaChange::Cleared => restored.metadata_cwd = None,
+            CwdMetaChange::NotCwd => {}
         }
         match project(entry) {
             Projected::Init(info) => {

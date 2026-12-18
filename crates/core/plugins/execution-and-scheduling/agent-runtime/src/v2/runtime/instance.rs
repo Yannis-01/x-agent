@@ -229,7 +229,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             source: (!options.source.is_empty()).then(|| options.source.clone()),
             interactive: self.interactive,
             // 继承结构已扁平化进 identity：树字段保留给旧消费方，运行时不再构造它。
-            inheritance_tree: None,
             // 配置快照随选项冻结：工具策略、模型与展示字段都在这里，同一实例的 Run 共享。
             presenter: options.presenter.clone(),
         }
@@ -469,6 +468,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         recovery::admit(
             &self.ctx,
             RunAgentRequest {
+                input_id: None,
                 session_id: self.session_id.clone(),
                 prompt: prompt.clone(),
                 agent_options: state.options.clone(),

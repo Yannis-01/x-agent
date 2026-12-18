@@ -406,6 +406,17 @@ pub(super) fn register(
                 }),
             );
             req.cwd = payload.directory.clone();
+            // Bind the new cwd before running its hooks: the real cd path reaches
+            // `event_result` directly, which does not auto-prepare session-scoped
+            // settings (run() only auto-prepares when session_id is empty).
+            if engine
+                .0
+                .prepare_settings(Some(&session), &payload.directory, false)
+                .await
+                .is_err()
+            {
+                tracing::warn!("hook.session_settings_preparation_failed");
+            }
             let batch = super::event_result(&engine, req.clone()).await;
             if engine
                 .0

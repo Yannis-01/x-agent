@@ -1,4 +1,6 @@
 //! Dedicated credentials and destination. Never consult the host's OTLP environment.
+mod auth;
+pub(crate) mod settings;
 use crate::env_access;
 use reqwest::{
     Url,
@@ -10,12 +12,25 @@ use std::{fmt, io::Read, path::Path};
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 32;
 
-/// Validated, plugin-private destination. Deliberately has no Debug or serialization.
+/// An explicit snapshot for embedders, or instructions to resolve the host's
+/// user settings once Cordis services are available. Never log either form.
 #[derive(Clone)]
-pub struct Config {
-    pub(crate) endpoint: Url,
+pub struct Config(pub(crate) Source);
+
+#[derive(Clone)]
+pub(crate) enum Source {
+    Hosted,
+    Explicit(Box<Target>),
+}
+
+#[derive(Clone)]
+pub(crate) struct Target {
+    pub(crate) traces: Option<Url>,
+    pub(crate) metrics: Option<Url>,
+    pub(crate) logs: Option<Url>,
     pub(crate) headers: HeaderMap,
     pub(crate) roots: Vec<reqwest::Certificate>,
+    pub(crate) identity: Option<reqwest::Identity>,
 }
 
 /// Invalid or incomplete opt-in configuration. No secret or destination in diagnostics.
@@ -58,37 +73,59 @@ impl Config {
         if !flag(env_access::ENABLED)? {
             return Ok(None);
         }
-        let endpoint = traces_endpoint(
-            &get(env_access::ENDPOINT)?.ok_or(ConfigError)?,
-            flag(env_access::ALLOW_HTTP)?,
-        )?;
-        let roots = match get(env_access::CA_FILE)? {
-            Some(path) if endpoint.scheme() == "https" => {
-                let pem = read_local(&path, 1024 * 1024)?;
-                let roots = reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| ConfigError)?;
-                if roots.is_empty() {
-                    return Err(ConfigError);
-                }
-                roots
-            }
-            Some(_) => return Err(ConfigError),
-            None => Vec::new(),
+        let allow_http = flag(env_access::ALLOW_HTTP)?;
+        let endpoint = parse_endpoint(&get(env_access::ENDPOINT)?.ok_or(ConfigError)?, allow_http)?;
+        // All three requests reuse the same credentials. Never forward them to another origin.
+        let extra = |key| -> Result<Option<Url>, ConfigError> {
+            get(key)?
+                .map(|raw| {
+                    let url = parse_endpoint(&raw, allow_http)?;
+                    if url.origin() != endpoint.origin() || url == endpoint {
+                        return Err(ConfigError);
+                    }
+                    Ok(url)
+                })
+                .transpose()
         };
+        let metrics = extra(env_access::METRICS)?;
+        let logs = extra(env_access::LOGS)?;
+        if logs.is_some() && logs == metrics {
+            return Err(ConfigError);
+        }
+        let roots = roots(get(env_access::CA_FILE)?.as_deref(), &endpoint)?;
         let headers = match (get(env_access::HEADERS)?, get(env_access::HEADERS_FILE)?) {
             (None, None) => HeaderMap::new(),
             (Some(value), None) => parse_headers(value.as_bytes())?,
             (None, Some(path)) => parse_headers(&read_local(&path, MAX_HEADER_BYTES)?)?,
             (Some(_), Some(_)) => return Err(ConfigError),
         };
-        Ok(Some(Self {
-            endpoint,
+        Ok(Some(Self(Source::Explicit(Box::new(Target {
+            traces: Some(endpoint),
+            metrics,
+            logs,
             headers,
             roots,
-        }))
+            identity: None,
+        })))))
     }
 }
 
-fn traces_endpoint(raw: &str, allow_http: bool) -> Result<Url, ConfigError> {
+fn roots(path: Option<&str>, endpoint: &Url) -> Result<Vec<reqwest::Certificate>, ConfigError> {
+    let Some(path) = path else {
+        return Ok(Vec::new());
+    };
+    if endpoint.scheme() != "https" {
+        return Err(ConfigError);
+    }
+    let pem = read_local(path, 1024 * 1024)?;
+    let roots = reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| ConfigError)?;
+    if roots.is_empty() {
+        return Err(ConfigError);
+    }
+    Ok(roots)
+}
+
+fn parse_endpoint(raw: &str, allow_http: bool) -> Result<Url, ConfigError> {
     // URL parsing alone normalizes empty userinfo, stray slashes and control characters.
     let (authority, _) = raw
         .split_once(':')

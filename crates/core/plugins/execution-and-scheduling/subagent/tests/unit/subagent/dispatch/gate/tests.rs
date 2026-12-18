@@ -172,6 +172,7 @@ fn record(agent_id: &str, parent_session: &str) -> DispatchRecord {
             parent_agent_id: Some(AgentId::from("lead")),
             depth: 1,
             form: subagent_contracts::subagent::SubagentForm::Sync,
+            bubbles_asks: false,
             definition_name: "reviewer".to_owned(),
             system_prompt: "You review changes.".to_owned(),
             presenter: AgentPresenter {

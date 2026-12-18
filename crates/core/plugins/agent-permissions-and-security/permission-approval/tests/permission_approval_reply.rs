@@ -71,6 +71,7 @@ async fn mount_with(
             .unwrap();
         EDITOR_HOSTS.lock().unwrap().push(host);
     }
+    support::session::mount(root).await;
     let clock = Arc::new(TestClock::default());
     let owner = root
         .spawn(
@@ -413,6 +414,7 @@ async fn sdv_approval_always_rule_applies() {
     }
     let rt = runtime();
     let root = rt.context();
+    support::session::mount(&root).await;
     let permission = support::permission_evaluate::mount_permission(&root, vec![]).await;
     support::permission_evaluate::open(&root, "default").await;
     let editor = Arc::new(MemoryEditor(root.get::<RuleManagementService>().unwrap()));
@@ -517,6 +519,7 @@ async fn sdv_approval_timeout_from_settings() {
         }
     }
     let rt = runtime();
+    support::session::mount(&rt.context()).await;
     let clock = Arc::new(TestClock::default());
     let owner = rt
         .context()

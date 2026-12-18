@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "trace/content.rs"]
+mod bodies;
+
 #[test]
 fn parallel_tools_and_approvals_finish_out_of_order() {
     let (tx, mut result) = crate::queue::channels(5, 5);

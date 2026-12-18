@@ -1,0 +1,53 @@
+{
+  "otelTelemetry": {
+    "type": "object",
+    "properties": {
+      "enabled": { "type": "boolean" },
+      "targets": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": ["endpoints", "auth"],
+          "properties": {
+            "name": { "type": "string" },
+            "endpoints": {
+              "type": "object",
+              "properties": {
+                "traces": { "type": "string" },
+                "metrics": { "type": "string" },
+                "logs": { "type": "string" }
+              }
+            },
+            "auth": {
+              "type": "object",
+              "required": ["type"],
+              "properties": {
+                "type": { "type": "string", "enum": ["none", "basic", "bearer", "apiKey", "headersFile"] },
+                "username": { "type": "string" },
+                "password": { "type": "string" },
+                "passwordEnv": { "type": "string" },
+                "passwordFile": { "type": "string" },
+                "token": { "type": "string" },
+                "tokenEnv": { "type": "string" },
+                "tokenFile": { "type": "string" },
+                "header": { "type": "string" },
+                "key": { "type": "string" },
+                "keyEnv": { "type": "string" },
+                "keyFile": { "type": "string" },
+                "file": { "type": "string" }
+              }
+            },
+            "tls": {
+              "type": "object",
+              "properties": {
+                "caFile": { "type": "string" },
+                "clientCertFile": { "type": "string" },
+                "clientKeyFile": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

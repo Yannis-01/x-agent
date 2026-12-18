@@ -5,11 +5,11 @@
 use super::*;
 
 /// 持有环境变量锁期间写入的进程级配置项：离开作用域时移除，断言失败也不残留。
-struct ScopedEnv(Vec<&'static str>);
+pub(super) struct ScopedEnv(Vec<&'static str>);
 
 impl ScopedEnv {
     /// 写入一组环境变量并登记；调用方须持有 `support::env_lock`。
-    fn set(entries: &[(&'static str, &str)]) -> Self {
+    pub(super) fn set(entries: &[(&'static str, &str)]) -> Self {
         let scope = Self(entries.iter().map(|(name, _)| *name).collect());
         for (name, value) in entries {
             scope.write(name, value);

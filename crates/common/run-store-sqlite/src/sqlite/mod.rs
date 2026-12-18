@@ -18,6 +18,7 @@ mod codec;
 mod load;
 mod persist;
 mod schema;
+mod transcript_export;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -295,8 +296,8 @@ impl RunStore for SqliteRunStore {
         request: PublishScan,
     ) -> BoxFuture<'a, Result<PublishBatch, KernelError>> {
         Box::pin(async move {
-            let turn_id = request.turn_id.clone();
-            self.read_turn(&turn_id, move |state| read::publish_scan(state, request))
+            let connection = self.lock()?;
+            load::load_publishable(&connection, request)
         })
     }
 }

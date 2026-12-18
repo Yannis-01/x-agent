@@ -1,4 +1,6 @@
 //! Exercise Cordis delivery, deactivation, and the actual OTLP/HTTP payload.
+#[path = "plugin/settings.rs"]
+mod settings;
 mod support;
 
 use agent_runtime_contracts::{
@@ -20,11 +22,24 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-async fn receive(stream: TcpStream) -> Vec<Span> {
+async fn receive_body(stream: TcpStream) -> (String, Vec<u8>) {
+    read_request(stream, Some("Basic cGs6c2s="), None).await
+}
+
+async fn read_request(
+    stream: TcpStream,
+    authorization: Option<&str>,
+    api_key: Option<&str>,
+) -> (String, Vec<u8>) {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).await.unwrap();
-    assert_eq!(line, "POST /tenant/collector/v1/traces HTTP/1.1\r\n");
+    let signal = line
+        .strip_prefix("POST /tenant/collector/v1/")
+        .unwrap()
+        .strip_suffix(" HTTP/1.1\r\n")
+        .unwrap()
+        .to_owned();
     let mut headers = std::collections::HashMap::new();
     loop {
         line.clear();
@@ -35,7 +50,11 @@ async fn receive(stream: TcpStream) -> Vec<Span> {
         let (key, value) = line.split_once(':').unwrap();
         headers.insert(key.to_ascii_lowercase(), value.trim().to_owned());
     }
-    assert_eq!(headers["authorization"], "Basic cGs6c2s=");
+    assert_eq!(
+        headers.get("authorization").map(String::as_str),
+        authorization
+    );
+    assert_eq!(headers.get("x-api-key").map(String::as_str), api_key);
     assert_eq!(headers["content-type"], "application/x-protobuf");
     let mut body = vec![0; headers["content-length"].parse().unwrap()];
     reader.read_exact(&mut body).await.unwrap();
@@ -44,10 +63,16 @@ async fn receive(stream: TcpStream) -> Vec<Span> {
         assert!(!body.windows(secret.len()).any(|s| s == secret.as_bytes()));
         assert!(headers.values().all(|value| !value.contains(secret)));
     }
-    let request = ExportTraceServiceRequest::decode(body.as_slice()).unwrap();
     reader.get_mut().write_all(
         b"HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     ).await.unwrap();
+    (signal, body)
+}
+
+async fn receive(stream: TcpStream) -> Vec<Span> {
+    let (path, body) = receive_body(stream).await;
+    assert_eq!(path, "traces");
+    let request = ExportTraceServiceRequest::decode(body.as_slice()).unwrap();
     request
         .resource_spans
         .into_iter()
@@ -117,6 +142,10 @@ fn by_run<'a>(spans: &'a [Span], run: &str, name: &str) -> &'a Span {
 }
 
 async fn mount() -> (Runtime, Activation, TcpListener) {
+    mount_with_signals(false).await
+}
+
+async fn mount_with_signals(all: bool) -> (Runtime, Activation, TcpListener) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!(
         "http://{}/tenant/collector/v1/traces",
@@ -125,6 +154,8 @@ async fn mount() -> (Runtime, Activation, TcpListener) {
     let config = Config::from_lookup(|key| match key {
         "CODEAGENT_OTEL_ENABLED" => Some("true".into()),
         "CODEAGENT_OTEL_TRACES_ENDPOINT" => Some(endpoint.clone()),
+        "CODEAGENT_OTEL_METRICS_ENDPOINT" if all => Some(endpoint.replace("/traces", "/metrics")),
+        "CODEAGENT_OTEL_LOGS_ENDPOINT" if all => Some(endpoint.replace("/traces", "/logs")),
         "CODEAGENT_OTEL_HEADERS" => Some(r#"{"Authorization":"Basic cGs6c2s="}"#.into()),
         _ => None,
     })
@@ -138,6 +169,46 @@ async fn mount() -> (Runtime, Activation, TcpListener) {
         .unwrap();
 
     (host, activation, listener)
+}
+
+#[tokio::test]
+async fn three_authenticated_exports_match_the_same_root_on_shutdown() {
+    use opentelemetry_proto::tonic::collector::{
+        logs::v1::ExportLogsServiceRequest, metrics::v1::ExportMetricsServiceRequest,
+    };
+    use opentelemetry_proto::tonic::metrics::v1::metric::Data;
+    let (host, activation, listener) = mount_with_signals(true).await;
+    Run::untagged(&host.context(), "signal-session", "signal-run").end(LoopOutcome::Completed);
+    let server = async {
+        let mut bodies = std::collections::HashMap::new();
+        for _ in 0..3 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (path, body) = receive_body(stream).await;
+            assert!(bodies.insert(path, body).is_none());
+        }
+        bodies
+    };
+    let (result, bodies) = tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::join!(activation.deactivate(), server)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    let root = ExportTraceServiceRequest::decode(bodies["traces"].as_slice()).unwrap();
+    let span = &root.resource_spans[0].scope_spans[0].spans[0];
+    assert_eq!(span.name, "agent.run");
+    let logs = ExportLogsServiceRequest::decode(bodies["logs"].as_slice()).unwrap();
+    let log = &logs.resource_logs[0].scope_logs[0].log_records[0];
+    let metrics = ExportMetricsServiceRequest::decode(bodies["metrics"].as_slice()).unwrap();
+    let Some(Data::Histogram(h)) = &metrics.resource_metrics[0].scope_metrics[0].metrics[0].data
+    else {
+        panic!()
+    };
+    let sample = &h.data_points[0].exemplars[0];
+    assert_eq!(sample.trace_id, span.trace_id);
+    assert_eq!(sample.span_id, span.span_id);
+    assert_eq!(log.trace_id, span.trace_id);
+    assert_eq!(log.span_id, span.span_id);
 }
 
 #[tokio::test]

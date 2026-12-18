@@ -149,19 +149,20 @@ async fn first_scoped_event_is_confirmed_without_any_sqlite_session() {
         .agent("main".into())
         .tool("tool1".into());
     let issued = time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64;
-    for event_type in ["not.registered", "global.config.updated"] {
-        assert!(matches!(
-            child
-                .publish(
-                    event_type.into(),
-                    issued,
-                    event_type.into(),
-                    serde_json::json!({})
-                )
-                .await,
-            Err(EventAppendError::InvalidContext)
-        ));
-    }
+    // 目录准入：未登记的事件名被拒。`global.config.updated` 迁统一信封（全局发）
+    // 后目录可见性为 WorkspaceOrProcess，工作区作用域的写入不再被拒；反向错配
+    // （进程绑定写工作区事件）由下方 `session.status` 用例覆盖。
+    assert!(matches!(
+        child
+            .publish(
+                "not.registered".into(),
+                issued,
+                "not.registered".into(),
+                serde_json::json!({})
+            )
+            .await,
+        Err(EventAppendError::InvalidContext)
+    ));
     assert_eq!(journal.position(), 0);
     let receipt = child
         .publish(

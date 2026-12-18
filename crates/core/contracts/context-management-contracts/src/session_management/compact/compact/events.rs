@@ -3,6 +3,7 @@
 use crate::QuerySource;
 use crate::SessionId;
 use crate::session_management::DecisionAction;
+use crate::session_management::compact::CompactError;
 use crate::session_management::compact::CompactTrigger;
 use crate::session_management::compact::CompactionResult;
 use crate::session_management::compact::compact_prepare::{PrefixFingerprint, PreparedLease};
@@ -10,6 +11,7 @@ use crate::session_management::context::RequestContext;
 use crate::session_management::session::{Message, MessageId, MessageRevision};
 use crate::session_management::transcript::OperationId;
 use core_contracts::ModelRef;
+use serde::{Deserialize, Serialize};
 
 /// `pre/compact` 的载荷。引擎调用前经 `waterfall` 允许扩展取消或覆盖压缩参数。
 #[derive(Clone, Debug)]
@@ -35,6 +37,10 @@ pub struct PreCompactDecision {
 ///
 /// `summary` 是模型返回的纯摘要正文；`summary_text` 是写入转录的摘要消息正文（固定前缀 +
 /// 去除 `<analysis>`/`<summary>` 草稿后的内容），两者都随候选结果给出，订阅方不必再解构消息。
+///
+/// 压缩在引擎阶段失败或被取消时同样分发一次：此时 `failure` 给出失败原因，`candidate` 是没有
+/// 摘要的空壳（`messages_summarized` 为 0），`summary` 与 `summary_text` 为空串。订阅方以
+/// `failure` 是否有值区分两种载荷。
 #[derive(Clone, Debug)]
 pub struct PostCompactPayload {
     pub session_id: SessionId,
@@ -47,6 +53,8 @@ pub struct PostCompactPayload {
     pub summary: String,
     /// 写入转录的摘要消息正文。
     pub summary_text: String,
+    /// 引擎阶段失败或被取消的原因；候选结果已生成时为空。
+    pub failure: Option<CompactError>,
 }
 
 /// `post/compact` 的决策。此阶段仅接受 `Final`。
@@ -127,14 +135,14 @@ pub enum CompactManualRequestedDecision {
 }
 
 /// `session-management/compaction/started` 的业务属性，自动或响应式压缩开始时通过 `emit` 发布；会话归属在外层。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompactionStarted {
     pub operation_id: OperationId,
     pub trigger: CompactTrigger,
 }
 
 /// `session-management/compaction/delta` 的业务属性，通过 `emit` 分发摘要增量；会话归属在外层。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompactionDelta {
     pub operation_id: OperationId,
     pub text: String,
@@ -142,7 +150,7 @@ pub struct CompactionDelta {
 
 /// `session-management/compaction/ended` 的业务属性，通过 `emit` 分发压缩终态；会话归属在外层。
 /// `operation_id` 与同一次压缩的 `CompactionStarted`、`CompactionDelta` 一致，供订阅方关联合并展示；未生成摘要消息的终态（如创建消息前取消）`message_id` 为 `None`。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompactionEnded {
     pub operation_id: OperationId,
     pub message_id: Option<MessageId>,
@@ -158,7 +166,7 @@ pub struct CompactionEnded {
     pub summary_text: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CompactionEndReason {
     Auto,
     Aborted,
@@ -176,7 +184,7 @@ pub struct SessionCompacted {
 
 /// `session-management/compact/boundary` 的业务属性，边界写入后使用 `emit`；会话归属在外层。
 /// 字段与 SSE `compact_boundary` 的载荷一一对应，投影时补上 `sessionID`。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompactBoundary {
     pub operation_id: OperationId,
     /// 触发来源（`auto` / `manual`）。

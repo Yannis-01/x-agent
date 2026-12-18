@@ -1,4 +1,12 @@
 use super::*;
+use crate::{Config, config::Source};
+
+fn trace_destination(config: Config) -> Destination {
+    let Source::Explicit(target) = config.0 else {
+        panic!()
+    };
+    Routes::build(vec![*target]).traces.unwrap()
+}
 use crate::wire::Span;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTracePartialSuccess;
 use tokio::{
@@ -20,7 +28,7 @@ async fn otlp_probe() {
     })
     .expect("invalid configuration")
     .expect("plugin disabled");
-    let client = client(&config).unwrap_or_else(|_| panic!("HTTP client unavailable"));
+    let destination = trace_destination(config);
     let session = format!("codeagent-probe-{:016x}", rand::random::<u64>());
     let run = crate::trace::Run {
         session: session.clone(),
@@ -36,7 +44,7 @@ async fn otlp_probe() {
         crate::trace::Outcome::Completed,
         std::time::SystemTime::now(),
     );
-    upload(&client, &config, encode(vec![span]))
+    upload(&destination, encode(vec![span]))
         .await
         .expect("OTLP export failed");
     eprintln!("OTLP request accepted. Look for session.id={session}");
@@ -70,7 +78,7 @@ async fn receiver() -> (TcpListener, Config) {
 #[tokio::test]
 async fn throttle_applies_to_the_next_batch_after_abandoning_one() {
     let (listener, config) = receiver().await;
-    let client = client(&config).unwrap();
+    let destination = trace_destination(config);
     let (tx, rx) = crate::queue::channels(1, BATCH + 1);
     for _ in 0..=BATCH {
         tx.children.try_send(Span::default()).unwrap();
@@ -113,7 +121,7 @@ async fn throttle_applies_to_the_next_batch_after_abandoning_one() {
     };
     let stats = Diagnostics::default();
     tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(serve, send(client, config, rx, &stats));
+        tokio::join!(serve, send(destination, rx, &stats));
     })
     .await
     .unwrap();
@@ -123,7 +131,7 @@ async fn throttle_applies_to_the_next_batch_after_abandoning_one() {
 
 async fn exercise(responses: &[(u16, &str, &[u8])]) -> Result<(), Failure> {
     let (listener, config) = receiver().await;
-    let client = client(&config).unwrap();
+    let destination = trace_destination(config);
     let serve = async {
         for (code, extra, body) in responses {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -144,7 +152,7 @@ async fn exercise(responses: &[(u16, &str, &[u8])]) -> Result<(), Failure> {
         }
     };
     tokio::time::timeout(Duration::from_secs(4), async {
-        let (_, result) = tokio::join!(serve, upload(&client, &config, b"data".to_vec()));
+        let (_, result) = tokio::join!(serve, upload(&destination, b"data".to_vec()));
         result
     })
     .await

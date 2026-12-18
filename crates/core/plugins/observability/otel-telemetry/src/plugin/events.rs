@@ -1,5 +1,5 @@
-//! The only adapter to upstream contracts. Discard free-form payloads, error details
-//! and arbitrary envelope tags before enqueueing.
+//! Adapt public notifications to a bounded private projection.
+mod content;
 mod labels;
 
 use crate::{
@@ -71,6 +71,9 @@ fn stage(e: ev::EventEnvelope<LoopStageNotification>, stats: &Diagnostics) -> Pr
     let run = || run(p.session_id.as_str(), p.run_id.as_str());
     let turn = || id(p.turn_id.as_ref().ok_or(Skip::Filtered)?.as_str());
     match p.stage {
+        LoopStage::TurnStart if p.turn_id.is_some() => Ok(Fact::Content(Box::new(
+            crate::content::Notice::Turn(run()?, turn()?),
+        ))),
         LoopStage::LoopStart => {
             let tag = |name: &str| optional_name(e.meta.tags.as_ref()?.get(name)?, stats);
             Ok(Fact::Start {
@@ -158,8 +161,10 @@ pub(super) fn subscribe(
     ctx: &PluginRunContext,
     tx: mpsc::Sender<Event>,
     stats: Arc<Diagnostics>,
+    capture: bool,
 ) -> Result<(), ResourceError> {
     let sink = Sink { ctx, tx, stats };
+    content::subscribe(&sink, capture)?;
     sink.listen::<ev::AgentCreatedEvent>(|e, _| {
         Ok(Fact::Created(id(e
             .properties
@@ -233,31 +238,17 @@ pub(super) fn subscribe(
             Details::None,
         ))
     })?;
-    sink.listen::<ev::ToolCallStartedEvent>(|e, stats| {
+    sink.listen::<ev::ToolCallStartedEvent>(move |e, stats| {
         let p = e.properties;
-        Ok(Fact::Begin(
-            run(p.session_id.as_str(), p.run_id.as_str())?,
-            Operation::Tool {
+        Ok(Fact::Content(Box::new(crate::content::Notice::StartTool {
+            run: run(p.session_id.as_str(), p.run_id.as_str())?,
+            op: Operation::Tool {
                 turn: id(p.turn_id.as_str())?,
                 call: key(&p.call_id)?,
             },
-            Kind::Tool {
-                name: optional_name(&p.tool, stats),
-            },
-        ))
-    })?;
-    sink.listen::<ev::ToolCallCompletedEvent>(|e, _| {
-        let p = e.properties;
-        let (outcome, details) = labels::tool(&p.result);
-        Ok(Fact::Finish(
-            run(p.session_id.as_str(), p.run_id.as_str())?,
-            Operation::Tool {
-                turn: id(p.turn_id.as_str())?,
-                call: key(&p.call_id)?,
-            },
-            outcome,
-            details,
-        ))
+            name: optional_name(&p.tool, stats),
+            input: content::tool_input(capture, &p.input),
+        })))
     })?;
     sink.listen::<PermissionRequestAsked>(|e, _| {
         Ok(Fact::Asked {

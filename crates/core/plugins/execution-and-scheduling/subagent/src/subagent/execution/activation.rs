@@ -43,9 +43,9 @@
 //!
 //! 进度上报表（[`SubagentProgress`]）是唯一的例外：监控任务在收场时**删除**它的表项
 //! （[`SubagentProgress::forget`]）。表项由执行层在提交运行之前写入，但“这次运行什么时候结束”
-//! 只有监控任务知道——取消分支、报告分支与等待出错分支都会经过它，因此后台与继承型的删除点放在
-//! 这里才不会留下没人清理的表项。同步前台没有监控任务，它由执行层自己在等待返回后删除。本表只
-//! 删除、不写入，也不读表里的内容。
+//! 只有监控任务知道——取消分支、报告分支与等待出错分支都会经过它，因此后台、继承型与静默 fork 的
+//! 删除点放在这里才不会留下没人清理的表项。同步前台没有监控任务，它由执行层自己在等待返回后删除。
+//! 本表只删除、不写入，也不读表里的内容。
 //!
 //! # 终态由报告决定，不由 `finish` 的返回值决定
 //!
@@ -280,6 +280,8 @@ pub struct SilentRun {
     pub results: Arc<dyn SubagentResults>,
     /// 隔离工作副本端口：运行收场后收尾。
     pub workspace: Arc<dyn SubagentWorkspacePort>,
+    /// 在途运行表：收场时删除这次运行的表项（静默型没有任务可上报，但权限改写按它判断答复能力）。
+    pub progress: Arc<SubagentProgress>,
     /// 运行时的提交标识：`wait_submission` 的入参。
     pub submission: SubmissionId,
     /// 派发记录的键：终态按它写回内存。
@@ -298,6 +300,9 @@ pub struct SilentRun {
 /// [`SubagentResults::settle_background_classified`] 的内存分支（结果层按记录是否静默决定
 /// 是否落盘与写元数据）。取消分支直接丢弃等待——没有报告就没有终态可写；被取消的运行不收尾
 /// 工作副本，运行可能仍在推进。报告属于当前运行（含记录已缺失）时收尾工作副本。
+///
+/// 无论走哪个分支，返回之前都要删除在途运行表里这次运行的表项：`wait_submission` 一旦返回，
+/// 这次运行就不会再产生轮次，权限改写也不该再按"无人值守"拒绝它的后续调用。
 async fn settle_silent(run: SilentRun, generation: CancellationToken, rounds: CancellationToken) {
     let session_id = run.session_id.clone();
     let submission = run.submission.clone();
@@ -357,6 +362,9 @@ async fn settle_silent(run: SilentRun, generation: CancellationToken, rounds: Ca
         () = generation.cancelled() => {}
         () = rounds.cancelled() => {}
     }
+    // 等待一旦返回，这次运行就不会再产生轮次，权限改写也不该再按"无人值守"拒绝它的后续调用：
+    // 表项由执行层在提交运行之前写入，删除点在这里与 [`settle_run`] 同一口径。
+    run.progress.forget(&run.session_id);
 }
 
 /// 受锁保护的在途集合：监控任务与关闭标记必须一起读写（见 [`Activations`] 的类型文档）。

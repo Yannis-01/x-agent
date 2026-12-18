@@ -32,3 +32,13 @@
 
 [ "dependencies"."observability-service-contracts" ]
 "workspace" = true
+
+[ "dev-dependencies"."opentelemetry_sdk" ]
+"version" = "0.31"
+"default-features" = false
+"features" = [ "metrics", "experimental_metrics_custom_reader" ]
+
+[ "dependencies"."opentelemetry" ]
+"version" = "0.31"
+"default-features" = false
+"features" = [ "metrics" ]

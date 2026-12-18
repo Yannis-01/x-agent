@@ -56,6 +56,7 @@ pub fn request(key: &str) -> CreateAskRequest {
         timeout: None,
         always_plan: None,
         identity: None,
+        extras: Default::default(),
     }
 }
 
@@ -169,6 +170,7 @@ pub async fn mount(
     clock: Arc<TestClock>,
     limits: ApprovalLimits,
 ) -> (FiberHandle, TestManager) {
+    super::session::mount(root).await;
     let owner = root
         .spawn(
             PreparedPlugin::prepare(

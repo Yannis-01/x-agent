@@ -41,7 +41,7 @@ use context_management_contracts::session::service::{SessionMetaService, Session
 use cordis_plugin_sdk::{
     CallbackError, InjectSpec, Listener, Plugin, PluginRunContext, Runtime, Service,
 };
-use goal_contracts::{EventSessionGoalUpdated, SessionGoalUpdatedEvent};
+use goal_contracts::{EventEnvelope, EventSessionGoalUpdatedProperties, SessionGoalUpdatedEvent};
 
 use super::{
     FakeClock, FakeRuntime, FakeSession, FakeSessionMeta, ProvidesAgentRuntime, meta_service,
@@ -78,11 +78,11 @@ impl Plugin for ProvidesSessionMeta {
 
 /// goal 发布的目标更新事件记录器。
 ///
-/// 记录器把收到的每条 `session.goal.updated` 的内容按先后存下来。基座在运行时的根上下文上
+/// 记录器把收到的每条 `session.goal.updated` 的信封按先后存下来。基座在运行时的根上下文上
 /// 登记它，所以 goal 的任何上下文发布的事件它都能收到。
 #[derive(Clone, Default)]
 pub struct GoalEvents {
-    received: Arc<Mutex<Vec<EventSessionGoalUpdated>>>,
+    received: Arc<Mutex<Vec<EventEnvelope<EventSessionGoalUpdatedProperties>>>>,
 }
 
 impl GoalEvents {
@@ -110,8 +110,8 @@ impl GoalEvents {
             .collect()
     }
 
-    /// 收到的全部事件，按先后排列。
-    pub fn events(&self) -> Vec<EventSessionGoalUpdated> {
+    /// 收到的全部事件信封，按先后排列。
+    pub fn events(&self) -> Vec<EventEnvelope<EventSessionGoalUpdatedProperties>> {
         self.received
             .lock()
             .expect("the recorded goal events are readable")

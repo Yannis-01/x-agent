@@ -120,7 +120,7 @@ Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plu
 | `infrastructure` | `fs` | `codeagent-plugin-fs` | MVP |
 | `infrastructure` | `git` | `codeagent-plugin-git` | MVP，封装无状态 Git 仓库解析、无头执行、状态/HEAD 监听及 Worktree 底层原语，发布 `codeagent.git` |
 | `infrastructure` | `storage` | `codeagent-plugin-storage` | 通过 `StorageService` 提供 SQLite、JSONL 和普通文件基础操作 |
-| `infrastructure` | `workspace_management` | `codeagent-plugin-workspace-management` | 以会话主工作目录登记 Workspace，通过会话创建与删除事件及启动对账维护会话关联；`WorkspaceService` 是插件对外的标准协议，其中 `create_workspace`、`list_workspaces`、`get_workspace` 与 HTTP 契约 `workspaces.create/list/get` 共用入参和出参类型；`find_files` 对应契约 `find.files`，在指定目录、已登记的 Workspace 目录或宿主解析的请求工作目录下按文件名和相对路径检索，遍历遵守 `.gitignore` 并跳过隐藏文件和构建产物目录，结果按相关度排序后截断；挂载失败不阻断启动；工作目录信任按 Git 仓库根目录记录在 `~/.cac.json`，提供按目录的 `workspaces.trust.query`、`workspaces.trust.update`（公开）和按标识的 `workspaces.trust.get`、`workspaces.trust.set`（内部），查询返回 16 项项目级安全风险，设置信任不触发配置应用或 MCP 加载 |
+| `infrastructure` | `workspace_management` | `codeagent-plugin-workspace-management` | 以会话主工作目录登记 Workspace，通过会话创建、工作目录变更与删除事件及启动对账维护会话关联；`WorkspaceService` 是插件对外的标准协议，其中 `create_workspace`、`list_workspaces`、`get_workspace` 与 HTTP 契约 `workspaces.create/list/get` 共用入参和出参类型；`find_files` 对应契约 `find.files`，在指定目录、已登记的 Workspace 目录或宿主解析的请求工作目录下按文件名和相对路径检索，遍历遵守 `.gitignore` 并跳过隐藏文件和构建产物目录，结果按相关度排序后截断；挂载失败不阻断启动；工作目录信任按 Git 仓库根目录记录在 `~/.cac.json`，提供按目录的 `workspaces.trust.query`、`workspaces.trust.update`（公开）和按标识的 `workspaces.trust.get`、`workspaces.trust.set`（内部），查询返回 16 项项目级安全风险，设置信任不触发配置应用或 MCP 加载 |
 | `infrastructure` | `sandbox_isolation` | `codeagent-plugin-sandbox-isolation` | MVP |
 | `infrastructure` | `hypershell` | `codeagent-plugin-hypershell` | MVP，沙箱执行插件：选择本机的沙箱程序（HyperShell 或 WinRestrictedSandbox），把统一参数转换成该沙箱的格式并运行命令。它与 `sandbox_isolation` 无关：后者承载的是插件工作进程和 WASM 宿主 |
 | `infrastructure` | `runtime_diagnostics` | `codeagent-plugin-runtime-diagnostics` | MVP |
@@ -128,6 +128,7 @@ Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plu
 | `infrastructure` | `identity_and_credentials` | `codeagent-plugin-identity-and-credentials` | MVP，企业仓库拆分待办 |
 | `infrastructure` | `kia_checks` | `—` | 仅预留契约 |
 | `observability` | `observability_service` | `codeagent-plugin-observability-service` | MVP |
+| `observability` | `lightweight_memory_monitor` | `codeagent-plugin-lightweight-memory-monitor` | MVP，周期采集 Core 自身进程的内存、缺页次数与活跃会话数并保存为样本，发布 `codeagent.observability.lightweightmemory` 供只读查询，并经 ITF-I16 导出 7 项指标；采样默认关闭，由三个环境变量控制 |
 | `observability` | `otel_telemetry` | `codeagent-plugin-otel-telemetry` | 可选的 [Agent 链路遥测](../crates/core/plugins/observability/otel-telemetry/README.md)，负责生成 Trace、关联 Span 并通过 OTLP/HTTP 发往指定接收端。默认关闭，宿主只负责按配置挂载和卸载。 |
 | `infrastructure` | `local_subprocess_executor` | `codeagent-plugin-local-subprocess-executor` | MVP |
 

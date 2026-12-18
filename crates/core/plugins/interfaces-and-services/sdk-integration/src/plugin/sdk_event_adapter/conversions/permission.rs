@@ -2,7 +2,6 @@
 //!
 //! 新格式的请求事件带 `request_id`，模式和规则事件带 `revision`；没有这些键的载荷是升级前写入的
 //! SDK 格式记录，由调用方原样输出。带适配器的事件只输出 SDK 契约里声明的字段。
-
 use super::AdaptedEvent;
 use core_contracts::sse_event::PublicEventEnvelope;
 use core_wire::events::permission::{
@@ -13,14 +12,12 @@ use core_wire::events::permission::{
 use sdk_integration_contracts::services::sse_output::SseOutputError;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-
 fn source(event: &PublicEventEnvelope) -> Result<&Map<String, Value>, SseOutputError> {
     event
         .properties
         .as_object()
         .ok_or(SseOutputError::InvalidEnvelope)
 }
-
 /// SDK 要求带会话字段的权限事件：会话标识取自事件外层。
 fn session(event: &PublicEventEnvelope) -> Result<String, SseOutputError> {
     event
@@ -28,14 +25,12 @@ fn session(event: &PublicEventEnvelope) -> Result<String, SseOutputError> {
         .clone()
         .ok_or(SseOutputError::InvalidEnvelope)
 }
-
 fn text<'a>(source: &'a Map<String, Value>, key: &str) -> Result<&'a str, SseOutputError> {
     source
         .get(key)
         .and_then(Value::as_str)
         .ok_or(SseOutputError::ConversionFailed)
 }
-
 fn strings(source: &Map<String, Value>, key: &str) -> Result<Vec<String>, SseOutputError> {
     source
         .get(key)
@@ -50,7 +45,6 @@ fn strings(source: &Map<String, Value>, key: &str) -> Result<Vec<String>, SseOut
         })
         .collect()
 }
-
 fn object(
     source: &Map<String, Value>,
     key: &str,
@@ -63,6 +57,18 @@ fn object(
         .ok_or(SseOutputError::ConversionFailed)
 }
 
+/// 可选对象：字段缺省或为 Null 时返回 None，存在但不是对象则视为转换失败。
+
+fn optional_object(
+    source: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<BTreeMap<String, Value>>, SseOutputError> {
+    match source.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(map)) => Ok(Some(map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())),
+        Some(_) => Err(SseOutputError::ConversionFailed),
+    }
+}
 /// SDK 的 `permission.timeout`：请求标识和原因。请求标识兼容新格式的 `request_id` 和两种历史写法。
 pub(super) fn timeout(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     let source = source(event)?;
@@ -78,12 +84,10 @@ pub(super) fn timeout(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent
     AdaptedEvent::new(EventPermissionTimeoutProperties {
         request_id: request_id.to_owned(),
         reason: reason.to_owned(),
-        // SDK 事件载荷没有扩展字段，透传时保持为空。
-        extras: None,
+        extras: optional_object(source, "extras")?,
     })
     .map(Some)
 }
-
 /// SDK 的 `permission.asked`：请求标识、工具名、匹配模式、“始终允许”规则、工具参数和工具定位。
 pub(super) fn asked(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     let source = source(event)?;
@@ -106,12 +110,10 @@ pub(super) fn asked(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>,
         always: strings(source, "always")?,
         metadata: object(source, "input")?,
         tool,
-        // SDK 事件载荷没有扩展字段，透传时保持为空。
-        extras: None,
+        extras: optional_object(source, "extras")?,
     })
     .map(Some)
 }
-
 /// SDK 的 `permission.replied`：请求标识、回复，以及实际生效的回复。
 ///
 /// 来源有两种：请求结束事件，以及其后的长期授权结果事件。用户选择“始终允许”时，结束事件不带实际
@@ -150,12 +152,10 @@ pub(super) fn replied(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent
             .map(|s| serde_json::from_value(s.into()))
             .transpose()
             .map_err(|_| SseOutputError::ConversionFailed)?,
-        // SDK 事件载荷没有扩展字段，透传时保持为空。
-        extras: None,
+        extras: optional_object(source, "extras")?,
     })
     .map(Some)
 }
-
 /// SDK 的 `permission.mode_changed`：切换后的模式。事件只在切换成功后发出，模式一定可用。
 pub(super) fn mode_changed(
     event: &PublicEventEnvelope,
@@ -169,12 +169,10 @@ pub(super) fn mode_changed(
         mode: text(source, "mode")?.to_owned(),
         available: Some(true),
         unavailable_reason: None,
-        // SDK 事件载荷没有扩展字段，透传时保持为空。
-        extras: None,
+        extras: optional_object(source, "extras")?,
     })
     .map(Some)
 }
-
 /// SDK 的 `permission.rules_updated`：按来源分组的允许、拒绝和询问规则。
 pub(super) fn rules_updated(
     event: &PublicEventEnvelope,
@@ -188,12 +186,10 @@ pub(super) fn rules_updated(
         allow_rules: object(source, "allow_rules")?,
         deny_rules: object(source, "deny_rules")?,
         ask_rules: Some(object(source, "ask_rules")?),
-        // SDK 事件载荷没有扩展字段，透传时保持为空。
-        extras: None,
+        extras: optional_object(source, "extras")?,
     })
     .map(Some)
 }
-
 #[cfg(test)]
 #[path = "../../../../tests/unit/plugin/sdk_event_adapter/conversions/permission.rs"]
 mod tests;

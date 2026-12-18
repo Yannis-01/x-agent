@@ -10,8 +10,8 @@
 
 use crate::{
     AssetError, CommandFields, Frontmatter, SkillFields, display_path, parse_command_fields,
-    parse_skill_fields, placeholder_hints, read_frontmatter_file, validate_command_name,
-    validate_skill_name,
+    parse_frontmatter, parse_skill_fields, placeholder_hints, read_frontmatter_file,
+    read_text_file, validate_command_name, validate_skill_name,
 };
 use std::{
     fs,
@@ -355,12 +355,15 @@ fn command_name(root: &Path, path: &Path) -> Option<String> {
 
 /// 读取并解析一个命令文件。读不出文件或正文为空时返回错误；名称由发现阶段
 /// 给出并校验过，这里不再校验。
+///
+/// 文件头可以省略：文件不以 `---` 开头时，整个文件都是正文，用途说明取正文
+/// 的第一行，其余字段都按没有声明处理。
 fn load_command(
     path: &Path,
     name: &str,
     max_file_bytes: usize,
 ) -> Result<LoadedCommand, AssetError> {
-    let frontmatter = read_frontmatter_file(path, max_file_bytes)?;
+    let frontmatter = read_command_frontmatter(path, max_file_bytes)?;
     let content = frontmatter.body.trim().to_owned();
     if content.is_empty() {
         return Err(AssetError::MissingFrontmatter);
@@ -388,6 +391,22 @@ fn load_command(
         native_path: path.to_path_buf(),
         fields,
     })
+}
+
+/// 读取命令文件的文件头。文件不以 `---` 开头时没有文件头，整个文件都是正文。
+///
+/// 只有“缺少文件头”这一种情况按上述方式处理；文件头本身写坏了（例如 YAML
+/// 格式错误、内容不是键值对）仍然返回错误，这样的文件不应当被当成正文执行。
+fn read_command_frontmatter(path: &Path, max_file_bytes: usize) -> Result<Frontmatter, AssetError> {
+    let raw = read_text_file(path, max_file_bytes)?;
+    match parse_frontmatter(&raw) {
+        Ok(frontmatter) => Ok(frontmatter),
+        Err(AssetError::MissingFrontmatter) => Ok(Frontmatter {
+            body: raw,
+            ..Frontmatter::default()
+        }),
+        Err(error) => Err(error),
+    }
 }
 
 /// 用途说明：文件头中的 `description`，没有写时取正文的第一行；至多保留

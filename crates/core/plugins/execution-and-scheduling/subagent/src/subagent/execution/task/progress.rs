@@ -12,6 +12,14 @@
 //! 两个监听器都是**全局**的（与附件 Mapper 同一理由：事件由运行时在自己的上下文里发布），处理器
 //! 只按会话标识查本层的表：主代理、团队成员与别人的子代理都不会产生任何调用。
 //!
+//! # 第二个消费者：无人值守的判定
+//!
+//! 同一张表也是"这个会话里正在跑的子代理能不能等到审批答复"的唯一事实源：执行层在提交运行之前
+//! 写入本次运行的形态与调用方，权限改写监听（[`crate::permission`]）按会话读取
+//! [`SubagentProgress::denies_asks`]，把无人值守运行里的 `Ask` 改写成拒绝。放在同一张表里是因为
+//! **写入时机与删除时机完全一致**：两者都要求"运行开始之前写入、收场时删除"，拆成两张表只会让
+//! 其中一张在某个失败分支上漂移。任务句柄因此是可选的：静默 fork 不登记任务，但它同样无人值守。
+//!
 //! # 只在"这一轮真的调用了工具"时上报
 //!
 //! 只有文本、没有工具调用的轮次不产生 `task.progress`：设计的触发条件是"完成一次工具调用轮次；
@@ -55,30 +63,53 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext};
 use core_contracts::SessionId;
 use subagent_contracts::ports::{TaskHandle, TaskProgress, TaskRuntimePort};
+use subagent_contracts::subagent::SubagentForm;
 
-/// 子代理进度上报层：一张"子会话 → 任务句柄"的表，加上把轮次事件翻译成端口调用的入口。
+use crate::permission::AskPolicy;
+
+/// 子代理进度上报层：一张"子会话 → 在途运行"的表，加上把轮次事件翻译成端口调用的入口。
 ///
 /// 内部只有这一张表，且所有读写都在同一把锁里：执行层写入、监听器读取与监控台账删除因此不会看到
 /// 半更新的条目。克隆没有意义——装配方用 `Arc` 共享同一份，监听器与执行层必须是同一张表。
 pub struct SubagentProgress {
     /// 任务运行时端口：每轮把这一轮的观察写进登记簿。
     task_runtime: Arc<dyn TaskRuntimePort>,
-    /// 在途运行：子会话标识 → 这一轮要上报的事实。收场时删除。
+    /// 在途运行：子会话标识 → 这次运行要上报的事实与审批答复能力。收场时删除。
     runs: Mutex<HashMap<SessionId, InFlight>>,
 }
 
-/// 一次在途运行的进度状态。
+/// 一次已受理运行的表项。
 ///
-/// 只保存"下一轮要报什么"，不保存轮次的正文或工具参数：进度不是内容通道，登记簿也不读它们。
+/// 只保存"下一轮要报什么"与"这次运行能否等到审批答复"，不保存轮次的正文或工具参数：进度不是
+/// 内容通道，登记簿也不读它们。
 struct InFlight {
-    /// 任务句柄：`progress` 的入参，登记成功时一并给出。
-    handle: TaskHandle,
+    /// 任务句柄：`progress` 的入参，登记成功时一并给出；静默 fork 没有任务，因此为 `None`。
+    handle: Option<TaskHandle>,
     /// 已经完成的轮次数；每收到一次 `TurnEnd` 加一，与端口文档的口径一致。
     round: u32,
     /// 本轮已完成的工具调用里最后一次的工具名；本轮没有工具调用时为 `None`。
     last_tool: Option<String>,
     /// 本轮是否已经有工具调用完成：只有它为真时这一轮才上报。
     tools_in_turn: bool,
+    /// 这次运行里的 `Ask` 结论怎么处理：无人值守的运行由权限改写改成拒绝。
+    asks: AskPolicy,
+}
+
+/// 一次在途运行的登记入参：会话、任务句柄、形态、调用方与定义声明的 bubble。
+///
+/// 一次给全，`track` 因此在同一把锁里完成"继承调用方结论 + 写入本次结论"，不会出现两次加锁之间
+/// 调用方条目已被收场删除的窗口。
+pub struct InFlightRun {
+    /// 运行所在的子会话；既是进度事件的定位键，也是权限结论的定位键。
+    pub session_id: SessionId,
+    /// 这次运行的任务句柄；静默 fork 不登记任务，传 `None`。
+    pub handle: Option<TaskHandle>,
+    /// 执行层的**实际**形态：后台降级同步时传 [`SubagentForm::Sync`]，不要沿用计划里的请求形态。
+    pub form: SubagentForm,
+    /// 发起这次派发的会话：调用方本身无人值守时，本次运行继承同一结论。
+    pub caller: SessionId,
+    /// 定义是否声明了 `permissionMode: bubble`：运行里的询问照常冒泡到父会话，不改写为拒绝。
+    pub bubbles_asks: bool,
 }
 
 impl SubagentProgress {
@@ -92,28 +123,50 @@ impl SubagentProgress {
         }
     }
 
-    /// 登记一次已受理的运行：此后这个子会话的轮次会写进登记簿。
+    /// 登记一次已受理的运行：此后这个子会话的轮次会写进登记簿，权限改写也按它判断答复能力。
     ///
-    /// 三种执行形态都在 `run_agent` **之前**调用（任务回执已经给出句柄），理由见模块文档。
-    /// 同一个子会话再次登记（续命或重试）时覆盖旧条目：旧条目的轮次与最近工具属于上一次运行，
+    /// 三种执行形态都在 `run_agent` **之前**调用（任务回执已经给出句柄），理由见模块文档。同一个
+    /// 子会话再次登记（续命或重试）时覆盖旧条目：旧条目的轮次、最近工具与结论属于上一次运行，
     /// 不能带进新运行。
-    pub fn track(&self, session_id: SessionId, handle: TaskHandle) {
+    ///
+    /// 审批答复能力由两件事决定：本次形态是否脱离父回合（[`SubagentForm::is_detached`]），以及
+    /// 定义是否声明了 `bubble`；调用方本身无人值守时，同步子代理也继承同一结论。
+    pub fn track(&self, run: InFlightRun) {
         let mut runs = crate::lock(&self.runs);
+        let caller_denies = runs
+            .get(&run.caller)
+            .is_some_and(|entry| entry.asks == AskPolicy::Deny);
+        let asks = if caller_denies || (run.form.is_detached() && !run.bubbles_asks) {
+            AskPolicy::Deny
+        } else {
+            AskPolicy::Ask
+        };
         runs.insert(
-            session_id,
+            run.session_id,
             InFlight {
-                handle,
+                handle: run.handle,
                 round: 0,
                 last_tool: None,
                 tools_in_turn: false,
+                asks,
             },
         );
     }
 
+    /// 这个会话里的在途运行是否无人值守：是则应把 `Ask` 改写成拒绝。
+    ///
+    /// 未登记（主会话、团队成员、已经从表里删除的运行）返回 `false`：没有子代理在等，不改写。
+    pub fn denies_asks(&self, session_id: &SessionId) -> bool {
+        let runs = crate::lock(&self.runs);
+        runs.get(session_id)
+            .is_some_and(|entry| entry.asks == AskPolicy::Deny)
+    }
+
     /// 删除一次运行的表项；不存在的条目视为已删除（收场路径可能重复调用）。
     ///
-    /// 调用点有两类：后台与继承型由在途 activation 表在收场时删除；同步前台由执行层在等待终态返回后
-    /// 删除。无论哪种，`wait_submission` 返回之后都要删，否则长驻进程会按派发次数一直累积表项。
+    /// 调用点有两类：后台、继承型与静默 fork 由在途 activation 表在收场时删除；同步前台由执行层
+    /// 在等待终态返回后删除。无论哪种，`wait_submission` 返回之后都要删，否则长驻进程会按派发次数
+    /// 一直累积表项，权限改写的判定也会一直按"无人值守"作用于已经收场的会话。
     pub fn forget(&self, session_id: &SessionId) {
         crate::lock(&self.runs).remove(session_id);
     }
@@ -133,7 +186,8 @@ impl SubagentProgress {
     /// 结束一轮：推进轮次计数，并在这一轮调用过工具时把观察写进登记簿。
     ///
     /// 端口调用在锁外完成：登记簿会在自己的发布路径上同步发事件，持锁调用会把本层的锁带进别人的
-    /// 回调。失败只记 WARN——进度是旁路事实，不能影响运行。
+    /// 回调。失败只记 WARN——进度是旁路事实，不能影响运行。静默 fork 没有任务登记簿：轮次照常
+    /// 推进（表项仍要按运行生命周期存活），但没有可上报的对象。
     fn complete_turn(&self, session_id: &SessionId) {
         let (handle, progress) = {
             let mut runs = crate::lock(&self.runs);
@@ -151,7 +205,10 @@ impl SubagentProgress {
             if !reported {
                 return;
             }
-            (entry.handle.clone(), progress)
+            let Some(handle) = entry.handle.clone() else {
+                return;
+            };
+            (handle, progress)
         };
         if self.task_runtime.progress(&handle, progress).is_err() {
             tracing::warn!(

@@ -587,22 +587,33 @@ fn public_part(
             tool_use_id,
             content,
             is_error,
-        } => serde_json::json!({
-            "type": "tool",
-            "id": id,
-            "sessionID": session_id,
-            "messageID": message_id,
-            "callID": tool_use_id,
-            "tool": "",
-            "state": {
+        } => {
+            let mut state = serde_json::json!({
                 "status": if *is_error { "error" } else { "completed" },
                 "input": {},
-                "output": content,
                 "title": "",
                 "metadata": {},
                 "time": {"start": created, "end": created},
-            },
-        }),
+            });
+            let output = match content {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            if *is_error {
+                state["error"] = Value::String(output);
+            } else {
+                state["output"] = Value::String(output);
+            }
+            serde_json::json!({
+                "type": "tool",
+                "id": id,
+                "sessionID": session_id,
+                "messageID": message_id,
+                "callID": tool_use_id,
+                "tool": "",
+                "state": state,
+            })
+        }
         MessageBlock::Image { value } | MessageBlock::Document { value } => serde_json::json!({
             "type": "file",
             "id": id,

@@ -1842,7 +1842,9 @@ async fn global_config_sdk_receives_changes_from_both_model_endpoints() {
         item = timeout(Duration::from_secs(30), stream.next()) =>
             item.expect("timed out waiting for server.connected").unwrap().unwrap(),
     };
-    assert!(matches!(connected, EventData::Json(value) if value["epoch"].is_string()));
+    assert!(
+        matches!(connected, EventData::Json(value) if value["properties"]["epoch"].is_string())
+    );
 
     // A project change stays local. The first global notification below must be
     // the new model, even when the project and the service share an SDK client.

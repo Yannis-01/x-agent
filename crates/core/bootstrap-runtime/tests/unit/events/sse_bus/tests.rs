@@ -18,6 +18,35 @@ fn query(workspace: &str) -> String {
 }
 
 #[tokio::test]
+async fn event_subscriptions_expose_connected_and_two_heartbeats_by_data_type() {
+    use core_wire::events::server::{EventServerConnected, EventServerHeartbeat};
+    use std::time::Duration;
+
+    let mut state = ServerState::default();
+    let _runtime = support::mount(&mut state).await;
+    let (_host, app) = support::router(state).await;
+    for version in ["v1", "v2"] {
+        let path = format!("/api/{version}/event?{}", query(&workspace(version)));
+        let mut body = support::open(&app, &path, None, None).await;
+        let (cursor, data) = support::next_event(&mut body, "server.connected").await;
+        assert!(cursor.is_none());
+        let connected: EventServerConnected = serde_json::from_value(data).unwrap();
+        assert!(connected.properties["epoch"].is_string());
+        assert_eq!(connected.id, "");
+        for _ in 0..2 {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(15)).await;
+            tokio::time::resume();
+            let (cursor, data) = support::next_event(&mut body, "server.heartbeat").await;
+            assert!(cursor.is_none());
+            let heartbeat: EventServerHeartbeat = serde_json::from_value(data).unwrap();
+            assert_eq!(heartbeat.properties.interval_ms, 15_000.0);
+            assert_eq!(heartbeat.id, "");
+        }
+    }
+}
+
+#[tokio::test]
 async fn default_http_stream_keeps_legacy_frames_and_process_events_out_of_workspace() {
     let mut state = ServerState::default();
     let _runtime = support::mount(&mut state).await;
@@ -35,8 +64,8 @@ async fn default_http_stream_keeps_legacy_frames_and_process_events_out_of_works
     let mut global = support::open(&app, "/api/v2/global/event", None, None).await;
     let (cursor, connected) = support::next_event(&mut instance, "server.connected").await;
     assert!(cursor.is_none());
-    assert_eq!(connected.as_object().unwrap().len(), 1);
-    assert!(connected["epoch"].is_string());
+    assert_eq!(connected["type"], "server.connected");
+    assert!(connected["properties"]["epoch"].is_string());
     support::next_event(&mut global, "server.connected").await;
     scopes
         .0
@@ -76,7 +105,7 @@ async fn default_http_stream_keeps_legacy_frames_and_process_events_out_of_works
 }
 
 #[tokio::test]
-async fn global_config_updates_reach_only_the_unfiltered_global_stream() {
+async fn global_config_updates_reach_the_global_stream_and_every_workspace_view() {
     use codeagent_plugin_configuration_and_feature_flags::{
         SettingsPlugin, settings::SettingsPaths,
     };
@@ -223,9 +252,11 @@ async fn global_config_updates_reach_only_the_unfiltered_global_stream() {
     )
     .unwrap();
     assert_eq!(snapshot["theme"].as_str().map(str::len), Some(large.len()));
+    // 统一信封路径（全局发）：全局流一条；带发布方信封的进程级记录落
+    // `global_delivery`，每个工作区视图（含按工作区过滤的全局视图）也各见一份。
     assert_eq!(count(EventView::global(None)), 3);
-    assert_eq!(count(EventView::global(Some(key.clone()))), 0);
-    assert_eq!(count(EventView::workspace(key)), 0);
+    assert_eq!(count(EventView::global(Some(key.clone()))), 3);
+    assert_eq!(count(EventView::workspace(key)), 3);
     drop(global);
     runtime.shutdown().await.unwrap();
 }
@@ -365,8 +396,8 @@ async fn request_headers_do_not_switch_the_server_output_format() {
         let mut body = response.into_body().into_data_stream();
         let (cursor, connected) = support::next_event(&mut body, "server.connected").await;
         assert!(cursor.is_none());
-        assert_eq!(connected.as_object().unwrap().len(), 1);
-        assert!(connected["epoch"].is_string());
+        assert_eq!(connected["type"], "server.connected");
+        assert!(connected["properties"]["epoch"].is_string());
     }
 }
 
@@ -547,8 +578,8 @@ async fn explicit_replay_keeps_the_fixed_server_format_and_validates_cursor_view
         )
         .await;
         let (_, connected) = support::next_event(&mut alias_stream, "server.connected").await;
-        assert_eq!(connected.as_object().unwrap().len(), 1);
-        assert!(connected["epoch"].is_string());
+        assert_eq!(connected["type"], "server.connected");
+        assert!(connected["properties"]["epoch"].is_string());
         let (alias_position, alias_event) =
             support::next_event(&mut alias_stream, "message.part.updated").await;
         assert_eq!(alias_event, first);

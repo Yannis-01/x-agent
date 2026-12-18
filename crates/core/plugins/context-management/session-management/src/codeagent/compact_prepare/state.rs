@@ -26,7 +26,7 @@ pub(crate) enum ScopeState {
 #[derive(Clone, Debug)]
 pub(crate) struct PrepareScope {
     pub state: ScopeState,
-    /// 自最后一个压缩边界起的消息标识序列的指纹（含锚点）。
+    /// 自最后一个压缩边界起、锚点之前的消息标识序列的指纹（不含锚点）。
     pub prefix_fingerprint: PrefixFingerprint,
     /// 生成摘要时使用的压缩提示词指纹。
     pub policy_fingerprint: PrefixFingerprint,
@@ -63,30 +63,30 @@ impl PrepareStore {
         self.scopes.get(session_id)
     }
 
-    /// 可变地读取该会话的预备作用域。
-    pub(crate) fn scope_mut(&mut self, session_id: &SessionId) -> Option<&mut PrepareScope> {
-        self.scopes.get_mut(session_id)
-    }
-
-    /// 作用域的代次仍为 `generation` 时删除它；代次不同（已被替换）或作用域不存在时不做任何事。
-    ///
-    /// 供「登记后才解析模型」的回调在解析失败时撤销自己的登记，不误删其他回调登记的作用域。
-    pub(crate) fn remove_if_generation(&mut self, session_id: &SessionId, generation: u64) -> bool {
-        if self
-            .scopes
-            .get(session_id)
-            .is_some_and(|scope| scope.generation == generation)
-        {
-            self.scopes.remove(session_id);
-            return true;
-        }
-        false
-    }
-
     /// 删除该会话的预备作用域与冷却记录，返回被删除的作用域（含在途生成的取消令牌）。
     pub(crate) fn remove(&mut self, session_id: &SessionId) -> Option<PrepareScope> {
         self.cooldowns.remove(session_id);
         self.scopes.remove(session_id)
+    }
+
+    /// 丢弃该会话的预备作用域并进入长度为 `cooldown` 的生成冷却，返回被丢弃的作用域。
+    ///
+    /// 作用域不再适用（模型、压缩提示词、锚点或压缩边界变了，摘要过期或收益不足）、压缩
+    /// 完成都会走到这里。冷却期内不预生成也不交付；冷却结束后由下一次轮次开始重新检测，
+    /// 条件满足时重新生成。
+    pub(crate) fn discard(
+        &mut self,
+        session_id: &SessionId,
+        cooldown: Duration,
+        now: Instant,
+    ) -> Option<PrepareScope> {
+        self.start_cooldown(session_id, cooldown, now);
+        self.scopes.remove(session_id)
+    }
+
+    /// 让该会话从 `now` 起进入长度为 `cooldown` 的生成冷却。
+    fn start_cooldown(&mut self, session_id: &SessionId, cooldown: Duration, now: Instant) {
+        self.cooldowns.insert(session_id.clone(), now + cooldown);
     }
 
     /// 当前跟踪的作用域数量。
@@ -149,8 +149,7 @@ impl PrepareStore {
                 self.scopes.remove(session_id);
             }
             Err(_) => {
-                self.cooldowns
-                    .insert(session_id.clone(), Instant::now() + cooldown);
+                self.start_cooldown(session_id, cooldown, Instant::now());
                 self.scopes.remove(session_id);
             }
         }

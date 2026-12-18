@@ -1,6 +1,9 @@
 //! 为 hook-management 发布的事件生成标准外层：UUIDv7 布局标识、RFC3339 毫秒时间、
 //! source 固定 hook-management、会话写入 session_id。
-use core_domain_events::EventEnvelope;
+//!
+//! 两条 `session.hook_*` 通知事件是对外事件：可见性固定 Public（发布方不可改变），
+//! 注册器映射据此转发给发布器落账。
+use core_domain_events::{EventEnvelope, EventVisibility};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -16,6 +19,7 @@ pub(crate) fn envelope<P>(
     properties: P,
 ) -> EventEnvelope<P> {
     EventEnvelope::new(now_event_id(), event_type, now_rfc3339(), properties)
+        .with_visibility(EventVisibility::Public)
         .with_source(SOURCE)
         .with_session_id(session_id)
 }

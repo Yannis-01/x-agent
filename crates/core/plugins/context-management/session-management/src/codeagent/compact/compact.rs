@@ -21,7 +21,7 @@ use context_management_contracts::session_management::compact::{
     CompactManualRequestedArgs, CompactManualRequestedDecision, CompactRequest,
     CompactResultOrigin, CompactTrigger, CompactionCommitted, CompactionDelta, CompactionEndReason,
     CompactionEnded, CompactionFailure, CompactionResult, CompactionStarted, PostCompactDecision,
-    PostCompactPayload, PreCompactDecision, PreCompactPayload,
+    PreCompactDecision, PreCompactPayload,
 };
 use context_management_contracts::session_management::service::compact::{
     CompactCompletedEvent, CompactManualRequestedEvent, CompactPostCompactEvent,
@@ -35,8 +35,9 @@ use uuid::Uuid;
 
 use crate::codeagent::compact_llm::prompt::full_compact_prompt;
 use crate::codeagent::context::adapter_messages;
-use crate::codeagent::event_envelope::envelope_for;
+use crate::codeagent::event_envelope::{envelope_for, public_envelope_for};
 
+mod post_compact;
 mod publish;
 
 const LOG_TARGET: &str = "codeagent_compact";
@@ -134,49 +135,36 @@ impl Compact {
             return Err(CompactError::NotEnoughMessages);
         }
         let (start, end) = compaction_range(&view.messages, direction, message_id.as_ref())?;
-        let candidate = match taken_over {
-            // 手动压缩被响应式路径接管：提交区间按默认规则选取，被压缩条数取实际值。
-            // 接管结果的提交票据（操作标识与生成摘要时的会话修订）由接管方填写，提交步骤在
-            // 每次写入前核对目标修订号（见 `commit_ticket::verify_commit_ticket`）。
-            Some(mut result) => {
-                result.messages_summarized = range_size(start, end);
-                *result
-            }
-            None => {
-                self.candidate(
-                    session_id,
-                    &view,
-                    CompactionScope {
-                        operation_id,
-                        trigger,
-                        custom_instructions,
-                        message_id,
-                        direction,
-                        model: model.clone(),
-                        deadline,
-                        cancellation,
-                    },
-                    (start, end),
-                )
-                .await?
-            }
-        };
+        let candidate = self
+            .select_candidate(
+                session_id,
+                &view,
+                taken_over,
+                CompactionScope {
+                    operation_id,
+                    trigger,
+                    custom_instructions,
+                    message_id,
+                    direction,
+                    model: model.clone(),
+                    deadline,
+                    cancellation,
+                },
+                (start, end),
+            )
+            .await?;
         // 候选结果已出、尚未落库：`post/compact` 可以丢弃，也可以直接替换这份结果。
         let post_decision = self
             .run
             .context()
             .waterfall::<CompactPostCompactEvent, _, _>(
-                PostCompactPayload {
-                    session_id: session_id.clone(),
-                    messages: view.messages.clone(),
-                    model: model.clone(),
+                post_compact::success_payload(
+                    session_id,
+                    view.messages.clone(),
+                    model.clone(),
                     trigger,
-                    query_source: QuerySource("compact".to_owned()),
-                    candidate: candidate.clone(),
-                    summary: candidate.raw_summary.clone(),
-                    // 将要写入转录的摘要消息正文：`post/compact` 替换结果时以替换后的消息为准。
-                    summary_text: summary_body_of(&candidate),
-                },
+                    candidate.clone(),
+                ),
                 |_payload| async move {
                     Ok::<_, CallbackError>(PostCompactDecision {
                         action: DecisionAction::Final,
@@ -358,7 +346,7 @@ impl Compact {
         if let Err(publish) = self
             .run
             .context()
-            .emit::<CompactionDeltaEvent>(envelope_for::<CompactionDeltaEvent, _>(
+            .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
                 session_id,
                 CompactionDelta {
                     operation_id: committed.operation_id.clone(),
@@ -371,7 +359,7 @@ impl Compact {
         if let Err(publish) = self
             .run
             .context()
-            .emit::<CompactionEndedEvent>(envelope_for::<CompactionEndedEvent, _>(
+            .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
                 session_id,
                 CompactionEnded {
                     operation_id: committed.operation_id.clone(),
@@ -416,7 +404,7 @@ impl Compact {
         if let Err(publish) = self
             .run
             .context()
-            .emit::<CompactionEndedEvent>(envelope_for::<CompactionEndedEvent, _>(
+            .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
                 session_id,
                 CompactionEnded {
                     operation_id: takeover_operation_id.to_owned(),
@@ -488,7 +476,7 @@ impl Compact {
         if let Err(error) = self
             .run
             .context()
-            .emit::<CompactionStartedEvent>(envelope_for::<CompactionStartedEvent, _>(
+            .emit::<CompactionStartedEvent>(public_envelope_for::<CompactionStartedEvent, _>(
                 session_id,
                 CompactionStarted {
                     operation_id: operation_id.to_owned(),
@@ -528,7 +516,7 @@ impl Compact {
             && let Err(publish) = self
                 .run
                 .context()
-                .emit::<CompactionDeltaEvent>(envelope_for::<CompactionDeltaEvent, _>(
+                .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
                     session_id,
                     CompactionDelta {
                         operation_id: operation_id.to_owned(),
@@ -542,7 +530,7 @@ impl Compact {
         if let Err(publish) = self
             .run
             .context()
-            .emit::<CompactionEndedEvent>(envelope_for::<CompactionEndedEvent, _>(
+            .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
                 session_id,
                 CompactionEnded {
                     operation_id: operation_id.to_owned(),
@@ -603,16 +591,57 @@ struct CompactionScope<'a> {
 }
 
 impl Compact {
-    /// 产出候选压缩结果：`pre/compact`（可直接给出结果，如预备摘要）→ 压缩引擎。
-    async fn candidate(
+    /// 取得候选压缩结果：手动接管的结果直接采用；否则先经 `pre/compact`（可直接给出结果，如
+    /// 预备摘要），没有给出时调用压缩引擎。
+    async fn select_candidate(
         &self,
         session_id: &SessionId,
         view: &MessageView,
+        taken_over: Option<Box<CompactionResult>>,
         scope: CompactionScope<'_>,
         range: (usize, usize),
     ) -> Result<CompactionResult, CompactError> {
+        if let Some(mut result) = taken_over {
+            // 手动压缩被响应式路径接管：提交区间按默认规则选取，被压缩条数取实际值。
+            // 接管结果的提交票据（操作标识与生成摘要时的会话修订）由接管方填写，提交步骤在
+            // 每次写入前核对目标修订号（见 `commit_ticket::verify_commit_ticket`）。
+            result.messages_summarized = range_size(range.0, range.1);
+            return Ok(*result);
+        }
+        match self.pre_candidate(session_id, view, &scope, range).await? {
+            PreOutcome::Provided(result) => Ok(*result),
+            PreOutcome::Engine(custom_instructions) => {
+                match self
+                    .engine_candidate(session_id, &scope, custom_instructions, view, range)
+                    .await
+                {
+                    Ok(result) => Ok(result),
+                    Err(error) => {
+                        // 引擎阶段失败或被取消：`pre/compact` 已经发布，以带失败原因的
+                        // `post/compact` 收尾后返回原始错误。
+                        self.publish_post_compact_failure(
+                            session_id,
+                            &view.messages,
+                            &scope,
+                            &error,
+                        )
+                        .await;
+                        Err(error)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 引擎跑之前把选择权交给插件：`pre/compact` 可以中止、改写摘要指令，或直接给出压缩结果。
+    async fn pre_candidate(
+        &self,
+        session_id: &SessionId,
+        view: &MessageView,
+        scope: &CompactionScope<'_>,
+        range: (usize, usize),
+    ) -> Result<PreOutcome, CompactError> {
         let (start, end) = range;
-        // 引擎跑之前把选择权交给插件：`pre/compact` 可以中止、改写摘要指令，或直接给出压缩结果。
         let pre_decision = self
             .run
             .context()
@@ -662,11 +691,24 @@ impl Compact {
                 downstream_can_revoke = downstream_can_revoke(provided.origin),
                 "compact_provided_result_selected"
             );
-            return Ok(provided);
+            return Ok(PreOutcome::Provided(Box::new(provided)));
         }
         let custom_instructions = pre_decision
             .custom_instructions_override
             .or_else(|| scope.custom_instructions.clone());
+        Ok(PreOutcome::Engine(custom_instructions))
+    }
+
+    /// 调用压缩引擎生成候选结果，供 `pre/compact` 没有直接给出结果时使用。
+    async fn engine_candidate(
+        &self,
+        session_id: &SessionId,
+        scope: &CompactionScope<'_>,
+        custom_instructions: Option<String>,
+        view: &MessageView,
+        range: (usize, usize),
+    ) -> Result<CompactionResult, CompactError> {
+        let (start, end) = range;
         // 预备摘要在 `pre/compact` 上交付：未命中时直接调用压缩引擎。
         let engine_request = CompactRequest {
             operation_id: scope.operation_id.to_owned(),
@@ -699,6 +741,13 @@ impl Compact {
             origin: CompactResultOrigin::Engine,
         })
     }
+}
+
+/// `pre/compact` 之后的去向：直接采用它给出的结果，或带着生效的摘要指令调用压缩引擎。
+/// 结果类型远大于指令，装箱以免整个枚举按它对齐。
+enum PreOutcome {
+    Provided(Box<CompactionResult>),
+    Engine(Option<String>),
 }
 
 /// 区间内的消息条数。

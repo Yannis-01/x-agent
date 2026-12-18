@@ -19,9 +19,20 @@ impl Selection {
         if store.get(id).await.ok().flatten().as_ref() != Some(model) {
             return ModelSync::default();
         }
+        // A project-only choice must not update either user default.
+        let sync_user = scope.as_ref().is_none_or(|route| {
+            route.workspace_id.is_none()
+                || self
+                    .config
+                    .catalog
+                    .is_available_for(&ModelRouteScope::new(&route.owner_id, None), model)
+        });
         let selection = self.clone();
         let choice = model.clone();
         let result = tokio::task::spawn_blocking(move || {
+            if !sync_user {
+                return false;
+            }
             let owner = caller
                 .as_ref()
                 .map_or(TurnAdmissionScope::Launcher, |scope| {
@@ -34,7 +45,7 @@ impl Selection {
         .await;
         let preference = result.unwrap_or(false);
         let (user, project) = match &self.config.settings_sync {
-            Some(sync) => sync(scope, model.clone()).await,
+            Some(sync) => sync(scope, model.clone(), sync_user).await,
             None => (false, false),
         };
         ModelSync {

@@ -1,15 +1,16 @@
 //! Exercise the settings plugin's own mapping and listener, replacing only the final transport.
 use cordis_plugin_sdk::{Plugin, PluginRunContext, Runtime};
 use core_contracts::sse_event::EventAppendError;
+use core_domain_events::{EventEnvelope, EventVisibility as EnvelopeVisibility};
 use core_runtime_services::public_events::{
-    ErasedMapping, EventVisibility, Notification, NotificationScope, PublicEventMappingRegistrar,
+    ErasedMapping, EventDelivery, Notification, EventVisibility, PublicEventMappingRegistrar,
     PublicEventMappingService, PublicEventPublisher,
 };
 use serde_json::Value;
 use std::{convert::Infallible, future::Future, io, pin::Pin, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 
-type Record = (EventVisibility, Notification);
+type Record = (EventDelivery, EventEnvelope<Value>);
 
 #[derive(Clone)]
 struct Capture(mpsc::UnboundedSender<Record>);
@@ -27,12 +28,21 @@ impl PublicEventMappingRegistrar for Capture {
 impl PublicEventPublisher for Capture {
     fn publish<'a>(
         &'a self,
-        notification: Notification,
-        visibility: EventVisibility,
+        _notification: Notification,
+        _visibility: EventVisibility,
+    ) -> Pin<Box<dyn Future<Output = Result<(), EventAppendError>> + Send + 'a>> {
+        // 旧通知投影已退役：映射必须以信封形态发布，走旧口在这里失败而不是被静默接受。
+        Box::pin(std::future::ready(Err(EventAppendError::Unavailable)))
+    }
+
+    fn publish_envelope<'a>(
+        &'a self,
+        envelope: EventEnvelope<Value>,
+        delivery: EventDelivery,
     ) -> Pin<Box<dyn Future<Output = Result<(), EventAppendError>> + Send + 'a>> {
         Box::pin(async move {
             self.0
-                .send((visibility, notification))
+                .send((delivery, envelope))
                 .map_err(|_| EventAppendError::Retired)
         })
     }
@@ -78,14 +88,16 @@ impl Notifications {
     }
 
     pub async fn next(&mut self) -> Value {
-        let (visibility, event) = tokio::time::timeout(Duration::from_secs(5), self.0.recv())
+        let (delivery, event) = tokio::time::timeout(Duration::from_secs(5), self.0.recv())
             .await
             .expect("timed out waiting for global.config.updated")
             .expect("notification publisher retired");
-        assert_eq!(visibility, EventVisibility::Process);
-        assert_eq!(event.event_type, "global.config.updated");
-        assert!(matches!(event.scope, NotificationScope::Process));
-        assert!(event.parent_session_id.is_none());
-        event.payload
+        assert_eq!(delivery, EventDelivery::Global);
+        assert_eq!(event.r#type, "global.config.updated");
+        assert_eq!(event.visibility, EnvelopeVisibility::Public);
+        // 进程级事实：信封外层不带会话与工作区，路由交给全局发送范围。
+        assert!(event.session_id.is_none());
+        assert!(event.workspace.is_none());
+        event.properties
     }
 }

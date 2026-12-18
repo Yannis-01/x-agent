@@ -20,7 +20,7 @@ use cordis_plugin_sdk::{
     CallbackError, Context, InjectSpec, Plugin, PluginRunContext, PreparedPlugin, Runtime,
     ServiceVisibility,
 };
-use core_contracts::{CancellationToken, RequestId, SessionId, TurnId};
+use core_contracts::{AgentId, CancellationToken, RequestId, SessionId, TurnId};
 use model_access_contracts::inference::ToolSchema;
 use permission_contracts::{
     ApplyRunPermissionRules, RunPermissionRules, RunPermissionRulesService, RunRulesError,
@@ -339,6 +339,14 @@ fn run_started(session: &str, run: &str) -> EventEnvelope<AgentLifecycle> {
             runtime_id: RuntimeId::new("runtime-1"),
             session_id: SessionId::new(session),
             agent_instance_id: AgentInstanceId::new("instance-1"),
+            agent_id: AgentId::new("agent-1"),
+            agent_name: "agent".to_owned(),
+            agent_type: String::new(),
+            source: None,
+            main_session_id: SessionId::new(session),
+            parent_session_id: None,
+            main_agent_id: AgentId::new("agent-1"),
+            parent_agent_id: None,
         },
         agent_state: AgentState {
             status: VisibilityStatus::Busy,

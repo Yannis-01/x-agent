@@ -37,6 +37,93 @@ async fn published_requires_a_journal_save_receipt() {
 }
 
 #[tokio::test]
+async fn assistant_text_follows_its_parent_binding_and_precedes_prompt_completion() {
+    use agent_runtime_contracts::agent_kernel::{LoopFactory, StartRunRequest};
+    use codeagent_plugin_agent_kernel::r#loop::{LoopHostContext, LoopHostContexts, run_id_for};
+    use codeagent_plugin_agent_kernel::{
+        AgentKernel, HostContextRegistry, KernelPorts, MemoryRunStore,
+    };
+    use core_contracts::{SessionId, TurnId, agent_kernel::OperationId};
+    use support::mocks::{MockModelPort, MockPolicyService, MockToolPort, PolicyScript};
+
+    let journal = temp_journal();
+    let contexts = Arc::new(HostContextRegistry::default());
+    let operation_id = OperationId::new("op-input");
+    let turn_id = TurnId::new("turn-input");
+    contexts.register(
+        LoopHostContext {
+            session_id: SessionId::from("session-a"),
+            run_id: run_id_for(&operation_id),
+            input_message_id: Some("user-message".into()),
+            workspace: None,
+            agent_context: Arc::default(),
+        },
+        turn_id.clone(),
+    );
+    let store = Arc::new(MemoryRunStore::new());
+    let binding = support::binding();
+    let mut ports = KernelPorts::required(
+        Arc::new(MockModelPort::text("reply")),
+        Arc::new(MockToolPort::new(
+            vec![],
+            binding.tool_catalog_digest.clone(),
+        )),
+        store.clone(),
+        Arc::new(MockPolicyService::new(store, PolicyScript::Allow)),
+    );
+    ports.events = Some(Arc::new(
+        sink(journal.clone(), real_clock()).with_contexts(Some(contexts)),
+    ));
+    let kernel = AgentKernel::new(ports);
+    let handle = kernel
+        .start(StartRunRequest {
+            confirmed_input: None,
+            schema_version: 1,
+            operation_id,
+            turn_id,
+            input: "hello".into(),
+            binding,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while journal.position() < 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("missing reply or completion");
+    let page = journal.read(&global_view(), 0, 10).unwrap();
+    let events: Vec<_> = page
+        .records
+        .iter()
+        .map(|r| r.public_event().unwrap())
+        .collect();
+    assert_eq!(
+        events.iter().map(|e| e.r#type.as_str()).collect::<Vec<_>>(),
+        [
+            "message.updated",
+            "message.part.updated",
+            "session.completed"
+        ]
+    );
+    assert!(
+        events
+            .iter()
+            .all(|e| e.properties["sessionID"] == "session-a")
+    );
+    let info = &events[0].properties["info"];
+    let part = &events[1].properties["part"];
+    assert_eq!(info["role"], "assistant");
+    assert_eq!(info["parentID"], "user-message");
+    assert_eq!(info["sessionID"], "session-a");
+    assert_eq!(part["sessionID"], "session-a");
+    assert_eq!(part["messageID"], info["id"]);
+    assert_eq!(part["text"], "reply");
+    assert_eq!(events[2].properties["promptID"], handle.run_id.as_str());
+}
+
+#[tokio::test]
 async fn unregistered_type_is_suppressed_without_journal_write() {
     let journal = temp_journal();
     let sink = sink(Arc::clone(&journal), real_clock());

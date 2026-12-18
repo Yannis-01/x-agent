@@ -1,4 +1,4 @@
-//! 任务事件由本插件登记后，经事件总线发布与迁移前形状一致的公开事件。
+//! 任务事件由本插件登记后，经事件总线发布统一信封形态的公开事件记录。
 
 use codeagent_plugin_plugin_framework::EventScopesPlugin;
 use codeagent_plugin_sdk_integration::plugin::public_events::{
@@ -140,7 +140,7 @@ async fn registers_task_mappings_and_publishes_public_events() {
         .collect(),
         routing: routing.clone(),
     };
-    let started_expected = public_payload(&started, false);
+    let started_expected = serde_json::to_value(&started).unwrap();
     context.emit::<TaskStarted>(started_event(started)).unwrap();
     let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
         .await
@@ -148,8 +148,15 @@ async fn registers_task_mappings_and_publishes_public_events() {
         .unwrap();
     assert_eq!(event.event_type, "task.started");
     assert_eq!(event.session_id.as_deref(), Some("bound"));
-    assert_eq!(event.parent_session_id.as_deref(), Some("parent-1"));
+    // 父会话身份留在业务载荷（迁移定案 D3），记录层不再携带。
+    assert_eq!(event.parent_session_id, None);
+    // 信封路径的记录保持完整业务属性；对外裁剪在读侧翻译时完成。
     assert_eq!(event.payload, started_expected);
+    assert_eq!(
+        event.payload[TaskEventRouting::PARENT_FIELD], "parent-1",
+        "the parent identity stays in the business payload: {}",
+        event.payload
+    );
 
     let progress = TaskProgressProperties {
         session_id: "bound".into(),
@@ -162,7 +169,7 @@ async fn registers_task_mappings_and_publishes_public_events() {
         attributes: Default::default(),
         routing: routing.clone(),
     };
-    let progress_expected = public_payload(&progress, false);
+    let progress_expected = serde_json::to_value(&progress).unwrap();
     context
         .emit::<TaskProgress>(progress_event(progress))
         .unwrap();
@@ -172,7 +179,7 @@ async fn registers_task_mappings_and_publishes_public_events() {
         .unwrap();
     assert_eq!(event.event_type, "task.progress");
     assert_eq!(event.session_id.as_deref(), Some("bound"));
-    assert_eq!(event.parent_session_id.as_deref(), Some("parent-1"));
+    assert_eq!(event.parent_session_id, None);
     assert_eq!(event.payload, progress_expected);
 
     let notification = TaskNotificationProperties {
@@ -197,7 +204,7 @@ async fn registers_task_mappings_and_publishes_public_events() {
         .collect(),
         routing,
     };
-    let notification_expected = public_payload(&notification, true);
+    let notification_expected = serde_json::to_value(&notification).unwrap();
     context
         .emit::<TaskNotification>(notification_event(notification))
         .unwrap();
@@ -207,20 +214,13 @@ async fn registers_task_mappings_and_publishes_public_events() {
         .unwrap();
     assert_eq!(event.event_type, "task.notification");
     assert_eq!(event.session_id.as_deref(), Some("bound"));
-    assert_eq!(event.parent_session_id.as_deref(), Some("parent-1"));
+    assert_eq!(event.parent_session_id, None);
     assert_eq!(event.payload, notification_expected);
-}
-
-/// 迁移前的公开载荷：去掉内部路由与投递提示；终态事件再去掉 started-only 属性。
-fn public_payload<E: serde::Serialize>(properties: &E, terminal: bool) -> serde_json::Value {
-    let mut value = serde_json::to_value(properties).unwrap();
-    let map = value.as_object_mut().unwrap();
-    map.remove(TaskEventRouting::PARENT_FIELD);
-    map.remove(TaskEventRouting::ACKNOWLEDGED_FIELD);
-    if terminal {
-        map.remove("parent_agent_id");
-    }
-    value
+    assert_eq!(
+        event.payload[TaskEventRouting::PARENT_FIELD], "parent-1",
+        "the parent identity stays in the business payload: {}",
+        event.payload
+    );
 }
 
 #[tokio::test]

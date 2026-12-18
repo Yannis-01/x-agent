@@ -11,10 +11,11 @@ use std::collections::HashMap;
 use agent_core_spec::agent_kernel::RunState;
 use agent_core_spec::agent_kernel::{
     CallId, CommitSeq, Digest, FactEnvelope, FactId, KernelError, KernelErrorCode, OperationId,
-    OutcomeResolved, PermitId, RunBinding, RunId, RunTerminal, Timestamp,
+    OutcomeResolved, PermitId, PublishBatch, PublishScan, RunBinding, RunId, RunTerminal,
+    Timestamp,
 };
 use agent_core_spec::{ApprovalId, TurnId};
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use super::super::state::{
     BaseOutcome, CallSlot, GrantMirror, OperationRecord, RunRecord, SCHEMA_VERSION, TurnState,
@@ -222,73 +223,113 @@ fn load_runs(
     Ok(())
 }
 
+pub(super) const FACT_FIELDS: &str =
+    "commit_seq, fact_id, run_id, call_id, operation_id, occurred_at,
+                           payload_digest_json, payload_json, schema_version";
+
+/// Read one page from the durable fact order without loading the Turn projections.
+pub(super) fn load_publishable(
+    connection: &Connection,
+    request: PublishScan,
+) -> Result<PublishBatch, KernelError> {
+    let limit = usize::try_from(request.limit)
+        .ok()
+        .filter(|limit| *limit != 0)
+        .ok_or_else(|| {
+            error(
+                KernelErrorCode::InvalidInput,
+                "publish scan limit must be positive and addressable",
+            )
+        })?;
+    let after = request.after.map_or(0, |seq| seq.0);
+    // No persisted commit sequence can exceed the SQLite integer range.
+    let Ok(after) = i64::try_from(after) else {
+        return Ok(PublishBatch {
+            facts: Vec::new(),
+            next: None,
+        });
+    };
+    let mut statement = connection
+        .prepare(&format!(
+            "SELECT {FACT_FIELDS} FROM kernel_fact
+             WHERE turn_id = ?1 AND commit_seq > ?2 ORDER BY commit_seq LIMIT ?3"
+        ))
+        .map_err(map_sqlite)?;
+    let mut rows = statement
+        .query(params![
+            request.turn_id.as_str(),
+            after,
+            i64::from(request.limit) + 1
+        ])
+        .map_err(map_sqlite)?;
+    let mut facts = Vec::<FactEnvelope>::new();
+    while let Some(row) = rows.next().map_err(map_sqlite)? {
+        if facts.len() == limit {
+            return Ok(PublishBatch {
+                next: facts.last().map(|fact| fact.commit_seq),
+                facts,
+            });
+        }
+        reserve_fact(&mut facts)?;
+        facts.push(decode_fact(row, &request.turn_id)?);
+    }
+    Ok(PublishBatch { facts, next: None })
+}
+
 fn load_facts(
     transaction: &Transaction<'_>,
     turn_id: &TurnId,
     turn: &mut TurnState,
 ) -> Result<(), KernelError> {
     let mut statement = transaction
-        .prepare(
-            "SELECT commit_seq, fact_id, run_id, call_id, operation_id, occurred_at,
-                    payload_digest_json, payload_json, schema_version
-             FROM kernel_fact WHERE turn_id = ?1 ORDER BY commit_seq",
-        )
+        .prepare(&format!(
+            "SELECT {FACT_FIELDS} FROM kernel_fact WHERE turn_id = ?1 ORDER BY commit_seq"
+        ))
         .map_err(map_sqlite)?;
-    let rows = statement
-        .query_map(params![turn_id.as_str()], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, i64>(8)?,
-            ))
-        })
+    let mut rows = statement
+        .query(params![turn_id.as_str()])
         .map_err(map_sqlite)?;
-    for row in rows {
-        let (
-            commit_seq,
-            fact_id,
-            run_id,
-            call_id,
-            operation_id,
-            occurred_at,
-            payload_digest,
-            payload,
-            schema_version,
-        ) = row.map_err(map_sqlite)?;
-        if schema_version != i64::from(SCHEMA_VERSION) {
-            return Err(error(
-                KernelErrorCode::SchemaUnsupported,
-                "durable fact schema version is not supported",
-            ));
-        }
-        let envelope = FactEnvelope {
-            schema_version: SCHEMA_VERSION,
-            fact_id: FactId::new(fact_id.clone()),
-            turn_id: turn_id.clone(),
-            run_id: RunId::new(run_id),
-            call_id: call_id.map(CallId::new),
-            commit_seq: CommitSeq(codec::counter_from_sql(commit_seq)?),
-            operation_id: OperationId::new(operation_id),
-            occurred_at: Timestamp(occurred_at),
-            payload_digest: codec::from_json::<Digest>(&payload_digest)?,
-            fact: codec::from_json(&payload)?,
-        };
-        turn.facts.try_reserve(1).map_err(|_| {
-            error(
-                KernelErrorCode::ResourceExhausted,
-                "unable to allocate the durable fact page",
-            )
-        })?;
-        turn.fact_ids.insert(FactId::new(fact_id));
+    while let Some(row) = rows.next().map_err(map_sqlite)? {
+        let envelope = decode_fact(row, turn_id)?;
+        reserve_fact(&mut turn.facts)?;
+        turn.fact_ids.insert(envelope.fact_id.clone());
         turn.facts.push(envelope);
     }
     Ok(())
+}
+
+fn reserve_fact(facts: &mut Vec<FactEnvelope>) -> Result<(), KernelError> {
+    facts.try_reserve(1).map_err(|_| {
+        error(
+            KernelErrorCode::ResourceExhausted,
+            "unable to allocate the durable fact page",
+        )
+    })
+}
+
+pub(super) fn decode_fact(row: &Row<'_>, turn_id: &TurnId) -> Result<FactEnvelope, KernelError> {
+    let schema_version: i64 = row.get(8).map_err(map_sqlite)?;
+    if schema_version != i64::from(SCHEMA_VERSION) {
+        return Err(error(
+            KernelErrorCode::SchemaUnsupported,
+            "durable fact schema version is not supported",
+        ));
+    }
+    let call_id: Option<String> = row.get(3).map_err(map_sqlite)?;
+    let payload_digest: String = row.get(6).map_err(map_sqlite)?;
+    let payload: String = row.get(7).map_err(map_sqlite)?;
+    Ok(FactEnvelope {
+        schema_version: SCHEMA_VERSION,
+        fact_id: FactId::new(row.get::<_, String>(1).map_err(map_sqlite)?),
+        turn_id: turn_id.clone(),
+        run_id: RunId::new(row.get::<_, String>(2).map_err(map_sqlite)?),
+        call_id: call_id.map(CallId::new),
+        commit_seq: CommitSeq(codec::counter_from_sql(row.get(0).map_err(map_sqlite)?)?),
+        operation_id: OperationId::new(row.get::<_, String>(4).map_err(map_sqlite)?),
+        occurred_at: Timestamp(row.get(5).map_err(map_sqlite)?),
+        payload_digest: codec::from_json::<Digest>(&payload_digest)?,
+        fact: codec::from_json(&payload)?,
+    })
 }
 
 fn load_operations(

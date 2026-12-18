@@ -302,6 +302,7 @@ impl ResolveToolExecuteAsk for Arc<dyn ManagePermissionApproval> {
             timeout: None,
             always_plan: Some(always_allow_plan(&request)),
             identity: request.identity.clone(),
+            extras: Default::default(),
         };
         let Ok(receipt) = self.create_permission_ask(create).await else {
             tracing::error!(
@@ -382,6 +383,15 @@ pub(crate) async fn resolve_directory(
         return;
     };
     request.directory = reader.read_session_directory(session).await.ok().flatten();
+    // 会话目录按存储时的统一写法记录，列表过滤时才能与客户端传来的目录比较。
+    request.directory = request
+        .directory
+        .take()
+        .map(|directory| {
+            codeagent_plugin_permission::permission_evaluate::check_path_in_working_directory::normalize_path(
+                &directory,
+            )
+        });
 }
 
 /// 把处理器的结论转成工具运行时的询问结论。

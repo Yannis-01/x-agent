@@ -71,13 +71,9 @@ impl Plugin for McpPlugin {
                 ),
             }
         }
-        // 传输适配器在场时登记 MCP 对外事件的公开投影；适配器缺席不影响 MCP 服务本身。
+        // 传输适配器在场时登记 MCP 对外事件；适配器缺席不影响 MCP 服务本身。
         if let Ok(registry) = context.service_snapshot::<PublicEventMappingService>() {
-            let scopes = context
-                .service_snapshot::<EventScopesService>()
-                .ok()
-                .map(|service| (*service).clone());
-            public_events::register(&context, &registry, scopes)?;
+            public_events::register(&context, &registry)?;
         }
         // 工具运行时是硬依赖，`require` 保证这里一定能取得。
         let runtime = context

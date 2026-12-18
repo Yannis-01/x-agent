@@ -239,6 +239,238 @@ async fn register_workspace(runtime: &mut BuiltinRuntime, data: &Path, directory
 }
 
 #[tokio::test]
+async fn session_project_follows_cd_but_keeps_the_parent_of_a_temporary_worktree() {
+    use crate::model_http::session_location;
+    use codeagent_plugin_session_management::codeagent::session_worktree::{
+        SessionWorktree,
+        config::{WORKTREE_META_KEY, WORKTREE_PLUGIN_NAME},
+    };
+    use context_management_contracts::session::{
+        service::SessionWorktreeService,
+        session_meta::{MetaValue, SetSessionMetaParams},
+    };
+    let data = tempfile::tempdir().unwrap();
+    let mut runtime = BuiltinRuntime::new();
+    let id = SessionId::from("00000000-0000-4000-8000-000000000014");
+    assert!(matches!(
+        session_location(&runtime.context(), &id).await,
+        Err(ModelSelectionError::Unavailable)
+    ));
+    mount_session_stack(&mut runtime, data.path()).await;
+    create_session(&runtime, data.path()).await;
+    let project = data.path().join("next");
+    let tree = data.path().join("temporary");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(&tree).unwrap();
+    let ctx = runtime.context();
+    let sessions = ctx.get::<SessionService>().unwrap();
+    let cd = |path: &Path| {
+        sessions
+            .call(|s, _| s.api.change_cwd(&id, path.to_owned()))
+            .unwrap()
+            .unwrap()
+    };
+    cd(&project);
+    assert_eq!(
+        session_location(&ctx, &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .cwd
+            .as_deref(),
+        Some(project.as_path())
+    );
+
+    runtime
+        .mount_service::<_, SessionWorktreeService>(SessionWorktree, ())
+        .await
+        .unwrap();
+    cd(&tree);
+    let params = SetSessionMetaParams {
+        session_id: id.clone(),
+        plugin_name: WORKTREE_PLUGIN_NAME.into(),
+        name: WORKTREE_META_KEY.into(),
+        value: MetaValue::from(serde_json::json!({
+            "session_id": id.as_str(), "original_cwd": project, "worktree_path":tree,
+            "worktree_name":"temp","worktree_branch":"temp","original_branch":"main",
+            "original_head_commit":"abc","hook_based":false
+        })),
+        operation_id: None,
+        expected_revision: None,
+        expected_metadata_projection_revision: None,
+    };
+    ctx.get::<SessionMetaService>()
+        .unwrap()
+        .call_async(move |s, _| async move { s.api.set_session_meta_detached(params).await })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        session_location(&ctx, &id).await.unwrap().unwrap().cwd,
+        Some(project)
+    );
+}
+
+#[tokio::test]
+async fn session_location_preserves_explicit_workspace_after_cd() {
+    let data = tempfile::tempdir().unwrap();
+    let mut runtime = BuiltinRuntime::new();
+    mount_session_stack(&mut runtime, data.path()).await;
+    let ctx = runtime.context();
+    let sessions = ctx.get::<SessionService>().unwrap();
+    let params = CreateSessionParams {
+        workspace_id: Some(core_contracts::WorkspaceId::from("ws_123")),
+        cwd: Some(data.path().to_owned()),
+        ..Default::default()
+    };
+    let handle = sessions
+        .call_async(move |s, _| async move { s.api.create_session(params).await })
+        .await
+        .unwrap()
+        .unwrap();
+    let id = handle.context.session_id;
+    sessions
+        .call(|s, _| s.api.change_cwd(&id, data.path().join("other")))
+        .unwrap()
+        .unwrap();
+    let bound = crate::model_http::session_location(&ctx, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bound.id.unwrap().as_str(), "ws_123");
+}
+
+#[tokio::test]
+async fn resident_catalog_only_adds_models_from_a_trusted_registered_directory() {
+    use crate::model_http::{ModelCatalogQuery, ModelHttpError, resolve_catalog_scope};
+    use codeagent_plugin_model_selection::CatalogCaller;
+
+    let data = tempfile::tempdir().unwrap();
+    let directory = data.path().join("project");
+    let mut runtime = BuiltinRuntime::new();
+    let id = register_workspace(&mut runtime, data.path(), &directory).await;
+    let store = SqliteStore::open_in_memory().unwrap();
+    let mut state = ServerState::with_storage(store.clone());
+    state.bind_lifecycle_context(runtime.context());
+    let query = ModelCatalogQuery {
+        directory: Some(directory.to_string_lossy().into_owned()),
+        workspace: None,
+        refresh: true,
+    };
+    let resident = CatalogCaller {
+        owner: Some("local-user"),
+        launcher: false,
+        native_resident: true,
+    };
+    let resolve = |caller, v2| resolve_catalog_scope((&state).into(), caller, &query, v2);
+    let user = Some(ModelRouteScope::new("local-user", None));
+    assert_eq!(resolve(resident, true).await.unwrap().scope, user);
+    let mut no_dir = query.clone();
+    no_dir.directory = None;
+    let read = resolve_catalog_scope((&state).into(), resident, &no_dir, true)
+        .await
+        .unwrap();
+    assert!(read.desktop_read);
+    assert_eq!(read.scope, user);
+    for ordinary in [
+        CatalogCaller {
+            native_resident: false,
+            ..resident
+        },
+        CatalogCaller {
+            owner: Some("other"),
+            ..resident
+        },
+    ] {
+        assert!(
+            !resolve_catalog_scope((&state).into(), ordinary, &no_dir, true)
+                .await
+                .unwrap()
+                .desktop_read
+        );
+    }
+    let workspaces = runtime.context().get::<WorkspaceService>().unwrap();
+    let trusted_id = id.clone();
+    workspaces
+        .call_async(move |service, _| async move {
+            service.set_workspace_trust(&trusted_id, true).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let read = resolve(resident, true).await.unwrap();
+    assert!(read.desktop_read);
+    assert_eq!(
+        read.scope,
+        Some(ModelRouteScope::new("local-user", Some(id.clone())))
+    );
+    assert!(resolve(resident, false).await.is_err());
+    for caller in [
+        CatalogCaller {
+            native_resident: false,
+            ..resident
+        },
+        CatalogCaller {
+            owner: Some("other"),
+            ..resident
+        },
+    ] {
+        assert!(resolve(caller, true).await.is_err());
+    }
+    let mut mismatch = query.clone();
+    mismatch.workspace = Some("ws_999".to_string());
+    assert!(
+        resolve_catalog_scope((&state).into(), resident, &mismatch, true)
+            .await
+            .is_err()
+    );
+    let mut traversal = query.clone();
+    traversal.directory = Some(directory.join("../project").to_string_lossy().into_owned());
+    assert!(
+        resolve_catalog_scope((&state).into(), resident, &traversal, true)
+            .await
+            .is_err()
+    );
+    let mut unknown = query.clone();
+    let child = directory.join("unregistered");
+    std::fs::create_dir(&child).unwrap();
+    unknown.directory = Some(child.to_string_lossy().into_owned());
+    assert_eq!(
+        resolve_catalog_scope((&state).into(), resident, &unknown, true)
+            .await
+            .unwrap()
+            .scope,
+        user
+    );
+    store
+        .create_workspace(
+            "other-child",
+            "other",
+            child.to_str().unwrap(),
+            "policy",
+            "now",
+        )
+        .unwrap();
+    assert!(matches!(
+        resolve_catalog_scope((&state).into(), resident, &unknown, true).await,
+        Err(ModelHttpError::WorkspaceNotFound)
+    ));
+    store
+        .create_workspace(
+            "foreign",
+            "other",
+            directory.to_str().unwrap(),
+            "policy",
+            "now",
+        )
+        .unwrap();
+    assert!(matches!(
+        resolve(resident, true).await,
+        Err(ModelHttpError::WorkspaceNotFound)
+    ));
+}
+
+#[tokio::test]
 async fn registered_launcher_directory_resolves_to_global_scope_with_workspace_service() {
     let data = tempfile::tempdir().unwrap();
     let directory = data.path().join("project");

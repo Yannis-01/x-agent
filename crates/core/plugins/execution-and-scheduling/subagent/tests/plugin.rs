@@ -30,18 +30,24 @@ use codeagent_plugin_task_jobs::plugin::jobs::{TaskJobsPlugin, TaskJobsPluginCon
 use context_management_contracts::session::service::SessionService;
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{
-    Context, Event as _, FiberHandle, FiberState, PreparedPlugin, Runtime, Service,
+    Context, Event as _, EventRouting, FiberHandle, FiberState, PreparedPlugin, Runtime, Service,
     ServiceVisibility,
 };
 use core_contracts::{
     AgentId, CallContext, RequestId, SessionId, SubjectId, ToolCallId, TraceId, TurnId,
 };
 use fs_contracts::FileSystemService;
+use permission_contracts::{
+    DecisionRewriteCall, DecisionRewriteValue, PermissionDecisionRewriteEvent,
+    PermissionDecisionRewriteRequest,
+};
 use serde_json::{Value, json};
 use subagent_contracts::SubagentMetadataService;
 use subagent_contracts::SubagentService;
 use subagent_contracts::subagent::SubagentStatus;
-use subagent_management_contracts::SubagentCatalogService;
+use subagent_management_contracts::{
+    AgentConfig, AgentDefinition, AgentPermissionMode, AgentSource, SubagentCatalogService,
+};
 use task_jobs_contracts::services::TaskJobsService;
 use task_jobs_contracts::{
     JobEvent, JobEventType, JobId, JobKind, JobStatus, OutputMode, StopCause, StopResult,
@@ -1338,4 +1344,249 @@ async fn disposing_without_a_background_run_still_unregisters_everything() {
     assert!(harness.tool_names().is_empty());
     assert_eq!(harness.tools.drained_names().len(), 2);
     assert_eq!(harness.tools.unregistered_names().len(), 2);
+}
+
+/// 一次改写请求里的调用资料：只给会话与工具名，其余字段按最小形状补齐。
+fn rewrite_call(session: &SessionId, tool: &str) -> DecisionRewriteCall {
+    DecisionRewriteCall {
+        subject: "test".to_owned(),
+        workspace: None,
+        session: session.to_string(),
+        run: None,
+        turn_id: String::new(),
+        tool_use_id: "call-1".to_owned(),
+        tool_name: tool.to_owned(),
+        tool_version: "unknown".to_owned(),
+        input: json!({}),
+    }
+}
+
+/// 一次"需要用户确认"的权限结论：改写只看结论本身，标题、消息与展示数据不参与判断。
+fn an_ask() -> DecisionRewriteValue {
+    DecisionRewriteValue::Ask {
+        title: "Confirm tool execution".to_owned(),
+        message: "This operation requires your approval.".to_owned(),
+        details: Value::Null,
+        reasons: vec!["mode: default".to_owned()],
+    }
+}
+
+/// 从根上下文派发一次权限结论改写，返回最终结论。
+///
+/// 与权限插件的派发方式一致：`Broadcast` 路由 + waterfall，缺省终端原样返回上游结论。
+async fn rewrite_decision(
+    harness: &PluginHarness,
+    session: &SessionId,
+    decision: DecisionRewriteValue,
+) -> DecisionRewriteValue {
+    let request = PermissionDecisionRewriteRequest::new(rewrite_call(session, "Bash"), decision);
+    harness
+        .context()
+        .with_event_routing(EventRouting::Broadcast)
+        .waterfall::<PermissionDecisionRewriteEvent, _, _>(request, |request| async move {
+            Ok(request.decision().clone())
+        })
+        .await
+        .expect("the permission rewrite waterfall reaches the listener")
+}
+
+/// 一条声明 `permissionMode: bubble` 的定义：询问照常冒泡到父会话。
+fn bubble_definition() -> AgentDefinition {
+    AgentDefinition {
+        name: "bubbler".to_owned(),
+        description: "Bubbles its asks to the parent session".to_owned(),
+        source: AgentSource::Project,
+        path: String::new(),
+        system_prompt: "You review changes.".to_owned(),
+        config: AgentConfig {
+            permission_mode: Some(AgentPermissionMode::Bubble),
+            ..AgentConfig::default()
+        },
+    }
+}
+
+/// 断言一次改写结论是策略拒绝：保留原原因、追加固定说明，并带上稳定分类码。
+fn assert_policy_denial(decision: &DecisionRewriteValue) {
+    let DecisionRewriteValue::Deny { reasons, code } = decision else {
+        panic!("an unattended ask is denied: {decision:?}");
+    };
+    assert_eq!(
+        code.as_deref(),
+        Some("subagent_unattended_denied"),
+        "the denial carries the subagent policy code"
+    );
+    let expected = vec![
+        "mode: default".to_owned(),
+        "a detached subagent cannot ask for approval".to_owned(),
+    ];
+    assert_eq!(
+        reasons, &expected,
+        "the original reasons are kept and the policy reason is appended"
+    );
+}
+
+/// 从工具载荷里取这次运行所在的子会话（同步/后台建会话时就等于子代理标识）。
+fn child_session(payload: &Value) -> SessionId {
+    SessionId::from(
+        payload["agent_id"]
+            .as_str()
+            .expect("the payload carries the agent id"),
+    )
+}
+
+#[tokio::test]
+async fn a_background_subagent_cannot_wait_for_approval() {
+    let mut harness = PluginHarness::new();
+    harness.mount().await.expect("the assembly succeeds");
+    harness.agent.script_completed("done");
+    // 把运行停在"已受理、还没有终态"的窗口里：此时子会话真的在跑，表项一定还在。
+    harness.agent.hold_waits();
+
+    let payload = invoke_agent(
+        &harness,
+        json!({
+            "description": "explore",
+            "prompt": "explore the repository",
+            "run_in_background": true
+        }),
+    )
+    .await;
+    assert_eq!(payload["form"], "background", "{payload}");
+    wait_until("the background run waits for its terminal state", || {
+        harness.agent.in_flight_waits() == 1
+    })
+    .await;
+
+    let rewritten = rewrite_decision(&harness, &child_session(&payload), an_ask()).await;
+    assert_policy_denial(&rewritten);
+
+    harness.dispose().await;
+}
+
+#[tokio::test]
+async fn a_forked_subagent_cannot_wait_for_approval() {
+    let mut harness = PluginHarness::new();
+    harness.mount().await.expect("the assembly succeeds");
+    harness.agent.script_completed("done");
+    harness.agent.hold_waits();
+
+    let payload = invoke_agent(
+        &harness,
+        json!({
+            "description": "fork",
+            "prompt": "review the diff",
+            "inherit_context": true
+        }),
+    )
+    .await;
+    assert_eq!(payload["form"], "inherited", "{payload}");
+    wait_until("the inherited run waits for its terminal state", || {
+        harness.agent.in_flight_waits() == 1
+    })
+    .await;
+
+    let rewritten = rewrite_decision(&harness, &child_session(&payload), an_ask()).await;
+    assert_policy_denial(&rewritten);
+
+    harness.dispose().await;
+}
+
+#[tokio::test]
+async fn a_sync_subagent_keeps_its_asks() {
+    let mut harness = PluginHarness::new();
+    harness.mount().await.expect("the assembly succeeds");
+    harness.agent.script_completed("done");
+
+    let payload = invoke_agent(
+        &harness,
+        json!({"description": "review", "prompt": "say hi"}),
+    )
+    .await;
+    assert_eq!(payload["form"], "sync", "{payload}");
+    let decision = an_ask();
+    assert_eq!(
+        rewrite_decision(&harness, &child_session(&payload), decision.clone()).await,
+        decision,
+        "a sync run blocks in the parent turn, so its asks can be answered"
+    );
+    assert_eq!(
+        rewrite_decision(&harness, &SessionId::from(LEADER_SESSION), decision.clone()).await,
+        decision,
+        "sessions outside the table are never rewritten"
+    );
+
+    harness.dispose().await;
+}
+
+#[tokio::test]
+async fn a_bubble_definition_keeps_asking_even_in_the_background() {
+    let mut harness = PluginHarness::new();
+    // 定义面是唯一能声明 bubble 的地方：目录里给一条 bubble 定义。
+    harness.catalog = FakeCatalog::from_definitions(vec![bubble_definition()]);
+    harness.mount().await.expect("the assembly succeeds");
+    harness.agent.script_completed("done");
+    harness.agent.hold_waits();
+
+    let payload = invoke_agent(
+        &harness,
+        json!({
+            "description": "bubble",
+            "prompt": "review the diff",
+            "subagent_type": "bubbler",
+            "run_in_background": true
+        }),
+    )
+    .await;
+    assert_eq!(payload["form"], "background", "{payload}");
+    wait_until("the bubble run waits for its terminal state", || {
+        harness.agent.in_flight_waits() == 1
+    })
+    .await;
+
+    // bubble 不是第七种会话模式：运行面看到的仍然是"未声明"，不是 "bubble"。
+    let sent = harness.agent.requests();
+    assert_eq!(
+        sent[0].agent_options.presenter.permission_mode, None,
+        "bubble never reaches the runtime as a session mode"
+    );
+    let decision = an_ask();
+    assert_eq!(
+        rewrite_decision(&harness, &child_session(&payload), decision.clone()).await,
+        decision,
+        "a bubble definition keeps the ask and lets it travel to the parent session"
+    );
+
+    harness.dispose().await;
+}
+
+#[tokio::test]
+async fn a_settled_run_stops_denying_asks() {
+    let mut harness = PluginHarness::new();
+    harness.mount().await.expect("the assembly succeeds");
+    harness.agent.script_completed("done");
+
+    let payload = invoke_agent(
+        &harness,
+        json!({
+            "description": "explore",
+            "prompt": "explore the repository",
+            "run_in_background": true
+        }),
+    )
+    .await;
+    assert_eq!(payload["form"], "background", "{payload}");
+    let session = child_session(&payload);
+    let decision = an_ask();
+    // 收场由监控任务驱动：等到结论不再被改写，即表项已经删除。
+    let mut waited = Duration::ZERO;
+    loop {
+        if rewrite_decision(&harness, &session, decision.clone()).await == decision {
+            break;
+        }
+        assert!(waited < WAIT_TIMEOUT, "the settled run keeps denying asks");
+        tokio::time::sleep(WAIT_POLL).await;
+        waited += WAIT_POLL;
+    }
+
+    harness.dispose().await;
 }

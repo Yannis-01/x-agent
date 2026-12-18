@@ -7,7 +7,7 @@ pub(crate) struct Run {
     pub id: String,
 }
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Operation {
     Context(String),
     ModelPhase(String),
@@ -137,6 +137,7 @@ pub(crate) struct PhaseStats {
 }
 
 pub(crate) enum Fact {
+    Content(Box<crate::content::Notice>),
     Created(String),
     Start {
         run: Run,

@@ -563,6 +563,7 @@ impl Chain {
 
         // 真实的配置插件：“始终允许”写入的规则落在这里的配置文件里。
         let paths = super::settings::write_user_settings(&settings_root, r#"{"permissions":{}}"#);
+        super::session::mount_at(&root, directory.clone()).await;
         root.spawn(PreparedPlugin::prepare(SettingsPlugin, Some(paths)).unwrap())
             .await
             .unwrap();

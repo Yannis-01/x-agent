@@ -59,10 +59,10 @@ use crate::codeagent::workspace_trust::{DirectoryTrust, directory_trusted};
 const LOG_TARGET: &str = "codeagent_session_meta_cwd";
 
 /// 工作目录在 session-meta 里的写入方插件名。
-pub const PLUGIN_NAME: &str = "session-meta-cwd";
+pub const PLUGIN_NAME: &str = crate::codeagent::session::codec::CWD_META_PLUGIN;
 
 /// 工作目录在 session-meta 里的字段名。
-pub const CWD_FIELD: &str = "cwd";
+pub const CWD_FIELD: &str = crate::codeagent::session::codec::CWD_META_FIELD;
 
 /// `cd` 完成后的事件出口：生产实现经 Cordis `ctx.emit` 发布 `session-management/session/cwd_change`，
 /// 测试用记录型假件。事件以 `EventEnvelope` 包裹，会话标识单独传入，业务属性不带 `session_id`。

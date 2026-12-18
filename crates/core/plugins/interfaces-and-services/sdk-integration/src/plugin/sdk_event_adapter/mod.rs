@@ -24,6 +24,14 @@ mod adapted {
             })
         }
 
+        /// 用手写的对外名与载荷构造（无 core_wire 契约类型的事件用）。
+        pub(super) fn from_parts(sdk_type: impl Into<String>, properties: Value) -> Self {
+            Self {
+                sdk_type: sdk_type.into(),
+                properties,
+            }
+        }
+
         pub(super) fn into_parts(self) -> (String, Value) {
             (self.sdk_type, self.properties)
         }
@@ -33,7 +41,6 @@ mod adapted {
 mod conversions;
 
 pub use conversions::adapt_public_event;
-pub use conversions::project_public_event;
 
 use cordis_plugin_sdk::GenerationCancellation;
 use sdk_integration_contracts::services::sse_output::{

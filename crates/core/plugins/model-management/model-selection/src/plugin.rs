@@ -38,7 +38,11 @@ struct NamedDefaults {
 }
 
 type ModelResolver = dyn Fn(Option<&ModelRouteScope>, ModelRef) -> Option<ModelRef> + Send + Sync;
-type SettingsSync = dyn Fn(Option<ModelRouteScope>, ModelRef) -> Pin<Box<dyn Future<Output = (bool, bool)> + Send>>
+type SettingsSync = dyn Fn(
+        Option<ModelRouteScope>,
+        ModelRef,
+        bool,
+    ) -> Pin<Box<dyn Future<Output = (bool, bool)> + Send>>
     + Send
     + Sync;
 type SettingsDefault =
@@ -70,10 +74,12 @@ impl SelectionConfig {
     /// The host supplies access to the authorized user and workspace layers.
     pub fn with_settings_sync<F, Fut>(mut self, sync: F) -> Self
     where
-        F: Fn(Option<ModelRouteScope>, ModelRef) -> Fut + Send + Sync + 'static,
+        F: Fn(Option<ModelRouteScope>, ModelRef, bool) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = (bool, bool)> + Send + 'static,
     {
-        self.settings_sync = Some(Arc::new(move |scope, model| Box::pin(sync(scope, model))));
+        self.settings_sync = Some(Arc::new(move |scope, model, user| {
+            Box::pin(sync(scope, model, user))
+        }));
         self
     }
 
@@ -311,6 +317,21 @@ impl Selection {
 
     // Keep the authenticated workspace on inference calls. For unscoped requests,
     // let the host resolve project settings from the registered session.
+    async fn resolve_session_routes(
+        &self,
+        id: &SessionId,
+        routes: Option<ModelRouteScope>,
+    ) -> Result<Option<ModelRouteScope>, ModelSelectionError> {
+        let selection = self.clone();
+        let id = id.clone();
+        tokio::task::spawn_blocking(move || {
+            selection.require_active()?;
+            selection.session_routes(&id, routes)
+        })
+        .await
+        .map_err(|_| ModelSelectionError::Unavailable)?
+    }
+
     fn session_routes(
         &self,
         id: &SessionId,
@@ -383,20 +404,12 @@ impl TranscriptModelSelect for Selection {
         Box::pin(self.apply_selection(id, caller, request, SelectionSource::User))
     }
 
-    fn launcher_session_routes<'a>(
+    fn session_project<'a>(
         &'a self,
         id: &'a SessionId,
-    ) -> model_selection_contracts::LauncherRouteFuture<'a> {
-        let selection = self.clone();
-        let id = id.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                selection.require_active()?;
-                selection.session_routes(&id, None)
-            })
-            .await
-            .map_err(|_| ModelSelectionError::Unavailable)?
-        })
+        routes: Option<ModelRouteScope>,
+    ) -> model_selection_contracts::SessionRouteFuture<'a> {
+        Box::pin(self.resolve_session_routes(id, routes))
     }
 
     fn select<'a>(
@@ -446,12 +459,9 @@ impl Selection {
                 .as_ref()
                 .is_none_or(|scope| scope.owner_id == "local-user")
             && !session.memory_only().map_err(transcript_error)?;
-        let routes = caller.clone();
-        let selection = self.clone();
-        let id = session_id.clone();
-        let routes = tokio::task::spawn_blocking(move || selection.session_routes(&id, routes))
-            .await
-            .map_err(|_| ModelSelectionError::Unavailable)??;
+        let routes = self
+            .resolve_session_routes(session_id, caller.clone())
+            .await?;
         let model = match request {
             SessionModelRequest::Read => {
                 let model = self.resolve_initial_model(routes, true).await?;
@@ -497,13 +507,27 @@ fn transcript_error(error: TranscriptModelError) -> ModelSelectionError {
 }
 
 tokio::task_local! {
-    static LAUNCHER_PROJECT: ModelRouteScope;
+    static CREATION_PROJECT: ModelRouteScope;
 }
 
-/// Carry only the trusted model scope through the creation request. The launcher
-/// itself remains unscoped for all other services and permissions.
+/// Carry only the trusted model scope through the creation request.
 pub async fn with_launcher_project<F: Future>(scope: ModelRouteScope, request: F) -> F::Output {
-    LAUNCHER_PROJECT.scope(scope, request).await
+    CREATION_PROJECT.scope(scope, request).await
+}
+
+fn creation_routes(routes: Option<ModelRouteScope>) -> Option<ModelRouteScope> {
+    let project = CREATION_PROJECT.try_with(Clone::clone).ok();
+    match (routes, project) {
+        // A user-only result must also override a supplied ID after trust is
+        // revoked. Otherwise a previously cached project can still be selected.
+        (Some(route), Some(project))
+            if route.owner_id == project.owner_id
+                && (route.workspace_id.is_none() || project.workspace_id.is_none()) =>
+        {
+            Some(project)
+        }
+        (route, project) => route.or(project),
+    }
 }
 
 impl TranscriptModelWrite for Selection {
@@ -511,7 +535,7 @@ impl TranscriptModelWrite for Selection {
         &self,
         routes: Option<ModelRouteScope>,
     ) -> Pin<Box<dyn Future<Output = Result<ModelRef, ModelSelectionError>> + Send + '_>> {
-        let routes = routes.or_else(|| LAUNCHER_PROJECT.try_with(Clone::clone).ok());
+        let routes = creation_routes(routes);
         Box::pin(self.resolve_initial_model(routes, true))
     }
 
@@ -523,8 +547,8 @@ impl TranscriptModelWrite for Selection {
         if self.generation.is_cancelled() {
             return Err(ModelSelectionError::Unavailable);
         }
-        let project = LAUNCHER_PROJECT.try_with(Clone::clone).ok();
-        let available = match routes.or(project.as_ref()) {
+        let project = creation_routes(routes.cloned());
+        let available = match project.as_ref() {
             Some(routes) => self.config.catalog.is_available_for(routes, model),
             None => self.config.catalog.is_available(model),
         };
@@ -656,7 +680,7 @@ impl Selection {
         if let Some(model) = store.get(id).await.map_err(transcript_error)? {
             return Ok(model);
         }
-        let routes = self.launcher_session_routes(id).await?;
+        let routes = self.resolve_session_routes(id, None).await?;
         let model = self.resolve_initial_model(routes, true).await?;
         self.defer_initial_model(id, model)
     }

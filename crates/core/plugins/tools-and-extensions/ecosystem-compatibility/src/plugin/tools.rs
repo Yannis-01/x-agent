@@ -4,7 +4,11 @@ use codeagent_compatibility_plugin_host_manager::{
     PluginTool, SidecarBridge, SidecarError, SidecarErrorKind, ToolContext, ToolExecuteRequest,
     ToolExecuteResponse,
 };
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
 use tool_execution_contracts::{
     ScopeKey, ToolBodyOutput, ToolCatalog, ToolDefinition, ToolExecution, ToolExecutor, ToolName,
     ToolOutputDescriptor, ToolRawOutput, ToolRegistration, ToolRegistrationOptions,
@@ -12,6 +16,12 @@ use tool_execution_contracts::{
 };
 
 use crate::LOG_TARGET;
+
+use super::extensions::EXTENSION_PREFIX;
+
+/// 插件扩展工具的命名空间前缀。`ToolName` 只接受字母、数字、`_`、`-` 与 `.`，
+/// 因此用 `.` 分隔；插件名不含 `.`，前缀解析没有歧义。
+const TOOL_NAMESPACE: &str = "plugin.";
 
 const DEFAULT_TOOL_BUDGET_MS: u64 = 600_000;
 
@@ -30,12 +40,21 @@ impl ExtensionTools {
     ) -> Self {
         let mut owners = HashMap::<String, ToolRegistrationOwner>::new();
         let mut registrations = Vec::new();
+        let mut used = HashSet::new();
         for declaration in declarations {
             let owner = owners
                 .entry(declaration.plugin_id.clone())
                 .or_default()
                 .clone();
-            match register_tool(bridge, runtime, scope, declaration, owner, workspace) {
+            match register_tool(
+                bridge,
+                runtime,
+                scope,
+                declaration,
+                owner,
+                workspace,
+                &mut used,
+            ) {
                 Ok(registration) => registrations.push(registration),
                 Err(error) => tracing::warn!(
                     target: LOG_TARGET,
@@ -62,39 +81,77 @@ fn register_tool(
     declaration: PluginTool,
     owner: ToolRegistrationOwner,
     workspace: &str,
+    used: &mut HashSet<String>,
 ) -> Result<ToolRegistration, ToolRuntimeError> {
-    let source = ToolSourceId::new(format!(
-        "codeagent/extension/{}/{}",
-        declaration.plugin_id, declaration.tool.name
-    ))?;
-    let definition = build_definition(declaration, bridge.clone(), workspace)?;
+    let PluginTool { plugin_id, tool } = declaration;
+    let plugin_name = extension_plugin_name(&plugin_id);
+    let (mut registered, wire) = match &plugin_name {
+        Some(name) => (
+            format!("{TOOL_NAMESPACE}{name}.{}", tool.name),
+            tool.name.clone(),
+        ),
+        None => (tool.name.clone(), tool.name.clone()),
+    };
+    // 同一插件的两个脚本声明同名工具时，用脚本文件名词干区分，两个都能进目录。
+    if !used.insert(registered.clone()) {
+        let stem = extension_file_stem(&plugin_id).unwrap_or("extension");
+        registered = format!("{registered}.{stem}");
+        used.insert(registered.clone());
+    }
+    let source = ToolSourceId::new(format!("codeagent/extension/{plugin_id}/{}", tool.name))?;
+    let definition = build_definition(
+        registered,
+        wire,
+        plugin_id,
+        tool.description.clone(),
+        serde_json::Value::Object(tool.parameters),
+        bridge.clone(),
+        workspace,
+    )?;
     let options = ToolRegistrationOptions::new(owner, source);
     runtime.register(scope, definition, options)
 }
 
+/// 扩展脚本的文件名词干，用来区分同一插件里同名的工具。
+fn extension_file_stem(plugin_id: &str) -> Option<&str> {
+    let file = plugin_id.rsplit(':').next()?;
+    let name = file.rsplit('/').next()?;
+    name.split('.').next().filter(|stem| !stem.is_empty())
+}
+
+/// 插件扩展 ID 里的插件名；旧扩展返回 `None`。
+fn extension_plugin_name(plugin_id: &str) -> Option<&str> {
+    let rest = plugin_id.strip_prefix(EXTENSION_PREFIX)?;
+    let end = rest.find('@')?;
+    Some(&rest[..end])
+}
+
 fn build_definition(
-    declaration: PluginTool,
+    registered: String,
+    wire: String,
+    plugin_id: String,
+    description: String,
+    parameters: serde_json::Value,
     bridge: SidecarBridge,
     workspace: &str,
 ) -> Result<ToolDefinition, ToolRuntimeError> {
-    let PluginTool { plugin_id, tool } = declaration;
     let plugin_id: Arc<str> = Arc::from(plugin_id);
-    let name = tool.name.clone();
-    let tool_name: Arc<str> = Arc::from(name.clone());
+    let registered: Arc<str> = Arc::from(registered);
+    let wire: Arc<str> = Arc::from(wire);
     let workspace: Arc<str> = Arc::from(workspace);
     let executor: ToolExecutor = Arc::new(move |execution: ToolExecution| {
         let bridge = bridge.clone();
         let plugin_id = plugin_id.clone();
-        let tool_name = tool_name.clone();
+        let tool_name = wire.clone();
         let workspace = workspace.clone();
         Box::pin(async move {
             execute_extension_tool(bridge, plugin_id, tool_name, workspace, execution).await
         })
     });
     ToolDefinition::new(
-        ToolName::new(name)?,
-        tool.description,
-        serde_json::Value::Object(tool.parameters),
+        ToolName::new(registered.to_string())?,
+        description,
+        parameters,
         Vec::new(),
         None,
         executor,
@@ -114,17 +171,19 @@ async fn execute_extension_tool(
         return Err(ToolRuntimeError::Cancelled);
     }
     let budget_ms = remaining_budget(prepared.context().request().deadline);
+    let session_id = prepared
+        .context()
+        .access()
+        .caller()
+        .session_id()
+        .as_str()
+        .to_owned();
+    let directory = tool_directory(&bridge, &plugin_id, &session_id, &workspace);
     let context = ToolContext {
-        session_id: prepared
-            .context()
-            .access()
-            .caller()
-            .session_id()
-            .as_str()
-            .to_owned(),
+        session_id,
         call_id: prepared.call().call_id.as_str().to_owned(),
-        directory: workspace.to_string(),
-        worktree: workspace.to_string(),
+        directory: directory.clone(),
+        worktree: directory,
     };
     let request = ToolExecuteRequest {
         plugin_id: plugin_id.to_string(),
@@ -150,11 +209,33 @@ async fn execute_extension_tool(
     }
 }
 
+/// 工具执行的目录：插件扩展使用会话 cwd，未知时用户级扩展回退到插件安装根目录；
+/// 旧扩展保持固定 workspace，行为不变。
+fn tool_directory(
+    bridge: &SidecarBridge,
+    plugin_id: &str,
+    session_id: &str,
+    workspace: &str,
+) -> String {
+    if !plugin_id.starts_with(EXTENSION_PREFIX) {
+        return workspace.to_owned();
+    }
+    bridge
+        .session_cwd(session_id)
+        .or_else(|| bridge.plugin_root(plugin_id))
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| workspace.to_owned())
+}
+
 fn produced(response: ToolExecuteResponse) -> ToolBodyOutput {
-    ToolBodyOutput::Produced(ToolRawOutput::new(serde_json::json!({
+    let mut value = serde_json::json!({
         "output": response.output,
         "isError": response.is_error,
-    })))
+    });
+    if let Some(metadata) = response.metadata {
+        value["metadata"] = serde_json::Value::Object(metadata);
+    }
+    ToolBodyOutput::Produced(ToolRawOutput::new(value))
 }
 
 fn remote_error(error: SidecarError) -> ToolExecuteResponse {
@@ -196,6 +277,9 @@ fn output_descriptor() -> ToolOutputDescriptor {
             .get("isError")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        if let Some(metadata) = value.get("metadata") {
+            result.structured = (!metadata.is_null()).then(|| metadata.clone());
+        }
         Ok(result)
     })
 }

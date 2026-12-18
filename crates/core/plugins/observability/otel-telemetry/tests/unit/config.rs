@@ -2,8 +2,8 @@ use super::*;
 
 const ENDPOINT: &str = "https://collector.example.org/prefix/v1/traces";
 
-fn config(endpoint: &str, extra: &[(&str, &str)]) -> Result<Config, ConfigError> {
-    Config::from_lookup(|key| {
+fn config(endpoint: &str, extra: &[(&str, &str)]) -> Result<Target, ConfigError> {
+    let config = Config::from_lookup(|key| {
         match key {
             "CODEAGENT_OTEL_ENABLED" => Some("true"),
             "CODEAGENT_OTEL_TRACES_ENDPOINT" => Some(endpoint),
@@ -11,7 +11,11 @@ fn config(endpoint: &str, extra: &[(&str, &str)]) -> Result<Config, ConfigError>
         }
         .map(str::to_owned)
     })?
-    .ok_or(ConfigError)
+    .ok_or(ConfigError)?;
+    let Source::Explicit(target) = config.0 else {
+        panic!()
+    };
+    Ok(*target)
 }
 
 #[test]
@@ -23,14 +27,22 @@ fn environment_declaration_is_read_only_and_scoped_to_telemetry() {
         .unwrap();
     assert_eq!(declaration.owner(), crate::PLUGIN_ID);
     let fields = declaration.fields();
-    assert_eq!(fields.len(), 6);
+    assert_eq!(fields.len(), 14);
     for (name, sensitive) in [
         ("CODEAGENT_OTEL_ENABLED", false),
         ("CODEAGENT_OTEL_TRACES_ENDPOINT", false),
+        ("CODEAGENT_OTEL_METRICS_ENDPOINT", false),
+        ("CODEAGENT_OTEL_LOGS_ENDPOINT", false),
         ("CODEAGENT_OTEL_ALLOW_INSECURE_HTTP", false),
         ("CODEAGENT_OTEL_CA_FILE", false),
         ("CODEAGENT_OTEL_HEADERS", true),
         ("CODEAGENT_OTEL_HEADERS_FILE", true),
+        ("CODEAGENT_OTEL_TOKEN", true),
+        ("CODEAGENT_OTEL_PASSWORD", true),
+        ("CODEAGENT_OTEL_API_KEY", true),
+        ("CODEAGENT_OTEL_TRACES_SECRET", true),
+        ("CODEAGENT_OTEL_METRICS_SECRET", true),
+        ("CODEAGENT_OTEL_LOGS_SECRET", true),
     ] {
         let field = fields.iter().find(|field| field.name == name).unwrap();
         assert_eq!(field.sensitive, sensitive);
@@ -39,6 +51,35 @@ fn environment_declaration_is_read_only_and_scoped_to_telemetry() {
         }
     }
     assert!(!env_access::ENVIRONMENT.declared("CODEAGENT_OTLP_ENDPOINT"));
+}
+
+#[test]
+fn signal_endpoints_are_opt_in_and_share_one_credential_origin() {
+    let c = config(ENDPOINT, &[]).unwrap();
+    assert!(c.metrics.is_none() && c.logs.is_none());
+    let metrics = "https://collector.example.org/v1/metrics";
+    let logs = "https://collector.example.org/v1/logs";
+    assert!(
+        config(
+            ENDPOINT,
+            &[(env_access::METRICS, metrics), (env_access::LOGS, logs)]
+        )
+        .is_ok()
+    );
+    for other in [
+        ENDPOINT,
+        "https://other.example.org/v1/logs",
+        "https://collector.example.org:8443/v1/logs",
+        metrics,
+    ] {
+        assert!(
+            config(
+                ENDPOINT,
+                &[(env_access::METRICS, metrics), (env_access::LOGS, other)]
+            )
+            .is_err()
+        );
+    }
 }
 
 #[test]
@@ -86,7 +127,7 @@ fn preserves_the_full_destination_without_adding_a_path_or_credentials() {
         "https://collector.example.org:8443/custom%20path/",
     ] {
         let c = config(endpoint, &[]).unwrap();
-        assert_eq!(c.endpoint.as_str(), endpoint);
+        assert_eq!(c.traces.unwrap().as_str(), endpoint);
         assert!(c.headers.is_empty());
     }
     for endpoint in [

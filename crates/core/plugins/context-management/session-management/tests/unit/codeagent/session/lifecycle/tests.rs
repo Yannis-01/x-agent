@@ -381,6 +381,122 @@ async fn open_with_a_cwd_override_keeps_the_init_directory_as_the_created_one() 
     assert_eq!(h.session.get_create_cwd(&sid).unwrap(), Path::new("/proj"));
 }
 
+/// 读取形态的 cwd 元数据事实（`MetadataChanged`）：链字段抬到顶层。
+fn cwd_metadata_on_disk(
+    session_id: &SessionId,
+    plugin_name: &str,
+    directory: &str,
+    deleted: bool,
+) -> Value {
+    serde_json::json!({
+        "type": "system",
+        "subtype": "metadata_changed",
+        "session_id": session_id.as_str(),
+        "plugin_name": plugin_name,
+        "name": "cwd",
+        "value": directory,
+        "deleted": deleted,
+        "source": "set",
+        "metadata_projection_revision": 1,
+    })
+}
+
+/// 重新打开会话时当前目录取最后一次 cwd 元数据事实，创建目录仍是 init 记录。
+#[tokio::test]
+async fn open_restores_the_current_directory_from_the_last_cwd_metadata_fact() {
+    let h = harness();
+    let sid = SessionId::from("restored");
+    h.backend.seed(
+        &sid,
+        vec![
+            init_on_disk(&sid, "/proj", None),
+            cwd_metadata_on_disk(&sid, "session-meta-cwd", "/first", false),
+            cwd_metadata_on_disk(&sid, "session-meta-cwd", "/last", false),
+        ],
+    );
+    let handle = h.session.open_session(&sid, None, None).await.unwrap();
+    assert_eq!(
+        handle.context.workspace.cwd.as_deref(),
+        Some(Path::new("/last"))
+    );
+    assert_eq!(handle.context.original_cwd, Path::new("/proj"));
+    assert_eq!(h.session.get_cwd(&sid).unwrap(), Path::new("/last"));
+    assert_eq!(h.session.get_create_cwd(&sid).unwrap(), Path::new("/proj"));
+    // 数据目录按磁盘事实推导：`cd` 把握手与会话目录迁到 `/last` 的项目目录。
+    let project_dir = h.session.config().session_project_dir(Path::new("/last"));
+    assert_eq!(handle.context.session_project_dir, project_dir);
+    assert_eq!(
+        h.session.get_session_data_dir(&sid).unwrap(),
+        project_dir.join("restored")
+    );
+}
+
+/// 打开会话时的覆写只改当前目录：数据目录仍按 cwd 元数据事实（磁盘实际位置）推导。
+#[tokio::test]
+async fn open_with_a_cwd_override_keeps_the_data_directory_on_the_cwd_fact() {
+    let h = harness();
+    let sid = SessionId::from("restored");
+    h.backend.seed(
+        &sid,
+        vec![
+            init_on_disk(&sid, "/proj", None),
+            cwd_metadata_on_disk(&sid, "session-meta-cwd", "/disk", false),
+        ],
+    );
+    let handle = h
+        .session
+        .open_session(&sid, Some(PathBuf::from("/override")), None)
+        .await
+        .unwrap();
+    assert_eq!(h.session.get_cwd(&sid).unwrap(), Path::new("/override"));
+    assert_eq!(h.session.get_create_cwd(&sid).unwrap(), Path::new("/proj"));
+    assert_eq!(
+        handle.context.session_project_dir,
+        h.session.config().session_project_dir(Path::new("/disk"))
+    );
+}
+
+/// 最后一条 cwd 事实是删除时，当前目录回退 init 记录。
+#[tokio::test]
+async fn open_falls_back_to_the_init_directory_when_the_cwd_fact_is_removed() {
+    let h = harness();
+    let sid = SessionId::from("restored");
+    h.backend.seed(
+        &sid,
+        vec![
+            init_on_disk(&sid, "/proj", None),
+            cwd_metadata_on_disk(&sid, "session-meta-cwd", "/first", false),
+            cwd_metadata_on_disk(&sid, "session-meta-cwd", "/first", true),
+        ],
+    );
+    h.session.open_session(&sid, None, None).await.unwrap();
+    assert_eq!(h.session.get_cwd(&sid).unwrap(), Path::new("/proj"));
+    assert_eq!(h.session.get_create_cwd(&sid).unwrap(), Path::new("/proj"));
+    assert_eq!(
+        h.session.get_session_data_dir(&sid).unwrap(),
+        h.session
+            .config()
+            .session_project_dir(Path::new("/proj"))
+            .join("restored")
+    );
+}
+
+/// 其他写入方的同名 `cwd` 不是会话工作目录：恢复只认 `session-meta-cwd` 的事实。
+#[tokio::test]
+async fn open_ignores_a_cwd_fact_from_another_plugin() {
+    let h = harness();
+    let sid = SessionId::from("restored");
+    h.backend.seed(
+        &sid,
+        vec![
+            init_on_disk(&sid, "/proj", None),
+            cwd_metadata_on_disk(&sid, "other-plugin", "/elsewhere", false),
+        ],
+    );
+    h.session.open_session(&sid, None, None).await.unwrap();
+    assert_eq!(h.session.get_cwd(&sid).unwrap(), Path::new("/proj"));
+}
+
 #[tokio::test]
 async fn open_restores_a_workspace_id_without_a_recorded_cwd() {
     let h = harness();

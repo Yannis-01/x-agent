@@ -64,6 +64,7 @@ fn tool_ask(key: &str) -> CreateAskRequest {
 }
 
 async fn mount_approval(root: &Context) -> (FiberHandle, TestManager) {
+    support::session::mount(root).await;
     let owner = root
         .spawn(
             PreparedPlugin::prepare(PermissionApprovalPlugin, ApprovalConfig::default()).unwrap(),

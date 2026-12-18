@@ -15,4 +15,4 @@ pub use events::{
     TaskProgress, TaskProgressProperties, TaskStarted, TaskStartedProperties,
 };
 pub use record::TaskJobsService;
-pub use registry::{JobActivity, SETTLED_AT_FIELD, TaskJobsRegistry};
+pub use registry::{JobActivity, TaskJobsRegistry};

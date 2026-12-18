@@ -339,6 +339,7 @@ fn the_metadata_record_is_projected_from_the_dispatch_plan() {
         parent_agent_id: Some(AgentId::from("lead")),
         depth: 2,
         form: SubagentForm::Sync,
+        bubbles_asks: false,
         definition_name: "reviewer".to_owned(),
         system_prompt: "You review changes.".to_owned(),
         presenter: AgentPresenter {

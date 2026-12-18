@@ -7,12 +7,11 @@
 //! 投影无输出的记录（被跳过、结果未知的工具调用）以 [`SseOutputError::InvalidEnvelope`]
 //! 返回，读取侧跳过这条记录：重试也不可能得到不同的结果。
 
-use agent_runtime_contracts::execution_and_scheduling::ToolResult;
+use agent_runtime_contracts::execution_and_scheduling::{
+    LoopOutcome, ToolResult, VisibilityStatus,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use core_contracts::sse_event::PublicEventEnvelope;
-use core_runtime_services::runtime_public_events::{
-    HookExecutionFact, HookOutputFact, RuntimePublicEvent,
-};
 use core_wire::events::message::{
     EventMessagePartDeltaProperties, EventMessagePartUpdatedProperties, LiveTokenProperties,
     LiveToolPhaseProperties, Part, ReasoningPart, ReasoningPartTime, ReasoningPartType, TextPart,
@@ -20,9 +19,20 @@ use core_wire::events::message::{
     ToolStateCompletedStatus, ToolStateCompletedTime, ToolStateError, ToolStateErrorStatus,
     ToolStateErrorTime, ToolStateRunning, ToolStateRunningStatus, ToolStateRunningTime,
 };
+use core_wire::events::session::{
+    EventQueuedCommandConsumedProperties, EventQueuedCommandSnapshotProperties,
+    EventQueuedCommandSnapshotPropertiesQueueItem, EventSessionCompletedProperties,
+    EventSessionCompletedPropertiesReason, EventSessionCompletedPropertiesReasonVariant1,
+    EventSessionCompletedPropertiesReasonVariant2, EventSessionCompletedPropertiesReasonVariant3,
+    EventSessionErrorProperties, EventSessionErrorPropertiesError,
+    EventSessionErrorPropertiesResult, EventSessionIdleProperties,
+    EventSessionStateChangedProperties, EventSessionStateChangedPropertiesState,
+    MessageAbortedError, MessageAbortedErrorData, MessageAbortedErrorName, UnknownError,
+    UnknownErrorData, UnknownErrorName,
+};
 use sdk_integration_contracts::services::sse_output::SseOutputError;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 use super::AdaptedEvent;
@@ -135,64 +145,332 @@ pub(super) fn live_tool_phase(
     .map(Some)
 }
 
-/// `RuntimePublicEvent::HookExecution` → `session.hook_execution`。
-pub(super) fn hook_execution(event: &HookExecutionFact) -> Result<AdaptedEvent, SseOutputError> {
-    AdaptedEvent::new(
-        core_wire::events::session::EventSessionHookExecutionProperties {
-            session_id: event.session_id.as_ref().map(|s| s.to_string()),
-            hook_id: event.hook_id.clone(),
-            hook_name: event.hook_name.clone(),
-            hook_event: event.hook_event.clone(),
-            event_type: event.event_type.clone(),
-            output: event.output.clone(),
-            stdout: event.stdout.clone(),
-            stderr: event.stderr.clone(),
-            exit_code: event.exit_code.map(|c| c as f64),
-            outcome: event.outcome.clone(),
-        },
-    )
+// ---------- 迁移自 agent-runtime 旧闭包投影的第二批事件 ----------
+//
+// 状态、结算、回复认定与排队区事件按信封整只落账，读侧在这里翻成与旧闭包投影逐字段一致的
+// SDK 帧。旧闭包时代的记录不带信封来源、载荷已是整形后的形状：下面的翻译函数先按来源
+// 判别，非 agent-runtime 来源的记录交回直通，wire 输出不变。
+
+/// 发布这批信封的插件来源；旧闭包记录的合成信封没有来源。
+const AGENT_RUNTIME_SOURCE: &str = "agent-runtime";
+
+/// 回复事件外层 meta 里携带父消息标识的标签；发布方在构造信封前取好放进标签。
+const REPLY_PARENT_TAG: &str = "reply_parent";
+
+/// 这条记录是否来自 agent-runtime 的信封路径；旧闭包时代的记录没有来源。
+fn from_agent_runtime(event: &PublicEventEnvelope) -> bool {
+    event.source.as_deref() == Some(AGENT_RUNTIME_SOURCE)
 }
 
-/// `RuntimePublicEvent::HookOutput` → `session.hook_output`。
-pub(super) fn hook_output(event: &HookOutputFact) -> Result<AdaptedEvent, SseOutputError> {
-    AdaptedEvent::new(
-        core_wire::events::session::EventSessionHookOutputProperties {
-            session_id: event.session_id.as_ref().map(|s| s.to_string()),
-            source: event.source.clone(),
-            output: event.output.clone(),
-            succeeded: event.succeeded,
-            command: event.command.clone(),
-            blocked: event.blocked,
-        },
-    )
+/// 从事件外层的 meta 标签里取父消息标识；发布方没有取到时不写标签。
+fn reply_parent(event: &PublicEventEnvelope) -> Option<String> {
+    event
+        .meta
+        .tags
+        .as_ref()?
+        .get(REPLY_PARENT_TAG)
+        .cloned()
 }
 
-/// 把运行时公开事实投影成 SSE 事件追加输入。
-pub fn project_public_event(
-    event: &RuntimePublicEvent,
-) -> Result<
-    Option<core_contracts::sse_event::EventAppendInput>,
-    core_contracts::sse_event::EventAppendError,
-> {
-    let session_id = match event {
-        RuntimePublicEvent::HookExecution(event) => {
-            event.session_id.as_ref().map(|s| s.to_string())
-        }
-        RuntimePublicEvent::HookOutput(event) => event.session_id.as_ref().map(|s| s.to_string()),
+/// `agent-runtime/agent.status_changed` → `session.state_changed`；忙碌对应 wire 里的 `running`。
+pub(super) fn status_changed(
+    event: &PublicEventEnvelope,
+) -> Result<Option<AdaptedEvent>, SseOutputError> {
+    if !from_agent_runtime(event) {
+        return Ok(None);
     }
-    .unwrap_or_default();
-    let adapted = match event {
-        RuntimePublicEvent::HookExecution(event) => hook_execution(event),
-        RuntimePublicEvent::HookOutput(event) => hook_output(event),
+    let payload: ev::AgentStatusChanged = payload(event)?;
+    let state = match payload.status {
+        VisibilityStatus::Idle => EventSessionStateChangedPropertiesState::Idle,
+        VisibilityStatus::Busy => EventSessionStateChangedPropertiesState::Running,
+        VisibilityStatus::RequiresAction => EventSessionStateChangedPropertiesState::RequiresAction,
+    };
+    AdaptedEvent::new(EventSessionStateChangedProperties {
+        session_id: payload.identity.session_id.to_string(),
+        state,
+    })
+    .map(Some)
+}
+
+/// `agent-runtime/agent.idle` → `session.idle`；运行时只在状态变为空闲时发布这条事件。
+pub(super) fn agent_idle(
+    event: &PublicEventEnvelope,
+) -> Result<Option<AdaptedEvent>, SseOutputError> {
+    if !from_agent_runtime(event) {
+        return Ok(None);
     }
-    .map_err(|_| core_contracts::sse_event::EventAppendError::InvalidContext)?;
-    let (event_type, properties) = adapted.into_parts();
-    Ok(Some(core_contracts::sse_event::EventAppendInput::new(
-        event_type,
-        Some(session_id),
+    let payload: ev::AgentStatusChanged = payload(event)?;
+    AdaptedEvent::new(EventSessionIdleProperties {
+        session_id: payload.identity.session_id.to_string(),
+        running_subagents: None,
+    })
+    .map(Some)
+}
+
+/// `agent-runtime/agent.completed` → `session.completed`。
+///
+/// 请求过中止或被中断按中止报告；否则失败按失败，其余按完成。
+pub(super) fn session_completed(
+    event: &PublicEventEnvelope,
+) -> Result<Option<AdaptedEvent>, SseOutputError> {
+    if !from_agent_runtime(event) {
+        return Ok(None);
+    }
+    let payload: ev::AgentCompleted = payload(event)?;
+    let reason = if payload.abort_requested || payload.outcome == LoopOutcome::Interrupted {
+        EventSessionCompletedPropertiesReason::Variant3(
+            EventSessionCompletedPropertiesReasonVariant3::Aborted,
+        )
+    } else if payload.outcome == LoopOutcome::Failed {
+        EventSessionCompletedPropertiesReason::Variant2(
+            EventSessionCompletedPropertiesReasonVariant2::Failed,
+        )
+    } else {
+        EventSessionCompletedPropertiesReason::Variant1(
+            EventSessionCompletedPropertiesReasonVariant1::Completed,
+        )
+    };
+    AdaptedEvent::new(EventSessionCompletedProperties {
+        session_id: payload.identity.session_id.to_string(),
+        prompt_id: payload.run_id.to_string(),
+        reason,
+        error: None,
+    })
+    .map(Some)
+}
+
+/// `agent-runtime/agent.failed` → `session.error`；运行时在运行没有成功结束时发布这条事件。
+///
+/// 成功结束的运行不发；错误取最后一条 Loop 错误，没有错误记录时取实例级故障，都没有时
+/// 这条记录没有 wire 形态，读侧跳过（重试也不可能得到不同的结果）。途中出过、但已被
+/// 响应式压缩恢复的错误不属于这里：运行结束没有成功才补这条事件。
+pub(super) fn session_error(
+    event: &PublicEventEnvelope,
+) -> Result<Option<AdaptedEvent>, SseOutputError> {
+    if !from_agent_runtime(event) {
+        return Ok(None);
+    }
+    let payload: ev::AgentCompleted = payload(event)?;
+    let properties = session_error_properties(&payload);
+    let Some(properties) = properties else {
+        return Err(SseOutputError::InvalidEnvelope);
+    };
+    AdaptedEvent::new(properties).map(Some)
+}
+
+/// 运行没有成功结束才发 `session.error`：显式中止按用户取消报告，其余情况取最后一个 Loop
+/// 错误或实例级故障。没有错误可报告时返回 `None`。
+fn session_error_properties(
+    payload: &ev::AgentCompleted,
+) -> Option<EventSessionErrorProperties> {
+    if payload.outcome == LoopOutcome::Completed {
+        return None;
+    }
+    let (error, result, field_final) = if payload.abort_requested {
+        (
+            EventSessionErrorPropertiesError::MessageAbortedError(MessageAbortedError {
+                name: MessageAbortedErrorName::MessageAbortedError,
+                error_code: Some("MessageAbortedError_001".into()),
+                data: MessageAbortedErrorData {
+                    message: "Request was aborted.".into(),
+                },
+            }),
+            EventSessionErrorPropertiesResult::Aborted,
+            None,
+        )
+    } else {
+        (
+            EventSessionErrorPropertiesError::UnknownError(unknown_session_error(payload)?),
+            EventSessionErrorPropertiesResult::Error,
+            Some(true),
+        )
+    };
+
+    Some(EventSessionErrorProperties {
+        session_id: Some(payload.identity.session_id.to_string()),
+        error: Some(error),
+        result: Some(result),
+        retry: None,
+        attempt: None,
+        max_retries: None,
+        field_final,
+        retry_delay_ms: None,
+    })
+}
+
+/// 取最后一条运行错误，错误列表为空时取实例级故障。
+fn unknown_session_error(payload: &ev::AgentCompleted) -> Option<UnknownError> {
+    let (error_code, message, reference) = if let Some(error) = payload.errors.last() {
+        (
+            format!("{:?}:{:?}", error.phase, error.reason),
+            error.message.clone(),
+            error.turn_id.as_ref().map(ToString::to_string),
+        )
+    } else if let Some(error) = &payload.instance_error {
+        (format!("{error:?}"), error.to_string(), None)
+    } else {
+        return None;
+    };
+    Some(UnknownError {
+        name: UnknownErrorName::UnknownError,
+        error_code: Some(error_code),
+        data: UnknownErrorData {
+            message,
+            field_ref: reference,
+        },
+    })
+}
+
+/// `agent-runtime/loop.llm_reply_started` → `message.created` 的 `info`：助手消息的头，正文为空。
+///
+/// 父消息是开始这一轮的用户输入或工具结果：发布方在构造信封前查好放进外层 meta 标签，
+/// 没有父消息时 `parentID` 为 `null`。时间取信封时间戳，同一记录每次回放输出一致。
+pub(super) fn reply_started(
+    event: &PublicEventEnvelope,
+) -> Result<Option<AdaptedEvent>, SseOutputError> {
+    if !from_agent_runtime(event) {
+        return Ok(None);
+    }
+    let payload: ev::LlmReplyStarted = payload(event)?;
+    let session_id = payload.session_id.to_string();
+    let info = serde_json::json!({
+        "id": payload.message_id,
+        "sessionID": session_id,
+        "role": "assistant",
+        "time": { "created": time_ms(event) },
+        "parentID": reply_parent(event),
+        "providerID": payload.provider_id,
+        "modelID": payload.model_id,
+        "mode": if payload.mode.is_empty() { "normal" } else { payload.mode.as_str() },
+    });
+    let properties = serde_json::json!({ "sessionID": session_id, "info": info });
+    Ok(Some(AdaptedEvent::from_parts(
+        "message.created",
         properties,
     )))
 }
+
+/// `agent-runtime/loop.llm_reply_completed` → 回复被放弃或失败时的 `message.updated`。
+///
+/// 这条尝试对外认定过，按它认定时的消息标识收尾，`finish` 为失败并带原因，客户端据此
+/// 结束这条助手消息。成功结束时没有这条通知：读侧跳过记录。
+pub(super) fn reply_completed(
+    event: &PublicEventEnvelope,
+) -> Result<Option<AdaptedEvent>, SseOutputError> {
+    if !from_agent_runtime(event) {
+        return Ok(None);
+    }
+    let payload: ev::LlmReplyCompleted = payload(event)?;
+    let error = match &payload.outcome {
+        ev::LlmReplyOutcome::Completed => return Err(SseOutputError::InvalidEnvelope),
+        ev::LlmReplyOutcome::Abandoned { reason } => reason.clone(),
+        ev::LlmReplyOutcome::Failed { error } => error.clone(),
+    };
+    let session_id = payload.session_id.to_string();
+    let info = serde_json::json!({
+        "id": payload.message_id,
+        "sessionID": session_id,
+        "role": "assistant",
+        "time": { "created": payload.created_at_ms, "completed": time_ms(event) },
+        "parentID": reply_parent(event),
+        "providerID": payload.provider_id,
+        "modelID": payload.model_id,
+        "mode": if payload.mode.is_empty() { "normal" } else { payload.mode.as_str() },
+        "finish": "failed",
+        "error": { "message": error },
+    });
+    let properties = serde_json::json!({ "sessionID": session_id, "info": info });
+    Ok(Some(AdaptedEvent::from_parts(
+        "message.updated",
+        properties,
+    )))
+}
+
+/// `agent-runtime/queue.snapshot` → `session.queued_command_snapshot`：排队区全量快照，按受理顺序。
+///
+/// 运行时只有一种输入类型，`inputType` 固定为 `prompt`；时间单位是 Unix 毫秒。
+pub(super) fn queue_snapshot(
+    event: &PublicEventEnvelope,
+) -> Result<Option<AdaptedEvent>, SseOutputError> {
+    if !from_agent_runtime(event) {
+        return Ok(None);
+    }
+    let source = event
+        .properties
+        .as_object()
+        .ok_or(SseOutputError::InvalidEnvelope)?;
+    let session_id = text(source, "session_id")?;
+    let queue = source
+        .get("queue")
+        .and_then(Value::as_array)
+        .ok_or(SseOutputError::InvalidEnvelope)?
+        .iter()
+        .map(|item| {
+            let item = item.as_object().ok_or(SseOutputError::InvalidEnvelope)?;
+            Ok(EventQueuedCommandSnapshotPropertiesQueueItem {
+                command_uuid: text(item, "submission_id")?.to_owned(),
+                text: text(item, "text")?.to_owned(),
+                input_type: "prompt".to_owned(),
+                queued_at: item
+                    .get("queued_at_ms")
+                    .and_then(Value::as_u64)
+                    .ok_or(SseOutputError::InvalidEnvelope)? as f64,
+            })
+        })
+        .collect::<Result<Vec<_>, SseOutputError>>()?;
+    AdaptedEvent::new(EventQueuedCommandSnapshotProperties {
+        session_id: session_id.to_owned(),
+        queue,
+    })
+    .map(Some)
+}
+
+/// `agent-runtime/queue.consumed` → `session.queued_command_consumed`：一次出队取走的条目。
+pub(super) fn queue_consumed(
+    event: &PublicEventEnvelope,
+) -> Result<Option<AdaptedEvent>, SseOutputError> {
+    if !from_agent_runtime(event) {
+        return Ok(None);
+    }
+    let source: &Map<String, Value> = event
+        .properties
+        .as_object()
+        .ok_or(SseOutputError::InvalidEnvelope)?;
+    let session_id = text(source, "session_id")?;
+    let items = source
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or(SseOutputError::InvalidEnvelope)?;
+    let mut command_uuids = Vec::with_capacity(items.len());
+    let mut texts = Vec::with_capacity(items.len());
+    let mut queued_ats = Vec::with_capacity(items.len());
+    for item in items {
+        let item = item.as_object().ok_or(SseOutputError::InvalidEnvelope)?;
+        command_uuids.push(text(item, "submission_id")?.to_owned());
+        texts.push(text(item, "text")?.to_owned());
+        queued_ats.push(
+            item.get("queued_at_ms")
+                .and_then(Value::as_u64)
+                .ok_or(SseOutputError::InvalidEnvelope)? as f64,
+        );
+    }
+    AdaptedEvent::new(EventQueuedCommandConsumedProperties {
+        session_id: session_id.to_owned(),
+        command_uuids,
+        texts,
+        queued_ats,
+    })
+    .map(Some)
+}
+
+/// 业务载荷里的字符串字段；缺失说明记录损坏。
+fn text<'a>(source: &'a Map<String, Value>, key: &str) -> Result<&'a str, SseOutputError> {
+    source
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or(SseOutputError::InvalidEnvelope)
+}
+
 
 /// `message.part.updated` 的载荷：内容块的完整状态。
 fn part_updated(
