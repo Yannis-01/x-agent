@@ -46,12 +46,8 @@
 //! 让缺口更难发现。缺口的归因与落地条件见契约 crate 的模块文档。
 
 use std::sync::atomic::{AtomicU64, Ordering};
-<<<<<<< HEAD
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-=======
-use std::sync::OnceLock;
->>>>>>> 72c8f8e ([Feature] 团队事件迁移为统一信封)
 
 use agent_team_contracts::team::MemberStatus;
 use agent_team_contracts::team::events::{
