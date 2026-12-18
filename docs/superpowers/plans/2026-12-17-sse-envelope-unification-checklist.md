@@ -76,36 +76,36 @@
   - 依据：远端 a85407403 先例——会话生命周期事件把 `parent_session_id`/`parent_type` 放载荷、wire 翻译带出 `parentID`/`parentType`，客户端字段已在 core-wire 声明。
   - 迁 task-jobs / agent-coordination 时：载荷已带 parent（routing 字段），只需在 conversions 的 task.* 条目里补 `parentSessionID` 注入，wire 输出与迁移前一致。
 
-- [ ] **M9〔Feature ×12 域〕旧事件搬家（约 45 处调用）**
+- [x] **M9〔Feature ×12 域〕旧事件搬家（约 45 处调用）**
   - 一个业务域一个 commit。每条四件事：Args 改信封、emit 前装信封（编号 uuid v7 + 时间，照 `crates/core/plugins/tools-and-extensions/hook-management/src/plugin/hook_envelope.rs` 的写法）、注册改新形态、整形函数登记到 conversions 表。
   - 已带自定义信封的事件（todo、task.*、lsp、agent-runtime 的 task_notification）：Args 结构已就位，只需把信封类型换成统一的 `EventEnvelope<Value>` 并把注册改成 `envelope(delivery)` 形态。
   - 顺序：先搬不依赖 parent_session_id 的域；task-jobs、agent-coordination 最后（需 D3）。
   - 不做（跑偏高发区）：不改载荷内容、不改事件名、不合并事件、不重构插件。
   - 完成：该域测试全绿 + 混读守护测试绿 + **wire 帧与搬家前逐字节一致**。
   - 域清单（搬一个勾一个）：
-    - [ ] permission-approval（4 条）
-    - [ ] permission（3 条）
-    - [ ] session-management（约 20 条）
-    - [ ] agent-runtime（1 条）
-    - [ ] execution-plans（1 条）
+    - [x] permission-approval（4 条）
+    - [x] permission（3 条）
+    - [x] session-management（约 20 条）
+    - [x] agent-runtime（1 条）
+    - [x] execution-plans（1 条）
     - [x] session-controller（1 条）
-    - [ ] language-service（1 条）
-    - [ ] mcp（2 条）
-    - [ ] tool-ask-user（3 条）
-    - [ ] tool-task-list（1 条，todo.updated）
+    - [x] language-service（1 条）
+    - [x] mcp（2 条）
+    - [x] tool-ask-user（3 条）
+    - [x] tool-task-list（1 条，todo.updated）
     - [x] task-jobs（3 条，需 D3）
-    - [ ] agent-coordination（5 条，需 D3）
+    - [x] agent-coordination（5 条，需 D3）
 
 ### 第三步：封旧门 + 上锁（M10–M11）
 
-- [ ] **M10〔Feature ×3〕旁路退役（必须在 M9 之后）**
+- [x] **M10〔Feature ×3〕旁路退役（必须在 M9 之后）**
   - 三个独立 commit，可并行：
     - [x] hook 2 条：runner 改 emit 信封（三件套残余待收口删除——core-runtime-services 模块、sdk-integration 接线、bootstrap 装配）；
     - [x] 进程级直写口 3 处 + 配置域补遗（global.config.updated 迁 Global）：全部信封化（`bootstrap-runtime/src/service/startup.rs`、`bootstrap-runtime/src/lib.rs`、`bootstrap-runtime/src/service/serving.rs`，行号以迁移时实际定位为准）。注意：按目标 8 新语义，这些原「只全局」的事件也会进实例流，搬时逐个确认是否符合预期；
-    - [ ] kernel 5 条：白名单投影器保留在 emit 前（它是策略不是通道），删 `SsePublicationBus` 接缝，防重交给信封编号。
+    - [x] kernel 5 条：白名单投影器保留在 emit 前（它是策略不是通道）；发布接缝改走作用域绑定（binding.publish_input → PublicEventRequested cordis 事件 → 总线桥接），不再直连总线服务；`EventAppendError` 补 PublicationConflict/PublicationExpired 精确分类替代直写 journal 的诊断探测；JournalPublicationBus 移入 tests/support（测试专用）。
   - 不做：不动外部仓的 EventSink 接口。
 
-- [x] **M11〔Feature〕拆脚手架 + 上门禁**（发布器旧序号路径保留——8 条待外部仓 serde 的映射仍依赖，随跨仓跟进删除）
+- [x] **M11〔Feature〕拆脚手架 + 上门禁**（发布器旧序号路径已删：外部仓 AgentContracts 4af069b/7a08f2c 补齐 serde 与精确错误分类，session-management 9 条旧闭包投影迁 envelope_typed；Notification/NotificationScope/EventMapping::new/many/Publisher::publish 一并删除）
   - 做：删发布器旧序号路径（所有事件都走信封后）；`sse_boundaries` 的 FORBIDDEN 名单加 `SsePublicationBus`、`RuntimePublicEvents`、直写口符号；加脚本检查「wire 转换逻辑不出现在 conversions 之外」。
   - 跨仓跟进（单列，不在本计划内做）：`EventAppendInput` 的信封字段从「可空」变「必填」要改外部契约仓——本计划先用门禁锁死「生产代码必须带信封」，类型收紧另开跟进项。
 
