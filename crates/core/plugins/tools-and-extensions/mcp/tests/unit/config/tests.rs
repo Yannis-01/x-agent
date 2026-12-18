@@ -202,3 +202,34 @@ fn project_file_rejects_content_that_cannot_be_preserved() {
     assert!(write_project_file(Some("[]"), "x", None).is_err());
     assert!(write_project_file(Some(r#"{"mcpServers": 1}"#), "x", None).is_err());
 }
+
+#[test]
+fn infers_claude_stdio_and_maps_opencode_transports() {
+    let inferred = parse_compat_server(&json!({ "command": "claude-server" })).unwrap();
+    assert!(matches!(
+        inferred.transport,
+        McpTransportConfig::Stdio { .. }
+    ));
+
+    let local = parse_compat_server(&json!({
+        "type": "local",
+        "command": ["node", "server.js"],
+        "environment": { "TOKEN": { "env": "TOKEN_VALUE" } }
+    }))
+    .unwrap();
+    assert_eq!(
+        local.transport.transport(),
+        mcp_contracts::McpTransport::Stdio
+    );
+    assert!(
+        matches!(local.transport, McpTransportConfig::Stdio { command, args, .. } if command == "node" && args == ["server.js"])
+    );
+
+    let remote =
+        parse_compat_server(&json!({ "type": "remote", "url": "https://example.test/sse" }))
+            .unwrap();
+    assert_eq!(
+        remote.transport.transport(),
+        mcp_contracts::McpTransport::Sse
+    );
+}

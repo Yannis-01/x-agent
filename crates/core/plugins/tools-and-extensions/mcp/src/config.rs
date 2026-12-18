@@ -120,6 +120,94 @@ pub(crate) fn parse_server(value: &Value) -> Result<ParsedServer, String> {
     })
 }
 
+#[allow(dead_code)]
+/// Parse a Claude/OpenCode compatibility entry after converting its transport
+/// shape to the native MCP schema. Native `.mcp.json` parsing stays strict.
+pub(crate) fn parse_compat_server(value: &Value) -> Result<ParsedServer, String> {
+    let mut fields = value
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "the server entry must be an object".to_owned())?;
+    if !fields.contains_key("type") {
+        if fields.contains_key("command") {
+            fields.insert("type".to_owned(), Value::String("stdio".to_owned()));
+        } else {
+            return Err("\"type\" must be one of stdio, http or sse".to_owned());
+        }
+    }
+    match fields.get("type").and_then(Value::as_str) {
+        Some("local") => {
+            let command = fields
+                .remove("command")
+                .ok_or_else(|| "\"command\" is required".to_owned())?;
+            let mut command = command
+                .as_array()
+                .cloned()
+                .ok_or_else(|| "\"command\" must be an array of strings".to_owned())?;
+            let executable = command
+                .first()
+                .cloned()
+                .filter(Value::is_string)
+                .ok_or_else(|| "\"command\" is required".to_owned())?;
+            command.remove(0);
+            fields.insert("type".to_owned(), Value::String("stdio".to_owned()));
+            fields.insert("command".to_owned(), executable);
+            fields.insert("args".to_owned(), Value::Array(command));
+        }
+        Some("remote") => {
+            let url = fields
+                .get("url")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "\"url\" is required".to_owned())?;
+            fields.insert(
+                "type".to_owned(),
+                Value::String(codeagent_extension_assets::infer_remote_type(url).to_owned()),
+            );
+        }
+        _ => {}
+    }
+    if !fields.contains_key("env")
+        && let Some(environment) = fields.remove("environment")
+    {
+        fields.insert("env".to_owned(), expand_compat_values(environment));
+    }
+    if let Some(environment) = fields.get_mut("env") {
+        *environment = expand_compat_values(environment.take());
+    }
+    parse_server(&Value::Object(fields))
+}
+
+fn expand_compat_values(value: Value) -> Value {
+    match value {
+        Value::Object(entries) => Value::Object(
+            entries
+                .into_iter()
+                .map(|(key, value)| {
+                    let value = match value {
+                        Value::Object(mut object) if object.len() == 1 => {
+                            if let Some(Value::String(name)) = object.remove("env") {
+                                Value::String(format!("${{{name}}}"))
+                            } else if let Some(Value::String(path)) = object.remove("file") {
+                                std::fs::read_to_string(path)
+                                    .map(|text| {
+                                        Value::String(
+                                            text.trim_end_matches(['\r', '\n']).to_owned(),
+                                        )
+                                    })
+                                    .unwrap_or(Value::Null)
+                            } else {
+                                Value::Object(object)
+                            }
+                        }
+                        value => value,
+                    };
+                    (key, value)
+                })
+                .collect(),
+        ),
+        value => value,
+    }
+}
 fn headers_contain_credentials(fields: &Map<String, Value>) -> bool {
     fields
         .get("headers")
@@ -179,6 +267,16 @@ fn scalar_string(value: &Value) -> Option<String> {
         Value::String(text) => Some(text.clone()),
         Value::Number(number) => Some(number.to_string()),
         Value::Bool(flag) => Some(flag.to_string()),
+        Value::Object(object) => {
+            if let Some(name) = object.get("env").and_then(Value::as_str) {
+                return Some(format!("${{{name}}}"));
+            }
+            object
+                .get("file")
+                .and_then(Value::as_str)
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .map(|text| text.trim_end_matches(['\r', '\n']).to_owned())
+        }
         _ => None,
     }
 }
@@ -226,10 +324,22 @@ fn tool_overrides(fields: &Map<String, Value>) -> Result<Vec<McpToolOverride>, S
 /// 每个来源里无法解析的条目被记入 [`MergedConfig::invalid`]，不会遮蔽其他来源里
 /// 同名的有效条目。
 pub(crate) fn merge(sources: &[SourceServers]) -> MergedConfig {
+    merge_with(sources, parse_server)
+}
+
+#[allow(dead_code)]
+pub(crate) fn merge_compat(sources: &[SourceServers]) -> MergedConfig {
+    merge_with(sources, parse_compat_server)
+}
+
+fn merge_with(
+    sources: &[SourceServers],
+    parser: fn(&Value) -> Result<ParsedServer, String>,
+) -> MergedConfig {
     let mut merged = MergedConfig::default();
     for source in sources {
         for (name, raw) in &source.servers {
-            match parse_server(raw) {
+            match parser(raw) {
                 Ok(parsed) => {
                     merged.servers.insert(
                         name.clone(),

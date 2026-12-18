@@ -114,6 +114,30 @@ pub fn split_frontmatter(raw: &str) -> Result<FrontmatterText<'_>, AssetError> {
     })
 }
 
+/// Quote scalar values which commonly make otherwise valid frontmatter fail YAML
+/// parsing. Native YAML remains the first and authoritative parser.
+fn quote_problematic_values(yaml: &str) -> String {
+    yaml.lines()
+        .map(|line| {
+            let Some(colon) = line.find(':') else {
+                return line.to_owned();
+            };
+            let (head, value) = line.split_at(colon + 1);
+            let trimmed = value.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with(['"', '\'', '[', '{', '|', '>', '&', '*', '!', '%', '`'])
+                || !trimmed
+                    .chars()
+                    .any(|character| matches!(character, ':' | '#' | '{' | '}' | '[' | ']'))
+            {
+                return line.to_owned();
+            }
+            let escaped = trimmed.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("{head} \"{escaped}\"")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 /// 解析开头的 `---` 块。缺少该块属于正常、可恢复的跳过；
 /// YAML 格式错误会附带解析器的错误信息返回。
 pub fn parse_frontmatter(raw: &str) -> Result<Frontmatter, AssetError> {
@@ -123,8 +147,13 @@ pub fn parse_frontmatter(raw: &str) -> Result<Frontmatter, AssetError> {
     let values = if text.yaml.trim().is_empty() {
         BTreeMap::new()
     } else {
-        let parsed: serde_yaml::Value =
-            serde_yaml::from_str(text.yaml).map_err(AssetError::InvalidFrontmatter)?;
+        let parsed: serde_yaml::Value = match serde_yaml::from_str(text.yaml) {
+            Ok(parsed) => parsed,
+            Err(error) => match serde_yaml::from_str(&quote_problematic_values(text.yaml)) {
+                Ok(parsed) => parsed,
+                Err(_) => return Err(AssetError::InvalidFrontmatter(error)),
+            },
+        };
         let serde_yaml::Value::Mapping(mapping) = parsed else {
             return Err(AssetError::MissingFrontmatter);
         };

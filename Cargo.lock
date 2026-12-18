@@ -1854,6 +1854,7 @@ dependencies = [
  "agent-plugin-http",
  "agent-runtime-contracts",
  "axum",
+ "codeagent-extension-assets",
  "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-environment-management",
  "codeagent-plugin-http-server",

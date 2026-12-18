@@ -210,3 +210,14 @@ fn reading_a_file_stops_at_the_size_limit() {
         Err(AssetError::Io(_))
     ));
 }
+
+#[test]
+fn retries_problematic_unquoted_frontmatter_scalars() {
+    let parsed =
+        crate::parse_frontmatter("---\ndescription: https://example.test/a: b\n---\nbody\n")
+            .unwrap();
+    assert_eq!(
+        parsed.text("description"),
+        Some("https://example.test/a: b")
+    );
+}
