@@ -1055,17 +1055,18 @@ async fn triggered_falls_back_after_wait_timeout() {
     );
 }
 
-/// SDV for 生成代次：前缀变化后旧生成任务被取消，其结果不会交付。
+/// SDV for 在途生成：生成进行中追加消息不重启生成，交付时保留锚点之后追加的消息。
 ///
 /// # Brief
-/// 让后台生成暂不返回，生成期间会话追加 1 条消息并再次发布轮次开始，断言旧任务的生成被取消、
-/// 新作用域由新的生成任务生成；之后以触发来源为自动调用压缩，提交的是新任务的摘要。
+/// 让后台生成暂不返回，生成期间会话追加 1 条消息并再次发布轮次开始，断言引擎没有被再次
+/// 调用、被扣住的生成仍在等待放行；放行后以触发来源为自动调用压缩，提交的是这次生成的
+/// 摘要，会话里保留着锚点之后追加的消息。
 #[tokio::test]
-async fn stale_generation_result_is_discarded() {
+async fn messages_appended_during_a_generation_do_not_restart_it() {
     let _env = support::env_lock::env_lock();
     set_prepare_switch(true);
     let harness = harness(140_000).await;
-    let first_release = harness.engine.hold_next_generation();
+    let release = harness.engine.hold_next_generation();
     turn_start(&harness.root, "t1");
     settle().await;
     assert_eq!(harness.engine.generations().len(), 1);
@@ -1075,30 +1076,127 @@ async fn stale_generation_result_is_discarded() {
     harness.session.set_messages(appended);
     turn_start(&harness.root, "t2");
     settle().await;
-    // 前缀变化会取消旧作用域的在途生成：被扣住的旧任务随取消结束，扣留它的放行信号已无人接收。
-    assert!(
-        first_release.send(()).is_err(),
-        "the stale generation must be cancelled instead of still waiting"
+    // 锚点之后追加的消息不在作用域覆盖的范围里：生成中的摘要仍然适用，不重启生成。
+    assert_eq!(
+        harness.engine.generations().len(),
+        1,
+        "a running generation must not be restarted by appended messages"
     );
+    release
+        .send(())
+        .expect("the running generation still waits for its release");
     settle().await;
 
-    // 旧任务被取消后不写入结果；新前缀由新的生成任务生成，恰好再调用引擎 1 次。
-    assert_eq!(harness.engine.generations().len(), 2);
     let committed = request_auto(&harness.root)
         .await
-        .expect("the fresh generation must be committed");
-    // 摘要生成按调用先后编号：被取消的旧任务是第 1 次，前缀变化后启动的新任务是第 2 次。
-    // 交付的必须是新任务的结果；旧任务按 2 条消息的前缀生成，其结果不得覆盖新作用域。
+        .expect("the finished generation must be committed");
+    assert_eq!(
+        plain_summary(&committed),
+        format!("{SUMMARY_MARKER} generation=1")
+    );
+    // 命中这次生成的预备摘要：压缩没有再调用引擎。
+    assert_eq!(harness.engine.generations().len(), 1);
+    // 锚点之后追加的消息原样保留在摘要之后。
+    let ids: Vec<String> = session_messages(&harness.session)
+        .into_iter()
+        .map(|message| message.head().id.0.clone())
+        .collect();
+    assert_eq!(ids, ["compact-boundary-op", "compact-summary-op", "m3"]);
+}
+
+/// SDV for 沿用：已就绪的摘要不会因为锚点之后追加消息而重新生成。
+///
+/// # Brief
+/// 上下文 140000 个 token 时预生成并就绪；追加 1 条消息并再次发布轮次开始，断言引擎仍只
+/// 被调用 1 次；随后以触发来源为自动调用压缩，提交的是这份摘要，追加的消息原样保留。
+#[tokio::test]
+async fn appended_messages_keep_the_ready_summary() {
+    let _env = support::env_lock::env_lock();
+    set_prepare_switch(true);
+    let harness = harness(140_000).await;
+    turn_start(&harness.root, "t1");
+    settle().await;
+    assert_eq!(harness.engine.generations().len(), 1);
+
+    let mut appended = session_messages(&harness.session);
+    appended.push(support::user_message("m3", "appended"));
+    harness.session.set_messages(appended);
+    turn_start(&harness.root, "t2");
+    settle().await;
+    assert_eq!(
+        harness.engine.generations().len(),
+        1,
+        "a ready summary is kept when messages are appended after its anchor"
+    );
+
+    let committed = request_auto(&harness.root)
+        .await
+        .expect("the kept summary must be committed");
+    assert_eq!(
+        plain_summary(&committed),
+        format!("{SUMMARY_MARKER} generation=1")
+    );
+    let ids: Vec<String> = session_messages(&harness.session)
+        .into_iter()
+        .map(|message| message.head().id.0.clone())
+        .collect();
+    assert_eq!(ids, ["compact-boundary-op", "compact-summary-op", "m3"]);
+}
+
+/// SDV for 丢弃与冷却：已有作用域不再匹配时丢弃并进入冷却，冷却结束后重新检测并生成。
+///
+/// # Brief
+/// 设置 `CODEAGENT3_PREPARED_COMPACTION_COOLDOWN_MS=300`；预备摘要就绪（锚点为第 2 条消息）
+/// 后会话回退：第 2 条消息被换成新消息 `m3`。发布轮次开始，断言引擎仍只被调用 1 次（旧
+/// 摘要被丢弃）；冷却期内再发布轮次开始，断言调用次数仍为 1；等待 600 毫秒后第三次发布
+/// 轮次开始，断言引擎再被调用 1 次；随后以触发来源为自动调用压缩，提交的是第 2 次生成的摘要。
+#[tokio::test]
+async fn stale_scope_is_discarded_and_regenerated_after_the_cooldown() {
+    let _env = support::env_lock::env_lock();
+    set_prepare_switch(true);
+    let _cooldown = ScopedEnv::set(&[("CODEAGENT3_PREPARED_COMPACTION_COOLDOWN_MS", "300")]);
+    let harness = harness(140_000).await;
+    turn_start(&harness.root, "t1");
+    settle().await;
+    assert_eq!(harness.engine.generations().len(), 1);
+
+    harness.session.set_messages(vec![
+        support::user_message("m1", "first"),
+        support::user_message("m3", "rewritten"),
+    ]);
+    turn_start(&harness.root, "t2");
+    settle().await;
+    assert_eq!(
+        harness.engine.generations().len(),
+        1,
+        "the stale summary is discarded without an immediate regeneration"
+    );
+
+    turn_start(&harness.root, "t3");
+    settle().await;
+    assert_eq!(
+        harness.engine.generations().len(),
+        1,
+        "no generation is started during the cooldown"
+    );
+
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    turn_start(&harness.root, "t4");
+    assert!(wait_for_generations(&harness.engine, 2_usize).await);
+
+    let committed = request_auto(&harness.root)
+        .await
+        .expect("the regenerated summary must be committed");
     assert_eq!(
         plain_summary(&committed),
         format!("{SUMMARY_MARKER} generation=2")
     );
-    // 命中新任务的预备摘要：压缩没有再调用引擎。
     assert_eq!(harness.engine.generations().len(), 2);
 }
 
 #[path = "codeagent_compact_prepare/knobs.rs"]
 mod knobs;
+use knobs::ScopedEnv;
 #[path = "codeagent_compact_prepare/lifecycle.rs"]
 mod lifecycle;
 #[path = "codeagent_compact_prepare/mount.rs"]

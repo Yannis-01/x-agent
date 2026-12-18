@@ -95,7 +95,6 @@ pub fn input(outcome: LoopOutcome, origin: InputOrigin, cancelled: bool) -> RunC
             extras: None,
             source: None,
             interactive: true,
-            inheritance_tree: None,
             presenter: Default::default(),
         }),
         report: RunReport {

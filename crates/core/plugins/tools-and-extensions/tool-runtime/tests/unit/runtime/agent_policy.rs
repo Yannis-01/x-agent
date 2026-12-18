@@ -35,7 +35,6 @@ fn context(agent: &str, allow: Option<Vec<&str>>, deny: Vec<&str>) -> AgentConte
         extras: None,
         source: None,
         interactive: true,
-        inheritance_tree: None,
         presenter,
     }
 }

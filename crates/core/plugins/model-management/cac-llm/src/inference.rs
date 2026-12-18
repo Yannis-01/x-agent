@@ -133,6 +133,8 @@ struct CatalogScope<'a> {
     routes: Option<&'a ModelRouteScope>,
     session_models: Option<&'a ServiceRef<TranscriptModelSelector>>,
     call_defaults: Option<ServiceRef<ModelCallDefaults>>,
+    /// A kernel-admitted model binding bypasses session/default selection.
+    fixed_target: Option<ModelTargetOptions>,
 }
 
 #[derive(Clone)]
@@ -194,6 +196,7 @@ impl<'a> ScopedModelRuntime<'a> {
                 routes,
                 session_models,
                 call_defaults: None,
+                fixed_target: None,
             }),
             context,
             codecs,
@@ -218,6 +221,15 @@ impl<'a> ScopedModelRuntime<'a> {
     pub fn with_call_defaults(mut self, defaults: Option<ServiceRef<ModelCallDefaults>>) -> Self {
         if let RouteSource::Catalog(scope) = &mut self.source {
             scope.call_defaults = defaults;
+        }
+        self
+    }
+
+    /// Pin the model selected by the kernel RunBinding for this runtime handle.
+    /// This keeps kernel execution independent from mutable session/default selection.
+    pub(crate) fn with_fixed_target(mut self, target: ModelTargetOptions) -> Self {
+        if let RouteSource::Catalog(scope) = &mut self.source {
+            scope.fixed_target = Some(target);
         }
         self
     }
@@ -294,7 +306,7 @@ impl CatalogScope<'_> {
         target: Option<ModelTargetOptions>,
         context: &CallContext,
     ) -> Result<ModelRef, CoreError> {
-        let target = target.unwrap_or_default();
+        let target = self.fixed_target.clone().or(target).unwrap_or_default();
         if target
             .model_id
             .as_ref()
@@ -607,10 +619,14 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                     )
                 }
             };
+            // Older Codex-style provider settings often declare output limits while
+            // omitting a context window. Keep those models usable by the kernel and
+            // let the provider enforce any tighter server-side limit.
+            const COMPAT_DEFAULT_CONTEXT_WINDOW: u32 = 128_000;
             let context_window = capabilities
                 .context_window
                 .filter(|size| *size > 0)
-                .ok_or(MODEL_UNAVAILABLE)?;
+                .unwrap_or(COMPAT_DEFAULT_CONTEXT_WINDOW);
             Ok(ModelContextWindow {
                 model,
                 context_window,

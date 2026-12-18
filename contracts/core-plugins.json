@@ -309,6 +309,13 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "lightweight_memory_monitor",
+      "domain": "observability",
+      "directory": "crates/core/plugins/observability/lightweight-memory-monitor",
+      "package": "codeagent-plugin-lightweight-memory-monitor",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "otel_telemetry",
       "domain": "observability",
       "directory": "crates/core/plugins/observability/otel-telemetry",

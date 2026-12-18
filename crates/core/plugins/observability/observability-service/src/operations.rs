@@ -1,6 +1,5 @@
 //! Bounded local operation facts. Publication and optional export do not own recording.
 mod slot;
-use core_contracts::*;
 use observability_service_contracts::OperationRecorder;
 use observability_service_contracts::{
     ObservationError, OperationContext, OperationFact, OperationIssuer, OperationKind,

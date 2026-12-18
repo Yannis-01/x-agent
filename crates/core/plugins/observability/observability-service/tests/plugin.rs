@@ -1,3 +1,6 @@
+#[path = "plugin/current_values.rs"]
+mod current_values;
+
 use codeagent_plugin_observability_service::{Factory, StorageTelemetryPlugin};
 use cordis_plugin_sdk::Runtime;
 use core_contracts::WriteTransactionOutcome;

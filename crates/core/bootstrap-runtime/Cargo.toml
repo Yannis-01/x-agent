@@ -564,3 +564,9 @@ path = "../plugins/execution-and-scheduling/execution-plans"
 
 [dependencies.base64]
 version = "0.22"
+
+[ "dependencies"."codeagent-plugin-lightweight-memory-monitor" ]
+"path" = "../plugins/observability/lightweight-memory-monitor"
+
+[ "dependencies"."lightweight-memory-monitor-contracts" ]
+"workspace" = true

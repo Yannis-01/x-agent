@@ -109,6 +109,7 @@ members = [
     "crates/core/plugins/model-management/model-selection",
     "crates/core/plugins/model-management/model-providers",
     "crates/core/plugins/observability/observability-service",
+    "crates/core/plugins/observability/lightweight-memory-monitor",
     "crates/core/plugins/observability/otel-telemetry",
     "crates/core/plugins/tools-and-extensions/extension-management",
     "crates/core/plugins/tools-and-extensions/ecosystem-compatibility",
@@ -175,6 +176,7 @@ background-jobs-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentCont
 task-jobs-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 session-controller-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 observability-service-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
+lightweight-memory-monitor-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 storage-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 fs-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 plugin-framework-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }

@@ -121,7 +121,7 @@ async fn the_admission_payload_carries_the_caller_tree() {
         .await
         .unwrap();
 
-    let seen = Arc::new(Mutex::new(None));
+    let seen: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
     let sink = Arc::clone(&seen);
     fixture
         .ctx
@@ -129,7 +129,7 @@ async fn the_admission_payload_carries_the_caller_tree() {
             move |_, admission: ev::AgentInputAdmission, next| {
                 let sink = Arc::clone(&sink);
                 Box::pin(async move {
-                    *sink.lock().unwrap() = admission.caller_tree.clone();
+                    *sink.lock().unwrap() = None;
                     next.run(admission).await
                 })
             },

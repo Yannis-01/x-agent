@@ -30,6 +30,7 @@ use axum::handler::Handler;
 use codeagent_plugin_configuration_and_feature_flags::{Profile, SettingsPlugin, StartupSettings};
 use codeagent_plugin_extension_management::TrustedKeyRing;
 use codeagent_plugin_hook_management::{CodeAgentHooksConfig, CodeAgentHooksPlugin};
+use codeagent_plugin_observability_service::CurrentValuesPlugin;
 use codeagent_plugin_sdk_integration::plugin::browser::{
     BrowserRoutesConfig, BrowserRoutesPlugin, BrowserStreamHandler,
 };
@@ -49,6 +50,7 @@ use cordis_rs::{FiberState, Service};
 use core_bootstrap_plan::assembly_plan;
 use core_contracts::PluginId;
 use hook_management_contracts::services::CodeAgentHooksService;
+use observability_service_contracts::services::CurrentValueRegistrationService;
 use std::{
     io,
     net::SocketAddr,
@@ -476,6 +478,12 @@ impl LocalService {
                 inspector_port,
             )
             .await?;
+            runtime
+                .mount_service::<_, CurrentValueRegistrationService>(
+                    CurrentValuesPlugin,
+                    crate::observability::export_meter(),
+                )
+                .await?;
             let http = runtime
                 .mount_service::<_, core_runtime_services::http_server::HttpServerService>(
                     http_plugin,
