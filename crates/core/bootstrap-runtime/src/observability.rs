@@ -54,7 +54,7 @@ struct HttpMetrics {
 pub struct Observability {
     providers: Option<Providers>,
     /// 异步文件日志层的 flush 守卫，必须活到进程退出。
-    _file_log_guards: Option<[tracing_appender::non_blocking::WorkerGuard; 4]>,
+    _file_log_guards: Option<[tracing_appender::non_blocking::WorkerGuard; 5]>,
 }
 
 impl Observability {
@@ -94,6 +94,7 @@ impl Observability {
         let (tool_runtime_writer, tool_runtime_log_guard) =
             buffered_log_writer("./logs", "tool-runtime.log");
         let (subagent_writer, subagent_log_guard) = buffered_log_writer("./logs", "subagent.log");
+        let (http_writer, http_guard) = buffered_log_writer("./logs", "http-server.log");
         let initialized = subscriber(
             providers.as_ref(),
             local,
@@ -103,6 +104,7 @@ impl Observability {
             tool_runtime_writer,
             subagent_writer,
         )
+        .with(http_log_layer(http_writer))
         .try_init()
         .is_ok();
         if !initialized {
@@ -139,6 +141,7 @@ impl Observability {
                 model_log_guard,
                 tool_runtime_log_guard,
                 subagent_log_guard,
+                http_guard,
             ]),
         }
     }
@@ -146,6 +149,19 @@ impl Observability {
     pub fn ready(&self) {
         tracing::info!(target: TARGET, "service_listening");
     }
+}
+
+/// HTTP 路由注册与卸载使用 DEBUG，文件层独立于终端的级别过滤。
+fn http_log_layer<S>(writer: tracing_appender::non_blocking::NonBlocking) -> impl Layer<S>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    tracing_subscriber::fmt::layer()
+        .json()
+        .with_writer(writer)
+        .with_filter(filter_fn(|metadata| {
+            metadata.target() == codeagent_plugin_http_server::LOG_TARGET
+        }))
 }
 
 /// 组合本机 JSON 日志、各域的文件日志与可选的 OTLP 层。
@@ -159,7 +175,9 @@ fn subscriber<L, R, C, M, T, S>(
     model_management_writer: M,
     tool_runtime_writer: T,
     subagent_log_writer: S,
-) -> impl tracing::Subscriber + use<L, R, C, M, T, S>
+) -> impl tracing::Subscriber
++ for<'a> tracing_subscriber::registry::LookupSpan<'a>
++ use<L, R, C, M, T, S>
 where
     L: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
     R: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
@@ -220,7 +238,12 @@ where
         }))
         .with(providers.map(|providers| {
             opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(&providers.logs)
-                .with_filter(filter_fn(|metadata| metadata.target() == TARGET))
+                .with_filter(filter_fn(|metadata| {
+                    matches!(
+                        metadata.target(),
+                        TARGET | codeagent_plugin_http_server::LOG_TARGET
+                    )
+                }))
         }))
 }
 
@@ -247,6 +270,7 @@ fn is_local_diagnostic(metadata: &tracing::Metadata<'_>) -> bool {
     matches!(
         metadata.target(),
         TARGET
+            | codeagent_plugin_http_server::LOG_TARGET
             | LOCAL_PLUGIN_TARGET
             | LOCAL_SECURITY_TARGET
             | LOCAL_EXTENSION_SIDECAR_TARGET

@@ -373,6 +373,7 @@ pub(crate) async fn dispose(
     }
     if !errors.is_empty() {
         tracing::warn!(
+            target: crate::LOG_TARGET,
             aborted_sessions,
             closed_sessions,
             error_count = errors.len(),
