@@ -128,6 +128,7 @@ Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plu
 | `infrastructure` | `identity_and_credentials` | `codeagent-plugin-identity-and-credentials` | MVP，企业仓库拆分待办 |
 | `infrastructure` | `kia_checks` | `—` | 仅预留契约 |
 | `observability` | `observability_service` | `codeagent-plugin-observability-service` | MVP |
+| `observability` | `lightweight_memory_monitor` | `codeagent-plugin-lightweight-memory-monitor` | MVP，周期采集 Core 自身进程的内存、缺页次数与活跃会话数并保存为样本，发布 `codeagent.observability.lightweightmemory` 供只读查询，并经 ITF-I16 导出 7 项指标；采样默认关闭，由三个环境变量控制 |
 | `observability` | `otel_telemetry` | `codeagent-plugin-otel-telemetry` | 可选的 [Agent 链路遥测](../crates/core/plugins/observability/otel-telemetry/README.md)，负责生成 Trace、关联 Span 并通过 OTLP/HTTP 发往指定接收端。默认关闭，宿主只负责按配置挂载和卸载。 |
 | `infrastructure` | `local_subprocess_executor` | `codeagent-plugin-local-subprocess-executor` | MVP |
 

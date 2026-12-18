@@ -28,6 +28,9 @@ use codeagent_plugin_extension_management::{
     PluginManagerPlugin, PluginManagerService, TrustedKeyRing,
 };
 use codeagent_plugin_git::{GitPlugin, GitPluginConfig};
+use codeagent_plugin_lightweight_memory_monitor::{
+    LightweightMemoryMonitorPlugin, MemoryMonitorConfig,
+};
 use codeagent_plugin_memory_management::{MemoryService, SqliteMemoryPlugin};
 use codeagent_plugin_plugin_management::{PluginConfig, PluginManagementPlugin};
 use codeagent_plugin_sandbox_isolation::executor::{ExecutorPlugin, ExecutorService};
@@ -122,6 +125,7 @@ use cordis_rs::{DispatchError, FiberState, Service};
 use core_contracts::PluginId;
 use fs_contracts::services::FileSystemService;
 use git_contracts::GitService;
+use lightweight_memory_monitor_contracts::services::MemorySamplingService;
 use mcp_contracts::McpService;
 use plugin_management_contracts::PluginManagementService;
 use skill_command_contracts::{
@@ -1193,6 +1197,15 @@ pub(super) async fn mount_agent_runtime(
     if let Some(tools) = tool_runtime {
         refreeze_kernel_catalog(runtime, state, tools, data_dir).await?;
     }
+
+    // 轻量内存监控只依赖装配链开头的当前值登记服务与可选的启动方式，放在业务插件之后。
+    // 采样默认关闭：不设置环境变量时插件只发布一个返回空的样本查询服务。
+    runtime
+        .mount_service::<_, MemorySamplingService>(
+            LightweightMemoryMonitorPlugin::default(),
+            MemoryMonitorConfig::default(),
+        )
+        .await?;
 
     extension_sidecar::mount_extension_sidecar(runtime, state, data_dir).await
 }

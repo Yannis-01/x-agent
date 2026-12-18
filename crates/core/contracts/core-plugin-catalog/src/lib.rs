@@ -297,6 +297,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "lightweight_memory_monitor",
+        domain: "observability",
+        directory: "crates/core/plugins/observability/lightweight-memory-monitor",
+        crate_name: Some("codeagent_plugin_lightweight_memory_monitor"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "otel_telemetry",
         domain: "observability",
         directory: "crates/core/plugins/observability/otel-telemetry",

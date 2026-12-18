@@ -3,7 +3,7 @@
 use axum::http::StatusCode;
 use opentelemetry::{
     KeyValue,
-    metrics::{Counter, Histogram, MeterProvider},
+    metrics::{Counter, Histogram, Meter, MeterProvider},
     trace::TraceContextExt,
 };
 use std::{env, sync::OnceLock, time::Duration};
@@ -33,6 +33,16 @@ pub(crate) const LOCAL_EXTENSION_SIDECAR_TARGET: &str = "codeagent_extension_sid
 pub(crate) use codeagent_plugin_runtime_diagnostics::worker_dependencies::LOCAL_WORKER_DEPENDENCY_TARGET;
 pub(crate) const LOCAL_WASI_DEPENDENCY_TARGET: &str = "codeagent_wasi_dependencies";
 static HTTP: OnceLock<HttpMetrics> = OnceLock::new();
+static EXPORT_METER: OnceLock<Meter> = OnceLock::new();
+
+/// bootstrap 的导出 Meter；OTLP 未启用时为 `None`。供经它导出指标的组件在装配时取用。
+pub(crate) fn export_meter() -> Option<Meter> {
+    EXPORT_METER.get().cloned()
+}
+
+fn publish_export_meter(meter: &Meter) {
+    let _ = EXPORT_METER.set(meter.clone());
+}
 
 struct HttpMetrics {
     requests: Counter<u64>,
@@ -104,6 +114,7 @@ impl Observability {
         if let Some(providers) = &providers {
             opentelemetry::global::set_meter_provider(providers.metrics.clone());
             let meter = providers.metrics.meter("codeagent");
+            publish_export_meter(&meter);
             event_connections::install(&meter);
             provider_metrics::install(&meter);
             storage_metrics::install(&meter);
