@@ -62,6 +62,18 @@ pub(super) fn workspace_cwd(context: &SessionContext) -> &Path {
         .unwrap_or(context.original_cwd.as_path())
 }
 
+/// 会话事件作用域绑定的工作区目录：会话的真实工作目录（`session_cwd`）。
+///
+/// 当前工作目录（[`workspace_cwd`]）会被 worktree 的临时切换换掉，作用域按它绑定会让会话归属
+/// 随 worktree 漂移；真实工作目录只有 `cd` 改，因此作用域只在 `cd` 后由 `session-meta-cwd`
+/// 改绑。旧数据没有真实目录（空路径）时回退当前工作目录。
+pub(super) fn scope_cwd(context: &SessionContext) -> &Path {
+    if context.session_cwd.as_os_str().is_empty() {
+        return workspace_cwd(context);
+    }
+    context.session_cwd.as_path()
+}
+
 /// 已登记会话的集合：会话 ID → 条目。
 #[derive(Default)]
 pub(crate) struct Registry {

@@ -17,6 +17,11 @@
 //! `session-management/session/cwd_change`；它只陈述"会话的工作目录已切换"，不针对任何消费方，由需要响应的插件自行
 //! 订阅并完成各自的后续动作。订阅方失败只记 warn，不影响 `cd` 的结果（目录已切换完成）。
 //!
+//! 事件作用域：`cd` 成功后按新目录改绑会话的作用域（[`CwdScopeSwitch`] 的生产实现读宿主的
+//! `EventScopeRegistry`）。作用域在会话登记时由会话所有者绑定在真实工作目录上，worktree 的临时
+//! 切换不改绑；注册表拒绝同代次内的隐式改绑，因此这里先释放原绑定、再以同代次绑定到新目录，
+//! 绑定失败时回退到原工作区并记 warn——`cd` 本身已经成功，不因此回滚。
+//!
 //! 信任判定：目标目录是否受信任由宿主经
 //! [`DirectoryTrust`](crate::codeagent::workspace_trust::DirectoryTrust) 端口注入（配置里携带，
 //! `None` 表示宿主不提供，按未受信任处理）。
@@ -33,6 +38,7 @@
 //! `codeagent_plugin_session_management::plugin::codeagent::session_meta_cwd::SessionMetaCwdPlugin`。
 
 use std::convert::Infallible;
+use std::path::Path;
 use std::sync::Arc;
 
 use codeagent_plugin_workspace_management::WorkspaceService;
@@ -53,9 +59,12 @@ use cordis_plugin_sdk::{
     ServiceLookupError,
 };
 use core_contracts::SessionId;
+use core_runtime_services::event_scopes::{EventScopeRegistry, EventScopesService};
 
 use crate::codeagent::event_envelope::envelope_for;
-use crate::codeagent::session_meta_cwd::{CwdEventSink, SessionMetaCwd, SystemClock};
+use crate::codeagent::session_meta_cwd::{
+    CwdEventSink, CwdScopeSwitch, SessionMetaCwd, SystemClock,
+};
 use crate::codeagent::transcript::PendingInits;
 use crate::codeagent::workspace_trust::DirectoryTrust;
 
@@ -100,6 +109,7 @@ impl Plugin for SessionMetaCwdPlugin {
             .require::<SessionMetaService>()
             .require::<PendingInits>()
             .optional::<WorkspaceService>()
+            .optional::<EventScopesService>()
     }
 
     async fn apply(
@@ -115,6 +125,10 @@ impl Plugin for SessionMetaCwdPlugin {
             .service_snapshot::<WorkspaceService>()
             .ok()
             .map(|workspace| workspace as Arc<dyn DirectoryTrust>);
+        let scopes = ctx
+            .get::<EventScopesService>()
+            .ok()
+            .and_then(|service| service.call(|service, _| service.0.clone()).ok());
         let cwd = SessionMetaCwd::new(
             session,
             transcript,
@@ -125,7 +139,10 @@ impl Plugin for SessionMetaCwdPlugin {
             }),
             Arc::new(SystemClock),
         )
-        .with_directory_trust(trust);
+        .with_directory_trust(trust)
+        .with_scope_switch(Some(
+            Arc::new(CordisScopeSwitch { scopes }) as Arc<dyn CwdScopeSwitch>
+        ));
         // 新建会话时把工作目录写入 session-meta。写入在监听器里完成，发布 `session-management/session/created` 的一方
         // 不等它。
         let created = cwd.clone();
@@ -170,6 +187,43 @@ impl Plugin for SessionMetaCwdPlugin {
 /// 把 `cd` 完成事件转发到 Cordis 事件总线；订阅方失败只记 warn，不外溢到业务逻辑。
 struct CordisCwdEventSink {
     ctx: Context,
+}
+
+/// 把 `cd` 后的作用域改绑落到宿主的事件作用域注册表；宿主没有注册表时什么都不做。
+struct CordisScopeSwitch {
+    scopes: Option<Arc<dyn EventScopeRegistry>>,
+}
+
+impl CwdScopeSwitch for CordisScopeSwitch {
+    fn switch_workspace(&self, session_id: &SessionId, directory: &Path) {
+        let Some(scopes) = &self.scopes else {
+            return;
+        };
+        let session = session_id.as_str();
+        // 加载会话当前绑定的作用域取代次：改绑必须保持代次，注册表拒绝同代次内的隐式改绑，
+        // 所以先释放原绑定，再以同一代次绑定到新目录。
+        let Some(binding) = scopes.session(session) else {
+            // 会话还没有绑定（没有传输适配器，或登记时绑定失败）：没有作用域可改绑。
+            return;
+        };
+        let Some(generation) = binding.origin().session_generation else {
+            return;
+        };
+        let previous = binding.origin().workspace.clone();
+        scopes.release_session(session, generation);
+        if let Err(error) = scopes.bind_session(session, &directory.to_string_lossy(), generation) {
+            // 新工作区绑定失败时回到原工作区：会话归属短暂落后好过丢掉作用域、公开事件无处可发。
+            if let Some(previous) = previous.as_deref() {
+                let _ = scopes.bind_session(session, previous, generation);
+            }
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id = session,
+                error = %error,
+                "session_cwd_scope_switch_failed"
+            );
+        }
+    }
 }
 
 impl CwdEventSink for CordisCwdEventSink {

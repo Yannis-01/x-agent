@@ -18,6 +18,7 @@ use codeagent_plugin_session_management::ContextServiceSnapshot;
 use codeagent_plugin_session_management::codeagent::event_envelope::envelope_for;
 use codeagent_plugin_session_management::codeagent::event_envelope::unpack;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_cwd::SessionMetaCwdPlugin;
+use codeagent_plugin_plugin_framework::EventScopesPlugin;
 use codeagent_plugin_storage::{StorageConfig, StoragePlugin};
 use codeagent_plugin_workspace_management::{WorkspaceConfig, WorkspacePlugin, WorkspaceService};
 use context_management_contracts::EventEnvelope;
@@ -32,6 +33,7 @@ use cordis_plugin_sdk::{
     sdk::FunctionPlugin,
 };
 use core_contracts::SessionId;
+use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
 use tokio::runtime::Handle;
 use tokio::time::timeout;
 
@@ -196,6 +198,12 @@ async fn cd_through_the_published_service_emits_a_directory_change_event() {
         .await
         .unwrap(),
     );
+    // 真实的事件作用域注册表：会话先绑在旧目录上，`cd` 成功后应改绑到新目录。
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(EventScopesPlugin, ()).unwrap())
+            .await
+            .unwrap(),
+    );
     // 目标目录已受信任：不需要声明 `trust=true`，结果里的 trusted 为真。
     ctx.service_snapshot::<WorkspaceService>()
         .unwrap()
@@ -207,6 +215,13 @@ async fn cd_through_the_published_service_emits_a_directory_change_event() {
             .await
             .unwrap(),
     );
+    // 会话在会话插件登记时绑定的作用域：代次与替身句柄一致（1），目录是切换前的目录。
+    let scopes = ctx.service_snapshot::<EventScopesService>().unwrap();
+    let from_key = normalize_workspace(&from.to_string_lossy()).unwrap();
+    scopes
+        .0
+        .bind_session(session_id.as_str(), &from_key, 1)
+        .unwrap();
 
     let service = ctx.service_snapshot::<SessionMetaCwdService>().unwrap();
     let change = service
@@ -240,6 +255,16 @@ async fn cd_through_the_published_service_emits_a_directory_change_event() {
         "事件应带上变更前的工作目录"
     );
     assert!(changes[0].1.trusted);
+    let to_key = normalize_workspace(&to.to_string_lossy()).unwrap();
+    let bound = scopes
+        .0
+        .session(session_id.as_str())
+        .and_then(|binding| binding.origin().workspace.clone());
+    assert_eq!(
+        bound,
+        Some(to_key),
+        "cd 成功后会话作用域改绑到新目录"
+    );
 
     for fiber in fibers {
         let _ = fiber.dispose().await;

@@ -18,11 +18,13 @@
 //! （`get_cwd` / `change_cwd` / `get_session` / `open_session`），转录迁移经 `TranscriptService`
 //! （`flush` → `relocate_transcript`），元数据记录经 `SessionMetaService`。
 //!
-//! 三个端口可注入，装配见 `plugin/codeagent/session_meta_cwd.rs`：
+//! 四个端口可注入，装配见 `plugin/codeagent/session_meta_cwd.rs`：
 //! - [`CwdEventSink`]：`cd` 完成后的事件出口（`ctx.emit` 发布 `session-management/session/cwd_change`，测试用记录型假件）；
 //! - [`CwdClock`]：`cd` 的耗时日志使用的时钟（默认 [`SystemClock`]）；
 //! - [`DirectoryTrust`]：目标目录是否已受用户信任（生产实现是 `workspace_management` 的
-//!   `WorkspaceService`；缺席或查询失败按未受信任处理）。
+//!   `WorkspaceService`；缺席或查询失败按未受信任处理）；
+//! - [`CwdScopeSwitch`]：`cd` 成功后把会话的事件作用域改绑到新目录（生产实现读宿主的事件作用域
+//!   注册表；缺席时 `cd` 不改绑）。
 //!
 //! 信任判断（AR-CW-04）：目录校验之后、幂等判定与任何副作用之前判定目标目录是否受信任。未受信任
 //! 且调用方没有声明 `trust=true` 时返回 [`CwdError::NotTrusted`]（HTTP 403），不 flush、不迁移、
@@ -79,6 +81,17 @@ pub trait CwdClock: Send + Sync {
     fn now(&self) -> Instant;
 }
 
+/// `cd` 成功后把会话的事件作用域改绑到新目录的端口。
+///
+/// 事件作用域由会话所有者在登记时建立、绑定在会话的真实工作目录上（worktree 的临时切换不改绑），
+/// 本插件只声明"会话换到了新工作区"这个动作，改绑怎么落地由宿主决定：生产实现读宿主的
+/// `EventScopeRegistry`，测试用记录型假件。宿主没有作用域注册表（例如没有传输适配器）时不注入，
+/// `cd` 照常完成、不改绑。
+pub trait CwdScopeSwitch: Send + Sync {
+    /// 把 `session_id` 的事件作用域从原工作区改绑到 `directory`。
+    fn switch_workspace(&self, session_id: &SessionId, directory: &Path);
+}
+
 /// 生产时钟。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClock;
@@ -109,6 +122,8 @@ pub struct SessionMetaCwd {
     clock: Arc<dyn CwdClock>,
     /// 目标目录的信任判定；`None` 表示宿主没有提供信任来源，按未受信任处理。
     trust: Option<Arc<dyn DirectoryTrust>>,
+    /// `cd` 成功后的事件作用域改绑；`None` 表示宿主没有作用域注册表，`cd` 不改绑。
+    scope: Option<Arc<dyn CwdScopeSwitch>>,
     /// per-session 串行锁（对应设计里的 `cdMutexMap`）：同会话请求排队，队内某项失败不阻塞
     /// 后续排队项（互斥锁在本项结束时释放，下一项照常执行）。
     locks: Arc<Mutex<HashMap<SessionId, SessionLock>>>,
@@ -135,6 +150,7 @@ impl SessionMetaCwd {
             events,
             clock,
             trust: None,
+            scope: None,
             locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -142,6 +158,12 @@ impl SessionMetaCwd {
     /// 接入目标目录的信任判定端口；`None` 与不接入同义（按未受信任处理）。
     pub fn with_directory_trust(mut self, trust: Option<Arc<dyn DirectoryTrust>>) -> Self {
         self.trust = trust;
+        self
+    }
+
+    /// 接入 `cd` 后的事件作用域改绑端口；`None` 与不接入同义（`cd` 不改绑）。
+    pub fn with_scope_switch(mut self, scope: Option<Arc<dyn CwdScopeSwitch>>) -> Self {
+        self.scope = scope;
         self
     }
 
@@ -218,6 +240,11 @@ impl SessionMetaCwd {
         // 记录仍是旧值"的状态。
         if let Err(error) = self.record_switch(session_id, &directory).await {
             return Err(self.roll_back_switch(session_id, &current, error).await);
+        }
+        // 目录已切换（含 session-meta 记录）：把会话的事件作用域改绑到新目录，之后发布的目录变更
+        // 事件与后续事件都归属新工作区。改绑失败不影响 `cd`——目录已经切好，由实现方记日志。
+        if let Some(scope) = &self.scope {
+            scope.switch_workspace(session_id, &directory);
         }
         // 目录已切换（含 session-meta 记录）：对外发布工作目录变更事件，由各订阅方按需响应。
         self.events.directory_changed(

@@ -199,6 +199,35 @@ async fn change_cwd_moves_the_workspace_cwd_and_keeps_the_created_directory() {
     );
 }
 
+/// 真实工作目录（`session_cwd`）只在 `cd` 时改变：worktree 的临时切换只改当前工作目录。
+#[tokio::test]
+async fn only_cd_moves_the_real_directory() {
+    let h = harness();
+    let work = directory(&h, "work");
+    create_in(&h, "s", &work).await;
+    let real = |h: &Harness| {
+        h.session
+            .with_entry(&"s".into(), |entry| entry.context.session_cwd.clone())
+            .unwrap()
+    };
+    assert_eq!(real(&h), stored_cwd(&work), "创建时真实目录就是创建目录");
+
+    let temporary = directory(&h, "worktree");
+    h.session
+        .change_worktree_cwd(&"s".into(), temporary.clone())
+        .unwrap();
+    assert_eq!(
+        h.session.get_cwd(&"s".into()).unwrap(),
+        temporary,
+        "worktree 的临时切换改当前工作目录"
+    );
+    assert_eq!(real(&h), stored_cwd(&work), "worktree 切换不改真实目录");
+
+    let next = directory(&h, "next");
+    h.session.change_cwd(&"s".into(), next.clone()).unwrap();
+    assert_eq!(real(&h), next, "cd 把真实目录切到新目录");
+}
+
 /// 会话数据目录是 `session_project_dir/{session_id}`：它就是转录与子代理目录所在的项目目录下的
 /// 会话目录，`cd` 之后跟着新目录走。
 #[tokio::test]
@@ -278,6 +307,7 @@ async fn a_workspace_with_only_an_id_reports_the_pending_workspace_table() {
                 cwd: None,
             },
             original_cwd: PathBuf::new(),
+            session_cwd: PathBuf::new(),
             session_project_dir: PathBuf::new(),
             parent_session_id: None,
         },
@@ -420,6 +450,11 @@ async fn open_restores_the_current_directory_from_the_last_cwd_metadata_fact() {
         Some(Path::new("/last"))
     );
     assert_eq!(handle.context.original_cwd, Path::new("/proj"));
+    assert_eq!(
+        handle.context.session_cwd,
+        Path::new("/last"),
+        "真实工作目录取最后一次 cwd 事实，之后 worktree 进出不影响它"
+    );
     assert_eq!(h.session.get_cwd(&sid).unwrap(), Path::new("/last"));
     assert_eq!(h.session.get_create_cwd(&sid).unwrap(), Path::new("/proj"));
     // 数据目录按磁盘事实推导：`cd` 把握手与会话目录迁到 `/last` 的项目目录。

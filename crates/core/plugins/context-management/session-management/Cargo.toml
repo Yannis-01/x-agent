@@ -153,6 +153,9 @@
 [ "dev-dependencies"."codeagent-plugin-agent-runtime" ]
 "path" = "../../execution-and-scheduling/agent-runtime"
 
+[ "dev-dependencies"."codeagent-plugin-plugin-framework" ]
+"path" = "../../infrastructure/plugin-framework"
+
 [ "dev-dependencies"."codeagent-plugin-git" ]
 "path" = "../../infrastructure/git"
 
