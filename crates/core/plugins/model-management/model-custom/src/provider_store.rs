@@ -318,6 +318,27 @@ pub struct DeclaredCandidate {
     pub read_only: bool,
 }
 
+impl From<DeclaredCandidate> for model_selection_contracts::DeclaredProviderRead {
+    fn from(entry: DeclaredCandidate) -> Self {
+        use model_selection_contracts::DeclaredUnavailable;
+        let unavailable = match entry.unavailable_reason {
+            CandidateUnavailable::Disabled => DeclaredUnavailable::Disabled,
+            CandidateUnavailable::MissingCredential => DeclaredUnavailable::MissingCredential,
+            CandidateUnavailable::MissingModel => DeclaredUnavailable::MissingModel,
+            _ => DeclaredUnavailable::Other,
+        };
+        Self {
+            name: entry.name,
+            model_ids: entry.model_ids,
+            model_names: entry.model_names,
+            base_url: entry.base_url,
+            credential_configured: entry.credential_configured,
+            read_only: entry.read_only,
+            unavailable,
+        }
+    }
+}
+
 pub struct DeclaredCandidates {
     pub providers: BTreeMap<String, DeclaredCandidate>,
     pub legacy_provider_ids: BTreeSet<String>,
@@ -472,6 +493,59 @@ pub(super) fn overlay_providers(
         }
     }
     Ok(())
+}
+
+/// Offline projection for callers that only need configured model identifiers.
+pub struct ConfiguredProvider {
+    pub id: String,
+    pub models: Vec<String>,
+    pub default_model: Option<String>,
+    pub unavailable_reason: Option<&'static str>,
+}
+
+pub fn configured_models(
+    user: &Document,
+    policy: crate::ProviderManagementPolicy,
+) -> std::io::Result<Vec<ConfiguredProvider>> {
+    let mut declared = crate::management::declarations(user, true, &policy)?;
+    let summaries = summaries(user, None, policy.valid_base_url)
+        .map_err(|_| std::io::Error::other("could not inspect provider settings"))?;
+    Ok(summaries
+        .into_iter()
+        .map(|summary| {
+            let id = summary.provider_id;
+            let (models, unavailable_reason) = match declared.providers.remove(&id) {
+                Some(entry) => {
+                    let reason = entry.unavailable_reason;
+                    (
+                        entry.model_ids,
+                        (reason != CandidateUnavailable::Unavailable).then(|| reason.code()),
+                    )
+                }
+                None => {
+                    let models = user
+                        .get("providers")
+                        .and_then(SettingsValue::as_object)
+                        .and_then(|providers| providers.get(&id))
+                        .and_then(SettingsValue::as_object)
+                        .and_then(|provider| provider.get("models"))
+                        .and_then(SettingsValue::as_object)
+                        .into_iter()
+                        .flat_map(Document::keys)
+                        .filter(|id| valid_identifier(id))
+                        .cloned()
+                        .collect();
+                    (models, summary.readonly_reason)
+                }
+            };
+            ConfiguredProvider {
+                id,
+                models,
+                default_model: summary.main_model,
+                unavailable_reason,
+            }
+        })
+        .collect())
 }
 
 pub fn summaries(

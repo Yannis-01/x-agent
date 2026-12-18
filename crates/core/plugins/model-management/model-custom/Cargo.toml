@@ -16,6 +16,7 @@ axum = "0.8"
 core-wire = { workspace = true }
 core-runtime-services = { path = "../../../contracts/core-runtime-services" }
 model-providers-contracts = { workspace = true }
+model-selection-contracts = { workspace = true }
 storage-contracts = { workspace = true }
 async-stream = "0.3"
 configuration-and-feature-flags-contracts = { workspace = true }
@@ -32,6 +33,7 @@ tracing = "0.1"
 zeroize = "1"
 
 [dev-dependencies]
+codeagent-plugin-environment-management = { path = "../../infrastructure/environment-management", features = ["test-support"] }
 codeagent-plugin-storage = { path = "../../infrastructure/storage" }
 codeagent-plugin-cac-llm = { path = "../cac-llm" }
 codeagent-plugin-http-server = { path = "../../interfaces-and-services/http-server" }

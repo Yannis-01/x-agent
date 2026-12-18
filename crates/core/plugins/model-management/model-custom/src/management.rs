@@ -147,6 +147,40 @@ impl ProviderManagement {
         })
     }
 
+    /// Reconcile an accepted Settings snapshot under the same publication lock as
+    /// provider mutations. Never write a projection back to the physical file.
+    pub fn reload_user(
+        &self,
+        read: impl FnOnce() -> io::Result<Option<Document>>,
+        connections: SettingsModelConnections,
+        custom: &CustomModels,
+        runtime: &LlmRuntime,
+    ) -> io::Result<()> {
+        let mut current = self
+            .published
+            .lock()
+            .map_err(|_| io::Error::other("model settings unavailable"))?;
+        let next = self.layers.deployment(read()?.unwrap_or_default())?;
+        if current.document == next && !current.publication_pending {
+            return Ok(());
+        }
+        let declared = self.layers.declarations(&next, &self.policy)?;
+        let routes_changed = ["enterprise", "providers"]
+            .iter()
+            .any(|key| current.document.get(*key) != next.get(*key));
+        if routes_changed || current.publication_pending {
+            let (default, registrations) = connections.prepare_user(Some(&next))?.map_or_else(
+                || (None, Vec::new()),
+                |(model, providers)| (Some(model), providers),
+            );
+            custom.replace_deployment(runtime, default, registrations)?;
+        }
+        current.document = next;
+        current.declared = declared;
+        current.publication_pending = false;
+        Ok(())
+    }
+
     /// Reapply startup precedence without changing the provider registry.
     pub(crate) fn refresh_selection(&self, mut effective: Document) -> io::Result<()> {
         self.layers.apply_selectors(&mut effective);
@@ -212,6 +246,22 @@ impl ProviderManagement {
             .lock()
             .map_err(|_| io::Error::other("model settings unavailable"))?;
         connections.prepare_user(Some(&published.document))
+    }
+
+    /// Project-only setups start with an empty deployment and no selected route.
+    pub fn startup_routes(
+        &self,
+        connections: SettingsModelConnections,
+    ) -> io::Result<(ModelRef, Vec<ProviderRegistration>)> {
+        Ok(self.prepare_deployment(connections)?.unwrap_or_else(|| {
+            (
+                ModelRef {
+                    provider_id: None,
+                    model_id: String::new(),
+                },
+                Vec::new(),
+            )
+        }))
     }
 
     /// The scoped registration contains only local providers. A selector can
@@ -503,7 +553,7 @@ impl ProviderManagement {
     }
 }
 
-fn declarations(
+pub(super) fn declarations(
     document: &Document,
     user_scope: bool,
     policy: &ProviderManagementPolicy,

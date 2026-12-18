@@ -20,11 +20,11 @@
 
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
-"features" = ["macros", "rt"]
+"features" = ["macros", "rt", "test-util"]
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["rt-multi-thread", "sync"]
+"features" = ["rt-multi-thread", "sync", "time", "macros"]
 
 [ "dev-dependencies"."codeagent-plugin-http-server" ]
 "path" = "../../interfaces-and-services/http-server"

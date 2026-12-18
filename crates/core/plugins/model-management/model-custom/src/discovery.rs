@@ -47,6 +47,48 @@ enum ModelSource {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RefreshMode {
+    Cold,
+    Periodic,
+    /// Requests queued before the same fetch completed share its result.
+    Force(tokio::time::Instant),
+}
+
+#[derive(Default)]
+pub(super) struct RefreshReport {
+    succeeded: usize,
+    failed: usize,
+}
+
+impl RefreshReport {
+    pub(super) fn add(&mut self, results: impl IntoIterator<Item = io::Result<()>>) {
+        for result in results {
+            if result.is_ok() {
+                self.succeeded += 1;
+            } else {
+                self.failed += 1;
+            }
+        }
+    }
+
+    pub(super) fn finish(self, project: Self) -> io::Result<()> {
+        let succeeded = self.succeeded + project.succeeded;
+        let failed = self.failed + project.failed;
+        if failed > 0 {
+            tracing::warn!(
+                succeeded,
+                failed,
+                "Some model catalogs could not be refreshed"
+            );
+            if succeeded == 0 {
+                return Err(io::Error::other("no model catalog refresh succeeded"));
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct ActiveModelDiscovery {
     fetcher: Arc<RemoteModelsFetcher>,
     cache: Option<Arc<CatalogDatabase>>,
@@ -60,6 +102,9 @@ struct RefreshState {
     initialized: bool,
     snapshot: CatalogSnapshot,
     retry_at: Option<tokio::time::Instant>,
+    // Scoped to this exact registration. Replacing credentials or settings
+    // creates a new discovery and cannot reuse another provider's result.
+    completed: Option<(tokio::time::Instant, bool)>,
     persisted: Option<CatalogRow>,
     cache_read_succeeded: bool,
 }
@@ -598,21 +643,45 @@ impl ActiveModelDiscovery {
         &self,
         publish: impl FnOnce(ProviderRegistration) -> io::Result<()>,
     ) {
-        let Ok(mut current) = self.current.try_lock() else {
-            return;
+        let _ = self.refresh(RefreshMode::Cold, publish).await;
+    }
+
+    pub(crate) async fn refresh(
+        &self,
+        mode: RefreshMode,
+        publish: impl FnOnce(ProviderRegistration) -> io::Result<()>,
+    ) -> io::Result<()> {
+        // A query must not wait behind an in-flight remote fetch. Explicit
+        // refreshes serialize with a cold load so their completion is truthful.
+        let mut current = match self.current.try_lock() {
+            Ok(current) => current,
+            Err(_) if matches!(mode, RefreshMode::Force(_)) => self.current.lock().await,
+            Err(_) => return Ok(()),
         };
         if !self.is_active() {
-            return;
+            return Err(io::Error::other("model registration retired"));
+        }
+        if let RefreshMode::Force(requested) = mode
+            && let Some((completed, success)) = current.completed
+            && completed >= requested
+        {
+            return if success {
+                Ok(())
+            } else {
+                Err(io::Error::other("shared catalog refresh failed"))
+            };
         }
         let recovered = if current.initialized {
             None
         } else {
             self.initialize(&mut current).await.ok()
         };
-        let refresh_due = !self.fetcher.is_fresh(&current.snapshot)
-            && current
-                .retry_at
-                .is_none_or(|deadline| tokio::time::Instant::now() >= deadline);
+        let mut failed = false;
+        let refresh_due = matches!(mode, RefreshMode::Force(_))
+            || (mode == RefreshMode::Periodic || !self.fetcher.is_fresh(&current.snapshot))
+                && current
+                    .retry_at
+                    .is_none_or(|deadline| tokio::time::Instant::now() >= deadline);
         let fetched = if refresh_due {
             match self.fetcher.fetch().await.and_then(|snapshot| {
                 let registration = self.fetcher.registration(&snapshot)?;
@@ -620,6 +689,7 @@ impl ActiveModelDiscovery {
             }) {
                 Ok(result) => Some(result),
                 Err(_) => {
+                    failed = true;
                     current.retry_at = Some(tokio::time::Instant::now() + REFRESH_BACKOFF);
                     tracing::warn!("could not refresh the custom model catalog");
                     None
@@ -629,11 +699,17 @@ impl ActiveModelDiscovery {
             None
         };
         if !self.is_active() {
-            return;
+            return Err(io::Error::other("model registration retired"));
         }
         let result = async {
             if let Some((snapshot, registration)) = fetched {
-                publish(registration.clone())?;
+                // Preserve adapter handles when only the fetch time changed.
+                if recovered.is_some()
+                    || current.snapshot.models != snapshot.models
+                    || current.snapshot.thinking_formats != snapshot.thinking_formats
+                {
+                    publish(registration.clone())?;
+                }
                 current.snapshot = snapshot;
                 current.retry_at = None;
                 self.persist(&mut current, &registration).await;
@@ -649,6 +725,14 @@ impl ActiveModelDiscovery {
             current.retry_at = Some(tokio::time::Instant::now() + REFRESH_BACKOFF);
             tracing::warn!("could not refresh the custom model catalog");
         }
+        if refresh_due {
+            current.completed = Some((tokio::time::Instant::now(), !failed && result.is_ok()));
+        }
+        result?;
+        if failed {
+            return Err(io::Error::other("catalog fetch failed"));
+        }
+        Ok(())
     }
 }
 

@@ -427,6 +427,19 @@ impl HttpsModelGateway {
         parse_gateway_uri(value, allow_insecure_model_http()).is_some()
     }
 
+    /// Discovery and inference must use the same codec, headers and sampling defaults.
+    pub fn from_settings(
+        base_url: &str,
+        bearer: &str,
+        profile: &str,
+        headers: Option<&BTreeMap<String, String>>,
+        temperature: Option<f64>,
+        top_p: Option<f64>,
+    ) -> io::Result<Self> {
+        Self::with_profile(base_url, bearer, profile, HttpsCodecRegistry::builtins())?
+            .with_request_options(headers.unwrap_or(&BTreeMap::new()), temperature, top_p)
+    }
+
     pub fn new(base_url: &str, bearer: &str) -> io::Result<Self> {
         Self::with_protocol(base_url, bearer, HttpsModelProtocol::OpenAiChat)
     }
@@ -691,6 +704,11 @@ fn decode_model_list(
 ) -> io::Result<Vec<DiscoveredModel>> {
     let listed: ModelList =
         serde_json::from_slice(body).map_err(|_| catalog_error(ErrorCategory::Validation))?;
+    // An empty upstream response must not erase a working discovery snapshot.
+    // A non-empty list can still legitimately filter down to no matching models.
+    if listed.data.is_empty() {
+        return Err(catalog_error(ErrorCategory::Validation));
+    }
     let mut seen = HashSet::new();
     let mut models = Vec::new();
     for entry in listed.data {

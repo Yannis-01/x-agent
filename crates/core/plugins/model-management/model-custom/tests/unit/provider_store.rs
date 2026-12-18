@@ -10,6 +10,39 @@ fn valid_url(url: &str) -> bool {
 }
 
 #[test]
+fn offline_catalog_lists_configured_ids_without_opening_a_gateway() {
+    let user = document(
+        r#"{
+        "providers":{"legacy":{"models":{"one":{},"two":{}}}},
+        "enterprise":{"providers":{
+            "custom":{"mainModel":"first","smallModel":"fast",
+                      "configuredModels":["first","more"],
+                      "apiKey":"fixture","apiBaseUrl":"https://provider.example/v1"},
+            "disabled":{"mainModel":"offline","disabled":true}
+        }}
+    }"#,
+    );
+    let rows = configured_models(
+        &user,
+        crate::ProviderManagementPolicy {
+            valid_base_url: valid_url,
+            has_environment_credential: |_| false,
+            profile_available: |_| true,
+            protect_credential: |_| unreachable!(),
+        },
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].id, "custom");
+    assert_eq!(rows[0].models, ["first", "fast", "more"]);
+    assert_eq!(rows[0].default_model.as_deref(), Some("first"));
+    assert_eq!(rows[0].unavailable_reason, None);
+    assert_eq!(rows[1].unavailable_reason, Some("provider_disabled"));
+    assert_eq!(rows[2].id, "legacy");
+    assert_eq!(rows[2].models, ["one", "two"]);
+}
+
+#[test]
 fn model_display_name_is_optional_and_uses_the_selected_provider() {
     let user = document(
         r#"{

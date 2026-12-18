@@ -340,6 +340,7 @@ fn model_directory_preserves_id_spelling_and_ignores_duplicates() {
     );
     for body in [
         br#"{"data":[{"id":" "}]}"#.as_slice(),
+        br#"{"data":[]}"#,
         br#"{"data":[{"id":"test/a\nb"}]}"#,
         br#"{"data":[{}]}"#,
         br#"{"error":{"message":"unavailable"}}"#,

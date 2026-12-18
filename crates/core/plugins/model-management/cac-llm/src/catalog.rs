@@ -64,6 +64,31 @@ pub struct ModelCatalogSnapshot {
     pub defaults: BTreeMap<String, String>,
 }
 
+impl ModelCatalogSnapshot {
+    /// Attach the declarations from the same publication as the active routes.
+    pub fn into_read(
+        self,
+        declared: BTreeMap<String, model_selection_contracts::DeclaredProviderRead>,
+    ) -> model_selection_contracts::CatalogRead {
+        use model_selection_contracts::{CatalogProviderRead, CatalogRead};
+        CatalogRead {
+            providers: self
+                .providers
+                .into_iter()
+                .map(|provider| CatalogProviderRead {
+                    custom: matches!(provider.source, CatalogProviderSource::Custom),
+                    id: provider.id,
+                    name: provider.name,
+                    model_ids: provider.model_ids,
+                    unavailable_reason: provider.unavailable_reason,
+                })
+                .collect(),
+            defaults: self.defaults,
+            declared,
+        }
+    }
+}
+
 /// Combine the scoped registry with the custom plugin's published IDs and declarations.
 pub fn assemble_model_catalog(
     catalog: &LlmRuntime,
