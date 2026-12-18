@@ -408,3 +408,9 @@ Expected: 全绿。
 - `execution-plans/src/plugin.rs`：`WorkflowAssembly` 配置 + `mount_workflow`：任务槽与子代理槽在位时构造 `WorkflowService`、注册 `Workflow` 工具与 7 条路由，代次退出时撤回工具；任一端口缺席时只记 WARN 并跳过。
 - `bootstrap-runtime`：挂载 execution-plans 时传入 `config_home`（与 session 配置一致）与当前项目根；插件测试显式传 `workflow: None`。
 - 黑盒测试：`workflow_http` 断言"HTTP 的 session 会变成子代理派发的 caller"；`workflow_tool` 断言"工具入口的 caller 会到达派发"；`workflow_layout` 覆盖目录净化与发现根顺序；`plugin` 套件在 `workflow: None` 下保持通过。
+
+## M28 已落地（能力目录划分 + 测试随源码 + 自装配）
+
+- **目录按原子能力划分**：`contract/`（合同校验）、`execution/`（Boa 沙箱、配额、Schema、嵌套）、`runs/`（状态/归档/快照/受理/进度/控制/续跑）、`api/`（服务门面、工具、REST、视图）、`adapters/`（任务槽、子代理槽）；`discovery` / `layout` / `gate` / `plugin` 留在根。
+- **测试随源码**：21 个集成测试从 `execution-plans/tests/` 移到 `workflow/tests/`，由 execution-plans 的 `[[test]]` 显式指向（Cargo 要求测试目标属于某个包）。测试布局门禁通过。
+- **自装配（照 goal 的模块形式）**：装配逻辑从 execution-plans 的 `plugin.rs` 移到 `workflow/src/plugin.rs` 的 `mount`/`WorkflowConfig`；execution-plans 只在 apply 里调用一次，失败映射成插件装配错误。`Workflow` 工具与 7 条路由的注册、代次退出撤回都在 workflow 模块内。

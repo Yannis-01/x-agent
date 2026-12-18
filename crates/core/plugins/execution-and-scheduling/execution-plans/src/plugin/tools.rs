@@ -63,18 +63,6 @@ pub(crate) async fn register_goal_tools(
     Ok(registrations)
 }
 
-/// 注册 `Workflow` 工具；返回回执，调用方负责在代次退出时撤回。
-pub(crate) fn register_workflow_tool(
-    runtime: &ToolRuntimeService,
-    scope: &ScopeKey,
-    service: Arc<crate::workflow::service::WorkflowService>,
-) -> Result<ToolRegistration, RegistrationError> {
-    let source = ToolSourceId::new(crate::PLUGIN_ID).map_err(|_| RegistrationError::Source)?;
-    let definition =
-        crate::workflow::tool::definition(service).map_err(|_| RegistrationError::Definition)?;
-    register_one(runtime, scope, &source, definition)
-}
-
 /// 注册一个工具：每次注册用自己的 owner（回执互相独立）与同一个来源标识。
 fn register_one(
     runtime: &ToolRuntimeService,

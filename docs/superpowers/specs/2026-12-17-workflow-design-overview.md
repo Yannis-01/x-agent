@@ -1709,22 +1709,23 @@ flowchart LR
 
 | 模块 | 能力 | 设计锚点 |
 | --- | --- | --- |
-| `contract.rs` | 静态合同校验（11 个诊断码、字符串/注释掩码、meta 字面量解析） | F-WF-01/02 |
+| `contract/mod.rs` | 静态合同校验（11 个诊断码、字符串/注释掩码、meta 字面量解析） | F-WF-01/02 |
 | `discovery.rs` | 7 档来源发现、`MAX_SCRIPT_BYTES`、同名低→高覆盖 | F-WF-01 |
-| `run.rs` / `journal.rs` / `snapshot.rs` | 运行/代理/阶段状态机、JSONL 归档、原子快照与终态输出 | F-WF-04/05/19 |
-| `acceptance.rs` | 脚本快照 → 校验 → 任务登记（端口）→ 快照/归档 → 开始事件 | F-WF-07 |
-| `execute.rs` | Boa 沙箱：async 脚本、`agent`/`parallel`/`sequential`/`pipeline`/`phase`/`log`/`subWorkflow`、Promise 并发、`args` 注入 | F-WF-09/10/11 |
-| `admission.rs` | 1000 代理上限（硬拒绝）、并发上限（worker 等待） | F-WF-12 |
-| `schema.rs` | 最小 JSON Schema 子集校验（type/required/properties/items/enum） | F-WF-13 |
-| `control.rs` | 中止/跳过/重试 + 归档事件 | F-WF-14/15 |
-| `resume.rs` + `AgentSucceeded` | 成功前缀复用（提示词+选项+入参） | F-WF-16 |
-| `progress.rs` / `views.rs` | 进度条目、模板列表、运行列表/详情 | F-WF-17/18 |
-| `http.rs` | 7 条 REST 路由 + 冻结 DTO + UTC 时间戳 | F-WF-20/21 |
-| `tool.rs` | `Workflow` 工具（三来源、优先级、后台回执、稳定错误码） | F-WF-22 |
+| `runs/state.rs` / `runs/journal.rs` / `runs/snapshot.rs` | 运行/代理/阶段状态机、JSONL 归档、原子快照与终态输出 | F-WF-04/05/19 |
+| `runs/acceptance.rs` | 脚本快照 → 校验 → 任务登记（端口）→ 快照/归档 → 开始事件 | F-WF-07 |
+| `execution/sandbox.rs` | Boa 沙箱：async 脚本、`agent`/`parallel`/`sequential`/`pipeline`/`phase`/`log`/`subWorkflow`、Promise 并发、`args` 注入 | F-WF-09/10/11 |
+| `execution/admission.rs` | 1000 代理上限（硬拒绝）、并发上限（worker 等待） | F-WF-12 |
+| `execution/schema.rs` | 最小 JSON Schema 子集校验（type/required/properties/items/enum） | F-WF-13 |
+| `runs/control.rs` | 中止/跳过/重试 + 归档事件 | F-WF-14/15 |
+| `runs/resume.rs` + `AgentSucceeded` | 成功前缀复用（提示词+选项+入参） | F-WF-16 |
+| `runs/progress.rs` / `api/views.rs` | 进度条目、模板列表、运行列表/详情 | F-WF-17/18 |
+| `api/http.rs` | 7 条 REST 路由 + 冻结 DTO + UTC 时间戳 | F-WF-20/21 |
+| `api/tool.rs` | `Workflow` 工具（三来源、优先级、后台回执、稳定错误码） | F-WF-22 |
 | `gate.rs` | 路径+内容哈希规则、审批端口、审查后替换检测 | F-WF-08 |
-| `nested.rs` | 文件型 `subWorkflow`（发现根、一层限制） | F-WF-11 |
-| `task_registry.rs` | `TaskJobsRegistrar`（Managed 任务登记 + `finish` 结算） | F-WF-07/24 |
-| `subagent_dispatch.rs` | `SubagentDispatcher`（选项映射 + 同步派发） | F-WF-10 |
+| `execution/nested.rs` | 文件型 `subWorkflow`（发现根、一层限制） | F-WF-11 |
+| `adapters/task_registry.rs` | `TaskJobsRegistrar`（Managed 任务登记 + `finish` 结算） | F-WF-07/24 |
+| `adapters/subagent_dispatch.rs` | `SubagentDispatcher`（选项映射 + 每次运行的 caller） | F-WF-10 |
+| `layout.rs` / `plugin.rs` | 工作区布局与 `mount`（由 execution-plans 插件调用装配工具与路由） | F-WF-07/24 |
 
 ### G.2 测试证据
 

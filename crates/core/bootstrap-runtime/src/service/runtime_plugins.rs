@@ -1554,7 +1554,7 @@ pub(super) async fn mount_execution_plans(
             codeagent_plugin_execution_plans::ExecutionPlansConfig {
                 tool_authority: tools.authority.clone(),
                 evaluator: None,
-                workflow: Some(codeagent_plugin_execution_plans::WorkflowAssembly {
+                workflow: Some(codeagent_plugin_execution_plans::workflow::plugin::WorkflowConfig {
                     config_home:
                         codeagent_plugin_session_management::codeagent::session::config::config_home(
                         ),
