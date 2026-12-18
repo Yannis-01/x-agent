@@ -309,12 +309,11 @@ impl ContextTokenMeterApi for FixedMeter {
         _model: &ModelRef,
         _input_only: bool,
     ) -> Result<u64, MeterError> {
-        // 不含压缩边界的列表报告配置的固定 token 数；含压缩边界的列表是预备插件收益性校验的
-        // 「压缩后」消息列表（边界、摘要、锚点之后的消息），按正文字符数估算，使它的 token 数
-        // 小于当前上下文。
+        // 含占位摘要消息的列表是预备插件收益性校验的「压缩后」列表（设计口径 summary + tail，
+        // 不含压缩边界），按正文字符数估算，使它的 token 数小于当前上下文；其余列表报告固定 token 数。
         if !messages
             .iter()
-            .any(|message| matches!(message, Message::CompactBoundary(_)))
+            .any(|message| message.head().id.0 == PREPARED_PLACEHOLDER_SUMMARY_ID)
         {
             return Ok(self.0);
         }
@@ -407,6 +406,8 @@ impl ContextTokenMeterApi for FixedMeter {
     }
 }
 
+/// 收益性校验「压缩后」列表里摘要消息的标识：预备插件以占位操作标识构造。
+const PREPARED_PLACEHOLDER_SUMMARY_ID: &str = "compact-summary-prepared-placeholder";
 const PREPARED_MARKER: &str = "prepared summary marker 5d1e";
 const REACTIVE_MARKER: &str = "reactive summary marker 9c27";
 

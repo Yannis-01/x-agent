@@ -7,8 +7,14 @@
 //! TODO(compact-llm): 临时不走设计中的 fork 子 agent 摘要路径，改为直连
 //! `LlmRuntimeService` 的 `Compaction` 用途调用；subagent 落地后替换
 //! `RuntimeSummaryClient`，保留同一 `SummaryClient` 边界，使引擎主体与测试不受影响。
-//! TODO(design): 压缩后关键内容恢复、附件重声明与会话 start hooks 依赖 fs / 附件服务，
-//! 当前只保证摘要正文生成；compact 主流程提交边界后由后续插件补齐恢复链。
+//! NOTE(design): 设计 `AR-LLM-F04/F05` 的恢复预算（按预算恢复被引用文件/skill/plan 内容）与
+//! `AR-LLM-F06` 的压缩编排附加行为（plan/planMode/skillListing/deferredTools/agentListing/
+//! mcpInstructions 六类附件压缩后重声明、session start hooks）当前均未实现，本引擎只产摘要正文。
+//! 它们依赖设计中的 fork 子 agent 摘要路径与六类附件提供方：本仓附件域目前只有 `skill_listing`
+//! （且为请求级静态段），其余五类提供方不存在，不能在本 crate 内凑出等价实现；session start hooks
+//! 属 hook 侧（`hook-management` / `ecosystem-compatibility`）。
+//! 依据：`详细设计-内核-上下文-上下文管理-压缩.md` AR-LLM-F04/F05/F06（第 503-505 行）与
+//! sr.compact-llm.post_compact_restore_and_dedup（第 549 行起）。
 //! 引擎不感知预备摘要：预备摘要由 `compact-prepare` 在 `pre/compact` 上拦截交付，命中后
 //! 主流程直接提交该结果、不再调用本引擎。因此交付时不存在 pass 2 开销，引擎内也不需要
 //! 租约查询或「命中跳 pass 2」的分支；引擎每次运行就是一次完整生成（pass 1 + pass 2）。
