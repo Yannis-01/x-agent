@@ -280,7 +280,7 @@ async fn post_rejects_a_malformed_session_id() {
 
     let (status, body) = send(
         &mounted.router(),
-        request("not-a-session", r#"{"question":"问题"}"#),
+        request("trailing.", r#"{"question":"问题"}"#),
     )
     .await;
 

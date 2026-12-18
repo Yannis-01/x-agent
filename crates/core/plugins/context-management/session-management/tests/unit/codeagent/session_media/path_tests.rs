@@ -51,10 +51,7 @@ fn full_path_ignores_session_parameter() {
 #[test]
 fn omitted_session_rejects_invalid_parameter() {
     assert_eq!(
-        parse_media_uri(
-            &SessionId::new("not-a-uuid"),
-            "session-media:///image/pic-1"
-        ),
+        parse_media_uri(&SessionId::new("../escape"), "session-media:///image/pic-1"),
         Err(MediaError::InvalidSessionId)
     );
 }
@@ -150,7 +147,7 @@ fn validates_ids_and_subtypes() {
 #[test]
 fn rejects_invalid_session_in_path() {
     assert_eq!(
-        parse_media_uri(&session_id(), "session-media://not-a-uuid/image/pic-1"),
+        parse_media_uri(&session_id(), "session-media://trailing./image/pic-1"),
         Err(MediaError::InvalidSessionId)
     );
 }

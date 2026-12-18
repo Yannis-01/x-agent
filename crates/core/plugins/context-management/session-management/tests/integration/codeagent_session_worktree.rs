@@ -557,7 +557,7 @@ async fn unreadable_worktree_metadata_is_distinct_from_no_checkout() {
     );
     let sessions = stack.service::<SessionService>();
     let worktrees = stack.service::<SessionWorktreeService>();
-    // There is no JSONL for a transient session, even with an ID unsupported by the store.
+    // There is no JSONL for a transient session, even with an ID of any shape.
     let transient = SessionId::from("transient");
     sessions
         .api
@@ -577,10 +577,11 @@ async fn unreadable_worktree_metadata_is_distinct_from_no_checkout() {
             .unwrap()
             .is_none()
     );
+    // 不能当文件名的 ID 不会被当成「没有 worktree 元数据」，而是直接报错。
     assert!(matches!(
         worktrees
             .api
-            .active_worktree(&SessionId::from("invalid-jsonl-id"))
+            .active_worktree(&SessionId::from("../escape"))
             .await,
         Err(WorktreeError::Io(_))
     ));

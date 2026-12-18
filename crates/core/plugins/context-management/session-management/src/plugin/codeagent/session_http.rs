@@ -68,6 +68,10 @@ struct MessagesQuery {
 }
 
 /// `GET /session` 的其余筛选与分页参数，全部可选。
+///
+/// 数值参数按契约的 JSON number 形状收：`start`/`end`/`limit` 可以是小数，`offset` 是契约的
+/// `i64`（`minimum: 0`）。转换集中在 [`list`] 里的三个函数，非法值一律 400，不把 serde 的原文
+/// 转发给调用方。
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ListQuery {
@@ -76,12 +80,12 @@ struct ListQuery {
     scope: Option<String>,
     path: Option<String>,
     roots: Option<bool>,
-    start: Option<u64>,
-    end: Option<u64>,
+    start: Option<f64>,
+    end: Option<f64>,
     search: Option<String>,
-    limit: Option<usize>,
+    limit: Option<f64>,
     #[serde(default)]
-    offset: Option<usize>,
+    offset: Option<i64>,
     include_worktrees: Option<bool>,
     exclude_current_session: Option<bool>,
     exclude_team: Option<bool>,
@@ -110,9 +114,11 @@ pub(crate) fn register(
         let activate_path = format!("{prefix}/session/{{session_id}}/activate");
         http.register(ctx, Method::GET, &collection, {
             let sessions = Arc::clone(&sessions);
+            let active = Arc::clone(&active);
             move |Query(query): Query<ListQuery>| {
                 let sessions = Arc::clone(&sessions);
-                async move { list(&sessions, query).await }
+                let active = Arc::clone(&active);
+                async move { list(&sessions, &active, query).await }
             }
         })?;
         http.register(ctx, Method::GET, &by_id, {
@@ -172,6 +178,7 @@ pub(crate) fn register(
 
 async fn list(
     sessions: &SessionService,
+    active: &ActiveSessionService,
     query: ListQuery,
 ) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
     let scope = match query.scope.as_deref() {
@@ -179,6 +186,16 @@ async fn list(
         Some("project") => Some(SessionScope::Project),
         Some("all") => Some(SessionScope::All),
         Some(_) => return Err(invalid_request("scope must be one of: project, all")),
+    };
+    let limit = count_param("limit", query.limit)?;
+    // 剔除当前会话发生在分页之后：多取一条，剔除后再截断，页大小与偏移都不变。
+    let current = match query.exclude_current_session {
+        Some(true) => active.current().map(|session| session.session_id),
+        _ => None,
+    };
+    let request_limit = match (&current, limit) {
+        (Some(_), Some(limit)) => limit.checked_add(1),
+        _ => limit,
     };
     let items = sessions
         .api
@@ -188,20 +205,64 @@ async fn list(
             scope,
             path: query.path.map(Into::into),
             roots: query.roots,
-            start: query.start,
-            end: query.end,
+            start: millis_param("start", query.start)?,
+            end: millis_param("end", query.end)?,
             search: query.search,
-            limit: query.limit,
-            offset: query.offset,
+            limit: request_limit,
+            offset: offset_param(query.offset)?,
             include_worktrees: query.include_worktrees,
-            exclude_current_session: query.exclude_current_session,
+            // 会话服务不持有活跃会话：当前会话由这里剔除，服务层不看这个字段。
+            exclude_current_session: None,
             exclude_team: query.exclude_team,
             include_archived: query.include_archived,
             with_sub_session: query.with_sub_session,
         })
         .await
         .map_err(session_error)?;
-    Ok(Json(items.iter().map(session_json).collect()))
+    let mut items: Vec<_> = items.iter().map(session_json).collect();
+    if let Some(current) = current {
+        let current = current.as_str();
+        items.retain(|item| item.get("id").and_then(serde_json::Value::as_str) != Some(current));
+    }
+    if let Some(limit) = limit {
+        items.truncate(limit);
+    }
+    Ok(Json(items))
+}
+
+/// 毫秒时间戳参数：契约给的是 JSON number，小数向下取整；负数、非有限值与超出 `u64` 的值 400。
+fn millis_param(name: &str, value: Option<f64>) -> Result<Option<u64>, ApiError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let valid = value.is_finite() && (0.0..=u64::MAX as f64).contains(&value);
+    valid
+        .then_some(value as u64)
+        .map(Some)
+        .ok_or_else(|| invalid_request(format!("{name} must be a non-negative number of millis")))
+}
+
+/// 条数参数（`limit`）：契约给的是 JSON number，小数向下取整；负数、非有限值与超出 `usize` 的
+/// 值 400。
+fn count_param(name: &str, value: Option<f64>) -> Result<Option<usize>, ApiError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let valid = value.is_finite() && (0.0..=usize::MAX as f64).contains(&value);
+    valid
+        .then_some(value as usize)
+        .map(Some)
+        .ok_or_else(|| invalid_request(format!("{name} must be a non-negative count")))
+}
+
+/// 偏移参数（`offset`）：契约是 `i64` 且 `minimum: 0`；负数按参数非法拒绝，而不是交给反序列化
+/// 报一条与错误信封无关的错。
+fn offset_param(value: Option<i64>) -> Result<Option<usize>, ApiError> {
+    match value {
+        None => Ok(None),
+        Some(value) if value < 0 => Err(invalid_request("offset must be a non-negative count")),
+        Some(value) => Ok(Some(value as usize)),
+    }
 }
 
 async fn get(
@@ -529,7 +590,7 @@ async fn display_messages(
     }
 }
 
-fn invalid_request(message: &str) -> ApiError {
+fn invalid_request(message: impl Into<String>) -> ApiError {
     ApiError::invalid_request("session.invalid_request", message)
 }
 
