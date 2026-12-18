@@ -621,26 +621,9 @@ impl HooksEngine {
                 crate::plugin::hook_envelope::envelope(
                     hook_management_contracts::services::HookExecutionEvent::NAME,
                     session,
-                    payload.clone(),
+                    payload,
                 ),
             );
-        self.publish_hook_public(
-            session,
-            core_runtime_services::runtime_public_events::RuntimePublicEvent::HookExecution(
-                core_runtime_services::runtime_public_events::HookExecutionFact {
-                    session_id: payload.session_id.map(core_contracts::SessionId::from),
-                    hook_id: payload.hook_id,
-                    hook_name: payload.hook_name,
-                    hook_event: payload.hook_event,
-                    event_type: payload.event_type,
-                    output: payload.output,
-                    stdout: payload.stdout,
-                    stderr: payload.stderr,
-                    exit_code: payload.exit_code,
-                    outcome: payload.outcome,
-                },
-            ),
-        );
     }
 
     fn emit_hook_output(
@@ -655,53 +638,9 @@ impl HooksEngine {
                 crate::plugin::hook_envelope::envelope(
                     hook_management_contracts::services::HookOutputEvent::NAME,
                     session,
-                    payload.clone(),
+                    payload,
                 ),
             );
-        self.publish_hook_public(
-            session,
-            core_runtime_services::runtime_public_events::RuntimePublicEvent::HookOutput(
-                core_runtime_services::runtime_public_events::HookOutputFact {
-                    session_id: payload.session_id.map(core_contracts::SessionId::from),
-                    source: payload.source,
-                    output: payload.output,
-                    succeeded: payload.succeeded,
-                    command: payload.command,
-                    blocked: payload.blocked,
-                },
-            ),
-        );
-    }
-
-    fn publish_hook_public(
-        &self,
-        session: &str,
-        event: core_runtime_services::runtime_public_events::RuntimePublicEvent,
-    ) {
-        let Ok(scopes) = self
-            .ctx
-            .get::<core_runtime_services::event_scopes::EventScopesService>()
-        else {
-            return;
-        };
-        let Ok(Some(scope)) = scopes.call(|service, _| service.0.session(session)) else {
-            return;
-        };
-        let Ok(projection) =
-            self.ctx
-                .get::<core_runtime_services::runtime_public_events::RuntimePublicEvents>()
-        else {
-            return;
-        };
-        let Ok(Ok(Some(input))) = projection.call(|service, _| (service.project)(&event)) else {
-            return;
-        };
-        let issued = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
-            .unwrap_or(0);
-        let key = format!("hook:{issued}:{}", input.event_type);
-        let _ = scope.publish_sync(key, issued, input.event_type, input.payload);
     }
 
     pub(crate) fn session_environment(&self, session: &str) -> BTreeMap<String, String> {

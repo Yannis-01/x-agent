@@ -1,8 +1,6 @@
 //! 会话与消息投影的字段组装：对外载荷与迁移前一致。
 
 use super::*;
-use context_management_contracts::session::session_meta::MetaChangedEntry;
-use context_management_contracts::transcript::transcript::MetadataEventSource;
 use context_management_contracts::{
     ToolCallId,
     session::{ConversationMessage, ConversationMessageExt, MessageBlock, MessageId},
@@ -27,42 +25,6 @@ fn child_facts() -> SessionFacts {
         parent_type: Some(context_management_contracts::session::ParentType::Parent),
         ..facts()
     }
-}
-
-fn changed(name: &str, value: Value) -> MetaChangedEntry {
-    MetaChangedEntry {
-        plugin_name: "test-plugin".into(),
-        name: name.into(),
-        value: Some(value),
-        source: MetadataEventSource::Set,
-        transcript_revision: 1,
-        metadata_projection_revision: 1,
-    }
-}
-
-#[test]
-fn a_changed_key_is_carried_in_metadata_and_known_keys_mirror_top_level_fields() {
-    let info = session_info(
-        "s1",
-        &facts(),
-        "t",
-        &[
-            changed("scratch", json!("x")),
-            changed("custom_title", json!("Fix login")),
-            changed("first_prompt", json!("帮我看下登录")),
-            changed("tag", json!("archived")),
-            changed("permission_mode", json!("plan")),
-        ],
-    );
-
-    assert_eq!(info["metadata"]["scratch"], json!("x"));
-    assert_eq!(info["customTitle"], json!("Fix login"));
-    assert_eq!(info["firstPrompt"], json!("帮我看下登录"));
-    assert_eq!(info["tag"], json!("archived"));
-    assert_eq!(info["permission_mode"], json!("plan"));
-    assert_eq!(info["directory"], "/proj");
-    assert_eq!(info["time"]["created"], 1000.0);
-    assert_eq!(info["time"]["updated"], 2000.0);
 }
 
 fn message(
@@ -199,77 +161,6 @@ fn message_body_info_is_a_complete_message_that_names_its_parent() {
     assert!(message_body_info(&system, "s", None).is_none());
 }
 
-fn usage() -> ContextUsage {
-    ContextUsage {
-        input_usage: 12,
-        output_usage: 3,
-        cache_usage: 9,
-        estimate_total_usage: 14,
-        context_window: 200_000,
-    }
-}
-
-/// 轮尾用量通知必须同时给出「已用」和「窗口」：客户端只有两者都在时才能换算占用比例，
-/// 少一项就整条丢弃（侧栏保持上一轮的数字）。
-#[test]
-fn context_usage_carries_the_measured_tokens_and_the_current_window() {
-    let payload = context_usage_payload(
-        &context_management_contracts::SessionId::from("s1"),
-        &usage(),
-        Some(&facts()),
-    );
-    assert_eq!(payload["sessionID"], json!("s1"), "{payload}");
-    assert_eq!(payload["info"]["id"], json!("s1"), "{payload}");
-    assert_eq!(payload["info"]["tokens"]["input"], json!(12.0), "{payload}");
-    assert_eq!(payload["info"]["tokens"]["output"], json!(3.0), "{payload}");
-    assert_eq!(
-        payload["info"]["tokens"]["cache"]["read"],
-        json!(9.0),
-        "{payload}"
-    );
-    assert_eq!(
-        payload["info"]["tokens"]["contextTokens"],
-        json!(14.0),
-        "{payload}"
-    );
-    assert_eq!(
-        payload["info"]["tokens"]["contextWindow"],
-        json!(200_000.0),
-        "{payload}"
-    );
-    assert!(payload["info"].get("parentID").is_none(), "{payload}");
-}
-
-/// 子代理会话的用量通知沿用登记的父子关系，客户端合并这条 `session.updated` 时不会把
-/// 父会话覆盖成未知。
-#[test]
-fn context_usage_carries_the_parent_of_a_child_session() {
-    let payload = context_usage_payload(
-        &context_management_contracts::SessionId::from("child"),
-        &usage(),
-        Some(&child_facts()),
-    );
-    assert_eq!(payload["info"]["parentID"], json!("parent"), "{payload}");
-    assert_eq!(payload["info"]["parentType"], json!("parent"), "{payload}");
-}
-
-/// 工作目录是客户端绑定样本的依据：会话没登记过目录时不写这个键，而不是写空串。
-#[test]
-fn context_usage_omits_the_directory_when_the_session_was_never_registered() {
-    let payload = context_usage_payload(
-        &context_management_contracts::SessionId::from("s1"),
-        &usage(),
-        None,
-    );
-    assert!(payload["info"].get("directory").is_none(), "{payload}");
-    let payload = context_usage_payload(
-        &context_management_contracts::SessionId::from("s1"),
-        &usage(),
-        Some(&facts()),
-    );
-    assert_eq!(payload["info"]["directory"], json!("/proj"), "{payload}");
-}
-
 /// `session.deleted` 必须带完整的会话结构：客户端按类型解码，缺字段会连事件一起丢弃，
 /// 删除就永远感知不到。
 #[test]
@@ -318,11 +209,11 @@ fn session_deleted_prefers_the_close_payload_parent() {
 /// `session.created` 的 `info` 从登记事实里带出父子关系；普通主会话不写这两个键。
 #[test]
 fn session_info_carries_the_parent_only_for_a_child_session() {
-    let child = session_info("child", &child_facts(), "t", &[]);
+    let child = session_info("child", &child_facts(), "t");
     assert_eq!(child["parentID"], json!("parent"), "{child}");
     assert_eq!(child["parentType"], json!("parent"), "{child}");
 
-    let root = session_info("root", &facts(), "t", &[]);
+    let root = session_info("root", &facts(), "t");
     assert!(root.get("parentID").is_none(), "{root}");
     assert!(root.get("parentType").is_none(), "{root}");
 }

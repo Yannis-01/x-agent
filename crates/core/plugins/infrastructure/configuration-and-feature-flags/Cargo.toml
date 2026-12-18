@@ -24,6 +24,9 @@
 [ "dependencies"."core-contracts" ]
 "workspace" = true
 
+[ "dependencies"."core-domain-events" ]
+"workspace" = true
+
 [ "dependencies"."agent-plugin-http" ]
 "path" = "../../../../common/plugin-http"
 

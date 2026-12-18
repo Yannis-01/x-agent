@@ -41,7 +41,7 @@ pub struct PermissionRequestAskedProperties {
     pub message_id: Option<String>,
     /// 发起询问的代理继承树；子代理发起的请求才有。
     ///
-    /// 这是进程内事件的路由事实：宿主映射按根节点确定对外事件的会话。它不进入对外载荷，
+    /// 这是进程内事件的路由事实：发布方在构造信封时按根节点确定对外路由的会话。它不进入对外载荷，
     /// 客户端只从 `sessionID` 读取最终路由。
     #[serde(skip_serializing)]
     pub identity: Option<AgentIdentity>,

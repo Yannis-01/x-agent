@@ -4,6 +4,7 @@
 //! 的信封长什么样"——来源没填、会话没进外层、属性漏字段或把可缺省字段写成 `null`，都会在这里失败。
 
 use agent_team_contracts::team::MemberStatus;
+use core_domain_events::EventVisibility;
 
 use super::*;
 
@@ -110,6 +111,8 @@ fn envelope_fills_the_outer_fields() {
     assert_eq!(envelope.r#type, "team.member.status.changed");
     assert_eq!(envelope.source.as_deref(), Some("agent-team"));
     assert_eq!(envelope.session_id.as_deref(), Some("parent-session"));
+    // 5 类 team 事件都是对外事件：信封可见性固定为公开，注册器映射只放行公开信封。
+    assert_eq!(envelope.visibility, EventVisibility::Public);
     // 33 字符的标识形如 UUID：8-4-4-4-12 的十六进制与连字符。
     assert_eq!(envelope.uuid.len(), 36, "{}", envelope.uuid);
     assert_eq!(envelope.uuid.as_bytes()[8], b'-');

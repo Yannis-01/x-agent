@@ -53,10 +53,13 @@ default-features = false
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
 
 [dev-dependencies]
+agent-event-journal = { path = "../../../../common/event-journal" }
 codeagent-plugin-configuration-and-feature-flags = { path = "../../infrastructure/configuration-and-feature-flags" }
 codeagent-plugin-fs = { path = "../../infrastructure/fs" }
 codeagent-plugin-local-subprocess-executor = { path = "../../infrastructure/local-subprocess-executor" }
 core-wire = { workspace = true }
+codeagent-plugin-plugin-framework = { path = "../../infrastructure/plugin-framework" }
+codeagent-plugin-sdk-integration = { path = "../../interfaces-and-services/sdk-integration" }
 tempfile = "3"
 [dependencies.reqwest]
 version = "0.12"

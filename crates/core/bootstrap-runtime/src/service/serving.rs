@@ -456,18 +456,26 @@ impl LocalService {
                 })
             },
         ));
-        let refresh_bus = self.state.sse_event_bus().as_ref().map(Arc::downgrade);
+        let refresh_scopes = self.state.event_scopes().as_ref().map(Arc::downgrade);
         selection_config = selection_config.with_refresh_publisher(Arc::new(move || {
-            let bus = refresh_bus.as_ref().and_then(std::sync::Weak::upgrade);
+            let scopes = refresh_scopes.as_ref().and_then(std::sync::Weak::upgrade);
             Box::pin(async move {
-                if let Some(bus) = bus {
-                    let _ = bus
-                        .append_async(core_contracts::sse_event::EventAppendInput::new(
-                            "providers.refreshed",
-                            None,
-                            serde_json::json!({}),
-                        ))
-                        .await;
+                if let Some(scopes) = scopes {
+                    // providers.refreshed 改走统一信封：经 process binding 落账并带
+                    // global_delivery，工作区视图也能读到（目标 8）；载荷与事件名不变。
+                    if let Err(error) = super::process_events::publish(
+                        &scopes,
+                        "providers.refreshed",
+                        serde_json::json!({}),
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            target: super::process_events::LOG_TARGET,
+                            error = ?error,
+                            "model catalog refresh notification failed"
+                        );
+                    }
                 }
             })
         }));

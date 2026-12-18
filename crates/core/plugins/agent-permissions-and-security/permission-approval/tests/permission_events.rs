@@ -311,6 +311,17 @@ async fn sdv_subagent_terminal_permission_events_carry_the_routing_identity() {
     assert_eq!(resolved.len(), 1);
     assert_eq!(timeouts[0].properties.request_id, id);
     assert_eq!(resolved[0].properties.request_id, id);
+    // 子代理的终态事件同样路由到身份里的主会话。
+    assert_eq!(
+        timeouts[0].session_id.as_deref(),
+        Some("s"),
+        "a subagent timeout routes to the identity's main session"
+    );
+    assert_eq!(
+        resolved[0].session_id.as_deref(),
+        Some("s"),
+        "a subagent terminal state routes to the identity's main session"
+    );
     for event in [
         timeouts[0].properties.identity.clone(),
         resolved[0].properties.identity.clone(),
@@ -421,6 +432,12 @@ async fn sdv_permission_asked_keeps_the_identity_internal() {
     m.create_permission_ask(r).await.unwrap();
     let asked = take(&asked_log);
     assert_eq!(asked.len(), 1);
+    // 子代理的询问路由到身份里的主会话：信封外层直接携带路由目标。
+    assert_eq!(
+        asked[0].session_id.as_deref(),
+        Some("s"),
+        "a subagent ask routes to the identity's main session"
+    );
     let identity = asked[0]
         .properties
         .identity
@@ -435,4 +452,53 @@ async fn sdv_permission_asked_keeps_the_identity_internal() {
             "the identity stays internal: {payload}"
         );
     }
+}
+
+/// SDV for root-owned asks.
+/// # Brief
+/// An ask the root agent itself makes keeps its own session even when a single-node tree is
+/// present: the root is the current node, so routing stays with the originating session.
+#[tokio::test]
+async fn sdv_root_owned_ask_keeps_its_session() {
+    use core_contracts::AgentIdentity;
+
+    let rt = support::permission_evaluate::runtime();
+    let root = rt.context();
+    let (asked_log, asked_sink) = log::<EventEnvelope<PermissionRequestAskedProperties>>();
+    listen::<_, PermissionRequestAsked>(&root, "log-asked-root", asked_sink).await;
+    let (_owner, m) = mount(&root, ApprovalLimits::default()).await;
+    let mut r = request("root-own");
+    r.identity = Some(AgentIdentity {
+        agent_id: "s".into(),
+        main_agent_id: "s".into(),
+        main_session_id: "s".into(),
+        session_id: "s".into(),
+        ..AgentIdentity::default()
+    });
+
+    m.create_permission_ask(r).await.unwrap();
+    let asked = take(&asked_log);
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].session_id.as_deref(), Some("s"));
+}
+
+/// SDV for session-less asks.
+/// # Brief
+/// An ask without a session has no external receiver: no permission event is emitted, keeping the
+/// pre-migration projection's silence.
+#[tokio::test]
+async fn sdv_session_less_ask_emits_no_event() {
+    let rt = support::permission_evaluate::runtime();
+    let root = rt.context();
+    let (asked_log, asked_sink) = log::<EventEnvelope<PermissionRequestAskedProperties>>();
+    listen::<_, PermissionRequestAsked>(&root, "log-asked-session-less", asked_sink).await;
+    let (_owner, m) = mount(&root, ApprovalLimits::default()).await;
+    let mut r = request("no-session");
+    r.scope.session = None;
+
+    m.create_permission_ask(r).await.unwrap();
+    assert!(
+        take(&asked_log).is_empty(),
+        "a session-less ask has no external receiver"
+    );
 }

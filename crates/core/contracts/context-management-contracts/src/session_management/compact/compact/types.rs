@@ -4,9 +4,10 @@ use crate::CancellationToken;
 use crate::session_management::session::{CommitTicket, Message, MessageId, MessageRevision};
 use crate::session_management::transcript::OperationId;
 use core_contracts::ModelRef;
+use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CompactTrigger {
     Manual,
     Auto,

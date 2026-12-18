@@ -4,11 +4,12 @@
 
 use crate::CheckpointId;
 use crate::session::{Message, MessageId};
+use serde::{Deserialize, Serialize};
 use serde_json::Map;
 use serde_json::Value;
 
 /// `session-management/session/reverted` 的业务属性，会话回退完成后通过 `emit` 发出。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionRevertedPayload {
     pub message_id: MessageId,
     pub part_id: Option<CheckpointId>,

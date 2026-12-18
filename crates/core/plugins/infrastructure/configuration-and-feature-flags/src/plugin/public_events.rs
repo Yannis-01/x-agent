@@ -1,8 +1,14 @@
 //! Publish only complete user views. Existing ConfigChanged notices remain per file
 //! and may refer to a project .cac.json, so they cannot be forwarded to the global stream.
+//!
+//! `global.config.updated` 以注册器形态登记：映射只声明「这个事件发 SSE、全局发」，
+//! 路由由信封外层推导（进程级事实不带会话与工作区），载荷原样透传，映射不投影、
+//! 不整形。事件由 [`mount`] 的监听循环以统一信封发射，发布失败（例如合法编辑超过
+//! 账本单条上限）时退回空补丁刷新通知，与旧路径同口径。
 use crate::{
     UserGlobalSettings,
     http::global_config::project_config,
+    plugin::config_envelope,
     settings::{
         SettingsEngine,
         global_changes::{GlobalChange, Projection},
@@ -12,9 +18,8 @@ use agent_runtime_contracts::TurnAdmissionScope;
 use configuration_and_feature_flags_contracts::settings::Document;
 use cordis_plugin_sdk::{Event, EventRouting, PluginRunContext};
 use core_contracts::ModelRef;
-use core_runtime_services::public_events::{
-    EventMapping, EventVisibility, Notification, NotificationScope, PublicEventMappingService,
-};
+use core_domain_events::EventEnvelope;
+use core_runtime_services::public_events::{EventDelivery, EventMapping, PublicEventMappingService};
 use core_wire::events::global::EventGlobalConfigUpdatedProperties as Properties;
 use model_access_contracts::ModelSelectionBackend;
 use serde_json::Value;
@@ -24,8 +29,13 @@ use tokio::{sync::broadcast::error::RecvError, task::JoinHandle};
 struct GlobalConfigUpdated;
 impl Event for GlobalConfigUpdated {
     const NAME: &'static str = "global.config.updated";
-    type Args = Properties;
+    type Args = EventEnvelope<Properties>;
     type Output = ();
+}
+
+/// 注册器形态的登记：事件名就是对外名，全局发折算为工作区或进程可见。
+fn mapping() -> EventMapping<GlobalConfigUpdated> {
+    EventMapping::<GlobalConfigUpdated>::envelope_typed(EventDelivery::Global)
 }
 
 pub(super) fn mount(
@@ -36,20 +46,7 @@ pub(super) fn mount(
     let Ok(registry) = ctx.service_snapshot::<PublicEventMappingService>() else {
         return Ok(None);
     };
-    let mapping = EventMapping::<GlobalConfigUpdated>::new(
-        "global_config",
-        &[GlobalConfigUpdated::NAME],
-        EventVisibility::Process,
-        |props| {
-            Some(Notification {
-                event_type: GlobalConfigUpdated::NAME,
-                scope: NotificationScope::Process,
-                parent_session_id: None,
-                payload: serde_json::to_value(props).ok()?,
-            })
-        },
-    );
-    registry.register(ctx, vec![mapping.into()])?;
+    registry.register(ctx, vec![mapping().into()])?;
     let ctx = ctx.clone();
     let engine = engine.clone();
     let mut changes = engine.global_changes();
@@ -87,7 +84,10 @@ pub(super) fn mount(
                 }
             };
             if ctx
-                .notify_serial::<GlobalConfigUpdated>(EventRouting::GlobalOnly, properties)
+                .notify_serial::<GlobalConfigUpdated>(
+                    EventRouting::GlobalOnly,
+                    config_envelope::envelope(GlobalConfigUpdated::NAME, properties),
+                )
                 .await
                 .is_err()
             {
@@ -107,7 +107,10 @@ async fn request_refresh(ctx: &PluginRunContext) {
         patch: Fields::new(),
     };
     if ctx
-        .notify_serial::<GlobalConfigUpdated>(EventRouting::GlobalOnly, refresh)
+        .notify_serial::<GlobalConfigUpdated>(
+            EventRouting::GlobalOnly,
+            config_envelope::envelope(GlobalConfigUpdated::NAME, refresh),
+        )
         .await
         .is_err()
     {
@@ -183,3 +186,7 @@ fn model_reference(model: &ModelRef) -> String {
         None => model.model_id.clone(),
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/plugin/public_events.rs"]
+mod tests;

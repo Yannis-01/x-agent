@@ -802,14 +802,30 @@ impl LocalService {
                                     .is_some()
                                 }),
                                 publish: Arc::new(move |event: codeagent_plugin_http_server::LifecycleEvent| {
-                                    use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
-                                    if let Ok(bus) = publish_context.get::<SseEventBusService>() {
-                                        let input = core_contracts::sse_event::EventAppendInput::new(
-                                            event.event_type,
-                                            None,
-                                            event.payload,
-                                        );
-                                        let _ = bus.call(|service, _| service.append(input));
+                                    use core_runtime_services::event_scopes::EventScopesService;
+                                    if let Ok(scopes) = publish_context.get::<EventScopesService>()
+                                        && let Ok(directory) = scopes.call(|service, _| service.clone())
+                                    {
+                                        let event_type = event.event_type;
+                                        let payload = event.payload;
+                                        // 进程级生命周期事实改走统一信封：经 process
+                                        // binding 落账并带 global_delivery（目标 8）。
+                                        // 同步闭包不能等回执，派发后即返回。
+                                        tokio::spawn(async move {
+                                            if let Err(error) = crate::service::process_events::publish(
+                                                &directory,
+                                                event_type,
+                                                payload,
+                                            )
+                                            .await
+                                            {
+                                                tracing::warn!(
+                                                    target: crate::service::process_events::LOG_TARGET,
+                                                    error = ?error,
+                                                    "server lifecycle event publication failed"
+                                                );
+                                            }
+                                        });
                                     }
                                 }),
                             },
@@ -1269,17 +1285,7 @@ async fn mount_sse_event_bus_with_journal(
     runtime
         .mount_service::<_, PublicEventAdapters>(
             PublicEventAdaptersPlugin,
-            codeagent_plugin_sdk_integration::plugin::public_events::PublicEventAdapterConfig {
-                mappings,
-                runtime: Some(
-                    core_runtime_services::runtime_public_events::RuntimePublicEvents {
-                        // 实时预览从总线接收侧的进度回调取数，投影只负责落盘投影。
-                        project: Arc::new(|event| {
-                            codeagent_plugin_sdk_integration::plugin::sdk_event_adapter::project_public_event(event)
-                        }),
-                    },
-                ),
-            },
+            codeagent_plugin_sdk_integration::plugin::public_events::PublicEventAdapterConfig { mappings },
         )
         .await?;
     let output = runtime

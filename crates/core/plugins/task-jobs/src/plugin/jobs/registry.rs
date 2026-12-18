@@ -37,13 +37,6 @@ fn error_type(error: &JobsError) -> &'static str {
     }
 }
 
-/// 结算时刻字段名。
-///
-/// 它是 `TaskNotificationProperties` 上的正式字段；但公开的 SDK 类型
-/// `EventTaskNotificationProperties` 还没有这个字段且开着 `deny_unknown_fields`，
-/// 因此公开投影时按这个名字剥掉，等契约补齐后再删除这处剥离。
-pub const SETTLED_AT_FIELD: &str = "settled_at_ms";
-
 /// 进程内注册表。所有状态由一把互斥锁保护，登记与门控计数在同一临界区内完成。
 pub struct TaskJobsRegistry {
     state: Arc<Shared>,

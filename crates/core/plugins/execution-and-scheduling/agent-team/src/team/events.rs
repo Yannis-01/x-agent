@@ -12,7 +12,9 @@
 //! `EventTeamXxxProperties`）。这与 agent-runtime、permission-approval、mcp 的口径一致。
 //!
 //! 外层 `session_id` 是**路由事实**：带会话的三类（状态、档位、终止）填团队的 leader 会话，公开
-//! 投影按它走会话流；`team.inbox.message` 与 `team.deleted` 没有会话，外层保持缺省，走进程级全局流。
+//! 登记按它路由会话流；`team.inbox.message` 与 `team.deleted` 没有会话，外层保持缺省，按全局发
+//! 进进程级全局流。信封可见性固定为 [`EventVisibility::Public`]：5 类都是对外事件，注册器形态的
+//! 映射只放行公开信封。
 //!
 //! # 先落事实，再发事件
 //!
@@ -28,7 +30,8 @@
 //!
 //! 带会话标识的三类（状态、模式、终止）用 **leader 会话**填信封的 `session_id`，`properties` 里的
 //! `sessionID` 同步填写（契约要求该字段可缺省存在，客户端按它解码）。调用点拿不到 leader 会话时
-//! 两者都缺省，由公开投影决定丢弃而不是降级成进程事件。
+//! 本出口保持静默（不发事件）：旧公开投影「丢弃而不是降级成进程事件」的语义迁到了发射点——信封
+//! 路径的路由只认外层字段，缺会话的信封会被发布器按进程级事实发进全局流，守卫因此必须在这里。
 //!
 //! # 没有 Cordis 上下文的装配
 //!
@@ -55,7 +58,7 @@ use agent_team_contracts::team::events::{
     TeamMemberStatusChangedEvent, TeamMemberTerminatedEvent,
 };
 use cordis_plugin_sdk::{Context, Event, PluginRunContext};
-use core_domain_events::EventEnvelope;
+use core_domain_events::{EventEnvelope, EventVisibility};
 
 /// 团队事件的来源标识：写进信封的 `source`，便于订阅方按插件过滤。
 const SOURCE: &str = "agent-team";
@@ -107,7 +110,8 @@ impl TeamEventSink {
     /// `shutdown_requested`。
     ///
     /// `member_agent_id` 是成员的代理标识（同时也是它的会话标识）；`session_id` 是团队的 leader
-    /// 会话，既是信封的路由事实，也写进 `properties.sessionID`。两者都可以缺省。
+    /// 会话，既是信封的路由事实，也写进 `properties.sessionID`。两者都可以缺省：缺省会话时本
+    /// 方法保持静默（见模块文档的作用域说明）。
     pub fn member_status_changed(
         &self,
         team_name: &str,
@@ -116,14 +120,20 @@ impl TeamEventSink {
         session_id: Option<&str>,
         status: MemberStatus,
     ) {
+        // 无路由会话的会话级事件没有接收者：保持旧公开投影「丢弃而不是降级成进程事件」
+        // 的语义。信封路径的路由只认外层字段，缺会话的信封会被发布器按进程级事实发进
+        // 全局流，因此守卫留在发射点（与 permission 插件进程级实例的静默口径一致）。
+        let Some(session_id) = session_id else {
+            return;
+        };
         self.emit::<TeamMemberStatusChangedEvent>(envelope(
             TeamMemberStatusChangedEvent::NAME,
-            session_id,
+            Some(session_id),
             member_status_changed_properties(
                 team_name,
                 member_name,
                 member_agent_id,
-                session_id,
+                Some(session_id),
                 status,
             ),
         ));
@@ -176,7 +186,7 @@ impl TeamEventSink {
     /// 成员模式变化：`set_member_modes` 提交之后，每个实际变更的成员一条。
     ///
     /// `previous_mode` 是变更前的档位（成员没有历史档位时缺省）；`current_mode` 是提交后的档位；
-    /// `changed_by` 是变更发起方标识。
+    /// `changed_by` 是变更发起方标识。缺省会话时与状态变化一样保持静默。
     pub fn member_mode_changed(
         &self,
         team_name: &str,
@@ -187,14 +197,17 @@ impl TeamEventSink {
         current_mode: &str,
         changed_by: &str,
     ) {
+        let Some(session_id) = session_id else {
+            return;
+        };
         self.emit::<TeamMemberModeChangedEvent>(envelope(
             TeamMemberModeChangedEvent::NAME,
-            session_id,
+            Some(session_id),
             member_mode_changed_properties(
                 team_name,
                 member_name,
                 member_agent_id,
-                session_id,
+                Some(session_id),
                 previous_mode,
                 current_mode,
                 changed_by,
@@ -205,7 +218,7 @@ impl TeamEventSink {
     /// 成员终止：名册收敛之后一条。
     ///
     /// `reason` 是自由字符串的实现约定：显式强制终止与被团队解散分开取值
-    /// （[`TERMINATED_REASON`] / [`DISBANDED_REASON`]）。
+    /// （[`TERMINATED_REASON`] / [`DISBANDED_REASON`]）。缺省会话时与状态变化一样保持静默。
     pub fn member_terminated(
         &self,
         team_name: &str,
@@ -213,10 +226,13 @@ impl TeamEventSink {
         session_id: Option<&str>,
         reason: &str,
     ) {
+        let Some(session_id) = session_id else {
+            return;
+        };
         self.emit::<TeamMemberTerminatedEvent>(envelope(
             TeamMemberTerminatedEvent::NAME,
-            session_id,
-            member_terminated_properties(team_name, member_name, session_id, reason),
+            Some(session_id),
+            member_terminated_properties(team_name, member_name, Some(session_id), reason),
         ));
     }
 
@@ -282,13 +298,15 @@ pub const DISBANDED_REASON: &str = "disbanded";
 
 /// 给业务属性套上进程内事件的标准外层：标识按时间有序、时间精确到毫秒、来源固定。
 ///
-/// `session_id` 是路由事实，为 `None` 时外层不填该字段（事件因此进入进程级全局流）。
+/// 可见性固定为公开（5 类 `team.*` 都是对外事件，取值由事件类型决定）；`session_id`
+/// 是路由事实，为 `None` 时外层不填该字段（事件因此进入进程级全局流）。
 fn envelope<P>(
     event_type: &'static str,
     session_id: Option<&str>,
     properties: P,
 ) -> EventEnvelope<P> {
     let envelope = EventEnvelope::new(now_event_id(), event_type, now_rfc3339(), properties)
+        .with_visibility(EventVisibility::Public)
         .with_source(SOURCE);
     match session_id {
         Some(session) => envelope.with_session_id(session),

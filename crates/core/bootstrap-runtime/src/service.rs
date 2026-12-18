@@ -37,6 +37,7 @@ mod builtin_persistence;
 mod builtin_reattachment;
 pub(crate) mod builtin_runtime;
 mod public_events;
+pub(crate) mod process_events;
 pub use builtin_persistence::{
     BuiltinPersistenceAction, BuiltinPersistencePhase, BuiltinPersistencePreview,
     BuiltinPersistenceStatus, BuiltinPluginStatus, BuiltinPluginTarget,

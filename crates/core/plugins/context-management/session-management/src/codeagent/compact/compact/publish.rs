@@ -1,7 +1,7 @@
 //! 压缩提交后的对外通知：`session-management/compact/boundary` 与
 //! `session-management/session/compacted`。
 
-use crate::codeagent::event_envelope::envelope_for;
+use crate::codeagent::event_envelope::{envelope_for, public_envelope_for};
 use context_management_contracts::session_management::compact::{
     CompactBoundary, CompactionCommitted, SessionCompacted,
 };
@@ -28,7 +28,7 @@ impl Compact {
     ) {
         let context = self.run.context();
         if let Err(error) =
-            context.emit::<CompactBoundaryEvent>(envelope_for::<CompactBoundaryEvent, _>(
+            context.emit::<CompactBoundaryEvent>(public_envelope_for::<CompactBoundaryEvent, _>(
                 session_id,
                 CompactBoundary {
                     operation_id: operation_id.to_owned(),

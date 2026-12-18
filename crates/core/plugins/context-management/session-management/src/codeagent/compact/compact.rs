@@ -35,7 +35,7 @@ use uuid::Uuid;
 
 use crate::codeagent::compact_llm::prompt::full_compact_prompt;
 use crate::codeagent::context::adapter_messages;
-use crate::codeagent::event_envelope::envelope_for;
+use crate::codeagent::event_envelope::{envelope_for, public_envelope_for};
 
 mod post_compact;
 mod publish;
@@ -346,7 +346,7 @@ impl Compact {
         if let Err(publish) = self
             .run
             .context()
-            .emit::<CompactionDeltaEvent>(envelope_for::<CompactionDeltaEvent, _>(
+            .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
                 session_id,
                 CompactionDelta {
                     operation_id: committed.operation_id.clone(),
@@ -359,7 +359,7 @@ impl Compact {
         if let Err(publish) = self
             .run
             .context()
-            .emit::<CompactionEndedEvent>(envelope_for::<CompactionEndedEvent, _>(
+            .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
                 session_id,
                 CompactionEnded {
                     operation_id: committed.operation_id.clone(),
@@ -404,7 +404,7 @@ impl Compact {
         if let Err(publish) = self
             .run
             .context()
-            .emit::<CompactionEndedEvent>(envelope_for::<CompactionEndedEvent, _>(
+            .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
                 session_id,
                 CompactionEnded {
                     operation_id: takeover_operation_id.to_owned(),
@@ -476,7 +476,7 @@ impl Compact {
         if let Err(error) = self
             .run
             .context()
-            .emit::<CompactionStartedEvent>(envelope_for::<CompactionStartedEvent, _>(
+            .emit::<CompactionStartedEvent>(public_envelope_for::<CompactionStartedEvent, _>(
                 session_id,
                 CompactionStarted {
                     operation_id: operation_id.to_owned(),
@@ -516,7 +516,7 @@ impl Compact {
             && let Err(publish) = self
                 .run
                 .context()
-                .emit::<CompactionDeltaEvent>(envelope_for::<CompactionDeltaEvent, _>(
+                .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
                     session_id,
                     CompactionDelta {
                         operation_id: operation_id.to_owned(),
@@ -530,7 +530,7 @@ impl Compact {
         if let Err(publish) = self
             .run
             .context()
-            .emit::<CompactionEndedEvent>(envelope_for::<CompactionEndedEvent, _>(
+            .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
                 session_id,
                 CompactionEnded {
                     operation_id: operation_id.to_owned(),

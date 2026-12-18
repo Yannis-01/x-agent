@@ -57,7 +57,8 @@ async fn tools_changed_events(
     loop {
         match tokio::time::timeout(idle, events.recv()).await {
             Ok(Ok(event)) => {
-                if event.event_type == "mcp.tools.changed" {
+                // 信封路径账本记领域名；对外 wire 名在读侧翻译（conversions 表）。
+                if event.event_type == "mcp/tools.changed" {
                     published.push(event);
                 }
             }
@@ -169,9 +170,12 @@ async fn connecting_and_disconnecting_publish_the_public_tools_changed_event() {
         "connecting and disconnecting each publish one event"
     );
     for event in &published {
-        assert_eq!(event.event_type, "mcp.tools.changed");
-        // 对外的属性里只有 `server`。
-        assert_eq!(event.payload, json!({ "server": "test" }));
+        assert_eq!(event.event_type, "mcp/tools.changed");
+        // 账本存业务属性；对外只有 `server` 的形状由读侧翻译给出（conversions 单测钉住）。
+        assert_eq!(
+            event.payload,
+            json!({ "server_name": "test", "tool_count": event.payload["tool_count"] })
+        );
     }
 
     // 再次断开一台已经断开的服务器不会重复发布：没有工具被注销。

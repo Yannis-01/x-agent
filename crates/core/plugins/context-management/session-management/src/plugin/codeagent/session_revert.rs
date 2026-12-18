@@ -52,7 +52,7 @@ use core_wire::requests::session::{SessionRevertBody, SessionRevertRequestOperat
 use model_selection_contracts::services::ModelSelector;
 use subagent_contracts::SubagentService;
 
-use crate::codeagent::event_envelope::envelope_for;
+use crate::codeagent::event_envelope::{envelope_for, public_envelope_for};
 use crate::codeagent::session_revert::{RevertEventPort, SessionRevert};
 
 /// 日志 target。
@@ -356,7 +356,7 @@ impl RevertEventPort for CordisRevertEvents {
         payload: SessionRevertedPayload,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            self.emit::<SessionRevertedEvent>(envelope_for::<SessionRevertedEvent, _>(
+            self.emit::<SessionRevertedEvent>(public_envelope_for::<SessionRevertedEvent, _>(
                 session_id, payload,
             ));
         })

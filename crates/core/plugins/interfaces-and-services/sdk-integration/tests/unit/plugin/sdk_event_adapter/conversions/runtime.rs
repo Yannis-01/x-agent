@@ -4,15 +4,14 @@
 use crate::plugin::sdk_event_adapter::adapt_public_event;
 use crate::plugin::sdk_event_adapter::conversions::runtime;
 use agent_runtime_contracts::execution_and_scheduling::{
-    RunId, ToolFailureKind, ToolResult, ToolResultData,
+    AgentIdentity, AgentState, AgentStatus, ErrorPhase, InputOrigin, LoopError, LoopErrorReason,
+    LoopOutcome, LoopStatus, RunId, ToolFailureKind, ToolResult, ToolResultData, UsageSummary,
+    VisibilityStatus,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::Event as _;
 use core_contracts::sse_event::{EnvelopeVisibility, PublicEventEnvelope};
 use core_contracts::{SessionId, TurnId};
-use core_runtime_services::runtime_public_events::{
-    HookExecutionFact, HookOutputFact, RuntimePublicEvent,
-};
 use sdk_integration_contracts::services::sse_output::SseOutputError;
 
 use super::{
@@ -21,6 +20,7 @@ use super::{
 };
 use core_wire::events::message::{Part, ToolState};
 use serde_json::json;
+use std::collections::BTreeMap;
 
 fn envelope(
     event_type: &str,
@@ -34,7 +34,8 @@ fn envelope(
         serde_json::to_value(payload).unwrap(),
     )
     .with_visibility(EnvelopeVisibility::Public)
-    .with_session_id("s");
+    .with_session_id("s")
+    .with_source("agent-runtime");
     envelope.workspace = Some("w".into());
     envelope
 }
@@ -471,79 +472,6 @@ fn tool_progress_projection_carries_the_wire_fields() {
 }
 
 #[test]
-fn file_edit_projections_carry_both_perspectives() {
-    let edit = |operation| ev::ToolCallFileEdit {
-        session_id: SessionId::from("s"),
-        call_id: "call-1".into(),
-        tool_name: "Write".into(),
-        path: "C:/work/a.txt".into(),
-        operation,
-    };
-
-    let edited =
-        serde_json::to_value(&file_edited_properties(&edit(ev::FileEditOperation::Add))).unwrap();
-    assert_eq!(edited["sessionID"], "s");
-    assert_eq!(edited["tool"], "Write");
-    assert_eq!(edited["file"], "C:/work/a.txt");
-    assert_eq!(edited["path"], "C:/work/a.txt");
-
-    let created = serde_json::to_value(&file_watcher_updated_properties(&edit(
-        ev::FileEditOperation::Add,
-    )))
-    .unwrap();
-    assert_eq!(created["sessionID"], "s");
-    assert_eq!(created["file"], "C:/work/a.txt");
-    assert_eq!(created["event"], "add");
-
-    let changed = serde_json::to_value(&file_watcher_updated_properties(&edit(
-        ev::FileEditOperation::Change,
-    )))
-    .unwrap();
-    assert_eq!(changed["event"], "change");
-}
-
-#[test]
-fn runtime_public_hook_facts_project_to_sdk_events() {
-    let projected =
-        runtime::project_public_event(&RuntimePublicEvent::HookExecution(HookExecutionFact {
-            session_id: Some(SessionId::from("s")),
-            hook_id: "hook-1".into(),
-            hook_name: "PreToolUse".into(),
-            hook_event: "PreToolUse".into(),
-            event_type: "command".into(),
-            output: Some(r#"{"decision":"block"}"#.into()),
-            stdout: Some("ok".into()),
-            stderr: None,
-            exit_code: Some(0),
-            outcome: Some("ok".into()),
-        }))
-        .unwrap()
-        .unwrap();
-    assert_eq!(projected.event_type, "session.hook_execution");
-    assert_eq!(projected.session_id.as_deref(), Some("s"));
-    assert_eq!(projected.payload["hookId"], "hook-1");
-    assert_eq!(projected.payload["hookEvent"], "PreToolUse");
-    assert_eq!(projected.payload["exitCode"], 0.0);
-
-    let projected =
-        runtime::project_public_event(&RuntimePublicEvent::HookOutput(HookOutputFact {
-            session_id: Some(SessionId::from("s")),
-            source: "PreToolUse".into(),
-            output: Some(r#"{"outcome":"success"}"#.into()),
-            succeeded: true,
-            command: Some("echo ok".into()),
-            blocked: Some(false),
-        }))
-        .unwrap()
-        .unwrap();
-    assert_eq!(projected.event_type, "session.hook_output");
-    assert_eq!(projected.session_id.as_deref(), Some("s"));
-    assert_eq!(projected.payload["source"], "PreToolUse");
-    assert_eq!(projected.payload["succeeded"], true);
-    assert_eq!(projected.payload["command"], "echo ok");
-}
-
-#[test]
 fn adapt_public_event_renames_domain_events_for_the_extension_path() {
     let event = envelope(
         ev::LiveTokenEvent::NAME,
@@ -564,11 +492,12 @@ fn adapt_public_event_renames_domain_events_for_the_extension_path() {
 
 #[test]
 fn adapt_public_event_leaves_wire_events_untouched() {
-    let event = envelope(
+    let mut event = envelope(
         "message.created",
         "2026-12-14T00:00:07.000Z",
         serde_json::json!({"sessionID": "s", "info": {"id": "s"}}),
     );
+    event.source = None;
     assert!(adapt_public_event(&event).is_none());
 }
 
@@ -588,4 +517,427 @@ fn adapt_public_event_ignores_internal_records() {
     );
     event.visibility = EnvelopeVisibility::Internal;
     assert!(adapt_public_event(&event).is_none());
+}
+
+// ---------- 迁移自 agent-runtime 旧闭包投影的第二批领域事件 ----------
+// 状态、结算、回复认定与排队区事件：领域名键承接信封路径的新记录，翻译逻辑与旧闭包
+// 投影一致；wire 名键承接旧闭包时代的记录，载荷已是整形后的形状，交回直通。
+
+fn identity() -> AgentIdentity {
+    AgentIdentity {
+        session_id: SessionId::from("s"),
+        ..Default::default()
+    }
+}
+
+fn status_payload(status: VisibilityStatus) -> ev::AgentStatusChanged {
+    ev::AgentStatusChanged {
+        identity: identity(),
+        status,
+    }
+}
+
+fn completed_payload(outcome: LoopOutcome, abort_requested: bool) -> ev::AgentCompleted {
+    ev::AgentCompleted {
+        identity: identity(),
+        run_id: RunId::new("run-1"),
+        outcome,
+        stop_reason: None,
+        abort_requested,
+        errors: Vec::new(),
+        instance_error: None,
+        agent_state: AgentState {
+            status: VisibilityStatus::Idle,
+            loop_status: LoopStatus::Idle,
+            agent_status: AgentStatus::Idle,
+        },
+        usage: UsageSummary::default(),
+        input_origin: InputOrigin::User,
+    }
+}
+
+fn reply_started_payload() -> ev::LlmReplyStarted {
+    ev::LlmReplyStarted {
+        session_id: SessionId::from("s"),
+        run_id: RunId::new("run-1"),
+        turn_id: TurnId::from("t"),
+        message_id: "msg-1".into(),
+        provider_id: "p".into(),
+        model_id: "m".into(),
+        mode: String::new(),
+    }
+}
+
+fn reply_completed_payload(outcome: ev::LlmReplyOutcome) -> ev::LlmReplyCompleted {
+    ev::LlmReplyCompleted {
+        session_id: SessionId::from("s"),
+        run_id: RunId::new("run-1"),
+        turn_id: TurnId::from("t"),
+        message_id: "msg-1".into(),
+        provider_id: "p".into(),
+        model_id: "m".into(),
+        mode: String::new(),
+        created_at_ms: 10,
+        outcome,
+    }
+}
+
+#[test]
+fn status_changed_envelope_translates_to_session_state_changed() {
+    let busy = envelope(
+        ev::AgentStatusChangedEvent::NAME,
+        "2026-12-17T00:00:01.000Z",
+        status_payload(VisibilityStatus::Busy),
+    );
+    let adapted = runtime::status_changed(&busy).unwrap().unwrap();
+    let (sdk_type, properties) = adapted.into_parts();
+    assert_eq!(sdk_type, "session.state_changed");
+    assert_eq!(properties, json!({"sessionID": "s", "state": "running"}));
+
+    let idle = envelope(
+        ev::AgentStatusChangedEvent::NAME,
+        "2026-12-17T00:00:01.000Z",
+        status_payload(VisibilityStatus::RequiresAction),
+    );
+    let adapted = runtime::status_changed(&idle).unwrap().unwrap();
+    let (_, properties) = adapted.into_parts();
+    assert_eq!(properties, json!({"sessionID": "s", "state": "requires_action"}));
+}
+
+#[test]
+fn agent_idle_envelope_translates_to_session_idle() {
+    let event = envelope(
+        "agent-runtime/agent.idle",
+        "2026-12-17T00:00:01.000Z",
+        status_payload(VisibilityStatus::Idle),
+    );
+    let adapted = runtime::agent_idle(&event).unwrap().unwrap();
+    let (sdk_type, properties) = adapted.into_parts();
+    assert_eq!(sdk_type, "session.idle");
+    assert_eq!(properties, json!({"sessionID": "s"}));
+}
+
+#[test]
+fn agent_completed_envelope_translates_to_session_completed() {
+    for (outcome, abort, reason) in [
+        (LoopOutcome::Completed, false, "completed"),
+        (LoopOutcome::Failed, false, "failed"),
+        (LoopOutcome::Interrupted, false, "aborted"),
+        (LoopOutcome::Completed, true, "aborted"),
+    ] {
+        let event = envelope(
+            ev::AgentCompletedEvent::NAME,
+            "2026-12-17T00:00:01.000Z",
+            completed_payload(outcome, abort),
+        );
+        let adapted = runtime::session_completed(&event).unwrap().unwrap();
+        let (sdk_type, properties) = adapted.into_parts();
+        assert_eq!(sdk_type, "session.completed");
+        assert_eq!(properties["sessionID"], "s");
+        assert_eq!(properties["promptID"], "run-1");
+        assert_eq!(properties["reason"], reason);
+        assert!(properties.get("error").is_none());
+    }
+}
+
+#[test]
+fn agent_failed_envelope_translates_to_session_error() {
+    // 请求过中止按用户取消报告。
+    let aborted = envelope(
+        "agent-runtime/agent.failed",
+        "2026-12-17T00:00:01.000Z",
+        completed_payload(LoopOutcome::Interrupted, true),
+    );
+    let adapted = runtime::session_error(&aborted).unwrap().unwrap();
+    let (sdk_type, properties) = adapted.into_parts();
+    assert_eq!(sdk_type, "session.error");
+    assert_eq!(
+        properties,
+        json!({
+            "sessionID": "s",
+            "error": {
+                "name": "MessageAbortedError",
+                "error_code": "MessageAbortedError_001",
+                "data": {"message": "Request was aborted."},
+            },
+            "result": "aborted",
+        })
+    );
+
+    // 失败取最后一条运行错误。
+    let mut failed = completed_payload(LoopOutcome::Failed, false);
+    failed.errors.push(LoopError {
+        turn_id: Some(TurnId::from("t")),
+        phase: ErrorPhase::ModelRequest,
+        reason: LoopErrorReason::HandlerFailed,
+        message: "boom".into(),
+        retryable: false,
+    });
+    let event = envelope(
+        "agent-runtime/agent.failed",
+        "2026-12-17T00:00:01.000Z",
+        failed,
+    );
+    let adapted = runtime::session_error(&event).unwrap().unwrap();
+    let (sdk_type, properties) = adapted.into_parts();
+    assert_eq!(sdk_type, "session.error");
+    assert_eq!(
+        properties,
+        json!({
+            "sessionID": "s",
+            "error": {
+                "name": "UnknownError",
+                "error_code": "ModelRequest:HandlerFailed",
+                "data": {"message": "boom", "ref": "t"},
+            },
+            "result": "error",
+            "final": true,
+        })
+    );
+
+    // 成功结束与没有错误记录的失败没有 wire 形态：读侧跳过这条记录。
+    let completed = envelope(
+        "agent-runtime/agent.failed",
+        "2026-12-17T00:00:01.000Z",
+        completed_payload(LoopOutcome::Completed, false),
+    );
+    assert!(matches!(
+        runtime::session_error(&completed),
+        Err(SseOutputError::InvalidEnvelope)
+    ));
+    let no_errors = envelope(
+        "agent-runtime/agent.failed",
+        "2026-12-17T00:00:01.000Z",
+        completed_payload(LoopOutcome::Failed, false),
+    );
+    assert!(matches!(
+        runtime::session_error(&no_errors),
+        Err(SseOutputError::InvalidEnvelope)
+    ));
+}
+
+#[test]
+fn reply_started_envelope_translates_to_message_created() {
+    let mut event = envelope(
+        ev::LlmReplyStartedEvent::NAME,
+        "2026-12-17T00:00:02.000Z",
+        reply_started_payload(),
+    );
+    event.source = Some("agent-runtime".into());
+    event.meta.tags = Some(BTreeMap::from([(
+        "reply_parent".to_owned(),
+        "parent-1".to_owned(),
+    )]));
+    let adapted = runtime::reply_started(&event).unwrap().unwrap();
+    let (sdk_type, properties) = adapted.into_parts();
+    assert_eq!(sdk_type, "message.created");
+    assert_eq!(
+        properties,
+        json!({
+            "sessionID": "s",
+            "info": {
+                "id": "msg-1",
+                "sessionID": "s",
+                "role": "assistant",
+                "time": {"created": 1797465602000.0},
+                "parentID": "parent-1",
+                "providerID": "p",
+                "modelID": "m",
+                "mode": "normal",
+            },
+        })
+    );
+
+    // 没有父消息标签时 parentID 为 null；mode 非空时按载荷输出。
+    let mut event = envelope(
+        ev::LlmReplyStartedEvent::NAME,
+        "2026-12-17T00:00:02.000Z",
+        ev::LlmReplyStarted {
+            mode: "plan".into(),
+            ..reply_started_payload()
+        },
+    );
+    event.source = Some("agent-runtime".into());
+    let adapted = runtime::reply_started(&event).unwrap().unwrap();
+    let (_, properties) = adapted.into_parts();
+    assert_eq!(properties["info"]["parentID"], serde_json::Value::Null);
+    assert_eq!(properties["info"]["mode"], "plan");
+}
+
+#[test]
+fn reply_completed_envelope_translates_to_message_updated() {
+    let mut failed = reply_completed_payload(ev::LlmReplyOutcome::Failed {
+        error: "stream failed".into(),
+    });
+    let mut event = envelope(
+        ev::LlmReplyCompletedEvent::NAME,
+        "2026-12-17T00:00:03.000Z",
+        failed.clone(),
+    );
+    event.source = Some("agent-runtime".into());
+    event.meta.tags = Some(BTreeMap::from([(
+        "reply_parent".to_owned(),
+        "parent-1".to_owned(),
+    )]));
+    let adapted = runtime::reply_completed(&event).unwrap().unwrap();
+    let (sdk_type, properties) = adapted.into_parts();
+    assert_eq!(sdk_type, "message.updated");
+    assert_eq!(
+        properties,
+        json!({
+            "sessionID": "s",
+            "info": {
+                "id": "msg-1",
+                "sessionID": "s",
+                "role": "assistant",
+                "time": {"created": 10, "completed": 1797465603000.0},
+                "parentID": "parent-1",
+                "providerID": "p",
+                "modelID": "m",
+                "mode": "normal",
+                "finish": "failed",
+                "error": {"message": "stream failed"},
+            },
+        })
+    );
+
+    // 被放弃的尝试以记录的原因收尾。
+    failed.outcome = ev::LlmReplyOutcome::Abandoned {
+        reason: "replaced".into(),
+    };
+    let mut event = envelope(
+        ev::LlmReplyCompletedEvent::NAME,
+        "2026-12-17T00:00:03.000Z",
+        failed,
+    );
+    event.source = Some("agent-runtime".into());
+    let adapted = runtime::reply_completed(&event).unwrap().unwrap();
+    let (_, properties) = adapted.into_parts();
+    assert_eq!(properties["info"]["error"]["message"], "replaced");
+    assert_eq!(properties["info"]["parentID"], serde_json::Value::Null);
+
+    // 成功结束的回复没有这条通知：读侧跳过记录。
+    let completed = envelope(
+        ev::LlmReplyCompletedEvent::NAME,
+        "2026-12-17T00:00:03.000Z",
+        reply_completed_payload(ev::LlmReplyOutcome::Completed),
+    );
+    assert!(matches!(
+        runtime::reply_completed(&completed),
+        Err(SseOutputError::InvalidEnvelope)
+    ));
+}
+
+#[test]
+fn queue_snapshot_envelope_translates_to_queued_command_snapshot() {
+    let event = envelope(
+        "agent-runtime/queue.snapshot",
+        "2026-12-17T00:00:01.000Z",
+        json!({
+            "session_id": "s",
+            "queue": [
+                {"submission_id": "cmd-1", "text": "first", "queued_at_ms": 100},
+                {"submission_id": "cmd-2", "text": "second", "queued_at_ms": 200},
+            ],
+        }),
+    );
+    let adapted = runtime::queue_snapshot(&event).unwrap().unwrap();
+    let (sdk_type, properties) = adapted.into_parts();
+    assert_eq!(sdk_type, "session.queued_command_snapshot");
+    assert_eq!(
+        properties,
+        json!({
+            "sessionID": "s",
+            "queue": [
+                {"commandUuid": "cmd-1", "text": "first", "inputType": "prompt", "queuedAt": 100.0},
+                {"commandUuid": "cmd-2", "text": "second", "inputType": "prompt", "queuedAt": 200.0},
+            ],
+        })
+    );
+}
+
+#[test]
+fn queue_consumed_envelope_translates_to_queued_command_consumed() {
+    let event = envelope(
+        "agent-runtime/queue.consumed",
+        "2026-12-17T00:00:01.000Z",
+        json!({
+            "session_id": "s",
+            "items": [
+                {"submission_id": "cmd-3", "text": "third", "queued_at_ms": 300},
+                {"submission_id": "cmd-7", "text": "seventh", "queued_at_ms": 700},
+            ],
+        }),
+    );
+    let adapted = runtime::queue_consumed(&event).unwrap().unwrap();
+    let (sdk_type, properties) = adapted.into_parts();
+    assert_eq!(sdk_type, "session.queued_command_consumed");
+    assert_eq!(
+        properties,
+        json!({
+            "sessionID": "s",
+            "commandUuids": ["cmd-3", "cmd-7"],
+            "texts": ["third", "seventh"],
+            "queuedAts": [300.0, 700.0],
+        })
+    );
+}
+
+/// 旧闭包时代的 wire 名记录载荷已是整形后的形状：翻译函数交回直通，输出不变。
+#[test]
+fn legacy_wire_records_are_left_untouched() {
+    let legacy = [
+        (
+            "session.state_changed",
+            json!({"sessionID": "s", "state": "idle"}),
+            "status_changed",
+        ),
+        ("session.idle", json!({"sessionID": "s"}), "agent_idle"),
+        (
+            "session.completed",
+            json!({"sessionID": "s", "promptID": "run-1", "reason": "completed"}),
+            "session_completed",
+        ),
+        (
+            "session.error",
+            json!({"sessionID": "s", "result": "error"}),
+            "session_error",
+        ),
+        (
+            "message.created",
+            json!({"sessionID": "s", "info": {"id": "msg-1", "role": "assistant"}}),
+            "reply_started",
+        ),
+        (
+            "message.updated",
+            json!({"sessionID": "s", "info": {"id": "msg-1", "role": "assistant"}}),
+            "reply_completed",
+        ),
+        (
+            "session.queued_command_snapshot",
+            json!({"sessionID": "s", "queue": []}),
+            "queue_snapshot",
+        ),
+        (
+            "session.queued_command_consumed",
+            json!({"sessionID": "s", "commandUuids": [], "texts": [], "queuedAts": []}),
+            "queue_consumed",
+        ),
+    ];
+    for (kind, payload, converter) in legacy {
+        let mut event = envelope(kind, "2026-12-17T00:00:01.000Z", payload);
+        // 旧闭包时代的记录不带信封来源。
+        event.source = None;
+        let adapted = match converter {
+            "status_changed" => runtime::status_changed(&event),
+            "agent_idle" => runtime::agent_idle(&event),
+            "session_completed" => runtime::session_completed(&event),
+            "session_error" => runtime::session_error(&event),
+            "reply_started" => runtime::reply_started(&event),
+            "reply_completed" => runtime::reply_completed(&event),
+            "queue_snapshot" => runtime::queue_snapshot(&event),
+            _ => runtime::queue_consumed(&event),
+        };
+        assert!(adapted.unwrap().is_none(), "{kind} stays untouched");
+    }
 }

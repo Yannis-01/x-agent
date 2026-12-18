@@ -122,11 +122,9 @@ impl Publisher {
                 envelope.workspace = binding.origin().workspace.clone();
                 binding
             }
-            // 工作区级事实：一条工作区记录；工作区下还没有会话时没有接收方，不发送。
+            // 工作区级事实：一条工作区记录。工作区流客户端与会话绑定无关，
+            // 工作区暂无会话时也发布（与旧 Binding 口径一致）。
             (None, Some(workspace)) => {
-                if self.scopes.sessions_in_workspace(workspace).is_empty() {
-                    return Ok(());
-                }
                 let binding = self
                     .scopes
                     .workspace(workspace)
@@ -236,7 +234,6 @@ impl Service for PublicEventAdapters {
 #[derive(Default)]
 pub struct PublicEventAdapterConfig {
     pub mappings: Vec<ErasedMapping>,
-    pub runtime: Option<core_runtime_services::runtime_public_events::RuntimePublicEvents>,
 }
 
 pub struct PublicEventAdaptersPlugin;
@@ -268,15 +265,6 @@ impl Plugin for PublicEventAdaptersPlugin {
                 context.cancellation(),
             )))
             .map_err(std::io::Error::other)?;
-        if let Some(runtime) = &input.runtime {
-            context
-                .provide(Arc::new(
-                    core_runtime_services::runtime_public_events::RuntimePublicEvents {
-                        project: runtime.project.clone(),
-                    },
-                ))
-                .map_err(std::io::Error::other)?;
-        }
         let registrar = Arc::new(MappingRegistrar {
             root: context.context().root(),
             publisher: OnceLock::new(),
