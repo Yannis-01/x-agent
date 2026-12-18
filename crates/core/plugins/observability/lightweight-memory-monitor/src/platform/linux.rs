@@ -61,7 +61,8 @@ impl HostMemoryReader for LinuxHostReader {
         let info = procfs::parse_meminfo(&read_text("/proc/meminfo")?)?;
         Ok(HostMemory {
             total: info.total,
-            available: info.available,
+            // 没有 `MemAvailable` 时整项按不可用处理，不估算。
+            available: info.available.ok_or(ReadError::Unavailable)?,
             swap_total: info.swap_total,
             swap_free: info.swap_free,
         })
