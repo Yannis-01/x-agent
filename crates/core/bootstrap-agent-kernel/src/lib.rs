@@ -46,24 +46,21 @@ pub mod runtime_facade;
 mod transcript_export;
 mod transcript_history;
 
-/// Compatibility view for embedders that still inspect startup options.
-/// The host always starts AgentKernel and its runtime facade.
-#[derive(Clone, Debug)]
+/// 并行装配开关：默认关闭。开启后 AgentKernel 代次并行 active，但不切流、
+/// 不驱动公开执行；v2 仍是唯一权威。配置项不改写已固定 RunBinding，也不关闭
+/// 提交门／屏障／审计摘要（adapters_and_migration.md 9）。
+#[derive(Clone, Debug, Default)]
 pub struct AgentKernelStartup {
+    /// 是否在本代次并行装配 AgentKernel。默认 false。
     pub enabled: bool,
+    /// PR-9 opt-in：kernel 背书 facade 替代 v2 提供同一 AgentRuntimeService 槽。
+    /// 默认 false（v2 仍发布，v2 不退役）；仅在 enabled 时生效。启用后本代次
+    /// 不挂载 v2 Runtime 插件，消费方经同槽无改码切到 kernel；公开协议不变。
     pub facade: bool,
 }
 
-impl Default for AgentKernelStartup {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            facade: true,
-        }
-    }
-}
-
 impl AgentKernelStartup {
+    /// facade 替代发布是否被请求（必须同时开启并行装配）。
     pub fn facade_requested(&self) -> bool {
         self.enabled && self.facade
     }
@@ -479,7 +476,47 @@ pub async fn retire<H: KernelHost>(
     Ok(())
 }
 
-/// 将已激活的内核发布到现有 AgentRuntimeService 槽。
+/// 生产最小并行装配输入：空工具目录（不接纳任何工具，v2 仍驱动全部真实工具），
+/// 耐久审批真值，无额外 EventSink 接缝（沿用已装配的 SSE 服务槽）。
+/// 工具上下文工厂 fail-closed：空目录不会进入准备，工厂永不被调用。
+///
+/// 仅在 `AgentKernelStartup::enabled` 为真（并行装配）时由装配方调用。
+#[doc(hidden)]
+pub fn minimal_assembly(data_dir: &Path) -> io::Result<AgentKernelAssembly> {
+    use codeagent_plugin_tool_runtime::kernel_tool_port::{ToolContextFactory, ToolHookAudit};
+    use core_contracts::agent_kernel::{KernelError, KernelErrorCode};
+    // 审批台账与工具回执落在数据目录的 db 子目录下；存储组件打开数据库时不会
+    // 创建上级目录，这里显式创建。
+    let db_dir = data_dir.join("db");
+    std::fs::create_dir_all(&db_dir)?;
+    let ledger = SqliteApprovalLedger::open(db_dir.join("agent-kernel-approvals.sqlite"))
+        .map_err(io::Error::other)?;
+    let context: ToolContextFactory = Arc::new(|_request| {
+        Err(KernelError::new(
+            KernelErrorCode::NotReady,
+            "kernel tool boundary is not bound in the minimal parallel assembly",
+        ))
+    });
+    Ok(AgentKernelAssembly::new(
+        KernelToolPortConfig {
+            ownership: Default::default(),
+            hook_audit: ToolHookAudit::new(),
+            catalog: Vec::new(),
+            receipt_path: db_dir.join("agent-kernel-receipts.sqlite"),
+            context,
+        },
+        BTreeMap::new(),
+        BTreeSet::new(),
+        Arc::new(ledger),
+        None,
+    ))
+}
+
+/// PR-9 opt-in：以同一 AgentRuntimeService 槽发布 kernel 背书 facade。
+///
+/// 仅在 `AgentKernelStartup::facade_requested()` 为真时由装配方调用；默认
+/// 路径仍由 mount_v2 发布 v2 Runtime（v2 不退役）。facade 提供方 require 内核
+/// LoopFactory/Runtime 服务，内核未 active 时 fail-closed 不发布。
 #[doc(hidden)]
 pub async fn mount_runtime_facade<H: KernelHost>(
     host: &mut H,
