@@ -1,7 +1,7 @@
 //! 技能目录和命令目录扫描的单元测试。
 
 use crate::loaders::{LoadedCommand, LoadedSkill, scan_commands, scan_skills};
-use crate::{DEFAULT_MAX_FILE_BYTES, RunContext, Shell};
+use crate::{DEFAULT_MAX_FILE_BYTES, Policy, RunContext, Shell};
 use std::{fs, path::Path};
 use tempfile::TempDir;
 
@@ -354,9 +354,44 @@ fn commands_take_their_name_from_the_path_joined_with_colons() {
 }
 
 #[test]
+fn a_command_file_without_frontmatter_is_all_body() {
+    let root = TempDir::new().unwrap();
+    write(
+        root.path(),
+        "plain.md",
+        "",
+        "# Ship it\n\nRun the release.\n",
+    );
+    // 正文的第一行是空行时，说明取第一行有内容的部分。
+    write(root.path(), "spaced.md", "", "\n\nDo the thing.\n");
+
+    let commands = scan_commands(root.path(), DEFAULT_MAX_FILE_BYTES);
+    let plain = command(&commands, "plain");
+    // 名称取自文件名，说明取正文的第一行，整个文件都是正文。
+    assert_eq!(plain.description, "Ship it");
+    assert_eq!(plain.content, "# Ship it\n\nRun the release.");
+    assert_eq!(plain.fields.policy, Policy::default());
+    assert_eq!(command(&commands, "spaced").description, "Do the thing.");
+}
+
+#[test]
+fn a_command_file_without_frontmatter_still_needs_a_body() {
+    let root = TempDir::new().unwrap();
+    write(root.path(), "blank.md", "", " \n\t\n");
+    // 文件头存在但写坏了：这样的文件不是“没有文件头”，仍然跳过。
+    write(
+        root.path(),
+        "broken.md",
+        "description: [unterminated\n",
+        "Body.",
+    );
+
+    assert!(command_names(root.path()).is_empty());
+}
+
+#[test]
 fn files_that_are_not_usable_commands_are_skipped() {
     let root = TempDir::new().unwrap();
-    write(root.path(), "plain.md", "", "No frontmatter here.\n");
     write(
         root.path(),
         "empty.md",

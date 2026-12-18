@@ -1,5 +1,7 @@
 mod operations;
 pub use operations::OperationRecordsPlugin;
+mod current_values;
+pub use current_values::CurrentValuesPlugin;
 mod storage;
 mod tool;
 pub use storage::StorageTelemetryPlugin;

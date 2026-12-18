@@ -239,7 +239,7 @@ async fn workspace_envelope_writes_one_workspace_record() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].event.session_id, None);
     assert!(records[0].envelope.is_some());
-    // 没有会话的工作区：没有接收方，不算失败也不落盘。
+    // 没有会话的工作区：工作区流客户端与会话无关，同样落一条工作区记录。
     let empty = workspace("empty");
     publisher
         .publish_envelope(
@@ -248,7 +248,12 @@ async fn workspace_envelope_writes_one_workspace_record() {
         )
         .await
         .unwrap();
-    assert_eq!(journal.position(), 1);
+    assert_eq!(journal.position(), 2);
+    let empty_records = journal
+        .read(&EventView::workspace(empty), 0, 64)
+        .unwrap()
+        .records;
+    assert_eq!(empty_records.len(), 1);
 }
 
 /// 拆旧轨后总线不再自挂监听：typed 事件没人登记映射就谁也不落账；

@@ -4,7 +4,8 @@
 //!   GET  /api/v2/slash-command          同上，供只使用 v2 前缀的客户端
 //!   POST /api/v1/slash-command/execute  body { line, session_id?, idempotency_key? }
 //!   POST /api/v2/slash-command/execute  同一处理器，供只使用 v2 前缀的客户端
-//!   POST /api/v2/session/{id}/command   body { command, arguments?, messageID?, parts? }
+//!   POST /api/v1/session/{id}/command   body { command, arguments?, messageID?, parts? }
+//!   POST /api/v2/session/{id}/command   同一处理器，供只使用 v2 前缀的客户端
 //!
 //! handler 只负责在线协议 DTO 与注册表 Service 之间转换；命令由各功能插件贡献。
 //! `execute` 的 `Submit` 结果经 `UserTurnSubmissionService` 走常规的 Turn 接纳
@@ -67,6 +68,12 @@ pub const HTTP_ROUTES: &[DeclaredRoute] = &[
     DeclaredRoute {
         method: Method::POST,
         path: "/api/v2/slash-command/execute",
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: "slash command registry is not mounted",
+    },
+    DeclaredRoute {
+        method: Method::POST,
+        path: "/api/v1/session/{session_id}/command",
         plugin_id: crate::PLUGIN_ID,
         unavailable_message: "slash command registry is not mounted",
     },
@@ -206,30 +213,33 @@ pub(crate) fn register(
         )?;
     }
 
-    let dispatching = context.clone();
-    registrar.register(
-        ctx,
-        Method::POST,
-        "/api/v2/session/{session_id}/command",
-        move |principal: Option<Extension<RequestPrincipal>>,
-              Path(session_id): Path<String>,
-              headers: HeaderMap,
-              request_dir: RequestDirectory,
-              body: Result<Json<SessionCommandRequest>, JsonRejection>| {
-            let dispatching = dispatching.clone();
-            async move {
-                session_command(
-                    &dispatching,
-                    principal,
-                    &session_id,
-                    &headers,
-                    &request_dir,
-                    body,
-                )
-                .await
-            }
-        },
-    )?;
+    // 会话命令在 v1 和 v2 的契约里都有登记，两个版本共用同一个处理器。
+    for prefix in ["/api/v1", "/api/v2"] {
+        let dispatching = context.clone();
+        registrar.register(
+            ctx,
+            Method::POST,
+            &format!("{prefix}/session/{{session_id}}/command"),
+            move |principal: Option<Extension<RequestPrincipal>>,
+                  Path(session_id): Path<String>,
+                  headers: HeaderMap,
+                  request_dir: RequestDirectory,
+                  body: Result<Json<SessionCommandRequest>, JsonRejection>| {
+                let dispatching = dispatching.clone();
+                async move {
+                    session_command(
+                        &dispatching,
+                        principal,
+                        &session_id,
+                        &headers,
+                        &request_dir,
+                        body,
+                    )
+                    .await
+                }
+            },
+        )?;
+    }
     Ok(())
 }
 
@@ -410,7 +420,7 @@ fn submission_id(idempotency_key: Option<String>) -> Result<String, ()> {
     }
 }
 
-/// `POST /api/v2/session/{session_id}/command`：客户端发送 `/名称 参数` 的入口。
+/// `POST /api/v{1,2}/session/{session_id}/command`：客户端发送 `/名称 参数` 的入口。
 ///
 /// 客户端（例如 TUI）把用户输入的 `/名称 参数` 拆成命令名和参数后发到这里，
 /// 由服务端载入对应的技能或命令并执行：
@@ -446,8 +456,9 @@ async fn session_command(
         .as_deref()
         .map(str::trim)
         .filter(|command| !command.is_empty())
+    // `parts` 不能代替 `command`。提示文字与重构前的产品一致。
     else {
-        return invalid("command is required");
+        return invalid("Command is required");
     };
     let line = match request
         .arguments
@@ -525,7 +536,7 @@ async fn session_command(
                     }),
                 )
                     .into_response(),
-                Err(response) => response,
+                Err(response) => *response,
             }
         }
     }
@@ -598,14 +609,16 @@ async fn submit_to_runtime(
     prompt: Prompt,
     agent: Option<String>,
     message_id: Option<&str>,
-) -> Result<RuntimeReceipt, Response> {
+) -> Result<RuntimeReceipt, Box<Response>> {
     let message_id = submission_id(message_id.map(|id| id.trim().to_owned()))
-        .map_err(|_| unavailable("unable to allocate message id"))?;
+        .map_err(|_| Box::new(unavailable("unable to allocate message id")))?;
     let receipt = run_agent(context, session_id, prompt, agent, Some(message_id.clone()))
         .await
-        .map_err(|error| match error {
-            AgentError::RuntimeClosed => unavailable("agent runtime is unavailable"),
-            other => runtime_error(other),
+        .map_err(|error| {
+            Box::new(match error {
+                AgentError::RuntimeClosed => unavailable("agent runtime is unavailable"),
+                other => runtime_error(other),
+            })
         })?;
     let submission_id = receipt.submission_id.to_string();
     Ok(match receipt.disposition {

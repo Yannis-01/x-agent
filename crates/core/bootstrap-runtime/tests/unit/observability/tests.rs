@@ -8,6 +8,8 @@ use std::{
 
 #[path = "tests/collector.rs"]
 mod collector;
+#[path = "tests/export_meter.rs"]
+mod export_meter;
 #[path = "tests/model_api_call.rs"]
 mod model_api_call;
 

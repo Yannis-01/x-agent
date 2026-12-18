@@ -39,7 +39,7 @@ use super::footprint::{self, Footprint, trim_budget};
 use super::state::{ReactiveSessions, begin_step};
 use super::trim::{TrimReport, apply_trim, select_trim};
 use crate::codeagent::compact::{boundary_message, compact_error_kind, summary_message};
-use crate::codeagent::event_envelope::envelope_for;
+use crate::codeagent::event_envelope::public_envelope_for;
 
 pub(super) const LOG_TARGET: &str = "codeagent_compact_reactive";
 /// 单次响应式压缩的截止时间，与自动压缩插件的取值一致。
@@ -724,7 +724,7 @@ impl CompactReactive {
         if let Err(error) = self
             .run
             .context()
-            .emit::<CompactionStartedEvent>(envelope_for::<CompactionStartedEvent, _>(
+            .emit::<CompactionStartedEvent>(public_envelope_for::<CompactionStartedEvent, _>(
                 session_id,
                 CompactionStarted {
                     operation_id: operation_id.to_owned(),
@@ -747,7 +747,7 @@ impl CompactReactive {
         if let Err(publish) = self
             .run
             .context()
-            .emit::<CompactionDeltaEvent>(envelope_for::<CompactionDeltaEvent, _>(
+            .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
                 session_id,
                 CompactionDelta {
                     operation_id: operation_id.to_owned(),
@@ -782,7 +782,7 @@ impl CompactReactive {
         if let Err(publish) = self
             .run
             .context()
-            .emit::<CompactionEndedEvent>(envelope_for::<CompactionEndedEvent, _>(
+            .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
                 session_id,
                 CompactionEnded {
                     operation_id: operation_id.to_owned(),

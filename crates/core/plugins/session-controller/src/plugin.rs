@@ -27,6 +27,7 @@ use subagent_management_contracts::SubagentCatalogService;
 mod factory;
 mod prompt_history;
 mod public_events;
+pub(crate) mod event_envelope;
 pub use factory::{Activation, Factory};
 pub use prompt_history::{PromptHistoryConfig, PromptHistoryPlugin};
 

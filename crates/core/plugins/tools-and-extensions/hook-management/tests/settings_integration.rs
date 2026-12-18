@@ -14,6 +14,10 @@ use context_management_contracts::session::{
     service::{SessionClosedEvent, SessionCreatedEvent},
     session::{SessionCloseReason, SessionClosedPayload, SessionCreatedPayload},
 };
+use context_management_contracts::session::{
+    service::session_meta_cwd::SessionCwdChangeEvent,
+    session_meta_cwd::SessionCwdChangePayload,
+};
 use hook_management_contracts::services::SessionReload;
 
 use cordis_plugin_sdk::{EventRouting, FiberHandle, Runtime};
@@ -651,6 +655,198 @@ async fn a_session_that_changed_directory_reads_the_new_directory_settings() {
     let mut req = fixture.req("live");
     req.cwd = nested;
     assert!(!service.0.invoke(req).await.unwrap().results.is_empty());
+    fiber.dispose().await.unwrap();
+    fixture.settings.dispose().await.unwrap();
+}
+
+/// Regression: the real cd path (session-meta-cwd `SessionCwdChangeEvent`) must
+/// bind the new directory and run its CwdChanged hooks, not only the external
+/// `CwdChangedHook` waterfall path.
+#[tokio::test]
+async fn a_real_cwd_change_event_binds_and_runs_the_new_directory_hooks() {
+    let fixture = Fixture::new_visible().await;
+    let host = Arc::new(Host::default());
+    let (fiber, _service) = mount(&fixture.runtime, host.clone(), vec![]).await;
+    let ctx = fixture.runtime.context();
+    ctx.notify_serial::<SessionCreatedEvent>(
+        EventRouting::GlobalOnly,
+        session_envelope(
+            "live",
+            SessionCreatedPayload {
+                cwd: fixture.root.clone(),
+                params: Default::default(),
+                parent_session_id: None,
+                parent_type: Default::default(),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let nested = fixture.root.join("nested");
+    std::fs::create_dir_all(nested.join(".cac")).unwrap();
+    std::fs::write(
+        nested.join(".cac/settings.json"),
+        definition(
+            "CwdChanged",
+            json!({"id":"nested-cwd","type":"callback","callback":{"mode":"Full","callbackId":"nested-cwd"}}),
+        )
+        .to_string(),
+    )
+    .unwrap();
+    ctx.notify_serial::<SessionCwdChangeEvent>(
+        EventRouting::GlobalOnly,
+        session_envelope(
+            "live",
+            SessionCwdChangePayload {
+                previous_directory: fixture.root.clone(),
+                directory: nested.clone(),
+                trusted: true,
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        host.calls.load(Ordering::SeqCst) >= 1,
+        "the new directory's CwdChanged hook must actually run"
+    );
+    assert!(
+        host.inputs.lock().unwrap().iter().any(|input| {
+            input["hook_event_name"] == "CwdChanged"
+                && input["new_cwd"] == nested.to_string_lossy().as_ref()
+        }),
+        "CwdChanged input must carry the new cwd"
+    );
+    fiber.dispose().await.unwrap();
+    fixture.settings.dispose().await.unwrap();
+}
+
+/// UT for the shared hook envelope defaults.
+///
+/// # Brief
+/// - Non-subagent tool events carry `agent_type: "main"`.
+/// - `transcript_path` is an empty string when no transcript is available.
+#[tokio::test]
+async fn common_envelope_defaults_agent_type_and_transcript_path() {
+    let fixture = Fixture::new().await;
+    let host = Arc::new(Host::default());
+    let (fiber, service) = mount(&fixture.runtime, host.clone(), vec![]).await;
+    fixture
+        .runtime
+        .context()
+        .notify_serial::<SessionCreatedEvent>(
+            EventRouting::GlobalOnly,
+            session_envelope(
+                "live",
+                SessionCreatedPayload {
+                    cwd: fixture.root.clone(),
+                    params: Default::default(),
+                    parent_session_id: None,
+                    parent_type: Default::default(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    service.0.invoke(fixture.req("live")).await.unwrap();
+    let inputs = host.inputs.lock().unwrap();
+    assert!(!inputs.is_empty(), "fixture callbacks must run");
+    for input in inputs.iter() {
+        assert_eq!(input["agent_type"], "main", "{input}");
+        assert_eq!(input["transcript_path"], "", "{input}");
+    }
+    fiber.dispose().await.unwrap();
+    fixture.settings.dispose().await.unwrap();
+}
+
+/// Managed plugin hooks: registration, index, scope priority, disable switch
+/// and token-protected cleanup.
+#[tokio::test]
+async fn managed_plugin_hooks_register_list_and_cleanup() {
+    let fixture = Fixture::new_visible().await;
+    let host = Arc::new(Host::default());
+    let (fiber, service) = mount(&fixture.runtime, host.clone(), vec![]).await;
+    let registration = |id: &str| {
+        HookRegistration {
+            origin: HookOrigin {
+                dialect: HookDialect::CodeAgent,
+                id: String::new(),
+                level: HookLevel::User,
+                kind: HookSourceKind::Plugin,
+                cwd: PathBuf::new(),
+                session_id: None,
+                content_hash: String::new(),
+                security: false,
+            },
+            settings: json!({"hooks": {"PreToolUse": [
+                {"hooks": [{"id": id, "type": "command", "command": "echo plugin"}]}
+            ]}}),
+        }
+    };
+    let global = PluginHookSource {
+        plugin_id: "demo@market".into(),
+        version: "1.0.0".into(),
+        scope: PluginHookScope::Global,
+        cwd: fixture.root.clone(),
+        owner_lease: "lease-a".into(),
+    };
+    let receipt = service
+        .0
+        .register_plugin(global, vec![registration("global")])
+        .unwrap();
+    let index = service.0.plugin_hooks().unwrap();
+    assert_eq!(index.len(), 1);
+    assert_eq!(index[0].plugin_id, "demo@market");
+    assert!(!index[0].source_id.contains('\\') && !index[0].source_id.contains('/'));
+    let listed = service.0.list(&fixture.root, "").unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|entry| entry.plugin_name.as_deref() == Some("demo@market"))
+    );
+
+    let project = PluginHookSource {
+        plugin_id: "demo@market".into(),
+        version: "1.0.0".into(),
+        scope: PluginHookScope::Project {
+            root: fixture.root.clone(),
+        },
+        cwd: fixture.root.clone(),
+        owner_lease: "lease-a".into(),
+    };
+    service
+        .0
+        .register_plugin(project, vec![registration("project")])
+        .unwrap();
+    let nested = fixture.root.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let listed = service.0.list(&nested, "").unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|entry| entry.config["id"] == "project")
+    );
+    assert!(
+        listed
+            .iter()
+            .all(|entry| entry.config["id"] != "global")
+    );
+
+    service.0.set_disabled(true).unwrap();
+    let listed = service.0.list(&nested, "").unwrap();
+    let plugin = listed
+        .iter()
+        .find(|entry| entry.config["id"] == "project")
+        .unwrap();
+    assert!(!plugin.enabled);
+    service.0.set_disabled(false).unwrap();
+
+    assert!(
+        !service
+            .0
+            .unregister_plugin(&index[0].source_id, receipt.token + 1)
+            .unwrap()
+    );
     fiber.dispose().await.unwrap();
     fixture.settings.dispose().await.unwrap();
 }

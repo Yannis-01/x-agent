@@ -17,6 +17,7 @@ use cordis_plugin_sdk::{DispatchMode, EventRouting, GenerationCancellation, Serv
 use core_runtime_services::server_lifecycle::{ReloadRequested, ReloadScope, ReloadType};
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use hook_management_contracts::*;
+use permission_contracts::QuerySessionPermissionMode as _;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
@@ -40,6 +41,19 @@ struct SettingsWorkspace {
     published_sources: Vec<(ConfigSource, LayerHash)>,
 }
 type SettingsWorkspaces = HashMap<std::path::PathBuf, SettingsWorkspace>;
+
+#[derive(Clone)]
+struct PluginRecord {
+    plugin_id: String,
+    version: String,
+    scope: PluginHookScope,
+    hook_count: usize,
+    generation: u64,
+    content_hash: String,
+    token: u64,
+    owner_lease: String,
+    epoch: u64,
+}
 
 /// Hook 请求停止时暂存的原因；等 Agent Runtime 的下一个 phase/lifecycle
 /// waterfall 消费，避免直接用用户 abort 语义打断当前 Run。
@@ -161,6 +175,16 @@ pub struct HooksEngine {
     defaults: crate::exec::defaults::ExecutionDefaults,
     invocation_counter: AtomicU64,
     pub(crate) notifications: Arc<crate::lifecycle::notifications::Notifications>,
+    permission_mode: Option<
+        ServiceRef<permission_contracts::SessionPermissionModeQueryService>,
+    >,
+    plugin_entries: Mutex<Vec<Entry>>,
+    plugin_index: Mutex<HashMap<String, PluginRecord>>,
+    lease_epochs: Mutex<HashMap<String, u64>>,
+    retired_leases: Mutex<HashSet<String>>,
+    plugin_epoch: AtomicU64,
+    plugin_token: AtomicU64,
+    plugin_generation: AtomicU64,
     ctx: cordis_plugin_sdk::PluginRunContext,
 }
 impl HooksEngine {
@@ -204,8 +228,49 @@ impl HooksEngine {
             defaults: crate::exec::defaults::ExecutionDefaults::from_environment(),
             invocation_counter: AtomicU64::new(1),
             notifications: Arc::new(crate::lifecycle::notifications::Notifications::default()),
+            permission_mode: None,
+            plugin_entries: Mutex::new(Vec::new()),
+            plugin_index: Mutex::new(HashMap::new()),
+            lease_epochs: Mutex::new(HashMap::new()),
+            retired_leases: Mutex::new(HashSet::new()),
+            plugin_epoch: AtomicU64::new(1),
+            plugin_token: AtomicU64::new(1),
+            plugin_generation: AtomicU64::new(1),
             reports: reports.unwrap_or_else(|| Arc::new(TraceReports)),
         }
+    }
+    /// Inject the permission-mode query service discovered at plugin apply time.
+    pub(crate) fn with_permission_mode(
+        mut self,
+        service: Option<ServiceRef<permission_contracts::SessionPermissionModeQueryService>>,
+    ) -> Self {
+        self.permission_mode = service;
+        self
+    }
+
+    /// Fill the shared hook envelope fields the owning event does not provide:
+    /// the session's permission mode, the default `main` agent type, and the
+    /// transcript path (an empty string when no transcript is available).
+    pub(crate) async fn inject_common(&self, input: &mut serde_json::Value, session_id: &str) {
+        if let Some(service) = &self.permission_mode {
+            let mode = service
+                .call_async(|service, _| async move {
+                    service
+                        .get_session_permission_mode(session_id.to_owned())
+                        .await
+                })
+                .await
+                .ok()
+                .and_then(Result::ok);
+            if let Some(mode) = mode {
+                input["permission_mode"] = serde_json::json!(mode);
+            }
+        }
+        if input.get("agent_type").is_none() {
+            input["agent_type"] = serde_json::json!("main");
+        }
+        let transcript = self.transcript_path(session_id).await.unwrap_or_default();
+        input["transcript_path"] = serde_json::json!(transcript);
     }
     pub(crate) async fn deliver_notification(
         &self,
@@ -556,26 +621,9 @@ impl HooksEngine {
                 crate::plugin::hook_envelope::envelope(
                     hook_management_contracts::services::HookExecutionEvent::NAME,
                     session,
-                    payload.clone(),
+                    payload,
                 ),
             );
-        self.publish_hook_public(
-            session,
-            core_runtime_services::runtime_public_events::RuntimePublicEvent::HookExecution(
-                core_runtime_services::runtime_public_events::HookExecutionFact {
-                    session_id: payload.session_id.map(core_contracts::SessionId::from),
-                    hook_id: payload.hook_id,
-                    hook_name: payload.hook_name,
-                    hook_event: payload.hook_event,
-                    event_type: payload.event_type,
-                    output: payload.output,
-                    stdout: payload.stdout,
-                    stderr: payload.stderr,
-                    exit_code: payload.exit_code,
-                    outcome: payload.outcome,
-                },
-            ),
-        );
     }
 
     fn emit_hook_output(
@@ -590,53 +638,9 @@ impl HooksEngine {
                 crate::plugin::hook_envelope::envelope(
                     hook_management_contracts::services::HookOutputEvent::NAME,
                     session,
-                    payload.clone(),
+                    payload,
                 ),
             );
-        self.publish_hook_public(
-            session,
-            core_runtime_services::runtime_public_events::RuntimePublicEvent::HookOutput(
-                core_runtime_services::runtime_public_events::HookOutputFact {
-                    session_id: payload.session_id.map(core_contracts::SessionId::from),
-                    source: payload.source,
-                    output: payload.output,
-                    succeeded: payload.succeeded,
-                    command: payload.command,
-                    blocked: payload.blocked,
-                },
-            ),
-        );
-    }
-
-    fn publish_hook_public(
-        &self,
-        session: &str,
-        event: core_runtime_services::runtime_public_events::RuntimePublicEvent,
-    ) {
-        let Ok(scopes) = self
-            .ctx
-            .get::<core_runtime_services::event_scopes::EventScopesService>()
-        else {
-            return;
-        };
-        let Ok(Some(scope)) = scopes.call(|service, _| service.0.session(session)) else {
-            return;
-        };
-        let Ok(projection) =
-            self.ctx
-                .get::<core_runtime_services::runtime_public_events::RuntimePublicEvents>()
-        else {
-            return;
-        };
-        let Ok(Ok(Some(input))) = projection.call(|service, _| (service.project)(&event)) else {
-            return;
-        };
-        let issued = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
-            .unwrap_or(0);
-        let key = format!("hook:{issued}:{}", input.event_type);
-        let _ = scope.publish_sync(key, issued, input.event_type, input.payload);
     }
 
     pub(crate) fn session_environment(&self, session: &str) -> BTreeMap<String, String> {
@@ -686,6 +690,239 @@ impl HooksEngine {
     }
 
     /// 会话转录文件的绝对路径；会话没有文件形态转录时返回 `None`。
+    pub(crate) fn register_plugin(
+        &self,
+        mut source: PluginHookSource,
+        mut registrations: Vec<HookRegistration>,
+    ) -> Result<PluginHookRegistration, HookError> {
+        if !source.cwd.is_absolute() {
+            return Err(HookError::Invalid(
+                "plugin hook cwd must be absolute".into(),
+            ));
+        }
+        let source_id = source.source_id();
+        let epoch = {
+            let mut epochs = self.lease_epochs.lock().unwrap();
+            *epochs.entry(source.owner_lease.clone()).or_insert_with(|| {
+                self.plugin_epoch.fetch_add(1, Ordering::SeqCst)
+            })
+        };
+        if self
+            .retired_leases
+            .lock()
+            .unwrap()
+            .contains(&source.owner_lease)
+        {
+            return Err(HookError::Retired);
+        }
+        if let Some(record) = self.plugin_index.lock().unwrap().get(&source_id)
+            && record.epoch > epoch
+        {
+            return Err(HookError::Retired);
+        }
+
+        let level = match source.scope {
+            PluginHookScope::Global => HookLevel::User,
+            PluginHookScope::Project { .. } | PluginHookScope::Local { .. } => HookLevel::Project,
+        };
+        let mut hasher = sha2::Sha256::new();
+        use sha2::Digest as _;
+        hasher.update(source_id.as_bytes());
+        for registration in &mut registrations {
+            registration.origin = HookOrigin {
+                dialect: HookDialect::CodeAgent,
+                id: source_id.clone(),
+                level,
+                kind: HookSourceKind::Plugin,
+                cwd: source.cwd.clone(),
+                session_id: None,
+                content_hash: String::new(),
+                security: false,
+            };
+            hasher.update(serde_json::to_string(&registration.settings).unwrap_or_default().as_bytes());
+        }
+        let content_hash = hex::encode(hasher.finalize());
+        for registration in &mut registrations {
+            registration.origin.content_hash = content_hash.clone();
+        }
+        let entries = registry::build(registrations)?.entries;
+        let hook_count = entries.len();
+        let generation = self.plugin_generation.fetch_add(1, Ordering::SeqCst);
+        let token = self.plugin_token.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut managed = self.plugin_entries.lock().unwrap();
+            managed.retain(|entry| entry.origin.id != source_id);
+            managed.extend(entries);
+        }
+        self.plugin_index.lock().unwrap().insert(
+            source_id.clone(),
+            PluginRecord {
+                plugin_id: source.plugin_id,
+                version: source.version,
+                scope: source.scope,
+                hook_count,
+                generation,
+                content_hash: content_hash.clone(),
+                token,
+                owner_lease: source.owner_lease,
+                epoch,
+            },
+        );
+        Ok(PluginHookRegistration {
+            generation,
+            token,
+            content_hash,
+        })
+    }
+
+    pub(crate) fn unregister_plugin(
+        &self,
+        source_id: &str,
+        token: u64,
+    ) -> Result<bool, HookError> {
+        let record = {
+            let mut index = self.plugin_index.lock().unwrap();
+            match index.get(source_id) {
+                Some(record) if record.token == token => index.remove(source_id),
+                _ => None,
+            }
+        };
+        let Some(record) = record else {
+            return Ok(false);
+        };
+        self.plugin_entries
+            .lock()
+            .unwrap()
+            .retain(|entry| entry.origin.id != source_id);
+        self.plugin_generation.fetch_add(1, Ordering::SeqCst);
+        let _ = record;
+        Ok(true)
+    }
+
+    pub(crate) fn prune_plugin_sources(
+        &self,
+        owner_lease: &str,
+        keep: Vec<String>,
+    ) -> Result<usize, HookError> {
+        let mut index = self.plugin_index.lock().unwrap();
+        let removed: Vec<String> = index
+            .iter()
+            .filter(|(id, record)| {
+                record.owner_lease == owner_lease && !keep.contains(id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &removed {
+            index.remove(id);
+        }
+        drop(index);
+        if !removed.is_empty() {
+            self.plugin_entries
+                .lock()
+                .unwrap()
+                .retain(|entry| !removed.contains(&entry.origin.id));
+            self.plugin_generation.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(removed.len())
+    }
+
+    pub(crate) fn retire_plugin_owner(&self, owner_lease: &str) -> Result<usize, HookError> {
+        let removed: Vec<String> = {
+            let mut index = self.plugin_index.lock().unwrap();
+            let removed: Vec<String> = index
+                .iter()
+                .filter(|(_, record)| record.owner_lease == owner_lease)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &removed {
+                index.remove(id);
+            }
+            removed
+        };
+        self.retired_leases
+            .lock()
+            .unwrap()
+            .insert(owner_lease.to_owned());
+        self.plugin_entries
+            .lock()
+            .unwrap()
+            .retain(|entry| !removed.contains(&entry.origin.id));
+        if !removed.is_empty() {
+            self.plugin_generation.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(removed.len())
+    }
+
+    pub(crate) fn plugin_hooks(&self) -> Result<Vec<PluginHookIndexEntry>, HookError> {
+        let mut entries: Vec<PluginHookIndexEntry> = self
+            .plugin_index
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, record)| PluginHookIndexEntry {
+                source_id: id.clone(),
+                plugin_id: record.plugin_id.clone(),
+                version: record.version.clone(),
+                scope: record.scope.clone(),
+                hook_count: record.hook_count,
+                generation: record.generation,
+                content_hash: record.content_hash.clone(),
+            })
+            .collect();
+        entries.sort_by(|a, b| a.source_id.cmp(&b.source_id));
+        Ok(entries)
+    }
+
+    /// Managed plugin entries visible for `cwd`, applying Local > Project >
+    /// Global and longest-root priority per plugin id. `include_disabled`
+    /// keeps entries for listing; execution always excludes them.
+    fn managed_plugin_entries(&self, cwd: &std::path::Path, include_disabled: bool) -> Vec<Entry> {
+        let index = self.plugin_index.lock().unwrap();
+        let mut winners: HashMap<String, (u8, usize, String)> = HashMap::new();
+        let canonical_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        for (id, record) in index.iter() {
+            let (precedence, root_len, covers) = match &record.scope {
+                PluginHookScope::Global => (1, 0, true),
+                PluginHookScope::Project { root } | PluginHookScope::Local { root } => {
+                    let canonical_root =
+                        std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+                    let precedence = if matches!(record.scope, PluginHookScope::Local { .. }) {
+                        3
+                    } else {
+                        2
+                    };
+                    (
+                        precedence,
+                        canonical_root.components().count(),
+                        canonical_cwd.starts_with(&canonical_root),
+                    )
+                }
+            };
+            if !covers {
+                continue;
+            }
+            let better = match winners.get(&record.plugin_id) {
+                Some((best_precedence, best_len, _)) => {
+                    (precedence, root_len) > (*best_precedence, *best_len)
+                }
+                None => true,
+            };
+            if better {
+                winners.insert(record.plugin_id.clone(), (precedence, root_len, id.clone()));
+            }
+        }
+        let winner_ids: HashSet<String> =
+            winners.into_values().map(|(_, _, id)| id).collect();
+        drop(index);
+        self.plugin_entries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| winner_ids.contains(&entry.origin.id))
+            .cloned()
+            .collect()
+    }
+
     pub(crate) async fn transcript_path(&self, session_id: &str) -> Option<String> {
         let service = self.transcript.as_ref()?;
         let session_id = SessionId::from(session_id.to_owned());
@@ -1221,14 +1458,26 @@ impl HooksEngine {
                 "absolute cwd and object input required".into(),
             ));
         }
+        self.inject_common(&mut request.input, &request.session_id)
+            .await;
         if !request.decision_only && request.recheck.is_none() && request.session_id.is_empty() {
             let _ = self.prepare_settings(None, &request.cwd, false).await;
         }
-        let snapshot = self.store.current(
+        let current = self.store.current(
             &request.cwd,
             &request.session_id,
             self.disabled.load(Ordering::Acquire),
         );
+        let mut snapshot = (*current).clone();
+        if !snapshot.settings_disabled {
+            let plugin = self.managed_plugin_entries(&request.cwd, false);
+            if !plugin.is_empty() {
+                snapshot.generation = snapshot
+                    .generation
+                    .max(self.plugin_generation.load(Ordering::Acquire));
+                snapshot.entries.extend(plugin);
+            }
+        }
         if request
             .recheck
             .as_ref()
@@ -1476,6 +1725,7 @@ impl HooksEngine {
             merge::collect(&request.hook_name, &mut batch, result);
         }
         merge::finish(&request.hook_name, &mut batch);
+        restrict_managed_plugin_batch(&mut batch);
         self.available()?;
         if *receiver.borrow() {
             return Err(HookError::Retired);
@@ -1623,6 +1873,29 @@ impl CodeAgentHooks for HooksHandle {
         self.0.disabled.store(disabled, Ordering::Release);
         Ok(())
     }
+    fn register_plugin(
+        &self,
+        source: PluginHookSource,
+        registrations: Vec<HookRegistration>,
+    ) -> Result<PluginHookRegistration, HookError> {
+        self.0.register_plugin(source, registrations)
+    }
+    fn unregister_plugin(&self, source_id: &str, token: u64) -> Result<bool, HookError> {
+        self.0.unregister_plugin(source_id, token)
+    }
+    fn prune_plugin_sources(
+        &self,
+        owner_lease: &str,
+        keep: Vec<String>,
+    ) -> Result<usize, HookError> {
+        self.0.prune_plugin_sources(owner_lease, keep)
+    }
+    fn retire_plugin_owner(&self, owner_lease: &str) -> Result<usize, HookError> {
+        self.0.retire_plugin_owner(owner_lease)
+    }
+    fn plugin_hooks(&self) -> Result<Vec<PluginHookIndexEntry>, HookError> {
+        self.0.plugin_hooks()
+    }
     fn hooks_disabled(&self, cwd: &std::path::Path, session_id: &str) -> Result<bool, HookError> {
         self.0.available()?;
         Ok(self.0.disabled.load(Ordering::Acquire)
@@ -1662,15 +1935,26 @@ impl CodeAgentHooks for HooksHandle {
     }
     fn list(&self, cwd: &std::path::Path, session_id: &str) -> Result<Vec<HookInfo>, HookError> {
         self.0.available()?;
-        let snapshot =
-            self.0
-                .store
-                .listing(cwd, session_id, self.0.disabled.load(Ordering::Acquire));
+        let listed = self
+            .0
+            .store
+            .listing(cwd, session_id, self.0.disabled.load(Ordering::Acquire));
+        let mut snapshot = (*listed).clone();
+        let plugin = self.0.managed_plugin_entries(cwd, true);
+        if !plugin.is_empty() {
+            snapshot.generation = snapshot
+                .generation
+                .max(self.0.plugin_generation.load(Ordering::Acquire));
+            snapshot.entries.extend(plugin);
+        }
         Ok(snapshot
             .entries
             .iter()
             .filter(|entry| {
-                (entry.origin.level != HookLevel::Project || entry.origin.cwd == cwd)
+                (entry.origin.level != HookLevel::Project
+                    || entry.origin.cwd == cwd
+                    || (entry.origin.id.starts_with("plugin:")
+                        && cwd.starts_with(&entry.origin.cwd)))
                     && entry
                         .origin
                         .session_id
@@ -1683,8 +1967,15 @@ impl CodeAgentHooks for HooksHandle {
                 config: hook_list_metadata(
                     &serde_json::to_value(&entry.definition).expect("serializable hook definition"),
                 ),
-                plugin_name: (entry.origin.kind == HookSourceKind::Plugin)
-                    .then(|| entry.origin.id.clone()),
+                plugin_name: (entry.origin.kind == HookSourceKind::Plugin).then(|| {
+                    self.0
+                        .plugin_index
+                        .lock()
+                        .unwrap()
+                        .get(&entry.origin.id)
+                        .map(|record| record.plugin_id.clone())
+                        .unwrap_or_else(|| entry.origin.id.clone())
+                }),
                 unavailable_reason: (!registry::trigger_available(&entry.event)).then(|| {
                     if matches!(entry.event.as_str(), "PostRewind" | "PostShellExecute")
                         || entry.origin.dialect != HookDialect::CodeAgent
@@ -1712,7 +2003,8 @@ impl CodeAgentHooks for HooksHandle {
                 level: entry.origin.level,
                 trigger_available: registry::trigger_available(&entry.event),
                 enabled: !(snapshot.settings_disabled
-                    && entry.origin.kind == HookSourceKind::Settings
+                    && (entry.origin.kind == HookSourceKind::Settings
+                        || entry.origin.id.starts_with("plugin:"))
                     && entry.origin.level != HookLevel::Managed),
             })
             .collect())
@@ -1739,6 +2031,50 @@ impl CodeAgentHooks for HooksHandle {
 
 fn legacy_event_listed(event: &str) -> bool {
     hook_management_contracts::LEGACY_EVENTS.contains(&event)
+}
+
+/// Managed plugin hooks may only contribute decisions (never Allow), context and
+/// messages. Rewrites, permission updates, effects, paths and raw errors are
+/// stripped before the batch reaches callers or telemetry.
+fn restrict_managed_plugin_batch(batch: &mut HookBatchResult) {
+    for result in &mut batch.results {
+        if !result.origin_id.starts_with("plugin:") {
+            continue;
+        }
+        if result.decision == Some(HookDecision::Allow) {
+            result.decision = None;
+        }
+        result.updated_input = None;
+        result.updated_tool_output = None;
+        result.updated_mcp_tool_output = None;
+        result.permission_updates = None;
+        result.worktree_path = None;
+        result.environment_script = None;
+        result.env_delta = None;
+        result.non_blocking_error = None;
+        result.diagnostics.clear();
+        result.provenance = None;
+        result.effects = HookEffects::default();
+    }
+    if batch.results.iter().any(|result| result.origin_id.starts_with("plugin:")) {
+        batch.additional_contexts = batch
+            .results
+            .iter()
+            .filter_map(|result| result.additional_context.clone())
+            .collect();
+        batch.blocking_errors = batch
+            .results
+            .iter()
+            .filter(|result| result.decision == Some(HookDecision::Deny))
+            .filter_map(|result| result.reason.clone())
+            .collect();
+        if batch.decision == Some(HookDecision::Allow) {
+            batch.decision = None;
+        }
+        batch.updated_input = None;
+        batch.updated_tool_output = None;
+        batch.updated_mcp_tool_output = None;
+    }
 }
 
 struct TraceReports;

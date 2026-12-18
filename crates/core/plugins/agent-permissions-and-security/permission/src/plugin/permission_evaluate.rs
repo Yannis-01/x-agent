@@ -271,6 +271,12 @@ impl Plugin for PermissionEvaluatePlugin {
         let rules = Arc::new(
             ManagePermissionRules::new(Arc::new(MemoryRuleStore::default()), matchers)
                 .with_notifications(Arc::new(move |scope, revision, rules| {
+                    // 进程级规则变更（无会话也无工作区）没有对外接收者：保持旧投影的静默语义。
+                    if scope.session.is_empty()
+                        && scope.workspace.as_deref().unwrap_or_default().is_empty()
+                    {
+                        return Ok(());
+                    }
                     let payload = rules_updated_event(revision, rules);
                     // 会话级规则归属会话；目录级规则没有会话，归属写在目录上。
                     let event = crate::event_envelope::envelope::<PermissionRulesUpdated>(

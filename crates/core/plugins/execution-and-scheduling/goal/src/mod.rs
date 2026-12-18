@@ -10,6 +10,7 @@
 //! - [`wire`]：目标的对外格式，以及从目标文本推断检查点策略。
 //! - [`service`]：业务接口，负责校验、状态迁移、用量核算和写入。
 //! - [`events`]：目标更新事件 `session.goal.updated`：把业务接口的通知接到 Cordis 的事件上。
+//! - [`event_envelope`]：目标更新事件的信封编号与时间生成（统一信封的外层字段）。
 //! - [`prompt`]：续推消息的正文，以及把目标文本当作不可信数据包装。
 //! - [`continuation`]：一次 Run 结束后是否续推的判断，以及接在 Runtime 事件上的两个监听器。
 //! - [`evidence`]：把这次 Run 的会话消息渲染成评估器阅读的证据。
@@ -30,6 +31,7 @@ pub mod attachments;
 pub mod clock;
 pub mod command;
 pub mod continuation;
+mod event_envelope;
 pub mod evaluation;
 pub mod events;
 pub mod evidence;

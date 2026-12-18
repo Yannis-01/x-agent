@@ -60,8 +60,19 @@ impl HookHost for CoreHookHost {
         &'a self,
         _call: &'a HookInvocation,
     ) -> HookFuture<'a, BTreeMap<String, String>> {
-        // 没有会话环境变量载体，不把进程环境当作会话环境注入。
-        Box::pin(async { Ok(BTreeMap::new()) })
+        // 没有会话环境变量载体，不把进程环境当作会话环境注入；但允许宿主
+        // 显式把钩子子进程的 HOME 指到可写目录。
+        let mut environment = BTreeMap::new();
+        if let Some(home) = std::env::var_os("CODEAGENT_HOOK_HOME")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+        {
+            let _ = std::fs::create_dir_all(&home);
+            let home = home.to_string_lossy().into_owned();
+            environment.insert("HOME".to_owned(), home.clone());
+            environment.insert("USERPROFILE".to_owned(), home);
+        }
+        Box::pin(async move { Ok(environment) })
     }
 
     fn authorize_http<'a>(

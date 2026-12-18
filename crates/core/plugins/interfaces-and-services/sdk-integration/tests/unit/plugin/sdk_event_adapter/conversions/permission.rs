@@ -1,5 +1,6 @@
 //! 权限事件转换：新格式转换为 SDK 字段，历史格式交回调用方原样输出，结果能按 SDK 类型解码。
 use super::*;
+use crate::plugin::sdk_event_adapter::adapt_public_event;
 use core_contracts::sse_event::EnvelopeVisibility;
 use core_wire::events::permission::{
     EventPermissionAskedProperties, EventPermissionModeChangedProperties,
@@ -99,6 +100,67 @@ fn sdv_asked_omits_tool_without_both_ids() {
         adapted("permission.asked", both)["tool"],
         json!({ "messageID": "msg-1", "callID": "call-1" })
     );
+}
+
+/// SDV for the extras of the asked event.
+/// # Brief
+/// The internal `extras` object is carried into the SDK event unchanged and decodes as the SDK type.
+#[test]
+fn sdv_asked_carries_extras_unchanged() {
+    let properties = adapted(
+        "permission.asked",
+        json!({
+            "request_id": "perm-1",
+            "tool": "Bash",
+            "input": { "command": "git status" },
+            "patterns": [],
+            "always": [],
+            "extras": { "subagent": { "team": "blue" }, "attempt": 2 }
+        }),
+    );
+    assert_eq!(
+        properties["extras"],
+        json!({ "subagent": { "team": "blue" }, "attempt": 2 })
+    );
+    let sdk: EventPermissionAskedProperties = serde_json::from_value(properties).unwrap();
+    assert_eq!(sdk.extras.as_ref().and_then(|e| e.get("attempt")), Some(&json!(2)));
+}
+
+/// SDV for the absence of extras.
+/// # Brief
+/// An internal event without `extras` produces an SDK event without the field.
+#[test]
+fn sdv_asked_omits_extras_when_absent() {
+    let properties = adapted(
+        "permission.asked",
+        json!({
+            "request_id": "perm-1",
+            "tool": "Bash",
+            "input": {},
+            "patterns": [],
+            "always": []
+        }),
+    );
+    assert!(properties.get("extras").is_none(), "{properties}");
+}
+
+/// SDV for a malformed extras object.
+/// # Brief
+/// `extras` that is not an object fails conversion instead of being dropped silently.
+#[test]
+fn sdv_asked_rejects_non_object_extras() {
+    let result = asked(&event(
+        "permission.asked",
+        json!({
+            "request_id": "perm-1",
+            "tool": "Bash",
+            "input": {},
+            "patterns": [],
+            "always": [],
+            "extras": "not-an-object"
+        }),
+    ));
+    assert!(matches!(result, Err(SseOutputError::ConversionFailed)));
 }
 
 /// SDV for the resolved event.
@@ -315,4 +377,135 @@ fn sdv_invalid_new_format_fails() {
         };
         assert!(failed.is_err(), "{kind}: {source}");
     }
+}
+
+/// SDV for the table keys of the approval envelope-path permission events.
+/// # Brief
+/// The four approval events land in the ledger under their process event names; the table maps
+/// each domain name and its legacy wire name to the same adapter, so both generations produce the
+/// byte-identical SDK event.
+#[test]
+fn sdv_approval_domain_name_keys_translate_envelope_records() {
+    let asked_source = json!({
+        "request_id": "perm-1",
+        "tool": "Bash",
+        "input": { "command": "git status" },
+        "patterns": ["Bash(git status)"],
+        "always": ["Bash(git push)"],
+        "call_id": "call-1",
+        "message_id": "msg-1"
+    });
+    let asked_wire = json!({
+        "id": "perm-1",
+        "permission": "Bash",
+        "patterns": ["Bash(git status)"],
+        "always": ["Bash(git push)"],
+        "metadata": { "command": "git status" },
+        "tool": { "messageID": "msg-1", "callID": "call-1" },
+        "sessionID": "s"
+    });
+    let domain_asked = adapt_public_event(&event(
+        "permission-approval/request.asked",
+        asked_source.clone(),
+    ))
+    .expect("a domain-name asked record adapts");
+    let legacy_asked = adapt_public_event(&event("permission.asked", asked_source))
+        .expect("a legacy asked record adapts");
+    assert_eq!(domain_asked, ("permission.asked".to_owned(), asked_wire));
+    assert_eq!(domain_asked, legacy_asked);
+
+    let timeout_source = json!({ "request_id": "perm-1", "reason": "wait timed out" });
+    let timeout_wire = json!({ "requestId": "perm-1", "reason": "wait timed out" });
+    let domain_timeout = adapt_public_event(&event(
+        "permission-approval/request.timed_out",
+        timeout_source.clone(),
+    ))
+    .expect("a domain-name timeout record adapts");
+    let legacy_timeout = adapt_public_event(&event("permission.timeout", timeout_source))
+        .expect("a legacy timeout record adapts");
+    assert_eq!(domain_timeout, ("permission.timeout".to_owned(), timeout_wire));
+    assert_eq!(domain_timeout, legacy_timeout);
+
+    let resolved_source =
+        json!({ "request_id": "perm-1", "outcome": "approved", "reply": "once", "revision": 3 });
+    let resolved_wire = json!({
+        "sessionID": "s",
+        "requestID": "perm-1",
+        "reply": "once",
+        "effective_reply": "once"
+    });
+    let domain_resolved = adapt_public_event(&event(
+        "permission-approval/request.resolved",
+        resolved_source.clone(),
+    ))
+    .expect("a domain-name resolved record adapts");
+    let legacy_resolved = adapt_public_event(&event("permission.replied", resolved_source))
+        .expect("a legacy resolved record adapts");
+    assert_eq!(domain_resolved, ("permission.replied".to_owned(), resolved_wire));
+    assert_eq!(domain_resolved, legacy_resolved);
+
+    let effect_source = json!({
+        "request_id": "perm-1",
+        "outcome": "applied",
+        "effective_reply": "always",
+        "revision": 4
+    });
+    let effect_wire = json!({
+        "sessionID": "s",
+        "requestID": "perm-1",
+        "reply": "always",
+        "effective_reply": "always"
+    });
+    let domain_effect = adapt_public_event(&event(
+        "permission-approval/request.effect_resolved",
+        effect_source.clone(),
+    ))
+    .expect("a domain-name effect record adapts");
+    let legacy_effect = adapt_public_event(&event("permission.replied", effect_source))
+        .expect("a legacy effect record adapts");
+    assert_eq!(domain_effect, ("permission.replied".to_owned(), effect_wire));
+    assert_eq!(domain_effect, legacy_effect);
+}
+
+/// SDV for the table keys of the envelope-path permission events.
+/// # Brief
+/// Records written through the envelope path carry the process event names; the table maps both
+/// generations to the same adapters, so a domain-name record and a legacy wire-name record
+/// produce the same SDK event.
+#[test]
+fn sdv_domain_name_keys_translate_envelope_records() {
+    let mode_properties = json!({ "mode": "plan", "revision": 2 });
+    let mode_wire = json!({ "sessionID": "s", "mode": "plan", "available": true });
+    let domain_mode = adapt_public_event(&event(
+        "permission/session.mode_changed",
+        mode_properties.clone(),
+    ))
+    .expect("a domain-name mode record adapts");
+    let legacy_mode = adapt_public_event(&event("permission.mode_changed", mode_properties))
+        .expect("a legacy mode record adapts");
+    assert_eq!(domain_mode, ("permission.mode_changed".to_owned(), mode_wire));
+    assert_eq!(domain_mode, legacy_mode);
+
+    let rules_source = json!({
+        "allow_rules": { "localSettings": ["Bash(git status)"] },
+        "deny_rules": {},
+        "ask_rules": { "session": ["Bash(git push)"] },
+        "revision": 5
+    });
+    let rules_wire = json!({
+        "sessionID": "s",
+        "allowRules": { "localSettings": ["Bash(git status)"] },
+        "denyRules": {},
+        "askRules": { "session": ["Bash(git push)"] }
+    });
+    let domain_rules =
+        adapt_public_event(&event("permission/rules.updated", rules_source.clone()))
+            .expect("a domain-name rules record adapts");
+    let legacy_rules = adapt_public_event(&event("permission.rules_updated", rules_source))
+        .expect("a legacy rules record adapts");
+    assert_eq!(
+        domain_rules,
+        ("permission.rules_updated".to_owned(), rules_wire)
+    );
+    assert_eq!(domain_rules, legacy_rules);
 }

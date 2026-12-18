@@ -15,7 +15,7 @@ use context_management_contracts::transcript::transcript::{
 use serde_json::Value;
 
 /// `MetadataChanged` 事件的盘上 `subtype`。
-pub const METADATA_SUBTYPE: &str = "metadata_changed";
+pub use crate::codeagent::session::codec::METADATA_SUBTYPE;
 
 /// 旧条目投影使用的写入方名：这些插件在目标态会通过统一 KV 写入同名键。
 ///

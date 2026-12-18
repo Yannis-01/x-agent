@@ -21,6 +21,7 @@
 mod builtin;
 mod catalog;
 mod config;
+mod hooks;
 mod http;
 mod install;
 mod manifest;

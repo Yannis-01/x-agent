@@ -98,6 +98,7 @@ mod feature_flags;
 mod public_events;
 mod remote_settings;
 mod settings;
+mod config_envelope;
 pub use factory::{Activation, Factory};
 pub use feature_flags::FeatureFlagsPlugin;
 pub use settings::{ModelProviderSettings, SettingsPlugin, UserGlobalSettings};

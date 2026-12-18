@@ -12,7 +12,12 @@ pub struct LspUpdatedEvent {
     pub properties: LspUpdatedProperties,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 状态取值。序列化名与读侧翻译的对外词表一致（`initialized` 等），
+/// 注册器形态的信封映射要求载荷可序列化。
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum LspStatus {
     Initialized,
     Reinitializing,
@@ -20,7 +25,7 @@ pub enum LspStatus {
     Failed,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LspUpdatedProperties {
     /// 这次变化所属的工作目录。
     pub workspace: String,

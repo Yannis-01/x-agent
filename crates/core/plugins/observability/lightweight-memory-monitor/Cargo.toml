@@ -1,0 +1,50 @@
+[package]
+name = "codeagent-plugin-lightweight-memory-monitor"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "轻量内存监控插件：周期采集进程内存与活跃会话数，保存样本并经 ITF-I16 导出指标"
+
+[package.metadata.codeagent]
+domain = "observability"
+plugin_id = "lightweight_memory_monitor"
+logical_plugins = ["lightweight_memory_monitor"]
+source_components = ["lightweight-memory-monitor"]
+
+[dependencies]
+cordis-plugin-sdk = { workspace = true }
+core-contracts = { workspace = true }
+core-plugin-catalog = { path = "../../../../../crates/core/contracts/core-plugin-catalog" }
+core-runtime-services = { path = "../../../contracts/core-runtime-services" }
+environment-management-contracts = { workspace = true }
+lightweight-memory-monitor-contracts = { workspace = true }
+observability-service-contracts = { workspace = true }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+tracing = "0.1"
+thiserror = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_System_SystemInformation",
+] }
+
+[dev-dependencies]
+codeagent-plugin-environment-management = { path = "../../infrastructure/environment-management", features = [
+    "test-support",
+] }
+codeagent-plugin-observability-service = { path = "../observability-service" }
+opentelemetry = { version = "0.31", default-features = false, features = ["metrics"] }
+opentelemetry_sdk = { version = "0.31", default-features = false, features = [
+    "metrics",
+    "experimental_metrics_custom_reader",
+] }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }

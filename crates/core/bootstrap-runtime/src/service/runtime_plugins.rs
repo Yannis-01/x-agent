@@ -28,6 +28,9 @@ use codeagent_plugin_extension_management::{
     PluginManagerPlugin, PluginManagerService, TrustedKeyRing,
 };
 use codeagent_plugin_git::{GitPlugin, GitPluginConfig};
+use codeagent_plugin_lightweight_memory_monitor::{
+    LightweightMemoryMonitorPlugin, MemoryMonitorConfig,
+};
 use codeagent_plugin_memory_management::{MemoryService, SqliteMemoryPlugin};
 use codeagent_plugin_plugin_management::{PluginConfig, PluginManagementPlugin};
 use codeagent_plugin_sandbox_isolation::executor::{ExecutorPlugin, ExecutorService};
@@ -122,6 +125,7 @@ use cordis_rs::{DispatchError, FiberState, Service};
 use core_contracts::PluginId;
 use fs_contracts::services::FileSystemService;
 use git_contracts::GitService;
+use lightweight_memory_monitor_contracts::services::MemorySamplingService;
 use mcp_contracts::McpService;
 use plugin_management_contracts::PluginManagementService;
 use skill_command_contracts::{
@@ -614,9 +618,9 @@ pub(super) async fn mount_context(
     data_dir: &Path,
     session_root: &Path,
 ) -> io::Result<()> {
-    // 配置根目录沿用现网布局 `<data-dir>/.cac`：会话转录落在其下的 `projects/`，与技能、命令和
-    // 设置的目录保持一致。session-meta 与 file-backup 的存储也放在这里。
-    let config_home = session_root.join(".cac");
+    // 会话转录落在数据根目录下的 `projects/`，session-meta 与 file-backup 也存放在这里。
+    // ACP 宿主可以单独指定会话根目录；未指定时沿用服务数据根目录。
+    let config_home = session_root.to_path_buf();
     runtime
         .mount_service::<_, TranscriptService>(Transcript::new(), ())
         .await?;
@@ -1194,6 +1198,15 @@ pub(super) async fn mount_agent_runtime(
         refreeze_kernel_catalog(runtime, state, tools, data_dir).await?;
     }
 
+    // 轻量内存监控只依赖装配链开头的当前值登记服务与可选的启动方式，放在业务插件之后。
+    // 采样默认关闭：不设置环境变量时插件只发布一个返回空的样本查询服务。
+    runtime
+        .mount_service::<_, MemorySamplingService>(
+            LightweightMemoryMonitorPlugin::default(),
+            MemoryMonitorConfig::default(),
+        )
+        .await?;
+
     extension_sidecar::mount_extension_sidecar(runtime, state, data_dir).await
 }
 
@@ -1353,7 +1366,7 @@ async fn mount_agent_team(
         tracing::warn!("the file system service is absent; the agent team plugin is not mounted");
         return Ok(());
     };
-    let teams_root = data_dir.join(".cac").join("teams");
+    let teams_root = data_dir.join("teams");
     if let Some(service) = startup_runtime {
         use codeagent_plugin_agent_team::team::{ArchiveLayer, TeamPaths};
         let archive = ArchiveLayer::new(
@@ -1485,7 +1498,7 @@ pub(super) async fn mount_session_controller(
             PluginId::from(HISTORY_SLOT),
             codeagent_plugin_session_controller::PromptHistoryPlugin,
             codeagent_plugin_session_controller::PromptHistoryConfig {
-                config_home: data_dir.join(".cac"),
+                config_home: data_dir.to_path_buf(),
             },
         )
         .await?;

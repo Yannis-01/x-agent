@@ -76,7 +76,7 @@ async fn default_http_stream_keeps_legacy_frames_and_process_events_out_of_works
 }
 
 #[tokio::test]
-async fn global_config_updates_reach_only_the_unfiltered_global_stream() {
+async fn global_config_updates_reach_the_global_stream_and_every_workspace_view() {
     use codeagent_plugin_configuration_and_feature_flags::{
         SettingsPlugin, settings::SettingsPaths,
     };
@@ -223,9 +223,11 @@ async fn global_config_updates_reach_only_the_unfiltered_global_stream() {
     )
     .unwrap();
     assert_eq!(snapshot["theme"].as_str().map(str::len), Some(large.len()));
+    // 统一信封路径（全局发）：全局流一条；带发布方信封的进程级记录落
+    // `global_delivery`，每个工作区视图（含按工作区过滤的全局视图）也各见一份。
     assert_eq!(count(EventView::global(None)), 3);
-    assert_eq!(count(EventView::global(Some(key.clone()))), 0);
-    assert_eq!(count(EventView::workspace(key)), 0);
+    assert_eq!(count(EventView::global(Some(key.clone()))), 3);
+    assert_eq!(count(EventView::workspace(key)), 3);
     drop(global);
     runtime.shutdown().await.unwrap();
 }

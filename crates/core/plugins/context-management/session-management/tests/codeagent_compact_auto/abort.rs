@@ -19,6 +19,7 @@ fn aborting(session: &SessionId, run: &str) -> AgentLifecycle {
         identity: AgentIdentity {
             session_id: session.clone(),
             ..AgentIdentity::default()
+            ..Default::default()
         },
         agent_state: AgentState {
             status: VisibilityStatus::Busy,

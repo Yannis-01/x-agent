@@ -173,6 +173,7 @@ fn pending_request_conforms_to_sdk_schema() {
         cancelled_by: None,
         notes: Vec::new(),
         identity: None,
+        extras: Default::default(),
     });
     let items = std::slice::from_ref(&pending);
     assert!(pending_requests(items, Some("other")).unwrap().is_empty());

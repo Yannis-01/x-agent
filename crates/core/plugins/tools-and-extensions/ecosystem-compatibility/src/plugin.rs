@@ -104,12 +104,22 @@ impl Plugin for ExtensionSidecarPlugin {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension unit activation setup failed");
             return Err(error);
         }
-        // session-scoped 桥接上这些 hook 只服务带会话策略的插件扩展（见
-        // `HookAudience`），因此无条件安装，避免“先挂载、后登记”时漏装。
+        // 工具策略进程级注册，但派发按会话过滤：会话级 bridge 只把钩子发给该会话
+        // 已授权的插件，不会成为其他会话的审批处理器。
         if let Err(error) =
-            hooks::install_tool_hooks(&context, &config.bridge, config.scope.clone()).await
+            hooks::install_tool_before(&context, &config.bridge, config.scope.clone()).await
         {
-            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar tool hook setup failed");
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar tool-before setup failed");
+            return Err(error);
+        }
+        if let Err(error) =
+            hooks::install_tool_after(&context, &config.bridge, config.scope.clone()).await
+        {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar tool-after setup failed");
+            return Err(error);
+        }
+        if let Err(error) = hooks::install_permission_ask(&context, &config.bridge).await {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar permission setup failed");
             return Err(error);
         }
         let event_task = match hooks::install_event_notify(&context, &config.bridge) {

@@ -14,6 +14,11 @@ use agent_runtime_contracts::agent_kernel::{
     DurableEvent, EphemeralDelta, EventPublishReceipt, EventSink, ObservationAccepted,
     RequestAuditRecord,
 };
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    MessageDisplayInput, MessageDisplayWaterfall,
+};
+use agent_runtime_contracts::execution_and_scheduling::RunId as ContractRunId;
+use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::agent_kernel::{KernelError, KernelErrorCode};
 use core_contracts::sse_event::EventAppendInput;
 use futures_util::future::BoxFuture;
@@ -43,6 +48,8 @@ pub struct SseEventSink {
     contexts: Option<Arc<dyn LoopHostContexts>>,
     /// 按调用编号取「请求执行的工具名称」：审批请求据此告诉用户是哪个工具在请求执行。
     tool_names: Option<Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>>,
+    /// 文本增量展示前的变换出口；None 时保留原始展示文本。
+    message_display: Option<PluginRunContext>,
     preview: Mutex<broadcast::Sender<EphemeralDelta>>,
     audit: Mutex<Vec<RequestAuditRecord>>,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
@@ -72,6 +79,7 @@ impl SseEventSink {
             workspace,
             contexts: None,
             tool_names: None,
+            message_display: None,
             preview: Mutex::new(preview),
             audit: Mutex::new(Vec::new()),
             clock,
@@ -82,6 +90,55 @@ impl SseEventSink {
     pub fn with_contexts(mut self, contexts: Option<Arc<dyn LoopHostContexts>>) -> Self {
         self.contexts = contexts;
         self
+    }
+
+    /// 注入展示变换出口：发布文本增量前派发 `MessageDisplayWaterfall`。
+    pub fn with_message_display(mut self, context: Option<PluginRunContext>) -> Self {
+        self.message_display = context;
+        self
+    }
+
+    /// `MessageDisplay`：文本增量展示前可等待变换；返回 `Some` 时替换展示文本。
+    async fn display_transform(&self, delta: &EphemeralDelta) -> Option<String> {
+        use agent_runtime_contracts::agent_kernel::DeltaKind;
+        if !matches!(delta.kind, DeltaKind::Text) {
+            return None;
+        }
+        let context = self.message_display.as_ref()?;
+        let turn = self
+            .lock_audit()
+            .ok()?
+            .iter()
+            .rev()
+            .find(|record| record.run_id == delta.run_id && record.attempt_id == delta.attempt_id)?
+            .turn_id
+            .clone();
+        let host = self
+            .contexts
+            .as_ref()?
+            .context_for(&turn, &delta.run_id)?;
+        let fact = agent_core_kernel::r#loop::model_response_id(&delta.attempt_id);
+        let message_id = super::projector::message_id(&turn, &fact).ok()?;
+        let text = delta
+            .payload
+            .content
+            .get("text")?
+            .as_str()?
+            .to_owned();
+        let input = MessageDisplayInput {
+            session_id: core_contracts::SessionId::from(host.session_id.clone()),
+            run_id: ContractRunId::new(delta.run_id.as_str()),
+            turn_id: turn,
+            message_id,
+            part_id: delta.segment_id.as_str().to_owned(),
+            delta: text,
+            final_batch: false,
+        };
+        context
+            .waterfall::<MessageDisplayWaterfall, _, _>(input, |_| async { Ok(None) })
+            .await
+            .ok()
+            .flatten()
     }
 
     /// 注入「按调用编号取工具名称」的查询（生产装配用）。
@@ -329,6 +386,12 @@ fn map_failure(failure: PublicationFailure) -> KernelError {
 impl EventSink for SseEventSink {
     fn ephemeral<'a>(&'a self, delta: EphemeralDelta) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
+            let mut delta = delta;
+            if let Some(display) = self.display_transform(&delta).await
+                && let Some(content) = delta.payload.content.as_object_mut()
+            {
+                content.insert("text".into(), serde_json::Value::String(display));
+            }
             // 瞬态预览：失败（无接收端）不改写任何已提交事实，也不写 journal。
             let guard = self.preview.lock().map_err(|_| {
                 KernelError::new(

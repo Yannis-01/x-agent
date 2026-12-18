@@ -269,7 +269,7 @@ fn summary(name: &str, record: &MarketplaceRecord) -> MarketplaceSummary {
 
 /// 插件目录。
 pub struct PluginCatalog {
-    config: PluginConfig,
+    pub(crate) config: PluginConfig,
     pub(crate) inline_dirs: Vec<PathBuf>,
     settings: Option<SettingsAccess>,
     catalogs: ComponentCatalogs,
@@ -279,6 +279,11 @@ pub struct PluginCatalog {
     registrations: Mutex<Registrations>,
     /// 已经登记到 MCP 模块的服务器，登记名到它的来源和配置。
     registered_mcp: Mutex<BTreeMap<String, RegisteredMcp>>,
+    /// 受管插件钩子：每个 catalog 实例一个秘密 lease，按来源记录注册 token。
+    pub(crate) hook_service:
+        Option<std::sync::Arc<hook_management_contracts::services::CodeAgentHooksService>>,
+    pub(crate) hook_owner_lease: String,
+    pub(crate) owned_hooks: Mutex<std::collections::HashMap<String, (u64, String)>>,
     /// 串行化重新登记，两次并发的登记不会交错地添加和移除服务器。
     reconciling: tokio::sync::Mutex<()>,
     /// 最近一次 reconcile 构造出的已启用实例。扩展服务可能晚于插件管理挂载，
@@ -306,6 +311,9 @@ impl PluginCatalog {
             mutation: tokio::sync::Mutex::new(()),
             registrations: Mutex::new(Registrations::default()),
             registered_mcp: Mutex::new(BTreeMap::new()),
+            hook_service: None,
+            hook_owner_lease: crate::hooks::new_hook_owner_lease(),
+            owned_hooks: Mutex::new(std::collections::HashMap::new()),
             reconciling: tokio::sync::Mutex::new(()),
             instance_cache: RwLock::new(Vec::new()),
             last_extension_report: Mutex::new(None),
@@ -592,6 +600,9 @@ impl PluginCatalog {
     /// 按当前的记录和启用状态，重新登记插件携带的技能、命令、子代理和 MCP
     /// 服务器。
     pub async fn reconcile(&self) {
+        if self.retired.load(Ordering::Acquire) {
+            return;
+        }
         self.reconcile_reported().await;
     }
 
@@ -732,6 +743,7 @@ impl PluginCatalog {
             .write()
             .unwrap_or_else(|error| error.into_inner()) = instances.clone();
         let _ = self.reconcile_extensions_locked(&instances).await;
+        self.reconcile_hooks(&instances).await;
         reconciled
     }
 
@@ -973,6 +985,16 @@ impl PluginCatalog {
         }
         if let Ok(mut registrations) = self.registrations.lock() {
             *registrations = Registrations::default();
+        }
+        if let Some(hooks) = &self.hook_service {
+            for _ in 0..3 {
+                if hooks.0.retire_plugin_owner(&self.hook_owner_lease).is_ok() {
+                    break;
+                }
+            }
+        }
+        if let Ok(mut owned) = self.owned_hooks.lock() {
+            owned.clear();
         }
     }
 

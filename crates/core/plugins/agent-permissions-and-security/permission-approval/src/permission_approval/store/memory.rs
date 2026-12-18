@@ -432,6 +432,7 @@ impl MemoryApprovalStore {
             cancelled_by: None,
             notes: Vec::new(),
             identity: command.request.identity.clone(),
+            extras: command.request.extras.clone(),
         };
         let record = AskRecord {
             view: view.clone(),

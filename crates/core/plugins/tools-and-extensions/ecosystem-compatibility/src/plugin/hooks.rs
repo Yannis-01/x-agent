@@ -18,9 +18,8 @@ use codeagent_compatibility_plugin_host_manager::{
 };
 use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
 use codeagent_plugin_tool_runtime::{
-    ToolAfterPolicyConfig, ToolAfterPolicyPlugin, ToolAskHandlerConfig, ToolAskHandlerPlugin,
-    ToolBeforePolicyConfig, ToolBeforePolicyPlugin, ToolInputRewriterConfig,
-    ToolInputRewriterPlugin,
+    ToolAfterPolicyConfig, ToolAfterPolicyPlugin, ToolBeforePolicyConfig, ToolBeforePolicyPlugin,
+    ToolInputRewriterConfig, ToolInputRewriterPlugin,
 };
 use context_management_contracts::DecisionAction;
 use context_management_contracts::EventEnvelope;
@@ -34,10 +33,12 @@ use context_management_contracts::session_management::compact::{
 use context_management_contracts::session_management::service::compact::{
     CompactPostCompactEvent, CompactPreCompactEvent,
 };
-use cordis_plugin_sdk::{Listener, PluginRunContext};
+use cordis_plugin_sdk::{CallbackError, Listener, PluginRunContext};
+use core_contracts::model::MediaType;
 use core_contracts::sse_event::ServerEvent;
 use core_contracts::structured_model::{
-    AdapterCall, AdapterMessage, ContentBlock, MessageContent, Role, SystemBlock, ToolSchema,
+    AdapterCall, AdapterMessage, ContentBlock, ImageSource, MessageContent, Role, SystemBlock,
+    ToolSchema,
 };
 use serde_json::{Value, json};
 use shell_contracts::{ShellSpawnEvent, ShellSpawnRequest};
@@ -55,9 +56,9 @@ use std::{
 };
 use tool_execution_contracts::{
     AskResolution, PreToolDecision, ScopeKey, ToolAfterFuture, ToolAfterHandler, ToolAfterInput,
-    ToolAskEvent, ToolAskHandler, ToolAskInput, ToolAskRoute, ToolBeforeEvaluator,
-    ToolBeforeFuture, ToolCall, ToolCallerReference, ToolOutputDraft, ToolPolicyId,
-    ToolResultEvent, ToolResultNotice, ToolRuntimeError,
+    ToolAskEvent, ToolAskInput, ToolBeforeEvaluator, ToolBeforeFuture, ToolCall,
+    ToolCallerReference, ToolOutputDraft, ToolPolicyId, ToolResultEvent, ToolResultNotice,
+    ToolRuntimeError,
 };
 
 const PRIORITY: i64 = i64::MAX;
@@ -166,15 +167,10 @@ async fn dispatch_tool_hook(
             error.detail.unwrap_or_else(|| "扩展单元不可用".to_owned()),
         );
     }
-    let mut batch = bridge.snapshot().await.plugins;
-    batch.retain(|id| {
-        bridge.plugin_in_audience(id, audience)
-            && bridge.allows_plugin_for_session(id, session_id)
-            && !bridge.is_plugin_disabled(id)
-    });
+    let loaded = bridge.snapshot().await.plugins;
     if listeners
         .iter()
-        .any(|id| required(id) && !batch.contains(id))
+        .any(|id| required(id) && !loaded.contains(id))
     {
         let detail = if permission {
             "声明权限监听的扩展未加载"
@@ -183,6 +179,11 @@ async fn dispatch_tool_hook(
         };
         return ToolHookDispatch::Failed(detail.to_owned());
     }
+    // 只把真正声明了这个钩子的插件发给单元；未声明的插件在单元里也只会返回 ok。
+    let batch: Vec<String> = listeners
+        .into_iter()
+        .filter(|id| loaded.contains(id) && !bridge.is_plugin_disabled(id))
+        .collect();
     if batch.is_empty() {
         return ToolHookDispatch::NoListener;
     }
@@ -253,7 +254,16 @@ async fn invoke_hook_with_call_id(
     budget_ms: u64,
     call_id: &str,
 ) -> Option<HookInvokeResponse> {
-    let plugin_ids = bridge.snapshot().await.plugins;
+    let loaded = bridge.snapshot().await.plugins;
+    let plugin_ids: Vec<String> = bridge
+        .declared_hook_listeners(event, phase, hook_audience(bridge))
+        .into_iter()
+        .filter(|id| {
+            loaded.contains(id)
+                && bridge.allows_plugin_for_session(id, session_id)
+                && !bridge.is_plugin_disabled(id)
+        })
+        .collect();
     if plugin_ids.is_empty() {
         return None;
     }
@@ -571,6 +581,13 @@ async fn chat_message_hooks(
     agent_id: &str,
     model: &Value,
 ) {
+    if !bridge
+        .hook_listeners("chat/message", HookPhase::Before)
+        .iter()
+        .any(|id| bridge.allows_plugin_for_session(id, session_id))
+    {
+        return;
+    }
     for (index, message) in messages.iter_mut().enumerate() {
         let role = match message.role {
             Role::User => "user",
@@ -1077,6 +1094,15 @@ fn text_part(message_index: usize, part_index: usize, text: &str) -> Value {
     })
 }
 
+fn media_type_name(media_type: &MediaType) -> String {
+    match media_type {
+        MediaType::Jpeg => "image/jpeg".to_owned(),
+        MediaType::Png => "image/png".to_owned(),
+        MediaType::Other(value) => value.clone(),
+        _ => "application/octet-stream".to_owned(),
+    }
+}
+
 fn block_view(message_index: usize, part_index: usize, block: &ContentBlock) -> Value {
     let mut part = match block {
         ContentBlock::Text { text, .. } => text_part(message_index, part_index, text),
@@ -1114,20 +1140,45 @@ fn block_view(message_index: usize, part_index: usize, block: &ContentBlock) -> 
                     .collect::<Vec<_>>()
                     .join("\n"),
             });
+            let failed = is_error.unwrap_or(false);
+            let mut state = json!({
+                "status": if failed { "error" } else { "completed" },
+                "input": {},
+                "title": "",
+                "metadata": {},
+                "time": {"start": 0, "end": 0},
+            });
+            let text = text.unwrap_or_default();
+            if failed {
+                state["error"] = Value::String(text);
+            } else {
+                state["output"] = Value::String(text);
+            }
             json!({
                 "type": "tool",
                 "id": format!("message-{message_index}-part-{part_index}"),
                 "messageID": format!("message-{message_index}"),
                 "callID": tool_use_id,
                 "tool": "",
-                "state": {
-                    "status": if is_error.unwrap_or(false) { "error" } else { "completed" },
-                    "input": {},
-                    "output": text.unwrap_or_default(),
-                    "title": "",
-                    "metadata": {},
-                    "time": {"start": 0, "end": 0},
-                },
+                "state": state,
+            })
+        }
+        ContentBlock::Image { source, .. } => {
+            let (mime, url) = match source {
+                ImageSource::Base64 { data, media_type } => {
+                    let mime = media_type_name(&media_type);
+                    let url = format!("data:{mime};base64,{data}");
+                    (mime, url)
+                }
+                ImageSource::Url { url } => (String::new(), url.clone()),
+                _ => (String::new(), String::new()),
+            };
+            json!({
+                "type": "file",
+                "id": format!("message-{message_index}-part-{part_index}"),
+                "messageID": format!("message-{message_index}"),
+                "mime": mime,
+                "url": url,
             })
         }
         _ => text_part(message_index, part_index, "[unsupported]"),
@@ -1255,6 +1306,13 @@ async fn text_complete_hooks(bridge: &SidecarBridge, args: &mut ModelRequestFini
         .as_ref()
         .and_then(|call| call.metadata.session_id.clone())
         .unwrap_or_default();
+    if !bridge
+        .hook_listeners("text/complete", HookPhase::After)
+        .iter()
+        .any(|id| bridge.allows_plugin_for_session(id, &session_id))
+    {
+        return;
+    }
     let message_id = args.reply.message_id.clone().unwrap_or_default();
     for (index, block) in args.reply.content.iter_mut().enumerate() {
         let ContentBlock::Text { text, .. } = block else {
@@ -1651,13 +1709,22 @@ pub(crate) fn install_command_execute(
                 Box::pin(async move {
                     let content = next.run(args.clone()).await?;
                     let session_id = args.session_id.clone().unwrap_or_default();
-                    // 没有插件声明这个钩子时不派发，避免每次斜杠命令都白跑一次往返。
-                    if !bridge.listens_for_session(
+                    // 先查监听者；为空时拉起单元后再查一次，避免首条命令因懒加载丢钩子。
+                    let mut listens = bridge.listens_for_session(
                         "commands/execute",
                         HookPhase::Before,
                         &session_id,
                         hook_audience(&bridge),
-                    ) {
+                    );
+                    if !listens && bridge.ensure_ready().await.is_ok() {
+                        listens = bridge.listens_for_session(
+                            "commands/execute",
+                            HookPhase::Before,
+                            &session_id,
+                            hook_audience(&bridge),
+                        );
+                    }
+                    if !listens {
                         return Ok(content);
                     }
                     // 命令已经展开成最终内容：把它作为单个文本片段预填给扩展，
@@ -1694,7 +1761,7 @@ pub(crate) fn install_command_execute(
                     {
                         return Ok(content);
                     }
-                    Ok(parts_to_text(view.get("/parts")).unwrap_or(content))
+                    Ok(parts_to_text(view.pointer("/parts")).unwrap_or(content))
                 })
             },
         ))
@@ -1848,9 +1915,13 @@ pub(crate) async fn install_tool_before(
     Ok(())
 }
 
-/// 安装 tool-before、tool-after 与 `permission.ask`。session-scoped 桥接使用
-/// `HookAudience::PluginExtensions`：只有带会话策略的插件扩展参与，旧扩展保持此前
-/// 不参与这些 hook 的行为。无条件安装，避免"挂载时还没有插件扩展、之后也不补装"。
+#[derive(Clone)]
+struct SidecarToolHooks {
+    bridge: SidecarBridge,
+}
+
+/// 测试辅助：一次性安装 tool-before、tool-after 与 `permission.ask`。
+#[cfg(test)]
 pub(crate) async fn install_tool_hooks(
     context: &PluginRunContext,
     bridge: &SidecarBridge,
@@ -1858,12 +1929,7 @@ pub(crate) async fn install_tool_hooks(
 ) -> io::Result<()> {
     install_tool_before(context, bridge, scope.clone()).await?;
     install_tool_after(context, bridge, scope.clone()).await?;
-    install_permission_ask(context, bridge, scope).await
-}
-
-#[derive(Clone)]
-struct SidecarToolHooks {
-    bridge: SidecarBridge,
+    install_permission_ask(context, bridge).await
 }
 
 async fn rewrite_tool_args(
@@ -2061,50 +2127,82 @@ async fn tool_after(
 pub(crate) async fn install_permission_ask(
     context: &PluginRunContext,
     bridge: &SidecarBridge,
-    scope: ScopeKey,
 ) -> io::Result<()> {
-    let manifest_bridge = bridge.clone();
-    let audience = hook_audience(bridge);
-    let preflight = Listener::<ToolAskEvent>::around(move |_, request, next| {
-        let bridge = manifest_bridge.clone();
-        Box::pin(async move {
-            let session_id = request.input().execution().caller().session_id().as_str();
-            if let Err(detail) = ensure_permission_manifests(&bridge, session_id, audience).await {
-                return Ok(permission_unavailable(detail));
-            }
-            next.run(request).await
-        })
-    });
     let ask_bridge = bridge.clone();
+    let audience = hook_audience(bridge);
     context
-        .plugin(
-            ToolAskHandlerPlugin,
-            ToolAskHandlerConfig {
-                scope,
-                priority: PRIORITY,
-                handler: Arc::new(move |input: Arc<ToolAskInput>| {
-                    // 没有插件声明 permission.ask：交给下一个处理者（用户审批），不由扩展决定。
-                    let session_id = input.execution().caller().session_id().as_str();
-                    if !ask_bridge.listens_for_session(
-                        PERMISSION_EVENT,
-                        HookPhase::Decide,
-                        session_id,
-                        audience,
-                    ) {
-                        return Ok(ToolAskRoute::Next);
-                    }
-                    let bridge = ask_bridge.clone();
-                    let input = input.clone();
-                    Ok(ToolAskRoute::Handle(Box::pin(async move {
-                        permission_ask(&bridge, input).await
-                    })))
-                }) as ToolAskHandler,
-                middleware: vec![preflight],
-            },
-        )
-        .await
-        .map(|_| ())
-        .map_err(io::Error::other)
+        .on(Listener::<ToolAskEvent>::around(move |_, request, next| {
+            let bridge = ask_bridge.clone();
+            Box::pin(async move {
+                let input = Arc::new(request.input().clone());
+                let session_id = input.execution().caller().session_id().as_str().to_owned();
+                if let Err(detail) =
+                    ensure_permission_manifests(&bridge, &session_id, audience).await
+                {
+                    return Ok(permission_unavailable(detail));
+                }
+                // 没有插件声明 permission.ask：交给后面的处理者（用户审批），不由扩展决定。
+                if !bridge.listens_for_session(
+                    PERMISSION_EVENT,
+                    HookPhase::Decide,
+                    &session_id,
+                    audience,
+                ) {
+                    return next.run(request).await;
+                }
+                match permission_ask(&bridge, input).await {
+                    // 扩展不裁决或路由后监听者消失：回退到正常用户审批，
+                    // 与旧 CodeAgent 的 status='ask' 一致。
+                    Ok(AskResolution::Unavailable) => next.run(request).await,
+                    Ok(resolution) => Ok(resolution),
+                    Err(_) => Err(CallbackError::new(
+                        "extension permission hook cannot be replayed",
+                    )),
+                }
+            })
+        }))
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+async fn permission_ask(
+    bridge: &SidecarBridge,
+    input: Arc<ToolAskInput>,
+) -> Result<AskResolution, ToolRuntimeError> {
+    let execution = input.execution();
+    let response = match dispatch_tool_hook(
+        bridge,
+        PERMISSION_EVENT,
+        HookPhase::Decide,
+        json!({
+            "tool": execution.call().name.as_str(),
+            "pattern": execution.subject_path(),
+            "metadata": {"reasons": input.reasons()},
+        }),
+        execution.caller().session_id().as_str(),
+        Some(execution.caller().agent_id().as_str()),
+        remaining_ms(execution.deadline()),
+        &next_call_id(),
+    )
+    .await
+    {
+        ToolHookDispatch::ReplayBlocked => return Err(ToolRuntimeError::InvalidPreparation),
+        ToolHookDispatch::Done(response) => response,
+        // 路由之后监听者被卸载：交给后面的处理者。
+        ToolHookDispatch::NoListener => return Ok(AskResolution::Unavailable),
+        // 权限类监听者失败按拒绝处理。
+        ToolHookDispatch::Failed(detail) => {
+            return Ok(permission_unavailable(detail));
+        }
+    };
+    match permission_decision(&response.plugins) {
+        PreToolDecision::Allow => Ok(AskResolution::Allow),
+        PreToolDecision::Deny { reason, .. } => Ok(AskResolution::Rejected { reason }),
+        // 扩展不裁决：由调用方回退到用户审批。
+        PreToolDecision::Ask { .. } | PreToolDecision::Deferred { .. } => {
+            Ok(AskResolution::Unavailable)
+        }
+    }
 }
 
 async fn ensure_permission_manifests(
@@ -2152,44 +2250,6 @@ async fn ensure_permission_manifests(
 fn permission_unavailable(detail: String) -> AskResolution {
     AskResolution::Rejected {
         reason: format!("extension permission hook unavailable: {detail}"),
-    }
-}
-
-async fn permission_ask(
-    bridge: &SidecarBridge,
-    input: Arc<ToolAskInput>,
-) -> Result<AskResolution, ToolRuntimeError> {
-    let execution = input.execution();
-    let response = match dispatch_tool_hook(
-        bridge,
-        PERMISSION_EVENT,
-        HookPhase::Decide,
-        json!({
-            "tool": execution.call().name.as_str(),
-            "pattern": execution.subject_path(),
-            "metadata": {"reasons": input.reasons()},
-        }),
-        execution.caller().session_id().as_str(),
-        Some(execution.caller().agent_id().as_str()),
-        remaining_ms(execution.deadline()),
-        &next_call_id(),
-    )
-    .await
-    {
-        ToolHookDispatch::ReplayBlocked => return Err(ToolRuntimeError::InvalidPreparation),
-        ToolHookDispatch::Done(response) => response,
-        // 路由之后监听者被卸载：已认领这次询问，不能再交给下一个处理者。
-        ToolHookDispatch::NoListener => return Ok(AskResolution::Unavailable),
-        // 权限类监听者失败按拒绝处理。
-        ToolHookDispatch::Failed(detail) => {
-            return Ok(permission_unavailable(detail));
-        }
-    };
-    match permission_decision(&response.plugins) {
-        PreToolDecision::Allow => Ok(AskResolution::Allow),
-        PreToolDecision::Deny { reason, .. } => Ok(AskResolution::Rejected { reason }),
-        PreToolDecision::Ask { .. } => Err(ToolRuntimeError::Unavailable),
-        PreToolDecision::Deferred { .. } => Err(ToolRuntimeError::Unavailable),
     }
 }
 

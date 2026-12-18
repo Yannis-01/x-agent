@@ -651,6 +651,30 @@ fn npm_entrypoint(package_path: &Path) -> Option<PathBuf> {
             }
         }
     }
+    // 现代包可能只有 exports 没有 main；按 Node 的条件导出顺序取第一个可用入口。
+    if let Some(exports) = value.get("exports") {
+        let targets: Vec<&serde_json::Value> = match exports {
+            serde_json::Value::String(_) => vec![exports],
+            serde_json::Value::Object(map) => {
+                let mut targets = Vec::new();
+                if let Some(dot) = map.get(".") {
+                    targets.push(dot);
+                }
+                for key in ["import", "node", "default", "require"] {
+                    if let Some(target) = map.get(key) {
+                        targets.push(target);
+                    }
+                }
+                targets
+            }
+            _ => Vec::new(),
+        };
+        for target in targets {
+            if let Some(entry) = package_target(package_path, target) {
+                return Some(entry);
+            }
+        }
+    }
     for name in ["index.ts", "index.js", "index.mjs", "index.cjs"] {
         let candidate = package_path.join(name);
         if candidate.is_file() {
@@ -658,6 +682,31 @@ fn npm_entrypoint(package_path: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn package_target(package_path: &Path, target: &serde_json::Value) -> Option<PathBuf> {
+    match target {
+        serde_json::Value::String(relative) => {
+            let relative = relative.strip_prefix("./").unwrap_or(relative);
+            if relative.starts_with("../") || relative.is_empty() {
+                return None;
+            }
+            let candidate = package_path.join(relative);
+            candidate.is_file().then_some(candidate)
+        }
+        serde_json::Value::Object(map) => {
+            for key in ["import", "node", "default", "require"] {
+                if let Some(entry) = map
+                    .get(key)
+                    .and_then(|value| package_target(package_path, value))
+                {
+                    return Some(entry);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 fn deduplicate_extension_paths(entries: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -804,10 +853,7 @@ fn plugin_ids(entries: &[PathBuf]) -> Vec<(String, PathBuf)> {
     entries
         .iter()
         .filter_map(|entry| {
-            let base = entry
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "extension".to_owned());
+            let base = extension_id(entry);
             // 旧扩展的 ID 来自文件名；与插件扩展前缀冲突时跳过，避免覆盖插件扩展。
             if base.starts_with(EXTENSION_PREFIX) {
                 tracing::warn!(
@@ -834,6 +880,64 @@ fn runtime_entry_available() -> bool {
         .map(PathBuf::from)
         .is_some_and(|path| path.is_file())
         || Path::new(&runtime_entry()).is_file()
+}
+
+/// 旧 CodeAgent 的扩展 ID：npm 用 `<包名>@npm`，本地用 `<包名>@local`。
+fn extension_id(entry: &Path) -> String {
+    if let Some(name) = npm_package_name_from_path(entry) {
+        return format!("{}@npm", unscoped_package_name(&name));
+    }
+    if let Some(name) = entry.parent().and_then(package_name_in) {
+        return format!("{}@local", unscoped_package_name(&name));
+    }
+    let stem = entry
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "extension".to_owned());
+    // index/main 等通用文件名用所在目录名，避免多个扩展都叫 index。
+    if matches!(stem.as_str(), "index" | "main" | "mod" | "src")
+        && let Some(parent) = entry.parent().and_then(Path::file_name)
+    {
+        return format!("{}@local", parent.to_string_lossy());
+    }
+    format!("{stem}@local")
+}
+
+fn npm_package_name_from_path(entry: &Path) -> Option<String> {
+    let components: Vec<_> = entry.components().collect();
+    let index = components
+        .iter()
+        .position(|component| component.as_os_str() == "node_modules")?;
+    let name = components
+        .get(index + 1)?
+        .as_os_str()
+        .to_string_lossy()
+        .into_owned();
+    if name.starts_with('@') {
+        let scope = components
+            .get(index + 2)?
+            .as_os_str()
+            .to_string_lossy()
+            .into_owned();
+        return Some(format!("{name}/{scope}"));
+    }
+    Some(name)
+}
+
+fn package_name_in(directory: &Path) -> Option<String> {
+    let manifest = std::fs::read_to_string(directory.join("package.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&manifest).ok()?;
+    value
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+fn unscoped_package_name(name: &str) -> String {
+    name.strip_prefix('@')
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(_, name)| name.to_owned())
+        .unwrap_or_else(|| name.to_owned())
 }
 
 fn load_request(entry: &Path, workspace: &str, plugin_id: String) -> PluginLoadRequest {

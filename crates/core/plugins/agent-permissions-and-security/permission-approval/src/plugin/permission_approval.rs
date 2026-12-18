@@ -6,13 +6,14 @@ use crate::contracts::services::permission_approval::{
 use crate::permission_approval::{
     ApprovalConfig, MemoryStoreFactory, PermissionApproval,
     effects::{self, MakeSignal},
-    process_permission_approval::{PrepareEffect, PreparedEffect},
+    process_permission_approval::{ExtendAsk, ExtendAskInput, PrepareEffect, PreparedEffect},
 };
 use cordis_plugin_sdk::{
     CallbackError, Context, DispatchMode, Event, EventRouting, GenerationCancellation, InjectSpec,
     Listener, ListenerOptions, Plugin, PluginRunContext,
 };
 use core_runtime_services::http_server::HttpServerService;
+use permission_contracts::PermissionRequestWillAsk;
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use tool_execution_contracts::services::tool_runtime::{ToolAskEvent, ToolAskRequest};
 
@@ -102,6 +103,52 @@ fn emit<E: cordis_plugin_sdk::Event<Args = T, Output = ()>, T: Clone>(
     }
 }
 struct CordisSink(Context);
+/// 扩展步骤：派发 waterfall，让其他插件补充随通知事件发出的扩展数据；监听器失败时按没有扩展数据继续。
+fn extend_ask(context: Context) -> ExtendAsk {
+    Arc::new(move |input: ExtendAskInput| {
+        let context = context.clone();
+        Box::pin(async move {
+            let args = permission_contracts::PermissionAskExtrasArgs {
+                subject: input.subject,
+                workspace: input.workspace,
+                session: input.session,
+                call_id: input.call_id,
+                tool_name: input.tool_name,
+                extras: Default::default(),
+            };
+            // 没有监听器时不进入 waterfall：派发没有意义，还会在调用方等待结果时多一次让出。
+            let has_listener = matches!(
+                context.dispatch::<PermissionRequestWillAsk>(
+                    EventRouting::Broadcast,
+                    args.clone(),
+                    DispatchMode::Waterfall,
+                ),
+                Ok(dispatch) if !dispatch.is_empty()
+            );
+            if !has_listener {
+                return Default::default();
+            }
+            match context
+                .waterfall::<PermissionRequestWillAsk, _, _>(args, |args| async move {
+                    Ok::<_, CallbackError>(args)
+                })
+                .await
+            {
+                Ok(result) => result.extras,
+                Err(_) => {
+                    tracing::warn!(
+                        target: crate::LOG_TARGET,
+                        event = PermissionRequestWillAsk::NAME,
+                        error.type = "listener_failed",
+                        "approval_ask_extras_unavailable"
+                    );
+                    Default::default()
+                }
+            }
+        })
+    })
+}
+
 impl ApprovalEventSink for CordisSink {
     fn publish(&self, event: ApprovalEvent) {
         log_approval_fact(&event);
@@ -111,8 +158,17 @@ impl ApprovalEventSink for CordisSink {
             PermissionRequestAsked, PermissionRequestEffectResolved, PermissionRequestResolved,
             PermissionRequestTimedOut,
         };
+        // 消息归属查询按发布可见性做一次性查找；会话服务缺席时保持缺失。
+        let context = &self.0;
+        let message_for_call =
+            |session_id: &str, call_id: &str| {
+                super::message_attribution::message_for_tool_call(context, session_id, call_id)
+            };
         for permission_event in
-            crate::permission_approval::publish_permission_events::permission_events_for(&event)
+            crate::permission_approval::publish_permission_events::permission_events_for(
+                &event,
+                &message_for_call,
+            )
         {
             match permission_event {
                 PermissionEvent::Asked(event) => emit::<PermissionRequestAsked, _>(&self.0, event),
@@ -303,6 +359,7 @@ impl Plugin for PermissionApprovalPlugin {
             Arc::new(CordisGetPermissionApprovalHandler(ctx.context().clone())),
             events,
             prepare,
+            extend_ask(ctx.context().clone()),
             Arc::new(Cancellation(ctx.cancellation())),
         )
         .with_settings_timeout(settings_timeout.clone());
@@ -452,7 +509,9 @@ impl Plugin for PermissionApprovalPlugin {
                     }
                 })
             })
-            .options(ListenerOptions::global()),
+            // 用户审批是最后一道处理方：扩展的 permission.ask 与其他策略监听先裁决，
+            // 它们不接管时才弹交互审批。
+            .options(ListenerOptions::global().priority(i32::MIN)),
         )
         .map_err(std::io::Error::other)?;
         // 7. 关闭时只处理业务状态：取消 Pending 并唤醒等待者。

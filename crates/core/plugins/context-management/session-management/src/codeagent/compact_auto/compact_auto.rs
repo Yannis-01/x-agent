@@ -40,7 +40,7 @@ use super::config::{
     token_warning_state,
 };
 use super::state::{AutoCompactTrackingState, InFlightCompaction};
-use crate::codeagent::event_envelope::envelope_for;
+use crate::codeagent::event_envelope::{envelope_for, public_envelope_for};
 
 const LOG_TARGET: &str = "codeagent_compact_auto";
 /// 单次自动压缩的截止时间。
@@ -547,7 +547,7 @@ impl CompactAuto {
         if let Err(error) = self
             .run
             .context()
-            .emit::<CompactionStartedEvent>(envelope_for::<CompactionStartedEvent, _>(
+            .emit::<CompactionStartedEvent>(public_envelope_for::<CompactionStartedEvent, _>(
                 session_id,
                 CompactionStarted {
                     operation_id: operation_id.to_owned(),
@@ -645,7 +645,7 @@ impl CompactAuto {
             if let Err(error) = self
                 .run
                 .context()
-                .emit::<CompactionDeltaEvent>(envelope_for::<CompactionDeltaEvent, _>(
+                .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
                     session_id, delta,
                 ))
             {
@@ -671,7 +671,7 @@ impl CompactAuto {
         };
         if let Err(error) =
             self.run.context().emit::<CompactionEndedEvent>(
-                envelope_for::<CompactionEndedEvent, _>(session_id, ended),
+                public_envelope_for::<CompactionEndedEvent, _>(session_id, ended),
             )
         {
             tracing::warn!(

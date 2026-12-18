@@ -955,7 +955,6 @@ impl KernelHostAdapter {
             presenter: options.presenter.clone(),
             source: Some(options.source.clone()),
             interactive,
-            inheritance_tree: None,
         });
         registry.register(
             LoopHostContext {

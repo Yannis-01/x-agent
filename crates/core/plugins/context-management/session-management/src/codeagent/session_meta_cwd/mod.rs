@@ -19,4 +19,6 @@
 #[allow(clippy::module_inception, reason = "插件模块与所属子域同名")]
 mod session_meta_cwd;
 
-pub use session_meta_cwd::{CwdClock, CwdEventSink, SessionMetaCwd, SystemClock};
+pub use session_meta_cwd::{
+    CWD_FIELD, CwdClock, CwdEventSink, PLUGIN_NAME, SessionMetaCwd, SystemClock,
+};

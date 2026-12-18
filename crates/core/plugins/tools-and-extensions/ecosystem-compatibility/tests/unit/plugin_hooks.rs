@@ -12,7 +12,9 @@ use codeagent_plugin_tool_runtime::{
 };
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{InjectSpec, ListenerOptions, Plugin, PreparedPlugin, Runtime};
+use core_contracts::model::MediaType;
 use core_contracts::sse_event::ServerEvent;
+use core_contracts::structured_model::ImageSource;
 use external_wire::boundary as wire;
 use std::time::{Duration, Instant};
 use std::{convert::Infallible, num::NonZeroUsize};
@@ -354,6 +356,55 @@ fn ut_message_transform_round_trips_text_messages() {
 }
 
 #[test]
+fn ut_message_view_maps_image_blocks_to_file_parts() {
+    let message = AdapterMessage {
+        role: Role::User,
+        content: MessageContent::Blocks(vec![ContentBlock::Image {
+            source: ImageSource::Base64 {
+                data: "abc".to_owned(),
+                media_type: MediaType::Png,
+            },
+            cache_control: None,
+        }]),
+    };
+    let view = message_view((0, &message));
+    assert_eq!(view["parts"][0]["type"], "file");
+    assert_eq!(view["parts"][0]["mime"], "image/png");
+    assert_eq!(view["parts"][0]["url"], "data:image/png;base64,abc");
+}
+
+#[test]
+fn ut_message_view_keeps_tool_error_content() {
+    let message = AdapterMessage {
+        role: Role::Assistant,
+        content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+            tool_use_id: "t-1".to_owned(),
+            content: Some(MessageContent::Text("boom".to_owned())),
+            is_error: Some(true),
+            cache_control: None,
+        }]),
+    };
+    let view = message_view((0, &message));
+    assert_eq!(view["parts"][0]["state"]["status"], "error");
+    assert_eq!(view["parts"][0]["state"]["error"], "boom");
+    assert!(view["parts"][0]["state"].get("output").is_none());
+
+    let decoded = decode_message(&view, Some(&message));
+    let MessageContent::Blocks(blocks) = decoded.content else {
+        panic!("tool result must decode to blocks");
+    };
+    assert!(matches!(
+        blocks.as_slice(),
+        [ContentBlock::ToolResult {
+            tool_use_id,
+            content: Some(MessageContent::Text(text)),
+            is_error: Some(true),
+            ..
+        }] if tool_use_id == "t-1" && text == "boom"
+    ));
+}
+
+#[test]
 fn ut_chat_message_text_reads_legacy_content_message_content() {
     let view = serde_json::json!({
         "content": {
@@ -543,6 +594,7 @@ enum HookBehavior {
     Timeout,
     Disconnect,
     Outcome(&'static str),
+    AskDecision,
     LoadFails(&'static str),
     DisableOnLoad(&'static str),
     NoPermissionListener,
@@ -723,6 +775,7 @@ impl SidecarWriter for HookWriter {
                     return Ok(());
                 }
                 HookBehavior::Outcome(_)
+                | HookBehavior::AskDecision
                 | HookBehavior::LoadFails(_)
                 | HookBehavior::DisableOnLoad(_)
                 | HookBehavior::NoPermissionListener => {
@@ -735,7 +788,11 @@ impl SidecarWriter for HookWriter {
                                 HookBehavior::Outcome(outcome) if plugin_id == "guard" => outcome,
                                 _ => "ok",
                             };
-                            json!({"pluginId": plugin_id, "outcome": outcome, "decision": {"kind": "allow"}})
+                            let decision = match self.behavior {
+                                HookBehavior::AskDecision => json!({"kind": "ask"}),
+                                _ => json!({"kind": "allow"}),
+                            };
+                            json!({"pluginId": plugin_id, "outcome": outcome, "decision": decision})
                         })
                         .collect::<Vec<_>>();
                     json!({"plugins": plugins})
@@ -1078,7 +1135,7 @@ impl Plugin for PermissionAskFixture {
             )
             .await
             .map_err(io::Error::other)?;
-        install_permission_ask(&context, bridge, scope.clone()).await?;
+        install_permission_ask(&context, bridge).await?;
         context
             .on(Listener::<ToolAskEvent>::around(|_, _, _| {
                 Box::pin(async {
@@ -1229,6 +1286,18 @@ async fn ut_permission_ask_falls_through_when_unit_cannot_start_without_known_li
         matches!(outcome, ToolOutcome::Denied { reason, .. } if reason == "user approval reached")
     );
     assert_eq!(bridge.snapshot().await.state, SidecarState::Degraded);
+}
+
+#[tokio::test]
+async fn ut_permission_ask_falls_back_to_user_approval_when_extension_returns_ask() {
+    let (hooks, _) = tool_hooks(HookBehavior::AskDecision, false).await;
+    let bridge = hooks.bridge;
+
+    let outcome = run_permission_ask(bridge.clone(), false).await.unwrap();
+
+    assert!(
+        matches!(outcome, ToolOutcome::Denied { reason, .. } if reason == "user approval reached")
+    );
 }
 
 #[tokio::test]

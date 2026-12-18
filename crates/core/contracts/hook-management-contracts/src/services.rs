@@ -91,11 +91,14 @@ pub struct HookExecutionPayload {
     pub outcome: Option<String>,
 }
 
-/// `hook-management/session.hook_execution`：hook 触发执行时的纯通知事件（EventEnvelope 包裹）。
+/// `session.hook_execution`：hook 触发执行时的纯通知事件（EventEnvelope 包裹）。
+///
+/// 事件名就是对外 SSE 事件名（wire 名 = 账本名），读侧直通；载荷保持领域形状
+/// （snake_case），wire 形状由 sdk-integration 的读侧翻译条目生成。
 pub struct HookExecutionEvent;
 
 impl cordis_plugin_sdk::Event for HookExecutionEvent {
-    const NAME: &'static str = "hook-management/session.hook_execution";
+    const NAME: &'static str = "session.hook_execution";
     type Args = core_domain_events::EventEnvelope<HookExecutionPayload>;
     type Output = ();
 }
@@ -117,11 +120,14 @@ pub struct HookOutputPayload {
     pub blocked: Option<bool>,
 }
 
-/// `hook-management/session.hook_output`：触发归并完成后的纯通知事件（EventEnvelope 包裹）。
+/// `session.hook_output`：触发归并完成后的纯通知事件（EventEnvelope 包裹）。
+///
+/// 事件名就是对外 SSE 事件名（wire 名 = 账本名），读侧直通；载荷保持领域形状
+/// （snake_case），wire 形状由 sdk-integration 的读侧翻译条目生成。
 pub struct HookOutputEvent;
 
 impl cordis_plugin_sdk::Event for HookOutputEvent {
-    const NAME: &'static str = "hook-management/session.hook_output";
+    const NAME: &'static str = "session.hook_output";
     type Args = core_domain_events::EventEnvelope<HookOutputPayload>;
     type Output = ();
 }

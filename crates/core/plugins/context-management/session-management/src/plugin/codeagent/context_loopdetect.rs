@@ -30,24 +30,22 @@ use cac_llm_contracts::{
     ModelRequestBeforeArgs, ModelRequestBeforeEvent,
 };
 use context_management_contracts::context::context_loopdetect::{
-    ContentDeltaKind, ContextLoopdetectApi, LoopDetectedEvent, LoopDetectedSignal, LoopLevel,
+    ContentDeltaKind, ContextLoopdetectApi, LoopDetectedEvent, LoopLevel,
     LoopRecoveryAction, LoopType, ModelOutputSignal,
 };
 use context_management_contracts::context::service::ContextLoopdetectService;
 use context_management_contracts::session::service::{SessionClosedEvent, SessionService};
-use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
 };
 use core_contracts::ErrorCategory;
 use core_runtime_services::public_events::{
-    ErasedMapping, EventMapping, EventVisibility, Notification, NotificationScope,
-    PublicEventMappingService,
+    ErasedMapping, EventDelivery, EventMapping, PublicEventMappingService,
 };
 use model_access_contracts::inference::{ContentBlock, ReasoningDelta};
 
 use crate::codeagent::context_loopdetect::ContextLoopdetect;
-use crate::codeagent::event_envelope::envelope_for;
+use crate::codeagent::event_envelope::public_envelope_for;
 use crate::codeagent::event_envelope::unpack;
 
 /// 命中复读时写入模型调用失败的错误码。
@@ -167,7 +165,7 @@ impl Plugin for ContextLoopdetectPlugin {
                         {
                             let _ =
                                 root.emit::<LoopDetectedEvent>(
-                                    envelope_for::<LoopDetectedEvent, _>(session_id, signal),
+                                    public_envelope_for::<LoopDetectedEvent, _>(session_id, signal),
                                 );
                         }
                         return Ok(loop_detected_output(level, loop_type));
@@ -297,34 +295,11 @@ fn is_idle_conflict(reason: LoopErrorReason, message: &str) -> bool {
     lowered.contains("idle") || lowered.contains("timeout")
 }
 
-/// `loop.detected` 的公开事件投影：宿主按会话路由，载荷只带命中摘要与重试次数。
+/// `loop.detected` 的公开事件登记：注册器形态，实例级发送；载荷（命中摘要与重试次数）
+/// 原样落账，对外字段整形（驼峰键与会话注入）在读侧的 conversions 表完成。
 fn loop_detected_mappings() -> Vec<ErasedMapping> {
     vec![
-        EventMapping::<LoopDetectedEvent>::new(
-            "loop_detected",
-            &["loop.detected"],
-            EventVisibility::Workspace,
-            |envelope: &EventEnvelope<LoopDetectedSignal>| {
-                let session_id = envelope.session_id();
-                let signal = &envelope.properties;
-                Some(Notification {
-                    event_type: "loop.detected",
-                    scope: NotificationScope::Session {
-                        session_id: session_id.as_str().to_owned(),
-                    },
-                    parent_session_id: None,
-                    payload: serde_json::json!({
-                        "sessionID": session_id.as_str(),
-                        "message": signal.message,
-                        "level": signal.level.as_str(),
-                        "retryCount": signal.retry_count,
-                        "detail": signal.detail,
-                        "count": signal.count,
-                    }),
-                })
-            },
-        )
-        .into(),
+        EventMapping::<LoopDetectedEvent>::envelope_typed(EventDelivery::Instance).into(),
     ]
 }
 

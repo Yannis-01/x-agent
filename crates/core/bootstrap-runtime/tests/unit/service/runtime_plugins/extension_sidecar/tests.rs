@@ -98,8 +98,31 @@ fn ut_plugin_ids_load_user_and_project_duplicates() {
     fs::write(&project_entry, "").unwrap();
     let ids = plugin_ids(&[user_entry, project_entry]);
     assert_eq!(ids.len(), 2);
-    assert_eq!(ids[0].0, "demo");
-    assert_eq!(ids[1].0, "demo-2");
+    assert_eq!(ids[0].0, "demo@local");
+    assert_eq!(ids[1].0, "demo@local-2");
+}
+
+#[test]
+fn ut_plugin_ids_use_package_and_npm_names() {
+    let local = TempDir::new().unwrap();
+    fs::create_dir_all(local.path().join("pkg")).unwrap();
+    fs::write(
+        local.path().join("pkg/package.json"),
+        r#"{"name":"@scope/demo"}"#,
+    )
+    .unwrap();
+    fs::write(local.path().join("pkg/index.ts"), "").unwrap();
+    let npm = TempDir::new().unwrap();
+    let npm_entry = npm
+        .path()
+        .join("extensions/packages/demo/node_modules/@scope/demo/index.js");
+    fs::create_dir_all(npm_entry.parent().unwrap()).unwrap();
+    fs::write(&npm_entry, "").unwrap();
+
+    let ids = plugin_ids(&[local.path().join("pkg/index.ts"), npm_entry]);
+
+    assert_eq!(ids[0].0, "demo@local");
+    assert_eq!(ids[1].0, "demo@npm");
 }
 
 #[test]
@@ -230,6 +253,23 @@ fn ut_npm_entries_and_entrypoints_are_resolved() {
 }
 
 #[test]
+fn ut_npm_entrypoint_resolves_conditional_exports() {
+    let root = TempDir::new().unwrap();
+    fs::create_dir_all(root.path().join("dist")).unwrap();
+    fs::write(root.path().join("dist/index.mjs"), "").unwrap();
+    fs::write(
+        root.path().join("package.json"),
+        r#"{"name":"pkg","exports":{".":{"import":"./dist/index.mjs"}}}"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        npm_entrypoint(root.path()),
+        Some(root.path().join("dist/index.mjs"))
+    );
+}
+
+#[test]
 fn ut_idle_exit_accepts_only_the_configured_range() {
     let _guard = MOUNT_ENV.lock().unwrap();
     // SAFETY: 只有本用例读写该环境变量。
@@ -252,7 +292,7 @@ fn ut_legacy_prefixed_id_is_skipped() {
     let ids = plugin_ids(&[colliding, ordinary]);
 
     assert_eq!(ids.len(), 1);
-    assert_eq!(ids[0].0, "demo");
+    assert_eq!(ids[0].0, "demo@local");
 }
 
 #[test]
