@@ -10,6 +10,7 @@ use cordis_plugin_sdk::{
     Context, FiberHandle, PluginRunContext, PreparedPlugin, sdk::FunctionPlugin,
 };
 use serde_json::json;
+use std::path::Path;
 use std::sync::Arc;
 use support::permission_evaluate::*;
 
@@ -334,4 +335,50 @@ async fn sdv_matcher_compatibility() {
     assert_eq!(repo.reload_permission_rules(scope(), 1).await.unwrap(), 2);
     assert_eq!(vote(&repo).await.unwrap(), DecisionVote::Deny);
     q.dispose().await.unwrap();
+}
+
+/// The user settings and the user-local settings both map to the UserSettings source.
+/// The same rule string in both files must load once, and the user-local file wins.
+#[tokio::test]
+async fn same_rule_in_two_user_layers_loads_once_and_local_wins() {
+    use codeagent_plugin_permission::permission_evaluate::config::PermissionSettings;
+    use codeagent_plugin_permission::permission_evaluate::read_permission_settings::PermissionRuleLayer;
+    use codeagent_plugin_permission::permission_rules::load_permission_rules::sync_configured_permission_rules;
+
+    let runtime = runtime();
+    let repo = repository(&runtime.context());
+    let mut settings = PermissionSettings::default();
+    // The settings provider lists layers from lowest to highest precedence, so the
+    // user-local layer arrives after the user layer.
+    settings.rule_layers.push(PermissionRuleLayer {
+        source: PermissionRuleSource::UserSettings,
+        allow: vec!["mcp__wiki-mcp__fetch_wiki_content".into()],
+        ..Default::default()
+    });
+    settings.rule_layers.push(PermissionRuleLayer {
+        source: PermissionRuleSource::UserSettings,
+        deny: vec!["mcp__wiki-mcp__fetch_wiki_content".into()],
+        ..Default::default()
+    });
+    let changed = sync_configured_permission_rules(&repo, &settings, Some(Path::new("D:/work")))
+        .await
+        .expect("duplicate rules from two user layers must load");
+    assert!(changed);
+    let rules = repo
+        .get_permission_rules(
+            codeagent_plugin_permission::permission_rules::workspace_rule_scope("D:/work"),
+        )
+        .await
+        .unwrap();
+    let matching: Vec<_> = rules
+        .rules
+        .iter()
+        .filter(|rule| rule.source == PermissionRuleSource::UserSettings)
+        .collect();
+    assert_eq!(matching.len(), 1, "the rule is loaded once");
+    assert_eq!(
+        matching[0].behavior,
+        DecisionVote::Deny,
+        "the user-local layer overrides the user layer"
+    );
 }
