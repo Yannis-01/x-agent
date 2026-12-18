@@ -1752,32 +1752,34 @@ impl HooksEngine {
                 .unwrap()
                 .remove(&request.session_id);
         }
-        self.emit_hook_output(
-            &request.session_id,
-            hook_management_contracts::services::HookOutputPayload {
-                session_id: Some(request.session_id.clone()).filter(|s| !s.is_empty()),
-                source: request.hook_name.clone(),
-                output: serde_json::to_string(&batch).ok(),
-                succeeded: !matches!(
-                    batch.outcome,
-                    hook_management_contracts::HookOutcome::Failed
-                ),
-                command: snapshot
-                    .entries
-                    .first()
-                    .and_then(|e| match &e.definition.handler {
-                        hook_management_contracts::HookHandler::Command { command, .. } => {
-                            Some(command.clone())
-                        }
-                        _ => None,
-                    })
-                    .filter(|c| !c.is_empty()),
-                blocked: Some(
-                    batch.decision == Some(hook_management_contracts::HookDecision::Deny)
-                        || !batch.blocking_errors.is_empty(),
-                ),
-            },
-        );
+        if hook_output_reportable(&batch) {
+            self.emit_hook_output(
+                &request.session_id,
+                hook_management_contracts::services::HookOutputPayload {
+                    session_id: Some(request.session_id.clone()).filter(|s| !s.is_empty()),
+                    source: request.hook_name.clone(),
+                    output: serde_json::to_string(&batch).ok(),
+                    succeeded: !matches!(
+                        batch.outcome,
+                        hook_management_contracts::HookOutcome::Failed
+                    ),
+                    command: snapshot
+                        .entries
+                        .first()
+                        .and_then(|e| match &e.definition.handler {
+                            hook_management_contracts::HookHandler::Command { command, .. } => {
+                                Some(command.clone())
+                            }
+                            _ => None,
+                        })
+                        .filter(|c| !c.is_empty()),
+                    blocked: Some(
+                        batch.decision == Some(hook_management_contracts::HookDecision::Deny)
+                            || !batch.blocking_errors.is_empty(),
+                    ),
+                },
+            );
+        }
         Ok(batch)
     }
 }
@@ -2031,6 +2033,29 @@ impl CodeAgentHooks for HooksHandle {
 
 fn legacy_event_listed(event: &str) -> bool {
     hook_management_contracts::LEGACY_EVENTS.contains(&event)
+}
+
+/// 批次里是否有值得向客户端展示的事实。
+///
+/// `session.hook_output` 的载荷是整份归并批次；没有任何 hook 匹配或全部静默成功时，
+/// 这份结构只包含内部记账字段，客户端不该把它当作 hook 输出显示出来。
+fn hook_output_reportable(batch: &HookBatchResult) -> bool {
+    batch.decision.is_some()
+        || !batch.blocking_errors.is_empty()
+        || !batch.additional_contexts.is_empty()
+        || batch.outcome != HookOutcome::Success
+        || batch.stop_loop
+        || batch.updated_input.is_some()
+        || batch.updated_tool_output.is_some()
+        || batch.updated_mcp_tool_output.is_some()
+        || batch.results.iter().any(|result| {
+            !result.succeeded
+                || result.reason.is_some()
+                || result.system_message.is_some()
+                || result.additional_context.is_some()
+                || result.custom_instructions.is_some()
+                || result.effects.display_content.is_some()
+        })
 }
 
 /// Managed plugin hooks may only contribute decisions (never Allow), context and
