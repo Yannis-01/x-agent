@@ -343,7 +343,7 @@ async fn suggestion_endpoint_rejects_a_malformed_session_id() {
     let response = call(
         harness.suggestion,
         "POST",
-        "/api/v2/session/not-a-session/suggestion",
+        "/api/v2/session/trailing./suggestion",
         None,
     )
     .await;

@@ -216,7 +216,7 @@ async fn post_maps_insufficient_turns_to_no_turn() {
 async fn post_rejects_a_malformed_session_id() {
     let mounted = Mounted::start(Reply::Text("unused"), 5).await;
 
-    let (status, body) = send(&mounted.router(), request("not-a-session", "{}")).await;
+    let (status, body) = send(&mounted.router(), request("trailing.", "{}")).await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"]["code"], "invalid_request");

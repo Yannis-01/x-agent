@@ -2798,6 +2798,193 @@ async fn list_sessions_filters_sorts_and_paginates() {
 }
 
 #[tokio::test]
+async fn list_sessions_keeps_only_root_sessions_when_roots_is_set() {
+    let h = harness();
+    let root = seed_session(&h, "root", "/proj", 200, &[("msg-1", "root")]);
+    seed_child_session(&h, "child", "/proj", &root, 300);
+    assert_eq!(
+        listed(
+            &h,
+            ListSessionsParams {
+                roots: Some(true),
+                ..Default::default()
+            }
+        )
+        .await,
+        ["root"],
+        "只有没有父会话的会话能作为根会话"
+    );
+    assert_eq!(
+        listed(
+            &h,
+            ListSessionsParams {
+                roots: Some(false),
+                ..Default::default()
+            }
+        )
+        .await,
+        ["child", "root"],
+        "roots=false 不过滤"
+    );
+    assert_eq!(
+        h.session.get_session(&root).await.unwrap().info.parent_id,
+        None
+    );
+}
+
+#[tokio::test]
+async fn list_sessions_matches_the_directory_and_its_descendants_through_path() {
+    let h = harness();
+    let root = h._dir.path().to_path_buf();
+    let nested = root.join("crates").join("session");
+    std::fs::create_dir_all(&nested).unwrap();
+    seed_session(&h, "top", &root.to_string_lossy(), 100, &[("msg-1", "top")]);
+    seed_session(
+        &h,
+        "nested",
+        &nested.to_string_lossy(),
+        200,
+        &[("msg-1", "nested")],
+    );
+    let at_root = listed(
+        &h,
+        ListSessionsParams {
+            path: Some(root.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(at_root, ["nested", "top"], "前缀包含子目录");
+    let at_nested = listed(
+        &h,
+        ListSessionsParams {
+            path: Some(nested.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(at_nested, ["nested"], "只匹配该目录及其下");
+}
+
+#[tokio::test]
+async fn list_sessions_excludes_team_sessions_on_request() {
+    let h = harness();
+    seed_session(&h, "plain", "/proj", 100, &[("msg-1", "plain")]);
+    let member = seed_session(&h, "member", "/proj", 200, &[("msg-1", "member")]);
+    h.meta.insert_with_plugin(
+        &member,
+        "codeagent.team",
+        "membership",
+        json!({"team": "t"}),
+    );
+    assert_eq!(
+        listed(
+            &h,
+            ListSessionsParams {
+                exclude_team: Some(true),
+                ..Default::default()
+            }
+        )
+        .await,
+        ["plain"]
+    );
+    assert_eq!(
+        listed(&h, ListSessionsParams::default()).await,
+        ["member", "plain"],
+        "缺省包含团队会话"
+    );
+}
+
+#[tokio::test]
+async fn list_sessions_includes_the_worktrees_of_the_directory_on_request() {
+    let h = harness();
+    let main = h._dir.path().join("repo");
+    let linked = h._dir.path().join("repo-worktree");
+    main_checkout(&main);
+    linked_worktree(&main, &linked, "agent-a1");
+    seed_session(
+        &h,
+        "main",
+        &main.to_string_lossy(),
+        100,
+        &[("msg-1", "main")],
+    );
+    seed_session(
+        &h,
+        "linked",
+        &linked.to_string_lossy(),
+        200,
+        &[("msg-1", "linked")],
+    );
+    let with_worktrees = listed(
+        &h,
+        ListSessionsParams {
+            directory: Some(main.clone()),
+            include_worktrees: Some(true),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(with_worktrees, ["linked", "main"]);
+    let without = listed(
+        &h,
+        ListSessionsParams {
+            directory: Some(main.clone()),
+            include_worktrees: Some(false),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(without, ["main"], "不打开时只匹配目录本身");
+    // 不是 git 仓库的目录：不展开，也不报错。
+    let plain = listed(
+        &h,
+        ListSessionsParams {
+            directory: Some(PathBuf::from("/proj")),
+            include_worktrees: Some(true),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(plain.is_empty(), "{plain:?}");
+}
+
+/// 像 [`seed_session`] 一样种下会话，但 init 条目记录父会话。
+fn seed_child_session(
+    h: &Harness,
+    id: &str,
+    cwd: &str,
+    parent: &SessionId,
+    updated_at: u64,
+) -> SessionId {
+    let sid = SessionId::from(id);
+    h.backend.seed(
+        &sid,
+        vec![
+            init_on_disk(&sid, cwd, PermissionMode::Default, Some(parent)),
+            envelope_entry(&sid, "msg-1", "child"),
+        ],
+    );
+    h.backend.touch(&sid, updated_at);
+    sid
+}
+
+/// 在 `root` 下造一个主检出的最小落盘布局：`<root>/.git/worktrees/`。
+fn main_checkout(root: &Path) {
+    std::fs::create_dir_all(root.join(".git").join("worktrees")).unwrap();
+}
+
+/// 在 `worktree` 下造一个 linked worktree 的 `.git` 文件，并在主检出的工作树名单里登记它。
+fn linked_worktree(main: &Path, worktree: &Path, name: &str) {
+    std::fs::create_dir_all(worktree).unwrap();
+    let entry = main.join(".git").join("worktrees").join(name);
+    std::fs::create_dir_all(&entry).unwrap();
+    let git_file = worktree.join(".git");
+    std::fs::write(&git_file, format!("gitdir: {}\n", entry.display())).unwrap();
+    std::fs::write(entry.join("gitdir"), format!("{}\n", git_file.display())).unwrap();
+}
+
+#[tokio::test]
 async fn get_session_assembles_the_title_fallback_chain_and_metadata() {
     let h = harness();
     let custom = seed_session(&h, "custom", "/p", 1, &[("msg-1", "body")]);

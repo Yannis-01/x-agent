@@ -48,13 +48,17 @@ fn sanitize_path_maps_empty_path_to_single_dash() {
 }
 
 #[test]
-fn validate_session_id_accepts_uuid_shape_case_insensitive() {
+fn validate_session_id_accepts_any_file_name_shaped_id() {
     for session_id in [
+        // 默认生成的 UUID 形态。
         "3f2b8c1e-9a4d-4e6f-8a7b-1c2d3e4f5a6b",
         "3F2B8C1E-9A4D-4E6F-8A7B-1C2D3E4F5A6B",
-        "3f2b8c1e-9A4d-4e6F-8a7B-1c2d3e4f5A6b",
-        // 只校验形状：版本位与变体位不限于 v4。
-        "ffffffff-ffff-1fff-bfff-ffffffffffff",
+        // 任意字符串都可以：不校验形状，只看能不能当文件名。
+        "session",
+        "session-1764672000000-a1b2c3",
+        "not-a-session",
+        "my session",
+        "release-2026.12.18",
     ] {
         assert!(
             validate_session_id(&SessionId::from(session_id)).is_ok(),
@@ -64,19 +68,18 @@ fn validate_session_id_accepts_uuid_shape_case_insensitive() {
 }
 
 #[test]
-fn validate_session_id_rejects_non_uuid_and_traversal() {
+fn validate_session_id_rejects_unusable_file_names() {
     for session_id in [
-        "session",
+        "",
+        ".",
+        "..",
         "../x",
         "../../etc/passwd",
-        "",
-        // 形状近似但不是 8-4-4-4-12 十六进制。
-        "3f2b8c1e-9a4d-4e6f-8a7b-1c2d3e4f5a6",   // 少一位
-        "3f2b8c1e-9a4d-4e6f-8a7b-1c2d3e4f5a6bb", // 多一位
-        "3f2b8c1e_9a4d-4e6f-8a7b-1c2d3e4f5a6b",  // 分隔符位置错误
-        "3f2b8c1e-9a4d-4e6f-8a7b-1c2d3e4f5a6g",  // 非十六进制字符
-        // 旧版生成器产出的 `session-<毫秒>-<后缀>` 不再是合法会话 ID。
-        "session-1764672000000-a1b2c3",
+        "a/b",
+        // 结尾是点的名字在 Windows 上会被吞掉，落盘后对不上原 ID。
+        "trailing.",
+        // 保留设备名。
+        "CON",
     ] {
         assert_unavailable(
             validate_session_id(&SessionId::from(session_id)),

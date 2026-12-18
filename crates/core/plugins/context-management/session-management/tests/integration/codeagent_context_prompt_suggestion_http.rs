@@ -171,7 +171,7 @@ async fn an_invalid_session_id_is_rejected_as_a_bad_request() {
     register_session(&session, passing_conversation());
     let mounted = Mounted::start(Arc::clone(&session), Reply::Text("continue")).await;
 
-    let (status, body) = mounted.post("not-a-session").await;
+    let (status, body) = mounted.post("trailing.").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(!body.is_empty(), "参数错误带 ApiError 信封，实际：{body:?}");
 }

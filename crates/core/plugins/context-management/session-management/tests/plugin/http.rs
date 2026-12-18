@@ -116,6 +116,73 @@ async fn the_delete_endpoint_is_served_on_both_versions() {
 }
 
 #[tokio::test]
+async fn list_takes_numeric_params_as_numbers_and_rejects_negative_ones() {
+    let (_dir, routes, _runtime) = mount().await;
+    // 契约把这些参数声明成 JSON number：小数被接受，并按整数毫秒 / 条数处理。
+    let (status, listed) = call(
+        &routes,
+        LIST,
+        "/api/v1/session?start=1.5&end=2.5&limit=1.5",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200_u16, "{listed}");
+    for query in ["offset=-1", "start=-1", "limit=-2.5", "end=-0.5"] {
+        let (status, body) = call(&routes, LIST, &format!("/api/v1/session?{query}"), None).await;
+        assert_eq!(status, 400_u16, "{query}: {body}");
+        assert_error(&body, "invalid_request", "session.invalid_request");
+    }
+}
+
+/// `excludeCurrentSession` 剔除当前会话，但不缩短本页：`limit` 之外多取一条，剔除后再截断。
+#[tokio::test]
+async fn list_excludes_the_current_session_without_shortening_the_page() {
+    let (_dir, routes, runtime) = mount().await;
+    let mut created = Vec::new();
+    for _ in 0..2_usize {
+        let id = create_session(&runtime).await;
+        // 打开一次详情，让会话的 init 落盘：列表只扫描已落盘的转录。
+        let (status, body) = call(&routes, GET, &format!("/api/v1/session/{id}"), None).await;
+        assert_eq!(status, 200_u16, "{body}");
+        created.push(id);
+    }
+    // 先看不剔除的列表，确定排序里的第一条，再把它设成当前会话。
+    let (status, listed) = call(&routes, LIST, "/api/v1/session", None).await;
+    assert_eq!(status, 200_u16, "{listed}");
+    let items = listed.as_array().cloned().unwrap_or_default();
+    assert_eq!(items.len(), 2_usize, "{listed}");
+    let current = items[0]["id"].as_str().unwrap().to_owned();
+    let (status, body) = call(
+        &routes,
+        (Method::POST, "/api/v1/session/{session_id}/activate"),
+        &format!("/api/v1/session/{current}/activate"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200_u16, "{body}");
+
+    let (status, listed) = call(
+        &routes,
+        LIST,
+        "/api/v1/session?excludeCurrentSession=true&limit=1",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200_u16, "{listed}");
+    let items = listed.as_array().cloned().unwrap_or_default();
+    assert_eq!(
+        items.len(),
+        1_usize,
+        "the page must stay full after dropping the current session: {listed}"
+    );
+    assert_ne!(
+        items[0]["id"].as_str(),
+        Some(current.as_str()),
+        "the current session must be dropped: {listed}"
+    );
+}
+
+#[tokio::test]
 async fn get_and_list_return_the_session_response_shape() {
     let (_dir, routes, runtime) = mount().await;
     let id = create_session(&runtime).await;

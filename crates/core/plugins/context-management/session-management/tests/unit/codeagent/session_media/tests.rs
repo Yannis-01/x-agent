@@ -272,10 +272,18 @@ async fn rejects_invalid_and_missing_sessions() {
     let media = open_media(home.path());
     assert_eq!(
         media
-            .to_media(&sid("not-a-uuid"), MediaType::Image, None, b"x")
+            .to_media(&sid("../escape"), MediaType::Image, None, b"x")
             .await
             .expect_err("invalid"),
         MediaError::InvalidSessionId
+    );
+    // 不再是 UUID 形状但能当文件名的 ID 通过校验，只是会话目录不存在。
+    assert_eq!(
+        media
+            .to_media(&sid("not-a-uuid"), MediaType::Image, None, b"x")
+            .await
+            .expect_err("missing"),
+        MediaError::NotFound
     );
     assert_eq!(
         media

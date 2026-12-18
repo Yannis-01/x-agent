@@ -267,9 +267,14 @@ async fn export_route_maps_failures_to_the_designed_status_codes() {
         ("invalid_request", "session.invalid_request"),
         "{body}"
     );
-    let (status, body) = post_export(&routes, "not-a-uuid", "", "{}").await;
+    // 不能当文件名的会话 ID：400。
+    let (status, body) = post_export(&routes, "trailing.", "", "{}").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(error(&body).1, "session.invalid_request", "{body}");
+    // 不是 UUID 形状但能当文件名的会话 ID：只是会话不存在，404。
+    let (status, body) = post_export(&routes, "custom-session", "", "{}").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(error(&body).1, "session.export.not_found", "{body}");
     assert!(!dir.path().join("escape.txt").exists());
 
     // 目标文件已存在：409，原文件不变。

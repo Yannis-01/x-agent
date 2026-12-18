@@ -493,19 +493,19 @@ async fn scan_counts_messages_exactly_even_beyond_tail_window() {
 }
 
 #[tokio::test]
-async fn scan_skips_corrupt_and_non_uuid_files() {
+async fn scan_skips_corrupt_and_unusable_names() {
     let config_home = tempfile::tempdir().unwrap();
     let layout = Layout::new(config_home.path());
     let p = |name: &str| file_in(config_home.path(), "p", name);
 
-    // 文件名不是 UUID 形状：即使内容合法也跳过。
-    write_file(&p("notes.v2.jsonl"), user_line(1, "notes", None));
-    // UUID 形状但内容损坏（非空却无一行可解析）：跳过。
+    // 文件名的主干不能当文件名（结尾是点）：即使内容合法也跳过。
+    write_file(&p("notes..v2.jsonl"), user_line(1, "notes", None));
+    // 文件名合法但内容损坏（非空却无一行可解析）：跳过。
     write_file(
         &p(&format!("{SESSION_A}.v2.jsonl")),
         b"{broken json\n{\"type\":\"nope\"}\n\n   \n",
     );
-    // UUID 形状但扩展名不是 .v2.jsonl / 是目录：跳过。
+    // 扩展名不是 .v2.jsonl / 是目录：跳过。
     write_file(&p(&format!("{SESSION_B}.txt")), user_line(1, "txt", None));
     fs::create_dir_all(p(&format!("{SESSION_C}.v2.jsonl"))).unwrap();
     // 唯一合法的会话。
@@ -834,14 +834,14 @@ async fn scan_sub_summaries_lists_every_transcript_under_a_subagents_directory()
 }
 
 #[tokio::test]
-async fn scan_sub_summaries_skips_names_that_are_not_session_ids() {
+async fn scan_sub_summaries_skips_names_that_are_not_usable_session_ids() {
     let config_home = tempfile::tempdir().unwrap();
     let layout = Layout::new(config_home.path());
     write_file(
         &file_in(
             config_home.path(),
             "D--work",
-            &format!("{SESSION_A}/subagents/agent-not-a-session.v2.jsonl"),
+            &format!("{SESSION_A}/subagents/agent-bad..v2.jsonl"),
         ),
         [user_line(1, "not a session", Some(&iso(10)))].concat(),
     );

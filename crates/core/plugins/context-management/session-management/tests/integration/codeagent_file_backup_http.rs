@@ -527,7 +527,7 @@ async fn unknown_session_and_invalid_id_are_reported() {
     let (status, body) = get(
         &mounted.routes,
         route(TURN_DIFFS),
-        "/api/v1/session/not-a-session-id/turn-diffs",
+        "/api/v1/session/trailing./turn-diffs",
     )
     .await;
     assert_eq!(status, 400, "{body}");
