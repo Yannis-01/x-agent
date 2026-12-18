@@ -1197,6 +1197,8 @@ async fn stale_scope_is_discarded_and_regenerated_after_the_cooldown() {
 #[path = "codeagent_compact_prepare/knobs.rs"]
 mod knobs;
 use knobs::ScopedEnv;
+#[path = "codeagent_compact_prepare/guards.rs"]
+mod guards;
 #[path = "codeagent_compact_prepare/lifecycle.rs"]
 mod lifecycle;
 #[path = "codeagent_compact_prepare/mount.rs"]

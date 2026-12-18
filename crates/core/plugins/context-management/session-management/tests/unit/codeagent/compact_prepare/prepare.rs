@@ -2,57 +2,23 @@
 
 use super::*;
 
-/// 表驱动：达到下限通过，低于下限报告实际值与下限，计量失败走 `Unavailable`。
+/// 表驱动：计量成功且不低于下限才通过；低于下限或计量失败都不通过。
 #[test]
-fn prefix_gate_covers_measured_threshold_and_failure() {
-    let cases: Vec<(Result<u64, &'static str>, u64, PrefixGate)> = vec![
-        (Ok(0_u64), 0_u64, PrefixGate::Enough),
-        (Ok(20_000_u64), 20_000_u64, PrefixGate::Enough),
-        (
-            Ok(19_999_u64),
-            20_000_u64,
-            PrefixGate::BelowMinimum {
-                tokens: 19_999_u64,
-                minimum: 20_000_u64,
-            },
-        ),
-        (
-            Ok(1_u64),
-            20_000_u64,
-            PrefixGate::BelowMinimum {
-                tokens: 1_u64,
-                minimum: 20_000_u64,
-            },
-        ),
-        (
-            Err("meter_unavailable"),
-            20_000_u64,
-            PrefixGate::Unavailable,
-        ),
-        (Err("token_estimate_failed"), 0_u64, PrefixGate::Unavailable),
+fn prefix_large_enough_covers_measured_threshold_and_failure() {
+    let cases: Vec<(Result<u64, &'static str>, u64, bool)> = vec![
+        (Ok(0_u64), 0_u64, true),
+        (Ok(20_000_u64), 20_000_u64, true),
+        (Ok(19_999_u64), 20_000_u64, false),
+        (Ok(1_u64), 20_000_u64, false),
+        (Err("meter_unavailable"), 20_000_u64, false),
+        (Err("token_estimate_failed"), 0_u64, false),
     ];
-    for (measured, minimum, expected) in cases {
-        let actual = prefix_gate(measured, minimum);
-        match (&expected, &actual) {
-            (PrefixGate::Enough, PrefixGate::Enough) => {}
-            (
-                PrefixGate::BelowMinimum {
-                    tokens: expected_tokens,
-                    minimum: expected_minimum,
-                },
-                PrefixGate::BelowMinimum { tokens, minimum },
-            ) => {
-                assert_eq!(tokens, expected_tokens);
-                assert_eq!(minimum, expected_minimum);
-            }
-            (PrefixGate::Unavailable, PrefixGate::Unavailable) => {}
-            _ => panic!("下限判定与预期不符：expected={expected:?} actual={actual:?}"),
-        }
-    }
-}
 
-/// 下限为 0 时任何可计量前缀都通过：环境变量解析失败回退默认值之外不再二次拦截。
-#[test]
-fn zero_minimum_accepts_any_measured_prefix() {
-    assert!(matches!(prefix_gate(Ok(0_u64), 0_u64), PrefixGate::Enough));
+    for (measured, minimum, expected) in cases {
+        assert_eq!(
+            prefix_large_enough(measured, minimum),
+            expected,
+            "measured = {measured:?}, minimum = {minimum}"
+        );
+    }
 }

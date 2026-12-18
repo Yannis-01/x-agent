@@ -34,9 +34,10 @@ use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message,
-    MessageRevision, MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError,
-    RewindMessageError, SessionApi, SessionCloseReason, SessionContext, SessionDirectory,
-    SessionError, SessionHandle, SessionInfo, SessionLogEntry, SessionResponse, SessionTime,
+    MessageRevision, MessageView, MessageWriteError, ParentType, ReplaceMessageError,
+    ResetMessagesError, RewindMessageError, SessionApi, SessionCloseReason, SessionContext,
+    SessionDirectory, SessionError, SessionHandle, SessionInfo, SessionLogEntry, SessionResponse,
+    SessionTime,
 };
 use context_management_contracts::transcript::AppendReceipt;
 use core_contracts::CancellationToken;
@@ -92,6 +93,8 @@ struct State {
     /// 为真时读取消息返回的修订号比写入路径认定的当前修订大 1：调用方按读到的修订提交时
     /// 必然得到修订冲突。用于驱动提交失败路径。
     stale_read_revision: bool,
+    /// 会话查询回报的父子关系：`None` 是普通会话，`Parent` 是子代理会话。
+    parent_type: Option<ParentType>,
 }
 
 /// 进程内单会话存储的 `SessionApi` 假实现：按 `session_id` 登记会话，消息与修订全在内存。
@@ -120,6 +123,11 @@ impl FakeSession {
     /// 登记会话，使读取与写入对该 `session_id` 可见。
     pub fn register(&self, session_id: &SessionId) {
         self.locked().sessions.insert(session_id.clone());
+    }
+
+    /// 把会话标记为子代理会话（带父会话）或普通会话。
+    pub fn set_parent_type(&self, parent_type: Option<ParentType>) {
+        self.locked().parent_type = parent_type;
     }
 
     /// 整体替换消息列表并递增修订。
@@ -330,7 +338,7 @@ impl SessionApi for FakeSession {
                 version: None,
                 time: SessionTime::default(),
                 parent_id: None,
-                parent_type: None,
+                parent_type: state.parent_type,
             },
             title: None,
             tag: None,
