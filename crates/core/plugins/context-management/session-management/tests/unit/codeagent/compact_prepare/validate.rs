@@ -19,7 +19,7 @@ fn ready_scope() -> PrepareScope {
             completed_at: Instant::now(),
         },
         // 预备时锚点 `b` 是最后一条消息：指纹只覆盖锚点之前的 `a`。
-        prefix_fingerprint: scope_prefix_fingerprint(&messages),
+        prefix_fingerprint: scope_prefix_fingerprint(&messages, 1_usize),
         policy_fingerprint: PrefixFingerprint("p1".to_owned()),
         model: crate::support::model_ref("m1"),
         anchor: MessageId("b".to_owned()),
@@ -376,8 +376,33 @@ fn prefix_fingerprint_starts_after_the_last_boundary() {
     ];
     with_boundary.extend(tail.iter().cloned());
 
+    let anchor_index = with_boundary.len() - 1_usize;
     assert_eq!(
-        scope_prefix_fingerprint(&with_boundary),
-        scope_prefix_fingerprint(&tail)
+        scope_prefix_fingerprint(&with_boundary, anchor_index),
+        scope_prefix_fingerprint(&tail, anchor_index - 2_usize)
+    );
+}
+
+/// UT for 作用域匹配：锚点之后追加的消息不算不匹配，锚点之前插入的消息才算。
+///
+/// # Brief
+/// 已就绪的作用域（锚点为 `b`）在消息列表末尾追加 2 条消息后调用 `scope_mismatch`，断言返回
+/// `None`；在锚点之前插入 1 条消息后，断言返回锚点位置变化。
+#[test]
+fn appended_messages_do_not_mismatch_the_scope() {
+    let scope = ready_scope();
+    let policy = PrefixFingerprint("p1".to_owned());
+    let model = crate::support::model_ref("m1");
+
+    let mut appended = messages();
+    appended.push(crate::support::user_message("c", "appended"));
+    appended.push(crate::support::user_message("d", "appended"));
+    assert_eq!(scope_mismatch(&scope, &model, &appended, &policy), None);
+
+    let mut inserted = messages();
+    inserted.insert(0, crate::support::user_message("first", "inserted"));
+    assert_eq!(
+        scope_mismatch(&scope, &model, &inserted, &policy),
+        Some(MissReason::AnchorMoved)
     );
 }
