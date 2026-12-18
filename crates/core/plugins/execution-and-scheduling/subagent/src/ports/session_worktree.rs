@@ -109,6 +109,7 @@ fn worktree_code(error: &WorktreeError) -> &'static str {
         WorktreeError::InvalidInput(_) => "invalid_input",
         WorktreeError::Unauthorized => "unauthorized",
         WorktreeError::NoActiveWorktree => "no_active_worktree",
+        WorktreeError::SessionNotFound => "session_not_found",
         WorktreeError::WriteConflict { .. } => "write_conflict",
         WorktreeError::HookFailed(_) => "hook_failed",
         WorktreeError::Git(_) => "git",

@@ -96,6 +96,11 @@ pub enum CompactionFailure {
     /// 引擎错误、提交前校验不通过或修订仲裁重试后仍冲突。
     #[error("compaction failed: {error}")]
     Failed {
+        /// 稳定分类标识（`compact_error_kind` 的取值）。
+        ///
+        /// 传输层按它映射状态码、自动压缩按它决定是否计入熔断，不再从 `error` 的
+        /// `Debug` 全文里做子串匹配（文案一改就静默退化）。`error` 仍然保留可诊断细节。
+        kind: &'static str,
         error: String,
         operation_id: OperationId,
     },
@@ -118,6 +123,12 @@ pub enum CompactError {
     /// 只能由调用方重新生成摘要，不得静默改用最新修订提交。
     CommitTicketMismatch,
     ValidationFailed(String),
+    /// 目标会话不存在（从未创建、已被删除，或会话 ID 非法）。
+    ///
+    /// 为何需要独立变体：压缩入口在确认会话存在之前不发布任何 `compaction/*` 事件，调用方
+    /// 需要把「会话不存在」当 404 而不是通用的引擎失败。此前靠 `Engine("SessionNotFound")`
+    /// 的正文匹配传递，文案一改就静默退化为内部错误。
+    SessionNotFound,
 }
 
 pub struct CompactRequest {

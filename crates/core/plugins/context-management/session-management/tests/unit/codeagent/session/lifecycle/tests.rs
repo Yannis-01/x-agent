@@ -701,3 +701,57 @@ fn resolve_cwd_rejects_input_that_is_not_an_existing_directory() {
         Err(SessionError::InvalidInput(_))
     ));
 }
+
+/// 磁盘上已有转录的同 ID 不能当新会话创建：否则 init 会追加到既有转录末尾，旧消息与旧元数据
+/// 一起被沿用，既不幂等也没报错。
+#[tokio::test]
+async fn create_rejects_an_id_that_already_holds_a_transcript() {
+    let h = harness();
+    let id = SessionId::from("existing");
+    h.backend
+        .seed(&id, vec![init_on_disk(&id, "/proj", None)]);
+    let cwd = directory(&h, "proj");
+
+    let result = h
+        .session
+        .create_session(CreateSessionParams {
+            session_id: Some(id.clone()),
+            cwd: Some(cwd),
+            ..Default::default()
+        })
+        .await;
+
+    assert!(matches!(
+        result,
+        Err(SessionError::InvalidInput(reason)) if reason == "session already registered"
+    ));
+    assert_eq!(
+        h.session.active_session_count(),
+        0,
+        "拒绝时不得留下任何登记"
+    );
+}
+
+/// `dispose_session_id` 等于请求 ID 是「销毁旧会话并复用 ID」的切换场景：存在性判定豁免本次
+/// 创建，旧转录被销毁后新会话照常建立。
+#[tokio::test]
+async fn create_reuses_an_id_that_is_being_disposed() {
+    let h = harness();
+    let id = SessionId::from("switch");
+    h.backend
+        .seed(&id, vec![init_on_disk(&id, "/proj", None)]);
+    let cwd = directory(&h, "proj");
+
+    let handle = h
+        .session
+        .create_session(CreateSessionParams {
+            session_id: Some(id.clone()),
+            cwd: Some(cwd),
+            dispose_session_id: Some(id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(handle.context.session_id, id);
+}

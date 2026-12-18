@@ -170,6 +170,23 @@ impl SessionWorktreeManager {
         Ok(guard)
     }
 
+    /// 会话存在性：工作树是会话的附属资源，不存在的 ID 不建目录、不切分支。
+    ///
+    /// 判定失败（转录后端故障）不当作「会话不存在」，按 IO 错误上报，避免把故障说成 404。
+    async fn ensure_session_exists(&self, session_id: &SessionId) -> Result<(), WorktreeError> {
+        let sessions = self
+            .host
+            .sessions()
+            .ok_or_else(|| WorktreeError::Io("session service unavailable".into()))?;
+        match sessions.api.session_exists(session_id).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(WorktreeError::SessionNotFound),
+            Err(error) => Err(WorktreeError::Io(format!(
+                "session existence check failed: {error:?}"
+            ))),
+        }
+    }
+
     pub fn active_snapshot(&self, session_id: &SessionId) -> Option<PersistedWorktreeSession> {
         self.state
             .active
@@ -381,6 +398,9 @@ impl SessionWorktreeManager {
         session_id: &SessionId,
         name: Option<String>,
     ) -> Result<WorktreeSession, WorktreeError> {
+        // 会话不存在时直接 404：工作树是会话的附属资源，不存在的 ID 不建目录、不切分支，
+        // 也不在会话锁表里留一个永不回收的槽位。
+        self.ensure_session_exists(session_id).await?;
         let _guard = self.begin_change(session_id).await?;
         let started = Instant::now();
 
@@ -564,6 +584,8 @@ impl SessionWorktreeManager {
         action: WorktreeExitAction,
         discard_changes: bool,
     ) -> Result<WorktreeExitResponse, WorktreeError> {
+        // 会话不存在是 404，不是「没有工作树」（410）：先判存在，再判有没有可退出的工作树。
+        self.ensure_session_exists(session_id).await?;
         let _guard = self.begin_change(session_id).await?;
 
         let persisted = self
