@@ -21,6 +21,10 @@
 //! [`GenerationGuard`]，同一会话已有生成在途时领取失败、直接跳过本次触发；凭证在生成结束时
 //! （含取消与失败）随 drop 释放。
 //!
+//! 模型调用失败按会话退避 [`TITLE_RETRY_BACKOFF`]：失败不落盘，`AiTitlePresent` 门控不会跳过，
+//! 没有退避时每个轮次都会重发一次注定失败的调用。标题调用经 [`ThinkingControl`] 先关闭模型
+//! 思考：思考 token 同样占用输出预算，不关思考会把预算花在推理上、正文为空导致生成失败。
+//!
 //! 删除会话不等待进行中的标题生成：与删除并发的那次生成写不进去，按会话不再活动处理。
 
 use context_management_contracts::session::MessageExt;
@@ -52,6 +56,7 @@ use model_access_contracts::{ModelSelectionBackend, ModelSelectionError};
 use model_selection_contracts::services::ModelSelector;
 use tracing::Level;
 
+use crate::codeagent::model_thinking::ThinkingControl;
 use crate::codeagent::session_meta::projection::TITLE_PLUGIN_NAME;
 
 /// 日志 target。
@@ -93,7 +98,17 @@ const TITLE_PROMPT: &str = "You will generate a short title (3-7 words) for the 
 const TITLE_INPUT_MAX_CHARS: usize = 1000;
 
 /// 标题生成的输出 token 上限。
-const TITLE_OUTPUT_MAX_TOKENS: u64 = 64;
+///
+/// 上限要留出思考的余量：`baidu/deepseek-v4.1-flash` 这类默认思考的模型把推理 token 也算进
+/// 这个预算，取 64 时推理会用完全部预算，正文为空、`finish_reason=length`，每次生成都失败。
+/// 同一模型对 1000 字符的描述实测推理约 130~220 token，因此取值大于它；正常路径由
+/// [`ThinkingControl`] 先关闭思考，实际只花十余个 token。
+const TITLE_OUTPUT_MAX_TOKENS: u64 = 512;
+
+/// 模型调用失败后的退避时长：同一会话在这段时间内不再触发标题生成。
+///
+/// 失败不落盘，`AiTitlePresent` 门控不会跳过，没有退避时每个轮次都会重发一次注定失败的调用。
+const TITLE_RETRY_BACKOFF: Duration = Duration::from_secs(300);
 
 /// 单次标题生成的时限：超时按没有候选处理，不阻塞调用方。
 const TITLE_CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -167,6 +182,10 @@ pub struct SessionMetaTitle {
     call_timeout: Duration,
     /// 正在生成标题的会话：同一会话同时只有一次生成。
     in_flight: Arc<Mutex<BTreeSet<SessionId>>>,
+    /// 失败退避：会话 -> 允许再次尝试生成的时间点。只保留仍在退避期内的会话。
+    retry_after: Arc<Mutex<BTreeMap<SessionId, Instant>>>,
+    /// 失败退避时长；测试可以缩短。
+    retry_backoff: Duration,
     /// 在途生成结束时唤醒 [`Self::wait_pending_title`] 的等待者（删除会话前等待标题落地）。
     idle: Arc<Notify>,
     /// 选模服务：小模型按用户/部署的模型选择解析（`ModelSelection`），与轮次共用同一套选择。
@@ -198,6 +217,15 @@ fn lock_in_flight(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// 退避表的互斥锁：中毒时同样取回内部数据。
+fn lock_retry_after(
+    retry_after: &Mutex<BTreeMap<SessionId, Instant>>,
+) -> std::sync::MutexGuard<'_, BTreeMap<SessionId, Instant>> {
+    retry_after
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl SessionMetaTitle {
     /// 用 session-meta 服务句柄构造；不接入模型目录，[`Self::generate_title`] 不会生成标题。
     pub fn new(meta: Arc<SessionMetaService>) -> Self {
@@ -206,6 +234,8 @@ impl SessionMetaTitle {
             catalog: None,
             call_timeout: TITLE_CALL_TIMEOUT,
             in_flight: Arc::default(),
+            retry_after: Arc::default(),
+            retry_backoff: TITLE_RETRY_BACKOFF,
             idle: Arc::default(),
             model_selector: None,
         }
@@ -247,6 +277,29 @@ impl SessionMetaTitle {
     /// 这个会话是否有标题生成在途。
     fn is_generating(&self, session_id: &SessionId) -> bool {
         lock_in_flight(&self.in_flight).contains(session_id)
+    }
+
+    /// 这个会话是否还落在失败退避期内；顺手丢掉已经过期的记录。
+    fn in_retry_backoff(&self, session_id: &SessionId) -> bool {
+        let mut retry_after = lock_retry_after(&self.retry_after);
+        match retry_after.get(session_id) {
+            Some(deadline) if *deadline > Instant::now() => true,
+            Some(_) => {
+                retry_after.remove(session_id);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// 记一次失败退避：该会话在 [`Self::retry_backoff`] 之内不再发起生成。
+    ///
+    /// 同时清掉已经过期的条目，让这张表只装仍在退避期内的会话。
+    fn defer_retry(&self, session_id: &SessionId) {
+        let mut retry_after = lock_retry_after(&self.retry_after);
+        let now = Instant::now();
+        retry_after.retain(|_, deadline| *deadline > now);
+        retry_after.insert(session_id.clone(), now + self.retry_backoff);
     }
 
     /// 标题显示链（AR-ST-06）：按 [`TitleField::DISPLAY_ORDER`] 取第一个有效值。
@@ -464,13 +517,22 @@ impl SessionMetaTitle {
         self.save_first_prompt(session_id, &prompt).await
     }
 
-    /// 生成标题的完整流程：门控、斜杠透传、截断、模型调用，最后固化候选。
+    /// 生成标题的完整流程：失败退避、门控、斜杠透传、截断、模型调用，最后固化候选。
     async fn generate(
         &self,
         session_id: &SessionId,
         conversation: &ConversationText,
         signal: &CancellationToken,
     ) -> Result<Generation, MetaError> {
+        // 上一次模型调用失败后按会话退避：失败不落盘，不给退避就会每轮重发一次注定失败的调用。
+        if self.in_retry_backoff(session_id) {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = session_id.as_str(),
+                "session_meta_title_retry_backoff"
+            );
+            return Ok(Generation::Skipped);
+        }
         if self
             .any_gate_blocks(session_id, &GenerationGate::PRE_WRITE)
             .await?
@@ -537,7 +599,10 @@ impl SessionMetaTitle {
 
     /// 让小模型根据 `description` 生成标题候选（AR-ST-02）。目录或模型不可用、调用失败、
     /// 超时、轮次取消、回复不是可用的标题时没有候选；失败与超时属于预期内的运维失败，记
-    /// warn 而不是 error，不向上抛错。
+    /// warn 而不是 error，不向上抛错，并给该会话记一次失败退避。
+    ///
+    /// 标题只要一段短文本，[`ThinkingControl::ALL`] 依次尝试关闭思考、最低推理强度与不控制：
+    /// 思考模型的推理 token 也算进输出预算，不关思考会把预算花光，正文为空导致生成失败。
     async fn ask_model(
         &self,
         session_id: &SessionId,
@@ -593,62 +658,85 @@ impl SessionMetaTitle {
             );
             return ModelAttempt::unavailable();
         };
-        let request = KernelModelRequest {
-            messages: &[
-                KernelMessage::System(TITLE_PROMPT.to_owned()),
-                KernelMessage::User(description.to_owned()),
-            ],
-            remaining_tokens: TITLE_OUTPUT_MAX_TOKENS,
-            remaining_cost_micros: 0,
-        };
-        // 轮次取消优先于模型回复：已取消时不再发起调用。
-        let reply = tokio::select! {
-            biased;
-            _ = signal.cancelled() => {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    session_id = session_id.as_str(),
-                    "session_meta_title_generation_cancelled"
-                );
-                return ModelAttempt::with_model(model);
-            }
-            reply = tokio::time::timeout(
-                self.call_timeout,
-                provider.complete(request, self.call_context(session_id)),
-            ) => reply,
-        };
-        let action = match reply {
-            Ok(Ok(reply)) => reply.action,
-            Ok(Err(failure)) => {
-                if expected_operational_failure(failure.category) {
-                    tracing::event!(
+        let messages = [
+            KernelMessage::System(TITLE_PROMPT.to_owned()),
+            KernelMessage::User(description.to_owned()),
+        ];
+        // 标题只要一段短文本，思考会白占输出预算：先请求关闭思考，模型不支持时按
+        // [`ThinkingControl::ALL`] 降级。其余失败不换控制重试。
+        let mut attempt = 0_usize;
+        let action = loop {
+            let control = ThinkingControl::ALL[attempt];
+            let request = KernelModelRequest {
+                messages: &messages,
+                remaining_tokens: TITLE_OUTPUT_MAX_TOKENS,
+                remaining_cost_micros: 0,
+            };
+            let overrides = control.overrides();
+            // 轮次取消优先于模型回复：已取消时不再发起调用。
+            let reply = tokio::select! {
+                biased;
+                _ = signal.cancelled() => {
+                    tracing::debug!(
                         target: LOG_TARGET,
-                        Level::WARN,
                         session_id = session_id.as_str(),
-                        model = %model.model_id,
-                        category = ?failure.category,
-                        "session_meta_title_model_failed"
+                        "session_meta_title_generation_cancelled"
                     );
-                } else {
-                    tracing::event!(
-                        target: LOG_TARGET,
-                        Level::ERROR,
-                        session_id = session_id.as_str(),
-                        model = %model.model_id,
-                        category = ?failure.category,
-                        "session_meta_title_model_failed"
-                    );
+                    return ModelAttempt::with_model(model);
                 }
-                return ModelAttempt::with_model(model).failed();
-            }
-            Err(_) => {
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    session_id = session_id.as_str(),
-                    model = %model.model_id,
-                    "session_meta_title_model_timed_out"
-                );
-                return ModelAttempt::with_model(model).failed();
+                reply = tokio::time::timeout(
+                    self.call_timeout,
+                    overrides.scope(provider.complete(request, self.call_context(session_id))),
+                ) => reply,
+            };
+            match reply {
+                Ok(Ok(reply)) => break reply.action,
+                Ok(Err(failure))
+                    if attempt + 1_usize < ThinkingControl::ALL.len()
+                        && failure.category == ErrorCategory::Validation =>
+                {
+                    tracing::debug!(
+                        target: LOG_TARGET,
+                        session_id = session_id.as_str(),
+                        model = %model.model_id,
+                        control = control.name(),
+                        "session_meta_title_thinking_control_rejected"
+                    );
+                    attempt += 1_usize;
+                }
+                Ok(Err(failure)) => {
+                    if expected_operational_failure(failure.category) {
+                        tracing::event!(
+                            target: LOG_TARGET,
+                            Level::WARN,
+                            session_id = session_id.as_str(),
+                            model = %model.model_id,
+                            category = ?failure.category,
+                            "session_meta_title_model_failed"
+                        );
+                    } else {
+                        tracing::event!(
+                            target: LOG_TARGET,
+                            Level::ERROR,
+                            session_id = session_id.as_str(),
+                            model = %model.model_id,
+                            category = ?failure.category,
+                            "session_meta_title_model_failed"
+                        );
+                    }
+                    self.defer_retry(session_id);
+                    return ModelAttempt::with_model(model).failed();
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        session_id = session_id.as_str(),
+                        model = %model.model_id,
+                        "session_meta_title_model_timed_out"
+                    );
+                    self.defer_retry(session_id);
+                    return ModelAttempt::with_model(model).failed();
+                }
             }
         };
         let candidate = title_candidate(action);

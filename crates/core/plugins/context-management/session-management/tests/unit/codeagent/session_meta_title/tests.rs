@@ -25,7 +25,7 @@ use context_management_contracts::session::session_meta::{
 use context_management_contracts::session::session_meta_title::TitleSource;
 use context_management_contracts::session::{Message, MessageBlock};
 use core_contracts::SessionId;
-use core_contracts::{CancellationToken, ModelRole};
+use core_contracts::{CancellationToken, ErrorCategory, ModelRole};
 use serde_json::{Value, json};
 
 use super::*;
@@ -543,6 +543,12 @@ async fn generate_title_sends_the_title_prompt_with_a_bounded_budget() {
         ]
     );
     assert_eq!(call.remaining_tokens, TITLE_OUTPUT_MAX_TOKENS);
+    // 思考模型的推理 token 也算进输出预算：预算太小会把正文挤掉（正文为空、`length` 截断）。
+    assert!(
+        call.remaining_tokens >= 256_u64,
+        "输出预算要为思考留余量，当前 {}",
+        call.remaining_tokens
+    );
     assert_eq!(call.session_id.as_ref(), Some(&session));
     assert_eq!(call.turn_id, None, "标题生成不属于任何轮次");
     assert!(call.single_shot, "标题生成只尝试一次");
@@ -1253,5 +1259,222 @@ fn pre_write_gates_run_in_the_design_order() {
             GenerationGate::CustomTitlePresent,
             GenerationGate::AiTitlePresent
         ]
+    );
+}
+
+// ─── 思考控制与失败退避 ───────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn title_generation_asks_the_model_not_to_think() {
+    let log = ModelCallLog::default();
+    let (title, _, calls) = generating(vec![fake_model(
+        "small",
+        ModelRole::Small,
+        Reply::Text("Fix login"),
+        &log,
+    )]);
+
+    title
+        .generate_title(
+            &sid("s"),
+            &conversation(&["why does login fail"]),
+            &running(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        recorded_calls(&calls)[0].thinking,
+        Some(false),
+        "标题调用要求模型关闭思考"
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_thinking_control_falls_back_to_low_effort() {
+    // 有的模型不能关闭思考，网关以 Validation 拒绝；这时改用最低推理强度重发。
+    let log = ModelCallLog::default();
+    let (title, _, calls) = generating(vec![fake_model(
+        "small",
+        ModelRole::Small,
+        Reply::Reject {
+            times: 1_u32,
+            category: ErrorCategory::Validation,
+            then: "Fix login",
+        },
+        &log,
+    )]);
+
+    assert_eq!(
+        title
+            .generate_title(
+                &sid("s"),
+                &conversation(&["why does login fail"]),
+                &running()
+            )
+            .await
+            .unwrap(),
+        Some("Fix login".to_owned())
+    );
+    let calls = recorded_calls(&calls);
+    assert_eq!(calls.len(), 2, "第一种控制被拒绝后应换一种重发");
+    assert_eq!(calls[0].thinking, Some(false));
+    assert_eq!(calls[1].thinking, None, "第二种控制不再要求关闭思考");
+    assert_eq!(calls[1].reasoning_effort.as_deref(), Some("low"));
+}
+
+#[tokio::test]
+async fn every_rejected_thinking_control_falls_back_to_the_model_defaults() {
+    let log = ModelCallLog::default();
+    let (title, _, calls) = generating(vec![fake_model(
+        "small",
+        ModelRole::Small,
+        Reply::Reject {
+            times: 2_u32,
+            category: ErrorCategory::Validation,
+            then: "Fix login",
+        },
+        &log,
+    )]);
+
+    assert_eq!(
+        title
+            .generate_title(
+                &sid("s"),
+                &conversation(&["why does login fail"]),
+                &running()
+            )
+            .await
+            .unwrap(),
+        Some("Fix login".to_owned())
+    );
+    let calls = recorded_calls(&calls);
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2].thinking, None);
+    assert_eq!(calls[2].reasoning_effort, None);
+}
+
+#[tokio::test]
+async fn other_model_failures_are_not_retried_with_another_thinking_control() {
+    let log = ModelCallLog::default();
+    let (title, fake, calls) = generating(vec![fake_model(
+        "small",
+        ModelRole::Small,
+        Reply::Fail,
+        &log,
+    )]);
+
+    assert_eq!(
+        title
+            .generate_title(
+                &sid("s"),
+                &conversation(&["why does login fail"]),
+                &running()
+            )
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        recorded_calls(&calls).len(),
+        1,
+        "不可用等其他失败不换思考控制重试"
+    );
+    assert_eq!(stored(&fake, AI_TITLE).await, None);
+}
+
+#[tokio::test]
+async fn a_failed_generation_backs_off_until_the_retry_window_passes() {
+    let log = ModelCallLog::default();
+    let (mut title, fake, calls) = generating(vec![fake_model(
+        "small",
+        ModelRole::Small,
+        Reply::Reject {
+            times: 1_u32,
+            category: ErrorCategory::Unavailable,
+            then: "Fix login",
+        },
+        &log,
+    )]);
+    title.retry_backoff = Duration::from_millis(120);
+    let session = sid("s");
+
+    assert_eq!(
+        title
+            .generate_title(
+                &session,
+                &conversation(&["why does login fail"]),
+                &running()
+            )
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(recorded_calls(&calls).len(), 1);
+
+    assert_eq!(
+        title
+            .generate_title(
+                &session,
+                &conversation(&["why does login fail"]),
+                &running()
+            )
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(recorded_calls(&calls).len(), 1, "退避期内不得再调用模型");
+    assert_eq!(stored(&fake, AI_TITLE).await, None);
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        title
+            .generate_title(
+                &session,
+                &conversation(&["why does login fail"]),
+                &running()
+            )
+            .await
+            .unwrap(),
+        Some("Fix login".to_owned()),
+        "退避结束后应重新尝试"
+    );
+    assert_eq!(recorded_calls(&calls).len(), 2);
+}
+
+#[tokio::test]
+async fn the_retry_backoff_only_applies_to_the_session_that_failed() {
+    let log = ModelCallLog::default();
+    let (mut title, _, _) = generating(vec![fake_model(
+        "small",
+        ModelRole::Small,
+        Reply::Reject {
+            times: 1_u32,
+            category: ErrorCategory::Unavailable,
+            then: "Fix login",
+        },
+        &log,
+    )]);
+    title.retry_backoff = Duration::from_secs(60);
+
+    title
+        .generate_title(
+            &sid("failed"),
+            &conversation(&["why does login fail"]),
+            &running(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        title
+            .generate_title(
+                &sid("other"),
+                &conversation(&["why does login fail"]),
+                &running()
+            )
+            .await
+            .unwrap(),
+        Some("Fix login".to_owned()),
+        "别的会话不受这一次失败退避影响"
     );
 }
