@@ -10,8 +10,9 @@
 //! - `session-management/session/state-restored`：[`SessionStateRestoredEvent`] → 恢复会话前清掉陈旧状态（不注入）。
 //!
 //! 指引以 `dtb_guidance` 子类型的附件消息写入会话（[`GuidanceInjector`]），由 context-attachments
-//! 的序列化服务转成给模型的文本；配置从配置服务（settings.json）与本地 `~/.cac.json` 逐字段合并，
-//! 云端层未接线（见 `context_dtb` 模块 TODO）。
+//! 的序列化服务转成给模型的文本；配置按 settings.json → 本地 `~/.cac.json` → 云端
+//! `/function/query` → 默认值逐字段合并，其中云端层因设计契约要素缺失而**未接线**
+//! （`BLOCKED(design)`，见 `codeagent::context_dtb` 模块文档）。
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -248,7 +249,8 @@ fn mount_session_closed(
 
 /// 合并配置：settings.json（配置服务）→ 本地 `~/.cac.json` → 挂载方给的默认值。
 ///
-/// 云端 `/function/query` 层未接线（模块 TODO）；任一层读取失败只记 warn 并按「该层缺失」处理。
+/// 设计层链里 settings.json 与 `.cac.json` 之间还有云端 `/function/query` 一层，因契约要素
+/// 缺失未接线（`BLOCKED(design)`）；任一层读取失败只记 warn 并按「该层缺失」处理。
 async fn resolve_runtime_config(
     context: &PluginRunContext,
     defaults: DynamicTurnConfig,

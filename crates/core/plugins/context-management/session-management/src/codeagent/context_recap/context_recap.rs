@@ -64,14 +64,21 @@
 //!   复用主线程 prompt cache，磁盘回退经 subagent 的 `queryModelWithoutStreaming`。本仓当前
 //!   **没有 subagent 插件**，因此直连 `LlmRuntime`（`codeagent.model.catalog`）：窗口作为一次
 //!   系统提示 + 一条用户消息发出，命中不了主线程前缀缓存。
-//! - `TODO(config-language)`：全局 language 在仓内没有配置契约字段（见 `super::config` 文档），
-//!   语言只能由调用方经 `language_override` 给出，缺省中文。
+//! - NOTE(config-language)：偏好语言键 `language` 已由本插件注册（配置总表 L169：全局偏好语言，
+//!   影响回复与语音听写、注入 system prompt 语言段）；回顾只借用它选择提示词文案，解析优先级为
+//!   调用方 override > 偏好语言 > 缺省中文；详见 `super::config`。
 //! - `TODO(decision: memory 前置块来源，用户暂缓决定)`：离场摘要的 Session memory 前置块依赖
 //!   memory 提供方。仓内 memory 域只有检索端口（`MemoryService`，`codeagent.memory.retrieval`）
 //!   与文档读写端口（`MemoryStoreService`），没有「按会话取记忆内容」的端口；**待用户决定**：
 //!   用检索结果充当 broader context，还是等记忆域新增会话记忆端口。
 //! - 降级说明（非缺口）：转录服务是可选依赖，缺席时磁盘回退不可用，按「转录文件缺失」返回
 //!   磁盘版 no-turn——这是设计稿三分支之一的正常语义。
+
+//! # 提示词语言
+//!
+//! 语言优先级（[`PromptLanguage::resolve`]）：调用方 `language_override` > 偏好语言
+//! `language`（配置总表 L169 的全局键，本插件登记并读取，见 `super::config`）> 缺省中文。偏好语言经
+//! [`GlobalLanguageGate`] 端口读取，配置服务缺席或未设置时回退中文。
 
 use context_management_contracts::session::MessageExt;
 use std::collections::BTreeSet;
@@ -100,7 +107,7 @@ use serde_json::Value;
 
 use crate::codeagent::session::codec::{HOOK_RESULT_SUBTYPE, Projected, project};
 
-use super::config::{AutoRecapGate, FixedAutoRecap};
+use super::config::{AutoRecapGate, FixedAutoRecap, FixedGlobalLanguage, GlobalLanguageGate};
 
 /// 日志 target。
 const LOG_TARGET: &str = "codeagent_context_recap";
@@ -297,14 +304,20 @@ impl PromptLanguage {
     /// 语言判定（AR-AWAY-01）：`zh` / `zh-cn` / `chinese` / 未设置 → 中文，其余英文；
     /// 空串按未设置处理。解析异常兜底中文——Rust 侧没有抛错分支，缺省分支就是中文。
     ///
-    /// 语言覆写来自调用方（HTTP body 的 `language`）；`None` 走缺省中文。
-    ///
-    /// `TODO(config-language)`：全局语言在仓内没有配置契约字段，因此没有「已解析的全局语言」
-    /// 可回退，`None` 就是缺省中文（见模块文档）。
-    pub fn resolve(override_language: Option<&Language>) -> Self {
-        let Some(raw) = override_language else {
-            return Self::Chinese;
-        };
+    /// 优先级：调用方覆写（HTTP body 的 `language`）> 偏好语言 `language` > 缺省中文。偏好语言
+    /// 由 `GlobalLanguageGate` 读出后传入；`None` 表示配置服务缺席、未设置或读不到。
+    pub fn resolve(
+        override_language: Option<&Language>,
+        global_language: Option<&Language>,
+    ) -> Self {
+        match override_language.or(global_language) {
+            Some(raw) => Self::parse(raw),
+            None => Self::Chinese,
+        }
+    }
+
+    /// 把配置/覆写里的语言串归一成两种文案语言。
+    fn parse(raw: &Language) -> Self {
         match raw.0.trim().to_lowercase().as_str() {
             "" | "zh" | "zh-cn" | "chinese" => Self::Chinese,
             _ => Self::English,
@@ -348,6 +361,8 @@ pub struct ContextRecap {
     selector: Option<Arc<ModelSelector>>,
     /// 离场摘要开关（`autoRecapEnabled`）的读取端口。
     auto_recap: Arc<dyn AutoRecapGate>,
+    /// 全局提示词语言（`language`）的读取端口；未设置时解析回退中文。
+    global_language: Arc<dyn GlobalLanguageGate>,
     /// 正在生成回顾的会话：同一会话同时只有一次回顾在途。
     in_flight: Arc<Mutex<BTreeSet<SessionId>>>,
     /// 单次模型调用的时限。
@@ -391,6 +406,7 @@ impl ContextRecap {
             meter: None,
             selector: None,
             auto_recap: Arc::new(FixedAutoRecap::new(true)),
+            global_language: Arc::new(FixedGlobalLanguage::default()),
             in_flight: Arc::default(),
             call_timeout: RECAP_CALL_TIMEOUT,
         }
@@ -423,6 +439,25 @@ impl ContextRecap {
     pub fn with_auto_recap_gate(mut self, gate: Arc<dyn AutoRecapGate>) -> Self {
         self.auto_recap = gate;
         self
+    }
+
+    /// 换上一个偏好语言读取端口（配置服务、测试替身）；缺省是「未设置」（回退中文）。
+    pub fn with_global_language_gate(mut self, gate: Arc<dyn GlobalLanguageGate>) -> Self {
+        self.global_language = gate;
+        self
+    }
+
+    /// 解析本次生成实际使用的提示词语言：调用方覆写 > 偏好语言 > 缺省中文。
+    ///
+    /// HTTP 端点要在生成结束前就知道语言（响应里回带 `language`），因此单独暴露解析入口，
+    /// 与生成内部走同一条优先级。
+    pub async fn resolve_language(
+        &self,
+        session_id: &SessionId,
+        override_language: Option<&Language>,
+    ) -> PromptLanguage {
+        let global = self.global_language.language(session_id).await;
+        PromptLanguage::resolve(override_language, global.as_ref())
     }
 
     /// 注入选模服务：回顾生成按会话当前主循环模型解析（设计稿的 `getMainLoopModel`），
@@ -486,7 +521,9 @@ impl ContextRecap {
         language_override: Option<Language>,
     ) -> Result<String, RecapError> {
         let trigger = trigger.unwrap_or(RecapTrigger::Manual);
-        let language = PromptLanguage::resolve(language_override.as_ref());
+        let language = self
+            .resolve_language(session_id, language_override.as_ref())
+            .await;
         let messages = self.session_messages(session_id);
         if messages.is_empty() {
             // 内存消息缺失：转磁盘回退（AR-RECAP-04）。这是关键分支，单独留痕。
@@ -780,8 +817,8 @@ impl ContextRecap {
         if window.is_empty() {
             return None;
         }
-        // `TODO(config-language)`：全局语言没有配置契约字段，缺省中文（见模块文档）。
-        let language = PromptLanguage::resolve(None);
+        // 偏好语言 > 缺省中文：自动路径没有调用方覆写。
+        let language = self.resolve_language(session_id, None).await;
         let prompt = away_prompt_with_memory(language.away_prompt(), session_memory());
         let op_id = format!("recap-away-{}", uuid::Uuid::new_v4());
         let signal = CancellationToken::new();

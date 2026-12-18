@@ -16,10 +16,19 @@
 //! 子类型的附件消息，由 context-attachments 的序列化服务转成给模型的文本。所有入口先判
 //! `!config.enabled` 短路（默认 `enabled: false`）。
 //!
-//! # 未接线（TODO）
+//! # 配置层链
 //!
-//! - `TODO(context-dtb): 云端 /function/query 配置层未接线`：需要带 auth/gray headers 的 HTTP
-//!   客户端与内存级缓存，当前层链是 settings.json → 本地 `~/.cac.json` → 默认值。
+//! 设计口径：settings.json → 本地 `~/.cac.json` → 云端 `/function/query` → 内置默认值，逐字段
+//! 覆盖（`function_spec/内核/Core-Context/会话/详细设计-内核-上下文-上下文管理.md` L982）。
+//! 当前实现只接了前三者中的本地两层（settings.json 与 `.cac.json`）与默认值。
+//!
+//! # 未接线（BLOCKED / NOTE）
+//!
+//! - `BLOCKED(design: DTB 云端配置层契约要素缺失)`：设计只给了一句话——「云端
+//!   `/function/query` API（带 auth/gray headers，5s 超时，内存级缓存）」，
+//!   **没有**定义查询地址来源、鉴权令牌（设计别处写「复用登录域机制」，但本仓未向插件发布
+//!   对外访问令牌服务）、灰度头的具体头名与取值来源、缓存失效策略与响应 JSON 形态。按「不猜」
+//!   的原则暂不接线；超时值 [`CLOUD_QUERY_TIMEOUT`]（设计 5s）已就位，待设计补齐后再接。
 //! - NOTE(context-dtb-telemetry)：事件总线 emit 不再等待——团队已定可观测统一由 `tracing` 承载，
 //!   `dtb.session_start` / `dtb.checkpoint` 以 `tracing` 结构化字段落地（见
 //!   [`TracingDtbTelemetry`]），因此无需动作。若将来事件总线成为唯一遥测出口，回看此处把

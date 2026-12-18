@@ -1,15 +1,13 @@
 //! file-backup 的 Settings 键、读取口径与解析结果。
 //!
-//! 两个键的归属不同：
+//! - [`SETTINGS_FILE_CHECKPOINTING_ENABLED`] 由 configuration-and-feature-flags 插件的
+//!   settings catalog 声明，本插件**只读不声明**；配置总表把它列为 `.cac.json` 行为键
+//!   （`system_spec/内核/基础设施/系统设计-内核-基础设施-配置管理-配置总表.md` L308）。
+//! - [`SETTINGS_FILE_HISTORY_DIR`] **在配置总表里没有对应条目**，因此本插件不注册、也不臆造
+//!   声明：见下方 `BLOCKED(design)` 说明。
 //!
-//! - [`SETTINGS_FILE_CHECKPOINTING_ENABLED`] 已由 configuration-and-feature-flags 插件的
-//!   settings catalog 声明，本插件**只读不声明**；
-//! - [`SETTINGS_FILE_HISTORY_DIR`] **尚未被 catalog 声明**。未声明的键不会出现在生效配置里，
-//!   因此这个读取点当前恒为 `None`；等 configuration 负责人声明该键后无需改代码即可读到值。
-//!   键名常量集中在本模块一处，避免读取点散落。
-//!
-//! 读取用用户级 Settings 层（[`SettingsProvider::read_user`]）：备份根目录与检查点开关都是
-//! 本机用户在 `~/.cac.json` 里配置的项，与会话工作目录无关，不需要绑定工作区。
+//! 读取用用户级 Settings 层（[`SettingsProvider::read_user`]）：检查点开关是本机用户在
+//! `~/.cac.json` 里配置的项，与会话工作目录无关，不需要绑定工作区。
 
 use std::path::{Path, PathBuf};
 
@@ -28,8 +26,11 @@ pub const SETTINGS_FILE_CHECKPOINTING_ENABLED: &str = "fileCheckpointingEnabled"
 
 /// 备份根目录的 Settings 键。
 ///
-/// TODO(file-backup): 需要 configuration 负责人把这个键声明进 settings catalog（本插件不声明）；
-/// 声明前后本插件的读取代码不变，只是生效配置里开始出现该键。
+/// `BLOCKED(design: 配置总表无备份目录键)`：`配置总表` 的 settings.json 89 个顶层项与
+/// `.cac.json` 用户级可配字段里都没有「备份目录」这一类键（唯一相关的是
+/// `fileCheckpointingEnabled`，L308/L3363 只讲总开关）。键名与读取口径沿用本仓历史实现，
+/// 未向配置域注册——未注册的键不会出现在生效配置里，读取点恒为 `None`，备份根目录回退
+/// 环境变量与 `<data-dir>/file-history`。**需要设计侧补键**后再接线声明，不自行命名。
 pub const SETTINGS_FILE_HISTORY_DIR: &str = "fileHistoryDir";
 
 /// file-backup 从 Settings 读到的配置；键缺失（或类型不符）即为 `None`。

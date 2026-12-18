@@ -1,14 +1,15 @@
 //! 动态工具预算配置的加载链。
 //!
-//! 层链（高 → 低优先级，逐字段覆盖）：settings.json → 本地 `~/.cac.json` → 内置默认值。
-//! 云端 `/function/query` 层尚未接线（见模块 TODO）。
+//! 设计层链（高 → 低优先级，逐字段覆盖）：settings.json → 本地 `~/.cac.json` → 云端
+//! `/function/query` → 内置默认值
+//! （`function_spec/内核/Core-Context/会话/详细设计-内核-上下文-上下文管理.md` L982）。
 //!
 //! - settings.json 层由配置服务（`SettingsProvider`）读取生效文档，DQTB 只登记并解析自己的字段；
 //! - 本地 `~/.cac.json` 是云端配置的本地缓存，按同一组键读取；
+//! - 云端层**未接线**：设计只给了「带 auth/gray headers、5s 超时、内存级缓存」这一句，查询地址
+//!   来源、令牌来源、灰度头名称与缓存失效策略均无定义，按 `BLOCKED(design)` 处理（见
+//!   [`super`] 模块文档）；
 //! - 每层都没有声明的字段保留低优先级层的值。
-//!
-//! `TODO(context-dtb): 云端 /function/query 层未接线`：需要带 auth/gray headers 的 HTTP 客户端
-//! 与内存级缓存，接入后作为与 settings.json 平行的层加入 [`ConfigLayer::CHAIN`]。
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -35,7 +36,7 @@ pub enum ConfigLayer {
     Settings,
     /// 本地 `.cac.json`（云端配置的本地缓存）。
     LocalCache,
-    /// 云端 `/function/query`（未接线）。
+    /// 云端 `/function/query`（设计有该层，契约要素未定义，见模块文档的 `BLOCKED`）。
     Cloud,
     /// 内置默认值（[`DynamicTurnConfig::default`]）。
     Defaults,

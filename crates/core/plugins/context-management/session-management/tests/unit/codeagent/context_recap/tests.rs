@@ -28,7 +28,10 @@ use model_access_contracts::inference::ToolSchema;
 use serde_json::json;
 
 use super::*;
-use crate::codeagent::context_recap::config::{AUTO_RECAP_ENABLED_KEY, auto_recap_enabled};
+use crate::codeagent::context_recap::FixedGlobalLanguage;
+use crate::codeagent::context_recap::config::{
+    AUTO_RECAP_ENABLED_KEY, LANGUAGE_KEY, auto_recap_enabled, global_language_from_view,
+};
 use crate::support::fake_model::{
     FakeModel, ModelCallLog, RecordedModelCall, Reply, empty_catalog, fake_catalog, fake_model,
     recorded_calls,
@@ -384,19 +387,66 @@ async fn language_override_selects_the_prompt_variant() {
 
 #[test]
 fn language_resolution_follows_the_design_rule() {
-    assert_eq!(PromptLanguage::resolve(None), PromptLanguage::Chinese);
+    assert_eq!(
+        PromptLanguage::resolve(None, None),
+        PromptLanguage::Chinese,
+        "两级都没有时缺省中文"
+    );
     for zh in ["zh", "zh-cn", "chinese", " ZH ", ""] {
         assert_eq!(
-            PromptLanguage::resolve(Some(&Language(zh.to_owned()))),
+            PromptLanguage::resolve(Some(&Language(zh.to_owned())), None),
             PromptLanguage::Chinese,
             "{zh:?} 应判为中文"
         );
     }
     for en in ["en", "en-us", "ja"] {
         assert_eq!(
-            PromptLanguage::resolve(Some(&Language(en.to_owned()))),
+            PromptLanguage::resolve(Some(&Language(en.to_owned())), None),
             PromptLanguage::English,
             "{en:?} 应判为英文"
+        );
+    }
+}
+
+/// 语言优先级：调用方覆写 > 全局配置 > 缺省中文。
+#[test]
+fn language_priority_prefers_override_then_global() {
+    let global_en = Language("en".to_owned());
+    let global_zh = Language("zh".to_owned());
+    let override_zh = Language("zh".to_owned());
+    let override_en = Language("en".to_owned());
+    let cases = [
+        (
+            "覆写压过全局",
+            Some(&override_zh),
+            Some(&global_en),
+            PromptLanguage::Chinese,
+        ),
+        (
+            "覆写压过全局（反向）",
+            Some(&override_en),
+            Some(&global_zh),
+            PromptLanguage::English,
+        ),
+        (
+            "没有覆写时用全局",
+            None,
+            Some(&global_en),
+            PromptLanguage::English,
+        ),
+        (
+            "全局是空串按未设置处理",
+            None,
+            Some(&Language(String::new())),
+            PromptLanguage::Chinese,
+        ),
+        ("两级都没有缺省中文", None, None, PromptLanguage::Chinese),
+    ];
+    for (name, override_language, global_language, expected) in cases {
+        assert_eq!(
+            PromptLanguage::resolve(override_language, global_language),
+            expected,
+            "{name}"
         );
     }
 }
@@ -1249,7 +1299,113 @@ fn a_type_mismatch_falls_back_to_the_default() {
     );
 }
 
+// ─── 全局语言（language） ─────────────────────────────────────────────────────
+
+/// 构造一层配置：`value` 写进 `language`。
+fn language_layer(source: ConfigSource, value: Option<SettingsValue>) -> ConfigLayer {
+    let mut values = Document::new();
+    if let Some(value) = value {
+        values.insert(LANGUAGE_KEY.to_owned(), value);
+    }
+    ConfigLayer {
+        source,
+        status: LayerStatus::Included,
+        values: Some(values),
+        hash: Some(LayerHash::from_bytes([0; 32])),
+    }
+}
+
+#[test]
+fn global_language_defaults_to_unset() {
+    assert_eq!(
+        global_language_from_view(&config_view(Vec::new())),
+        None,
+        "没有任何层时全局语言未设置"
+    );
+    assert_eq!(
+        global_language_from_view(&config_view(vec![language_layer(
+            ConfigSource::Local,
+            None
+        )])),
+        None,
+        "键缺席时全局语言未设置"
+    );
+}
+
+#[test]
+fn global_language_reads_from_the_layers() {
+    let en = global_language_from_view(&config_view(vec![language_layer(
+        ConfigSource::Local,
+        Some(SettingsValue::from("en")),
+    )]));
+    assert_eq!(en, Some(Language("en".to_owned())));
+
+    // 后者覆盖前者：Local 覆盖 User。
+    let overridden = global_language_from_view(&config_view(vec![
+        language_layer(ConfigSource::User, Some(SettingsValue::from("zh"))),
+        language_layer(ConfigSource::Local, Some(SettingsValue::from(" en "))),
+    ]));
+    assert_eq!(
+        overridden,
+        Some(Language("en".to_owned())),
+        "高优先级层覆盖低优先级层，且去掉首尾空白"
+    );
+}
+
+#[test]
+fn blank_global_language_keeps_the_lower_layer() {
+    let view = config_view(vec![
+        language_layer(ConfigSource::User, Some(SettingsValue::from("en"))),
+        language_layer(ConfigSource::Local, Some(SettingsValue::from("   "))),
+    ]);
+    assert_eq!(
+        global_language_from_view(&view),
+        Some(Language("en".to_owned())),
+        "空串与空白按未设置处理，不覆盖低优先级层的值"
+    );
+}
+
+#[test]
+fn a_global_language_type_mismatch_is_skipped() {
+    let view = config_view(vec![
+        language_layer(ConfigSource::User, Some(SettingsValue::from("en"))),
+        language_layer(ConfigSource::Local, Some(SettingsValue::from(true))),
+    ]);
+    assert_eq!(
+        global_language_from_view(&view),
+        Some(Language("en".to_owned())),
+        "类型不符的层不贡献值，也不清掉低优先级层的值"
+    );
+}
+
 // ─── 按会话单飞（DOF：同会话同时仅一个回顾在途） ──────────────────────────────
+
+/// 生成路径读取的全局语言来自端口：配置 en 后缺省语言变英文，调用方覆写仍然压过全局。
+#[tokio::test]
+async fn resolve_language_honours_the_global_gate() {
+    let recap = ContextRecap::without_catalog(session_service(&session_with(Vec::new())), None)
+        .with_global_language_gate(Arc::new(FixedGlobalLanguage::new(Some(Language(
+            "en".to_owned(),
+        )))));
+    assert_eq!(
+        recap.resolve_language(&sid("s"), None).await,
+        PromptLanguage::English,
+        "配 language=en 后缺省语言是英文"
+    );
+    assert_eq!(
+        recap
+            .resolve_language(&sid("s"), Some(&Language("zh".to_owned())))
+            .await,
+        PromptLanguage::Chinese,
+        "调用方覆写压过全局配置"
+    );
+    let unset = ContextRecap::without_catalog(session_service(&session_with(Vec::new())), None);
+    assert_eq!(
+        unset.resolve_language(&sid("s"), None).await,
+        PromptLanguage::Chinese,
+        "没有全局配置时缺省中文"
+    );
+}
 
 #[test]
 fn a_session_allows_only_one_recap_in_flight() {
