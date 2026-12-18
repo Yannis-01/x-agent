@@ -32,10 +32,6 @@ impl PublicationBus for SsePublicationBus {
         self.service.journal()
     }
 
-    fn preview(&self, event: core_contracts::sse_event::PublicEventEnvelope) {
-        self.service.preview_text(event);
-    }
-
     fn publish(
         &self,
         workspace: Option<String>,

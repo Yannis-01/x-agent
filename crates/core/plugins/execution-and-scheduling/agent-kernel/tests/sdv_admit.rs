@@ -26,10 +26,7 @@ sdv_dual!(admit_replay_same_digest_returns_original_lease, store, {
         .admit(admit_request("turn-1", "run-1", "op-admit", None))
         .await
         .unwrap();
-    assert!(replay.admission_replayed);
-    assert_eq!(replay.handle, first.handle);
-    assert_eq!(replay.fencing_token, first.fencing_token);
-    assert_eq!(replay.binding, first.binding);
+    assert_eq!(replay, first);
     assert_eq!(facts(&store, "turn-1").await.len(), 1);
     assert_eq!(revision(&store, "turn-1", "run-1").await, 1);
 });

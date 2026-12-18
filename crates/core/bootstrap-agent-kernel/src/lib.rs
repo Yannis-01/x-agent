@@ -1,7 +1,10 @@
-//! AgentKernel 宿主装配。
+//! AgentKernel 并行装配（PR-6，adapters_and_migration.md 4.1/5、conformance AC-01/18）。
 //!
 //! 按依赖顺序装配四必需端口提供方（RunStore→Policy→Tool→Model），再装配
 //! `agent_kernel`（require 四端口，fail-closed），最后确保内部 EventSink 接缝。
+//! v2 仍是唯一权威：本装配只让 AgentKernel 代次并行 active，不驱动公开执行，
+//! 不修改 mount_v2／session-controller／headless 的公开入口，也不切流。
+//!
 //! RunStore 提供方在装配期把同一具体 `Arc<SqliteRunStore>` 句柄作为受限
 //! ExecutionGrantMirrorWriter 授予 Policy 适配器（不发布为通用写入口）。
 //! 退役按挂载逆序撤销本装配引入的服务。
@@ -43,8 +46,6 @@ pub mod events;
 pub mod host_adapter;
 pub mod migration;
 pub mod runtime_facade;
-mod transcript_export;
-mod transcript_history;
 
 /// 并行装配开关：默认关闭。开启后 AgentKernel 代次并行 active，但不切流、
 /// 不驱动公开执行；v2 仍是唯一权威。配置项不改写已固定 RunBinding，也不关闭
@@ -110,7 +111,6 @@ pub struct AgentKernelAssembly {
     ledger: Arc<dyn ApprovalLedger>,
     /// 内部 EventSink 发布接缝；服务槽缺席时以此装配。None 时不另行装配。
     event_bus: Option<Arc<dyn PublicationBus>>,
-    export_transcript: bool,
 }
 
 impl AgentKernelAssembly {
@@ -128,12 +128,7 @@ impl AgentKernelAssembly {
             legacy_permission_tools,
             ledger,
             event_bus,
-            export_transcript: false,
         }
-    }
-
-    pub fn set_export_transcript(&mut self, enabled: bool) {
-        self.export_transcript = enabled;
     }
 
     /// ToolPort 提供方的固定工具目录。
@@ -234,107 +229,8 @@ fn verdict_lookup_from(
     })
 }
 
-// Use the same immutable generation as the execution port. A missing host
-// context must never expose an unrestricted catalog on recovery.
-fn model_inputs(
-    prompts: Option<Arc<context_management_contracts::context::service::ContextPromptService>>,
-    catalog: Vec<ToolDefinitionView>,
-    contexts: Arc<HostContextRegistry>,
-) -> io::Result<codeagent_plugin_cac_llm::model_port::adapter::ModelInputsResolver> {
-    use codeagent_plugin_agent_kernel::r#loop::LoopHostContexts;
-    use codeagent_plugin_cac_llm::model_port::adapter::ModelInputs;
-    use core_contracts::agent_kernel::{KernelError, KernelErrorCode};
-    use core_contracts::structured_model::ToolSchema;
-    let frozen = Arc::new(
-        codeagent_plugin_tool_runtime::FrozenCatalog::new(catalog).map_err(io::Error::other)?,
-    );
-    Ok(Arc::new(move |request| {
-        let prompts = prompts.clone();
-        let frozen = frozen.clone();
-        let host = contexts
-            .context_for(&request.turn_id, &request.run_id)
-            .filter(|h| h.run_id == request.run_id);
-        Box::pin(async move {
-            if request.context.tool_catalog_digest != frozen.digest {
-                return Err(KernelError::new(
-                    KernelErrorCode::BindingChanged,
-                    "tool catalog changed",
-                ));
-            }
-            let Some(host) = host else {
-                return Ok(ModelInputs::default());
-            };
-            let policy = host.agent_context.presenter.tool_policy.as_ref();
-            let tools: Vec<_> = frozen
-                .tools
-                .iter()
-                .filter(|tool| {
-                    policy.is_none_or(|policy| {
-                        !policy.deny.contains(&tool.tool_name)
-                            && policy
-                                .allow
-                                .as_ref()
-                                .is_none_or(|allow| allow.contains(&tool.tool_name))
-                    })
-                })
-                .map(|tool| ToolSchema {
-                    name: tool.tool_name.clone(),
-                    description: Some(tool.description.clone()),
-                    input_schema: tool.input_schema.clone(),
-                    cache_control: None,
-                    allowed_callers: None,
-                    defer_loading: None,
-                    eager_input_streaming: None,
-                    strict: None,
-                })
-                .collect();
-            let agent = &host.agent_context;
-            let mut inputs = ModelInputs {
-                tools,
-                ..Default::default()
-            };
-            inputs.metadata.agent_id = Some(agent.agent_id.as_str().to_owned());
-            inputs.metadata.session_id = Some(host.session_id.as_str().to_owned());
-            inputs.metadata.query_source = Some(
-                if agent.parent_agent_id.is_some() {
-                    "subagent"
-                } else {
-                    "main"
-                }
-                .into(),
-            );
-            inputs.max_output_tokens = agent
-                .presenter
-                .model
-                .as_ref()
-                .and_then(|model| model.max_tokens)
-                .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX));
-            if let Some(prompts) = prompts {
-                inputs.system = prompts
-                    .api
-                    .get_system_prompt(
-                        &host.session_id,
-                        context_management_contracts::context::PromptOpts {
-                            session_id: host.session_id.clone(),
-                            model: request.binding.resolved.clone(),
-                        },
-                    )
-                    .await
-                    .map_err(|_| {
-                        KernelError::new(KernelErrorCode::NotReady, "system prompt unavailable")
-                    })?;
-            }
-            if !agent.system_prompt.trim().is_empty()
-                && !inputs.system.contains(&agent.system_prompt)
-            {
-                inputs.system.push(agent.system_prompt.clone());
-            }
-            Ok(inputs)
-        })
-    }))
-}
-
-/// 按依赖顺序装配 AgentKernel，返回供逆序退役的代次句柄。缺少任一必需端口时拒绝激活。
+/// 按依赖顺序并行装配 AgentKernel 代次。四端口未齐时内核 fail-closed 不激活，
+/// 不影响 v2 权威执行。返回本装配的代次句柄供逆序退役。
 #[doc(hidden)]
 pub async fn mount<H: KernelHost>(
     host: &mut H,
@@ -382,25 +278,18 @@ pub async fn mount<H: KernelHost>(
         .await?;
     mount_plugin(policy_id, &mut activation);
 
-    let host_contexts = Arc::new(HostContextRegistry::default());
-    // 4) Model 提供方：目录路由适配（无目录时拒绝模型调用）。一致性驱动器可预先
+    // 4) Model 提供方：目录路由适配（require LlmRuntime）。一致性驱动器可预先
     //    发布脚本化 ModelPort 服务槽；此时不重复挂载目录提供方。
     if host.service::<AgentKernelModelPortService>().is_err() {
         let model_id = PluginId::from(AgentKernelModelPortService::NAME);
-        let tools = model_inputs(
-            host.service::<context_management_contracts::context::service::ContextPromptService>()
-                .ok(),
-            assembly.tool.catalog.clone(),
-            host_contexts.clone(),
-        )?;
-        host.mount(model_id.clone(), ModelPortPlugin, Some(tools))
-            .await?;
+        host.mount(model_id.clone(), ModelPortPlugin, ()).await?;
         mount_plugin(model_id, &mut activation);
     }
 
     // 5) 内部 EventSink 接缝：内核、facade 与 sink 共用同一份 Turn／Run→workspace
     //    登记簿。生产路径沿用已挂载的 SseEventBusService 发布接缝，并把登记簿注入
     //    sink，使业务事件按会话归属进入对应 workspace 流（缺口①）。
+    let host_contexts = Arc::new(HostContextRegistry::default());
     let bus = assembly.event_bus.clone().or_else(|| {
         host.service::<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>()
             .ok()
@@ -443,21 +332,12 @@ pub async fn mount<H: KernelHost>(
 
     // 6) AgentKernel：require 四端口，未齐不激活（fail-closed）。注入共享登记簿。
     let kernel_id = PluginId::from(PLUGIN_ID);
-    let mut kernel = AgentKernelPlugin::new().with_host_contexts(host_contexts);
-    if assembly.export_transcript {
-        let sessions = host
-            .service::<context_management_contracts::session::service::SessionService>()
-            .map_err(io::Error::other)?;
-        kernel = kernel
-            .with_context_assembler(Arc::new(transcript_history::TranscriptHistory::new(
-                store.clone(),
-                sessions.clone(),
-            )))
-            .with_committed_projection(Arc::new(transcript_export::TranscriptExporter::new(
-                store, sessions,
-            )));
-    }
-    host.mount(kernel_id.clone(), kernel, ()).await?;
+    host.mount(
+        kernel_id.clone(),
+        AgentKernelPlugin::new().with_host_contexts(host_contexts),
+        (),
+    )
+    .await?;
     mount_plugin(kernel_id, &mut activation);
     Ok(activation)
 }
@@ -536,9 +416,6 @@ pub async fn mount_runtime_facade<H: KernelHost>(
         .map_err(io::Error::other)?;
     let store = host.service::<AgentKernelRunStoreService>().ok();
     let bindings = host_adapter::BindingBuilder::new(facts).map_err(io::Error::other)?;
-    let sessions = host
-        .service::<context_management_contracts::session::service::SessionService>()
-        .map_err(io::Error::other)?;
     let host_contexts = host
         .service::<codeagent_plugin_agent_kernel::AgentKernelHostContextService>()
         .map_err(io::Error::other)?;
@@ -562,7 +439,6 @@ pub async fn mount_runtime_facade<H: KernelHost>(
             call_contexts,
         )
         .with_host_contexts(host_contexts.contexts.clone())
-        .with_session_history(sessions)
         .with_workspace_resolver(workspace_resolver),
     );
     // 交互式语义来自进程启动方式（与 v2 Runtime 同源）：启动上下文服务缺席时
@@ -572,19 +448,9 @@ pub async fn mount_runtime_facade<H: KernelHost>(
         .map(|launch| launch.is_interactive())
         .unwrap_or(true);
     let facade = runtime_facade::KernelAgentRuntimeFacade::with_interactive(adapter, interactive);
-    let facade = Arc::new(facade);
-    let binder: Option<codeagent_plugin_agent_kernel::ContextBinder> = {
-        let facade = Arc::clone(&facade);
-        Some(Arc::new(
-            move |ctx: &cordis_plugin_sdk::PluginRunContext| {
-                // 领域事件接缝绑定一次；重绑代次时沿用同一注册表。
-                facade.bind_context(ctx.clone());
-            },
-        ))
-    };
     host.mount_service::<_, agent_runtime_contracts::services::AgentRuntimeService>(
         codeagent_plugin_agent_kernel::AgentRuntimeProviderPlugin,
-        (facade as Arc<dyn AgentRuntimeApi>, binder),
+        Arc::new(facade) as Arc<dyn AgentRuntimeApi>,
     )
     .await
 }
@@ -740,7 +606,7 @@ pub fn real_assembly(
     std::fs::create_dir_all(&db_dir)?;
     let ledger = SqliteApprovalLedger::open(db_dir.join("agent-kernel-approvals.sqlite"))
         .map_err(io::Error::other)?;
-    let mut assembly = AgentKernelAssembly::new(
+    Ok(AgentKernelAssembly::new(
         KernelToolPortConfig {
             ownership: Default::default(),
             hook_audit: audit,
@@ -752,9 +618,7 @@ pub fn real_assembly(
         legacy_permission_tools,
         Arc::new(ledger),
         None,
-    );
-    assembly.set_export_transcript(true);
-    Ok(assembly)
+    ))
 }
 
 /// PR-9 生产最小 facade 绑定事实（候选，待契约冻结）：工具目录摘要来自
@@ -785,11 +649,9 @@ pub fn facade_binding_facts(
         permission_boundary_digest: label("boundary")?,
         config_snapshot: serde_json::json!({ "assembly": "pr9-runtime-facade" }),
         default_limits: RunLimits {
-            // Keep a finite loop bound. Waiting for a person or a child agent
-            // must not exhaust an unrelated one-minute sample budget.
-            max_turns: Some(64),
-            max_total_tokens: None,
-            total_time_ms: None,
+            max_turns: Some(8),
+            max_total_tokens: Some(100_000),
+            total_time_ms: Some(60_000),
         },
     })
 }
