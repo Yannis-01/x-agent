@@ -4,6 +4,7 @@
 import argparse
 from datetime import UTC, datetime
 import hashlib
+import importlib.util
 import os
 from pathlib import Path
 import shutil
@@ -136,6 +137,11 @@ def main():
         help="Also cross-compile CodeAgent-Setup-<version>-x64.exe from the Windows desktop ZIP",
     )
     parser.add_argument(
+        "--with-linux-installer",
+        action="store_true",
+        help="Also build CodeAgent-Setup-<version>-linux-{x64,arm64}.run and install.sh from the Linux desktop ZIP",
+    )
+    parser.add_argument(
         "--installer-profile",
         default=os.environ.get("CODEAGENT_INSTALLER_PROFILE", "external"),
         help="Installer profile directory name under packaging/windows-installer/profiles/",
@@ -195,15 +201,33 @@ def main():
     print(f"Packaged {zip_path.name} ({zip_path.stat().st_size} bytes) sha256={digest}", flush=True)
 
     if args.with_windows_installer and args.platform == "windows-x64":
-        sys.path.insert(0, str(CORE / "packaging/windows-installer/scripts"))
-        from build_installer import build_windows_installer
-
-        build_windows_installer(
+        win_script = CORE / "packaging/windows-installer/scripts/build_installer.py"
+        spec = importlib.util.spec_from_file_location("codeagent_win_installer_build", win_script)
+        assert spec and spec.loader
+        win_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(win_mod)
+        win_mod.build_windows_installer(
             desktop_zip=zip_path,
             version=version,
             profile=args.installer_profile,
             output_dir=args.output,
             target_dir=target_root / "windows-installer",
+            toolchain="stable",
+        )
+
+    if args.with_linux_installer and args.platform in ("linux-x64", "linux-arm64"):
+        linux_script = CORE / "packaging/linux-installer/scripts/build_installer.py"
+        spec = importlib.util.spec_from_file_location("codeagent_linux_installer_build", linux_script)
+        assert spec and spec.loader
+        linux_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(linux_mod)
+        linux_mod.build_linux_installer(
+            target_platform=args.platform,
+            desktop_zip=zip_path,
+            version=version,
+            profile=args.installer_profile,
+            output_dir=args.output,
+            target_dir=target_root / f"linux-installer-{args.platform}",
             toolchain="stable",
         )
 

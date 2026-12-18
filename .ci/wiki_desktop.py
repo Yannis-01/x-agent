@@ -4,7 +4,10 @@ import argparse
 from contextlib import contextmanager
 import fcntl
 import hashlib
+import importlib.util
 import os
+from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -73,15 +76,33 @@ def cargo_output(cache):
             yield cache
 
 
+def _load_installer_builder(module_name: str, script_path: Path):
+    spec = importlib.util.spec_from_file_location(module_name, script_path)
+    if not spec or not spec.loader:
+        raise ReleaseError(f"Unable to load installer builder: {script_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def is_known_installer_artifact(name: str) -> bool:
-    if name.endswith(".exe.sha256"):
+    if re.fullmatch(r"install(?:-[A-Za-z0-9._-]+)?\.sh", name):
+        return True
+    if name.endswith(".exe.sha256") or name.endswith(".run.sha256"):
         name = name[: -len(".sha256")]
-    if not (name.startswith("CodeAgent-Setup-") and name.endswith("-x64.exe")):
+    if name.startswith("CodeAgent-Setup-") and name.endswith("-x64.exe"):
+        middle = name[len("CodeAgent-Setup-") : -len("-x64.exe")]
+    elif name.startswith("CodeAgent-Setup-") and (
+        name.endswith("-linux-x64.run") or name.endswith("-linux-arm64.run")
+    ):
+        suffix = "-linux-x64.run" if name.endswith("-linux-x64.run") else "-linux-arm64.run"
+        middle = name[len("CodeAgent-Setup-") : -len(suffix)]
+    else:
         return False
-    middle = name[len("CodeAgent-Setup-") : -len("-x64.exe")]
     if valid_release_version(middle):
         return True
-    # Also permit profile-tagged installers such as `CodeAgent-Setup-2.4.0-airgap-x64.exe`.
+    # Also permit profile-tagged installers such as `CodeAgent-Setup-2.4.0-airgap-x64.exe`
+    # or `CodeAgent-Setup-2.4.0-airgap-linux-x64.run`.
     head, sep, tail = middle.rpartition("-")
     return bool(sep and tail and valid_release_version(head))
 
@@ -140,6 +161,7 @@ def build_packages(tui, core_sha, tui_sha, destination, cache, sidecar=None, sid
     core_env = {**os.environ, "CODEAGENT3_VERSION": version, "CODEAGENT_BUILD_COMMIT": core_sha,
                 "CODEAGENT_BUILD_TIME": instant}
     checksums = []
+    recorded_install_scripts: set[str] = set()
     for platform, (target, backend) in TARGETS.items():
         core_bin = compile_product(CORE, "stable", backend, target, TARGET_PACKAGES,
                                    core_env, cache / "core")
@@ -159,13 +181,12 @@ def build_packages(tui, core_sha, tui_sha, destination, cache, sidecar=None, sid
         print(f"Packaged {output.name} sha256={digest}", flush=True)
 
         if platform == "windows-x64" and os.environ.get("CODEAGENT_SKIP_WINDOWS_INSTALLER") != "1":
-            installer_scripts = CORE / "packaging/windows-installer/scripts"
-            if str(installer_scripts) not in sys.path:
-                sys.path.insert(0, str(installer_scripts))
-            from build_installer import InstallerBuildError, build_windows_installer
-
+            win_mod = _load_installer_builder(
+                "codeagent_win_installer_build",
+                CORE / "packaging/windows-installer/scripts/build_installer.py",
+            )
             try:
-                exe_path, exe_digest = build_windows_installer(
+                exe_path, exe_digest = win_mod.build_windows_installer(
                     desktop_zip=output,
                     version=version,
                     profile=os.environ.get("CODEAGENT_INSTALLER_PROFILE", "external"),
@@ -173,9 +194,33 @@ def build_packages(tui, core_sha, tui_sha, destination, cache, sidecar=None, sid
                     target_dir=cache / "windows-installer",
                     toolchain="stable",
                 )
-            except InstallerBuildError as error:
+            except win_mod.InstallerBuildError as error:
                 raise ReleaseError(str(error)) from error
             checksums.append(f"{exe_digest}  {exe_path.name}\n")
+
+        if platform in ("linux-x64", "linux-arm64") and os.environ.get("CODEAGENT_SKIP_LINUX_INSTALLER") != "1":
+            linux_mod = _load_installer_builder(
+                "codeagent_linux_installer_build",
+                CORE / "packaging/linux-installer/scripts/build_installer.py",
+            )
+            try:
+                run_path, run_digest, install_sh_path = linux_mod.build_linux_installer(
+                    target_platform=platform,
+                    desktop_zip=output,
+                    version=version,
+                    profile=os.environ.get("CODEAGENT_INSTALLER_PROFILE", "external"),
+                    output_dir=destination,
+                    target_dir=cache / f"linux-installer-{platform}",
+                    toolchain="stable",
+                )
+            except linux_mod.LinuxInstallerBuildError as error:
+                raise ReleaseError(str(error)) from error
+            checksums.append(f"{run_digest}  {run_path.name}\n")
+            if install_sh_path.name not in recorded_install_scripts:
+                with install_sh_path.open("rb") as sh_fh:
+                    sh_digest = hashlib.file_digest(sh_fh, "sha256").hexdigest()
+                checksums.append(f"{sh_digest}  {install_sh_path.name}\n")
+                recorded_install_scripts.add(install_sh_path.name)
     check_source(CORE, core_sha)
     check_source(tui, tui_sha)
     (destination / "SHA256SUMS").write_text("".join(checksums), encoding="ascii")

@@ -44,7 +44,7 @@ pub fn register_core_plugin(
     manager.register(core_runtime::CoreRuntimePlugin {
         size_mb_override: sizes.get(core_runtime::CORE_COMPONENT_ID).copied(),
     });
-    if include_sandbox {
+    if cfg!(windows) && include_sandbox {
         register_sandbox_plugin(manager, manifest, &sizes);
     }
 }
@@ -90,7 +90,7 @@ pub fn register_default_plugins_with_manifest(
     manager.register(core_runtime::CoreRuntimePlugin {
         size_mb_override: core_size_mb,
     });
-    if include_sandbox {
+    if cfg!(windows) && include_sandbox {
         register_sandbox_plugin(manager, manifest, &manifest_size_overrides_mb(manifest));
     }
     manager.register(optional_components::OptionalComponentsPlugin {
