@@ -22,7 +22,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::session::service::SessionService;
-use context_management_contracts::session::{Message, MessageExt, MessageId};
+use context_management_contracts::session::{Message, MessageExt, MessageId, ParentType};
 use context_management_contracts::session_management::compact::{
     CompactError, CompactRequest, CompactTrigger, CompactionResult, PreCompactPayload,
 };
@@ -64,59 +64,10 @@ struct AutoCompaction {
     enabled: bool,
     threshold: u64,
 }
-/// 前缀 token 下限的判定结果。
-#[derive(Debug, PartialEq, Eq)]
-enum PrefixGate {
-    /// 前缀达到下限，可以预生成。
-    Enough,
-    /// 前缀未达下限：日志带实际值与下限。
-    BelowMinimum { tokens: u64, minimum: u64 },
-    /// 计量取不到结果：与校验链的 `TokensUnavailable` 同义，本轮不预生成。
-    Unavailable,
-}
-
-/// 前缀 token 下限判定：达到下限才预生成；计量失败走 `Unavailable` 而不是「视为通过」。
-fn prefix_gate(measured: Result<u64, &'static str>, minimum: u64) -> PrefixGate {
-    match measured {
-        Err(_) => PrefixGate::Unavailable,
-        Ok(tokens) if tokens >= minimum => PrefixGate::Enough,
-        Ok(tokens) => PrefixGate::BelowMinimum { tokens, minimum },
-    }
-}
-
-/// 轮次开始未触发预生成的原因，附上判定用的数值：`actual` 是实际值，`threshold` 是它没有
-/// 达到的下限或档位。只进调试日志，不带会话内容。
-#[derive(Clone, Copy, Debug)]
-struct Skip {
-    reason: &'static str,
-    actual: Option<u64>,
-    threshold: Option<u64>,
-}
-
-impl Skip {
-    /// 只带原因的未触发。
-    fn at(reason: &'static str) -> Self {
-        Self {
-            reason,
-            actual: None,
-            threshold: None,
-        }
-    }
-
-    /// 实际值未达到下限：日志带上实际值与下限，便于对照配置。
-    fn below(actual: u64, threshold: u64, reason: &'static str) -> Self {
-        Self {
-            reason,
-            actual: Some(actual),
-            threshold: Some(threshold),
-        }
-    }
-}
-
-impl From<&'static str> for Skip {
-    fn from(reason: &'static str) -> Self {
-        Self::at(reason)
-    }
+/// 前缀 token 下限判定：计量成功且不低于下限才预生成；计量失败按未达到下限处理，不退化为
+/// 「视为通过」。
+fn prefix_large_enough(measured: Result<u64, &'static str>, minimum: u64) -> bool {
+    measured.is_ok_and(|tokens| tokens >= minimum)
 }
 
 impl CompactPrepare {
@@ -140,76 +91,68 @@ impl CompactPrepare {
         if payload.turn_id.as_ref().is_none_or(|turn| turn.is_empty()) {
             return;
         }
-        // 每轮开始都会走到这里；未触发预生成属于正常流程，原因与判定用的数值只进调试日志。
-        if let Err(skip) = self.on_turn_start(&payload.session_id).await {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = %payload.session_id,
-                reason = skip.reason,
-                actual = skip.actual,
-                threshold = skip.threshold,
-                "compact_prepare_turn_start_skipped"
-            );
-        }
+        // 每轮开始都会走到这里，未触发预生成是常态，不记日志；日志只记启动生成、丢弃作用域
+        // 和交付。
+        self.on_turn_start(&payload.session_id).await;
     }
 
     /// 轮次开始处理器：开关、消息、计量与档位满足时启动后台生成。
     ///
     /// 冷却、已有作用域的沿用与丢弃不在这一层判定：它们与作用域登记在同一次加锁里完成（见
     /// [`Self::register_scope`]），否则两个并发到达的轮次开始回调会各启动一次生成。
-    async fn on_turn_start(&self, session_id: &SessionId) -> Result<(), Skip> {
+    async fn on_turn_start(&self, session_id: &SessionId) {
         let config = PrepareConfig::from_env();
         if !config.enabled {
-            return Err(Skip::at("switch_off"));
+            return;
         }
-        let messages = self
-            .session_messages(session_id)
-            .await
-            .ok_or("messages_unavailable")?;
+        let Some(messages) = self.session_messages(session_id).await else {
+            return;
+        };
         if messages.len() < 2_usize {
-            return Err(Skip::at("not_enough_messages"));
+            return;
         }
-        // TODO(compact-prepare): 请求来源资格未实现。轮次开始阶段通知不带请求来源，本插件无法
-        // 区分主线程与子代理的轮次，子代理的轮次同样参与预生成；需要在 agent-runtime 的通知里
-        // 补充来源字段后实现。
-        let auto = self.auto_compact_config(session_id).await?;
+        let Ok(auto) = self.auto_compact_config(session_id).await else {
+            return;
+        };
         // 自动压缩未启用（用户设置关闭，或进程级开关关闭）时不预生成：预备摘要只对自动触发的
         // 压缩交付，这时生成摘要不会被使用。
         if !auto.enabled {
-            return Err(Skip::at("auto_compact_disabled"));
+            return;
         }
-        let current_tokens = self.count_tokens(session_id, &messages).await?;
+        let Ok(current_tokens) = self.count_tokens(session_id, &messages).await else {
+            return;
+        };
         let prepare_level = (auto.threshold as f64 * config.ratio) as u64;
         if current_tokens < prepare_level {
-            return Err(Skip::below(
-                current_tokens,
-                prepare_level,
-                "below_prepare_level",
-            ));
+            return;
         }
         // 前缀 token 下限：只对够大的前缀预生成，避免把很小的片段压成摘要。前缀是锚点之前的
         // 消息切片（与校验链的指纹范围一致）；计量失败与校验链的 `TokensUnavailable` 同义，
         // 本轮不预生成，不退化为「视为通过」。
         let prefix_index = messages.len() - 1_usize;
-        match prefix_gate(
+        if !prefix_large_enough(
             self.count_tokens(session_id, &messages[..prefix_index])
                 .await,
             config.min_prefix_tokens,
         ) {
-            PrefixGate::Enough => {}
-            PrefixGate::BelowMinimum { tokens, minimum } => {
-                return Err(Skip::below(tokens, minimum, "below_min_prefix_tokens"));
-            }
-            PrefixGate::Unavailable => return Err(Skip::at("tokens_unavailable")),
+            return;
         }
-        // TODO(compact-prepare): 策略兼容守卫未实现。设计要求已注册 `PreCompact` hook 时跳过预备；
-        // hook 插件没有提供「是否为某事件配置了 hook」的查询能力，接通后在此处补充该检查。
+        // 请求来源资格：子代理会话不预生成。轮次开始阶段通知不带请求来源，这里以会话的父子
+        // 关系判定，与 Hook 插件识别子代理会话的口径相同。放在计量之后：只有真要启动生成时
+        // 才查询一次会话信息。
+        if self.session_is_subagent(session_id).await {
+            return;
+        }
+        // NOTE(compact-prepare): 设计里的「策略兼容守卫」在这里没有对应的检查。PreCompact hook
+        // 否决压缩或改写自定义指令时，Hook 插件在事件链上先于本插件给出结果，预备摘要不会被
+        // 采用；自动压缩的摘要生成不读取 hook 追加的附加上下文，预备摘要与引擎摘要在这方面一致。
         // 模型是作用域的匹配要素之一：解析得到后才能在登记时与已有作用域比对。
-        let model = self
-            .resolve_model(session_id)
-            .await
-            .ok_or("model_unavailable")?;
-        self.start_generation(session_id, messages, model, config)?;
+        let Some(model) = self.resolve_model(session_id).await else {
+            return;
+        };
+        if !self.start_generation(session_id, messages, model, &config) {
+            return;
+        }
         // 触发了一次后台预生成：流程事件，记下触发它的两个数值。
         tracing::info!(
             target: LOG_TARGET,
@@ -218,21 +161,21 @@ impl CompactPrepare {
             prepare_level,
             "compact_prepare_generation_started"
         );
-        Ok(())
     }
 
     /// 启动后台生成：模型已知，在锁内登记「生成中」的作用域与生成代次，随后启动任务。
     ///
     /// 登记与启动任务之间没有 `.await`：登记的作用域不会在任务启动前被清理或替换。
+    /// 返回 `false` 表示没有登记新的作用域（冷却期内，或已有作用域仍然适用）。
     fn start_generation(
         &self,
         session_id: &SessionId,
         messages: Vec<Message>,
         model: ModelRef,
-        config: PrepareConfig,
-    ) -> Result<(), Skip> {
+        config: &PrepareConfig,
+    ) -> bool {
         let Some(anchor) = messages.last().map(|message| message.head().id.clone()) else {
-            return Err(Skip::at("not_enough_messages"));
+            return false;
         };
         let generation = {
             let mut counter = self
@@ -256,7 +199,9 @@ impl CompactPrepare {
             generation,
             cancellation: cancellation.clone(),
         };
-        self.register_scope(session_id, scope, &messages, &config)?;
+        if !self.register_scope(session_id, scope, &messages, config) {
+            return false;
+        }
         if let Some(evicted) = self.store().evict_oldest(config.max_scopes) {
             evicted.cancellation.cancel();
         }
@@ -268,40 +213,40 @@ impl CompactPrepare {
             generation,
             cancellation,
             model,
-            config,
+            config: *config,
         };
         tokio::spawn(async move { task.run().await });
-        Ok(())
+        true
     }
 
     /// 在同一次加锁内判定已有作用域的沿用，并登记新的作用域。
     ///
     /// 冷却期内不登记。已有作用域与当前上下文仍然匹配（见 [`scope_mismatch`]）且未过期时
     /// 沿用它：生成中的等待这次生成，已就绪的留待交付，都不重复生成。否则丢弃它并进入冷却，
-    /// 冷却结束后由下一次轮次开始重新检测。未启动生成时返回原因。
+    /// 冷却结束后由下一次轮次开始重新检测。返回是否登记了新的作用域。
     fn register_scope(
         &self,
         session_id: &SessionId,
         scope: PrepareScope,
         messages: &[Message],
         config: &PrepareConfig,
-    ) -> Result<(), Skip> {
+    ) -> bool {
         let mut store = self.store();
         let now = Instant::now();
         if store.in_cooldown(session_id, now) {
-            return Err(Skip::at("in_cooldown"));
+            return false;
         }
         let Some(existing) = store.scope(session_id) else {
             store.insert(session_id.clone(), scope);
-            return Ok(());
+            return true;
         };
         let cause = scope_mismatch(existing, &scope.model, messages, &scope.policy_fingerprint)
             .or_else(|| expired(existing, now, config.ttl));
         let Some(cause) = cause else {
-            return Err(Skip::at("scope_kept"));
+            return false;
         };
         Self::discard_scope(&mut store, session_id, &cause, config);
-        Err(Skip::at("scope_discarded"))
+        false
     }
 
     /// 丢弃该会话的预备作用域并进入生成冷却；调用方须持有状态锁 `store`。
@@ -608,6 +553,21 @@ impl CompactPrepare {
             enabled: config.auto_enabled && !config.disabled,
             threshold: config.thresholds(window).auto_compact,
         })
+    }
+
+    /// 该会话是否为子代理会话：以会话的父子关系为准，带父会话的会话由主会话派生。
+    ///
+    /// 会话服务不可用或查询失败时按非子代理处理；随后的消息读取同样会失败，本轮不会预生成。
+    async fn session_is_subagent(&self, session_id: &SessionId) -> bool {
+        let Ok(session) = self.run.get::<SessionService>() else {
+            return false;
+        };
+        session
+            .call_async(move |service, _| async move { service.api.get_session(session_id).await })
+            .await
+            .ok()
+            .and_then(|response| response.ok())
+            .is_some_and(|response| response.info.parent_type == Some(ParentType::Parent))
     }
 
     async fn resolve_model(&self, session_id: &SessionId) -> Option<ModelRef> {
