@@ -35,6 +35,18 @@ pub mod session_facts_tags {
     pub const PARENT_SESSION_ID: &str = "session_parent_id";
     /// 父子关系形态（`info.parentType`），值是形态的序列化取值。
     pub const PARENT_TYPE: &str = "session_parent_type";
+    /// 最近一次对外发布的显示标题（`info.title`）：关闭/删除通知据此补齐标题，
+    /// 没有发布过标题时不写标签，读侧用默认标题。
+    pub const TITLE: &str = "session_title";
+}
+
+/// 信封 meta 上携带消息归属事实的标签名。
+///
+/// `message.created` / `message.updated` 的父消息（`info.parentID`）是跨事件事实
+/// （上一条用户输入或工具结果），发布方在构造信封前查登记表写进外层标签，读侧带出。
+pub mod message_facts_tags {
+    /// 助手消息的父消息标识（`info.parentID`）。
+    pub const PARENT_MESSAGE_ID: &str = "message_parent_id";
 }
 
 /// 组装会话事实标签：缺省的事实（目录未知、无父会话）不写对应键。

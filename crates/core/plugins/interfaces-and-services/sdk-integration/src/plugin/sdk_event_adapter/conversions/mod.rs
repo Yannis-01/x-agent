@@ -223,6 +223,53 @@ static EVENT_ADAPTERS: LazyLock<HashMap<&str, EventAdapter>> = LazyLock::new(|| 
             "session-management/loop/detected",
             session_management::loop_detected as EventAdapter,
         ),
+        // `session-management` 会话生命周期与消息事件（旧闭包投影迁来）：领域名键承接
+        // 信封路径的新记录，对外名键（未被其它域占用的）承接旧闭包时代的记录；旧记录
+        // 不带信封来源、载荷已是整形后的形状，由翻译函数判别后交回直通。
+        // `message.created` / `message.updated` / `message.removed` 的对外名键已由
+        // agent-runtime 与消息域占用，旧记录沿用各自的直通/翻译口径。
+        (
+            "session-management/session/created",
+            session_management::session_created as EventAdapter,
+        ),
+        ("session.created", session_management::session_created as EventAdapter),
+        (
+            "session-management/session/next/closed",
+            session_management::session_closed as EventAdapter,
+        ),
+        ("session.deleted", session_management::session_closed as EventAdapter),
+        (
+            "session-management/session/next/deleted",
+            session_management::session_deleted as EventAdapter,
+        ),
+        (
+            "session.next.deleted",
+            session_management::session_deleted as EventAdapter,
+        ),
+        (
+            "session-management/message/created",
+            session_management::message_created as EventAdapter,
+        ),
+        (
+            "session-management/message/body-updated",
+            session_management::message_body_updated as EventAdapter,
+        ),
+        (
+            "session-management/message/text-part",
+            session_management::message_text_part as EventAdapter,
+        ),
+        (
+            "session-management/message/removed",
+            session_management::message_removed as EventAdapter,
+        ),
+        (
+            "session-management/session/compacted",
+            session_management::session_compacted as EventAdapter,
+        ),
+        (
+            "session.compacted",
+            session_management::session_compacted as EventAdapter,
+        ),
         // `session.hook_*`：领域事件名与对外名相同（hook 旁路迁移为统一信封）；
         // 信封记录的领域载荷（snake_case、`exit_code` 整数）在读侧改出 wire 形状，
         // 旧直写口写入的记录不带信封来源且载荷已是 wire 形状，交回直通。

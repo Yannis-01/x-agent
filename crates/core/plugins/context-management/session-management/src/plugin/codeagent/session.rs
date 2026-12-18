@@ -15,7 +15,7 @@ use std::convert::Infallible;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::codeagent::event_envelope::envelope_for;
+use crate::codeagent::event_envelope::{envelope_for, public_envelope_for};
 use crate::codeagent::session::Session;
 use crate::codeagent::session::config::SessionConfig;
 use crate::codeagent::session::events::SessionEventSink;
@@ -24,18 +24,23 @@ use crate::storage::{ModelWorkspaceMatch, SqliteStore};
 use agent_runtime_contracts::TurnAdmissionScope;
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
 use context_management_contracts::BoxFuture;
+use context_management_contracts::session::service::message_notification::{
+    MessageBodyUpdatedEvent, MessageTextPartEvent,
+};
 use context_management_contracts::session::service::session_revert::events::MessageRemovedEvent;
 use context_management_contracts::session::service::{
     ActiveSessionService, MessageCreatedEvent, SessionClosedEvent, SessionCreatedEvent,
     SessionDeletedEvent, SessionMetaService, SessionService, SessionStateRestoredEvent,
 };
+use context_management_contracts::session::message_notification::events::MessageTextPart;
 use context_management_contracts::session::session::{
     MessageCreatedPayload, SessionClosedPayload, SessionCreatedPayload, SessionDeletedPayload,
     SessionStateRestoredPayload,
 };
 use context_management_contracts::session::session_revert::events::MessageRemovedPayload;
-use context_management_contracts::session::{SessionApi, SessionError};
+use context_management_contracts::session::{Message, MessageBlock, MessageExt, SessionApi, SessionError};
 use context_management_contracts::transcript::service::TranscriptService;
+use context_management_contracts::{message_facts_tags, EventEnvelope};
 use cordis_plugin_sdk::{
     Context, Event, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
     ServiceLookupError,
@@ -48,6 +53,7 @@ use core_runtime_services::public_events::PublicEventMappingService;
 use model_access_contracts::inference::CoreError;
 
 mod public_events;
+mod session_facts;
 #[path = "session_http.rs"]
 mod session_http;
 
@@ -230,6 +236,9 @@ impl Plugin for SessionPlugin {
                 ));
             }
         };
+        // 会话显示事实（标题、创建时刻、目录、父消息）登记表：发射侧构造信封前取好
+        // 写进外层标签，读侧翻译据此补齐 `info`；标题观察器（public_events）共享同一份。
+        let facts = session_facts::SessionFactsCache::new();
         let session = Session::new(
             Arc::clone(&transcript),
             meta,
@@ -239,6 +248,7 @@ impl Plugin for SessionPlugin {
                     .get::<EventScopesService>()
                     .ok()
                     .and_then(|service| service.call(|service, _| service.0.clone()).ok()),
+                facts: Arc::clone(&facts),
             }),
             config.clone(),
             (*pending).clone(),
@@ -263,7 +273,7 @@ impl Plugin for SessionPlugin {
         // 传输适配器在场时先登记本插件会话与上下文事件的公开投影，再开放会话入口；
         // 适配器缺席不影响会话服务。
         if let Ok(registry) = ctx.service_snapshot::<PublicEventMappingService>() {
-            public_events::register(&ctx, &registry)?;
+            public_events::register(&ctx, &registry, Arc::clone(&facts))?;
         }
         // HTTP 服务可选：没有它时插件只提供会话服务。
         if let Ok(http) = ctx.service_snapshot::<HttpServerService>() {
@@ -296,6 +306,8 @@ impl Plugin for SessionPlugin {
 struct CordisEventSink {
     ctx: Context,
     scopes: Option<Arc<dyn EventScopeRegistry>>,
+    /// 跨事件的会话显示事实；信封外层标签从这里取。
+    facts: Arc<session_facts::SessionFactsCache>,
 }
 
 impl CordisEventSink {
@@ -338,13 +350,10 @@ impl SessionEventSink for CordisEventSink {
             // 创建通知要等全部订阅方完成：它们可能在创建返回前跑 rollout hook、写会话消息
             // （例如日期附件）；不等会让首轮"读修订再追加"与这些写入并发抢修订。
             // 订阅方失败只记 warn，不外溢到创建结果。
-            if let Err(error) = self
-                .ctx
-                .parallel::<SessionCreatedEvent>(envelope_for::<SessionCreatedEvent, _>(
-                    session_id, payload,
-                ))
-                .await
-            {
+            let envelope = public_envelope_for::<SessionCreatedEvent, _>(session_id, payload);
+            // 登记显示事实（目录、创建时刻、请求标题），供之后的关闭/删除通知带出。
+            session_facts::record_created(&self.facts, &envelope);
+            if let Err(error) = self.ctx.parallel::<SessionCreatedEvent>(envelope).await {
                 tracing::warn!(
                     target: LOG_TARGET,
                     event = SessionCreatedEvent::NAME,
@@ -362,12 +371,12 @@ impl SessionEventSink for CordisEventSink {
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             // 恢复通知同样要等全部订阅方完成：它们在恢复返回前重放状态、跑 SessionStart hook。
-            // 订阅方失败只记 warn，不外溢到恢复结果。
+            // 订阅方失败只记 warn，不外溢到恢复结果。恢复不产生对外通知，信封保持对内可见。
+            let envelope = envelope_for::<SessionStateRestoredEvent, _>(session_id, payload);
+            session_facts::record_restored(&self.facts, &envelope);
             if let Err(error) = self
                 .ctx
-                .parallel::<SessionStateRestoredEvent>(
-                    envelope_for::<SessionStateRestoredEvent, _>(session_id, payload),
-                )
+                .parallel::<SessionStateRestoredEvent>(envelope)
                 .await
             {
                 tracing::warn!(
@@ -381,17 +390,70 @@ impl SessionEventSink for CordisEventSink {
     }
 
     fn closed(&self, session_id: &SessionId, payload: SessionClosedPayload) {
-        self.emit::<SessionClosedEvent>(envelope_for::<SessionClosedEvent, _>(session_id, payload));
+        // 关闭后会话不再可用：对外沿用 `session.deleted`（读侧翻译），兼容既有客户端。
+        // 状态依赖的显示事实（目录、创建时刻、标题）在构造信封前取好写进外层标签。
+        let envelope = public_envelope_for::<SessionClosedEvent, _>(session_id, payload)
+            .with_tags(session_facts::session_display_tags(&self.facts, session_id));
+        // 保留显示缓存供紧接着的 session/next/deleted 使用，不改变业务 Scope 绑定。
+        self.facts.close(session_id.as_str());
+        self.emit::<SessionClosedEvent>(envelope);
     }
 
     fn message_created(&self, session_id: &SessionId, payload: MessageCreatedPayload) {
-        self.emit::<MessageCreatedEvent>(envelope_for::<MessageCreatedEvent, _>(
-            session_id, payload,
-        ));
+        // 客户端按 parentID 把助手消息归到一轮：父消息是开始这一轮的用户输入或工具结果。
+        // 请求组装期写进会话的附件和扩展消息（日期、上一轮用量、技能清单等）属于同一次
+        // 请求，不改变归属——把它们记成父消息会让客户端把回复归到附件上，那一轮就被判成
+        // 没有回答。
+        let parent_id = matches!(payload.message, Message::Assistant(_))
+            .then(|| self.facts.parent_for_assistant(session_id.as_str()))
+            .flatten();
+        let mut tags = std::collections::BTreeMap::new();
+        if let Some(parent) = &parent_id {
+            tags.insert(message_facts_tags::PARENT_MESSAGE_ID.to_owned(), parent.clone());
+        }
+        if matches!(payload.message, Message::User(_) | Message::Tool(_)) {
+            self.facts
+                .note_user_message(session_id.as_str(), &payload.message.head().id.0);
+        }
+        self.emit::<MessageCreatedEvent>(
+            public_envelope_for::<MessageCreatedEvent, _>(session_id, payload.clone())
+                .with_tags(tags.clone()),
+        );
+        // 伴生事件：会话写入产生的 `message.updated`（同一消息结构、同一父消息事实）。
+        self.emit::<MessageBodyUpdatedEvent>(
+            public_envelope_for::<MessageBodyUpdatedEvent, _>(session_id, payload.clone())
+                .with_tags(tags),
+        );
+        // 伴生事件：用户输入没有模型增量，仅补发可持久化的用户正文；片段标识与历史查询一致。
+        if matches!(payload.message, Message::User(_)) {
+            let head = payload.message.head();
+            if head.is_persist
+                && head
+                    .meta
+                    .get("isCompactSummary")
+                    .and_then(serde_json::Value::as_bool)
+                    != Some(true)
+            {
+                for (index, block) in payload.message.blocks().iter().enumerate() {
+                    if let MessageBlock::Text { text } = block {
+                        self.emit::<MessageTextPartEvent>(
+                            public_envelope_for::<MessageTextPartEvent, _>(
+                                session_id,
+                                MessageTextPart {
+                                    message_id: payload.message_id.clone(),
+                                    index,
+                                    text: text.clone(),
+                                },
+                            ),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn message_removed(&self, session_id: &SessionId, payload: MessageRemovedPayload) {
-        self.emit::<MessageRemovedEvent>(envelope_for::<MessageRemovedEvent, _>(
+        self.emit::<MessageRemovedEvent>(public_envelope_for::<MessageRemovedEvent, _>(
             session_id, payload,
         ));
     }
@@ -403,9 +465,11 @@ impl SessionEventSink for CordisEventSink {
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             // 通知型事件没有决策：等全部订阅方执行完成再返回删除结果；失败只记 warn。
+            // 删除通知构造完再丢弃显示缓存；真实 Scope 释放仍由业务负责。
+            self.facts.remove(session_id.as_str());
             if let Err(error) = self
                 .ctx
-                .parallel::<SessionDeletedEvent>(envelope_for::<SessionDeletedEvent, _>(
+                .parallel::<SessionDeletedEvent>(public_envelope_for::<SessionDeletedEvent, _>(
                     session_id, payload,
                 ))
                 .await

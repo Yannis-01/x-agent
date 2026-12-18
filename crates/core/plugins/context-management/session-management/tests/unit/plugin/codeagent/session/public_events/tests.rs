@@ -1,219 +1,286 @@
-//! 会话与消息投影的字段组装：对外载荷与迁移前一致。
+//! 会话显示事实登记表与注册器登记的行为测试。
+//!
+//! 旧闭包投影的载荷整形测试已随路径删除：整形现在在读侧的 conversions 表
+//! （`sdk-integration` 的 `session_management.rs` 单测覆盖）。这里覆盖发射侧的
+//! 状态依赖事实——登记、标题观察、父子消息与关闭/删除后的保留窗口。
 
 use super::*;
-use context_management_contracts::{
-    ToolCallId,
-    session::{ConversationMessage, ConversationMessageExt, MessageBlock, MessageId},
+use crate::plugin::codeagent::session::session_facts::{
+    self, SessionFactsCache, DEFAULT_TITLE,
 };
-use serde_json::{Value, json};
-use std::path::Path;
+use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent;
+use context_management_contracts::session::session::SessionCreatedPayload;
+use context_management_contracts::session::session::SessionStateRestoredPayload;
+use context_management_contracts::session::session_meta::SessionMetaUpdatedPayload;
+use context_management_contracts::session::service::session_revert::events::SessionRevertedEvent;
+use context_management_contracts::session::service::{
+    MessageCreatedEvent, SessionClosedEvent, SessionDeletedEvent,
+};
+use context_management_contracts::session::service::message_notification::{
+    MessageBodyUpdatedEvent, MessageTextPartEvent,
+};
 
-fn facts() -> SessionFacts {
-    SessionFacts {
-        directory: "/proj".into(),
-        created_at: 1000.0,
-        updated_at: 2000.0,
+use context_management_contracts::session_management::service::compact::{
+    CompactBoundaryEvent, CompactionDeltaEvent, CompactionEndedEvent, CompactionStartedEvent,
+    SessionCompactedEvent,
+};
+use context_management_contracts::session::service::file_backup::events::FileHistoryUpdatedEvent;
+use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent as MetaEvent;
+use context_management_contracts::{EventEnvelope, SessionId, session_facts_tags};
+use context_management_contracts::context::context_usage::ContextUsageEvent;
+use cordis_plugin_sdk::{Event as _, Runtime};
+use core_runtime_services::public_events::EventVisibility;
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+const SESSION: &str = "s";
+
+fn created_payload(title: Option<&str>) -> SessionCreatedPayload {
+    let mut params = BTreeMap::new();
+    if let Some(title) = title {
+        params.insert("title".to_owned(), json!(title));
+    }
+    SessionCreatedPayload {
+        cwd: std::path::PathBuf::from("/proj"),
+        params,
+        parent_session_id: None,
+        parent_type: context_management_contracts::session::ParentType::Root,
+    }
+}
+
+fn restored_payload(created_at: Option<u64>) -> SessionStateRestoredPayload {
+    SessionStateRestoredPayload {
+        source: context_management_contracts::session::session::SessionRestoreSource::Open,
+        cwd: std::path::PathBuf::from("/proj"),
+        created_at,
         parent_session_id: None,
         parent_type: None,
     }
 }
 
-/// 子代理会话的登记事实：父会话与形态都已确认。
-fn child_facts() -> SessionFacts {
-    SessionFacts {
-        parent_session_id: Some("parent".into()),
-        parent_type: Some(context_management_contracts::session::ParentType::Parent),
-        ..facts()
-    }
-}
-
-fn message(
-    wrap: fn(ConversationMessage) -> Message,
-    id: &str,
-    blocks: Vec<MessageBlock>,
-) -> Message {
-    let mut message = wrap(ConversationMessage::new(blocks));
-    message.head_mut().id = MessageId(id.to_owned());
-    message
-}
-
+/// 一次登记覆盖：目录、创建时刻、请求标题与父消息的后续可查。
 #[test]
-fn user_input_projects_visible_text_in_order_with_transcript_part_ids() {
-    let sessions = SessionFactsCache::default();
-    sessions.insert("s", SessionEntry::default());
-    let mut user = message(
-        Message::User,
-        "u",
-        vec![
-            MessageBlock::Text {
-                text: "输入".into(),
+fn created_registration_records_facts_and_requested_title() {
+    let cache = SessionFactsCache::default();
+    session_facts::record_created(
+        &cache,
+        &EventEnvelope::new(
+            "0192f0a1-0000-7000-8000-00000000a001",
+            SessionCreatedEvent::NAME,
+            "2026-12-18T00:00:00.000Z",
+            created_payload(Some("我的会话")),
+        )
+        .with_session_id(SESSION),
+    );
+    let facts = cache.facts(SESSION).expect("facts registered");
+    assert_eq!(facts.directory, "/proj");
+    assert_eq!(cache.title(SESSION).as_deref(), Some("我的会话"));
+    // 创建后助手消息还没有父消息：没有用户输入可归属。
+    assert_eq!(cache.parent_for_assistant(SESSION), None);
+
+    session_facts::record_created(
+        &cache,
+        &EventEnvelope::new(
+            "0192f0a1-0000-7000-8000-00000000a002",
+            SessionCreatedEvent::NAME,
+            "2026-12-18T00:00:01.000Z",
+            created_payload(None),
+        )
+        .with_session_id("bare"),
+    );
+    // 没有请求标题时登记默认标题，关闭/删除通知据此补齐 `info.title`。
+    assert_eq!(cache.title("bare").as_deref(), Some(DEFAULT_TITLE));
+}
+
+/// 恢复登记：创建时刻取转录记录，缺失时取登记时刻。
+#[test]
+fn restored_registration_takes_transcript_creation_time() {
+    let cache = SessionFactsCache::default();
+    session_facts::record_restored(
+        &cache,
+        &EventEnvelope::new(
+            "0192f0a1-0000-7000-8000-00000000a003",
+            SessionStateRestoredEvent::NAME,
+            "2026-12-18T00:00:00.000Z",
+            restored_payload(Some(123456)),
+        )
+        .with_session_id(SESSION),
+    );
+    let facts = cache.facts(SESSION).expect("facts registered");
+    assert_eq!(facts.created_at, 123456.0);
+
+    session_facts::record_restored(
+        &cache,
+        &EventEnvelope::new(
+            "0192f0a1-0000-7000-8000-00000000a004",
+            SessionStateRestoredEvent::NAME,
+            "2026-12-18T00:00:00.000Z",
+            restored_payload(None),
+        )
+        .with_session_id("fallback"),
+    );
+    let fallback = cache.facts("fallback").expect("facts registered");
+    assert!(fallback.created_at > 0.0);
+}
+
+/// 标题观察器：session-meta 的元数据更新刷新登记表的显示标题。
+#[tokio::test]
+async fn meta_title_observer_refreshes_display_title() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let root = runtime.context();
+    let cache = Arc::new(SessionFactsCache::default());
+    session_facts::record_created(
+        &cache,
+        &EventEnvelope::new(
+            "0192f0a1-0000-7000-8000-00000000a005",
+            SessionCreatedEvent::NAME,
+            "2026-12-18T00:00:00.000Z",
+            created_payload(Some("旧标题")),
+        )
+        .with_session_id(SESSION),
+    );
+    // 观察器登记在插件上下文上；与生产同构，元数据事件也从同一上下文发射。
+    let observe = Arc::clone(&cache);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let tx = Arc::new(tokio::sync::Mutex::new(Some(tx)));
+    root.spawn(
+        cordis_plugin_sdk::PreparedPlugin::prepare(
+            cordis_plugin_sdk::sdk::FunctionPlugin::new(
+                "observe-meta-title",
+                move |ctx: cordis_plugin_sdk::PluginRunContext, _: Arc<()>| {
+                    let observe = observe.clone();
+                    let tx = Arc::clone(&tx);
+                    async move {
+                        session_facts::observe_meta_title(&ctx, observe)?;
+                        if let Some(tx) = tx.lock().await.take() {
+                            let _ = tx.send(ctx.context().clone());
+                        }
+                        Ok::<(), std::io::Error>(())
+                    }
+                },
+            ),
+            (),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let plugin_ctx = rx.await.unwrap();
+    plugin_ctx
+        .parallel::<SessionMetaUpdatedEvent>(EventEnvelope::new(
+            "0192f0a1-0000-7000-8000-00000000a006",
+            SessionMetaUpdatedEvent::NAME,
+            "2026-12-18T00:00:01.000Z",
+            SessionMetaUpdatedPayload {
+                transcript_revision: 1,
+                metadata_projection_revision: 1,
+                projection_version: 1,
+                title: "新标题".into(),
+                changed_entries: Vec::new(),
             },
-            MessageBlock::ToolResult {
-                tool_use_id: ToolCallId::new("c"),
-                content: "secret".into(),
-                is_error: false,
-            },
-            MessageBlock::Text {
-                text: "第二段".into(),
-            },
-        ],
+        )
+        .with_session_id(SESSION))
+        .await
+        .unwrap();
+    assert_eq!(cache.title(SESSION).as_deref(), Some("新标题"));
+}
+
+/// 用户输入记为父消息：之后的助手消息以它为父消息。
+#[test]
+fn user_messages_become_the_assistant_parent() {
+    let cache = SessionFactsCache::default();
+    // 登记过的会话才接受消息归属：note_user_message 只更新已有条目。
+    session_facts::record_created(
+        &cache,
+        &EventEnvelope::new(
+            "0192f0a1-0000-7000-8000-00000000a009",
+            SessionCreatedEvent::NAME,
+            "2026-12-18T00:00:00.000Z",
+            created_payload(None),
+        )
+        .with_session_id(SESSION),
     );
-    let records = created_notifications(&sessions, "s", &user);
-    assert_eq!(records.len(), 3);
-    assert_eq!(records[0].event_type, "message.created");
-    for (event, expected_index, expected_text) in
-        [(&records[1], 0, "输入"), (&records[2], 2, "第二段")]
-    {
-        assert_eq!(event.event_type, "message.part.updated");
-        assert_eq!(
-            event.payload["part"],
-            crate::codeagent::session::view::text_part("s", "u", expected_index, expected_text)
-        );
+    cache.note_user_message(SESSION, "u-1");
+    assert_eq!(cache.parent_for_assistant(SESSION).as_deref(), Some("u-1"));
+    cache.note_user_message(SESSION, "u-2");
+    assert_eq!(cache.parent_for_assistant(SESSION).as_deref(), Some("u-2"));
+    // 没登记过的会话没有父消息事实。
+    assert_eq!(cache.parent_for_assistant("unknown"), None);
+}
+
+/// 关闭保留显示信息；删除丢弃。关闭后的条目超过保留窗口才被清理。
+#[test]
+fn close_retains_facts_for_the_following_delete_notice() {
+    let cache = SessionFactsCache::default();
+    session_facts::record_created(
+        &cache,
+        &EventEnvelope::new(
+            "0192f0a1-0000-7000-8000-00000000a007",
+            SessionCreatedEvent::NAME,
+            "2026-12-18T00:00:00.000Z",
+            created_payload(Some("保留标题")),
+        )
+        .with_session_id(SESSION),
+    );
+    cache.close(SESSION);
+    // 关闭后紧接着的删除通知仍能取到标题与目录。
+    assert!(cache.facts(SESSION).is_some());
+    assert_eq!(cache.title(SESSION).as_deref(), Some("保留标题"));
+    cache.remove(SESSION);
+    assert!(cache.facts(SESSION).is_none());
+    assert!(cache.title(SESSION).is_none());
+}
+
+/// 外层标签只带登记到的事实：目录、创建时刻、标题；没有登记过的会话给空表。
+#[test]
+fn display_tags_carry_registered_facts_only() {
+    let cache = SessionFactsCache::default();
+    session_facts::record_created(
+        &cache,
+        &EventEnvelope::new(
+            "0192f0a1-0000-7000-8000-00000000a008",
+            SessionCreatedEvent::NAME,
+            "2026-12-18T00:00:00.000Z",
+            created_payload(Some("标签标题")),
+        )
+        .with_session_id(SESSION),
+    );
+    let tags = session_facts::session_display_tags(&cache, &SessionId::new(SESSION));
+    assert_eq!(tags.get(session_facts_tags::DIRECTORY).map(String::as_str), Some("/proj"));
+    assert_eq!(tags.get(session_facts_tags::TITLE).map(String::as_str), Some("标签标题"));
+    assert!(tags.contains_key(session_facts_tags::CREATED_AT));
+    assert!(!tags.contains_key(session_facts_tags::PARENT_SESSION_ID));
+
+    let empty = session_facts::session_display_tags(&cache, &SessionId::new("unknown"));
+    assert!(empty.is_empty());
+}
+
+/// 全部映射按注册器形态声明：领域名即唯一输出口，实例级折算为工作区可见。
+#[test]
+fn mappings_declare_domain_event_names_at_instance_level() {
+    let mappings = mappings();
+    let expected = [
+        SessionCreatedEvent::NAME,
+        SessionClosedEvent::NAME,
+        SessionDeletedEvent::NAME,
+        MessageCreatedEvent::NAME,
+        MessageTextPartEvent::NAME,
+        MessageBodyUpdatedEvent::NAME,
+        MessageRemovedEvent::NAME,
+        SessionCompactedEvent::NAME,
+        SessionRevertedEvent::NAME,
+        FileHistoryUpdatedEvent::NAME,
+        MetaEvent::NAME,
+        ContextUsageEvent::NAME,
+        CompactBoundaryEvent::NAME,
+        CompactionEndedEvent::NAME,
+        CompactionStartedEvent::NAME,
+        CompactionDeltaEvent::NAME,
+    ];
+    assert_eq!(mappings.len(), expected.len());
+    for (mapping, name) in mappings.iter().zip(expected) {
+        assert_eq!(mapping.outputs(), &[name]);
+        assert_eq!(mapping.visibility(), EventVisibility::Workspace);
     }
-    assert!(
-        records
-            .iter()
-            .all(|n| !n.payload.to_string().contains("secret"))
-    );
-    user.head_mut().id = MessageId("hidden".into());
-    user.head_mut().is_mute = true;
-    assert!(created_notifications(&sessions, "s", &user).is_empty());
-    assert!(message_body_info(&user, "s", None).is_none());
-    let assistant = message(Message::Assistant, "a", vec![]);
-    let reply = created_notifications(&sessions, "s", &assistant);
-    assert_eq!(reply[0].payload["info"]["parentID"], "u");
-    user.head_mut().is_mute = false;
-    user.head_mut().is_persist = false;
-    assert_eq!(created_notifications(&sessions, "s", &user).len(), 1);
-    user.head_mut().is_persist = true;
-    user.head_mut()
-        .meta
-        .insert("isCompactSummary".into(), json!(true));
-    assert_eq!(created_notifications(&sessions, "s", &user).len(), 1);
-}
-
-#[test]
-fn message_info_puts_identity_fields_directly_in_info() {
-    let user = message(
-        Message::User,
-        "m-1",
-        vec![MessageBlock::Text { text: "hi".into() }],
-    );
-    let info = message_info(&user, "s", None).unwrap();
-    assert_eq!(info["id"], "m-1", "{info}");
-    assert_eq!(info["sessionID"], "s", "{info}");
-    assert_eq!(info["role"], "user", "{info}");
-    assert!(info["parentID"].is_null(), "{info}");
-    assert!(
-        info.get("message").is_none(),
-        "content travels in message.updated: {info}"
-    );
-
-    let assistant = message(
-        Message::Assistant,
-        "m-2",
-        vec![MessageBlock::Text {
-            text: "hello".into(),
-        }],
-    );
-    let info = message_info(&assistant, "s", Some("m-1")).unwrap();
-    assert_eq!(info["role"], "assistant", "{info}");
-    assert_eq!(info["parentID"], "m-1", "{info}");
-
-    let system = message(Message::System, "m-0", vec![]);
-    assert!(message_info(&system, "s", None).is_none());
-}
-
-#[test]
-fn tool_results_are_reported_as_the_message_the_next_reply_answers() {
-    let result = message(
-        Message::Tool,
-        "m-3",
-        vec![MessageBlock::ToolResult {
-            tool_use_id: ToolCallId::new("c-1"),
-            content: "hello".into(),
-            is_error: false,
-        }],
-    );
-    let info = message_info(&result, "s", None).unwrap();
-    assert_eq!(info["role"], "user", "{info}");
-}
-
-#[test]
-fn message_body_info_is_a_complete_message_that_names_its_parent() {
-    let assistant = message(
-        Message::Assistant,
-        "m-2",
-        vec![MessageBlock::Text {
-            text: "hello".into(),
-        }],
-    );
-    // SDK 契约只接受完整的消息结构：客户端靠 `sessionID` 和 `parentID` 把回复归到一轮，
-    // 嵌套的 `message` 字段会让整条事件无法解码。
-    let info = message_body_info(&assistant, "s", Some("m-1")).unwrap();
-    assert_eq!(info["id"], "m-2", "{info}");
-    assert_eq!(info["sessionID"], "s", "{info}");
-    assert_eq!(info["role"], "assistant", "{info}");
-    assert_eq!(info["parentID"], "m-1", "{info}");
-    assert!(info.get("message").is_none(), "{info}");
-
-    let system = message(Message::System, "m-0", vec![]);
-    assert!(message_body_info(&system, "s", None).is_none());
-}
-
-/// `session.deleted` 必须带完整的会话结构：客户端按类型解码，缺字段会连事件一起丢弃，
-/// 删除就永远感知不到。
-#[test]
-fn session_deleted_carries_a_complete_session_info() {
-    let payload = session_deleted_payload("s1", Some(facts()), None, Some("Fix login"), None, None);
-    assert_eq!(payload["sessionID"], json!("s1"), "{payload}");
-    let info = &payload["info"];
-    assert_eq!(info["id"], json!("s1"), "{payload}");
-    assert_eq!(info["directory"], json!("/proj"), "{payload}");
-    assert_eq!(info["title"], json!("Fix login"), "{payload}");
-    assert_eq!(info["time"]["created"], json!(1000.0), "{payload}");
-    assert_eq!(info["time"]["updated"], json!(2000.0), "{payload}");
-    for key in ["slug", "projectID", "version"] {
-        assert!(info.get(key).is_some(), "missing {key}: {payload}");
-    }
-}
-
-/// 会话不在本代次登记表里时用关闭载荷的 `cwd` 兜底，标题回退默认值而不是空串。
-#[test]
-fn session_deleted_falls_back_to_the_close_cwd_and_the_default_title() {
-    let payload = session_deleted_payload("s1", None, Some(Path::new("/closed")), None, None, None);
-    assert_eq!(payload["info"]["directory"], json!("/closed"), "{payload}");
-    assert_eq!(payload["info"]["title"], json!(DEFAULT_TITLE), "{payload}");
-
-    let payload = session_deleted_payload("s1", None, None, Some("   "), None, None);
-    assert_eq!(payload["info"]["directory"], json!(""), "{payload}");
-    assert_eq!(payload["info"]["title"], json!(DEFAULT_TITLE), "{payload}");
-}
-
-/// 关闭载荷里的父子关系优先于缓存：重启后补登记的会话，缓存里未必还有父会话。
-#[test]
-fn session_deleted_prefers_the_close_payload_parent() {
-    let parent = context_management_contracts::SessionId::from("parent");
-    let payload = session_deleted_payload(
-        "child",
-        None,
-        Some(Path::new("/closed")),
-        None,
-        Some(&parent),
-        Some(context_management_contracts::session::ParentType::Parent),
-    );
-    assert_eq!(payload["info"]["parentID"], json!("parent"), "{payload}");
-    assert_eq!(payload["info"]["parentType"], json!("parent"), "{payload}");
-}
-
-/// `session.created` 的 `info` 从登记事实里带出父子关系；普通主会话不写这两个键。
-#[test]
-fn session_info_carries_the_parent_only_for_a_child_session() {
-    let child = session_info("child", &child_facts(), "t");
-    assert_eq!(child["parentID"], json!("parent"), "{child}");
-    assert_eq!(child["parentType"], json!("parent"), "{child}");
-
-    let root = session_info("root", &facts(), "t");
-    assert!(root.get("parentID").is_none(), "{root}");
-    assert!(root.get("parentType").is_none(), "{root}");
 }
