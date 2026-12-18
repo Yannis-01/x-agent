@@ -450,6 +450,7 @@ pub(super) async fn mount_task_list(
             TaskListConfig {
                 task_root: data_dir.join("tasks"),
                 scope: tools.authority.root_scope(),
+                read_env: None,
                 registrations: (0..5)
                     .map(|index| registration(&format!("codeagent/tool/task-list/{index}")))
                     .collect(),

@@ -10,13 +10,12 @@ mod public_events;
 
 use std::{path::PathBuf, sync::Arc};
 
-use configuration_and_feature_flags_contracts::FeatureFlagSdk;
 use cordis_plugin_sdk::{
     Context, DispatchMode, Event, EventRouting, InjectSpec, Plugin, PluginRunContext, ResourceError,
 };
 use core_runtime_services::public_events::PublicEventMappingService;
 use hook_management_contracts::services::CodeAgentHooksService;
-use task_list_contracts::TaskList;
+use task_list_contracts::{TaskList, TaskTrack, TaskTrackSelector, TaskTrackSelectorService};
 use tool_execution_contracts::{
     ScopeKey, ToolCatalog, ToolRegistrationOptions, ToolRuntimeError, ToolRuntimeService,
 };
@@ -29,20 +28,43 @@ use crate::{
     TodoUpdatedProperties,
 };
 
-/// Feature flag that selects the track the model sees. The Task suite is the
-/// default; `TodoWrite` is selected by setting the flag to `false`.
-pub const TASK_TRACK_FEATURE: &str = "tasks.enabled";
-
-/// Whether the Task suite is the visible track.
+/// Environment variable that selects the track the model sees.
 ///
-/// The flag is read once, when the plugin mounts. Only an explicit `false`
-/// selects `TodoWrite`: an unconfigured key and an absent flag service both
-/// keep the Task suite, so a host without flag infrastructure keeps its
-/// default track.
-fn task_track_enabled(flags: Option<&FeatureFlagSdk>) -> bool {
-    flags
-        .map(|flags| flags.get_feature_value::<bool>(TASK_TRACK_FEATURE, true))
-        .unwrap_or(true)
+/// `1` shows the Task suite and `0` shows `TodoWrite`. Any other value, and an
+/// unset variable, keep the Task suite. It is read once, when the plugin
+/// mounts.
+pub const ENABLE_TASKS_ENV: &str = "CODEAGENT3_ENABLE_TASKS";
+
+/// Reads one environment variable, mirroring `std::env::var`.
+///
+/// Production assembly reads through the environment service. Tests supply
+/// their own reader so that one test never changes what another test reads.
+pub type ReadEnv = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// The track the model sees.
+///
+/// A selector published by another plugin decides first. It is asked once,
+/// when the plugin mounts, and `None` means it does not decide. Otherwise
+/// `CODEAGENT3_ENABLE_TASKS` decides.
+fn selected_track(selector: Option<&TaskTrackSelectorService>, read_env: &ReadEnv) -> TaskTrack {
+    if let Some(track) = selector.and_then(|selector| selector.select()) {
+        return track;
+    }
+    match tasks_enabled_from_env(read_env) {
+        Some(true) => TaskTrack::Tasks,
+        Some(false) => TaskTrack::TodoWrite,
+        None => TaskTrack::Tasks,
+    }
+}
+
+/// `CODEAGENT3_ENABLE_TASKS`: `1` and `0` are the only values that decide.
+fn tasks_enabled_from_env(read_env: &ReadEnv) -> Option<bool> {
+    let value = read_env(ENABLE_TASKS_ENV)?;
+    match value.trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
 }
 
 /// The `todo.updated` outlet that broadcasts through the host event bus.
@@ -77,8 +99,15 @@ pub struct TaskListConfig {
     pub task_root: PathBuf,
     /// Authorization scope of the tool runtime.
     pub scope: ScopeKey,
+    /// Reader of `CODEAGENT3_ENABLE_TASKS`. `None` reads through the
+    /// environment service.
+    pub read_env: Option<ReadEnv>,
     /// Registration options of each of the five definitions.
     pub registrations: Vec<ToolRegistrationOptions>,
+}
+
+fn process_read_env() -> ReadEnv {
+    Arc::new(|name| crate::env_access::ENVIRONMENT.var(name).ok())
 }
 
 /// Publishes the task list and registers `TodoWrite` plus the Task suite.
@@ -120,7 +149,7 @@ impl Plugin for TaskListPlugin {
             .require::<ToolRuntimeService>()
             .optional::<CodeAgentHooksService>()
             .optional::<task_list_contracts::TaskHooksService>()
-            .optional::<FeatureFlagSdk>()
+            .optional::<TaskTrackSelectorService>()
             .optional::<PublicEventMappingService>()
     }
 
@@ -156,8 +185,13 @@ impl Plugin for TaskListPlugin {
             hooks,
             events,
         ));
-        let task_track_enabled =
-            task_track_enabled(context.service_snapshot::<FeatureFlagSdk>().ok().as_deref());
+        let track = selected_track(
+            context
+                .service_snapshot::<TaskTrackSelectorService>()
+                .ok()
+                .as_deref(),
+            &config.read_env.clone().unwrap_or_else(process_read_env),
+        );
         for (definition, mut options) in tools
             .definitions()?
             .into_iter()
@@ -168,7 +202,7 @@ impl Plugin for TaskListPlugin {
             // definitions the model sees. Both stay registered either way, so
             // a caller that already holds a reference keeps a valid binding.
             let todo = definition.name.as_str() == crate::TODO_WRITE_TOOL_NAME;
-            options.enabled = task_track_enabled != todo;
+            options.enabled = (track == TaskTrack::Tasks) != todo;
             let receipt = runtime.register(&config.scope, definition, options)?;
             let runtime = runtime.clone();
             context
