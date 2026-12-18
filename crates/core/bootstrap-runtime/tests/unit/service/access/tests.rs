@@ -222,21 +222,42 @@ async fn provider_catalog_scope_is_applied_before_dispatch_and_does_not_grant_ge
     for (method, path, secret, expected, code) in [
         (
             Method::GET,
-            crate::model_http::CATALOG_PATH,
+            "/api/v1/config/providers",
             "wrong",
             StatusCode::UNAUTHORIZED,
             "permission_denied",
         ),
         (
             Method::GET,
-            crate::model_http::CATALOG_PATH,
+            "/api/v2/config/providers",
+            "wrong",
+            StatusCode::UNAUTHORIZED,
+            "permission_denied",
+        ),
+        (
+            Method::GET,
+            "/api/v1/config/providers",
             read.expose_secret(),
             StatusCode::FORBIDDEN,
             "auth.scope_insufficient",
         ),
         (
             Method::GET,
-            crate::model_http::CATALOG_PATH,
+            "/api/v1/config/providers",
+            scoped.expose_secret(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+        ),
+        (
+            Method::GET,
+            "/api/v2/config/providers",
+            read.expose_secret(),
+            StatusCode::FORBIDDEN,
+            "auth.scope_insufficient",
+        ),
+        (
+            Method::GET,
+            "/api/v2/config/providers",
             scoped.expose_secret(),
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
@@ -292,7 +313,7 @@ async fn provider_catalog_scope_is_applied_before_dispatch_and_does_not_grant_ge
             .body(Body::empty())
             .unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), expected);
+        assert_eq!(response.status(), expected, "{path}");
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["code"], code);

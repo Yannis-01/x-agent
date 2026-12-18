@@ -211,16 +211,17 @@ async fn start_with_updater(providers_read: bool, updater: Option<DefaultModelUp
         alternatives: vec![alternative.clone()],
     });
     let reader: CatalogReader = Arc::new(|_scope| Box::pin(async move { Ok(catalog_read()) }));
-    let scope: CatalogScopeResolver = Arc::new(|caller: CatalogCaller<'_>, _query, is_v2| {
-        let owner = caller.owner.map(str::to_owned);
-        Box::pin(async move {
-            Ok(CatalogAuthorization {
-                scope: owner.map(|owner| ModelRouteScope::new(owner, None)),
-                desktop_default: is_v2,
-                desktop_read: false,
+    let scope: CatalogScopeResolver =
+        Arc::new(|caller: CatalogCaller<'_>, _query, full_catalog| {
+            let owner = caller.owner.map(str::to_owned);
+            Box::pin(async move {
+                Ok(CatalogAuthorization {
+                    scope: owner.map(|owner| ModelRouteScope::new(owner, None)),
+                    desktop_default: full_catalog,
+                    desktop_read: false,
+                })
             })
-        })
-    });
+        });
     let refresh: RefreshPublisher = {
         let refreshed = refreshed.clone();
         Arc::new(move || {
@@ -301,7 +302,11 @@ async fn body_json(response: Response) -> Value {
 #[tokio::test]
 async fn catalog_routes_require_an_authenticated_identity() {
     let fixture = start(true).await;
-    for path in ["/api/v1/models", "/api/v2/config/providers"] {
+    for path in [
+        "/api/v1/models",
+        "/api/v1/config/providers",
+        "/api/v2/config/providers",
+    ] {
         let (status, body, _) =
             request(&fixture.router, Method::GET, path, None, false, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
@@ -347,20 +352,27 @@ async fn v1_catalog_projects_the_public_provider_rows() {
 }
 
 #[tokio::test]
-async fn v2_catalog_projects_declarations_and_merges_contributions() {
-    let fixture = start(true).await;
-    let (status, body, _) = request(
-        &fixture.router,
-        Method::GET,
-        "/api/v2/config/providers?refresh=true",
-        Some(RequestPrincipal::Launcher),
-        false,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(fixture.refreshed.load(Ordering::SeqCst));
-    assert!(fixture.contributed.load(Ordering::SeqCst));
+async fn config_providers_versions_project_declarations_and_merge_contributions() {
+    async fn refresh(path: &str) -> Value {
+        let fixture = start(true).await;
+        let (status, body, headers) = request(
+            &fixture.router,
+            Method::GET,
+            path,
+            Some(RequestPrincipal::Launcher),
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert!(fixture.refreshed.load(Ordering::SeqCst));
+        assert!(fixture.contributed.load(Ordering::SeqCst));
+        body
+    }
+
+    let body = refresh("/api/v2/config/providers?refresh=true").await;
+    assert_eq!(refresh("/api/v1/config/providers?refresh=true").await, body);
     assert_eq!(body["catalog_status"], "ready");
     assert_eq!(body["default"]["default"], "first");
     assert_eq!(body["default"]["first"], "model-a");

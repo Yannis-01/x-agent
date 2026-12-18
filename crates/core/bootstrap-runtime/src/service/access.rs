@@ -786,15 +786,16 @@ async fn authorize_bearer(
         maintenance_write,
     } = route;
     let model_management_path = model_management_path(parts);
+    let config_providers =
+        codeagent_plugin_model_selection::is_config_providers_path(model_management_path);
     let needs_providers_read =
         codeagent_plugin_model_custom::is_provider_read(&parts.method, model_management_path)
             || matches!(parts.method, Method::GET | Method::HEAD)
-                && matches!(
-                    model_management_path,
-                    crate::model_http::CATALOG_PATH
-                        | crate::model_http::MODELS_PATH
-                        | crate::model_http::DEFAULT_MODEL_PATH
-                );
+                && (config_providers
+                    || matches!(
+                        model_management_path,
+                        crate::model_http::MODELS_PATH | crate::model_http::DEFAULT_MODEL_PATH
+                    ));
     let needs_providers_write =
         codeagent_plugin_model_custom::is_provider_write(&parts.method, model_management_path);
     let scope = if is_browser_issue {
@@ -859,7 +860,7 @@ async fn authorize_bearer(
     if needs_providers_read
         && authenticated_scope != scope
         && !(native_request
-            && model_management_path == crate::model_http::CATALOG_PATH
+            && config_providers
             && access
                 .state
                 .is_native_resident_client(&identity, &parts.headers))

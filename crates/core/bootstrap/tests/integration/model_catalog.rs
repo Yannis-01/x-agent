@@ -2072,6 +2072,9 @@ async fn v2_catalog_merges_visible_contributions_after_refresh() {
     let (status, reloaded) = request(address, "GET", CATALOG, None).await;
     assert_eq!(status, 200, "{reloaded}");
     assert_eq!(reloaded, result);
+    let (status, legacy) = request(address, "GET", "/api/v1/config/providers", None).await;
+    assert_eq!(status, 200, "{legacy}");
+    assert_eq!(legacy, reloaded);
 
     let (status, _) = request(address, "GET", &format!("{CATALOG}?refresh=true"), None).await;
     assert_eq!(status, 200);

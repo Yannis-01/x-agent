@@ -33,7 +33,8 @@ use std::{collections::BTreeMap, future::Future, io, pin::Pin, sync::Arc};
 
 use agent_runtime_contracts::TurnAdmissionScope;
 
-const CATALOG: &str = "/api/v2/config/providers";
+const CATALOG_V1: &str = "/api/v1/config/providers";
+const CATALOG_V2: &str = "/api/v2/config/providers";
 const MODELS: &str = "/api/v1/models";
 const DEFAULT_MODEL: &str = "/api/v1/preferences/default-model";
 
@@ -41,11 +42,22 @@ const CATALOG_UNAVAILABLE: &str = "model catalog is unavailable";
 const SELECTION_UNAVAILABLE: &str = "model selection is unavailable";
 const BODY_LIMIT: usize = 4096;
 
+/// Both versions of config.providers share catalog and desktop authorization rules.
+pub fn is_config_providers_path(path: &str) -> bool {
+    matches!(path, CATALOG_V1 | CATALOG_V2)
+}
+
 /// Routes served by this plugin even while it is not mounted.
 pub const HTTP_ROUTES: &[DeclaredRoute] = &[
     DeclaredRoute {
         method: Method::GET,
-        path: CATALOG,
+        path: CATALOG_V1,
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: CATALOG_UNAVAILABLE,
+    },
+    DeclaredRoute {
+        method: Method::GET,
+        path: CATALOG_V2,
         plugin_id: crate::PLUGIN_ID,
         unavailable_message: CATALOG_UNAVAILABLE,
     },
@@ -110,6 +122,7 @@ pub enum CatalogScopeError {
 pub type CatalogScopeFuture =
     Pin<Box<dyn Future<Output = Result<CatalogAuthorization, CatalogScopeError>> + Send>>;
 /// Resolves the authorized model scope for a catalog request.
+/// The final argument is true for either version of config.providers and false for /models.
 pub type CatalogScopeResolver =
     Arc<dyn Fn(CatalogCaller<'_>, &ModelCatalogQuery, bool) -> CatalogScopeFuture + Send + Sync>;
 
@@ -199,53 +212,28 @@ pub(crate) fn register(
     registrar: &HttpRegistrar,
     state: Arc<HttpState>,
 ) -> io::Result<()> {
-    let catalog = state.clone();
-    registrar.register(
-        ctx,
-        Method::GET,
-        CATALOG,
-        move |principal: Option<Extension<RequestPrincipal>>,
-              native: Option<Extension<NativeResidentClient>>,
-              headers: HeaderMap,
-              query: Result<Query<ModelCatalogQuery>, QueryRejection>| {
-            let state = catalog.clone();
-            async move {
+    for path in [CATALOG_V1, CATALOG_V2, MODELS] {
+        let catalog = state.clone();
+        let config_providers = is_config_providers_path(path);
+        registrar.register(
+            ctx,
+            Method::GET,
+            path,
+            move |principal: Option<Extension<RequestPrincipal>>,
+                  native: Option<Extension<NativeResidentClient>>,
+                  headers: HeaderMap,
+                  query: Result<Query<ModelCatalogQuery>, QueryRejection>| {
                 catalog_response(
-                    state,
+                    catalog.clone(),
                     principal.map(|Extension(principal)| principal),
                     native.is_some(),
                     headers,
                     query,
-                    true,
+                    config_providers,
                 )
-                .await
-            }
-        },
-    )?;
-
-    let models = state.clone();
-    registrar.register(
-        ctx,
-        Method::GET,
-        MODELS,
-        move |principal: Option<Extension<RequestPrincipal>>,
-              native: Option<Extension<NativeResidentClient>>,
-              headers: HeaderMap,
-              query: Result<Query<ModelCatalogQuery>, QueryRejection>| {
-            let state = models.clone();
-            async move {
-                catalog_response(
-                    state,
-                    principal.map(|Extension(principal)| principal),
-                    native.is_some(),
-                    headers,
-                    query,
-                    false,
-                )
-                .await
-            }
-        },
-    )?;
+            },
+        )?;
+    }
 
     let defaulting = state.clone();
     registrar.register(
@@ -300,7 +288,7 @@ async fn catalog_response(
     native_resident: bool,
     headers: HeaderMap,
     query: Result<Query<ModelCatalogQuery>, QueryRejection>,
-    is_v2: bool,
+    config_providers: bool,
 ) -> Response {
     let Some(principal) = principal else {
         return unauthorized();
@@ -329,7 +317,7 @@ async fn catalog_response(
                     native_resident,
                 },
                 &query,
-                is_v2,
+                config_providers,
             )
             .await
             {
@@ -347,9 +335,9 @@ async fn catalog_response(
         return missing_catalog_scope();
     }
 
-    let force = is_v2 && query.refresh;
+    let force = config_providers && query.refresh;
     let scope = authorization.scope.clone();
-    let contributors = is_v2
+    let contributors = config_providers
         .then(|| state.context.get::<CatalogContributorService>().ok())
         .flatten();
     if let Some(contributors) = contributors.clone() {
@@ -378,7 +366,7 @@ async fn catalog_response(
             default: read.defaults,
             source_fields: BTreeMap::new(),
         };
-        if is_v2 {
+        if config_providers {
             project_configuration(&mut response.providers, read.declared);
         }
         if authorization.desktop_default && !response.default.contains_key("default") {
