@@ -22,10 +22,15 @@ mod debug_log;
 mod doctor;
 mod keybindings_help;
 mod r#loop;
+// `remember` 与 `stuck` 和重构前一样保持关闭，只保存定义，不登记。
 mod registry;
+#[allow(dead_code)]
+mod remember;
 mod schedule;
 mod skillify;
 mod slim_permission;
+#[allow(dead_code)]
+mod stuck;
 mod types;
 mod update_config;
 
