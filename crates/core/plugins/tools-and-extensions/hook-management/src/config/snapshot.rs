@@ -21,8 +21,10 @@ pub(crate) struct Snapshot {
 // The event table is shared with callers through hook-management-contracts.
 pub use hook_management_contracts::canonical_event;
 pub use hook_management_contracts::{ALIASES, EVENTS};
+/// Events with a real producer in this process. `InstructionsLoaded` is in the
+/// settings catalog for compatibility but nothing dispatches it yet.
 pub(crate) fn trigger_available(event: &str) -> bool {
-    EVENTS[..28].contains(&event)
+    (EVENTS[..28].contains(&event) && event != "InstructionsLoaded")
         || matches!(
             event,
             "UserPromptExpansion" | "PreModelRequest" | "PostModelRequest"

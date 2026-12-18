@@ -876,8 +876,10 @@ pub struct HookEventMetadata {
     pub can_block: bool,
 }
 
-/// 41 canonical event names: 28 dispatched by the Hooks pipeline,
-/// 11 Extension-callback events and 2 declared-only events (design 3.1.6.5.3).
+/// 35 canonical event names: 28 dispatched by the Hooks pipeline and 7
+/// declared-only events kept for settings compatibility. Extension-callback
+/// events (ChatMessage, SystemPromptTransform, ...) belong to the extension
+/// host and are intentionally not part of this table.
 pub const EVENTS: &[&str] = &[
     "PreToolUse",
     "PostToolUse",
@@ -910,12 +912,6 @@ pub const EVENTS: &[&str] = &[
     "PreShellExecute",
     "SessionCompacting",
     "SessionCompactionAutocontinue",
-    "CommandExecuteBefore",
-    "SystemPromptTransform",
-    "ChatMessage",
-    "ChatParams",
-    "ChatHeaders",
-    "ToolDefinitionTransform",
     "ExperimentalChatMessagesTransform",
     "ExperimentalTextComplete",
     "PostShellExecute",
