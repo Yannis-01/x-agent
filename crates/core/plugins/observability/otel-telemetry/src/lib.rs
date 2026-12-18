@@ -8,6 +8,7 @@ mod export;
 mod plugin;
 mod queue;
 mod signals;
+mod spool;
 mod trace;
 mod wire;
 

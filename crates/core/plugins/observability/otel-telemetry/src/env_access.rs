@@ -1,5 +1,6 @@
 use environment_management_contracts::Field;
 
+pub(super) const CONFIG_DIR: &str = "CODEAGENT3_CONFIG_DIR";
 pub(super) const ENABLED: &str = "CODEAGENT_OTEL_ENABLED";
 pub(super) const ENDPOINT: &str = "CODEAGENT_OTEL_TRACES_ENDPOINT";
 pub(super) const METRICS: &str = "CODEAGENT_OTEL_METRICS_ENDPOINT";
@@ -11,6 +12,7 @@ pub(super) const HEADERS_FILE: &str = "CODEAGENT_OTEL_HEADERS_FILE";
 
 environment_management_contracts::declare!(
     crate::PLUGIN_ID,
+    Field::new(CONFIG_DIR),
     Field::new(ENABLED),
     Field::new(ENDPOINT),
     Field::new(METRICS),

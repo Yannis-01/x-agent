@@ -4,6 +4,7 @@ use configuration_and_feature_flags_contracts::settings::{
     Document, Registration, SettingsValue, WritableSource, declared_fields,
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 pub(crate) const KEY: &str = "otelTelemetry";
 
@@ -63,15 +64,16 @@ struct Tls {
 }
 
 impl Tls {
-    fn identity(&self, https: bool) -> Result<Option<reqwest::Identity>, ConfigError> {
+    fn identity(&self, https: bool) -> Result<Option<(reqwest::Identity, [u8; 32])>, ConfigError> {
         match (&self.client_cert_file, &self.client_key_file) {
             (None, None) => Ok(None),
             (Some(cert), Some(key)) if https => {
                 let mut pem = read_local(cert, 1024 * 1024)?;
+                let id = Sha256::digest(&pem).into();
                 pem.push(b'\n');
                 pem.extend(read_local(key, 1024 * 1024)?);
                 reqwest::Identity::from_pem(&pem)
-                    .map(Some)
+                    .map(|identity| Some((identity, id)))
                     .map_err(|_| ConfigError)
             }
             _ => Err(ConfigError),
@@ -102,7 +104,7 @@ impl Spec {
             }
         }
         let roots = roots(self.tls.ca_file.as_deref(), first)?;
-        let identity = self.tls.identity(first.scheme() == "https")?;
+        let (identity, certificate_id) = self.tls.identity(first.scheme() == "https")?.unzip();
         let headers = self.auth.resolve(lookup)?;
         Ok(Target {
             traces,
@@ -111,6 +113,7 @@ impl Spec {
             headers,
             roots,
             identity,
+            certificate_id,
         })
     }
 }

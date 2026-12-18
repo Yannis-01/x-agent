@@ -5,12 +5,38 @@ use tokio::sync::mpsc;
 
 pub(crate) struct Output {
     pub traces: bool,
+    pub checkpoint_starts: bool,
+    pub journal: Option<std::cell::RefCell<crate::spool::Batch>>,
     pub roots: mpsc::Sender<Span>,
     pub signals: Option<mpsc::Sender<Span>>,
     pub children: mpsc::Sender<Span>,
 }
 
 impl Output {
+    pub fn started(&self, span: &crate::wire::OpenSpan) {
+        if self.checkpoint_starts
+            && let Some(batch) = &self.journal
+        {
+            batch.borrow_mut().open(span.checkpoint());
+        }
+    }
+
+    /// Durable batches fan out *after* their transaction. Volatile exporters
+    /// retain the separate root and child capacity of the original path.
+    pub fn record(
+        &self,
+        span: Span,
+        queue: &mpsc::Sender<Span>,
+        counts: &crate::diagnostics::Diagnostics,
+    ) -> Option<Span> {
+        if let Some(batch) = &self.journal {
+            batch.borrow_mut().finish(span);
+            None
+        } else {
+            Some(self.observe(span, queue, counts))
+        }
+    }
+
     // Fan out before trace backpressure. Span contains only the fixed projection,
     // never the source event. The projector runs outside the notification callback.
     pub fn observe(
@@ -70,6 +96,8 @@ pub(crate) fn channels(runs: usize, operations: usize) -> (Output, Queues) {
     (
         Output {
             traces: true,
+            checkpoint_starts: false,
+            journal: None,
             roots,
             children,
             signals: None,

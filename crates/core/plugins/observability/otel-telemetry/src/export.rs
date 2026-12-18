@@ -6,6 +6,7 @@ use reqwest::{
     Client, Response,
     header::{CONTENT_TYPE, RETRY_AFTER},
 };
+use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout_at};
 
@@ -20,6 +21,32 @@ pub(crate) struct Destination {
     client: Client,
     url: reqwest::Url,
     signal: Signal,
+    pub(crate) route: [u8; 32],
+}
+
+// Include the tenant credentials (including mTLS) in the partition identity.
+// No outbound URL, header, token or key is ever copied into a stored row.
+fn partition(target: &Target, url: &reqwest::Url, signal: Signal) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    let mut field = |v: &[u8]| {
+        hash.update((v.len() as u64).to_le_bytes());
+        hash.update(v);
+    };
+    field(b"otel-queue-v1");
+    field(&[signal as u8]);
+    field(url.as_str().as_bytes());
+    field(target.certificate_id.as_ref().map_or(&[][..], |id| &id[..]));
+    let mut fields: Vec<_> = target
+        .headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_bytes()))
+        .collect();
+    fields.sort_unstable();
+    for (name, value) in fields {
+        field(name.as_bytes());
+        field(value);
+    }
+    hash.finalize().into()
 }
 
 #[derive(Default)]
@@ -38,17 +65,18 @@ impl Routes {
                 continue;
             };
             let route = |url, signal| Destination {
+                route: partition(&target, &url, signal),
                 client: client.clone(),
                 url,
                 signal,
             };
-            if let Some(url) = target.traces {
+            if let Some(url) = target.traces.clone() {
                 routes.traces = Some(route(url, Signal::Trace));
             }
-            if let Some(url) = target.metrics {
+            if let Some(url) = target.metrics.clone() {
                 routes.metrics = Some(route(url, Signal::Metrics));
             }
-            if let Some(url) = target.logs {
+            if let Some(url) = target.logs.clone() {
                 routes.logs = Some(route(url, Signal::Logs));
             }
         }
@@ -135,9 +163,9 @@ struct Failure {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Signal {
-    Trace,
-    Metrics,
-    Logs,
+    Trace = 1,
+    Metrics = 2,
+    Logs = 3,
 }
 
 pub(crate) async fn send_signal(
@@ -172,17 +200,55 @@ pub(crate) async fn send_signal(
     }
 }
 
-async fn upload(destination: &Destination, body: Vec<u8>) -> Result<(), Failure> {
+pub(crate) enum Delivery {
+    Accepted,
+    Rejected,
+    Retry(Duration),
+}
+
+impl Destination {
+    pub(crate) async fn deliver(
+        &self,
+        body: &[u8],
+        stats: &Diagnostics,
+        backoff: Duration,
+    ) -> Delivery {
+        let Err(failure) = upload(self, body).await else {
+            return Delivery::Accepted;
+        };
+        if failure.reason == "partial_success" {
+            stats.partial_batches.inc();
+            return Delivery::Rejected;
+        }
+        match self.signal {
+            Signal::Trace => stats.failed_batches.inc(),
+            Signal::Metrics => stats.metric_failures.inc(),
+            Signal::Logs => stats.log_failures.inc(),
+        }
+        if transient(failure.status) || failure.reason == "invalid_ack" {
+            Delivery::Retry(failure.retry_after.unwrap_or_default().max(backoff))
+        } else {
+            Delivery::Rejected
+        }
+    }
+}
+
+fn transient(status: u16) -> bool {
+    matches!(status, 0 | 408 | 429 | 502 | 503 | 504)
+}
+
+async fn upload(destination: &Destination, body: impl AsRef<[u8]>) -> Result<(), Failure> {
     let Destination {
         client,
         url,
         signal,
+        ..
     } = destination;
     for attempt in 0..=RETRIES {
         let result = client
             .post(url.clone())
             .header(CONTENT_TYPE, "application/x-protobuf")
-            .body(body.clone())
+            .body(body.as_ref().to_vec())
             .send()
             .await;
         let failure = match result {
@@ -196,7 +262,7 @@ async fn upload(destination: &Destination, body: Vec<u8>) -> Result<(), Failure>
                     reason: "http",
                     retry_after: None,
                 };
-                if !matches!(status, 429 | 502 | 503 | 504) {
+                if !transient(status) {
                     return Err(failure);
                 }
                 failure.retry_after = response
